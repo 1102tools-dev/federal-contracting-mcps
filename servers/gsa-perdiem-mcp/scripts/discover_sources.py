@@ -31,10 +31,10 @@ SOURCES_FILE = Path(__file__).resolve().parent / "sources.json"
 UA = {"User-Agent": "gsa-perdiem-mcp source check (+https://github.com/1102tools-dev/federal-contracting-mcps)"}
 
 _LINK = re.compile(r'<a\b[^>]*\bhref="([^"]+)"[^>]*>(.*?)</a>', re.S | re.I)
-_RATES = re.compile(r"^FY (\d\d) Per Diem Rates \[")
-_ZIP = re.compile(r"^FY (\d\d) Per Diem ZIP Code \[")
-_MIE = re.compile(r"^FY (\d\d)-(\d\d|Present) M&IE Breakdown \[", re.I)
-_PUBLISHED = re.compile(r"^\s*-\s*published\s+(\d{1,2})/(\d{1,2})/(\d{4})")
+_RATES = re.compile(r"^FY\s*(\d\d) Per Diem Rates \[", re.I)
+_ZIP = re.compile(r"^FY\s*(\d\d) Per Diem ZIP Code \[", re.I)
+_MIE = re.compile(r"^FY\s*(\d\d)-(\d\d|Present) M&IE Breakdown \[", re.I)
+_PUBLISHED = re.compile(r"^\s*[-–—]\s*published\s+(\d{1,2})/(\d{1,2})/(\d{4})", re.I)
 
 
 class DiscoveryError(RuntimeError):
@@ -95,6 +95,25 @@ def derive(page: str, first_year: int) -> dict:
     return {"fiscal_years": fiscal_years, "mie_covers": mie_covers}
 
 
+def merge_archived(current: dict, derived: dict) -> dict:
+    """Keep historical years GSA has aged off the bottom of its files page."""
+    if not derived["fiscal_years"]:
+        return derived
+    oldest_listed = min(int(fy) for fy in derived["fiscal_years"])
+    fiscal_years = dict(derived["fiscal_years"])
+    archived_mie: dict[str, str] = {}
+    for fy, entry in sorted(current["fiscal_years"].items()):
+        if int(fy) < oldest_listed and fy not in fiscal_years:
+            fiscal_years[fy] = entry
+            mie = entry["mie"]
+            if mie not in derived["mie_covers"] and mie in current.get("mie_covers", {}):
+                archived_mie[mie] = current["mie_covers"][mie]
+    return {
+        "fiscal_years": dict(sorted(fiscal_years.items())),
+        "mie_covers": {**archived_mie, **derived["mie_covers"]},
+    }
+
+
 def fetch_page() -> str:
     with urllib.request.urlopen(urllib.request.Request(FILES_PAGE, headers=UA), timeout=120) as r:
         return r.read().decode("utf-8", "replace")
@@ -124,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     current = json.loads(SOURCES_FILE.read_text())
     try:
         page = args.page.read_text() if args.page else fetch_page()
-        derived = derive(page, min(int(fy) for fy in current["fiscal_years"]))
+        derived = merge_archived(current, derive(page, min(int(fy) for fy in current["fiscal_years"])))
     except Exception as e:  # noqa: BLE001 - any failure means no automatic change
         print(f"Could not derive per diem sources from {FILES_PAGE}: {e}", file=sys.stderr)
         return 2
