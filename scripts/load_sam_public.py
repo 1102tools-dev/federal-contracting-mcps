@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -185,6 +186,40 @@ def prepare(kind, path, local_path, audit=None):
         db.close()
 
 
+CLOUDFLARE_RETRY_ATTEMPTS = 9
+CLOUDFLARE_MAX_RETRY_AFTER = 300
+
+
+def cloudflare_json(request, *, timeout=120, retry_transient=False, attempts=CLOUDFLARE_RETRY_ATTEMPTS, sleep=time.sleep):
+    """Fetch JSON from Cloudflare's API with backoff on HTTP 429 (and 5xx/network errors on reads)."""
+    retryable_codes = (429, 500, 502, 503, 504) if retry_transient else (429,)
+    for attempt in range(attempts):
+        last = attempt == attempts - 1
+        wait = min(60, 2 ** (attempt + 1))
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code not in retryable_codes or last:
+                raise
+            retry_after = (error.headers or {}).get('Retry-After', '').strip()
+            if retry_after:
+                try:
+                    wait = max(wait, min(int(float(retry_after)), CLOUDFLARE_MAX_RETRY_AFTER))
+                except ValueError:
+                    pass
+            error.close()
+            print(f'Cloudflare API HTTP {error.code}; retrying in {wait}s (attempt {attempt + 1}/{attempts})',
+                  file=sys.stderr, flush=True)
+        except (urllib.error.URLError, TimeoutError) as error:
+            if not retry_transient or last:
+                raise
+            print(f'Cloudflare API transient error ({error}); retrying in {wait}s (attempt {attempt + 1}/{attempts})',
+                  file=sys.stderr, flush=True)
+        sleep(wait)
+    raise AssertionError('unreachable')
+
+
 class D1:
     def __init__(self, target, database):
         if 'opportunit' in database.lower() or database == '8875076f-cbb2-4ce8-9ea1-b152323fbbb0':
@@ -214,7 +249,7 @@ class D1:
 
     def query(self, sql):
         if self.target=='remote':
-            return self.api({'sql':sql})[0]['results']
+            return self.api({'sql':sql}, retry_transient=True)[0]['results']
         output = json.loads(self.run('--json','--command',sql))
         return output[0]['results']
 
@@ -234,14 +269,13 @@ class D1:
                 return self.database
             raise ValueError('Database UUID unavailable; use --database UUID')
 
-    def api(self, payload=None):
+    def api(self, payload=None, *, retry_transient=False):
         account = os.environ.get('CLOUDFLARE_ACCOUNT_ID') or '846d3e41e48446abcd3570c0959f9fb5'
         token = os.environ['CLOUDFLARE_API_TOKEN']
         url = f'https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/{self.identifier()}' + ('/query' if payload is not None else '')
         request = urllib.request.Request(url, data=json.dumps(payload).encode() if payload is not None else None,
             headers={'Authorization':f'Bearer {token}','Content-Type':'application/json'})
-        with urllib.request.urlopen(request,timeout=120) as response:
-            result = json.load(response)
+        result = cloudflare_json(request, timeout=120, retry_transient=retry_transient)
         if not result.get('success'):
             raise RuntimeError('D1 API rejected request: ' + json.dumps(result.get('errors',[])))
         return result['result']
@@ -249,7 +283,7 @@ class D1:
     def size(self):
         if self.target == 'local':
             return self.query('PRAGMA page_count')[0]['page_count'] * self.query('PRAGMA page_size')[0]['page_size']
-        return int(self.api()['file_size'])
+        return int(self.api(retry_transient=True)['file_size'])
 
     def atomic(self, statements):
         """One D1 query batch: verified rollback including table renames."""

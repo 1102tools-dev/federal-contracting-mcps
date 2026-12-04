@@ -49,10 +49,11 @@ def digest(row, fields):
 
 
 def billing_period():
+    from load_sam_public import cloudflare_json
     now=dt.datetime.now(dt.timezone.utc)
     account=os.environ.get('CLOUDFLARE_ACCOUNT_ID') or '846d3e41e48446abcd3570c0959f9fb5'
     request=urllib.request.Request(f'https://api.cloudflare.com/client/v4/accounts/{account}/subscriptions',headers={'Authorization':'Bearer '+os.environ['CLOUDFLARE_API_TOKEN']})
-    with urllib.request.urlopen(request,timeout=120) as response: result=json.load(response)
+    result=cloudflare_json(request,timeout=120,retry_transient=True)
     if not result.get('success'): raise RuntimeError('Workers billing period unavailable; refusing mutations')
     matches=[s for s in result['result'] if s.get('rate_plan',{}).get('id')=='workers_paid' and s.get('state')=='Paid']
     if len(matches)!=1: raise RuntimeError('Workers Paid subscription ambiguous; refusing mutations')
@@ -64,13 +65,14 @@ def billing_period():
 
 
 def account_month_written(period=None):
+    from load_sam_public import cloudflare_json
     now=dt.datetime.now(dt.timezone.utc)
     period=period or billing_period()
     start=dt.datetime.fromisoformat(period['start'])
     account=os.environ.get('CLOUDFLARE_ACCOUNT_ID') or '846d3e41e48446abcd3570c0959f9fb5'
     query='''query($account:String!,$start:Date!,$end:Date!){viewer{accounts(filter:{accountTag:$account}){d1AnalyticsAdaptiveGroups(limit:10000,filter:{date_geq:$start,date_leq:$end}){sum{rowsWritten} dimensions{databaseId date}}}}}'''
     request=urllib.request.Request('https://api.cloudflare.com/client/v4/graphql',data=json.dumps({'query':query,'variables':{'account':account,'start':start.date().isoformat(),'end':now.date().isoformat()}}).encode(),headers={'Authorization':'Bearer '+os.environ['CLOUDFLARE_API_TOKEN'],'Content-Type':'application/json'})
-    with urllib.request.urlopen(request,timeout=120) as response: result=json.load(response)
+    result=cloudflare_json(request,timeout=120,retry_transient=True)
     if result.get('errors') or not result.get('data',{}).get('viewer',{}).get('accounts'):
         raise RuntimeError('Account D1 write analytics unavailable; refusing mutations')
     groups=result['data']['viewer']['accounts'][0].get('d1AnalyticsAdaptiveGroups')

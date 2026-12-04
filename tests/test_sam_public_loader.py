@@ -340,6 +340,56 @@ class Safety(unittest.TestCase):
         self.assertEqual(result['file_date'],'2026-10-10')
         self.assertIn('privacy=Public',result['source_url'])
 
+    def test_cloudflare_json_retries_429_respecting_retry_after_and_cap(self):
+        import io, urllib.error, urllib.request
+        sleeps = []
+        ok_body = json.dumps({'success': True, 'result': [{'results': [{'n': 1}]}]}).encode()
+        responses = [
+            urllib.error.HTTPError('https://api.cloudflare.com/test', 429, 'Too Many Requests', {'Retry-After': '15'}, io.BytesIO(b'')),
+            urllib.error.HTTPError('https://api.cloudflare.com/test', 429, 'Too Many Requests', {'Retry-After': '999'}, io.BytesIO(b'')),
+            io.BytesIO(ok_body),
+        ]
+        def fake_urlopen(req, timeout=120):
+            nxt = responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+        request = urllib.request.Request('https://api.cloudflare.com/test')
+        with patch.object(loader.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            result = loader.cloudflare_json(request, retry_transient=False, attempts=5, sleep=sleeps.append)
+        self.assertTrue(result['success'])
+        self.assertEqual(sleeps, [15, loader.CLOUDFLARE_MAX_RETRY_AFTER])
+
+    def test_cloudflare_json_retries_5xx_only_for_reads(self):
+        import io, urllib.error, urllib.request
+        sleeps = []
+        ok_body = json.dumps({'success': True, 'result': []}).encode()
+        err503 = lambda: urllib.error.HTTPError('https://api.cloudflare.com/test', 503, 'Service Unavailable', {}, io.BytesIO(b''))
+        request = urllib.request.Request('https://api.cloudflare.com/test')
+        # Write path (retry_transient=False) must NOT retry 503.
+        with patch.object(loader.urllib.request, 'urlopen', side_effect=[err503(), io.BytesIO(ok_body)]):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                loader.cloudflare_json(request, retry_transient=False, attempts=4, sleep=sleeps.append)
+        self.assertEqual(caught.exception.code, 503)
+        self.assertEqual(sleeps, [])
+        # Read path (retry_transient=True) retries 503 and succeeds.
+        with patch.object(loader.urllib.request, 'urlopen', side_effect=[err503(), io.BytesIO(ok_body)]):
+            result = loader.cloudflare_json(request, retry_transient=True, attempts=4, sleep=sleeps.append)
+        self.assertTrue(result['success'])
+        self.assertEqual(sleeps, [2])
+
+    def test_cloudflare_json_reraises_429_after_exhausting_attempts(self):
+        import io, urllib.error, urllib.request
+        sleeps = []
+        def always_429(req, timeout=120):
+            raise urllib.error.HTTPError('https://api.cloudflare.com/test', 429, 'Too Many Requests', {}, io.BytesIO(b''))
+        request = urllib.request.Request('https://api.cloudflare.com/test')
+        with patch.object(loader.urllib.request, 'urlopen', side_effect=always_429):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                loader.cloudflare_json(request, retry_transient=True, attempts=3, sleep=sleeps.append)
+        self.assertEqual(caught.exception.code, 429)
+        self.assertEqual(sleeps, [2, 4])
+
 
 if __name__ == '__main__':
     unittest.main()
