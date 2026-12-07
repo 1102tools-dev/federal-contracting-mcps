@@ -494,6 +494,21 @@ def test_health_headline_says_what_broke_and_whose_side(error, expected):
     assert hc.headline('regulations-gov', getattr(hc, error)(text)).startswith(expected)
 
 
+def test_keyless_service_403_reports_upstream_down_not_rejected_key(monkeypatch):
+    hc = _health_check()
+    def stub(url, payload=None, *, timeout_seconds=65):
+        if url.endswith('/health'):
+            return {'status': 'ok', 'release_sha': 'aa64047'}
+        if payload['method'] == 'initialize':
+            return {'result': {'serverInfo': {'version': '1.0.29'}}}
+        return {'result': _error('Error executing tool get_award_types_reference: HTTP 403: Access Denied')}
+    monkeypatch.setattr(hc._verify, 'request', stub)
+    with pytest.raises(hc.UpstreamDown) as caught:
+        hc.check('usaspending', {'endpoint': 'https://usaspending.example/mcp'})
+    assert hc.headline('usaspending', caught.value) == (
+        'USAspending.gov is down on its end (get_award_types_reference gets HTTP 403); our usaspending server is fine')
+
+
 @pytest.mark.parametrize('failure', [None, 'pre_deploy', 'instructions', 'not_bundled', 'wrong_source'])
 def test_bls_release_gate_requires_bundled_source(monkeypatch, failure):
     spec = importlib.util.spec_from_file_location('hosted_verify', ROOT / 'scripts/verify_hosted_release.py')
@@ -731,9 +746,30 @@ def test_outage_alerts_back_off_restart_for_new_failures_and_clear_once():
         issue = None if kind == 'clear' else {
             'body': f'<!-- failing: {",".join(failing)}; alerts: {alerts}; last: {last} -->\nreport'}
     minutes = [m for m, _ in sent]
-    assert minutes[:5] == [0, 30, 90, 210, 510]  # then 30 min, 1, 2 and 5 hours apart
-    assert (900, 'new') in sent and (930, 'new') not in sent  # a newly failing service alerts at once
+    # First failure at 0 min is silent; second consecutive failure at 30 min alerts, then 30 min, 1, 2 and 5 hours apart.
+    assert minutes[:5] == [30, 60, 120, 240, 540]
+    assert (900, 'new') in sent and (930, 'new') not in sent  # a newly failing service during an active outage alerts at once
     assert sent[-1] == (79 * 30, 'clear') and len(sent) < 14
+
+
+def test_outage_alert_ignores_single_run_blip_and_retries_gh(monkeypatch):
+    oa = _outage_alert()
+    kind1, alerts1, last1 = oa.decide(None, ['usaspending'], 1_761_000_000)
+    assert (kind1, alerts1) == (None, 0)
+    issue = {'body': f'<!-- failing: usaspending; alerts: {alerts1}; last: {last1} -->\nreport'}
+    kind2, _, _ = oa.decide(issue, [], 1_761_001_800)
+    assert kind2 == 'clear'
+
+    attempts = []
+    monkeypatch.setattr(oa, 'GH_RETRY_WAITS', (0, 0, 0))
+    def flaky_run(cmd, **kwargs):
+        attempts.append(cmd)
+        if len(attempts) < 2:
+            raise oa.subprocess.CalledProcessError(1, cmd, stderr='502 Bad Gateway')
+        return type('R', (), {'stdout': 'ok'})()
+    monkeypatch.setattr(oa.subprocess, 'run', flaky_run)
+    assert oa.gh('api', 'repos/o/r') == 'ok'
+    assert len(attempts) == 2
 
 
 def test_outage_alert_reads_why_a_job_failed_from_its_log(monkeypatch):

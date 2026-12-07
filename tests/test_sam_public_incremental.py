@@ -212,5 +212,20 @@ class Incremental(unittest.TestCase):
         self.assertGreater(first,0)
         self.assertGreater(second,first)
 
+    def test_billing_period_allows_short_cloudflare_rollover_lag(self):
+        import datetime as dt
+        sub={'success':True,'result':[{'rate_plan':{'id':'workers_paid'},'state':'Paid',
+             'current_period_start':'2026-11-07T00:00:00Z','current_period_end':'2026-12-07T00:00:00Z'}]}
+        class FakeDT(dt.datetime):
+            fixed=dt.datetime(2026,12,7,0,15,46,tzinfo=dt.timezone.utc)
+            @classmethod
+            def now(cls,tz=None):return cls.fixed
+        with patch.dict('os.environ',{'CLOUDFLARE_API_TOKEN':'tok'}),patch.object(loader,'cloudflare_json',return_value=sub),patch.object(incremental.dt,'datetime',FakeDT):
+            period=incremental.billing_period()
+            self.assertEqual(period['start'],'2026-11-07T00:00:00+00:00')
+            FakeDT.fixed=dt.datetime(2026,12,7,3,0,0,tzinfo=dt.timezone.utc)
+            with self.assertRaisesRegex(RuntimeError,'outside analytics retention'):
+                incremental.billing_period()
+
 
 if __name__=='__main__':unittest.main()
