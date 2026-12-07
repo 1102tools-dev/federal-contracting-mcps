@@ -105,6 +105,16 @@ def test_known_unavailable_not_an_operational_error(monkeypatch,tmp_path):
     assert status['cached_count']==0 and status['index_count']==1
 
 
+def test_newly_indexed_verified_404_recorded_as_unavailable_without_wedging_sync(monkeypatch,tmp_path):
+    existing=BASE+'good.pdf'
+    dead_new=BASE+'new-dead.pdf'
+    cache,fetch=setup(monkeypatch,tmp_path,[existing],[existing,dead_new],
+                      errors={dead_new:'Acquisition.gov returned HTTP 404: absent'})
+    status=run(cache,fetch)
+    assert status['errors']==0 and status['cached_count']==1 and status['expected_unavailable']==1
+    assert status['missing_count']==0
+
+
 def test_archive_hash_collision_keeps_distinct_versions(monkeypatch,tmp_path):
     url=BASE+'gone.pdf'
     cache=loader.Recorder(tmp_path)

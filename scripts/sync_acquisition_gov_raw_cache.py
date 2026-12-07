@@ -161,10 +161,10 @@ async def sync(cache, *, fetcher=None, log=print, limit=None):
                         status['added'] += 1
                     elif old['sha256'] != result['sha256']:
                         status['changed'] += 1
-            elif loader.unavailable(result) and (loader.unavailable(old) or
+            elif loader.unavailable(result) and (old is None or loader.unavailable(old) or
                   (kind == loader.HTML and url.endswith(('/far-overhaul-part-20', '/far-overhaul-part-21')))):
-                # Already recorded 404/410s are actual absent resources, not a sync
-                # failure. Retry them each night so newly posted bytes are discovered.
+                # Newly indexed or already recorded 404/410s (with no prior PDF bytes to overwrite)
+                # are absent upstream resources, not sync failures. Retry them each night.
                 with mutation(cache):
                     cache.save(url, kind, result)
                 if kind == loader.PDF and url in active:
