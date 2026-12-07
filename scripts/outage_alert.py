@@ -9,17 +9,21 @@ What is failing comes from FAILING/HEADLINE/REPORT (the hosted health check
 passes its own), plus any job in this run that failed: its failed step and the
 error line from its log, so the email says why, not just that it failed.
 
-One open issue per TITLE tracks the problem. Alerts go out when it starts, then
-GAPS apart (the last gap repeats), and at once when something new fails. Recovery
-closes the issue without an email: GitHub can only send it as a red "Run failed"
-email, which read as a new failure (Nov 1, 2026). Every alert email means broken. The issue body keeps the state in a
-first-line marker: <!-- failing: a,b; alerts: N; last: EPOCH -->.
+One open issue per TITLE tracks the problem. A single failing run opens or
+updates the issue silently so transient blips do not page; a second consecutive
+failing run sends the first alert, then reminders go out GAPS apart (the last
+gap repeats), and at once when something new fails during an active outage.
+Recovery closes the issue without an email: GitHub can only send it as a red
+"Run failed" email, which read as a new failure (Nov 1, 2026). Every alert
+email means broken. The issue body keeps the state in a first-line marker:
+<!-- failing: a,b; alerts: N; last: EPOCH -->.
 """
 import json, os, re, subprocess, sys, time, urllib.request
 from datetime import datetime
 
 GAPS = (1800, 3600, 7200, 18000, 43200, 86400)  # seconds between alerts
 SLACK = 300  # scheduled runs drift by a few minutes
+GH_RETRY_WAITS = (0, 5, 15)  # retry transient GitHub API blips
 UPSTREAM_DOWN = re.compile(r"HTTP 5\d\d|\b50[234]\b|timed? ?out|Connection (reset|refused|aborted)|"
                            r"Temporary failure in name resolution|RemoteDisconnected", re.I)
 ERROR_WORDS = re.compile(r"error|exception|fail|HTTP \d{3}|refused|denied|not found|missing|invalid", re.I)
@@ -27,7 +31,14 @@ MARKER = re.compile(r"^<!-- failing: (.*?); alerts: (\d+); last: (\d+) -->")
 
 
 def gh(*args):
-    return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+    for wait in GH_RETRY_WAITS:
+        if wait:
+            time.sleep(wait)
+        try:
+            return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+        except subprocess.CalledProcessError as e:
+            last_error = e
+    raise last_error
 
 
 def job_log(repo, job_id):
@@ -80,13 +91,19 @@ def lasted(created, now):
 
 
 def decide(issue, failing, now):
-    """(kind or None, alerts, last) for this run; new and reminder alert, clear closes the issue quietly."""
+    """(kind or None, alerts, last) for this run; first failure is silent, second alerts, clear closes quietly."""
     marker = MARKER.match((issue or {}).get("body") or "")
     before = set(filter(None, marker.group(1).split(","))) if marker else set()
     alerts, last = (int(marker.group(2)), int(marker.group(3))) if marker else (0, 0)
     if not failing:
         return ("clear" if issue else None), alerts, last
-    if not issue or set(failing) - before:
+    if not issue:
+        return None, 0, now
+    if alerts == 0:
+        if set(failing) & before:
+            return "new", 1, now
+        return None, 0, now
+    if set(failing) - before:
         return "new", 1, now
     if now - last >= GAPS[min(max(alerts - 1, 0), len(GAPS) - 1)] - SLACK:
         return "reminder", alerts + 1, now

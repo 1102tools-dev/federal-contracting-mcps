@@ -59,7 +59,9 @@ def billing_period():
     if len(matches)!=1: raise RuntimeError('Workers Paid subscription ambiguous; refusing mutations')
     start=dt.datetime.fromisoformat(matches[0]['current_period_start'].replace('Z','+00:00'))
     end=dt.datetime.fromisoformat(matches[0]['current_period_end'].replace('Z','+00:00'))
-    if not start<=now<end or (now-start).total_seconds()>31*86400:
+    # Cloudflare can lag slightly after UTC midnight before advancing current_period_end;
+    # keeping the prior period start during that rollover window is strictly conservative for write counts.
+    if not start<=now<end+dt.timedelta(hours=2) or (now-start).total_seconds()>31*86400:
         raise RuntimeError('Workers billing period outside analytics retention; refusing mutations')
     return {'start':start.isoformat(),'end':end.isoformat()}
 

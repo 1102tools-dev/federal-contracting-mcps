@@ -92,11 +92,13 @@ def perdiem_city(run_number=None, now=None):
     return PERDIEM_CITIES[slot % len(PERDIEM_CITIES)]
 
 
-def tool_error(name, result):
+def tool_error(name, result, *, keyed=True):
     """Classify a tool error result; the server has already redacted its text."""
     text = " ".join(c.get("text", "") for c in result.get("content") or [] if isinstance(c, dict))[:300]
     if "HTTP 403" in text:
-        return UpstreamKeyRejected(f"{name}: upstream rejected the publisher key (HTTP 403). {text}")
+        if keyed:
+            return UpstreamKeyRejected(f"{name}: upstream rejected the publisher key (HTTP 403). {text}")
+        return UpstreamDown(f"{name} returned an error. {text}")
     if "HTTP 429" in text or "API is limiting requests" in text:
         return UpstreamRateLimited(f"{name}: upstream rate limit reached (HTTP 429). {text}")
     if re.search(r"HTTP 5\d\d|timed out|[Nn]etwork error|API isn't responding right now", text):
@@ -120,7 +122,7 @@ def check(slug, service):
         if data.get("error"):
             raise (ServiceDown if method == "initialize" else RuntimeError)(f"{method} returned an error")
         if data.get("result", {}).get("isError"):
-            raise tool_error(params.get("name", method), data["result"])
+            raise tool_error(params.get("name", method), data["result"], keyed=slug in KEY_MODE)
         return data["result"]
 
     init = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
