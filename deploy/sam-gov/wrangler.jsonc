@@ -17,6 +17,11 @@
       "database_id": "8875076f-cbb2-4ce8-9ea1-b152323fbbb0"
     },
     {
+      "binding": "HISTORY_DB",
+      "database_name": "sam-gov-opportunities-history",
+      "database_id": "46a77fae-c76d-49cb-83fb-67208c6b448d"
+    },
+    {
       "binding": "ENTITY_DB",
       "database_name": "sam-gov-entities",
       "database_id": "18a226be-201f-46de-99b9-db65dd5edea7"
@@ -82,6 +87,11 @@
           "binding": "DB",
           "database_name": "sam-gov-opportunities",
           "database_id": "8875076f-cbb2-4ce8-9ea1-b152323fbbb0"
+        },
+        {
+          "binding": "HISTORY_DB",
+          "database_name": "sam-gov-opportunities-history",
+          "database_id": "46a77fae-c76d-49cb-83fb-67208c6b448d"
         },
         {
           "binding": "ENTITY_DB",

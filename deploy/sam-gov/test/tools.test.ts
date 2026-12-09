@@ -594,3 +594,193 @@ test("get_opportunity answers in one database round trip, found or not", async (
     assert.equal(trips, 1, JSON.stringify(args));
   }
 });
+
+// ---------- 3-year history database ----------
+
+const historySchema = readFileSync(new URL("../history-schema.sql", import.meta.url), "utf8");
+
+function archivedNotice(n: number, fields: Record<string, unknown> = {}) {
+  return {
+    ...notice(n),
+    posted_at: "2025-04-10 09:00:00",
+    posted_date: "2025-04-10",
+    archive_date: "2025-05-10",
+    archived_on: "2025-05-10",
+    response_deadline: "2025-04-25T14:00:00-04:00",
+    response_deadline_utc: "2025-04-25T18:00:00Z",
+    source_file: "FY2025_archived_opportunities.csv",
+    ...fields,
+  };
+}
+
+function historyDatabase(rows: Record<string, unknown>[], changes: Record<string, unknown>[] = []) {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(historySchema);
+  for (const row of rows) {
+    const columns = Object.keys(row);
+    sqlite.prepare(`INSERT INTO archived_opportunities (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`).run(...(Object.values(row) as any[]));
+  }
+  for (const chg of changes) {
+    const columns = Object.keys(chg);
+    sqlite.prepare(`INSERT INTO opportunity_changes (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`).run(...(Object.values(chg) as any[]));
+  }
+  const hStatus = {
+    file_date: "2026-09-26",
+    loaded_at: "2026-09-26T10:21:00Z",
+    retention_window: "3 years rolling",
+    retention_cutoff_posted_date: "2023-09-26",
+    archived_notices: rows.length,
+    latest_versions: rows.filter(r => (r.is_latest ?? 1) === 1).length,
+    earliest_posted_date: "2024-01-15",
+    latest_posted_date: "2026-09-10",
+    changes_tracked_since: "2026-09-01",
+    logged_changes_count: changes.length,
+  };
+  for (const [k, v] of Object.entries(hStatus)) {
+    sqlite.prepare("INSERT INTO history_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+  }
+  return d1(sqlite);
+}
+
+test("include_archived searches full descriptions across active and 3-year archived notices", async () => {
+  const hist = historyDatabase([
+    archivedNotice(101, {
+      title: "70--ADP SOFTWARE",
+      solicitation_number: "SOL-1",
+      notice_type: "Sources Sought",
+      is_latest: 1,
+      description: "Market research for zero trust ServiceNow enterprise licensing at Fort Meade.",
+      posted_at: "2025-06-01 09:00:00",
+      posted_date: "2025-06-01",
+      archived_on: "2025-07-01",
+    }),
+    archivedNotice(102, {
+      title: "Justification for sole source",
+      solicitation_number: "SOL-JA-24",
+      notice_type: "Justification",
+      naics_code: "541512",
+      description: "Sole source ServiceNow renewal bridge.",
+      posted_at: "2024-11-15 11:00:00",
+      posted_date: "2024-11-15",
+      archived_on: "2024-12-15",
+    }),
+  ]);
+
+  // Default active search stays untouched and suggests include_archived on zero matches
+  const activeMiss = await searchOpportunities(db, {keywords: "ServiceNow"}, NOW, hist);
+  assert.equal(activeMiss.total_matches, 0);
+  assert.match(activeMiss.notes.at(-1)!, /include_archived/);
+
+  // With include_archived: true, body FTS5 finds archived descriptions even under generic SAM titles
+  const found: any = await searchOpportunities(db, {keywords: "ServiceNow", include_archived: true, sort: "newest"}, NOW, hist);
+  assert.equal(found.total_matches, 2);
+  assert.equal(found.active_matches, 0);
+  assert.equal(found.archived_matches, 2);
+  assert.deepEqual(ids(found), [101, 102]);
+  assert.equal(found.results[0].archived, true);
+  assert.equal(found.results[0].archived_on, "2025-07-01");
+
+  // Mixed active + archived keyword relevance & paging
+  const mixed: any = await searchOpportunities(db, {keywords: "\"zero trust\"", include_archived: true, sort: "newest"}, NOW, hist);
+  assert.equal(mixed.total_matches, 2);
+  assert.equal(mixed.active_matches, 1);
+  assert.equal(mixed.archived_matches, 1);
+  assert.deepEqual(ids(mixed), [1, 101]);
+  assert.equal(mixed.results[0].archived, undefined);
+  assert.equal(mixed.results[1].archived, true);
+});
+
+test("get_opportunity resolves archived notices, merges cross-DB related chains, and shows revision history", async () => {
+  const hist = historyDatabase(
+    [
+      archivedNotice(101, {
+        title: "Prior Sources Sought for Zero Trust",
+        solicitation_number: "SOL-1",
+        notice_type: "Sources Sought",
+        description: "Initial RFI 15 months before final RFP.",
+        archived_on: "2025-07-01",
+      }),
+      archivedNotice(202, {
+        title: "Stalled Helpdesk Recompete Draft RFP",
+        solicitation_number: "W15QKN-25-R-0099",
+        notice_type: "Presolicitation",
+        description: "Draft PWS before protest.",
+        archived_on: "2025-08-20",
+      }),
+    ],
+    [
+      {
+        notice_id: id(1),
+        solicitation_number: "SOL-1",
+        detected_date: "2026-09-15",
+        detected_at: "2026-09-15T10:00:00Z",
+        department: "DEPT OF DEFENSE",
+        naics_code: "541512",
+        changed_fields: JSON.stringify(["response_deadline", "set_aside_code", "description"]),
+        old_values: JSON.stringify({response_deadline: "2026-09-30T14:00:00-04:00", set_aside_code: "8A", description_length: 40}),
+        new_values: JSON.stringify({response_deadline: "2026-10-15T14:00:00-04:00", set_aside_code: "SBA", description_length: 48}),
+        description_diff: "--- previous\n+++ 2026-09-15\n-Old scope\n+Implement zero trust architecture across bases.",
+      },
+    ],
+  );
+
+  // 1. Active notice by notice_id merges archived Sources Sought sibling + revision_history
+  const activeWithChain: any = await getOpportunity(db, {notice_id: id(1)}, NOW, hist);
+  assert.equal(activeWithChain.found, true);
+  assert.equal(activeWithChain.archived, undefined);
+  assert.deepEqual(
+    activeWithChain.related_notices.map((r: any) => [Number.parseInt(r.notice_id, 16), !!r.archived]),
+    [[5, false], [101, true], [8, false]],
+  );
+  assert.equal(activeWithChain.revision_history.length, 1);
+  assert.deepEqual(activeWithChain.revision_history[0].changed_fields, ["response_deadline", "set_aside_code", "description"]);
+
+  // 2. Archived-only solicitation by solicitation_number resolves directly from HISTORY_DB
+  const stalled: any = await getOpportunity(db, {solicitation_number: "W15QKN-25-R-0099"}, NOW, hist);
+  assert.equal(stalled.found, true);
+  assert.equal(stalled.archived, true);
+  assert.equal(stalled.archived_on, "2025-08-20");
+  assert.equal(stalled.archive_source_file, "FY2025_archived_opportunities.csv");
+
+  // 3. Archived notice by notice_id also pulls active siblings sharing its solicitation_number
+  const fromArchived: any = await getOpportunity(db, {notice_id: id(101)}, NOW, hist);
+  assert.equal(fromArchived.archived, true);
+  assert.ok(fromArchived.related_notices.some((r: any) => r.notice_id === id(1) && !r.archived));
+});
+
+test("summarize_opportunities aggregates active + archived counts using covering indexes and status reports history", async () => {
+  const hist = historyDatabase([
+    archivedNotice(301, {notice_type: "Justification", department: "DEPT OF DEFENSE", naics_code: "541512", posted_date: "2025-08-10"}),
+    archivedNotice(302, {notice_type: "Justification", department: "VETERANS AFFAIRS, DEPARTMENT OF", naics_code: "541512", posted_date: "2025-08-12"}),
+  ]);
+
+  const plans: string[] = [];
+  const explainHist = {
+    ...hist,
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          if (/GROUP BY/.test(sql)) {
+            plans.push((hist as any).raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values as any[]).map((r: any) => r.detail).join(" | "));
+          }
+          return (hist as any).prepare(sql).bind(...values).all();
+        },
+      }),
+    }),
+  };
+
+  const summary: any = await summarizeOpportunities(db, {group_by: "agency", include_archived: true}, NOW, explainHist as any);
+  assert.equal(summary.active_matches, 6);
+  assert.equal(summary.archived_matches, 2);
+  assert.equal(summary.total_matches, 8);
+  assert.deepEqual(summary.groups, [
+    {value: "DEPT OF DEFENSE", count: 6},
+    {value: "VETERANS AFFAIRS, DEPARTMENT OF", count: 2},
+  ]);
+  assert.ok(plans.length >= 1 && plans.every(p => /COVERING INDEX arch_facets/.test(p)), JSON.stringify(plans));
+
+  const dataStatus: any = await getDataStatus(db, {}, NOW, hist);
+  assert.equal(dataStatus.history.archived_notices, 2);
+  assert.equal(dataStatus.history.retention_window, "3 years rolling");
+  assert.match(dataStatus.coverage, /rolling 3-year archive/);
+});

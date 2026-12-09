@@ -24,7 +24,7 @@ SAM.gov comes in two editions. Hosted is the only one with no key.
 | API key | Free SAM.gov key, which expires every 90 days | None |
 | Tools | 20 | 6 |
 | Covers | Opportunities plus entity registrations, SBA certifications, exclusions, reps and certs, integrity records, contract award records, the federal hierarchy, and subawards | Contract opportunities, award notices, justifications, public entity registrations and business/SBA certification codes, and exclusions |
-| Data | Live SAM.gov APIs, within your key's daily limit | SAM.gov's public files: opportunities and exclusions daily, entity registrations monthly; source file names and dates accompany results |
+| Data | Live SAM.gov APIs, within your key's daily limit | SAM.gov's public files: active opportunities and exclusions daily, rolling 3-year archived opportunities, entity registrations monthly; source file names and dates accompany results |
 | Works in | Claude or ChatGPT desktop apps and other AI apps, on a desktop or laptop | Claude or ChatGPT on web, desktop, and phone |
 | Updates | Manual. Local installs don't update themselves. Ask your AI to update them | Automatic. Always runs the latest release |
 
@@ -40,14 +40,14 @@ The hosted edition finds and reads contract opportunities, public entity registr
 
 | Tool | What it does |
 |---|---|
-| `search_opportunities` | Search notices by keyword (titles and full descriptions), NAICS, PSC, set-aside, notice type, agency, state, and posted or response dates. Award notices and justifications are notice types. |
-| `get_opportunity` | The full notice: description, contacts, award details, and the sam.gov link |
-| `summarize_opportunities` | Counts by agency, NAICS, set-aside, or notice type |
+| `search_opportunities` | Search active notices (or set `include_archived` for the rolling 3-year archive) by keyword (titles and full descriptions), NAICS, PSC, set-aside, notice type, agency, state, and posted or response dates. Award notices and justifications are notice types. |
+| `get_opportunity` | The full active or archived notice: description, contacts, award details, related active/archived notices under the same solicitation, observed in-place edits, and the sam.gov link |
+| `summarize_opportunities` | Counts by agency, office, NAICS, PSC, set-aside, notice type, state, or posted month across active notices or the rolling 3-year archive |
 | `search_entities` | Look up a public registration by UEI or CAGE, or search by name, NAICS, state, business type / SBA certification code, and active registration status |
 | `search_exclusions` | Check public exclusions by UEI, CAGE, or name |
-| `get_data_status` | Source file names and dates, load times, and row counts for opportunities, entities, and exclusions |
+| `get_data_status` | Source file names and dates, load times, 3-year history coverage, and row counts for opportunities, entities, and exclusions |
 
-Older notices can appear when they remain active, including notices posted in earlier fiscal years. This is not a complete historical archive; archived notices and attachments are not included (results link to the notice on sam.gov). Pair it with the [USAspending MCP](../usaspending-gov-mcp) for broader award history.
+The hosted edition keeps a rolling 3-year archive of archived notices (plus older notices that remain active or archived within the past year) and records daily in-place field and description edits going forward. Attachments and notices older than the retention window are not included (results link to the notice on sam.gov). Pair it with the [USAspending MCP](../usaspending-gov-mcp) for broader award history.
 
 Every entity and exclusion answer includes its source file name and date. Entities that opted out of public display are not included in the hosted public mirror; a missing result does not establish that an entity is unregistered. Confirm current registration status on SAM.gov before relying on a registration result. Exclusion results are a dated public-file check; verify material findings on SAM.gov.
 

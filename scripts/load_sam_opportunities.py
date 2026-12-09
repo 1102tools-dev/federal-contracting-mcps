@@ -16,13 +16,17 @@ show only the latest version by default.
 Only changed rows are written. The run aborts before writing if the file's
 columns change or it holds far fewer notices than the database.
 """
-import argparse, codecs, csv, datetime as dt, hashlib, io, json, re, subprocess, sys, tempfile, urllib.request
+import argparse, codecs, csv, datetime as dt, difflib, hashlib, io, json, re, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER_DIR = ROOT / "deploy/sam-gov"
 DATABASE = "sam-gov-opportunities"
+HISTORY_DATABASE = "sam-gov-opportunities-history"
+RETENTION_YEARS = 3
+RECENT_ARCHIVE_YEARS = 1
+MAX_DIFF_CHARS = 16000
 SOURCE_URL = ("https://sam.gov/api/prod/fileextractservices/v1/api/download/"
               "Contract%20Opportunities/datagov/ContractOpportunitiesFullCSV.csv?privacy=Public")
 # Refuse to replace the table with a file this much smaller than what is loaded.
@@ -56,6 +60,8 @@ COLUMNS = {
     "AdditionalInfoLink": "additional_info_link", "Link": None, "Description": "description",
 }
 FIELDS = [c for c in COLUMNS.values() if c] + ["posted_date", "response_deadline_utc", "is_latest"]
+DIFF_FIELDS = [c for c in COLUMNS.values() if c and c != "notice_id"]
+ARCHIVED_FIELDS = FIELDS + ["archived_on", "source_file"]
 
 EASTERN = ZoneInfo("America/New_York")
 # Contracting office state -> time zone, for deadlines published without one.
@@ -203,8 +209,8 @@ def mark_latest(rows):
     return rows
 
 
-def parse(raw, today):
-    """Return (rows by notice ID, count skipped as past their archive date)."""
+def parse_all(raw, today):
+    """Return (active rows by notice ID, count skipped as past archive date, inactive/past-archive rows by ID)."""
     text = raw.decode("latin-1")
     if text.startswith("\xef\xbb\xbf"):
         text = text[3:]
@@ -212,16 +218,27 @@ def parse(raw, today):
     reader = csv.DictReader(io.StringIO(text, newline=""))
     if reader.fieldnames != list(COLUMNS):
         raise SystemExit(f"SAM.gov changed the file's columns; review before loading: {reader.fieldnames}")
-    rows, skipped = {}, 0
+    rows, archived, skipped = {}, {}, 0
     for source in reader:
-        if source["Active"] != "Yes" or not source["NoticeId"]:
+        if not source["NoticeId"]:
+            continue
+        if source["Active"] != "Yes":
+            row = normalize(source)
+            archived[row["notice_id"]] = row
             continue
         row = normalize(source)
         if row["archive_date"] and row["archive_date"] < today:
             skipped += 1
+            archived[row["notice_id"]] = row
             continue
         rows[row["notice_id"]] = row
-    return mark_latest(rows), skipped
+    return mark_latest(rows), skipped, archived
+
+
+def parse(raw, today):
+    """Return (rows by notice ID, count skipped as past their archive date)."""
+    rows, skipped, _ = parse_all(raw, today)
+    return rows, skipped
 
 
 def download():
@@ -262,9 +279,79 @@ def plan(rows, existing):
     return statements, {"added": len(added), "updated": len(changed), "removed": len(removed)}
 
 
-def status_sql(status):
-    return [f"INSERT INTO load_status (key, value) VALUES ({quote(k)}, {quote(json.dumps(v))}) "
+def status_sql(status, table="load_status"):
+    return [f"INSERT INTO {table} (key, value) VALUES ({quote(k)}, {quote(json.dumps(v))}) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value;" for k, v in status.items()]
+
+
+def years_ago(iso_date, years):
+    d = dt.date.fromisoformat(iso_date)
+    try:
+        return d.replace(year=d.year - years).isoformat()
+    except ValueError:
+        return d.replace(year=d.year - years, day=28).isoformat()
+
+
+def within_history_retention(row, file_date, archived_on=None):
+    cutoff_3yr = years_ago(file_date, RETENTION_YEARS)
+    cutoff_1yr = years_ago(file_date, RECENT_ARCHIVE_YEARS)
+    pd = row.get("posted_date")
+    if pd and pd >= cutoff_3yr:
+        return True
+    eff_arch = archived_on or row.get("archive_date")
+    if eff_arch and cutoff_1yr <= eff_arch <= file_date:
+        return True
+    return False
+
+
+def row_hash(row):
+    return hashlib.sha256(json.dumps([row[f] for f in FIELDS]).encode()).hexdigest()
+
+
+def archived_upsert_sql(row):
+    columns = ARCHIVED_FIELDS + ["row_hash"]
+    updates = ", ".join(f"{c}=excluded.{c}" for c in columns if c != "notice_id")
+    return (f"INSERT INTO archived_opportunities ({', '.join(columns)}) VALUES "
+            f"({', '.join(quote(row[c]) for c in columns)}) "
+            f"ON CONFLICT(notice_id) DO UPDATE SET {updates};")
+
+
+def build_change_statement(old_row, new_row, file_date, detected_at):
+    """SQL INSERT for genuine in-place field edits on one NoticeId, or None if only is_latest flipped."""
+    changed = [f for f in DIFF_FIELDS if old_row.get(f) != new_row.get(f)]
+    if not changed:
+        return None
+    old_vals = {f: old_row.get(f) for f in changed if f != "description"}
+    new_vals = {f: new_row.get(f) for f in changed if f != "description"}
+    desc_diff = None
+    if "description" in changed:
+        old_desc = old_row.get("description") or ""
+        new_desc = new_row.get("description") or ""
+        old_vals["description_length"] = len(old_desc)
+        new_vals["description_length"] = len(new_desc)
+        diff_lines = list(difflib.unified_diff(
+            old_desc.splitlines(), new_desc.splitlines(),
+            fromfile="previous", tofile=file_date, lineterm="", n=2,
+        ))
+        desc_diff = "\n".join(diff_lines)
+        if len(desc_diff) > MAX_DIFF_CHARS:
+            desc_diff = desc_diff[:MAX_DIFF_CHARS] + "\n... [diff truncated]"
+    cols = ("notice_id", "solicitation_number", "detected_date", "detected_at", "department",
+            "naics_code", "changed_fields", "old_values", "new_values", "description_diff")
+    vals = (
+        new_row["notice_id"],
+        new_row.get("solicitation_number") or old_row.get("solicitation_number"),
+        file_date,
+        detected_at,
+        new_row.get("department") or old_row.get("department"),
+        new_row.get("naics_code") or old_row.get("naics_code"),
+        json.dumps(changed),
+        json.dumps(old_vals),
+        json.dumps(new_vals),
+        desc_diff,
+    )
+    return (f"INSERT OR IGNORE INTO opportunity_changes ({', '.join(cols)}) VALUES "
+            f"({', '.join(quote(v) for v in vals)});")
 
 
 # Set before the first data write and cleared with the final status write, so
@@ -295,9 +382,17 @@ class D1:
 
     def __init__(self, target):
         self.target = target
+        self.database = DATABASE
+
+    def history_db(self):
+        if type(self) is not D1:
+            return getattr(self, "history", None)
+        h = D1(self.target)
+        h.database = HISTORY_DATABASE
+        return h
 
     def run(self, *args, capture=False):
-        cmd = ["npx", "--no-install", "wrangler", "d1", "execute", DATABASE, f"--{self.target}", "--yes", *args]
+        cmd = ["npx", "--no-install", "wrangler", "d1", "execute", self.database, f"--{self.target}", "--yes", *args]
         result = subprocess.run(cmd, cwd=WORKER_DIR, check=True, text=True,
                                 stdout=subprocess.PIPE if capture else sys.stderr)
         return result.stdout
@@ -321,6 +416,153 @@ class D1:
                 return hashes
             last = page[-1]["rowid"]
 
+    def fetch_rows_by_ids(self, table, ids, columns="*"):
+        out = {}
+        id_list = sorted(ids)
+        for start in range(0, len(id_list), DELETE_BATCH):
+            batch_ids = ", ".join(quote(i) for i in id_list[start:start + DELETE_BATCH])
+            for r in self.query(f"SELECT {columns} FROM {table} WHERE notice_id IN ({batch_ids})"):
+                out[r["notice_id"]] = r
+        return out
+
+
+def sync_history(db, history, active_rows, past_archive_rows, existing_active, file_date):
+    """Record silent in-place diffs, archive removed/expired notices, and roll the 3-year cutoff."""
+    hist_init = bool(history.query("SELECT name FROM sqlite_master WHERE type='table' AND name='history_status'"))
+    if not hist_init:
+        history.execute_file([(WORKER_DIR / "history-schema.sql").read_text()])
+    hist_status = {r["key"]: json.loads(r["value"]) for r in history.query("SELECT key, value FROM history_status")}
+
+    added_ids = [i for i in active_rows if i not in existing_active]
+    changed_ids = [i for i, r in active_rows.items() if i in existing_active and existing_active[i] != r["row_hash"]]
+    removed_ids = sorted(set(existing_active) - set(active_rows))
+
+    old_active = db.fetch_rows_by_ids("opportunities", changed_ids + removed_ids) if (changed_ids or removed_ids) else {}
+    now_iso = utc_now()
+    stmts = []
+    changes_logged = 0
+
+    # 1. Silent in-place modifications on active notices
+    for nid in changed_ids:
+        old_row = old_active.get(nid)
+        if old_row:
+            stmt = build_change_statement(old_row, active_rows[nid], file_date, now_iso)
+            if stmt:
+                stmts.append(stmt)
+                changes_logged += 1
+
+    # 2. Enforce disjointness: any newly active notice cannot also remain in archived_opportunities
+    for start in range(0, len(added_ids), DELETE_BATCH):
+        batch_ids = ", ".join(quote(i) for i in added_ids[start:start + DELETE_BATCH])
+        stmts.append(f"DELETE FROM archived_opportunities WHERE notice_id IN ({batch_ids});")
+
+    # 3. Candidate archived rows: removed from active DB + past-archive rows from today's CSV
+    candidates = {}
+    for nid in removed_ids:
+        old_row = old_active.get(nid)
+        if old_row:
+            ad = old_row.get("archive_date")
+            arch_on = ad if (ad and ad <= file_date) else file_date
+            if within_history_retention(old_row, file_date, archived_on=arch_on):
+                r = {f: old_row.get(f) for f in FIELDS}
+                r["archived_on"] = arch_on
+                r["source_file"] = f"ContractOpportunitiesFullCSV.csv:{file_date}"
+                r["row_hash"] = row_hash(r)
+                candidates[nid] = r
+
+    kept_past = {
+        nid: r for nid, r in past_archive_rows.items()
+        if nid not in active_rows and nid not in candidates and within_history_retention(r, file_date)
+    }
+    if kept_past:
+        already = history.fetch_rows_by_ids("archived_opportunities", kept_past.keys(), "notice_id, row_hash, is_latest")
+        for nid, r in kept_past.items():
+            prev = already.get(nid)
+            r_copy = dict(r)
+            r_copy["is_latest"] = prev["is_latest"] if prev is not None else 1
+            ad = r_copy.get("archive_date")
+            r_copy["archived_on"] = ad if (ad and ad <= file_date) else (r_copy.get("posted_date") or file_date)
+            r_copy["source_file"] = f"ContractOpportunitiesFullCSV.csv:{file_date}"
+            r_copy["row_hash"] = row_hash(r_copy)
+            if prev is None or prev["row_hash"] != r_copy["row_hash"]:
+                candidates[nid] = r_copy
+
+    for r in candidates.values():
+        stmts.append(archived_upsert_sql(r))
+
+    # 4. Rolling 3-year daily age-off
+    cutoff_3yr = years_ago(file_date, RETENTION_YEARS)
+    cutoff_1yr = years_ago(file_date, RECENT_ARCHIVE_YEARS)
+    stmts.append(f"DELETE FROM archived_opportunities WHERE (posted_date IS NULL OR posted_date < {quote(cutoff_3yr)}) AND archived_on < {quote(cutoff_1yr)};")
+    stmts.append(f"DELETE FROM opportunity_changes WHERE detected_date < {quote(cutoff_3yr)};")
+
+    history.execute_file(status_sql({LOADING_KEY: now_iso}, table="history_status"))
+    for chunk in chunks(stmts):
+        history.execute_file(chunk)
+
+    # 5. Refresh cross-DB is_latest for solicitation numbers touched today
+    touched_sols = sorted({
+        (r.get("solicitation_number") or "").upper()
+        for r in [*(active_rows[i] for i in added_ids), *candidates.values()]
+        if r.get("solicitation_number")
+    })
+    if touched_sols:
+        active_by_sol = {}
+        for r in active_rows.values():
+            sol = (r.get("solicitation_number") or "").upper()
+            if sol in touched_sols:
+                active_by_sol.setdefault(sol, []).append(r)
+        is_latest_updates = []
+        for start in range(0, len(touched_sols), 200):
+            batch_sols = ", ".join(quote(s) for s in touched_sols[start:start + 200])
+            arch_rows = history.query(
+                f"SELECT {', '.join(FIELDS)} FROM archived_opportunities "
+                f"WHERE upper(solicitation_number) IN ({batch_sols})"
+            )
+            by_sol = {}
+            for ar in arch_rows:
+                by_sol.setdefault((ar["solicitation_number"] or "").upper(), []).append(ar)
+            for sol, ar_list in by_sol.items():
+                combined = {r["notice_id"]: dict(r) for r in [*ar_list, *active_by_sol.get(sol, [])]}
+                mark_latest(combined)
+                for ar in ar_list:
+                    new_lat = combined[ar["notice_id"]]["is_latest"]
+                    if new_lat != ar["is_latest"]:
+                        new_h = combined[ar["notice_id"]]["row_hash"]
+                        is_latest_updates.append(
+                            f"UPDATE archived_opportunities SET is_latest={new_lat}, row_hash={quote(new_h)} "
+                            f"WHERE notice_id={quote(ar['notice_id'])};"
+                        )
+        for chunk in chunks(is_latest_updates):
+            history.execute_file(chunk)
+
+    # 6. Summary bookkeeping for get_data_status
+    agg = history.query(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(is_latest), 0) AS lat, "
+        "MIN(posted_date) AS min_p, MAX(posted_date) AS max_p, "
+        "(SELECT COUNT(*) FROM opportunity_changes) AS chg FROM archived_opportunities"
+    )[0]
+    new_hist_status = {
+        "file_date": file_date,
+        "loaded_at": utc_now(),
+        "retention_window": f"{RETENTION_YEARS} years rolling",
+        "retention_cutoff_posted_date": cutoff_3yr,
+        "archived_notices": agg["n"],
+        "latest_versions": agg["lat"],
+        "earliest_posted_date": agg["min_p"],
+        "latest_posted_date": agg["max_p"],
+        "changes_tracked_since": hist_status.get("changes_tracked_since") or file_date,
+        "logged_changes_count": agg["chg"],
+        "last_load": {"archived_upserted": len(candidates), "changes_logged": changes_logged},
+    }
+    if "backfill_sources" in hist_status:
+        new_hist_status["backfill_sources"] = hist_status["backfill_sources"]
+    history.execute_file(
+        status_sql(new_hist_status, table="history_status")
+        + [f"DELETE FROM history_status WHERE key = {quote(LOADING_KEY)};"]
+    )
+    return {"archived_notices": agg["n"], "archived_upserted": len(candidates), "changes_logged": changes_logged}
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -330,6 +572,7 @@ def main(argv=None):
     parser.add_argument("--csv", type=Path, help="load this file instead of downloading")
     parser.add_argument("--file-date", help="YYYY-MM-DD date of --csv (default: today)")
     parser.add_argument("--allow-small", action="store_true", help="skip the minimum row check (fixtures)")
+    parser.add_argument("--no-history", action="store_true", help="skip syncing the history D1 database")
     args = parser.parse_args(argv)
 
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
@@ -347,7 +590,7 @@ def main(argv=None):
         return
     # A snapshot is filtered using its source date, so an unchanged file does
     # not become a different write plan merely because another day passed.
-    rows, skipped = parse(raw, file_date)
+    rows, skipped, past_archive_rows = parse_all(raw, file_date)
     if len(rows) < MIN_ROWS and not args.allow_small:
         raise SystemExit(f"Only {len(rows)} active notices in the file; refusing to load.")
 
@@ -362,6 +605,12 @@ def main(argv=None):
         print(json.dumps({'skipped': 'normalized content unchanged', 'file_date': file_date,
                           **counts, 'actual_rows_written': 0}, indent=2))
         return
+
+    history = None if args.no_history else db.history_db()
+    history_summary = None
+    if history is not None:
+        history_summary = sync_history(db, history, rows, past_archive_rows, existing, file_date)
+
     types = {}
     for row in rows.values():
         if row["is_latest"]:
@@ -370,6 +619,8 @@ def main(argv=None):
               "source_url": SOURCE_URL, "notices": len(rows),
               "latest_versions": sum(r["is_latest"] for r in rows.values()), "skipped_past_archive_date": skipped,
               "by_notice_type": dict(sorted(types.items(), key=lambda kv: -kv[1])), **counts}
+    if history_summary is not None:
+        status["history"] = history_summary
     db.execute_file(status_sql({LOADING_KEY: utc_now()}))
     for chunk in chunks(statements):
         db.execute_file(chunk)

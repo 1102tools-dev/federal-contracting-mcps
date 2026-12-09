@@ -15,7 +15,7 @@ Free MCP servers that plug your AI into SAM.gov, USAspending, GSA CALC+, BLS wag
 
 Get these three first:
 
-1. **[SAM.gov](https://1102tools.com/mcp/sam-gov)**: where the work is. Find open opportunities to bid on, and check a company's registration and exclusions.
+1. **[SAM.gov](https://1102tools.com/mcp/sam-gov)**: where the work is. Find open opportunities to bid on, search 3 years of archived notices and sole-source J&As, and check a company's registration and exclusions.
 2. **[USAspending](https://1102tools.com/mcp/usaspending)**: who has the work now. See who won past contracts, for how much, and when they end.
 3. **[eCFR](https://1102tools.com/mcp/ecfr)**: what the rules say. Look up any FAR or DFARS clause and get the actual text, not an AI's guess.
 
@@ -43,7 +43,7 @@ Add them from the [install table](#local-or-hosted).
 
 | MCP | Best for | Try asking | Demo |
 |---|---|---|---|
-| [SAM.gov](https://1102tools.com/mcp/sam-gov) | Finding opportunities to bid on. The full version looks up awards too. | "Find open small business set-aside solicitations for NAICS 541512 that close in the next 30 days." | [Watch](https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4) |
+| [SAM.gov](https://1102tools.com/mcp/sam-gov) | Finding open opportunities, 3 years of archived notices and J&As, and deadline or set-aside changes. The full version looks up contract award records too. | "Find open small business set-aside solicitations for NAICS 541512 that close in the next 30 days." | [Watch](https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4) |
 | [USAspending](https://1102tools.com/mcp/usaspending) | Looking up past awards: who won, how much, and from which agency. | "Who holds the incumbent contract for this requirement, and when does it expire?" | [Watch](https://1102tools.com/downloads/1102tools-usaspending-demo.mp4) |
 | [GSA CALC+](https://1102tools.com/mcp/gsa-calc) | Pricing labor in proposals and IGCEs against rates GSA has already awarded. | "Is my proposed labor rate competitive with awarded GSA rates?" | [Watch](https://1102tools.com/downloads/1102tools-gsa-calc-demo.mp4) |
 | [BLS OEWS](https://1102tools.com/mcp/bls-oews) | Pricing labor in proposals and IGCEs with market wage data. | "Build a fully burdened labor rate from BLS wages for my price proposal." | [Watch](https://1102tools.com/downloads/1102tools-bls-oews-demo.mp4) |
@@ -89,7 +89,7 @@ The table shows where each server is listed as a hosted install. Each name links
 
 **Use hosted if** you're on your phone, your work computer blocks installs, or you want SAM.gov opportunity, registration and exclusion search without a key.
 
-- **SAM.gov comes in two editions.** Hosted has 6 keyless tools for contract opportunities, public entity registrations, and exclusions, built from SAM.gov's public files. Local is the full edition: 20 tools that add live API lookups, detailed SBA certification dates, reps and certs, integrity records, and contract award records, with a free SAM.gov key. [Compare the editions](servers/sam-gov-mcp#two-editions-hosted-or-full).
+- **SAM.gov comes in two editions.** Hosted has 6 keyless tools for active and 3-year archived contract opportunities (with daily edit tracking), public entity registrations, and exclusions, built from SAM.gov's public files. Local is the full edition: 20 tools that add live API lookups, detailed SBA certification dates, reps and certs, integrity records, and contract award records, with a free SAM.gov key. [Compare the editions](servers/sam-gov-mcp#two-editions-hosted-or-full).
 - **Hosted privacy.** Hosted services cache some public government responses temporarily in bounded memory to reduce repeated source requests. No conversations or query/result logs are retained. Public data snapshots are maintained separately. Their code and Cloudflare setup are public in [federal-contracting-mcps](deploy). Cloudflare still handles connection data such as IP addresses, and Claude or ChatGPT handles your conversation under its own privacy policy.
 
 ### Local setup
