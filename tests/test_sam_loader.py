@@ -272,3 +272,105 @@ def test_unchanged_reload_never_sets_the_loading_marker(tmp_path, d1, monkeypatc
     d1.db.execute("DELETE FROM load_status WHERE key='source_sha256'")
     load(tmp_path, rows, "--allow-small")
     assert writes == []
+
+
+def test_history_logs_silent_edits_ignores_is_latest_flips_and_archives_removed_rows(tmp_path, d1):
+    d1.history = SqliteD1()
+    first = [
+        notice("a" * 32, **{"Sol#": "SOL-HIST-1", "Sub-Tier": "ARMY", "PostedDate": "2026-08-01 09:00:00",
+                            "ResponseDeadLine": "2026-10-10T14:00:00-04:00", "SetASideCode": "SBA",
+                            "Description": "Line one\nOld PWS scope\nLine three"}),
+        notice("b" * 32, **{"Sol#": "SOL-DROP", "PostedDate": "2026-08-15 09:00:00", "Description": "Archived sources sought."}),
+        notice("c" * 32, **{"Sol#": "SOL- SIBLING", "Sub-Tier": "ARMY", "PostedDate": "2026-08-05 09:00:00"}),
+    ]
+    path = tmp_path / "day1.csv"
+    path.write_bytes(csv_bytes(first))
+    loader.main(["--local", "--csv", str(path), "--file-date", "2026-09-25", "--allow-small"])
+    assert d1.history.query("SELECT COUNT(*) AS n FROM archived_opportunities")[0]["n"] == 0
+    assert d1.history.query("SELECT COUNT(*) AS n FROM opportunity_changes")[0]["n"] == 0
+
+    # Day 2:
+    # - 'a' edited in place (deadline pushed, set-aside dropped, description updated)
+    # - 'b' dropped from active CSV (should move to archived_opportunities + FTS)
+    # - 'c' untouched, but new sibling amendment 'd' flips 'c'.is_latest 1 -> 0 (must NOT log a fake change!)
+    # - 'e' arrives already past archive_date in the CSV (should route directly to archived_opportunities)
+    second = [
+        notice("a" * 32, **{"Sol#": "SOL-HIST-1", "Sub-Tier": "ARMY", "PostedDate": "2026-08-01 09:00:00",
+                            "ResponseDeadLine": "2026-11-15T14:00:00-05:00", "SetASideCode": "",
+                            "Description": "Line one\nNew AI PWS scope\nLine three"}),
+        notice("c" * 32, **{"Sol#": "SOL- SIBLING", "Sub-Tier": "ARMY", "PostedDate": "2026-08-05 09:00:00"}),
+        notice("d" * 32, **{"Sol#": "SOL- SIBLING", "Sub-Tier": "ARMY", "PostedDate": "2026-09-26 09:00:00"}),
+        notice("e" * 32, **{"Sol#": "SOL-EXPIRED", "PostedDate": "2026-07-01 09:00:00", "ArchiveDate": "2026-09-20",
+                            "Description": "ServiceNow sole source J&A"}),
+    ]
+    path2 = tmp_path / "day2.csv"
+    path2.write_bytes(csv_bytes(second))
+    loader.main(["--local", "--csv", str(path2), "--file-date", "2026-09-26", "--allow-small"])
+
+    changes = d1.history.query("SELECT * FROM opportunity_changes")
+    assert len(changes) == 1
+    chg = changes[0]
+    assert chg["notice_id"] == "a" * 32
+    assert set(json.loads(chg["changed_fields"])) == {"response_deadline", "set_aside_code", "description"}
+    assert json.loads(chg["old_values"])["set_aside_code"] == "SBA"
+    assert json.loads(chg["new_values"])["set_aside_code"] is None
+    assert "-Old PWS scope" in chg["description_diff"] and "+New AI PWS scope" in chg["description_diff"]
+
+    archived = {r["notice_id"]: r for r in d1.history.query("SELECT * FROM archived_opportunities")}
+    assert sorted(archived) == ["b" * 32, "e" * 32]
+    assert archived["b" * 32]["archived_on"] == "2026-09-26"
+    assert archived["e" * 32]["archived_on"] == "2026-09-20"
+    fts_hits = d1.history.query(
+        "SELECT o.notice_id FROM archived_opportunities_fts JOIN archived_opportunities o "
+        "ON o.rowid = archived_opportunities_fts.rowid WHERE archived_opportunities_fts MATCH '\"ServiceNow\"'"
+    )
+    assert fts_hits == [{"notice_id": "e" * 32}]
+
+    # Day 3:
+    # - 'b' re-activates in active CSV -> removed from archived_opportunities (strict disjointness)
+    # - new active amendment 'f' under SOL-EXPIRED supersedes archived 'e' -> archived 'e'.is_latest flips to 0
+    third = [
+        *second[:3],
+        notice("b" * 32, **{"Sol#": "SOL-DROP", "PostedDate": "2026-08-15 09:00:00", "Description": "Re-opened."}),
+        notice("f" * 32, **{"Sol#": "SOL-EXPIRED", "PostedDate": "2026-09-27 09:00:00"}),
+    ]
+    path3 = tmp_path / "day3.csv"
+    path3.write_bytes(csv_bytes(third))
+    loader.main(["--local", "--csv", str(path3), "--file-date", "2026-09-27", "--allow-small"])
+    archived3 = {r["notice_id"]: r for r in d1.history.query("SELECT notice_id, is_latest FROM archived_opportunities")}
+    assert sorted(archived3) == ["e" * 32]
+    assert archived3["e" * 32]["is_latest"] == 0
+
+
+def test_history_rolling_three_year_age_off_keeps_recently_closed_long_notices(tmp_path, d1):
+    d1.history = SqliteD1()
+    # Seed initial load on 2026-09-25 with:
+    # - '1': old notice posted >3 yrs ago (2023-05-01) that closes today -> kept because archived_on >= 1yr cutoff
+    # - '2': current notice
+    day1 = [
+        notice("1" * 32, PostedDate="2023-05-01 09:00:00", ArchiveDate="2026-12-01"),
+        notice("2" * 32, PostedDate="2026-09-01 09:00:00", ArchiveDate="2026-12-01"),
+    ]
+    p1 = tmp_path / "r1.csv"
+    p1.write_bytes(csv_bytes(day1))
+    loader.main(["--local", "--csv", str(p1), "--file-date", "2026-09-25", "--allow-small"])
+
+    # Also pre-insert an aged-out archived row (posted 2023-09-20, archived_on 2023-10-05) and an old change event
+    old_arch = dict(d1.query(f"SELECT * FROM opportunities WHERE notice_id = '{'2'*32}'")[0])
+    old_arch.update({"notice_id": "9" * 32, "posted_date": "2023-09-20", "posted_at": "2023-09-20 09:00:00",
+                     "archive_date": "2023-10-05", "archived_on": "2023-10-05", "source_file": "FY2023.csv"})
+    d1.history.execute_file([
+        loader.archived_upsert_sql(old_arch),
+        "INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, changed_fields, old_values, new_values) "
+        f"VALUES ('{'9'*32}', 'OLD', '2023-09-20', '2023-09-20T00:00:00Z', '[\"title\"]', '{{}}', '{{}}');",
+    ])
+
+    # Next day (2026-09-26): '1' drops off active CSV -> moves to history and SURVIVES 3-yr cutoff via 1-yr recent archive grace;
+    # '9' (posted 2023-09-20 < 2023-09-26, archived_on 2023-10-05 < 2025-09-26) AGES OFF along with its old change row.
+    p2 = tmp_path / "r2.csv"
+    p2.write_bytes(csv_bytes([day1[1]]))
+    loader.main(["--local", "--csv", str(p2), "--file-date", "2026-09-26", "--allow-small"])
+
+    remaining = [r["notice_id"] for r in d1.history.query("SELECT notice_id FROM archived_opportunities")]
+    assert remaining == ["1" * 32]
+    assert d1.history.query("SELECT COUNT(*) AS n FROM opportunity_changes")[0]["n"] == 0

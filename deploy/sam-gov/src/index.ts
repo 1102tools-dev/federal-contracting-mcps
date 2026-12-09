@@ -6,7 +6,7 @@ import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./t
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.1.19";
+const SERVER_VERSION = "1.2.0";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -46,13 +46,21 @@ type AnswerCache = {match(key: Request): Promise<Response | undefined>; put(key:
 // unreadable) means no caching for this call. The opportunities loader marks a
 // load in progress with loading_started_at; while that marker is fresh, answers
 // could mix old and new rows, so none are cached.
-export async function loadStamp(kind: "opportunities" | "public", db: Database, now = new Date()): Promise<string | null> {
+export async function loadStamp(kind: "opportunities" | "public", db: Database, now = new Date(), historyDb?: Database): Promise<string | null> {
   if (kind === "opportunities") {
-    const {results} = await db.prepare(`SELECT (SELECT value FROM load_status WHERE key = 'loaded_at') AS loaded_at,
-      (SELECT value FROM load_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>();
-    const row = results[0];
+    const [actRes, histRes] = await Promise.all([
+      db.prepare(`SELECT (SELECT value FROM load_status WHERE key = 'loaded_at') AS loaded_at,
+        (SELECT value FROM load_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>(),
+      historyDb
+        ? historyDb.prepare(`SELECT (SELECT value FROM history_status WHERE key = 'loaded_at') AS loaded_at,
+            (SELECT value FROM history_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>().catch(() => ({results: []}))
+        : Promise.resolve({results: [] as {loaded_at: string | null; loading_started_at: string | null}[]}),
+    ]);
+    const row = actRes.results[0];
     if (!row?.loaded_at || loadingMarkerFresh(row.loading_started_at, now)) return null;
-    return row.loaded_at;
+    const hrow = histRes.results[0];
+    if (hrow && loadingMarkerFresh(hrow.loading_started_at, now)) return null;
+    return hrow?.loaded_at ? JSON.stringify([row.loaded_at, hrow.loaded_at]) : row.loaded_at;
   }
   const {results} = await db.prepare(`SELECT s.kind, s.sha256, s.loaded_at,
     EXISTS(SELECT 1 FROM public_refresh_runs r WHERE r.kind = s.kind AND r.state = 'applying') AS refreshing
@@ -75,6 +83,7 @@ export async function answerKey(name: string, args: unknown, release: string, st
 
 export interface Env {
   DB: ReplicatedDatabase;
+  HISTORY_DB?: ReplicatedDatabase;
   ENTITY_DB: ReplicatedDatabase;
   // Trigram name index kept out of ENTITY_DB: D1 cannot export databases with
   // virtual tables, and the public loader exports ENTITY_DB to rehearse costs.
@@ -155,11 +164,12 @@ export async function handleMessage(message: Message, env: Env, trace: {cache?: 
         return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: "arguments must be an object."}], isError: true}};
       }
       const db = readSession(env.DB), entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
+      const historyDb = env.HISTORY_DB && readSession(env.HISTORY_DB);
       const toolDb = name === "search_entities" || name === "search_exclusions" ? entityDb : db;
       const ttl = CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
-      const stamp = cache && keyed ? await loadStamp(keyed, toolDb).catch(() => null) : "";
+      const stamp = cache && keyed ? await loadStamp(keyed, toolDb, new Date(), keyed === "opportunities" ? historyDb : undefined).catch(() => null) : "";
       const key = cache && stamp !== null ? await answerKey(name, args, env.RELEASE_SHA ?? SERVER_VERSION, stamp) : undefined;
       if (cache && key) {
         const hit = await cache.match(key).catch(() => undefined);
@@ -172,7 +182,7 @@ export async function handleMessage(message: Message, env: Env, trace: {cache?: 
       }
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
-      const run = async () => handler(toolDb, args, entityDb, nameIndexDb);
+      const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb);
       let data: unknown;
       try {
         // One quiet retry for a passing D1 failure; a ToolError is an answer, not a failure.

@@ -1,0 +1,110 @@
+-- SAM.gov hosted edition (history database): archived contract opportunity
+-- notices over a rolling 3-year window plus silent in-place revision events.
+-- Kept in a separate D1 database (sam-gov-opportunities-history) so active
+-- searches on sam-gov-opportunities stay small and fast, and each database
+-- keeps its own 10 GB ceiling. Every notice_id lives in either active
+-- opportunities or archived_opportunities, never both.
+-- Every statement is idempotent.
+
+CREATE TABLE IF NOT EXISTS archived_opportunities (
+  rowid INTEGER PRIMARY KEY,
+  notice_id TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  solicitation_number TEXT,
+  department TEXT,
+  cgac TEXT,
+  sub_tier TEXT,
+  fpds_code TEXT,
+  office TEXT,
+  aac_code TEXT,
+  posted_at TEXT,             -- 'YYYY-MM-DD HH:MM:SS' as published
+  posted_date TEXT,           -- 'YYYY-MM-DD'
+  notice_type TEXT,           -- current type (Type column)
+  base_type TEXT,             -- original type (BaseType column)
+  archive_type TEXT,
+  archive_date TEXT,          -- 'YYYY-MM-DD'
+  archived_on TEXT NOT NULL,  -- 'YYYY-MM-DD' when archived / observed inactive
+  set_aside_code TEXT,
+  set_aside TEXT,
+  response_deadline TEXT,     -- as published, with its UTC offset
+  response_deadline_utc TEXT, -- 'YYYY-MM-DDTHH:MM:SSZ' for comparisons
+  naics_code TEXT,
+  psc_code TEXT,
+  pop_street TEXT,
+  pop_city TEXT,
+  pop_state TEXT,
+  pop_zip TEXT,
+  pop_country TEXT,
+  award_number TEXT,
+  award_date TEXT,
+  award_amount REAL,
+  awardee TEXT,
+  primary_contact_title TEXT,
+  primary_contact_name TEXT,
+  primary_contact_email TEXT,
+  primary_contact_phone TEXT,
+  primary_contact_fax TEXT,
+  secondary_contact_title TEXT,
+  secondary_contact_name TEXT,
+  secondary_contact_email TEXT,
+  secondary_contact_phone TEXT,
+  secondary_contact_fax TEXT,
+  organization_type TEXT,
+  office_state TEXT,
+  office_city TEXT,
+  office_zip TEXT,
+  office_country TEXT,
+  additional_info_link TEXT,
+  description TEXT,
+  is_latest INTEGER NOT NULL DEFAULT 1, -- 0 when a newer active or archived version shares its key
+  source_file TEXT NOT NULL,            -- e.g. 'FY2026_archived_opportunities.csv'
+  row_hash TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS arch_solicitation ON archived_opportunities(solicitation_number COLLATE NOCASE, is_latest DESC, posted_at DESC);
+CREATE INDEX IF NOT EXISTS arch_posted ON archived_opportunities(posted_date DESC, posted_at DESC);
+-- Covering index for summaries and counts without reading full descriptions.
+CREATE INDEX IF NOT EXISTS arch_facets ON archived_opportunities(is_latest, notice_type, posted_date, department, sub_tier, office, naics_code, psc_code, set_aside_code, pop_state, office_state);
+
+-- Keyword search over titles and full descriptions (same tokenizer as active FTS5).
+CREATE VIRTUAL TABLE IF NOT EXISTS archived_opportunities_fts USING fts5(
+  title, description, content='archived_opportunities', content_rowid='rowid', tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS arch_fts_insert AFTER INSERT ON archived_opportunities BEGIN
+  INSERT INTO archived_opportunities_fts(rowid, title, description) VALUES (new.rowid, new.title, new.description);
+END;
+CREATE TRIGGER IF NOT EXISTS arch_fts_delete AFTER DELETE ON archived_opportunities BEGIN
+  INSERT INTO archived_opportunities_fts(archived_opportunities_fts, rowid, title, description) VALUES ('delete', old.rowid, old.title, old.description);
+END;
+CREATE TRIGGER IF NOT EXISTS arch_fts_update AFTER UPDATE ON archived_opportunities BEGIN
+  INSERT INTO archived_opportunities_fts(archived_opportunities_fts, rowid, title, description) VALUES ('delete', old.rowid, old.title, old.description);
+  INSERT INTO archived_opportunities_fts(rowid, title, description) VALUES (new.rowid, new.title, new.description);
+END;
+
+-- In-place modifications to an existing NoticeId (silent deadline slips,
+-- set-aside flips, contact updates, award edits, or description changes).
+CREATE TABLE IF NOT EXISTS opportunity_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  notice_id TEXT NOT NULL,
+  solicitation_number TEXT,
+  detected_date TEXT NOT NULL, -- 'YYYY-MM-DD' file_date where the edit appeared
+  detected_at TEXT NOT NULL,   -- 'YYYY-MM-DDTHH:MM:SSZ'
+  department TEXT,
+  naics_code TEXT,
+  changed_fields TEXT NOT NULL, -- JSON array of field names
+  old_values TEXT NOT NULL,     -- JSON object of prior field values (non-description fields)
+  new_values TEXT NOT NULL,     -- JSON object of new field values (non-description fields)
+  description_diff TEXT,        -- unified diff when description changed, else NULL
+  UNIQUE(notice_id, detected_date, changed_fields)
+);
+
+CREATE INDEX IF NOT EXISTS chg_notice ON opportunity_changes(notice_id, detected_date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS chg_solicitation ON opportunity_changes(solicitation_number COLLATE NOCASE, detected_date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS chg_detected ON opportunity_changes(detected_date DESC, naics_code, department);
+
+-- Bookkeeping read by get_data_status and cache invalidation.
+CREATE TABLE IF NOT EXISTS history_status (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
