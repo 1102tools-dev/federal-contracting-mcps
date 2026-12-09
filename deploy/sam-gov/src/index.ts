@@ -6,7 +6,7 @@ import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./t
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.2.0";
+const SERVER_VERSION = "1.2.1";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -134,7 +134,31 @@ export function failureCategory(error: unknown): string {
   return error instanceof Error ? error.name : "unknown";
 }
 
-export async function handleMessage(message: Message, env: Env, trace: {cache?: "hit" | "miss"} = {}): Promise<object | null> {
+export type OpportunityScope = "active" | "archived" | "archived_older";
+
+/** Coarse, non-PII scope label for opportunity tool-call telemetry: whether a
+ * call stayed on active notices, used the 3-year archive, or asked for a
+ * posted_from date earlier than the 3-year rolling cutoff. */
+export function opportunityScope(name: string, args: Record<string, unknown>, data: unknown, now = new Date()): OpportunityScope | undefined {
+  if (name === "search_opportunities" || name === "summarize_opportunities") {
+    if (args.include_archived !== true) return "active";
+    const cutoff = new Date(Date.UTC(now.getUTCFullYear() - 3, now.getUTCMonth(), now.getUTCDate())).toISOString().slice(0, 10);
+    const postedFrom = typeof args.posted_from === "string" ? args.posted_from.trim() : "";
+    return /^\d{4}-\d{2}-\d{2}$/.test(postedFrom) && postedFrom < cutoff ? "archived_older" : "archived";
+  }
+  if (name === "get_opportunity") {
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      const rec = data as Record<string, unknown>;
+      if (rec.archived === true) return "archived";
+      if (Array.isArray(rec.related_notices) && rec.related_notices.some(r => r && typeof r === "object" && (r as Record<string, unknown>).archived === true)) return "archived";
+      if (Array.isArray(rec.change_history) && rec.change_history.length > 0) return "archived";
+    }
+    return "active";
+  }
+  return undefined;
+}
+
+export async function handleMessage(message: Message, env: Env, trace: {cache?: "hit" | "miss"; scope?: OpportunityScope} = {}): Promise<object | null> {
   const {id, method, params} = message;
   if (message.jsonrpc !== "2.0" || typeof method !== "string") return rpcError(id, -32600, "Invalid JSON-RPC request.");
   // Notifications (no id) get no response body.
@@ -169,13 +193,15 @@ export async function handleMessage(message: Message, env: Env, trace: {cache?: 
       const ttl = CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
-      const stamp = cache && keyed ? await loadStamp(keyed, toolDb, new Date(), keyed === "opportunities" ? historyDb : undefined).catch(() => null) : "";
+      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || (args as Record<string, unknown>).include_archived === true);
+      const stamp = cache && keyed ? await loadStamp(keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined).catch(() => null) : "";
       const key = cache && stamp !== null ? await answerKey(name, args, env.RELEASE_SHA ?? SERVER_VERSION, stamp) : undefined;
       if (cache && key) {
         const hit = await cache.match(key).catch(() => undefined);
         const data = hit && await hit.json().catch(() => undefined);
         if (data !== undefined) {
           trace.cache = "hit";
+          trace.scope = opportunityScope(name, args as Record<string, unknown>, data);
           return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify(data)}], structuredContent: data}};
         }
         trace.cache = "miss";
@@ -196,6 +222,7 @@ export async function handleMessage(message: Message, env: Env, trace: {cache?: 
         console.log(JSON.stringify({event: "tool_failed", tool: name, error: failureCategory(error)}));
         return toolError("SAM.gov data is temporarily unavailable. Try again in a minute.");
       }
+      trace.scope = opportunityScope(name, args as Record<string, unknown>, data);
       if (cache && key) {
         const body = JSON.stringify(data);
         await cache.put(key, new Response(body, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`}})).catch(() => {});
@@ -233,11 +260,12 @@ async function serve(request: Request, env: Env): Promise<Response> {
   if (Array.isArray(message) || typeof message !== "object" || message === null) {
     return json(rpcError(null, -32600, "Send one JSON-RPC message per request."), 400);
   }
-  const trace: {cache?: "hit" | "miss"} = {};
+  const trace: {cache?: "hit" | "miss"; scope?: OpportunityScope} = {};
   const response = await handleMessage(message as Message, env, trace);
   if (!response) return new Response(null, {status: 202});
   const out = json(response);
   if (trace.cache) out.headers.set("X-1102tools-Cache", trace.cache);
+  if (trace.scope) out.headers.set("X-1102tools-Scope", trace.scope);
   return out;
 }
 

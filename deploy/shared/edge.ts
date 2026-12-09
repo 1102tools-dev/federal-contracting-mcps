@@ -484,9 +484,11 @@ export async function logToolCall(service: string, body: ArrayBuffer | null, res
   } else if (response.status >= 400) {
     outcome = {result: "tool_error", upstream: null};
   }
+  const scope = response.headers.get("X-1102tools-Scope");
   console.log(JSON.stringify({
     event: "tool_call", service, tool, client, ...(client === "other" ? {program: programName(userAgent)} : {}),
     backend: response.headers.get("X-1102tools-Backend"), cache: response.headers.get("X-1102tools-Cache"),
+    ...(scope ? {scope} : {}),
     status: response.status, result: outcome.result, upstream: outcome.upstream,
     ms: Date.now() - started, meta: metaKeys(body),
   }));

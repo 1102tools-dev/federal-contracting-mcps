@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
-import worker, {answerKey, handleMessage, loadStamp} from "../src/index.ts";
+import worker, {answerKey, handleMessage, loadStamp, opportunityScope} from "../src/index.ts";
 
 function memoryCache() {
   const store = new Map<string, {body: string; control: string}>();
@@ -150,5 +150,53 @@ test("no stamp means no caching, and the tool still answers", async () => {
   const result: any = await handleMessage(call("get_opportunity", {notice_id: "e".repeat(32)}), env, trace);
   assert.equal(result.result.isError, undefined);
   assert.equal(trace.cache, undefined);
+  assert.equal(trace.scope, "active");
   assert.equal(cache.store.size, 0);
+});
+
+test("opportunityScope classifies active, archived, archived_older, and get_opportunity history without logging inputs", () => {
+  const now = new Date("2026-12-09T12:00:00Z");
+  assert.equal(opportunityScope("search_opportunities", {}, {}, now), "active");
+  assert.equal(opportunityScope("search_opportunities", {include_archived: false, posted_from: "2020-01-01"}, {}, now), "active");
+  assert.equal(opportunityScope("search_opportunities", {include_archived: true}, {}, now), "archived");
+  assert.equal(opportunityScope("search_opportunities", {include_archived: true, posted_from: "2024-06-01"}, {}, now), "archived");
+  assert.equal(opportunityScope("search_opportunities", {include_archived: true, posted_from: "2022-01-01"}, {}, now), "archived_older");
+  assert.equal(opportunityScope("summarize_opportunities", {include_archived: true, posted_from: "2021-10-01"}, {}, now), "archived_older");
+  assert.equal(opportunityScope("get_opportunity", {notice_id: "a"}, {found: true}, now), "active");
+  assert.equal(opportunityScope("get_opportunity", {notice_id: "a"}, {found: true, archived: true}, now), "archived");
+  assert.equal(opportunityScope("get_opportunity", {notice_id: "a"}, {found: true, related_notices: [{archived: true}]}, now), "archived");
+  assert.equal(opportunityScope("get_opportunity", {notice_id: "a"}, {found: true, change_history: [{changed_on: "2026-12-09"}]}, now), "archived");
+  assert.equal(opportunityScope("search_entities", {}, {}, now), undefined);
+  assert.equal(opportunityScope("get_data_status", {}, {}, now), undefined);
+});
+
+test("active-only search skips HISTORY_DB in loadStamp and emits X-1102tools-Scope on miss and hit", async () => {
+  const cache = memoryCache(), db = countingDb();
+  let historyQueries = 0;
+  const historyDb = {prepare: () => ({bind: () => ({all: async () => { historyQueries++; return {results: []}; }})})};
+  const env = {
+    DB: db, HISTORY_DB: historyDb, ENTITY_DB: db, ANSWER_CACHE: cache, RELEASE_SHA: "r1",
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+  const req = () => new Request("https://sam.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(call("get_opportunity", {notice_id: "f".repeat(32)})),
+  });
+  const miss = await worker.fetch(req(), env);
+  assert.equal(miss.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(miss.headers.get("X-1102tools-Scope"), "active");
+  const hit = await worker.fetch(req(), env);
+  assert.equal(hit.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(hit.headers.get("X-1102tools-Scope"), "active");
+  // Verify loadStamp skips HISTORY_DB for active-only search_opportunities
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  sqlite.prepare("INSERT INTO load_status VALUES ('file_date', ?), ('loaded_at', ?)").run(JSON.stringify("2026-10-12"), JSON.stringify("2026-10-12T04:16:07Z"));
+  const realDb = {prepare: (sql: string) => ({bind: (...values: unknown[]) => ({all: async () => ({results: sqlite.prepare(sql).all(...values as any[]) as any[]})})})};
+  historyQueries = 0;
+  const trace: any = {};
+  await handleMessage(call("search_opportunities", {naics_codes: ["541512"]}), {...env, DB: realDb}, trace);
+  assert.equal(historyQueries, 0);
+  assert.equal(trace.scope, "active");
 });
