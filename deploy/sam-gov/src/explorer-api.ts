@@ -1,4 +1,5 @@
-import {ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, searchOpportunities, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
 
 async function runBatch(db: Database, stmts: Statement[]): Promise<{results: Row[]}[]> {
@@ -431,7 +432,10 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
       agency: mergeFacets(agencyRaw.active, agencyRaw.archived, 10),
       notice_type: mergeFacets(typeRaw.active, typeRaw.archived, 10),
       set_aside: mergeFacets(setAsideRaw.active, setAsideRaw.archived, 10),
-      naics: mergeFacets(naicsRaw.active, naicsRaw.archived, 10),
+      naics: mergeFacets(naicsRaw.active, naicsRaw.archived, 10).map(item => {
+        const info = lookupNaics(item.value);
+        return info ? {...item, description: info.title, ...(info.retired ? {retired_year: info.retired} : {})} : item;
+      }),
     },
   };
 }
@@ -542,6 +546,10 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
     posted_date: r.posted_date,
     response_deadline: r.response_deadline,
     naics_code: r.naics_code,
+    ...(lookupNaics(r.naics_code) ? {
+      naics_description: lookupNaics(r.naics_code)!.title,
+      ...(lookupNaics(r.naics_code)!.retired ? {naics_retired_year: lookupNaics(r.naics_code)!.retired} : {}),
+    } : {}),
     psc_code: r.psc_code,
     set_aside_code: r.set_aside_code,
     set_aside: r.set_aside,

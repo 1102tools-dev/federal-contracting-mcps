@@ -1,6 +1,7 @@
 import {dataFreshness} from "./data-freshness.ts";
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
 import {EXCLUSION_TOOL, searchExclusions, getPublicDataStatus} from "./exclusion-tools.ts";
+import {lookupNaics} from "./naics-labels.ts";
 
 // Hosted SAM.gov tools query separate D1 mirrors of public opportunities,
 // entity registrations and exclusions. No SAM.gov API key is used.
@@ -336,6 +337,31 @@ function place(row: Row) {
   return Object.values(value).some(v => v) ? value : undefined;
 }
 
+function naicsFields(code: unknown) {
+  const info = lookupNaics(code);
+  if (!info) return {};
+  return {
+    naics_description: info.title,
+    ...(info.retired ? {naics_retired_year: info.retired} : {}),
+  };
+}
+
+function formatGroupRow(groupBy: string, value: string | null, count: number) {
+  const label = value ?? "(blank)";
+  if (groupBy === "naics" && value) {
+    const info = lookupNaics(value);
+    if (info) {
+      return {
+        value: label,
+        description: info.title,
+        ...(info.retired ? {retired_year: info.retired} : {}),
+        count,
+      };
+    }
+  }
+  return {value: label, count};
+}
+
 function summary(row: Row, isArchived = false) {
   return {
     notice_id: row.notice_id,
@@ -349,6 +375,7 @@ function summary(row: Row, isArchived = false) {
     response_deadline: row.response_deadline,
     set_aside: row.set_aside_code ? {code: row.set_aside_code, name: row.set_aside} : undefined,
     naics_code: row.naics_code,
+    ...naicsFields(row.naics_code),
     psc_code: row.psc_code,
     place_of_performance: place(row),
     award: award(row),
@@ -659,6 +686,7 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
         office_location: {city: row.office_city, state: row.office_state, zip: row.office_zip, country: row.office_country},
       },
       naics_code: row.naics_code,
+      ...naicsFields(row.naics_code),
       psc_code: row.psc_code,
       set_aside: row.set_aside_code ? {code: row.set_aside_code, name: row.set_aside} : null,
       place_of_performance: place(row) ?? null,
@@ -829,6 +857,7 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
       office_location: {city: row.office_city, state: row.office_state, zip: row.office_zip, country: row.office_country},
     },
     naics_code: row.naics_code,
+    ...naicsFields(row.naics_code),
     psc_code: row.psc_code,
     set_aside: row.set_aside_code ? {code: row.set_aside_code, name: row.set_aside} : null,
     place_of_performance: place(row) ?? null,
@@ -877,7 +906,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
       group_by: groupBy,
       total_matches: total,
       distinct_values: count?.g ?? 0,
-      groups: rows.map(g => ({value: g.value ?? "(blank)", count: g.count})),
+      groups: rows.map(g => formatGroupRow(groupBy, g.value, g.count)),
       other_count: total - shown,
       data_as_of: asOf,
       ...freshness,
@@ -952,7 +981,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     active_matches: activeTotal,
     archived_matches: archivedTotal,
     distinct_values: counts.size,
-    groups: rows.map(({value, count}) => ({value, count})),
+    groups: rows.map(({rawKey, count}) => formatGroupRow(groupBy, rawKey, count)),
     other_count: total - shown,
     data_as_of: actSnap.asOf,
     ...freshness,

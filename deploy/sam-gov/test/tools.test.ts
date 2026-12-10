@@ -784,3 +784,41 @@ test("summarize_opportunities aggregates active + archived counts using covering
   assert.equal(dataStatus.history.retention_window, "3 years rolling");
   assert.match(dataStatus.coverage, /rolling 3-year archive/);
 });
+
+test("Census NAICS descriptions and retired years enrich search, get_opportunity, and summarize_opportunities", async () => {
+  const hist = historyDatabase([
+    archivedNotice(401, {naics_code: "541712", posted_date: "2021-05-10", title: "Legacy R&D notice"}),
+    archivedNotice(402, {naics_code: "333999", posted_date: "2022-02-14", title: "Retired machinery notice"}),
+    archivedNotice(403, {naics_code: "53112", posted_date: "2024-06-01", title: "5-digit GSA lease notice"}),
+  ]);
+
+  const activeSearch: any = await searchOpportunities(db, {naics_codes: ["541512"]}, NOW);
+  assert.equal(activeSearch.results[0].naics_code, "541512");
+  assert.equal(activeSearch.results[0].naics_description, "Computer Systems Design Services");
+  assert.equal(activeSearch.results[0].naics_retired_year, undefined);
+
+  const oneActive: any = await getOpportunity(db, {notice_id: id(1)}, NOW);
+  assert.equal(oneActive.naics_description, "Computer Systems Design Services");
+
+  const retired2017: any = await getOpportunity(db, {notice_id: id(401)}, NOW, hist);
+  assert.equal(retired2017.naics_code, "541712");
+  assert.equal(retired2017.naics_description, "Research and Development in the Physical, Engineering, and Life Sciences (except Biotechnology)");
+  assert.equal(retired2017.naics_retired_year, 2017);
+
+  const retired2022: any = await getOpportunity(db, {notice_id: id(402)}, NOW, hist);
+  assert.equal(retired2022.naics_code, "333999");
+  assert.equal(retired2022.naics_description, "All Other Miscellaneous General Purpose Machinery Manufacturing");
+  assert.equal(retired2022.naics_retired_year, 2022);
+
+  const byNaics: any = await summarizeOpportunities(db, {group_by: "naics", include_archived: true}, NOW, hist);
+  const g541512 = byNaics.groups.find((g: any) => g.value === "541512");
+  assert.equal(g541512?.description, "Computer Systems Design Services");
+  assert.equal(g541512?.retired_year, undefined);
+
+  const g541712 = byNaics.groups.find((g: any) => g.value === "541712");
+  assert.equal(g541712?.description, "Research and Development in the Physical, Engineering, and Life Sciences (except Biotechnology)");
+  assert.equal(g541712?.retired_year, 2017);
+
+  const g53112 = byNaics.groups.find((g: any) => g.value === "53112");
+  assert.equal(g53112?.description, "Lessors of Nonresidential Buildings (except Miniwarehouses)");
+});
