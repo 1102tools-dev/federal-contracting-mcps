@@ -469,8 +469,34 @@ export function callResult(text: string): CallResult {
   return {result: emptyAnswer(answer) ? "empty" : "ok", upstream: null};
 }
 
+export interface ToolCallRecord {
+  event: "tool_call";
+  service: string;
+  tool: string;
+  client: string;
+  program?: string;
+  backend: string | null;
+  cache: string | null;
+  scope?: string;
+  archive_yield?: string;
+  edits?: boolean;
+  params?: string[];
+  status: number;
+  result: CallResult["result"];
+  upstream: number | null;
+  ms: number;
+  meta: string[];
+}
+
 /** Logs a tools/call with its result and hands back an answer with the same body. */
-export async function logToolCall(service: string, body: ArrayBuffer | null, response: Response, started: number, userAgent: string | null): Promise<Response> {
+export async function logToolCall(
+  service: string,
+  body: ArrayBuffer | null,
+  response: Response,
+  started: number,
+  userAgent: string | null,
+  onRecord?: (record: ToolCallRecord) => void,
+): Promise<Response> {
   const tool = toolName(body);
   if (tool === null) return response;
   const client = clientApp(userAgent);
@@ -485,13 +511,28 @@ export async function logToolCall(service: string, body: ArrayBuffer | null, res
     outcome = {result: "tool_error", upstream: null};
   }
   const scope = response.headers.get("X-1102tools-Scope");
-  console.log(JSON.stringify({
+  const archiveYield = response.headers.get("X-1102tools-Archive-Yield");
+  const edits = response.headers.get("X-1102tools-Edits") === "1";
+  const rawParams = response.headers.get("X-1102tools-Params");
+  const params = rawParams ? rawParams.split(",").filter(Boolean) : [];
+  const record: ToolCallRecord = {
     event: "tool_call", service, tool, client, ...(client === "other" ? {program: programName(userAgent)} : {}),
     backend: response.headers.get("X-1102tools-Backend"), cache: response.headers.get("X-1102tools-Cache"),
     ...(scope ? {scope} : {}),
+    ...(archiveYield ? {archive_yield: archiveYield} : {}),
+    ...(edits ? {edits: true} : {}),
+    ...(params.length ? {params} : {}),
     status: response.status, result: outcome.result, upstream: outcome.upstream,
     ms: Date.now() - started, meta: metaKeys(body),
-  }));
+  };
+  console.log(JSON.stringify(record));
+  if (onRecord) {
+    try {
+      onRecord(record);
+    } catch {
+      // Metrics recording must never fail a tool response.
+    }
+  }
   return answer;
 }
 
@@ -504,7 +545,11 @@ export const TURNED_AWAY_HEADER = "X-1102tools-Turned-Away";
 
 /** Logs each tools/call a Worker answers itself (the D1 services), the same
  * way the container-backed Workers log the calls they forward. */
-export function withToolCallLog<E>(service: string, handler: (request: Request, env: E) => Promise<Response>) {
+export function withToolCallLog<E>(
+  service: string,
+  handler: (request: Request, env: E) => Promise<Response>,
+  onRecord?: (record: ToolCallRecord, env: E) => void,
+) {
   return async (request: Request, env: E): Promise<Response> => {
     if (request.method !== "POST") return handler(request, env);
     // The body is read once here and handed on; a tee'd clone would stall the
@@ -514,7 +559,7 @@ export function withToolCallLog<E>(service: string, handler: (request: Request, 
     const started = Date.now();
     const response = await handler(new Request(request, {body}), env);
     if (TURNED_AWAY.has(response.status) || response.headers.has(TURNED_AWAY_HEADER)) return response;
-    return logToolCall(service, body, response, started, request.headers.get("User-Agent"));
+    return logToolCall(service, body, response, started, request.headers.get("User-Agent"), onRecord ? record => onRecord(record, env) : undefined);
   };
 }
 
