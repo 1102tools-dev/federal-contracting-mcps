@@ -11,6 +11,8 @@ Free MCP servers that plug your AI into SAM.gov, USAspending, GSA CALC+, BLS wag
 
 <a href="https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4"><img src="https://1102tools.com/downloads/1102tools-sam-gov-free-ai.jpg" alt="Watch: You don't have to pay for AI on SAM.gov" width="560"></a>
 
+<a href="https://1102tools.com/sam-explorer"><img src="https://sam.1102tools.com/api/explorer/card.svg" alt="Open SAM.gov Explorer: Live and 6-year archived contract notices" width="560"></a>
+
 ## Not sure where to start?
 
 Get these three first:
@@ -38,6 +40,8 @@ Add them from the [install table](#local-or-hosted).
 - **Private.** No tracking. Searches aren't logged and IP addresses aren't kept. Run it locally and nothing passes through 1102tools at all.
 
 <a href="https://1102tools.com/downloads/1102tools-usaspending-vs-sam.mp4"><img src="https://1102tools.com/downloads/1102tools-usaspending-vs-sam.jpg" alt="Watch: USAspending vs SAM.gov, same contract data without the 1,000-a-day limit" width="560"></a>
+
+<a href="https://1102tools.com/usage"><img src="https://1102tools.com/data/usage-card.svg" alt="See live usage: 30-day hosted MCP tool calls across Claude, ChatGPT, Codex, and more" width="560"></a>
 
 ## What you can ask
 
