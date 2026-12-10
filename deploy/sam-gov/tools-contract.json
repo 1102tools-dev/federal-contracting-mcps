@@ -138,7 +138,7 @@
             "relevance"
           ],
           "default": "deadline",
-          "description": "deadline: soonest response deadline first. newest: most recently posted first. relevance: best keyword match first (needs keywords)."
+          "description": "deadline (default for active-only searches): soonest upcoming response deadline first, with award notices, justifications, and undated notices after by newest posted date. newest (default when include_archived is true without keywords): most recently posted first. relevance (default when include_archived is true with keywords): best keyword match first (needs keywords)."
         },
         "limit": {
           "type": "integer",

@@ -822,3 +822,92 @@ test("Census NAICS descriptions and retired years enrich search, get_opportunity
   const g53112 = byNaics.groups.find((g: any) => g.value === "53112");
   assert.equal(g53112?.description, "Lessors of Nonresidential Buildings (except Miniwarehouses)");
 });
+
+test("archive and live ranking prevents expired deadlines, old GSA award placeholders, and larger archive shards from burying current notices", async () => {
+  // 1. Broad live search (include_archived: false, default sort: deadline):
+  // Old un-archived 2021 GSA Award Notices with 2021 placeholder deadlines must NOT outrank open 2026 solicitations.
+  const withOldGsaAwards = database(true, [
+    ...NOTICES,
+    notice(30, {
+      notice_type: "Award Notice",
+      title: "Multiple Award Schedule",
+      posted_date: "2021-12-10",
+      posted_at: "2021-12-10 11:12:13",
+      response_deadline: "2021-12-10T11:12:13-05:00",
+      response_deadline_utc: "2021-12-10T16:12:13Z",
+      award_number: "47QTCA22D0001",
+      awardee: "Legacy GSA Vendor",
+      award_amount: 500000,
+    }),
+  ]);
+  const liveDefault: any = await searchOpportunities(withOldGsaAwards, {}, NOW);
+  // Open response-taking notices [7, 2, 4, 1] come first by soonest deadline, then award notices [5, 30] newest posted first
+  assert.deepEqual(ids(liveDefault), [7, 2, 4, 1, 5, 30]);
+
+  // 2. include_archived: true without explicit sort defaults to newest (without keywords) instead of oldest 2020/2021 deadline
+  const hist = historyDatabase([
+    archivedNotice(501, {
+      title: "2021 Archived Notice with 2004 Typo Deadline",
+      naics_code: "541512",
+      posted_date: "2021-03-10",
+      posted_at: "2021-03-10 09:00:00",
+      response_deadline: "2004-08-28T15:00:00-04:00",
+      response_deadline_utc: "2004-08-28T19:00:00Z",
+    }),
+    archivedNotice(502, {
+      title: "2026 Recent Archived Notice",
+      naics_code: "541512",
+      posted_date: "2026-09-24",
+      posted_at: "2026-09-24 15:00:00",
+      response_deadline: "2026-09-25T15:00:00-04:00",
+      response_deadline_utc: "2026-09-25T19:00:00Z",
+    }),
+  ]);
+  const archNoKeywords: any = await searchOpportunities(db, {naics_codes: ["541512"], include_archived: true}, NOW, hist);
+  // 501 (2021 with 2004 deadline) must be LAST, never first!
+  assert.equal(ids(archNoKeywords).at(-1), 501);
+  assert.equal(ids(archNoKeywords)[0], 5);
+
+  // Even if caller explicitly passes sort: "deadline" with include_archived: true, open future deadlines come first, not 2004!
+  const archExplicitDeadline: any = await searchOpportunities(db, {naics_codes: ["541512"], include_archived: true, sort: "deadline"}, NOW, hist);
+  assert.equal(ids(archExplicitDeadline)[0], 7); // soonest open active solicitation under 541512
+  assert.equal(ids(archExplicitDeadline).at(-1), 501);
+
+  // 3. include_archived: true WITH keywords defaults to normalized relevance where active live title matches beat larger archive shards
+  const bigArchiveRows = Array.from({length: 40}, (_, idx) =>
+    archivedNotice(600 + idx, {
+      title: idx === 0 ? "ServiceNow Software" : ` unrelated facility maintenance notice ${idx}`,
+      description: idx === 0 ? "Software renewal." : "Routine building maintenance.",
+      notice_type: "Justification",
+      posted_date: "2021-08-09",
+      posted_at: "2021-08-09 10:00:00",
+    })
+  );
+  const bigHist = historyDatabase(bigArchiveRows);
+  const activeWithServiceNow = database(true, [
+    notice(70, {
+      title: "USCENTCOM ServiceNow License Justification",
+      description: "Active ServiceNow enterprise license renewal.",
+      notice_type: "Justification",
+      posted_date: "2026-09-25",
+      posted_at: "2026-09-25 14:00:00",
+      response_deadline: null,
+      response_deadline_utc: null,
+    }),
+  ]);
+  const kwArchDefault: any = await searchOpportunities(activeWithServiceNow, {keywords: "ServiceNow", include_archived: true}, NOW, bigHist);
+  assert.equal(ids(kwArchDefault)[0], 70, "active 2026 ServiceNow match ranks #1 ahead of 2021 2-word archive match");
+
+  // Meanwhile, a weak body-only active mention never outranks a genuine archived title match
+  const activeBodyOnly = database(true, [
+    notice(71, {
+      title: "General Administrative Support Services",
+      description: "Contractor shall integrate with existing ServiceNow ticketing portal.",
+      notice_type: "Solicitation",
+      posted_date: "2026-09-25",
+      posted_at: "2026-09-25 14:00:00",
+    }),
+  ]);
+  const kwBodyVsTitle: any = await searchOpportunities(activeBodyOnly, {keywords: "ServiceNow", include_archived: true}, NOW, bigHist);
+  assert.equal(ids(kwBodyVsTitle)[0], 600, "exact archived title match still beats weak body-only active mention");
+});

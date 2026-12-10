@@ -514,10 +514,57 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
   const isActionable = (r: Row) =>
     Boolean(r.response_deadline_utc && String(r.response_deadline_utc) >= nowUtc && !noRespSet.has(String(r.notice_type ?? "")));
 
+  const nowMs = now.getTime();
+  if (sort === "relevance" && f.keywords) {
+    const terms: string[] = [];
+    for (const [, phrase, word] of f.keywords.matchAll(/"([^"]*)"|(\S+)/g)) {
+      const t = (phrase ?? word).replace(/[^\p{L}\p{N}\s]+/gu, " ").trim().toLowerCase();
+      if (t && (phrase || !/^(and|or|not|near)$/.test(t))) terms.push(t);
+    }
+    const titleCov = (title: unknown) => {
+      if (!terms.length) return 1;
+      const hay = String(title ?? "").toLowerCase();
+      if (!hay) return 0;
+      let hits = 0;
+      for (const t of terms) {
+        const stem = t.includes(" ") ? t : (t.length > 5 ? t.slice(0, -1) : t);
+        if (hay.includes(stem)) hits++;
+      }
+      return hits / terms.length;
+    };
+    for (const sr of shardResults) {
+      if (!sr.rows.length) continue;
+      let minRaw = 0, bestCov = 0;
+      for (const r of sr.rows) {
+        const s = Number(r._rank ?? 0);
+        if (Number.isFinite(s) && s > -999 && s < minRaw) minRaw = s;
+        const cov = titleCov(r.title);
+        if (cov > bestCov) bestCov = cov;
+      }
+      const denom = minRaw < 0 ? Math.abs(minRaw) : 1;
+      const ceiling = 0.25 + 0.75 * bestCov;
+      const liveBoost = sr.archived ? 1.0 : 1.12;
+      for (const r of sr.rows) {
+        const raw = Number(r._rank ?? 0);
+        if (raw <= -999) { r._adjRank = raw; continue; }
+        const base = minRaw < 0 && Number.isFinite(raw) && raw < 0
+          ? (raw / denom) * ceiling
+          : -ceiling * (0.2 + 0.8 * titleCov(r.title));
+        const pd = typeof r.posted_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.posted_date)
+          ? Date.parse(r.posted_date + "T00:00:00Z")
+          : Number.NaN;
+        const ageDays = Number.isFinite(pd) ? Math.max(0, (nowMs - pd) / 86_400_000) : 2190;
+        const recencyBoost = 1 + 0.15 * Math.max(0, 1 - Math.min(ageDays, 2190) / 2190);
+        r._adjRank = base * liveBoost * recencyBoost;
+      }
+    }
+  }
+
   merged.sort((a, b) => {
     if (sort === "relevance" && f.keywords) {
-      const ra = Number(a._rank ?? 0), rb = Number(b._rank ?? 0);
+      const ra = Number(a._adjRank ?? a._rank ?? 0), rb = Number(b._adjRank ?? b._rank ?? 0);
       if (ra !== rb) return ra - rb;
+      if (Boolean(a._archived) !== Boolean(b._archived)) return a._archived ? 1 : -1;
     }
     if (sort === "deadline") {
       const aa = isActionable(a), ab = isActionable(b);
@@ -903,7 +950,7 @@ export async function handleExplorerApi(
   const cacheTtl = stamp !== null ? 86400 : 60;
   let cacheKey: Request | undefined;
   if (cache) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v6-6yr", release, cacheStamp, endpoint, sortedParams])));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v7-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
     const hit = await cache.match(cacheKey).catch(() => undefined);
