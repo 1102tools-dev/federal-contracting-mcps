@@ -557,6 +557,19 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
     }
     if "backfill_sources" in hist_status:
         new_hist_status["backfill_sources"] = hist_status["backfill_sources"]
+    # Pre-compute Explorer overview rollup so /api/explorer/overview reads 1 row instead of scanning 860K+ rows.
+    try:
+        new_hist_status["explorer_overview_rollup"] = {
+            "total": agg["lat"],
+            "timeline": history.query("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 40"),
+            "agency": history.query("SELECT department AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
+            "notice_type": history.query("SELECT notice_type AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 20"),
+            "set_aside": history.query("SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
+            "naics": history.query("SELECT naics_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND naics_code IS NOT NULL AND naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15"),
+        }
+    except Exception:
+        if "explorer_overview_rollup" in hist_status:
+            new_hist_status["explorer_overview_rollup"] = hist_status["explorer_overview_rollup"]
     history.execute_file(
         status_sql(new_hist_status, table="history_status")
         + [f"DELETE FROM history_status WHERE key = {quote(LOADING_KEY)};"]
