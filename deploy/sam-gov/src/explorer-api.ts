@@ -46,19 +46,52 @@ function jsonResponse(body: unknown, request: Request, status = 200, extraHeader
   });
 }
 
-function parseList(raw: string | null, allowed?: string[], pattern?: RegExp): string[] {
-  if (!raw) return [];
-  const items = raw.split(",").map(s => s.trim()).filter(Boolean).slice(0, 20);
+function parseList(raw: string | null, fieldName: string, allowed?: string[], pattern?: RegExp, hint?: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const items = raw.split(",").map(s => s.trim()).filter(Boolean);
+  if (items.length > 20) throw new ToolError(`${fieldName} accepts at most 20 values.`);
   const out: string[] = [];
   for (const item of items) {
     if (allowed) {
       const hit = allowed.find(a => a.toLowerCase() === item.toLowerCase());
-      if (hit) out.push(hit);
-    } else if (!pattern || pattern.test(item)) {
+      if (!hit) throw new ToolError(`${fieldName}: ${JSON.stringify(item)} is not a valid ${hint ?? fieldName}.`);
+      out.push(hit);
+    } else if (pattern) {
+      if (!pattern.test(item)) throw new ToolError(`${fieldName}: ${JSON.stringify(item)} is not ${hint ?? "valid"}.`);
+      out.push(item.toUpperCase());
+    } else {
       out.push(item.toUpperCase());
     }
   }
   return out;
+}
+
+function parseDateParam(raw: string | null, fieldName: string): string | undefined {
+  const val = raw?.trim();
+  if (!val) return undefined;
+  const parsed = new Date(val + "T00:00:00Z");
+  if (!DATE_RE.test(val) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== val) {
+    throw new ToolError(`${fieldName} must be a real date in YYYY-MM-DD form.`);
+  }
+  return val;
+}
+
+function parseStateParam(raw: string | null, fieldName: string): string | undefined {
+  const val = raw?.trim();
+  if (!val) return undefined;
+  if (!STATE_RE.test(val)) throw new ToolError(`${fieldName} must be a 2-letter state code.`);
+  return val.toUpperCase();
+}
+
+function parseIntParam(raw: string | null, fieldName: string, fallback: number, min: number, max: number): number {
+  const val = raw?.trim();
+  if (val === undefined || val === "") return fallback;
+  if (!/^\d+$/.test(val)) throw new ToolError(`${fieldName} must be a whole number from ${min} to ${max}.`);
+  const n = Number(val);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new ToolError(`${fieldName} must be a whole number from ${min} to ${max}.`);
+  }
+  return n;
 }
 
 const SET_ASIDE_WITH_UNSPEC = [...SET_ASIDE_CODES, "(Unspecified)"];
@@ -84,33 +117,44 @@ interface FilterInput {
 }
 
 function parseFilters(sp: URLSearchParams): FilterInput {
-  const rawScope = (sp.get("scope") ?? "both").toLowerCase();
-  const scope: "both" | "active" | "archived" =
-    rawScope === "active" || rawScope === "archived" ? rawScope : "both";
+  const rawScopeParam = sp.get("scope")?.trim();
+  const rawScope = (rawScopeParam && rawScopeParam !== "" ? rawScopeParam : "both").toLowerCase();
+  if (rawScope !== "both" && rawScope !== "active" && rawScope !== "archived") {
+    throw new ToolError('scope must be "both", "active", or "archived".');
+  }
+  const scope: "both" | "active" | "archived" = rawScope;
   const keywords = (sp.get("keywords") ?? "").trim().slice(0, 300) || undefined;
   const agency = (sp.get("agency") ?? "").trim().slice(0, 200) || undefined;
-  const office_state = sp.get("office_state")?.trim().toUpperCase();
-  const pop_state = sp.get("place_of_performance_state")?.trim().toUpperCase();
-  const posted_from = sp.get("posted_from")?.trim();
-  const posted_to = sp.get("posted_to")?.trim();
-  const deadline_from = sp.get("deadline_from")?.trim();
-  const deadline_to = sp.get("deadline_to")?.trim();
+  const posted_from = parseDateParam(sp.get("posted_from"), "posted_from");
+  const posted_to = parseDateParam(sp.get("posted_to"), "posted_to");
+  const deadline_from = parseDateParam(sp.get("deadline_from"), "deadline_from");
+  const deadline_to = parseDateParam(sp.get("deadline_to"), "deadline_to");
+  if (posted_from && posted_to && posted_from > posted_to) {
+    throw new ToolError("posted_from must be on or before posted_to.");
+  }
+  if (deadline_from && deadline_to && deadline_from > deadline_to) {
+    throw new ToolError("deadline_from must be on or before deadline_to.");
+  }
+  const rawOpen = sp.get("open_only")?.trim();
+  if (rawOpen && rawOpen !== "true" && rawOpen !== "false") throw new ToolError("open_only must be true or false.");
+  const rawClosed = sp.get("closed_only")?.trim();
+  if (rawClosed && rawClosed !== "true" && rawClosed !== "false") throw new ToolError("closed_only must be true or false.");
   return {
     scope,
     keywords,
-    notice_types: parseList(sp.get("notice_types"), NOTICE_TYPES),
-    naics_codes: parseList(sp.get("naics_codes"), undefined, /^\d{2,6}$/),
-    psc_codes: parseList(sp.get("psc_codes"), undefined, /^[A-Z0-9]{1,4}$/i),
-    set_aside_codes: parseList(sp.get("set_aside_codes"), SET_ASIDE_WITH_UNSPEC),
+    notice_types: parseList(sp.get("notice_types"), "notice_types", NOTICE_TYPES, undefined, "SAM.gov notice type"),
+    naics_codes: parseList(sp.get("naics_codes"), "naics_codes", undefined, /^\d{2,6}$/, "a 2- to 6-digit NAICS code"),
+    psc_codes: parseList(sp.get("psc_codes"), "psc_codes", undefined, /^[A-Z0-9]{1,4}$/i, "a PSC code or prefix of up to 4 characters"),
+    set_aside_codes: parseList(sp.get("set_aside_codes"), "set_aside_codes", SET_ASIDE_WITH_UNSPEC, undefined, "SAM.gov set-aside code"),
     agency,
-    office_state: office_state && STATE_RE.test(office_state) ? office_state : undefined,
-    place_of_performance_state: pop_state && STATE_RE.test(pop_state) ? pop_state : undefined,
-    posted_from: posted_from && DATE_RE.test(posted_from) ? posted_from : undefined,
-    posted_to: posted_to && DATE_RE.test(posted_to) ? posted_to : undefined,
-    deadline_from: deadline_from && DATE_RE.test(deadline_from) ? deadline_from : undefined,
-    deadline_to: deadline_to && DATE_RE.test(deadline_to) ? deadline_to : undefined,
-    open_only: sp.get("open_only") === "true",
-    closed_only: sp.get("closed_only") === "true",
+    office_state: parseStateParam(sp.get("office_state"), "office_state"),
+    place_of_performance_state: parseStateParam(sp.get("place_of_performance_state"), "place_of_performance_state"),
+    posted_from,
+    posted_to,
+    deadline_from,
+    deadline_to,
+    open_only: rawOpen === "true",
+    closed_only: rawClosed === "true",
   };
 }
 
@@ -445,10 +489,15 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
  * search result counts always match 100%. */
 async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date) {
   const f = parseFilters(sp);
-  const rawSort = (sp.get("sort") ?? (f.keywords ? "relevance" : f.scope === "active" ? "deadline" : "newest")).toLowerCase();
-  const sort = rawSort === "deadline" || rawSort === "newest" || rawSort === "relevance" ? rawSort : "newest";
-  const limit = Math.min(50, Math.max(1, Number(sp.get("limit") ?? "25") || 25));
-  const offset = Math.min(MAX_SEARCH_WINDOW - limit, Math.max(0, Number(sp.get("offset") ?? "0") || 0));
+  const rawSortParam = sp.get("sort")?.trim();
+  const defaultSort = f.keywords ? "relevance" : f.scope === "active" ? "deadline" : "newest";
+  const rawSort = (rawSortParam && rawSortParam !== "" ? rawSortParam : defaultSort).toLowerCase();
+  if (rawSort !== "deadline" && rawSort !== "newest" && rawSort !== "relevance") {
+    throw new ToolError('sort must be "deadline", "newest", or "relevance".');
+  }
+  const sort: "deadline" | "newest" | "relevance" = rawSort;
+  const limit = parseIntParam(sp.get("limit"), "limit", 25, 1, 50);
+  const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
   const nowUtc = now.toISOString().slice(0, 19) + "Z";
   const noRespSet = new Set(NO_RESPONSE_TYPES);
   const noRespSqlList = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
@@ -461,17 +510,21 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
       return {archived: archivedTable, total: 0, rows: [] as Row[]};
     }
     const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
-    const actionableExpr = `(o.response_deadline_utc IS NOT NULL AND o.response_deadline_utc >= '${nowUtc}' AND o.notice_type NOT IN (${noRespSqlList}))`;
+    const actionableExpr = archivedTable
+      ? "0"
+      : `(o.response_deadline_utc IS NOT NULL AND o.response_deadline_utc >= '${nowUtc}' AND o.notice_type NOT IN (${noRespSqlList}))`;
     const solEsc = q.solCandidate ? `'${q.solCandidate.replace(/'/g, "''")}'` : null;
+    const liveMult = archivedTable ? "1.0" : "1.75";
+    const relExpr = `(bm25(${ftsTable}, 10.0, 1.0) * ${liveMult} * (1.0 + 0.04 * MAX(0, MIN(6, COALESCE(CAST(substr(o.posted_date, 1, 4) AS INTEGER), 2020) - 2020))))`;
     const orderBy = sort === "relevance" && q.fts
-      ? `bm25(${ftsTable}), o.posted_date DESC`
+      ? `${relExpr} ASC, o.posted_date DESC, o.posted_at DESC, o.notice_id ASC`
       : sort === "relevance" && solEsc
-        ? `CASE WHEN o.solicitation_number = ${solEsc} COLLATE NOCASE THEN 0 ELSE 1 END ASC, o.posted_date DESC`
+        ? `CASE WHEN o.solicitation_number = ${solEsc} COLLATE NOCASE THEN 0 ELSE 1 END ASC, o.posted_date DESC, o.posted_at DESC, o.notice_id ASC`
         : sort === "deadline"
-          ? `CASE WHEN ${actionableExpr} THEN 0 ELSE 1 END ASC, CASE WHEN ${actionableExpr} THEN o.response_deadline_utc END ASC, o.posted_date DESC`
-          : "o.posted_date DESC";
+          ? `CASE WHEN ${actionableExpr} THEN 0 ELSE 1 END ASC, CASE WHEN ${actionableExpr} THEN o.response_deadline_utc END ASC, o.posted_date DESC, o.posted_at DESC, o.notice_id ASC`
+          : "o.posted_date DESC, o.posted_at DESC, o.notice_id ASC";
     const rankSel = q.fts
-      ? `, bm25(${ftsTable}) AS _rank`
+      ? `, ${relExpr} AS _rank`
       : solEsc
         ? `, CASE WHEN o.solicitation_number = ${solEsc} COLLATE NOCASE THEN -1000 ELSE 0 END AS _rank`
         : "";
@@ -512,59 +565,12 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
   }
 
   const isActionable = (r: Row) =>
-    Boolean(r.response_deadline_utc && String(r.response_deadline_utc) >= nowUtc && !noRespSet.has(String(r.notice_type ?? "")));
-
-  const nowMs = now.getTime();
-  if (sort === "relevance" && f.keywords) {
-    const terms: string[] = [];
-    for (const [, phrase, word] of f.keywords.matchAll(/"([^"]*)"|(\S+)/g)) {
-      const t = (phrase ?? word).replace(/[^\p{L}\p{N}\s]+/gu, " ").trim().toLowerCase();
-      if (t && (phrase || !/^(and|or|not|near)$/.test(t))) terms.push(t);
-    }
-    const titleCov = (title: unknown) => {
-      if (!terms.length) return 1;
-      const hay = String(title ?? "").toLowerCase();
-      if (!hay) return 0;
-      let hits = 0;
-      for (const t of terms) {
-        const stem = t.includes(" ") ? t : (t.length > 5 ? t.slice(0, -1) : t);
-        if (hay.includes(stem)) hits++;
-      }
-      return hits / terms.length;
-    };
-    for (const sr of shardResults) {
-      if (!sr.rows.length) continue;
-      let minRaw = 0, bestCov = 0;
-      for (const r of sr.rows) {
-        const s = Number(r._rank ?? 0);
-        if (Number.isFinite(s) && s > -999 && s < minRaw) minRaw = s;
-        const cov = titleCov(r.title);
-        if (cov > bestCov) bestCov = cov;
-      }
-      const denom = minRaw < 0 ? Math.abs(minRaw) : 1;
-      const ceiling = 0.25 + 0.75 * bestCov;
-      const liveBoost = sr.archived ? 1.0 : 1.12;
-      for (const r of sr.rows) {
-        const raw = Number(r._rank ?? 0);
-        if (raw <= -999) { r._adjRank = raw; continue; }
-        const base = minRaw < 0 && Number.isFinite(raw) && raw < 0
-          ? (raw / denom) * ceiling
-          : -ceiling * (0.2 + 0.8 * titleCov(r.title));
-        const pd = typeof r.posted_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.posted_date)
-          ? Date.parse(r.posted_date + "T00:00:00Z")
-          : Number.NaN;
-        const ageDays = Number.isFinite(pd) ? Math.max(0, (nowMs - pd) / 86_400_000) : 2190;
-        const recencyBoost = 1 + 0.15 * Math.max(0, 1 - Math.min(ageDays, 2190) / 2190);
-        r._adjRank = base * liveBoost * recencyBoost;
-      }
-    }
-  }
+    !r._archived && Boolean(r.response_deadline_utc && String(r.response_deadline_utc) >= nowUtc && !noRespSet.has(String(r.notice_type ?? "")));
 
   merged.sort((a, b) => {
     if (sort === "relevance" && f.keywords) {
-      const ra = Number(a._adjRank ?? a._rank ?? 0), rb = Number(b._adjRank ?? b._rank ?? 0);
+      const ra = Number(a._rank ?? 0), rb = Number(b._rank ?? 0);
       if (ra !== rb) return ra - rb;
-      if (Boolean(a._archived) !== Boolean(b._archived)) return a._archived ? 1 : -1;
     }
     if (sort === "deadline") {
       const aa = isActionable(a), ab = isActionable(b);
@@ -576,7 +582,9 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
     }
     const pa = String(a.posted_date ?? ""), pb = String(b.posted_date ?? "");
     if (pa !== pb) return pb.localeCompare(pa);
-    return String(b.posted_at ?? "").localeCompare(String(a.posted_at ?? ""));
+    const ta = String(a.posted_at ?? ""), tb = String(b.posted_at ?? "");
+    if (ta !== tb) return tb.localeCompare(ta);
+    return String(a.notice_id ?? "").localeCompare(String(b.notice_id ?? ""));
   });
 
   const pageRows = merged.slice(offset, offset + limit);
@@ -624,12 +632,13 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
 
 /** Handles GET /api/explorer/changes — recent daily silent edits tracked in opportunity_changes. */
 async function handleChanges(db: Database, historyDb: Database | undefined, sp: URLSearchParams) {
-  if (!historyDb) return {total: 0, returned: 0, changes: []};
-  const limit = Math.min(50, Math.max(1, Number(sp.get("limit") ?? "25") || 25));
-  const offset = Math.min(2000, Math.max(0, Number(sp.get("offset") ?? "0") || 0));
+  const limit = parseIntParam(sp.get("limit"), "limit", 25, 1, 50);
+  const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, 2000);
   const department = (sp.get("agency") ?? "").trim().slice(0, 200);
-  const naics = (sp.get("naics_codes") ?? "").trim().split(",")[0]?.trim();
+  const naicsList = parseList(sp.get("naics_codes"), "naics_codes", undefined, /^\d{2,6}$/, "a 2- to 6-digit NAICS code");
+  const naics = naicsList[0];
   const keywords = (sp.get("keywords") ?? "").trim().slice(0, 200);
+  if (!historyDb) return {total: 0, returned: 0, changes: []};
 
   const where: string[] = [];
   const params: unknown[] = [];
@@ -750,7 +759,14 @@ function recordExplorerMetric(
 /** Non-blocking single-notice lookup used if getOpportunity pauses on a nightly history load marker. */
 async function readNoticeDirect(db: Database, historyDbs: Database[], noticeId: string): Promise<Row> {
   const id = noticeId.toLowerCase();
-  const actRes = await db.prepare("SELECT * FROM opportunities WHERE notice_id = ? LIMIT 1").bind(id).all<Row>();
+  const [actRes, fdRes] = await Promise.all([
+    db.prepare("SELECT * FROM opportunities WHERE notice_id = ? LIMIT 1").bind(id).all<Row>(),
+    db.prepare("SELECT value FROM load_status WHERE key = 'file_date' LIMIT 1").bind().all<{value: string}>().catch(() => ({results: [] as {value: string}[]})),
+  ]);
+  let fileDate: string | null = null;
+  if (fdRes.results?.[0]?.value) {
+    try { fileDate = JSON.parse(fdRes.results[0].value); } catch { fileDate = fdRes.results[0].value; }
+  }
   let row = actRes.results?.[0];
   let isArchived = false;
   if (!row) {
@@ -767,7 +783,7 @@ async function readNoticeDirect(db: Database, historyDbs: Database[], noticeId: 
   return {
     found: true,
     ...(isArchived ? {archived: true, archived_on: row.archived_on} : {}),
-    data_as_of: row.posted_date ?? null,
+    data_as_of: fileDate,
     notice_id: row.notice_id,
     title: row.title,
     solicitation_number: row.solicitation_number,
@@ -941,16 +957,49 @@ export async function handleExplorerApi(
     "X-Content-Type-Options": "nosniff",
   };
 
-  // Edge cache keyed on normalized query string (excluding telemetry-only src/preset) + release + loadStamp
+  // Validate query parameters up front so malformed requests return 400 immediately without consulting cache or D1.
+  try {
+    if (endpoint === "overview") {
+      parseFilters(url.searchParams);
+    } else if (endpoint === "search") {
+      parseFilters(url.searchParams);
+      const rs = url.searchParams.get("sort")?.trim();
+      if (rs && !["deadline", "newest", "relevance"].includes(rs.toLowerCase())) {
+        throw new ToolError('sort must be "deadline", "newest", or "relevance".');
+      }
+      parseIntParam(url.searchParams.get("limit"), "limit", 25, 1, 50);
+      parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
+    } else if (endpoint === "changes") {
+      parseIntParam(url.searchParams.get("limit"), "limit", 25, 1, 50);
+      parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, 2000);
+      parseList(url.searchParams.get("naics_codes"), "naics_codes", undefined, /^\d{2,6}$/, "a 2- to 6-digit NAICS code");
+    } else if (endpoint === "notice") {
+      const noticeId = url.searchParams.get("notice_id")?.trim();
+      const sol = url.searchParams.get("solicitation_number")?.trim();
+      if (!noticeId && !sol) throw new ToolError("Provide notice_id or solicitation_number.");
+      if (noticeId && !NOTICE_ID_RE.test(noticeId)) throw new ToolError("notice_id must be a 32-character hex ID.");
+    }
+  } catch (err) {
+    if (err instanceof ToolError) {
+      recordExplorerMetric(metrics, endpoint, url.searchParams, "", 400, Date.now() - started);
+      return jsonResponse({error: err.message}, request, 400);
+    }
+    throw err;
+  }
+
+  // Edge cache keyed on normalized query string + release + loadStamp + 5-min UTC deadline bucket (or 1-hour bucket for card.svg)
   const sortedParams = [...url.searchParams.entries()]
     .filter(([k]) => k !== "src" && k !== "preset")
     .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
   const cache = answerCache ?? (globalThis as {caches?: {default?: {match(k: Request): Promise<Response | undefined>; put(k: Request, r: Response): Promise<void>}}}).caches?.default;
-  const cacheStamp = stamp ?? `refresh-${Math.floor(Date.now() / 60_000)}`;
-  const cacheTtl = stamp !== null ? 86400 : 60;
+  const timeBucket = endpoint === "card.svg" || endpoint === "notice"
+    ? Math.floor(Date.now() / 3_600_000)
+    : Math.floor(Date.now() / 300_000);
+  const cacheStamp = `${stamp ?? `refresh-${Math.floor(Date.now() / 60_000)}`}@${timeBucket}`;
+  const cacheTtl = stamp !== null ? (endpoint === "card.svg" || endpoint === "notice" ? 3600 : 300) : 60;
   let cacheKey: Request | undefined;
   if (cache) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v7-6yr", release, cacheStamp, endpoint, sortedParams])));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v8-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
     const hit = await cache.match(cacheKey).catch(() => undefined);

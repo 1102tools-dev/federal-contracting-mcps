@@ -447,9 +447,8 @@ function compareEntries(
   nowUtc: string,
 ): number {
   if (sort === "relevance") {
-    const sa = Number(a.adjScore ?? a.row._score ?? 0), sb = Number(b.adjScore ?? b.row._score ?? 0);
+    const sa = Number(a.row._score ?? 0), sb = Number(b.row._score ?? 0);
     if (sa !== sb) return sa - sb;
-    if (a.isArchived !== b.isArchived) return a.isArchived ? 1 : -1;
     if ((a.row.posted_date ?? "") !== (b.row.posted_date ?? "")) return (b.row.posted_date ?? "").localeCompare(a.row.posted_date ?? "");
     return String(a.row.notice_id).localeCompare(String(b.row.notice_id));
   }
@@ -469,56 +468,9 @@ function compareEntries(
   return String(a.row.notice_id).localeCompare(String(b.row.notice_id));
 }
 
-function queryTerms(keywords: string | undefined): string[] {
-  if (!keywords) return [];
-  const out: string[] = [];
-  for (const [, phrase, word] of keywords.matchAll(/"([^"]*)"|(\S+)/g)) {
-    const text = (phrase ?? word).replace(/[^\p{L}\p{N}\s]+/gu, " ").trim().toLowerCase();
-    if (!text || (!phrase && /^(and|or|not|near)$/.test(text))) continue;
-    out.push(text);
-  }
-  return out;
-}
-
-function titleCoverage(title: unknown, terms: string[]): number {
-  if (!terms.length) return 1;
-  const hay = String(title ?? "").toLowerCase();
-  if (!hay) return 0;
-  let hits = 0;
-  for (const t of terms) {
-    // Match prefix stem (first 4+ chars) so "bridges" matches "bridge" just like FTS5 porter stemming
-    const stem = t.includes(" ") ? t : (t.length > 5 ? t.slice(0, -1) : t);
-    if (hay.includes(stem)) hits++;
-  }
-  return hits / terms.length;
-}
-
-function normalizeShardBm25(rows: Row[], isArchived: boolean, terms: string[], nowMs: number): {row: Row; isArchived: boolean; adjScore: number}[] {
-  if (!rows.length) return [];
-  let minRaw = 0;
-  let bestTitleCov = 0;
-  for (const r of rows) {
-    const s = Number(r._score ?? 0);
-    if (Number.isFinite(s) && s < minRaw) minRaw = s;
-    const cov = titleCoverage(r.title, terms);
-    if (cov > bestTitleCov) bestTitleCov = cov;
-  }
-  const denom = minRaw < 0 ? Math.abs(minRaw) : 1;
-  // Cap a shard whose best hit is body-only so a weak active body mention never outranks an archived title match
-  const shardCeiling = 0.25 + 0.75 * bestTitleCov;
-  const liveBoost = isArchived ? 1.0 : 1.12;
-  return rows.map(r => {
-    const raw = Number(r._score ?? 0);
-    const base = minRaw < 0 && Number.isFinite(raw) && raw < 0
-      ? (raw / denom) * shardCeiling
-      : -shardCeiling * (0.2 + 0.8 * titleCoverage(r.title, terms));
-    const parsed = typeof r.posted_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.posted_date)
-      ? Date.parse(r.posted_date + "T00:00:00Z")
-      : Number.NaN;
-    const ageDays = Number.isFinite(parsed) ? Math.max(0, (nowMs - parsed) / 86_400_000) : 2190;
-    const recencyBoost = 1 + 0.15 * Math.max(0, 1 - Math.min(ageDays, 2190) / 2190);
-    return {row: r, isArchived, adjScore: base * liveBoost * recencyBoost};
-  });
+function relevanceScoreSql(ftsTable: string, archivedShard: boolean): string {
+  const liveMult = archivedShard ? "1.0" : "1.75";
+  return `(bm25(${ftsTable}, 10.0, 1.0) * ${liveMult} * (1.0 + 0.04 * MAX(0, MIN(6, COALESCE(CAST(substr(o.posted_date, 1, 4) AS INTEGER), 2020) - 2020))))`;
 }
 
 // ---------- tools ----------
@@ -538,7 +490,8 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const orderFor = (ftsTable: string, archivedShard = false) => {
     if (sort === "relevance") {
       if (!q.fts) throw new ToolError("sort=relevance needs keywords.");
-      return `bm25(${ftsTable}, 10.0, 1.0), o.posted_date DESC, o.notice_id`;
+      const expr = includeArchived && historyDb ? relevanceScoreSql(ftsTable, archivedShard) : `bm25(${ftsTable}, 10.0, 1.0)`;
+      return `${expr}, o.posted_date DESC, o.notice_id`;
     }
     if (sort === "newest") return "o.posted_at DESC, o.notice_id";
     if (sort === "deadline") {
@@ -578,11 +531,15 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
       const archWindow = historyDbOlder ? "6-year" : "3-year";
       notes.push(`No active notices matched. Try fewer filters, a NAICS prefix,${past}${arch} or a wider date range.${historyDb ? ` Set include_archived to true to search the ${archWindow} archive.` : " Archived notices are not searchable here."}`);
     }
+    const rawNext = offset + results.length < total ? offset + results.length : null;
+    if (rawNext !== null && rawNext > 10000) {
+      notes.push("Paging stops at offset 10,000; narrow filters (e.g. posted_from/posted_to, agency, or naics_codes) to inspect older matches.");
+    }
     return {
       total_matches: total,
       returned: results.length,
       offset,
-      next_offset: offset + results.length < total ? offset + results.length : null,
+      next_offset: rawNext !== null && rawNext <= 10000 ? rawNext : null,
       data_as_of: asOf,
       ...freshness,
       results,
@@ -595,8 +552,8 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const hq = buildQuery(args, now, {archivedTable: true, includeArchivedMode: true});
   const activeOrder = orderFor("opportunities_fts", false);
   const histOrder = orderFor("archived_opportunities_fts", true);
-  const activeScore = q.fts ? ", bm25(opportunities_fts, 10.0, 1.0) AS _score" : "";
-  const histScore = hq.fts ? ", bm25(archived_opportunities_fts, 10.0, 1.0) AS _score" : "";
+  const activeScore = q.fts ? `, ${relevanceScoreSql("opportunities_fts", false)} AS _score` : "";
+  const histScore = hq.fts ? `, ${relevanceScoreSql("archived_opportunities_fts", true)} AS _score` : "";
   const activeWhere = whereSql(q);
   const histWhere = whereSql(hq);
   const activeOffice = officeStateQuery(db, args, now, {includeArchivedMode: true});
@@ -627,18 +584,10 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const activeTotal = actSnap.results[0]?.[0]?.n ?? 0;
   const archivedTotal = histSnaps.reduce((sum, s) => sum + Number(s.results[0]?.[0]?.n ?? 0), 0);
   const total = activeTotal + archivedTotal;
-  const nowMs = now.getTime();
-  const terms = sort === "relevance" ? queryTerms(str(args, "keywords")) : [];
-  const merged = (sort === "relevance"
-    ? [
-        ...normalizeShardBm25(actSnap.results[1] ?? [], false, terms, nowMs),
-        ...histSnaps.flatMap(s => normalizeShardBm25(s.results[1] ?? [], true, terms, nowMs)),
-      ]
-    : [
-        ...(actSnap.results[1] ?? []).map(r => ({row: r, isArchived: false})),
-        ...histSnaps.flatMap(s => (s.results[1] ?? []).map(r => ({row: r, isArchived: true}))),
-      ]
-  ).sort((a, b) => compareEntries(a, b, sort, includePastDeadlines, nowUtc));
+  const merged = [
+    ...(actSnap.results[1] ?? []).map(r => ({row: r, isArchived: false})),
+    ...histSnaps.flatMap(s => (s.results[1] ?? []).map(r => ({row: r, isArchived: true}))),
+  ].sort((a, b) => compareEntries(a, b, sort, includePastDeadlines, nowUtc));
   const results = merged.slice(offset, offset + limit).map(x => summary(x.row, x.isArchived));
 
   const combinedOfficeCount = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
@@ -647,7 +596,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
   const windowLabel = histDbs.length > 1 ? "6-year" : "3-year";
   const notes = [
-    `Includes active notices (${activeTotal}) and archived notices (${archivedTotal})${earliestCutoff ? ` posted since ${earliestCutoff}` : ` within the ${windowLabel} rolling history window`}.`,
+    `Includes active notices (${activeTotal}) and archived notices (${archivedTotal}${earliestCutoff ? `, archived window since ${earliestCutoff}` : `, ${windowLabel} rolling archive`}).`,
     ...q.notes,
     ...freshnessNotes,
   ];
@@ -657,13 +606,17 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   if (total === 0) {
     notes.push(`No active or archived notices matched within the ${windowLabel} history window. Try fewer filters, a NAICS prefix, or a wider date range.`);
   }
+  const rawNext = offset + results.length < total ? offset + results.length : null;
+  if (rawNext !== null && rawNext > 10000) {
+    notes.push("Paging stops at offset 10,000; narrow filters (e.g. posted_from/posted_to, agency, or naics_codes) to inspect older matches.");
+  }
   return {
     total_matches: total,
     active_matches: activeTotal,
     archived_matches: archivedTotal,
     returned: results.length,
     offset,
-    next_offset: offset + results.length < total ? offset + results.length : null,
+    next_offset: rawNext !== null && rawNext <= 10000 ? rawNext : null,
     data_as_of: actSnap.asOf,
     ...freshness,
     results,
@@ -1062,7 +1015,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const typeNote = noResponseNote(noResponse, total);
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
   const windowLabel = histDbs.length > 1 ? "6-year" : "3-year";
-  const historyNote = `Includes active notices (${activeTotal}) and archived notices (${archivedTotal})${earliestCutoff ? ` posted since ${earliestCutoff}` : ` within the ${windowLabel} rolling history window`}.`;
+  const historyNote = `Includes active notices (${activeTotal}) and archived notices (${archivedTotal}${earliestCutoff ? `, archived window since ${earliestCutoff}` : `, ${windowLabel} rolling archive`}).`;
   const monthNote = byMonth ? `Months are in order and include both active and archived notices within the ${windowLabel} history window.` : undefined;
 
   return {
@@ -1127,7 +1080,7 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
     } : {}),
     refresh: "SAM.gov publishes contract opportunities and exclusions once a day and entity registrations once a month. This server checks for new opportunity files every two hours and new entity and exclusion files every four hours. You can check as often as you like, but searches return the same results until the next file loads; loaded_at shows when each file came in.",
     coverage: hasHistory
-      ? `Active notices plus a rolling ${hasOlder ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (hasOlder ? "6 years ago" : "3 years ago")}), plus observed daily in-place field and description changes tracked since ${hs.changes_tracked_since ?? s.file_date}. Notices older than the rolling ${hasOlder ? "6-year" : "3-year"} window (unless still active or archived within the past year) and attachments are not included. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
+      ? `Active notices plus a rolling ${hasOlder ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (hasOlder ? "6 years ago" : "3 years ago")}), plus observed daily in-place field and description changes tracked since ${hs.changes_tracked_since ?? s.file_date}. Notices older than the rolling ${hasOlder ? "6-year" : "3-year"} window (unless still active on SAM.gov) and attachments are not included. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
       : "Active notices only, including notices posted in earlier fiscal years that remain active. This is not a complete historical archive; archived notices and attachments are not included. active_notices counts every listed version of amended notices; latest_versions and by_notice_type count only the latest version of each.",
     source: hasHistory ? ARCHIVED_SOURCE : SOURCE,
     source_url: s.source_url,

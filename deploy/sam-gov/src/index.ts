@@ -7,7 +7,7 @@ import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./t
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.2.3";
+const SERVER_VERSION = "1.2.4";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -191,7 +191,7 @@ export function opportunityScope(name: string, args: Record<string, unknown>, da
       const rec = data as Record<string, unknown>;
       if (rec.archived === true) return "archived";
       if (Array.isArray(rec.related_notices) && rec.related_notices.some(r => r && typeof r === "object" && (r as Record<string, unknown>).archived === true)) return "active_enriched";
-      if (Array.isArray(rec.change_history) && rec.change_history.length > 0) return "active_enriched";
+      if ((Array.isArray(rec.revision_history) && rec.revision_history.length > 0) || (Array.isArray(rec.change_history) && rec.change_history.length > 0)) return "active_enriched";
     }
     return "active";
   }
@@ -202,7 +202,7 @@ export function opportunityScope(name: string, args: Record<string, unknown>, da
 export function opportunityEdits(name: string, data: unknown): boolean {
   if (name !== "get_opportunity" || !data || typeof data !== "object" || Array.isArray(data)) return false;
   const rec = data as Record<string, unknown>;
-  return Array.isArray(rec.change_history) && rec.change_history.length > 0;
+  return (Array.isArray(rec.revision_history) && rec.revision_history.length > 0) || (Array.isArray(rec.change_history) && rec.change_history.length > 0);
 }
 
 /** For include_archived searches/summaries, whether the archive actually
@@ -283,13 +283,19 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
       const historyDb = env.HISTORY_DB && readSession(env.HISTORY_DB);
       const historyDbOlder = env.HISTORY_DB_OLDER && readSession(env.HISTORY_DB_OLDER);
       const toolDb = name === "search_entities" || name === "search_exclusions" ? entityDb : db;
-      const ttl = CACHE_SECONDS[name];
+      const usesLiveDeadlines = name === "search_opportunities" || name === "summarize_opportunities";
+      const ttl = usesLiveDeadlines ? 300 : CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
       const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || argRecord.include_archived === true);
-      const stamp = cache && keyed
+      const rawStamp = cache && keyed
         ? await loadStamp(keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined).catch(() => null)
         : "";
+      // Bucket deadline-filtered queries into 5-minute UTC intervals (dividing :00/:05/:15/:30/:45 boundaries exactly)
+      // so expired solicitation deadlines drop out of cached answers immediately when their deadline passes.
+      const stamp = rawStamp !== null && usesLiveDeadlines
+        ? `${rawStamp}@${Math.floor(Date.now() / 300_000)}`
+        : rawStamp;
       const key = cache && stamp !== null ? await answerKey(name, args, env.RELEASE_SHA ?? SERVER_VERSION, stamp) : undefined;
       if (cache && key) {
         const hit = await cache.match(key).catch(() => undefined);
