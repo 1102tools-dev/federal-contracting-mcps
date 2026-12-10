@@ -73,6 +73,12 @@
       "invocation_logs": false
     }
   },
+  "analytics_engine_datasets": [
+    {
+      "binding": "METRICS",
+      "dataset": "sam_gov_mcp_calls"
+    }
+  ],
   "env": {
     "production": {
       "name": "sam-gov-mcp",
@@ -128,6 +134,12 @@
             "limit": 600,
             "period": 60
           }
+        }
+      ],
+      "analytics_engine_datasets": [
+        {
+          "binding": "METRICS",
+          "dataset": "sam_gov_mcp_calls"
         }
       ]
     }

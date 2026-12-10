@@ -651,20 +651,42 @@ test("labels how a tool call turned out without keeping the answer", async () =>
   assert.equal("scope" in line, false);
 });
 
-test("logToolCall records X-1102tools-Scope when present", async () => {
+test("logToolCall records X-1102tools-Scope, Archive-Yield, Edits, Params, and calls onRecord", async () => {
   const lines: string[] = [];
+  const recorded: any[] = [];
   const original = console.log;
   console.log = (line: string) => { lines.push(line); };
   const call = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_opportunities", arguments: {include_archived: true, posted_from: "2021-01-01"}}})).buffer as ArrayBuffer;
   const body = JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: JSON.stringify({total_matches: 4, notices: [{}]})}]}});
   try {
-    await logToolCall("sam-gov", call, new Response(body, {status: 200, headers: {"Content-Type": "application/json", "X-1102tools-Scope": "archived_older"}}), Date.now(), "Claude-User");
+    await logToolCall(
+      "sam-gov",
+      call,
+      new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-1102tools-Scope": "archived_older",
+          "X-1102tools-Archive-Yield": "archived_only",
+          "X-1102tools-Edits": "1",
+          "X-1102tools-Params": "include_archived,posted_from",
+        },
+      }),
+      Date.now(),
+      "Claude-User",
+      r => recorded.push(r),
+    );
   } finally {
     console.log = original;
   }
   const line = JSON.parse(lines[0]);
   assert.equal(line.tool, "search_opportunities");
   assert.equal(line.scope, "archived_older");
+  assert.equal(line.archive_yield, "archived_only");
+  assert.equal(line.edits, true);
+  assert.deepEqual(line.params, ["include_archived", "posted_from"]);
   assert.equal(line.result, "ok");
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].archive_yield, "archived_only");
   assert.ok(!lines[0].includes("2021-01-01"));
 });

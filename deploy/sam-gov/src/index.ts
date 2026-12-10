@@ -1,12 +1,12 @@
 import {publicDocs} from "./public-docs.ts";
-import {rateLimited, withToolCallLog, withinLimit} from "../../shared/edge.ts";
+import {rateLimited, withToolCallLog, withinLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.2.1";
+const SERVER_VERSION = "1.2.2";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -93,6 +93,8 @@ export interface Env {
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
   RATE_COUNTER?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
   RELEASE_SHA?: string;
+  // Cloudflare Workers Analytics Engine (90-day retention, non-PII call metrics).
+  METRICS?: {writeDataPoint(event?: {blobs?: string[]; doubles?: number[]; indexes?: string[]}): void};
   ANSWER_CACHE?: AnswerCache; // tests only; production uses caches.default
 }
 
@@ -134,11 +136,40 @@ export function failureCategory(error: unknown): string {
   return error instanceof Error ? error.name : "unknown";
 }
 
-export type OpportunityScope = "active" | "archived" | "archived_older";
+export type OpportunityScope = "active" | "active_enriched" | "archived" | "archived_older";
+export type ArchiveYield = "archived_only" | "both" | "active_only";
+export interface CallTrace {
+  cache?: "hit" | "miss";
+  scope?: OpportunityScope;
+  archiveYield?: ArchiveYield;
+  edits?: boolean;
+  params?: string[];
+}
 
-/** Coarse, non-PII scope label for opportunity tool-call telemetry: whether a
- * call stayed on active notices, used the 3-year archive, or asked for a
- * posted_from date earlier than the 3-year rolling cutoff. */
+// Per-tool allowlist of schema parameter names so telemetry can never log
+// arbitrary client-supplied keys.
+const TOOL_PARAM_KEYS = new Map<string, Set<string>>(
+  TOOLS.map(t => [t.name, new Set(Object.keys((t.inputSchema as {properties?: Record<string, unknown>}).properties ?? {}))]),
+);
+
+/** Sorted non-empty schema parameter names passed to a tool call (never values). */
+export function usedParamKeys(name: string, args: Record<string, unknown>): string[] {
+  const allowed = TOOL_PARAM_KEYS.get(name);
+  if (!allowed) return [];
+  const keys: string[] = [];
+  for (const [k, v] of Object.entries(args)) {
+    if (!allowed.has(k)) continue;
+    if (v === undefined || v === null || v === "" || v === false) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    keys.push(k);
+  }
+  return keys.sort();
+}
+
+/** Coarse, non-PII scope label for opportunity tool-call telemetry:
+ * - search/summarize: active | archived | archived_older (posted_from < 3y cutoff)
+ * - get_opportunity: archived (the notice itself is archived) | active_enriched
+ *   (active notice with archived related_notices or change_history) | active */
 export function opportunityScope(name: string, args: Record<string, unknown>, data: unknown, now = new Date()): OpportunityScope | undefined {
   if (name === "search_opportunities" || name === "summarize_opportunities") {
     if (args.include_archived !== true) return "active";
@@ -150,15 +181,64 @@ export function opportunityScope(name: string, args: Record<string, unknown>, da
     if (data && typeof data === "object" && !Array.isArray(data)) {
       const rec = data as Record<string, unknown>;
       if (rec.archived === true) return "archived";
-      if (Array.isArray(rec.related_notices) && rec.related_notices.some(r => r && typeof r === "object" && (r as Record<string, unknown>).archived === true)) return "archived";
-      if (Array.isArray(rec.change_history) && rec.change_history.length > 0) return "archived";
+      if (Array.isArray(rec.related_notices) && rec.related_notices.some(r => r && typeof r === "object" && (r as Record<string, unknown>).archived === true)) return "active_enriched";
+      if (Array.isArray(rec.change_history) && rec.change_history.length > 0) return "active_enriched";
     }
     return "active";
   }
   return undefined;
 }
 
-export async function handleMessage(message: Message, env: Env, trace: {cache?: "hit" | "miss"; scope?: OpportunityScope} = {}): Promise<object | null> {
+/** Whether a get_opportunity response surfaced tracked in-place edit history. */
+export function opportunityEdits(name: string, data: unknown): boolean {
+  if (name !== "get_opportunity" || !data || typeof data !== "object" || Array.isArray(data)) return false;
+  const rec = data as Record<string, unknown>;
+  return Array.isArray(rec.change_history) && rec.change_history.length > 0;
+}
+
+/** For include_archived searches/summaries, whether the archive actually
+ * contributed matches: archived_only (pure rescue), both, or active_only. */
+export function archiveYield(name: string, args: Record<string, unknown>, data: unknown): ArchiveYield | undefined {
+  if ((name !== "search_opportunities" && name !== "summarize_opportunities") || args.include_archived !== true) return undefined;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const rec = data as Record<string, unknown>;
+  if (typeof rec.active_matches !== "number" || typeof rec.archived_matches !== "number") return undefined;
+  if (rec.active_matches === 0 && rec.archived_matches > 0) return "archived_only";
+  if (rec.active_matches > 0 && rec.archived_matches > 0) return "both";
+  if (rec.active_matches > 0 && rec.archived_matches === 0) return "active_only";
+  return undefined;
+}
+
+function populateTrace(trace: CallTrace, name: string, args: Record<string, unknown>, data: unknown): void {
+  trace.scope = opportunityScope(name, args, data);
+  trace.archiveYield = archiveYield(name, args, data);
+  if (opportunityEdits(name, data)) trace.edits = true;
+}
+
+/** Writes one non-PII data point to Workers Analytics Engine (90-day retention).
+ * Schema:
+ *   indexes: [tool]
+ *   blobs:   [tool, client, scope, archive_yield, result, cache, params_csv, program]
+ *   doubles: [ms, status, edits (0|1)] */
+export function recordMetrics(record: ToolCallRecord, env: Env): void {
+  if (!env.METRICS) return;
+  env.METRICS.writeDataPoint({
+    indexes: [record.tool],
+    blobs: [
+      record.tool,
+      record.client,
+      record.scope ?? "",
+      record.archive_yield ?? "",
+      record.result,
+      record.cache ?? "",
+      record.params ? record.params.join(",") : "",
+      record.program ?? "",
+    ],
+    doubles: [record.ms, record.status, record.edits ? 1 : 0],
+  });
+}
+
+export async function handleMessage(message: Message, env: Env, trace: CallTrace = {}): Promise<object | null> {
   const {id, method, params} = message;
   if (message.jsonrpc !== "2.0" || typeof method !== "string") return rpcError(id, -32600, "Invalid JSON-RPC request.");
   // Notifications (no id) get no response body.
@@ -187,13 +267,16 @@ export async function handleMessage(message: Message, env: Env, trace: {cache?: 
       if (typeof args !== "object" || Array.isArray(args)) {
         return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: "arguments must be an object."}], isError: true}};
       }
+      const argRecord = args as Record<string, unknown>;
+      const usedParams = usedParamKeys(name, argRecord);
+      if (usedParams.length) trace.params = usedParams;
       const db = readSession(env.DB), entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
       const historyDb = env.HISTORY_DB && readSession(env.HISTORY_DB);
       const toolDb = name === "search_entities" || name === "search_exclusions" ? entityDb : db;
       const ttl = CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
-      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || (args as Record<string, unknown>).include_archived === true);
+      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || argRecord.include_archived === true);
       const stamp = cache && keyed ? await loadStamp(keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined).catch(() => null) : "";
       const key = cache && stamp !== null ? await answerKey(name, args, env.RELEASE_SHA ?? SERVER_VERSION, stamp) : undefined;
       if (cache && key) {
@@ -201,7 +284,7 @@ export async function handleMessage(message: Message, env: Env, trace: {cache?: 
         const data = hit && await hit.json().catch(() => undefined);
         if (data !== undefined) {
           trace.cache = "hit";
-          trace.scope = opportunityScope(name, args as Record<string, unknown>, data);
+          populateTrace(trace, name, argRecord, data);
           return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify(data)}], structuredContent: data}};
         }
         trace.cache = "miss";
@@ -222,7 +305,7 @@ export async function handleMessage(message: Message, env: Env, trace: {cache?: 
         console.log(JSON.stringify({event: "tool_failed", tool: name, error: failureCategory(error)}));
         return toolError("SAM.gov data is temporarily unavailable. Try again in a minute.");
       }
-      trace.scope = opportunityScope(name, args as Record<string, unknown>, data);
+      populateTrace(trace, name, argRecord, data);
       if (cache && key) {
         const body = JSON.stringify(data);
         await cache.put(key, new Response(body, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`}})).catch(() => {});
@@ -260,13 +343,16 @@ async function serve(request: Request, env: Env): Promise<Response> {
   if (Array.isArray(message) || typeof message !== "object" || message === null) {
     return json(rpcError(null, -32600, "Send one JSON-RPC message per request."), 400);
   }
-  const trace: {cache?: "hit" | "miss"; scope?: OpportunityScope} = {};
+  const trace: CallTrace = {};
   const response = await handleMessage(message as Message, env, trace);
   if (!response) return new Response(null, {status: 202});
   const out = json(response);
   if (trace.cache) out.headers.set("X-1102tools-Cache", trace.cache);
   if (trace.scope) out.headers.set("X-1102tools-Scope", trace.scope);
+  if (trace.archiveYield) out.headers.set("X-1102tools-Archive-Yield", trace.archiveYield);
+  if (trace.edits) out.headers.set("X-1102tools-Edits", "1");
+  if (trace.params?.length) out.headers.set("X-1102tools-Params", trace.params.join(","));
   return out;
 }
 
-export default {fetch: withToolCallLog("sam-gov", serve)} satisfies ExportedHandler<Env>;
+export default {fetch: withToolCallLog("sam-gov", serve, recordMetrics)} satisfies ExportedHandler<Env>;
