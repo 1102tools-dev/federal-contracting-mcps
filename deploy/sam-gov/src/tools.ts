@@ -76,7 +76,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         ...FILTERS,
-        sort: {type: "string", enum: ["deadline", "newest", "relevance"], default: "deadline", description: "deadline: soonest response deadline first. newest: most recently posted first. relevance: best keyword match first (needs keywords)."},
+        sort: {type: "string", enum: ["deadline", "newest", "relevance"], default: "deadline", description: "deadline (default for active-only searches): soonest upcoming response deadline first, with award notices, justifications, and undated notices after by newest posted date. newest (default when include_archived is true without keywords): most recently posted first. relevance (default when include_archived is true with keywords): best keyword match first (needs keywords)."},
         limit: {type: "integer", minimum: 1, maximum: 100, default: 25},
         offset: {type: "integer", minimum: 0, maximum: 10000, default: 0},
       },
@@ -431,23 +431,94 @@ async function readSnapshot(db: Database, now: Date, statements: (Statement | un
 const SUMMARY_COLUMNS = "o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office, o.posted_date, o.posted_at, o.response_deadline, o.response_deadline_utc, o.set_aside_code, o.set_aside, o.naics_code, o.psc_code, o.pop_street, o.pop_city, o.pop_state, o.pop_zip, o.pop_country, o.award_number, o.award_date, o.award_amount, o.awardee, o.is_latest";
 const ARCHIVED_SUMMARY_COLUMNS = `${SUMMARY_COLUMNS}, o.archived_on`;
 
-function compareRows(a: Row, b: Row, sort: string): number {
+function hasActionableDeadline(row: Row, isArchived: boolean, includePastDeadlines: boolean, nowUtc: string): boolean {
+  if (isArchived) return false;
+  if (NO_RESPONSE_TYPES.includes(String(row.notice_type ?? ""))) return false;
+  const dl = row.response_deadline_utc;
+  if (dl === null || dl === undefined || dl === "") return false;
+  return includePastDeadlines || String(dl) >= nowUtc;
+}
+
+function compareEntries(
+  a: {row: Row; isArchived: boolean; adjScore?: number},
+  b: {row: Row; isArchived: boolean; adjScore?: number},
+  sort: string,
+  includePastDeadlines: boolean,
+  nowUtc: string,
+): number {
   if (sort === "relevance") {
-    const sa = Number(a._score ?? 0), sb = Number(b._score ?? 0);
+    const sa = Number(a.adjScore ?? a.row._score ?? 0), sb = Number(b.adjScore ?? b.row._score ?? 0);
     if (sa !== sb) return sa - sb;
-    if ((a.posted_date ?? "") !== (b.posted_date ?? "")) return (b.posted_date ?? "").localeCompare(a.posted_date ?? "");
-    return String(a.notice_id).localeCompare(String(b.notice_id));
+    if (a.isArchived !== b.isArchived) return a.isArchived ? 1 : -1;
+    if ((a.row.posted_date ?? "") !== (b.row.posted_date ?? "")) return (b.row.posted_date ?? "").localeCompare(a.row.posted_date ?? "");
+    return String(a.row.notice_id).localeCompare(String(b.row.notice_id));
   }
   if (sort === "newest") {
-    if ((a.posted_at ?? "") !== (b.posted_at ?? "")) return (b.posted_at ?? "").localeCompare(a.posted_at ?? "");
-    return String(a.notice_id).localeCompare(String(b.notice_id));
+    if ((a.row.posted_at ?? "") !== (b.row.posted_at ?? "")) return (b.row.posted_at ?? "").localeCompare(a.row.posted_at ?? "");
+    return String(a.row.notice_id).localeCompare(String(b.row.notice_id));
   }
-  // deadline: non-null ascending first, nulls last, then posted_at DESC, notice_id ASC
-  const da = a.response_deadline_utc, dbVal = b.response_deadline_utc;
-  if ((da === null || da === undefined) !== (dbVal === null || dbVal === undefined)) return da ? -1 : 1;
-  if (da && dbVal && da !== dbVal) return String(da).localeCompare(String(dbVal));
-  if ((a.posted_at ?? "") !== (b.posted_at ?? "")) return (b.posted_at ?? "").localeCompare(a.posted_at ?? "");
-  return String(a.notice_id).localeCompare(String(b.notice_id));
+  // deadline: actionable response deadlines ascending first; award notices, J&As, archived, and blank deadlines after by posted_at DESC
+  const aa = hasActionableDeadline(a.row, a.isArchived, includePastDeadlines, nowUtc);
+  const ab = hasActionableDeadline(b.row, b.isArchived, includePastDeadlines, nowUtc);
+  if (aa !== ab) return aa ? -1 : 1;
+  if (aa && ab) {
+    const da = String(a.row.response_deadline_utc), dbVal = String(b.row.response_deadline_utc);
+    if (da !== dbVal) return da.localeCompare(dbVal);
+  }
+  if ((a.row.posted_at ?? "") !== (b.row.posted_at ?? "")) return (b.row.posted_at ?? "").localeCompare(a.row.posted_at ?? "");
+  return String(a.row.notice_id).localeCompare(String(b.row.notice_id));
+}
+
+function queryTerms(keywords: string | undefined): string[] {
+  if (!keywords) return [];
+  const out: string[] = [];
+  for (const [, phrase, word] of keywords.matchAll(/"([^"]*)"|(\S+)/g)) {
+    const text = (phrase ?? word).replace(/[^\p{L}\p{N}\s]+/gu, " ").trim().toLowerCase();
+    if (!text || (!phrase && /^(and|or|not|near)$/.test(text))) continue;
+    out.push(text);
+  }
+  return out;
+}
+
+function titleCoverage(title: unknown, terms: string[]): number {
+  if (!terms.length) return 1;
+  const hay = String(title ?? "").toLowerCase();
+  if (!hay) return 0;
+  let hits = 0;
+  for (const t of terms) {
+    // Match prefix stem (first 4+ chars) so "bridges" matches "bridge" just like FTS5 porter stemming
+    const stem = t.includes(" ") ? t : (t.length > 5 ? t.slice(0, -1) : t);
+    if (hay.includes(stem)) hits++;
+  }
+  return hits / terms.length;
+}
+
+function normalizeShardBm25(rows: Row[], isArchived: boolean, terms: string[], nowMs: number): {row: Row; isArchived: boolean; adjScore: number}[] {
+  if (!rows.length) return [];
+  let minRaw = 0;
+  let bestTitleCov = 0;
+  for (const r of rows) {
+    const s = Number(r._score ?? 0);
+    if (Number.isFinite(s) && s < minRaw) minRaw = s;
+    const cov = titleCoverage(r.title, terms);
+    if (cov > bestTitleCov) bestTitleCov = cov;
+  }
+  const denom = minRaw < 0 ? Math.abs(minRaw) : 1;
+  // Cap a shard whose best hit is body-only so a weak active body mention never outranks an archived title match
+  const shardCeiling = 0.25 + 0.75 * bestTitleCov;
+  const liveBoost = isArchived ? 1.0 : 1.12;
+  return rows.map(r => {
+    const raw = Number(r._score ?? 0);
+    const base = minRaw < 0 && Number.isFinite(raw) && raw < 0
+      ? (raw / denom) * shardCeiling
+      : -shardCeiling * (0.2 + 0.8 * titleCoverage(r.title, terms));
+    const parsed = typeof r.posted_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.posted_date)
+      ? Date.parse(r.posted_date + "T00:00:00Z")
+      : Number.NaN;
+    const ageDays = Number.isFinite(parsed) ? Math.max(0, (nowMs - parsed) / 86_400_000) : 2190;
+    const recencyBoost = 1 + 0.15 * Math.max(0, 1 - Math.min(ageDays, 2190) / 2190);
+    return {row: r, isArchived, adjScore: base * liveBoost * recencyBoost};
+  });
 }
 
 // ---------- tools ----------
@@ -455,18 +526,29 @@ function compareRows(a: Row, b: Row, sort: string): number {
 export async function searchOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
   unknownKeys(args, Object.keys(TOOLS[0].inputSchema.properties));
   const includeArchived = bool(args, "include_archived");
+  const includePastDeadlines = bool(args, "include_past_deadlines");
   const limit = int(args, "limit", 25, 1, 100);
   const offset = int(args, "offset", 0, 0, 10000);
-  const sort = str(args, "sort", 20) ?? "deadline";
   const q = buildQuery(args, now, {includeArchivedMode: includeArchived});
+  const explicitSort = str(args, "sort", 20);
+  const sort = explicitSort ?? (includeArchived ? (q.fts ? "relevance" : "newest") : "deadline");
+  const nowUtc = now.toISOString().slice(0, 19) + "Z";
+  const noRespSqlList = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
 
-  const orderFor = (ftsTable: string) => {
+  const orderFor = (ftsTable: string, archivedShard = false) => {
     if (sort === "relevance") {
       if (!q.fts) throw new ToolError("sort=relevance needs keywords.");
       return `bm25(${ftsTable}, 10.0, 1.0), o.posted_date DESC, o.notice_id`;
     }
     if (sort === "newest") return "o.posted_at DESC, o.notice_id";
-    if (sort === "deadline") return "o.response_deadline_utc IS NULL, o.response_deadline_utc, o.posted_at DESC, o.notice_id";
+    if (sort === "deadline") {
+      if (archivedShard) return "o.posted_at DESC, o.notice_id";
+      const dlCond = includePastDeadlines && !includeArchived
+        ? `o.response_deadline_utc IS NOT NULL`
+        : `o.response_deadline_utc IS NOT NULL AND o.response_deadline_utc >= '${nowUtc}'`;
+      const actionableSql = `(o.notice_type NOT IN (${noRespSqlList}) AND ${dlCond})`;
+      return `CASE WHEN ${actionableSql} THEN 0 ELSE 1 END ASC, CASE WHEN ${actionableSql} THEN o.response_deadline_utc END ASC, o.posted_at DESC, o.notice_id`;
+    }
     throw new ToolError("sort must be deadline, newest, or relevance.");
   };
 
@@ -509,10 +591,10 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     };
   }
 
-  // Cross-DB search across active DB + 3-year HISTORY_DB in parallel
+  // Cross-DB search across active DB + rolling 6-year archive shards in parallel
   const hq = buildQuery(args, now, {archivedTable: true, includeArchivedMode: true});
-  const activeOrder = orderFor("opportunities_fts");
-  const histOrder = orderFor("archived_opportunities_fts");
+  const activeOrder = orderFor("opportunities_fts", false);
+  const histOrder = orderFor("archived_opportunities_fts", true);
   const activeScore = q.fts ? ", bm25(opportunities_fts, 10.0, 1.0) AS _score" : "";
   const histScore = hq.fts ? ", bm25(archived_opportunities_fts, 10.0, 1.0) AS _score" : "";
   const activeWhere = whereSql(q);
@@ -545,10 +627,18 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const activeTotal = actSnap.results[0]?.[0]?.n ?? 0;
   const archivedTotal = histSnaps.reduce((sum, s) => sum + Number(s.results[0]?.[0]?.n ?? 0), 0);
   const total = activeTotal + archivedTotal;
-  const merged = [
-    ...(actSnap.results[1] ?? []).map(r => ({row: r, isArchived: false})),
-    ...histSnaps.flatMap(s => (s.results[1] ?? []).map(r => ({row: r, isArchived: true}))),
-  ].sort((a, b) => compareRows(a.row, b.row, sort));
+  const nowMs = now.getTime();
+  const terms = sort === "relevance" ? queryTerms(str(args, "keywords")) : [];
+  const merged = (sort === "relevance"
+    ? [
+        ...normalizeShardBm25(actSnap.results[1] ?? [], false, terms, nowMs),
+        ...histSnaps.flatMap(s => normalizeShardBm25(s.results[1] ?? [], true, terms, nowMs)),
+      ]
+    : [
+        ...(actSnap.results[1] ?? []).map(r => ({row: r, isArchived: false})),
+        ...histSnaps.flatMap(s => (s.results[1] ?? []).map(r => ({row: r, isArchived: true}))),
+      ]
+  ).sort((a, b) => compareEntries(a, b, sort, includePastDeadlines, nowUtc));
   const results = merged.slice(offset, offset + limit).map(x => summary(x.row, x.isArchived));
 
   const combinedOfficeCount = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
