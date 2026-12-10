@@ -329,7 +329,7 @@ async function serve(request: Request, env: Env): Promise<Response> {
     const stamp = request.method === "GET"
       ? await loadStamp("opportunities", db, new Date(), historyDbs[0]).catch(() => null)
       : null;
-    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE);
+    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS);
   }
   if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
   if (url.pathname !== "/mcp" && url.pathname !== "/health") {
