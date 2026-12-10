@@ -601,6 +601,53 @@ function recordExplorerMetric(
   } catch { /* never break responses on metrics */ }
 }
 
+/** Non-blocking single-notice lookup used if getOpportunity pauses on a nightly history load marker. */
+async function readNoticeDirect(db: Database, historyDbs: Database[], noticeId: string): Promise<Row> {
+  const id = noticeId.toLowerCase();
+  const actRes = await db.prepare("SELECT * FROM opportunities WHERE notice_id = ? LIMIT 1").bind(id).all<Row>();
+  let row = actRes.results?.[0];
+  let isArchived = false;
+  if (!row) {
+    for (const hdb of historyDbs) {
+      const hr = await hdb.prepare("SELECT * FROM archived_opportunities WHERE notice_id = ? LIMIT 1").bind(id).all<Row>();
+      if (hr.results?.[0]) { row = hr.results[0]; isArchived = true; break; }
+    }
+  }
+  if (!row) return {found: false};
+  const contact = (prefix: string) => {
+    const c = {title: row[`${prefix}_title`], name: row[`${prefix}_name`], email: row[`${prefix}_email`], phone: row[`${prefix}_phone`], fax: row[`${prefix}_fax`]};
+    return Object.values(c).some(v => v) ? c : undefined;
+  };
+  return {
+    found: true,
+    ...(isArchived ? {archived: true, archived_on: row.archived_on} : {}),
+    data_as_of: row.posted_date ?? null,
+    notice_id: row.notice_id,
+    title: row.title,
+    solicitation_number: row.solicitation_number,
+    notice_type: row.notice_type,
+    posted_at: row.posted_at,
+    response_deadline: row.response_deadline,
+    agency: {
+      department: row.department, sub_tier: row.sub_tier, office: row.office,
+      office_location: {city: row.office_city, state: row.office_state, zip: row.office_zip, country: row.office_country},
+    },
+    naics_code: row.naics_code,
+    psc_code: row.psc_code,
+    set_aside: row.set_aside_code ? {code: row.set_aside_code, name: row.set_aside} : null,
+    place_of_performance: (row.pop_city || row.pop_state || row.pop_country)
+      ? {city: row.pop_city, state: row.pop_state, country: row.pop_country}
+      : null,
+    award: (row.award_number || row.awardee || row.award_amount != null)
+      ? {number: row.award_number, date: row.award_date, amount: row.award_amount, awardee: row.awardee}
+      : null,
+    contacts: [contact("primary_contact"), contact("secondary_contact")].filter(Boolean),
+    description: row.description,
+    links: {sam_gov: `https://sam.gov/opp/${row.notice_id}/view`, additional_info: row.additional_info_link},
+    related_notices: [],
+  };
+}
+
 export async function handleExplorerApi(
   request: Request,
   url: URL,
@@ -665,9 +712,18 @@ export async function handleExplorerApi(
       if (!noticeId && !sol) throw new ToolError("Provide notice_id or solicitation_number.");
       if (noticeId && !NOTICE_ID_RE.test(noticeId)) throw new ToolError("notice_id must be a 32-character hex ID.");
       const lookupArgs = noticeId ? {notice_id: noticeId} : {solicitation_number: sol};
-      let res = await getOpportunity(db, lookupArgs, now, historyDbs[0]) as Row;
-      if (!res?.found && historyDbs[1]) {
-        res = await getOpportunity(db, lookupArgs, now, historyDbs[1]) as Row;
+      let res: Row;
+      try {
+        res = await getOpportunity(db, lookupArgs, now, historyDbs[0]) as Row;
+        if (!res?.found && historyDbs[1]) {
+          res = await getOpportunity(db, lookupArgs, now, historyDbs[1]) as Row;
+        }
+      } catch (e) {
+        if (noticeId && e instanceof ToolError && /refreshing/i.test(e.message)) {
+          res = await readNoticeDirect(db, historyDbs, noticeId);
+        } else {
+          throw e;
+        }
       }
       data = res;
     } else {
