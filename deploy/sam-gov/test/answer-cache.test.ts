@@ -166,10 +166,13 @@ test("opportunityScope, archiveYield, opportunityEdits, and usedParamKeys classi
   assert.equal(opportunityScope("get_opportunity", {notice_id: "a"}, {found: true, archived: true}, now), "archived");
   assert.equal(opportunityScope("get_opportunity", {notice_id: "a"}, {found: true, related_notices: [{archived: true}]}, now), "active_enriched");
   assert.equal(opportunityScope("get_opportunity", {notice_id: "a"}, {found: true, change_history: [{changed_on: "2026-12-09"}]}, now), "active_enriched");
+  assert.equal(opportunityScope("get_opportunity", {notice_id: "a"}, {found: true, revision_history: [{detected_date: "2026-12-09"}]}, now), "active_enriched");
   assert.equal(opportunityScope("search_entities", {}, {}, now), undefined);
   assert.equal(opportunityScope("get_data_status", {}, {}, now), undefined);
 
   assert.equal(opportunityEdits("get_opportunity", {found: true, change_history: [{changed_on: "2026-12-09"}]}), true);
+  assert.equal(opportunityEdits("get_opportunity", {found: true, revision_history: [{detected_date: "2026-12-09"}]}), true);
+  assert.equal(opportunityEdits("get_opportunity", {found: true, revision_history: []}), false);
   assert.equal(opportunityEdits("get_opportunity", {found: true, change_history: []}), false);
   assert.equal(opportunityEdits("search_opportunities", {change_history: [{}]}), false);
 
@@ -268,4 +271,53 @@ test("explorer card.svg renders live SVG, supports HEAD, and caches by loadStamp
   assert.equal(headRes.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
   assert.equal(headRes.headers.get("X-1102tools-Cache"), "hit");
   assert.equal(await headRes.text(), "");
+});
+
+test("deadline-filtered MCP and Explorer queries roll over at 5-minute UTC boundaries so expired deadlines are never served stale from cache", async (t) => {
+  t.mock.timers.enable({apis: ["Date"], now: new Date("2026-12-10T22:40:00Z")});
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  sqlite.prepare("INSERT INTO load_status VALUES ('file_date', ?), ('loaded_at', ?), ('active_notices', '2'), ('latest_versions', '2')").run(
+    JSON.stringify("2026-12-10"), JSON.stringify("2026-12-10T08:20:53Z")
+  );
+  // Notice 1 expires at 23:00:00Z; Notice 2 expires tomorrow
+  const ins = sqlite.prepare(`INSERT INTO opportunities (notice_id, row_hash, title, solicitation_number, department, sub_tier, office, posted_date, posted_at, notice_type, base_type, archive_date, set_aside_code, set_aside, response_deadline, response_deadline_utc, naics_code, psc_code, description, is_latest)
+    VALUES (?, ?, ?, 'SOL', 'DEPT OF DEFENSE', 'ARMY', 'OFC', '2026-12-08', '2026-12-08 10:00:00', 'Solicitation', 'Solicitation', '2027-01-15', 'SBA', 'Total Small Business', ?, ?, '541512', 'D399', 'Desc', 1)`);
+  ins.run("1".repeat(32), "h1", "Due at 23:00Z", "2026-12-10T18:00:00-05:00", "2026-12-10T23:00:00Z");
+  ins.run("2".repeat(32), "h2", "Due Tomorrow", "2026-12-11T18:00:00-05:00", "2026-12-11T23:00:00Z");
+
+  const db = {prepare: (sql: string) => ({bind: (...values: unknown[]) => ({all: async () => ({results: sqlite.prepare(sql).all(...values as any[]) as any[]})})})};
+  const cache = memoryCache();
+  const env = {
+    DB: db, ENTITY_DB: db, ANSWER_CACHE: cache, RELEASE_SHA: "r-h1",
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+
+  // At 22:40Z: both notices are open, cached, and hit within the same 5-minute window
+  const t1: any = {};
+  const r1: any = await handleMessage(call("search_opportunities", {limit: 25}), env, t1);
+  assert.equal(t1.cache, "miss");
+  assert.equal(r1.result.structuredContent.total_matches, 2);
+
+  const t1Hit: any = {};
+  await handleMessage(call("search_opportunities", {limit: 25}), env, t1Hit);
+  assert.equal(t1Hit.cache, "hit");
+
+  const ex1 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?open_only=true&sort=deadline&scope=active&limit=10"), env);
+  assert.equal(ex1.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal((await ex1.json() as any).total_matches, 2);
+
+  // Advance clock by 22 minutes to 23:02:00Z (after the 23:00:00Z deadline!)
+  t.mock.timers.tick(22 * 60_000);
+  const t2: any = {};
+  const r2: any = await handleMessage(call("search_opportunities", {limit: 25}), env, t2);
+  assert.equal(t2.cache, "miss", "5-minute bucket expired so stale 22:40Z answer is not served at 23:02Z");
+  assert.equal(r2.result.structuredContent.total_matches, 1);
+  assert.equal(r2.result.structuredContent.results[0].title, "Due Tomorrow");
+
+  const ex2 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?open_only=true&sort=deadline&scope=active&limit=10"), env);
+  assert.equal(ex2.headers.get("X-1102tools-Cache"), "miss");
+  const ex2Body: any = await ex2.json();
+  assert.equal(ex2Body.total_matches, 1);
+  assert.equal(ex2Body.opportunities[0].title, "Due Tomorrow");
 });

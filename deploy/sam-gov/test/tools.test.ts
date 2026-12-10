@@ -885,6 +885,7 @@ test("archive and live ranking prevents expired deadlines, old GSA award placeho
   );
   const bigHist = historyDatabase(bigArchiveRows);
   const activeWithServiceNow = database(true, [
+    ...NOTICES,
     notice(70, {
       title: "USCENTCOM ServiceNow License Justification",
       description: "Active ServiceNow enterprise license renewal.",
@@ -900,6 +901,7 @@ test("archive and live ranking prevents expired deadlines, old GSA award placeho
 
   // Meanwhile, a weak body-only active mention never outranks a genuine archived title match
   const activeBodyOnly = database(true, [
+    ...NOTICES,
     notice(71, {
       title: "General Administrative Support Services",
       description: "Contractor shall integrate with existing ServiceNow ticketing portal.",
@@ -910,4 +912,156 @@ test("archive and live ranking prevents expired deadlines, old GSA award placeho
   ]);
   const kwBodyVsTitle: any = await searchOpportunities(activeBodyOnly, {keywords: "ServiceNow", include_archived: true}, NOW, bigHist);
   assert.equal(ids(kwBodyVsTitle)[0], 600, "exact archived title match still beats weak body-only active mention");
+
+  // 4. Multi-shard phrase/multi-term relevance (M3): 2-term title match in older shard beats 1-title+1-body match in newer shard
+  const shard1 = historyDatabase([
+    ...Array.from({length: 15}, (_, idx) => archivedNotice(700 + idx, {title: `Routine medical supply ${idx}`, description: "Standard item."})),
+    archivedNotice(720, {
+      title: "C1AB--EHRM Training at Castle Point",
+      description: "Contractor shall keep training schedules current.",
+      posted_date: "2024-02-22",
+      posted_at: "2024-02-22 10:00:00",
+    }),
+  ]);
+  const shard2 = historyDatabase([
+    ...Array.from({length: 15}, (_, idx) => archivedNotice(800 + idx, {title: `Routine facility paving ${idx}`, description: "Standard paving."})),
+    archivedNotice(820, {
+      title: "Castle Keep Implementation and Sustainment",
+      description: "Full Castle Keep platform engineering.",
+      posted_date: "2022-06-15",
+      posted_at: "2022-06-15 10:00:00",
+    }),
+  ]);
+  const castleKeep: any = await searchOpportunities(db, {keywords: "castle keep", include_archived: true}, NOW, shard1, shard2);
+  assert.equal(ids(castleKeep)[0], 820, "exact Castle Keep title match in older shard beats Castle Point + body 'keep' in newer shard");
+
+  // 5. Cross-shard pagination determinism (H2 & H3): 0 duplicates and 0 skipped rows across pages for relevance & newest
+  const pageAct = database(true, Array.from({length: 18}, (_, i) =>
+    notice(1000 + i, {
+      title: i % 2 === 0 ? `Janitorial Services Building ${i}` : `Base Support Services ${i}`,
+      description: `Janitorial cleaning and custodial maintenance work package ${i}.`,
+      office_state: "VA",
+      posted_date: `2026-09-${String(10 + (i % 15)).padStart(2, "0")}`,
+      posted_at: `2026-09-${String(10 + (i % 15)).padStart(2, "0")} ${String(8 + (i % 10)).padStart(2, "0")}:00:00`,
+    })
+  ));
+  const pageHist1 = historyDatabase(Array.from({length: 25}, (_, i) =>
+    archivedNotice(2000 + i, {
+      title: i % 3 === 0 ? `VA Janitorial Custodial Contract ${i}` : `Facility Maintenance ${i}`,
+      description: `Annual janitorial services for Virginia field office ${i}.`,
+      office_state: "VA",
+      posted_date: `2025-06-${String(1 + (i % 20)).padStart(2, "0")}`,
+      posted_at: `2025-06-${String(1 + (i % 20)).padStart(2, "0")} ${String(9 + (i % 10)).padStart(2, "0")}:00:00`,
+    })
+  ));
+  const pageHist2 = historyDatabase(Array.from({length: 25}, (_, i) =>
+    archivedNotice(3000 + i, {
+      title: i % 2 === 0 ? `Janitorial Services Option Year ${i}` : `Custodial Support ${i}`,
+      description: `Janitorial services contract ${i}.`,
+      office_state: "VA",
+      posted_date: `2022-04-${String(1 + (i % 20)).padStart(2, "0")}`,
+      posted_at: `2022-04-${String(1 + (i % 20)).padStart(2, "0")} ${String(7 + (i % 10)).padStart(2, "0")}:00:00`,
+    })
+  ));
+  const full60: any = await searchOpportunities(pageAct, {keywords: "janitorial", office_state: "VA", include_archived: true, limit: 60, offset: 0}, NOW, pageHist1, pageHist2);
+  const paged60: number[] = [];
+  for (const off of [0, 15, 30, 45]) {
+    const p: any = await searchOpportunities(pageAct, {keywords: "janitorial", office_state: "VA", include_archived: true, limit: 15, offset: off}, NOW, pageHist1, pageHist2);
+    paged60.push(...ids(p));
+  }
+  assert.deepEqual(paged60, ids(full60), "MCP cross-shard relevance pagination has 0 duplicates and 0 missing IDs");
+});
+
+test("Explorer API validates bad filters with 400, excludes archived rows from open deadline block, and pages deterministically across shards", async () => {
+  const act = database(true, [
+    ...Array.from({length: 14}, (_, i) =>
+      notice(1100 + i, {
+        title: i % 2 === 0 ? `Janitorial Services ${i}` : `Facility Support ${i}`,
+        description: `Janitorial cleaning contract ${i}.`,
+        naics_code: "541512",
+        posted_date: "2026-09-15",
+        posted_at: `2026-09-15 ${String(8 + (i % 10)).padStart(2, "0")}:00:00`,
+        response_deadline: "2027-01-20T17:00:00-05:00",
+        response_deadline_utc: "2027-01-20T22:00:00Z",
+      })
+    ),
+  ]);
+  const hist1 = historyDatabase([
+    archivedNotice(2100, {
+      title: "Archived Notice With Future 2028 Deadline",
+      description: "Janitorial software maintenance.",
+      naics_code: "541512",
+      notice_type: "Solicitation",
+      posted_date: "2026-09-20",
+      posted_at: "2026-09-20 12:00:00",
+      response_deadline: "2028-05-01T17:00:00-04:00",
+      response_deadline_utc: "2028-05-01T21:00:00Z",
+    }),
+    ...Array.from({length: 18}, (_, i) =>
+      archivedNotice(2200 + i, {
+        title: i % 3 === 0 ? `Janitorial Archive ${i}` : `Custodial Archive ${i}`,
+        description: `Janitorial support ${i}.`,
+        naics_code: "541519",
+        posted_date: "2026-09-15",
+        posted_at: `2026-09-15 ${String(8 + (i % 10)).padStart(2, "0")}:00:00`,
+      })
+    ),
+  ]);
+  const hist2 = historyDatabase(
+    Array.from({length: 18}, (_, i) =>
+      archivedNotice(3200 + i, {
+        title: i % 2 === 0 ? `Janitorial Older Archive ${i}` : `Building Cleaning ${i}`,
+        description: `Janitorial custodial work ${i}.`,
+        naics_code: "541511",
+        posted_date: "2023-05-10",
+        posted_at: `2023-05-10 ${String(9 + (i % 9)).padStart(2, "0")}:00:00`,
+      })
+    )
+  );
+  const env = {
+    DB: act, ENTITY_DB: act, HISTORY_DB: hist1, HISTORY_DB_OLDER: hist2,
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+
+  // 1. M2 + L1 + L2: Invalid filters and pagination parameters return HTTP 400
+  const badQueries = [
+    "naics_codes=abc",
+    "office_state=Virginia",
+    "notice_types=Foo",
+    "scope=ARCHIVEDX",
+    "posted_from=2026-13-45",
+    "posted_from=2026-10-10&posted_to=2026-10-01",
+    "offset=1.5",
+    "limit=2.5",
+    "offset=5000",
+    "sort=bogus",
+  ];
+  for (const qs of badQueries) {
+    const res = await worker.fetch(new Request(`https://sam.1102tools.com/api/explorer/search?${qs}`), env);
+    assert.equal(res.status, 400, `expected 400 for ?${qs}, got ${res.status}`);
+    const body: any = await res.json();
+    assert.ok(typeof body.error === "string" && body.error.length > 0);
+  }
+
+  // 2. M1: sort=deadline never promotes archived notices with future response_deadline_utc ahead of active open notices
+  const dlRes = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?scope=both&sort=deadline&naics_codes=5415&limit=20"), env);
+  assert.equal(dlRes.status, 200);
+  const dlBody: any = await dlRes.json();
+  const first14 = dlBody.opportunities.slice(0, 14);
+  assert.ok(first14.every((o: any) => o.archived === false), "all 14 active open notices precede archived notice with 2028 deadline");
+  assert.equal(dlBody.opportunities[14].notice_id, id(2100));
+
+  // 3. H3: Explorer multi-shard pagination has 0 duplicates and 0 missing IDs on both sort=newest and sort=relevance
+  for (const qs of ["naics_codes=5415&sort=newest", "keywords=janitorial&sort=relevance"]) {
+    const fullRes = await worker.fetch(new Request(`https://sam.1102tools.com/api/explorer/search?${qs}&limit=40&offset=0`), env);
+    const fullIds = ((await fullRes.json()) as any).opportunities.map((o: any) => o.notice_id);
+    const p1 = await worker.fetch(new Request(`https://sam.1102tools.com/api/explorer/search?${qs}&limit=20&offset=0`), env);
+    const p2 = await worker.fetch(new Request(`https://sam.1102tools.com/api/explorer/search?${qs}&limit=20&offset=20`), env);
+    const pagedIds = [
+      ...((await p1.json()) as any).opportunities.map((o: any) => o.notice_id),
+      ...((await p2.json()) as any).opportunities.map((o: any) => o.notice_id),
+    ];
+    assert.deepEqual(pagedIds, fullIds, `Explorer paging exact match for ${qs}`);
+    assert.equal(new Set(pagedIds).size, pagedIds.length, `0 duplicates for ${qs}`);
+  }
 });
