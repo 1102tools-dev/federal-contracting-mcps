@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, RateCounter} from "./rate-counter.ts";
-import {callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withToolCallLog, withinLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser} from "./edge.ts";
+import {callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -689,4 +689,72 @@ test("logToolCall records X-1102tools-Scope, Archive-Yield, Edits, Params, and c
   assert.equal(recorded.length, 1);
   assert.equal(recorded[0].archive_yield, "archived_only");
   assert.ok(!lines[0].includes("2021-01-01"));
+});
+
+test("withEdgeCache caches successful JSON and SSE tool calls, rewrites id, and never caches errors", async () => {
+  const store = new Map<string, {body: string; control: string}>();
+  const cache = {
+    match: async (key: Request) => {
+      const entry = store.get(key.url);
+      return entry ? new Response(entry.body, {headers: {"Cache-Control": entry.control}}) : undefined;
+    },
+    put: async (key: Request, res: Response) => {
+      store.set(key.url, {body: await res.text(), control: res.headers.get("Cache-Control") ?? ""});
+    },
+  };
+  const enc = (obj: unknown) => new TextEncoder().encode(JSON.stringify(obj)).buffer as ArrayBuffer;
+  let originCalls = 0;
+
+  // 1. SSE response from FastMCP is cached and served as JSON with caller's id on hit.
+  const req1 = enc({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_award_detail", arguments: {b: 2, a: 1}}});
+  const sseBody = `event: message\ndata: ${JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "{\"award\":123}"}]}})}\n\n`;
+  const miss = await withEdgeCache(
+    req1,
+    {service: "usaspending", ttl: {get_award_detail: 43200}, release: "r1", cache},
+    async () => {
+      originCalls++;
+      return new Response(sseBody, {status: 200, headers: {"Content-Type": "text/event-stream", "X-1102tools-Backend": "origin"}});
+    },
+  );
+  assert.equal(miss.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(originCalls, 1);
+
+  // Same args in different key order, different JSON-RPC id -> cache hit!
+  const req2 = enc({jsonrpc: "2.0", id: 99, method: "tools/call", params: {name: "get_award_detail", arguments: {a: 1, b: 2}}});
+  const hit = await withEdgeCache(
+    req2,
+    {service: "usaspending", ttl: {get_award_detail: 43200}, release: "r1", cache},
+    async () => { originCalls++; throw new Error("should not call origin"); },
+  );
+  assert.equal(hit.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(hit.headers.get("X-1102tools-Backend"), "edge-cache");
+  assert.equal(originCalls, 1);
+  const hitJson = await hit.json() as any;
+  assert.equal(hitJson.id, 99);
+  assert.equal(hitJson.result.content[0].text, "{\"award\":123}");
+
+  // 2. isError responses are never cached.
+  const reqErr = enc({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_award_detail", arguments: {award_id: "bad"}}});
+  const errBody = JSON.stringify({jsonrpc: "2.0", id: 2, result: {content: [{type: "text", text: "HTTP 503"}], isError: true}});
+  await withEdgeCache(
+    reqErr,
+    {service: "usaspending", ttl: {get_award_detail: 43200}, release: "r1", cache},
+    async () => { originCalls++; return new Response(errBody, {status: 200, headers: {"Content-Type": "application/json"}}); },
+  );
+  await withEdgeCache(
+    reqErr,
+    {service: "usaspending", ttl: {get_award_detail: 43200}, release: "r1", cache},
+    async () => { originCalls++; return new Response(errBody, {status: 200, headers: {"Content-Type": "application/json"}}); },
+  );
+  assert.equal(originCalls, 3);
+
+  // 3. TTL 0 skips cache completely.
+  const reqSkip = enc({jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "get_access_status", arguments: {}}});
+  const skipped = await withEdgeCache(
+    reqSkip,
+    {service: "regulations-gov", ttl: {get_access_status: 0}, defaultTtl: 900, cache},
+    async () => { originCalls++; return new Response("{}", {status: 200}); },
+  );
+  assert.equal(skipped.headers.get("X-1102tools-Cache"), null);
+  assert.equal(originCalls, 4);
 });
