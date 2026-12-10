@@ -562,6 +562,45 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   };
 }
 
+const ALLOWED_FILTER_KEYS = new Set([
+  "keywords", "notice_types", "naics_codes", "psc_codes", "set_aside_codes",
+  "agency", "office_state", "place_of_performance_state", "posted_from", "posted_to",
+  "deadline_from", "deadline_to", "sort", "offset",
+]);
+const ALLOWED_PRESETS = new Set(["all", "open-rfps", "closed-rfi", "ja", "awards", "edits", "custom"]);
+
+export interface ExplorerMetrics {
+  writeDataPoint(event?: {blobs?: string[]; doubles?: number[]; indexes?: string[]}): void;
+}
+
+function recordExplorerMetric(
+  metrics: ExplorerMetrics | undefined,
+  endpoint: string,
+  sp: URLSearchParams,
+  cache: "hit" | "miss" | "",
+  status: number,
+  ms: number,
+): void {
+  if (!metrics) return;
+  const src = sp.get("src") === "card" ? "card" : "explorer";
+  const rawScope = (sp.get("scope") ?? "both").toLowerCase();
+  const scope = rawScope === "active" || rawScope === "archived" ? rawScope : "both";
+  const usedFilters: string[] = [];
+  for (const [k, v] of sp.entries()) {
+    if (ALLOWED_FILTER_KEYS.has(k) && v.trim() !== "") usedFilters.push(k);
+  }
+  const filtersCsv = [...new Set(usedFilters)].sort().join(",");
+  const rawPreset = (sp.get("preset") ?? "").toLowerCase();
+  const preset = ALLOWED_PRESETS.has(rawPreset) ? rawPreset : "";
+  try {
+    metrics.writeDataPoint({
+      indexes: ["explorer"],
+      blobs: [endpoint, src, scope, cache, filtersCsv, preset],
+      doubles: [ms, status],
+    });
+  } catch { /* never break responses on metrics */ }
+}
+
 export async function handleExplorerApi(
   request: Request,
   url: URL,
@@ -570,7 +609,9 @@ export async function handleExplorerApi(
   stamp: string | null,
   release: string,
   answerCache?: {match(key: Request): Promise<Response | undefined>; put(key: Request, response: Response): Promise<void>},
+  metrics?: ExplorerMetrics,
 ): Promise<Response> {
+  const started = Date.now();
   if (request.method === "OPTIONS") {
     return new Response(null, {status: 204, headers: explorerCorsHeaders(request)});
   }
@@ -583,8 +624,10 @@ export async function handleExplorerApi(
     return jsonResponse({error: "Not found."}, request, 404);
   }
 
-  // Edge cache keyed on normalized query string + release + loadStamp (with 60s fallback during refreshes)
-  const sortedParams = [...url.searchParams.entries()].sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  // Edge cache keyed on normalized query string (excluding telemetry-only src/preset) + release + loadStamp
+  const sortedParams = [...url.searchParams.entries()]
+    .filter(([k]) => k !== "src" && k !== "preset")
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
   const cache = answerCache ?? (globalThis as {caches?: {default?: {match(k: Request): Promise<Response | undefined>; put(k: Request, r: Response): Promise<void>}}}).caches?.default;
   const cacheStamp = stamp ?? `refresh-${Math.floor(Date.now() / 60_000)}`;
   const cacheTtl = stamp !== null ? 86400 : 60;
@@ -596,6 +639,7 @@ export async function handleExplorerApi(
     const hit = await cache.match(cacheKey).catch(() => undefined);
     if (hit) {
       const text = await hit.text();
+      recordExplorerMetric(metrics, endpoint, url.searchParams, "hit", 200, Date.now() - started);
       return new Response(text, {
         status: 200,
         headers: {
@@ -631,11 +675,13 @@ export async function handleExplorerApi(
     }
   } catch (err) {
     if (err instanceof ToolError) {
+      recordExplorerMetric(metrics, endpoint, url.searchParams, "", 400, Date.now() - started);
       return jsonResponse({error: err.message}, request, 400);
     }
     const msg = err instanceof Error ? err.message : String(err);
     const cat = /timed? ?out|timeout/i.test(msg) ? "d1_timeout" : /D1_/.test(msg) ? "d1" : (err instanceof Error ? err.name : "unknown");
     console.log(JSON.stringify({event: "explorer_failed", endpoint, error: cat}));
+    recordExplorerMetric(metrics, endpoint, url.searchParams, "", 503, Date.now() - started);
     return jsonResponse({error: "SAM.gov data is temporarily unavailable. Try again in a minute."}, request, 503);
   }
 
@@ -646,6 +692,7 @@ export async function handleExplorerApi(
     })).catch(() => {});
   }
 
+  recordExplorerMetric(metrics, endpoint, url.searchParams, "miss", 200, Date.now() - started);
   return new Response(body, {
     status: 200,
     headers: {
