@@ -747,6 +747,120 @@ async function readNoticeDirect(db: Database, historyDbs: Database[], noticeId: 
   };
 }
 
+const MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function escXml(s: string): string {
+  return s.replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;"}[c] ?? c));
+}
+
+function fmtCompact(n: number): string {
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(2).replace(/\.?0+$/, "") + "M";
+  if (n >= 1_000) return (n / 1_000).toFixed(1).replace(/\.0$/, "") + "K";
+  return n.toLocaleString("en-US");
+}
+
+function renderExplorerCardSvg(ov: Awaited<ReturnType<typeof handleOverview>>): string {
+  const liveLatest = Number(ov.totals?.active || ov.status?.active_latest_versions || 0);
+  const liveVersions = Number(ov.status?.active_notices || liveLatest);
+  const histLatest = Number(ov.totals?.archived || ov.status?.history?.archived_latest_versions || 0);
+  const histVersions = Number(ov.status?.history?.archived_notices || histLatest);
+  const tl = Array.isArray(ov.timeline) && ov.timeline.length > 0 ? ov.timeline : [];
+
+  const firstYear = tl[0]?.value?.slice(0, 4) ?? "2021";
+  const lastYm = tl[tl.length - 1]?.value ?? "2026-12";
+  const lastYear = lastYm.slice(0, 4);
+  const lastMonthIdx = Math.max(0, Math.min(11, (Number(lastYm.slice(5, 7)) || 12) - 1));
+  const lastMonthName = MONTH_SHORT[lastMonthIdx];
+
+  const cL = 28;
+  const cR = 532;
+  const cW = cR - cL;
+  const baseY = 250;
+  const maxH = 56;
+  const count = Math.max(1, tl.length);
+  const mx = Math.max(1, ...tl.map(m => (m.active || 0) + (m.archived || 0)));
+  const step = cW / count;
+  const bw = step * 0.72;
+
+  const bars: string[] = [
+    `<line x1="${cL}" y1="${baseY}" x2="${cR}" y2="${baseY}" stroke="#dbe4de" stroke-width="1"/>`,
+  ];
+  tl.forEach((m, i) => {
+    const x = cL + i * step + (step - bw) / 2;
+    const ar = m.archived || 0;
+    const ac = m.active || 0;
+    const arH = ar > 0 ? Math.max(1.2, (ar / mx) * maxH) : 0;
+    const acH = ac > 0 ? Math.max(1.4, (ac / mx) * maxH) : 0;
+    const arY = baseY - arH;
+    if (arH > 0) {
+      bars.push(`<rect x="${x.toFixed(2)}" y="${arY.toFixed(2)}" width="${bw.toFixed(2)}" height="${arH.toFixed(2)}" rx="1.1" fill="#c68b38"/>`);
+    }
+    if (acH > 0) {
+      bars.push(`<rect x="${x.toFixed(2)}" y="${(arY - acH).toFixed(2)}" width="${bw.toFixed(2)}" height="${acH.toFixed(2)}" rx="1.1" fill="#007a59"/>`);
+    }
+    if (m.value.endsWith("-01")) {
+      bars.push(`<text x="${x.toFixed(1)}" y="262" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.5" font-weight="600" fill="#526961">${escXml(m.value.slice(0, 4))}</text>`);
+    } else if (i === tl.length - 1) {
+      bars.push(`<text x="${cR - 1}" y="262" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.5" font-weight="600" fill="#007a59">${escXml(lastMonthName)}</text>`);
+    }
+  });
+
+  const pills: [number, number, string][] = [
+    [28, 126, "Open Solicitations"],
+    [160, 142, "Closed Sources Sought"],
+    [308, 114, "Sole-Source J&As"],
+    [428, 88, "Silent Edits"],
+  ];
+  const pillSvg = pills.map(([px, pw, label]) =>
+    `<rect x="${px}" y="271" width="${pw}" height="20" rx="10" fill="#f1f5f1" stroke="#dbe4de" stroke-width="1"/>` +
+    `<text x="${(px + pw / 2).toFixed(1)}" y="284.5" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.2" font-weight="500" fill="#2c4a3f">${escXml(label)}</text>`
+  ).join("");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="560" height="352" viewBox="0 0 560 352" role="img" aria-label="SAM.gov Explorer interactive dashboard: ${liveLatest.toLocaleString("en-US")} live notices and ${histLatest.toLocaleString("en-US")} archived notices across 6 years">
+  <defs>
+    <clipPath id="sLive"><rect x="28" y="114" width="246" height="52" rx="6"/></clipPath>
+    <clipPath id="sHist"><rect x="286" y="114" width="246" height="52" rx="6"/></clipPath>
+  </defs>
+  <rect x="0.75" y="0.75" width="558.5" height="350.5" rx="8" fill="#e8f4ec" stroke="#b7d7c4" stroke-width="1.5"/>
+  <rect x="16" y="14" width="160" height="21" rx="4" fill="#007a59"/>
+  <text x="96" y="28" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6" font-weight="600" letter-spacing="0.8" fill="#ffffff">INTERACTIVE DASHBOARD</text>
+  <text x="544" y="28" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8" font-weight="600" letter-spacing="0.8" fill="#007a59">BOOKMARK · NO LOGIN</text>
+
+  <text x="16" y="55" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="18.5" font-weight="700" letter-spacing="-0.35" fill="#172f2a">SAM.gov Explorer</text>
+  <text x="544" y="54" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" font-weight="500" fill="#456358">Updated nightly ~1:15 AM ET</text>
+
+  <text x="16" y="74" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.4" fill="#425850">Search live SAM.gov notices alongside 6 years of archived solicitations, closed</text>
+  <text x="16" y="91" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.4" fill="#425850">Sources Sought, sole-source J&amp;As, and daily silent edits in your browser.</text>
+
+  <rect x="16" y="103" width="528" height="198" rx="8" fill="#fcfdfb" stroke="#c3dccb" stroke-width="1"/>
+
+  <rect x="28" y="114" width="246" height="52" rx="6" fill="#ffffff" stroke="#dbe4de" stroke-width="1"/>
+  <rect x="28" y="114" width="246" height="3" fill="#007a59" clip-path="url(#sLive)"/>
+  <text x="39" y="130" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8" font-weight="600" letter-spacing="0.55" fill="#007a59">PRESENT · LIVE ON SAM.GOV</text>
+  <text x="39" y="155" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="700" letter-spacing="-0.4" fill="#172f2a">${liveLatest.toLocaleString("en-US")}</text>
+  <text x="263" y="154" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" fill="#526961">${escXml(fmtCompact(liveVersions))} versions</text>
+
+  <rect x="286" y="114" width="246" height="52" rx="6" fill="#ffffff" stroke="#dbe4de" stroke-width="1"/>
+  <rect x="286" y="114" width="246" height="3" fill="#c68b38" clip-path="url(#sHist)"/>
+  <text x="297" y="130" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8" font-weight="600" letter-spacing="0.55" fill="#94601b">HISTORICAL · 6-YEAR ARCHIVE</text>
+  <text x="297" y="155" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" font-weight="700" letter-spacing="-0.4" fill="#172f2a">${histLatest.toLocaleString("en-US")}</text>
+  <text x="521" y="154" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" fill="#526961">${escXml(fmtCompact(histVersions))} versions</text>
+
+  <text x="28" y="183" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#28443b">${tl.length || 72}-Month Posting Volume (${escXml(firstYear)}–${escXml(lastYear)})</text>
+  <rect x="430" y="174.5" width="8.5" height="8.5" rx="2" fill="#007a59"/>
+  <text x="442" y="182.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.3" fill="#526961">Live</text>
+  <rect x="473" y="174.5" width="8.5" height="8.5" rx="2" fill="#c68b38"/>
+  <text x="485" y="182.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.3" fill="#526961">Archived</text>
+
+  ${bars.join("\n  ")}
+  ${pillSvg}
+
+  <rect x="16" y="312" width="186" height="27" rx="6" fill="#007a59"/>
+  <text x="109" y="329.5" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.4" font-weight="600" fill="#ffffff">Open SAM.gov Explorer →</text>
+  <text x="544" y="329.5" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600" fill="#0c5e47">1102tools.com/sam-explorer ↗</text>
+</svg>`;
+}
+
 export async function handleExplorerApi(
   request: Request,
   url: URL,
@@ -761,14 +875,23 @@ export async function handleExplorerApi(
   if (request.method === "OPTIONS") {
     return new Response(null, {status: 204, headers: explorerCorsHeaders(request)});
   }
-  if (request.method !== "GET") {
+  const endpoint = url.pathname.replace(/^\/api\/explorer\/?/, "");
+  const isCardSvg = endpoint === "card.svg";
+  if (request.method !== "GET" && !(isCardSvg && request.method === "HEAD")) {
     return jsonResponse({error: "Method not allowed."}, request, 405);
   }
 
-  const endpoint = url.pathname.replace(/^\/api\/explorer\/?/, "");
-  if (!["overview", "search", "notice", "changes"].includes(endpoint)) {
+  if (!["overview", "search", "notice", "changes", "card.svg"].includes(endpoint)) {
     return jsonResponse({error: "Not found."}, request, 404);
   }
+
+  const svgHeaders: Record<string, string> = {
+    "Content-Type": "image/svg+xml; charset=utf-8",
+    "Cache-Control": "public, max-age=1800, s-maxage=3600",
+    "Cross-Origin-Resource-Policy": "cross-origin",
+    "Access-Control-Allow-Origin": "*",
+    "X-Content-Type-Options": "nosniff",
+  };
 
   // Edge cache keyed on normalized query string (excluding telemetry-only src/preset) + release + loadStamp
   const sortedParams = [...url.searchParams.entries()]
@@ -786,6 +909,12 @@ export async function handleExplorerApi(
     if (hit) {
       const text = await hit.text();
       recordExplorerMetric(metrics, endpoint, url.searchParams, "hit", 200, Date.now() - started);
+      if (isCardSvg) {
+        return new Response(request.method === "HEAD" ? null : text, {
+          status: 200,
+          headers: {...svgHeaders, "X-1102tools-Cache": "hit"},
+        });
+      }
       return new Response(text, {
         status: 200,
         headers: {
@@ -802,6 +931,9 @@ export async function handleExplorerApi(
   const runEndpoint = async (): Promise<unknown> => {
     if (endpoint === "overview") {
       return handleOverview(db, historyDbs, url.searchParams, now);
+    }
+    if (endpoint === "card.svg") {
+      return handleOverview(db, historyDbs, new URLSearchParams("scope=both"), now);
     }
     if (endpoint === "search") {
       return handleSearch(db, historyDbs, url.searchParams, now);
@@ -844,14 +976,25 @@ export async function handleExplorerApi(
     return jsonResponse({error: "SAM.gov data is temporarily unavailable. Try again in a minute."}, request, 503);
   }
 
-  const body = JSON.stringify(data);
+  const body = isCardSvg
+    ? renderExplorerCardSvg(data as Awaited<ReturnType<typeof handleOverview>>)
+    : JSON.stringify(data);
   if (cache && cacheKey) {
     await cache.put(cacheKey, new Response(body, {
-      headers: {"Content-Type": "application/json; charset=utf-8", "Cache-Control": `public, max-age=${cacheTtl}`},
+      headers: {
+        "Content-Type": isCardSvg ? "image/svg+xml; charset=utf-8" : "application/json; charset=utf-8",
+        "Cache-Control": `public, max-age=${cacheTtl}`,
+      },
     })).catch(() => {});
   }
 
   recordExplorerMetric(metrics, endpoint, url.searchParams, "miss", 200, Date.now() - started);
+  if (isCardSvg) {
+    return new Response(request.method === "HEAD" ? null : body, {
+      status: 200,
+      headers: {...svgHeaders, "X-1102tools-Cache": "miss"},
+    });
+  }
   return new Response(body, {
     status: 200,
     headers: {

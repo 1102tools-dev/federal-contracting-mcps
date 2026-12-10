@@ -335,7 +335,7 @@ async function serve(request: Request, env: Env): Promise<Response> {
     if (request.method !== "OPTIONS" && !await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
     const db = readSession(env.DB);
     const historyDbs = [env.HISTORY_DB, env.HISTORY_DB_OLDER].filter((d): d is ReplicatedDatabase => Boolean(d)).map(readSession);
-    const stamp = request.method === "GET"
+    const stamp = (request.method === "GET" || request.method === "HEAD")
       ? await loadStamp("opportunities", db, new Date(), historyDbs[0], historyDbs[1]).catch(() => null)
       : null;
     return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS);

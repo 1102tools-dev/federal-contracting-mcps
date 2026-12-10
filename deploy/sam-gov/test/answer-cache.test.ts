@@ -240,3 +240,32 @@ test("active-only search skips HISTORY_DB in loadStamp and emits telemetry heade
   assert.equal(trace.scope, "active");
   assert.deepEqual(trace.params, ["naics_codes"]);
 });
+
+test("explorer card.svg renders live SVG, supports HEAD, and caches by loadStamp", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  sqlite.prepare("INSERT INTO load_status VALUES ('file_date', ?), ('loaded_at', ?), ('active_notices', '2'), ('latest_versions', '1')").run(
+    JSON.stringify("2026-12-10"), JSON.stringify("2026-12-10T08:20:53Z")
+  );
+  const db = {prepare: (sql: string) => ({bind: (...values: unknown[]) => ({all: async () => ({results: sqlite.prepare(sql).all(...values as any[]) as any[]})})})};
+  const cache = memoryCache();
+  const env = {
+    DB: db, ENTITY_DB: db, ANSWER_CACHE: cache, RELEASE_SHA: "r-svg",
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+
+  const getRes = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/card.svg"), env);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
+  assert.equal(getRes.headers.get("X-1102tools-Cache"), "miss");
+  const svg = await getRes.text();
+  assert.ok(svg.startsWith("<svg "));
+  assert.ok(svg.includes("SAM.gov Explorer"));
+  assert.ok(svg.includes("BOOKMARK · NO LOGIN"));
+
+  const headRes = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/card.svg", {method: "HEAD"}), env);
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
+  assert.equal(headRes.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(await headRes.text(), "");
+});
