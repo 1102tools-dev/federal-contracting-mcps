@@ -1,7 +1,7 @@
 [
   {
     "name": "search_opportunities",
-    "description": "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed (except award notices, justifications, and notices with no deadline). Set include_past_deadlines to true to include other active past-deadline notices, or set include_archived to true to search across both active notices and archived notices from the rolling 3-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
+    "description": "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed (except award notices, justifications, and notices with no deadline). Set include_past_deadlines to true to include other active past-deadline notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -128,7 +128,7 @@
         "include_archived": {
           "type": "boolean",
           "default": false,
-          "description": "Include archived notices from the rolling 3-year history window in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."
+          "description": "Include archived notices from the rolling 6-year history window in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."
         },
         "sort": {
           "type": "string",
@@ -164,7 +164,7 @@
   },
   {
     "name": "get_opportunity",
-    "description": "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 3-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). Attachments are not retrieved; open the sam.gov link for them.",
+    "description": "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). Attachments are not retrieved; open the sam.gov link for them.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -190,7 +190,7 @@
   },
   {
     "name": "summarize_opportunities",
-    "description": "Count SAM.gov notices grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, place-of-performance state, contracting office state, or posted month. Accepts the same filters as search_opportunities, e.g. counts of open solicitations under one NAICS by set-aside, or set include_archived to true to count across both active notices and the rolling 3-year archive (e.g. which agencies posted the most sources sought notices or sole-source justifications over the past year or 3 fiscal years).",
+    "description": "Count SAM.gov notices grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, place-of-performance state, contracting office state, or posted month. Accepts the same filters as search_opportunities, e.g. counts of open solicitations under one NAICS by set-aside, or set include_archived to true to count across both active notices and the rolling 6-year archive (e.g. which agencies posted the most sources sought notices or sole-source justifications over the past year or 6 fiscal years).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -333,7 +333,7 @@
         "include_archived": {
           "type": "boolean",
           "default": false,
-          "description": "Include archived notices from the rolling 3-year history window in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."
+          "description": "Include archived notices from the rolling 6-year history window in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."
         },
         "top": {
           "type": "integer",
@@ -357,7 +357,7 @@
   },
   {
     "name": "get_data_status",
-    "description": "Report source file names and dates, load times, row counts, 3-year history coverage, and limitations for public opportunities, entity registrations and exclusions. Includes opportunity counts by type, archived history coverage, and last-load changes. Use it to judge how current results are.",
+    "description": "Report source file names and dates, load times, row counts, 6-year history coverage, and limitations for public opportunities, entity registrations and exclusions. Includes opportunity counts by type, archived history coverage, and last-load changes. Use it to judge how current results are.",
     "inputSchema": {
       "type": "object",
       "properties": {},

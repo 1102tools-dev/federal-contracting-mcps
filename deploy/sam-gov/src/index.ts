@@ -47,13 +47,17 @@ type AnswerCache = {match(key: Request): Promise<Response | undefined>; put(key:
 // unreadable) means no caching for this call. The opportunities loader marks a
 // load in progress with loading_started_at; while that marker is fresh, answers
 // could mix old and new rows, so none are cached.
-export async function loadStamp(kind: "opportunities" | "public", db: Database, now = new Date(), historyDb?: Database): Promise<string | null> {
+export async function loadStamp(kind: "opportunities" | "public", db: Database, now = new Date(), historyDb?: Database, historyDbOlder?: Database): Promise<string | null> {
   if (kind === "opportunities") {
-    const [actRes, histRes] = await Promise.all([
+    const [actRes, histRes, olderRes] = await Promise.all([
       db.prepare(`SELECT (SELECT value FROM load_status WHERE key = 'loaded_at') AS loaded_at,
         (SELECT value FROM load_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>(),
       historyDb
         ? historyDb.prepare(`SELECT (SELECT value FROM history_status WHERE key = 'loaded_at') AS loaded_at,
+            (SELECT value FROM history_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>().catch(() => ({results: []}))
+        : Promise.resolve({results: [] as {loaded_at: string | null; loading_started_at: string | null}[]}),
+      historyDbOlder
+        ? historyDbOlder.prepare(`SELECT (SELECT value FROM history_status WHERE key = 'loaded_at') AS loaded_at,
             (SELECT value FROM history_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>().catch(() => ({results: []}))
         : Promise.resolve({results: [] as {loaded_at: string | null; loading_started_at: string | null}[]}),
     ]);
@@ -61,6 +65,9 @@ export async function loadStamp(kind: "opportunities" | "public", db: Database, 
     if (!row?.loaded_at || loadingMarkerFresh(row.loading_started_at, now)) return null;
     const hrow = histRes.results[0];
     if (hrow && loadingMarkerFresh(hrow.loading_started_at, now)) return null;
+    const orow = olderRes.results[0];
+    if (orow && loadingMarkerFresh(orow.loading_started_at, now)) return null;
+    if (orow?.loaded_at) return JSON.stringify([row.loaded_at, hrow?.loaded_at ?? null, orow.loaded_at]);
     return hrow?.loaded_at ? JSON.stringify([row.loaded_at, hrow.loaded_at]) : row.loaded_at;
   }
   const {results} = await db.prepare(`SELECT s.kind, s.sha256, s.loaded_at,
@@ -274,12 +281,15 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
       if (usedParams.length) trace.params = usedParams;
       const db = readSession(env.DB), entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
       const historyDb = env.HISTORY_DB && readSession(env.HISTORY_DB);
+      const historyDbOlder = env.HISTORY_DB_OLDER && readSession(env.HISTORY_DB_OLDER);
       const toolDb = name === "search_entities" || name === "search_exclusions" ? entityDb : db;
       const ttl = CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
       const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || argRecord.include_archived === true);
-      const stamp = cache && keyed ? await loadStamp(keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined).catch(() => null) : "";
+      const stamp = cache && keyed
+        ? await loadStamp(keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined).catch(() => null)
+        : "";
       const key = cache && stamp !== null ? await answerKey(name, args, env.RELEASE_SHA ?? SERVER_VERSION, stamp) : undefined;
       if (cache && key) {
         const hit = await cache.match(key).catch(() => undefined);
@@ -293,7 +303,6 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
       }
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
-      const historyDbOlder = env.HISTORY_DB_OLDER && readSession(env.HISTORY_DB_OLDER);
       const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb, historyDbOlder);
       let data: unknown;
       try {
@@ -327,7 +336,7 @@ async function serve(request: Request, env: Env): Promise<Response> {
     const db = readSession(env.DB);
     const historyDbs = [env.HISTORY_DB, env.HISTORY_DB_OLDER].filter((d): d is ReplicatedDatabase => Boolean(d)).map(readSession);
     const stamp = request.method === "GET"
-      ? await loadStamp("opportunities", db, new Date(), historyDbs[0]).catch(() => null)
+      ? await loadStamp("opportunities", db, new Date(), historyDbs[0], historyDbs[1]).catch(() => null)
       : null;
     return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS);
   }

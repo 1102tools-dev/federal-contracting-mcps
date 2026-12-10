@@ -64,13 +64,13 @@ const FILTERS = {
   deadline_to: dateField("Latest response deadline date, YYYY-MM-DD."),
   include_past_deadlines: {type: "boolean", default: false, description: "Include notices whose response deadline has already passed. SAM.gov keeps notices active for a while after the deadline; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are notices with no deadline."},
   include_earlier_versions: {type: "boolean", default: false, description: "Include earlier versions of amended notices. SAM.gov's file lists every version of a notice as its own row; by default only the latest version of each is included."},
-  include_archived: {type: "boolean", default: false, description: "Include archived notices from the rolling 3-year history window in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."},
+  include_archived: {type: "boolean", default: false, description: "Include archived notices from the rolling 6-year history window in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."},
 };
 
 export const TOOLS = [
   {
     name: "search_opportunities",
-    description: "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed (except award notices, justifications, and notices with no deadline). Set include_past_deadlines to true to include other active past-deadline notices, or set include_archived to true to search across both active notices and archived notices from the rolling 3-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
+    description: "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed (except award notices, justifications, and notices with no deadline). Set include_past_deadlines to true to include other active past-deadline notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
     inputSchema: {
       type: "object",
       properties: {
@@ -85,7 +85,7 @@ export const TOOLS = [
   },
   {
     name: "get_opportunity",
-    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 3-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). Attachments are not retrieved; open the sam.gov link for them.",
+    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). Attachments are not retrieved; open the sam.gov link for them.",
     inputSchema: {
       type: "object",
       properties: {
@@ -98,7 +98,7 @@ export const TOOLS = [
   },
   {
     name: "summarize_opportunities",
-    description: "Count SAM.gov notices grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, place-of-performance state, contracting office state, or posted month. Accepts the same filters as search_opportunities, e.g. counts of open solicitations under one NAICS by set-aside, or set include_archived to true to count across both active notices and the rolling 3-year archive (e.g. which agencies posted the most sources sought notices or sole-source justifications over the past year or 3 fiscal years).",
+    description: "Count SAM.gov notices grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, place-of-performance state, contracting office state, or posted month. Accepts the same filters as search_opportunities, e.g. counts of open solicitations under one NAICS by set-aside, or set include_archived to true to count across both active notices and the rolling 6-year archive (e.g. which agencies posted the most sources sought notices or sole-source justifications over the past year or 6 fiscal years).",
     inputSchema: {
       type: "object",
       properties: {
@@ -113,7 +113,7 @@ export const TOOLS = [
   },
   {
     name: "get_data_status",
-    description: "Report source file names and dates, load times, row counts, 3-year history coverage, and limitations for public opportunities, entity registrations and exclusions. Includes opportunity counts by type, archived history coverage, and last-load changes. Use it to judge how current results are.",
+    description: "Report source file names and dates, load times, row counts, 6-year history coverage, and limitations for public opportunities, entity registrations and exclusions. Includes opportunity counts by type, archived history coverage, and last-load changes. Use it to judge how current results are.",
     inputSchema: {type: "object", properties: {}, additionalProperties: false},
     annotations: {title: "Get Data Status", ...READ_ONLY},
   },
@@ -466,7 +466,8 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     if (total === 0) {
       const past = bool(args, "include_past_deadlines") ? "" : " include_past_deadlines,";
       const arch = historyDb ? " include_archived," : "";
-      notes.push(`No active notices matched. Try fewer filters, a NAICS prefix,${past}${arch} or a wider date range.${historyDb ? " Set include_archived to true to search the 3-year archive." : " Archived notices are not searchable here."}`);
+      const archWindow = historyDbOlder ? "6-year" : "3-year";
+      notes.push(`No active notices matched. Try fewer filters, a NAICS prefix,${past}${arch} or a wider date range.${historyDb ? ` Set include_archived to true to search the ${archWindow} archive.` : " Archived notices are not searchable here."}`);
     }
     return {
       total_matches: total,
@@ -537,7 +538,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   if (typeNote) notes.push(typeNote);
   if (hint) notes.push(hint);
   if (total === 0) {
-    notes.push("No active or archived notices matched within the 3-year history window. Try fewer filters, a NAICS prefix, or a wider date range.");
+    notes.push(`No active or archived notices matched within the ${windowLabel} history window. Try fewer filters, a NAICS prefix, or a wider date range.`);
   }
   return {
     total_matches: total,
@@ -591,7 +592,7 @@ function formatChangeRow(c: Row) {
   };
 }
 
-export async function getOpportunity(db: Database, args: Args, now = new Date(), historyDb?: Database) {
+export async function getOpportunity(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
   unknownKeys(args, ["notice_id", "solicitation_number"]);
   const id = str(args, "notice_id", 32);
   const sol = str(args, "solicitation_number", 100);
@@ -671,27 +672,47 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
     };
   }
 
-  // Parallel lookup across active DB and 3-year HISTORY_DB
+  // Parallel lookup across active DB, Years 1-3 HISTORY_DB, and optional Years 4-6 HISTORY_DB_OLDER
   const changeStmt = id !== undefined
     ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(id.toLowerCase())
     : historyDb.prepare("SELECT * FROM opportunity_changes WHERE solicitation_number = ? COLLATE NOCASE ORDER BY detected_date DESC, id DESC LIMIT 50").bind(sol);
 
-  const [activeRes, histBatch] = await Promise.all([
+  const [activeRes, histBatch, olderRes] = await Promise.all([
     db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>(),
     historyDb.batch
       ? historyDb.batch([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams), changeStmt])
       : Promise.all([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>(), changeStmt.all<Row>()]),
+    historyDbOlder
+      ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>()
+      : Promise.resolve(null),
   ]);
 
   const actRow = activeRes.results[0];
   const histRow = histBatch[0].results[0];
+  const olderRow = olderRes?.results?.[0];
   let changeRows = histBatch[1].results as Row[];
-  if (loadingMarkerFresh(actRow?.loading_json, now) || loadingMarkerFresh(histRow?.loading_json, now)) throw new ToolError(REFRESHING);
+  if (loadingMarkerFresh(actRow?.loading_json, now) || loadingMarkerFresh(histRow?.loading_json, now) || loadingMarkerFresh(olderRow?.loading_json, now)) {
+    throw new ToolError(REFRESHING);
+  }
 
-  const asOf = actRow?.file_date_json ? JSON.parse(actRow.file_date_json) : (histRow?.file_date_json ? JSON.parse(histRow.file_date_json) : null);
+  const asOf = actRow?.file_date_json
+    ? JSON.parse(actRow.file_date_json)
+    : (histRow?.file_date_json ? JSON.parse(histRow.file_date_json) : (olderRow?.file_date_json ? JSON.parse(olderRow.file_date_json) : null));
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
-  const isArchived = !actRow?.notice_id && !!histRow?.notice_id;
-  const row = actRow?.notice_id ? actRow : histRow;
+
+  // Pick best archived candidate across history shards (prefer latest_version, solicitation over award/J&A, then newest posted_at)
+  const archCandidates = [histRow, olderRow].filter((r): r is Row => Boolean(r?.notice_id));
+  archCandidates.sort((a, b) => {
+    if ((b.is_latest ?? 0) !== (a.is_latest ?? 0)) return (b.is_latest ?? 0) - (a.is_latest ?? 0);
+    const aNoResp = NO_RESPONSE_TYPES.includes(a.notice_type) ? 1 : 0;
+    const bNoResp = NO_RESPONSE_TYPES.includes(b.notice_type) ? 1 : 0;
+    if (aNoResp !== bNoResp) return aNoResp - bNoResp;
+    return String(b.posted_at ?? "").localeCompare(String(a.posted_at ?? ""));
+  });
+  const bestArchRow = archCandidates[0];
+  const isArchived = !actRow?.notice_id && !!bestArchRow?.notice_id;
+  const row = actRow?.notice_id ? actRow : bestArchRow;
+  const windowYears = historyDbOlder ? 6 : 3;
 
   if (!row?.notice_id) {
     return {
@@ -699,44 +720,63 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
       data_as_of: asOf,
       ...freshness,
       notes: freshnessNotes,
-      message: "No active or archived notice within the 3-year history window matches. It may be older than 3 years, removed, or newer than the latest daily file. Check sam.gov directly.",
+      message: `No active or archived notice within the ${windowYears}-year history window matches. It may be older than ${windowYears} years, removed, or newer than the latest daily file. Check sam.gov directly.`,
       ...(id ? {link: publicLink(id.toLowerCase())} : {}),
     };
   }
 
-  // Collect cross-DB siblings sharing the same solicitation number
+  // Collect cross-DB siblings sharing the same solicitation number across active + all archive shards
   let activeSiblings: Row[] = actRow?.notice_id ? JSON.parse(actRow.related_json) : [];
   let activeSibTotal: number = actRow?.notice_id ? actRow.related_total : 0;
-  let archivedSiblings: Row[] = histRow?.notice_id ? JSON.parse(histRow.related_json) : [];
-  let archivedSibTotal: number = histRow?.notice_id ? histRow.related_total : 0;
-  // When searched by solicitation_number and both DBs matched a primary row, include histRow itself among archived siblings of actRow
-  if (!isArchived && histRow?.notice_id && histRow.notice_id !== row.notice_id) {
-    archivedSiblings = [histRow, ...archivedSiblings.filter(r => r.notice_id !== row.notice_id)];
-    archivedSibTotal += 1;
-  }
 
-  // When searched by notice_id, fetch cross-DB siblings from the other DB if solicitation_number is present
-  if (id !== undefined && row.solicitation_number) {
-    if (!isArchived && !histRow?.notice_id) {
-      const {results: extra} = await historyDb.prepare(
+  const collectArchShard = async (shardDb: Database | undefined, shardHit: Row | undefined): Promise<{rows: Row[]; total: number}> => {
+    if (!shardDb) return {rows: [], total: 0};
+    if (shardHit?.notice_id) {
+      let rows = JSON.parse(shardHit.related_json) as Row[];
+      let total = Number(shardHit.related_total ?? 0);
+      if (shardHit.notice_id !== row.notice_id) {
+        rows = [shardHit, ...rows.filter(r => r.notice_id !== row.notice_id)];
+        total += 1;
+      }
+      return {rows, total};
+    }
+    if (id !== undefined && row.solicitation_number) {
+      const {results: extra} = await shardDb.prepare(
         `SELECT notice_id, notice_type, title, posted_date, posted_at, response_deadline, award_number, awardee, award_amount, is_latest, archived_on,
            COUNT(*) OVER () AS _tot
          FROM archived_opportunities WHERE solicitation_number = ? COLLATE NOCASE AND notice_id != ?
          ORDER BY is_latest DESC, posted_at DESC LIMIT 20`
       ).bind(row.solicitation_number, row.notice_id).all<Row>();
-      archivedSiblings = extra;
-      archivedSibTotal = extra[0]?._tot ?? 0;
-    } else if (isArchived && !actRow?.notice_id) {
-      const {results: extra} = await db.prepare(
-        `SELECT notice_id, notice_type, title, posted_date, posted_at, response_deadline, award_number, awardee, award_amount, is_latest,
-           COUNT(*) OVER () AS _tot
-         FROM opportunities WHERE solicitation_number = ? COLLATE NOCASE AND notice_id != ?
-         ORDER BY is_latest DESC, posted_at DESC LIMIT 20`
-      ).bind(row.solicitation_number, row.notice_id).all<Row>();
-      activeSiblings = extra;
-      activeSibTotal = extra[0]?._tot ?? 0;
+      return {rows: extra, total: Number(extra[0]?._tot ?? 0)};
+    }
+    return {rows: [], total: 0};
+  };
+
+  const [activeExtra, histSib, olderSib] = await Promise.all([
+    (id !== undefined && row.solicitation_number && isArchived && !actRow?.notice_id)
+      ? db.prepare(
+          `SELECT notice_id, notice_type, title, posted_date, posted_at, response_deadline, award_number, awardee, award_amount, is_latest,
+             COUNT(*) OVER () AS _tot
+           FROM opportunities WHERE solicitation_number = ? COLLATE NOCASE AND notice_id != ?
+           ORDER BY is_latest DESC, posted_at DESC LIMIT 20`
+        ).bind(row.solicitation_number, row.notice_id).all<Row>()
+      : Promise.resolve(null),
+    collectArchShard(historyDb, histRow),
+    collectArchShard(historyDbOlder, olderRow),
+  ]);
+  if (activeExtra) {
+    activeSiblings = activeExtra.results;
+    activeSibTotal = Number(activeExtra.results[0]?._tot ?? 0);
+  }
+  const seenArchIds = new Set<string>();
+  const archivedSiblings: Row[] = [];
+  for (const r of [...histSib.rows, ...olderSib.rows]) {
+    if (r.notice_id && r.notice_id !== row.notice_id && !seenArchIds.has(r.notice_id)) {
+      seenArchIds.add(r.notice_id);
+      archivedSiblings.push(r);
     }
   }
+  const archivedSibTotal = histSib.total + olderSib.total;
 
   // Filter changeRows to the resolved primary notice_id when looked up by solicitation_number
   if (sol !== undefined) {
@@ -830,7 +870,8 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     const typeNote = noResponseNote(noResponseRows?.[0]?.n ?? 0, total);
     const rows = byMonth ? [...groups].reverse() : groups;
     const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
-    const monthNote = byMonth ? `Months are in order. Each month counts only notices still active today; SAM.gov archives notices over time, so earlier months look smaller and the counts are not a posting trend.${historyDb ? " Set include_archived to true for full monthly counts across the 3-year history window." : ""}` : undefined;
+    const archWindow = historyDbOlder ? "6-year" : "3-year";
+    const monthNote = byMonth ? `Months are in order. Each month counts only notices still active today; SAM.gov archives notices over time, so earlier months look smaller and the counts are not a posting trend.${historyDb ? ` Set include_archived to true for full monthly counts across the ${archWindow} history window.` : ""}` : undefined;
     const archUnavailable = includeArchived && !historyDb ? "Archived notice history is not configured on this instance; counting active notices only." : undefined;
     return {
       group_by: groupBy,
@@ -976,11 +1017,7 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
 
 export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database) => Promise<unknown>> = {
   search_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => searchOpportunities(db, args, new Date(), historyDb, historyDbOlder),
-  get_opportunity: async (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => {
-    const res = await getOpportunity(db, args, new Date(), historyDb) as Row;
-    if (!res?.found && historyDbOlder) return getOpportunity(db, args, new Date(), historyDbOlder);
-    return res;
-  },
+  get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => getOpportunity(db, args, new Date(), historyDb, historyDbOlder),
   summarize_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => summarizeOpportunities(db, args, new Date(), historyDb, historyDbOlder),
   get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder) => {
     const [opportunities, publicFiles] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!)]);

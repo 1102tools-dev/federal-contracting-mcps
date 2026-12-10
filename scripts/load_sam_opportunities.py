@@ -393,6 +393,13 @@ class D1:
         h.database = HISTORY_DATABASE
         return h
 
+    def history_older_db(self):
+        if type(self) is not D1:
+            return getattr(self, "history_older", None)
+        h = D1(self.target)
+        h.database = HISTORY_OLDER_DATABASE
+        return h
+
     def run(self, *args, capture=False):
         cmd = ["npx", "--no-install", "wrangler", "d1", "execute", self.database, f"--{self.target}", "--yes", *args]
         result = subprocess.run(cmd, cwd=WORKER_DIR, check=True, text=True,
@@ -453,10 +460,25 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 stmts.append(stmt)
                 changes_logged += 1
 
-    # 2. Enforce disjointness: any newly active notice cannot also remain in archived_opportunities
-    for start in range(0, len(added_ids), DELETE_BATCH):
-        batch_ids = ", ".join(quote(i) for i in added_ids[start:start + DELETE_BATCH])
-        stmts.append(f"DELETE FROM archived_opportunities WHERE notice_id IN ({batch_ids});")
+    # 2. Enforce disjointness: any active notice cannot also remain in archived_opportunities.
+    #    If a prior history sync crashed mid-run (leaving LOADING_KEY set, file_date already matching,
+    #    or actual row count diverging from history_status.archived_notices), sweep all active_rows
+    #    to self-heal any partial-run overlap; otherwise sweep added_ids.
+    older = db.history_older_db()
+    older_deletes = []
+    actual_hist_n = history.query("SELECT COUNT(*) AS n FROM archived_opportunities")[0]["n"]
+    needs_full_sweep = (
+        LOADING_KEY in hist_status
+        or hist_status.get("file_date") == file_date
+        or ("archived_notices" in hist_status and hist_status.get("archived_notices") != actual_hist_n)
+    )
+    disjoint_ids = sorted(active_rows) if needs_full_sweep else added_ids
+    for start in range(0, len(disjoint_ids), DELETE_BATCH):
+        batch_ids = ", ".join(quote(i) for i in disjoint_ids[start:start + DELETE_BATCH])
+        del_sql = f"DELETE FROM archived_opportunities WHERE notice_id IN ({batch_ids});"
+        stmts.append(del_sql)
+        if older is not None:
+            older_deletes.append(del_sql)
 
     # 3. Candidate archived rows: removed from active DB + past-archive rows from today's CSV
     candidates = {}
@@ -500,9 +522,8 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
     cutoff_1yr = years_ago(file_date, RECENT_ARCHIVE_YEARS)
     age_off_where = f"(posted_date IS NULL OR posted_date < {quote(cutoff_3yr)}) AND archived_on < {quote(cutoff_1yr)}"
     arch_cols = [*FIELDS, "archived_on", "source_file", "row_hash"]
-    aging_rows = history.query(
-        f"SELECT {', '.join(arch_cols)} FROM archived_opportunities WHERE {age_off_where}"
-    )
+    aging_ids = [r["notice_id"] for r in history.query(f"SELECT notice_id FROM archived_opportunities WHERE {age_off_where}")]
+    aging_rows = list(history.fetch_rows_by_ids("archived_opportunities", aging_ids, ", ".join(arch_cols)).values()) if (aging_ids and older is not None) else []
     stmts.append(f"DELETE FROM archived_opportunities WHERE {age_off_where};")
     stmts.append(f"DELETE FROM opportunity_changes WHERE detected_date < {quote(cutoff_3yr)};")
 
@@ -513,23 +534,86 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
             history.execute_file(chunk)
 
         # Roll aging rows into HISTORY_DB_OLDER and prune >6yr rows gracefully
-        try:
-            older = D1(HISTORY_OLDER_DATABASE, target)
-            older_stmts = [
+        if older is not None:
+            older_init = bool(older.query("SELECT name FROM sqlite_master WHERE type='table' AND name='history_status'"))
+            if not older_init:
+                older.execute_file([(WORKER_DIR / "history-schema.sql").read_text()])
+            roll_stmts = [
                 archived_upsert_sql(r) for r in aging_rows
                 if r.get("posted_date") and r["posted_date"] >= cutoff_6yr
             ]
-            older_moved = len(older_stmts)
-            older_stmts.append(f"DELETE FROM archived_opportunities WHERE posted_date IS NULL OR posted_date < {quote(cutoff_6yr)};")
+            older_moved = len(roll_stmts)
+            older_stmts = [
+                *older_deletes,
+                *roll_stmts,
+                f"DELETE FROM archived_opportunities WHERE posted_date IS NULL OR posted_date < {quote(cutoff_6yr)};",
+            ]
             for chunk in chunks(older_stmts):
                 older.execute_file(chunk)
+
+        # 5. Refresh cross-DB is_latest across active + both archive shards for solicitations touched today.
+        #    IMPORTANT: use `solicitation_number COLLATE NOCASE IN (...)` (never `upper(...)`)
+        #    so SQLite seeks `arch_solicitation` in <1ms instead of scanning 5.3 GB!
+        #    Also select lightweight columns first and fetch full rows only for changed IDs.
+        touched_sols = sorted({
+            (r.get("solicitation_number") or "").upper()
+            for r in [*(active_rows[i] for i in added_ids), *candidates.values()]
+            if r.get("solicitation_number")
+        })
+        shards = [history, *([older] if older is not None else [])]
+        if touched_sols:
+            active_by_sol = {}
+            for r in active_rows.values():
+                sol = (r.get("solicitation_number") or "").upper()
+                if sol in touched_sols:
+                    active_by_sol.setdefault(sol, []).append(r)
+            lite_cols = "notice_id, solicitation_number, notice_type, base_type, department, sub_tier, office, posted_date, posted_at, is_latest"
+            flips_by_shard = {id(s): {} for s in shards}
+            for start in range(0, len(touched_sols), 200):
+                batch_sols = ", ".join(quote(s) for s in touched_sols[start:start + 200])
+                by_sol = {}
+                for idx, shard in enumerate(shards):
+                    for ar in shard.query(
+                        f"SELECT {lite_cols} FROM archived_opportunities "
+                        f"WHERE solicitation_number COLLATE NOCASE IN ({batch_sols})"
+                    ):
+                        ar["_shard_idx"] = idx
+                        by_sol.setdefault((ar["solicitation_number"] or "").upper(), []).append(ar)
+                for sol, ar_list in by_sol.items():
+                    combined = {}
+                    for r in [*ar_list, *active_by_sol.get(sol, [])]:
+                        rc = {f: r.get(f) for f in FIELDS}
+                        combined[rc["notice_id"]] = rc
+                    mark_latest(combined)
+                    for ar in ar_list:
+                        new_lat = combined[ar["notice_id"]]["is_latest"]
+                        if new_lat != ar["is_latest"]:
+                            flips_by_shard[id(shards[ar["_shard_idx"]])][ar["notice_id"]] = new_lat
+            for shard in shards:
+                flip_targets = flips_by_shard[id(shard)]
+                if flip_targets:
+                    full_flipped = shard.fetch_rows_by_ids("archived_opportunities", flip_targets.keys(), ", ".join(FIELDS))
+                    is_latest_updates = []
+                    for nid, new_lat in flip_targets.items():
+                        full_row = full_flipped.get(nid)
+                        if full_row:
+                            full_row["is_latest"] = new_lat
+                            new_h = row_hash(full_row)
+                            is_latest_updates.append(
+                                f"UPDATE archived_opportunities SET is_latest={new_lat}, row_hash={quote(new_h)} "
+                                f"WHERE notice_id={quote(nid)};"
+                            )
+                    for chunk in chunks(is_latest_updates):
+                        shard.execute_file(chunk)
+
+        if older is not None:
             older_agg = older.query(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(is_latest), 0) AS lat, "
                 "MIN(posted_date) AS min_p, MAX(posted_date) AS max_p FROM archived_opportunities"
             )[0]
             older_rollup = {
                 "total": older_agg["lat"],
-                "timeline": older.query("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 40"),
+                "timeline": older.query("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80"),
                 "agency": older.query("SELECT department AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
                 "notice_type": older.query("SELECT notice_type AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 20"),
                 "set_aside": older.query("SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
@@ -546,44 +630,6 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 "latest_posted_date": older_agg["max_p"],
                 "explorer_overview_rollup": older_rollup,
             }, table="history_status"))
-        except Exception as older_err:
-            print(f"Warning: older 6-year shard rollover skipped/failed: {older_err}", file=sys.stderr)
-
-        # 5. Refresh cross-DB is_latest for solicitation numbers touched today
-        touched_sols = sorted({
-            (r.get("solicitation_number") or "").upper()
-            for r in [*(active_rows[i] for i in added_ids), *candidates.values()]
-            if r.get("solicitation_number")
-        })
-        if touched_sols:
-            active_by_sol = {}
-            for r in active_rows.values():
-                sol = (r.get("solicitation_number") or "").upper()
-                if sol in touched_sols:
-                    active_by_sol.setdefault(sol, []).append(r)
-            is_latest_updates = []
-            for start in range(0, len(touched_sols), 200):
-                batch_sols = ", ".join(quote(s) for s in touched_sols[start:start + 200])
-                arch_rows = history.query(
-                    f"SELECT {', '.join(FIELDS)} FROM archived_opportunities "
-                    f"WHERE upper(solicitation_number) IN ({batch_sols})"
-                )
-                by_sol = {}
-                for ar in arch_rows:
-                    by_sol.setdefault((ar["solicitation_number"] or "").upper(), []).append(ar)
-                for sol, ar_list in by_sol.items():
-                    combined = {r["notice_id"]: dict(r) for r in [*ar_list, *active_by_sol.get(sol, [])]}
-                    mark_latest(combined)
-                    for ar in ar_list:
-                        new_lat = combined[ar["notice_id"]]["is_latest"]
-                        if new_lat != ar["is_latest"]:
-                            new_h = combined[ar["notice_id"]]["row_hash"]
-                            is_latest_updates.append(
-                                f"UPDATE archived_opportunities SET is_latest={new_lat}, row_hash={quote(new_h)} "
-                                f"WHERE notice_id={quote(ar['notice_id'])};"
-                            )
-            for chunk in chunks(is_latest_updates):
-                history.execute_file(chunk)
 
         # 6. Summary bookkeeping for get_data_status
         agg = history.query(
@@ -610,7 +656,7 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
         try:
             new_hist_status["explorer_overview_rollup"] = {
                 "total": agg["lat"],
-                "timeline": history.query("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 40"),
+                "timeline": history.query("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80"),
                 "agency": history.query("SELECT department AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
                 "notice_type": history.query("SELECT notice_type AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 20"),
                 "set_aside": history.query("SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
