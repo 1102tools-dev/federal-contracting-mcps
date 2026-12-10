@@ -1,0 +1,658 @@
+import {ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, searchOpportunities, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import type {Statement} from "./public-types.ts";
+
+async function runBatch(db: Database, stmts: Statement[]): Promise<{results: Row[]}[]> {
+  if (db.batch) return db.batch(stmts) as Promise<{results: Row[]}[]>;
+  return Promise.all(stmts.map(s => s.all<Row>()));
+}
+
+export interface ExplorerEnv {
+  DB: Database;
+  HISTORY_DB?: Database;
+  RELEASE_SHA?: string;
+}
+
+type Row = Record<string, any>;
+
+const ALLOWED_ORIGIN = /^https:\/\/(www\.)?1102tools\.com$|^https:\/\/[a-z0-9-]+\.1102tools\.pages\.dev$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const STATE_RE = /^[A-Za-z]{2}$/;
+const NOTICE_ID_RE = /^[0-9a-f]{32}$/i;
+const NO_RESPONSE_TYPES = ["Award Notice", "Justification", "Justification and Approval (J&A)"];
+
+export function explorerCorsHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get("Origin");
+  const headers: Record<string, string> = {
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Vary": "Origin",
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (origin && ALLOWED_ORIGIN.test(origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+  return headers;
+}
+
+function jsonResponse(body: unknown, request: Request, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...explorerCorsHeaders(request),
+      ...extraHeaders,
+    },
+  });
+}
+
+function parseList(raw: string | null, allowed?: string[], pattern?: RegExp): string[] {
+  if (!raw) return [];
+  const items = raw.split(",").map(s => s.trim()).filter(Boolean).slice(0, 20);
+  const out: string[] = [];
+  for (const item of items) {
+    if (allowed) {
+      const hit = allowed.find(a => a.toLowerCase() === item.toLowerCase());
+      if (hit) out.push(hit);
+    } else if (!pattern || pattern.test(item)) {
+      out.push(item.toUpperCase());
+    }
+  }
+  return out;
+}
+
+interface FilterInput {
+  scope: "both" | "active" | "archived";
+  keywords?: string;
+  notice_types: string[];
+  naics_codes: string[];
+  psc_codes: string[];
+  set_aside_codes: string[];
+  agency?: string;
+  office_state?: string;
+  place_of_performance_state?: string;
+  posted_from?: string;
+  posted_to?: string;
+  deadline_from?: string;
+  deadline_to?: string;
+  include_past_deadlines: boolean;
+}
+
+function parseFilters(sp: URLSearchParams): FilterInput {
+  const rawScope = (sp.get("scope") ?? "both").toLowerCase();
+  const scope: "both" | "active" | "archived" =
+    rawScope === "active" || rawScope === "archived" ? rawScope : "both";
+  const keywords = (sp.get("keywords") ?? "").trim().slice(0, 300) || undefined;
+  const agency = (sp.get("agency") ?? "").trim().slice(0, 200) || undefined;
+  const office_state = sp.get("office_state")?.trim().toUpperCase();
+  const pop_state = sp.get("place_of_performance_state")?.trim().toUpperCase();
+  const posted_from = sp.get("posted_from")?.trim();
+  const posted_to = sp.get("posted_to")?.trim();
+  const deadline_from = sp.get("deadline_from")?.trim();
+  const deadline_to = sp.get("deadline_to")?.trim();
+  return {
+    scope,
+    keywords,
+    notice_types: parseList(sp.get("notice_types"), NOTICE_TYPES),
+    naics_codes: parseList(sp.get("naics_codes"), undefined, /^\d{2,6}$/),
+    psc_codes: parseList(sp.get("psc_codes"), undefined, /^[A-Z0-9]{1,4}$/i),
+    set_aside_codes: parseList(sp.get("set_aside_codes"), SET_ASIDE_CODES),
+    agency,
+    office_state: office_state && STATE_RE.test(office_state) ? office_state : undefined,
+    place_of_performance_state: pop_state && STATE_RE.test(pop_state) ? pop_state : undefined,
+    posted_from: posted_from && DATE_RE.test(posted_from) ? posted_from : undefined,
+    posted_to: posted_to && DATE_RE.test(posted_to) ? posted_to : undefined,
+    deadline_from: deadline_from && DATE_RE.test(deadline_from) ? deadline_from : undefined,
+    deadline_to: deadline_to && DATE_RE.test(deadline_to) ? deadline_to : undefined,
+    include_past_deadlines: sp.get("include_past_deadlines") === "true",
+  };
+}
+
+interface SqlParts {
+  from: string;
+  whereSql: string;
+  params: unknown[];
+  fts: boolean;
+}
+
+function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
+  const table = archivedTable ? "archived_opportunities" : "opportunities";
+  const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
+  let from = `${table} o`;
+  const where: string[] = ["o.is_latest = 1"];
+  const params: unknown[] = [];
+  let fts = false;
+
+  if (f.keywords) {
+    const match = ftsQuery(f.keywords);
+    if (!match) throw new ToolError("Search query has no searchable words.");
+    from = `${ftsTable} JOIN ${table} o ON o.rowid = ${ftsTable}.rowid`;
+    where.push(`${ftsTable} MATCH ?`);
+    params.push(match);
+    fts = true;
+  }
+  if (f.notice_types.length) {
+    where.push(`o.notice_type IN (${f.notice_types.map(() => "?").join(", ")})`);
+    params.push(...f.notice_types);
+  }
+  if (f.naics_codes.length) {
+    where.push(`(${f.naics_codes.map(() => "o.naics_code LIKE ?").join(" OR ")})`);
+    params.push(...f.naics_codes.map(c => `${c}%`));
+  }
+  if (f.psc_codes.length) {
+    where.push(`(${f.psc_codes.map(() => "o.psc_code LIKE ?").join(" OR ")})`);
+    params.push(...f.psc_codes.map(c => `${c}%`));
+  }
+  if (f.set_aside_codes.length) {
+    where.push(`o.set_aside_code IN (${f.set_aside_codes.map(() => "?").join(", ")})`);
+    params.push(...f.set_aside_codes);
+  }
+  if (f.agency) {
+    const like = `%${f.agency.replace(/[%_]/g, "")}%`;
+    where.push("(o.department LIKE ? OR o.sub_tier LIKE ? OR o.office LIKE ?)");
+    params.push(like, like, like);
+  }
+  if (f.place_of_performance_state) {
+    where.push("o.pop_state = ?");
+    params.push(f.place_of_performance_state);
+  }
+  if (f.office_state) {
+    where.push("o.office_state = ?");
+    params.push(f.office_state);
+  }
+  if (f.posted_from) {
+    where.push("o.posted_date >= ?");
+    params.push(f.posted_from);
+  }
+  if (f.posted_to) {
+    where.push("o.posted_date <= ?");
+    params.push(f.posted_to);
+  }
+  if (f.deadline_from) {
+    where.push("substr(o.response_deadline, 1, 10) >= ?");
+    params.push(f.deadline_from);
+  }
+  if (f.deadline_to) {
+    where.push("substr(o.response_deadline, 1, 10) <= ?");
+    params.push(f.deadline_to);
+  }
+  if (!archivedTable && f.scope === "active" && !f.include_past_deadlines && !f.deadline_from && !f.deadline_to) {
+    const nowUtc = now.toISOString().slice(0, 19) + "Z";
+    where.push(`(o.response_deadline_utc IS NULL OR o.response_deadline_utc >= ? OR o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}))`);
+    params.push(nowUtc, ...NO_RESPONSE_TYPES);
+  }
+
+  return {from, whereSql: ` WHERE ${where.join(" AND ")}`, params, fts};
+}
+
+function mergeFacets(
+  activeRows: {value: string | null; count: number}[],
+  archivedRows: {value: string | null; count: number}[],
+  limit: number,
+  sortByKeyDesc = false,
+): {value: string; active: number; archived: number; total: number}[] {
+  const map = new Map<string, {active: number; archived: number}>();
+  for (const r of activeRows) {
+    const k = r.value ?? "(Unspecified)";
+    const cur = map.get(k) ?? {active: 0, archived: 0};
+    cur.active += Number(r.count ?? 0);
+    map.set(k, cur);
+  }
+  for (const r of archivedRows) {
+    const k = r.value ?? "(Unspecified)";
+    const cur = map.get(k) ?? {active: 0, archived: 0};
+    cur.archived += Number(r.count ?? 0);
+    map.set(k, cur);
+  }
+  const items = [...map.entries()].map(([value, c]) => ({
+    value,
+    active: c.active,
+    archived: c.archived,
+    total: c.active + c.archived,
+  }));
+  if (sortByKeyDesc) {
+    items.sort((a, b) => b.value.localeCompare(a.value));
+    return items.slice(0, limit).reverse();
+  }
+  items.sort((a, b) => (b.total - a.total) || a.value.localeCompare(b.value));
+  return items.slice(0, limit);
+}
+
+function isUnfiltered(f: FilterInput): boolean {
+  return !f.keywords && !f.notice_types.length && !f.naics_codes.length && !f.psc_codes.length &&
+    !f.set_aside_codes.length && !f.agency && !f.office_state && !f.place_of_performance_state &&
+    !f.posted_from && !f.posted_to && !f.deadline_from && !f.deadline_to;
+}
+
+interface RollupShape {
+  total: number;
+  timeline: {value: string | null; count: number}[];
+  agency: {value: string | null; count: number}[];
+  notice_type: {value: string | null; count: number}[];
+  set_aside: {value: string | null; count: number}[];
+  naics: {value: string | null; count: number}[];
+}
+
+/** Handles GET /api/explorer/overview — dual Present vs Historical summary + 36-month timeline + facets. */
+async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date) {
+  const f = parseFilters(sp);
+  const wantActive = f.scope === "both" || f.scope === "active";
+  const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
+  const unfiltered = isUnfiltered(f);
+  const nowUtc = now.toISOString().slice(0, 19) + "Z";
+  const in14dUtc = new Date(now.getTime() + 14 * 86400_000).toISOString().slice(0, 19) + "Z";
+
+  const statusPromise = getDataStatus(db, {}, now, historyDbs[0]);
+  const olderStatusPromise = historyDbs[1]
+    ? historyDbs[1].prepare("SELECT key, value FROM history_status WHERE key IN ('archived_notices','latest_versions','retention_cutoff_posted_date','earliest_posted_date')").bind().all<{key: string; value: string}>().catch(() => ({results: [] as {key: string; value: string}[]}))
+    : Promise.resolve({results: [] as {key: string; value: string}[]});
+  const closingSoonPromise = db.prepare(
+    `SELECT COUNT(*) AS n FROM opportunities
+     WHERE is_latest = 1 AND response_deadline_utc >= ? AND response_deadline_utc <= ?
+       AND notice_type NOT IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`
+  ).bind(nowUtc, in14dUtc, ...NO_RESPONSE_TYPES).all<{n: number}>();
+
+  const runFacetBatch = async (targetDb: Database, archivedTable: boolean): Promise<RollupShape> => {
+    // Fast path for unfiltered archive shards: read the pre-computed 3.5 KB rollup row instead of scanning 860K+ rows.
+    if (archivedTable && unfiltered) {
+      const pre = await targetDb.prepare(
+        "SELECT value FROM history_status WHERE key = 'explorer_overview_rollup'"
+      ).bind().all<{value: string}>().catch(() => ({results: [] as {value: string}[]}));
+      const raw = pre.results?.[0]?.value;
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as RollupShape;
+          if (parsed && typeof parsed.total === "number" && Array.isArray(parsed.timeline)) return parsed;
+        } catch { /* fall through to live query */ }
+      }
+    }
+    const q = buildSql(f, now, archivedTable);
+    const stmts = [
+      targetDb.prepare(`SELECT substr(o.posted_date, 1, 7) AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} AND o.posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 40`).bind(...q.params),
+      targetDb.prepare(`SELECT o.department AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
+      targetDb.prepare(`SELECT o.notice_type AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 20`).bind(...q.params),
+      targetDb.prepare(`SELECT o.set_aside_code AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
+      targetDb.prepare(`SELECT o.naics_code AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} AND o.naics_code IS NOT NULL AND o.naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
+    ];
+    const [tl, ag, nt, sa, na] = await runBatch(targetDb, stmts);
+    const noticeTypeRows = (nt?.results ?? []) as {value: string | null; count: number}[];
+    const total = noticeTypeRows.reduce((s, r) => s + Number(r.count ?? 0), 0);
+    return {
+      total,
+      timeline: (tl?.results ?? []) as {value: string | null; count: number}[],
+      agency: (ag?.results ?? []) as {value: string | null; count: number}[],
+      notice_type: noticeTypeRows,
+      set_aside: (sa?.results ?? []) as {value: string | null; count: number}[],
+      naics: (na?.results ?? []) as {value: string | null; count: number}[],
+    };
+  };
+
+  const [dataStatus, olderStatusRes, closingSoonRes, actRollup, ...histRollups] = await Promise.all([
+    statusPromise,
+    olderStatusPromise,
+    closingSoonPromise,
+    wantActive ? runFacetBatch(db, false) : Promise.resolve(null),
+    ...(wantArchived ? historyDbs.map(hdb => runFacetBatch(hdb, true)) : []),
+  ]);
+
+  const activeTotal = actRollup?.total ?? 0;
+  const archivedTotal = histRollups.reduce((sum, r) => sum + (r?.total ?? 0), 0);
+
+  const collect = (key: keyof Omit<RollupShape, "total">) => ({
+    active: actRollup?.[key] ?? [],
+    archived: histRollups.flatMap(r => r?.[key] ?? []),
+  });
+
+  const timelineRaw = collect("timeline");
+  const agencyRaw = collect("agency");
+  const typeRaw = collect("notice_type");
+  const setAsideRaw = collect("set_aside");
+  const naicsRaw = collect("naics");
+
+  const ds = dataStatus as Row;
+  let mergedHistory: Row | null = ds.history ? {...ds.history} : null;
+  if (mergedHistory && olderStatusRes.results?.length) {
+    const olderMap: Record<string, unknown> = {};
+    for (const r of olderStatusRes.results) {
+      try { olderMap[r.key] = JSON.parse(r.value); } catch { olderMap[r.key] = r.value; }
+    }
+    const olderTotal = Number(olderMap.archived_notices ?? 0);
+    const olderLatest = Number(olderMap.latest_versions ?? 0);
+    if (olderTotal > 0) {
+      mergedHistory.retention_window = "6 years rolling";
+      mergedHistory.archived_notices = Number(mergedHistory.archived_notices ?? 0) + olderTotal;
+      mergedHistory.archived_latest_versions = Number(mergedHistory.archived_latest_versions ?? 0) + olderLatest;
+      if (typeof olderMap.retention_cutoff_posted_date === "string") {
+        mergedHistory.retention_cutoff_posted_date = olderMap.retention_cutoff_posted_date;
+      }
+      if (typeof olderMap.earliest_posted_date === "string") {
+        mergedHistory.earliest_posted_date = olderMap.earliest_posted_date;
+      }
+    }
+  }
+
+  return {
+    scope: f.scope,
+    status: {
+      file_date: ds.file_date ?? null,
+      loaded_at: ds.loaded_at ?? null,
+      active_notices: ds.active_notices ?? 0,
+      active_latest_versions: ds.latest_versions ?? 0,
+      closing_soon_14d: Number(closingSoonRes.results?.[0]?.n ?? 0),
+      history: mergedHistory,
+    },
+    totals: {
+      total: activeTotal + archivedTotal,
+      active: activeTotal,
+      archived: archivedTotal,
+    },
+    timeline: mergeFacets(timelineRaw.active, timelineRaw.archived, 72, true),
+    facets: {
+      agency: mergeFacets(agencyRaw.active, agencyRaw.archived, 10),
+      notice_type: mergeFacets(typeRaw.active, typeRaw.archived, 10),
+      set_aside: mergeFacets(setAsideRaw.active, setAsideRaw.archived, 10),
+      naics: mergeFacets(naicsRaw.active, naicsRaw.archived, 10),
+    },
+  };
+}
+
+/** Handles GET /api/explorer/search — live search across Present, Historical (all 6-year shards), or Both. */
+async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date) {
+  const f = parseFilters(sp);
+  const rawSort = (sp.get("sort") ?? (f.keywords ? "relevance" : f.scope === "active" ? "deadline" : "newest")).toLowerCase();
+  const sort = rawSort === "deadline" || rawSort === "newest" || rawSort === "relevance" ? rawSort : "newest";
+  const limit = Math.min(50, Math.max(1, Number(sp.get("limit") ?? "25") || 25));
+  const offset = Math.min(10000, Math.max(0, Number(sp.get("offset") ?? "0") || 0));
+
+  if (f.scope === "active") {
+    const args: Record<string, unknown> = {
+      sort: sort === "relevance" && !f.keywords ? "newest" : sort,
+      limit,
+      offset,
+      include_archived: false,
+      include_past_deadlines: f.include_past_deadlines,
+    };
+    if (f.keywords) args.keywords = f.keywords;
+    if (f.notice_types.length) args.notice_types = f.notice_types;
+    if (f.naics_codes.length) args.naics_codes = f.naics_codes;
+    if (f.psc_codes.length) args.psc_codes = f.psc_codes;
+    if (f.set_aside_codes.length) args.set_aside_codes = f.set_aside_codes;
+    if (f.agency) args.agency = f.agency;
+    if (f.office_state) args.office_state = f.office_state;
+    if (f.place_of_performance_state) args.place_of_performance_state = f.place_of_performance_state;
+    if (f.posted_from) args.posted_from = f.posted_from;
+    if (f.posted_to) args.posted_to = f.posted_to;
+    if (f.deadline_from) args.deadline_from = f.deadline_from;
+    if (f.deadline_to) args.deadline_to = f.deadline_to;
+    return searchOpportunities(db, args, now, historyDbs[0]);
+  }
+
+  // Multi-shard search across Active (if scope === "both") + all 6-year archived shards in parallel
+  const fetchLimit = Math.min(offset + limit, 500);
+  const queryShard = async (targetDb: Database, archivedTable: boolean) => {
+    const q = buildSql(f, now, archivedTable);
+    const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
+    const orderBy = sort === "relevance" && q.fts
+      ? `bm25(${ftsTable}), o.posted_date DESC`
+      : sort === "deadline"
+        ? "o.response_deadline_utc IS NULL, o.response_deadline_utc ASC, o.posted_date DESC"
+        : "o.posted_date DESC";
+    const rankSel = q.fts ? `, bm25(${ftsTable}) AS _rank` : "";
+    const archSel = archivedTable ? ", o.archived_on" : "";
+    const [countRes, rowsRes] = await runBatch(targetDb, [
+      targetDb.prepare(`SELECT COUNT(*) AS n FROM ${q.from}${q.whereSql}`).bind(...q.params),
+      targetDb.prepare(
+        `SELECT o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office,
+                o.posted_date, o.posted_at, o.response_deadline, o.response_deadline_utc${archSel}, o.naics_code, o.psc_code,
+                o.set_aside_code, o.set_aside, o.pop_city, o.pop_state, o.pop_country,
+                o.office_city, o.office_state, o.award_number, o.award_date, o.award_amount, o.awardee${rankSel}
+         FROM ${q.from}${q.whereSql}
+         ORDER BY ${orderBy}
+         LIMIT ?`
+      ).bind(...q.params, fetchLimit),
+    ]);
+    return {
+      archived: archivedTable,
+      total: Number((countRes.results?.[0] as Row | undefined)?.n ?? 0),
+      rows: ((rowsRes.results ?? []) as Row[]).map(r => ({...r, _archived: archivedTable})),
+    };
+  };
+
+  const tasks: Promise<{archived: boolean; total: number; rows: Row[]}>[] = [];
+  if (f.scope === "both") tasks.push(queryShard(db, false));
+  for (const hdb of historyDbs) tasks.push(queryShard(hdb, true));
+
+  const shardResults = await Promise.all(tasks);
+  let activeMatches = 0;
+  let archivedMatches = 0;
+  const merged: Row[] = [];
+  for (const sr of shardResults) {
+    if (sr.archived) archivedMatches += sr.total;
+    else activeMatches += sr.total;
+    merged.push(...sr.rows);
+  }
+
+  merged.sort((a, b) => {
+    if (sort === "relevance" && f.keywords) {
+      const ra = Number(a._rank ?? 0), rb = Number(b._rank ?? 0);
+      if (ra !== rb) return ra - rb;
+    }
+    if (sort === "deadline") {
+      const da = a.response_deadline_utc || "9999-99-99", dbv = b.response_deadline_utc || "9999-99-99";
+      if (da !== dbv) return da.localeCompare(dbv);
+    }
+    const pa = String(a.posted_date ?? ""), pb = String(b.posted_date ?? "");
+    if (pa !== pb) return pb.localeCompare(pa);
+    return String(b.posted_at ?? "").localeCompare(String(a.posted_at ?? ""));
+  });
+
+  const pageRows = merged.slice(offset, offset + limit);
+  const opportunities = pageRows.map(r => ({
+    notice_id: r.notice_id,
+    archived: Boolean(r._archived),
+    ...(r._archived ? {archived_on: r.archived_on} : {}),
+    title: r.title,
+    solicitation_number: r.solicitation_number,
+    notice_type: r.notice_type,
+    department: r.department,
+    sub_tier: r.sub_tier,
+    office: r.office,
+    posted_date: r.posted_date,
+    response_deadline: r.response_deadline,
+    naics_code: r.naics_code,
+    psc_code: r.psc_code,
+    set_aside_code: r.set_aside_code,
+    set_aside: r.set_aside,
+    office_state: r.office_state,
+    pop_state: r.pop_state,
+    award: (r.award_number || r.awardee || r.award_amount != null)
+      ? {number: r.award_number, date: r.award_date, amount: r.award_amount, awardee: r.awardee}
+      : null,
+    sam_gov_url: `https://sam.gov/opp/${r.notice_id}/view`,
+  }));
+
+  const total = activeMatches + archivedMatches;
+  return {
+    total_matches: total,
+    active_matches: activeMatches,
+    archived_matches: archivedMatches,
+    returned: opportunities.length,
+    offset,
+    has_more: offset + opportunities.length < total && offset + opportunities.length < 500,
+    opportunities,
+  };
+}
+
+/** Handles GET /api/explorer/changes — recent daily silent edits tracked in opportunity_changes. */
+async function handleChanges(db: Database, historyDb: Database | undefined, sp: URLSearchParams) {
+  if (!historyDb) return {total: 0, returned: 0, changes: []};
+  const limit = Math.min(50, Math.max(1, Number(sp.get("limit") ?? "25") || 25));
+  const offset = Math.min(2000, Math.max(0, Number(sp.get("offset") ?? "0") || 0));
+  const department = (sp.get("agency") ?? "").trim().slice(0, 200);
+  const naics = (sp.get("naics_codes") ?? "").trim().split(",")[0]?.trim();
+
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (department) {
+    where.push("department LIKE ?");
+    params.push(`%${department.replace(/[%_]/g, "")}%`);
+  }
+  if (naics && /^\d{2,6}$/.test(naics)) {
+    where.push("naics_code LIKE ?");
+    params.push(`${naics}%`);
+  }
+  const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+
+  const [countRes, rowsRes] = await runBatch(historyDb, [
+    historyDb.prepare(`SELECT COUNT(*) AS n FROM opportunity_changes${whereSql}`).bind(...params),
+    historyDb.prepare(
+      `SELECT id, notice_id, solicitation_number, detected_date, detected_at, department, naics_code,
+              changed_fields, old_values, new_values, description_diff
+       FROM opportunity_changes${whereSql}
+       ORDER BY detected_date DESC, id DESC
+       LIMIT ? OFFSET ?`
+    ).bind(...params, limit, offset),
+  ]);
+
+  const total = Number((countRes.results?.[0] as Row | undefined)?.n ?? 0);
+  const rows = (rowsRes.results ?? []) as Row[];
+  if (!rows.length) return {total, returned: 0, offset, changes: []};
+
+  // Enrich with title & active/archived status
+  const ids = [...new Set(rows.map(r => r.notice_id))];
+  const placeholders = ids.map(() => "?").join(", ");
+  const [actMeta, histMeta] = await Promise.all([
+    db.prepare(`SELECT notice_id, title, notice_type, posted_date FROM opportunities WHERE notice_id IN (${placeholders})`).bind(...ids).all<Row>(),
+    historyDb.prepare(`SELECT notice_id, title, notice_type, posted_date, archived_on FROM archived_opportunities WHERE notice_id IN (${placeholders})`).bind(...ids).all<Row>(),
+  ]);
+  const metaMap = new Map<string, {title: string; notice_type: string; posted_date: string; archived: boolean; archived_on?: string}>();
+  for (const r of histMeta.results ?? []) {
+    metaMap.set(r.notice_id, {title: r.title, notice_type: r.notice_type, posted_date: r.posted_date, archived: true, archived_on: r.archived_on});
+  }
+  for (const r of actMeta.results ?? []) {
+    metaMap.set(r.notice_id, {title: r.title, notice_type: r.notice_type, posted_date: r.posted_date, archived: false});
+  }
+
+  const safeJson = (s: string) => {
+    try { return JSON.parse(s); } catch { return null; }
+  };
+
+  return {
+    total,
+    returned: rows.length,
+    offset,
+    changes: rows.map(r => {
+      const m = metaMap.get(r.notice_id);
+      return {
+        id: r.id,
+        notice_id: r.notice_id,
+        solicitation_number: r.solicitation_number,
+        title: m?.title ?? null,
+        notice_type: m?.notice_type ?? null,
+        archived: m?.archived ?? false,
+        detected_date: r.detected_date,
+        department: r.department,
+        naics_code: r.naics_code,
+        changed_fields: safeJson(r.changed_fields) ?? [],
+        old_values: safeJson(r.old_values) ?? {},
+        new_values: safeJson(r.new_values) ?? {},
+        has_description_diff: Boolean(r.description_diff),
+        description_diff: r.description_diff ?? null,
+      };
+    }),
+  };
+}
+
+export async function handleExplorerApi(
+  request: Request,
+  url: URL,
+  db: Database,
+  historyDbs: Database[],
+  stamp: string | null,
+  release: string,
+  answerCache?: {match(key: Request): Promise<Response | undefined>; put(key: Request, response: Response): Promise<void>},
+): Promise<Response> {
+  if (request.method === "OPTIONS") {
+    return new Response(null, {status: 204, headers: explorerCorsHeaders(request)});
+  }
+  if (request.method !== "GET") {
+    return jsonResponse({error: "Method not allowed."}, request, 405);
+  }
+
+  const endpoint = url.pathname.replace(/^\/api\/explorer\/?/, "");
+  if (!["overview", "search", "notice", "changes"].includes(endpoint)) {
+    return jsonResponse({error: "Not found."}, request, 404);
+  }
+
+  // Edge cache keyed on normalized query string + release + loadStamp (with 60s fallback during refreshes)
+  const sortedParams = [...url.searchParams.entries()].sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  const cache = answerCache ?? (globalThis as {caches?: {default?: {match(k: Request): Promise<Response | undefined>; put(k: Request, r: Response): Promise<void>}}}).caches?.default;
+  const cacheStamp = stamp ?? `refresh-${Math.floor(Date.now() / 60_000)}`;
+  const cacheTtl = stamp !== null ? 86400 : 60;
+  let cacheKey: Request | undefined;
+  if (cache) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v3-6yr", release, cacheStamp, endpoint, sortedParams])));
+    const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+    cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
+    const hit = await cache.match(cacheKey).catch(() => undefined);
+    if (hit) {
+      const text = await hit.text();
+      return new Response(text, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=0, must-revalidate",
+          "X-1102tools-Cache": "hit",
+          ...explorerCorsHeaders(request),
+        },
+      });
+    }
+  }
+
+  const now = new Date();
+  let data: unknown;
+  try {
+    if (endpoint === "overview") {
+      data = await handleOverview(db, historyDbs, url.searchParams, now);
+    } else if (endpoint === "search") {
+      data = await handleSearch(db, historyDbs, url.searchParams, now);
+    } else if (endpoint === "notice") {
+      const noticeId = url.searchParams.get("notice_id")?.trim();
+      const sol = url.searchParams.get("solicitation_number")?.trim();
+      if (!noticeId && !sol) throw new ToolError("Provide notice_id or solicitation_number.");
+      if (noticeId && !NOTICE_ID_RE.test(noticeId)) throw new ToolError("notice_id must be a 32-character hex ID.");
+      const lookupArgs = noticeId ? {notice_id: noticeId} : {solicitation_number: sol};
+      let res = await getOpportunity(db, lookupArgs, now, historyDbs[0]) as Row;
+      if (!res?.found && historyDbs[1]) {
+        res = await getOpportunity(db, lookupArgs, now, historyDbs[1]) as Row;
+      }
+      data = res;
+    } else {
+      data = await handleChanges(db, historyDbs[0], url.searchParams);
+    }
+  } catch (err) {
+    if (err instanceof ToolError) {
+      return jsonResponse({error: err.message}, request, 400);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const cat = /timed? ?out|timeout/i.test(msg) ? "d1_timeout" : /D1_/.test(msg) ? "d1" : (err instanceof Error ? err.name : "unknown");
+    console.log(JSON.stringify({event: "explorer_failed", endpoint, error: cat}));
+    return jsonResponse({error: "SAM.gov data is temporarily unavailable. Try again in a minute."}, request, 503);
+  }
+
+  const body = JSON.stringify(data);
+  if (cache && cacheKey) {
+    await cache.put(cacheKey, new Response(body, {
+      headers: {"Content-Type": "application/json; charset=utf-8", "Cache-Control": `public, max-age=${cacheTtl}`},
+    })).catch(() => {});
+  }
+
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=0, must-revalidate",
+      "X-1102tools-Cache": "miss",
+      ...explorerCorsHeaders(request),
+    },
+  });
+}

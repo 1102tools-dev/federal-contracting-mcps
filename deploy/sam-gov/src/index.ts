@@ -1,4 +1,5 @@
 import {publicDocs} from "./public-docs.ts";
+import {handleExplorerApi} from "./explorer-api.ts";
 import {rateLimited, withToolCallLog, withinLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
@@ -84,6 +85,7 @@ export async function answerKey(name: string, args: unknown, release: string, st
 export interface Env {
   DB: ReplicatedDatabase;
   HISTORY_DB?: ReplicatedDatabase;
+  HISTORY_DB_OLDER?: ReplicatedDatabase;
   ENTITY_DB: ReplicatedDatabase;
   // Trigram name index kept out of ENTITY_DB: D1 cannot export databases with
   // virtual tables, and the public loader exports ENTITY_DB to rehearse costs.
@@ -291,7 +293,8 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
       }
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
-      const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb);
+      const historyDbOlder = env.HISTORY_DB_OLDER && readSession(env.HISTORY_DB_OLDER);
+      const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb, historyDbOlder);
       let data: unknown;
       try {
         // One quiet retry for a passing D1 failure; a ToolError is an answer, not a failure.
@@ -319,6 +322,15 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
 
 async function serve(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname.startsWith("/api/explorer/")) {
+    if (request.method !== "OPTIONS" && !await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
+    const db = readSession(env.DB);
+    const historyDbs = [env.HISTORY_DB, env.HISTORY_DB_OLDER].filter((d): d is ReplicatedDatabase => Boolean(d)).map(readSession);
+    const stamp = request.method === "GET"
+      ? await loadStamp("opportunities", db, new Date(), historyDbs[0]).catch(() => null)
+      : null;
+    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE);
+  }
   if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
   if (url.pathname !== "/mcp" && url.pathname !== "/health") {
     return new Response("SAM.gov MCP by 1102tools. Connect at /mcp.", {status: url.pathname === "/" ? 200 : 404});

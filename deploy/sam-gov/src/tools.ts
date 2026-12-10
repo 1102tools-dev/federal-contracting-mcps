@@ -425,7 +425,7 @@ function compareRows(a: Row, b: Row, sort: string): number {
 
 // ---------- tools ----------
 
-export async function searchOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database) {
+export async function searchOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
   unknownKeys(args, Object.keys(TOOLS[0].inputSchema.properties));
   const includeArchived = bool(args, "include_archived");
   const limit = int(args, "limit", 25, 1, 100);
@@ -493,36 +493,43 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const histOffice = officeStateQuery(historyDb, args, now, {archivedTable: true, includeArchivedMode: true});
   const fetchWindow = offset + limit;
 
-  const [actSnap, histSnap] = await Promise.all([
+  const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
+  const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
       db.prepare(`SELECT COUNT(*) AS n FROM ${q.from}${activeWhere}`).bind(...q.params),
       db.prepare(`SELECT ${SUMMARY_COLUMNS}${activeScore} FROM ${q.from}${activeWhere} ORDER BY ${activeOrder} LIMIT ?`).bind(...q.params, fetchWindow),
       activeOffice?.statement,
       noResponseQuery(db, args, q),
     ]),
-    readSnapshot(historyDb, now, [
-      historyDb.prepare(`SELECT COUNT(*) AS n FROM ${hq.from}${histWhere}`).bind(...hq.params),
-      historyDb.prepare(`SELECT ${ARCHIVED_SUMMARY_COLUMNS}${histScore} FROM ${hq.from}${histWhere} ORDER BY ${histOrder} LIMIT ?`).bind(...hq.params, fetchWindow),
-      histOffice?.statement,
-      noResponseQuery(historyDb, args, hq),
-    ], HISTORY_LOAD_SQL),
+    ...histDbs.map(hdb => {
+      const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
+      return readSnapshot(hdb, now, [
+        hdb.prepare(`SELECT COUNT(*) AS n FROM ${hq.from}${histWhere}`).bind(...hq.params),
+        hdb.prepare(`SELECT ${ARCHIVED_SUMMARY_COLUMNS}${histScore} FROM ${hq.from}${histWhere} ORDER BY ${histOrder} LIMIT ?`).bind(...hq.params, fetchWindow),
+        hOff?.statement,
+        noResponseQuery(hdb, args, hq),
+      ], HISTORY_LOAD_SQL);
+    }),
   ]);
+  const histSnap = histSnaps[0];
+  const earliestCutoff = histSnaps.map(s => s.cutoff).filter((c): c is string => Boolean(c)).sort()[0] ?? histSnap?.cutoff;
 
   const activeTotal = actSnap.results[0]?.[0]?.n ?? 0;
-  const archivedTotal = histSnap.results[0]?.[0]?.n ?? 0;
+  const archivedTotal = histSnaps.reduce((sum, s) => sum + Number(s.results[0]?.[0]?.n ?? 0), 0);
   const total = activeTotal + archivedTotal;
   const merged = [
     ...(actSnap.results[1] ?? []).map(r => ({row: r, isArchived: false})),
-    ...(histSnap.results[1] ?? []).map(r => ({row: r, isArchived: true})),
+    ...histSnaps.flatMap(s => (s.results[1] ?? []).map(r => ({row: r, isArchived: true}))),
   ].sort((a, b) => compareRows(a.row, b.row, sort));
   const results = merged.slice(offset, offset + limit).map(x => summary(x.row, x.isArchived));
 
-  const combinedOfficeCount = (actSnap.results[2]?.[0]?.n ?? 0) + (histSnap.results[2]?.[0]?.n ?? 0);
+  const combinedOfficeCount = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
   const hint = officeStateHint(activeOffice?.state, [{n: combinedOfficeCount}]);
-  const noResponse = (actSnap.results[3]?.[0]?.n ?? 0) + (histSnap.results[3]?.[0]?.n ?? 0);
+  const noResponse = (actSnap.results[3]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[3]?.[0]?.n ?? 0), 0);
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
+  const windowLabel = histDbs.length > 1 ? "6-year" : "3-year";
   const notes = [
-    `Includes active notices (${activeTotal}) and archived notices (${archivedTotal})${histSnap.cutoff ? ` posted since ${histSnap.cutoff}` : " within the 3-year rolling history window"}.`,
+    `Includes active notices (${activeTotal}) and archived notices (${archivedTotal})${earliestCutoff ? ` posted since ${earliestCutoff}` : ` within the ${windowLabel} rolling history window`}.`,
     ...q.notes,
     ...freshnessNotes,
   ];
@@ -796,7 +803,7 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
   };
 }
 
-export async function summarizeOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database) {
+export async function summarizeOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
   unknownKeys(args, Object.keys(TOOLS[2].inputSchema.properties));
   const includeArchived = bool(args, "include_archived");
   const groupBy = str(args, "group_by", 40);
@@ -846,18 +853,23 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const activeOffice = officeStateQuery(db, args, now, {includeArchivedMode: true});
   const histOffice = officeStateQuery(historyDb, args, now, {archivedTable: true, includeArchivedMode: true});
 
-  const [actSnap, histSnap] = await Promise.all([
+  const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
+  const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
       db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${q.from}${activeWhere} GROUP BY value`).bind(...q.params),
       activeOffice?.statement,
       groupBy === "notice_type" ? undefined : noResponseQuery(db, args, q),
     ]),
-    readSnapshot(historyDb, now, [
-      historyDb.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${hq.from}${histWhere} GROUP BY value`).bind(...hq.params),
-      histOffice?.statement,
-      groupBy === "notice_type" ? undefined : noResponseQuery(historyDb, args, hq),
-    ], HISTORY_LOAD_SQL),
+    ...histDbs.map(hdb => {
+      const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
+      return readSnapshot(hdb, now, [
+        hdb.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${hq.from}${histWhere} GROUP BY value`).bind(...hq.params),
+        hOff?.statement,
+        groupBy === "notice_type" ? undefined : noResponseQuery(hdb, args, hq),
+      ], HISTORY_LOAD_SQL);
+    }),
   ]);
+  const earliestCutoff = histSnaps.map(s => s.cutoff).filter((c): c is string => Boolean(c)).sort()[0];
 
   const counts = new Map<string | null, number>();
   let activeTotal = 0, archivedTotal = 0;
@@ -866,10 +878,12 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     counts.set(key, (counts.get(key) ?? 0) + r.count);
     activeTotal += r.count;
   }
-  for (const r of (histSnap.results[0] ?? []) as {value: string | null; count: number}[]) {
-    const key = r.value ?? null;
-    counts.set(key, (counts.get(key) ?? 0) + r.count);
-    archivedTotal += r.count;
+  for (const s of histSnaps) {
+    for (const r of (s.results[0] ?? []) as {value: string | null; count: number}[]) {
+      const key = r.value ?? null;
+      counts.set(key, (counts.get(key) ?? 0) + r.count);
+      archivedTotal += r.count;
+    }
   }
   const total = activeTotal + archivedTotal;
   const allGroups = [...counts.entries()].map(([value, count]) => ({value: value ?? "(blank)", rawKey: value, count}));
@@ -882,13 +896,14 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const shown = topSlice.reduce((sum, g) => sum + g.count, 0);
   const rows = byMonth ? [...topSlice].reverse() : topSlice;
 
-  const combinedOfficeCount = (actSnap.results[1]?.[0]?.n ?? 0) + (histSnap.results[1]?.[0]?.n ?? 0);
+  const combinedOfficeCount = (actSnap.results[1]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[1]?.[0]?.n ?? 0), 0);
   const hint = officeStateHint(activeOffice?.state, [{n: combinedOfficeCount}]);
-  const noResponse = (actSnap.results[2]?.[0]?.n ?? 0) + (histSnap.results[2]?.[0]?.n ?? 0);
+  const noResponse = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
   const typeNote = noResponseNote(noResponse, total);
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
-  const historyNote = `Includes active notices (${activeTotal}) and archived notices (${archivedTotal})${histSnap.cutoff ? ` posted since ${histSnap.cutoff}` : " within the 3-year rolling history window"}.`;
-  const monthNote = byMonth ? "Months are in order and include both active and archived notices within the 3-year history window." : undefined;
+  const windowLabel = histDbs.length > 1 ? "6-year" : "3-year";
+  const historyNote = `Includes active notices (${activeTotal}) and archived notices (${archivedTotal})${earliestCutoff ? ` posted since ${earliestCutoff}` : ` within the ${windowLabel} rolling history window`}.`;
+  const monthNote = byMonth ? `Months are in order and include both active and archived notices within the ${windowLabel} history window.` : undefined;
 
   return {
     group_by: groupBy,
@@ -905,11 +920,12 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   };
 }
 
-export async function getDataStatus(db: Database, _args: Args, now = new Date(), historyDb?: Database) {
+export async function getDataStatus(db: Database, _args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
   unknownKeys(_args, []);
-  const [s, hs] = await Promise.all([
+  const [s, hs, hso] = await Promise.all([
     status(db),
     historyDb ? status(historyDb, "history_status").catch(() => ({} as Row)) : Promise.resolve({} as Row),
+    historyDbOlder ? status(historyDbOlder, "history_status").catch(() => ({} as Row)) : Promise.resolve({} as Row),
   ]);
   const freshness = dataFreshness("opportunities", s.file_date ?? null, now);
   if (!s.file_date) {
@@ -917,6 +933,14 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
   }
   const ageDays = Math.floor((now.getTime() - Date.parse(s.file_date + "T00:00:00Z")) / 86400000);
   const hasHistory = typeof hs.archived_notices === "number";
+  const hasOlder = typeof hso.archived_notices === "number" && hso.archived_notices > 0;
+  const totalArchived = hasHistory ? Number(hs.archived_notices) + (hasOlder ? Number(hso.archived_notices) : 0) : 0;
+  const totalLatestArchived = hasHistory && typeof hs.latest_versions === "number"
+    ? Number(hs.latest_versions) + (hasOlder && typeof hso.latest_versions === "number" ? Number(hso.latest_versions) : 0)
+    : (hs.latest_versions ?? null);
+  const cutoffDate = (hasOlder && hso.retention_cutoff_posted_date) ? hso.retention_cutoff_posted_date : (hs.retention_cutoff_posted_date ?? null);
+  const earliestDate = (hasOlder && hso.earliest_posted_date) ? hso.earliest_posted_date : (hs.earliest_posted_date ?? null);
+  const windowText = hasOlder ? "6 years rolling" : (hs.retention_window ?? "3 years rolling");
   return {
     ...freshness,
     status: freshness.stale ? "stale" : "current",
@@ -930,11 +954,11 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
     last_load: {added: s.added, updated: s.updated, removed: s.removed, skipped_past_archive_date: s.skipped_past_archive_date},
     ...(hasHistory ? {
       history: {
-        retention_window: hs.retention_window ?? "3 years rolling",
-        retention_cutoff_posted_date: hs.retention_cutoff_posted_date ?? null,
-        archived_notices: hs.archived_notices,
-        archived_latest_versions: hs.latest_versions ?? null,
-        earliest_posted_date: hs.earliest_posted_date ?? null,
+        retention_window: windowText,
+        retention_cutoff_posted_date: cutoffDate,
+        archived_notices: totalArchived,
+        archived_latest_versions: totalLatestArchived,
+        earliest_posted_date: earliestDate,
         latest_posted_date: hs.latest_posted_date ?? null,
         loaded_at: hs.loaded_at ?? null,
         in_place_changes_tracked_since: hs.changes_tracked_since ?? null,
@@ -943,19 +967,23 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
     } : {}),
     refresh: "SAM.gov publishes contract opportunities and exclusions once a day and entity registrations once a month. This server checks for new opportunity files every two hours and new entity and exclusion files every four hours. You can check as often as you like, but searches return the same results until the next file loads; loaded_at shows when each file came in.",
     coverage: hasHistory
-      ? `Active notices plus a rolling 3-year archive of archived notices (posted since ${hs.retention_cutoff_posted_date ?? "3 years ago"}), plus observed daily in-place field and description changes tracked since ${hs.changes_tracked_since ?? s.file_date}. Notices older than the rolling 3-year window (unless still active or archived within the past year) and attachments are not included. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
+      ? `Active notices plus a rolling ${hasOlder ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (hasOlder ? "6 years ago" : "3 years ago")}), plus observed daily in-place field and description changes tracked since ${hs.changes_tracked_since ?? s.file_date}. Notices older than the rolling ${hasOlder ? "6-year" : "3-year"} window (unless still active or archived within the past year) and attachments are not included. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
       : "Active notices only, including notices posted in earlier fiscal years that remain active. This is not a complete historical archive; archived notices and attachments are not included. active_notices counts every listed version of amended notices; latest_versions and by_notice_type count only the latest version of each.",
     source: hasHistory ? ARCHIVED_SOURCE : SOURCE,
     source_url: s.source_url,
   };
 }
 
-export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database) => Promise<unknown>> = {
-  search_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb) => searchOpportunities(db, args, new Date(), historyDb),
-  get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb) => getOpportunity(db, args, new Date(), historyDb),
-  summarize_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb) => summarizeOpportunities(db, args, new Date(), historyDb),
-  get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb) => {
-    const [opportunities, publicFiles] = await Promise.all([getDataStatus(db, args, new Date(), historyDb), getPublicDataStatus(entityDb!)]);
+export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database) => Promise<unknown>> = {
+  search_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => searchOpportunities(db, args, new Date(), historyDb, historyDbOlder),
+  get_opportunity: async (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => {
+    const res = await getOpportunity(db, args, new Date(), historyDb) as Row;
+    if (!res?.found && historyDbOlder) return getOpportunity(db, args, new Date(), historyDbOlder);
+    return res;
+  },
+  summarize_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => summarizeOpportunities(db, args, new Date(), historyDb, historyDbOlder),
+  get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder) => {
+    const [opportunities, publicFiles] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!)]);
     const staleFiles = [publicFiles.entities, publicFiles.exclusions].filter(file => file.stale);
     const stale = opportunities.stale || staleFiles.length > 0;
     return {...opportunities, ...publicFiles, stale,
