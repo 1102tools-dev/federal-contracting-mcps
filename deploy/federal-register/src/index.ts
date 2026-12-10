@@ -1,7 +1,16 @@
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable } from "../../shared/edge";
+import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
+
+// Edge L1 TTLs (seconds): Federal Register publishes once per business day;
+// documents/agencies stay fresh 12h, searches 1h, intraday public inspection 15m.
+const FEDERAL_REGISTER_CACHE_TTL: Record<string, number> = {
+  get_document: 43200,
+  get_documents_batch: 43200,
+  list_agencies: 43200,
+  get_public_inspection: 900,
+};
 
 export class FederalRegister extends Container {
   defaultPort = 8080;
@@ -46,10 +55,14 @@ export default {
       });
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-federal-register");
-      // The Dell first (deploy/dell), then this container.
+      // Edge L1 cache -> Dell L2 (deploy/dell) -> container fallback.
       const started = Date.now();
-      const response = await originFirst(env, url.pathname, {method: request.method, headers, body},
-        () => fetchWithRetry(() => backend.fetch(forwarded())));
+      const response = await withEdgeCache(
+        body,
+        {service: "federal-register", ttl: FEDERAL_REGISTER_CACHE_TTL, defaultTtl: 3600, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA},
+        () => originFirst(env, url.pathname, {method: request.method, headers, body},
+          () => fetchWithRetry(() => backend.fetch(forwarded()))),
+      );
       const logged = await logToolCall("federal-register", body, response, started, request.headers.get("User-Agent"));
       return explainCapacity(logged, body, "Federal Register");
     } catch (error) {

@@ -1,7 +1,7 @@
 import { HourlyBudget, budgetMessage, readBoundedBody, BodyTimeoutError } from "./hourly-budget";
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable } from "../../shared/edge";
+import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 
 export class GSACalc extends Container {
@@ -80,10 +80,14 @@ export default {
       });
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-gsa-calc");
-      // The Dell first (deploy/dell), then this container.
+      // Edge L1 cache (12h, matching Dell L2) -> Dell (deploy/dell) -> container fallback.
       const started = Date.now();
-      const response = await originFirst(env, url.pathname, {method: request.method, headers, body},
-        () => fetchWithRetry(() => backend.fetch(forwarded())));
+      const response = await withEdgeCache(
+        body,
+        {service: "gsa-calc", ttl: 43200, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA},
+        () => originFirst(env, url.pathname, {method: request.method, headers, body},
+          () => fetchWithRetry(() => backend.fetch(forwarded()))),
+      );
       const logged = await logToolCall("gsa-calc", body, response, started, request.headers.get("User-Agent"));
       return explainCapacity(logged, body, "GSA CALC+");
     } catch (error) {

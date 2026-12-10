@@ -488,6 +488,104 @@ export interface ToolCallRecord {
   meta: string[];
 }
 
+export interface EdgeAnswerCache {
+  match(key: Request): Promise<Response | undefined>;
+  put(key: Request, response: Response): Promise<void>;
+}
+
+export interface EdgeCacheOptions {
+  service: string;
+  ttl: Record<string, number> | number;
+  defaultTtl?: number;
+  release?: string;
+  cache?: EdgeAnswerCache;
+}
+
+function stableJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableJson);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value).sort().map(k => [k, stableJson((value as Record<string, unknown>)[k])]),
+    );
+  }
+  return value;
+}
+
+/** Edge L1 answer cache for Dell-backed MCP Workers (Cloudflare caches.default).
+ * Caches successful JSON-RPC tools/call results under a SHA-256 fingerprint of
+ * (service, release, tool, canonical args), never storing queries or user IDs.
+ * Cache misses pass through to the Dell (L2) and populate the edge on success. */
+export async function withEdgeCache(
+  body: ArrayBuffer | null,
+  options: EdgeCacheOptions,
+  fetchOrigin: () => Promise<Response>,
+): Promise<Response> {
+  if (!body || !body.byteLength) return fetchOrigin();
+  let message: unknown;
+  try {
+    message = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return fetchOrigin();
+  }
+  if (!isObject(message) || message.method !== "tools/call" || message.id === undefined) {
+    return fetchOrigin();
+  }
+  const params = message.params;
+  if (!isObject(params) || typeof params.name !== "string") return fetchOrigin();
+  const name = params.name;
+  const seconds = typeof options.ttl === "number"
+    ? options.ttl
+    : (Object.hasOwn(options.ttl, name) ? options.ttl[name] : (options.defaultTtl ?? 0));
+  if (!seconds || seconds <= 0) return fetchOrigin();
+
+  const cache = options.cache ?? (globalThis as {caches?: {default?: EdgeAnswerCache}}).caches?.default;
+  if (!cache) return fetchOrigin();
+
+  const args = isObject(params.arguments) ? params.arguments : {};
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(JSON.stringify([options.service, options.release ?? "", name, stableJson(args)])),
+  );
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+  const key = new Request(`https://answer-cache.${options.service}.1102tools.com/${hex}`);
+
+  const hit = await cache.match(key).catch(() => undefined);
+  const cachedResult = hit && await hit.json().catch(() => undefined);
+  if (cachedResult !== undefined) {
+    return new Response(
+      JSON.stringify({jsonrpc: "2.0", id: message.id, result: cachedResult}),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-1102tools-Cache": "hit",
+          "X-1102tools-Backend": "edge-cache",
+        },
+      },
+    );
+  }
+
+  const response = await fetchOrigin();
+  const headers = new Headers(response.headers);
+  headers.set("X-1102tools-Cache", "miss");
+  const size = Number(response.headers.get("Content-Length") ?? "0");
+  if (!response.body || response.status !== 200 || size > MAX_RESULT_BYTES) {
+    return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
+  }
+  const text = await response.text();
+  const parsed = rpcAnswer(text);
+  if (isObject(parsed) && isObject(parsed.result) && parsed.result.isError !== true && !isObject(parsed.error)) {
+    await cache.put(
+      key,
+      new Response(JSON.stringify(parsed.result), {
+        headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${seconds}`},
+      }),
+    ).catch(() => {});
+  }
+  headers.delete("Content-Length");
+  return new Response(text, {status: response.status, statusText: response.statusText, headers});
+}
+
 /** Logs a tools/call with its result and hands back an answer with the same body. */
 export async function logToolCall(
   service: string,

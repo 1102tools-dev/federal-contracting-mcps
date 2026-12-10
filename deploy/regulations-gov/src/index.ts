@@ -1,7 +1,16 @@
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable } from "../../shared/edge";
+import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
+
+// Edge L1 TTLs (seconds), matching the Dell cache: 6h for detail lookups,
+// 15m for searches/open comment periods, uncached for access status.
+const REGULATIONS_CACHE_TTL: Record<string, number> = {
+  get_access_status: 0,
+  get_document_detail: 21600,
+  get_comment_detail: 21600,
+  get_docket_detail: 21600,
+};
 
 export class RegulationsGov extends Container {
   defaultPort = 8080;
@@ -49,10 +58,14 @@ export default {
       });
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-regulations-gov");
-      // The Dell first (deploy/dell), then this container.
+      // Edge L1 cache -> Dell L2 (deploy/dell) -> container fallback.
       const started = Date.now();
-      const response = await originFirst(env, url.pathname, {method: request.method, headers, body},
-        () => fetchWithRetry(() => backend.fetch(forwarded())), {"X-Regulations-Key": env.REGULATIONS_GOV_API_KEY ?? ""});
+      const response = await withEdgeCache(
+        body,
+        {service: "regulations-gov", ttl: REGULATIONS_CACHE_TTL, defaultTtl: 900, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA},
+        () => originFirst(env, url.pathname, {method: request.method, headers, body},
+          () => fetchWithRetry(() => backend.fetch(forwarded())), {"X-Regulations-Key": env.REGULATIONS_GOV_API_KEY ?? ""}),
+      );
       const logged = await logToolCall("regulations-gov", body, response, started, request.headers.get("User-Agent"));
       return explainCapacity(logged, body, "Regulations.gov");
     } catch (error) {

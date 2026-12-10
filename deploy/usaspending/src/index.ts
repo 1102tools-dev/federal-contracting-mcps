@@ -1,7 +1,41 @@
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable } from "../../shared/edge";
+import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
+
+// Edge L1 TTLs (seconds). USAspending updates nightly; detail/reference lookups
+// stay fresh for 12h, searches/aggregations for 2h, freshness metadata for 5m.
+const USASPENDING_CACHE_TTL: Record<string, number> = {
+  awards_last_updated: 300,
+  get_award_detail: 43200,
+  get_transactions: 43200,
+  get_award_funding: 43200,
+  get_award_funding_rollup: 43200,
+  get_award_subaward_count: 43200,
+  get_award_federal_account_count: 43200,
+  get_award_transaction_count: 43200,
+  get_idv_children: 43200,
+  get_idv_amounts: 43200,
+  get_idv_funding: 43200,
+  get_idv_funding_rollup: 43200,
+  get_idv_activity: 43200,
+  lookup_piid: 43200,
+  get_recipient_profile: 43200,
+  get_recipient_children: 43200,
+  get_naics_details: 43200,
+  get_psc_filter_tree: 43200,
+  get_state_profile: 43200,
+  get_award_types_reference: 43200,
+  get_def_codes_reference: 43200,
+  get_glossary: 43200,
+  list_toptier_agencies: 43200,
+  list_states: 43200,
+  get_submission_periods: 43200,
+  get_federal_account_detail: 43200,
+  get_federal_account_object_classes: 43200,
+  get_federal_account_program_activities: 43200,
+  get_federal_account_fy_snapshot: 43200,
+};
 
 export class USASpending extends Container {
   defaultPort = 8080;
@@ -46,10 +80,14 @@ export default {
       });
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-usaspending");
-      // The Dell first (deploy/dell), then this container.
+      // Edge L1 cache -> Dell L2 (deploy/dell) -> container fallback.
       const started = Date.now();
-      const response = await originFirst(env, url.pathname, {method: request.method, headers, body},
-        () => fetchWithRetry(() => backend.fetch(forwarded())));
+      const response = await withEdgeCache(
+        body,
+        {service: "usaspending", ttl: USASPENDING_CACHE_TTL, defaultTtl: 7200, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA},
+        () => originFirst(env, url.pathname, {method: request.method, headers, body},
+          () => fetchWithRetry(() => backend.fetch(forwarded()))),
+      );
       const logged = await logToolCall("usaspending", body, response, started, request.headers.get("User-Agent"));
       return explainCapacity(logged, body, "USAspending");
     } catch (error) {

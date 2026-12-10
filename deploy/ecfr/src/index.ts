@@ -1,8 +1,19 @@
 import {Container, getContainer} from "@cloudflare/containers";
-import {explainCapacity, explainUnavailable, fetchWithRetry, originFirst, withToolCallLog} from "../../shared/edge.ts";
+import {explainCapacity, explainUnavailable, fetchWithRetry, originFirst, withEdgeCache, withToolCallLog} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {toForwardUrl} from "./forward.ts";
 import {makeWorker, type Env} from "./worker.ts";
+
+// Edge L1 TTLs (seconds) for the Dell-backed search/history tools (current text
+// is served from D1 in src/worker.ts without reaching toBackend).
+const ECFR_CACHE_TTL: Record<string, number> = {
+  compare_versions: 21600,
+  get_version_history: 21600,
+  get_corrections: 21600,
+  get_ancestry: 21600,
+  list_agencies: 21600,
+  get_latest_date: 900,
+};
 
 // The protocol and most tool calls are answered by the Worker from D1
 // (src/worker.ts); the rest go to the Python server below. The staging Worker
@@ -29,9 +40,13 @@ async function toBackend(request: Request, body: ArrayBuffer | null, env: Env): 
     });
     // A single named instance preserves process/file pacing across all users.
     const container = getContainer(env.BACKEND as DurableObjectNamespace<ECFR>, "public-ecfr");
-    // The Dell first (deploy/dell), then this container.
-    const response = await originFirst(env, url.pathname, {method: request.method, headers, body},
-      () => fetchWithRetry(() => container.fetch(forwarded())));
+    // Edge L1 cache -> Dell L2 (deploy/dell) -> container fallback.
+    const response = await withEdgeCache(
+      body,
+      {service: "ecfr", ttl: ECFR_CACHE_TTL, defaultTtl: 3600, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA},
+      () => originFirst(env, url.pathname, {method: request.method, headers, body},
+        () => fetchWithRetry(() => container.fetch(forwarded()))),
+    );
     const backend = response.headers.get("X-1102tools-Backend");
     const explained = explainCapacity(response, body, "eCFR");
     if (backend && explained !== response) explained.headers.set("X-1102tools-Backend", backend);
