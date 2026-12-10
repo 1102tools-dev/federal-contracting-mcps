@@ -267,7 +267,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     }
     const q = buildSql(f, now, archivedTable);
     const stmts = [
-      targetDb.prepare(`SELECT substr(o.posted_date, 1, 7) AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} AND o.posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 40`).bind(...q.params),
+      targetDb.prepare(`SELECT substr(o.posted_date, 1, 7) AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} AND o.posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80`).bind(...q.params),
       targetDb.prepare(`SELECT o.department AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
       targetDb.prepare(`SELECT o.notice_type AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 20`).bind(...q.params),
       targetDb.prepare(`SELECT o.set_aside_code AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
@@ -355,46 +355,29 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
   };
 }
 
-/** Handles GET /api/explorer/search — live search across Present, Historical (all 6-year shards), or Both. */
+/** Handles GET /api/explorer/search — live search across Present, Historical (all 6-year shards), or Both.
+ * Uses the exact same buildSql() predicate as handleOverview across all scopes so summary/chart totals and
+ * search result counts always match 100%. */
 async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date) {
   const f = parseFilters(sp);
   const rawSort = (sp.get("sort") ?? (f.keywords ? "relevance" : f.scope === "active" ? "deadline" : "newest")).toLowerCase();
   const sort = rawSort === "deadline" || rawSort === "newest" || rawSort === "relevance" ? rawSort : "newest";
   const limit = Math.min(50, Math.max(1, Number(sp.get("limit") ?? "25") || 25));
   const offset = Math.min(10000, Math.max(0, Number(sp.get("offset") ?? "0") || 0));
+  const nowUtc = now.toISOString().slice(0, 19) + "Z";
+  const noRespSet = new Set(NO_RESPONSE_TYPES);
+  const noRespSqlList = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
 
-  if (f.scope === "active") {
-    const args: Record<string, unknown> = {
-      sort: sort === "relevance" && !f.keywords ? "newest" : sort,
-      limit,
-      offset,
-      include_archived: false,
-      include_past_deadlines: f.include_past_deadlines,
-    };
-    if (f.keywords) args.keywords = f.keywords;
-    if (f.notice_types.length) args.notice_types = f.notice_types;
-    if (f.naics_codes.length) args.naics_codes = f.naics_codes;
-    if (f.psc_codes.length) args.psc_codes = f.psc_codes;
-    if (f.set_aside_codes.length) args.set_aside_codes = f.set_aside_codes;
-    if (f.agency) args.agency = f.agency;
-    if (f.office_state) args.office_state = f.office_state;
-    if (f.place_of_performance_state) args.place_of_performance_state = f.place_of_performance_state;
-    if (f.posted_from) args.posted_from = f.posted_from;
-    if (f.posted_to) args.posted_to = f.posted_to;
-    if (f.deadline_from) args.deadline_from = f.deadline_from;
-    if (f.deadline_to) args.deadline_to = f.deadline_to;
-    return searchOpportunities(db, args, now, historyDbs[0]);
-  }
-
-  // Multi-shard search across Active (if scope === "both") + all 6-year archived shards in parallel
+  // Multi-shard search across Active (when scope === "both" or "active") + 6-year archived shards (when scope === "both" or "archived")
   const fetchLimit = Math.min(offset + limit, 500);
   const queryShard = async (targetDb: Database, archivedTable: boolean) => {
     const q = buildSql(f, now, archivedTable);
     const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
+    const actionableExpr = `(o.response_deadline_utc IS NOT NULL AND o.response_deadline_utc >= '${nowUtc}' AND o.notice_type NOT IN (${noRespSqlList}))`;
     const orderBy = sort === "relevance" && q.fts
       ? `bm25(${ftsTable}), o.posted_date DESC`
       : sort === "deadline"
-        ? "o.response_deadline_utc IS NULL, o.response_deadline_utc ASC, o.posted_date DESC"
+        ? `CASE WHEN ${actionableExpr} THEN 0 ELSE 1 END ASC, CASE WHEN ${actionableExpr} THEN o.response_deadline_utc END ASC, o.posted_date DESC`
         : "o.posted_date DESC";
     const rankSel = q.fts ? `, bm25(${ftsTable}) AS _rank` : "";
     const archSel = archivedTable ? ", o.archived_on" : "";
@@ -418,8 +401,10 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
   };
 
   const tasks: Promise<{archived: boolean; total: number; rows: Row[]}>[] = [];
-  if (f.scope === "both") tasks.push(queryShard(db, false));
-  for (const hdb of historyDbs) tasks.push(queryShard(hdb, true));
+  if (f.scope === "both" || f.scope === "active") tasks.push(queryShard(db, false));
+  if (f.scope === "both" || f.scope === "archived") {
+    for (const hdb of historyDbs) tasks.push(queryShard(hdb, true));
+  }
 
   const shardResults = await Promise.all(tasks);
   let activeMatches = 0;
@@ -431,14 +416,21 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
     merged.push(...sr.rows);
   }
 
+  const isActionable = (r: Row) =>
+    Boolean(r.response_deadline_utc && String(r.response_deadline_utc) >= nowUtc && !noRespSet.has(String(r.notice_type ?? "")));
+
   merged.sort((a, b) => {
     if (sort === "relevance" && f.keywords) {
       const ra = Number(a._rank ?? 0), rb = Number(b._rank ?? 0);
       if (ra !== rb) return ra - rb;
     }
     if (sort === "deadline") {
-      const da = a.response_deadline_utc || "9999-99-99", dbv = b.response_deadline_utc || "9999-99-99";
-      if (da !== dbv) return da.localeCompare(dbv);
+      const aa = isActionable(a), ab = isActionable(b);
+      if (aa !== ab) return aa ? -1 : 1;
+      if (aa && ab) {
+        const da = String(a.response_deadline_utc), dbv = String(b.response_deadline_utc);
+        if (da !== dbv) return da.localeCompare(dbv);
+      }
     }
     const pa = String(a.posted_date ?? ""), pb = String(b.posted_date ?? "");
     if (pa !== pb) return pb.localeCompare(pa);
@@ -680,7 +672,7 @@ export async function handleExplorerApi(
   const cacheTtl = stamp !== null ? 86400 : 60;
   let cacheKey: Request | undefined;
   if (cache) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v3-6yr", release, cacheStamp, endpoint, sortedParams])));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v4-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
     const hit = await cache.match(cacheKey).catch(() => undefined);
@@ -700,35 +692,39 @@ export async function handleExplorerApi(
   }
 
   const now = new Date();
-  let data: unknown;
-  try {
+  const runEndpoint = async (): Promise<unknown> => {
     if (endpoint === "overview") {
-      data = await handleOverview(db, historyDbs, url.searchParams, now);
-    } else if (endpoint === "search") {
-      data = await handleSearch(db, historyDbs, url.searchParams, now);
-    } else if (endpoint === "notice") {
+      return handleOverview(db, historyDbs, url.searchParams, now);
+    }
+    if (endpoint === "search") {
+      return handleSearch(db, historyDbs, url.searchParams, now);
+    }
+    if (endpoint === "notice") {
       const noticeId = url.searchParams.get("notice_id")?.trim();
       const sol = url.searchParams.get("solicitation_number")?.trim();
       if (!noticeId && !sol) throw new ToolError("Provide notice_id or solicitation_number.");
       if (noticeId && !NOTICE_ID_RE.test(noticeId)) throw new ToolError("notice_id must be a 32-character hex ID.");
       const lookupArgs = noticeId ? {notice_id: noticeId} : {solicitation_number: sol};
-      let res: Row;
       try {
-        res = await getOpportunity(db, lookupArgs, now, historyDbs[0]) as Row;
-        if (!res?.found && historyDbs[1]) {
-          res = await getOpportunity(db, lookupArgs, now, historyDbs[1]) as Row;
-        }
+        return await getOpportunity(db, lookupArgs, now, historyDbs[0], historyDbs[1]) as Row;
       } catch (e) {
         if (noticeId && e instanceof ToolError && /refreshing/i.test(e.message)) {
-          res = await readNoticeDirect(db, historyDbs, noticeId);
-        } else {
-          throw e;
+          return readNoticeDirect(db, historyDbs, noticeId);
         }
+        throw e;
       }
-      data = res;
-    } else {
-      data = await handleChanges(db, historyDbs[0], url.searchParams);
     }
+    return handleChanges(db, historyDbs[0], url.searchParams);
+  };
+
+  let data: unknown;
+  try {
+    // One quiet retry after a brief pause on transient D1 overload so rapid UI filter bursts don't surface 503s.
+    data = await runEndpoint().catch(async err => {
+      if (err instanceof ToolError) throw err;
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return runEndpoint();
+    });
   } catch (err) {
     if (err instanceof ToolError) {
       recordExplorerMetric(metrics, endpoint, url.searchParams, "", 400, Date.now() - started);

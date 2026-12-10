@@ -374,3 +374,54 @@ def test_history_rolling_three_year_age_off_keeps_recently_closed_long_notices(t
     remaining = [r["notice_id"] for r in d1.history.query("SELECT notice_id FROM archived_opportunities")]
     assert remaining == ["1" * 32]
     assert d1.history.query("SELECT COUNT(*) AS n FROM opportunity_changes")[0]["n"] == 0
+
+
+def test_six_year_conveyor_rolls_to_older_shard_prunes_beyond_six_years_and_heals_crash_overlap(tmp_path, d1):
+    d1.history = SqliteD1()
+    d1.history_older = SqliteD1()
+
+    day1 = [
+        notice("1" * 32, **{"Sol#": "SOL-6YR", "Sub-Tier": "ARMY", "PostedDate": "2026-09-01 09:00:00", "ArchiveDate": "2026-12-01"}),
+    ]
+    p1 = tmp_path / "s1.csv"
+    p1.write_bytes(csv_bytes(day1))
+    loader.main(["--local", "--csv", str(p1), "--file-date", "2026-09-25", "--allow-small"])
+
+    template = dict(d1.query(f"SELECT * FROM opportunities WHERE notice_id = '{'1'*32}'")[0])
+
+    # Seed:
+    # - '3' in history: posted 2023-09-20 (>3yr on 2026-09-26, <6yr) -> MUST roll from history -> history_older
+    # - '6' in history_older: posted 2020-09-20 (>6yr on 2026-09-26) -> MUST prune from history_older
+    # - '5' in history_older: posted 2021-05-01 under SOL-6YR (is_latest=1) -> MUST flip is_latest=0 when new active amendment '2' arrives!
+    # - '1' duplicated in history (simulating a partial crashed run before active DB finished) -> MUST self-heal via full sweep!
+    row_3yr = {**template, "notice_id": "3" * 32, "solicitation_number": "SOL-ROLL", "posted_date": "2023-09-20",
+               "posted_at": "2023-09-20 09:00:00", "archive_date": "2023-10-05", "archived_on": "2023-10-05", "source_file": "FY23.csv"}
+    row_crash_dup = {**template, "notice_id": "1" * 32, "archived_on": "2026-09-25", "source_file": "crash.csv"}
+    d1.history.execute_file([loader.archived_upsert_sql(row_3yr), loader.archived_upsert_sql(row_crash_dup)])
+    # Note: history_status still says archived_notices=0 from day1, so actual_hist_n (2) != 0 triggers crash-recovery sweep!
+
+    row_6yr = {**template, "notice_id": "6" * 32, "solicitation_number": "SOL-TOO-OLD", "posted_date": "2020-09-20",
+               "posted_at": "2020-09-20 09:00:00", "archive_date": "2020-10-05", "archived_on": "2020-10-05", "source_file": "FY20.csv"}
+    row_5yr = {**template, "notice_id": "5" * 32, "solicitation_number": "SOL-6YR", "posted_date": "2021-05-01",
+               "posted_at": "2021-05-01 09:00:00", "archive_date": "2021-06-01", "archived_on": "2021-06-01", "source_file": "FY21.csv", "is_latest": 1}
+    d1.history_older.execute_file([loader.archived_upsert_sql(row_6yr), loader.archived_upsert_sql(row_5yr)])
+
+    day2 = [
+        day1[0],
+        notice("2" * 32, **{"Sol#": "SOL-6YR", "Sub-Tier": "ARMY", "PostedDate": "2026-09-26 09:00:00", "ArchiveDate": "2026-12-01"}),
+    ]
+    p2 = tmp_path / "s2.csv"
+    p2.write_bytes(csv_bytes(day2))
+    loader.main(["--local", "--csv", str(p2), "--file-date", "2026-09-26", "--allow-small"])
+
+    hist_rows = d1.history.query("SELECT notice_id, is_latest FROM archived_opportunities")
+    assert hist_rows == []  # '3' rolled to older, crash duplicate '1' swept out!
+
+    older_rows = {r["notice_id"]: r["is_latest"] for r in d1.history_older.query("SELECT notice_id, is_latest FROM archived_opportunities")}
+    assert older_rows == {"3" * 32: 1, "5" * 32: 0}  # '3' arrived, '6' pruned (>6yr), '5' flipped to is_latest=0 by active '2'!
+
+    older_st = {r["key"]: json.loads(r["value"]) for r in d1.history_older.query("SELECT key, value FROM history_status")}
+    assert older_st["archived_notices"] == 2
+    assert older_st["latest_versions"] == 1
+    assert older_st["explorer_overview_rollup"]["total"] == 1
+
