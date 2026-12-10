@@ -790,7 +790,8 @@ function renderExplorerCardSvg(ov: Awaited<ReturnType<typeof handleOverview>>): 
     const ar = m.archived || 0;
     const ac = m.active || 0;
     const arH = ar > 0 ? Math.max(1.2, (ar / mx) * maxH) : 0;
-    const acH = ac > 0 ? Math.max(1.4, (ac / mx) * maxH) : 0;
+    const rawAcH = (ac / mx) * maxH;
+    const acH = ac > 0 ? (ar > 0 ? (rawAcH >= 0.9 ? rawAcH : 0) : Math.max(1.4, rawAcH)) : 0;
     const arY = baseY - arH;
     if (arH > 0) {
       bars.push(`<rect x="${x.toFixed(2)}" y="${arY.toFixed(2)}" width="${bw.toFixed(2)}" height="${arH.toFixed(2)}" rx="1.1" fill="#c68b38"/>`);
@@ -902,7 +903,7 @@ export async function handleExplorerApi(
   const cacheTtl = stamp !== null ? 86400 : 60;
   let cacheKey: Request | undefined;
   if (cache) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v5-6yr", release, cacheStamp, endpoint, sortedParams])));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v6-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
     const hit = await cache.match(cacheKey).catch(() => undefined);
