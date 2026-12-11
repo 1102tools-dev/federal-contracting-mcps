@@ -672,7 +672,7 @@ function csvCell(val: unknown): string {
   return s;
 }
 
-function buildCsvFilename(f: FilterInput, now: Date): string {
+function buildCsvFilename(f: FilterInput, now: Date, exportedRows: number, total: number): string {
   const parts: string[] = ["sam-explorer"];
   const addSlug = (raw?: string) => {
     if (!raw || parts.length >= 4) return;
@@ -685,6 +685,9 @@ function buildCsvFilename(f: FilterInput, now: Date): string {
   addSlug(f.set_aside_codes[0]);
   addSlug(f.office_state);
   addSlug(f.keywords);
+  if (total > exportedRows && exportedRows > 0) {
+    parts.push(`top-${exportedRows}-of-${total}`);
+  }
   parts.push(now.toISOString().slice(0, 10));
   return `${parts.join("-")}.csv`;
 }
@@ -739,7 +742,7 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
 
   return {
     csv: "\uFEFF" + lines.join("\r\n") + "\r\n",
-    filename: buildCsvFilename(f, now),
+    filename: buildCsvFilename(f, now, slice.length, total),
     total,
     exportedRows: slice.length,
   };

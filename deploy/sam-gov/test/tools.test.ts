@@ -1105,8 +1105,9 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   assert.equal(csvRes1.status, 200);
   assert.equal(csvRes1.headers.get("Content-Type"), "text/csv; charset=utf-8");
   assert.equal(csvRes1.headers.get("X-1102tools-Cache"), "miss");
-  assert.match(csvRes1.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-army-.*\.csv"/);
+  assert.match(csvRes1.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-army-top-5-of-\d+-\d{4}-\d{2}-\d{2}\.csv"/);
   assert.equal(csvRes1.headers.get("X-1102tools-Exported-Rows"), "5");
+  assert.equal(csvRes1.headers.get("X-1102tools-Export-Capped"), "1");
   const csvBytes = new Uint8Array(await csvRes1.clone().arrayBuffer());
   assert.deepEqual([...csvBytes.slice(0, 3)], [0xef, 0xbb, 0xbf], "raw HTTP bytes begin with UTF-8 BOM for Excel");
   const csvText = await csvRes1.text();
@@ -1118,5 +1119,10 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   const csvRes2 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?agency=ARMY&limit=5"), csvEnv);
   assert.equal(csvRes2.headers.get("X-1102tools-Cache"), "hit");
   assert.equal(csvRes2.headers.get("X-1102tools-Exported-Rows"), "5");
-  assert.match(csvRes2.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-army-.*\.csv"/);
+  assert.match(csvRes2.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-army-top-5-of-\d+-\d{4}-\d{2}-\d{2}\.csv"/);
+
+  // Uncapped export (scope=active has only 2 rows, limit=50) keeps clean filename without top-X-of-Y suffix
+  const csvUncapped = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?scope=active&agency=ARMY"), csvEnv);
+  assert.equal(csvUncapped.headers.get("X-1102tools-Export-Capped"), "0");
+  assert.match(csvUncapped.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-live-army-\d{4}-\d{2}-\d{2}\.csv"/);
 });
