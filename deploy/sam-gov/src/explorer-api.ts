@@ -1435,7 +1435,7 @@ function renderExplorerCardSvg(ov: Awaited<ReturnType<typeof handleOverview>>): 
   <text x="544" y="28" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8" font-weight="600" letter-spacing="0.8" fill="#007a59">BOOKMARK · NO LOGIN</text>
 
   <text x="16" y="55" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="18.5" font-weight="700" letter-spacing="-0.35" fill="#172f2a">SAM.gov Explorer</text>
-  <text x="544" y="54" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" font-weight="500" fill="#456358">Updated nightly ~1:15 AM ET</text>
+  <text x="544" y="54" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" font-weight="500" fill="#456358">Updated nightly · checked every 2h</text>
 
   <text x="16" y="74" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.4" fill="#425850">Search live SAM.gov notices alongside 6 years of archived solicitations, closed</text>
   <text x="16" y="91" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.4" fill="#425850">Sources Sought, sole-source J&amp;As, and daily silent edits in your browser.</text>
