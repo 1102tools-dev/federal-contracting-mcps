@@ -1158,9 +1158,125 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   const expEnv = {...csvEnv, HISTORY_DB: expHist1, HISTORY_DB_OLDER: wrapExplain(hist2)};
   const ovWosb = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/overview?set_aside_codes=WOSB"), expEnv);
   assert.equal(ovWosb.status, 200);
+  const ovSol = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/overview?notice_types=Solicitation"), expEnv);
+  assert.equal(ovSol.status, 200);
   await summarizeOpportunities(csvAct, {group_by: "naics", set_aside_codes: ["WOSB"], include_archived: true}, NOW, expHist1 as any);
-  assert.ok(ovPlans.length >= 3);
+  await summarizeOpportunities(csvAct, {group_by: "naics", notice_types: ["Solicitation"], include_archived: true}, NOW, expHist1 as any);
+  assert.ok(ovPlans.length >= 5);
   for (const plan of ovPlans) {
-    assert.match(plan, /COVERING INDEX arch_(facets|set_aside_posted|naics_posted|state_posted)/, `must use a COVERING INDEX, got: ${plan}`);
+    assert.match(plan, /COVERING INDEX arch_(facets|set_aside_posted|naics_posted|state_posted|type_posted)/, `must use a COVERING INDEX, got: ${plan}`);
   }
+  assert.ok(ovPlans.some(p => /COVERING INDEX arch_type_posted/.test(p)), "Notice Type overview/summarize pins COVERING INDEX arch_type_posted");
+
+  // 6. Rare/zero-match Agency search uses COVERING INDEX arch_facets for candidate rowids (0 main-table description reads)
+  const agencySearchPlans: string[] = [];
+  const wrapSearchExplain = (target: any) => ({
+    ...target,
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          if (/FROM archived_opportunities/.test(sql) && !/COUNT\(\*\)/.test(sql)) {
+            const p = target.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
+            agencySearchPlans.push(p);
+          }
+          return target.prepare(sql).bind(...values).all();
+        },
+      }),
+    }),
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  });
+  const rareAgencyEnv = {...csvEnv, ANSWER_CACHE: undefined, HISTORY_DB: wrapSearchExplain(hist1), HISTORY_DB_OLDER: wrapSearchExplain(hist2)};
+  const rareRes = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?agency=NONEXISTENT_OFFICE_XYZ"), rareAgencyEnv);
+  assert.equal(rareRes.status, 200);
+  assert.equal(((await rareRes.json()) as any).total_matches, 0);
+  assert.ok(agencySearchPlans.length >= 2);
+  for (const plan of agencySearchPlans) {
+    assert.match(plan, /COVERING INDEX arch_facets/, `Agency candidate lookup must scan COVERING INDEX arch_facets, got: ${plan}`);
+  }
+
+  // 7. Pre-computed dropdown rollups + shard date skipping + browser Cache-Control
+  const rollupHist1 = historyDatabase([
+    archivedNotice(5100, {notice_type: "Solicitation", set_aside_code: "WOSB", department: "DEPT OF DEFENSE", naics_code: "541512", posted_date: "2025-07-10", posted_at: "2025-07-10 10:00:00"}),
+    archivedNotice(5101, {notice_type: "Combined Synopsis/Solicitation", set_aside_code: "SBA", department: "DEPT OF DEFENSE", naics_code: "541519", posted_date: "2025-07-11", posted_at: "2025-07-11 10:00:00"}),
+  ]);
+  const rollupHist2 = historyDatabase([
+    archivedNotice(5200, {notice_type: "Solicitation", set_aside_code: "WOSB", department: "VETERANS AFFAIRS, DEPARTMENT OF", naics_code: "541512", posted_date: "2022-04-15", posted_at: "2022-04-15 10:00:00"}),
+  ]);
+  rollupHist1.raw.prepare("INSERT OR REPLACE INTO history_status (key, value) VALUES (?, ?), (?, ?), (?, ?)").run(
+    "earliest_posted_date", JSON.stringify("2025-01-01"),
+    "latest_posted_date", JSON.stringify("2026-09-25"),
+    "explorer_nt_rollups", JSON.stringify({
+      "Solicitation": {
+        total: 1,
+        timeline: [{value: "2025-07", count: 1}],
+        agency: [{value: "DEPT OF DEFENSE", count: 1}],
+        notice_type: [{value: "Solicitation", count: 1}],
+        set_aside: [{value: "WOSB", count: 1}],
+        naics: [{value: "541512", count: 1}],
+      },
+      "Combined Synopsis/Solicitation": {
+        total: 1,
+        timeline: [{value: "2025-07", count: 1}],
+        agency: [{value: "DEPT OF DEFENSE", count: 1}],
+        notice_type: [{value: "Combined Synopsis/Solicitation", count: 1}],
+        set_aside: [{value: "SBA", count: 1}],
+        naics: [{value: "541519", count: 1}],
+      },
+    }),
+  );
+  rollupHist2.raw.prepare("INSERT OR REPLACE INTO history_status (key, value) VALUES (?, ?), (?, ?), (?, ?)").run(
+    "earliest_posted_date", JSON.stringify("2021-01-01"),
+    "latest_posted_date", JSON.stringify("2023-12-31"),
+    "explorer_nt_rollups", JSON.stringify({
+      "Solicitation": {
+        total: 1,
+        timeline: [{value: "2022-04", count: 1}],
+        agency: [{value: "VETERANS AFFAIRS, DEPARTMENT OF", count: 1}],
+        notice_type: [{value: "Solicitation", count: 1}],
+        set_aside: [{value: "WOSB", count: 1}],
+        naics: [{value: "541512", count: 1}],
+      },
+    }),
+  );
+  let hist1TableReads = 0;
+  let hist2TableReads = 0;
+  const countTableReads = (target: any, bump: () => void) => ({
+    ...target,
+    prepare: (sql: string) => {
+      if (/archived_opportunities/.test(sql)) bump();
+      return target.prepare(sql);
+    },
+  });
+  const rollupAct = database(true, []);
+  rollupAct.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-09-25T08:00:00Z"), JSON.stringify("2026-09-25")
+  );
+  const rollupEnv = {
+    DB: rollupAct, ENTITY_DB: rollupAct,
+    HISTORY_DB: countTableReads(rollupHist1, () => { hist1TableReads++; }),
+    HISTORY_DB_OLDER: countTableReads(rollupHist2, () => { hist2TableReads++; }),
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+
+  // Multi-type Notice Type overview reads 0 rows from archived_opportunities (served 100% from pre-computed history_status!)
+  const multiNtOv = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/overview?notice_types=Combined+Synopsis%2FSolicitation%2CSolicitation"), rollupEnv);
+  assert.equal(multiNtOv.status, 200);
+  assert.match(multiNtOv.headers.get("Cache-Control") ?? "", /max-age=60/);
+  const multiNtBody: any = await multiNtOv.json();
+  assert.equal(multiNtBody.totals.archived, 3);
+  assert.equal(hist1TableReads, 0, "Overview on pre-computed Notice Types touches archived_opportunities 0 times on shard 1");
+  assert.equal(hist2TableReads, 0, "Overview on pre-computed Notice Types touches archived_opportunities 0 times on shard 2");
+
+  // Date-filtered query for 2025 skips shard 2 (2021–2023) completely!
+  hist1TableReads = 0;
+  hist2TableReads = 0;
+  const dateSkipRes = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?posted_from=2025-07-01&posted_to=2025-07-31"), rollupEnv);
+  assert.equal(dateSkipRes.status, 200);
+  assert.equal(((await dateSkipRes.json()) as any).total_matches, 2);
+  assert.ok(hist1TableReads > 0, "In-range 2025 shard was queried");
+  assert.equal(hist2TableReads, 0, "Out-of-range 2021-2023 shard was skipped completely");
 });

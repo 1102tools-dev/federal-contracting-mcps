@@ -224,14 +224,25 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     q.where.push(`o.notice_type IN (${types.map(() => "?").join(", ")})`);
     q.params.push(...types);
   }
-  const prefixes = (key: string, column: string, pattern: RegExp, hint: string) => {
+  const prefixes = (key: string, column: string, pattern: RegExp, hint: string, exactLen: number) => {
     const codes = list(args, key, pattern, hint);
     if (!codes.length) return;
-    q.where.push("(" + codes.map(() => `o.${column} LIKE ?`).join(" OR ") + ")");
-    q.params.push(...codes.map(c => c + "%"));
+    const clauses: string[] = [];
+    for (const raw of codes) {
+      const c = raw.toUpperCase();
+      if (c.length >= exactLen) {
+        clauses.push(`o.${column} = ?`);
+        q.params.push(c);
+      } else {
+        const upper = c.slice(0, -1) + String.fromCharCode(c.charCodeAt(c.length - 1) + 1);
+        clauses.push(`(o.${column} >= ? AND o.${column} < ?)`);
+        q.params.push(c, upper);
+      }
+    }
+    q.where.push(`(${clauses.join(" OR ")})`);
   };
-  prefixes("naics_codes", "naics_code", /^\d{2,6}$/, "a 2- to 6-digit NAICS code");
-  prefixes("psc_codes", "psc_code", /^[A-Z0-9]{1,4}$/i, "a PSC code or prefix of up to 4 characters");
+  prefixes("naics_codes", "naics_code", /^\d{2,6}$/, "a 2- to 6-digit NAICS code", 6);
+  prefixes("psc_codes", "psc_code", /^[A-Z0-9]{1,4}$/i, "a PSC code or prefix of up to 4 characters", 4);
   const setAsides = list(args, "set_aside_codes", /./, "a SAM.gov set-aside code", SET_ASIDE_CODES);
   if (setAsides.length) {
     q.where.push(`o.set_aside_code IN (${setAsides.map(() => "?").join(", ")})`);
@@ -290,14 +301,74 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
 
 const whereSql = (q: Query) => (q.where.length ? " WHERE " + q.where.join(" AND ") : "");
 
-function facetFrom(q: Query, args: Args, archivedTable = false): string {
+const LEAN_COVERED_GROUPS = new Set(["agency", "naics", "set_aside", "notice_type", "posted_month"]);
+
+function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string, forceFullFacets = false): string {
   if (q.fts) return q.from;
   if (str(args, "solicitation_number", 100) !== undefined) return q.from;
   if (bool(args, "include_earlier_versions")) return q.from;
   if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) return q.from;
-  return archivedTable
-    ? "archived_opportunities o INDEXED BY arch_facets"
-    : "opportunities o INDEXED BY opp_facets";
+  if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
+  const hasFullFilter = forceFullFacets ||
+    str(args, "agency", 200) !== undefined ||
+    (Array.isArray(args.psc_codes) && args.psc_codes.length > 0) ||
+    str(args, "place_of_performance_state", 2) !== undefined;
+  const groupCovered = !groupBy || LEAN_COVERED_GROUPS.has(groupBy) || (groupBy === "office_state" && str(args, "office_state", 2) !== undefined);
+  if (!hasFullFilter && groupCovered) {
+    if (str(args, "office_state", 2) !== undefined) return "archived_opportunities o INDEXED BY arch_state_posted";
+    if (Array.isArray(args.naics_codes) && args.naics_codes.length > 0) return "archived_opportunities o INDEXED BY arch_naics_posted";
+    if (Array.isArray(args.set_aside_codes) && args.set_aside_codes.length > 0) return "archived_opportunities o INDEXED BY arch_set_aside_posted";
+    if (Array.isArray(args.notice_types) && args.notice_types.length > 0) return "archived_opportunities o INDEXED BY arch_type_posted";
+  }
+  return "archived_opportunities o INDEXED BY arch_facets";
+}
+
+function sortedArchScanFrom(q: Query, args: Args): string {
+  if (q.fts || str(args, "solicitation_number", 100) !== undefined || bool(args, "include_earlier_versions")) return q.from;
+  if (date(args, "deadline_from") || date(args, "deadline_to")) return q.from;
+  if (str(args, "agency", 200) !== undefined || (Array.isArray(args.psc_codes) && args.psc_codes.length > 0) || str(args, "place_of_performance_state", 2) !== undefined) {
+    return q.from;
+  }
+  if (str(args, "office_state", 2) !== undefined) return "archived_opportunities o INDEXED BY arch_state_posted";
+  if (Array.isArray(args.naics_codes) && args.naics_codes.length === 1 && String(args.naics_codes[0]).length === 6) {
+    return "archived_opportunities o INDEXED BY arch_naics_posted";
+  }
+  if (Array.isArray(args.set_aside_codes) && args.set_aside_codes.length === 1) {
+    return "archived_opportunities o INDEXED BY arch_set_aside_posted";
+  }
+  if (Array.isArray(args.notice_types) && args.notice_types.length === 1) {
+    return "archived_opportunities o INDEXED BY arch_type_posted";
+  }
+  if (
+    !(Array.isArray(args.naics_codes) && args.naics_codes.length) &&
+    !(Array.isArray(args.set_aside_codes) && args.set_aside_codes.length) &&
+    !(Array.isArray(args.notice_types) && args.notice_types.length)
+  ) {
+    return "archived_opportunities o INDEXED BY arch_latest_posted";
+  }
+  return q.from;
+}
+
+async function archiveShardInDateRange(hdb: Database, args: Args): Promise<boolean> {
+  const pFrom = date(args, "posted_from");
+  const pTo = date(args, "posted_to");
+  if (!pFrom && !pTo) return true;
+  const res = await hdb.prepare(
+    "SELECT key, value FROM history_status WHERE key IN ('earliest_posted_date', 'latest_posted_date', 'retention_cutoff_posted_date')"
+  ).bind().all<{key: string; value: string}>().catch(() => ({results: [] as {key: string; value: string}[]}));
+  let minD: string | null = null;
+  let maxD: string | null = null;
+  for (const r of res.results ?? []) {
+    let val: unknown = r.value;
+    try { val = JSON.parse(r.value); } catch { /* plain */ }
+    if (typeof val === "string" && DATE.test(val)) {
+      if (r.key === "earliest_posted_date") minD = val;
+      if (r.key === "latest_posted_date") maxD = val;
+    }
+  }
+  if (pFrom && maxD && pFrom > maxD) return false;
+  if (pTo && minD && pTo < minD) return false;
+  return true;
 }
 
 /** Most notices leave the place of performance blank. When filtering on it,
@@ -308,7 +379,7 @@ function officeStateQuery(db: Database, args: Args, now: Date, opts: QueryOption
   const patchedArgs = {...args, place_of_performance_state: undefined, office_state: state};
   const q = buildQuery(patchedArgs, now, opts);
   q.where.push("o.pop_state IS NULL");
-  return {state, statement: db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, patchedArgs, Boolean(opts.archivedTable))}${whereSql(q)}`).bind(...q.params)};
+  return {state, statement: db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, patchedArgs, Boolean(opts.archivedTable), undefined, true)}${whereSql(q)}`).bind(...q.params)};
 }
 
 function officeStateHint(state: string | undefined, rows: Row[] | undefined): string | undefined {
@@ -572,6 +643,41 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const fetchWindow = offset + limit;
 
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
+  const useArchCoveringFacetWindow =
+    !hq.fts &&
+    str(args, "solicitation_number", 100) === undefined &&
+    !bool(args, "include_earlier_versions") &&
+    !date(args, "deadline_from") &&
+    !date(args, "deadline_to") &&
+    (str(args, "agency", 200) !== undefined || (Array.isArray(args.psc_codes) && args.psc_codes.length > 0) || str(args, "place_of_performance_state", 2) !== undefined);
+  const archRowScanFrom = sortedArchScanFrom(hq, args);
+  const buildHistRowsStmt = (hdb: Database): Statement => {
+    if (useArchCoveringFacetWindow) {
+      return hdb.prepare(
+        `WITH cand AS MATERIALIZED (
+           SELECT o.rowid AS _rid, COALESCE(o.posted_date, '') AS _pd
+           FROM archived_opportunities o INDEXED BY arch_facets${histWhere}
+         ),
+         cutoff AS (
+           SELECT _pd FROM cand ORDER BY _pd DESC LIMIT 1 OFFSET ?
+         )
+         SELECT ${ARCHIVED_SUMMARY_COLUMNS}
+         FROM archived_opportunities o
+         JOIN (SELECT _rid FROM cand WHERE _pd >= COALESCE((SELECT _pd FROM cutoff), '')) top ON o.rowid = top._rid
+         ORDER BY ${histOrder}
+         LIMIT ?`
+      ).bind(...hq.params, Math.max(0, fetchWindow - 1), fetchWindow);
+    }
+    if (!hq.fts && str(args, "solicitation_number", 100) === undefined) {
+      return hdb.prepare(
+        `SELECT ${ARCHIVED_SUMMARY_COLUMNS}
+         FROM (SELECT o.rowid AS _rid FROM ${archRowScanFrom}${histWhere} ORDER BY ${histOrder} LIMIT ?) top
+         JOIN ${hq.from} ON o.rowid = top._rid
+         ORDER BY ${histOrder}`
+      ).bind(...hq.params, fetchWindow);
+    }
+    return hdb.prepare(`SELECT ${ARCHIVED_SUMMARY_COLUMNS}${histScore} FROM ${hq.from}${histWhere} ORDER BY ${histOrder} LIMIT ?`).bind(...hq.params, fetchWindow);
+  };
   const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
       db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, args, false)}${activeWhere}`).bind(...q.params),
@@ -579,11 +685,15 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
       activeOffice?.statement,
       noResponseQuery(db, args, q, false),
     ]),
-    ...histDbs.map(hdb => {
+    ...histDbs.map(async hdb => {
+      if (!await archiveShardInDateRange(hdb, args)) {
+        const metaOnly = await readSnapshot(hdb, now, [], HISTORY_LOAD_SQL);
+        return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[{n: 0}], [], [{n: 0}], [{n: 0}]] as (Row[] | undefined)[]};
+      }
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
       return readSnapshot(hdb, now, [
         hdb.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(hq, args, true)}${histWhere}`).bind(...hq.params),
-        hdb.prepare(`SELECT ${ARCHIVED_SUMMARY_COLUMNS}${histScore} FROM ${hq.from}${histWhere} ORDER BY ${histOrder} LIMIT ?`).bind(...hq.params, fetchWindow),
+        buildHistRowsStmt(hdb),
         hOff?.statement,
         noResponseQuery(hdb, args, hq, true),
       ], HISTORY_LOAD_SQL);
@@ -979,15 +1089,19 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const histOffice = officeStateQuery(historyDb, args, now, {archivedTable: true, includeArchivedMode: true});
 
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
-  const actFacetFrom = facetFrom(q, args, false);
-  const histFacetFrom = facetFrom(hq, args, true);
+  const actFacetFrom = facetFrom(q, args, false, groupBy);
+  const histFacetFrom = facetFrom(hq, args, true, groupBy);
   const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
       db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${actFacetFrom}${activeWhere} GROUP BY value`).bind(...q.params),
       activeOffice?.statement,
       groupBy === "notice_type" ? undefined : noResponseQuery(db, args, q, false),
     ]),
-    ...histDbs.map(hdb => {
+    ...histDbs.map(async hdb => {
+      if (!await archiveShardInDateRange(hdb, args)) {
+        const metaOnly = await readSnapshot(hdb, now, [], HISTORY_LOAD_SQL);
+        return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[], [{n: 0}], [{n: 0}]] as (Row[] | undefined)[]};
+      }
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
       return readSnapshot(hdb, now, [
         hdb.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${histFacetFrom}${histWhere} GROUP BY value`).bind(...hq.params),
