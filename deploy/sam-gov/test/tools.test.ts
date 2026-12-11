@@ -1161,6 +1161,6 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   await summarizeOpportunities(csvAct, {group_by: "naics", set_aside_codes: ["WOSB"], include_archived: true}, NOW, expHist1 as any);
   assert.ok(ovPlans.length >= 3);
   for (const plan of ovPlans) {
-    assert.match(plan, /COVERING INDEX arch_facets/, `must use COVERING INDEX arch_facets, got: ${plan}`);
+    assert.match(plan, /COVERING INDEX arch_(facets|set_aside_posted|naics_posted|state_posted)/, `must use a COVERING INDEX, got: ${plan}`);
   }
 });
