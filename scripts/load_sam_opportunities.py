@@ -16,7 +16,7 @@ show only the latest version by default.
 Only changed rows are written. The run aborts before writing if the file's
 columns change or it holds far fewer notices than the database.
 """
-import argparse, codecs, csv, datetime as dt, difflib, hashlib, io, json, re, subprocess, sys, tempfile, urllib.request
+import argparse, codecs, csv, datetime as dt, difflib, hashlib, io, json, re, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -279,6 +279,81 @@ def plan(rows, existing):
         ids = ", ".join(quote(i) for i in removed[start:start + DELETE_BATCH])
         statements.append(f"DELETE FROM opportunities WHERE notice_id IN ({ids});")
     return statements, {"added": len(added), "updated": len(changed), "removed": len(removed)}
+
+
+def build_dropdown_rollups(shard):
+    """Pre-compute per-Notice-Type and per-Set-Aside Explorer archive rollups using covering indexes."""
+    is_remote = getattr(shard, "target", None) == "remote"
+
+    def paced_query(sql):
+        res = shard.query(sql)
+        if is_remote:
+            time.sleep(3.5)
+        return res
+
+    def collect(index_name, col_expr, is_set_aside=False):
+        totals = paced_query(
+            f"SELECT {col_expr} AS dim, COUNT(*) AS count "
+            f"FROM archived_opportunities INDEXED BY {index_name} WHERE is_latest = 1 GROUP BY dim"
+        )
+        timelines = paced_query(
+            f"SELECT {col_expr} AS dim, substr(posted_date, 1, 7) AS value, COUNT(*) AS count "
+            f"FROM archived_opportunities INDEXED BY {index_name} "
+            f"WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY dim, value"
+        )
+        agencies = paced_query(
+            f"SELECT {col_expr} AS dim, department AS value, COUNT(*) AS count "
+            f"FROM archived_opportunities INDEXED BY {index_name} WHERE is_latest = 1 GROUP BY dim, value"
+        )
+        cross = paced_query(
+            f"SELECT {col_expr} AS dim, {'notice_type' if is_set_aside else 'set_aside_code'} AS value, COUNT(*) AS count "
+            f"FROM archived_opportunities INDEXED BY {index_name} WHERE is_latest = 1 GROUP BY dim, value"
+        )
+        naics_rows = paced_query(
+            f"SELECT {col_expr} AS dim, naics_code AS value, COUNT(*) AS count "
+            f"FROM archived_opportunities INDEXED BY {index_name} "
+            f"WHERE is_latest = 1 AND naics_code IS NOT NULL AND naics_code != '' GROUP BY dim, value"
+        )
+        out = {}
+        for r in totals:
+            k = r["dim"]
+            if not k and not is_set_aside:
+                continue
+            key = k if k else "(Unspecified)"
+            out[key] = {
+                "total": int(r["count"] or 0),
+                "timeline": [],
+                "agency": [],
+                "notice_type": [] if is_set_aside else [{"value": k, "count": int(r["count"] or 0)}],
+                "set_aside": [{"value": None if key == "(Unspecified)" else key, "count": int(r["count"] or 0)}] if is_set_aside else [],
+                "naics": [],
+            }
+        for r in timelines:
+            key = r["dim"] if r["dim"] else ("(Unspecified)" if is_set_aside else None)
+            if key in out:
+                out[key]["timeline"].append({"value": r["value"], "count": int(r["count"] or 0)})
+        for bucket_name, rows, cap in [
+            ("agency", agencies, 35),
+            ("notice_type" if is_set_aside else "set_aside", cross, 30),
+            ("naics", naics_rows, 35),
+        ]:
+            grouped = {}
+            for r in rows:
+                key = r["dim"] if r["dim"] else ("(Unspecified)" if is_set_aside else None)
+                if key in out:
+                    grouped.setdefault(key, []).append({"value": r["value"], "count": int(r["count"] or 0)})
+            for key, items in grouped.items():
+                items.sort(key=lambda x: (-x["count"], x["value"] or ""))
+                out[key][bucket_name] = items[:cap]
+        for key, item in out.items():
+            item["timeline"].sort(key=lambda x: x["value"] or "", reverse=True)
+            item["timeline"] = item["timeline"][:80]
+        return out
+
+    return {
+        "explorer_nt_rollups": collect("arch_type_posted", "notice_type", is_set_aside=False),
+        "explorer_sa_rollups": collect("arch_set_aside_posted", "COALESCE(NULLIF(set_aside_code, ''), '(Unspecified)')", is_set_aside=True),
+    }
 
 
 def status_sql(status, table="load_status"):
@@ -619,7 +694,7 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 "set_aside": older.query("SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
                 "naics": older.query("SELECT naics_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND naics_code IS NOT NULL AND naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15"),
             }
-            older.execute_file(status_sql({
+            older_status = {
                 "file_date": file_date,
                 "loaded_at": utc_now(),
                 "retention_window": "Years 4-6 archive shard",
@@ -629,7 +704,12 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 "earliest_posted_date": older_agg["min_p"],
                 "latest_posted_date": older_agg["max_p"],
                 "explorer_overview_rollup": older_rollup,
-            }, table="history_status"))
+            }
+            try:
+                older_status.update(build_dropdown_rollups(older))
+            except Exception:
+                pass
+            older.execute_file(status_sql(older_status, table="history_status"))
 
         # 6. Summary bookkeeping for get_data_status
         agg = history.query(
@@ -662,9 +742,11 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 "set_aside": history.query("SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
                 "naics": history.query("SELECT naics_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND naics_code IS NOT NULL AND naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15"),
             }
+            new_hist_status.update(build_dropdown_rollups(history))
         except Exception:
-            if "explorer_overview_rollup" in hist_status:
-                new_hist_status["explorer_overview_rollup"] = hist_status["explorer_overview_rollup"]
+            for k in ("explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups"):
+                if k in hist_status and k not in new_hist_status:
+                    new_hist_status[k] = hist_status[k]
         history.execute_file(status_sql(new_hist_status, table="history_status"))
     finally:
         history.execute_file([f"DELETE FROM history_status WHERE key = {quote(LOADING_KEY)};"])

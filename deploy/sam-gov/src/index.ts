@@ -7,7 +7,7 @@ import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./t
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.2.9";
+const SERVER_VERSION = "1.3.0";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -47,6 +47,29 @@ type AnswerCache = {match(key: Request): Promise<Response | undefined>; put(key:
 // unreadable) means no caching for this call. The opportunities loader marks a
 // load in progress with loading_started_at; while that marker is fresh, answers
 // could mix old and new rows, so none are cached.
+const STAMP_MEM_TTL_MS = 30_000;
+const stampMemCache = new Map<string, {value: string; expiresAt: number}>();
+
+async function getLoadStamp(
+  useMemCache: boolean,
+  kind: "opportunities" | "public",
+  db: Database,
+  now: Date,
+  historyDb?: Database,
+  historyDbOlder?: Database,
+): Promise<string | null> {
+  const memKey = `${kind}:${historyDb ? 1 : 0}:${historyDbOlder ? 1 : 0}`;
+  if (useMemCache) {
+    const hit = stampMemCache.get(memKey);
+    if (hit && hit.expiresAt > Date.now()) return hit.value;
+  }
+  const val = await loadStamp(kind, db, now, historyDb, historyDbOlder).catch(() => null);
+  if (useMemCache && val !== null) {
+    stampMemCache.set(memKey, {value: val, expiresAt: Date.now() + STAMP_MEM_TTL_MS});
+  }
+  return val;
+}
+
 export async function loadStamp(kind: "opportunities" | "public", db: Database, now = new Date(), historyDb?: Database, historyDbOlder?: Database): Promise<string | null> {
   if (kind === "opportunities") {
     const [actRes, histRes, olderRes] = await Promise.all([
@@ -288,8 +311,9 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
       const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || argRecord.include_archived === true);
+      const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
       const rawStamp = cache && keyed
-        ? await loadStamp(keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined).catch(() => null)
+        ? await getLoadStamp(useEdgeMemCache, keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined)
         : "";
       // Bucket deadline-filtered queries into 5-minute UTC intervals (dividing :00/:05/:15/:30/:45 boundaries exactly)
       // so expired solicitation deadlines drop out of cached answers immediately when their deadline passes.
@@ -341,8 +365,11 @@ async function serve(request: Request, env: Env): Promise<Response> {
     if (request.method !== "OPTIONS" && !await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
     const db = readSession(env.DB);
     const historyDbs = [env.HISTORY_DB, env.HISTORY_DB_OLDER].filter((d): d is ReplicatedDatabase => Boolean(d)).map(readSession);
+    const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
+    const rawScope = (url.searchParams.get("scope") ?? "both").trim().toLowerCase();
+    const needsHist = rawScope !== "active";
     const stamp = (request.method === "GET" || request.method === "HEAD")
-      ? await loadStamp("opportunities", db, new Date(), historyDbs[0], historyDbs[1]).catch(() => null)
+      ? await getLoadStamp(useEdgeMemCache, "opportunities", db, new Date(), needsHist ? historyDbs[0] : undefined, needsHist ? historyDbs[1] : undefined)
       : null;
     return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS);
   }
