@@ -1132,4 +1132,35 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   const csvUncapped = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?scope=active&agency=ARMY"), csvEnv);
   assert.equal(csvUncapped.headers.get("X-1102tools-Export-Capped"), "0");
   assert.match(csvUncapped.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-live-army-\d{4}-\d{2}-\d{2}\.csv"/);
+
+  // 5. Explorer overview + MCP summarize_opportunities on set_aside_codes=WOSB NEVER fall back to non-covering arch_naics_posted
+  const ovPlans: string[] = [];
+  const wrapExplain = (target: any) => ({
+    ...target,
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          if (/GROUP BY|MATERIALIZED/.test(sql)) {
+            const p = target.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
+            ovPlans.push(p);
+          }
+          return target.prepare(sql).bind(...values).all();
+        },
+      }),
+    }),
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  });
+  const expHist1 = wrapExplain(hist1);
+  const expEnv = {...csvEnv, HISTORY_DB: expHist1, HISTORY_DB_OLDER: wrapExplain(hist2)};
+  const ovWosb = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/overview?set_aside_codes=WOSB"), expEnv);
+  assert.equal(ovWosb.status, 200);
+  await summarizeOpportunities(csvAct, {group_by: "naics", set_aside_codes: ["WOSB"], include_archived: true}, NOW, expHist1 as any);
+  assert.ok(ovPlans.length >= 3);
+  for (const plan of ovPlans) {
+    assert.match(plan, /COVERING INDEX arch_facets/, `must use COVERING INDEX arch_facets, got: ${plan}`);
+  }
 });
