@@ -63,7 +63,7 @@ const FILTERS = {
   posted_to: dateField("Latest posted date, YYYY-MM-DD."),
   deadline_from: dateField("Earliest response deadline date, YYYY-MM-DD, in the deadline's own time zone."),
   deadline_to: dateField("Latest response deadline date, YYYY-MM-DD."),
-  include_past_deadlines: {type: "boolean", default: false, description: "Include notices whose response deadline has already passed. SAM.gov keeps notices active for a while after the deadline; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are notices with no deadline."},
+  include_past_deadlines: {type: "boolean", default: false, description: "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are undated notices posted within the past year."},
   include_earlier_versions: {type: "boolean", default: false, description: "Include earlier versions of amended notices. SAM.gov's file lists every version of a notice as its own row; by default only the latest version of each is included."},
   include_archived: {type: "boolean", default: false, description: "Include archived notices from the rolling 6-year history window in addition to active notices. Setting include_archived to true also includes past-deadline notices unless deadline_from is set."},
 };
@@ -71,7 +71,7 @@ const FILTERS = {
 export const TOOLS = [
   {
     name: "search_opportunities",
-    description: "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed (except award notices, justifications, and notices with no deadline). Set include_past_deadlines to true to include other active past-deadline notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
+    description: "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed as well as undated notices posted over a year ago (award notices and justifications are always kept). Set include_past_deadlines to true to include other active past-deadline or older undated notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
     inputSchema: {
       type: "object",
       properties: {
@@ -292,9 +292,14 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   if (!opts.archivedTable && !opts.includeArchivedMode && !bool(args, "include_past_deadlines")) {
     // Award notices and justifications take no responses; a deadline on them
     // (e.g. GSA's placeholder on schedule awards) is not one to filter on.
-    q.where.push(`(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc IS NULL OR o.response_deadline_utc >= ?)`);
-    q.params.push(...NO_RESPONSE_TYPES, now.toISOString().slice(0, 19) + "Z");
-    q.notes.push("Notices whose response deadline has passed are excluded (award notices and justifications are kept); set include_past_deadlines to true to include them.");
+    // Undated non-award notices posted over a year ago are stale SAM.gov
+    // records left active without an archive date; treat them as expired.
+    const undatedCutoff = new Date(now.getTime() - 365 * 86_400_000).toISOString().slice(0, 10);
+    q.where.push(
+      `(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc >= ? OR (o.response_deadline_utc IS NULL AND o.posted_date >= ?))`,
+    );
+    q.params.push(...NO_RESPONSE_TYPES, now.toISOString().slice(0, 19) + "Z", undatedCutoff);
+    q.notes.push("Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept); set include_past_deadlines to true to include them.");
   }
   return q;
 }
