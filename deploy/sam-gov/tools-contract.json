@@ -1,7 +1,7 @@
 [
   {
     "name": "search_opportunities",
-    "description": "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed (except award notices, justifications, and notices with no deadline). Set include_past_deadlines to true to include other active past-deadline notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
+    "description": "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed as well as undated notices posted over a year ago (award notices and justifications are always kept). Set include_past_deadlines to true to include other active past-deadline or older undated notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -118,7 +118,7 @@
         "include_past_deadlines": {
           "type": "boolean",
           "default": false,
-          "description": "Include notices whose response deadline has already passed. SAM.gov keeps notices active for a while after the deadline; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are notices with no deadline."
+          "description": "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are undated notices posted within the past year."
         },
         "include_earlier_versions": {
           "type": "boolean",
@@ -323,7 +323,7 @@
         "include_past_deadlines": {
           "type": "boolean",
           "default": false,
-          "description": "Include notices whose response deadline has already passed. SAM.gov keeps notices active for a while after the deadline; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are notices with no deadline."
+          "description": "Include notices whose response deadline has already passed and undated active notices posted over a year ago. SAM.gov keeps some notices active indefinitely after closing or without an archive date; by default they are left out. Award notices and justifications are always included, even when they list a past deadline, and so are undated notices posted within the past year."
         },
         "include_earlier_versions": {
           "type": "boolean",

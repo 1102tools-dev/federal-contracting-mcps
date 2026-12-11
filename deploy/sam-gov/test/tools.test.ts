@@ -136,6 +136,28 @@ test("award notices and justifications are never dropped by the past-deadline fi
   assert.match(description, /Award notices and justifications are always included/);
 });
 
+test("undated non-award notices older than 365 days are excluded by default", async () => {
+  // NOW is 2026-09-26T12:00:00Z -> 365-day cutoff is 2025-09-26.
+  const rows = [
+    ...NOTICES,
+    notice(30, {notice_type: "Presolicitation", response_deadline: null, response_deadline_utc: null, posted_date: "2022-03-15", posted_at: "2022-03-15 12:00:00"}),
+    notice(31, {notice_type: "Presolicitation", response_deadline: null, response_deadline_utc: null, posted_date: "2026-08-01", posted_at: "2026-08-01 12:00:00"}),
+    notice(32, {notice_type: "Solicitation", response_deadline: "2028-06-30T17:00:00-04:00", response_deadline_utc: "2028-06-30T21:00:00Z", posted_date: "2023-01-10", posted_at: "2023-01-10 12:00:00"}),
+    notice(33, {notice_type: "Award Notice", response_deadline: null, response_deadline_utc: null, posted_date: "2022-03-15", posted_at: "2022-03-15 12:00:00"}),
+  ];
+  const staleDb = database(true, rows);
+  const defaultRes = await searchOpportunities(staleDb, {}, NOW);
+  assert.deepEqual(
+    ids(defaultRes).sort((a, b) => a - b),
+    [1, 2, 4, 5, 7, 31, 32, 33],
+    "old undated presol 30 excluded; recent undated 31, multi-year BAA 32, and old award 33 kept",
+  );
+  const withPast = await searchOpportunities(staleDb, {include_past_deadlines: true}, NOW);
+  assert.ok(ids(withPast).includes(30), "include_past_deadlines brings old undated notice 30 back");
+  const summary = await summarizeOpportunities(staleDb, {group_by: "notice_type", notice_types: ["Presolicitation"]}, NOW);
+  assert.equal(summary.total_matches, 1, "summarize_opportunities excludes old undated presol 30 and keeps recent 31");
+});
+
 test("results say how many matches are award notices or justifications", async () => {
   const result = await search({naics_codes: ["5415"]});
   assert.equal(result.total_matches, 4);
