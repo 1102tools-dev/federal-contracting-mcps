@@ -7,7 +7,8 @@
 Free MCP servers that plug your AI into SAM.gov, USAspending, GSA CALC+, BLS wage data, GSA Per Diem, the FAR, the Federal Register, Regulations.gov and Acquisition.gov. Find opportunities, size up the incumbent, price labor and travel, and check the rules without leaving the chat.
 
 **[Install in Claude or ChatGPT](#local-or-hosted)** · [Watch a demo](https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4)<br>
-[Find a ready-made prompt](https://github.com/1102tools-dev/federal-contracting-prompts) · [1102tools.com](https://1102tools.com) · [Live usage](https://1102tools.com/usage) · [SAM.gov Explorer (interactive dashboard)](https://1102tools.com/sam-explorer) · [Bulk SAM.gov download page](https://1102tools.com/sam-downloads)
+[Find a ready-made prompt](https://github.com/1102tools-dev/federal-contracting-prompts) · [1102tools.com](https://1102tools.com) · [Live usage](https://1102tools.com/usage)<br>
+[SAM.gov Explorer (interactive dashboard)](https://1102tools.com/sam-explorer) · [Bulk SAM.gov download page](https://1102tools.com/sam-downloads)
 
 <a href="https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4"><img src="https://1102tools.com/downloads/1102tools-sam-gov-free-ai.jpg" alt="Watch: You don't have to pay for AI on SAM.gov" width="560"></a>
 
