@@ -96,7 +96,7 @@ function parseIntParam(raw: string | null, fieldName: string, fallback: number, 
 
 const SET_ASIDE_WITH_UNSPEC = [...SET_ASIDE_CODES, "(Unspecified)"];
 const SOL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9/_.-]{2,63}$/;
-const MAX_SEARCH_WINDOW = 1000;
+const MAX_SEARCH_WINDOW = 3000;
 
 interface FilterInput {
   scope: "both" | "active" | "archived";
@@ -484,26 +484,28 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
   };
 }
 
-/** Handles GET /api/explorer/search — live search across Present, Historical (all 6-year shards), or Both.
- * Uses the exact same buildSql() predicate as handleOverview across all scopes so summary/chart totals and
- * search result counts always match 100%. */
-async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date) {
-  const f = parseFilters(sp);
+function resolveExplorerSort(sp: URLSearchParams, f: FilterInput): "deadline" | "newest" | "relevance" {
   const rawSortParam = sp.get("sort")?.trim();
   const defaultSort = f.keywords ? "relevance" : f.scope === "active" ? "deadline" : "newest";
   const rawSort = (rawSortParam && rawSortParam !== "" ? rawSortParam : defaultSort).toLowerCase();
   if (rawSort !== "deadline" && rawSort !== "newest" && rawSort !== "relevance") {
     throw new ToolError('sort must be "deadline", "newest", or "relevance".');
   }
-  const sort: "deadline" | "newest" | "relevance" = rawSort;
-  const limit = parseIntParam(sp.get("limit"), "limit", 25, 1, 50);
-  const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
+  return rawSort;
+}
+
+async function queryMergedSearch(
+  db: Database,
+  historyDbs: Database[],
+  f: FilterInput,
+  sort: "deadline" | "newest" | "relevance",
+  fetchLimit: number,
+  now: Date,
+): Promise<{activeMatches: number; archivedMatches: number; total: number; merged: Row[]}> {
   const nowUtc = now.toISOString().slice(0, 19) + "Z";
   const noRespSet = new Set(NO_RESPONSE_TYPES);
   const noRespSqlList = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
 
-  // Multi-shard search across Active (when scope === "both" or "active") + 6-year archived shards (when scope === "both" or "archived")
-  const fetchLimit = Math.min(offset + limit, MAX_SEARCH_WINDOW);
   const queryShard = async (targetDb: Database, archivedTable: boolean) => {
     const q = buildSql(f, now, archivedTable);
     if (q.emptyMatch) {
@@ -587,36 +589,52 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
     return String(a.notice_id ?? "").localeCompare(String(b.notice_id ?? ""));
   });
 
-  const pageRows = merged.slice(offset, offset + limit);
-  const opportunities = pageRows.map(r => ({
-    notice_id: r.notice_id,
-    archived: Boolean(r._archived),
-    ...(r._archived ? {archived_on: r.archived_on} : {}),
-    title: r.title,
-    solicitation_number: r.solicitation_number,
-    notice_type: r.notice_type,
-    department: r.department,
-    sub_tier: r.sub_tier,
-    office: r.office,
-    posted_date: r.posted_date,
-    response_deadline: r.response_deadline,
-    naics_code: r.naics_code,
-    ...(lookupNaics(r.naics_code) ? {
-      naics_description: lookupNaics(r.naics_code)!.title,
-      ...(lookupNaics(r.naics_code)!.retired ? {naics_retired_year: lookupNaics(r.naics_code)!.retired} : {}),
-    } : {}),
-    psc_code: r.psc_code,
-    set_aside_code: r.set_aside_code,
-    set_aside: r.set_aside,
-    office_state: r.office_state,
-    pop_state: r.pop_state,
-    award: (r.award_number || r.awardee || r.award_amount != null)
-      ? {number: r.award_number, date: r.award_date, amount: r.award_amount, awardee: r.awardee}
-      : null,
-    sam_gov_url: `https://sam.gov/opp/${r.notice_id}/view`,
-  }));
+  return {activeMatches, archivedMatches, total: activeMatches + archivedMatches, merged};
+}
 
-  const total = activeMatches + archivedMatches;
+/** Handles GET /api/explorer/search — live search across Present, Historical (all 6-year shards), or Both.
+ * Uses the exact same buildSql() predicate as handleOverview across all scopes so summary/chart totals and
+ * search result counts always match 100%. */
+async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date) {
+  const f = parseFilters(sp);
+  const sort = resolveExplorerSort(sp, f);
+  const limit = parseIntParam(sp.get("limit"), "limit", 25, 1, 50);
+  const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
+  const fetchLimit = Math.min(offset + limit, MAX_SEARCH_WINDOW);
+
+  const {activeMatches, archivedMatches, total, merged} = await queryMergedSearch(db, historyDbs, f, sort, fetchLimit, now);
+  const pageRows = merged.slice(offset, offset + limit);
+  const opportunities = pageRows.map(r => {
+    const naicsInfo = lookupNaics(r.naics_code);
+    return {
+      notice_id: r.notice_id,
+      archived: Boolean(r._archived),
+      ...(r._archived ? {archived_on: r.archived_on} : {}),
+      title: r.title,
+      solicitation_number: r.solicitation_number,
+      notice_type: r.notice_type,
+      department: r.department,
+      sub_tier: r.sub_tier,
+      office: r.office,
+      posted_date: r.posted_date,
+      response_deadline: r.response_deadline,
+      naics_code: r.naics_code,
+      ...(naicsInfo ? {
+        naics_description: naicsInfo.title,
+        ...(naicsInfo.retired ? {naics_retired_year: naicsInfo.retired} : {}),
+      } : {}),
+      psc_code: r.psc_code,
+      set_aside_code: r.set_aside_code,
+      set_aside: r.set_aside,
+      office_state: r.office_state,
+      pop_state: r.pop_state,
+      award: (r.award_number || r.awardee || r.award_amount != null)
+        ? {number: r.award_number, date: r.award_date, amount: r.award_amount, awardee: r.awardee}
+        : null,
+      sam_gov_url: `https://sam.gov/opp/${r.notice_id}/view`,
+    };
+  });
+
   const effectiveMax = Math.min(total, MAX_SEARCH_WINDOW);
   return {
     total_matches: total,
@@ -627,6 +645,103 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
     max_window: MAX_SEARCH_WINDOW,
     has_more: offset + opportunities.length < effectiveMax,
     opportunities,
+  };
+}
+
+const CSV_COLUMNS = [
+  "status", "notice_id", "solicitation_number", "title", "notice_type",
+  "posted_date", "response_deadline", "archived_on",
+  "department", "sub_tier", "office", "office_state", "pop_state",
+  "naics_code", "naics_description", "psc_code",
+  "set_aside_code", "set_aside",
+  "award_number", "award_date", "award_amount", "awardee",
+  "sam_gov_url",
+] as const;
+
+function csvCell(val: unknown): string {
+  if (val === null || val === undefined || val === "") return "";
+  if (typeof val === "number") return Number.isFinite(val) ? String(val) : "";
+  let s = String(val);
+  // Prevent Excel/Sheets formula execution or #NAME? errors on SAM titles starting with --, =, +, or @
+  if (/^[=+@\t\r]/.test(s) || (/^-/.test(s) && !/^-\d+(\.\d+)?$/.test(s))) {
+    s = " " + s;
+  }
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function buildCsvFilename(f: FilterInput, now: Date): string {
+  const parts: string[] = ["sam-explorer"];
+  const addSlug = (raw?: string) => {
+    if (!raw || parts.length >= 4) return;
+    const slug = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 22).replace(/-+$/g, "");
+    if (slug) parts.push(slug);
+  };
+  if (f.scope !== "both") addSlug(f.scope === "active" ? "live" : "archive");
+  addSlug(f.agency);
+  addSlug(f.naics_codes[0]);
+  addSlug(f.set_aside_codes[0]);
+  addSlug(f.office_state);
+  addSlug(f.keywords);
+  parts.push(now.toISOString().slice(0, 10));
+  return `${parts.join("-")}.csv`;
+}
+
+interface CsvExportPayload {
+  csv: string;
+  filename: string;
+  total: number;
+  exportedRows: number;
+}
+
+/** Handles GET /api/explorer/export.csv — RFC 4180 UTF-8 (with BOM) CSV export of up to 3,000 matching notices. */
+async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date): Promise<CsvExportPayload> {
+  const f = parseFilters(sp);
+  const sort = resolveExplorerSort(sp, f);
+  const limit = parseIntParam(sp.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
+  const {total, merged} = await queryMergedSearch(db, historyDbs, f, sort, limit, now);
+  const slice = merged.slice(0, limit);
+
+  const lines: string[] = [CSV_COLUMNS.join(",")];
+  for (const r of slice) {
+    const naicsInfo = lookupNaics(r.naics_code);
+    const naicsDesc = naicsInfo
+      ? (naicsInfo.retired ? `${naicsInfo.title} (${naicsInfo.retired} NAICS)` : naicsInfo.title)
+      : "";
+    lines.push([
+      csvCell(r._archived ? "Archived" : "Live"),
+      csvCell(r.notice_id),
+      csvCell(r.solicitation_number),
+      csvCell(r.title),
+      csvCell(r.notice_type),
+      csvCell(r.posted_date),
+      csvCell(r.response_deadline),
+      csvCell(r._archived ? r.archived_on : ""),
+      csvCell(r.department),
+      csvCell(r.sub_tier),
+      csvCell(r.office),
+      csvCell(r.office_state),
+      csvCell(r.pop_state),
+      csvCell(r.naics_code),
+      csvCell(naicsDesc),
+      csvCell(r.psc_code),
+      csvCell(r.set_aside_code),
+      csvCell(r.set_aside),
+      csvCell(r.award_number),
+      csvCell(r.award_date),
+      csvCell(r.award_amount),
+      csvCell(r.awardee),
+      csvCell(r.notice_id ? `https://sam.gov/opp/${r.notice_id}/view` : ""),
+    ].join(","));
+  }
+
+  return {
+    csv: "\uFEFF" + lines.join("\r\n") + "\r\n",
+    filename: buildCsvFilename(f, now),
+    total,
+    exportedRows: slice.length,
   };
 }
 
@@ -941,11 +1056,12 @@ export async function handleExplorerApi(
   }
   const endpoint = url.pathname.replace(/^\/api\/explorer\/?/, "");
   const isCardSvg = endpoint === "card.svg";
+  const isExportCsv = endpoint === "export.csv";
   if (request.method !== "GET" && !(isCardSvg && request.method === "HEAD")) {
     return jsonResponse({error: "Method not allowed."}, request, 405);
   }
 
-  if (!["overview", "search", "notice", "changes", "card.svg"].includes(endpoint)) {
+  if (!["overview", "search", "notice", "changes", "card.svg", "export.csv"].includes(endpoint)) {
     return jsonResponse({error: "Not found."}, request, 404);
   }
 
@@ -956,6 +1072,7 @@ export async function handleExplorerApi(
     "Access-Control-Allow-Origin": "*",
     "X-Content-Type-Options": "nosniff",
   };
+  const csvExposeHeaders = "Content-Disposition, X-1102tools-Total-Matches, X-1102tools-Exported-Rows, X-1102tools-Export-Capped, X-1102tools-Cache";
 
   // Validate query parameters up front so malformed requests return 400 immediately without consulting cache or D1.
   try {
@@ -969,6 +1086,13 @@ export async function handleExplorerApi(
       }
       parseIntParam(url.searchParams.get("limit"), "limit", 25, 1, 50);
       parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
+    } else if (isExportCsv) {
+      parseFilters(url.searchParams);
+      const rs = url.searchParams.get("sort")?.trim();
+      if (rs && !["deadline", "newest", "relevance"].includes(rs.toLowerCase())) {
+        throw new ToolError('sort must be "deadline", "newest", or "relevance".');
+      }
+      parseIntParam(url.searchParams.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
     } else if (endpoint === "changes") {
       parseIntParam(url.searchParams.get("limit"), "limit", 25, 1, 50);
       parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, 2000);
@@ -1012,6 +1136,22 @@ export async function handleExplorerApi(
           headers: {...svgHeaders, "X-1102tools-Cache": "hit"},
         });
       }
+      if (isExportCsv) {
+        return new Response(text, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": hit.headers.get("Content-Disposition") ?? 'attachment; filename="sam-explorer.csv"',
+            "Cache-Control": "public, max-age=0, must-revalidate",
+            "Access-Control-Expose-Headers": csvExposeHeaders,
+            "X-1102tools-Total-Matches": hit.headers.get("X-1102tools-Total-Matches") ?? "0",
+            "X-1102tools-Exported-Rows": hit.headers.get("X-1102tools-Exported-Rows") ?? "0",
+            "X-1102tools-Export-Capped": hit.headers.get("X-1102tools-Export-Capped") ?? "0",
+            "X-1102tools-Cache": "hit",
+            ...explorerCorsHeaders(request),
+          },
+        });
+      }
       return new Response(text, {
         status: 200,
         headers: {
@@ -1035,6 +1175,9 @@ export async function handleExplorerApi(
     if (endpoint === "search") {
       return handleSearch(db, historyDbs, url.searchParams, now);
     }
+    if (isExportCsv) {
+      return handleExportCsv(db, historyDbs, url.searchParams, now);
+    }
     if (endpoint === "notice") {
       const noticeId = url.searchParams.get("notice_id")?.trim();
       const sol = url.searchParams.get("solicitation_number")?.trim();
@@ -1055,11 +1198,15 @@ export async function handleExplorerApi(
 
   let data: unknown;
   try {
-    // One quiet retry after a brief pause on transient D1 overload so rapid UI filter bursts don't surface 503s.
+    // Quiet retries after brief pauses on transient D1 overload so rapid UI filter bursts don't surface 503s.
     data = await runEndpoint().catch(async err => {
       if (err instanceof ToolError) throw err;
       await new Promise(resolve => setTimeout(resolve, 150));
-      return runEndpoint();
+      return runEndpoint().catch(async err2 => {
+        if (err2 instanceof ToolError) throw err2;
+        await new Promise(resolve => setTimeout(resolve, 350));
+        return runEndpoint();
+      });
     });
   } catch (err) {
     if (err instanceof ToolError) {
@@ -1073,14 +1220,24 @@ export async function handleExplorerApi(
     return jsonResponse({error: "SAM.gov data is temporarily unavailable. Try again in a minute."}, request, 503);
   }
 
+  const csvPayload = isExportCsv ? (data as CsvExportPayload) : null;
   const body = isCardSvg
     ? renderExplorerCardSvg(data as Awaited<ReturnType<typeof handleOverview>>)
-    : JSON.stringify(data);
+    : csvPayload
+      ? csvPayload.csv
+      : JSON.stringify(data);
+  const csvMetaHeaders: Record<string, string> = csvPayload ? {
+    "Content-Disposition": `attachment; filename="${csvPayload.filename}"`,
+    "X-1102tools-Total-Matches": String(csvPayload.total),
+    "X-1102tools-Exported-Rows": String(csvPayload.exportedRows),
+    "X-1102tools-Export-Capped": csvPayload.total > csvPayload.exportedRows ? "1" : "0",
+  } : {};
   if (cache && cacheKey) {
     await cache.put(cacheKey, new Response(body, {
       headers: {
-        "Content-Type": isCardSvg ? "image/svg+xml; charset=utf-8" : "application/json; charset=utf-8",
+        "Content-Type": isCardSvg ? "image/svg+xml; charset=utf-8" : isExportCsv ? "text/csv; charset=utf-8" : "application/json; charset=utf-8",
         "Cache-Control": `public, max-age=${cacheTtl}`,
+        ...csvMetaHeaders,
       },
     })).catch(() => {});
   }
@@ -1090,6 +1247,19 @@ export async function handleExplorerApi(
     return new Response(request.method === "HEAD" ? null : body, {
       status: 200,
       headers: {...svgHeaders, "X-1102tools-Cache": "miss"},
+    });
+  }
+  if (csvPayload) {
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Cache-Control": "public, max-age=0, must-revalidate",
+        "Access-Control-Expose-Headers": csvExposeHeaders,
+        ...csvMetaHeaders,
+        "X-1102tools-Cache": "miss",
+        ...explorerCorsHeaders(request),
+      },
     });
   }
   return new Response(body, {
