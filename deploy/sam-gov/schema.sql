@@ -71,6 +71,7 @@ CREATE INDEX IF NOT EXISTS opp_solicitation ON opportunities(solicitation_number
 -- on, so SQLite scans ~11 MB of index instead of full rows with descriptions.
 CREATE INDEX IF NOT EXISTS opp_facets ON opportunities(is_latest, notice_type, response_deadline_utc, archive_date, posted_date, response_deadline, department, sub_tier, office, naics_code, psc_code, set_aside_code, pop_state, office_state);
 CREATE INDEX IF NOT EXISTS opp_latest_posted ON opportunities(is_latest, posted_date DESC, posted_at DESC, notice_id ASC);
+CREATE INDEX IF NOT EXISTS opp_rid_facets ON opportunities(rowid, is_latest, notice_type, response_deadline_utc, archive_date, posted_date, posted_at, notice_id, response_deadline, set_aside_code, naics_code, psc_code, pop_state, office_state, department, sub_tier, office);
 
 -- Keyword search over titles and full descriptions.
 CREATE VIRTUAL TABLE IF NOT EXISTS opportunities_fts USING fts5(

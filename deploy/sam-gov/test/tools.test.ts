@@ -1336,4 +1336,120 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   assert.equal(coldSrBody.opportunities.length, 2);
   assert.equal(coldSrBody.opportunities[0].title, "Mirrored Top Row 1");
   assert.equal(coldShardCalls, 0, "Zero queries sent to either 6 GB archive database on landing page overview + search!");
+
+  // 9. /api/explorer/warm touches both archive shards once, caches at edge, and records 0 usage metrics
+  let warmMetricsCount = 0;
+  let warmShardHits = 0;
+  const countWarmHits = (target: any) => ({
+    ...target,
+    prepare: (sql: string) => {
+      if (/arch_latest_posted/.test(sql)) warmShardHits++;
+      return target.prepare(sql);
+    },
+  });
+  const warmCacheMap = new Map<string, Response>();
+  const warmCache = {
+    match: async (req: Request) => warmCacheMap.get(req.url)?.clone(),
+    put: async (req: Request, res: Response) => { warmCacheMap.set(req.url, res.clone()); },
+  };
+  const warmEnv = {
+    DB: rollupAct, ENTITY_DB: rollupAct,
+    HISTORY_DB: countWarmHits(rollupHist1),
+    HISTORY_DB_OLDER: countWarmHits(rollupHist2),
+    ANSWER_CACHE: warmCache,
+    METRICS: {writeDataPoint: () => { warmMetricsCount++; }},
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+  const w1 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/warm"), warmEnv);
+  assert.equal(w1.status, 200);
+  assert.equal(w1.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(warmShardHits, 2, "Warm ping touched both archive shards");
+  assert.equal(warmMetricsCount, 0, "Warm ping never pollutes Explorer usage metrics");
+  const w2 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/warm"), warmEnv);
+  assert.equal(w2.status, 200);
+  assert.equal(w2.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(warmShardHits, 2, "Second warm ping served from edge cache with 0 D1 reads");
+
+  // 10. Keyword FTS5 overview + search (Explorer & MCP) use COVERING INDEX arch_rid_facets in a single pass
+  const kwPlans: string[] = [];
+  const wrapKwExplain = (target: any) => ({
+    ...target,
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          if (/archived_opportunities_fts/.test(sql)) {
+            const p = target.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
+            kwPlans.push(p);
+          }
+          return target.prepare(sql).bind(...values).all();
+        },
+      }),
+    }),
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  });
+  const kwEnv = {
+    ...csvEnv,
+    ANSWER_CACHE: undefined,
+    HISTORY_DB: wrapKwExplain(hist1),
+    HISTORY_DB_OLDER: wrapKwExplain(hist2),
+  };
+  const kwOv = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/overview?keywords=services"), kwEnv);
+  assert.equal(kwOv.status, 200);
+  const kwSr = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?keywords=services"), kwEnv);
+  assert.equal(kwSr.status, 200);
+  await searchOpportunities(csvAct, {keywords: "services", include_archived: true}, NOW, wrapKwExplain(hist1) as any);
+  await summarizeOpportunities(csvAct, {group_by: "agency", keywords: "services", include_archived: true}, NOW, wrapKwExplain(hist1) as any);
+  assert.ok(kwPlans.length >= 6);
+  for (const plan of kwPlans) {
+    assert.match(plan, /COVERING INDEX arch_rid_facets/, `Keyword FTS query must use COVERING INDEX arch_rid_facets, got: ${plan}`);
+  }
+
+  // 11. Silent Edits keyword search uses opportunity_changes_fts
+  rollupHist1.raw.prepare(
+    `INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, department, naics_code, changed_fields, old_values, new_values, description_diff)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id(5100), "SOL-EDIT-99", "2026-09-25", "2026-09-25T08:00:00Z", "DEPT OF DEFENSE", "541512",
+    JSON.stringify(["response_deadline", "description"]),
+    JSON.stringify({response_deadline: "2026-10-01"}),
+    JSON.stringify({response_deadline: "2026-10-15"}),
+    "@@ -1 +1 @@\n-old scope\n+extended cyber zero trust scope",
+  );
+  const chgPlans: string[] = [];
+  const chgEnv = {
+    DB: rollupAct, ENTITY_DB: rollupAct,
+    HISTORY_DB: {
+      ...rollupHist1,
+      prepare: (sql: string) => ({
+        bind: (...values: unknown[]) => ({
+          all: async () => {
+            if (/opportunity_changes_fts/.test(sql)) {
+              const p = rollupHist1.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
+              chgPlans.push(p);
+            }
+            return rollupHist1.prepare(sql).bind(...values).all();
+          },
+        }),
+      }),
+      async batch(stmts: any[]) {
+        const out = [];
+        for (const s of stmts) out.push(await s.all());
+        return out;
+      },
+    },
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+  const chgKw = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/changes?keywords=zero+trust"), chgEnv);
+  assert.equal(chgKw.status, 200);
+  const chgBody: any = await chgKw.json();
+  assert.equal(chgBody.total, 1);
+  assert.equal(chgBody.changes[0].solicitation_number, "SOL-EDIT-99");
+  assert.ok(chgPlans.length >= 2, "Silent Edits keyword search ran via opportunity_changes_fts");
+  for (const p of chgPlans) {
+    assert.match(p, /opportunity_changes_fts/, `Expected FTS5 plan on Silent Edits, got: ${p}`);
+  }
 });

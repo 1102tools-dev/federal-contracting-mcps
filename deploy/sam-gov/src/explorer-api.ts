@@ -168,8 +168,19 @@ interface SqlParts {
   emptyMatch?: boolean;
 }
 
+function ridFacetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): string | null {
+  if (archivedTable && (f.deadline_from || f.deadline_to)) return null;
+  const table = archivedTable ? "archived_opportunities" : "opportunities";
+  const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
+  const idx = archivedTable ? "arch_rid_facets" : "opp_rid_facets";
+  if (q.fts) return `${ftsTable} JOIN ${table} o INDEXED BY ${idx} ON o.rowid = ${ftsTable}.rowid`;
+  if (q.solCandidate) return `${table} o INDEXED BY ${idx}`;
+  return null;
+}
+
 function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): string {
-  if (q.fts || q.solCandidate || q.isNoticeId) return q.from;
+  if (q.isNoticeId) return q.from;
+  if (q.fts || q.solCandidate) return ridFacetFromSql(q, f, archivedTable) ?? q.from;
   if (archivedTable && (f.deadline_from || f.deadline_to)) return q.from;
   if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
   const needsFullFacets = Boolean(f.agency || f.psc_codes.length || f.place_of_performance_state);
@@ -810,16 +821,29 @@ async function queryMergedSearch(
         ? `, CASE WHEN o.solicitation_number = ${solEsc} COLLATE NOCASE THEN -1000 ELSE 0 END AS _rank`
         : "";
     const archSel = archivedTable ? ", o.archived_on" : "";
-    const selectCols = `o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office,
+    const selectColsBase = `o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office,
                 o.posted_date, o.posted_at, o.response_deadline, o.response_deadline_utc${archSel}, o.naics_code, o.psc_code,
                 o.set_aside_code, o.set_aside, o.pop_city, o.pop_state, o.pop_country,
-                o.office_city, o.office_state, o.award_number, o.award_date, o.award_amount, o.awardee${rankSel}`;
+                o.office_city, o.office_state, o.award_number, o.award_date, o.award_amount, o.awardee`;
+    const selectCols = `${selectColsBase}${rankSel}`;
     const useCoveringFacetWindow =
       archivedTable && !q.fts && !q.solCandidate && !q.isNoticeId && !f.deadline_from && !f.deadline_to &&
       Boolean(f.agency || f.psc_codes.length || f.place_of_performance_state);
-    // Deferred rowid join for non-FTS scans: evaluates WHERE + ORDER BY inside covering B-tree indexes
-    // without touching 5 KB main-table description pages for non-matching or skipped rows.
+    // Deferred rowid join: evaluates WHERE + ORDER BY (including FTS5 BM25 ranking) inside covering B-tree indexes
+    // without touching 5 KB main-table description pages for non-matching or non-top-N rows.
     const rowScanFrom = sortedRowScanFromSql(q, f, archivedTable);
+    const ftsRidFrom = q.fts ? ridFacetFromSql(q, f, archivedTable) : null;
+    const baseTable = archivedTable ? "archived_opportunities" : "opportunities";
+    const ftsInnerOrder = sort === "relevance"
+      ? "_rank ASC, _pd DESC, _pa DESC, _nid ASC"
+      : sort === "deadline" && !archivedTable
+        ? "CASE WHEN _act THEN 0 ELSE 1 END ASC, CASE WHEN _act THEN _dl END ASC, _pd DESC, _pa DESC, _nid ASC"
+        : "_pd DESC, _pa DESC, _nid ASC";
+    const ftsOuterOrder = sort === "relevance"
+      ? "top._rank ASC, top._pd DESC, top._pa DESC, top._nid ASC"
+      : sort === "deadline" && !archivedTable
+        ? "CASE WHEN top._act THEN 0 ELSE 1 END ASC, CASE WHEN top._act THEN top._dl END ASC, top._pd DESC, top._pa DESC, top._nid ASC"
+        : "top._pd DESC, top._pa DESC, top._nid ASC";
     const rowsStmt = useCoveringFacetWindow
       ? targetDb.prepare(
           `WITH cand AS MATERIALIZED (
@@ -835,6 +859,19 @@ async function queryMergedSearch(
            ORDER BY ${orderBy}
            LIMIT ?`
         ).bind(...q.params, Math.max(0, fetchLimit - 1), fetchLimit)
+      : ftsRidFrom
+        ? targetDb.prepare(
+            `SELECT ${selectColsBase}, top._rank
+             FROM (
+               SELECT o.rowid AS _rid, ${relExpr} AS _rank,
+                      o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid${sort === "deadline" && !archivedTable ? `, ${actionableExpr} AS _act, o.response_deadline_utc AS _dl` : ""}
+               FROM ${ftsRidFrom}${q.whereSql}
+               ORDER BY ${ftsInnerOrder}
+               LIMIT ?
+             ) top
+             JOIN ${baseTable} o ON o.rowid = top._rid
+             ORDER BY ${ftsOuterOrder}`
+          ).bind(...q.params, fetchLimit)
       : (!q.fts && !q.solCandidate)
         ? targetDb.prepare(
             `SELECT ${selectCols}
@@ -1130,30 +1167,47 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   const keywords = (sp.get("keywords") ?? "").trim().slice(0, 200);
   if (!historyDb) return {total: 0, returned: 0, changes: []};
 
+  let fromSql = "opportunity_changes c";
   const where: string[] = [];
   const params: unknown[] = [];
   if (department) {
-    where.push("department LIKE ?");
+    where.push("c.department LIKE ?");
     params.push(`%${department.replace(/[%_]/g, "")}%`);
   }
   if (naics && /^\d{2,6}$/.test(naics)) {
-    where.push("naics_code LIKE ?");
-    params.push(`${naics}%`);
+    if (naics.length >= 6) {
+      where.push("c.naics_code = ?");
+      params.push(naics);
+    } else {
+      const upper = naics.slice(0, -1) + String.fromCharCode(naics.charCodeAt(naics.length - 1) + 1);
+      where.push("(c.naics_code >= ? AND c.naics_code < ?)");
+      params.push(naics, upper);
+    }
   }
   if (keywords) {
-    const kwLike = `%${keywords.replace(/[%_]/g, "")}%`;
-    where.push("(notice_id = ? OR solicitation_number LIKE ? OR department LIKE ? OR old_values LIKE ? OR new_values LIKE ? OR description_diff LIKE ?)");
-    params.push(keywords.toLowerCase(), kwLike, kwLike, kwLike, kwLike, kwLike);
+    if (NOTICE_ID_RE.test(keywords)) {
+      where.push("c.notice_id = ?");
+      params.push(keywords.toLowerCase());
+    } else {
+      const match = ftsQuery(keywords);
+      if (match) {
+        fromSql = "opportunity_changes_fts JOIN opportunity_changes c ON c.id = opportunity_changes_fts.rowid";
+        where.push("opportunity_changes_fts MATCH ?");
+        params.push(match);
+      } else {
+        where.push("1 = 0");
+      }
+    }
   }
   const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
 
   const [countRes, rowsRes] = await runBatch(historyDb, [
-    historyDb.prepare(`SELECT COUNT(*) AS n FROM opportunity_changes${whereSql}`).bind(...params),
+    historyDb.prepare(`SELECT COUNT(*) AS n FROM ${fromSql}${whereSql}`).bind(...params),
     historyDb.prepare(
-      `SELECT id, notice_id, solicitation_number, detected_date, detected_at, department, naics_code,
-              changed_fields, old_values, new_values, description_diff
-       FROM opportunity_changes${whereSql}
-       ORDER BY detected_date DESC, id DESC
+      `SELECT c.id, c.notice_id, c.solicitation_number, c.detected_date, c.detected_at, c.department, c.naics_code,
+              c.changed_fields, c.old_values, c.new_values, c.description_diff
+       FROM ${fromSql}${whereSql}
+       ORDER BY c.detected_date DESC, c.id DESC
        LIMIT ? OFFSET ?`
     ).bind(...params, limit, offset),
   ]);
@@ -1435,6 +1489,41 @@ export async function handleExplorerApi(
   const isExportCsv = endpoint === "export.csv";
   if (request.method !== "GET" && !(isCardSvg && request.method === "HEAD")) {
     return jsonResponse({error: "Method not allowed."}, request, 405);
+  }
+
+  if (endpoint === "warm") {
+    const edgeDefaultCache = (globalThis as {caches?: {default?: {match(k: Request): Promise<Response | undefined>; put(k: Request, r: Response): Promise<void>}}}).caches?.default;
+    const warmCache = answerCache ?? edgeDefaultCache;
+    const warmKey = new Request(`https://explorer-cache.sam.1102tools.com/warm-v1/${release}`);
+    if (warmCache) {
+      const hit = await warmCache.match(warmKey).catch(() => undefined);
+      if (hit) {
+        return jsonResponse({warmed: true, shards: historyDbs.length, cache: "hit"}, request, 200, {
+          "Cache-Control": "public, max-age=600",
+          "X-1102tools-Cache": "hit",
+        });
+      }
+    }
+    await Promise.allSettled(
+      historyDbs.map(hdb =>
+        hdb.prepare("SELECT notice_id FROM archived_opportunities INDEXED BY arch_latest_posted WHERE is_latest = 1 LIMIT 1").bind().all()
+      )
+    );
+    const body = JSON.stringify({warmed: true, shards: historyDbs.length});
+    if (warmCache) {
+      await warmCache.put(warmKey, new Response(body, {
+        headers: {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=600"},
+      })).catch(() => {});
+    }
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "public, max-age=600",
+        "X-1102tools-Cache": "miss",
+        ...explorerCorsHeaders(request),
+      },
+    });
   }
 
   if (!["overview", "search", "notice", "changes", "card.svg", "export.csv"].includes(endpoint)) {
