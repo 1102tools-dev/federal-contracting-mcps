@@ -1279,4 +1279,61 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   assert.equal(((await dateSkipRes.json()) as any).total_matches, 2);
   assert.ok(hist1TableReads > 0, "In-range 2025 shard was queried");
   assert.equal(hist2TableReads, 0, "Out-of-range 2021-2023 shard was skipped completely");
+
+  // 8. Active DB load_status mirror answers landing-page overview + search + loadStamp with ZERO queries to cold 6 GB archive replicas!
+  rollupAct.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?), (?, ?), (?, ?), (?, ?)").run(
+    "archive_loaded_stamp", JSON.stringify([JSON.stringify("2026-09-25T08:00:00Z"), JSON.stringify("2026-09-25T08:00:00Z")]),
+    "archive_history_meta", JSON.stringify({
+      retention_window: "6 years rolling",
+      retention_cutoff_posted_date: "2020-09-25",
+      archived_notices: 5,
+      archived_latest_versions: 3,
+      earliest_posted_date: "2021-01-01",
+      latest_posted_date: "2026-09-25",
+      loaded_at: "2026-09-25T08:00:00Z",
+      in_place_changes_tracked_since: "2026-09-25",
+      logged_changes_count: 0,
+      shard_bounds: [{minDate: "2025-01-01", maxDate: "2026-09-25"}, {minDate: "2021-01-01", maxDate: "2023-12-31"}],
+    }),
+    "archive_explorer_overview_rollup", JSON.stringify({
+      total: 3,
+      timeline: [{value: "2025-07", count: 2}, {value: "2022-04", count: 1}],
+      agency: [{value: "DEPT OF DEFENSE", count: 2}],
+      notice_type: [{value: "Solicitation", count: 2}, {value: "Combined Synopsis/Solicitation", count: 1}],
+      set_aside: [{value: "WOSB", count: 2}, {value: "SBA", count: 1}],
+      naics: [{value: "541512", count: 2}],
+    }),
+    "archive_latest_50_rows", JSON.stringify([
+      {notice_id: id(5101), title: "Mirrored Top Row 1", notice_type: "Combined Synopsis/Solicitation", department: "DEPT OF DEFENSE", posted_date: "2025-07-11", posted_at: "2025-07-11 10:00:00", archived_on: "2025-08-01", naics_code: "541519"},
+      {notice_id: id(5100), title: "Mirrored Top Row 2", notice_type: "Solicitation", department: "DEPT OF DEFENSE", posted_date: "2025-07-10", posted_at: "2025-07-10 10:00:00", archived_on: "2025-08-01", naics_code: "541512"},
+    ]),
+  );
+  let coldShardCalls = 0;
+  const failIfTouched = {
+    prepare: () => {
+      coldShardCalls++;
+      throw new Error("Cold 6 GB archive replica should NOT be queried on mirrored landing page!");
+    },
+  };
+  const zeroArchiveTouchEnv = {
+    DB: rollupAct, ENTITY_DB: rollupAct,
+    HISTORY_DB: failIfTouched,
+    HISTORY_DB_OLDER: failIfTouched,
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+
+  const coldOv = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/overview?scope=both&preset=all"), zeroArchiveTouchEnv);
+  assert.equal(coldOv.status, 200);
+  const coldOvBody: any = await coldOv.json();
+  assert.equal(coldOvBody.status.history.archived_latest_versions, 3);
+  assert.equal(coldOvBody.status.history.archived_notices, 5);
+  assert.equal(coldOvBody.totals.archived, 3);
+
+  const coldSr = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?scope=both&preset=all&sort=newest&limit=25&offset=0"), zeroArchiveTouchEnv);
+  assert.equal(coldSr.status, 200);
+  const coldSrBody: any = await coldSr.json();
+  assert.equal(coldSrBody.archived_matches, 3);
+  assert.equal(coldSrBody.opportunities.length, 2);
+  assert.equal(coldSrBody.opportunities[0].title, "Mirrored Top Row 1");
+  assert.equal(coldShardCalls, 0, "Zero queries sent to either 6 GB archive database on landing page overview + search!");
 });

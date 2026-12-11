@@ -7,7 +7,7 @@ import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./t
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.0";
+const SERVER_VERSION = "1.3.1";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -72,20 +72,40 @@ async function getLoadStamp(
 
 export async function loadStamp(kind: "opportunities" | "public", db: Database, now = new Date(), historyDb?: Database, historyDbOlder?: Database): Promise<string | null> {
   if (kind === "opportunities") {
-    const [actRes, histRes, olderRes] = await Promise.all([
-      db.prepare(`SELECT (SELECT value FROM load_status WHERE key = 'loaded_at') AS loaded_at,
-        (SELECT value FROM load_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>(),
+    const actOnlyRes = await db.prepare(
+      `SELECT (SELECT value FROM load_status WHERE key = 'loaded_at') AS loaded_at,
+         (SELECT value FROM load_status WHERE key = 'loading_started_at') AS loading_started_at,
+         (SELECT value FROM load_status WHERE key = 'archive_loaded_stamp') AS archive_loaded_stamp,
+         (SELECT value FROM load_status WHERE key = 'archive_loading_started_at') AS archive_loading_started_at`
+    ).bind().all<{
+      loaded_at: string | null;
+      loading_started_at: string | null;
+      archive_loaded_stamp?: string | null;
+      archive_loading_started_at?: string | null;
+    }>();
+    const row = actOnlyRes.results[0];
+    if (!row?.loaded_at || loadingMarkerFresh(row.loading_started_at, now)) return null;
+    if (!historyDb && !historyDbOlder) return row.loaded_at;
+    if (loadingMarkerFresh(row.archive_loading_started_at, now)) return null;
+    if (row.archive_loaded_stamp) {
+      try {
+        const archParts = JSON.parse(row.archive_loaded_stamp) as (string | null)[];
+        if (Array.isArray(archParts)) {
+          if (historyDbOlder && archParts[1]) return JSON.stringify([row.loaded_at, archParts[0] ?? null, archParts[1]]);
+          if (historyDb && archParts[0]) return JSON.stringify([row.loaded_at, archParts[0]]);
+        }
+      } catch { /* fall through to direct shard query */ }
+    }
+    const [histRes, olderRes] = await Promise.all([
       historyDb
         ? historyDb.prepare(`SELECT (SELECT value FROM history_status WHERE key = 'loaded_at') AS loaded_at,
-            (SELECT value FROM history_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>().catch(() => ({results: []}))
+            (SELECT value FROM history_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>()
         : Promise.resolve({results: [] as {loaded_at: string | null; loading_started_at: string | null}[]}),
       historyDbOlder
         ? historyDbOlder.prepare(`SELECT (SELECT value FROM history_status WHERE key = 'loaded_at') AS loaded_at,
-            (SELECT value FROM history_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>().catch(() => ({results: []}))
+            (SELECT value FROM history_status WHERE key = 'loading_started_at') AS loading_started_at`).bind().all<{loaded_at: string | null; loading_started_at: string | null}>()
         : Promise.resolve({results: [] as {loaded_at: string | null; loading_started_at: string | null}[]}),
     ]);
-    const row = actRes.results[0];
-    if (!row?.loaded_at || loadingMarkerFresh(row.loading_started_at, now)) return null;
     const hrow = histRes.results[0];
     if (hrow && loadingMarkerFresh(hrow.loading_started_at, now)) return null;
     const orow = olderRes.results[0];

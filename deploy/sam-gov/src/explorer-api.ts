@@ -445,20 +445,21 @@ async function readPrecomputedArchiveRollup(
   shardIdx: number,
   f: FilterInput,
   memStampKey: string | null,
+  statusTable: "history_status" | "load_status" = "history_status",
 ): Promise<RollupShape | null> {
   const spec = archiveRollupSpec(f);
   if (!spec) return null;
-  const cacheId = memStampKey ? `rollup:${memStampKey}:${shardIdx}:${spec.statusKey}` : null;
+  const keyName = statusTable === "load_status" ? `archive_${spec.statusKey}` : spec.statusKey;
+  const cacheId = memStampKey ? `rollup:${memStampKey}:${statusTable}:${shardIdx}:${keyName}` : null;
   let parsed: unknown;
   if (cacheId) {
     const hit = shardRollupMemCache.get(cacheId);
     if (hit && hit.expiresAt > Date.now()) parsed = hit.value;
   }
   if (parsed === undefined) {
-    const pre = await targetDb.prepare("SELECT value FROM history_status WHERE key = ?")
-      .bind(spec.statusKey)
-      .all<{value: string}>()
-      .catch(() => ({results: [] as {value: string}[]}));
+    const pre = await targetDb.prepare(`SELECT value FROM ${statusTable} WHERE key = ?`)
+      .bind(keyName)
+      .all<{value: string}>();
     const raw = pre.results?.[0]?.value;
     if (!raw) return null;
     try {
@@ -480,7 +481,55 @@ async function readPrecomputedArchiveRollup(
   return combineRollups(slices);
 }
 
+async function readMirroredArchiveBounds(
+  activeDb: Database,
+  memStampKey: string | null,
+): Promise<ShardDateBounds[] | null> {
+  const cacheId = memStampKey ? `mirrored_bounds:${memStampKey}` : null;
+  if (cacheId) {
+    const hit = shardRollupMemCache.get(cacheId);
+    if (hit && hit.expiresAt > Date.now()) return hit.value as ShardDateBounds[];
+  }
+  const res = await activeDb.prepare("SELECT value FROM load_status WHERE key = 'archive_history_meta' LIMIT 1")
+    .bind().all<{value: string}>().catch(() => ({results: [] as {value: string}[]}));
+  const raw = res.results?.[0]?.value;
+  if (!raw) return null;
+  try {
+    const meta = JSON.parse(raw) as {shard_bounds?: ShardDateBounds[]};
+    if (Array.isArray(meta.shard_bounds)) {
+      if (cacheId) shardRollupMemCache.set(cacheId, {expiresAt: Date.now() + 60_000, value: meta.shard_bounds});
+      return meta.shard_bounds;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+async function readMirroredLatestArchiveRows(
+  activeDb: Database,
+  memStampKey: string | null,
+): Promise<Row[] | null> {
+  const cacheId = memStampKey ? `mirrored_latest50:${memStampKey}` : null;
+  if (cacheId) {
+    const hit = shardRollupMemCache.get(cacheId);
+    if (hit && hit.expiresAt > Date.now()) return hit.value as Row[];
+  }
+  const res = await activeDb.prepare("SELECT value FROM load_status WHERE key = 'archive_latest_50_rows' LIMIT 1")
+    .bind().all<{value: string}>().catch(() => ({results: [] as {value: string}[]}));
+  const raw = res.results?.[0]?.value;
+  if (!raw) return null;
+  try {
+    const rows = JSON.parse(raw) as Row[];
+    if (Array.isArray(rows)) {
+      const tagged = rows.map(r => ({...r, _archived: true}));
+      if (cacheId) shardRollupMemCache.set(cacheId, {expiresAt: Date.now() + 60_000, value: tagged});
+      return tagged;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
 async function shardMatchesDateRange(
+  activeDb: Database,
   targetDb: Database,
   shardIdx: number,
   postedFrom: string | undefined,
@@ -488,6 +537,13 @@ async function shardMatchesDateRange(
   memStampKey: string | null,
 ): Promise<boolean> {
   if (!postedFrom && !postedTo) return true;
+  const mirrored = await readMirroredArchiveBounds(activeDb, memStampKey);
+  if (mirrored && mirrored[shardIdx]) {
+    const b = mirrored[shardIdx];
+    if (postedFrom && b.maxDate && postedFrom > b.maxDate) return false;
+    if (postedTo && b.minDate && postedTo < b.minDate) return false;
+    return true;
+  }
   const cacheId = memStampKey ? `bounds:${memStampKey}:${shardIdx}` : null;
   let bounds: ShardDateBounds | undefined;
   if (cacheId) {
@@ -497,7 +553,7 @@ async function shardMatchesDateRange(
   if (!bounds) {
     const res = await targetDb.prepare(
       "SELECT key, value FROM history_status WHERE key IN ('earliest_posted_date', 'latest_posted_date')"
-    ).bind().all<{key: string; value: string}>().catch(() => ({results: [] as {key: string; value: string}[]}));
+    ).bind().all<{key: string; value: string}>();
     let minDate: string | null = null;
     let maxDate: string | null = null;
     for (const r of res.results ?? []) {
@@ -530,11 +586,8 @@ async function getGlobalHeroStatus(
   }
   const nowUtc = now.toISOString().slice(0, 19) + "Z";
   const in14dUtc = new Date(now.getTime() + 14 * 86400_000).toISOString().slice(0, 19) + "Z";
-  const [dataStatus, olderStatusRes, closingSoonRes] = await Promise.all([
-    getDataStatus(db, {}, now, historyDbs[0]),
-    historyDbs[1]
-      ? historyDbs[1].prepare("SELECT key, value FROM history_status WHERE key IN ('archived_notices','latest_versions','retention_cutoff_posted_date','earliest_posted_date')").bind().all<{key: string; value: string}>().catch(() => ({results: [] as {key: string; value: string}[]}))
-      : Promise.resolve({results: [] as {key: string; value: string}[]}),
+  const [dataStatus, closingSoonRes] = await Promise.all([
+    getDataStatus(db, {}, now, historyDbs[0], historyDbs[1]),
     db.prepare(
       `SELECT COUNT(*) AS n FROM opportunities
        WHERE is_latest = 1 AND response_deadline_utc >= ? AND response_deadline_utc <= ?
@@ -542,26 +595,7 @@ async function getGlobalHeroStatus(
     ).bind(nowUtc, in14dUtc, ...NO_RESPONSE_TYPES).all<{n: number}>(),
   ]);
   const ds = dataStatus as Row;
-  let mergedHistory: Row | null = ds.history ? {...ds.history} : null;
-  if (mergedHistory && olderStatusRes.results?.length) {
-    const olderMap: Record<string, unknown> = {};
-    for (const r of olderStatusRes.results) {
-      try { olderMap[r.key] = JSON.parse(r.value); } catch { olderMap[r.key] = r.value; }
-    }
-    const olderTotal = Number(olderMap.archived_notices ?? 0);
-    const olderLatest = Number(olderMap.latest_versions ?? 0);
-    if (olderTotal > 0) {
-      mergedHistory.retention_window = "6 years rolling";
-      mergedHistory.archived_notices = Number(mergedHistory.archived_notices ?? 0) + olderTotal;
-      mergedHistory.archived_latest_versions = Number(mergedHistory.archived_latest_versions ?? 0) + olderLatest;
-      if (typeof olderMap.retention_cutoff_posted_date === "string") {
-        mergedHistory.retention_cutoff_posted_date = olderMap.retention_cutoff_posted_date;
-      }
-      if (typeof olderMap.earliest_posted_date === "string") {
-        mergedHistory.earliest_posted_date = olderMap.earliest_posted_date;
-      }
-    }
-  }
+  const mergedHistory: Row | null = ds.history ? {...ds.history} : null;
   const statusObj = {
     file_date: ds.file_date ?? null,
     loaded_at: ds.loaded_at ?? null,
@@ -570,7 +604,7 @@ async function getGlobalHeroStatus(
     closing_soon_14d: Number(closingSoonRes.results?.[0]?.n ?? 0),
     history: mergedHistory,
   };
-  if (heroKey) {
+  if (heroKey && (historyDbs.length === 0 || mergedHistory !== null)) {
     globalHeroMemCache = {key: heroKey, expiresAt: Date.now() + 60_000, value: statusObj};
   }
   return statusObj;
@@ -603,7 +637,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
       if (preTl) preTimeline = preTl.timeline;
     }
     if (archivedTable && (f.posted_from || f.posted_to)) {
-      const inRange = await shardMatchesDateRange(targetDb, shardIdx, f.posted_from, f.posted_to, memStampKey);
+      const inRange = await shardMatchesDateRange(db, targetDb, shardIdx, f.posted_from, f.posted_to, memStampKey);
       if (!inRange) {
         if (!keepTimeline) return EMPTY_ROLLUP;
         if (preTimeline) return {...EMPTY_ROLLUP, timeline: preTimeline};
@@ -673,10 +707,18 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     };
   };
 
+  const mirroredCombinedArchive = wantArchived
+    ? await readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null)
+    : null;
+
   const [heroStatus, actRollup, ...histRollups] = await Promise.all([
     statusPromise,
     wantActive ? runFacetBatch(db, false, -1) : Promise.resolve(null),
-    ...(wantArchived ? historyDbs.map((hdb, idx) => runFacetBatch(hdb, true, idx)) : []),
+    ...(wantArchived
+      ? (mirroredCombinedArchive
+          ? [Promise.resolve(mirroredCombinedArchive)]
+          : historyDbs.map((hdb, idx) => runFacetBatch(hdb, true, idx)))
+      : []),
   ]);
 
   const activeTotal = actRollup?.total ?? 0;
@@ -737,13 +779,13 @@ async function queryMergedSearch(
   const noRespSet = new Set(NO_RESPONSE_TYPES);
   const noRespSqlList = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
 
-  const queryShard = async (targetDb: Database, archivedTable: boolean, shardIdx = 0) => {
+  const queryShard = async (targetDb: Database, archivedTable: boolean, shardIdx = 0): Promise<{archived: boolean; total: number; rows: Row[]}> => {
     const q = buildSql(f, now, archivedTable);
     if (q.emptyMatch) {
       return {archived: archivedTable, total: 0, rows: [] as Row[]};
     }
     if (archivedTable && (f.posted_from || f.posted_to)) {
-      const inRange = await shardMatchesDateRange(targetDb, shardIdx, f.posted_from, f.posted_to, memStampKey);
+      const inRange = await shardMatchesDateRange(db, targetDb, shardIdx, f.posted_from, f.posted_to, memStampKey);
       if (!inRange) {
         return {archived: true, total: 0, rows: [] as Row[]};
       }
@@ -830,13 +872,63 @@ async function queryMergedSearch(
     };
   };
 
-  const tasks: Promise<{archived: boolean; total: number; rows: Row[]}>[] = [];
-  if (f.scope === "both" || f.scope === "active") tasks.push(queryShard(db, false, -1));
-  if (f.scope === "both" || f.scope === "archived") {
-    historyDbs.forEach((hdb, idx) => tasks.push(queryShard(hdb, true, idx)));
-  }
+  const wantActive = f.scope === "both" || f.scope === "active";
+  const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
+  let shardResults: {archived: boolean; total: number; rows: Row[]}[];
 
-  const shardResults = await Promise.all(tasks);
+  // Fast Path A: Unfiltered landing page (pages 1-2, sort=newest or sort=deadline) reads top-50 archive rows & total directly from hot active DB (0 queries to 6 GB archive replicas!).
+  const mirroredOverviewRollup = wantArchived && isUnfiltered(f) && fetchLimit <= 50 && (sort === "newest" || sort === "deadline")
+    ? await readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null)
+    : null;
+  const mirroredTop50 = mirroredOverviewRollup
+    ? await readMirroredLatestArchiveRows(db, memStampKey)
+    : null;
+
+  if (mirroredOverviewRollup && mirroredTop50) {
+    const actRes = wantActive ? await queryShard(db, false, -1) : {archived: false, total: 0, rows: [] as Row[]};
+    shardResults = [
+      ...(wantActive ? [actRes] : []),
+      {archived: true, total: mirroredOverviewRollup.total, rows: mirroredTop50.slice(0, fetchLimit)},
+    ];
+  } else if (wantArchived && historyDbs.length > 1 && (sort === "newest" || sort === "deadline")) {
+    // Fast Path B: Short-circuit the 6.35 GB Years 4-6 shard (2020-2023) whenever Years 1-3 (2024-2026) already fills fetchLimit with newer rows and combined archive total is mirrored!
+    const [combinedRollup, mirroredBounds] = await Promise.all([
+      readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null),
+      readMirroredArchiveBounds(db, memStampKey),
+    ]);
+    const olderMaxDate = mirroredBounds?.[1]?.maxDate ?? null;
+    if (combinedRollup && olderMaxDate) {
+      const [actRes, hist0Res] = await Promise.all([
+        wantActive ? queryShard(db, false, -1) : Promise.resolve(null),
+        queryShard(historyDbs[0], true, 0),
+      ]);
+      const oldestHist0Date = hist0Res.rows.length > 0
+        ? String(hist0Res.rows[hist0Res.rows.length - 1].posted_date ?? "")
+        : "";
+      if (hist0Res.rows.length >= fetchLimit && oldestHist0Date > olderMaxDate) {
+        shardResults = [
+          ...(actRes ? [actRes] : []),
+          {archived: true, total: combinedRollup.total, rows: hist0Res.rows},
+        ];
+      } else {
+        const hist1Res = await queryShard(historyDbs[1], true, 1);
+        shardResults = [
+          ...(actRes ? [actRes] : []),
+          {archived: true, total: combinedRollup.total, rows: [...hist0Res.rows, ...hist1Res.rows]},
+        ];
+      }
+    } else {
+      const tasks: Promise<{archived: boolean; total: number; rows: Row[]}>[] = [];
+      if (wantActive) tasks.push(queryShard(db, false, -1));
+      historyDbs.forEach((hdb, idx) => tasks.push(queryShard(hdb, true, idx)));
+      shardResults = await Promise.all(tasks);
+    }
+  } else {
+    const tasks: Promise<{archived: boolean; total: number; rows: Row[]}>[] = [];
+    if (wantActive) tasks.push(queryShard(db, false, -1));
+    if (wantArchived) historyDbs.forEach((hdb, idx) => tasks.push(queryShard(hdb, true, idx)));
+    shardResults = await Promise.all(tasks);
+  }
   let activeMatches = 0;
   let archivedMatches = 0;
   const merged: Row[] = [];
@@ -1331,8 +1423,9 @@ export async function handleExplorerApi(
   stamp: string | null,
   release: string,
   answerCache?: {match(key: Request): Promise<Response | undefined>; put(key: Request, response: Response): Promise<void>},
-  metrics?: ExplorerMetrics,
+  rawMetrics?: ExplorerMetrics,
 ): Promise<Response> {
+  const metrics = request.headers.get("X-1102tools-Monitor") === "1" ? undefined : rawMetrics;
   const started = Date.now();
   if (request.method === "OPTIONS") {
     return new Response(null, {status: 204, headers: explorerCorsHeaders(request)});
@@ -1412,7 +1505,7 @@ export async function handleExplorerApi(
   const cacheTtl = stamp !== null ? (endpoint === "card.svg" || endpoint === "notice" ? 3600 : 300) : 60;
   let cacheKey: Request | undefined;
   if (cache) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v10-6yr", release, cacheStamp, endpoint, sortedParams])));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v11-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
     const hit = await cache.match(cacheKey).catch(() => undefined);
@@ -1522,7 +1615,8 @@ export async function handleExplorerApi(
     "X-1102tools-Exported-Rows": String(csvPayload.exportedRows),
     "X-1102tools-Export-Capped": csvPayload.total > csvPayload.exportedRows ? "1" : "0",
   } : {};
-  if (cache && cacheKey) {
+  const canCache = !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
+  if (cache && cacheKey && canCache) {
     await cache.put(cacheKey, new Response(body, {
       headers: {
         "Content-Type": isCardSvg ? "image/svg+xml; charset=utf-8" : isExportCsv ? "text/csv; charset=utf-8" : "application/json; charset=utf-8",

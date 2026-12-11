@@ -66,7 +66,8 @@ PERDIEM_SOURCES = {"bundled_gsa_files", "gsa_per_diem_api"}
 UPSTREAM = {"usaspending": "USAspending.gov", "ecfr": "eCFR.gov", "gsa-calc": "GSA CALC+",
             "federal-register": "FederalRegister.gov", "acquisition-gov": "Acquisition.gov",
             "gsa-perdiem": "the GSA Per Diem API", "regulations-gov": "Regulations.gov",
-            "bls-oews": "BLS OEWS"}
+            "bls-oews": "BLS OEWS", "sam-gov": "SAM.gov"}
+SAM_NATIVE_BASE = "https://sam.1102tools.com"
 
 
 class UpstreamKeyRejected(RuntimeError):
@@ -212,13 +213,55 @@ def check_origins(slugs, services):
     return problems
 
 
+def check_sam_native(base=SAM_NATIVE_BASE):
+    """Verify native SAM Worker + SAM Explorer 6-year archive status and keep D1 archive replicas warm."""
+    try:
+        health = _verify.request(base + "/health")
+    except Exception as e:  # noqa: BLE001
+        raise ServiceDown(f"/health did not answer. {e}") from e
+    if health.get("status") != "ok":
+        raise ServiceDown(f"/health status {health.get('status')!r}")
+    init_res = _verify.request(base + "/mcp", {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "1102tools-health-check", "version": "1"}},
+    })
+    if init_res.get("error"):
+        raise ServiceDown("initialize returned an error")
+    ver = init_res["result"]["serverInfo"]["version"]
+    ov = _verify.request(base + "/api/explorer/overview?scope=both&preset=all")
+    hist = (ov.get("status") or {}).get("history") or {}
+    arch_latest = int(hist.get("archived_latest_versions") or 0)
+    tot_arch = int((ov.get("totals") or {}).get("archived") or 0)
+    if arch_latest < 1_000_000 or tot_arch < 1_000_000:
+        raise RuntimeError(f"Explorer overview missing 6-year archive stats (status={arch_latest}, totals={tot_arch})")
+    # Keep both archive D1 read replicas warm every 30 minutes (marked with X-1102tools-Monitor: 1)
+    slot = int(time.time() // 1800)
+    _verify.request(f"{base}/api/explorer/search?scope=archived&posted_from=2025-01-01&naics_codes=54151{slot % 3 + 1}&limit=1")
+    _verify.request(f"{base}/api/explorer/search?scope=archived&posted_to=2022-12-31&naics_codes=54151{slot % 3 + 1}&limit=1")
+    return f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm"
+
+
 def main():
     p = argparse.ArgumentParser(); p.add_argument("slugs", nargs="*")
     p.add_argument("--status", type=Path, help="write the failing slugs and a one-line headline as JSON")
     args = p.parse_args()
     services = json.loads((ROOT / "deploy/services.json").read_text())
     rows, failed, headlines = [], [], []
-    slugs = args.slugs or list(services)
+    include_sam = not args.slugs or "sam-gov" in args.slugs
+    slugs = [s for s in (args.slugs or list(services)) if s != "sam-gov"]
+    if include_sam:
+        for wait in RETRY_WAITS:
+            time.sleep(wait)
+            try:
+                rows.append(f"| sam-gov | ok | {check_sam_native()} |")
+                break
+            except Exception as e:  # noqa: BLE001
+                sam_err = e
+        else:
+            failed.append("sam-gov")
+            headlines.append(headline("sam-gov", sam_err))
+            rows.append(f"| sam-gov | **FAILED** | {type(sam_err).__name__}: {str(sam_err)[:160]} |")
     for slug in slugs:
         # Upstream APIs blip (a timeout, a reset connection) and recover within
         # minutes, so a service fails only if it is still failing after retries.
