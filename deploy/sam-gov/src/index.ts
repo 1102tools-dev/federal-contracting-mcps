@@ -7,7 +7,7 @@ import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./t
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.1";
+const SERVER_VERSION = "1.3.2";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -388,7 +388,8 @@ async function serve(request: Request, env: Env): Promise<Response> {
     const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
     const rawScope = (url.searchParams.get("scope") ?? "both").trim().toLowerCase();
     const needsHist = rawScope !== "active";
-    const stamp = (request.method === "GET" || request.method === "HEAD")
+    const isWarm = url.pathname === "/api/explorer/warm";
+    const stamp = (!isWarm && (request.method === "GET" || request.method === "HEAD"))
       ? await getLoadStamp(useEdgeMemCache, "opportunities", db, new Date(), needsHist ? historyDbs[0] : undefined, needsHist ? historyDbs[1] : undefined)
       : null;
     return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS);

@@ -304,7 +304,13 @@ const whereSql = (q: Query) => (q.where.length ? " WHERE " + q.where.join(" AND 
 const LEAN_COVERED_GROUPS = new Set(["agency", "naics", "set_aside", "notice_type", "posted_month"]);
 
 function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string, forceFullFacets = false): string {
-  if (q.fts) return q.from;
+  if (q.fts) {
+    if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) return q.from;
+    const table = archivedTable ? "archived_opportunities" : "opportunities";
+    const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
+    const idx = archivedTable ? "arch_rid_facets" : "opp_rid_facets";
+    return `${ftsTable} JOIN ${table} o INDEXED BY ${idx} ON o.rowid = ${ftsTable}.rowid`;
+  }
   if (str(args, "solicitation_number", 100) !== undefined) return q.from;
   if (bool(args, "include_earlier_versions")) return q.from;
   if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) return q.from;
@@ -682,6 +688,22 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
          FROM (SELECT o.rowid AS _rid FROM ${archRowScanFrom}${histWhere} ORDER BY ${histOrder} LIMIT ?) top
          JOIN ${hq.from} ON o.rowid = top._rid
          ORDER BY ${histOrder}`
+      ).bind(...hq.params, fetchWindow);
+    }
+    if (hq.fts && !date(args, "deadline_from") && !date(args, "deadline_to")) {
+      const ftsRelExpr = relevanceScoreSql("archived_opportunities_fts", true);
+      const innerOrder = sort === "relevance" ? "_score ASC, _pd DESC, _nid ASC" : "_pa DESC, _nid ASC";
+      const outerOrder = sort === "relevance" ? "top._score ASC, top._pd DESC, top._nid ASC" : "top._pa DESC, top._nid ASC";
+      return hdb.prepare(
+        `SELECT ${ARCHIVED_SUMMARY_COLUMNS}, top._score
+         FROM (
+           SELECT o.rowid AS _rid, ${ftsRelExpr} AS _score, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid
+           FROM archived_opportunities_fts JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid${histWhere}
+           ORDER BY ${innerOrder}
+           LIMIT ?
+         ) top
+         JOIN archived_opportunities o ON o.rowid = top._rid
+         ORDER BY ${outerOrder}`
       ).bind(...hq.params, fetchWindow);
     }
     return hdb.prepare(`SELECT ${ARCHIVED_SUMMARY_COLUMNS}${histScore} FROM ${hq.from}${histWhere} ORDER BY ${histOrder} LIMIT ?`).bind(...hq.params, fetchWindow);

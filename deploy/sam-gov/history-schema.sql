@@ -70,6 +70,7 @@ CREATE INDEX IF NOT EXISTS arch_set_aside_posted ON archived_opportunities(is_la
 CREATE INDEX IF NOT EXISTS arch_type_posted ON archived_opportunities(is_latest, notice_type, posted_date DESC, posted_at DESC, notice_id ASC, department, set_aside_code, naics_code);
 CREATE INDEX IF NOT EXISTS arch_naics_posted ON archived_opportunities(is_latest, naics_code, posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code);
 CREATE INDEX IF NOT EXISTS arch_state_posted ON archived_opportunities(is_latest, office_state, posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code, naics_code);
+CREATE INDEX IF NOT EXISTS arch_rid_facets ON archived_opportunities(rowid, is_latest, posted_date, posted_at, notice_id, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state, department, sub_tier, office);
 
 -- Keyword search over titles and full descriptions (same tokenizer as active FTS5).
 CREATE VIRTUAL TABLE IF NOT EXISTS archived_opportunities_fts USING fts5(
@@ -107,6 +108,26 @@ CREATE TABLE IF NOT EXISTS opportunity_changes (
 CREATE INDEX IF NOT EXISTS chg_notice ON opportunity_changes(notice_id, detected_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS chg_solicitation ON opportunity_changes(solicitation_number COLLATE NOCASE, detected_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS chg_detected ON opportunity_changes(detected_date DESC, naics_code, department);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS opportunity_changes_fts USING fts5(
+  notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff,
+  content='opportunity_changes', content_rowid='id', tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS chg_fts_insert AFTER INSERT ON opportunity_changes BEGIN
+  INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff)
+  VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.naics_code, new.changed_fields, new.old_values, new.new_values, new.description_diff);
+END;
+CREATE TRIGGER IF NOT EXISTS chg_fts_delete AFTER DELETE ON opportunity_changes BEGIN
+  INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff)
+  VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.naics_code, old.changed_fields, old.old_values, old.new_values, old.description_diff);
+END;
+CREATE TRIGGER IF NOT EXISTS chg_fts_update AFTER UPDATE ON opportunity_changes BEGIN
+  INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff)
+  VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.naics_code, old.changed_fields, old.old_values, old.new_values, old.description_diff);
+  INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff)
+  VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.naics_code, new.changed_fields, new.old_values, new.new_values, new.description_diff);
+END;
 
 -- Bookkeeping read by get_data_status and cache invalidation.
 CREATE TABLE IF NOT EXISTS history_status (
