@@ -290,14 +290,25 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
 
 const whereSql = (q: Query) => (q.where.length ? " WHERE " + q.where.join(" AND ") : "");
 
+function facetFrom(q: Query, args: Args, archivedTable = false): string {
+  if (q.fts) return q.from;
+  if (str(args, "solicitation_number", 100) !== undefined) return q.from;
+  if (bool(args, "include_earlier_versions")) return q.from;
+  if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) return q.from;
+  return archivedTable
+    ? "archived_opportunities o INDEXED BY arch_facets"
+    : "opportunities o INDEXED BY opp_facets";
+}
+
 /** Most notices leave the place of performance blank. When filtering on it,
  * count the other matches whose contracting office is in that state. */
 function officeStateQuery(db: Database, args: Args, now: Date, opts: QueryOptions = {}): {state: string; statement: Statement} | undefined {
   const state = str(args, "place_of_performance_state", 2)?.toUpperCase();
   if (!state || str(args, "office_state", 2) !== undefined) return undefined;
-  const q = buildQuery({...args, place_of_performance_state: undefined, office_state: state}, now, opts);
+  const patchedArgs = {...args, place_of_performance_state: undefined, office_state: state};
+  const q = buildQuery(patchedArgs, now, opts);
   q.where.push("o.pop_state IS NULL");
-  return {state, statement: db.prepare(`SELECT COUNT(*) AS n FROM ${q.from}${whereSql(q)}`).bind(...q.params)};
+  return {state, statement: db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, patchedArgs, Boolean(opts.archivedTable))}${whereSql(q)}`).bind(...q.params)};
 }
 
 function officeStateHint(state: string | undefined, rows: Row[] | undefined): string | undefined {
@@ -308,10 +319,10 @@ function officeStateHint(state: string | undefined, rows: Row[] | undefined): st
 
 /** Without a notice type filter, results mix in award notices and
  * justifications, which take no responses. Count them so answers can say so. */
-function noResponseQuery(db: Database, args: Args, q: Query): Statement | undefined {
+function noResponseQuery(db: Database, args: Args, q: Query, archivedTable = false): Statement | undefined {
   if (list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES).length) return undefined;
   const where = [...q.where, `o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`];
-  return db.prepare(`SELECT COUNT(*) AS n FROM ${q.from} WHERE ${where.join(" AND ")}`).bind(...q.params, ...NO_RESPONSE_TYPES);
+  return db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, args, archivedTable)} WHERE ${where.join(" AND ")}`).bind(...q.params, ...NO_RESPONSE_TYPES);
 }
 
 function noResponseNote(n: number, total: number): string | undefined {
@@ -510,10 +521,10 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
     const {asOf, results: [count, page, officeRows, noResponseRows]} = await readSnapshot(db, now, [
-      db.prepare(`SELECT COUNT(*) AS n FROM ${q.from}${where}`).bind(...q.params),
+      db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, args, false)}${where}`).bind(...q.params),
       db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM ${q.from}${where} ORDER BY ${order} LIMIT ? OFFSET ?`).bind(...q.params, limit, offset),
       office?.statement,
-      noResponseQuery(db, args, q),
+      noResponseQuery(db, args, q, false),
     ]);
     const total = count?.[0]?.n ?? 0;
     const results = (page ?? []).map(r => summary(r, false));
@@ -563,18 +574,18 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
   const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
-      db.prepare(`SELECT COUNT(*) AS n FROM ${q.from}${activeWhere}`).bind(...q.params),
+      db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, args, false)}${activeWhere}`).bind(...q.params),
       db.prepare(`SELECT ${SUMMARY_COLUMNS}${activeScore} FROM ${q.from}${activeWhere} ORDER BY ${activeOrder} LIMIT ?`).bind(...q.params, fetchWindow),
       activeOffice?.statement,
-      noResponseQuery(db, args, q),
+      noResponseQuery(db, args, q, false),
     ]),
     ...histDbs.map(hdb => {
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
       return readSnapshot(hdb, now, [
-        hdb.prepare(`SELECT COUNT(*) AS n FROM ${hq.from}${histWhere}`).bind(...hq.params),
+        hdb.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(hq, args, true)}${histWhere}`).bind(...hq.params),
         hdb.prepare(`SELECT ${ARCHIVED_SUMMARY_COLUMNS}${histScore} FROM ${hq.from}${histWhere} ORDER BY ${histOrder} LIMIT ?`).bind(...hq.params, fetchWindow),
         hOff?.statement,
-        noResponseQuery(hdb, args, hq),
+        noResponseQuery(hdb, args, hq, true),
       ], HISTORY_LOAD_SQL);
     }),
   ]);
@@ -928,11 +939,12 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     const q = buildQuery(args, now);
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
+    const actFacetFrom = facetFrom(q, args, false);
     const {asOf, results: [groupRows, countRows, officeRows, noResponseRows]} = await readSnapshot(db, now, [
-      db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${q.from}${where} GROUP BY value ORDER BY ${byMonth ? "value DESC" : "count DESC, value"} LIMIT ?`).bind(...q.params, top),
-      db.prepare(`SELECT COUNT(*) AS n, COUNT(DISTINCT ${column}) + MAX(${column} IS NULL) AS g FROM ${q.from}${where}`).bind(...q.params),
+      db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${actFacetFrom}${where} GROUP BY value ORDER BY ${byMonth ? "value DESC" : "count DESC, value"} LIMIT ?`).bind(...q.params, top),
+      db.prepare(`SELECT COUNT(*) AS n, COUNT(DISTINCT ${column}) + MAX(${column} IS NULL) AS g FROM ${actFacetFrom}${where}`).bind(...q.params),
       office?.statement,
-      groupBy === "notice_type" ? undefined : noResponseQuery(db, args, q),
+      groupBy === "notice_type" ? undefined : noResponseQuery(db, args, q, false),
     ]);
     const groups = (groupRows ?? []) as {value: string | null; count: number}[];
     const count = countRows?.[0];
@@ -967,18 +979,20 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const histOffice = officeStateQuery(historyDb, args, now, {archivedTable: true, includeArchivedMode: true});
 
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
+  const actFacetFrom = facetFrom(q, args, false);
+  const histFacetFrom = facetFrom(hq, args, true);
   const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
-      db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${q.from}${activeWhere} GROUP BY value`).bind(...q.params),
+      db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${actFacetFrom}${activeWhere} GROUP BY value`).bind(...q.params),
       activeOffice?.statement,
-      groupBy === "notice_type" ? undefined : noResponseQuery(db, args, q),
+      groupBy === "notice_type" ? undefined : noResponseQuery(db, args, q, false),
     ]),
     ...histDbs.map(hdb => {
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
       return readSnapshot(hdb, now, [
-        hdb.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${hq.from}${histWhere} GROUP BY value`).bind(...hq.params),
+        hdb.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${histFacetFrom}${histWhere} GROUP BY value`).bind(...hq.params),
         hOff?.statement,
-        groupBy === "notice_type" ? undefined : noResponseQuery(hdb, args, hq),
+        groupBy === "notice_type" ? undefined : noResponseQuery(hdb, args, hq, true),
       ], HISTORY_LOAD_SQL);
     }),
   ]);

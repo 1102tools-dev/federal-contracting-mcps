@@ -164,7 +164,16 @@ interface SqlParts {
   params: unknown[];
   fts: boolean;
   solCandidate?: string;
+  isNoticeId?: boolean;
   emptyMatch?: boolean;
+}
+
+function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): string {
+  if (q.fts || q.solCandidate || q.isNoticeId) return q.from;
+  if (archivedTable && (f.deadline_from || f.deadline_to)) return q.from;
+  return archivedTable
+    ? "archived_opportunities o INDEXED BY arch_facets"
+    : "opportunities o INDEXED BY opp_facets";
 }
 
 function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
@@ -175,6 +184,7 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
   const params: unknown[] = [];
   let fts = false;
   let solCandidate: string | undefined;
+  let isNoticeId = false;
   let emptyMatch = false;
 
   if (f.keywords) {
@@ -183,6 +193,7 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
       // Exact 32-hex Notice ID lookup (matches even if superseded by a later amendment)
       where[0] = "o.notice_id = ?";
       params.push(kw.toLowerCase());
+      isNoticeId = true;
     } else if (SOL_TOKEN_RE.test(kw) && /\d/.test(kw)) {
       // Single alphanumeric/code token containing digits (e.g. N0016427Q0003, 0GA2191, W912J3-21-Q-0005, F-35):
       // union indexed solicitation_number lookup with FTS5 title/description search.
@@ -296,7 +307,7 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     params.push(nowUtc);
   }
 
-  return {from, whereSql: ` WHERE ${where.join(" AND ")}`, params, fts, solCandidate, emptyMatch};
+  return {from, whereSql: ` WHERE ${where.join(" AND ")}`, params, fts, solCandidate, isNoticeId, emptyMatch};
 }
 
 function mergeFacets(
@@ -401,12 +412,48 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
       }
     }
     const qTl = keepTimeline && !preTimeline ? buildSql(fTimeline, now, archivedTable) : q;
+    const fFrom = facetFromSql(q, f, archivedTable);
+    const fFromTl = keepTimeline && !preTimeline ? facetFromSql(qTl, fTimeline, archivedTable) : fFrom;
+
+    // Single-scan materialized covering-index pass when timeline & facets share the same filter (or preTimeline is loaded)
+    // and selective filters narrow the slice: cuts D1 covering-index scans from 5x to 1x (~100ms on 6GB shard).
+    const useSingleScan = (!keepTimeline || Boolean(preTimeline)) && fFrom !== q.from && !unfiltered &&
+      !(f.set_aside_codes.length === 1 && f.set_aside_codes[0] === "(Unspecified)" && !f.agency && !f.naics_codes.length && !f.notice_types.length && !f.office_state && !f.posted_from);
+    if (useSingleScan) {
+      const unionParts = [
+        ...(preTimeline ? [] : ["SELECT * FROM (SELECT 'tl' AS k, ym AS value, COUNT(*) AS count FROM m WHERE ym IS NOT NULL GROUP BY ym ORDER BY ym DESC LIMIT 80)"]),
+        "SELECT * FROM (SELECT 'ag' AS k, dep AS value, COUNT(*) AS count FROM m GROUP BY dep ORDER BY count DESC LIMIT 15)",
+        "SELECT * FROM (SELECT 'nt' AS k, nt AS value, COUNT(*) AS count FROM m GROUP BY nt ORDER BY count DESC LIMIT 20)",
+        "SELECT * FROM (SELECT 'sa' AS k, sa AS value, COUNT(*) AS count FROM m GROUP BY sa ORDER BY count DESC LIMIT 15)",
+        "SELECT * FROM (SELECT 'na' AS k, na AS value, COUNT(*) AS count FROM m WHERE na IS NOT NULL AND na != '' GROUP BY na ORDER BY count DESC LIMIT 15)",
+      ].join(" UNION ALL ");
+      const singleRes = await targetDb.prepare(
+        `WITH m AS MATERIALIZED (
+           SELECT substr(o.posted_date, 1, 7) AS ym, o.department AS dep, o.notice_type AS nt, o.set_aside_code AS sa, o.naics_code AS na
+           FROM ${fFrom}${q.whereSql}
+         ) ${unionParts}`
+      ).bind(...q.params).all<{k: string; value: string | null; count: number}>();
+      const buckets: Record<string, {value: string | null; count: number}[]> = {tl: [], ag: [], nt: [], sa: [], na: []};
+      for (const row of singleRes.results ?? []) {
+        if (buckets[row.k]) buckets[row.k].push({value: row.value, count: Number(row.count ?? 0)});
+      }
+      const total = buckets.nt.reduce((s, r) => s + r.count, 0);
+      return {
+        total,
+        timeline: preTimeline ?? buckets.tl,
+        agency: buckets.ag,
+        notice_type: buckets.nt,
+        set_aside: buckets.sa,
+        naics: buckets.na,
+      };
+    }
+
     const stmts = [
-      ...(preTimeline ? [] : [targetDb.prepare(`SELECT substr(o.posted_date, 1, 7) AS value, COUNT(*) AS count FROM ${qTl.from}${qTl.whereSql} AND o.posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80`).bind(...qTl.params)]),
-      targetDb.prepare(`SELECT o.department AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
-      targetDb.prepare(`SELECT o.notice_type AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 20`).bind(...q.params),
-      targetDb.prepare(`SELECT o.set_aside_code AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
-      targetDb.prepare(`SELECT o.naics_code AS value, COUNT(*) AS count FROM ${q.from}${q.whereSql} AND o.naics_code IS NOT NULL AND o.naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
+      ...(preTimeline ? [] : [targetDb.prepare(`SELECT substr(o.posted_date, 1, 7) AS value, COUNT(*) AS count FROM ${fFromTl}${qTl.whereSql} AND o.posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80`).bind(...qTl.params)]),
+      targetDb.prepare(`SELECT o.department AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
+      targetDb.prepare(`SELECT o.notice_type AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 20`).bind(...q.params),
+      targetDb.prepare(`SELECT o.set_aside_code AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
+      targetDb.prepare(`SELECT o.naics_code AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} AND o.naics_code IS NOT NULL AND o.naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
     ];
     const batchRes = await runBatch(targetDb, stmts);
     const [tlRes, ag, nt, sa, na] = preTimeline ? [null, ...batchRes] : batchRes;
@@ -560,8 +607,9 @@ async function queryMergedSearch(
            ORDER BY ${orderBy}
            LIMIT ?`
         ).bind(...q.params, fetchLimit);
+    const countFrom = facetFromSql(q, f, archivedTable);
     const [countRes, rowsRes] = await runBatch(targetDb, [
-      targetDb.prepare(`SELECT COUNT(*) AS n FROM ${q.from}${q.whereSql}`).bind(...q.params),
+      targetDb.prepare(`SELECT COUNT(*) AS n FROM ${countFrom}${q.whereSql}`).bind(...q.params),
       rowsStmt,
     ]);
     return {
