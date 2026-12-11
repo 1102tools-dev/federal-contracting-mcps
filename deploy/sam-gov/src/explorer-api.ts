@@ -214,14 +214,24 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     where.push(`o.notice_type IN (${f.notice_types.map(() => "?").join(", ")})`);
     params.push(...f.notice_types);
   }
-  if (f.naics_codes.length) {
-    where.push(`(${f.naics_codes.map(() => "o.naics_code LIKE ?").join(" OR ")})`);
-    params.push(...f.naics_codes.map(c => `${c}%`));
-  }
-  if (f.psc_codes.length) {
-    where.push(`(${f.psc_codes.map(() => "o.psc_code LIKE ?").join(" OR ")})`);
-    params.push(...f.psc_codes.map(c => `${c}%`));
-  }
+  const addPrefixClauses = (col: string, codes: string[], exactLen: number) => {
+    if (!codes.length) return;
+    const clauses: string[] = [];
+    for (const raw of codes) {
+      const c = raw.toUpperCase();
+      if (c.length >= exactLen) {
+        clauses.push(`${col} = ?`);
+        params.push(c);
+      } else {
+        const upper = c.slice(0, -1) + String.fromCharCode(c.charCodeAt(c.length - 1) + 1);
+        clauses.push(`(${col} >= ? AND ${col} < ?)`);
+        params.push(c, upper);
+      }
+    }
+    where.push(`(${clauses.join(" OR ")})`);
+  };
+  addPrefixClauses("o.naics_code", f.naics_codes, 6);
+  addPrefixClauses("o.psc_code", f.psc_codes, 4);
   if (f.set_aside_codes.length) {
     const hasUnspec = f.set_aside_codes.includes("(Unspecified)");
     const realCodes = f.set_aside_codes.filter(c => c !== "(Unspecified)");
@@ -531,17 +541,28 @@ async function queryMergedSearch(
         ? `, CASE WHEN o.solicitation_number = ${solEsc} COLLATE NOCASE THEN -1000 ELSE 0 END AS _rank`
         : "";
     const archSel = archivedTable ? ", o.archived_on" : "";
-    const [countRes, rowsRes] = await runBatch(targetDb, [
-      targetDb.prepare(`SELECT COUNT(*) AS n FROM ${q.from}${q.whereSql}`).bind(...q.params),
-      targetDb.prepare(
-        `SELECT o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office,
+    const selectCols = `o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office,
                 o.posted_date, o.posted_at, o.response_deadline, o.response_deadline_utc${archSel}, o.naics_code, o.psc_code,
                 o.set_aside_code, o.set_aside, o.pop_city, o.pop_state, o.pop_country,
-                o.office_city, o.office_state, o.award_number, o.award_date, o.award_amount, o.awardee${rankSel}
-         FROM ${q.from}${q.whereSql}
-         ORDER BY ${orderBy}
-         LIMIT ?`
-      ).bind(...q.params, fetchLimit),
+                o.office_city, o.office_state, o.award_number, o.award_date, o.award_amount, o.awardee${rankSel}`;
+    // Deferred rowid join for non-FTS scans: evaluates WHERE + ORDER BY inside covering B-tree indexes
+    // without touching 5 KB main-table description pages for non-matching or skipped rows.
+    const rowsStmt = (!q.fts && !q.solCandidate)
+      ? targetDb.prepare(
+          `SELECT ${selectCols}
+           FROM (SELECT o.rowid AS _rid FROM ${q.from}${q.whereSql} ORDER BY ${orderBy} LIMIT ?) top
+           JOIN ${q.from} ON o.rowid = top._rid
+           ORDER BY ${orderBy}`
+        ).bind(...q.params, fetchLimit)
+      : targetDb.prepare(
+          `SELECT ${selectCols}
+           FROM ${q.from}${q.whereSql}
+           ORDER BY ${orderBy}
+           LIMIT ?`
+        ).bind(...q.params, fetchLimit);
+    const [countRes, rowsRes] = await runBatch(targetDb, [
+      targetDb.prepare(`SELECT COUNT(*) AS n FROM ${q.from}${q.whereSql}`).bind(...q.params),
+      rowsStmt,
     ]);
     return {
       archived: archivedTable,
@@ -711,7 +732,7 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
   for (const r of slice) {
     const naicsInfo = lookupNaics(r.naics_code);
     const naicsDesc = naicsInfo
-      ? (naicsInfo.retired ? `${naicsInfo.title} (${naicsInfo.retired} NAICS)` : naicsInfo.title)
+      ? (naicsInfo.retired ? `${naicsInfo.title} (Retired ${naicsInfo.retired})` : naicsInfo.title)
       : "";
     lines.push([
       csvCell(r._archived ? "Archived" : "Live"),
@@ -751,7 +772,7 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
 /** Handles GET /api/explorer/changes — recent daily silent edits tracked in opportunity_changes. */
 async function handleChanges(db: Database, historyDb: Database | undefined, sp: URLSearchParams) {
   const limit = parseIntParam(sp.get("limit"), "limit", 25, 1, 50);
-  const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, 2000);
+  const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
   const department = (sp.get("agency") ?? "").trim().slice(0, 200);
   const naicsList = parseList(sp.get("naics_codes"), "naics_codes", undefined, /^\d{2,6}$/, "a 2- to 6-digit NAICS code");
   const naics = naicsList[0];
@@ -1098,7 +1119,7 @@ export async function handleExplorerApi(
       parseIntParam(url.searchParams.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
     } else if (endpoint === "changes") {
       parseIntParam(url.searchParams.get("limit"), "limit", 25, 1, 50);
-      parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, 2000);
+      parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
       parseList(url.searchParams.get("naics_codes"), "naics_codes", undefined, /^\d{2,6}$/, "a 2- to 6-digit NAICS code");
     } else if (endpoint === "notice") {
       const noticeId = url.searchParams.get("notice_id")?.trim();
@@ -1126,7 +1147,7 @@ export async function handleExplorerApi(
   const cacheTtl = stamp !== null ? (endpoint === "card.svg" || endpoint === "notice" ? 3600 : 300) : 60;
   let cacheKey: Request | undefined;
   if (cache) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v8-6yr", release, cacheStamp, endpoint, sortedParams])));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v9-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
     const hit = await cache.match(cacheKey).catch(() => undefined);
