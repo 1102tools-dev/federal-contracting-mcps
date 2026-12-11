@@ -1064,4 +1064,59 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
     assert.deepEqual(pagedIds, fullIds, `Explorer paging exact match for ${qs}`);
     assert.equal(new Set(pagedIds).size, pagedIds.length, `0 duplicates for ${qs}`);
   }
+
+  // 4. 3,000-row search cap and export.csv parity, Excel safety, and cache hit headers
+  assert.equal(dlBody.max_window, 3000);
+  const ok2999 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?offset=2999&limit=1"), env);
+  assert.equal(ok2999.status, 200);
+  const bad3000 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?offset=3000&limit=1"), env);
+  assert.equal(bad3000.status, 400);
+  const badCsvLimit = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?limit=3001"), env);
+  assert.equal(badCsvLimit.status, 400);
+
+  const csvAct = database(true, [
+    notice(4100, {
+      title: '=CMD|\' /C calc\'!A0, "Quoted" Notice',
+      naics_code: "541512",
+      department: "DEPT OF THE ARMY",
+      posted_date: "2026-09-25",
+      posted_at: "2026-09-25 14:00:00",
+    }),
+    notice(4101, {
+      title: "--7 LAKES FENCE REPAIR",
+      naics_code: "236220",
+      department: "DEPT OF THE ARMY",
+      posted_date: "2026-09-24",
+      posted_at: "2026-09-24 10:00:00",
+    }),
+  ]);
+  const store = new Map<string, Response>();
+  const memCache = {
+    async match(k: Request) { const r = store.get(k.url); return r ? r.clone() : undefined; },
+    async put(k: Request, r: Response) { store.set(k.url, r.clone()); },
+  };
+  const csvEnv = {
+    DB: csvAct, ENTITY_DB: csvAct, HISTORY_DB: hist1, HISTORY_DB_OLDER: hist2,
+    ANSWER_CACHE: memCache,
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  } as any;
+
+  const csvRes1 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?agency=ARMY&limit=5"), csvEnv);
+  assert.equal(csvRes1.status, 200);
+  assert.equal(csvRes1.headers.get("Content-Type"), "text/csv; charset=utf-8");
+  assert.equal(csvRes1.headers.get("X-1102tools-Cache"), "miss");
+  assert.match(csvRes1.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-army-.*\.csv"/);
+  assert.equal(csvRes1.headers.get("X-1102tools-Exported-Rows"), "5");
+  const csvBytes = new Uint8Array(await csvRes1.clone().arrayBuffer());
+  assert.deepEqual([...csvBytes.slice(0, 3)], [0xef, 0xbb, 0xbf], "raw HTTP bytes begin with UTF-8 BOM for Excel");
+  const csvText = await csvRes1.text();
+  assert.ok(csvText.startsWith("status,notice_id,solicitation_number,title,"), "includes expected CSV header");
+  assert.ok(csvText.includes('" =CMD|\' /C calc\'!A0, ""Quoted"" Notice"'), "neutralizes = formula and escapes quotes");
+  assert.ok(csvText.includes(", --7 LAKES FENCE REPAIR,"), "neutralizes leading -- so Excel does not render #NAME?");
+  assert.ok(csvText.includes(",541512,Computer Systems Design Services,"), "enriches Census NAICS description");
+
+  const csvRes2 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?agency=ARMY&limit=5"), csvEnv);
+  assert.equal(csvRes2.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(csvRes2.headers.get("X-1102tools-Exported-Rows"), "5");
+  assert.match(csvRes2.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-army-.*\.csv"/);
 });
