@@ -333,9 +333,9 @@ def build_dropdown_rollups(shard):
             if key in out:
                 out[key]["timeline"].append({"value": r["value"], "count": int(r["count"] or 0)})
         for bucket_name, rows, cap in [
-            ("agency", agencies, 35),
-            ("notice_type" if is_set_aside else "set_aside", cross, 30),
-            ("naics", naics_rows, 35),
+            ("agency", agencies, 25),
+            ("notice_type" if is_set_aside else "set_aside", cross, 25),
+            ("naics", naics_rows, 25),
         ]:
             grouped = {}
             for r in rows:
@@ -356,8 +356,89 @@ def build_dropdown_rollups(shard):
     }
 
 
+def merge_rollup_shapes(parts):
+    """Combine per-shard RollupShape dicts into one 6-year RollupShape."""
+    valid = [p for p in parts if isinstance(p, dict)]
+    if not valid:
+        return {"total": 0, "timeline": [], "agency": [], "notice_type": [], "set_aside": [], "naics": []}
+    if len(valid) == 1:
+        return valid[0]
+
+    def sum_bucket(key, cap=None):
+        counts = {}
+        for p in valid:
+            for r in p.get(key) or []:
+                v = r.get("value")
+                counts[v] = counts.get(v, 0) + int(r.get("count") or 0)
+        items = [{"value": k, "count": c} for k, c in counts.items()]
+        if key == "timeline":
+            items.sort(key=lambda x: x["value"] or "", reverse=True)
+            return items[:80]
+        items.sort(key=lambda x: (-x["count"], x["value"] or ""))
+        return items[:cap] if cap else items
+
+    return {
+        "total": sum(int(p.get("total") or 0) for p in valid),
+        "timeline": sum_bucket("timeline"),
+        "agency": sum_bucket("agency", 20),
+        "notice_type": sum_bucket("notice_type", 20),
+        "set_aside": sum_bucket("set_aside", 25),
+        "naics": sum_bucket("naics", 20),
+    }
+
+
+def merge_rollup_maps(maps):
+    """Combine per-shard {code: RollupShape} dicts across shards."""
+    valid = [m for m in maps if isinstance(m, dict)]
+    keys = sorted({k for m in valid for k in m.keys()})
+    return {k: merge_rollup_shapes([m[k] for m in valid if k in m]) for k in keys}
+
+
+def build_active_archive_mirror(hist_st, older_st=None, latest_50_rows=None):
+    """Build compact load_status mirror keys so Explorer/status calls never wait on cold 6 GB archive replicas."""
+    has_older = isinstance(older_st, dict) and int(older_st.get("archived_notices") or 0) > 0
+    total_arch = int(hist_st.get("archived_notices") or 0) + (int(older_st.get("archived_notices") or 0) if has_older else 0)
+    total_lat = int(hist_st.get("latest_versions") or 0) + (int(older_st.get("latest_versions") or 0) if has_older else 0)
+    cutoff = (older_st.get("retention_cutoff_posted_date") if has_older else None) or hist_st.get("retention_cutoff_posted_date")
+    earliest = (older_st.get("earliest_posted_date") if has_older else None) or hist_st.get("earliest_posted_date")
+    bounds = [{"minDate": hist_st.get("earliest_posted_date"), "maxDate": hist_st.get("latest_posted_date")}]
+    if has_older:
+        bounds.append({"minDate": older_st.get("earliest_posted_date"), "maxDate": older_st.get("latest_posted_date")})
+
+    mirror = {
+        "archive_loaded_stamp": [
+            json.dumps(hist_st.get("loaded_at")) if hist_st.get("loaded_at") else None,
+            json.dumps(older_st.get("loaded_at")) if (has_older and older_st.get("loaded_at")) else None,
+        ],
+        "archive_history_meta": {
+            "retention_window": "6 years rolling" if has_older else (hist_st.get("retention_window") or "3 years rolling"),
+            "retention_cutoff_posted_date": cutoff,
+            "archived_notices": total_arch,
+            "archived_latest_versions": total_lat,
+            "earliest_posted_date": earliest,
+            "latest_posted_date": hist_st.get("latest_posted_date"),
+            "loaded_at": hist_st.get("loaded_at"),
+            "in_place_changes_tracked_since": hist_st.get("changes_tracked_since"),
+            "logged_changes_count": int(hist_st.get("logged_changes_count") or 0),
+            "shard_bounds": bounds,
+        },
+    }
+    ov_parts = [s.get("explorer_overview_rollup") for s in (hist_st, older_st) if isinstance(s, dict) and s.get("explorer_overview_rollup")]
+    if ov_parts:
+        mirror["archive_explorer_overview_rollup"] = merge_rollup_shapes(ov_parts)
+    nt_parts = [s.get("explorer_nt_rollups") for s in (hist_st, older_st) if isinstance(s, dict) and s.get("explorer_nt_rollups")]
+    if nt_parts:
+        mirror["archive_explorer_nt_rollups"] = merge_rollup_maps(nt_parts)
+    sa_parts = [s.get("explorer_sa_rollups") for s in (hist_st, older_st) if isinstance(s, dict) and s.get("explorer_sa_rollups")]
+    if sa_parts:
+        mirror["archive_explorer_sa_rollups"] = merge_rollup_maps(sa_parts)
+    if isinstance(latest_50_rows, list):
+        mirror["archive_latest_50_rows"] = latest_50_rows
+    return mirror
+
+
 def status_sql(status, table="load_status"):
-    return [f"INSERT INTO {table} (key, value) VALUES ({quote(k)}, {quote(json.dumps(v))}) "
+    return [f"INSERT INTO {table} (key, value) VALUES ({quote(k)}, {quote(json.dumps(v, separators=(',', ':')))}) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value;" for k, v in status.items()]
 
 
@@ -515,7 +596,10 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
     hist_init = bool(history.query("SELECT name FROM sqlite_master WHERE type='table' AND name='history_status'"))
     if not hist_init:
         history.execute_file([(WORKER_DIR / "history-schema.sql").read_text()])
-    hist_status = {r["key"]: json.loads(r["value"]) for r in history.query("SELECT key, value FROM history_status")}
+    hist_status = {
+        r["key"]: json.loads(r["value"])
+        for r in history.query("SELECT key, value FROM history_status WHERE key NOT IN ('explorer_overview_rollup', 'explorer_nt_rollups', 'explorer_sa_rollups')")
+    }
 
     added_ids = [i for i in active_rows if i not in existing_active]
     changed_ids = [i for i, r in active_rows.items() if i in existing_active and existing_active[i] != r["row_hash"]]
@@ -603,7 +687,12 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
     stmts.append(f"DELETE FROM opportunity_changes WHERE detected_date < {quote(cutoff_3yr)};")
 
     history.execute_file(status_sql({LOADING_KEY: now_iso}, table="history_status"))
+    try:
+        db.execute_file(status_sql({"archive_loading_started_at": now_iso}, table="load_status"))
+    except Exception:
+        pass
     older_moved = 0
+    older_status = None
     try:
         for chunk in chunks(stmts):
             history.execute_file(chunk)
@@ -748,8 +837,27 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 if k in hist_status and k not in new_hist_status:
                     new_hist_status[k] = hist_status[k]
         history.execute_file(status_sql(new_hist_status, table="history_status"))
+        try:
+            top50 = history.query(
+                "SELECT o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office, "
+                "o.posted_date, o.posted_at, o.response_deadline, o.response_deadline_utc, o.archived_on, o.naics_code, o.psc_code, "
+                "o.set_aside_code, o.set_aside, o.pop_city, o.pop_state, o.pop_country, "
+                "o.office_city, o.office_state, o.award_number, o.award_date, o.award_amount, o.awardee "
+                "FROM (SELECT rowid AS _rid FROM archived_opportunities INDEXED BY arch_latest_posted "
+                "WHERE is_latest = 1 ORDER BY posted_date DESC, posted_at DESC, notice_id ASC LIMIT 50) top "
+                "JOIN archived_opportunities o ON o.rowid = top._rid "
+                "ORDER BY o.posted_date DESC, o.posted_at DESC, o.notice_id ASC"
+            )
+            mirror_payload = build_active_archive_mirror(new_hist_status, older_status, top50)
+            db.execute_file(status_sql(mirror_payload, table="load_status"))
+        except Exception:
+            pass
     finally:
         history.execute_file([f"DELETE FROM history_status WHERE key = {quote(LOADING_KEY)};"])
+        try:
+            db.execute_file(["DELETE FROM load_status WHERE key = 'archive_loading_started_at';"])
+        except Exception:
+            pass
     return {"archived_notices": agg["n"], "archived_upserted": len(candidates), "changes_logged": changes_logged, "rolled_to_older": older_moved}
 
 

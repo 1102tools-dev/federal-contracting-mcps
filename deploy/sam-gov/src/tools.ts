@@ -467,8 +467,16 @@ function summary(row: Row, isArchived = false) {
   };
 }
 
+const LARGE_ROLLUP_STATUS_KEYS = [
+  "explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups",
+  "archive_explorer_overview_rollup", "archive_explorer_nt_rollups", "archive_explorer_sa_rollups",
+  "archive_latest_50_rows", "archive_history_meta", "archive_loaded_stamp", "archive_loading_started_at",
+].map(k => `'${k}'`).join(", ");
+
 async function status(db: Database, table = "load_status"): Promise<Row> {
-  const {results} = await db.prepare(`SELECT key, value FROM ${table}`).bind().all<{key: string; value: string}>();
+  const {results} = await db.prepare(
+    `SELECT key, value FROM ${table} WHERE key NOT IN (${LARGE_ROLLUP_STATUS_KEYS})`
+  ).bind().all<{key: string; value: string}>();
   return Object.fromEntries(results.filter(r => r.key !== LOADING_KEY).map(r => [r.key, JSON.parse(r.value)]));
 }
 
@@ -1163,25 +1171,60 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
 
 export async function getDataStatus(db: Database, _args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
   unknownKeys(_args, []);
-  const [s, hs, hso] = await Promise.all([
-    status(db),
-    historyDb ? status(historyDb, "history_status").catch(() => ({} as Row)) : Promise.resolve({} as Row),
-    historyDbOlder ? status(historyDbOlder, "history_status").catch(() => ({} as Row)) : Promise.resolve({} as Row),
-  ]);
+  const s = await status(db);
+  // Fast path: if active DB mirrors the combined 6-year archive metadata (written nightly by load_sam_opportunities.py),
+  // use it directly without waking cold 6 GB archive replicas; otherwise read history_status directly (and never swallow D1 errors).
+  let mirroredHistory: Row | null = null;
+  if (historyDb) {
+    const fastMetaRes = await db.prepare("SELECT value FROM load_status WHERE key = 'archive_history_meta' LIMIT 1")
+      .bind().all<{value: string}>().catch(() => ({results: [] as {value: string}[]}));
+    if (fastMetaRes.results?.[0]?.value) {
+      try { mirroredHistory = JSON.parse(fastMetaRes.results[0].value); } catch { mirroredHistory = null; }
+    }
+  }
+  const [hs, hso] = mirroredHistory
+    ? [{} as Row, {} as Row]
+    : await Promise.all([
+        historyDb ? status(historyDb, "history_status") : Promise.resolve({} as Row),
+        historyDbOlder ? status(historyDbOlder, "history_status") : Promise.resolve({} as Row),
+      ]);
   const freshness = dataFreshness("opportunities", s.file_date ?? null, now);
   if (!s.file_date) {
     return {...freshness, status: "not_loaded", api_key_required: false, message: "The opportunities database has not been loaded yet.", source: SOURCE};
   }
   const ageDays = Math.floor((now.getTime() - Date.parse(s.file_date + "T00:00:00Z")) / 86400000);
-  const hasHistory = typeof hs.archived_notices === "number";
-  const hasOlder = typeof hso.archived_notices === "number" && hso.archived_notices > 0;
-  const totalArchived = hasHistory ? Number(hs.archived_notices) + (hasOlder ? Number(hso.archived_notices) : 0) : 0;
-  const totalLatestArchived = hasHistory && typeof hs.latest_versions === "number"
-    ? Number(hs.latest_versions) + (hasOlder && typeof hso.latest_versions === "number" ? Number(hso.latest_versions) : 0)
-    : (hs.latest_versions ?? null);
-  const cutoffDate = (hasOlder && hso.retention_cutoff_posted_date) ? hso.retention_cutoff_posted_date : (hs.retention_cutoff_posted_date ?? null);
-  const earliestDate = (hasOlder && hso.earliest_posted_date) ? hso.earliest_posted_date : (hs.earliest_posted_date ?? null);
-  const windowText = hasOlder ? "6 years rolling" : (hs.retention_window ?? "3 years rolling");
+  const hasHistory = Boolean(mirroredHistory) || typeof hs.archived_notices === "number";
+  const hasOlder = mirroredHistory
+    ? mirroredHistory.retention_window === "6 years rolling"
+    : (typeof hso.archived_notices === "number" && hso.archived_notices > 0);
+  const totalArchived = mirroredHistory
+    ? Number(mirroredHistory.archived_notices ?? 0)
+    : (hasHistory ? Number(hs.archived_notices) + (hasOlder ? Number(hso.archived_notices) : 0) : 0);
+  const totalLatestArchived = mirroredHistory
+    ? Number(mirroredHistory.archived_latest_versions ?? 0)
+    : (hasHistory && typeof hs.latest_versions === "number"
+        ? Number(hs.latest_versions) + (hasOlder && typeof hso.latest_versions === "number" ? Number(hso.latest_versions) : 0)
+        : (hs.latest_versions ?? null));
+  const cutoffDate = mirroredHistory
+    ? (mirroredHistory.retention_cutoff_posted_date ?? null)
+    : ((hasOlder && hso.retention_cutoff_posted_date) ? hso.retention_cutoff_posted_date : (hs.retention_cutoff_posted_date ?? null));
+  const earliestDate = mirroredHistory
+    ? (mirroredHistory.earliest_posted_date ?? null)
+    : ((hasOlder && hso.earliest_posted_date) ? hso.earliest_posted_date : (hs.earliest_posted_date ?? null));
+  const windowText = mirroredHistory
+    ? (mirroredHistory.retention_window ?? "6 years rolling")
+    : (hasOlder ? "6 years rolling" : (hs.retention_window ?? "3 years rolling"));
+  const histObj = mirroredHistory ?? {
+    retention_window: windowText,
+    retention_cutoff_posted_date: cutoffDate,
+    archived_notices: totalArchived,
+    archived_latest_versions: totalLatestArchived,
+    earliest_posted_date: earliestDate,
+    latest_posted_date: hs.latest_posted_date ?? null,
+    loaded_at: hs.loaded_at ?? null,
+    in_place_changes_tracked_since: hs.changes_tracked_since ?? null,
+    logged_changes_count: hs.logged_changes_count ?? 0,
+  };
   return {
     ...freshness,
     status: freshness.stale ? "stale" : "current",
@@ -1193,22 +1236,10 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
     latest_versions: s.latest_versions,
     by_notice_type: s.by_notice_type,
     last_load: {added: s.added, updated: s.updated, removed: s.removed, skipped_past_archive_date: s.skipped_past_archive_date},
-    ...(hasHistory ? {
-      history: {
-        retention_window: windowText,
-        retention_cutoff_posted_date: cutoffDate,
-        archived_notices: totalArchived,
-        archived_latest_versions: totalLatestArchived,
-        earliest_posted_date: earliestDate,
-        latest_posted_date: hs.latest_posted_date ?? null,
-        loaded_at: hs.loaded_at ?? null,
-        in_place_changes_tracked_since: hs.changes_tracked_since ?? null,
-        logged_changes_count: hs.logged_changes_count ?? 0,
-      },
-    } : {}),
+    ...(hasHistory ? {history: histObj} : {}),
     refresh: "SAM.gov publishes contract opportunities and exclusions once a day and entity registrations once a month. This server checks for new opportunity files every two hours and new entity and exclusion files every four hours. You can check as often as you like, but searches return the same results until the next file loads; loaded_at shows when each file came in.",
     coverage: hasHistory
-      ? `Active notices plus a rolling ${hasOlder ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (hasOlder ? "6 years ago" : "3 years ago")}), plus observed daily in-place field and description changes tracked since ${hs.changes_tracked_since ?? s.file_date}. Notices older than the rolling ${hasOlder ? "6-year" : "3-year"} window (unless still active on SAM.gov) and attachments are not included. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
+      ? `Active notices plus a rolling ${hasOlder ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (hasOlder ? "6 years ago" : "3 years ago")}), plus observed daily in-place field and description changes tracked since ${histObj.in_place_changes_tracked_since ?? s.file_date}. Notices older than the rolling ${hasOlder ? "6-year" : "3-year"} window (unless still active on SAM.gov) and attachments are not included. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
       : "Active notices only, including notices posted in earlier fiscal years that remain active. This is not a complete historical archive; archived notices and attachments are not included. active_notices counts every listed version of amended notices; latest_versions and by_notice_type count only the latest version of each.",
     source: hasHistory ? ARCHIVED_SOURCE : SOURCE,
     source_url: s.source_url,
