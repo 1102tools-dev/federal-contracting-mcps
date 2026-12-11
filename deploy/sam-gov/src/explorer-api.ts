@@ -171,9 +171,14 @@ interface SqlParts {
 function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): string {
   if (q.fts || q.solCandidate || q.isNoticeId) return q.from;
   if (archivedTable && (f.deadline_from || f.deadline_to)) return q.from;
-  return archivedTable
-    ? "archived_opportunities o INDEXED BY arch_facets"
-    : "opportunities o INDEXED BY opp_facets";
+  if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
+  const needsFullFacets = Boolean(f.agency || f.psc_codes.length || f.place_of_performance_state);
+  if (!needsFullFacets) {
+    if (f.office_state) return "archived_opportunities o INDEXED BY arch_state_posted";
+    if (f.naics_codes.length) return "archived_opportunities o INDEXED BY arch_naics_posted";
+    if (f.set_aside_codes.length) return "archived_opportunities o INDEXED BY arch_set_aside_posted";
+  }
+  return "archived_opportunities o INDEXED BY arch_facets";
 }
 
 function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
