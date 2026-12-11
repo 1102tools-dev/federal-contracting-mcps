@@ -1084,7 +1084,7 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
     }),
     notice(4101, {
       title: "--7 LAKES FENCE REPAIR",
-      naics_code: "236220",
+      naics_code: "212111",
       department: "DEPT OF THE ARMY",
       posted_date: "2026-09-24",
       posted_at: "2026-09-24 10:00:00",
@@ -1115,6 +1115,13 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   assert.ok(csvText.includes('" =CMD|\' /C calc\'!A0, ""Quoted"" Notice"'), "neutralizes = formula and escapes quotes");
   assert.ok(csvText.includes(", --7 LAKES FENCE REPAIR,"), "neutralizes leading -- so Excel does not render #NAME?");
   assert.ok(csvText.includes(",541512,Computer Systems Design Services,"), "enriches Census NAICS description");
+  assert.ok(csvText.includes(",212111,Bituminous Coal and Lignite Surface Mining (Retired 2022),"), "formats retired NAICS with (Retired YYYY) instead of (YYYY NAICS)");
+
+  // Silent Edits offset cap matches MAX_SEARCH_WINDOW - 1 (2,999)
+  const chg2500 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/changes?offset=2500&limit=25"), csvEnv);
+  assert.equal(chg2500.status, 200);
+  const chg3000 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/changes?offset=3000&limit=25"), csvEnv);
+  assert.equal(chg3000.status, 400);
 
   const csvRes2 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?agency=ARMY&limit=5"), csvEnv);
   assert.equal(csvRes2.headers.get("X-1102tools-Cache"), "hit");

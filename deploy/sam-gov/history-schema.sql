@@ -65,6 +65,11 @@ CREATE INDEX IF NOT EXISTS arch_solicitation ON archived_opportunities(solicitat
 CREATE INDEX IF NOT EXISTS arch_posted ON archived_opportunities(posted_date DESC, posted_at DESC);
 -- Covering index for summaries and counts without reading full descriptions.
 CREATE INDEX IF NOT EXISTS arch_facets ON archived_opportunities(is_latest, notice_type, posted_date, department, sub_tier, office, naics_code, psc_code, set_aside_code, pop_state, office_state);
+CREATE INDEX IF NOT EXISTS arch_latest_posted ON archived_opportunities(is_latest, posted_date DESC, posted_at DESC, notice_id ASC);
+CREATE INDEX IF NOT EXISTS arch_set_aside_posted ON archived_opportunities(is_latest, set_aside_code, posted_date DESC, posted_at DESC, notice_id ASC);
+CREATE INDEX IF NOT EXISTS arch_type_posted ON archived_opportunities(is_latest, notice_type, posted_date DESC, posted_at DESC, notice_id ASC);
+CREATE INDEX IF NOT EXISTS arch_naics_posted ON archived_opportunities(is_latest, naics_code, posted_date DESC, posted_at DESC, notice_id ASC);
+CREATE INDEX IF NOT EXISTS arch_state_posted ON archived_opportunities(is_latest, office_state, posted_date DESC, posted_at DESC, notice_id ASC);
 
 -- Keyword search over titles and full descriptions (same tokenizer as active FTS5).
 CREATE VIRTUAL TABLE IF NOT EXISTS archived_opportunities_fts USING fts5(
