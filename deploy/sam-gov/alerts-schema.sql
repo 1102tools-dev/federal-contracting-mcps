@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS alert_subscriptions (
   confirmed_at TEXT,
   unsubscribed_at TEXT, -- no longer written
   last_sent_file_date TEXT, -- bare YYYY-MM-DD: the SAM.gov file date last handled
+  first_run_done INTEGER NOT NULL DEFAULT 0, -- 1 once a nightly run has handled the alert
   last_sent_at TEXT,
   -- Nights in a row the address itself was refused; reset when a send works.
   send_failures INTEGER DEFAULT 0,
