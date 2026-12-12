@@ -588,35 +588,59 @@ const SET_ASIDE_NAMES: Record<string, string> = {
 
 /** Short all-caps words SAM.gov uses as acronyms; these stay upper case. */
 const AGENCY_ACRONYMS = new Set([
-  "AFB", "AFSC", "ACC", "AMC", "ARNG", "ATF", "CBP", "CDC", "CMS", "DCMA", "DEA", "DHA", "DHS", "DISA", "DLA", "DOD",
-  "DOE", "DOI", "DOJ", "DOL", "DOT", "EPA", "FAA", "FBI", "FDA", "FEMA", "FHWA", "FLT", "FWS", "GSA", "HHS", "HQ", "HUD",
-  "ICE", "IHS", "IRS", "LOG", "MICC", "NASA", "NAVAIR", "NAVFAC", "NAVSEA", "NAVSUP", "NAVFACSYSCOM", "NGA", "NIH",
-  "NIST", "NOAA", "NPS", "NRCS", "NSA", "NWR", "OPM", "SBA", "SSA", "TSA", "TXARNG", "US", "USA", "USACE", "USAF",
-  "USCG", "USDA", "USGS", "USMC", "USPS", "USSOCOM", "VA", "VAMC", "VHA", "WHS",
+  "AATD", "AFB", "AFLCMC", "AFMC", "AFRL", "AFSC", "AFTC", "ACC", "AMC", "AMIC", "ARNG", "ATF", "CBP", "CDC", "CMOP",
+  "CMS", "CONS", "DCMA", "DCSO", "DEA", "DHA", "DHS", "DISA", "DITCO", "DLA", "DOD", "DOE", "DOI", "DOJ", "DOL",
+  "DOT", "ENDIST", "EPA", "FAA", "FBI", "FDA", "FEMA", "FHWA", "FLT", "FPAC", "FWS", "GSA", "HECSA", "HHS", "HQ",
+  "HUD", "ICE", "IHS", "IRS", "LOG", "MABO", "MICC", "MRCO", "NASA", "NAVAIR", "NAVFAC", "NAVFACSYSCOM", "NAVSEA",
+  "NAVSUP", "NGA", "NHLBI", "NIAID", "NIDA", "NIH", "NIST", "NIWC", "NOAA", "NPS", "NRCS", "NSA", "NUWC", "NWR",
+  "OLAO", "OPM", "PCAC", "RPSO", "SAIO", "SBA", "SOCONS", "SPOC", "SSA", "TACOM", "TSA", "TXARNG", "US", "USA",
+  "USACE", "USAF", "USAG", "USAID", "USCG", "USDA", "USGS", "USMC", "USPFO", "USPS", "USSF", "USSOCOM", "VA", "VAMC",
+  "VHA", "WHS", "AEDC", "AFDW", "AFMETCAL", "AFNWC", "ANAD", "ASPR", "CCAD", "EBHK", "FINCEN", "FLETC", "FSIS",
+  "GWACBRANCH", "HRSA", "INSCOM", "JCAS", "LGCA", "NAWC", "NCATS", "NCCIH", "NCIS", "NHGRI", "NHTSA", "NIAAA",
+  "NIBIB", "NICHD", "NIDCD", "NIDCR", "NIDDK", "NIEHS", "NIGMS", "NIMH", "NIMHD", "NINDS", "NINR", "NNSA", "OMAS",
+  "ORNL", "QSCBA", "QSCBB", "QTACA", "ROMK", "RRAD", "SSPO", "USCIS", "USUHS",
 ]);
-const AGENCY_SMALL_WORDS = new Set(["of", "the", "and", "for", "on", "in", "at", "to", "a", "an", "by"]);
+/** Real words of three letters or fewer seen in agency names. Any other short word is an abbreviation and stays in capitals. */
+const AGENCY_SHORT_WORDS = new Set([
+  "ACE", "ACT", "AID", "AIR", "ANN", "ARC", "ARE", "ART", "BAT", "BAY", "BIG", "BUS", "CAP", "DIV", "FAR", "FED",
+  "FIN", "FT", "GEN", "GEO", "JOB", "LAB", "LAS", "LAW", "LEE", "LOS", "MAN", "MAY", "MID", "MT", "NET", "NEW",
+  "NON", "OAK", "OFF", "PRO", "RIO", "RUN", "SAN", "SEA", "SEC", "ST", "SUB", "SUN", "TAX", "USE", "WAR", "WIN",
+]);
+const AGENCY_SMALL_WORDS = new Set(["of", "the", "and", "for", "on", "in", "at", "to", "an", "by"]);
 
 /** "DEPT OF THE ARMY" -> "Department of the Army"; "INTERIOR, DEPARTMENT OF THE" -> "Department of the Interior".
- *  Names SAM.gov already writes in mixed case are left alone. */
+ *  Names SAM.gov already writes in mixed case are left alone. Checked against every agency name in the data (Dec 2026). */
 function agencyName(raw: string): string {
   let s = raw.trim().replace(/\s+/g, " ");
   if (!s || /[a-z]/.test(s)) return s;
   const flipped = /^(.+?),\s*(DEPARTMENT|DEPT) OF( THE)?$/.exec(s);
   if (flipped) s = `DEPARTMENT OF${flipped[3] ?? ""} ${flipped[1]}`;
   s = s.replace(/\bDEPT\b\.?/g, "DEPARTMENT");
+  const words = s.match(/[A-Z0-9][A-Z0-9&'.]*/g) ?? [];
+  const last = words[words.length - 1];
   let first = true;
   return s.replace(/[A-Z0-9][A-Z0-9&'.-]*/g, whole => {
     // Office codes stay as written: CG-SEA-C21, ACC-APG.
     if (whole.includes("-") && whole.split("-").every(part => part.length <= 4)) { first = false; return whole; }
     return whole.replace(/[A-Z0-9][A-Z0-9&'.]*/g, word => {
-    const isFirst = first;
-    first = false;
-    if (/\d/.test(word) || AGENCY_ACRONYMS.has(word.replace(/[.']/g, "")) || !/[AEIOUY]/.test(word)) return word;
-    const lower = word.toLowerCase();
-    if (!isFirst && AGENCY_SMALL_WORDS.has(lower)) return lower;
-    return lower.charAt(0).toUpperCase() + lower.slice(1);
+      const isFirst = first;
+      first = false;
+      const bare = word.replace(/[.']/g, "");
+      const lower = word.toLowerCase();
+      if (!isFirst && word !== last && AGENCY_SMALL_WORDS.has(lower)) return lower;
+      if (AGENCY_SHORT_WORDS.has(bare)) return lower.charAt(0).toUpperCase() + lower.slice(1);
+      if (/\d/.test(word) || AGENCY_ACRONYMS.has(bare) || !/[AEIOUY]/.test(word) || bare.length <= 3 || bare.startsWith("PZ") || /^[A-Z]2ANG$/.test(bare)) return word;
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
     });
-  }).replace(/\(([A-Za-z0-9-]+)\)/g, (_m, code: string) => `(${code.toUpperCase()})`);
+  }).replace(/\(([A-Za-z0-9-]+)\)/g, (_m: string, code: string) => `(${code.toUpperCase()})`);
+}
+
+/** SAM.gov titles often start with a product/service code ("53--", "R--").
+ *  It is shown in grey so the eye lands on the item; the text is unchanged. */
+function titleHtml(raw: string): string {
+  const s = String(raw ?? "");
+  const m = /^([A-Z0-9]{1,4}--)\s*/.exec(s);
+  return m ? `<span style="color:#8aa198;font-weight:500;">${esc(m[1])}</span>${esc(s.slice(m[1].length))}` : esc(s);
 }
 
 /** Department, then the sub-agency, or the office when the sub-agency only repeats the department. */
@@ -688,7 +712,7 @@ export function buildDigestEmail(
       const explorerNoticeUrl = `${EXPLORER_URL}?notice=${encodeURIComponent(n.notice_id)}`;
       const samUrl = `https://sam.gov/opp/${encodeURIComponent(n.notice_id)}/view`;
       return `<tr><td style="padding:10px 0;border-bottom:1px solid #eef2ef;">
-        <a href="${esc(explorerNoticeUrl)}" style="color:#172f2a;font-weight:600;font-size:14px;text-decoration:none;">${esc(n.title)}</a>
+        <a href="${esc(explorerNoticeUrl)}" style="color:#172f2a;font-weight:600;font-size:14px;text-decoration:none;">${titleHtml(n.title)}</a>
         ${agency ? `<div style="font-size:12.5px;color:#526961;margin-top:2px;">${esc(agency)}</div>` : ""}
         ${kind ? `<div style="font-size:12.5px;color:#172f2a;margin-top:3px;">${esc(kind)}</div>` : ""}
         ${award ? `<div style="font-size:12.5px;color:#172f2a;margin-top:2px;">${esc(award)}</div>` : ""}
