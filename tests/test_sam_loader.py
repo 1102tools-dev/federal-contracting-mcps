@@ -425,3 +425,54 @@ def test_six_year_conveyor_rolls_to_older_shard_prunes_beyond_six_years_and_heal
     assert older_st["latest_versions"] == 1
     assert older_st["explorer_overview_rollup"]["total"] == 1
 
+
+
+def test_rolling_a_version_into_the_older_archive_re_marks_its_solicitation(tmp_path, d1):
+    """Versions of one solicitation split across the two archive databases: the
+    older database's stale "latest" row must flip once the newer version rolls in."""
+    d1.history = SqliteD1()
+    d1.history_older = SqliteD1()
+    day1 = [notice("1" * 32, **{"Sol#": "SOL-KEEP", "Sub-Tier": "ARMY", "PostedDate": "2026-09-01 09:00:00"})]
+    p1 = tmp_path / "s1.csv"
+    p1.write_bytes(csv_bytes(day1))
+    loader.main(["--local", "--csv", str(p1), "--file-date", "2026-09-25", "--allow-small"])
+    template = dict(d1.query(f"SELECT * FROM opportunities WHERE notice_id = '{'1'*32}'")[0])
+
+    newer = {**template, "notice_id": "a" * 32, "solicitation_number": "SOL-SPLIT", "posted_date": "2023-09-20",
+             "posted_at": "2023-09-20 09:00:00", "archive_date": "2023-10-05", "archived_on": "2023-10-05",
+             "source_file": "FY23.csv", "is_latest": 1}
+    stale = {**template, "notice_id": "b" * 32, "solicitation_number": "SOL-SPLIT", "posted_date": "2022-03-01",
+             "posted_at": "2022-03-01 09:00:00", "archive_date": "2022-04-01", "archived_on": "2022-04-01",
+             "source_file": "FY22.csv", "is_latest": 1}
+    d1.history.execute_file([loader.archived_upsert_sql(newer)])
+    d1.history_older.execute_file([loader.archived_upsert_sql(stale)])
+
+    day2 = [day1[0], notice("2" * 32, **{"Sol#": "SOL-OTHER", "Sub-Tier": "ARMY", "PostedDate": "2026-09-26 09:00:00"})]
+    p2 = tmp_path / "s2.csv"
+    p2.write_bytes(csv_bytes(day2))
+    loader.main(["--local", "--csv", str(p2), "--file-date", "2026-09-26", "--allow-small"])
+
+    older_rows = {r["notice_id"]: r["is_latest"] for r in d1.history_older.query("SELECT notice_id, is_latest FROM archived_opportunities")}
+    assert older_rows == {"a" * 32: 1, "b" * 32: 0}
+
+
+def test_repair_flips_stale_latest_rows_across_live_history_and_older():
+    spec_r = importlib.util.spec_from_file_location("repair", ROOT / "scripts/repair_sam_archive_latest.py")
+    repair = importlib.util.module_from_spec(spec_r)
+    spec_r.loader.exec_module(repair)
+
+    def lite(nid, sol, posted_at, is_latest, notice_type="Solicitation", **extra):
+        return {"notice_id": nid, "solicitation_number": sol, "notice_type": notice_type, "sub_tier": "GSA",
+                "award_number": extra.get("award_number"), "awardee": extra.get("awardee"),
+                "posted_at": posted_at, "is_latest": is_latest}
+
+    live = [lite("l1", "SOL-LIVE", "2026-09-01 10:00:00", 1)]
+    history = [lite("h1", "15BFA022R00000020", "2024-02-29 10:00:00", 1),
+               lite("h2", "sol-live", "2025-01-01 10:00:00", 1)]
+    older = [lite("o1", "15BFA022R00000020", "2022-09-30 10:00:00", 1),
+             lite("o2", "SOL-ALONE", "2021-01-01 10:00:00", 1),
+             # Two awards under one solicitation are separate notices, not versions.
+             lite("o3", "SOL-AW", "2021-02-01 10:00:00", 1, "Award Notice", award_number="A1", awardee="X"),
+             lite("o4", "SOL-AW", "2021-03-01 10:00:00", 1, "Award Notice", award_number="A2", awardee="Y")]
+    flips = repair.compute_flips(live, [history, older])
+    assert flips == [{"h2": 0}, {"o1": 0}]
