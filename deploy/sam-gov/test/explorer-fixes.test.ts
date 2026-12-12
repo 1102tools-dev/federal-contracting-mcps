@@ -85,7 +85,9 @@ test("D3: agency text over 50 bytes searches instead of failing with a 503", asy
   // Case-insensitive, like the LIKE it replaces.
   const lower: any = await (await get(env, "search?scope=active&agency=blind%20or%20severely")).json();
   assert.equal(lower.total_matches, 1);
-  assert.ok(seen.every(sql => !/department LIKE/.test(sql)));
+  // Short text keeps the faster LIKE; long text switches to instr().
+  assert.ok(seen.some(sql => /department LIKE/.test(sql)));
+  assert.ok(seen.some(sql => /instr\(lower\(o\.department\)/.test(sql)));
 });
 
 test("D5: open-only drops no-deadline notices posted over a year ago", async () => {
