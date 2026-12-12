@@ -549,10 +549,13 @@ function explorerLinkForFilters(f: AlertFilters, sort?: "newest", since?: string
   return `${EXPLORER_URL}?${sp.toString()}`;
 }
 
-function buildConfirmationEmail(summary: string, confirmUrl: string, explorerUrl: string): {subject: string; html: string; text: string} {
+function buildConfirmationEmail(summary: string, confirmUrl: string, explorerUrl: string, now: Date = new Date()): {subject: string; html: string; text: string} {
   // Fixed subject: nothing a stranger typed goes into a subject line sent to
   // an address that has not confirmed yet.
-  const subject = CONFIRM_SUBJECT;
+  // A time stamp, never user text, keeps each confirmation its own conversation, so Gmail
+  // doesn't stack them and hide the button of every older one behind "•••".
+  const stamp = new Intl.DateTimeFormat("en-US", {timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit"}).format(now);
+  const subject = `${CONFIRM_SUBJECT} · ${stamp} ET`;
   const html = `<!doctype html>
 <html><body style="margin:0;padding:24px 16px;background:#fcfdfb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#172f2a;">
   <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #dbe4de;border-radius:10px;padding:24px;">
@@ -560,7 +563,7 @@ function buildConfirmationEmail(summary: string, confirmUrl: string, explorerUrl
     <h2 style="margin:0 0 10px;font-size:20px;line-height:1.25;">Confirm your nightly SAM.gov alert</h2>
     <p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#526961;">Open the link below, then press Confirm alert on the page to start this free nightly email alert. An email is sent only when new or updated matching notices post on SAM.gov (at most one digest per night).</p>
     <div style="background:#f1f5f1;border:1px solid #dbe4de;border-radius:6px;padding:10px 12px;font-size:13.5px;font-weight:600;margin-bottom:18px;">${esc(summary)}</div>
-    <a href="${esc(confirmUrl)}" style="display:inline-block;background:#007a59;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:11px 18px;border-radius:6px;">Confirm Alert</a>
+    <a href="${esc(confirmUrl)}" style="display:inline-block;background:#007a59;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:11px 18px;border-radius:6px;">Confirm alert</a>
     <p style="margin:18px 0 0;font-size:12px;line-height:1.6;color:#526961;">Didn't request this? Ignore this email and nothing will be activated.<br><a href="${esc(explorerUrl)}" style="color:#007a59;">View matching notices on SAM.gov Explorer →</a></p>
   </div>
 </body></html>`;
@@ -653,6 +656,12 @@ function agencyLine(n: MatchedNotice, sep: string): string {
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** "2026-12-12" -> "Dec 12". The date keeps each night's digest its own Gmail conversation. */
+function monthDay(iso: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
+  return m ? `${MONTHS[Number(m[2]) - 1]} ${Number(m[3])}` : iso;
+}
+
 function shortDate(iso: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
   return m ? `${MONTHS[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}` : iso;
@@ -694,8 +703,8 @@ export function buildDigestEmail(
   const noun = totalCount === 1 && !plus ? "notice" : "notices";
   const firstSummary = sections[0]?.alert.summary ?? "SAM.gov";
   const rawSubject = sections.length === 1
-    ? `${totalLabel} new or updated SAM.gov ${noun}: ${firstSummary}`
-    : `${totalLabel} new or updated SAM.gov ${noun} across ${sections.length} alerts (${fileDate})`;
+    ? `${totalLabel} new or updated SAM.gov ${noun}: ${firstSummary} (${monthDay(fileDate)})`
+    : `${totalLabel} new or updated SAM.gov ${noun} across ${sections.length} alerts (${monthDay(fileDate)})`;
   const subject = rawSubject.length > 150 ? `${rawSubject.slice(0, 149)}…` : rawSubject;
 
   const sectionLabel = (sec: DigestSection) => `${sec.total}${sec.capped ? "+" : ""}`;
