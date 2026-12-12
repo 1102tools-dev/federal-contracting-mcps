@@ -21,6 +21,19 @@ const STATE_RE = /^[A-Za-z]{2}$/;
 const NOTICE_ID_RE = /^[0-9a-f]{32}$/i;
 const NO_RESPONSE_TYPES = ["Award Notice", "Justification", "Justification and Approval (J&A)"];
 
+/** The Explorer's "open only" rule for active notices, shared with the nightly
+ *  alerts so a saved "Open Solicitations" alert means what the page showed. */
+export function openOnlyClause(noticeTypes: string[], now: Date): {sql: string; params: unknown[]} {
+  const nowUtc = now.toISOString().slice(0, 19) + "Z";
+  if (noticeTypes.some(t => NO_RESPONSE_TYPES.includes(t))) {
+    return {sql: "(o.response_deadline_utc IS NULL OR o.response_deadline_utc >= ?)", params: [nowUtc]};
+  }
+  return {
+    sql: `(o.response_deadline_utc IS NULL OR o.response_deadline_utc >= ?) AND o.notice_type NOT IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`,
+    params: [nowUtc, ...NO_RESPONSE_TYPES],
+  };
+}
+
 export function explorerCorsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("Origin");
   const headers: Record<string, string> = {
@@ -320,15 +333,9 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
       where.push("1 = 0");
       emptyMatch = true;
     } else {
-      const nowUtc = now.toISOString().slice(0, 19) + "Z";
-      const explicitNoResp = f.notice_types.some(t => NO_RESPONSE_TYPES.includes(t));
-      if (explicitNoResp) {
-        where.push("(o.response_deadline_utc IS NULL OR o.response_deadline_utc >= ?)");
-        params.push(nowUtc);
-      } else {
-        where.push(`(o.response_deadline_utc IS NULL OR o.response_deadline_utc >= ?) AND o.notice_type NOT IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`);
-        params.push(nowUtc, ...NO_RESPONSE_TYPES);
-      }
+      const open = openOnlyClause(f.notice_types, now);
+      where.push(open.sql);
+      params.push(...open.params);
     }
   }
   if (f.closed_only && !archivedTable) {

@@ -35,8 +35,18 @@
       "binding": "NAME_INDEX_DB",
       "database_name": "sam-gov-name-index",
       "database_id": "4ed19059-3fc7-433d-aafe-ab4c1f3ee31f"
+    },
+    {
+      "binding": "ALERTS_DB",
+      "database_name": "sam-gov-alerts",
+      "database_id": "d6ffccfd-7844-49d8-ac48-6c4aabf8db53"
     }
   ],
+  "triggers": {
+    "crons": [
+      "*/15 * * * *"
+    ]
+  },
   "durable_objects": {
     "bindings": [
       {
@@ -67,6 +77,14 @@
       "namespace_id": "110278",
       "simple": {
         "limit": 600,
+        "period": 60
+      }
+    },
+    {
+      "name": "ALERT_SUBSCRIBE_LIMITER",
+      "namespace_id": "110268",
+      "simple": {
+        "limit": 5,
         "period": 60
       }
     }
@@ -118,8 +136,18 @@
           "binding": "NAME_INDEX_DB",
           "database_name": "sam-gov-name-index",
           "database_id": "4ed19059-3fc7-433d-aafe-ab4c1f3ee31f"
+        },
+        {
+          "binding": "ALERTS_DB",
+          "database_name": "sam-gov-alerts",
+          "database_id": "d6ffccfd-7844-49d8-ac48-6c4aabf8db53"
         }
       ],
+      "triggers": {
+        "crons": [
+          "*/15 * * * *"
+        ]
+      },
       "durable_objects": {
         "bindings": [
           {
@@ -142,6 +170,14 @@
           "namespace_id": "110278",
           "simple": {
             "limit": 600,
+            "period": 60
+          }
+        },
+        {
+          "name": "ALERT_SUBSCRIBE_LIMITER",
+          "namespace_id": "110268",
+          "simple": {
+            "limit": 5,
             "period": 60
           }
         }
