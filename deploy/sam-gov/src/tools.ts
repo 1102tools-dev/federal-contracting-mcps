@@ -192,8 +192,12 @@ export function ftsQuery(
     // The MCP tool drops upper-case operator words (models often write "a AND b");
     // the Explorer offers no boolean search, so it searches them as words.
     if (!phrase && !opts.keepOperatorWords && /^(AND|OR|NOT|NEAR)$/.test(text)) continue;
-    // A bare word with a digit also matches longer forms: "F-35" finds "F-35A".
-    const prefix = !phrase && opts.prefixDigitTokens && /\p{N}/u.test(text) ? "*" : "";
+    // A bare compound code with a digit also matches longer forms: "F-35" finds "F-35A".
+    // Only when the last part has 2+ characters: a one-character prefix ("1=1" -> "1"*)
+    // expands to a huge share of the index and times out.
+    const parts = text.split(/\s+/);
+    const prefix = !phrase && opts.prefixDigitTokens && parts.length > 1 && /\p{N}/u.test(text) &&
+      parts[parts.length - 1].length >= 2 ? "*" : "";
     terms.push(`"${text.replace(/\s+/g, " ")}"${prefix}`);
   }
   return terms.length ? terms.join(" ") : undefined;
