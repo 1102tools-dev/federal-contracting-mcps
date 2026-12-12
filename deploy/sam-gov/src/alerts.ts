@@ -586,26 +586,63 @@ const SET_ASIDE_NAMES: Record<string, string> = {
   BICiv: "Buy Indian", LAS: "Local Area Set-Aside", ESB: "Emerging Small Business", NONE: "Unrestricted",
 };
 
+/** Short all-caps words SAM.gov uses as acronyms; these stay upper case. */
+const AGENCY_ACRONYMS = new Set([
+  "AFB", "AFSC", "ACC", "AMC", "ARNG", "ATF", "CBP", "CDC", "CMS", "DCMA", "DEA", "DHA", "DHS", "DISA", "DLA", "DOD",
+  "DOE", "DOI", "DOJ", "DOL", "DOT", "EPA", "FAA", "FBI", "FDA", "FEMA", "FHWA", "FLT", "FWS", "GSA", "HHS", "HQ", "HUD",
+  "ICE", "IHS", "IRS", "LOG", "MICC", "NASA", "NAVAIR", "NAVFAC", "NAVSEA", "NAVSUP", "NAVFACSYSCOM", "NGA", "NIH",
+  "NIST", "NOAA", "NPS", "NRCS", "NSA", "NWR", "OPM", "SBA", "SSA", "TSA", "TXARNG", "US", "USA", "USACE", "USAF",
+  "USCG", "USDA", "USGS", "USMC", "USPS", "USSOCOM", "VA", "VAMC", "VHA", "WHS",
+]);
+const AGENCY_SMALL_WORDS = new Set(["of", "the", "and", "for", "on", "in", "at", "to", "a", "an", "by"]);
+
+/** "DEPT OF THE ARMY" -> "Department of the Army"; "INTERIOR, DEPARTMENT OF THE" -> "Department of the Interior".
+ *  Names SAM.gov already writes in mixed case are left alone. */
+function agencyName(raw: string): string {
+  let s = raw.trim().replace(/\s+/g, " ");
+  if (!s || /[a-z]/.test(s)) return s;
+  const flipped = /^(.+?),\s*(DEPARTMENT|DEPT) OF( THE)?$/.exec(s);
+  if (flipped) s = `DEPARTMENT OF${flipped[3] ?? ""} ${flipped[1]}`;
+  s = s.replace(/\bDEPT\b\.?/g, "DEPARTMENT");
+  let first = true;
+  return s.replace(/[A-Z0-9][A-Z0-9&'.]*/g, word => {
+    const isFirst = first;
+    first = false;
+    if (/\d/.test(word) || AGENCY_ACRONYMS.has(word.replace(/[.']/g, ""))) return word;
+    const lower = word.toLowerCase();
+    if (!isFirst && AGENCY_SMALL_WORDS.has(lower)) return lower;
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  }).replace(/\(([A-Za-z0-9-]+)\)/g, (_m, code: string) => `(${code.toUpperCase()})`);
+}
+
 /** Department, then the sub-agency, or the office when the sub-agency only repeats the department. */
 function agencyLine(n: MatchedNotice, sep: string): string {
   const dept = n.department?.trim() || "";
   const sub = n.sub_tier?.trim() || "";
   const second = sub && sub.toLowerCase() !== dept.toLowerCase() ? sub : (n.office?.trim() || "");
-  return [dept, second && second.toLowerCase() !== dept.toLowerCase() ? second : ""].filter(Boolean).join(sep);
+  return [dept, second && second.toLowerCase() !== dept.toLowerCase() ? second : ""]
+    .filter(Boolean).map(agencyName).join(sep);
 }
 
-function noticeMeta(n: MatchedNotice, now: Date, withSolicitation: boolean): string {
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function shortDate(iso: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
+  return m ? `${MONTHS[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}` : iso;
+}
+
+/** What the notice is: type, set-aside and deadline. */
+function noticeKind(n: MatchedNotice, now: Date): string {
   const deadline = n.response_deadline ? Date.parse(n.response_deadline) : NaN;
-  const day = n.response_deadline ? n.response_deadline.slice(0, 10) : "";
+  const day = n.response_deadline ? shortDate(n.response_deadline) : "";
   const due = day ? (Number.isFinite(deadline) && deadline < now.getTime() ? `Closed ${day}` : `Due ${day}`) : "";
   const setAside = n.set_aside_code ? (SET_ASIDE_NAMES[n.set_aside_code] ?? n.set_aside_code) : "";
-  return [
-    n.notice_type,
-    n.naics_code ? `NAICS ${n.naics_code}` : "",
-    setAside,
-    due,
-    withSolicitation && n.solicitation_number ? `#${n.solicitation_number}` : "",
-  ].filter(Boolean).join(" · ");
+  return [n.notice_type, setAside, due].filter(Boolean).join(" · ");
+}
+
+/** Reference codes: NAICS and solicitation number. */
+function noticeCodes(n: MatchedNotice): string {
+  return [n.naics_code ? `NAICS ${n.naics_code}` : "", n.solicitation_number ? `#${n.solicitation_number}` : ""]
+    .filter(Boolean).join(" · ");
 }
 
 function awardLine(n: MatchedNotice): string {
@@ -641,15 +678,17 @@ export function buildDigestEmail(
     const moreUrl = explorerLinkForFilters(sec.filters, "newest", sec.since);
     const items = sec.notices.map(n => {
       const agency = agencyLine(n, " · ");
-      const meta = noticeMeta(n, now, true);
+      const kind = noticeKind(n, now);
+      const codes = noticeCodes(n);
       const award = awardLine(n);
       const explorerNoticeUrl = `${EXPLORER_URL}?notice=${encodeURIComponent(n.notice_id)}`;
       const samUrl = `https://sam.gov/opp/${encodeURIComponent(n.notice_id)}/view`;
       return `<tr><td style="padding:10px 0;border-bottom:1px solid #eef2ef;">
         <a href="${esc(explorerNoticeUrl)}" style="color:#172f2a;font-weight:600;font-size:14px;text-decoration:none;">${esc(n.title)}</a>
         ${agency ? `<div style="font-size:12.5px;color:#526961;margin-top:2px;">${esc(agency)}</div>` : ""}
+        ${kind ? `<div style="font-size:12.5px;color:#172f2a;margin-top:3px;">${esc(kind)}</div>` : ""}
         ${award ? `<div style="font-size:12.5px;color:#172f2a;margin-top:2px;">${esc(award)}</div>` : ""}
-        <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:#526961;margin-top:3px;">${esc(meta)} · <a href="${esc(samUrl)}" style="color:#007a59;">SAM.gov ↗</a></div>
+        <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:#526961;margin-top:2px;">${codes ? `${esc(codes)} · ` : ""}<a href="${esc(samUrl)}" style="color:#007a59;">SAM.gov ↗</a></div>
       </td></tr>`;
     }).join("");
     const more = sec.total > sec.notices.length
@@ -672,7 +711,8 @@ export function buildDigestEmail(
     <p style="margin:0 0 18px;font-size:13.5px;color:#526961;">${totalLabel} new or updated matching ${noun} in the latest SAM.gov nightly refresh.</p>
     ${htmlSections}
     <div style="margin-top:20px;padding-top:14px;border-top:1px solid #dbe4de;font-size:12px;color:#526961;">
-      Automated alert from <a href="${EXPLORER_URL}" style="color:#007a59;">SAM.gov Explorer</a> (no-reply address). Always confirm deadlines and attachments on SAM.gov.<br>
+      Automated alert from <a href="${EXPLORER_URL}" style="color:#007a59;">SAM.gov Explorer</a> (no-reply address).<br>
+      Always confirm deadlines and attachments on SAM.gov.<br>
       <a href="${esc(manageUrl)}" style="color:#007a59;">Manage alerts</a> · <a href="${esc(unsubAllUrl)}" style="color:#526961;">Unsubscribe from all</a>
     </div>
   </div>
@@ -689,8 +729,11 @@ export function buildDigestEmail(
       const award = awardLine(n);
       textLines.push(`- ${n.title}`);
       if (agency) textLines.push(`  ${agency}`);
+      const kind = noticeKind(n, now);
+      if (kind) textLines.push(`  ${kind}`);
       if (award) textLines.push(`  ${award}`);
-      textLines.push(`  ${noticeMeta(n, now, false)}`);
+      const codes = noticeCodes(n);
+      if (codes) textLines.push(`  ${codes}`);
       textLines.push(`  https://sam.gov/opp/${n.notice_id}/view`);
     }
     if (sec.total > sec.notices.length) {
