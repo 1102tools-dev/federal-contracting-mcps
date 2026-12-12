@@ -1,0 +1,1661 @@
+import {ftsQuery, loadingMarkerFresh, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
+import {explorerCorsHeaders, openOnlyClause} from "./explorer-api.ts";
+import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, sesThrottled, type SesCredentials, type SesSender} from "./ses.ts";
+import type {Statement} from "./public-types.ts";
+
+const FROM_ADDRESS = "\"SAM.gov Explorer by 1102tools\" <noreply@1102tools.com>";
+const EXPLORER_URL = "https://1102tools.com/sam-explorer";
+const API_ORIGIN = "https://sam.1102tools.com";
+const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const CONFIRM_SUBJECT = "Confirm your SAM.gov Explorer alert";
+
+const MAX_ALERTS_PER_EMAIL = 10;
+/** Notices listed per alert in one digest; the rest are counted and linked. */
+const MAX_SHOWN_PER_ALERT = 15;
+/** Notices read per alert per night. All unsent ones are recorded as sent. */
+const MATCH_FETCH_LIMIT = 200;
+const PENDING_TTL_MS = 7 * 86400_000;
+const MANAGE_TTL_MS = 90 * 86400_000;
+const DAY_MS = 86400_000;
+/** Confirmation emails per address and filter, per address, and in total, per 24 hours. */
+const CONFIRMS_PER_FILTER_PER_DAY = 1;
+const CONFIRMS_PER_EMAIL_PER_DAY = 3; // an address with no confirmed alert yet
+const CONFIRMS_PER_CONFIRMED_EMAIL_PER_DAY = 10; // an address that has confirmed at least one
+const CONFIRMS_GLOBAL_PER_DAY = 300;
+const MAX_BODY_CHARS = 10_000;
+
+// Nightly run budgets. D1 allows 1,000 queries per invocation (a batch is one)
+// and a scheduled handler 15 minutes of wall time.
+const RUN_MAX_QUERIES = 800;
+const RUN_MAX_MS = 12 * 60_000;
+const RUN_LEASE_MS = 14 * 60_000;
+const RUN_MAX_ATTEMPTS = 3;
+const RUN_PAGE_ROWS = 500;
+const SEND_GAP_MS = 100; // about 10 sends a second at most
+const THROTTLE_STOP_AFTER = 3;
+const SEND_FAILURE_NIGHTS = 3;
+/** A pass stops when its first BREAKER_STOP_SENDS answered sends were all
+ *  refused: nothing is getting through. */
+const BREAKER_STOP_SENDS = 6;
+/** At the end of a pass with at least this many answered sends, refusals
+ *  are not counted against anyone if more than half were refused. */
+const BREAKER_MIN_SENDS = 3;
+const SENT_DEDUPE_DAYS = 45;
+const CONFIRM_SENDS_KEEP_MS = 48 * 3600_000;
+const SQL_CHUNK = 90; // D1 allows 100 bound parameters per statement
+
+const EMAIL_RE = /^[a-z0-9](?:[a-z0-9._%+-]{0,62}[a-z0-9])?@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const STATE_RE = /^[A-Za-z]{2}$/;
+const NAICS_RE = /^\d{2,6}$/;
+const NOTICE_ID_RE = /^[0-9a-f]{32}$/i;
+const SOL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9/_.-]{2,63}$/;
+const CONTROL_RE = /[\u0000-\u001f\u007f\u2028\u2029]/;
+const CONTROL_RE_G = /[\u0000-\u001f\u007f\u2028\u2029]+/g;
+const SET_ASIDE_WITH_UNSPEC = [...SET_ASIDE_CODES, "(Unspecified)"];
+const FILTER_KEYS = new Set([
+  "keywords", "agency", "naics", "naics_codes", "noticeType", "notice_types",
+  "setAside", "set_aside_codes", "officeState", "office_state", "open_only", "openOnly",
+]);
+
+const enc = new TextEncoder();
+
+type Limiter = {limit(options: {key: string}): Promise<{success: boolean}>};
+
+export interface AlertsEnv {
+  DB: Database;
+  ALERTS_DB?: Database;
+  AWS_SES_ACCESS_KEY_ID?: string;
+  AWS_SES_SECRET_ACCESS_KEY?: string;
+  ALERTS_SIGNING_SECRET?: string;
+  /** When set, /subscribe requires a Turnstile token and verifies it. */
+  TURNSTILE_SECRET_KEY?: string;
+  /** Per-address cap on POST /subscribe. Skipped when the binding is absent. */
+  ALERT_SUBSCRIBE_LIMITER?: Limiter;
+}
+
+/** Seams for tests; production passes nothing. */
+export interface AlertDeps {
+  send?: SesSender;
+  sleep?: (ms: number) => Promise<void>;
+  /** D1 query budget for one nightly invocation. */
+  maxQueries?: number;
+  /** Wall-time budget for one nightly invocation, in ms. */
+  maxMs?: number;
+}
+
+export interface AlertFilters {
+  keywords?: string;
+  agency?: string;
+  naics_codes?: string[];
+  notice_types?: string[];
+  set_aside_codes?: string[];
+  office_state?: string;
+  open_only?: boolean;
+}
+
+interface AlertRow {
+  id: string;
+  email: string;
+  filter_hash: string;
+  filters_json: string;
+  summary: string;
+  status: string;
+  created_at: string;
+  confirmed_at: string | null;
+  last_sent_file_date: string | null;
+  last_sent_at: string | null;
+  send_failures: number | null;
+}
+
+interface MatchedNotice {
+  notice_id: string;
+  title: string;
+  solicitation_number: string | null;
+  department: string | null;
+  sub_tier: string | null;
+  office: string | null;
+  notice_type: string | null;
+  naics_code: string | null;
+  set_aside_code: string | null;
+  posted_date: string | null;
+  response_deadline: string | null;
+  office_state: string | null;
+}
+
+interface DigestSection {
+  alert: AlertRow;
+  filters: AlertFilters;
+  /** The newest unsent notices, at most MAX_SHOWN_PER_ALERT. */
+  notices: MatchedNotice[];
+  /** Every unsent notice read for this alert tonight. */
+  total: number;
+  /** The nightly read hit its limit, so the real total may be higher. */
+  capped: boolean;
+}
+
+export interface NightlyResult {
+  skipped?: string;
+  fileDate?: string;
+  usersEmailed: number;
+  alertsMatched: number;
+  errors: number;
+  /** False when work remains and a later tick will resume it. */
+  complete?: boolean;
+}
+
+function esc(s: unknown): string {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[c] as string));
+}
+
+function b64urlEncode(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64urlDecode(str: string): Uint8Array | null {
+  try {
+    const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export async function signToken(payload: Record<string, unknown>, secret: string): Promise<string> {
+  const data = b64urlEncode(enc.encode(JSON.stringify(payload)));
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(data));
+  return `${data}.${b64urlEncode(new Uint8Array(sig))}`;
+}
+
+/** requireExp: confirm and manage links must carry an unexpired `exp`.
+ *  Unsubscribe links never expire, so any `exp` on them is ignored. */
+async function verifyToken<T extends Record<string, unknown>>(token: string | null, secret: string, requireExp: boolean): Promise<T | null> {
+  if (!token || !token.includes(".")) return null;
+  const [data, sig] = token.split(".", 2);
+  if (!data || !sig) return null;
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), {name: "HMAC", hash: "SHA-256"}, false, ["verify"]);
+  const sigBytes = b64urlDecode(sig);
+  if (!sigBytes) return null;
+  const ok = await crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, enc.encode(data));
+  if (!ok) return null;
+  const raw = b64urlDecode(data);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(raw)) as T & {exp?: unknown};
+    if (!parsed || typeof parsed !== "object") return null;
+    if (requireExp && (typeof parsed.exp !== "number" || Date.now() > parsed.exp)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function sha256Hex(str: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", enc.encode(str));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** load_status values are stored as JSON text, so the date arrives as
+ *  `"2026-12-11"` with the quote marks. Returns a bare YYYY-MM-DD or null. */
+export function parseFileDate(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || !value) return null;
+  let parsed: unknown = value;
+  try { parsed = JSON.parse(value); } catch { parsed = value; }
+  if (typeof parsed !== "string") return null;
+  const text = parsed.trim().replace(/^"+|"+$/g, "");
+  return DATE_RE.test(text) ? text : null;
+}
+
+/** A stored watermark, with the quote marks early rows were saved with removed. */
+function cleanWatermark(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.trim().replace(/^"+|"+$/g, "");
+  return DATE_RE.test(text) ? text : null;
+}
+
+function minusDays(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) - days * DAY_MS).toISOString().slice(0, 10);
+}
+
+function changesOf(result: unknown): number {
+  return Number((result as {meta?: {changes?: number}} | undefined)?.meta?.changes ?? 0);
+}
+
+async function runBatch(db: Database, statements: Statement[]): Promise<{results: unknown[]}[]> {
+  if (!statements.length) return [];
+  if (db.batch) return db.batch(statements);
+  const out: {results: unknown[]}[] = [];
+  for (const statement of statements) out.push(await statement.all());
+  return out;
+}
+
+function chunk<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+const marks = (n: number) => Array.from({length: n}, () => "?").join(", ");
+
+// ---------- daily counts (alert_stats) ----------
+
+export type AlertMetric = "signups" | "confirmed" | "removed" | "digests" | "notices" | "send_errors";
+
+const EASTERN_DAY = new Intl.DateTimeFormat("en-CA", {timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit"});
+
+/** The US Eastern calendar date (YYYY-MM-DD) at the given moment. */
+export function easternDay(at: Date = new Date()): string {
+  const parts = Object.fromEntries(EASTERN_DAY.formatToParts(at).map(p => [p.type, p.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+const STAT_UPSERT = "ON CONFLICT(day, metric) DO UPDATE SET n = n + excluded.n";
+
+/** Adds n to today's count for a metric. Counts only: no address, no filter. */
+function statStatement(db: Database, metric: AlertMetric, n: number): Statement {
+  return db.prepare(`INSERT INTO alert_stats (day, metric, n) VALUES (?, ?, ?) ${STAT_UPSERT}`).bind(easternDay(), metric, n);
+}
+
+/** Runs a write with its counts in one batch. Counts must never fail the
+ *  write they ride with: if the batch fails, the write is run again without them. */
+async function batchWithStats(db: Database, essential: () => Statement[], stats: () => Statement[]): Promise<{results: unknown[]}[]> {
+  const extra = stats();
+  if (!extra.length) return runBatch(db, essential());
+  try {
+    return await runBatch(db, [...essential(), ...extra]);
+  } catch {
+    console.log(JSON.stringify({event: "alert_stats_write_failed"}));
+    return runBatch(db, essential());
+  }
+}
+
+/** A count with no write to ride with. Never throws. */
+async function recordStat(db: Database, metric: AlertMetric, n: number): Promise<void> {
+  try {
+    await statStatement(db, metric, n).all();
+  } catch {
+    console.log(JSON.stringify({event: "alert_stats_write_failed"}));
+  }
+}
+
+function getSesCreds(env: AlertsEnv): SesCredentials | null {
+  if (!env.AWS_SES_ACCESS_KEY_ID || !env.AWS_SES_SECRET_ACCESS_KEY) return null;
+  return {
+    accessKeyId: env.AWS_SES_ACCESS_KEY_ID,
+    secretAccessKey: env.AWS_SES_SECRET_ACCESS_KEY,
+    region: "us-east-2",
+  };
+}
+
+function alertCorsHeaders(request: Request): Record<string, string> {
+  const base = explorerCorsHeaders(request);
+  return {
+    ...base,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  };
+}
+
+/** Adds the alert CORS headers to a response built elsewhere (the shared
+ *  rate-limit 429), so the Explorer page can read it. */
+export function withAlertCors(request: Request, response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(alertCorsHeaders(request))) headers.set(name, value);
+  return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
+}
+
+/** True when the request names an Origin the Explorer API does not allow. */
+function foreignOrigin(request: Request): boolean {
+  if (request.headers.get("Origin") === null) return false;
+  return !explorerCorsHeaders(request)["Access-Control-Allow-Origin"];
+}
+
+function jsonResp(body: unknown, request: Request, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...alertCorsHeaders(request),
+    },
+  });
+}
+
+const PAGE_HEADERS: Record<string, string> = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Robots-Tag": "noindex",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+};
+
+function htmlPage(title: string, heading: string, bodyHtml: string, status = 200): Response {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(title)} | 1102tools</title>
+<style>
+  :root{--bg:#fcfdfb;--raised:#f1f5f1;--card:#fff;--line:#dbe4de;--text:#172f2a;--muted:#526961;--green:#007a59;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 var(--sans);padding:36px 20px}
+  .box{max-width:580px;margin:0 auto;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:28px 28px 24px}
+  .brand{font:600 17px/1 var(--mono);letter-spacing:-0.5px;text-decoration:none;color:var(--text);display:inline-block;margin-bottom:18px}
+  .brand span{color:var(--green)}
+  h1{font-size:24px;line-height:1.2;letter-spacing:-0.03em;margin:0 0 12px}
+  p{margin:0 0 14px;color:var(--muted)}
+  .pill{display:inline-block;background:#e4f2eb;color:#0d5a42;border:1px solid #b6d8c6;border-radius:6px;padding:6px 10px;font:600 13px/1.4 var(--sans);margin:4px 0 16px}
+  .actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+  .btn{display:inline-flex;align-items:center;justify-content:center;padding:10px 16px;border-radius:6px;font:600 13.5px/1 var(--sans);text-decoration:none;border:1px solid var(--line);background:#fff;color:var(--text);cursor:pointer}
+  .btn-primary{background:var(--green);border-color:var(--green);color:#fff}
+  .btn-primary:hover{background:#056648}
+  .btn-danger{color:#a8322e;border-color:#e3b2af;background:#fff}
+  .btn-danger:hover{background:#fbeeee}
+  .alert-list{list-style:none;padding:0;margin:16px 0;display:grid;gap:10px}
+  .alert-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;background:var(--raised);border:1px solid var(--line);border-radius:8px}
+  .alert-meta{font:11px/1.4 var(--mono);color:var(--muted);margin-top:3px}
+  .alert-sum{font-weight:600;color:var(--text);font-size:14px;overflow-wrap:anywhere}
+  .btn-sm{padding:7px 11px;font-size:12px}
+  .foot{margin-top:22px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+  <div class="box">
+    <a class="brand" href="${EXPLORER_URL}">1102<span>tools</span></a>
+    <h1>${esc(heading)}</h1>
+    ${bodyHtml}
+    <div class="foot">SAM.gov Explorer by 1102tools · Free, no-login federal contract opportunity alerts.</div>
+  </div>
+</body>
+</html>`;
+  return new Response(html, {status, headers: {"Content-Type": "text/html; charset=utf-8", ...PAGE_HEADERS}});
+}
+
+const EXPLORER_BUTTON = `<div class="actions"><a class="btn btn-primary" href="${EXPLORER_URL}">Open SAM.gov Explorer</a></div>`;
+
+function invalidConfirmPage(): Response {
+  return htmlPage("Invalid link", "Confirmation link expired or invalid", `<p>This confirmation link is no longer valid. Head back to SAM.gov Explorer to set a fresh alert.</p>${EXPLORER_BUTTON}`, 400);
+}
+
+function cleanText(value: string, label: string, max: number, lenient: boolean): string {
+  let text = value;
+  if (CONTROL_RE.test(text)) {
+    if (!lenient) throw new Error(`${label} can't contain line breaks or control characters.`);
+    text = text.replace(CONTROL_RE_G, " ");
+  }
+  text = text.replace(/\s+/g, " ").trim();
+  if (text.length > max) {
+    if (!lenient) throw new Error(`${label} must be ${max} characters or fewer.`);
+    text = text.slice(0, max).trim();
+  }
+  return text;
+}
+
+function textField(raw: Record<string, unknown>, keys: string[], lenient: boolean): string {
+  for (const key of keys) {
+    const value = raw[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string") return value;
+    if (!lenient) throw new Error(`Invalid value for ${key}.`);
+  }
+  return "";
+}
+
+function listField(raw: Record<string, unknown>, keys: string[], lenient: boolean): string[] {
+  for (const key of keys) {
+    const value = raw[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string") return value.split(",").map(s => s.trim()).filter(Boolean);
+    if (Array.isArray(value) && value.length <= 50 && value.every(v => typeof v === "string")) {
+      return (value as string[]).flatMap(v => v.split(",")).map(s => s.trim()).filter(Boolean);
+    }
+    if (!lenient) throw new Error(`Invalid value for ${key}.`);
+  }
+  return [];
+}
+
+/** Validates and canonicalises alert filters. Strict by default: unknown keys,
+ *  wrong types and control characters are errors. `lenient` is for re-reading
+ *  rows saved by an earlier version, where the same problems are repaired or
+ *  ignored instead. */
+export function normalizeAlertFilters(raw: unknown, options: {lenient?: boolean} = {}): {filters: AlertFilters; summary: string} {
+  const lenient = options.lenient === true;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Filters must be an object.");
+  const input = raw as Record<string, unknown>;
+  if (!lenient) {
+    for (const key of Object.keys(input)) {
+      if (!FILTER_KEYS.has(key)) throw new Error(`Unknown filter: ${key.slice(0, 40).replace(CONTROL_RE_G, " ")}.`);
+    }
+  }
+
+  const filters: AlertFilters = {};
+  const parts: string[] = [];
+
+  const kw = cleanText(textField(input, ["keywords"], lenient), "Keywords", 200, lenient);
+  if (kw) {
+    if (!lenient && NOTICE_ID_RE.test(kw)) {
+      throw new Error("Alerts can't track a notice ID, because each amendment gets a new one. Use the solicitation number instead.");
+    }
+    filters.keywords = kw;
+  }
+
+  const agency = cleanText(textField(input, ["agency"], lenient), "Agency filter", 120, lenient);
+  if (agency) filters.agency = agency;
+
+  const naics = [...new Set(listField(input, ["naics", "naics_codes"], lenient))];
+  if (naics.length) {
+    if (naics.length > 10) throw new Error("At most 10 NAICS codes per alert.");
+    for (const c of naics) {
+      if (!NAICS_RE.test(c)) throw new Error(`Invalid NAICS code: ${c.slice(0, 20)}`);
+    }
+    naics.sort();
+    filters.naics_codes = naics;
+  }
+
+  const types = listField(input, ["noticeType", "notice_types"], lenient);
+  if (types.length) {
+    const out: string[] = [];
+    for (const item of types) {
+      const hit = NOTICE_TYPES.find(t => t.toLowerCase() === item.toLowerCase());
+      if (!hit) throw new Error(`Invalid notice type: ${item.slice(0, 60)}`);
+      if (!out.includes(hit)) out.push(hit);
+    }
+    out.sort();
+    if (out.length) filters.notice_types = out;
+  }
+
+  const setAsides = listField(input, ["setAside", "set_aside_codes"], lenient);
+  if (setAsides.length) {
+    const out: string[] = [];
+    for (const item of setAsides) {
+      const hit = SET_ASIDE_WITH_UNSPEC.find(c => c.toLowerCase() === item.toLowerCase());
+      if (!hit) throw new Error(`Invalid set-aside code: ${item.slice(0, 40)}`);
+      if (!out.includes(hit)) out.push(hit);
+    }
+    out.sort();
+    if (out.length) filters.set_aside_codes = out;
+  }
+
+  const state = textField(input, ["officeState", "office_state"], lenient).trim();
+  if (state) {
+    if (!STATE_RE.test(state)) throw new Error("Office state must be a 2-letter state code (e.g. VA).");
+    filters.office_state = state.toUpperCase();
+  }
+
+  const openRaw = input.open_only ?? input.openOnly;
+  if (openRaw !== undefined && openRaw !== null) {
+    if (typeof openRaw !== "boolean") {
+      if (!lenient) throw new Error("open_only must be true or false.");
+    } else if (openRaw) {
+      filters.open_only = true;
+    }
+  }
+
+  if (filters.notice_types?.length) {
+    if (filters.notice_types.length === 2 && filters.notice_types.includes("Combined Synopsis/Solicitation") && filters.notice_types.includes("Solicitation")) {
+      parts.push("Solicitations");
+    } else if (filters.notice_types.length === 2 && filters.notice_types.includes("Justification") && filters.notice_types.includes("Justification and Approval (J&A)")) {
+      parts.push("Sole-Source J&As");
+    } else {
+      parts.push(filters.notice_types.join(", "));
+    }
+  }
+  if (filters.naics_codes?.length) parts.push(`NAICS ${filters.naics_codes.join(", ")}`);
+  if (filters.set_aside_codes?.length) parts.push(filters.set_aside_codes.join(", "));
+  if (filters.agency) parts.push(filters.agency);
+  if (filters.office_state) parts.push(`Office ${filters.office_state}`);
+  if (filters.keywords) parts.push(`"${filters.keywords}"`);
+
+  // "Open only" narrows another filter; alone it would be every open notice.
+  if (!parts.length) {
+    throw new Error("Pick at least one filter (NAICS, set-aside, agency, notice type, state, or keyword) before setting an alert.");
+  }
+  if (filters.open_only) parts.push("open only");
+
+  return {filters, summary: parts.join(" · ")};
+}
+
+/** The Explorer view for a saved alert. URL names are the ones sam-explorer.js reads. */
+function explorerLinkForFilters(f: AlertFilters, sort?: "newest"): string {
+  const sp = new URLSearchParams();
+  sp.set("scope", "active");
+  if (f.keywords) sp.set("q", f.keywords);
+  if (f.agency) sp.set("agency", f.agency);
+  if (f.naics_codes?.length) sp.set("naics", f.naics_codes.join(","));
+  if (f.notice_types?.length) sp.set("type", f.notice_types.join(","));
+  if (f.set_aside_codes?.length) sp.set("setaside", f.set_aside_codes.join(","));
+  if (f.office_state) sp.set("state", f.office_state);
+  if (f.open_only) sp.set("open", "1");
+  if (sort) sp.set("sort", sort);
+  return `${EXPLORER_URL}?${sp.toString()}`;
+}
+
+function buildConfirmationEmail(summary: string, confirmUrl: string, explorerUrl: string): {subject: string; html: string; text: string} {
+  // Fixed subject: nothing a stranger typed goes into a subject line sent to
+  // an address that has not confirmed yet.
+  const subject = CONFIRM_SUBJECT;
+  const html = `<!doctype html>
+<html><body style="margin:0;padding:24px 16px;background:#fcfdfb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#172f2a;">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #dbe4de;border-radius:10px;padding:24px;">
+    <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:15px;font-weight:600;margin-bottom:14px;">1102<span style="color:#007a59;">tools</span> · SAM.gov Explorer</div>
+    <h2 style="margin:0 0 10px;font-size:20px;line-height:1.25;">Confirm your nightly SAM.gov alert</h2>
+    <p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#526961;">Open the link below, then press Confirm alert on the page to start this free nightly email alert. An email is sent only when new or updated matching notices post on SAM.gov (at most one digest per night).</p>
+    <div style="background:#f1f5f1;border:1px solid #dbe4de;border-radius:6px;padding:10px 12px;font-size:13.5px;font-weight:600;margin-bottom:18px;">${esc(summary)}</div>
+    <a href="${esc(confirmUrl)}" style="display:inline-block;background:#007a59;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:11px 18px;border-radius:6px;">Confirm Alert</a>
+    <p style="margin:18px 0 0;font-size:12px;line-height:1.6;color:#526961;">Didn't request this? Ignore this email and nothing will be activated.<br><a href="${esc(explorerUrl)}" style="color:#007a59;">View matching notices on SAM.gov Explorer →</a></p>
+  </div>
+</body></html>`;
+  const text = [
+    "Confirm your nightly SAM.gov alert (1102tools)",
+    "",
+    `Filters: ${summary}`,
+    "",
+    `Open this link, then press Confirm alert on the page: ${confirmUrl}`,
+    "",
+    "An email is sent only when new or updated matching notices post on SAM.gov (at most one digest per night).",
+    "If you did not request this alert, simply ignore this email.",
+  ].join("\n");
+  return {subject, html, text};
+}
+
+export function buildDigestEmail(
+  fileDate: string,
+  sections: DigestSection[],
+  manageUrl: string,
+  unsubAllUrl: string,
+): {subject: string; html: string; text: string} {
+  const totalCount = sections.reduce((acc, s) => acc + s.total, 0);
+  const plus = sections.some(s => s.capped) ? "+" : "";
+  const totalLabel = `${totalCount}${plus}`;
+  const noun = totalCount === 1 && !plus ? "notice" : "notices";
+  const firstSummary = sections[0]?.alert.summary ?? "SAM.gov";
+  const rawSubject = sections.length === 1
+    ? `${totalLabel} new or updated SAM.gov ${noun}: ${firstSummary}`
+    : `${totalLabel} new or updated SAM.gov ${noun} across ${sections.length} alerts (${fileDate})`;
+  const subject = rawSubject.length > 150 ? `${rawSubject.slice(0, 149)}…` : rawSubject;
+
+  const sectionLabel = (sec: DigestSection) => `${sec.total}${sec.capped ? "+" : ""}`;
+  const moreLabel = (sec: DigestSection) => `plus ${sec.total - sec.notices.length}${sec.capped ? "+" : ""} more`;
+
+  const htmlSections = sections.map(sec => {
+    const viewUrl = explorerLinkForFilters(sec.filters, "newest");
+    const items = sec.notices.map(n => {
+      const agency = [n.department, n.sub_tier || n.office].filter(Boolean).join(" · ");
+      const meta = [
+        n.notice_type,
+        n.naics_code ? `NAICS ${n.naics_code}` : "",
+        n.set_aside_code ? n.set_aside_code : "",
+        n.response_deadline ? `Due ${n.response_deadline.slice(0, 10)}` : "",
+        n.solicitation_number ? `#${n.solicitation_number}` : "",
+      ].filter(Boolean).join(" · ");
+      const explorerNoticeUrl = `${EXPLORER_URL}?notice=${encodeURIComponent(n.notice_id)}`;
+      const samUrl = `https://sam.gov/opp/${encodeURIComponent(n.notice_id)}/view`;
+      return `<tr><td style="padding:10px 0;border-bottom:1px solid #eef2ef;">
+        <a href="${esc(explorerNoticeUrl)}" style="color:#172f2a;font-weight:600;font-size:14px;text-decoration:none;">${esc(n.title)}</a>
+        ${agency ? `<div style="font-size:12.5px;color:#526961;margin-top:2px;">${esc(agency)}</div>` : ""}
+        <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:#526961;margin-top:3px;">${esc(meta)} · <a href="${esc(samUrl)}" style="color:#007a59;">SAM.gov ↗</a></div>
+      </td></tr>`;
+    }).join("");
+    const more = sec.total > sec.notices.length
+      ? `<div style="padding:10px 0 0;font-size:13px;"><a href="${esc(viewUrl)}" style="color:#007a59;font-weight:600;text-decoration:none;">${esc(moreLabel(sec))} →</a></div>`
+      : "";
+    return `<div style="margin:0 0 22px;">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;background:#f1f5f1;border:1px solid #dbe4de;border-radius:6px;padding:8px 12px;margin-bottom:6px;">
+        <strong style="font-size:13px;color:#172f2a;">${esc(sec.alert.summary)} (${sectionLabel(sec)})</strong>
+        <a href="${esc(viewUrl)}" style="font-size:12px;color:#007a59;text-decoration:none;margin-left:10px;">Open filter →</a>
+      </div>
+      <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">${items}</table>
+      ${more}
+    </div>`;
+  }).join("");
+
+  const html = `<!doctype html>
+<html><body style="margin:0;padding:24px 16px;background:#fcfdfb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#172f2a;">
+  <div style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #dbe4de;border-radius:10px;padding:24px;">
+    <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:14px;font-weight:600;margin-bottom:12px;">1102<span style="color:#007a59;">tools</span> · SAM.gov Nightly Digest · ${esc(fileDate)}</div>
+    <p style="margin:0 0 18px;font-size:13.5px;color:#526961;">${totalLabel} new or updated matching ${noun} in the latest SAM.gov nightly refresh.</p>
+    ${htmlSections}
+    <div style="margin-top:20px;padding-top:14px;border-top:1px solid #dbe4de;font-size:12px;color:#526961;">
+      Automated alert from <a href="${EXPLORER_URL}" style="color:#007a59;">SAM.gov Explorer</a> (no-reply address). Always confirm deadlines and attachments on SAM.gov.<br>
+      <a href="${esc(manageUrl)}" style="color:#007a59;">Manage alerts</a> · <a href="${esc(unsubAllUrl)}" style="color:#526961;">Unsubscribe from all</a>
+    </div>
+  </div>
+</body></html>`;
+
+  const textLines = [
+    `1102tools SAM.gov Nightly Digest (${fileDate}) — ${totalLabel} new or updated ${noun}`,
+    "",
+  ];
+  for (const sec of sections) {
+    textLines.push(`=== ${sec.alert.summary} (${sectionLabel(sec)}) ===`);
+    for (const n of sec.notices) {
+      const agency = [n.department, n.sub_tier || n.office].filter(Boolean).join(" / ");
+      textLines.push(`- ${n.title}`);
+      if (agency) textLines.push(`  ${agency}`);
+      textLines.push(`  ${[n.notice_type, n.naics_code ? `NAICS ${n.naics_code}` : "", n.set_aside_code ?? "", n.response_deadline ? `Due ${n.response_deadline.slice(0, 10)}` : ""].filter(Boolean).join(" · ")}`);
+      textLines.push(`  https://sam.gov/opp/${n.notice_id}/view`);
+    }
+    if (sec.total > sec.notices.length) {
+      textLines.push(`${moreLabel(sec)}: ${explorerLinkForFilters(sec.filters, "newest")}`);
+    }
+    textLines.push("");
+  }
+  textLines.push(`Manage alerts: ${manageUrl}`);
+  textLines.push(`Unsubscribe: ${unsubAllUrl}`);
+  return {subject, html, text: textLines.join("\n")};
+}
+
+/** Latest-version notices posted on or after sinceDate that match the saved
+ *  filters, newest first, at most MATCH_FETCH_LIMIT. */
+async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: string, now: Date): Promise<MatchedNotice[]> {
+  let from = "opportunities o";
+  const where: string[] = ["o.is_latest = 1", "o.posted_date >= ?"];
+  const params: unknown[] = [sinceDate];
+
+  if (f.keywords) {
+    const kw = f.keywords.trim();
+    if (NOTICE_ID_RE.test(kw)) {
+      // Only rows saved before notice-ID alerts were refused reach this.
+      where.push("o.notice_id = ?");
+      params.push(kw.toLowerCase());
+    } else if (SOL_TOKEN_RE.test(kw) && /\d/.test(kw)) {
+      const match = ftsQuery(kw);
+      if (match) {
+        where.push("o.rowid IN (SELECT rowid FROM opportunities_fts WHERE opportunities_fts MATCH ? UNION SELECT rowid FROM opportunities WHERE solicitation_number = ? COLLATE NOCASE)");
+        params.push(match, kw);
+      } else {
+        where.push("o.solicitation_number = ? COLLATE NOCASE");
+        params.push(kw);
+      }
+    } else {
+      const match = ftsQuery(kw);
+      if (!match) return [];
+      from = "opportunities_fts JOIN opportunities o ON o.rowid = opportunities_fts.rowid";
+      where.push("opportunities_fts MATCH ?");
+      params.push(match);
+    }
+  }
+  if (f.notice_types?.length) {
+    where.push(`o.notice_type IN (${marks(f.notice_types.length)})`);
+    params.push(...f.notice_types);
+  }
+  if (f.naics_codes?.length) {
+    const clauses: string[] = [];
+    for (const raw of f.naics_codes) {
+      const c = raw.toUpperCase();
+      if (c.length >= 6) {
+        clauses.push("o.naics_code = ?");
+        params.push(c);
+      } else {
+        const upper = c.slice(0, -1) + String.fromCharCode(c.charCodeAt(c.length - 1) + 1);
+        clauses.push("(o.naics_code >= ? AND o.naics_code < ?)");
+        params.push(c, upper);
+      }
+    }
+    where.push(`(${clauses.join(" OR ")})`);
+  }
+  if (f.set_aside_codes?.length) {
+    const hasUnspec = f.set_aside_codes.includes("(Unspecified)");
+    const realCodes = f.set_aside_codes.filter(c => c !== "(Unspecified)");
+    if (hasUnspec && realCodes.length) {
+      where.push(`(o.set_aside_code IS NULL OR o.set_aside_code = '' OR o.set_aside_code IN (${marks(realCodes.length)}))`);
+      params.push(...realCodes);
+    } else if (hasUnspec) {
+      where.push("(o.set_aside_code IS NULL OR o.set_aside_code = '')");
+    } else {
+      where.push(`o.set_aside_code IN (${marks(realCodes.length)})`);
+      params.push(...realCodes);
+    }
+  }
+  if (f.agency) {
+    const like = `%${f.agency.replace(/[%_]/g, "")}%`;
+    where.push("(o.department LIKE ? OR o.sub_tier LIKE ? OR o.office LIKE ?)");
+    params.push(like, like, like);
+  }
+  if (f.office_state) {
+    where.push("o.office_state = ?");
+    params.push(f.office_state);
+  }
+  if (f.open_only) {
+    const open = openOnlyClause(f.notice_types ?? [], now);
+    where.push(open.sql);
+    params.push(...open.params);
+  }
+
+  const sql = `SELECT o.notice_id, o.title, o.solicitation_number, o.department, o.sub_tier, o.office,
+    o.notice_type, o.naics_code, o.set_aside_code, o.posted_date, o.response_deadline, o.office_state
+    FROM ${from} WHERE ${where.join(" AND ")}
+    ORDER BY o.posted_date DESC, o.posted_at DESC LIMIT ${MATCH_FETCH_LIMIT}`;
+  const res = await db.prepare(sql).bind(...params).all<MatchedNotice>();
+  return res.results;
+}
+
+async function currentFileDate(db: Database): Promise<string | null> {
+  try {
+    const res = await db.prepare("SELECT value FROM load_status WHERE key = 'file_date'").bind().all<{value: string}>();
+    return parseFileDate(res.results[0]?.value);
+  } catch {
+    return null;
+  }
+}
+
+async function verifyTurnstile(secretKey: string, token: string, ip: string | null): Promise<boolean> {
+  try {
+    const form = new URLSearchParams({secret: secretKey, response: token});
+    if (ip) form.set("remoteip", ip);
+    const resp = await fetch(TURNSTILE_VERIFY_URL, {method: "POST", body: form, signal: AbortSignal.timeout(5_000)});
+    const out = await resp.json() as {success?: unknown};
+    return out?.success === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Removes an address's alerts. When none are left, its sent-notice history
+ *  and confirmation-send records go too, so nothing with the address stays.
+ *  Removing one alert also clears that filter's confirmation-send records, so
+ *  the same alert can be set again the same day. */
+function deleteStatements(db: Database, email: string, id?: string): Statement[] {
+  const none = "NOT EXISTS (SELECT 1 FROM alert_subscriptions WHERE email = ?)";
+  return [
+    ...(id ? [db.prepare(
+      "DELETE FROM alert_confirm_sends WHERE email = ? AND filter_hash = (SELECT filter_hash FROM alert_subscriptions WHERE id = ? AND email = ?)"
+    ).bind(email, id, email)] : []),
+    id
+      ? db.prepare("DELETE FROM alert_subscriptions WHERE id = ? AND email = ?").bind(id, email)
+      : db.prepare("DELETE FROM alert_subscriptions WHERE email = ?").bind(email),
+    db.prepare(`DELETE FROM alert_sent_notices WHERE email = ? AND ${none}`).bind(email, email),
+    db.prepare(`DELETE FROM alert_confirm_sends WHERE email = ? AND ${none}`).bind(email, email),
+  ];
+}
+
+/** Counts the rows a removal is about to delete. Must run before the delete,
+ *  in the same batch. */
+function removedStatStatement(db: Database, email: string, id?: string): Statement {
+  return db.prepare(
+    `INSERT INTO alert_stats (day, metric, n)
+     SELECT ?, 'removed', c FROM (SELECT COUNT(*) AS c FROM alert_subscriptions WHERE email = ?${id ? " AND id = ?" : ""}) WHERE c > 0
+     ${STAT_UPSERT}`
+  ).bind(...(id ? [easternDay(), email, id] : [easternDay(), email]));
+}
+
+/** deleteStatements with the "removed" count in front. */
+function deleteWithCount(db: Database, email: string, id?: string): Statement[] {
+  return [removedStatStatement(db, email, id), ...deleteStatements(db, email, id)];
+}
+
+/** Deletes an address's alerts (or one of them) and counts the rows removed.
+ *  If the batch with the count fails, the delete runs alone. */
+async function removeAlerts(db: Database, email: string, id?: string): Promise<void> {
+  try {
+    await runBatch(db, deleteWithCount(db, email, id));
+  } catch {
+    console.log(JSON.stringify({event: "alert_stats_write_failed"}));
+    await runBatch(db, deleteStatements(db, email, id));
+  }
+}
+
+function sesLogFields(err: unknown): {status: number; code: string} {
+  // Never the message: SES rejection text can include the recipient address.
+  return err instanceof SesError ? {status: err.status, code: err.code} : {status: 500, code: "Error"};
+}
+
+/** The account cannot send to this recipient yet (SES sandbox). */
+function sesSandbox(err: unknown): boolean {
+  return err instanceof SesError && /not verified|sandbox/i.test(err.message);
+}
+
+/** The sending account itself is refused: bad or revoked keys, paused or
+ *  suspended sending, sandbox. Nothing about the recipient. */
+function sesAccountProblem(err: unknown): boolean {
+  if (!(err instanceof SesError)) return false;
+  return err.status === 401 || err.status === 403 || sesSandbox(err)
+    || /AccountSuspended|SendingPaused|MailFromDomainNotVerified|AccessDenied|InvalidClientTokenId|SignatureDoesNotMatch|UnrecognizedClient/i.test(err.code);
+}
+
+export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv, deps: AlertDeps = {}): Promise<Response> {
+  if (request.method === "OPTIONS") {
+    return new Response(null, {status: 204, headers: alertCorsHeaders(request)});
+  }
+
+  const alertsDb = env.ALERTS_DB;
+  const secret = env.ALERTS_SIGNING_SECRET;
+  if (!alertsDb || !secret) {
+    return jsonResp({error: "Alerts service is not configured yet."}, request, 503);
+  }
+
+  const path = url.pathname;
+  const send = deps.send ?? sendSesEmail;
+
+  // POST /api/explorer/alerts/subscribe
+  if (path === "/api/explorer/alerts/subscribe" && request.method === "POST") {
+    const creds = getSesCreds(env);
+    if (!creds) return jsonResp({error: "Email delivery is not configured yet."}, request, 503);
+
+    const contentType = (request.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+    if (contentType !== "application/json") {
+      return jsonResp({error: "Send the request as application/json."}, request, 415);
+    }
+    if (foreignOrigin(request)) {
+      return jsonResp({error: "Alerts can only be set from SAM.gov Explorer."}, request, 403);
+    }
+
+    const ip = request.headers.get("CF-Connecting-IP");
+    if (env.ALERT_SUBSCRIBE_LIMITER) {
+      // The address is the limiter key only; it is never stored.
+      const within = await env.ALERT_SUBSCRIBE_LIMITER.limit({key: `alert-subscribe:${ip || "unknown"}`}).catch(() => ({success: true}));
+      if (!within.success) {
+        return jsonResp({error: "Too many alert requests from this connection. Wait a minute, then try again."}, request, 429);
+      }
+    }
+
+    let body: unknown;
+    try {
+      const text = await request.text();
+      if (text.length > MAX_BODY_CHARS) return jsonResp({error: "Request is too large."}, request, 400);
+      body = JSON.parse(text);
+    } catch {
+      return jsonResp({error: "Invalid JSON payload."}, request, 400);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonResp({error: "Invalid JSON payload."}, request, 400);
+    }
+    const input = body as {email?: unknown; filters?: unknown; turnstile_token?: unknown};
+
+    const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
+    if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
+      return jsonResp({error: "Please enter a valid email address."}, request, 400);
+    }
+
+    let filters: AlertFilters;
+    let summary: string;
+    try {
+      ({filters, summary} = normalizeAlertFilters(input.filters ?? {}));
+    } catch (err) {
+      return jsonResp({error: err instanceof Error ? err.message : "Invalid filters."}, request, 400);
+    }
+
+    if (env.TURNSTILE_SECRET_KEY) {
+      const token = typeof input.turnstile_token === "string" ? input.turnstile_token : "";
+      if (!token || token.length > 4096 || !await verifyTurnstile(env.TURNSTILE_SECRET_KEY, token, ip)) {
+        return jsonResp({error: "The verification check did not pass. Reload the page and try again."}, request, 403);
+      }
+    }
+
+    const filtersJson = JSON.stringify(filters);
+    const filterHash = await sha256Hex(filtersJson);
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+
+    // One body for new, pending, already-active, over-cap and out-of-budget
+    // requests, so the answer never says whether an address has alerts.
+    const uniform = () => jsonResp({
+      ok: true,
+      status: "pending",
+      summary,
+      message: `Check ${email} for a confirmation link. If nothing arrives, an alert with these filters may already be active, or this address has reached its daily limit.`,
+    }, request);
+    const unavailable = () => jsonResp({error: "Could not send confirmation email right now. Please try again in a minute."}, request, 503);
+
+    let id: string;
+    let inserted = false;
+    let previousCreatedAt: string | null = null;
+    try {
+      const existing = (await alertsDb.prepare(
+        "SELECT id, status, created_at FROM alert_subscriptions WHERE email = ? AND filter_hash = ?"
+      ).bind(email, filterHash).all<{id: string; status: string; created_at: string}>()).results[0];
+      if (existing?.status === "active") return uniform();
+      // A pending alert whose confirmation went out (or is going out) in the
+      // last 24 hours: one email per filter per day, even for parallel requests.
+      const dayAgo = new Date(now - DAY_MS).toISOString();
+      if (existing?.status === "pending" && existing.created_at > dayAgo) return uniform();
+
+      // Send budget. A failed read throws and nothing is sent (fails closed).
+      const budget = (await alertsDb.prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN email = ? THEN 1 ELSE 0 END), 0) AS by_email,
+                COALESCE(SUM(CASE WHEN email = ? AND filter_hash = ? THEN 1 ELSE 0 END), 0) AS by_filter,
+                (SELECT COUNT(*) FROM alert_subscriptions WHERE email = ? AND status = 'active') AS active
+         FROM alert_confirm_sends WHERE sent_at > ?`
+      ).bind(email, email, filterHash, email, dayAgo).all<{total: number; by_email: number; by_filter: number; active: number}>()).results[0];
+      if (!budget) throw new Error("budget read returned nothing");
+      // The tight limit guards addresses that have never confirmed anything
+      // (possibly a stranger's). An address with a confirmed alert has shown
+      // the mail is wanted, and may set up to the full cap in a day.
+      const perEmail = Number(budget.active) > 0 ? CONFIRMS_PER_CONFIRMED_EMAIL_PER_DAY : CONFIRMS_PER_EMAIL_PER_DAY;
+      if (Number(budget.by_filter) >= CONFIRMS_PER_FILTER_PER_DAY
+        || Number(budget.by_email) >= perEmail
+        || Number(budget.total) >= CONFIRMS_GLOBAL_PER_DAY) {
+        if (Number(budget.total) >= CONFIRMS_GLOBAL_PER_DAY) console.log(JSON.stringify({event: "alert_confirm_global_cap"}));
+        return uniform();
+      }
+
+      const pendingCutoff = new Date(now - PENDING_TTL_MS).toISOString();
+      const livePending = existing?.status === "pending" && existing.created_at > pendingCutoff;
+      if (existing && livePending) {
+        // Same alert asked for again a day or more later: keep the row and
+        // restart its 7 days. Matching on the old created_at lets only one of
+        // several parallel requests through.
+        id = existing.id;
+        const touched = await alertsDb.prepare(
+          "UPDATE alert_subscriptions SET summary = ?, filters_json = ?, created_at = ? WHERE id = ? AND status = 'pending' AND created_at = ?"
+        ).bind(summary, filtersJson, nowIso, id, existing.created_at).all();
+        if (changesOf(touched) !== 1) return uniform();
+        previousCreatedAt = existing.created_at;
+      } else {
+        if (existing) {
+          // An expired pending row or one from before unsubscribes deleted rows.
+          await alertsDb.prepare("DELETE FROM alert_subscriptions WHERE id = ? AND status != 'active'").bind(existing.id).all();
+        }
+        id = crypto.randomUUID();
+        // Cap and insert in one statement, so parallel requests cannot pass
+        // the cap, and a duplicate becomes "no row" in place of an error. The
+        // second count holds one address to its day's worth of unconfirmed
+        // alerts, which keeps parallel requests inside the per-address send budget
+        // (that budget is only written after SES accepts each message).
+        const insert = await alertsDb.prepare(
+          `INSERT INTO alert_subscriptions (id, email, filter_hash, filters_json, summary, status, created_at)
+           SELECT ?, ?, ?, ?, ?, 'pending', ?
+           WHERE (SELECT COUNT(*) FROM alert_subscriptions WHERE email = ?
+                  AND (status = 'active' OR (status = 'pending' AND created_at > ?))) < ${MAX_ALERTS_PER_EMAIL}
+             AND (SELECT COUNT(*) FROM alert_subscriptions WHERE email = ?
+                  AND status = 'pending' AND created_at > ?) < ?
+           ON CONFLICT(email, filter_hash) DO NOTHING`
+        ).bind(id, email, filterHash, filtersJson, summary, nowIso, email, pendingCutoff, email, dayAgo, perEmail).all();
+        if (changesOf(insert) !== 1) return uniform();
+        inserted = true;
+      }
+    } catch {
+      console.log(JSON.stringify({event: "alert_subscribe_db_failed"}));
+      return unavailable();
+    }
+
+    const confirmToken = await signToken({act: "confirm", id, exp: now + PENDING_TTL_MS}, secret);
+    const confirmUrl = `${API_ORIGIN}/api/explorer/alerts/confirm?token=${encodeURIComponent(confirmToken)}`;
+    const mail = buildConfirmationEmail(summary, confirmUrl, explorerLinkForFilters(filters));
+
+    let accepted = true;
+    try {
+      await send(creds, {
+        from: FROM_ADDRESS,
+        to: email,
+        subject: mail.subject,
+        html: mail.html,
+        text: mail.text,
+      });
+    } catch (err) {
+      if (sesMaybeSent(err)) {
+        // No answer in time: the email may well arrive. Keep the row so its
+        // link works, and spend the budget as if it was sent.
+        accepted = false;
+        console.log(JSON.stringify({event: "ses_confirm_unconfirmed", ...sesLogFields(err)}));
+      } else {
+        const sandbox = sesSandbox(err);
+        console.log(JSON.stringify({event: "ses_confirm_failed", ...sesLogFields(err), sandbox}));
+        if (inserted) {
+          // No mail went out, so no row is kept for an address that never saw a link.
+          await alertsDb.prepare("DELETE FROM alert_subscriptions WHERE id = ? AND status = 'pending'").bind(id).all().catch(() => undefined);
+        } else if (previousCreatedAt) {
+          // Put the clock back so a retry is not mistaken for a sent email.
+          await alertsDb.prepare("UPDATE alert_subscriptions SET created_at = ? WHERE id = ? AND status = 'pending'").bind(previousCreatedAt, id).all().catch(() => undefined);
+        }
+        if (sandbox) return jsonResp({error: "Email alerts aren't switched on yet. Try again soon."}, request, 503);
+        return unavailable();
+      }
+    }
+
+    // Spent only once SES has the message (or may have it).
+    const sentIso = new Date().toISOString();
+    await batchWithStats(alertsDb,
+      () => [alertsDb.prepare("INSERT INTO alert_confirm_sends (email, filter_hash, sent_at) VALUES (?, ?, ?)").bind(email, filterHash, sentIso)],
+      () => accepted ? [statStatement(alertsDb, "signups", 1)] : [],
+    ).catch(() => {
+      console.log(JSON.stringify({event: "alert_confirm_send_not_recorded"}));
+    });
+
+    return uniform();
+  }
+
+  // GET /api/explorer/alerts/confirm?token=...   shows a button, changes nothing
+  // POST /api/explorer/alerts/confirm            activates a pending alert
+  if (path === "/api/explorer/alerts/confirm" && (request.method === "GET" || request.method === "POST")) {
+    let token = url.searchParams.get("token");
+    if (!token && request.method === "POST") {
+      const fd = await request.formData().catch(() => null);
+      token = fd?.get("token")?.toString() ?? null;
+    }
+    const payload = await verifyToken<{act: string; id: string}>(token, secret, true);
+    if (!payload || payload.act !== "confirm" || typeof payload.id !== "string" || !payload.id) {
+      return invalidConfirmPage();
+    }
+
+    const readSub = async () => (await alertsDb.prepare(
+      "SELECT id, email, filters_json, summary, status FROM alert_subscriptions WHERE id = ?"
+    ).bind(payload.id).all<AlertRow>()).results[0];
+
+    const activePage = async (sub: AlertRow) => {
+      const manageToken = await signToken({act: "manage", email: sub.email, exp: Date.now() + MANAGE_TTL_MS}, secret);
+      const manageUrl = `${API_ORIGIN}/api/explorer/alerts/manage?token=${encodeURIComponent(manageToken)}`;
+      let filters: AlertFilters = {};
+      try { filters = normalizeAlertFilters(JSON.parse(sub.filters_json), {lenient: true}).filters; } catch { /* link falls back to the plain Explorer */ }
+      return htmlPage(
+        "Alert active",
+        "SAM.gov alert is active",
+        `<p>SAM.gov is checked nightly. An email goes to <strong>${esc(sub.email)}</strong> only when new or updated notices match:</p>
+         <div class="pill">${esc(sub.summary)}</div>
+         <p>Multiple alerts on the same email are grouped into one nightly digest.</p>
+         <div class="actions">
+           <a class="btn btn-primary" href="${esc(explorerLinkForFilters(filters))}">View matching notices</a>
+           <a class="btn" href="${esc(manageUrl)}">Manage alerts</a>
+         </div>`,
+      );
+    };
+
+    if (request.method === "GET") {
+      // Mail link scanners fetch links with GET, so a GET must never activate.
+      const sub = await readSub();
+      if (!sub) return invalidConfirmPage();
+      if (sub.status === "active") return activePage(sub);
+      if (sub.status !== "pending") return invalidConfirmPage();
+      return htmlPage(
+        "Confirm alert",
+        "Confirm this SAM.gov alert",
+        `<p>Press the button to start nightly emails to <strong>${esc(sub.email)}</strong> for:</p>
+         <div class="pill">${esc(sub.summary)}</div>
+         <p>Nothing is active until the button is pressed.</p>
+         <div class="actions">
+           <form method="POST" action="/api/explorer/alerts/confirm" style="margin:0;">
+             <input type="hidden" name="token" value="${esc(token)}">
+             <button type="submit" class="btn btn-primary">Confirm alert</button>
+           </form>
+         </div>`,
+      );
+    }
+
+    // The watermark is always the current file date: a new alert starts from
+    // tonight, never from a date an earlier alert left behind.
+    const fileDate = await currentFileDate(env.DB);
+    const activated = await alertsDb.prepare(
+      "UPDATE alert_subscriptions SET status = 'active', confirmed_at = ?, last_sent_file_date = ?, send_failures = 0 WHERE id = ? AND status = 'pending'"
+    ).bind(new Date().toISOString(), fileDate, payload.id).all();
+    if (changesOf(activated) === 1) await recordStat(alertsDb, "confirmed", 1);
+    const sub = await readSub();
+    if (sub && (changesOf(activated) === 1 || sub.status === "active")) return activePage(sub);
+    return invalidConfirmPage();
+  }
+
+  // GET /api/explorer/alerts/manage?token=...
+  if (path === "/api/explorer/alerts/manage" && request.method === "GET") {
+    const token = url.searchParams.get("token");
+    const payload = await verifyToken<{act: string; email: string}>(token, secret, true);
+    if (!payload || payload.act !== "manage" || typeof payload.email !== "string" || !payload.email) {
+      return htmlPage("Invalid link", "Manage link expired or invalid", `<p>Use the Manage Alerts link from a recent SAM.gov Explorer alert email.</p>${EXPLORER_BUTTON}`, 400);
+    }
+
+    const rows = (await alertsDb.prepare(
+      "SELECT id, summary, status, created_at, filters_json FROM alert_subscriptions WHERE email = ? AND status IN ('active', 'pending') ORDER BY created_at DESC"
+    ).bind(payload.email).all<AlertRow>()).results;
+
+    // No exp: an unsubscribe link only ever removes, and must keep working.
+    const unsubToken = await signToken({act: "unsub", email: payload.email}, secret);
+    const listHtml = rows.length
+      ? `<ul class="alert-list">${rows.map(r => `
+          <li class="alert-item">
+            <div>
+              <div class="alert-sum">${esc(r.summary)}</div>
+              <div class="alert-meta">${esc(r.status.toUpperCase())} · created ${esc(r.created_at.slice(0, 10))}</div>
+            </div>
+            <form method="POST" action="/api/explorer/alerts/delete" style="margin:0;">
+              <input type="hidden" name="token" value="${esc(token)}">
+              <input type="hidden" name="id" value="${esc(r.id)}">
+              <button type="submit" class="btn btn-danger btn-sm">Remove</button>
+            </form>
+          </li>`).join("")}</ul>`
+      : `<p>You have no active SAM.gov alerts for <strong>${esc(payload.email)}</strong>.</p>`;
+
+    const unsubForm = rows.length
+      ? `<form method="POST" action="/api/explorer/alerts/unsubscribe" style="margin:0;">
+           <input type="hidden" name="token" value="${esc(unsubToken)}">
+           <button type="submit" class="btn btn-danger">Unsubscribe from all</button>
+         </form>`
+      : "";
+
+    return htmlPage(
+      "Manage alerts",
+      "Your SAM.gov alerts",
+      `<p>Alerts for <strong>${esc(payload.email)}</strong> (up to ${MAX_ALERTS_PER_EMAIL} alerts, consolidated into one nightly digest):</p>
+       ${listHtml}
+       <div class="actions">
+         <a class="btn btn-primary" href="${EXPLORER_URL}">Add another alert</a>
+         ${unsubForm}
+       </div>`,
+    );
+  }
+
+  // POST /api/explorer/alerts/delete
+  if (path === "/api/explorer/alerts/delete" && request.method === "POST") {
+    const fd = await request.formData().catch(() => null);
+    const token = fd?.get("token")?.toString() ?? null;
+    const id = fd?.get("id")?.toString() ?? "";
+    const payload = await verifyToken<{act: string; email: string}>(token, secret, true);
+    if (!payload || payload.act !== "manage" || typeof payload.email !== "string" || !payload.email || !id) {
+      return htmlPage("Invalid request", "Could not remove alert", "<p>Invalid or expired link.</p>", 400);
+    }
+    await removeAlerts(alertsDb, payload.email, id);
+    return new Response(null, {
+      status: 303,
+      headers: {
+        "Location": `${API_ORIGIN}/api/explorer/alerts/manage?token=${encodeURIComponent(token!)}`,
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+
+  // GET /api/explorer/alerts/unsubscribe?token=...   shows a button, changes nothing
+  // POST /api/explorer/alerts/unsubscribe            deletes the alerts (RFC 8058 one-click
+  //   posts here with the token in the query string, any body, no Origin)
+  if (path === "/api/explorer/alerts/unsubscribe" && (request.method === "GET" || request.method === "POST")) {
+    let token = url.searchParams.get("token");
+    if (!token && request.method === "POST") {
+      const fd = await request.formData().catch(() => null);
+      token = fd?.get("token")?.toString() ?? null;
+    }
+    const payload = await verifyToken<{act: string; email: string; id?: string}>(token, secret, false);
+    if (!payload || payload.act !== "unsub" || typeof payload.email !== "string" || !payload.email) {
+      return htmlPage("Invalid link", "Unsubscribe link invalid", "<p>This unsubscribe link is not valid.</p>", 400);
+    }
+    const oneAlert = typeof payload.id === "string" && payload.id ? payload.id : undefined;
+
+    if (request.method === "GET") {
+      // Mail link scanners fetch links with GET, so a GET must never unsubscribe.
+      return htmlPage(
+        "Unsubscribe",
+        "Unsubscribe from SAM.gov alerts",
+        `<p>${oneAlert ? "Press the button to stop this SAM.gov Explorer alert for" : "Press the button to stop all SAM.gov Explorer alerts for"} <strong>${esc(payload.email)}</strong>. When no alerts are left, the address is deleted.</p>
+         <div class="actions">
+           <form method="POST" action="/api/explorer/alerts/unsubscribe" style="margin:0;">
+             <input type="hidden" name="token" value="${esc(token)}">
+             <button type="submit" class="btn btn-danger">Unsubscribe</button>
+           </form>
+           <a class="btn" href="${EXPLORER_URL}">Keep alerts</a>
+         </div>`,
+      );
+    }
+
+    await removeAlerts(alertsDb, payload.email, oneAlert);
+    if (!request.headers.get("Accept")?.includes("text/html")) {
+      return new Response("Unsubscribed", {status: 200, headers: {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}});
+    }
+    return htmlPage(
+      "Unsubscribed",
+      "You've been unsubscribed",
+      `<p>${oneAlert
+        ? `The SAM.gov Explorer alert for <strong>${esc(payload.email)}</strong> has been stopped.`
+        : `All SAM.gov Explorer alerts for <strong>${esc(payload.email)}</strong> have been stopped and the address has been deleted.`}</p>
+       <div class="actions"><a class="btn btn-primary" href="${EXPLORER_URL}">Back to SAM.gov Explorer</a></div>`,
+    );
+  }
+
+  return jsonResp({error: "Not found."}, request, 404);
+}
+
+const RUN_SKIP = {usersEmailed: 0, alertsMatched: 0, errors: 0};
+
+/** Sends the nightly digests for the current SAM.gov file date.
+ *
+ *  Runs from a cron tick every 15 minutes. A tick exits after two cheap reads
+ *  when the file date is already done. Otherwise it claims a 14-minute lease,
+ *  works through alerts not yet handled for this file date, and stops on a
+ *  query or time budget; the next tick resumes. A file date is marked done
+ *  when nothing is left, or after three passes that still hit errors (those
+ *  alerts keep their older watermark and catch up the next night). */
+export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Promise<NightlyResult> {
+  const alertsDb = env.ALERTS_DB;
+  const secret = env.ALERTS_SIGNING_SECRET;
+  const creds = getSesCreds(env);
+  if (!alertsDb || !secret || !creds) {
+    return {skipped: "not_configured", ...RUN_SKIP};
+  }
+  const send = deps.send ?? sendSesEmail;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const maxQueries = deps.maxQueries ?? RUN_MAX_QUERIES;
+  const maxMs = deps.maxMs ?? RUN_MAX_MS;
+  const startedMs = Date.now();
+  const runNow = new Date(startedMs);
+
+  let queries = 0;
+  const all = <T>(db: Database, sql: string, ...params: unknown[]) => {
+    queries++;
+    return db.prepare(sql).bind(...params).all<T>();
+  };
+  const batch = (statements: Statement[]) => {
+    queries++;
+    return runBatch(alertsDb, statements);
+  };
+
+  // Read 1: the file date and whether the loader is mid-write.
+  const st = (await all<{file_date: string | null; loading_started_at: string | null}>(env.DB,
+    `SELECT (SELECT value FROM load_status WHERE key = 'file_date') AS file_date,
+            (SELECT value FROM load_status WHERE key = 'loading_started_at') AS loading_started_at`
+  )).results[0];
+  const fileDate = parseFileDate(st?.file_date);
+  if (!fileDate) return {skipped: "no_file_date", ...RUN_SKIP};
+  if (loadingMarkerFresh(st?.loading_started_at, runNow)) {
+    return {skipped: "loader_in_progress", fileDate, ...RUN_SKIP};
+  }
+
+  // Read 2: is this file date done, or held by another run?
+  const run = (await all<{completed_at: string | null; lease_until: string | null; attempts: number | null}>(alertsDb,
+    "SELECT completed_at, lease_until, attempts FROM alert_runs WHERE file_date = ?", fileDate
+  )).results[0];
+  if (run?.completed_at) return {skipped: "already_processed", fileDate, ...RUN_SKIP};
+  const nowIso = runNow.toISOString();
+  if (run?.lease_until && run.lease_until >= nowIso) return {skipped: "locked", fileDate, ...RUN_SKIP};
+
+  // Claim the lease in one statement; only the run whose UPDATE changed the row goes on.
+  const leaseUntil = new Date(startedMs + RUN_LEASE_MS).toISOString();
+  const claim = await batch([
+    alertsDb.prepare("INSERT OR IGNORE INTO alert_runs (file_date, started_at) VALUES (?, ?)").bind(fileDate, nowIso),
+    alertsDb.prepare(
+      "UPDATE alert_runs SET lease_until = ? WHERE file_date = ? AND completed_at IS NULL AND (lease_until IS NULL OR lease_until < ?)"
+    ).bind(leaseUntil, fileDate, nowIso),
+  ]);
+  if (changesOf(claim[1]) !== 1) return {skipped: "locked", fileDate, ...RUN_SKIP};
+
+  let usersEmailed = 0;
+  let alertsMatched = 0;
+  let retryableErrors = 0; // worth another pass: failed queries, throttled sends, failed writes
+  let permanentErrors = 0; // rejected addresses and unreadable saved filters
+  let usersDone = 0;
+  let budgetStopped = false;
+  let earlyStopped = false;
+  let consecutiveSendTrouble = 0;
+  let lastSendMs = 0;
+  // Earlier passes for this file date that ended with errors. On the last
+  // allowed pass a subscriber is no longer held back by an alert that keeps failing.
+  const lastPass = Number(run?.attempts ?? 0) + 1 >= RUN_MAX_ATTEMPTS;
+  // Breaker on addresses SES refuses. A dead address among healthy ones is
+  // skipped and counted toward its own removal, and never holds up anyone
+  // after it. When most of a pass is refused, that is far more likely a
+  // sending problem than a list of dead addresses, so failure counts are
+  // held here and written only if the pass as a whole looks healthy.
+  let sendsAnswered = 0;
+  let sendsRejected = 0;
+  let breakerTripped = false;
+  const rejectedAddresses: {email: string; failures: number}[] = [];
+
+  // One query per distinct filter and window per invocation, shared by every
+  // subscriber who saved the same filter.
+  const shared = new Map<string, {rows: MatchedNotice[]} | {failed: true}>();
+  // Alerts with nothing new tonight: their watermarks move in grouped batches.
+  let quietIds: string[] = [];
+  const flushQuiet = async () => {
+    if (!quietIds.length) return;
+    const ids = quietIds;
+    quietIds = [];
+    try {
+      await batch(chunk(ids, SQL_CHUNK).map(part => alertsDb.prepare(
+        `UPDATE alert_subscriptions SET last_sent_file_date = ? WHERE id IN (${marks(part.length)})`
+      ).bind(fileDate, ...part)));
+    } catch {
+      // Nothing was sent for these, so re-checking them on the next tick is harmless.
+      retryableErrors++;
+      console.log(JSON.stringify({event: "nightly_alert_watermark_failed", alerts: ids.length}));
+    }
+  };
+
+  const processUser = async (email: string, alerts: AlertRow[]): Promise<void> => {
+    const matched: {alert: AlertRow; filters: AlertFilters; rows: MatchedNotice[]}[] = [];
+    const doneIds: string[] = []; // alerts whose watermark may move to this file date
+    let oldestWatermark = fileDate;
+    let erroredAlerts = 0;
+
+    for (const alert of alerts) {
+      let filters: AlertFilters;
+      try {
+        filters = normalizeAlertFilters(JSON.parse(alert.filters_json), {lenient: true}).filters;
+      } catch {
+        // Saved filters that cannot be read will not improve on a retry.
+        permanentErrors++;
+        doneIds.push(alert.id);
+        console.log(JSON.stringify({event: "nightly_alert_bad_filters", alert: alert.id}));
+        continue;
+      }
+      try {
+        const watermark = cleanWatermark(alert.last_sent_file_date) ?? fileDate;
+        if (watermark < oldestWatermark) oldestWatermark = watermark;
+        // One day of overlap absorbs the UTC file date against SAM.gov's
+        // Eastern posted date; the sent-notice table drops the repeats.
+        const sinceDate = minusDays(watermark, 1);
+        const key = `${alert.filter_hash}|${sinceDate}`;
+        let entry = shared.get(key);
+        if (!entry) {
+          queries++;
+          entry = await queryAlertMatches(env.DB, filters, sinceDate, runNow).then(rows => ({rows}), () => ({failed: true as const}));
+          shared.set(key, entry);
+        }
+        if ("failed" in entry) throw new Error("match query failed");
+        matched.push({alert, filters, rows: entry.rows});
+        doneIds.push(alert.id);
+      } catch {
+        // This alert keeps its watermark and is tried again on the next tick.
+        erroredAlerts++;
+        retryableErrors++;
+        console.log(JSON.stringify({event: "nightly_alert_query_failed", alert: alert.id}));
+      }
+    }
+
+    // One digest per subscriber per file date. If one of their alerts could
+    // not be checked, the whole subscriber waits for the next tick, so the
+    // working alerts and the failed one never arrive as two emails. On the
+    // last pass for this file date the digest goes without the failed alert,
+    // which keeps its watermark and catches up the next night.
+    if (erroredAlerts && !lastPass) return;
+
+    const sections: DigestSection[] = [];
+    const newIds: string[] = [];
+    if (matched.some(m => m.rows.length)) {
+      // Anything posted inside the window was sent no earlier than two days
+      // before the oldest watermark, so only that slice of history is read.
+      const sentRows = (await all<{notice_id: string}>(alertsDb,
+        "SELECT notice_id FROM alert_sent_notices WHERE email = ? AND sent_at >= ?", email, minusDays(oldestWatermark, 2)
+      )).results;
+      const seen = new Set(sentRows.map(r => r.notice_id));
+      for (const m of matched) {
+        const fresh = m.rows.filter(n => !seen.has(n.notice_id));
+        if (!fresh.length) continue;
+        for (const n of fresh) {
+          seen.add(n.notice_id);
+          newIds.push(n.notice_id);
+        }
+        sections.push({
+          alert: m.alert,
+          filters: m.filters,
+          notices: fresh.slice(0, MAX_SHOWN_PER_ALERT),
+          total: fresh.length,
+          capped: m.rows.length >= MATCH_FETCH_LIMIT,
+        });
+      }
+    }
+
+    if (!sections.length) {
+      quietIds.push(...doneIds);
+      if (quietIds.length >= SQL_CHUNK) await flushQuiet();
+      return;
+    }
+
+    const manageToken = await signToken({act: "manage", email, exp: Date.now() + MANAGE_TTL_MS}, secret);
+    const unsubToken = await signToken({act: "unsub", email}, secret);
+    const manageUrl = `${API_ORIGIN}/api/explorer/alerts/manage?token=${encodeURIComponent(manageToken)}`;
+    const unsubAllUrl = `${API_ORIGIN}/api/explorer/alerts/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+    const digest = buildDigestEmail(fileDate, sections, manageUrl, unsubAllUrl);
+
+    // Record first, send second. Every notice and the watermarks are written
+    // in one batch (one transaction) before SES is called, and undone only
+    // when SES definitely refused the message. A database failure can then
+    // cost a digest, but can never cause the same digest to be sent twice.
+    const sentAt = new Date().toISOString();
+    const doneAlerts = alerts.filter(a => doneIds.includes(a.id));
+    try {
+      await batch([
+        ...chunk(newIds, 30).map(part => alertsDb.prepare(
+          `INSERT OR IGNORE INTO alert_sent_notices (email, notice_id, sent_at) VALUES ${part.map(() => "(?, ?, ?)").join(", ")}`
+        ).bind(...part.flatMap(nid => [email, nid, sentAt]))),
+        ...chunk(doneIds, SQL_CHUNK - 2).map(part => alertsDb.prepare(
+          `UPDATE alert_subscriptions SET last_sent_file_date = ?, last_sent_at = ? WHERE id IN (${marks(part.length)})`
+        ).bind(fileDate, sentAt, ...part)),
+      ]);
+    } catch {
+      // Nothing recorded, so nothing is sent. The subscriber is tried again next tick.
+      retryableErrors++;
+      console.log(JSON.stringify({event: "nightly_alert_record_failed", notices: newIds.length}));
+      return;
+    }
+
+    /** Takes back the record above after SES refused the message. Rows are
+     *  matched on this run's own timestamp, so older history is never touched. */
+    const undo = async (): Promise<void> => {
+      const essential = (): Statement[] => [
+        ...chunk(newIds, SQL_CHUNK - 2).map(part => alertsDb.prepare(
+          `DELETE FROM alert_sent_notices WHERE email = ? AND sent_at = ? AND notice_id IN (${marks(part.length)})`
+        ).bind(email, sentAt, ...part)),
+        ...doneAlerts.map(a => alertsDb.prepare(
+          "UPDATE alert_subscriptions SET last_sent_file_date = ?, last_sent_at = ? WHERE id = ?"
+        ).bind(a.last_sent_file_date ?? null, a.last_sent_at ?? null, a.id)),
+      ];
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          // The count rides along on the first try only.
+          await batch(attempt === 1 ? [...essential(), statStatement(alertsDb, "send_errors", 1)] : essential());
+          return;
+        } catch {
+          if (attempt < 3) await sleep(200 * attempt);
+        }
+      }
+      // The record stays: this subscriber misses tonight's notices, which is
+      // the safe side of the trade (a miss, never a duplicate).
+      console.log(JSON.stringify({event: "nightly_alert_undo_failed", notices: newIds.length}));
+    };
+
+    // About 10 sends a second at most.
+    const gap = SEND_GAP_MS - (Date.now() - lastSendMs);
+    if (lastSendMs && gap > 0) await sleep(gap);
+    lastSendMs = Date.now();
+
+    try {
+      await send(creds, {
+        from: FROM_ADDRESS,
+        to: email,
+        subject: digest.subject,
+        html: digest.html,
+        text: digest.text,
+        listUnsubscribeUrl: unsubAllUrl,
+      });
+    } catch (err) {
+      if (sesMaybeSent(err)) {
+        // No answer in time. SES may have taken the message, so it counts as
+        // sent: the record stands and it is not tried again.
+        usersEmailed++;
+        alertsMatched += sections.length;
+        consecutiveSendTrouble = 0;
+        console.log(JSON.stringify({event: "nightly_alert_send_unconfirmed", ...sesLogFields(err)}));
+        return;
+      }
+      console.log(JSON.stringify({event: "nightly_alert_send_failed", ...sesLogFields(err)}));
+      await undo();
+      if (sesAccountProblem(err)) {
+        // The account cannot send at all. Stop; no address is at fault.
+        retryableErrors++;
+        earlyStopped = true;
+        return;
+      }
+      if (sesRetryable(err)) {
+        // Throttled or unreachable even after the sender's own retries. The
+        // subscriber is tried again on the next tick; three in a row means
+        // SES is not taking mail right now, so the run stops and resumes later.
+        retryableErrors++;
+        consecutiveSendTrouble++;
+        if (consecutiveSendTrouble >= THROTTLE_STOP_AFTER) earlyStopped = true;
+        if (sesThrottled(err)) await sleep(1_000);
+        return;
+      }
+      // SES refused this address. The failure count is held until the pass
+      // ends (see the breaker above); three refused nights in a row remove
+      // the address.
+      permanentErrors++;
+      consecutiveSendTrouble = 0;
+      sendsAnswered++;
+      sendsRejected++;
+      rejectedAddresses.push({email, failures: Math.max(0, ...alerts.map(a => Number(a.send_failures ?? 0))) + 1});
+      if (sendsAnswered >= BREAKER_STOP_SENDS && sendsRejected === sendsAnswered) {
+        // Every send so far was refused. Stop the pass; a later tick tries again.
+        breakerTripped = true;
+        earlyStopped = true;
+      }
+      return;
+    }
+
+    // SES has the message, and it is already recorded.
+    usersEmailed++;
+    alertsMatched += sections.length;
+    consecutiveSendTrouble = 0;
+    sendsAnswered++;
+    const shown = sections.reduce((acc, sec) => acc + sec.notices.length, 0);
+    const hadFailures = alerts.some(a => Number(a.send_failures ?? 0) > 0);
+    const reset = (): Statement[] => hadFailures
+      ? [alertsDb.prepare("UPDATE alert_subscriptions SET send_failures = 0 WHERE email = ? AND send_failures > 0").bind(email)]
+      : [];
+    try {
+      queries++;
+      await batchWithStats(alertsDb, reset, () => [statStatement(alertsDb, "digests", 1), statStatement(alertsDb, "notices", shown)]);
+    } catch {
+      // Only the failure counter is affected; the next good send clears it.
+      console.log(JSON.stringify({event: "nightly_alert_reset_failed"}));
+    }
+  };
+
+  try {
+    let cursor = "";
+    let more = true;
+    paging: while (more) {
+      if (queries + 20 > maxQueries || Date.now() - startedMs > maxMs) {
+        budgetStopped = true;
+        break;
+      }
+      // Only alerts not yet handled for this file date, so a resumed tick
+      // spends nothing on subscribers already done.
+      let rows = (await all<AlertRow>(alertsDb,
+        `SELECT id, email, filter_hash, filters_json, summary, status, created_at, confirmed_at, last_sent_file_date, last_sent_at, send_failures
+         FROM alert_subscriptions
+         WHERE status = 'active' AND (last_sent_file_date IS NULL OR last_sent_file_date < ?) AND email > ?
+         ORDER BY email, created_at LIMIT ${RUN_PAGE_ROWS}`, fileDate, cursor
+      )).results;
+      if (!rows.length) break;
+      more = rows.length === RUN_PAGE_ROWS;
+      if (more) {
+        // The last address on a full page may be cut off; leave it for the next page.
+        const lastEmail = rows[rows.length - 1].email;
+        const whole = rows.filter(r => r.email !== lastEmail);
+        if (whole.length) rows = whole;
+      }
+      const byEmail = new Map<string, AlertRow[]>();
+      for (const row of rows) {
+        const list = byEmail.get(row.email);
+        if (list) list.push(row); else byEmail.set(row.email, [row]);
+      }
+      for (const [email, alerts] of byEmail) {
+        // Worst case for one subscriber: a query per alert, the history read,
+        // the record, three tries at an undo, the count, plus the closing writes.
+        if (queries + alerts.length + 10 > maxQueries || Date.now() - startedMs > maxMs) {
+          budgetStopped = true;
+          break paging;
+        }
+        cursor = email;
+        try {
+          await processUser(email, alerts);
+          usersDone++;
+        } catch {
+          // One subscriber's failure never stops the subscribers after them.
+          retryableErrors++;
+          console.log(JSON.stringify({event: "nightly_alert_user_failed"}));
+        }
+        if (earlyStopped) break paging;
+      }
+    }
+  } catch {
+    retryableErrors++;
+    earlyStopped = true;
+    console.log(JSON.stringify({event: "nightly_alerts_page_failed"}));
+  }
+  await flushQuiet();
+
+  if (breakerTripped || (sendsAnswered >= BREAKER_MIN_SENDS && sendsRejected * 2 > sendsAnswered)) {
+    // Too many refusals to believe they are about the addresses. Nothing is
+    // counted against anyone and nobody is removed. Those subscribers keep
+    // their watermark and are tried again on a later tick or the next night.
+    console.log(JSON.stringify({event: "nightly_alerts_breaker", rejected: sendsRejected, answered: sendsAnswered, stopped: breakerTripped}));
+  } else {
+    // Refusals that look like real dead addresses: count the night and move
+    // the watermark so later ticks tonight do not try again; on the third
+    // night in a row the address is removed.
+    for (const group of chunk(rejectedAddresses, 15)) {
+      const removals = group.filter(r => r.failures >= SEND_FAILURE_NIGHTS);
+      const essential = (): Statement[] => group.flatMap(r => r.failures >= SEND_FAILURE_NIGHTS
+        ? deleteStatements(alertsDb, r.email)
+        : [alertsDb.prepare(
+          "UPDATE alert_subscriptions SET send_failures = ?, last_sent_file_date = ? WHERE email = ? AND status = 'active'"
+        ).bind(r.failures, fileDate, r.email)]);
+      try {
+        try {
+          // The "removed" counts run first, while the rows still exist.
+          await batch([...removals.map(r => removedStatStatement(alertsDb, r.email)), ...essential()]);
+        } catch (err) {
+          if (!removals.length) throw err;
+          console.log(JSON.stringify({event: "alert_stats_write_failed"}));
+          await batch(essential());
+        }
+        if (removals.length) console.log(JSON.stringify({event: "nightly_alert_address_removed", addresses: removals.length}));
+      } catch {
+        retryableErrors++;
+        console.log(JSON.stringify({event: "nightly_alert_failure_count_failed", addresses: group.length}));
+      }
+    }
+  }
+
+  // Close out. Counters add up across resumed ticks.
+  const reachedEnd = !budgetStopped && !earlyStopped;
+  let complete = reachedEnd && retryableErrors === 0;
+  // A pass counts as an attempt when it could not finish for a reason other
+  // than the budget: errors remain at the end, the run stopped early, or the
+  // budget ran out with no subscriber handled at all.
+  const attempt = !complete && (earlyStopped || reachedEnd || usersDone === 0) ? 1 : 0;
+  if (!complete && attempt && Number(run?.attempts ?? 0) + attempt >= RUN_MAX_ATTEMPTS) complete = true;
+  const errors = retryableErrors + permanentErrors;
+  const finishedIso = new Date().toISOString();
+  // The run row is only touched while it still carries this run's own lease
+  // value. A run that outlived its lease neither completes the file date nor
+  // clears the lease of the run that now holds it.
+  const closing: Statement[] = [
+    alertsDb.prepare(
+      `UPDATE alert_runs SET users_emailed = users_emailed + ?, alerts_matched = alerts_matched + ?, errors = errors + ?,
+         attempts = attempts + ?, lease_until = NULL, completed_at = ? WHERE file_date = ? AND lease_until = ?`
+    ).bind(usersEmailed, alertsMatched, errors, attempt, complete ? finishedIso : null, fileDate, leaseUntil),
+  ];
+  if (complete) {
+    const nowMs = Date.now();
+    closing.push(
+      alertsDb.prepare("DELETE FROM alert_sent_notices WHERE sent_at < ?").bind(new Date(nowMs - SENT_DEDUPE_DAYS * DAY_MS).toISOString()),
+      alertsDb.prepare("DELETE FROM alert_confirm_sends WHERE sent_at < ?").bind(new Date(nowMs - CONFIRM_SENDS_KEEP_MS).toISOString()),
+      alertsDb.prepare("DELETE FROM alert_subscriptions WHERE status = 'pending' AND created_at < ?").bind(new Date(nowMs - PENDING_TTL_MS).toISOString()),
+      // Rows from before unsubscribing deleted the row outright.
+      alertsDb.prepare("DELETE FROM alert_subscriptions WHERE status = 'unsubscribed'").bind(),
+    );
+  }
+  try {
+    const closed = await batch(closing);
+    if (changesOf(closed[0]) !== 1) {
+      console.log(JSON.stringify({event: "nightly_alerts_lease_lost", fileDate}));
+      return {fileDate, usersEmailed, alertsMatched, errors, complete: false};
+    }
+  } catch {
+    // The lease runs out by itself and the next tick picks the file date up.
+    console.log(JSON.stringify({event: "nightly_alerts_close_failed", fileDate}));
+    return {fileDate, usersEmailed, alertsMatched, errors, complete: false};
+  }
+
+  console.log(JSON.stringify({event: complete ? "nightly_alerts_complete" : "nightly_alerts_paused", fileDate, usersEmailed, alertsMatched, errors, queries}));
+  return {fileDate, usersEmailed, alertsMatched, errors, complete};
+}
