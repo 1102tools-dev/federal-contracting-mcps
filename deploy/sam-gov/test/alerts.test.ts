@@ -1188,10 +1188,12 @@ test("digest rows show set-aside names, one agency name, closed deadlines and aw
   const {html, text} = w.sent[0];
   assert.match(html, /SDVOSB Set-Aside/);
   assert.doesNotMatch(html, /· SDVOSBC ·/);
-  assert.match(html, /VETERANS AFFAIRS, DEPARTMENT OF · NETWORK CONTRACT OFFICE 17/);
-  assert.doesNotMatch(html, /VETERANS AFFAIRS, DEPARTMENT OF · VETERANS AFFAIRS/);
-  assert.match(html, /Closed 2026-12-09/);
-  assert.match(html, /Due 2099-01-15/);
+  assert.match(html, /Department of Veterans Affairs · Network Contract Office 17/);
+  assert.doesNotMatch(html, /Veterans Affairs · Department of Veterans Affairs/);
+  assert.match(html, /Closed Dec 9, 2026/);
+  assert.match(html, /Due Jan 15, 2099/);
+  assert.match(html, /Department of Defense · Department of the Army/);
+  assert.match(html, /\(no-reply address\)\.<br>\s*Always confirm deadlines and attachments on SAM\.gov\.<br>/);
   assert.match(html, /Award: ACME LLC · \$1,234,567/);
   assert.match(text, /^  Award: ACME LLC · \$1,234,567$/m);
 });
