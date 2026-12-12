@@ -868,16 +868,25 @@ export interface CounterNamespace {
   get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>};
 }
 
-async function exactHit(counter: CounterNamespace, key: string, limit: number): Promise<boolean> {
+/** Counts one hit for `key` (a SHA-256 hex hash) in the current minute.
+ * True while within `limit`, false past it, null when the counter can't be
+ * reached, so each caller picks its own fallback. */
+export async function exactCount(counter: CounterNamespace, key: string, limit: number): Promise<boolean | null> {
   try {
     const shard = parseInt(key.slice(-6), 16) % COUNTER_SHARDS;
     const stub = counter.get(counter.idFromName(`minute-${shard}`));
     const response = await stub.fetch("https://rate-counter/hit", {method: "POST", body: JSON.stringify({key, limit})});
-    return response.status !== 429;
+    if (response.status === 429) return false;
+    if (response.status >= 400) throw new Error(`rate counter ${response.status}`);
+    return true;
   } catch {
     console.log(JSON.stringify({event: "rate_counter_unavailable"}));
-    return true;
+    return null;
   }
+}
+
+async function exactHit(counter: CounterNamespace, key: string, limit: number): Promise<boolean> {
+  return (await exactCount(counter, key, limit)) ?? true;
 }
 
 /** Whether this request is within its address's per-minute limit and, for a
