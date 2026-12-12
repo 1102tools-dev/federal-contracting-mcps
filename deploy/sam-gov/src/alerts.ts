@@ -605,13 +605,17 @@ function agencyName(raw: string): string {
   if (flipped) s = `DEPARTMENT OF${flipped[3] ?? ""} ${flipped[1]}`;
   s = s.replace(/\bDEPT\b\.?/g, "DEPARTMENT");
   let first = true;
-  return s.replace(/[A-Z0-9][A-Z0-9&'.]*/g, word => {
+  return s.replace(/[A-Z0-9][A-Z0-9&'.-]*/g, whole => {
+    // Office codes stay as written: CG-SEA-C21, ACC-APG.
+    if (whole.includes("-") && whole.split("-").every(part => part.length <= 4)) { first = false; return whole; }
+    return whole.replace(/[A-Z0-9][A-Z0-9&'.]*/g, word => {
     const isFirst = first;
     first = false;
-    if (/\d/.test(word) || AGENCY_ACRONYMS.has(word.replace(/[.']/g, ""))) return word;
+    if (/\d/.test(word) || AGENCY_ACRONYMS.has(word.replace(/[.']/g, "")) || !/[AEIOUY]/.test(word)) return word;
     const lower = word.toLowerCase();
     if (!isFirst && AGENCY_SMALL_WORDS.has(lower)) return lower;
     return lower.charAt(0).toUpperCase() + lower.slice(1);
+    });
   }).replace(/\(([A-Za-z0-9-]+)\)/g, (_m, code: string) => `(${code.toUpperCase()})`);
 }
 
