@@ -1197,3 +1197,20 @@ test("digest rows show set-aside names, one agency name, closed deadlines and aw
   assert.match(html, /Award: ACME LLC · \$1,234,567/);
   assert.match(text, /^  Award: ACME LLC · \$1,234,567$/m);
 });
+
+test("digest titles grey the product code; agency names keep codes and acronyms", async () => {
+  const w = world([
+    notice(1, {title: "53--RIVET,BLIND", department: "DEPT OF DEFENSE", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA AVIATION AT OGDEN, UT"}),
+    notice(2, {title: "Plain title", posted_at: "2026-12-10 11:00:00", department: "HEALTH AND HUMAN SERVICES, DEPARTMENT OF", sub_tier: "NATIONAL INSTITUTES OF HEALTH NICHD", office: "OFFICE"}),
+    notice(3, {title: "R--VA-ADBM SERVICES", posted_at: "2026-12-10 12:00:00", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W7NU USPFO ACTIVITY OHANG 179"}),
+  ]);
+  w.addActive("a@example.com", {naics: "541512"});
+  await runNightlyAlerts(w.env, w.deps);
+  const {html, text} = w.sent[0];
+  assert.match(html, />53--<\/span>RIVET,BLIND</);
+  assert.match(html, />R--<\/span>VA-ADBM SERVICES</);
+  assert.match(html, />Plain title</);
+  assert.match(text, /^- 53--RIVET,BLIND$/m); // the plain-text part keeps the exact title
+  assert.match(html, /Department of Health and Human Services · National Institutes of Health NICHD/);
+  assert.match(html, /Department of Defense · Department of the Army/);
+});
