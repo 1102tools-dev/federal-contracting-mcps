@@ -1,5 +1,6 @@
 import {publicDocs} from "./public-docs.ts";
 import {handleExplorerApi} from "./explorer-api.ts";
+import {handleAlertsApi, runNightlyAlerts, withAlertCors} from "./alerts.ts";
 import {rateLimited, withToolCallLog, withinLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
@@ -7,7 +8,7 @@ import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./t
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.2";
+const SERVER_VERSION = "1.3.3";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -140,6 +141,14 @@ export interface Env {
   // Trigram name index kept out of ENTITY_DB: D1 cannot export databases with
   // virtual tables, and the public loader exports ENTITY_DB to rehearse costs.
   NAME_INDEX_DB?: ReplicatedDatabase;
+  ALERTS_DB?: ReplicatedDatabase;
+  AWS_SES_ACCESS_KEY_ID?: string;
+  AWS_SES_SECRET_ACCESS_KEY?: string;
+  ALERTS_SIGNING_SECRET?: string;
+  // Optional: when set, POST /api/explorer/alerts/subscribe verifies a Turnstile token.
+  TURNSTILE_SECRET_KEY?: string;
+  // Per-address cap on alert sign-ups (5 a minute), separate from REQUEST_LIMITER.
+  ALERT_SUBSCRIBE_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
   REQUEST_LIMITER: {limit(options: {key: string}): Promise<{success: boolean}>};
   AI_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
@@ -381,6 +390,11 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
 
 async function serve(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname.startsWith("/api/explorer/alerts/")) {
+    // The 429 carries the alert CORS headers so the Explorer page can read it.
+    if (request.method !== "OPTIONS" && !await withinLimit(request, env, 60)) return withAlertCors(request, await rateLimited(request, "SAM.gov", 60));
+    return handleAlertsApi(request, url, env);
+  }
   if (url.pathname.startsWith("/api/explorer/")) {
     if (request.method !== "OPTIONS" && !await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
     const db = readSession(env.DB);
@@ -430,4 +444,11 @@ async function serve(request: Request, env: Env): Promise<Response> {
   return out;
 }
 
-export default {fetch: withToolCallLog("sam-gov", serve, recordMetrics)} satisfies ExportedHandler<Env>;
+export default {
+  fetch: withToolCallLog("sam-gov", serve, recordMetrics),
+  // Every 15 minutes. A tick is two cheap reads once the current SAM.gov file
+  // date has been handled; otherwise it sends, or resumes, the nightly digests.
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(runNightlyAlerts(env));
+  },
+} satisfies ExportedHandler<Env>;
