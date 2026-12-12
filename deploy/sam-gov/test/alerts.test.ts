@@ -166,7 +166,7 @@ test("the file date is read from its JSON-quoted form and used as a real date wi
   assert.match(w.sent[0].html, /Fresh notice/);
   assert.doesNotMatch(w.sent[0].html, /Old notice/);
   assert.doesNotMatch(w.sent[0].html, /&quot;2026-12-11/);
-  assert.match(w.sent[0].subject, /^1 new or updated SAM\.gov notice: NAICS 541512$/);
+  assert.match(w.sent[0].subject, /^1 new or updated SAM\.gov notice: NAICS 541512 \(Dec \d{1,2}\)$/);
   assert.deepEqual(w.rowsOf("SELECT file_date FROM alert_runs").map(r => r.file_date), ["2026-12-11"]);
   assert.equal(w.rowsOf("SELECT last_sent_file_date AS d FROM alert_subscriptions WHERE id = ?", id)[0].d, "2026-12-11");
 
@@ -465,7 +465,7 @@ test("the per-address limiter and Turnstile gate subscribe when configured", asy
 test("the confirmation subject is fixed and filters are cleaned, with open only kept", async () => {
   const w = world();
   await subscribe(w, "a@example.com", {keywords: "  URGENT:   wire   transfer  ", agency: "Dept <b>of</b> X", openOnly: true, noticeType: "Solicitation,Combined Synopsis/Solicitation"});
-  assert.equal(w.sent[0].subject, "Confirm your SAM.gov Explorer alert");
+  assert.match(w.sent[0].subject, /^Confirm your SAM\.gov Explorer alert · [A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2} [AP]M ET$/);
   assert.equal(w.sent[0].from, '"SAM.gov Explorer by 1102tools" <noreply@1102tools.com>');
   assert.equal(w.sent[0].listUnsubscribeUrl, undefined);
   assert.match(w.sent[0].html, /Dept &lt;b&gt;of&lt;\/b&gt; X/);
@@ -489,7 +489,7 @@ test("a digest shows 15, says how many more, and records every notice as sent", 
   assert.equal(result.complete, true);
   assert.equal(w.sent.length, 1);
   const mail = w.sent[0];
-  assert.equal(mail.subject, "20 new or updated SAM.gov notices: NAICS 541512");
+  assert.match(mail.subject, /^20\ new\ or\ updated\ SAM\.gov\ notices:\ NAICS\ 541512 \(Dec \d{1,2}\)$/);
   assert.match(mail.html, /20 new or updated matching notices in the latest SAM\.gov nightly refresh\./);
   assert.match(mail.html, /NAICS 541512 \(20\)/);
   assert.equal((mail.html.match(/sam\.gov\/opp\//g) ?? []).length, 15);
@@ -514,7 +514,7 @@ test("a digest shows 15, says how many more, and records every notice as sent", 
   w.addNotice(notice(21, {posted_date: "2026-12-11", posted_at: "2026-12-11 09:00:00"}));
   await runNightlyAlerts(w.env, w.deps);
   assert.equal(w.sent.length, 2);
-  assert.equal(w.sent[1].subject, "1 new or updated SAM.gov notice: NAICS 541512");
+  assert.match(w.sent[1].subject, /^1\ new\ or\ updated\ SAM\.gov\ notice:\ NAICS\ 541512 \(Dec \d{1,2}\)$/);
   assert.doesNotMatch(w.sent[1].html, /Notice 5</);
   // The unsubscribe link in a digest carries no expiry.
   const token = new URL(w.sent[1].listUnsubscribeUrl!).searchParams.get("token")!;
@@ -542,7 +542,7 @@ test("open-only alerts use the Explorer's rule, and one user's overlapping alert
   assert.match(statePart, /Deadline passed/);
   assert.match(statePart, /Award made/);
   assert.doesNotMatch(statePart, /Open one/);
-  assert.equal(w.sent[0].subject, "4 new or updated SAM.gov notices across 2 alerts (2026-12-11)");
+  assert.equal(w.sent[0].subject, "4 new or updated SAM.gov notices across 2 alerts (Dec 11)");
 });
 
 test("an alert whose query throws does not stop the next subscriber, and is retried", async () => {
@@ -620,7 +620,7 @@ test("the record is written before the send, so a database failure can never cau
   w.setFileDate("2026-12-12");
   await runNightlyAlerts(w.env, w.deps);
   assert.equal(w.sent.length, 1);
-  assert.equal(w.sent[0].subject, "2 new or updated SAM.gov notices: NAICS 541512");
+  assert.match(w.sent[0].subject, /^2\ new\ or\ updated\ SAM\.gov\ notices:\ NAICS\ 541512 \(Dec \d{1,2}\)$/);
 
   // One failed record, then recovery on the next tick of the same file date.
   let failures = 1;
@@ -727,7 +727,7 @@ test("a subscriber with one failing alert gets one digest, not two", async () =>
   hooks.failQuery = undefined;
   assert.equal((await quiet(() => runNightlyAlerts(w.env, w.deps))).complete, true);
   assert.equal(w.sent.length, 1);
-  assert.equal(w.sent[0].subject, "2 new or updated SAM.gov notices across 2 alerts (2026-12-11)");
+  assert.equal(w.sent[0].subject, "2 new or updated SAM.gov notices across 2 alerts (Dec 11)");
 
   // An alert that never recovers: held for two passes, then on the last pass
   // the digest goes without it. Still one email for the file date.
@@ -742,7 +742,7 @@ test("a subscriber with one failing alert gets one digest, not two", async () =>
     assert.equal((await runNightlyAlerts(p.env, p.deps)).skipped, "already_processed");
   });
   assert.equal(p.sent.length, 1);
-  assert.equal(p.sent[0].subject, "1 new or updated SAM.gov notice: NAICS 541512");
+  assert.match(p.sent[0].subject, /^1\ new\ or\ updated\ SAM\.gov\ notice:\ NAICS\ 541512 \(Dec \d{1,2}\)$/);
   const marks = Object.fromEntries(p.rowsOf("SELECT id, last_sent_file_date AS d FROM alert_subscriptions").map(r => [r.id, r.d]));
   assert.deepEqual(marks, {[ok]: "2026-12-11", [bad]: "2026-12-10"}); // the failed alert catches up the next night
   void good; void broken;
@@ -957,8 +957,8 @@ test("the first production schema plus migration 001 runs the whole flow", async
   const out = await quiet(() => runNightlyAlerts(w.env, w.deps));
   assert.deepEqual({...out}, {fileDate: "2026-12-11", usersEmailed: 2, alertsMatched: 2, errors: 0, complete: true});
   assert.deepEqual(w.sent.slice(1).map(m => `${m.to}: ${m.subject}`), [
-    "new@example.com: 1 new or updated SAM.gov notice: SBA · open only",
-    "old@example.com: 3 new or updated SAM.gov notices: NAICS 541512",
+    "new@example.com: 1 new or updated SAM.gov notice: SBA · open only (Dec 11)",
+    "old@example.com: 3 new or updated SAM.gov notices: NAICS 541512 (Dec 11)",
   ]);
   assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions WHERE status = 'unsubscribed'")[0].n, 0); // pruned at close-out
   const digest = w.sent[1];
@@ -1165,7 +1165,7 @@ test("the first digest after confirming has no backlog day; later nights keep th
   w.addActive("a@example.com", {naics: "541512"}, {last_sent_file_date: "2026-12-11"});
   await runNightlyAlerts(w.env, w.deps);
   assert.equal(w.sent.length, 1);
-  assert.equal(w.sent[0].subject, "1 new or updated SAM.gov notice: NAICS 541512");
+  assert.match(w.sent[0].subject, /^1\ new\ or\ updated\ SAM\.gov\ notice:\ NAICS\ 541512 \(Dec \d{1,2}\)$/);
   assert.match(w.sent[0].html, /Notice 2</);
   assert.equal(w.rowsOf("SELECT first_run_done AS f FROM alert_subscriptions")[0].f, 1);
 
