@@ -1214,3 +1214,16 @@ test("digest titles grey the product code; agency names keep codes and acronyms"
   assert.match(html, /Department of Health and Human Services · National Institutes of Health NICHD/);
   assert.match(html, /Department of Defense · Department of the Army/);
 });
+
+test("award lines drop the winner's mailing address so mail apps don't turn it into a map link", async () => {
+  const w = world([
+    notice(1, {notice_type: "Award Notice", response_deadline: null, response_deadline_utc: null, awardee: "GENCO SYSTEMS INC 13800 COPPERMINE RD Herndon VA 20171-6165 USA", award_amount: 487210}),
+    notice(2, {notice_type: "Award Notice", response_deadline: null, response_deadline_utc: null, awardee: "GENERAL DYNAMICS MISSION SYSTEMS, INC. Pittsfield MA 01201 USA", award_amount: 140755319, posted_at: "2026-12-10 11:00:00"}),
+  ]);
+  w.addActive("a@example.com", {naics: "541512"});
+  await runNightlyAlerts(w.env, w.deps);
+  const {html, text} = w.sent[0];
+  assert.match(html, /Award: GENCO SYSTEMS INC · \$487,210/);
+  assert.match(html, /Award: GENERAL DYNAMICS MISSION SYSTEMS, INC\. · \$140,755,319/);
+  assert.doesNotMatch(html + text, /COPPERMINE|20171|Pittsfield|01201/);
+});

@@ -686,8 +686,21 @@ function awardLine(n: MatchedNotice): string {
   const amount = typeof n.award_amount === "number" && Number.isFinite(n.award_amount) && n.award_amount > 0
     ? `$${Math.round(n.award_amount).toLocaleString("en-US")}`
     : "";
-  const who = n.awardee?.trim() || "";
+  const who = awardeeName(n.awardee);
   return who || amount ? `Award: ${[who, amount].filter(Boolean).join(" · ")}` : "";
+}
+
+/** SAM.gov's awardee field carries the winner's mailing address ("GENCO SYSTEMS INC 13800 COPPERMINE RD
+ *  Herndon VA 20171-6165 USA"). Mail apps turn that into a map link, so the street, state, ZIP and country
+ *  are dropped, and so is a city that follows an all-caps name: "GENERAL DYNAMICS, INC.". */
+export function awardeeName(raw: string | null | undefined): string {
+  const words = String(raw ?? "").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "";
+  const cut = words.findIndex((w, i) => i > 0 && /^\d/.test(w));
+  let kept = cut === -1 ? words : words.slice(0, cut);
+  while (kept.length > 1 && /^(USA|US|U\.S\.A?\.?|[A-Z]{2})$/.test(kept[kept.length - 1])) kept = kept.slice(0, -1);
+  const firstTitle = kept.findIndex((w, i) => i > 0 && /[a-z]/.test(w) && kept.slice(0, i).every(x => !/[a-z]/.test(x)));
+  return (firstTitle > 0 ? kept.slice(0, firstTitle) : kept).join(" ");
 }
 
 export function buildDigestEmail(
