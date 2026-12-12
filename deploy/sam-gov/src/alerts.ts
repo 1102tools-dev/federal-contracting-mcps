@@ -106,6 +106,8 @@ interface AlertRow {
   last_sent_file_date: string | null;
   last_sent_at: string | null;
   send_failures: number | null;
+  /** 1 once a nightly run has handled this alert; the first run uses no overlap day. */
+  first_run_done?: number | null;
 }
 
 interface MatchedNotice {
@@ -121,6 +123,8 @@ interface MatchedNotice {
   posted_date: string | null;
   response_deadline: string | null;
   office_state: string | null;
+  award_amount?: number | null;
+  awardee?: string | null;
 }
 
 interface DigestSection {
@@ -132,6 +136,8 @@ interface DigestSection {
   total: number;
   /** The nightly read hit its limit, so the real total may be higher. */
   capped: boolean;
+  /** First posted date in tonight's window, for the "plus N more" link. */
+  since?: string;
 }
 
 export interface NightlyResult {
@@ -528,7 +534,7 @@ export function normalizeAlertFilters(raw: unknown, options: {lenient?: boolean}
 }
 
 /** The Explorer view for a saved alert. URL names are the ones sam-explorer.js reads. */
-function explorerLinkForFilters(f: AlertFilters, sort?: "newest"): string {
+function explorerLinkForFilters(f: AlertFilters, sort?: "newest", since?: string): string {
   const sp = new URLSearchParams();
   sp.set("scope", "active");
   if (f.keywords) sp.set("q", f.keywords);
@@ -538,6 +544,7 @@ function explorerLinkForFilters(f: AlertFilters, sort?: "newest"): string {
   if (f.set_aside_codes?.length) sp.set("setaside", f.set_aside_codes.join(","));
   if (f.office_state) sp.set("state", f.office_state);
   if (f.open_only) sp.set("open", "1");
+  if (since) sp.set("since", since);
   if (sort) sp.set("sort", sort);
   return `${EXPLORER_URL}?${sp.toString()}`;
 }
@@ -570,11 +577,51 @@ function buildConfirmationEmail(summary: string, confirmUrl: string, explorerUrl
   return {subject, html, text};
 }
 
+/** Set-aside names as SAM.gov Explorer shows them. */
+const SET_ASIDE_NAMES: Record<string, string> = {
+  SBA: "Total Small Business", SBP: "Partial Small Business", "8A": "8(a) Competitive", "8AN": "8(a) Sole Source",
+  SDVOSBC: "SDVOSB Set-Aside", SDVOSBS: "SDVOSB Sole Source", WOSB: "WOSB", WOSBSS: "WOSB Sole Source",
+  EDWOSB: "EDWOSB", EDWOSBSS: "EDWOSB Sole Source", HZC: "HUBZone", HZS: "HUBZone Sole Source",
+  VSA: "VA VOSB Set-Aside", VSS: "VA VOSB Sole Source", ISBEE: "Indian Small Business", IEE: "Indian Economic Enterprise",
+  BICiv: "Buy Indian", LAS: "Local Area Set-Aside", ESB: "Emerging Small Business", NONE: "Unrestricted",
+};
+
+/** Department, then the sub-agency, or the office when the sub-agency only repeats the department. */
+function agencyLine(n: MatchedNotice, sep: string): string {
+  const dept = n.department?.trim() || "";
+  const sub = n.sub_tier?.trim() || "";
+  const second = sub && sub.toLowerCase() !== dept.toLowerCase() ? sub : (n.office?.trim() || "");
+  return [dept, second && second.toLowerCase() !== dept.toLowerCase() ? second : ""].filter(Boolean).join(sep);
+}
+
+function noticeMeta(n: MatchedNotice, now: Date, withSolicitation: boolean): string {
+  const deadline = n.response_deadline ? Date.parse(n.response_deadline) : NaN;
+  const day = n.response_deadline ? n.response_deadline.slice(0, 10) : "";
+  const due = day ? (Number.isFinite(deadline) && deadline < now.getTime() ? `Closed ${day}` : `Due ${day}`) : "";
+  const setAside = n.set_aside_code ? (SET_ASIDE_NAMES[n.set_aside_code] ?? n.set_aside_code) : "";
+  return [
+    n.notice_type,
+    n.naics_code ? `NAICS ${n.naics_code}` : "",
+    setAside,
+    due,
+    withSolicitation && n.solicitation_number ? `#${n.solicitation_number}` : "",
+  ].filter(Boolean).join(" · ");
+}
+
+function awardLine(n: MatchedNotice): string {
+  const amount = typeof n.award_amount === "number" && Number.isFinite(n.award_amount) && n.award_amount > 0
+    ? `$${Math.round(n.award_amount).toLocaleString("en-US")}`
+    : "";
+  const who = n.awardee?.trim() || "";
+  return who || amount ? `Award: ${[who, amount].filter(Boolean).join(" · ")}` : "";
+}
+
 export function buildDigestEmail(
   fileDate: string,
   sections: DigestSection[],
   manageUrl: string,
   unsubAllUrl: string,
+  now: Date = new Date(),
 ): {subject: string; html: string; text: string} {
   const totalCount = sections.reduce((acc, s) => acc + s.total, 0);
   const plus = sections.some(s => s.capped) ? "+" : "";
@@ -591,25 +638,22 @@ export function buildDigestEmail(
 
   const htmlSections = sections.map(sec => {
     const viewUrl = explorerLinkForFilters(sec.filters, "newest");
+    const moreUrl = explorerLinkForFilters(sec.filters, "newest", sec.since);
     const items = sec.notices.map(n => {
-      const agency = [n.department, n.sub_tier || n.office].filter(Boolean).join(" · ");
-      const meta = [
-        n.notice_type,
-        n.naics_code ? `NAICS ${n.naics_code}` : "",
-        n.set_aside_code ? n.set_aside_code : "",
-        n.response_deadline ? `Due ${n.response_deadline.slice(0, 10)}` : "",
-        n.solicitation_number ? `#${n.solicitation_number}` : "",
-      ].filter(Boolean).join(" · ");
+      const agency = agencyLine(n, " · ");
+      const meta = noticeMeta(n, now, true);
+      const award = awardLine(n);
       const explorerNoticeUrl = `${EXPLORER_URL}?notice=${encodeURIComponent(n.notice_id)}`;
       const samUrl = `https://sam.gov/opp/${encodeURIComponent(n.notice_id)}/view`;
       return `<tr><td style="padding:10px 0;border-bottom:1px solid #eef2ef;">
         <a href="${esc(explorerNoticeUrl)}" style="color:#172f2a;font-weight:600;font-size:14px;text-decoration:none;">${esc(n.title)}</a>
         ${agency ? `<div style="font-size:12.5px;color:#526961;margin-top:2px;">${esc(agency)}</div>` : ""}
+        ${award ? `<div style="font-size:12.5px;color:#172f2a;margin-top:2px;">${esc(award)}</div>` : ""}
         <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:#526961;margin-top:3px;">${esc(meta)} · <a href="${esc(samUrl)}" style="color:#007a59;">SAM.gov ↗</a></div>
       </td></tr>`;
     }).join("");
     const more = sec.total > sec.notices.length
-      ? `<div style="padding:10px 0 0;font-size:13px;"><a href="${esc(viewUrl)}" style="color:#007a59;font-weight:600;text-decoration:none;">${esc(moreLabel(sec))} →</a></div>`
+      ? `<div style="padding:10px 0 0;font-size:13px;"><a href="${esc(moreUrl)}" style="color:#007a59;font-weight:600;text-decoration:none;">${esc(moreLabel(sec))} →</a></div>`
       : "";
     return `<div style="margin:0 0 22px;">
       <div style="display:flex;justify-content:space-between;align-items:baseline;background:#f1f5f1;border:1px solid #dbe4de;border-radius:6px;padding:8px 12px;margin-bottom:6px;">
@@ -641,14 +685,16 @@ export function buildDigestEmail(
   for (const sec of sections) {
     textLines.push(`=== ${sec.alert.summary} (${sectionLabel(sec)}) ===`);
     for (const n of sec.notices) {
-      const agency = [n.department, n.sub_tier || n.office].filter(Boolean).join(" / ");
+      const agency = agencyLine(n, " / ");
+      const award = awardLine(n);
       textLines.push(`- ${n.title}`);
       if (agency) textLines.push(`  ${agency}`);
-      textLines.push(`  ${[n.notice_type, n.naics_code ? `NAICS ${n.naics_code}` : "", n.set_aside_code ?? "", n.response_deadline ? `Due ${n.response_deadline.slice(0, 10)}` : ""].filter(Boolean).join(" · ")}`);
+      if (award) textLines.push(`  ${award}`);
+      textLines.push(`  ${noticeMeta(n, now, false)}`);
       textLines.push(`  https://sam.gov/opp/${n.notice_id}/view`);
     }
     if (sec.total > sec.notices.length) {
-      textLines.push(`${moreLabel(sec)}: ${explorerLinkForFilters(sec.filters, "newest")}`);
+      textLines.push(`${moreLabel(sec)}: ${explorerLinkForFilters(sec.filters, "newest", sec.since)}`);
     }
     textLines.push("");
   }
@@ -735,7 +781,8 @@ async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: strin
   }
 
   const sql = `SELECT o.notice_id, o.title, o.solicitation_number, o.department, o.sub_tier, o.office,
-    o.notice_type, o.naics_code, o.set_aside_code, o.posted_date, o.response_deadline, o.office_state
+    o.notice_type, o.naics_code, o.set_aside_code, o.posted_date, o.response_deadline, o.office_state,
+    o.award_amount, o.awardee
     FROM ${from} WHERE ${where.join(" AND ")}
     ORDER BY o.posted_date DESC, o.posted_at DESC LIMIT ${MATCH_FETCH_LIMIT}`;
   const res = await db.prepare(sql).bind(...params).all<MatchedNotice>();
@@ -1308,7 +1355,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
     quietIds = [];
     try {
       await batch(chunk(ids, SQL_CHUNK).map(part => alertsDb.prepare(
-        `UPDATE alert_subscriptions SET last_sent_file_date = ? WHERE id IN (${marks(part.length)})`
+        `UPDATE alert_subscriptions SET last_sent_file_date = ?, first_run_done = 1 WHERE id IN (${marks(part.length)})`
       ).bind(fileDate, ...part)));
     } catch {
       // Nothing was sent for these, so re-checking them on the next tick is harmless.
@@ -1318,7 +1365,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
   };
 
   const processUser = async (email: string, alerts: AlertRow[]): Promise<void> => {
-    const matched: {alert: AlertRow; filters: AlertFilters; rows: MatchedNotice[]}[] = [];
+    const matched: {alert: AlertRow; filters: AlertFilters; rows: MatchedNotice[]; since: string}[] = [];
     const doneIds: string[] = []; // alerts whose watermark may move to this file date
     let oldestWatermark = fileDate;
     let erroredAlerts = 0;
@@ -1338,8 +1385,10 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
         const watermark = cleanWatermark(alert.last_sent_file_date) ?? fileDate;
         if (watermark < oldestWatermark) oldestWatermark = watermark;
         // One day of overlap absorbs the UTC file date against SAM.gov's
-        // Eastern posted date; the sent-notice table drops the repeats.
-        const sinceDate = minusDays(watermark, 1);
+        // Eastern posted date; the sent-notice table drops the repeats. The
+        // first run after confirming skips it, so the first digest holds only
+        // notices from the file that landed after signup, not a day of backlog.
+        const sinceDate = alert.first_run_done ? minusDays(watermark, 1) : watermark;
         const key = `${alert.filter_hash}|${sinceDate}`;
         let entry = shared.get(key);
         if (!entry) {
@@ -1348,7 +1397,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
           shared.set(key, entry);
         }
         if ("failed" in entry) throw new Error("match query failed");
-        matched.push({alert, filters, rows: entry.rows});
+        matched.push({alert, filters, rows: entry.rows, since: sinceDate});
         doneIds.push(alert.id);
       } catch {
         // This alert keeps its watermark and is tried again on the next tick.
@@ -1387,6 +1436,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
           notices: fresh.slice(0, MAX_SHOWN_PER_ALERT),
           total: fresh.length,
           capped: m.rows.length >= MATCH_FETCH_LIMIT,
+          since: m.since,
         });
       }
     }
@@ -1401,7 +1451,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
     const unsubToken = await signToken({act: "unsub", email}, secret);
     const manageUrl = `${API_ORIGIN}/api/explorer/alerts/manage?token=${encodeURIComponent(manageToken)}`;
     const unsubAllUrl = `${API_ORIGIN}/api/explorer/alerts/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
-    const digest = buildDigestEmail(fileDate, sections, manageUrl, unsubAllUrl);
+    const digest = buildDigestEmail(fileDate, sections, manageUrl, unsubAllUrl, runNow);
 
     // Record first, send second. Every notice and the watermarks are written
     // in one batch (one transaction) before SES is called, and undone only
@@ -1415,7 +1465,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
           `INSERT OR IGNORE INTO alert_sent_notices (email, notice_id, sent_at) VALUES ${part.map(() => "(?, ?, ?)").join(", ")}`
         ).bind(...part.flatMap(nid => [email, nid, sentAt]))),
         ...chunk(doneIds, SQL_CHUNK - 2).map(part => alertsDb.prepare(
-          `UPDATE alert_subscriptions SET last_sent_file_date = ?, last_sent_at = ? WHERE id IN (${marks(part.length)})`
+          `UPDATE alert_subscriptions SET last_sent_file_date = ?, last_sent_at = ?, first_run_done = 1 WHERE id IN (${marks(part.length)})`
         ).bind(fileDate, sentAt, ...part)),
       ]);
     } catch {
@@ -1538,7 +1588,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
       // Only alerts not yet handled for this file date, so a resumed tick
       // spends nothing on subscribers already done.
       let rows = (await all<AlertRow>(alertsDb,
-        `SELECT id, email, filter_hash, filters_json, summary, status, created_at, confirmed_at, last_sent_file_date, last_sent_at, send_failures
+        `SELECT id, email, filter_hash, filters_json, summary, status, created_at, confirmed_at, last_sent_file_date, last_sent_at, send_failures, first_run_done
          FROM alert_subscriptions
          WHERE status = 'active' AND (last_sent_file_date IS NULL OR last_sent_file_date < ?) AND email > ?
          ORDER BY email, created_at LIMIT ${RUN_PAGE_ROWS}`, fileDate, cursor
@@ -1596,7 +1646,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
       const essential = (): Statement[] => group.flatMap(r => r.failures >= SEND_FAILURE_NIGHTS
         ? deleteStatements(alertsDb, r.email)
         : [alertsDb.prepare(
-          "UPDATE alert_subscriptions SET send_failures = ?, last_sent_file_date = ? WHERE email = ? AND status = 'active'"
+          "UPDATE alert_subscriptions SET send_failures = ?, last_sent_file_date = ?, first_run_done = 1 WHERE email = ? AND status = 'active'"
         ).bind(r.failures, fileDate, r.email)]);
       try {
         try {

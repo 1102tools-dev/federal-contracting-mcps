@@ -11,6 +11,7 @@ import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, type SesEmailParams}
 const oppSchema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
 const alertsSchema = readFileSync(new URL("../alerts-schema.sql", import.meta.url), "utf8");
 const migration = readFileSync(new URL("../alerts-migration-001.sql", import.meta.url), "utf8");
+const migration2 = readFileSync(new URL("../alerts-migration-002.sql", import.meta.url), "utf8");
 // The schema production was created from, before migration 001.
 const FIRST_SCHEMA = `
 CREATE TABLE IF NOT EXISTS alert_subscriptions (
@@ -498,8 +499,11 @@ test("a digest shows 15, says how many more, and records every notice as sent", 
   assert.ok(more, "the HTML part links the rest");
   const link = new URL(more![1].replace(/&amp;/g, "&"));
   assert.equal(link.origin + link.pathname, "https://1102tools.com/sam-explorer");
-  assert.deepEqual(Object.fromEntries(link.searchParams), {scope: "active", naics: "541512", sort: "newest"});
-  assert.match(mail.text, /^plus 5 more: https:\/\/1102tools\.com\/sam-explorer\?scope=active&naics=541512&sort=newest$/m);
+  // The link opens exactly tonight's window: same filters, posted since its first day.
+  const since = link.searchParams.get("since") ?? "";
+  assert.match(since, /^\d{4}-\d{2}-\d{2}$/);
+  assert.deepEqual(Object.fromEntries(link.searchParams), {scope: "active", naics: "541512", since, sort: "newest"});
+  assert.ok(mail.text.split("\n").includes(`plus 5 more: https://1102tools.com/sam-explorer?scope=active&naics=541512&since=${since}&sort=newest`));
   assert.match(mail.text, /=== NAICS 541512 \(20\) ===/);
   assert.match(mail.html, /Open filter →/);
   assert.ok(mail.listUnsubscribeUrl?.startsWith(`${BASE}/unsubscribe?token=`));
@@ -935,6 +939,7 @@ test("the first production schema plus migration 001 runs the whole flow", async
   w.alertsSqlite.prepare("INSERT INTO alert_subscriptions (id, email, filter_hash, filters_json, summary, status, created_at, unsubscribed_at) VALUES ('old-2', 'left@example.com', 'h2', '{}', 'SBA', 'unsubscribed', '2026-12-09T00:00:00.000Z', '2026-12-10T00:00:00.000Z')").run();
   w.alertsSqlite.prepare("INSERT INTO alert_runs (file_date, started_at, completed_at) VALUES (?, '2026-12-10T07:00:00.000Z', '2026-12-10T07:01:00.000Z')").run('"2026-12-10"');
   w.alertsSqlite.exec(migration);
+  w.alertsSqlite.exec(migration2);
   assert.equal(w.rowsOf("SELECT last_sent_file_date AS d FROM alert_subscriptions WHERE id = 'old-1'")[0].d, "2026-12-10");
   // Migrated and fresh databases have the same tables, columns and indexes.
   const shape = (db: DatabaseSync) => (db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as any[])
@@ -1149,4 +1154,44 @@ test("ses.ts retries throttling with a fresh signature, reads the error header, 
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("the first digest after confirming has no backlog day; later nights keep the overlap", async () => {
+  const w = world([
+    notice(1, {posted_date: "2026-12-10", posted_at: "2026-12-10 09:00:00"}), // in the file live at signup
+    notice(2, {posted_date: "2026-12-11", posted_at: "2026-12-11 09:00:00"}), // in the next file
+  ]);
+  w.setFileDate("2026-12-12");
+  w.addActive("a@example.com", {naics: "541512"}, {last_sent_file_date: "2026-12-11"});
+  await runNightlyAlerts(w.env, w.deps);
+  assert.equal(w.sent.length, 1);
+  assert.equal(w.sent[0].subject, "1 new or updated SAM.gov notice: NAICS 541512");
+  assert.match(w.sent[0].html, /Notice 2</);
+  assert.equal(w.rowsOf("SELECT first_run_done AS f FROM alert_subscriptions")[0].f, 1);
+
+  // Next night: a late post dated the 11th that missed the previous file still arrives.
+  w.setFileDate("2026-12-13");
+  w.addNotice(notice(3, {posted_date: "2026-12-11", posted_at: "2026-12-11 23:50:00"}));
+  await runNightlyAlerts(w.env, w.deps);
+  assert.equal(w.sent.length, 2);
+  assert.match(w.sent[1].html, /Notice 3</);
+});
+
+test("digest rows show set-aside names, one agency name, closed deadlines and award details", async () => {
+  const w = world([
+    notice(1, {set_aside_code: "SDVOSBC", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "NETWORK CONTRACT OFFICE 17"}),
+    notice(2, {response_deadline: "2026-12-09T12:00:00-05:00", response_deadline_utc: "2026-12-09T17:00:00Z", posted_at: "2026-12-10 11:00:00"}),
+    notice(3, {notice_type: "Award Notice", response_deadline: null, response_deadline_utc: null, awardee: "ACME LLC", award_amount: 1234567.4, posted_at: "2026-12-10 12:00:00"}),
+  ]);
+  w.addActive("a@example.com", {naics: "541512"});
+  await runNightlyAlerts(w.env, w.deps);
+  const {html, text} = w.sent[0];
+  assert.match(html, /SDVOSB Set-Aside/);
+  assert.doesNotMatch(html, /· SDVOSBC ·/);
+  assert.match(html, /VETERANS AFFAIRS, DEPARTMENT OF · NETWORK CONTRACT OFFICE 17/);
+  assert.doesNotMatch(html, /VETERANS AFFAIRS, DEPARTMENT OF · VETERANS AFFAIRS/);
+  assert.match(html, /Closed 2026-12-09/);
+  assert.match(html, /Due 2099-01-15/);
+  assert.match(html, /Award: ACME LLC · \$1,234,567/);
+  assert.match(text, /^  Award: ACME LLC · \$1,234,567$/m);
 });
