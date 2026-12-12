@@ -106,6 +106,8 @@ test("D7 + D8: operator words are searched as words and digit tokens match longe
   assert.equal(ftsQuery("research AND development", {keepOperatorWords: true}), '"research" "AND" "development"');
   assert.equal(ftsQuery("F-35", {prefixDigitTokens: true}), '"F 35"*');
   assert.equal(ftsQuery('"F-35" radar', {prefixDigitTokens: true}), '"F 35" "radar"', "quoted phrases stay exact");
+  assert.equal(ftsQuery("OR 1=1", {keepOperatorWords: true, prefixDigitTokens: true}), '"OR" "1 1"', "no one-character prefix");
+  assert.equal(ftsQuery("2024", {prefixDigitTokens: true}), '"2024"', "single tokens stay exact");
 
   const env = envFor(liveDb([
     notice(1, {title: "F-35A sustainment parts"}),
