@@ -42,10 +42,17 @@
       "database_id": "d6ffccfd-7844-49d8-ac48-6c4aabf8db53"
     }
   ],
+  // Every 5 minutes: a tick on a finished night is two cheap reads.
   "triggers": {
     "crons": [
-      "*/15 * * * *"
+      "*/5 * * * *"
     ]
+  },
+  // SES configuration set and the SNS topic it publishes hard bounces and
+  // complaints to (POST /api/explorer/alerts/ses-events). Not secrets.
+  "vars": {
+    "SES_CONFIGURATION_SET": "sam-alerts",
+    "SES_EVENTS_TOPIC_ARN": "arn:aws:sns:us-east-2:791374384172:ses-alerts-feedback"
   },
   "durable_objects": {
     "bindings": [
@@ -145,8 +152,12 @@
       ],
       "triggers": {
         "crons": [
-          "*/15 * * * *"
+          "*/5 * * * *"
         ]
+      },
+      "vars": {
+        "SES_CONFIGURATION_SET": "sam-alerts",
+        "SES_EVENTS_TOPIC_ARN": "arn:aws:sns:us-east-2:791374384172:ses-alerts-feedback"
       },
       "durable_objects": {
         "bindings": [

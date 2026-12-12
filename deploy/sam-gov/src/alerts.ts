@@ -2,6 +2,8 @@ import {ftsQuery, loadingMarkerFresh, NOTICE_TYPES, SET_ASIDE_CODES, type Databa
 import {explorerCorsHeaders, openOnlyClause} from "./explorer-api.ts";
 import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, sesThrottled, type SesCredentials, type SesSender} from "./ses.ts";
 import type {Statement} from "./public-types.ts";
+import {exactCount, type CounterNamespace} from "../../shared/edge.ts";
+import {isSnsUrl, verifySnsMessage, type SnsMessage} from "./sns.ts";
 
 const FROM_ADDRESS = "\"SAM.gov Explorer by 1102tools\" <noreply@1102tools.com>";
 const EXPLORER_URL = "https://1102tools.com/sam-explorer";
@@ -17,12 +19,24 @@ const MATCH_FETCH_LIMIT = 200;
 const PENDING_TTL_MS = 7 * 86400_000;
 const MANAGE_TTL_MS = 90 * 86400_000;
 const DAY_MS = 86400_000;
-/** Confirmation emails per address and filter, per address, and in total, per 24 hours. */
+/** Confirmation emails per address and filter, per address, and in total, per 24 hours.
+ *  "Per address" means per budget key (see budgetKey): plus-tags and Gmail dots share one budget. */
 const CONFIRMS_PER_FILTER_PER_DAY = 1;
 const CONFIRMS_PER_EMAIL_PER_DAY = 3; // an address with no confirmed alert yet
 const CONFIRMS_PER_CONFIRMED_EMAIL_PER_DAY = 10; // an address that has confirmed at least one
-const CONFIRMS_GLOBAL_PER_DAY = 300;
+/** All confirmations in 24 hours. The last CONFIRMS_GLOBAL_RESERVED are kept
+ *  for addresses that already have a confirmed alert. */
+const CONFIRMS_GLOBAL_PER_DAY = 5_000;
+const CONFIRMS_GLOBAL_RESERVED = 500;
+/** Confirmations per client IP per US Eastern day. */
+const CONFIRMS_PER_IP_PER_DAY = 100; // offices share a few public addresses
+/** Subscribe POSTs per client IP per minute, counted exactly. */
+const SUBSCRIBES_PER_IP_PER_MINUTE = 10;
+const IP_SENDS_KEEP_MS = 48 * 3600_000;
 const MAX_BODY_CHARS = 10_000;
+const GLOBAL_CAP_MESSAGE = "Too many alert signups today. Try again tomorrow.";
+const IP_DAY_CAP_MESSAGE = "Too many alert signups from this connection today. Try again tomorrow.";
+const IP_MINUTE_MESSAGE = "Too many alert requests from this connection. Wait a minute, then try again.";
 
 // Nightly run budgets. D1 allows 1,000 queries per invocation (a batch is one)
 // and a scheduled handler 15 minutes of wall time.
@@ -46,12 +60,26 @@ const SQL_CHUNK = 90; // D1 allows 100 bound parameters per statement
 
 const EMAIL_RE = /^[a-z0-9](?:[a-z0-9._%+-]{0,62}[a-z0-9])?@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const STATE_RE = /^[A-Za-z]{2}$/;
+/** US states, DC, territories and the military "states" (AA, AE, AP) SAM.gov uses for office addresses. */
+const STATE_CODES = new Set([
+  "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
+  "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
+  "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "DC", "PR", "VI", "GU", "AS", "MP", "AA", "AE", "AP",
+]);
 const NAICS_RE = /^\d{2,6}$/;
 const NOTICE_ID_RE = /^[0-9a-f]{32}$/i;
 const SOL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9/_.-]{2,63}$/;
-const CONTROL_RE = /[\u0000-\u001f\u007f\u2028\u2029]/;
-const CONTROL_RE_G = /[\u0000-\u001f\u007f\u2028\u2029]+/g;
+// Control characters (C0, DEL, C1), line and paragraph separators, and the
+// invisible zero-width and bidi formatting characters.
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
+const CONTROL_RE_G = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+/g;
+const LETTER_OR_DIGIT_RE = /[\p{L}\p{N}]/u;
+const URL_RE = /https?:\/\/|www\./i;
+/** Filter keys the API accepts under two spellings; each filter may be sent once. */
+const FILTER_ALIASES: [string, string][] = [
+  ["naics", "naics_codes"], ["setAside", "set_aside_codes"], ["noticeType", "notice_types"],
+  ["officeState", "office_state"], ["open_only", "openOnly"],
+];
 const SET_ASIDE_WITH_UNSPEC = [...SET_ASIDE_CODES, "(Unspecified)"];
 const FILTER_KEYS = new Set([
   "keywords", "agency", "naics", "naics_codes", "noticeType", "notice_types",
@@ -70,8 +98,16 @@ export interface AlertsEnv {
   ALERTS_SIGNING_SECRET?: string;
   /** When set, /subscribe requires a Turnstile token and verifies it. */
   TURNSTILE_SECRET_KEY?: string;
-  /** Per-address cap on POST /subscribe. Skipped when the binding is absent. */
+  /** Approximate per-IP cap on POST /subscribe (per colo). Skipped when the binding is absent. */
   ALERT_SUBSCRIBE_LIMITER?: Limiter;
+  /** Exact per-minute counts (deploy/shared/rate-counter.ts). When absent or
+   *  unreachable, the per-IP minute limit is read from D1 instead. */
+  RATE_COUNTER?: CounterNamespace;
+  /** SES configuration set sent as ConfigurationSetName on every email. */
+  SES_CONFIGURATION_SET?: string;
+  /** The SNS topic SES publishes bounce and complaint events to; /ses-events
+   *  refuses every message from any other topic, and all messages when unset. */
+  SES_EVENTS_TOPIC_ARN?: string;
 }
 
 /** Seams for tests; production passes nothing. */
@@ -82,6 +118,8 @@ export interface AlertDeps {
   maxQueries?: number;
   /** Wall-time budget for one nightly invocation, in ms. */
   maxMs?: number;
+  /** Fetches an SNS signing certificate (PEM text) or a SubscribeURL. */
+  snsFetch?: (url: string) => Promise<Response>;
 }
 
 export interface AlertFilters {
@@ -213,6 +251,19 @@ async function sha256Hex(str: string): Promise<string> {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** The daily per-IP budget key: the IP hashed with a salt derived from the
+ *  signing secret and the US Eastern date, so a stored key can't be matched
+ *  to an IP, and keys from different days can't be linked. */
+export async function ipDayKey(secret: string, ip: string, at: Date = new Date()): Promise<string> {
+  const salt = await sha256Hex(`alerts-ip-salt:${secret}:${easternDay(at)}`);
+  return sha256Hex(`${salt}:${ip}`);
+}
+
+/** Rows for one budget key. Binds [budgetKey, email, budgetKey, email]: a
+ *  row written before budget keys existed (budget_key NULL) counts its stored
+ *  address (always lower case) as its key. */
+const KEY_MATCH = "(budget_key IN (?, ?) OR (budget_key IS NULL AND email IN (?, ?)))";
+
 /** load_status values are stored as JSON text, so the date arrives as
  *  `"2026-12-11"` with the quote marks. Returns a bare YYYY-MM-DD or null. */
 export function parseFileDate(value: string | null | undefined): string | null {
@@ -257,7 +308,14 @@ const marks = (n: number) => Array.from({length: n}, () => "?").join(", ");
 
 // ---------- daily counts (alert_stats) ----------
 
-export type AlertMetric = "signups" | "confirmed" | "removed" | "digests" | "notices" | "send_errors";
+/** signups: confirmation emails SES accepted (a re-sent confirmation counts again).
+ *  confirmed: alerts activated. removed: confirmed alerts deleted (unsubscribe,
+ *  manage page, dead address); pending rows never count. expired: pending
+ *  alerts never confirmed within 7 days. refused_cap: sign-ups refused because
+ *  the global daily confirmation cap was reached. bounced / complained:
+ *  addresses removed and blocked after a permanent bounce or a complaint. digests, notices, send_errors:
+ *  nightly sends. */
+export type AlertMetric = "signups" | "confirmed" | "removed" | "expired" | "refused_cap" | "bounced" | "complained" | "digests" | "notices" | "send_errors";
 
 const EASTERN_DAY = new Intl.DateTimeFormat("en-CA", {timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit"});
 
@@ -302,6 +360,7 @@ function getSesCreds(env: AlertsEnv): SesCredentials | null {
     accessKeyId: env.AWS_SES_ACCESS_KEY_ID,
     secretAccessKey: env.AWS_SES_SECRET_ACCESS_KEY,
     region: "us-east-2",
+    ...(env.SES_CONFIGURATION_SET ? {configurationSet: env.SES_CONFIGURATION_SET} : {}),
   };
 }
 
@@ -398,7 +457,7 @@ function invalidConfirmPage(): Response {
 function cleanText(value: string, label: string, max: number, lenient: boolean): string {
   let text = value;
   if (CONTROL_RE.test(text)) {
-    if (!lenient) throw new Error(`${label} can't contain line breaks or control characters.`);
+    if (!lenient) throw new Error(`${label} can't contain line breaks, control characters or invisible formatting characters.`);
     text = text.replace(CONTROL_RE_G, " ");
   }
   text = text.replace(/\s+/g, " ").trim();
@@ -406,7 +465,28 @@ function cleanText(value: string, label: string, max: number, lenient: boolean):
     if (!lenient) throw new Error(`${label} must be ${max} characters or fewer.`);
     text = text.slice(0, max).trim();
   }
+  if (text && !lenient) {
+    if (!LETTER_OR_DIGIT_RE.test(text)) throw new Error(`${label} must include at least one letter or number.`);
+    if (URL_RE.test(text)) throw new Error(`${label} can't include a web address.`);
+  }
   return text;
+}
+
+/** The key the per-address budgets and the 10-alert cap are counted on:
+ *  lower case, "+tag" dropped from the local part, and for Gmail the dots
+ *  dropped and googlemail.com read as gmail.com. Mail always goes to the
+ *  address exactly as typed. alerts-migration-003.sql applies the same rule. */
+export function budgetKey(email: string): string {
+  const lower = email.trim().toLowerCase();
+  const at = lower.lastIndexOf("@");
+  if (at < 1) return lower;
+  let local = lower.slice(0, at);
+  let domain = lower.slice(at + 1);
+  const plus = local.indexOf("+");
+  if (plus > 0) local = local.slice(0, plus);
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain === "gmail.com") local = local.replace(/\./g, "");
+  return `${local}@${domain}`;
 }
 
 function textField(raw: Record<string, unknown>, keys: string[], lenient: boolean): string {
@@ -443,6 +523,10 @@ export function normalizeAlertFilters(raw: unknown, options: {lenient?: boolean}
   if (!lenient) {
     for (const key of Object.keys(input)) {
       if (!FILTER_KEYS.has(key)) throw new Error(`Unknown filter: ${key.slice(0, 40).replace(CONTROL_RE_G, " ")}.`);
+    }
+    // Both spellings of one filter: one of them would be silently ignored.
+    for (const [a, b] of FILTER_ALIASES) {
+      if (input[a] !== undefined && input[b] !== undefined) throw new Error("Send each filter once.");
     }
   }
 
@@ -496,8 +580,12 @@ export function normalizeAlertFilters(raw: unknown, options: {lenient?: boolean}
 
   const state = textField(input, ["officeState", "office_state"], lenient).trim();
   if (state) {
-    if (!STATE_RE.test(state)) throw new Error("Office state must be a 2-letter state code (e.g. VA).");
-    filters.office_state = state.toUpperCase();
+    const code = state.toUpperCase();
+    if (!STATE_CODES.has(code)) {
+      if (!lenient) throw new Error("Office state must be a 2-letter US state or territory code (e.g. VA).");
+    } else {
+      filters.office_state = code;
+    }
   }
 
   const openRaw = input.open_only ?? input.openOnly;
@@ -549,7 +637,35 @@ function explorerLinkForFilters(f: AlertFilters, sort?: "newest", since?: string
   return `${EXPLORER_URL}?${sp.toString()}`;
 }
 
-function buildConfirmationEmail(summary: string, confirmUrl: string, explorerUrl: string, now: Date = new Date()): {subject: string; html: string; text: string} {
+/** What a confirmation email says about the alert: built only from validated
+ *  codes, never from text a stranger typed (keywords and agency are only counted
+ *  or named as present). The confirm page, seen after the person opens their
+ *  own link, shows the full summary. */
+export function confirmationDescription(f: AlertFilters): string {
+  const parts: string[] = [];
+  if (f.notice_types?.length) parts.push(f.notice_types.join(", "));
+  if (f.naics_codes?.length) parts.push(`NAICS ${f.naics_codes.join(", ")}`);
+  if (f.set_aside_codes?.length) {
+    parts.push(f.set_aside_codes.map(c => c === "(Unspecified)" ? "No set-aside" : (SET_ASIDE_NAMES[c] ?? c)).join(", "));
+  }
+  if (f.office_state) parts.push(`office in ${f.office_state}`);
+  if (f.keywords) {
+    const words = f.keywords.split(/\s+/).filter(Boolean).length;
+    parts.push(`${words} keyword${words === 1 ? "" : "s"}`);
+  }
+  if (f.agency) parts.push("agency filter");
+  if (f.open_only) parts.push("open only");
+  return parts.join(" · ");
+}
+
+function buildConfirmationEmail(filters: AlertFilters, confirmUrl: string, now: Date = new Date()): {subject: string; html: string; text: string} {
+  const summary = confirmationDescription(filters);
+  // The Explorer link carries only the validated codes too. With a keyword or
+  // agency filter it would not show the alert's own results, so it is labeled
+  // as the Explorer itself.
+  const textFree = Boolean(filters.keywords || filters.agency);
+  const explorerUrl = explorerLinkForFilters({...filters, keywords: undefined, agency: undefined});
+  const explorerLabel = textFree ? "Open SAM.gov Explorer →" : "View matching notices on SAM.gov Explorer →";
   // Fixed subject: nothing a stranger typed goes into a subject line sent to
   // an address that has not confirmed yet.
   // A time stamp, never user text, keeps each confirmation its own conversation, so Gmail
@@ -564,7 +680,7 @@ function buildConfirmationEmail(summary: string, confirmUrl: string, explorerUrl
     <p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#526961;">Open the link below, then press Confirm alert on the page to start this free nightly email alert. An email is sent only when new or updated matching notices post on SAM.gov (at most one digest per night).</p>
     <div style="background:#f1f5f1;border:1px solid #dbe4de;border-radius:6px;padding:10px 12px;font-size:13.5px;font-weight:600;margin-bottom:18px;">${esc(summary)}</div>
     <a href="${esc(confirmUrl)}" style="display:inline-block;background:#007a59;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:11px 18px;border-radius:6px;">Confirm alert</a>
-    <p style="margin:18px 0 0;font-size:12px;line-height:1.6;color:#526961;">Didn't request this? Ignore this email and nothing will be activated.<br><a href="${esc(explorerUrl)}" style="color:#007a59;">View matching notices on SAM.gov Explorer →</a></p>
+    <p style="margin:18px 0 0;font-size:12px;line-height:1.6;color:#526961;">Didn't request this? Ignore this email and nothing will be activated.<br><a href="${esc(explorerUrl)}" style="color:#007a59;">${explorerLabel}</a></p>
   </div>
 </body></html>`;
   const text = [
@@ -859,8 +975,9 @@ async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: strin
     }
   }
   if (f.agency) {
-    const like = `%${f.agency.replace(/[%_]/g, "")}%`;
-    where.push("(o.department LIKE ? OR o.sub_tier LIKE ? OR o.office LIKE ?)");
+    // % and _ are matched literally, so "%" can never become "match everything".
+    const like = `%${f.agency.replace(/[\\%_]/g, c => `\\${c}`)}%`;
+    where.push("(o.department LIKE ? ESCAPE '\\' OR o.sub_tier LIKE ? ESCAPE '\\' OR o.office LIKE ? ESCAPE '\\')");
     params.push(like, like, like);
   }
   if (f.office_state) {
@@ -921,12 +1038,12 @@ function deleteStatements(db: Database, email: string, id?: string): Statement[]
   ];
 }
 
-/** Counts the rows a removal is about to delete. Must run before the delete,
- *  in the same batch. */
+/** Counts the confirmed alerts a removal is about to delete; pending rows are
+ *  not removals. Must run before the delete, in the same batch. */
 function removedStatStatement(db: Database, email: string, id?: string): Statement {
   return db.prepare(
     `INSERT INTO alert_stats (day, metric, n)
-     SELECT ?, 'removed', c FROM (SELECT COUNT(*) AS c FROM alert_subscriptions WHERE email = ?${id ? " AND id = ?" : ""}) WHERE c > 0
+     SELECT ?, 'removed', c FROM (SELECT COUNT(*) AS c FROM alert_subscriptions WHERE email = ? AND status = 'active'${id ? " AND id = ?" : ""}) WHERE c > 0
      ${STAT_UPSERT}`
   ).bind(...(id ? [easternDay(), email, id] : [easternDay(), email]));
 }
@@ -965,6 +1082,101 @@ function sesAccountProblem(err: unknown): boolean {
     || /AccountSuspended|SendingPaused|MailFromDomainNotVerified|AccessDenied|InvalidClientTokenId|SignatureDoesNotMatch|UnrecognizedClient/i.test(err.code);
 }
 
+const SES_EVENT_TEXT = {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"};
+
+/** An address as SES lists it, possibly "Name <a@b>", lower-cased. */
+function eventAddress(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const m = /<([^<>]+)>\s*$/.exec(raw);
+  const addr = (m ? m[1] : raw).trim().toLowerCase();
+  return addr.length <= 254 && EMAIL_RE.test(addr) ? addr : null;
+}
+
+async function handleSesEvents(request: Request, env: AlertsEnv, alertsDb: Database, deps: AlertDeps): Promise<Response> {
+  const fetcher = deps.snsFetch ?? ((url: string) => fetch(url, {signal: AbortSignal.timeout(5_000)}));
+  let msg: SnsMessage;
+  try {
+    const text = await request.text();
+    if (text.length > 256_000) return new Response("Too large", {status: 413, headers: SES_EVENT_TEXT});
+    msg = JSON.parse(text) as SnsMessage;
+    if (!msg || typeof msg !== "object" || typeof msg.Type !== "string") throw new Error("not an SNS message");
+  } catch {
+    return new Response("Bad request", {status: 400, headers: SES_EVENT_TEXT});
+  }
+  if (!env.SES_EVENTS_TOPIC_ARN || !await verifySnsMessage(msg, env.SES_EVENTS_TOPIC_ARN, fetcher)) {
+    console.log(JSON.stringify({event: "ses_event_rejected", type: String(msg.Type).slice(0, 40)}));
+    return new Response("Forbidden", {status: 403, headers: SES_EVENT_TEXT});
+  }
+
+  if (msg.Type === "SubscriptionConfirmation") {
+    if (!isSnsUrl(msg.SubscribeURL)) return new Response("Forbidden", {status: 403, headers: SES_EVENT_TEXT});
+    const res = await fetcher(msg.SubscribeURL).catch(() => null);
+    console.log(JSON.stringify({event: "ses_event_subscription_confirmed", ok: Boolean(res?.ok)}));
+    if (!res?.ok) return new Response("Could not confirm", {status: 502, headers: SES_EVENT_TEXT});
+    return new Response("OK", {status: 200, headers: SES_EVENT_TEXT});
+  }
+  if (msg.Type !== "Notification") {
+    console.log(JSON.stringify({event: "ses_event_ignored", type: msg.Type.slice(0, 40)}));
+    return new Response("OK", {status: 200, headers: SES_EVENT_TEXT});
+  }
+
+  let event: Record<string, any>;
+  try {
+    event = JSON.parse(msg.Message);
+    if (!event || typeof event !== "object") throw new Error("not an object");
+  } catch {
+    console.log(JSON.stringify({event: "ses_event_unreadable"}));
+    return new Response("OK", {status: 200, headers: SES_EVENT_TEXT}); // a retry would not help
+  }
+  // Event publishing uses eventType; identity notifications use notificationType.
+  const type = String(event.eventType ?? event.notificationType ?? "");
+  let metric: "bounced" | "complained" | null = null;
+  let list: unknown[] = [];
+  if (type === "Bounce") {
+    const bounceType = String(event.bounce?.bounceType ?? "");
+    const recipients = Array.isArray(event.bounce?.bouncedRecipients) ? event.bounce.bouncedRecipients : [];
+    if (bounceType !== "Permanent") {
+      // A soft bounce (full mailbox, server busy): logged only.
+      console.log(JSON.stringify({event: "ses_event", type, bounceType: bounceType.slice(0, 40), recipients: recipients.length}));
+      return new Response("OK", {status: 200, headers: SES_EVENT_TEXT});
+    }
+    metric = "bounced";
+    list = recipients;
+  } else if (type === "Complaint") {
+    metric = "complained";
+    list = Array.isArray(event.complaint?.complainedRecipients) ? event.complaint.complainedRecipients : [];
+  } else {
+    console.log(JSON.stringify({event: "ses_event_ignored", type: type.slice(0, 40)}));
+    return new Response("OK", {status: 200, headers: SES_EVENT_TEXT});
+  }
+
+  const addresses = [...new Set(list.map(r => eventAddress((r as {emailAddress?: unknown})?.emailAddress)).filter((a): a is string => Boolean(a)))].slice(0, 50);
+  const at = new Date().toISOString();
+  try {
+    for (const address of addresses) {
+      const key = budgetKey(address);
+      // The same mailbox under other spellings (plus-tags, Gmail dots) goes too.
+      const spellings = (await alertsDb.prepare(
+        "SELECT DISTINCT email FROM alert_subscriptions WHERE budget_key = ? OR email = ?"
+      ).bind(key, address).all<{email: string}>()).results.map(r => r.email);
+      const emails = [...new Set([address, ...spellings])];
+      await batchWithStats(alertsDb,
+        () => [
+          ...emails.flatMap(e => deleteStatements(alertsDb, e)),
+          alertsDb.prepare("INSERT INTO alert_blocked (key, reason, at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING").bind(key, metric, at),
+        ],
+        () => [statStatement(alertsDb, metric!, 1)],
+      );
+    }
+  } catch {
+    // SNS retries a failed delivery.
+    console.log(JSON.stringify({event: "ses_event_write_failed", type, recipients: addresses.length}));
+    return new Response("Try again", {status: 500, headers: SES_EVENT_TEXT});
+  }
+  console.log(JSON.stringify({event: "ses_event", type, recipients: addresses.length}));
+  return new Response("OK", {status: 200, headers: SES_EVENT_TEXT});
+}
+
 export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv, deps: AlertDeps = {}): Promise<Response> {
   if (request.method === "OPTIONS") {
     return new Response(null, {status: 204, headers: alertCorsHeaders(request)});
@@ -978,6 +1190,13 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
 
   const path = url.pathname;
   const send = deps.send ?? sendSesEmail;
+
+  // POST /api/explorer/alerts/ses-events   Amazon SNS delivery of SES events.
+  // The configuration set publishes hard bounces and complaints. Every message
+  // must carry a valid SNS signature from the configured topic.
+  if (path === "/api/explorer/alerts/ses-events" && request.method === "POST") {
+    return handleSesEvents(request, env, alertsDb, deps);
+  }
 
   // POST /api/explorer/alerts/subscribe
   if (path === "/api/explorer/alerts/subscribe" && request.method === "POST") {
@@ -994,10 +1213,34 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
 
     const ip = request.headers.get("CF-Connecting-IP");
     if (env.ALERT_SUBSCRIBE_LIMITER) {
-      // The address is the limiter key only; it is never stored.
+      // Approximate (per colo); the exact count follows. The address is the key only; it is never stored.
       const within = await env.ALERT_SUBSCRIBE_LIMITER.limit({key: `alert-subscribe:${ip || "unknown"}`}).catch(() => ({success: true}));
-      if (!within.success) {
-        return jsonResp({error: "Too many alert requests from this connection. Wait a minute, then try again."}, request, 429);
+      if (!within.success) return jsonResp({error: IP_MINUTE_MESSAGE}, request, 429);
+    }
+    const unavailable = () => jsonResp({error: "Could not send confirmation email right now. Please try again in a minute."}, request, 503);
+
+    // Exact per-IP limits. Cloudflare always sets CF-Connecting-IP; only
+    // local tests arrive without one. The IP itself is never stored: the
+    // minute count keys on a hash, and the daily send budget on a hash salted
+    // with a secret that changes every Eastern day.
+    const ipKey = ip ? await ipDayKey(secret, ip) : null;
+    if (ip && ipKey) {
+      const within = env.RATE_COUNTER
+        ? await exactCount(env.RATE_COUNTER, await sha256Hex(`alerts-subscribe:${ip}`), SUBSCRIBES_PER_IP_PER_MINUTE)
+        : null;
+      if (within === false) return jsonResp({error: IP_MINUTE_MESSAGE}, request, 429);
+      if (within === null) {
+        // No exact counter: fall back to this IP's confirmation sends in the
+        // last minute. A failed read refuses (fails closed).
+        try {
+          const recent = (await alertsDb.prepare("SELECT COUNT(*) AS n FROM alert_ip_sends WHERE ip_key = ? AND sent_at > ?")
+            .bind(ipKey, new Date(Date.now() - 60_000).toISOString()).all<{n: number}>()).results[0];
+          if (!recent) throw new Error("ip count read returned nothing");
+          if (Number(recent.n) >= SUBSCRIBES_PER_IP_PER_MINUTE) return jsonResp({error: IP_MINUTE_MESSAGE}, request, 429);
+        } catch {
+          console.log(JSON.stringify({event: "alert_subscribe_ip_count_failed"}));
+          return unavailable();
+        }
       }
     }
 
@@ -1036,97 +1279,171 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
 
     const filtersJson = JSON.stringify(filters);
     const filterHash = await sha256Hex(filtersJson);
+    const key = budgetKey(email);
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
+    const dayAgo = new Date(now - DAY_MS).toISOString();
+    const pendingCutoff = new Date(now - PENDING_TTL_MS).toISOString();
 
-    // One body for new, pending, already-active, over-cap and out-of-budget
-    // requests, so the answer never says whether an address has alerts.
+    // One body for new, pending, already-active, blocked, over-cap and
+    // out-of-budget requests, so the answer never says whether an address has
+    // alerts. Only limits that depend on no address (the global cap and the
+    // per-IP budget) get their own answer.
     const uniform = () => jsonResp({
       ok: true,
       status: "pending",
       summary,
       message: `Check ${email} for a confirmation link. If nothing arrives, an alert with these filters may already be active, or this address has reached its daily limit.`,
     }, request);
-    const unavailable = () => jsonResp({error: "Could not send confirmation email right now. Please try again in a minute."}, request, 503);
+    const globalCap = () => jsonResp({error: GLOBAL_CAP_MESSAGE}, request, 429);
+    const ipCap = () => jsonResp({error: IP_DAY_CAP_MESSAGE}, request, 429);
+    // Rows written before budget keys existed match on the plain address.
+    const keyParams = [key, email, key, email];
+
+    // Reads every count the decision needs. A failed read throws and nothing is sent (fails closed).
+    const readBudget = async () => {
+      const row = (await alertsDb.prepare(
+        `SELECT (SELECT COUNT(*) FROM alert_confirm_sends WHERE sent_at > ?) AS total,
+                (SELECT COUNT(*) FROM alert_ip_sends WHERE ip_key = ?) AS by_ip,
+                (SELECT COUNT(*) FROM alert_confirm_sends WHERE ${KEY_MATCH} AND sent_at > ?) AS by_key,
+                (SELECT COUNT(*) FROM alert_confirm_sends WHERE ${KEY_MATCH} AND filter_hash = ? AND sent_at > ?) AS by_filter,
+                EXISTS (SELECT 1 FROM alert_subscriptions WHERE ${KEY_MATCH} AND status = 'active') AS confirmed,
+                EXISTS (SELECT 1 FROM alert_blocked WHERE key IN (?, ?)) AS blocked`
+      ).bind(dayAgo, ipKey ?? "", ...keyParams, dayAgo, ...keyParams, filterHash, dayAgo, ...keyParams, key, email)
+        .all<{total: number; by_ip: number; by_key: number; by_filter: number; confirmed: number; blocked: number}>()).results[0];
+      if (!row) throw new Error("budget read returned nothing");
+      return row;
+    };
+    /** Limits that answer on their own: the global cap, then the IP's day. */
+    const capOf = (b: {total: number; by_ip: number; confirmed: number}): "global" | "reserve" | "ip" | null => {
+      const total = Number(b.total);
+      if (total >= CONFIRMS_GLOBAL_PER_DAY) return "global";
+      if (ipKey && Number(b.by_ip) >= CONFIRMS_PER_IP_PER_DAY) return "ip";
+      // The last part of the day's cap is kept for addresses with a confirmed alert.
+      if (total >= CONFIRMS_GLOBAL_PER_DAY - CONFIRMS_GLOBAL_RESERVED) return Number(b.confirmed) > 0 ? "reserve" : "global";
+      return null;
+    };
+    const refusedGlobal = async () => {
+      console.log(JSON.stringify({event: "alert_confirm_global_cap"}));
+      await recordStat(alertsDb, "refused_cap", 1);
+      return globalCap();
+    };
+
+    // Inside the reserved part of the cap, every answer is the cap answer,
+    // whether or not this address was served from the reserve, so the answer
+    // never shows whether an address has a confirmed alert.
+    let inReserve = false;
+    const finish = () => inReserve ? globalCap() : uniform();
 
     let id: string;
     let inserted = false;
     let previousCreatedAt: string | null = null;
+    const sendToken = crypto.randomUUID();
     try {
+      const budget = await readBudget();
+      const cap = capOf(budget);
+      if (cap === "global") return await refusedGlobal();
+      if (cap === "ip") return ipCap();
+      inReserve = cap === "reserve";
+
+      if (Number(budget.blocked) > 0) return finish();
       const existing = (await alertsDb.prepare(
         "SELECT id, status, created_at FROM alert_subscriptions WHERE email = ? AND filter_hash = ?"
       ).bind(email, filterHash).all<{id: string; status: string; created_at: string}>()).results[0];
-      if (existing?.status === "active") return uniform();
+      if (existing?.status === "active") return finish();
       // A pending alert whose confirmation went out (or is going out) in the
-      // last 24 hours: one email per filter per day, even for parallel requests.
-      const dayAgo = new Date(now - DAY_MS).toISOString();
-      if (existing?.status === "pending" && existing.created_at > dayAgo) return uniform();
-
-      // Send budget. A failed read throws and nothing is sent (fails closed).
-      const budget = (await alertsDb.prepare(
-        `SELECT COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN email = ? THEN 1 ELSE 0 END), 0) AS by_email,
-                COALESCE(SUM(CASE WHEN email = ? AND filter_hash = ? THEN 1 ELSE 0 END), 0) AS by_filter,
-                (SELECT COUNT(*) FROM alert_subscriptions WHERE email = ? AND status = 'active') AS active
-         FROM alert_confirm_sends WHERE sent_at > ?`
-      ).bind(email, email, filterHash, email, dayAgo).all<{total: number; by_email: number; by_filter: number; active: number}>()).results[0];
-      if (!budget) throw new Error("budget read returned nothing");
+      // last 24 hours: one email per filter per day.
+      if (existing?.status === "pending" && existing.created_at > dayAgo) return finish();
       // The tight limit guards addresses that have never confirmed anything
       // (possibly a stranger's). An address with a confirmed alert has shown
       // the mail is wanted, and may set up to the full cap in a day.
-      const perEmail = Number(budget.active) > 0 ? CONFIRMS_PER_CONFIRMED_EMAIL_PER_DAY : CONFIRMS_PER_EMAIL_PER_DAY;
-      if (Number(budget.by_filter) >= CONFIRMS_PER_FILTER_PER_DAY
-        || Number(budget.by_email) >= perEmail
-        || Number(budget.total) >= CONFIRMS_GLOBAL_PER_DAY) {
-        if (Number(budget.total) >= CONFIRMS_GLOBAL_PER_DAY) console.log(JSON.stringify({event: "alert_confirm_global_cap"}));
-        return uniform();
-      }
+      const perEmail = Number(budget.confirmed) > 0 ? CONFIRMS_PER_CONFIRMED_EMAIL_PER_DAY : CONFIRMS_PER_EMAIL_PER_DAY;
+      if (Number(budget.by_filter) >= CONFIRMS_PER_FILTER_PER_DAY || Number(budget.by_key) >= perEmail) return finish();
 
-      const pendingCutoff = new Date(now - PENDING_TTL_MS).toISOString();
-      const livePending = existing?.status === "pending" && existing.created_at > pendingCutoff;
-      if (existing && livePending) {
+      // Every budget is checked again inside the write itself, and the send
+      // is recorded in the same batch (one transaction), before SES is
+      // called. Parallel requests therefore can never pass a budget.
+      const budgetSql = `(SELECT COUNT(*) FROM alert_confirm_sends WHERE sent_at > ?)
+            < (CASE WHEN EXISTS (SELECT 1 FROM alert_subscriptions WHERE ${KEY_MATCH} AND status = 'active') THEN ? ELSE ? END)
+          AND (SELECT COUNT(*) FROM alert_confirm_sends WHERE ${KEY_MATCH} AND sent_at > ?)
+            < (CASE WHEN EXISTS (SELECT 1 FROM alert_subscriptions WHERE ${KEY_MATCH} AND status = 'active') THEN ? ELSE ? END)
+          AND (SELECT COUNT(*) FROM alert_confirm_sends WHERE ${KEY_MATCH} AND filter_hash = ? AND sent_at > ?) < ?
+          AND (SELECT COUNT(*) FROM alert_ip_sends WHERE ip_key = ?) < ?
+          AND NOT EXISTS (SELECT 1 FROM alert_blocked WHERE key IN (?, ?))`;
+      const budgetParams = [
+        dayAgo, ...keyParams, CONFIRMS_GLOBAL_PER_DAY, CONFIRMS_GLOBAL_PER_DAY - CONFIRMS_GLOBAL_RESERVED,
+        ...keyParams, dayAgo, ...keyParams, CONFIRMS_PER_CONFIRMED_EMAIL_PER_DAY, CONFIRMS_PER_EMAIL_PER_DAY,
+        ...keyParams, filterHash, dayAgo, CONFIRMS_PER_FILTER_PER_DAY,
+        ipKey ?? "", ipKey ? CONFIRMS_PER_IP_PER_DAY : 1,
+        key, email,
+      ];
+
+      let write: Statement;
+      if (existing && existing.status === "pending" && existing.created_at > pendingCutoff) {
         // Same alert asked for again a day or more later: keep the row and
         // restart its 7 days. Matching on the old created_at lets only one of
         // several parallel requests through.
         id = existing.id;
-        const touched = await alertsDb.prepare(
-          "UPDATE alert_subscriptions SET summary = ?, filters_json = ?, created_at = ? WHERE id = ? AND status = 'pending' AND created_at = ?"
-        ).bind(summary, filtersJson, nowIso, id, existing.created_at).all();
-        if (changesOf(touched) !== 1) return uniform();
         previousCreatedAt = existing.created_at;
+        write = alertsDb.prepare(
+          `UPDATE alert_subscriptions SET summary = ?, filters_json = ?, budget_key = ?, created_at = ?, send_token = ?
+           WHERE id = ? AND status = 'pending' AND created_at = ? AND ${budgetSql}`
+        ).bind(summary, filtersJson, key, nowIso, sendToken, id, existing.created_at, ...budgetParams);
       } else {
         if (existing) {
           // An expired pending row or one from before unsubscribes deleted rows.
           await alertsDb.prepare("DELETE FROM alert_subscriptions WHERE id = ? AND status != 'active'").bind(existing.id).all();
         }
         id = crypto.randomUUID();
-        // Cap and insert in one statement, so parallel requests cannot pass
-        // the cap, and a duplicate becomes "no row" in place of an error. The
-        // second count holds one address to its day's worth of unconfirmed
-        // alerts, which keeps parallel requests inside the per-address send budget
-        // (that budget is only written after SES accepts each message).
-        const insert = await alertsDb.prepare(
-          `INSERT INTO alert_subscriptions (id, email, filter_hash, filters_json, summary, status, created_at)
-           SELECT ?, ?, ?, ?, ?, 'pending', ?
-           WHERE (SELECT COUNT(*) FROM alert_subscriptions WHERE email = ?
-                  AND (status = 'active' OR (status = 'pending' AND created_at > ?))) < ${MAX_ALERTS_PER_EMAIL}
-             AND (SELECT COUNT(*) FROM alert_subscriptions WHERE email = ?
-                  AND status = 'pending' AND created_at > ?) < ?
-           ON CONFLICT(email, filter_hash) DO NOTHING`
-        ).bind(id, email, filterHash, filtersJson, summary, nowIso, email, pendingCutoff, email, dayAgo, perEmail).all();
-        if (changesOf(insert) !== 1) return uniform();
         inserted = true;
+        // Cap and insert in one statement: a duplicate becomes "no row" in
+        // place of an error, and the 10-alert cap counts the budget key.
+        write = alertsDb.prepare(
+          `INSERT INTO alert_subscriptions (id, email, budget_key, filter_hash, filters_json, summary, status, created_at, send_token)
+           SELECT ?, ?, ?, ?, ?, ?, 'pending', ?, ?
+           WHERE (SELECT COUNT(*) FROM alert_subscriptions WHERE ${KEY_MATCH}
+                  AND (status = 'active' OR (status = 'pending' AND created_at > ?))) < ${MAX_ALERTS_PER_EMAIL}
+             AND ${budgetSql}
+           ON CONFLICT(email, filter_hash) DO NOTHING`
+        ).bind(id, email, key, filterHash, filtersJson, summary, nowIso, sendToken, ...keyParams, pendingCutoff, ...budgetParams);
+      }
+      const won = "EXISTS (SELECT 1 FROM alert_subscriptions WHERE id = ? AND send_token = ?)";
+      const results = await runBatch(alertsDb, [
+        write,
+        alertsDb.prepare(`INSERT INTO alert_confirm_sends (email, budget_key, filter_hash, sent_at) SELECT ?, ?, ?, ? WHERE ${won}`)
+          .bind(email, key, filterHash, nowIso, id, sendToken),
+        ...(ipKey ? [alertsDb.prepare(`INSERT INTO alert_ip_sends (ip_key, sent_at) SELECT ?, ? WHERE ${won}`).bind(ipKey, nowIso, id, sendToken)] : []),
+      ]);
+      if (changesOf(results[0]) !== 1) {
+        // Lost a race to a parallel request, or a budget filled up meanwhile.
+        const again = capOf(await readBudget());
+        if (again === "global") return await refusedGlobal();
+        if (again === "ip") return ipCap();
+        if (again === "reserve") inReserve = true;
+        return finish();
       }
     } catch {
       console.log(JSON.stringify({event: "alert_subscribe_db_failed"}));
       return unavailable();
     }
 
+    /** Takes back the row and the recorded send after SES definitely refused. */
+    const undo = async () => {
+      await runBatch(alertsDb, [
+        alertsDb.prepare("DELETE FROM alert_confirm_sends WHERE email = ? AND filter_hash = ? AND sent_at = ?").bind(email, filterHash, nowIso),
+        ...(ipKey ? [alertsDb.prepare("DELETE FROM alert_ip_sends WHERE rowid = (SELECT rowid FROM alert_ip_sends WHERE ip_key = ? AND sent_at = ? LIMIT 1)").bind(ipKey, nowIso)] : []),
+        inserted
+          // No mail went out, so no row is kept for an address that never saw a link.
+          ? alertsDb.prepare("DELETE FROM alert_subscriptions WHERE id = ? AND status = 'pending' AND send_token = ?").bind(id, sendToken)
+          // Put the clock back so a retry is not mistaken for a sent email.
+          : alertsDb.prepare("UPDATE alert_subscriptions SET created_at = ? WHERE id = ? AND status = 'pending' AND send_token = ?").bind(previousCreatedAt, id, sendToken),
+      ]).catch(() => console.log(JSON.stringify({event: "alert_confirm_undo_failed"})));
+    };
+
     const confirmToken = await signToken({act: "confirm", id, exp: now + PENDING_TTL_MS}, secret);
     const confirmUrl = `${API_ORIGIN}/api/explorer/alerts/confirm?token=${encodeURIComponent(confirmToken)}`;
-    const mail = buildConfirmationEmail(summary, confirmUrl, explorerLinkForFilters(filters));
+    const mail = buildConfirmationEmail(filters, confirmUrl);
 
-    let accepted = true;
     try {
       await send(creds, {
         from: FROM_ADDRESS,
@@ -1137,35 +1454,21 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
       });
     } catch (err) {
       if (sesMaybeSent(err)) {
-        // No answer in time: the email may well arrive. Keep the row so its
-        // link works, and spend the budget as if it was sent.
-        accepted = false;
+        // No answer in time: the email may well arrive. The row and the
+        // recorded send stay, so its link works and the budget is spent.
         console.log(JSON.stringify({event: "ses_confirm_unconfirmed", ...sesLogFields(err)}));
-      } else {
-        const sandbox = sesSandbox(err);
-        console.log(JSON.stringify({event: "ses_confirm_failed", ...sesLogFields(err), sandbox}));
-        if (inserted) {
-          // No mail went out, so no row is kept for an address that never saw a link.
-          await alertsDb.prepare("DELETE FROM alert_subscriptions WHERE id = ? AND status = 'pending'").bind(id).all().catch(() => undefined);
-        } else if (previousCreatedAt) {
-          // Put the clock back so a retry is not mistaken for a sent email.
-          await alertsDb.prepare("UPDATE alert_subscriptions SET created_at = ? WHERE id = ? AND status = 'pending'").bind(previousCreatedAt, id).all().catch(() => undefined);
-        }
-        if (sandbox) return jsonResp({error: "Email alerts aren't switched on yet. Try again soon."}, request, 503);
-        return unavailable();
+        return finish();
       }
+      const sandbox = sesSandbox(err);
+      console.log(JSON.stringify({event: "ses_confirm_failed", ...sesLogFields(err), sandbox}));
+      await undo();
+      if (sandbox) return jsonResp({error: "Email alerts aren't switched on yet. Try again soon."}, request, 503);
+      return unavailable();
     }
 
-    // Spent only once SES has the message (or may have it).
-    const sentIso = new Date().toISOString();
-    await batchWithStats(alertsDb,
-      () => [alertsDb.prepare("INSERT INTO alert_confirm_sends (email, filter_hash, sent_at) VALUES (?, ?, ?)").bind(email, filterHash, sentIso)],
-      () => accepted ? [statStatement(alertsDb, "signups", 1)] : [],
-    ).catch(() => {
-      console.log(JSON.stringify({event: "alert_confirm_send_not_recorded"}));
-    });
-
-    return uniform();
+    // "signups" counts confirmation emails SES accepted.
+    await recordStat(alertsDb, "signups", 1);
+    return finish();
   }
 
   // GET /api/explorer/alerts/confirm?token=...   shows a button, changes nothing
@@ -1185,9 +1488,16 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
       "SELECT id, email, filters_json, summary, status FROM alert_subscriptions WHERE id = ?"
     ).bind(payload.id).all<AlertRow>()).results[0];
 
-    const activePage = async (sub: AlertRow) => {
-      const manageToken = await signToken({act: "manage", email: sub.email, exp: Date.now() + MANAGE_TTL_MS}, secret);
-      const manageUrl = `${API_ORIGIN}/api/explorer/alerts/manage?token=${encodeURIComponent(manageToken)}`;
+    /** fresh: this request activated the alert. Only then does the page carry
+     *  a manage link; a confirm link opened again later (it lives 7 days) must
+     *  not hand out fresh 90-day manage access. */
+    const activePage = async (sub: AlertRow, fresh: boolean) => {
+      let manageButton = "";
+      if (fresh) {
+        const manageToken = await signToken({act: "manage", email: sub.email, exp: Date.now() + MANAGE_TTL_MS}, secret);
+        const manageUrl = `${API_ORIGIN}/api/explorer/alerts/manage?token=${encodeURIComponent(manageToken)}`;
+        manageButton = `<a class="btn" href="${esc(manageUrl)}">Manage alerts</a>`;
+      }
       let filters: AlertFilters = {};
       try { filters = normalizeAlertFilters(JSON.parse(sub.filters_json), {lenient: true}).filters; } catch { /* link falls back to the plain Explorer */ }
       return htmlPage(
@@ -1195,10 +1505,12 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
         "SAM.gov alert is active",
         `<p>SAM.gov is checked nightly. An email goes to <strong>${esc(sub.email)}</strong> only when new or updated notices match:</p>
          <div class="pill">${esc(sub.summary)}</div>
-         <p>Multiple alerts on the same email are grouped into one nightly digest.</p>
+         <p>${fresh
+           ? "Multiple alerts on the same email are grouped into one nightly digest."
+           : "This alert was already confirmed. To change or remove it, use the Manage alerts link in any digest email."}</p>
          <div class="actions">
            <a class="btn btn-primary" href="${esc(explorerLinkForFilters(filters))}">View matching notices</a>
-           <a class="btn" href="${esc(manageUrl)}">Manage alerts</a>
+           ${manageButton}
          </div>`,
       );
     };
@@ -1207,7 +1519,7 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
       // Mail link scanners fetch links with GET, so a GET must never activate.
       const sub = await readSub();
       if (!sub) return invalidConfirmPage();
-      if (sub.status === "active") return activePage(sub);
+      if (sub.status === "active") return activePage(sub, false);
       if (sub.status !== "pending") return invalidConfirmPage();
       return htmlPage(
         "Confirm alert",
@@ -1230,9 +1542,10 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
     const activated = await alertsDb.prepare(
       "UPDATE alert_subscriptions SET status = 'active', confirmed_at = ?, last_sent_file_date = ?, send_failures = 0 WHERE id = ? AND status = 'pending'"
     ).bind(new Date().toISOString(), fileDate, payload.id).all();
-    if (changesOf(activated) === 1) await recordStat(alertsDb, "confirmed", 1);
+    const fresh = changesOf(activated) === 1;
+    if (fresh) await recordStat(alertsDb, "confirmed", 1);
     const sub = await readSub();
-    if (sub && (changesOf(activated) === 1 || sub.status === "active")) return activePage(sub);
+    if (sub && (fresh || sub.status === "active")) return activePage(sub, fresh);
     return invalidConfirmPage();
   }
 
@@ -1356,7 +1669,7 @@ const RUN_SKIP = {usersEmailed: 0, alertsMatched: 0, errors: 0};
 
 /** Sends the nightly digests for the current SAM.gov file date.
  *
- *  Runs from a cron tick every 15 minutes. A tick exits after two cheap reads
+ *  Runs from a cron tick every 5 minutes. A tick exits after two cheap reads
  *  when the file date is already done. Otherwise it claims a 14-minute lease,
  *  works through alerts not yet handled for this file date, and stops on a
  *  query or time budget; the next tick resumes. A file date is marked done
@@ -1777,18 +2090,39 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
          attempts = attempts + ?, lease_until = NULL, completed_at = ? WHERE file_date = ? AND lease_until = ?`
     ).bind(usersEmailed, alertsMatched, errors, attempt, complete ? finishedIso : null, fileDate, leaseUntil),
   ];
+  const nowMs = Date.now();
+  const expiredBefore = new Date(nowMs - PENDING_TTL_MS).toISOString();
+  // Counted before the delete below, in the same batch: pending alerts nobody
+  // confirmed within 7 days. They are not removals.
+  const expiredStat = (): Statement => alertsDb.prepare(
+    `INSERT INTO alert_stats (day, metric, n)
+     SELECT ?, 'expired', c FROM (SELECT COUNT(*) AS c FROM alert_subscriptions WHERE status = 'pending' AND created_at < ?) WHERE c > 0
+     ${STAT_UPSERT}`
+  ).bind(easternDay(), expiredBefore);
   if (complete) {
-    const nowMs = Date.now();
     closing.push(
       alertsDb.prepare("DELETE FROM alert_sent_notices WHERE sent_at < ?").bind(new Date(nowMs - SENT_DEDUPE_DAYS * DAY_MS).toISOString()),
       alertsDb.prepare("DELETE FROM alert_confirm_sends WHERE sent_at < ?").bind(new Date(nowMs - CONFIRM_SENDS_KEEP_MS).toISOString()),
-      alertsDb.prepare("DELETE FROM alert_subscriptions WHERE status = 'pending' AND created_at < ?").bind(new Date(nowMs - PENDING_TTL_MS).toISOString()),
+      alertsDb.prepare("DELETE FROM alert_ip_sends WHERE sent_at < ?").bind(new Date(nowMs - IP_SENDS_KEEP_MS).toISOString()),
+      alertsDb.prepare("DELETE FROM alert_subscriptions WHERE status = 'pending' AND created_at < ?").bind(expiredBefore),
       // Rows from before unsubscribing deleted the row outright.
       alertsDb.prepare("DELETE FROM alert_subscriptions WHERE status = 'unsubscribed'").bind(),
     );
   }
   try {
-    const closed = await batch(closing);
+    let closed: {results: unknown[]}[];
+    if (complete) {
+      try {
+        // The count goes first, while the expired rows still exist.
+        closed = (await batch([expiredStat(), ...closing])).slice(1);
+      } catch {
+        // A count must never stop the close-out: run it again without.
+        console.log(JSON.stringify({event: "alert_stats_write_failed"}));
+        closed = await batch(closing);
+      }
+    } else {
+      closed = await batch(closing);
+    }
     if (changesOf(closed[0]) !== 1) {
       console.log(JSON.stringify({event: "nightly_alerts_lease_lost", fileDate}));
       return {fileDate, usersEmailed, alertsMatched, errors, complete: false};

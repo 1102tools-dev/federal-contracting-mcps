@@ -29,6 +29,9 @@ export interface SesCredentials {
   accessKeyId: string;
   secretAccessKey: string;
   region?: string;
+  /** SES configuration set named on every send (ConfigurationSetName), so
+   *  bounce and complaint events reach the SNS topic it publishes to. */
+  configurationSet?: string;
 }
 
 export interface SesEmailParams {
@@ -197,6 +200,7 @@ export const sendSesEmail: SesSender = async (creds, params, options = {}) => {
       },
     },
   };
+  if (creds.configurationSet) payloadObj.ConfigurationSetName = creds.configurationSet;
   const body = JSON.stringify(payloadObj);
 
   const attempts = Math.max(1, options.attempts ?? 3);

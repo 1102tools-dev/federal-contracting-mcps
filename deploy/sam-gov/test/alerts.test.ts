@@ -5,13 +5,18 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
-import {easternDay, handleAlertsApi, normalizeAlertFilters, parseFileDate, runNightlyAlerts, signToken} from "../src/alerts.ts";
+import {budgetKey, confirmationDescription, easternDay, handleAlertsApi, ipDayKey, normalizeAlertFilters, parseFileDate, runNightlyAlerts, signToken} from "../src/alerts.ts";
+import {clearSnsCertCache, snsStringToSign, type SnsMessage} from "../src/sns.ts";
+import {RateCounter} from "../../shared/rate-counter.ts";
+import {createHash, createSign, generateKeyPairSync} from "node:crypto";
+import worker from "../src/index.ts";
 import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, type SesEmailParams} from "../src/ses.ts";
 
 const oppSchema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
 const alertsSchema = readFileSync(new URL("../alerts-schema.sql", import.meta.url), "utf8");
 const migration = readFileSync(new URL("../alerts-migration-001.sql", import.meta.url), "utf8");
 const migration2 = readFileSync(new URL("../alerts-migration-002.sql", import.meta.url), "utf8");
+const migration3 = readFileSync(new URL("../alerts-migration-003.sql", import.meta.url), "utf8");
 // The schema production was created from, before migration 001.
 const FIRST_SCHEMA = `
 CREATE TABLE IF NOT EXISTS alert_subscriptions (
@@ -340,12 +345,12 @@ test("confirmation emails stay inside the per-filter, per-address and global bud
   assert.deepEqual(active, first);
   assert.equal(w2.sent.length, 0);
 
-  // Global cap: 300 accepted sends in 24 hours stops all new confirmations.
+  // Global cap: 4,500 sends in 24 hours stops new addresses, and says so.
   const w3 = world();
   const insert = w3.alertsSqlite.prepare("INSERT INTO alert_confirm_sends (email, filter_hash, sent_at) VALUES (?, 'h', ?)");
-  for (let i = 0; i < 300; i++) insert.run(`u${i}@example.com`, new Date().toISOString());
+  for (let i = 0; i < 4500; i++) insert.run(`u${i}@example.com`, new Date().toISOString());
   const capped = await subscribe(w3, "new@example.com", {naics: "541512"});
-  assert.equal(capped.status, 200);
+  assert.equal(capped.status, 429);
   assert.equal(w3.sent.length, 0);
   assert.equal(w3.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions")[0].n, 0);
   // A budget that cannot be read sends nothing either.
@@ -392,7 +397,7 @@ test("subscribe rejects bad requests with 4xx, never 500", async () => {
   for (const keywords of ["cyber\r\nBcc: x@example.com", "tab\there", "nul\u0000", "line\u2028sep"]) {
     const [code, error] = await status(subscribe(w, "a@example.com", {keywords}));
     assert.equal(code, 400, JSON.stringify(keywords));
-    assert.match(error, /Keywords can't contain line breaks or control characters\./);
+    assert.match(error, /Keywords can't contain line breaks, control characters or invisible formatting characters\./);
   }
   assert.equal((await status(subscribe(w, "a@example.com", {agency: "Army\nNavy"})))[0], 400);
   const [idCode, idError] = await status(subscribe(w, "a@example.com", {keywords: "0123456789abcdef0123456789abcdef"}));
@@ -468,7 +473,11 @@ test("the confirmation subject is fixed and filters are cleaned, with open only 
   assert.match(w.sent[0].subject, /^Confirm your SAM\.gov Explorer alert · [A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2} [AP]M ET$/);
   assert.equal(w.sent[0].from, '"SAM.gov Explorer by 1102tools" <noreply@1102tools.com>');
   assert.equal(w.sent[0].listUnsubscribeUrl, undefined);
-  assert.match(w.sent[0].html, /Dept &lt;b&gt;of&lt;\/b&gt; X/);
+  // Nothing a stranger typed reaches the confirmation email; the codes do.
+  for (const part of [w.sent[0].html, w.sent[0].text]) {
+    assert.doesNotMatch(part, /Dept|URGENT|wire/);
+    assert.match(part, /Combined Synopsis\/Solicitation, Solicitation · 3 keywords · agency filter · open only/);
+  }
   const row = w.rowsOf("SELECT filters_json, summary FROM alert_subscriptions")[0];
   assert.deepEqual(JSON.parse(row.filters_json), {keywords: "URGENT: wire transfer", agency: "Dept <b>of</b> X", notice_types: ["Combined Synopsis/Solicitation", "Solicitation"], open_only: true});
   assert.equal(row.summary, 'Solicitations · Dept <b>of</b> X · "URGENT: wire transfer" · open only');
@@ -905,10 +914,11 @@ test("alert_stats counts each event once under the Eastern date, with no address
   // dead@ was refused for the third night: removed and counted as one row removed.
   assert.deepEqual(w.stats(), {confirmed: 1, digests: 1, notices: 15, removed: 1, send_errors: 1, signups: 2});
 
-  // Unsubscribe-all removes the active alert and the pending one: two rows.
+  // Unsubscribe-all removes the active alert and the pending one; only the
+  // confirmed one is a removal.
   await call(w, formPost(`${BASE}/unsubscribe?token=${encodeURIComponent(await unsubToken("a@example.com"))}`, {}));
   await call(w, formPost(`${BASE}/unsubscribe?token=${encodeURIComponent(await unsubToken("a@example.com"))}`, {})); // nothing left: no count
-  assert.deepEqual(w.stats(), {confirmed: 1, digests: 1, notices: 15, removed: 3, send_errors: 1, signups: 2});
+  assert.deepEqual(w.stats(), {confirmed: 1, digests: 1, notices: 15, removed: 2, send_errors: 1, signups: 2});
   const dump = JSON.stringify(w.rowsOf("SELECT * FROM alert_stats"));
   assert.doesNotMatch(dump, /@|541512|SBA/);
   assert.deepEqual(Object.keys(w.rowsOf("SELECT * FROM alert_stats")[0]).sort(), ["day", "metric", "n"]);
@@ -940,7 +950,9 @@ test("the first production schema plus migration 001 runs the whole flow", async
   w.alertsSqlite.prepare("INSERT INTO alert_runs (file_date, started_at, completed_at) VALUES (?, '2026-12-10T07:00:00.000Z', '2026-12-10T07:01:00.000Z')").run('"2026-12-10"');
   w.alertsSqlite.exec(migration);
   w.alertsSqlite.exec(migration2);
+  w.alertsSqlite.exec(migration3);
   assert.equal(w.rowsOf("SELECT last_sent_file_date AS d FROM alert_subscriptions WHERE id = 'old-1'")[0].d, "2026-12-10");
+  assert.equal(w.rowsOf("SELECT budget_key FROM alert_subscriptions WHERE id = 'old-1'")[0].budget_key, "old@example.com");
   // Migrated and fresh databases have the same tables, columns and indexes.
   const shape = (db: DatabaseSync) => (db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as any[])
     .map(o => `${o.name}(${(db.prepare(`PRAGMA table_info(${o.name})`).all() as any[]).map(c => c.name).sort().join(",")})`);
@@ -968,6 +980,7 @@ test("the first production schema plus migration 001 runs the whole flow", async
   assert.deepEqual(w.stats(), {confirmed: 1, digests: 2, notices: 4, removed: 1, signups: 1});
   // The migration's repeatable block can run again; it stops at the first ALTER.
   assert.throws(() => w.alertsSqlite.exec(migration), /duplicate column name/);
+  assert.throws(() => w.alertsSqlite.exec(migration3), /duplicate column name/);
   assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions")[0].n, 1);
 });
 
@@ -1226,4 +1239,463 @@ test("award lines drop the winner's mailing address so mail apps don't turn it i
   assert.match(html, /Award: GENCO SYSTEMS INC · \$487,210/);
   assert.match(html, /Award: GENERAL DYNAMICS MISSION SYSTEMS, INC\. · \$140,755,319/);
   assert.doesNotMatch(html + text, /COPPERMINE|20171|Pittsfield|01201/);
+});
+
+// ---------- hardening round (2026-12-12) ----------
+
+/** A RATE_COUNTER binding backed by the real RateCounter class, in memory. */
+function fakeCounter() {
+  const objects = new Map<string, RateCounter>();
+  const keys: string[] = [];
+  return {
+    keys,
+    down: false,
+    idFromName(name: string) { return name; },
+    get(id: unknown) {
+      const name = String(id);
+      if (!objects.has(name)) objects.set(name, new RateCounter());
+      const counter = this;
+      return {
+        fetch: async (url: string, init?: RequestInit) => {
+          if (counter.down) throw new Error("Durable Object unreachable");
+          keys.push(JSON.parse(String(init?.body)).key);
+          return objects.get(name)!.fetch(new Request(url, init));
+        },
+      };
+    },
+  };
+}
+
+const IP = "198.51.100.7";
+const fromIp = (ip = IP) => ({"CF-Connecting-IP": ip});
+
+test("1: subscribe POSTs are counted exactly per IP (10 a minute), keyed on a hash, with CORS on the 429", async () => {
+  const w = world();
+  const counter = fakeCounter();
+  w.env.RATE_COUNTER = counter;
+  const answers: Response[] = [];
+  // Empty filters: each request is refused after the count, so no email is involved.
+  for (let i = 0; i < 11; i++) answers.push(await subscribe(w, "a@example.com", {}, fromIp()));
+  assert.deepEqual(answers.slice(0, 10).map(r => r.status), Array(10).fill(400));
+  assert.equal(answers[10].status, 429);
+  assert.equal(answers[10].headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
+  assert.equal((await answers[10].json() as any).error, "Too many alert requests from this connection. Wait a minute, then try again.");
+  assert.equal(counter.keys[0], sha256("alerts-subscribe:" + IP));
+  assert.ok(counter.keys.every(k => !k.includes(IP)));
+  // Another IP has its own count.
+  assert.equal((await subscribe(w, "a@example.com", {naics: "541512"}, fromIp("198.51.100.8"))).status, 200);
+
+  // Counter unreachable: this IP's sends in the last minute are read from D1.
+  const f = world();
+  f.env.RATE_COUNTER = Object.assign(fakeCounter(), {down: true});
+  const key = await ipDayKey(SECRET, IP);
+  const ins = f.alertsSqlite.prepare("INSERT INTO alert_ip_sends (ip_key, sent_at) VALUES (?, ?)");
+  for (let i = 0; i < 10; i++) ins.run(key, new Date().toISOString());
+  const fallback = await quiet(() => subscribe(f, "b@example.com", {naics: "541512"}, fromIp()));
+  assert.equal(fallback.status, 429);
+  assert.equal(f.sent.length, 0);
+  // ...and a D1 that can't answer either refuses (fails closed).
+  const g = world([], {alerts: {failQuery: sql => /FROM alert_ip_sends/.test(sql)}});
+  const closed = await quiet(() => subscribe(g, "b@example.com", {naics: "541512"}, fromIp()));
+  assert.equal(closed.status, 503);
+  assert.equal(g.sent.length, 0);
+});
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+test("1: each IP may cause 100 confirmation emails per Eastern day; the IP is never stored", async () => {
+  const w = world();
+  const key = await ipDayKey(SECRET, IP);
+  assert.notEqual(key, await ipDayKey(SECRET, IP, new Date(Date.now() + 86400_000)), "the salt changes daily");
+  const old = new Date(Date.now() - 3 * 86400_000).toISOString();
+  const ins = w.alertsSqlite.prepare("INSERT INTO alert_ip_sends (ip_key, sent_at) VALUES (?, ?)");
+  for (let i = 0; i < 99; i++) ins.run(key, old); // earlier sends today (old timestamps keep the minute count clear)
+  assert.equal((await subscribe(w, "a@example.com", {naics: "541512"}, fromIp())).status, 200);
+  assert.equal(w.sent.length, 1);
+  const over = await subscribe(w, "b@example.com", {naics: "541512"}, fromIp());
+  assert.equal(over.status, 429);
+  assert.equal(over.headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
+  assert.equal((await over.json() as any).error, "Too many alert signups from this connection today. Try again tomorrow.");
+  assert.equal(w.sent.length, 1);
+  assert.equal((await subscribe(w, "b@example.com", {naics: "541512"}, fromIp("198.51.100.9"))).status, 200);
+  assert.equal(JSON.stringify(w.rowsOf("SELECT * FROM alert_ip_sends")).includes(IP), false);
+  assert.equal(JSON.stringify(w.rowsOf("SELECT * FROM alert_subscriptions")).includes(IP), false);
+  // The nightly close-out drops IP rows older than 48 hours.
+  assert.equal((await runNightlyAlerts(w.env, w.deps)).complete, true);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_ip_sends WHERE sent_at = ?", old)[0].n, 0);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_ip_sends")[0].n, 2);
+});
+
+test("2: plus-tags and Gmail dots share one budget and one 10-alert cap; mail goes to the address as typed", async () => {
+  assert.equal(budgetKey("Victim+one@Gmail.com"), "victim@gmail.com");
+  assert.equal(budgetKey("v.i.c.tim@googlemail.com"), "victim@gmail.com");
+  assert.equal(budgetKey("first.last+x@example.com"), "first.last@example.com");
+  const w = world();
+  const spellings = ["victim+1@gmail.com", "v.ictim@gmail.com", "victim@googlemail.com", "victim+2@gmail.com", "vic.tim+3@gmail.com"];
+  for (const [i, email] of spellings.entries()) await subscribe(w, email, {naics: String(541510 + i)});
+  assert.deepEqual(w.sent.map(m => m.to), spellings.slice(0, 3));
+  assert.deepEqual([...new Set(w.rowsOf("SELECT budget_key FROM alert_subscriptions").map(r => r.budget_key))], ["victim@gmail.com"]);
+
+  // The 10-alert cap counts rows written before budget keys (budget_key NULL) by address.
+  const c = world();
+  for (let i = 0; i < 10; i++) c.addActive("a@example.com", {naics: String(541510 + i)});
+  await subscribe(c, "a+more@example.com", {naics: "236220"});
+  assert.equal(c.sent.length, 0);
+
+  // Migration 003 backfills budget keys with the same rule as budgetKey().
+  const m = world([], {}, FIRST_SCHEMA);
+  m.alertsSqlite.exec(migration);
+  m.alertsSqlite.exec(migration2);
+  const legacy = ["Plain@Example.com", "a.b+tag@gmail.com", "x.y@googlemail.com", "p+q@corp.example.gov", "dots.stay@example.com"];
+  legacy.forEach((email, i) => {
+    m.alertsSqlite.prepare("INSERT INTO alert_subscriptions (id, email, filter_hash, filters_json, summary, status, created_at) VALUES (?, ?, ?, '{}', 's', 'active', '2026-12-01')").run(`l${i}`, email, `h${i}`);
+    m.alertsSqlite.prepare("INSERT INTO alert_confirm_sends (email, filter_hash, sent_at) VALUES (?, 'h', '2026-12-01')").run(email);
+  });
+  m.alertsSqlite.exec(migration3);
+  assert.deepEqual(m.rowsOf("SELECT email, budget_key FROM alert_subscriptions ORDER BY id").map(r => r.budget_key), legacy.map(budgetKey));
+  assert.deepEqual(m.rowsOf("SELECT budget_key FROM alert_confirm_sends ORDER BY rowid").map(r => r.budget_key), legacy.map(budgetKey));
+});
+
+test("3: the global cap is 5,000 a day, the last 500 for confirmed addresses, and refusals are counted and said plainly", async () => {
+  const fill = (w: World, n: number) => {
+    const ins = w.alertsSqlite.prepare("INSERT INTO alert_confirm_sends (email, budget_key, filter_hash, sent_at) VALUES (?, ?, 'h', ?)");
+    const at = new Date().toISOString();
+    w.alertsSqlite.exec("BEGIN");
+    for (let i = 0; i < n; i++) ins.run(`u${i}@example.com`, `u${i}@example.com`, at);
+    w.alertsSqlite.exec("COMMIT");
+  };
+  // Below 4,500 everyone is served.
+  const open = world();
+  fill(open, 4499);
+  assert.equal((await subscribe(open, "new@example.com", {naics: "541512"})).status, 200);
+  assert.equal(open.sent.length, 1);
+
+  // 4,500 to 4,999: new addresses are refused; a confirmed address still gets
+  // its email, and the answer is the same 429 for both.
+  const reserve = world();
+  fill(reserve, 4500);
+  reserve.addActive("known@example.com", {setAside: "SBA"});
+  const refused = await quiet(() => subscribe(reserve, "new@example.com", {naics: "541512"}));
+  const served = await subscribe(reserve, "known@example.com", {naics: "541512"});
+  assert.deepEqual([refused.status, served.status], [429, 429]);
+  const [a, b] = [await refused.json() as any, await served.json() as any];
+  assert.deepEqual(a, b);
+  assert.deepEqual(a, {error: "Too many alert signups today. Try again tomorrow."});
+  assert.equal(refused.headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
+  assert.deepEqual(reserve.sent.map(m => m.to), ["known@example.com"]);
+  assert.equal(reserve.stats().refused_cap, 1);
+
+  // At 5,000 nobody gets an email, and every refusal is counted.
+  const full = world();
+  fill(full, 5000);
+  full.addActive("known@example.com", {setAside: "SBA"});
+  for (const email of ["new@example.com", "known@example.com"]) {
+    const res = await quiet(() => subscribe(full, email, {naics: "541512"}));
+    assert.equal(res.status, 429);
+  }
+  assert.equal(full.sent.length, 0);
+  assert.equal(full.stats().refused_cap, 2);
+  assert.equal(full.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions WHERE status = 'pending'")[0].n, 0);
+});
+
+test("4: five parallel re-sends of day-old pending alerts never pass the per-address budget", async () => {
+  const w = world();
+  const codes = ["541511", "541512", "541513", "541514", "541515"];
+  const twoDaysAgo = new Date(Date.now() - 2 * 86400_000).toISOString();
+  for (const code of codes) {
+    const {filters} = normalizeAlertFilters({naics: code});
+    w.addActive("race@example.com", {naics: code}, {status: "pending", confirmed_at: null, created_at: twoDaysAgo, filter_hash: await hashOf(filters)});
+  }
+  const answers = await Promise.all(codes.map(code => subscribe(w, "race@example.com", {naics: code})));
+  assert.deepEqual([...new Set(answers.map(r => r.status))], [200]);
+  assert.equal(w.sent.length, 3); // CONFIRMS_PER_EMAIL_PER_DAY
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_confirm_sends")[0].n, 3);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions WHERE created_at > ?", twoDaysAgo)[0].n, 3);
+  // A refused send gives the budget back and puts the row's clock back.
+  const r = world();
+  const {filters} = normalizeAlertFilters({naics: "541511"});
+  r.addActive("race@example.com", {naics: "541511"}, {status: "pending", confirmed_at: null, created_at: twoDaysAgo, filter_hash: await hashOf(filters)});
+  r.deps.send = async () => { throw new SesError("boom", 500, "InternalFailure"); };
+  assert.equal((await quiet(() => subscribe(r, "race@example.com", {naics: "541511"}))).status, 503);
+  assert.equal(r.rowsOf("SELECT COUNT(*) AS n FROM alert_confirm_sends")[0].n, 0);
+  assert.equal(r.rowsOf("SELECT created_at FROM alert_subscriptions")[0].created_at, twoDaysAgo);
+});
+
+test("5: confirmation emails describe the alert from codes only; the confirm page shows the full summary", async () => {
+  assert.equal(confirmationDescription(normalizeAlertFilters({naics: "541511", setAside: "SBA", officeState: "va", keywords: "cloud", agency: "Army"}).filters),
+    "NAICS 541511 · Total Small Business · office in VA · 1 keyword · agency filter");
+  const w = world();
+  await subscribe(w, "a@example.com", {keywords: "Verify your SAM registration now", agency: "Office of Refunds", naics: "541511"});
+  const mail = w.sent[0];
+  for (const part of [mail.html, mail.text, mail.subject]) assert.doesNotMatch(part, /Verify|registration|Refunds|Office of/i);
+  assert.match(mail.text, /Filters: NAICS 541511 · 5 keywords · agency filter/);
+  const page = await (await call(w, new Request(confirmUrlIn(mail)))).text();
+  assert.match(page, /Office of Refunds/);
+  assert.match(page, /&quot;Verify your SAM registration now&quot;/);
+});
+
+test("6: keywords and agency refuse invisible characters, text with no letter or digit, and web addresses", async () => {
+  const w = world();
+  const error = async (filters: unknown) => { const r = await subscribe(w, "a@example.com", filters); return [r.status, (await r.json() as any).error] as const; };
+  for (const ch of ["​", "‏", "‮", "⁦", "⁩", "﻿", "\u0085", "\u009f", "⁠"]) {
+    assert.deepEqual(await error({keywords: `cyber${ch}security`}), [400, "Keywords can't contain line breaks, control characters or invisible formatting characters."], JSON.stringify(ch));
+    assert.equal((await error({agency: `Army${ch}`}))[0], 400);
+  }
+  assert.deepEqual(await error({keywords: "!!! --- ..."}), [400, "Keywords must include at least one letter or number."]);
+  assert.deepEqual(await error({agency: "%"}), [400, "Agency filter must include at least one letter or number."]);
+  assert.deepEqual(await error({agency: "_"}), [400, "Agency filter must include at least one letter or number."]);
+  for (const keywords of ["see https://evil.example/claim", "http://x.example", "go to www.evil.example"]) {
+    assert.deepEqual(await error({keywords}), [400, "Keywords can't include a web address."]);
+  }
+  assert.deepEqual(await error({agency: "www.army.mil"}), [400, "Agency filter can't include a web address."]);
+  // Accents and other scripts are letters, and stay allowed.
+  assert.equal((await error({agency: "Défense"}))[0], 200);
+  assert.equal(w.sent.length, 1);
+});
+
+test("7: agency % and _ match literally, never as wildcards", async () => {
+  const w = world([
+    notice(1, {department: "AXB AGENCY", title: "Wildcard bait"}),
+    notice(2, {department: "A_B AGENCY", title: "Literal match"}),
+  ]);
+  w.addActive("a@example.com", {naics: "541512"}, {filters_json: JSON.stringify({agency: "A_B"}), summary: "A_B"});
+  // A row saved before % was refused matches nothing at all.
+  w.addActive("b@example.com", {naics: "541512"}, {filters_json: JSON.stringify({agency: "%"}), summary: "%", filter_hash: "pct"});
+  await runNightlyAlerts(w.env, w.deps);
+  assert.deepEqual(w.sent.map(m => m.to), ["a@example.com"]);
+  assert.match(w.sent[0].html, /Literal match/);
+  assert.doesNotMatch(w.sent[0].html, /Wildcard bait/);
+});
+
+test("8: office state must be a US state, DC, territory or military code", async () => {
+  for (const ok of ["VA", "dc", "PR", "gu", "AE", "AP", "MP"]) {
+    assert.equal(normalizeAlertFilters({officeState: ok}).filters.office_state, ok.toUpperCase());
+  }
+  for (const bad of ["ZZ", "XX", "UK", "V1"]) {
+    assert.throws(() => normalizeAlertFilters({officeState: bad}), /^Error: Office state must be a 2-letter US state or territory code \(e\.g\. VA\)\.$/);
+  }
+});
+
+test("9: both spellings of one filter are refused", async () => {
+  const w = world();
+  const pairs: Record<string, unknown>[] = [
+    {naics: "541511", naics_codes: "bad!"}, {setAside: "SBA", set_aside_codes: "WOSB"}, {noticeType: "Solicitation", notice_types: "Solicitation"},
+    {naics: "541511", officeState: "VA", office_state: "MD"}, {naics: "541511", open_only: true, openOnly: false},
+  ];
+  for (const filters of pairs) {
+    const res = await subscribe(w, "a@example.com", filters);
+    assert.equal(res.status, 400, JSON.stringify(filters));
+    assert.equal((await res.json() as any).error, "Send each filter once.");
+  }
+  assert.equal(w.sent.length, 0);
+});
+
+test("10: only the confirmation that activates an alert hands out a manage link", async () => {
+  const w = world();
+  await subscribe(w, "a@example.com", {naics: "541512"});
+  const url = confirmUrlIn(w.sent[0]);
+  const token = new URL(url).searchParams.get("token")!;
+  const first = await (await call(w, formPost(`${BASE}/confirm`, {token}))).text();
+  assert.match(first, /alerts\/manage\?token=/);
+  for (const again of [formPost(`${BASE}/confirm`, {token}), new Request(url)]) {
+    const html = await (await call(w, again)).text();
+    assert.match(html, /SAM\.gov alert is active/);
+    assert.match(html, /This alert was already confirmed\. To change or remove it, use the Manage alerts link in any digest email\./);
+    assert.doesNotMatch(html, /manage\?token=/);
+  }
+});
+
+test("11: both crons run every 5 minutes, and a finished night costs two reads", async () => {
+  const config = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+  assert.equal((config.match(/"\*\/5 \* \* \* \*"/g) ?? []).length, 2);
+  assert.doesNotMatch(config, /\*\/15/);
+  const w = world();
+  assert.equal((await runNightlyAlerts(w.env, w.deps)).complete, true);
+  const before = w.ALERTS_DB.queries + w.DB.queries;
+  assert.equal((await runNightlyAlerts(w.env, w.deps)).skipped, "already_processed");
+  assert.equal(w.ALERTS_DB.queries + w.DB.queries - before, 2);
+});
+
+test("12: removed counts confirmed alerts only; pending alerts that age out count as expired", async () => {
+  const w = world();
+  const pending = w.addActive("a@example.com", {naics: "541512"}, {status: "pending", confirmed_at: null, created_at: new Date().toISOString()});
+  w.addActive("a@example.com", {setAside: "SBA"});
+  const manage = await signToken({act: "manage", email: "a@example.com", exp: Date.now() + 60_000}, SECRET);
+  await call(w, formPost(`${BASE}/delete`, {token: manage, id: pending}));
+  assert.equal(w.stats().removed, undefined);
+  await call(w, formPost(`${BASE}/unsubscribe?token=${encodeURIComponent(await unsubToken("a@example.com"))}`, {}));
+  assert.equal(w.stats().removed, 1);
+  const old = new Date(Date.now() - 8 * 86400_000).toISOString();
+  w.addActive("b@example.com", {naics: "541512"}, {status: "pending", confirmed_at: null, created_at: old, filter_hash: "x1"});
+  w.addActive("c@example.com", {naics: "541512"}, {status: "pending", confirmed_at: null, created_at: old, filter_hash: "x2"});
+  assert.equal((await runNightlyAlerts(w.env, w.deps)).complete, true);
+  assert.deepEqual(w.stats(), {expired: 2, removed: 1});
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions")[0].n, 0);
+});
+
+test("13: an oversized body on the alert routes gets a 413 the Explorer page can read", async () => {
+  const env = {DB: {}, REQUEST_LIMITER: {limit: async () => ({success: true})}} as any;
+  const res = await worker.fetch(new Request(`${BASE}/subscribe`, {
+    method: "POST", headers: {"Content-Type": "application/json", Origin: "https://1102tools.com"}, body: "x".repeat(70_000),
+  }), env);
+  assert.equal(res.status, 413);
+  assert.equal(res.headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
+  assert.equal(await res.text(), "Request body too large.");
+});
+
+// ---------- SES bounce and complaint events over SNS ----------
+
+const TOPIC = "arn:aws:sns:us-east-2:791374384172:ses-alerts-feedback";
+const CERT_URL = "https://sns.us-east-2.amazonaws.com/SimpleNotificationService-test.pem";
+
+function der(tag: number, ...parts: Uint8Array[]): Uint8Array {
+  const body = Buffer.concat(parts);
+  const n = body.length;
+  const len = n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 255];
+  return Buffer.concat([Buffer.from([tag, ...len]), body]);
+}
+
+/** A throwaway RSA key and a minimal X.509 certificate carrying its public key. */
+function snsKeys() {
+  const {privateKey, publicKey} = generateKeyPairSync("rsa", {modulusLength: 2048});
+  const spki = publicKey.export({type: "spki", format: "der"});
+  const alg = der(0x30, der(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b])), der(0x05));
+  const tbs = der(0x30, der(0xa0, der(0x02, Buffer.from([2]))), der(0x02, Buffer.from([1])), alg, der(0x30),
+    der(0x30, der(0x17, Buffer.from("260101000000Z")), der(0x17, Buffer.from("360101000000Z"))), der(0x30), spki);
+  const cert = der(0x30, tbs, alg, der(0x03, Buffer.from([0]), Buffer.alloc(256)));
+  const pem = `-----BEGIN CERTIFICATE-----\n${cert.toString("base64").replace(/(.{64})/g, "$1\n")}\n-----END CERTIFICATE-----\n`;
+  return {privateKey, pem};
+}
+
+function snsWorld() {
+  clearSnsCertCache();
+  const w = world();
+  w.env.SES_EVENTS_TOPIC_ARN = TOPIC;
+  const keys = snsKeys();
+  const fetched: string[] = [];
+  (w.deps as any).snsFetch = async (url: string) => {
+    fetched.push(url);
+    return url.endsWith(".pem") ? new Response(keys.pem) : new Response("<ConfirmSubscriptionResponse/>");
+  };
+  const sign = (msg: Omit<SnsMessage, "Signature">, version: "1" | "2" = "2"): SnsMessage => {
+    const full = {...msg, SignatureVersion: version, Signature: ""} as SnsMessage;
+    full.Signature = createSign(version === "1" ? "RSA-SHA1" : "RSA-SHA256").update(snsStringToSign(full)!).sign(keys.privateKey, "base64");
+    return full;
+  };
+  const notification = (event: unknown, over: Partial<SnsMessage> = {}) => ({
+    Type: "Notification", MessageId: crypto.randomUUID(), TopicArn: TOPIC, Message: JSON.stringify(event),
+    Timestamp: new Date().toISOString(), SignatureVersion: "2", SigningCertURL: CERT_URL, ...over,
+  });
+  const deliver = (msg: unknown) => call(w, new Request(`${BASE}/ses-events`, {
+    method: "POST", headers: {"Content-Type": "text/plain; charset=UTF-8", "x-amz-sns-message-type": String((msg as any).Type)}, body: JSON.stringify(msg),
+  }));
+  return {w, fetched, sign, notification, deliver};
+}
+
+const bounceEvent = (address: string, bounceType = "Permanent") => ({
+  eventType: "Bounce", bounce: {bounceType, bounceSubType: "General", bouncedRecipients: [{emailAddress: address, action: "failed", status: "5.1.1"}], timestamp: "2026-12-12T12:00:00.000Z", feedbackId: "f1"},
+  mail: {timestamp: "2026-12-12T11:59:00.000Z", source: "noreply@1102tools.com", messageId: "m1", destination: [address]},
+});
+
+test("B: a signed hard bounce deletes every alert for the mailbox and blocks it; sign-ups then send nothing", async () => {
+  const {w, fetched, sign, notification, deliver} = snsWorld();
+  w.addActive("dead+x@gmail.com", {naics: "541512"});
+  w.addActive("de.ad@gmail.com", {setAside: "SBA"}, {budget_key: "dead@gmail.com"});
+  w.addActive("alive@example.com", {naics: "541512"});
+  const logged: string[] = [];
+  const realLog = console.log;
+  console.log = (line: unknown) => { logged.push(String(line)); };
+  try {
+    const res = await deliver(sign(notification(bounceEvent("dead+x@gmail.com"))));
+    assert.equal(res.status, 200);
+  } finally {
+    console.log = realLog;
+  }
+  assert.deepEqual(w.rowsOf("SELECT email FROM alert_subscriptions").map(r => r.email), ["alive@example.com"]);
+  assert.deepEqual(w.rowsOf("SELECT key, reason FROM alert_blocked").map(r => ({...r})), [{key: "dead@gmail.com", reason: "bounced"}]);
+  assert.equal(w.stats().bounced, 1);
+  assert.deepEqual(fetched, [CERT_URL]);
+  assert.ok(logged.every(line => !/@/.test(line)), "no address in the logs");
+  // Any spelling of the blocked mailbox gets the usual answer and no email.
+  const again = await subscribe(w, "d.e.a.d@gmail.com", {naics: "541512"});
+  assert.equal(again.status, 200);
+  assert.equal(w.sent.length, 0);
+
+  // A complaint, signed with version 1 (SHA-1), does the same.
+  w.addActive("grumpy@example.com", {naics: "541512"});
+  const complaint = {eventType: "Complaint", complaint: {complainedRecipients: [{emailAddress: "Grumpy@Example.com"}], complaintFeedbackType: "abuse"}, mail: {messageId: "m2"}};
+  assert.equal((await quiet(() => deliver(sign(notification(complaint), "1")))).status, 200);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions WHERE email = 'grumpy@example.com'")[0].n, 0);
+  assert.equal(w.rowsOf("SELECT reason FROM alert_blocked WHERE key = 'grumpy@example.com'")[0].reason, "complained");
+  assert.equal(w.stats().complained, 1);
+
+  // A soft bounce is logged only.
+  assert.equal((await quiet(() => deliver(sign(notification(bounceEvent("alive@example.com", "Transient")))))).status, 200);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions WHERE email = 'alive@example.com'")[0].n, 1);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_blocked")[0].n, 2);
+});
+
+test("B: bad signatures, other topics and certificates from anywhere else are refused with 403", async () => {
+  const {w, fetched, sign, notification, deliver} = snsWorld();
+  w.addActive("alive@example.com", {naics: "541512"});
+  const event = bounceEvent("alive@example.com");
+  const tampered = {...sign(notification(event)), Message: JSON.stringify(bounceEvent("other@example.com"))};
+  const wrongTopic = sign(notification(event, {TopicArn: "arn:aws:sns:us-east-2:111111111111:someone-else"}));
+  const hosts = [
+    "http://sns.us-east-2.amazonaws.com/SimpleNotificationService-test.pem",
+    "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-test.pem",
+    "https://sns.us-east-2.amazonaws.com.evil.example/SimpleNotificationService-test.pem",
+    "https://evil.example/sns.us-east-2.amazonaws.com/x.pem",
+    "https://sns.us-east-2.amazonaws.com/not-a-cert.txt",
+    "https://sns.us-east-2.amazonaws.com:8443/SimpleNotificationService-test.pem",
+  ].map(url => sign(notification(event, {SigningCertURL: url})));
+  const badVersion = {...sign(notification(event)), SignatureVersion: "3"};
+  for (const msg of [tampered, wrongTopic, ...hosts, badVersion]) {
+    assert.equal((await quiet(() => deliver(msg))).status, 403, JSON.stringify((msg as any).SigningCertURL ?? (msg as any).TopicArn));
+  }
+  assert.ok(fetched.every(url => url === CERT_URL), "no certificate fetched from anywhere else");
+  // No topic configured: everything is refused.
+  delete w.env.SES_EVENTS_TOPIC_ARN;
+  assert.equal((await quiet(() => deliver(sign(notification(event))))).status, 403);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions")[0].n, 1);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_blocked")[0].n, 0);
+  assert.equal((await quiet(() => deliver("not json" as any))).status, 400);
+});
+
+test("B: a subscription confirmation is followed only to sns.us-east-2.amazonaws.com", async () => {
+  const {fetched, sign, deliver} = snsWorld();
+  const confirmation = (subscribeUrl: string) => sign({
+    Type: "SubscriptionConfirmation", MessageId: crypto.randomUUID(), Token: "tok", TopicArn: TOPIC,
+    Message: "You have chosen to subscribe to the topic.", SubscribeURL: subscribeUrl,
+    Timestamp: new Date().toISOString(), SignatureVersion: "2", SigningCertURL: CERT_URL,
+  });
+  const good = `https://sns.us-east-2.amazonaws.com/?Action=ConfirmSubscription&TopicArn=${encodeURIComponent(TOPIC)}&Token=tok`;
+  assert.equal((await quiet(() => deliver(confirmation(good)))).status, 200);
+  assert.deepEqual(fetched, [CERT_URL, good]);
+  for (const bad of ["https://evil.example/?Action=ConfirmSubscription", "http://sns.us-east-2.amazonaws.com/?Action=ConfirmSubscription", "https://sns.us-west-2.amazonaws.com/?Action=ConfirmSubscription"]) {
+    assert.equal((await quiet(() => deliver(confirmation(bad)))).status, 403);
+  }
+  assert.deepEqual(fetched, [CERT_URL, good]);
+});
+
+test("B: every SES send names the configuration set when one is set", async () => {
+  const realFetch = globalThis.fetch;
+  const bodies: any[] = [];
+  globalThis.fetch = (async (_input: any, init: any) => { bodies.push(JSON.parse(init.body)); return new Response(JSON.stringify({MessageId: "x"})); }) as typeof fetch;
+  try {
+    const mail = {from: "noreply@1102tools.com", to: "a@example.com", subject: "s", html: "h", text: "t"};
+    await sendSesEmail({accessKeyId: "AKIATEST", secretAccessKey: "s", configurationSet: "sam-alerts"}, mail);
+    await sendSesEmail({accessKeyId: "AKIATEST", secretAccessKey: "s"}, mail);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.equal(bodies[0].ConfigurationSetName, "sam-alerts");
+  assert.equal("ConfigurationSetName" in bodies[1], false);
+  // The worker passes SES_CONFIGURATION_SET through to every send.
+  const w = world();
+  w.env.SES_CONFIGURATION_SET = "sam-alerts";
+  let seen: any;
+  w.deps.send = async (creds: any) => { seen = creds; return {messageId: "m"}; };
+  await subscribe(w, "a@example.com", {naics: "541512"});
+  assert.equal(seen.configurationSet, "sam-alerts");
 });
