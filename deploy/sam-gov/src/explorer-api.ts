@@ -20,17 +20,22 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const STATE_RE = /^[A-Za-z]{2}$/;
 const NOTICE_ID_RE = /^[0-9a-f]{32}$/i;
 const NO_RESPONSE_TYPES = ["Award Notice", "Justification", "Justification and Approval (J&A)"];
+const EXPLORER_FTS = {keepOperatorWords: true, prefixDigitTokens: true};
+/** A notice with no response deadline counts as open only if posted within this many days. */
+const OPEN_NO_DEADLINE_DAYS = 365;
 
 /** The Explorer's "open only" rule for active notices, shared with the nightly
  *  alerts so a saved "Open Solicitations" alert means what the page showed. */
 export function openOnlyClause(noticeTypes: string[], now: Date): {sql: string; params: unknown[]} {
   const nowUtc = now.toISOString().slice(0, 19) + "Z";
+  const recent = new Date(now.getTime() - OPEN_NO_DEADLINE_DAYS * 86400_000).toISOString().slice(0, 10);
+  const base = "((o.response_deadline_utc IS NULL AND o.posted_date >= ?) OR o.response_deadline_utc >= ?)";
   if (noticeTypes.some(t => NO_RESPONSE_TYPES.includes(t))) {
-    return {sql: "(o.response_deadline_utc IS NULL OR o.response_deadline_utc >= ?)", params: [nowUtc]};
+    return {sql: base, params: [recent, nowUtc]};
   }
   return {
-    sql: `(o.response_deadline_utc IS NULL OR o.response_deadline_utc >= ?) AND o.notice_type NOT IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`,
-    params: [nowUtc, ...NO_RESPONSE_TYPES],
+    sql: `${base} AND o.notice_type NOT IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`,
+    params: [recent, nowUtc, ...NO_RESPONSE_TYPES],
   };
 }
 
@@ -240,7 +245,7 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     } else if (SOL_TOKEN_RE.test(kw) && /\d/.test(kw)) {
       // Single alphanumeric/code token containing digits (e.g. N0016427Q0003, 0GA2191, W912J3-21-Q-0005, F-35):
       // union indexed solicitation_number lookup with FTS5 title/description search.
-      const match = ftsQuery(kw);
+      const match = ftsQuery(kw, EXPLORER_FTS);
       solCandidate = kw;
       if (match) {
         where.push(
@@ -252,7 +257,7 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
         params.push(kw);
       }
     } else {
-      const match = ftsQuery(kw);
+      const match = ftsQuery(kw, EXPLORER_FTS);
       if (!match) {
         where.push("1 = 0");
         emptyMatch = true;
@@ -300,9 +305,11 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     }
   }
   if (f.agency) {
-    const like = `%${f.agency.replace(/[%_]/g, "")}%`;
-    where.push("(o.department LIKE ? OR o.sub_tier LIKE ? OR o.office LIKE ?)");
-    params.push(like, like, like);
+    // instr() instead of LIKE: D1 rejects LIKE patterns over 50 bytes, and long
+    // agency names (the AbilityOne committee) are longer than that.
+    const needle = f.agency.toLowerCase();
+    where.push("(instr(lower(o.department), ?) > 0 OR instr(lower(o.sub_tier), ?) > 0 OR instr(lower(o.office), ?) > 0)");
+    params.push(needle, needle, needle);
   }
   if (f.place_of_performance_state) {
     where.push("o.pop_state = ?");
@@ -451,10 +458,11 @@ function combineRollups(parts: RollupShape[]): RollupShape {
   return {
     total: parts.reduce((s, p) => s + Number(p.total ?? 0), 0),
     timeline: sumBucket("timeline"),
-    agency: sumBucket("agency", 25),
-    notice_type: sumBucket("notice_type", 25),
-    set_aside: sumBucket("set_aside", 25),
-    naics: sumBucket("naics", 25),
+    // No cap here: mergeFacets cuts to the top 10 after every database is added in.
+    agency: sumBucket("agency"),
+    notice_type: sumBucket("notice_type"),
+    set_aside: sumBucket("set_aside"),
+    naics: sumBucket("naics"),
   };
 }
 
@@ -678,10 +686,10 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     if (useSingleScan) {
       const unionParts = [
         ...(preTimeline ? [] : ["SELECT * FROM (SELECT 'tl' AS k, ym AS value, COUNT(*) AS count FROM m WHERE ym IS NOT NULL GROUP BY ym ORDER BY ym DESC LIMIT 80)"]),
-        "SELECT * FROM (SELECT 'ag' AS k, dep AS value, COUNT(*) AS count FROM m GROUP BY dep ORDER BY count DESC LIMIT 15)",
+        "SELECT * FROM (SELECT 'ag' AS k, dep AS value, COUNT(*) AS count FROM m GROUP BY dep ORDER BY count DESC LIMIT 150)",
         "SELECT * FROM (SELECT 'nt' AS k, nt AS value, COUNT(*) AS count FROM m GROUP BY nt ORDER BY count DESC LIMIT 20)",
-        "SELECT * FROM (SELECT 'sa' AS k, sa AS value, COUNT(*) AS count FROM m GROUP BY sa ORDER BY count DESC LIMIT 15)",
-        "SELECT * FROM (SELECT 'na' AS k, na AS value, COUNT(*) AS count FROM m WHERE na IS NOT NULL AND na != '' GROUP BY na ORDER BY count DESC LIMIT 15)",
+        "SELECT * FROM (SELECT 'sa' AS k, sa AS value, COUNT(*) AS count FROM m GROUP BY sa ORDER BY count DESC LIMIT 100)",
+        "SELECT * FROM (SELECT 'na' AS k, na AS value, COUNT(*) AS count FROM m WHERE na IS NOT NULL AND na != '' GROUP BY na ORDER BY count DESC LIMIT 600)",
       ].join(" UNION ALL ");
       const singleRes = await targetDb.prepare(
         `WITH m AS MATERIALIZED (
@@ -706,10 +714,10 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
 
     const stmts = [
       ...(preTimeline ? [] : [targetDb.prepare(`SELECT substr(o.posted_date, 1, 7) AS value, COUNT(*) AS count FROM ${fFromTl}${qTl.whereSql} AND o.posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80`).bind(...qTl.params)]),
-      targetDb.prepare(`SELECT o.department AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
+      targetDb.prepare(`SELECT o.department AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 150`).bind(...q.params),
       targetDb.prepare(`SELECT o.notice_type AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 20`).bind(...q.params),
-      targetDb.prepare(`SELECT o.set_aside_code AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
-      targetDb.prepare(`SELECT o.naics_code AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} AND o.naics_code IS NOT NULL AND o.naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15`).bind(...q.params),
+      targetDb.prepare(`SELECT o.set_aside_code AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} GROUP BY value ORDER BY count DESC LIMIT 100`).bind(...q.params),
+      targetDb.prepare(`SELECT o.naics_code AS value, COUNT(*) AS count FROM ${fFrom}${q.whereSql} AND o.naics_code IS NOT NULL AND o.naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 600`).bind(...q.params),
     ];
     const batchRes = await runBatch(targetDb, stmts);
     const [tlRes, ag, nt, sa, na] = preTimeline ? [null, ...batchRes] : batchRes;
@@ -976,10 +984,18 @@ async function queryMergedSearch(
   let activeMatches = 0;
   let archivedMatches = 0;
   const merged: Row[] = [];
-  for (const sr of shardResults) {
+  // While a data load lands, a notice can sit in both the live and archive tables
+  // for a few minutes. Live rows come first, so the live copy wins.
+  const seenIds = new Set<string>();
+  for (const sr of [...shardResults].sort((a, b) => Number(a.archived) - Number(b.archived))) {
     if (sr.archived) archivedMatches += sr.total;
     else activeMatches += sr.total;
-    merged.push(...sr.rows);
+    for (const r of sr.rows) {
+      const id = String(r.notice_id ?? "");
+      if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
+      merged.push(r);
+    }
   }
 
   const isActionable = (r: Row) =>
@@ -1019,7 +1035,7 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
   const fetchLimit = Math.min(offset + limit, MAX_SEARCH_WINDOW);
 
   const {activeMatches, archivedMatches, total, merged} = await queryMergedSearch(db, historyDbs, f, sort, fetchLimit, now, memStampKey);
-  const pageRows = merged.slice(offset, offset + limit);
+  const pageRows = merged.slice(offset, Math.min(offset + limit, MAX_SEARCH_WINDOW));
   const opportunities = pageRows.map(r => {
     const naicsInfo = lookupNaics(r.naics_code);
     return {
@@ -1196,7 +1212,7 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
       where.push("c.notice_id = ?");
       params.push(keywords.toLowerCase());
     } else {
-      const match = ftsQuery(keywords);
+      const match = ftsQuery(keywords, EXPLORER_FTS);
       if (match) {
         fromSql = "opportunity_changes_fts JOIN opportunity_changes c ON c.id = opportunity_changes_fts.rowid";
         where.push("opportunity_changes_fts MATCH ?");
@@ -1341,6 +1357,7 @@ async function readNoticeDirect(db: Database, historyDbs: Database[], noticeId: 
     notice_type: row.notice_type,
     posted_at: row.posted_at,
     response_deadline: row.response_deadline,
+    ...(row.archive_date ? {archive_date: row.archive_date} : {}),
     agency: {
       department: row.department, sub_tier: row.sub_tier, office: row.office,
       office_location: {city: row.office_city, state: row.office_state, zip: row.office_zip, country: row.office_country},
@@ -1606,7 +1623,8 @@ export async function handleExplorerApi(
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
     const hit = await cache.match(cacheKey).catch(() => undefined);
     if (hit) {
-      const text = await hit.text();
+      // CSV: read bytes, not text(), which drops the UTF-8 byte-order mark Excel needs.
+      const text = isExportCsv ? new Uint8Array(await hit.arrayBuffer()) : await hit.text();
       recordExplorerMetric(metrics, endpoint, url.searchParams, "hit", 200, Date.now() - started);
       if (isCardSvg) {
         return new Response(request.method === "HEAD" ? null : text, {
@@ -1680,12 +1698,14 @@ export async function handleExplorerApi(
     data = await runEndpoint().catch(async err => {
       if (err instanceof ToolError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (/7429|overloaded|10 second/i.test(msg)) {
-        await new Promise(resolve => setTimeout(resolve, 750));
+      const overloaded = /7429|overloaded|10 second/i.test(msg);
+      await new Promise(resolve => setTimeout(resolve, overloaded ? 750 : 200));
+      return runEndpoint().catch(async err2 => {
+        // A second, longer pause rides out the short bursts seen while a data load lands.
+        if (err2 instanceof ToolError) throw err2;
+        await new Promise(resolve => setTimeout(resolve, 1500));
         return runEndpoint();
-      }
-      await new Promise(resolve => setTimeout(resolve, 200));
-      return runEndpoint();
+      });
     });
   } catch (err) {
     if (err instanceof ToolError) {

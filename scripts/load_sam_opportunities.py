@@ -356,8 +356,30 @@ def build_dropdown_rollups(shard):
     }
 
 
-def merge_rollup_shapes(parts):
+# Overview rollups keep deep per-database lists so a code outside one database's
+# top few still carries that database's count into the merged top 10. The
+# per-code maps stay shallow: each one is a single load_status value, and D1
+# caps a SQL statement at 100 KB.
+DEEP_CAPS = {"agency": 150, "notice_type": 100, "set_aside": 100, "naics": 600}
+SHALLOW_CAPS = {"agency": 25, "notice_type": 25, "set_aside": 25, "naics": 25}
+
+
+def overview_rollup(shard, total):
+    """Explorer overview rollup for one archive database (read by the Worker in one row)."""
+    q = shard.query
+    return {
+        "total": total,
+        "timeline": q("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80"),
+        "agency": q(f"SELECT department AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT {DEEP_CAPS['agency']}"),
+        "notice_type": q(f"SELECT notice_type AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT {DEEP_CAPS['notice_type']}"),
+        "set_aside": q(f"SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT {DEEP_CAPS['set_aside']}"),
+        "naics": q(f"SELECT naics_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND naics_code IS NOT NULL AND naics_code != '' GROUP BY value ORDER BY count DESC LIMIT {DEEP_CAPS['naics']}"),
+    }
+
+
+def merge_rollup_shapes(parts, caps=None):
     """Combine per-shard RollupShape dicts into one 6-year RollupShape."""
+    caps = caps or SHALLOW_CAPS
     valid = [p for p in parts if isinstance(p, dict)]
     if not valid:
         return {"total": 0, "timeline": [], "agency": [], "notice_type": [], "set_aside": [], "naics": []}
@@ -380,10 +402,10 @@ def merge_rollup_shapes(parts):
     return {
         "total": sum(int(p.get("total") or 0) for p in valid),
         "timeline": sum_bucket("timeline"),
-        "agency": sum_bucket("agency", 20),
-        "notice_type": sum_bucket("notice_type", 20),
-        "set_aside": sum_bucket("set_aside", 25),
-        "naics": sum_bucket("naics", 20),
+        "agency": sum_bucket("agency", caps["agency"]),
+        "notice_type": sum_bucket("notice_type", caps["notice_type"]),
+        "set_aside": sum_bucket("set_aside", caps["set_aside"]),
+        "naics": sum_bucket("naics", caps["naics"]),
     }
 
 
@@ -425,7 +447,7 @@ def build_active_archive_mirror(hist_st, older_st=None, latest_50_rows=None):
     }
     ov_parts = [s.get("explorer_overview_rollup") for s in (hist_st, older_st) if isinstance(s, dict) and s.get("explorer_overview_rollup")]
     if ov_parts:
-        mirror["archive_explorer_overview_rollup"] = merge_rollup_shapes(ov_parts)
+        mirror["archive_explorer_overview_rollup"] = merge_rollup_shapes(ov_parts, DEEP_CAPS)
     nt_parts = [s.get("explorer_nt_rollups") for s in (hist_st, older_st) if isinstance(s, dict) and s.get("explorer_nt_rollups")]
     if nt_parts:
         mirror["archive_explorer_nt_rollups"] = merge_rollup_maps(nt_parts)
@@ -721,7 +743,7 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
         #    Also select lightweight columns first and fetch full rows only for changed IDs.
         touched_sols = sorted({
             (r.get("solicitation_number") or "").upper()
-            for r in [*(active_rows[i] for i in added_ids), *candidates.values()]
+            for r in [*(active_rows[i] for i in added_ids), *candidates.values(), *aging_rows]
             if r.get("solicitation_number")
         })
         shards = [history, *([older] if older is not None else [])]
@@ -731,7 +753,8 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 sol = (r.get("solicitation_number") or "").upper()
                 if sol in touched_sols:
                     active_by_sol.setdefault(sol, []).append(r)
-            lite_cols = "notice_id, solicitation_number, notice_type, base_type, department, sub_tier, office, posted_date, posted_at, is_latest"
+            lite_cols = ("notice_id, solicitation_number, notice_type, base_type, department, sub_tier, office, "
+                         "award_number, awardee, posted_date, posted_at, is_latest")
             flips_by_shard = {id(s): {} for s in shards}
             for start in range(0, len(touched_sols), 200):
                 batch_sols = ", ".join(quote(s) for s in touched_sols[start:start + 200])
@@ -775,14 +798,7 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 "SELECT COUNT(*) AS n, COALESCE(SUM(is_latest), 0) AS lat, "
                 "MIN(posted_date) AS min_p, MAX(posted_date) AS max_p FROM archived_opportunities"
             )[0]
-            older_rollup = {
-                "total": older_agg["lat"],
-                "timeline": older.query("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80"),
-                "agency": older.query("SELECT department AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
-                "notice_type": older.query("SELECT notice_type AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 20"),
-                "set_aside": older.query("SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
-                "naics": older.query("SELECT naics_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND naics_code IS NOT NULL AND naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15"),
-            }
+            older_rollup = overview_rollup(older, older_agg["lat"])
             older_status = {
                 "file_date": file_date,
                 "loaded_at": utc_now(),
@@ -823,14 +839,7 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
             new_hist_status["backfill_sources"] = hist_status["backfill_sources"]
         # Pre-compute Explorer overview rollup so /api/explorer/overview reads 1 row instead of scanning 860K+ rows.
         try:
-            new_hist_status["explorer_overview_rollup"] = {
-                "total": agg["lat"],
-                "timeline": history.query("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80"),
-                "agency": history.query("SELECT department AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
-                "notice_type": history.query("SELECT notice_type AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 20"),
-                "set_aside": history.query("SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT 15"),
-                "naics": history.query("SELECT naics_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND naics_code IS NOT NULL AND naics_code != '' GROUP BY value ORDER BY count DESC LIMIT 15"),
-            }
+            new_hist_status["explorer_overview_rollup"] = overview_rollup(history, agg["lat"])
             new_hist_status.update(build_dropdown_rollups(history))
         except Exception:
             for k in ("explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups"):
