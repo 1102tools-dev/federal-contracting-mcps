@@ -8,7 +8,7 @@ import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./t
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.13";
+const SERVER_VERSION = "1.3.14";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -151,7 +151,12 @@ export interface Env {
   ALERT_SUBSCRIBE_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
   REQUEST_LIMITER: {limit(options: {key: string}): Promise<{success: boolean}>};
   AI_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
-  // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
+  // SES configuration set named on every send, and the SNS topic its bounce
+  // and complaint events arrive from (POST /api/explorer/alerts/ses-events).
+  SES_CONFIGURATION_SET?: string;
+  SES_EVENTS_TOPIC_ARN?: string;
+  // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts), also
+  // the exact per-IP alert sign-up count.
   RATE_COUNTER?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
   RELEASE_SHA?: string;
   // Cloudflare Workers Analytics Engine (90-day retention, non-PII call metrics).
@@ -444,9 +449,19 @@ async function serve(request: Request, env: Env): Promise<Response> {
   return out;
 }
 
+const logged = withToolCallLog("sam-gov", serve, recordMetrics);
+
 export default {
-  fetch: withToolCallLog("sam-gov", serve, recordMetrics),
-  // Every 15 minutes. A tick is two cheap reads once the current SAM.gov file
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const response = await logged(request, env);
+    // The body limit answers before serve() runs; on the alert routes its 413
+    // carries the alert CORS headers so the Explorer page can show it.
+    if (response.status === 413 && new URL(request.url).pathname.startsWith("/api/explorer/alerts/")) {
+      return withAlertCors(request, response);
+    }
+    return response;
+  },
+  // Every 5 minutes. A tick is two cheap reads once the current SAM.gov file
   // date has been handled; otherwise it sends, or resumes, the nightly digests.
   async scheduled(_controller, env, ctx) {
     ctx.waitUntil(runNightlyAlerts(env));
