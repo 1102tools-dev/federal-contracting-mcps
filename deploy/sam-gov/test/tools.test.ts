@@ -1155,6 +1155,30 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   assert.equal(csvUncapped.headers.get("X-1102tools-Export-Capped"), "0");
   assert.match(csvUncapped.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-live-army-\d{4}-\d{2}-\d{2}\.csv"/);
 
+  // Markdown export (.md) mirrors CSV filters, caps, NAICS enrichment, and edge cache
+  const mdRes1 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.md?agency=ARMY&limit=5"), csvEnv);
+  assert.equal(mdRes1.status, 200);
+  assert.equal(mdRes1.headers.get("Content-Type"), "text/markdown; charset=utf-8");
+  assert.equal(mdRes1.headers.get("X-1102tools-Cache"), "miss");
+  assert.match(mdRes1.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-army-top-5-of-\d+-\d{4}-\d{2}-\d{2}\.md"/);
+  assert.equal(mdRes1.headers.get("X-1102tools-Exported-Rows"), "5");
+  assert.equal(mdRes1.headers.get("X-1102tools-Export-Capped"), "1");
+  const mdText = await mdRes1.text();
+  assert.ok(mdText.startsWith("# SAM.gov Explorer Export\n"), "starts with Markdown title");
+  assert.ok(mdText.includes("- **Agency:** DEPT OF THE ARMY"), "includes agency bullet");
+  assert.ok(mdText.includes("541512 (Computer Systems Design Services)"), "enriches Census NAICS description in Markdown");
+  assert.ok(mdText.includes("212111 (Bituminous Coal and Lignite Surface Mining (Retired 2022))"), "formats retired NAICS in Markdown");
+  assert.ok(mdText.includes("https://sam.gov/opp/"), "includes SAM.gov notice URL");
+
+  const mdRes2 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.md?agency=ARMY&limit=5"), csvEnv);
+  assert.equal(mdRes2.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(mdRes2.headers.get("X-1102tools-Exported-Rows"), "5");
+  assert.match(mdRes2.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-army-top-5-of-\d+-\d{4}-\d{2}-\d{2}\.md"/);
+
+  const mdUncapped = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.md?scope=active&agency=ARMY"), csvEnv);
+  assert.equal(mdUncapped.headers.get("X-1102tools-Export-Capped"), "0");
+  assert.match(mdUncapped.headers.get("Content-Disposition") ?? "", /filename="sam-explorer-live-army-\d{4}-\d{2}-\d{2}\.md"/);
+
   // 5. Explorer overview + MCP summarize_opportunities on set_aside_codes=WOSB NEVER fall back to non-covering arch_naics_posted
   const ovPlans: string[] = [];
   const wrapExplain = (target: any) => ({
