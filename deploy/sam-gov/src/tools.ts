@@ -413,10 +413,11 @@ function officeStateHint(state: string | undefined, rows: Row[] | undefined): st
 
 /** Without a notice type filter, results mix in award notices and
  * justifications, which take no responses. Count them so answers can say so. */
-function noResponseQuery(db: Database, args: Args, q: Query, archivedTable = false): Statement | undefined {
-  if (list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES).length) return undefined;
-  const where = [...q.where, `o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`];
-  return db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, args, archivedTable)} WHERE ${where.join(" AND ")}`).bind(...q.params, ...NO_RESPONSE_TYPES);
+const NO_RESPONSE_SQL_LIST = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
+
+function noResponseSelect(args: Args, skip = false): string {
+  if (skip || list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES).length) return "";
+  return `, COALESCE(SUM(CASE WHEN o.notice_type IN (${NO_RESPONSE_SQL_LIST}) THEN 1 ELSE 0 END), 0) AS nr`;
 }
 
 function noResponseNote(n: number, total: number): string | undefined {
@@ -618,20 +619,20 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     throw new ToolError("sort must be deadline, newest, or relevance.");
   };
 
+  const noRespSelect = noResponseSelect(args);
   if (!includeArchived || !historyDb) {
     const order = orderFor("opportunities_fts");
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
-    const {asOf, results: [count, page, officeRows, noResponseRows]} = await readSnapshot(db, now, [
-      db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, args, false)}${where}`).bind(...q.params),
+    const {asOf, results: [count, page, officeRows]} = await readSnapshot(db, now, [
+      db.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(q, args, false)}${where}`).bind(...q.params),
       db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM ${q.from}${where} ORDER BY ${order} LIMIT ? OFFSET ?`).bind(...q.params, limit, offset),
       office?.statement,
-      noResponseQuery(db, args, q, false),
     ]);
     const total = count?.[0]?.n ?? 0;
     const results = (page ?? []).map(r => summary(r, false));
     const hint = officeStateHint(office?.state, officeRows);
-    const noResponse = noResponseRows?.[0]?.n ?? 0;
+    const noResponse = Number(count?.[0]?.nr ?? 0);
     const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
     const notes = [...q.notes, ...freshnessNotes];
     if (includeArchived && !historyDb) notes.push("Archived notice history is not configured on this instance; showing active notices only.");
@@ -665,8 +666,9 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const hq = buildQuery(args, now, {archivedTable: true, includeArchivedMode: true});
   const activeOrder = orderFor("opportunities_fts", false);
   const histOrder = orderFor("archived_opportunities_fts", true);
-  const activeScore = q.fts ? `, ${relevanceScoreSql("opportunities_fts", false)} AS _score` : "";
-  const histScore = hq.fts ? `, ${relevanceScoreSql("archived_opportunities_fts", true)} AS _score` : "";
+  const wantRelevanceScore = sort === "relevance";
+  const activeScore = q.fts && wantRelevanceScore ? `, ${relevanceScoreSql("opportunities_fts", false)} AS _score` : "";
+  const histScore = hq.fts && wantRelevanceScore ? `, ${relevanceScoreSql("archived_opportunities_fts", true)} AS _score` : "";
   const activeWhere = whereSql(q);
   const histWhere = whereSql(hq);
   const activeOffice = officeStateQuery(db, args, now, {includeArchivedMode: true});
@@ -708,13 +710,14 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
       ).bind(...hq.params, fetchWindow);
     }
     if (hq.fts && !date(args, "deadline_from") && !date(args, "deadline_to")) {
-      const ftsRelExpr = relevanceScoreSql("archived_opportunities_fts", true);
-      const innerOrder = sort === "relevance" ? "_score ASC, _pd DESC, _nid ASC" : "_pa DESC, _nid ASC";
-      const outerOrder = sort === "relevance" ? "top._score ASC, top._pd DESC, top._nid ASC" : "top._pa DESC, top._nid ASC";
+      const innerScore = wantRelevanceScore ? `, ${relevanceScoreSql("archived_opportunities_fts", true)} AS _score` : "";
+      const outerScore = wantRelevanceScore ? ", top._score" : "";
+      const innerOrder = wantRelevanceScore ? "_score ASC, _pd DESC, _nid ASC" : "_pa DESC, _nid ASC";
+      const outerOrder = wantRelevanceScore ? "top._score ASC, top._pd DESC, top._nid ASC" : "top._pa DESC, top._nid ASC";
       return hdb.prepare(
-        `SELECT ${ARCHIVED_SUMMARY_COLUMNS}, top._score
+        `SELECT ${ARCHIVED_SUMMARY_COLUMNS}${outerScore}
          FROM (
-           SELECT o.rowid AS _rid, ${ftsRelExpr} AS _score, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid
+           SELECT o.rowid AS _rid${innerScore}, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid
            FROM archived_opportunities_fts JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid${histWhere}
            ORDER BY ${innerOrder}
            LIMIT ?
@@ -727,22 +730,20 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   };
   const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
-      db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, args, false)}${activeWhere}`).bind(...q.params),
+      db.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(q, args, false)}${activeWhere}`).bind(...q.params),
       db.prepare(`SELECT ${SUMMARY_COLUMNS}${activeScore} FROM ${q.from}${activeWhere} ORDER BY ${activeOrder} LIMIT ?`).bind(...q.params, fetchWindow),
       activeOffice?.statement,
-      noResponseQuery(db, args, q, false),
     ]),
     ...histDbs.map(async hdb => {
       if (!await archiveShardInDateRange(hdb, args)) {
         const metaOnly = await readSnapshot(hdb, now, [], HISTORY_LOAD_SQL);
-        return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[{n: 0}], [], [{n: 0}], [{n: 0}]] as (Row[] | undefined)[]};
+        return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[{n: 0, nr: 0}], [], [{n: 0}]] as (Row[] | undefined)[]};
       }
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
       return readSnapshot(hdb, now, [
-        hdb.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(hq, args, true)}${histWhere}`).bind(...hq.params),
+        hdb.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(hq, args, true)}${histWhere}`).bind(...hq.params),
         buildHistRowsStmt(hdb),
         hOff?.statement,
-        noResponseQuery(hdb, args, hq, true),
       ], HISTORY_LOAD_SQL);
     }),
   ]);
@@ -760,7 +761,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
 
   const combinedOfficeCount = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
   const hint = officeStateHint(activeOffice?.state, [{n: combinedOfficeCount}]);
-  const noResponse = (actSnap.results[3]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[3]?.[0]?.n ?? 0), 0);
+  const noResponse = Number(actSnap.results[0]?.[0]?.nr ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[0]?.[0]?.nr ?? 0), 0);
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
   const windowLabel = histDbs.length > 1 ? "6-year" : "3-year";
   const notes = [
@@ -1092,23 +1093,23 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const column = GROUPS[groupBy].startsWith("substr") ? "substr(o.posted_date, 1, 7)" : `o.${GROUPS[groupBy]}`;
   const byMonth = groupBy === "posted_month";
 
+  const noRespSelect = noResponseSelect(args, groupBy === "notice_type");
   if (!includeArchived || !historyDb) {
     const q = buildQuery(args, now);
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
     const actFacetFrom = facetFrom(q, args, false);
-    const {asOf, results: [groupRows, countRows, officeRows, noResponseRows]} = await readSnapshot(db, now, [
+    const {asOf, results: [groupRows, countRows, officeRows]} = await readSnapshot(db, now, [
       db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${actFacetFrom}${where} GROUP BY value ORDER BY ${byMonth ? "value DESC" : "count DESC, value"} LIMIT ?`).bind(...q.params, top),
-      db.prepare(`SELECT COUNT(*) AS n, COUNT(DISTINCT ${column}) + MAX(${column} IS NULL) AS g FROM ${actFacetFrom}${where}`).bind(...q.params),
+      db.prepare(`SELECT COUNT(*) AS n, COUNT(DISTINCT ${column}) + MAX(${column} IS NULL) AS g${noRespSelect} FROM ${actFacetFrom}${where}`).bind(...q.params),
       office?.statement,
-      groupBy === "notice_type" ? undefined : noResponseQuery(db, args, q, false),
     ]);
     const groups = (groupRows ?? []) as {value: string | null; count: number}[];
     const count = countRows?.[0];
     const hint = officeStateHint(office?.state, officeRows);
     const total = count?.n ?? 0;
     const shown = groups.reduce((sum, g) => sum + g.count, 0);
-    const typeNote = noResponseNote(noResponseRows?.[0]?.n ?? 0, total);
+    const typeNote = noResponseNote(Number(count?.nr ?? 0), total);
     const rows = byMonth ? [...groups].reverse() : groups;
     const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
     const archWindow = historyDbOlder ? "6-year" : "3-year";
@@ -1140,37 +1141,37 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const histFacetFrom = facetFrom(hq, args, true, groupBy);
   const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
-      db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${actFacetFrom}${activeWhere} GROUP BY value`).bind(...q.params),
+      db.prepare(`SELECT ${column} AS value, COUNT(*) AS count${noRespSelect} FROM ${actFacetFrom}${activeWhere} GROUP BY value`).bind(...q.params),
       activeOffice?.statement,
-      groupBy === "notice_type" ? undefined : noResponseQuery(db, args, q, false),
     ]),
     ...histDbs.map(async hdb => {
       if (!await archiveShardInDateRange(hdb, args)) {
         const metaOnly = await readSnapshot(hdb, now, [], HISTORY_LOAD_SQL);
-        return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[], [{n: 0}], [{n: 0}]] as (Row[] | undefined)[]};
+        return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[], [{n: 0}]] as (Row[] | undefined)[]};
       }
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
       return readSnapshot(hdb, now, [
-        hdb.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${histFacetFrom}${histWhere} GROUP BY value`).bind(...hq.params),
+        hdb.prepare(`SELECT ${column} AS value, COUNT(*) AS count${noRespSelect} FROM ${histFacetFrom}${histWhere} GROUP BY value`).bind(...hq.params),
         hOff?.statement,
-        groupBy === "notice_type" ? undefined : noResponseQuery(hdb, args, hq, true),
       ], HISTORY_LOAD_SQL);
     }),
   ]);
   const earliestCutoff = histSnaps.map(s => s.cutoff).filter((c): c is string => Boolean(c)).sort()[0];
 
   const counts = new Map<string | null, number>();
-  let activeTotal = 0, archivedTotal = 0;
-  for (const r of (actSnap.results[0] ?? []) as {value: string | null; count: number}[]) {
+  let activeTotal = 0, archivedTotal = 0, noResponse = 0;
+  for (const r of (actSnap.results[0] ?? []) as {value: string | null; count: number; nr?: number}[]) {
     const key = r.value ?? null;
     counts.set(key, (counts.get(key) ?? 0) + r.count);
     activeTotal += r.count;
+    noResponse += Number(r.nr ?? 0);
   }
   for (const s of histSnaps) {
-    for (const r of (s.results[0] ?? []) as {value: string | null; count: number}[]) {
+    for (const r of (s.results[0] ?? []) as {value: string | null; count: number; nr?: number}[]) {
       const key = r.value ?? null;
       counts.set(key, (counts.get(key) ?? 0) + r.count);
       archivedTotal += r.count;
+      noResponse += Number(r.nr ?? 0);
     }
   }
   const total = activeTotal + archivedTotal;
@@ -1186,7 +1187,6 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
 
   const combinedOfficeCount = (actSnap.results[1]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[1]?.[0]?.n ?? 0), 0);
   const hint = officeStateHint(activeOffice?.state, [{n: combinedOfficeCount}]);
-  const noResponse = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
   const typeNote = noResponseNote(noResponse, total);
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
   const windowLabel = histDbs.length > 1 ? "6-year" : "3-year";
