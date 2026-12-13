@@ -3,12 +3,12 @@
 # and keeps Origin config files synced from origin/main.
 # The Origin runs the same commit as the Cloudflare container: the newest `v*`
 # or `<slug>/v*` tag, which is what publish-pypi.yml releases. Usage:
-#   update.sh [slug ...]       (default: all five)
+#   update.sh [slug ...]       (default: all four)
 set -euo pipefail
 ROOT=/opt/mcp-origin
 REPO=$ROOT/repo
 LABEL=org.1102tools.release-sha
-slugs=(usaspending ecfr federal-register gsa-calc regulations-gov)
+slugs=(usaspending federal-register gsa-calc regulations-gov)
 (($#)) && slugs=("$@")
 
 prev_main=$(git -C "$REPO" rev-parse origin/main 2>/dev/null || true)
