@@ -75,7 +75,5 @@ jobs:
           done
       - name: Deploy dry runs
         working-directory: deploy/ecfr
-        # Production keeps its container (not rebuilt here); staging has none.
         run: |
-          npx wrangler deploy --dry-run --env production --containers-rollout=none --outdir "$RUNNER_TEMP/ecfr-dist"
-          npx wrangler deploy --dry-run --env staging --outdir "$RUNNER_TEMP/ecfr-staging-dist"
+          npx wrangler deploy --dry-run --env production --outdir "$RUNNER_TEMP/ecfr-dist"

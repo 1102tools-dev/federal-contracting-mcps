@@ -52,5 +52,4 @@ jobs:
           cd deploy/gsa-perdiem && node parity/run.ts
       - name: Deploy dry run
         working-directory: deploy/gsa-perdiem
-        # The retained container is not rebuilt here; the release builds it.
-        run: npx wrangler deploy --dry-run --env production --containers-rollout=none --outdir "$RUNNER_TEMP/gsa-perdiem-dist"
+        run: npx wrangler deploy --dry-run --env production --outdir "$RUNNER_TEMP/gsa-perdiem-dist"

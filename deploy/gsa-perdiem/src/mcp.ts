@@ -203,9 +203,10 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
       ? new Response(dumps(response, null), {headers: {"Content-Type": "application/json", "X-1102tools-Backend": "d1"}})
       : new Response(null, {status: 202});
   };
+  if (rt.cache) return answerD1();
   return withEdgeCache(
     raw,
-    {service: "gsa-perdiem", ttl: 3600, release: env.RELEASE_SHA || SERVER_VERSION, cache: rt.cache ?? undefined, waitUntil},
+    {service: "gsa-perdiem", ttl: 3600, release: env.RELEASE_SHA || SERVER_VERSION, waitUntil},
     answerD1,
   );
 }
