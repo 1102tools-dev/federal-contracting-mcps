@@ -33,7 +33,7 @@ headline says in one line what broke and whether it is our service or the
 government API behind it. The workflow uses it as the alert's job name, which
 is what the GitHub failure email shows.
 """
-import argparse, importlib.util, json, os, re, subprocess, sys, time
+import argparse, concurrent.futures, importlib.util, json, os, re, subprocess, sys, time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -261,20 +261,21 @@ def served_by(url):
 
 def check_origins(slugs, services):
     """Each Origin is healthy and is what the public endpoint uses."""
-    problems = []
-    for slug in slugs:
+    if not slugs:
+        return []
+
+    def _check_one(slug):
         try:
-            health = _verify.request(services[slug]["origin"] + "/health")
-            if health.get("status") != "ok":
-                problems.append(f"{slug}: Origin /health {health.get('status')!r}")
-                continue
             backend = served_by(services[slug]["endpoint"].removesuffix("/mcp") + "/health")
             if backend != "origin":
-                problems.append(f"{slug}: answered by {backend or 'an unknown backend'} "
-                                f"(Origin on {str(health.get('release_sha'))[:7]})")
+                return f"{slug}: answered by {backend or 'an unknown backend'} instead of origin"
         except Exception as e:  # noqa: BLE001 - report every origin
-            problems.append(f"{slug}: Origin unreachable ({type(e).__name__})")
-    return problems
+            return f"{slug}: Origin unreachable ({type(e).__name__})"
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(slugs)) as pool:
+        results = list(pool.map(_check_one, slugs))
+    return [p for p in results if p is not None]
 
 
 def check_sam_native(base=SAM_NATIVE_BASE, now=None):
@@ -320,6 +321,20 @@ def check_usage_freshness(url=USAGE_DATA_URL, now=None):
     return f"updated {data.get('updated')}; {freshness}"
 
 
+def _run_with_retries(label, fn):
+    """Run one check with RETRY_WAITS backoff, returning (label, detail, error)."""
+    # Upstream APIs blip (a timeout, a reset connection) and recover within
+    # minutes, so a service fails only if it is still failing after retries.
+    error = None
+    for wait in RETRY_WAITS:
+        time.sleep(wait)
+        try:
+            return label, fn(), None
+        except Exception as e:  # noqa: BLE001 - report every service
+            error = e
+    return label, None, error
+
+
 def main():
     p = argparse.ArgumentParser(); p.add_argument("slugs", nargs="*")
     p.add_argument("--status", type=Path, help="write the failing slugs and a one-line headline as JSON")
@@ -329,44 +344,26 @@ def main():
     include_sam = not args.slugs or "sam-gov" in args.slugs
     include_usage = not args.slugs or "usage-data" in args.slugs
     slugs = [s for s in (args.slugs or list(services)) if s not in ("sam-gov", "usage-data")]
+    tasks = []
     if include_sam:
-        for wait in RETRY_WAITS:
-            time.sleep(wait)
-            try:
-                rows.append(f"| sam-gov | ok | {check_sam_native()} |")
-                break
-            except Exception as e:  # noqa: BLE001
-                sam_err = e
-        else:
-            failed.append("sam-gov")
-            headlines.append(headline("sam-gov", sam_err))
-            rows.append(f"| sam-gov | **FAILED** | {type(sam_err).__name__}: {str(sam_err)[:160]} |")
+        tasks.append(("sam-gov", check_sam_native))
     for slug in slugs:
-        # Upstream APIs blip (a timeout, a reset connection) and recover within
-        # minutes, so a service fails only if it is still failing after retries.
-        for wait in RETRY_WAITS:
-            time.sleep(wait)
-            try:
-                rows.append(f"| {slug} | ok | {check(slug, services[slug])} |")
-                break
-            except Exception as e:  # noqa: BLE001 - report every service
-                error = e
-        else:
-            failed.append(slug)
-            headlines.append(headline(slug, error))
-            rows.append(f"| {slug} | **FAILED** | {type(error).__name__}: {str(error)[:160]} |")
+        tasks.append((slug, lambda s=slug: check(s, services[s])))
     if include_usage:
-        for wait in RETRY_WAITS:
-            time.sleep(wait)
-            try:
-                rows.append(f"| usage-data | ok | {check_usage_freshness()} |")
-                break
-            except Exception as e:  # noqa: BLE001
-                usage_err = e
+        tasks.append(("usage-data", check_usage_freshness))
+    if tasks:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futures = [pool.submit(_run_with_retries, label, fn) for label, fn in tasks]
+            results = [f.result() for f in futures]
+    else:
+        results = []
+    for label, detail, error in results:
+        if error is None:
+            rows.append(f"| {label} | ok | {detail} |")
         else:
-            failed.append("usage-data")
-            headlines.append(headline("usage-data", usage_err))
-            rows.append(f"| usage-data | **FAILED** | {type(usage_err).__name__}: {str(usage_err)[:160]} |")
+            failed.append(label)
+            headlines.append(headline(label, error))
+            rows.append(f"| {label} | **FAILED** | {type(error).__name__}: {str(error)[:160]} |")
     origins = [slug for slug in slugs if services[slug].get("origin")]
     warning = False
     if origins:

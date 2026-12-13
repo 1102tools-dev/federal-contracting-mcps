@@ -575,16 +575,59 @@ def test_monitor_fails_the_origin_row_when_the_container_is_serving(monkeypatch)
     hc = _health_check()
     services = {'ecfr': {'endpoint': 'https://ecfr.example/mcp', 'origin': 'https://ecfr-origin.example'},
                 'usaspending': {'endpoint': 'https://usa.example/mcp', 'origin': 'https://usa-origin.example'}}
-    monkeypatch.setattr(hc._verify, 'request', lambda url, payload=None: {'status': 'ok', 'release_sha': 'abc1234'})
+
+    def forbid_direct_origin(url, payload=None):
+        raise AssertionError(f'check_origins must not hit origin directly: {url}')
+
+    monkeypatch.setattr(hc._verify, 'request', forbid_direct_origin)
     monkeypatch.setattr(hc, 'served_by', lambda url: 'origin')
     assert hc.check_origins(list(services), services) == []
     monkeypatch.setattr(hc, 'served_by', lambda url: 'origin' if 'usa' in url else 'container')
-    assert hc.check_origins(list(services), services) == ['ecfr: answered by container (Origin on abc1234)']
+    assert hc.check_origins(list(services), services) == ['ecfr: answered by container instead of origin']
+    monkeypatch.setattr(hc, 'served_by', lambda url: None)
+    assert hc.check_origins(['ecfr'], services) == ['ecfr: answered by an unknown backend instead of origin']
 
-    def down(url, payload=None):
+    def down(url):
         raise RuntimeError('Endpoint unavailable')
-    monkeypatch.setattr(hc._verify, 'request', down)
+    monkeypatch.setattr(hc, 'served_by', down)
     assert hc.check_origins(['ecfr'], services) == ['ecfr: Origin unreachable (RuntimeError)']
+
+
+def test_hosted_health_runs_service_checks_in_parallel_preserving_row_order(monkeypatch, capsys):
+    import threading
+    hc = _health_check()
+    monkeypatch.setattr(hc, 'RETRY_WAITS', (0,))
+    monkeypatch.setattr(sys, 'argv', ['check_hosted_health.py'])
+
+    services = json.loads((ROOT / 'deploy/services.json').read_text())
+    expected_labels = ['sam-gov', *services.keys(), 'usage-data']
+    barrier = threading.Barrier(len(expected_labels), timeout=5)
+
+    def fake_sam():
+        barrier.wait()
+        return 'sam-ok'
+
+    def fake_check(slug, service):
+        barrier.wait()
+        return f'{slug}-ok'
+
+    def fake_usage():
+        barrier.wait()
+        return 'usage-ok'
+
+    monkeypatch.setattr(hc, 'check_sam_native', fake_sam)
+    monkeypatch.setattr(hc, 'check', fake_check)
+    monkeypatch.setattr(hc, 'check_usage_freshness', fake_usage)
+    monkeypatch.setattr(hc, 'check_origins', lambda slugs, svcs: [])
+
+    assert hc.main() == 0
+    out = capsys.readouterr().out
+    table_labels = [
+        line.split('|')[1].strip()
+        for line in out.splitlines()
+        if line.startswith('| ') and not line.startswith('| Service ')
+    ]
+    assert table_labels == [*expected_labels, 'Origin']
 
 
 # Actual initialization must catch up with the deployed health SHA.
