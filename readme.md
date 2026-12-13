@@ -8,12 +8,12 @@ Part of the free, open-source GovCon toolkit at **[1102tools.com](https://1102to
 
 - **9 free MCP servers** in the Claude and ChatGPT directories (or run locally): SAM.gov (live + 6-year archive & edit history), USAspending, GSA CALC+, BLS OEWS, GSA Per Diem, eCFR, Federal Register, Regulations.gov, and Acquisition.gov.
 - **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** browser dashboard covering live notices alongside 6 years of archived solicitations, closed Sources Sought, sole-source J&As, and daily silent edits.
-- **[Nightly SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a night for new and updated opportunities matching your filters.
-- **[60-Prompt Guide](https://1102tools.com/prompts) ([PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf)):** ready-to-run capture, pricing, teaming, and FAR workflows.
+- **[Daily SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a day for new and updated opportunities matching your filters.
+- **[Prompt Guide](https://1102tools.com/prompts) ([PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf)):** ready-to-run capture, pricing, teaming, and FAR workflows.
 - **[Bulk SAM.gov Downloads](https://1102tools.com/sam-downloads):** direct no-login links to official active and archived fiscal-year CSV extracts back to FY1998.
 
 **[Install in Claude or ChatGPT](#local-or-hosted)** · [Open SAM.gov Explorer](https://1102tools.com/sam-explorer) · [Watch a demo](https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4)<br>
-[60-Prompt PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Nightly Alerts](https://1102tools.com/sam-alerts) · [Bulk SAM.gov CSVs](https://1102tools.com/sam-downloads) · [Live usage](https://1102tools.com/usage)
+[Prompt PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Daily Alerts](https://1102tools.com/sam-alerts) · [Bulk SAM.gov CSVs](https://1102tools.com/sam-downloads) · [Live usage](https://1102tools.com/usage)
 
 <a href="https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4"><img src="https://1102tools.com/downloads/1102tools-sam-gov-free-ai.jpg" alt="Watch: You don't have to pay for AI on SAM.gov" width="560"></a>
 
@@ -36,7 +36,7 @@ Add them from the [install table](#local-or-hosted).
 | Instead of | You get |
 |---|---|
 | Paying thousands a year for HigherGov, GovWin, or GovTribe | $0. No login, no paywall, no subscription, MIT-licensed |
-| Live-only SAM.gov lookups (all an official connector would cover) | 6 years of archived notices, closed Sources Sought, sole-source J&As, daily edit history, and nightly email alerts |
+| Live-only SAM.gov lookups (all an official connector would cover) | 6 years of archived notices, closed Sources Sought, sole-source J&As, daily edit history, and daily email alerts |
 | An AI guessing at award amounts, labor rates, and FAR text | Answers pulled straight from official government records, with the source and date |
 | Waiting on IT to install software | Hosted versions in the Claude and ChatGPT directories with no key, or run locally |
 
@@ -63,7 +63,7 @@ Add them from the [install table](#local-or-hosted).
 | [Regulations.gov](https://1102tools.com/mcp/regulations-gov) | Reading what contractors said about a rule before you comment. | "What did other contractors say in their comments on this FAR rule?" | [Watch](https://1102tools.com/downloads/1102tools-regulations-gov-demo.mp4) |
 | [Acquisition.gov](https://1102tools.com/mcp/acquisition-gov) | Seeing which FAR Overhaul changes an agency has adopted. | "Has this agency issued a class deviation that affects my proposal?" | [Watch](https://1102tools.com/downloads/1102tools-acquisition-gov-demo.mp4) |
 
-Want a stronger starting point? The [prompt library](https://1102tools.com/prompts) (and [free 60-prompt PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf)) has ready-made requests for capture, pricing, competitor research, and FAR questions. Each one names the MCPs it needs.
+Want a stronger starting point? The [prompt library](https://1102tools.com/prompts) (and [free PDF prompt guide](https://1102tools.com/downloads/1102tools-prompt-guide.pdf)) has ready-made requests for capture, pricing, competitor research, and FAR questions. Each one names the MCPs it needs.
 
 <a id="available-in-claude-and-chatgpt"></a>
 
