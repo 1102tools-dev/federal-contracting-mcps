@@ -2,31 +2,17 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "gsa-perdiem-mcp",
   "main": "src/index.ts",
-  "compatibility_date": "2026-09-07",
+  "compatibility_date": "2026-12-13",
   "compatibility_flags": [
     "nodejs_compat"
   ],
   "account_id": "846d3e41e48446abcd3570c0959f9fb5",
   "workers_dev": true,
-  "containers": [
-    {
-      "class_name": "GSAPerDiem",
-      "image": "Dockerfile",
-      "instance_type": "lite",
-      "max_instances": 1,
-      "name": "gsa-perdiem-mcp-public",
-      "image_build_context": "../.."
-    }
-  ],
   "durable_objects": {
     "bindings": [
       {
         "class_name": "RateCounter",
         "name": "RATE_COUNTER"
-      },
-      {
-        "class_name": "GSAPerDiem",
-        "name": "BACKEND"
       }
     ]
   },
@@ -41,6 +27,12 @@
       "tag": "v2",
       "new_sqlite_classes": [
         "RateCounter"
+      ]
+    },
+    {
+      "tag": "v3",
+      "deleted_classes": [
+        "GSAPerDiem"
       ]
     }
   ],
@@ -74,25 +66,19 @@
     "logs": {
       "enabled": true,
       "invocation_logs": false
+    },
+    "traces": {
+      "enabled": true
     }
   },
   "env": {
     "production": {
       "name": "gsa-perdiem-mcp",
+      "workers_dev": false,
       "routes": [
         {
           "pattern": "gsa-perdiem.1102tools.com",
           "custom_domain": true
-        }
-      ],
-      "containers": [
-        {
-          "class_name": "GSAPerDiem",
-          "image": "Dockerfile",
-          "instance_type": "lite",
-          "max_instances": 1,
-          "name": "gsa-perdiem-mcp-public",
-          "image_build_context": "../.."
         }
       ],
       "durable_objects": {
@@ -100,10 +86,6 @@
           {
             "class_name": "RateCounter",
             "name": "RATE_COUNTER"
-          },
-          {
-            "class_name": "GSAPerDiem",
-            "name": "BACKEND"
           }
         ]
       },

@@ -156,7 +156,7 @@ jobs:
           # workflows, so dispatch the release on the tag and wait for it.
           gh workflow run publish-pypi.yml --ref "$TAG"
           for _ in $(seq 30); do
-            run_id=$(gh run list --workflow publish-pypi.yml --event workflow_dispatch --branch "$TAG" --json databaseId --jq '.[0].databaseId')
+            run_id=$(gh run list --workflow publish-pypi.yml --event workflow_dispatch --branch "$TAG" --json databaseId --jq '.[0].databaseId // empty')
             test -n "$run_id" && break
             sleep 10
           done
@@ -182,7 +182,7 @@ jobs:
             echo
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           } > issue.md
-          number=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
           if [ -n "$number" ]; then
             gh issue comment "$number" --body-file issue.md
           else

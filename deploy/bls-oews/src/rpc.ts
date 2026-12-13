@@ -8,8 +8,12 @@ import {DataMissing, HANDLERS, ToolError, type Database} from "./tools.ts";
 // scripts/validate_versions.py), reported as serverInfo.version.
 export const SERVER_INFO = {name: "bls-oews", version: SERVER.version as string};
 
+// D1 read replication: a session lets reads go to the nearest replica.
+type ReplicatedDatabase = Database & {withSession?(constraint: "first-unconstrained"): Database};
+export const readSession = (db: ReplicatedDatabase): Database => db.withSession?.("first-unconstrained") ?? db;
+
 export interface Env {
-  DB: Database;
+  DB: ReplicatedDatabase;
   REQUEST_LIMITER: {limit(options: {key: string}): Promise<{success: boolean}>};
   AI_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
@@ -32,11 +36,12 @@ const textResult = (text: string, isError: boolean) => ({content: [{text, type: 
 export async function callTool(name: string, args: Record<string, unknown>, env: Env): Promise<{[key: string]: Py}> {
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return textResult(`Unknown tool: ${name}`, true);
+  const db = readSession(env.DB);
   // An unexpected failure (a D1 hiccup) gets one quiet retry; missing data and
   // deliberate tool errors don't, since the same read gives the same answer.
   for (let attempt = 1; ; attempt++) {
     try {
-      const data = await handler(env.DB, args);
+      const data = await handler(db, args);
       return {content: [{text: dumps(data, 2), type: "text"}], isError: false, structuredContent: data};
     } catch (error) {
       if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);

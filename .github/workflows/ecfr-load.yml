@@ -30,10 +30,8 @@ name: eCFR copy refresh
 # account. The database id comes from deploy/ecfr/wrangler.jsonc
 # (env.production d1_databases).
 
+# Dispatched by the 1102tools-scheduler Worker (23 * * * * UTC refresh, 50 9 * * * UTC verify).
 on:
-  schedule:
-    - cron: '23 * * * *'   # refresh
-    - cron: '50 9 * * *'   # safety net
   workflow_dispatch:
     inputs:
       command:
@@ -89,7 +87,7 @@ jobs:
         run: test -n "$CLOUDFLARE_D1_TOKEN" || { echo 'Add CLOUDFLARE_D1_TOKEN to the sam-data-load environment'; exit 1; }
       - name: Update the eCFR copy in D1
         run: |
-          if [ "$EVENT" = workflow_dispatch ]; then command="$INPUT_COMMAND"
+          if [ "$EVENT" = workflow_dispatch ]; then command="${INPUT_COMMAND:-refresh}"
           elif [ "$SCHEDULE" = '50 9 * * *' ]; then command=verify
           else command=refresh; fi
           case "$command" in refresh|verify|audit) ;; *) echo "unknown command $command"; exit 1 ;; esac

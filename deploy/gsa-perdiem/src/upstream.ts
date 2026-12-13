@@ -2,7 +2,7 @@
 // like the package's hosted mode (server.py _get, _pacing.py): a 24-hour
 // response cache, an hourly upstream budget below api.data.gov's 1,000
 // requests/hour, spacing between calls, and the provider's 429 cooldown.
-// Budget and spacing live in D1 so they hold across every Worker isolate.
+// Budget and spacing live in isolate memory so live GSA misses never pay D1 primary writes.
 import PACKAGE from "../../../servers/gsa-perdiem-mcp/server.json" with {type: "json"};
 import type {Database} from "./data.ts";
 import {PyFloat, dumps, loads, quote, quotePlus, squash, strip, pySlice} from "./py.ts";
@@ -36,8 +36,26 @@ export interface CacheLike {
   put(request: Request, response: Response): Promise<void>;
 }
 
+export interface UpstreamPacer {
+  calls: Map<number, {count: number; firstAt: number}>;
+  nextStart: number;
+  cooldownUntil: number;
+}
+
+export function createPacer(): UpstreamPacer {
+  return {calls: new Map(), nextStart: 0, cooldownUntil: 0};
+}
+
+const DEFAULT_PACER: UpstreamPacer = createPacer();
+
+export function resetDefaultPacer(): void {
+  DEFAULT_PACER.calls.clear();
+  DEFAULT_PACER.nextStart = 0;
+  DEFAULT_PACER.cooldownUntil = 0;
+}
+
 export interface UpstreamOptions {
-  db: Database;
+  db?: Database;
   key?: string;
   cache?: CacheLike | null;
   cacheOrigin?: string;
@@ -48,6 +66,8 @@ export interface UpstreamOptions {
   interval?: number;               // seconds between upstream starts; 0 disables pacing
   maxWait?: number;
   cacheSeconds?: number;
+  pacer?: UpstreamPacer;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 // ---------- credential-safe text ----------
@@ -160,7 +180,7 @@ function networkReason(error: unknown): string {
 // ---------- the client ----------
 
 export class Upstream {
-  private db: Database;
+  private pacer: UpstreamPacer;
   private key: string;
   private cache: CacheLike | null;
   private cacheOrigin: string;
@@ -171,9 +191,10 @@ export class Upstream {
   private interval: number;
   private maxWait: number;
   private cacheSeconds: number;
+  private waitUntil?: (promise: Promise<unknown>) => void;
 
   constructor(options: UpstreamOptions) {
-    this.db = options.db;
+    this.pacer = options.pacer ?? DEFAULT_PACER;
     this.key = strip(options.key ?? "");
     this.cache = options.cache ?? null;
     this.cacheOrigin = options.cacheOrigin ?? "https://gsa-perdiem.1102tools.com";
@@ -184,6 +205,7 @@ export class Upstream {
     this.interval = options.interval ?? REGISTERED_KEY_INTERVAL;
     this.maxWait = options.maxWait ?? MAX_SLOT_WAIT;
     this.cacheSeconds = options.cacheSeconds ?? RESPONSE_CACHE_SECONDS;
+    this.waitUntil = options.waitUntil;
   }
 
   get keyConfigured(): boolean {
@@ -194,26 +216,26 @@ export class Upstream {
     return this.cache && this.cacheSeconds > 0 ? new Request(`${this.cacheOrigin}/__gsa-api-cache/v1/${path}`) : null;
   }
 
-  /** Reserve one call in the rolling hour (minute buckets), or explain when to retry. */
-  private async reserveHourly(): Promise<void> {
+  /** Reserve one call in the rolling hour (minute buckets in isolate memory), or explain when to retry. */
+  private reserveHourly(): void {
     const now = this.clock() / 1000;
     const minute = Math.floor(now / 60);
-    const [reserved] = await this.db.batch<{calls: number}>([
-      this.db.prepare(
-        "INSERT INTO upstream_calls (minute, calls, first_at) SELECT ?1, 1, ?3 WHERE " +
-        "(SELECT COALESCE(SUM(calls), 0) FROM upstream_calls WHERE minute > ?1 - 60) < ?2 " +
-        "ON CONFLICT(minute) DO UPDATE SET calls = calls + 1 RETURNING calls",
-      ).bind(minute, this.hourlyCap, now),
-      this.db.prepare("DELETE FROM upstream_calls WHERE minute <= ?1 - 60").bind(minute),
-    ]);
-    if (reserved.results.length) return;
-    // Seconds until the oldest call in the window ages out. Python's
-    // int(x) + 1 on its nanosecond clock is ceil(x) in practice; this clock
-    // has millisecond steps, where int(x) + 1 would overshoot by a second.
-    const {results} = await this.db.prepare(
-      "SELECT first_at FROM upstream_calls WHERE minute > ?1 - 60 ORDER BY minute LIMIT 1",
-    ).bind(minute).all<{first_at: number}>();
-    const oldest = results[0]?.first_at ?? now;
+    let total = 0;
+    let oldest = now;
+    for (const [m, bucket] of this.pacer.calls) {
+      if (m <= minute - 60) {
+        this.pacer.calls.delete(m);
+      } else {
+        total += bucket.count;
+        if (bucket.firstAt < oldest) oldest = bucket.firstAt;
+      }
+    }
+    if (total < this.hourlyCap) {
+      const cur = this.pacer.calls.get(minute);
+      if (cur) cur.count += 1;
+      else this.pacer.calls.set(minute, {count: 1, firstAt: now});
+      return;
+    }
     const retry = Math.max(1, Math.ceil(oldest + 3600 - now));
     throw new ToolError(`The hosted ${SERVICE} server has used its shared hourly budget of ${this.hourlyCap} calls. Try again in ${minutesText(retry)}. For no shared limit, install it locally: https://1102tools.com/#local-or-hosted`);
   }
@@ -222,22 +244,16 @@ export class Upstream {
   private async waitForSlot(): Promise<void> {
     if (this.interval <= 0) return;
     const now = this.clock() / 1000;
-    const {results} = await this.db.prepare(
-      "INSERT INTO upstream_state (id, next_start, cooldown_until) VALUES (1, ?1 + ?2, 0) " +
-      "ON CONFLICT(id) DO UPDATE SET next_start = MAX(next_start, ?1, cooldown_until) + ?2 " +
-      "WHERE MAX(next_start, ?1, cooldown_until) - ?1 <= ?3 RETURNING next_start - ?2 AS start",
-    ).bind(now, this.interval, this.maxWait).all<{start: number}>();
-    if (!results.length) throw new DeadlineExceeded();
-    const wait = results[0].start - now;
+    const start = Math.max(this.pacer.nextStart, now, this.pacer.cooldownUntil);
+    if (start - now > this.maxWait) throw new DeadlineExceeded();
+    this.pacer.nextStart = start + this.interval;
+    const wait = start - now;
     if (wait > 0) await this.sleep(wait * 1000);
   }
 
-  private async recordCooldown(until: number): Promise<void> {
+  private recordCooldown(until: number): void {
     if (this.interval <= 0) return;
-    await this.db.prepare(
-      "INSERT INTO upstream_state (id, next_start, cooldown_until) VALUES (1, 0, ?1) " +
-      "ON CONFLICT(id) DO UPDATE SET cooldown_until = MAX(cooldown_until, ?1)",
-    ).bind(until).all();
+    if (until > this.pacer.cooldownUntil) this.pacer.cooldownUntil = until;
   }
 
   /** GET a GSA Per Diem API path (after /rates/) and return its parsed, redacted JSON. */
@@ -256,7 +272,7 @@ export class Upstream {
     }
     const key = this.key;
     if (!key) throw new ToolError(HOSTED_KEY_MISSING);
-    await this.reserveHourly();
+    this.reserveHourly();
     await this.waitForSlot();
     // The key travels in api.data.gov's X-Api-Key header, never in the URL.
     let response: Response;
@@ -275,7 +291,7 @@ export class Upstream {
     if (response.status === 429) {
       const now = this.clock() / 1000;
       const until = retryAfterEpoch(safeHeaders(response.headers).retry_after, now);
-      if (until !== null) await this.recordCooldown(until);
+      if (until !== null) this.recordCooldown(until);
       throw new ToolError(limitedMessage(until === null ? null : until - now));
     }
     if (response.status >= 400) throw new ToolError(formatError(response.status));
@@ -288,9 +304,14 @@ export class Upstream {
     payload = redactPayload(payload, key);
     // A null payload is never served from the container's cache either.
     if (cacheKey && payload !== null) {
-      await this.cache!.put(cacheKey, new Response(dumps(payload, null, true), {
+      const put = this.cache!.put(cacheKey, new Response(dumps(payload, null, true), {
         headers: {"Content-Type": "application/json", "Cache-Control": `max-age=${this.cacheSeconds}`},
       })).catch(() => undefined);
+      if (this.waitUntil) {
+        this.waitUntil(put);
+      } else {
+        await put;
+      }
     }
     return payload;
   }

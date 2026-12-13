@@ -1,6 +1,6 @@
 name: Daily live tests
 
-# Once a week, run the live tests of the five servers that call a government
+# Once a day, run the live tests of the five servers that call a government
 # API on every request, against the real API. They catch a changed field, a new
 # error or a moved endpoint that the offline tests and the half-hourly health
 # check (one tool call per server) can't see. Each test is paced about a second

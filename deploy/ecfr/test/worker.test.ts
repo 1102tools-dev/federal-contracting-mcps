@@ -2,7 +2,7 @@
 // writes, built by scripts/load_ecfr.py build into SQLite and read through a
 // D1-shaped adapter. Tool-by-tool parity with the Python server is
 // scripts/parity.py; this covers the contract, D1 use, what is forwarded and
-// how, failures, the HTTP edge, staging's FORWARD_URL and the Python helpers.
+// how, failures, the HTTP edge, and the Python helpers.
 //
 // ECFR_TEST_DB names a database built that way (the hosted tests workflow builds
 // it); otherwise the test builds one with ECFR_PYTHON, the package's .venv, or
@@ -19,12 +19,11 @@ import {TURNED_AWAY_HEADER} from "../../shared/edge.ts";
 import {MinuteCounter} from "../../shared/rate-counter.ts";
 import {Forward} from "../src/args.ts";
 import {sizeOf} from "../src/assemble.ts";
-import {toForwardUrl} from "../src/forward.ts";
 import {dumps} from "../src/pyjson.ts";
 import {pyInt} from "../src/text.ts";
 import {LIVE_TOOLS, TOOLS} from "../src/tools.ts";
 import {alternateNamed, checkTitle48Chapter, coerceCfrStr, validateDate} from "../src/validate.ts";
-import {answerKey} from "../src/rpc.ts";
+import {answerKey, resetVersionCache} from "../src/rpc.ts";
 import {callTool, handleMessage, makeWorker} from "../src/worker.ts";
 import {d1} from "./d1.ts";
 
@@ -295,27 +294,6 @@ test("a D1 failure or a gap in the copy forwards at once, logging only a categor
   for (const line of logged) assert.ok(!line.includes("secret"));
 });
 
-test("staging sends forwarded requests to FORWARD_URL with the MCP headers only", async () => {
-  const seen: {url: string; init: RequestInit}[] = [];
-  const restore = mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-    seen.push({url, init});
-    return new Response('{"production":true}', {status: 200, headers: {"Content-Type": "application/json"}});
-  });
-  try {
-    const body = new TextEncoder().encode(JSON.stringify(toolCall("search_cfr", {query: "audit"}))).buffer;
-    const request = post("{}", {"MCP-Protocol-Version": "2025-06-18", "CF-Connecting-IP": "203.0.113.9", Cookie: "c=1"});
-    const response = await toForwardUrl("https://ecfr.1102tools.com/mcp", request, body);
-    assert.equal(await response.text(), '{"production":true}');
-    assert.equal(response.headers.get("X-1102tools-Backend"), "forward_url");
-    const headers = new Headers(seen[0].init.headers);
-    assert.equal(seen[0].url, "https://ecfr.1102tools.com/mcp");
-    assert.deepEqual([...headers.keys()].sort(), ["accept", "content-type", "mcp-protocol-version", "user-agent", "x-1102tools-monitor"]);
-    assert.equal(seen[0].init.body, body);
-  } finally {
-    restore.mock.restore();
-  }
-});
-
 // ---------- HTTP ----------
 
 test("HTTP edge: health, docs, origin, rate limit, methods, body limits, message kinds", async () => {
@@ -433,8 +411,9 @@ test("the answer cache gives the same bytes and is keyed to the copy's version",
   assert.deepEqual(await cached("get_cfr_content", {section: "15.305", title_number: 48, page: 1}), {trace: "hit", text: plain});
   assert.equal((await cached("get_cfr_content", {section: "15.305", page: "1"})).trace, "hit");
   assert.equal((await cached("get_cfr_content", {section: "15.306"})).trace, "miss");
-  // A load writes a new version: older entries are never used again.
+  // A load writes a new version: once the 60s version cache expires, older entries are never used again.
   sqlite.exec("UPDATE meta SET value = 'next-load' WHERE key = 'version'");
+  resetVersionCache();
   assert.deepEqual(await cached("get_cfr_content", {section: "15.305"}), {trace: "miss", text: plain});
   assert.equal((await cached("get_cfr_content", {section: "15.305"})).trace, "hit");
   assert.equal(cache.store.size, 3);
@@ -477,6 +456,7 @@ test("errors, forwarded calls, a copy without a version and answers read across 
   assert.equal((await callTool("get_cfr_content", {section: "15.305"}, env(true, racing, {ANSWER_CACHE: cache}), raced as any) as any).isError, false);
   assert.deepEqual([raced.cache, cache.store.size], ["miss", 0]);
   sqlite.exec("DELETE FROM meta WHERE key = 'version'");
+  resetVersionCache();
   const none: {cache?: string} = {};
   assert.equal((await callTool("get_cfr_content", {section: "15.305"}, withCache, none as any) as any).isError, false);
   assert.deepEqual([none.cache, cache.store.size], [undefined, 0]);

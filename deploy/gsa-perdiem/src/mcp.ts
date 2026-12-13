@@ -1,4 +1,5 @@
-import {MAX_BODY_BYTES, explainCapacity, rateLimited, readBounded, tooLarge, withinLimit} from "../../shared/edge.ts";
+import {MAX_BODY_BYTES, explainCapacity, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
+import {handleModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {Snapshot, type Database} from "./data.ts";
 import {dumps, loads} from "./py.ts";
@@ -18,8 +19,11 @@ export const REQUEST_DEADLINE_MS = 55_000;
 // admission limits; a Worker has no queue, so the values are fixed.
 const ADMISSION = {processing: 16, waiting: 32, total: 48, deadline_seconds: 55};
 
+type ReplicatedDatabase = Database & {withSession?(constraint: "first-unconstrained"): Database};
+const readSession = (db: ReplicatedDatabase): Database => db.withSession?.("first-unconstrained") ?? db;
+
 export interface WorkerEnv {
-  DB: Database;
+  DB: ReplicatedDatabase;
   REQUEST_LIMITER: {limit(options: {key: string}): Promise<{success: boolean}>};
   AI_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
@@ -35,6 +39,7 @@ export interface Runtime {
   fetch?: typeof fetch;
   upstream?: Partial<ConstructorParameters<typeof Upstream>[0]>;
   deadlineMs?: number;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any};
@@ -46,9 +51,10 @@ const rpcError = (id: unknown, code: number, message: string, data?: unknown) =>
 
 function context(env: WorkerEnv, runtime: Runtime): Context {
   const cache = runtime.cache !== undefined ? runtime.cache : (globalThis as any).caches?.default ?? null;
+  const db = readSession(env.DB);
   return {
-    snapshot: new Snapshot(env.DB),
-    upstream: new Upstream({db: env.DB, key: env.PERDIEM_API_KEY, cache, fetch: runtime.fetch, ...runtime.upstream}),
+    snapshot: new Snapshot(db),
+    upstream: new Upstream({db, key: env.PERDIEM_API_KEY, cache, fetch: runtime.fetch, waitUntil: runtime.waitUntil, ...runtime.upstream}),
     today: runtime.now ? runtime.now() : new Date(),
   };
 }
@@ -129,7 +135,9 @@ function withExactArguments(body: string, message: Message): Message {
   return {...message, params: {...message.params, arguments: exact.params.arguments}};
 }
 
-export async function serve(request: Request, env: WorkerEnv, runtime: Runtime = {}): Promise<Response> {
+export async function serve(request: Request, env: WorkerEnv, runtime: Runtime = {}, ctx?: ExecutionContext): Promise<Response> {
+  const waitUntil = runtime.waitUntil ?? (ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined);
+  const rt = waitUntil && !runtime.waitUntil ? {...runtime, waitUntil} : runtime;
   const url = new URL(request.url);
   if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
   if (url.pathname !== "/mcp" && url.pathname !== "/health") {
@@ -137,7 +145,7 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   }
   const origin = request.headers.get("Origin");
   if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-  if (!await withinLimit(request, env, 120)) return rateLimited(request, "GSA Per Diem", 120);
+  if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil);
   if (url.pathname === "/health") {
     if (request.method !== "GET") return new Response(null, {status: 405});
     // As the container reported it: "development" when no release is recorded.
@@ -147,29 +155,57 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   if (Number(request.headers.get("Content-Length") ?? "0") > MAX_BODY_BYTES) return tooLarge();
   const raw = await readBounded(request);
   if (raw === null) return tooLarge();
-  let message: unknown;
-  let body: string;
-  try {
-    // The SDK's JSON parser rejects invalid UTF-8 and lone surrogate escapes.
-    body = new TextDecoder("utf-8", {fatal: true}).decode(raw);
-    message = JSON.parse(body);
-    if (!wellFormed(message)) throw new SyntaxError("lone surrogate");
-  } catch {
-    return json(rpcError(null, -32700, "Parse error."), 400);
-  }
-  // Batches, non-objects, and malformed envelopes: 400, as the SDK answers
-  // (it adds pydantic's union-validation text to the message).
-  if (Array.isArray(message) || typeof message !== "object" || message === null || !isEnvelope(message as Message)) {
-    return json(rpcError(null, -32602, INVALID_MESSAGE), 400);
-  }
-  let response: object | null;
-  try {
-    response = await handleMessage(withExactArguments(body, message as Message), env, runtime);
-  } catch (error) {
-    if (!(error instanceof DeadlineExceeded)) throw error;
-    // The busy answer: a readable tool error for a tools/call, else a JSON-RPC error (504).
-    return explainCapacity(new Response(null, {status: 504}), raw, "GSA Per Diem");
-  }
-  // dumps keeps Python's float text and dict key order in structuredContent.
-  return response ? new Response(dumps(response, null), {headers: {"Content-Type": "application/json"}}) : new Response(null, {status: 202});
+  // Long-lived 2026-07-28 listen streams, served at the edge.
+  const listen = listenAtEdge(request.headers, raw);
+  if (listen) return listen;
+  const answerD1 = async (): Promise<Response> => {
+    if (!await withinExactLimit(request, raw, env, 120, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil, raw);
+    const version = request.headers.get("MCP-Protocol-Version");
+    if (version !== null && !PROTOCOL_VERSIONS.includes(version)) {
+      let modernRes: Response;
+      try {
+        modernRes = await handleModern(request, raw, async (name, args) => ({
+          ...await withDeadline(callTool(context(env, rt), name, args), rt.deadlineMs ?? REQUEST_DEADLINE_MS),
+        }));
+      } catch (error) {
+        if (!(error instanceof DeadlineExceeded)) throw error;
+        return explainCapacity(new Response(null, {status: 504}), raw, "GSA Per Diem");
+      }
+      const tagged = new Response(modernRes.body, modernRes);
+      tagged.headers.set("X-1102tools-Backend", "d1");
+      return tagged;
+    }
+    let message: unknown;
+    let body: string;
+    try {
+      // The SDK's JSON parser rejects invalid UTF-8 and lone surrogate escapes.
+      body = new TextDecoder("utf-8", {fatal: true}).decode(raw);
+      message = JSON.parse(body);
+      if (!wellFormed(message)) throw new SyntaxError("lone surrogate");
+    } catch {
+      return json(rpcError(null, -32700, "Parse error."), 400);
+    }
+    // Batches, non-objects, and malformed envelopes: 400, as the SDK answers
+    // (it adds pydantic's union-validation text to the message).
+    if (Array.isArray(message) || typeof message !== "object" || message === null || !isEnvelope(message as Message)) {
+      return json(rpcError(null, -32602, INVALID_MESSAGE), 400);
+    }
+    let response: object | null;
+    try {
+      response = await handleMessage(withExactArguments(body, message as Message), env, rt);
+    } catch (error) {
+      if (!(error instanceof DeadlineExceeded)) throw error;
+      // The busy answer: a readable tool error for a tools/call, else a JSON-RPC error (504).
+      return explainCapacity(new Response(null, {status: 504}), raw, "GSA Per Diem");
+    }
+    // dumps keeps Python's float text and dict key order in structuredContent.
+    return response
+      ? new Response(dumps(response, null), {headers: {"Content-Type": "application/json", "X-1102tools-Backend": "d1"}})
+      : new Response(null, {status: 202});
+  };
+  return withEdgeCache(
+    raw,
+    {service: "gsa-perdiem", ttl: 3600, release: env.RELEASE_SHA || SERVER_VERSION, cache: rt.cache ?? undefined, waitUntil},
+    answerD1,
+  );
 }

@@ -2,12 +2,12 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "sam-gov-mcp",
   "main": "src/index.ts",
-  "compatibility_date": "2026-09-07",
+  "compatibility_date": "2026-12-13",
   "compatibility_flags": [
     "nodejs_compat"
   ],
   "account_id": "846d3e41e48446abcd3570c0959f9fb5",
-  "workers_dev": true,
+  "workers_dev": false,
   // Worker only, no container: tools query D1 directly. The nightly loader
   // is scheduled separately for opportunities and public entities/exclusions.
   "d1_databases": [
@@ -101,6 +101,9 @@
     "logs": {
       "enabled": true,
       "invocation_logs": false
+    },
+    "traces": {
+      "enabled": true
     }
   },
   "analytics_engine_datasets": [
@@ -112,6 +115,17 @@
   "env": {
     "production": {
       "name": "sam-gov-mcp",
+      "workers_dev": false,
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true,
+          "invocation_logs": false
+        },
+        "traces": {
+          "enabled": true
+        }
+      },
       "routes": [
         {
           "pattern": "sam.1102tools.com",

@@ -1,4 +1,4 @@
-import {ftsQuery, loadingMarkerFresh, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
+import {agencyPredicate, ftsQuery, loadingMarkerFresh, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
 import {explorerCorsHeaders, openOnlyClause} from "./explorer-api.ts";
 import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, sesThrottled, type SesCredentials, type SesSender} from "./ses.ts";
 import type {Statement} from "./public-types.ts";
@@ -30,8 +30,8 @@ const CONFIRMS_GLOBAL_PER_DAY = 5_000;
 const CONFIRMS_GLOBAL_RESERVED = 500;
 /** Confirmations per client IP per US Eastern day. */
 const CONFIRMS_PER_IP_PER_DAY = 100; // offices share a few public addresses
-/** Subscribe POSTs per client IP per minute, counted exactly. */
-const SUBSCRIBES_PER_IP_PER_MINUTE = 10;
+/** Subscribe POSTs per client IP per minute, counted exactly (aligned with ALERT_SUBSCRIBE_LIMITER). */
+const SUBSCRIBES_PER_IP_PER_MINUTE = 5;
 const IP_SENDS_KEEP_MS = 48 * 3600_000;
 const MAX_BODY_CHARS = 10_000;
 const GLOBAL_CAP_MESSAGE = "Too many alert signups today. Try again tomorrow.";
@@ -975,10 +975,11 @@ async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: strin
     }
   }
   if (f.agency) {
-    // % and _ are matched literally, so "%" can never become "match everything".
-    const like = `%${f.agency.replace(/[\\%_]/g, c => `\\${c}`)}%`;
-    where.push("(o.department LIKE ? ESCAPE '\\' OR o.sub_tier LIKE ? ESCAPE '\\' OR o.office LIKE ? ESCAPE '\\')");
-    params.push(like, like, like);
+    // % and _ are matched literally, so "%" can never become "match everything",
+    // and patterns over D1's 50-byte LIKE cap fall back to instr(lower(...)).
+    const ap = agencyPredicate(f.agency, ["o.department", "o.sub_tier", "o.office"], {escapeWildcards: true});
+    where.push(ap.sql);
+    params.push(...ap.params);
   }
   if (f.office_state) {
     where.push("o.office_state = ?");
@@ -1889,8 +1890,8 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
           `DELETE FROM alert_sent_notices WHERE email = ? AND sent_at = ? AND notice_id IN (${marks(part.length)})`
         ).bind(email, sentAt, ...part)),
         ...doneAlerts.map(a => alertsDb.prepare(
-          "UPDATE alert_subscriptions SET last_sent_file_date = ?, last_sent_at = ? WHERE id = ?"
-        ).bind(a.last_sent_file_date ?? null, a.last_sent_at ?? null, a.id)),
+          "UPDATE alert_subscriptions SET last_sent_file_date = ?, last_sent_at = ?, first_run_done = ? WHERE id = ?"
+        ).bind(a.last_sent_file_date ?? null, a.last_sent_at ?? null, a.first_run_done ?? 0, a.id)),
       ];
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {

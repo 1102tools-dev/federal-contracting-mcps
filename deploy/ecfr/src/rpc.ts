@@ -25,11 +25,24 @@ export const readSession = (db: ReplicatedDatabase): Database => db.withSession?
 type AnswerCache = {match(key: Request): Promise<Response | undefined>; put(key: Request, response: Response): Promise<void>};
 const CACHE_SECONDS = 86400;
 const VERSION_SQL = "SELECT value FROM meta WHERE key = 'version'";
+const VERSION_TTL_MS = 60_000;
+
+let versionCache = new WeakMap<object, {value: string | null; expires: number}>();
+
+/** Test hook: clear the in-memory meta.version cache. */
+export function resetVersionCache(): void {
+  versionCache = new WeakMap();
+}
 
 /** Whether the answer came from the cache, for the tool-call log (X-1102tools-Cache). */
 export interface Trace {
   cache?: "hit" | "miss";
+  waitUntil?: (promise: Promise<unknown>) => void;
+  onCacheMiss?: () => Promise<void>;
 }
+
+/** Thrown when a cache-miss rate limit check rejects the request. */
+export class RateLimited extends Error {}
 
 export interface Env {
   DB: ReplicatedDatabase;
@@ -43,8 +56,6 @@ export interface Env {
   ORIGIN_SECRET?: string;
   RELEASE_SHA?: string;
   ANSWER_CACHE?: AnswerCache; // tests only; deployed Workers use caches.default
-  // Staging only: forwarded requests go here (production's /mcp) instead of the Origin or container.
-  FORWARD_URL?: string;
 }
 
 // A JSON object (parseJson turns floats into PyFloat objects, which are not).
@@ -99,7 +110,13 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
     if (cache) {
       // Invalid arguments are answered before anything is read.
       const validated = validateArgs(name, args);
-      version = ((await db.prepare(VERSION_SQL).all<{value: string}>()).results[0]?.value) ?? null;
+      const cachedVersion = versionCache.get(env.DB);
+      if (cachedVersion && Date.now() < cachedVersion.expires) {
+        version = cachedVersion.value;
+      } else {
+        version = ((await db.prepare(VERSION_SQL).all<{value: string}>()).results[0]?.value) ?? null;
+        versionCache.set(env.DB, {value: version, expires: Date.now() + VERSION_TTL_MS});
+      }
       if (version !== null) {
         key = await answerKey(name, validated, version, env.RELEASE_SHA || SERVER_INFO.version);
         const hit = await cache.match(key).catch(() => undefined);
@@ -117,15 +134,23 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
         trace.cache = "miss";
       }
     }
+    if (trace.onCacheMiss) await trace.onCacheMiss();
     const seen = key ? versioned(db) : null;
     const data = await handler(seen?.db ?? db, args);
     const text = dumps(data, 2);
     // Stored only when every read saw the version the key names (no load in between).
-    if (cache && key && seen!.versions.length && seen!.versions.every(v => v === version)) {
-      await cache.put(key, new Response(text, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${CACHE_SECONDS}`}})).catch(() => {});
+    if (cache && key && seen!.versions.length) {
+      if (seen!.versions.every(v => v === version)) {
+        const put = cache.put(key, new Response(text, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${CACHE_SECONDS}`}})).catch(() => {});
+        if (trace.waitUntil) trace.waitUntil(put);
+        else await put;
+      } else {
+        versionCache.delete(env.DB);
+      }
     }
     return result(text, data);
   } catch (error) {
+    if (error instanceof RateLimited) throw error;
     if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);
     if (error instanceof Forward) throw error;
     // A D1 failure or a gap in the copy: the Python server answers instead.

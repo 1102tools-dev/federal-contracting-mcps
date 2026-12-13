@@ -9,7 +9,7 @@ import {TURNED_AWAY_HEADER} from "../../shared/edge.ts";
 import {REQUEST_DEADLINE_MS, SERVER_VERSION, handleMessage, serve, type Runtime} from "../src/mcp.ts";
 import {loads, dumps, repr, round2, float} from "../src/py.ts";
 import {DataUnavailable, TOOLS} from "../src/tools.ts";
-import {BASE_URL, MAX_SLOT_WAIT, USER_AGENT, Upstream, type CacheLike} from "../src/upstream.ts";
+import {BASE_URL, MAX_SLOT_WAIT, USER_AGENT, Upstream, createPacer, type CacheLike} from "../src/upstream.ts";
 import {ROOT, d1, loadedDatabaseFile} from "./d1.ts";
 
 const DB_FILE = loadedDatabaseFile();
@@ -281,8 +281,9 @@ test("pacing spaces upstream starts across isolates and honors Retry-After", asy
     "limited-long": {status: 429, body: "{}", headers: {"retry-after": "150"}},
     c: {body: {}},
   };
+  const pacer = createPacer();
   const make = () => new Upstream({
-    db, key: KEY, fetch: gsa(responses), clock: () => now, sleep: async ms => { waits.push(ms); now += ms; },
+    db, key: KEY, pacer, fetch: gsa(responses), clock: () => now, sleep: async ms => { waits.push(ms); now += ms; },
   });
   await make().get("a");
   await make().get("b");
@@ -302,9 +303,10 @@ test("a wait beyond the deadline gets the readable busy answer", async () => {
   const now = Date.now();
   const path = CITY("Boise", []).path;
   const {env} = setup({db});
-  db.sqlite.prepare("UPDATE upstream_state SET cooldown_until = ?").run(now / 1000 + MAX_SLOT_WAIT + 5);
+  const pacer = createPacer();
+  pacer.cooldownUntil = now / 1000 + MAX_SLOT_WAIT + 5;
   const response = await serve(post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "lookup_city_perdiem", arguments: {city: "Boise", state: "VA"}}}), env,
-    {now: () => TODAY, cache: null, fetch: gsa({[path]: {body: {}}})});
+    {now: () => TODAY, cache: null, fetch: gsa({[path]: {body: {}}}), upstream: {pacer}});
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Retry-After"), "60");
   assert.deepEqual(await response.json(), {jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: BUSY}], isError: true}});
@@ -320,10 +322,11 @@ test("a request still running at the deadline gets the busy answer", async () =>
   assert.equal(REQUEST_DEADLINE_MS, 55_000);
 });
 
-test("the hourly budget is shared through D1", async () => {
+test("the hourly budget is enforced in isolate memory without D1 writes", async () => {
   const db = d1(new DatabaseSync(DB_FILE));
   setup({db});
-  const make = () => new Upstream({db, key: KEY, fetch: gsa({a: {body: {}}, b: {body: {}}, c: {body: {}}}), interval: 0, hourlyCap: 2});
+  const pacer = createPacer();
+  const make = () => new Upstream({db, key: KEY, pacer, fetch: gsa({a: {body: {}}, b: {body: {}}, c: {body: {}}}), interval: 0, hourlyCap: 2});
   await make().get("a");
   await make().get("b");
   await assert.rejects(make().get("c"), {message: "The hosted GSA Per Diem server has used its shared hourly budget of 2 calls. Try again in about 60 minutes. For no shared limit, install it locally: https://1102tools.com/#local-or-hosted"});

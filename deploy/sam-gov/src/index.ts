@@ -1,5 +1,5 @@
 import {publicDocs} from "./public-docs.ts";
-import {handleExplorerApi} from "./explorer-api.ts";
+import {explorerCorsHeaders, handleExplorerApi} from "./explorer-api.ts";
 import {handleAlertsApi, runNightlyAlerts, withAlertCors} from "./alerts.ts";
 import {rateLimited, withToolCallLog, withinLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
@@ -304,7 +304,12 @@ export function recordMetrics(record: ToolCallRecord, env: Env): void {
   });
 }
 
-export async function handleMessage(message: Message, env: Env, trace: CallTrace = {}): Promise<object | null> {
+export async function handleMessage(
+  message: Message,
+  env: Env,
+  trace: CallTrace = {},
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<object | null> {
   const {id, method, params} = message;
   if (message.jsonrpc !== "2.0" || typeof method !== "string") return rpcError(id, -32600, "Invalid JSON-RPC request.");
   // Notifications (no id) get no response body.
@@ -384,7 +389,9 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
       populateTrace(trace, name, argRecord, data);
       if (cache && key) {
         const body = JSON.stringify(data);
-        await cache.put(key, new Response(body, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`}})).catch(() => {});
+        const putPromise = cache.put(key, new Response(body, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`}})).catch(() => {});
+        if (waitUntil) waitUntil(putPromise);
+        else await putPromise;
       }
       return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify(data)}], structuredContent: data}};
     }
@@ -393,15 +400,25 @@ export async function handleMessage(message: Message, env: Env, trace: CallTrace
   }
 }
 
-async function serve(request: Request, env: Env): Promise<Response> {
+function withExplorerCors(request: Request, response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(explorerCorsHeaders(request))) headers.set(k, v);
+  return new Response(response.body, {status: response.status, headers});
+}
+
+async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
+  const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
+  if (url.pathname === "/api/explorer/alerts/ses-events") {
+    return handleAlertsApi(request, url, env);
+  }
   if (url.pathname.startsWith("/api/explorer/alerts/")) {
     // The 429 carries the alert CORS headers so the Explorer page can read it.
     if (request.method !== "OPTIONS" && !await withinLimit(request, env, 60)) return withAlertCors(request, await rateLimited(request, "SAM.gov", 60));
     return handleAlertsApi(request, url, env);
   }
   if (url.pathname.startsWith("/api/explorer/")) {
-    if (request.method !== "OPTIONS" && !await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
+    if (request.method !== "OPTIONS" && !await withinLimit(request, env, 120)) return withExplorerCors(request, await rateLimited(request, "SAM.gov", 120));
     const db = readSession(env.DB);
     const historyDbs = [env.HISTORY_DB, env.HISTORY_DB_OLDER].filter((d): d is ReplicatedDatabase => Boolean(d)).map(readSession);
     const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
@@ -411,9 +428,13 @@ async function serve(request: Request, env: Env): Promise<Response> {
     const stamp = (!isWarm && (request.method === "GET" || request.method === "HEAD"))
       ? await getLoadStamp(useEdgeMemCache, "opportunities", db, new Date(), needsHist ? historyDbs[0] : undefined, needsHist ? historyDbs[1] : undefined)
       : null;
-    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS);
+    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil);
   }
-  if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+  if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
+    const headers: Record<string, string> = {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"};
+    if (url.pathname === "/.well-known/openai-apps-challenge") headers["Cache-Control"] = "no-store";
+    return new Response(request.method === "HEAD" ? null : publicDocs[url.pathname], {headers});
+  }
   if (url.pathname !== "/mcp" && url.pathname !== "/health") {
     return new Response("SAM.gov MCP by 1102tools. Connect at /mcp.", {status: url.pathname === "/" ? 200 : 404});
   }
@@ -438,7 +459,7 @@ async function serve(request: Request, env: Env): Promise<Response> {
     return json(rpcError(null, -32600, "Send one JSON-RPC message per request."), 400);
   }
   const trace: CallTrace = {};
-  const response = await handleMessage(message as Message, env, trace);
+  const response = await handleMessage(message as Message, env, trace, waitUntil);
   if (!response) return new Response(null, {status: 202});
   const out = json(response);
   if (trace.cache) out.headers.set("X-1102tools-Cache", trace.cache);
@@ -452,11 +473,17 @@ async function serve(request: Request, env: Env): Promise<Response> {
 const logged = withToolCallLog("sam-gov", serve, recordMetrics);
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const response = await logged(request, env);
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    // SNS bounce/complaint webhooks can exceed withToolCallLog's 64 KB MCP cap
+    // (alerts.ts enforces its own 256 KB limit) and must not share user IP limits.
+    if (url.pathname === "/api/explorer/alerts/ses-events") {
+      return handleAlertsApi(request, url, env);
+    }
+    const response = await logged(request, env, ctx);
     // The body limit answers before serve() runs; on the alert routes its 413
     // carries the alert CORS headers so the Explorer page can show it.
-    if (response.status === 413 && new URL(request.url).pathname.startsWith("/api/explorer/alerts/")) {
+    if (response.status === 413 && url.pathname.startsWith("/api/explorer/alerts/")) {
       return withAlertCors(request, response);
     }
     return response;
@@ -464,6 +491,15 @@ export default {
   // Every 5 minutes. A tick is two cheap reads once the current SAM.gov file
   // date has been handled; otherwise it sends, or resumes, the nightly digests.
   async scheduled(_controller, env, ctx) {
-    ctx.waitUntil(runNightlyAlerts(env));
+    ctx.waitUntil(
+      runNightlyAlerts(env).catch(err => {
+        console.error(JSON.stringify({
+          event: "nightly_alerts_unhandled_error",
+          error: failureCategory(err),
+          message: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
+        }));
+        throw err;
+      }),
+    );
   },
 } satisfies ExportedHandler<Env>;

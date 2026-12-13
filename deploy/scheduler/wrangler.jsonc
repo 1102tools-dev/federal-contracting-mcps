@@ -2,14 +2,15 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "1102tools-scheduler",
   "main": "src/index.ts",
-  "compatibility_date": "2026-09-07",
+  "compatibility_date": "2026-12-13",
   "account_id": "846d3e41e48446abcd3570c0959f9fb5",
   "workers_dev": false,
   "preview_urls": false,
   "routes": [],
   "observability": {
     "enabled": true,
-    "logs": {"enabled": true, "invocation_logs": false}
+    "logs": {"enabled": true, "invocation_logs": false},
+    "traces": {"enabled": true}
   },
   "env": {
     "production": {
@@ -19,7 +20,16 @@
       "routes": [],
       "secrets": {"required": ["GITHUB_DISPATCH_TOKEN"]},
       "triggers": {
-        "crons": ["15 */2 * * *", "15 */4 * * *", "10 10 * * *", "10 11 * * *", "40 9 * * *", "7,37 * * * *"]
+        "crons": [
+          "15 */2 * * *",
+          "15 */4 * * *",
+          "10 10 * * *",
+          "10 11 * * *",
+          "40 9 * * *",
+          "23 * * * *",
+          "50 9 * * *",
+          "7,37 * * * *"
+        ]
       }
     }
   }

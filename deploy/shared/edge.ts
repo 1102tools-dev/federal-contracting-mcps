@@ -48,8 +48,8 @@ const PROTOCOL_META = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities";
 const SUBSCRIPTION_META = "io.modelcontextprotocol/subscriptionId";
 const FLAGS = ["toolsListChanged", "promptsListChanged", "resourcesListChanged"] as const;
-export const LISTEN_PING_MS = 15_000;
-export const LISTEN_MAX_MS = 30 * 60_000;
+export const LISTEN_PING_MS = 10_000;
+export const LISTEN_MAX_MS = 25_000;
 
 const SSE_HEADERS = {
   "Content-Type": "text/event-stream",
@@ -121,14 +121,25 @@ export function listenAtEdge(
   const meta = {[SUBSCRIPTION_META]: id};
   const {readable, writable} = new TransformStream<Uint8Array, Uint8Array>();
   const writer = writable.getWriter();
+  let closed = false;
+  let wake: (() => void) | undefined;
+  const onClose = () => { closed = true; wake?.(); };
+  writer.closed.then(onClose, onClose);
+  const wait = (ms: number) => new Promise<void>(resolve => {
+    if (closed) return resolve();
+    const timer = setTimeout(() => { wake = undefined; resolve(); }, ms);
+    wake = () => { clearTimeout(timer); wake = undefined; resolve(); };
+  });
   (async () => {
     try {
       await writer.write(frame({jsonrpc: "2.0", method: "notifications/subscriptions/acknowledged",
         params: {_meta: meta, notifications: honored}}));
       for (let waited = timing.pingMs; waited <= timing.maxMs; waited += timing.pingMs) {
-        await sleep(timing.pingMs);
+        await wait(timing.pingMs);
+        if (closed) return;
         await writer.write(PING);
       }
+      if (closed) return;
       await writer.write(frame({jsonrpc: "2.0", id, result: {_meta: meta, resultType: "complete"}}));
       await writer.close();
     } catch {
@@ -208,13 +219,16 @@ function markOrigin(base: string, up: boolean, now = Date.now()): void {
   probes.set(base, {checked: now, up: Promise.resolve(up)});
 }
 
-export function originUp(base: string, releaseSha?: string, now = Date.now(), probeMs = ORIGIN_PROBE_MS): Promise<boolean> {
+export function originUp(base: string, releaseSha?: string, now = Date.now(), probeMs = ORIGIN_PROBE_MS, secret?: string): Promise<boolean> {
   const cached = probes.get(base);
   if (cached && now - cached.checked < ORIGIN_PROBE_TTL_MS) return cached.up;
   // Concurrent requests share one probe.
   const up = (async () => {
     try {
-      const response = await fetch(`${base}/health`, {signal: AbortSignal.timeout(probeMs)});
+      const response = await fetch(`${base}/health`, {
+        headers: secret ? {"X-Origin-Auth": secret} : undefined,
+        signal: AbortSignal.timeout(probeMs),
+      });
       if (!response.ok || !isJson(response)) {
         await response.body?.cancel();
         return false;
@@ -234,11 +248,11 @@ function isJson(response: Response): boolean {
 }
 
 // Answers from the tunnel, gateway or Cloudflare rather than the MCP server:
-// HTML or text 403 (secret mismatch), 404 (unknown host), 502-504 (server or
+// HTML or text 403 (secret mismatch), 404 (unknown host), 500/502-504 (server or
 // gateway down) and 52x (tunnel down). The MCP server answers JSON.
 export function isOriginFailure(response: Response): boolean {
   if (isJson(response)) return false;
-  return [403, 404, 502, 503, 504].includes(response.status) || response.status >= 520;
+  return [403, 404, 500, 502, 503, 504].includes(response.status) || response.status >= 520;
 }
 
 function tagged(response: Response, backend: string): Response {
@@ -263,7 +277,7 @@ export async function originFirst(
   let reason = "not_configured";
   if (base && env.ORIGIN_SECRET) {
     reason = "probe_failed";
-    if (await originUp(base, env.RELEASE_SHA)) {
+    if (await originUp(base, env.RELEASE_SHA, Date.now(), ORIGIN_PROBE_MS, env.ORIGIN_SECRET)) {
       const headers = new Headers(init.headers);
       for (const name of CLIENT_HEADERS) headers.delete(name);
       for (const [name, value] of Object.entries(extra)) if (value) headers.set(name, value);
@@ -499,6 +513,7 @@ export interface EdgeCacheOptions {
   defaultTtl?: number;
   release?: string;
   cache?: EdgeAnswerCache;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 function stableJson(value: unknown): unknown {
@@ -566,6 +581,7 @@ export async function withEdgeCache(
   }
 
   const response = await fetchOrigin();
+  if (response.headers.has(TURNED_AWAY_HEADER) || response.status === 429) return response;
   const headers = new Headers(response.headers);
   headers.set("X-1102tools-Cache", "miss");
   const size = Number(response.headers.get("Content-Length") ?? "0");
@@ -575,12 +591,17 @@ export async function withEdgeCache(
   const text = await response.text();
   const parsed = rpcAnswer(text);
   if (isObject(parsed) && isObject(parsed.result) && parsed.result.isError !== true && !isObject(parsed.error)) {
-    await cache.put(
+    const put = cache.put(
       key,
       new Response(JSON.stringify(parsed.result), {
         headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${seconds}`},
       }),
     ).catch(() => {});
+    if (options.waitUntil) {
+      options.waitUntil(put);
+    } else {
+      await put;
+    }
   }
   headers.delete("Content-Length");
   return new Response(text, {status: response.status, statusText: response.statusText, headers});
@@ -643,19 +664,19 @@ export const TURNED_AWAY_HEADER = "X-1102tools-Turned-Away";
 
 /** Logs each tools/call a Worker answers itself (the D1 services), the same
  * way the container-backed Workers log the calls they forward. */
-export function withToolCallLog<E>(
+export function withToolCallLog<E, C = unknown>(
   service: string,
-  handler: (request: Request, env: E) => Promise<Response>,
+  handler: (request: Request, env: E, ctx?: C) => Promise<Response>,
   onRecord?: (record: ToolCallRecord, env: E) => void,
 ) {
-  return async (request: Request, env: E): Promise<Response> => {
-    if (request.method !== "POST") return handler(request, env);
+  return async (request: Request, env: E, ctx?: C): Promise<Response> => {
+    if (request.method !== "POST") return handler(request, env, ctx);
     // The body is read once here and handed on; a tee'd clone would stall the
     // handler's cancel of an oversized body.
     const body = await readBounded(request);
     if (body === null) return tooLarge();
     const started = Date.now();
-    const response = await handler(new Request(request, {body}), env);
+    const response = await handler(new Request(request, {body}), env, ctx);
     if (TURNED_AWAY.has(response.status) || response.headers.has(TURNED_AWAY_HEADER)) return response;
     return logToolCall(service, body, response, started, request.headers.get("User-Agent"), onRecord ? record => onRecord(record, env) : undefined);
   };
@@ -790,14 +811,20 @@ export function resetLiveRanges(): void {
   refreshing = null;
 }
 
-/** True for a built-in range, or one in OpenAI's live connector list. */
-export async function isAiPlatformLive(address: string): Promise<boolean> {
+/** True for a built-in range, or one in OpenAI's live connector list.
+ * When `waitUntil` is supplied, stale/cold refreshes run in the background so
+ * requests never block waiting on openai.com. */
+export async function isAiPlatformLive(address: string, waitUntil?: (p: Promise<unknown>) => void): Promise<boolean> {
   if (isAiPlatform(address)) return true;
   const value = ipv4(address);
   if (value === null) return false;
   if (Date.now() >= nextRefresh) {
     refreshing ??= refreshLiveRanges().finally(() => { refreshing = null; });
-    await refreshing;
+    if (waitUntil) {
+      waitUntil(refreshing);
+    } else {
+      await refreshing;
+    }
   }
   return liveRanges.some(([start, end]) => value >= start && value < end);
 }
@@ -889,6 +916,49 @@ async function exactHit(counter: CounterNamespace, key: string, limit: number): 
   return (await exactCount(counter, key, limit)) ?? true;
 }
 
+/** Per-colo rate limit (free REQUEST_LIMITER / AI_LIMITER, plus per-ChatGPT-user).
+ * Run this before checking L1 caches so cache hits never pay a RATE_COUNTER DO round-trip. */
+export async function withinLocalLimit(
+  request: Request,
+  env: {REQUEST_LIMITER: Limiter; AI_LIMITER?: Limiter},
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<boolean> {
+  const key = request.headers.get("CF-Connecting-IP") || "unknown";
+  const platform = Boolean(env.AI_LIMITER) && await isAiPlatformLive(key, waitUntil);
+  const limiter = platform ? env.AI_LIMITER! : env.REQUEST_LIMITER;
+  if (!(await limiter.limit({key})).success) return false;
+  if (!platform) return true;
+  const call = await toolCall(request);
+  const user = call?.subject ? await sha256(call.subject) : null;
+  if (user !== null && !(await env.REQUEST_LIMITER.limit({key: `chatgpt-user:${user}`})).success) {
+    USER_LIMITED.add(request);
+    return false;
+  }
+  return true;
+}
+
+/** Exact per-minute tool-call tally via RATE_COUNTER DO.
+ * Call this only on L1 cache misses (or uncacheable calls) so cache hits skip the DO RPC. */
+export async function withinExactLimit(
+  request: Request,
+  body: ArrayBuffer | null,
+  env: {AI_LIMITER?: Limiter; RATE_COUNTER?: CounterNamespace},
+  perMinute: number,
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<boolean> {
+  if (!env.RATE_COUNTER || !perMinute) return true;
+  const call = toolCallIn(body);
+  if (!call) return true;
+  const key = request.headers.get("CF-Connecting-IP") || "unknown";
+  const platform = Boolean(env.AI_LIMITER) && await isAiPlatformLive(key, waitUntil);
+  const user = platform && call.subject ? await sha256(call.subject) : null;
+  const within = user !== null
+    ? await exactHit(env.RATE_COUNTER, await sha256(`user:${user}`), perMinute)
+    : await exactHit(env.RATE_COUNTER, await sha256(`address:${key}`), platform ? PLATFORM_PER_MINUTE : perMinute);
+  if (!within && user !== null) USER_LIMITED.add(request);
+  return within;
+}
+
 /** Whether this request is within its address's per-minute limit and, for a
  * ChatGPT tool call, its user's. With RATE_COUNTER and `perMinute`, tool calls
  * are also counted exactly: per ChatGPT user, per Anthropic or OpenAI address
@@ -898,9 +968,10 @@ export async function withinLimit(
   request: Request,
   env: {REQUEST_LIMITER: Limiter; AI_LIMITER?: Limiter; RATE_COUNTER?: CounterNamespace},
   perMinute?: number,
+  waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<boolean> {
   const key = request.headers.get("CF-Connecting-IP") || "unknown";
-  const platform = Boolean(env.AI_LIMITER) && await isAiPlatformLive(key);
+  const platform = Boolean(env.AI_LIMITER) && await isAiPlatformLive(key, waitUntil);
   const limiter = platform ? env.AI_LIMITER! : env.REQUEST_LIMITER;
   if (!(await limiter.limit({key})).success) return false;
   const counting = Boolean(env.RATE_COUNTER && perMinute);
@@ -968,11 +1039,12 @@ export async function withinOriginLimit(
   body: ArrayBuffer | null,
   env: {AI_LIMITER?: Limiter; RATE_COUNTER?: CounterNamespace},
   perMinute: number,
+  waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<boolean> {
   const call = toolCallIn(body);
   if (!env.RATE_COUNTER || !call) return true;
   const key = request.headers.get("CF-Connecting-IP") || "unknown";
-  const platform = Boolean(env.AI_LIMITER) && await isAiPlatformLive(key);
+  const platform = Boolean(env.AI_LIMITER) && await isAiPlatformLive(key, waitUntil);
   if (platform && !call.subject) return true;
   if (!platform) return exactHit(env.RATE_COUNTER, await sha256(`origin-address:${key}`), perMinute);
   const within = await exactHit(env.RATE_COUNTER, await sha256(`origin-user:${await sha256(call.subject!)}`), perMinute);
@@ -988,18 +1060,29 @@ export function originLimited(request: Request, body: ArrayBuffer | null, servic
 }
 
 /** The answer for a request over its address's per-minute limit. */
-export async function rateLimited(request: Request, service: string, perMinute: number): Promise<Response> {
+export async function rateLimited(
+  request: Request,
+  service: string,
+  perMinute: number,
+  waitUntil?: (p: Promise<unknown>) => void,
+  body?: ArrayBuffer | null,
+): Promise<Response> {
   const key = request.headers.get("CF-Connecting-IP") || "unknown";
   // ChatGPT users are counted one by one; other addresses are one connection;
   // an AI platform's address carries many people, so it just reads as busy.
   const message = USER_LIMITED.has(request)
     ? `You've reached the hosted ${service} limit of ${perMinute} calls per minute per person. ${WAIT} ${LOCAL_INSTALL}`
-    : await isAiPlatformLive(key)
+    : await isAiPlatformLive(key, waitUntil)
     ? busyMessage(service)
     : `You've reached the hosted ${service} limit of ${perMinute} calls per minute from your connection. ${WAIT} ${LOCAL_INSTALL}`;
-  // Only small bodies are read; the normal body limit is enforced after this check.
-  const small = Number(request.headers.get("Content-Length") || "0") <= 65536;
-  return explain(rpcOf(small ? await request.clone().text().catch(() => null) : null), message, 429, {[TURNED_AWAY_HEADER]: "1"});
+  // Only small bodies are read; when the caller already read the body, reuse it.
+  let text: string | null = null;
+  if (body !== undefined) {
+    text = body ? new TextDecoder().decode(body) : null;
+  } else if (!request.bodyUsed && Number(request.headers.get("Content-Length") || "0") <= 65536) {
+    text = await request.clone().text().catch(() => null);
+  }
+  return explain(rpcOf(text), message, 429, {[TURNED_AWAY_HEADER]: "1"});
 }
 
 const busyMessage = (service: string) => `The hosted ${service} server is busy right now. ${WAIT} ${LOCAL_INSTALL}`;

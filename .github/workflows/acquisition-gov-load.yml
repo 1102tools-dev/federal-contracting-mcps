@@ -19,9 +19,8 @@ name: Acquisition.gov snapshot load
 # CLOUDFLARE_D1_TOKEN, a Cloudflare API token limited to D1 edit on this
 # account. The database id comes from deploy/acquisition-gov/wrangler.jsonc.
 
+# Dispatched daily (40 9 * * * UTC) by the 1102tools-scheduler Worker.
 on:
-  schedule:
-    - cron: '40 9 * * *'
   workflow_dispatch:
     inputs:
       full:

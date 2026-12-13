@@ -9,9 +9,8 @@ name: SAM.gov opportunities two-hour check
 # CLOUDFLARE_D1_TOKEN, a Cloudflare API token limited to D1 edit on this
 # account. The release credential in cloudflare-production stays tag-only.
 
+# Dispatched every two hours (15 */2 * * * UTC) by the 1102tools-scheduler Worker.
 on:
-  schedule:
-    - cron: '15 */2 * * *'
   workflow_dispatch:
 
 permissions:

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, RateCounter} from "./rate-counter.ts";
-import {callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser} from "./edge.ts";
+import {callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -757,4 +757,67 @@ test("withEdgeCache caches successful JSON and SSE tool calls, rewrites id, and 
   );
   assert.equal(skipped.headers.get("X-1102tools-Cache"), null);
   assert.equal(originCalls, 4);
+});
+
+test("isOriginFailure treats non-JSON 500 as an origin failure", () => {
+  assert.equal(isOriginFailure(new Response("<html>500</html>", {status: 500, headers: {"Content-Type": "text/html"}})), true);
+  assert.equal(isOriginFailure(Response.json({error: "boom"}, {status: 500})), false);
+});
+
+test("isAiPlatformLive refreshes in waitUntil without blocking cold isolates", async () => {
+  const realFetch = globalThis.fetch;
+  const prefixes = [{ipv4Prefix: "203.0.113.0/24"}, ...Array.from({length: 60}, (_, i) => ({ipv4Prefix: `198.51.${i}.0/24`}))];
+  const pending: Promise<unknown>[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  try {
+    resetLiveRanges();
+    globalThis.fetch = (async () => { await gate; return Response.json({prefixes}); }) as any;
+    const hit = await isAiPlatformLive("203.0.113.9", p => pending.push(p));
+    assert.equal(hit, false, "returns immediately without blocking on fetch");
+    assert.equal(pending.length, 1);
+    release();
+    await Promise.all(pending);
+    assert.equal(await isAiPlatformLive("203.0.113.9", p => pending.push(p)), true, "subsequent call sees refreshed list");
+  } finally {
+    globalThis.fetch = realFetch;
+    resetLiveRanges();
+  }
+});
+
+test("withEdgeCache schedules cache.put via waitUntil and withinLocalLimit/withinExactLimit split DO calls", async () => {
+  const store = new Map<string, Response>();
+  const cache = {
+    async match(req: Request) { return store.get(req.url)?.clone(); },
+    async put(req: Request, res: Response) { store.set(req.url, res.clone()); },
+  };
+  const pending: Promise<unknown>[] = [];
+  const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).buffer as ArrayBuffer;
+  const body = enc({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "t", arguments: {}}});
+  const res = await withEdgeCache(
+    body,
+    {service: "test", ttl: 60, cache, waitUntil: p => pending.push(p)},
+    async () => Response.json({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "ok"}]}}),
+  );
+  assert.equal(res.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+  assert.equal(store.size, 1);
+
+  let doCalls = 0;
+  const counter = new MinuteCounter();
+  const ns: CounterNamespace = {
+    idFromName: (name: string) => name,
+    get: () => ({fetch: async (_url: string, init?: RequestInit) => {
+      doCalls++;
+      const {key, limit} = JSON.parse(String(init?.body));
+      return new Response(null, {status: counter.hit(key, limit, 60_000 * 5 + 1) ? 204 : 429});
+    }}),
+  };
+  const open = {limit: async () => ({success: true})};
+  const req = new Request("https://x.1102tools.com/mcp", {method: "POST", headers: {"CF-Connecting-IP": "8.8.8.8"}, body});
+  assert.equal(await withinLocalLimit(req, {REQUEST_LIMITER: open, AI_LIMITER: open}), true);
+  assert.equal(doCalls, 0);
+  assert.equal(await withinExactLimit(req, body, {AI_LIMITER: open, RATE_COUNTER: ns}, 2), true);
+  assert.equal(doCalls, 1);
 });

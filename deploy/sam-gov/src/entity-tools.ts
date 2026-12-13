@@ -162,7 +162,9 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   for (const [kind, code] of [["business", business], ["sba", sba]]) if (code) {where.push("e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)"); params.push(kind, code);}
   const status = text(args, "registration_status", 1) ?? (uei || cage ? undefined : "A");
   if (status && status !== "A" && status !== "E") throw new ToolError("registration_status must be A (Active) or E (expired, displayed as Inactive).");
-  if (status) {where.push("e.registration_status = ?"); params.push(status === "A" ? "Active" : "Inactive");}
+  // Unary '+' suppresses the low-selectivity entities_status_name index when
+  // an exact UEI or CAGE filter is present, so SQLite uses the UEI/CAGE index.
+  if (status) {where.push(uei || cage ? "+e.registration_status = ?" : "e.registration_status = ?"); params.push(status === "A" ? "Active" : "Inactive");}
   const purpose = text(args, "purpose_of_registration", 2);
   if (purpose && !/^Z[1-5]$/.test(purpose)) throw new ToolError("purpose_of_registration must be one of: Z1, Z2, Z3, Z4, Z5.");
   exact("e.purpose_of_registration", purpose);
@@ -247,7 +249,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   const possible = name && snapshot.total_records === 0 ? await possibleNameMatches(db, {
     table: "entities", kind: "entities", columns: ["legal_business_name", "dba_name"],
     projection: ["entity_id", "uei", "cage_code", "legal_business_name", "dba_name", "state", "city", "zip_code", "address_line_1"],
-    where: baseWhere.map(w => w.replaceAll("e.", "")), values: baseParams, query: name, snapshot,
+    where: baseWhere.map(w => w.replaceAll("e.", "")), values: baseParams, query: name, snapshot, nameIndexDb,
   }) : {};
   return {...(snapshot.total_records === 0 ? {summary: entityNoMatchSummary(snapshot.file_date)} : {}), ...possible, ...totals(snapshot.total_records), entityData: rows.map(row => entity(row, sections, now)), page, size, ...provenance};
 }

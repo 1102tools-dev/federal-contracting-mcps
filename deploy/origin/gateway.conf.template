@@ -1,5 +1,5 @@
 # Routes <slug>-origin.1102tools.com to its server. Only the Workers know
-# ORIGIN_SECRET; /health is open because it shows what public /health shows.
+# ORIGIN_SECRET; both /health and /mcp require exact X-Origin-Auth.
 # No access log: the Workers already strip client IPs, and nothing here
 # needs per-request records.
 access_log off;
@@ -24,11 +24,6 @@ proxy_set_header CF-Worker "";
 proxy_set_header X-Regulations-Key "";
 resolver 127.0.0.11 valid=10s;
 
-map $http_x_origin_auth $origin_denied {
-    "${ORIGIN_SECRET}" 0;
-    default 1;
-}
-
 map $host $mcp_upstream {
     usaspending-origin.1102tools.com usaspending;
     ecfr-origin.1102tools.com ecfr;
@@ -43,6 +38,10 @@ server {
     server_tokens off;
 
     if ($mcp_upstream = "") { return 404; }
+    # Exact, case-sensitive secret check (avoids nginx map case/regex hazards)
+    # and guards against an empty ORIGIN_SECRET matching a missing header.
+    if ($http_x_origin_auth = "") { return 403; }
+    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
 
     location = /health {
         limit_except GET { deny all; }
@@ -50,9 +49,6 @@ server {
     }
 
     location = /mcp {
-        # Guards against an empty ORIGIN_SECRET matching a missing header.
-        if ($http_x_origin_auth = "") { return 403; }
-        if ($origin_denied) { return 403; }
         proxy_pass http://$mcp_upstream:8080;
         proxy_set_header Host container.internal;
         proxy_set_header Connection "";

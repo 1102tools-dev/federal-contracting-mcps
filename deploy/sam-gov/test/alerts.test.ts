@@ -1269,17 +1269,17 @@ function fakeCounter() {
 const IP = "198.51.100.7";
 const fromIp = (ip = IP) => ({"CF-Connecting-IP": ip});
 
-test("1: subscribe POSTs are counted exactly per IP (10 a minute), keyed on a hash, with CORS on the 429", async () => {
+test("1: subscribe POSTs are counted exactly per IP (5 a minute), keyed on a hash, with CORS on the 429", async () => {
   const w = world();
   const counter = fakeCounter();
   w.env.RATE_COUNTER = counter;
   const answers: Response[] = [];
   // Empty filters: each request is refused after the count, so no email is involved.
-  for (let i = 0; i < 11; i++) answers.push(await subscribe(w, "a@example.com", {}, fromIp()));
-  assert.deepEqual(answers.slice(0, 10).map(r => r.status), Array(10).fill(400));
-  assert.equal(answers[10].status, 429);
-  assert.equal(answers[10].headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
-  assert.equal((await answers[10].json() as any).error, "Too many alert requests from this connection. Wait a minute, then try again.");
+  for (let i = 0; i < 6; i++) answers.push(await subscribe(w, "a@example.com", {}, fromIp()));
+  assert.deepEqual(answers.slice(0, 5).map(r => r.status), Array(5).fill(400));
+  assert.equal(answers[5].status, 429);
+  assert.equal(answers[5].headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
+  assert.equal((await answers[5].json() as any).error, "Too many alert requests from this connection. Wait a minute, then try again.");
   assert.equal(counter.keys[0], sha256("alerts-subscribe:" + IP));
   assert.ok(counter.keys.every(k => !k.includes(IP)));
   // Another IP has its own count.
@@ -1290,7 +1290,7 @@ test("1: subscribe POSTs are counted exactly per IP (10 a minute), keyed on a ha
   f.env.RATE_COUNTER = Object.assign(fakeCounter(), {down: true});
   const key = await ipDayKey(SECRET, IP);
   const ins = f.alertsSqlite.prepare("INSERT INTO alert_ip_sends (ip_key, sent_at) VALUES (?, ?)");
-  for (let i = 0; i < 10; i++) ins.run(key, new Date().toISOString());
+  for (let i = 0; i < 5; i++) ins.run(key, new Date().toISOString());
   const fallback = await quiet(() => subscribe(f, "b@example.com", {naics: "541512"}, fromIp()));
   assert.equal(fallback.status, 429);
   assert.equal(f.sent.length, 0);

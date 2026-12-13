@@ -1,10 +1,21 @@
-import {MAX_BODY_BYTES, listenAtEdge, originLimited, rateLimited, readBounded, tooLarge, withinLimit, withinOriginLimit} from "../../shared/edge.ts";
+import {MAX_BODY_BYTES, listenAtEdge, originLimited, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit, withinOriginLimit} from "../../shared/edge.ts";
 import {Forward} from "./args.ts";
 import {handleModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
-import {SERVER_INFO, accepts, callTool, isObject, validId, type Env, type Trace} from "./rpc.ts";
+import {RateLimited, SERVER_INFO, accepts, callTool, isObject, validId, type Env, type Trace} from "./rpc.ts";
 import {TOOLS} from "./tools.ts";
+
+// Edge L1 TTLs (seconds) for the Origin-backed search/history tools (current text
+// is served from D1 without reaching backend).
+const ECFR_CACHE_TTL: Record<string, number> = {
+  compare_versions: 21600,
+  get_version_history: 21600,
+  get_corrections: 21600,
+  get_ancestry: 21600,
+  list_agencies: 21600,
+  get_latest_date: 900,
+};
 
 export {callTool, type Env};
 
@@ -108,7 +119,8 @@ function local(response: Response, trace: Trace): Response {
 /** The MCP endpoint, given where forwarded tool calls go. */
 export function makeWorker(backend: Backend) {
   return {
-    async fetch(request: Request, env: Env): Promise<Response> {
+    async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+      const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
       const url = new URL(request.url);
       if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
       if (url.pathname !== "/mcp" && url.pathname !== "/health") {
@@ -116,12 +128,12 @@ export function makeWorker(backend: Backend) {
       }
       const origin = request.headers.get("Origin");
       if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-      if (!await withinLimit(request, env, PER_MINUTE)) return rateLimited(request, "eCFR", PER_MINUTE);
+      if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil);
       if (url.pathname === "/health") {
         if (request.method !== "GET") return new Response(null, {status: 405});
         // Production asks the Origin (then the container), as before the copy: the live tools
         // still run there, and scripts/check_hosted_health.py checks it answers /health.
-        if (env.BACKEND && !env.FORWARD_URL) return await backend(request, null, env);
+        if (env.BACKEND) return await backend(request, null, env);
         // RELEASE_SHA is a Worker var set at deploy; "development" is the container's default.
         return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION});
       }
@@ -132,15 +144,31 @@ export function makeWorker(backend: Backend) {
       // Long-lived 2026-07-28 listen streams, as the Worker served them before.
       const listen = listenAtEdge(request.headers, body);
       if (listen) return listen;
-      const trace: Trace = {};
+      const trace: Trace = {
+        waitUntil,
+        onCacheMiss: async () => {
+          if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) throw new RateLimited();
+        },
+      };
       try {
         return local(await answer(request, body, env, trace), trace);
       } catch (error) {
+        if (error instanceof RateLimited) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
         if (!(error instanceof Forward)) throw error;
-        if (!await withinOriginLimit(request, body, env, LIVE_PER_MINUTE)) {
-          return originLimited(request, body, "eCFR", LIVE_PER_MINUTE, LIVE_CALLS);
-        }
-        return await backend(request, body, env);
+        // Edge L1 cache -> RATE_COUNTER DO -> Origin L2 -> container fallback.
+        return await withEdgeCache(
+          body,
+          {service: "ecfr", ttl: ECFR_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, waitUntil},
+          async () => {
+            if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) {
+              return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
+            }
+            if (!await withinOriginLimit(request, body, env, LIVE_PER_MINUTE, waitUntil)) {
+              return originLimited(request, body, "eCFR", LIVE_PER_MINUTE, LIVE_CALLS);
+            }
+            return await backend(request, body, env);
+          },
+        );
       }
     },
   };

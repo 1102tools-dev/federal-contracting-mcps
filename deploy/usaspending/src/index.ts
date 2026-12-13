@@ -1,6 +1,6 @@
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 
 // Edge L1 TTLs (seconds). USAspending updates nightly; detail/reference lookups
@@ -43,7 +43,8 @@ export class USASpending extends Container {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
     const url = new URL(request.url);
     if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
     if (url.pathname !== "/mcp" && url.pathname !== "/health") {
@@ -51,8 +52,8 @@ export default {
     }
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-    if (!await withinLimit(request, env, 20)) {
-      return rateLimited(request, "USAspending", 20);
+    if (!await withinLocalLimit(request, env, waitUntil)) {
+      return rateLimited(request, "USAspending", 20, waitUntil);
     }
     if (url.pathname === "/mcp" && request.method !== "POST") {
       return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
@@ -80,16 +81,24 @@ export default {
       });
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-usaspending");
-      // Edge L1 cache -> Origin L2 (deploy/origin) -> container fallback.
+      // Edge L1 cache -> RATE_COUNTER DO -> Origin L2 (deploy/origin) -> container fallback.
       const started = Date.now();
       const response = await withEdgeCache(
         body,
-        {service: "usaspending", ttl: USASPENDING_CACHE_TTL, defaultTtl: 7200, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA},
-        () => originFirst(env, url.pathname, {method: request.method, headers, body},
-          () => fetchWithRetry(() => backend.fetch(forwarded()))),
+        {service: "usaspending", ttl: USASPENDING_CACHE_TTL, defaultTtl: 7200, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, waitUntil},
+        async () => {
+          if (!await withinExactLimit(request, body, env, 20, waitUntil)) {
+            return rateLimited(request, "USAspending", 20, waitUntil, body);
+          }
+          return originFirst(env, url.pathname, {method: request.method, headers, body},
+            () => fetchWithRetry(() => backend.fetch(forwarded())));
+        },
       );
-      const logged = await logToolCall("usaspending", body, response, started, request.headers.get("User-Agent"));
-      return explainCapacity(logged, body, "USAspending");
+      if (response.headers.has(TURNED_AWAY_HEADER)) return response;
+      const backendTag = response.headers.get("X-1102tools-Backend");
+      const explained = explainCapacity(response, body, "USAspending");
+      if (backendTag && explained !== response) explained.headers.set("X-1102tools-Backend", backendTag);
+      return await logToolCall("usaspending", body, explained, started, request.headers.get("User-Agent"));
     } catch (error) {
       console.log(JSON.stringify({event: "backend_unavailable", reason: "container_request_failed"}));
       return explainUnavailable(body, "USAspending");

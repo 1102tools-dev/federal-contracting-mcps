@@ -1,6 +1,5 @@
-# Five live-API MCP servers on origin-host, behind the Workers (see
-# deploy/ORIGIN_MIGRATION.md). Images are built by update.sh from each
-# server's release tag; nothing here builds or pulls code.
+# Five live-API MCP servers on origin-host, behind the Workers. Images are built
+# by update.sh from each server's release tag; nothing here builds or pulls code.
 name: mcp-origin
 
 x-server: &server
@@ -19,6 +18,12 @@ x-server: &server
   # Keep bounded CPU share under contention (default weight is 1024).
   cpu_shares: 256
   pids_limit: 128
+  healthcheck:
+    test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
   logging: &logging
     driver: json-file
     options: {max-size: 5m, max-file: "2"}
@@ -56,9 +61,18 @@ services:
     env_file: /etc/mcp-origin/origin.env
     volumes: ["./gateway.conf.template:/etc/nginx/templates/default.conf.template:ro"]
     security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    pids_limit: 64
     mem_limit: 64m
     cpus: 0.5
     cpu_shares: 256
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8080 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     logging: *logging
     depends_on: [usaspending, ecfr, federal-register, gsa-calc, regulations-gov]
 

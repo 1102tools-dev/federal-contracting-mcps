@@ -27,12 +27,19 @@ CREATE TABLE IF NOT EXISTS nodes (
   -- (when present) replaced by true at the same position.
   structure TEXT NOT NULL,
   children TEXT,               -- JSON list of child keys in eCFR's structure order; NULL for leaves
-  -- Parsed text of the node's XML DIV (see PORT_PROGRESS.md "Content format");
-  -- NULL for nodes with no DIV of their own (above parts, hed1) or when chunked.
+  -- Parsed text of the node's XML DIV: JSON object with keys n, kind
+  -- ("section"|"appendix"|_GROUP_KEYS[TYPE]|"division"), unit (_Unit.as_dict()
+  -- without always keys; sections/appendices render inline, groups hold own
+  -- blocks), optional label (subject groups), divs (child DIV keys in XML
+  -- order), and images/pending/unparsed counts. NULL above parts, for hed1,
+  -- or when chunked.
   content TEXT,
   chunks INTEGER NOT NULL DEFAULT 0,  -- > 0: content is split over that many chunks rows
   meta TEXT,                   -- the DIV's hierarchy_metadata as parsed JSON, _SUBSTITUTE_DATE_ kept; NULL if none
-  flags INTEGER NOT NULL DEFAULT 0,   -- see PORT_PROGRESS.md "Flags"
+  -- Bit 1: single-scope request cannot be rebuilt from the copy, so forward
+  -- live (nested section DIVs, group with no section/appendix below it, or
+  -- XML DIVs that do not align with structure nodes).
+  flags INTEGER NOT NULL DEFAULT 0,
   hash TEXT NOT NULL,          -- covers structure, children, content, meta, flags
   PRIMARY KEY (title, key)
 );

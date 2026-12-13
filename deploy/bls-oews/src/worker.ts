@@ -1,4 +1,4 @@
-import {MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded, tooLarge, withinLimit} from "../../shared/edge.ts";
+import {MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
 import {handleModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
@@ -87,7 +87,8 @@ export async function handleMessage(message: Message, env: Env): Promise<Py> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
     const url = new URL(request.url);
     if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
     if (url.pathname !== "/mcp" && url.pathname !== "/health") {
@@ -95,7 +96,7 @@ export default {
     }
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-    if (!await withinLimit(request, env, 120)) return rateLimited(request, "BLS OEWS", 120);
+    if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "BLS OEWS", 120, waitUntil);
     if (url.pathname === "/health") {
       if (request.method !== "GET") return new Response(null, {status: 405});
       // RELEASE_SHA is a Worker var set at deploy; "development" is the container's default.
@@ -111,26 +112,41 @@ export default {
     if (!(request.headers.get("Content-Type") ?? "").toLowerCase().startsWith("application/json")) {
       return new Response("Invalid Content-Type header", {status: 400});
     }
-    // Like the SDK: any protocol-version header that is not a handshake version is the 2026-07-28 path.
-    const version = request.headers.get("MCP-Protocol-Version");
-    if (version !== null && !HANDSHAKE_VERSIONS.includes(version)) return handleModern(request, body, env);
-    if (!accepts(request.headers.get("Accept")).json) {
-      return json(rpcError(null, -32600, "Not Acceptable: Client must accept application/json"), 406);
-    }
-    if (!(request.headers.get("Content-Type") ?? "").split(";")[0].split(",").some(part => part.trim() === "application/json")) {
-      return json(rpcError(null, -32600, "Unsupported Media Type: Content-Type must be application/json"), 415);
-    }
-    let message: unknown;
-    try {
-      message = parseJson(new TextDecoder("utf-8", {fatal: true}).decode(body));
-    } catch {
-      return json(rpcError(null, -32700, "Parse error: the body is not valid JSON."), 400);
-    }
-    // Invalid messages get the SDK's status and code, without its pydantic dump.
-    if (!isObject(message)) return json(rpcError(null, -32602, "Validation error: send one JSON-RPC message (an object) per request."), 400);
-    const kind = classify(message);
-    if (kind === "invalid") return json(rpcError(null, -32602, "Validation error: not a valid JSON-RPC request, notification, or response."), 400);
-    if (kind === "accepted") return new Response(null, {status: 202});
-    return json(await handleMessage(message, env));
+    const answerD1 = async (): Promise<Response> => {
+      if (!await withinExactLimit(request, body, env, 120, waitUntil)) return rateLimited(request, "BLS OEWS", 120, waitUntil, body);
+      // Like the SDK: any protocol-version header that is not a handshake version is the 2026-07-28 path.
+      const version = request.headers.get("MCP-Protocol-Version");
+      let response: Response;
+      if (version !== null && !HANDSHAKE_VERSIONS.includes(version)) {
+        response = await handleModern(request, body, env);
+      } else {
+        if (!accepts(request.headers.get("Accept")).json) {
+          return json(rpcError(null, -32600, "Not Acceptable: Client must accept application/json"), 406);
+        }
+        if (!(request.headers.get("Content-Type") ?? "").split(";")[0].split(",").some(part => part.trim() === "application/json")) {
+          return json(rpcError(null, -32600, "Unsupported Media Type: Content-Type must be application/json"), 415);
+        }
+        let message: unknown;
+        try {
+          message = parseJson(new TextDecoder("utf-8", {fatal: true}).decode(body));
+        } catch {
+          return json(rpcError(null, -32700, "Parse error: the body is not valid JSON."), 400);
+        }
+        // Invalid messages get the SDK's status and code, without its pydantic dump.
+        if (!isObject(message)) return json(rpcError(null, -32602, "Validation error: send one JSON-RPC message (an object) per request."), 400);
+        const kind = classify(message);
+        if (kind === "invalid") return json(rpcError(null, -32602, "Validation error: not a valid JSON-RPC request, notification, or response."), 400);
+        if (kind === "accepted") return new Response(null, {status: 202});
+        response = json(await handleMessage(message, env));
+      }
+      const tagged = new Response(response.body, response);
+      tagged.headers.set("X-1102tools-Backend", "d1");
+      return tagged;
+    };
+    return withEdgeCache(
+      body,
+      {service: "bls-oews", ttl: 3600, release: env.RELEASE_SHA || SERVER_INFO.version, waitUntil},
+      answerD1,
+    );
   },
 } satisfies ExportedHandler<Env>;

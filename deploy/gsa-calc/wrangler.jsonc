@@ -2,7 +2,7 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "gsa-calc-mcp",
   "main": "src/index.ts",
-  "compatibility_date": "2026-09-07",
+  "compatibility_date": "2026-12-13",
   "compatibility_flags": [
     "nodejs_compat"
   ],
@@ -67,11 +67,15 @@
     "logs": {
       "enabled": true,
       "invocation_logs": false
+    },
+    "traces": {
+      "enabled": true
     }
   },
   "env": {
     "production": {
       "name": "gsa-calc-mcp",
+      "workers_dev": false,
       "routes": [
         {
           "pattern": "gsa-calc.1102tools.com",

@@ -1,16 +1,10 @@
-import {ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
 
 async function runBatch(db: Database, stmts: Statement[]): Promise<{results: Row[]}[]> {
   if (db.batch) return db.batch(stmts) as Promise<{results: Row[]}[]>;
   return Promise.all(stmts.map(s => s.all<Row>()));
-}
-
-export interface ExplorerEnv {
-  DB: Database;
-  HISTORY_DB?: Database;
-  RELEASE_SHA?: string;
 }
 
 type Row = Record<string, any>;
@@ -305,19 +299,9 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     }
   }
   if (f.agency) {
-    // D1 rejects LIKE patterns over 50 bytes, so long agency names (the AbilityOne
-    // committee) use instr(). LIKE stays for everything else: it scans the archive
-    // about three times faster than instr(lower(...)).
-    const text = f.agency.replace(/[%_]/g, "");
-    const like = `%${text}%`;
-    if (new TextEncoder().encode(like).length <= 50) {
-      where.push("(o.department LIKE ? OR o.sub_tier LIKE ? OR o.office LIKE ?)");
-      params.push(like, like, like);
-    } else {
-      const needle = text.toLowerCase();
-      where.push("(instr(lower(o.department), ?) > 0 OR instr(lower(o.sub_tier), ?) > 0 OR instr(lower(o.office), ?) > 0)");
-      params.push(needle, needle, needle);
-    }
+    const ap = agencyPredicate(f.agency);
+    where.push(ap.sql);
+    params.push(...ap.params);
   }
   if (f.place_of_performance_state) {
     where.push("o.pop_state = ?");
@@ -417,8 +401,24 @@ interface ShardDateBounds {
   maxDate: string | null;
 }
 
+const SHARD_ROLLUP_MEM_MAX = 64;
 const shardRollupMemCache = new Map<string, {expiresAt: number; value: unknown}>();
 let globalHeroMemCache: {key: string; expiresAt: number; value: Row} | null = null;
+
+function setRollupMemCache(key: string, value: unknown, ttlMs = 60_000): void {
+  const nowMs = Date.now();
+  if (shardRollupMemCache.size >= SHARD_ROLLUP_MEM_MAX && !shardRollupMemCache.has(key)) {
+    for (const [k, v] of shardRollupMemCache) {
+      if (v.expiresAt <= nowMs) shardRollupMemCache.delete(k);
+    }
+    while (shardRollupMemCache.size >= SHARD_ROLLUP_MEM_MAX) {
+      const oldest = shardRollupMemCache.keys().next().value;
+      if (oldest === undefined) break;
+      shardRollupMemCache.delete(oldest);
+    }
+  }
+  shardRollupMemCache.set(key, {expiresAt: nowMs + ttlMs, value});
+}
 
 function archiveRollupSpec(f: FilterInput): {statusKey: string; codes: string[] | null} | null {
   if (
@@ -502,7 +502,7 @@ async function readPrecomputedArchiveRollup(
       return null;
     }
     if (cacheId && parsed && typeof parsed === "object") {
-      shardRollupMemCache.set(cacheId, {expiresAt: Date.now() + 60_000, value: parsed});
+      setRollupMemCache(cacheId, parsed);
     }
   }
   if (!parsed || typeof parsed !== "object") return null;
@@ -531,7 +531,7 @@ async function readMirroredArchiveBounds(
   try {
     const meta = JSON.parse(raw) as {shard_bounds?: ShardDateBounds[]};
     if (Array.isArray(meta.shard_bounds)) {
-      if (cacheId) shardRollupMemCache.set(cacheId, {expiresAt: Date.now() + 60_000, value: meta.shard_bounds});
+      if (cacheId) setRollupMemCache(cacheId, meta.shard_bounds);
       return meta.shard_bounds;
     }
   } catch { /* ignore */ }
@@ -555,7 +555,7 @@ async function readMirroredLatestArchiveRows(
     const rows = JSON.parse(raw) as Row[];
     if (Array.isArray(rows)) {
       const tagged = rows.map(r => ({...r, _archived: true}));
-      if (cacheId) shardRollupMemCache.set(cacheId, {expiresAt: Date.now() + 60_000, value: tagged});
+      if (cacheId) setRollupMemCache(cacheId, tagged);
       return tagged;
     }
   } catch { /* ignore */ }
@@ -600,7 +600,7 @@ async function shardMatchesDateRange(
     }
     bounds = {minDate, maxDate};
     if (cacheId) {
-      shardRollupMemCache.set(cacheId, {expiresAt: Date.now() + 60_000, value: bounds});
+      setRollupMemCache(cacheId, bounds);
     }
   }
   if (postedFrom && bounds.maxDate && postedFrom > bounds.maxDate) return false;
@@ -660,6 +660,9 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     if (archivedTable) {
       const pre = await readPrecomputedArchiveRollup(targetDb, shardIdx, f, memStampKey);
       if (pre) return pre;
+    } else if (unfiltered && memStampKey) {
+      const hit = shardRollupMemCache.get(`active_overview:${memStampKey}`);
+      if (hit && hit.expiresAt > Date.now()) return hit.value as RollupShape;
     }
     const q = buildSql(f, now, archivedTable);
     if (q.emptyMatch) {
@@ -687,9 +690,9 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     const fFrom = facetFromSql(q, f, archivedTable);
     const fFromTl = keepTimeline && !preTimeline ? facetFromSql(qTl, fTimeline, archivedTable) : fFrom;
 
-    // Single-scan materialized covering-index pass when timeline & facets share the same filter (or preTimeline is loaded)
-    // and selective filters narrow the slice: cuts D1 covering-index scans from 5x to 1x (~100ms on 6GB shard).
-    const useSingleScan = (!keepTimeline || Boolean(preTimeline)) && fFrom !== q.from && !unfiltered &&
+    // Single-scan materialized covering-index pass when timeline & facets share the same filter (or preTimeline is loaded):
+    // cuts D1 covering-index scans from 5x to 1x on active opportunities (including unfiltered landing page) and filtered archive slices.
+    const useSingleScan = (!keepTimeline || Boolean(preTimeline)) && fFrom !== q.from && (!archivedTable || !unfiltered) &&
       !(f.set_aside_codes.length === 1 && f.set_aside_codes[0] === "(Unspecified)" && !f.agency && !f.naics_codes.length && !f.notice_types.length && !f.office_state && !f.posted_from);
     if (useSingleScan) {
       const unionParts = [
@@ -710,7 +713,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
         if (buckets[row.k]) buckets[row.k].push({value: row.value, count: Number(row.count ?? 0)});
       }
       const total = buckets.nt.reduce((s, r) => s + r.count, 0);
-      return {
+      const rollup: RollupShape = {
         total,
         timeline: preTimeline ?? buckets.tl,
         agency: buckets.ag,
@@ -718,6 +721,10 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
         set_aside: buckets.sa,
         naics: buckets.na,
       };
+      if (!archivedTable && unfiltered && memStampKey) {
+        setRollupMemCache(`active_overview:${memStampKey}`, rollup, 60_000);
+      }
+      return rollup;
     }
 
     const stmts = [
@@ -741,19 +748,18 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     };
   };
 
-  const mirroredCombinedArchive = wantArchived
-    ? await readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null)
-    : null;
-
-  const [heroStatus, actRollup, ...histRollups] = await Promise.all([
+  const [heroStatus, actRollup, mirroredCombinedArchive] = await Promise.all([
     statusPromise,
     wantActive ? runFacetBatch(db, false, -1) : Promise.resolve(null),
-    ...(wantArchived
-      ? (mirroredCombinedArchive
-          ? [Promise.resolve(mirroredCombinedArchive)]
-          : historyDbs.map((hdb, idx) => runFacetBatch(hdb, true, idx)))
-      : []),
+    wantArchived
+      ? readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null)
+      : Promise.resolve(null),
   ]);
+  const histRollups: (RollupShape | null)[] = wantArchived
+    ? (mirroredCombinedArchive
+        ? [mirroredCombinedArchive]
+        : await Promise.all(historyDbs.map((hdb, idx) => runFacetBatch(hdb, true, idx))))
+    : [];
 
   const activeTotal = actRollup?.total ?? 0;
   const archivedTotal = histRollups.reduce((sum, r) => sum + (r?.total ?? 0), 0);
@@ -910,12 +916,23 @@ async function queryMergedSearch(
           ).bind(...q.params, fetchLimit);
 
     // Fast pre-computed archive count for unfiltered, Notice Type, and Set-Aside filters (avoids scanning 600K+ rows for COUNT(*)).
-    const preRollup = archivedTable ? await readPrecomputedArchiveRollup(targetDb, shardIdx, f, memStampKey) : null;
-    if (preRollup) {
-      const rowsRes = await rowsStmt.all<Row>();
+    if (archivedTable && archiveRollupSpec(f) !== null) {
+      const [preRollup, rowsRes] = await Promise.all([
+        readPrecomputedArchiveRollup(targetDb, shardIdx, f, memStampKey),
+        rowsStmt.all<Row>(),
+      ]);
+      if (preRollup) {
+        return {
+          archived: archivedTable,
+          total: preRollup.total,
+          rows: ((rowsRes.results ?? []) as Row[]).map(r => ({...r, _archived: archivedTable})),
+        };
+      }
+      const countFrom = facetFromSql(q, f, archivedTable);
+      const countRes = await targetDb.prepare(`SELECT COUNT(*) AS n FROM ${countFrom}${q.whereSql}`).bind(...q.params).all<Row>();
       return {
         archived: archivedTable,
-        total: preRollup.total,
+        total: Number((countRes.results?.[0] as Row | undefined)?.n ?? 0),
         rows: ((rowsRes.results ?? []) as Row[]).map(r => ({...r, _archived: archivedTable})),
       };
     }
@@ -937,17 +954,18 @@ async function queryMergedSearch(
   let shardResults: {archived: boolean; total: number; rows: Row[]}[];
 
   // Fast Path A: Unfiltered landing page (pages 1-2, sort=newest or sort=deadline) reads top-50 archive rows & total directly from hot active DB (0 queries to 6 GB archive replicas!).
-  const mirroredOverviewRollup = wantArchived && isUnfiltered(f) && fetchLimit <= 50 && (sort === "newest" || sort === "deadline")
-    ? await readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null)
-    : null;
-  const mirroredTop50 = mirroredOverviewRollup
-    ? await readMirroredLatestArchiveRows(db, memStampKey)
-    : null;
+  const tryFastPathA = wantArchived && isUnfiltered(f) && fetchLimit <= 50 && (sort === "newest" || sort === "deadline");
+  const [mirroredOverviewRollup, mirroredTop50, fastPathActive] = tryFastPathA
+    ? await Promise.all([
+        readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null),
+        readMirroredLatestArchiveRows(db, memStampKey),
+        wantActive ? queryShard(db, false, -1) : Promise.resolve(null),
+      ])
+    : [null, null, null];
 
   if (mirroredOverviewRollup && mirroredTop50) {
-    const actRes = wantActive ? await queryShard(db, false, -1) : {archived: false, total: 0, rows: [] as Row[]};
     shardResults = [
-      ...(wantActive ? [actRes] : []),
+      ...(fastPathActive ? [fastPathActive] : []),
       {archived: true, total: mirroredOverviewRollup.total, rows: mirroredTop50.slice(0, fetchLimit)},
     ];
   } else if (wantArchived && historyDbs.length > 1 && (sort === "newest" || sort === "deadline")) {
@@ -1300,8 +1318,9 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   const where: string[] = [];
   const params: unknown[] = [];
   if (department) {
-    where.push("c.department LIKE ?");
-    params.push(`%${department.replace(/[%_]/g, "")}%`);
+    const ap = agencyPredicate(department, ["c.department"]);
+    where.push(ap.sql);
+    params.push(...ap.params);
   }
   if (naics && /^\d{2,6}$/.test(naics)) {
     if (naics.length >= 6) {
@@ -1442,10 +1461,16 @@ async function readNoticeDirect(db: Database, historyDbs: Database[], noticeId: 
   }
   let row = actRes.results?.[0];
   let isArchived = false;
-  if (!row) {
-    for (const hdb of historyDbs) {
-      const hr = await hdb.prepare("SELECT * FROM archived_opportunities WHERE notice_id = ? LIMIT 1").bind(id).all<Row>();
-      if (hr.results?.[0]) { row = hr.results[0]; isArchived = true; break; }
+  if (!row && historyDbs.length > 0) {
+    const settled = await Promise.allSettled(
+      historyDbs.map(hdb => hdb.prepare("SELECT * FROM archived_opportunities WHERE notice_id = ? LIMIT 1").bind(id).all<Row>()),
+    );
+    for (const res of settled) {
+      if (res.status === "fulfilled" && res.value.results?.[0]) {
+        row = res.value.results[0];
+        isArchived = true;
+        break;
+      }
     }
   }
   if (!row) return {found: false};
@@ -1608,6 +1633,7 @@ export async function handleExplorerApi(
   release: string,
   answerCache?: {match(key: Request): Promise<Response | undefined>; put(key: Request, response: Response): Promise<void>},
   rawMetrics?: ExplorerMetrics,
+  waitUntil?: (promise: Promise<unknown>) => void,
 ): Promise<Response> {
   const metrics = request.headers.get("X-1102tools-Monitor") === "1" ? undefined : rawMetrics;
   const started = Date.now();
@@ -1643,9 +1669,11 @@ export async function handleExplorerApi(
     );
     const body = JSON.stringify({warmed: true, shards: historyDbs.length});
     if (warmCache) {
-      await warmCache.put(warmKey, new Response(body, {
+      const putPromise = warmCache.put(warmKey, new Response(body, {
         headers: {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=600"},
       })).catch(() => {});
+      if (waitUntil) waitUntil(putPromise);
+      else await putPromise;
     }
     return new Response(body, {
       status: 200,
@@ -1719,11 +1747,16 @@ export async function handleExplorerApi(
   const jsonBrowserCacheControl = stamp !== null
     ? "public, max-age=60, stale-while-revalidate=240"
     : "public, max-age=0, must-revalidate";
+  const isTimeSensitiveOverview = endpoint === "overview" && (url.searchParams.get("open_only") === "true" || url.searchParams.get("closed_only") === "true");
   const timeBucket = endpoint === "card.svg" || endpoint === "notice"
     ? Math.floor(Date.now() / 3_600_000)
-    : Math.floor(Date.now() / 300_000);
+    : endpoint === "overview" && !isTimeSensitiveOverview
+      ? Math.floor(Date.now() / 900_000)
+      : Math.floor(Date.now() / 300_000);
   const cacheStamp = `${stamp ?? `refresh-${Math.floor(Date.now() / 60_000)}`}@${timeBucket}`;
-  const cacheTtl = stamp !== null ? (endpoint === "card.svg" || endpoint === "notice" ? 3600 : 300) : 60;
+  const cacheTtl = stamp !== null
+    ? (endpoint === "card.svg" || endpoint === "notice" ? 3600 : endpoint === "overview" && !isTimeSensitiveOverview ? 900 : 300)
+    : 60;
   let cacheKey: Request | undefined;
   if (cache) {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v11-6yr", release, cacheStamp, endpoint, sortedParams])));
@@ -1805,18 +1838,13 @@ export async function handleExplorerApi(
 
   let data: unknown;
   try {
-    // On D1 10-second burst overload (code 7429), avoid hammering D1 twice inside 150ms; pause once cleanly instead.
+    // At most one retry on transient D1 failure/overload (avoiding multi-layer retry amplification).
     data = await runEndpoint().catch(async err => {
       if (err instanceof ToolError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       const overloaded = /7429|overloaded|10 second/i.test(msg);
       await new Promise(resolve => setTimeout(resolve, overloaded ? 750 : 200));
-      return runEndpoint().catch(async err2 => {
-        // A second, longer pause rides out the short bursts seen while a data load lands.
-        if (err2 instanceof ToolError) throw err2;
-        await new Promise(resolve => setTimeout(resolve, 1500));
-        return runEndpoint();
-      });
+      return runEndpoint();
     });
   } catch (err) {
     if (err instanceof ToolError) {
@@ -1848,7 +1876,7 @@ export async function handleExplorerApi(
   } : {};
   const canCache = !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
   if (cache && cacheKey && canCache) {
-    await cache.put(cacheKey, new Response(body, {
+    const putPromise = cache.put(cacheKey, new Response(body, {
       headers: {
         "Content-Type": isCardSvg
           ? "image/svg+xml; charset=utf-8"
@@ -1861,6 +1889,8 @@ export async function handleExplorerApi(
         ...exportMetaHeaders,
       },
     })).catch(() => {});
+    if (waitUntil) waitUntil(putPromise);
+    else await putPromise;
   }
 
   recordExplorerMetric(metrics, endpoint, url.searchParams, "miss", 200, Date.now() - started);

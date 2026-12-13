@@ -14,9 +14,16 @@ for the same city recently, and manual runs use up rotation slots. When it does
 reach GSA, a revoked or rate-limited publisher key fails the check.
 
 Services with an "origin" also run on James's Origin (deploy/origin). The Worker
-falls back to the container when the Origin is down, so users never notice; the
-"Origin" row warns instead (without failing the run), so a home outage or
-a stuck updater is still seen in the report.
+falls back to the container when the Origin is down, so users never notice. A
+single service falling back (e.g. during a single-service rebuild) warns
+without failing the run; when ORIGIN_FAIL_THRESHOLD (2+) origin services
+simultaneously fall back or are unreachable, the Origin check fails so a
+down Origin or cloudflared tunnel alerts via outage-alert.yml (which ignores a
+single-run blip, so even a ~20-minute full-release rebuild does not flap).
+
+Data-freshness checks verify that SAM opportunities, eCFR, Acquisition.gov, and
+https://1102tools.com/data/usage.json (updated by origin-host) have refreshed within
+their expected windows, so a dead loader or dead origin-host alerts.
 
 A failing check is retried after RETRY_WAITS seconds before it counts, so a
 brief upstream blip does not fail the run.
@@ -27,6 +34,7 @@ government API behind it. The workflow uses it as the alert's job name, which
 is what the GitHub failure email shows.
 """
 import argparse, importlib.util, json, os, re, subprocess, sys, time
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +76,12 @@ UPSTREAM = {"usaspending": "USAspending.gov", "ecfr": "eCFR.gov", "gsa-calc": "G
             "gsa-perdiem": "the GSA Per Diem API", "regulations-gov": "Regulations.gov",
             "bls-oews": "BLS OEWS", "sam-gov": "SAM.gov"}
 SAM_NATIVE_BASE = "https://sam.1102tools.com"
+USAGE_DATA_URL = "https://1102tools.com/data/usage.json"
+SAM_MAX_AGE_HOURS = 48
+ACQUISITION_MAX_AGE_HOURS = 48
+ECFR_MAX_AGE_DAYS = 10
+USAGE_MAX_AGE_HOURS = 36
+ORIGIN_FAIL_THRESHOLD = 2
 
 
 class UpstreamKeyRejected(RuntimeError):
@@ -84,6 +98,48 @@ class UpstreamDown(RuntimeError):
 
 class ServiceDown(RuntimeError):
     """Our hosted service itself did not answer /health or initialize."""
+
+
+class DataStale(RuntimeError):
+    """D1 or usage data has not been refreshed within its expected freshness window."""
+
+
+class OriginDown(RuntimeError):
+    """Multiple Origin services are simultaneously falling back or unreachable."""
+
+
+def _now_utc(now=None):
+    return datetime.now(timezone.utc) if now is None else (
+        now if isinstance(now, datetime) else datetime.fromtimestamp(now, timezone.utc)
+    )
+
+
+def _check_age_hours(label, timestamp, max_hours, now=None):
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        raise DataStale(f"{label} missing freshness timestamp")
+    try:
+        parsed = datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
+    except ValueError as e:
+        raise DataStale(f"{label} unparseable timestamp {timestamp!r}") from e
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    age_hours = (_now_utc(now) - parsed.astimezone(timezone.utc)).total_seconds() / 3600
+    if age_hours > max_hours:
+        raise DataStale(f"{label} last updated {age_hours:.1f}h ago ({timestamp}, limit {max_hours}h)")
+    return f"fresh ({age_hours:.1f}h old)"
+
+
+def _check_date_age_days(label, date_str, max_days, now=None):
+    if not isinstance(date_str, str) or not date_str.strip():
+        raise DataStale(f"{label} missing freshness date")
+    try:
+        parsed = date.fromisoformat(date_str.strip()[:10])
+    except ValueError as e:
+        raise DataStale(f"{label} unparseable date {date_str!r}") from e
+    age_days = (_now_utc(now).date() - parsed).days
+    if age_days > max_days:
+        raise DataStale(f"{label} up to date as of {parsed.isoformat()} ({age_days}d old, limit {max_days}d)")
+    return f"as of {parsed.isoformat()}"
 
 
 def perdiem_city(run_number=None, now=None):
@@ -161,6 +217,10 @@ def check(slug, service):
             raise RuntimeError(f"city lookup {api_city}, {api_state} was {data.get('status')!r} from {kind!r}, "
                                "expected resolved from gsa_per_diem_api")
         detail += f"; city lookup {city}, {state} and GSA API city lookup {api_city}, {api_state} resolved"
+    if slug == "ecfr":
+        detail += "; " + _check_date_age_days("eCFR", (data or {}).get("up_to_date_as_of"), ECFR_MAX_AGE_DAYS)
+    if slug == "acquisition-gov":
+        detail += "; " + _check_age_hours("Acquisition.gov", (data or {}).get("retrieved_at"), ACQUISITION_MAX_AGE_HOURS)
     return detail
 
 
@@ -179,6 +239,10 @@ def headline(slug, error):
         return f"{upstream} rate limit reached on our publisher key (HTTP 429)"
     if isinstance(error, ServiceDown):
         return f"Our {slug} hosted server is down: {text[:100]}"
+    if isinstance(error, DataStale):
+        return f"Our {slug} data is stale: {text[:100]}"
+    if isinstance(error, OriginDown):
+        return f"Origin is down ({text[:100]}); Containers are serving fallback"
     return f"{slug} check failed: {text[:100]}"
 
 
@@ -213,8 +277,8 @@ def check_origins(slugs, services):
     return problems
 
 
-def check_sam_native(base=SAM_NATIVE_BASE):
-    """Verify native SAM Worker + SAM Explorer 6-year archive status and keep D1 archive replicas warm."""
+def check_sam_native(base=SAM_NATIVE_BASE, now=None):
+    """Verify native SAM Worker + SAM Explorer 6-year archive status, freshness, and keep D1 archive replicas warm."""
     try:
         health = _verify.request(base + "/health")
     except Exception as e:  # noqa: BLE001
@@ -230,7 +294,9 @@ def check_sam_native(base=SAM_NATIVE_BASE):
         raise ServiceDown("initialize returned an error")
     ver = init_res["result"]["serverInfo"]["version"]
     ov = _verify.request(base + "/api/explorer/overview?scope=both&preset=all")
-    hist = (ov.get("status") or {}).get("history") or {}
+    status = ov.get("status") or {}
+    freshness = _check_age_hours("SAM opportunities", status.get("loaded_at"), SAM_MAX_AGE_HOURS, now=now)
+    hist = status.get("history") or {}
     arch_latest = int(hist.get("archived_latest_versions") or 0)
     tot_arch = int((ov.get("totals") or {}).get("archived") or 0)
     if arch_latest < 1_000_000 or tot_arch < 1_000_000:
@@ -239,7 +305,19 @@ def check_sam_native(base=SAM_NATIVE_BASE):
     slot = int(time.time() // 1800)
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_from=2025-01-01&naics_codes=54151{slot % 3 + 1}&limit=1")
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_to=2022-12-31&naics_codes=54151{slot % 3 + 1}&limit=1")
-    return f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm"
+    return f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm; {freshness}"
+
+
+def check_usage_freshness(url=USAGE_DATA_URL, now=None):
+    """Verify https://1102tools.com/data/usage.json is reachable and refreshed by origin-host."""
+    try:
+        data = _verify.request(url)
+    except Exception as e:  # noqa: BLE001
+        raise ServiceDown(f"usage.json did not answer. {e}") from e
+    if not isinstance(data, dict):
+        raise ServiceDown("usage.json did not return a JSON object")
+    freshness = _check_age_hours("usage.json", data.get("updated"), USAGE_MAX_AGE_HOURS, now=now)
+    return f"updated {data.get('updated')}; {freshness}"
 
 
 def main():
@@ -249,7 +327,8 @@ def main():
     services = json.loads((ROOT / "deploy/services.json").read_text())
     rows, failed, headlines = [], [], []
     include_sam = not args.slugs or "sam-gov" in args.slugs
-    slugs = [s for s in (args.slugs or list(services)) if s != "sam-gov"]
+    include_usage = not args.slugs or "usage-data" in args.slugs
+    slugs = [s for s in (args.slugs or list(services)) if s not in ("sam-gov", "usage-data")]
     if include_sam:
         for wait in RETRY_WAITS:
             time.sleep(wait)
@@ -276,6 +355,18 @@ def main():
             failed.append(slug)
             headlines.append(headline(slug, error))
             rows.append(f"| {slug} | **FAILED** | {type(error).__name__}: {str(error)[:160]} |")
+    if include_usage:
+        for wait in RETRY_WAITS:
+            time.sleep(wait)
+            try:
+                rows.append(f"| usage-data | ok | {check_usage_freshness()} |")
+                break
+            except Exception as e:  # noqa: BLE001
+                usage_err = e
+        else:
+            failed.append("usage-data")
+            headlines.append(headline("usage-data", usage_err))
+            rows.append(f"| usage-data | **FAILED** | {type(usage_err).__name__}: {str(usage_err)[:160]} |")
     origins = [slug for slug in slugs if services[slug].get("origin")]
     warning = False
     if origins:
@@ -284,9 +375,17 @@ def main():
             problems = check_origins(origins, services)
             if not problems:
                 break
-        if problems:
-            # Users are unaffected (containers serve), and the Origin lags ~20
-            # minutes after every release, so this warns without failing the run.
+        if len(problems) >= ORIGIN_FAIL_THRESHOLD:
+            # Multiple origin services simultaneously falling back or unreachable
+            # indicates a down Origin or cloudflared tunnel rather than a single-service rebuild.
+            warning = True
+            origin_err = OriginDown(f"{len(problems)}/{len(origins)} origins: " + "; ".join(problems))
+            failed.append("origin-origin")
+            headlines.append(headline("origin-origin", origin_err))
+            rows.append("| Origin | **FAILED** | Containers are serving instead (multiple origins down). "
+                        + "; ".join(problems)[:400] + " |")
+        elif problems:
+            # Single-service rebuild or blip: users are unaffected (container serves).
             warning = True
             rows.append("| Origin | warning | Containers are serving instead (users unaffected). "
                         + "; ".join(problems)[:400] + " |")

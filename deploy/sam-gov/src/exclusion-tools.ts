@@ -177,7 +177,7 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
   const possible = name && result.total_records === 0 ? await possibleNameMatches(db, {
     table: "exclusions", kind: "exclusions", columns: ["name", "coalesce(first_name, '') || ' ' || coalesce(middle_name, '') || ' ' || coalesce(last_name, '')"],
     projection: ["exclusion_id", "uei", "cage_code", "name", "first_name", "middle_name", "last_name", "classification", "state", "city", "zip_code", "address_line_1"],
-    where: baseWhere, values: baseValues, query: name, snapshot: result,
+    where: baseWhere, values: baseValues, query: name, snapshot: result, nameIndexDb,
   }) : {};
   const freshness = dataFreshness("exclusions", result.file_date, now);
   return {

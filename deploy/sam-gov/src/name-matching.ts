@@ -67,19 +67,64 @@ function distance(a: string, b: string, limit: number): number {
 export async function possibleNameMatches(db: Database, options: {
   table: "entities" | "exclusions"; kind: "entities" | "exclusions";
   columns: string[]; projection: string[]; where: string[]; values: unknown[];
-  query: string; snapshot: Record<string, any>;
+  query: string; snapshot: Record<string, any>; nameIndexDb?: Database;
 }) {
-  const {table, kind, columns, projection, where, values, query, snapshot} = options;
+  const {table, kind, columns, projection, where, values, query, snapshot, nameIndexDb} = options;
   const key = normalizedName(query), words = nameWords(query);
+  const stdNote = "Possible matches, not confirmed. Bounded close-name suggestions are not an exhaustive search or an identity, exclusion, registration or eligibility determination. Compare identifiers and addresses; confirm current status on SAM.gov.";
   // Bounded candidate exploration, not a second exact/identity determination.
   const anchors = [...new Set([key.slice(0, 2), key.slice(-2), ...words.filter(w => w.length >= 3).map(w => w.slice(0, 3))])].filter(a => a.length >= 2);
   if (!anchors.length) return {possibleMatches: [], possibleMatchCandidatesTruncated: false, possibleMatchNote: "No close candidates found. No match is not a clearance; verify identifiers and current SAM.gov status."};
+
+  // When the trigram name index is configured, narrow candidates via FTS5
+  // trigrams (up to 4 anchors x 500 rowids = max 2,000 PK lookups) instead of
+  // running an unindexed 900k-row instr() scan over entities.
+  let indexedIds: string | undefined;
+  if (nameIndexDb) {
+    const keyChars = [...key];
+    const triAnchors = [...new Set([
+      ...(keyChars.length >= 3 ? [keyChars.slice(0, 3).join(""), keyChars.slice(-3).join("")] : []),
+      ...words.map(w => [...w]).filter(c => c.length >= 3).map(c => c.slice(0, 3).join("")),
+    ])].slice(0, 4);
+    if (!triAnchors.length) {
+      return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
+    }
+    try {
+      const unionSql = triAnchors
+        .map(() => `SELECT rowid FROM (SELECT rowid FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT 500)`)
+        .join(" UNION ");
+      const triParams = triAnchors.map(g => `"${g.replaceAll('"', '""')}"`);
+      const idxRow = (await nameIndexDb.prepare(
+        `SELECT s.source_sha AS sha256, s.source_loaded_at AS loaded_at,
+          (SELECT json_group_array(rowid) FROM (${unionSql})) AS ids
+         FROM name_index_status s WHERE s.kind = ?`
+      ).bind(...triParams, kind).all<Record<string, any>>()).results[0];
+      if (idxRow?.sha256 && idxRow.sha256 === snapshot.sha256 && idxRow.loaded_at === snapshot.loaded_at) {
+        const ids = JSON.parse(idxRow.ids) as number[];
+        if (!ids.length) {
+          return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
+        }
+        indexedIds = JSON.stringify(ids);
+      }
+    } catch {
+      // Index query failed: for the 900k-row entities table, skip the full scan
+      // rather than stalling for 27s; exclusions is smaller and can fall back.
+      if (table === "entities") {
+        return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
+      }
+    }
+    if (!indexedIds && table === "entities") {
+      return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
+    }
+  }
+
   const coarse = columns.flatMap(column => anchors.map(() => `instr(lower(replace(coalesce(${column}, ''), '&', 'and')), ?) > 0`)).join(" OR ");
   const prefix = [...key].slice(0, 3).join("");
   const priority = `max(${columns.map(column => `CASE WHEN lower(replace(coalesce(${column}, ''), '&', 'and')) GLOB ? THEN 1000 ELSE 0 END`).join(", ")}) + max(${columns.map(column => `CASE WHEN lower(replace(coalesce(${column}, ''), '&', 'and')) GLOB ? THEN 100 ELSE 0 END`).join(", ")})`;
-  const params = [...values, ...columns.flatMap(() => anchors), ...columns.map(() => globCharacters([...key].slice(0, 8).join("")) + "*"), ...columns.map(() => globCharacters(prefix) + "*")];
+  const fromClause = indexedIds ? `json_each(?) AS c CROSS JOIN ${table} ON ${table}.rowid = c.value` : table;
+  const params = [...(indexedIds ? [indexedIds] : []), ...values, ...columns.flatMap(() => anchors), ...columns.map(() => globCharacters([...key].slice(0, 8).join("")) + "*"), ...columns.map(() => globCharacters(prefix) + "*")];
   const fields = projection.map(c => `${quote(c)}, ${c}`).join(", ");
-  const result = (await db.prepare(`WITH candidates AS (SELECT ${projection.join(", ")} FROM ${table} WHERE ${[...where, `(${coarse})`, `NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='${kind}' AND state='applying')`].join(" AND ")}
+  const result = (await db.prepare(`WITH candidates AS (SELECT ${projection.map(c => `${table}.${c}`).join(", ")} FROM ${fromClause} WHERE ${[...where, `(${coarse})`, `NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='${kind}' AND state='applying')`].join(" AND ")}
     ORDER BY (${priority}) DESC, ${columns[0]} COLLATE NOCASE LIMIT 501)
     SELECT (SELECT json_group_array(json_object(${fields})) FROM candidates) AS candidates,
     EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='${kind}' AND state='applying') AS refreshing,
