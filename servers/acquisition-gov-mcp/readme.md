@@ -1,55 +1,65 @@
 # Acquisition.gov MCP
 
-[![price: free](https://img.shields.io/badge/price-free-007a59)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59)](license) [![tools: 5](https://img.shields.io/badge/tools-5-007a59)](#) [![regression tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/1102tools-dev/federal-contracting-mcps/main/badges/tests-acquisition-gov-mcp.json)](testing.md)
+[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![tools: 5](https://img.shields.io/badge/tools-5-007a59?labelColor=172f2a)](#tools)
 
 <!-- mcp-name: com.1102tools/acquisition-gov-mcp -->
 
-Free, open-source, read-only, deterministic MCP access to the official Acquisition.gov FAR Overhaul (RFO) model-part pages, the posted agency-deviation index, official deviation PDFs, and a small allowlist of RFO guidance resources.
+**Read FAR Overhaul (RFO) model text, posted agency class deviations, and official guidance straight from Acquisition.gov — free, open source, and no API key required.**
 
-Overview, demo video and hosted setup: https://1102tools.com/mcp/acquisition-gov
+[Server page](https://1102tools.com/mcp/acquisition-gov) · [Watch demo](https://1102tools.com/downloads/1102tools-acquisition-gov-demo.mp4?v=20261213i) · [1102tools.com](https://1102tools.com)
 
-This server reports source content and metadata. It does **not** decide which rule governs a procurement. In particular, model deviation text is not treated as operative for an agency without that agency's posted deviation.
+**RFO vs. codified FAR:** Acquisition.gov publishes FAR Overhaul (RFO) model text and the class deviations agencies issue to adopt it. Model text does not govern a solicitation until an agency issues a deviation. For the codified FAR, DFARS, and agency supplements in Title 48, use [eCFR MCP](https://1102tools.com/mcp/ecfr).
 
-## Local or hosted
+## Hosted setup (no key, no install)
 
-| Local (desktop) | Claude (hosted) | ChatGPT (hosted) |
-|---|---|---|
-| [Local setup](#install) | [Install](https://claude.ai/directory/acquisition-gov-by-1102tools) | [Install](https://chatgpt.com/plugins/plugin_asdk_app_6ab2757102e08191887f75cc506c2333) |
+Hosted runs on Cloudflare Workers, stays updated automatically, and works on web, desktop, and mobile.
 
-- **Local** runs it on your computer, inside the Claude or ChatGPT desktop app or another AI app. You get your own full rate limits, and it relies only on the government service. It doesn't update itself, so ask your AI to update it. You don't have to set it up by hand: give your AI this page's link and ask it to set it up or walk you through it.
-- **Hosted** is always up to date, needs no setup or keys, and works in Claude or ChatGPT anywhere.
+- **Claude:** [Add from the Claude directory](https://claude.ai/directory/acquisition-gov-by-1102tools)
+- **ChatGPT:** [Add from the ChatGPT directory](https://chatgpt.com/plugins/plugin_asdk_app_6ab2757102e08191887f75cc506c2333)
+- **Google Antigravity / other MCP clients:** Connect to `https://acquisition-gov.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/acquisition-gov#antigravity))
 
-[Compare local and hosted](../../#local-or-hosted) · [Matching prompts](https://1102tools.com/#far-overhaul-and-agency-deviations)
+## What you can ask
 
-## Install
-
-```bash
-uvx --refresh-package acquisition-gov-mcp --from acquisition-gov-mcp acquisition-gov-mcp
-```
-
-The server uses stdio and requires no credentials.
+- "How does the FAR Overhaul change the Part 19 small business rules?"
+- "Has GSA or DoD issued a class deviation for Part 12 that affects my proposal?"
+- "List all FAR Overhaul model parts and how many agency deviations are posted for each."
+- "Pull the official FAR Council deviation guidance and summarize what contracting officers must follow."
 
 ## Tools
 
-| Tool | Purpose |
+| Tool | What it does |
 |---|---|
-| `list_rfo_parts(part?, agency?, updated_since?)` | List RFO model parts with official source dates and matching posted-deviation counts. |
-| `get_rfo_part(part, section?, cursor?, max_characters?)` | Retrieve parsed, paginated model text for one FAR part. |
-| `list_rfo_agency_deviations(agency?, part?, limit?)` | Discover posted deviation documents. At least one filter is required. |
-| `get_rfo_agency_deviation(source_id, page_start?, page_end?)` | Resolve only an indexed source ID and return page-numbered PDF text and document-found applicability language. |
-| `get_rfo_guidance(resource, heading?, cursor?)` | Retrieve the FAQ, policy-and-guidance page, or FAR Council deviation-guidance PDF. |
+| `list_rfo_parts` | List FAR Overhaul model parts with source dates and posted-deviation counts |
+| `get_rfo_part` | Read paginated RFO model text for a specific FAR part or section |
+| `list_rfo_agency_deviations` | Find posted agency class deviations by agency or FAR part |
+| `get_rfo_agency_deviation` | Read page-numbered text and applicability details from a posted deviation PDF |
+| `get_rfo_guidance` | Read the RFO FAQ, policy page, or FAR Council deviation guidance |
 
-Every retrieved source includes a canonical URL, UTC retrieval time, SHA-256 content hash, extraction status, and warnings. Agency PDF dates and applicability are returned only when explicit labeled language or a standalone letterhead date is found inside the document; filenames are never used to infer them.
+## Install
 
-## Safety boundary
+Run **Local** on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) for your own rate limits with nothing passing through 1102tools. No API key required.
 
-- Only `https://acquisition.gov` and `https://www.acquisition.gov` are allowed.
-- Redirect targets are revalidated; credentials, explicit ports, arbitrary hosts, and private IP targets are rejected.
-- Downloads are bounded to **5 MiB HTML / 25 MiB PDF**. HTML complexity, redirects, page selection and output length are also bounded.
-- PDF extraction runs in one isolated parser subprocess at a time, with a **30-second deadline**, **2 MiB decoded page-stream limit**, and **160 MiB address-space / 8-second CPU limits on Linux**. local OS and Windows retain process isolation and explicit content/output limits without the Linux resource caps.
-- HTTP 429 is not burst-retried. `Retry-After` is retained in the shared pacing state.
-- If the Python TLS transport stalls against Acquisition.gov's CDN, the server may use an installed system `curl` for the same prevalidated URL; redirects remain disabled and revalidated by the server.
-- Duplicate and conflicting index entries are returned with warnings instead of silently resolved.
-- Scanned, encrypted, and malformed PDFs return explicit extraction status and metadata where possible.
+**Claude Code / Codex:**
+```sh
+claude mcp add acquisition-gov -- uvx --refresh-package acquisition-gov-mcp --from acquisition-gov-mcp acquisition-gov-mcp
+codex mcp add acquisition-gov -- uvx --refresh-package acquisition-gov-mcp --from acquisition-gov-mcp acquisition-gov-mcp
+```
 
-*Regression tests, covering parser isolation, cancellation, real stdio and HTTP checks, and each tool's answers. See [testing.md](testing.md).*
+**Claude Desktop** (`claude_desktop_config.json`) or **ChatGPT Desktop** (Settings → MCP servers → STDIO):
+```json
+{
+  "mcpServers": {
+    "acquisition-gov": {
+      "command": "uvx",
+      "args": ["--refresh-package", "acquisition-gov-mcp", "--from", "acquisition-gov-mcp", "acquisition-gov-mcp"]
+    }
+  }
+}
+```
+
+You can also give this page to Claude or ChatGPT and ask it to set up the server for you.
+
+---
+
+[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCP servers](../../#local-or-hosted)<br>
+MIT licensed. Independently built and not affiliated with or endorsed by any federal agency.

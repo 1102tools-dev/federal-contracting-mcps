@@ -1,76 +1,55 @@
-# regulationsgov-mcp
+# Regulations.gov MCP
 
-[![price: free](https://img.shields.io/badge/price-free-007a59)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59)](license) [![tools: 9](https://img.shields.io/badge/tools-9-007a59)](#what-it-does) [![regression tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/1102tools-dev/federal-contracting-mcps/main/badges/tests-regulations-gov-mcp.json)](testing.md)
+[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![tools: 9](https://img.shields.io/badge/tools-9-007a59?labelColor=172f2a)](#tools)
 
 <!-- mcp-name: com.1102tools/regulations-gov-mcp -->
 
-Free, open-source MCP server for the Regulations.gov API. Federal rulemaking dockets, proposed rules, final rules, public comments, and comment period tracking.
+**Search federal rulemaking dockets, proposed rules, comment deadlines, and contractor comments on Regulations.gov — free and open source.**
 
-Overview, demo video and hosted setup: https://1102tools.com/mcp/regulations-gov
+[Server page](https://1102tools.com/mcp/regulations-gov) · [Watch demo](https://1102tools.com/downloads/1102tools-regulations-gov-demo.mp4?v=20261213i) · [1102tools.com](https://1102tools.com)
 
-Hosted: no key. Local: a free api.data.gov key. See [Local or hosted](#local-or-hosted).
+**Hosted** requires no API key. **Local** uses a free `REGULATIONS_GOV_API_KEY` from [api.data.gov](https://api.data.gov/signup/).
 
-*Regression tests, including live checks against the Regulations.gov API. The October 2026 releases were also checked with realistic rulemaking questions (open comment periods, comment deadlines, FAR case histories, posted comments). See [testing.md](testing.md).*
+## Hosted setup (no key, no install)
 
-## Local or hosted
+Hosted runs on Cloudflare Workers, stays updated automatically, and works on web, desktop, and mobile.
 
-| Local (desktop) | Claude (hosted) | ChatGPT (hosted) |
-|---|---|---|
-| [Local setup](#installation) | [Install](https://claude.ai/directory/regulations-gov-by-1102tools) | [Install](https://chatgpt.com/plugins/plugin_asdk_app_6ad988bee41c8191a72c0b0e94d84eb9) |
+- **Claude:** [Add from the Claude directory](https://claude.ai/directory/regulations-gov-by-1102tools)
+- **ChatGPT:** [Add from the ChatGPT directory](https://chatgpt.com/plugins/plugin_asdk_app_6ad988bee41c8191a72c0b0e94d84eb9)
+- **Google Antigravity / other MCP clients:** Connect to `https://regulations-gov.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/regulations-gov#antigravity))
 
-- **Local** runs it on your computer, inside the Claude or ChatGPT desktop app or another AI app. You get your own full rate limits, and it relies only on the government service. It needs a free api.data.gov key. It doesn't update itself, so ask your AI to update it. You don't have to set it up by hand: give your AI this page's link and ask it to set it up or walk you through it.
-- **Hosted** is always up to date, needs no setup or keys, and works in Claude or ChatGPT anywhere.
+## What you can ask
 
-[Compare local and hosted](../../#local-or-hosted) · [Matching prompts](https://1102tools.com/#regulationsgov)
+- "What did other contractors say in their comments on this FAR rule?"
+- "Which procurement rulemaking dockets have open comment periods right now, and when do they close?"
+- "Search rulemaking dockets related to cybersecurity at DoD."
+- "Find SBA rules on small business size standards and pull the public comments."
 
-## What it does
+## Tools
 
-Exposes the Regulations.gov API plus a credential-readiness check as 9 MCP tools:
-
-**Core**
-- `search_documents` - Search proposed rules, final rules, notices with flexible filters
-- `get_document_detail` - Full document details with optional attachments
-- `search_comments` - Search public comments (by docket, document, or keyword)
-- `get_comment_detail` - Full comment text and submitter info
-- `search_dockets` - Search rulemaking and nonrulemaking dockets
-- `get_docket_detail` - Docket metadata, abstract, and RIN
-
-**Workflow**
-- `open_comment_periods` - Currently open comment periods across procurement agencies
-- `far_case_history` - Summary of a FAR/DFARS rulemaking case with its documents, paged
-
-**Setup**
-- `get_access_status` - Check whether an API key is configured, without revealing it
-
-## API key (required)
-
-This server calls `api.regulations.gov`, which requires an api.data.gov key:
-1,000 requests per hour, yours alone. Without `REGULATIONS_GOV_API_KEY` the
-server still starts and lists its tools, but data tools return setup
-instructions instead of calling Regulations.gov.
-
-**Get a free key (takes 30 seconds):**
-
-1. Go to [open.gsa.gov/api/regulationsgov/#getting-started](https://open.gsa.gov/api/regulationsgov/#getting-started) (or directly at [api.data.gov/signup](https://api.data.gov/signup/))
-2. Enter your name and email: no approval, no wait
-3. Copy the key from the confirmation page
-4. Paste it into your client config as `REGULATIONS_GOV_API_KEY` (see below)
-
-The same api.data.gov key works for every api.data.gov-backed API
-(Regulations.gov, GSA Per Diem, NASA, FEC, FCC, etc.), so if you already
-have one for another 1102tools MCP you can reuse it.
+| Tool | What it does |
+|---|---|
+| `search_documents` | Search proposed rules, final rules, and notices across dockets |
+| `get_document_detail` | Get full document details and attachment links |
+| `search_comments` | Search public comments by docket, document, or keyword |
+| `get_comment_detail` | Read full comment text and submitter details |
+| `search_dockets` | Search federal rulemaking and nonrulemaking dockets |
+| `get_docket_detail` | Get docket metadata, abstract, and RIN |
+| `open_comment_periods` | List open comment periods across procurement agencies |
+| `far_case_history` | Trace a FAR or DFARS rulemaking case and its docket documents |
+| `get_access_status` | Check whether a local API key is configured without revealing it |
 
 ## Installation
 
-```bash
-uvx --refresh-package regulationsgov-mcp --from regulationsgov-mcp regulationsgov-mcp
+Run **Local** on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) for your own 1,000 requests/hour rate limit with nothing passing through 1102tools. Get a free key in 30 seconds at [api.data.gov/signup](https://api.data.gov/signup/) (the same key works for other api.data.gov services like GSA Per Diem).
+
+**Claude Code / Codex:**
+```sh
+claude mcp add regulations-gov -e REGULATIONS_GOV_API_KEY=your-key -- uvx --refresh-package regulationsgov-mcp --from regulationsgov-mcp regulationsgov-mcp
+codex mcp add regulations-gov --env REGULATIONS_GOV_API_KEY=your-key -- uvx --refresh-package regulationsgov-mcp --from regulationsgov-mcp regulationsgov-mcp
 ```
 
-## Configuration
-
-Use the configuration below as the server definition and adapt its placement to your compatible MCP client. For practical requests using this source, see the [prompt library](https://github.com/1102tools-dev/federal-contracting-prompts).
-
-**With your key:**
+**Claude Desktop** (`claude_desktop_config.json`) or **ChatGPT Desktop** (Settings → MCP servers → STDIO):
 ```json
 {
   "mcpServers": {
@@ -85,34 +64,9 @@ Use the configuration below as the server definition and adapt its placement to 
 }
 ```
 
-The `--refresh-package` flag tells uv to check PyPI for a newer release each time your client launches the server, so fixes arrive automatically; without it, uv keeps serving whatever version it first cached. It adds a moment of network time at startup, so raise your platform's MCP startup timeout if it enforces a short one.
+You can also give this page to Claude or ChatGPT and ask it to set up the server for you.
 
-Restart the client and the tools appear.
+---
 
-## Example prompts
-
-- "What FAR cases have open comment periods right now?"
-- "Show me the full docket history for FAR-2023-0008."
-- "Find all proposed rules from DARS posted in the last 6 months."
-- "How many public comments were submitted on FAR Case 2023-008?"
-- "Search for rulemaking dockets related to cybersecurity at DoD."
-- "Find all SBA rules about size standards from the last year."
-
-## Important: case-sensitive filter values
-
-Regulations.gov filter values are CASE-SENSITIVE. Use exact casing:
-- Document types: `Proposed Rule`, `Rule`, `Notice` (not lowercase)
-- Docket types: `Rulemaking`, `Nonrulemaking`
-- Lowercase values silently return 0 results with no error
-
-## Companion tools
-
-- `federal-register-mcp`: what was published in the Federal Register
-- `regulationsgov-mcp`: the docket structure, public comments, and comment period status
-- `ecfr-mcp`: what the regulation currently says after amendments
-
-Together these three cover the full regulatory pipeline from proposal through public comment to codified rule.
-
-## License
-
-MIT
+[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCP servers](../../#local-or-hosted)<br>
+MIT licensed. Independently built and not affiliated with or endorsed by any federal agency.

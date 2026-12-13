@@ -1,65 +1,54 @@
 # gsa-calc-mcp
 
-[![price: free](https://img.shields.io/badge/price-free-007a59)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59)](license) [![tools: 8](https://img.shields.io/badge/tools-8-007a59)](#what-it-does) [![regression tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/1102tools-dev/federal-contracting-mcps/main/badges/tests-gsa-calc-mcp.json)](testing.md)
+[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![tools: 8](https://img.shields.io/badge/tools-8-007a59?labelColor=172f2a)](#tools)
 
 <!-- mcp-name: com.1102tools/gsa-calc-mcp -->
 
-Free, open-source MCP server for the GSA CALC+ Labor Ceiling Rates API. Query awarded GSA MAS schedule hourly rates for IGCE development, price reasonableness analysis, and market research.
+**Free, open-source MCP server for GSA CALC+ awarded labor ceiling rates.** Check competitor GSA MAS hourly rates, build IGCEs, and test price reasonableness from official GSA records. No API key required, Hosted or Local.
 
-Overview, demo video and hosted setup: https://1102tools.com/mcp/gsa-calc
+[Server page](https://1102tools.com/mcp/gsa-calc) · [Watch demo](https://1102tools.com/downloads/1102tools-gsa-calc-demo.mp4) · [1102tools.com](https://1102tools.com)
 
-No API key required, locally or hosted. See [Local or hosted](#local-or-hosted).
+## Hosted setup (no API key)
 
-*Regression tests, including live checks against the GSA CALC+ API. The October 2026 releases were also checked with realistic pricing questions (IGCE benchmarks, price checks, vendor rate cards, exact-title lookups). See [testing.md](testing.md).*
+- **Claude:** [Add GSA CALC+ by 1102tools](https://claude.ai/directory/gsa-calc-by-1102tools)
+- **ChatGPT:** [Add GSA CALC+ by 1102tools](https://chatgpt.com/plugins/plugin_asdk_app_6a9eeeebfa8c81918945df0945276cb1)
+- **Google Antigravity / other MCP clients:** connect to `https://gsa-calc.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/gsa-calc#antigravity))
 
-## Local or hosted
+## What you can ask
 
-| Local (desktop) | Claude (hosted) | ChatGPT (hosted) |
-|---|---|---|
-| [Local setup](#installation) | [Install](https://claude.ai/directory/gsa-calc-by-1102tools) | [Install](https://chatgpt.com/plugins/plugin_asdk_app_6a9eeeebfa8c81918945df0945276cb1) |
+- "What GSA ceiling rates have competitors been awarded for a Senior Software Developer with a bachelor's degree and 10+ years of experience?"
+- "Is $195/hr competitive for a Cybersecurity Analyst? Check against GSA CALC+ rates."
+- "Pull the full GSA MAS labor rate card for Booz Allen Hamilton."
+- "Build IGCE labor-rate benchmarks for Program Manager, Systems Engineer, Software Developer, and Help Desk Specialist."
 
-- **Local** runs it on your computer, inside the Claude or ChatGPT desktop app or another AI app. You get your own full rate limits, and it relies only on the government service. It doesn't update itself, so ask your AI to update it. You don't have to set it up by hand: give your AI this page's link and ask it to set it up or walk you through it.
-- **Hosted** is always up to date, needs no setup or keys, and works in Claude or ChatGPT anywhere.
+## Tools
 
-[Compare local and hosted](../../#local-or-hosted) · [Matching prompts](https://1102tools.com/#gsa-calc)
+| Tool | What it does |
+|---|---|
+| `keyword_search` | Search across labor categories, vendor names, and contract numbers |
+| `exact_search` | Filter by exact field values (pair with `suggest_contains` for title-only rates) |
+| `suggest_contains` | Discover exact labor category titles, vendor names, and SIN values |
+| `filtered_browse` | Browse rates using filters only (SIN, education, experience, business size, rate range) |
+| `igce_benchmark` | Return min, max, average, median, and percentile ceiling rates for a category |
+| `price_reasonableness_check` | Compare a proposed hourly rate against the awarded GSA CALC+ distribution |
+| `vendor_rate_card` | Pull all awarded labor categories and ceiling rates for a vendor |
+| `sin_analysis` | Summarize the rate distribution across a GSA Special Item Number (SIN) |
 
-## What it does
-
-Exposes the GSA CALC+ API as 8 MCP tools:
-
-**Core search**
-- `keyword_search` - Wildcard search across labor categories, vendors, and contract numbers
-- `exact_search` - Exact field match (use suggest_contains to discover values first)
-- `suggest_contains` - Autocomplete/discovery for field values (2-char minimum)
-- `filtered_browse` - Browse with filters only (no keyword)
-
-**Workflow tools**
-- `igce_benchmark` - Rate statistics for IGCE development (min/max/avg/median/percentiles)
-- `price_reasonableness_check` - Evaluate a proposed rate against market distribution
-- `vendor_rate_card` - All rates for a vendor (auto-discovers exact name)
-- `sin_analysis` - Rate distribution for a GSA SIN
-
-## No authentication required
-
-The GSA CALC+ API is public. GSA does not publish a numeric limit for this endpoint. The MCP paces itself: at most 500 requests per rolling hour, 0.6 seconds between starts and two in flight.
+*CALC+ rates are fully burdened, worldwide GSA MAS ceiling rates — the maximum a contractor can charge, not actual task order prices paid (FAR 8.405-2(d)). Pair with [bls-oews-mcp](../bls-oews-mcp) to compare awarded ceilings against market wages.*
 
 ## Installation
 
-```bash
-uvx --refresh-package gsa-calc-mcp --from gsa-calc-mcp gsa-calc-mcp
+For **Local** setup (runs on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) with your own rate limits and nothing passing through 1102tools):
+
+```sh
+# Claude Code
+claude mcp add gsa-calc -- uvx --refresh-package gsa-calc-mcp --from gsa-calc-mcp gsa-calc-mcp
+
+# Codex
+codex mcp add gsa-calc -- uvx --refresh-package gsa-calc-mcp --from gsa-calc-mcp gsa-calc-mcp
 ```
 
-Or from source:
-
-```bash
-git clone https://github.com/1102tools-dev/federal-contracting-mcps.git
-cd federal-contracting-mcps/servers/gsa-calc-mcp
-pip install -e .
-```
-
-## Configuration
-
-Use the configuration below as the server definition and adapt its placement to your compatible MCP client. For practical requests using this source, see the [prompt library](https://github.com/1102tools-dev/federal-contracting-prompts).
+**Claude Desktop** (`claude_desktop_config.json`) or **ChatGPT Desktop** (Settings → MCP servers → STDIO):
 
 ```json
 {
@@ -72,41 +61,9 @@ Use the configuration below as the server definition and adapt its placement to 
 }
 ```
 
-The `--refresh-package` flag tells uv to check PyPI for a newer release each time your client launches the server, so fixes arrive automatically; without it, uv keeps serving whatever version it first cached. It adds a moment of network time at startup, so raise your platform's MCP startup timeout if it enforces a short one.
+Restart your client and the 8 tools appear.
 
-Restart the client and the tools appear.
+---
 
-## Example prompts
-
-- "What are the GSA ceiling rates for Senior Software Developer with a BA and 10+ years experience?"
-- "Is $195/hr reasonable for a Cybersecurity Analyst? Check against CALC+ rates."
-- "Pull the full rate card for Booz Allen Hamilton from GSA CALC+."
-- "What does the IT Professional Services SIN (54151S) rate distribution look like?"
-- "Build IGCE benchmarks for these 5 labor categories: Program Manager, Systems Engineer, Software Developer, Help Desk Specialist, Network Administrator."
-- "Find all small business ceiling rates for project management between $100-$200/hr."
-
-## Important: ceiling rates, not prices paid
-
-CALC+ data represents the maximum hourly rate a contractor can charge under their GSA MAS contract. Actual task order rates should be lower per FAR 8.405-2(d). These rates are:
-
-- Fully burdened (includes fringe, overhead, G&A, profit)
-- Worldwide (no geographic adjustment)
-- Master contract-level (not task order-specific)
-- From vendor Price Proposal Tables (self-reported by contractors)
-
-Always note sample size and remind users these are ceiling rates when presenting analysis.
-
-## Keyword searches pool titles, vendors and contracts
-
-IGCE and price checks use GSA's keyword search across labor titles, vendor names
-and contract numbers. Check `population_scope`: a vendor-name match can pool
-unrelated labor categories. Price checks return `MIXED_SEARCH_FIELDS` without a
-verdict when off-title matches are found, and `UNVERIFIED_POPULATION` when the
-title list cannot establish the full population. For title-only rates, discover
-an exact title with `suggest_contains`, then call `exact_search` on
-`labor_category`. Suggestion totals marked
-`total_matching_records_is_lower_bound` mean **at least** that many records.
-
-## License
-
-MIT
+[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCPs](../../#local-or-hosted)
+MIT licensed ([license](license)). Independently built and not affiliated with or endorsed by any federal agency.

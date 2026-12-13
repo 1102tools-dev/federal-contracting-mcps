@@ -1,58 +1,54 @@
-# federal-register-mcp
+# Federal Register MCP
 
-[![price: free](https://img.shields.io/badge/price-free-007a59)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59)](license) [![tools: 8](https://img.shields.io/badge/tools-8-007a59)](#what-it-does) [![regression tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/1102tools-dev/federal-contracting-mcps/main/badges/tests-federal-register-mcp.json)](testing.md)
+[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![tools: 8](https://img.shields.io/badge/tools-8-007a59?labelColor=172f2a)](#tools)
 
 <!-- mcp-name: com.1102tools/federal-register-mcp -->
 
-Free, open-source MCP server for the Federal Register API. Proposed rules, final rules, notices, executive orders, comment periods, and regulatory tracking since 1994.
+**Search proposed FAR rules, final rules, executive orders, public inspection filings, and open comment periods from the Federal Register — free, open source, and no API key required.**
 
-Overview, demo video and hosted setup: https://1102tools.com/mcp/federal-register
+[Server page](https://1102tools.com/mcp/federal-register) · [Watch demo](https://1102tools.com/downloads/1102tools-federal-register-demo.mp4?v=20261213i) · [1102tools.com](https://1102tools.com)
 
-No API key required, locally or hosted. See [Local or hosted](#local-or-hosted).
+Federal Register tracks what is changing. Pair it with [eCFR MCP](https://1102tools.com/mcp/ecfr) for current codified text and [Regulations.gov MCP](https://1102tools.com/mcp/regulations-gov) for public comments.
 
-*Regression tests, including live checks against the Federal Register API. The October 2026 releases were also checked with realistic contracting questions (comment deadlines, FAR case histories, FAR Council co-filings). See [testing.md](testing.md).*
+## Hosted setup (no key, no install)
 
-## Local or hosted
+Hosted runs on Cloudflare Workers, stays updated automatically, and works on web, desktop, and mobile.
 
-| Local (desktop) | Claude (hosted) | ChatGPT (hosted) |
-|---|---|---|
-| [Local setup](#installation) | [Install](https://claude.ai/directory/federal-register-by-1102tools) | [Install](https://chatgpt.com/plugins/plugin_asdk_app_6ad989cff4d4819187ca95781427b399) |
+- **Claude:** [Add from the Claude directory](https://claude.ai/directory/federal-register-by-1102tools)
+- **ChatGPT:** [Add from the ChatGPT directory](https://chatgpt.com/plugins/plugin_asdk_app_6ad989cff4d4819187ca95781427b399)
+- **Google Antigravity / other MCP clients:** Connect to `https://federal-register.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/federal-register#antigravity))
 
-- **Local** runs it on your computer, inside the Claude or ChatGPT desktop app or another AI app. You get your own full rate limits, and it relies only on the government service. It doesn't update itself, so ask your AI to update it. You don't have to set it up by hand: give your AI this page's link and ask it to set it up or walk you through it.
-- **Hosted** is always up to date, needs no setup or keys, and works in Claude or ChatGPT anywhere.
+## What you can ask
 
-[Compare local and hosted](../../#local-or-hosted) · [Matching prompts](https://1102tools.com/#federal-register)
+- "Which proposed FAR rules could affect small contractors, and when do comments close?"
+- "Trace the full rulemaking history of a FAR case from proposed rule to final rule."
+- "Find proposed rules from DoD or SBA published in the last 6 months."
+- "Are there any pre-publication procurement documents on public inspection today?"
 
-## What it does
+## Tools
 
-Exposes the Federal Register API as 8 MCP tools:
-
-**Core**
-- `search_documents` - Search with flexible filters (agency, type, term, docket, dates, RIN, CFR title/part)
-- `get_document` - Full details for a single document by number
-- `get_documents_batch` - Fetch up to 20 documents in one call
-- `get_facet_counts` - Document counts by type, agency, topic, or time bucket (daily through yearly)
-- `get_public_inspection` - Pre-publication documents with client-side filtering
-- `list_agencies` - All ~470 agencies with slugs
-
-**Workflow**
-- `open_comment_periods` - Currently open comment periods (sorted by deadline)
-- `far_case_history` - Full rulemaking history for a FAR/DFARS case
-
-## No authentication required
-
-The Federal Register API is fully public. No key, no registration.
+| Tool | What it does |
+|---|---|
+| `search_documents` | Search rules, notices, and executive orders by agency, keyword, docket, date, or CFR part |
+| `get_document` | Get full details for a single Federal Register document by document number |
+| `get_documents_batch` | Fetch up to 20 documents in one call |
+| `get_facet_counts` | Count documents by type, agency, topic, or time period |
+| `get_public_inspection` | Check pre-publication documents scheduled for upcoming Federal Register issues |
+| `list_agencies` | List federal agencies and their Federal Register slugs |
+| `open_comment_periods` | List open public comment periods sorted by deadline |
+| `far_case_history` | Trace a FAR or DFARS rulemaking case from proposed rule to final rule |
 
 ## Installation
 
-```bash
-uvx --refresh-package federal-register-mcp --from federal-register-mcp federal-register-mcp
+Run **Local** on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) for your own rate limits with nothing passing through 1102tools. No API key required.
+
+**Claude Code / Codex:**
+```sh
+claude mcp add federal-register -- uvx --refresh-package federal-register-mcp --from federal-register-mcp federal-register-mcp
+codex mcp add federal-register -- uvx --refresh-package federal-register-mcp --from federal-register-mcp federal-register-mcp
 ```
 
-## Configuration
-
-Use the configuration below as the server definition and adapt its placement to your compatible MCP client. For practical requests using this source, see the [prompt library](https://github.com/1102tools-dev/federal-contracting-prompts).
-
+**Claude Desktop** (`claude_desktop_config.json`) or **ChatGPT Desktop** (Settings → MCP servers → STDIO):
 ```json
 {
   "mcpServers": {
@@ -64,31 +60,9 @@ Use the configuration below as the server definition and adapt its placement to 
 }
 ```
 
-The `--refresh-package` flag tells uv to check PyPI for a newer release each time your client launches the server, so fixes arrive automatically; without it, uv keeps serving whatever version it first cached. It adds a moment of network time at startup, so raise your platform's MCP startup timeout if it enforces a short one.
+You can also give this page to Claude or ChatGPT and ask it to set up the server for you.
 
-Restart the client and the tools appear.
+---
 
-## Example prompts
-
-- "What FAR cases have open comment periods right now?"
-- "Show me the full rulemaking history for FAR Case 2023-008."
-- "Find all proposed rules from DoD published in the last 6 months."
-- "What significant rules has GSA published this fiscal year?"
-- "Are there any pre-publication documents related to procurement today?"
-- "How many proposed rules vs final rules has the SBA published since January?"
-- "Find executive orders related to federal acquisition from the last year."
-
-## Companion tools
-
-- `ecfr-mcp`: what the regulation currently says (the book)
-- `federal-register-mcp`: what is changing (the newspaper)
-
-Together they cover the full regulatory pipeline. Use `far_case_history` to trace a rulemaking from proposal through final rule, then `ecfr-mcp` to read the codified result.
-
-## License
-
-MIT
-
-### Open-comment completeness
-
-`open_comment_periods` sorts the documents it scans by deadline. `complete` says whether every matching document was scanned; `truncated` also flags a result shortened by `limit`. An incomplete scan can omit a deadline earlier than one returned. Narrow with agencies or keywords, or use `search_documents` with `comment_date_gte`/`comment_date_lte` to verify a deadline window. FAR Council answers preserve the underlying scan metadata and flag lower-bound totals.
+[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCP servers](../../#local-or-hosted)<br>
+MIT licensed. Independently built and not affiliated with or endorsed by any federal agency.

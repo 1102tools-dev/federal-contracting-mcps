@@ -1,145 +1,74 @@
-# sam-gov-mcp
+# SAM.gov MCP (`sam-gov-mcp`)
 
-[![price: free](https://img.shields.io/badge/price-free-007a59)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59)](license) [![tools: 20](https://img.shields.io/badge/tools-20-007a59)](#what-it-does) [![regression tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/1102tools-dev/federal-contracting-mcps/main/badges/tests-sam-gov-mcp.json)](testing.md)
+[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![hosted: 6 tools](https://img.shields.io/badge/hosted-6%20tools-007a59?labelColor=172f2a)](#two-editions-hosted-or-full) [![local: 20 tools](https://img.shields.io/badge/local-20%20tools-007a59?labelColor=172f2a)](#two-editions-hosted-or-full)
 
 <!-- mcp-name: com.1102tools/sam-gov-mcp -->
 
-Free, open-source MCP server for SAM.gov entity registration, exclusion/debarment, contract opportunity, contract award, federal hierarchy, and FFATA subaward data.
+Search active SAM.gov opportunities alongside 6 years of archived notices, closed Sources Sought, sole-source J&As, daily edit history, entity registrations, and exclusions straight from your AI chat.
 
-Overview, demo video and hosted setup: https://1102tools.com/mcp/sam-gov · [SAM.gov Explorer (interactive dashboard)](https://1102tools.com/sam-explorer)
+[Server page](https://1102tools.com/mcp/sam-gov) · [Watch demo](https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4?v=20261213k) · [1102tools.com](https://1102tools.com)<br>
+Also free on the web: [SAM.gov Explorer](https://1102tools.com/sam-explorer) · [Daily Email Alerts](https://1102tools.com/sam-alerts) · [Bulk SAM.gov Downloads](https://1102tools.com/sam-downloads)
 
-Two editions: **hosted**, with 6 keyless tools for contract opportunities, public entity registrations, and exclusions, and **local**, the full 20 tools with a free SAM.gov key. See [Local or hosted](#local-or-hosted).
+## Hosted setup (no API key)
 
-*Regression tests, including live checks against the SAM.gov APIs. The October 2026 releases were also checked with realistic contracting questions against official SAM.gov records. See [testing.md](testing.md).*
+- **Claude:** [Install from the Claude directory](https://claude.ai/directory/sam-gov-by-1102tools)
+- **ChatGPT:** [Install from the ChatGPT directory](https://chatgpt.com/plugins/plugin_asdk_app_6ad986ea765081919a8856a5b5233f40)
+- **Google Antigravity / other MCP clients:** Connect to `https://sam.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/sam-gov#antigravity))
 
-<a id="two-editions-hosted-or-full"></a>
+## Two editions: hosted or full
 
-## Local or hosted
-
-SAM.gov comes in two editions. Hosted is the only one with no key.
-
-| | Local (full edition) | Hosted |
+| | Hosted (6 tools) | Local full edition (20 tools) |
 |---|---|---|
-| Install | On your computer. Give your AI this page's link and ask it to set it up, or start at [Installation](#installation) | Add from the Claude or ChatGPT directory |
-| API key | Free SAM.gov key, which expires every 90 days | None |
-| Tools | 20 | 6 |
-| Covers | Opportunities plus entity registrations, SBA certifications, exclusions, reps and certs, integrity records, contract award records, the federal hierarchy, and subawards | Contract opportunities, award notices, justifications, public entity registrations and business/SBA certification codes, and exclusions |
-| Data | Live SAM.gov APIs, within your key's daily limit | SAM.gov's public files: active opportunities and exclusions daily, rolling 6-year archived opportunities, entity registrations monthly; source file names and dates accompany results |
-| Works in | Claude or ChatGPT desktop apps and other AI apps, on a desktop or laptop | Claude or ChatGPT on web, desktop, and phone |
-| Updates | Manual. Local installs don't update themselves. Ask your AI to update them | Automatic. Always runs the latest release |
+| API key | None | Free SAM.gov key (`SAM_API_KEY`, expires every 90 days) |
+| Opportunities | Active notices + rolling 6-year archive, J&As, award notices, daily edit history | Live SAM.gov Opportunities API (active notices only; no 6-year archive) |
+| Entities & exclusions | Public entity registrations, SBA/business codes, and exclusions from SAM.gov public files | Live Entity Management, Exclusions, reps & certs, FAPIIS integrity records |
+| Extra data | — | Contract awards (FPDS), FFATA subawards, Federal Hierarchy, PSC lookup |
+| Best for | Daily capture, archive research, quick vetting on web, desktop, or phone | Full FAR 9.104-1 checks, reps & certs, contract award mods, and your own API limits |
 
-| Local (desktop) | Claude (hosted) | ChatGPT (hosted) |
-|---|---|---|
-| [Local setup](#installation) | [Install](https://claude.ai/directory/sam-gov-by-1102tools) | [Install](https://chatgpt.com/plugins/plugin_asdk_app_6ad986ea765081919a8856a5b5233f40) |
+Hosted answers include source file names and dates. Opted-out entities and attachments are not in the hosted public mirror; confirm current registration, SBA certification status, and deadlines on SAM.gov.
 
-[Compare local and hosted](../../#local-or-hosted) · [Matching prompts](https://1102tools.com/#catching-opportunities)
+## What you can ask
 
-### Hosted edition: 6 tools, no key
+- "Find open small business set-aside solicitations for NAICS 541512 closing in the next 30 days."
+- "Search archived sole-source justifications and award notices mentioning ServiceNow over the past 6 years."
+- "Pull solicitation [NOTICE ID] with its archived earlier notices and any deadline or set-aside changes."
+- "Run a vendor check on [COMPANY or UEI]: registration status, socioeconomic codes, and any active exclusions."
 
-The hosted edition finds and reads contract opportunities, public entity registrations, and exclusions. It serves copies of the files that SAM.gov publishes for public download, so it needs no API key and no local setup. Opportunities and exclusions are published daily; public entity registrations are published monthly. The service checks opportunities every two hours and public entity and exclusion files every four hours, with an extra check after the usual exclusions publication time. Refreshes remain subject to the existing operating budgets; unchanged files write no rows. The date shown in each result identifies the file actually loaded; publication does not guarantee an immediate refresh. During an unfinished refresh, the affected public tool reports that data is refreshing and asks you to retry.
+## Tools
 
-| Tool | What it does |
-|---|---|
-| `search_opportunities` | Search active notices (or set `include_archived` for the rolling 6-year archive) by keyword (titles and full descriptions), NAICS, PSC, set-aside, notice type, agency, state, and posted or response dates. Award notices and justifications are notice types. |
-| `get_opportunity` | The full active or archived notice: description, contacts, award details, related active/archived notices under the same solicitation, observed in-place edits, and the sam.gov link |
-| `summarize_opportunities` | Counts by agency, office, NAICS, PSC, set-aside, notice type, state, or posted month across active notices or the rolling 6-year archive |
-| `search_entities` | Look up a public registration by UEI or CAGE, or search by name, NAICS, state, business type / SBA certification code, and active registration status |
-| `search_exclusions` | Check public exclusions by UEI, CAGE, or name |
-| `get_data_status` | Source file names and dates, load times, 6-year history coverage, and row counts for opportunities, entities, and exclusions |
+### Hosted (6 tools, no key)
 
-The hosted edition keeps a rolling 6-year archive of archived notices (plus older notices that remain active or archived within the past year) and records daily in-place field and description edits going forward. Attachments and notices older than the retention window are not included (results link to the notice on sam.gov). Pair it with the [USAspending MCP](../usaspending-gov-mcp) for broader award history.
+- **Opportunities:** `search_opportunities`, `get_opportunity`, `summarize_opportunities`
+- **Entities & exclusions:** `search_entities`, `search_exclusions`
+- **Freshness:** `get_data_status`
 
-Every entity and exclusion answer includes its source file name and date. Entities that opted out of public display are not included in the hosted public mirror; a missing result does not establish that an entity is unregistered. Confirm current registration status on SAM.gov before relying on a registration result. Exclusion results are a dated public-file check; verify material findings on SAM.gov.
+### Local full edition (20 tools, free key)
 
-An active registration does not establish current SBA certification. Public 8(a) codes can remain after the recorded certification exit date; check `certificationExitDate` and confirm current certification with SBA.
-
-### Local full edition: when you need more
-
-The full edition has everything in hosted, plus contract awards, subawards, reps and certs, and past terminations and legal proceedings.
-
-The full edition is local only. Give your AI this page's link and ask it to set it up, or start at [Installation](#installation). It needs your own free SAM.gov key, and that key's daily limit applies; see [Authentication](#authentication).
-
-## What it does
-
-Exposes seven SAM.gov REST APIs plus a credential-readiness check as 20 MCP tools:
-
-**Entity Management (v3)**
-- `lookup_entity_by_uei` - Single UEI lookup with configurable response sections
-- `lookup_entity_by_cage` - CAGE code lookup
-- `search_entities` - Flexible entity search (NAICS, PSC, business type, state, name, etc.)
-- `get_entity_reps_and_certs` - FAR/DFARS reps and certs (must be requested explicitly)
-- `get_entity_integrity_info` - FAPIIS proceedings data
-
-**Exclusions (v4)**
-- `check_exclusion_by_uei` - Single-UEI debarment check
-- `search_exclusions` - Broader exclusion search by name, classification, program, agency, date
-
-**Contract Opportunities (v2)**
-- `search_opportunities` - Search contract opportunities with full working filter set
-- `get_opportunity_description` - Fetch the HTML description by notice ID
-
-**Contract Awards (v1) -- FPDS replacement**
-- `search_contract_awards` - Search contract award records (vendor, agency, NAICS, dates, dollars, set-aside, etc.)
-- `lookup_award_by_piid` - Look up all modifications for a single PIID
-- `search_deleted_awards` - Search deleted award records for audit trails
-
-**Federal Hierarchy (v1)**
-- `search_federal_organizations` - Search the FH for departments, agencies, sub-agencies, offices (filter by FH org id, name, type, status, agency code, CGAC)
-- `get_organization_hierarchy` - Walk the children of a federal organization
-
-**Acquisition Subaward Reporting (FFATA subcontracts)**
-- `search_acquisition_subawards` - Search FFATA subcontract reports (prime/sub relationships, agency, dates, status)
-
-**Assistance Subaward Reporting (FFATA grant subawards)**
-- `search_assistance_subawards` - Search FFATA grant subaward reports (FAIN, prime award key, agency, dates)
-
-**PSC Lookup**
-- `lookup_psc_code` - Resolve a PSC code to its full record
-- `search_psc_free_text` - Free-text PSC discovery
-
-**Composite workflow**
-- `vendor_responsibility_check` - One-shot FAR 9.104-1 check (entity + exclusions in a single tool call)
-
-## Authentication
-
-Requires a SAM.gov API key set via the `SAM_API_KEY` environment variable.
-
-Get a free personal API key by signing in and following the Public API Key instructions at [SAM.gov Help](https://sam.gov/help).
-
-| Account Type | Daily Limit |
-|---|---|
-| Non-federal, no SAM role | 10/day |
-| Non-federal with SAM role | 1,000/day |
-| Federal personal | 1,000/day |
-| Federal system account | 10,000/day |
-
-**Important: SAM.gov API keys expire every 90 days.** Use SAM.gov Help to verify or regenerate the key and update your env var. This server returns a clear actionable error on 401/403 with regeneration instructions.
+- **Entities (5):** `lookup_entity_by_uei`, `lookup_entity_by_cage`, `search_entities`, `get_entity_reps_and_certs`, `get_entity_integrity_info`
+- **Exclusions & vetting (3):** `check_exclusion_by_uei`, `search_exclusions`, `vendor_responsibility_check`
+- **Opportunities (2):** `search_opportunities`, `get_opportunity_description`
+- **Contract awards (3):** `search_contract_awards`, `lookup_award_by_piid`, `search_deleted_awards`
+- **Subawards (2):** `search_acquisition_subawards`, `search_assistance_subawards`
+- **Federal Hierarchy & PSC (4):** `search_federal_organizations`, `get_organization_hierarchy`, `lookup_psc_code`, `search_psc_free_text`
+- **Key check (1):** `get_access_status`
 
 ## Installation
 
-### Via uvx
+Local setup runs the full 20-tool edition on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/). Get a free API key at [SAM.gov Help](https://sam.gov/help) (non-federal accounts with a SAM role and federal personal accounts get 1,000 calls/day; keys expire every 90 days).
 
-```bash
-uvx --refresh-package sam-gov-mcp --from sam-gov-mcp sam-gov-mcp
+**Claude Code**
+
+```sh
+claude mcp add -e SAM_API_KEY=your-key sam-gov -- uvx --refresh-package sam-gov-mcp --from sam-gov-mcp sam-gov-mcp
 ```
 
-### Via pip
+**Codex**
 
-```bash
-pip install sam-gov-mcp
+```sh
+codex mcp add --env SAM_API_KEY=your-key sam-gov -- uvx --refresh-package sam-gov-mcp --from sam-gov-mcp sam-gov-mcp
 ```
 
-### From source
-
-```bash
-git clone https://github.com/1102tools-dev/federal-contracting-mcps.git
-cd federal-contracting-mcps/servers/sam-gov-mcp
-pip install -e .
-```
-
-## Configuration
-
-Use the configuration below as the server definition and adapt its placement to your compatible MCP client. For practical requests using this source, see the [prompt library](https://github.com/1102tools-dev/federal-contracting-prompts).
+**Claude Desktop (`claude_desktop_config.json`)**
 
 ```json
 {
@@ -155,58 +84,9 @@ Use the configuration below as the server definition and adapt its placement to 
 }
 ```
 
-The `--refresh-package` flag tells uv to check PyPI for a newer release each time your client launches the server, so fixes arrive automatically; without it, uv keeps serving whatever version it first cached. It adds a moment of network time at startup, so raise your platform's MCP startup timeout if it enforces a short one.
+**ChatGPT Desktop:** Open Settings → MCP servers → Add STDIO server with command `uvx`, args `--refresh-package sam-gov-mcp --from sam-gov-mcp sam-gov-mcp`, and environment variable `SAM_API_KEY`.
 
-Restart the client and the tools appear.
+---
 
-## Example prompts
-
-Once configured, these examples illustrate the server's advanced standalone use. The maintained [MCP-oriented request library](https://github.com/1102tools-dev/federal-contracting-prompts) contains the broader collection:
-
-- "Run a vendor responsibility check on [UEI] for registration status and exclusions, then pull FAPIIS integrity records separately; the one-pass check does not include those."
-- "Pull [COMPANY]'s registration status, socioeconomic categories, and any exclusions. If SAM returns multiple registrations for one UEI, say so and list them before picking one."
-- "Get [COMPANY]'s FAR 52.212-3 and DFARS 252.204-7016 answers from their reps and certs (summary mode), and flag anything a contracting officer would want to read in full text."
-- "How far back does [COMPANY]'s federal award history actually go? Check contract awards decade by decade, FY1970 forward; volumes thin out before 1980, so read single-digit years as archival traces, not gaps."
-- "Find active 8(a)-certified firms (SBA-certified, not self-designated) in [STATE] under NAICS [NAICS]."
-- "Search sources sought notices from the last 30 days under NAICS [NAICS], response deadlines sorted soonest first."
-- "Show me SDVOSB set-aside solicitations for IT services posted this quarter."
-- "Get the full description of notice ID [paste ID] and summarize the SOW."
-- "Search exclusions for [NAME]: give me classification (Firm, Individual, Vessel), excluding agency, and whether each record is active."
-- "Search contract awards for [COMPANY] in fiscal year 2026, then look up all modifications for the biggest PIID you find."
-- "Show me deleted contract award records for Department of Defense this fiscal year."
-- "Find the Federal Hierarchy ID for the Department of the Treasury and walk one level of children."
-- "Show me FFATA subcontracts on prime PIID [PIID], and total the subaward amounts."
-- "Pull all subawards reported under grant FAIN [FAIN]."
-- "List the agency-level orgs in CGAC 075 (HHS)."
-
-## Design notes
-
-- **Authentication via env var only.** `SAM_API_KEY` is read from the environment on every call. The key never enters the model's conversation context.
-- **90-day expiration awareness.** 401/403 errors are translated into an actionable regeneration message with the current SAM.gov Help link.
-- **API quirks baked in as safety rails.**
-  - Entity Management hard cap of size=10 is enforced client-side with a clear error
-  - Exclusions uses `size` not `limit` (different from other SAM endpoints)
-  - Country codes are validated as 3-character ISO alpha-3 (2-char codes return 0 silently)
-  - No `Accept: application/json` header is set (Exclusions returns 406 if present)
-  - Bracket/tilde/exclamation characters are preserved in query strings for multi-value params
-- **Post-filtering for broken parameters.** The Opportunities API silently ignores `deptname` and `subtier` filters. `search_opportunities` exposes an `agency_keyword` parameter that post-filters results by matching `fullParentPathName` substring.
-- **includeSections defaults.** Entity lookups default to `entityRegistration,coreData`. Always include `entityRegistration` alongside any other section or the response has no identification. `repsAndCerts` and `integrityInformation` require explicit tool calls (`get_entity_reps_and_certs`, `get_entity_integrity_info`) because even `includeSections=All` doesn't include them.
-- **Contract Awards response normalization.** The Contract Awards API returns different JSON wrapper shapes for populated vs. empty results. All tools normalize this to a consistent `{"awardSummary": [...], "totalRecords": int}` shape. Error responses are plain text (not JSON), detected and raised as actionable errors.
-- **Contract Awards pagination.** Uses `limit`/`offset` (NOT `page`/`size` like Entity Management). Max limit is 100. Dates must be MM/dd/yyyy format with bracket ranges `[MM/dd/yyyy,MM/dd/yyyy]`.
-- **Composite workflow.** `vendor_responsibility_check` collapses a typical FAR 9.104-1 check (entity registration + exclusion lookup) into one tool call, returning a structured flags list for downstream reasoning.
-- **Federal Hierarchy quirks baked in.**
-  - Lowercase `totalrecords` and `orglist` keys (rest of SAM.gov uses camelCase); normalizer preserves both
-  - Default response is ACTIVE-only; passing `status=ACTIVE` is a no-op vs. the unfiltered call. Pass `INACTIVE` to expand to retired orgs
-  - Real `fhorgtype` values look like `Department/Ind. Agency`, but the API also accepts shorthand (DEPARTMENT, AGENCY) with case-insensitive matching
-- **Subaward Reporting quirks baked in.**
-  - Dates use ISO `yyyy-MM-dd` (NOT `MM/dd/yyyy` like Contract Awards). Mixing them raises a clear pre-network validation error
-  - Pagination uses `pageNumber`/`pageSize` (NOT `page`/`size` or `limit`/`offset`)
-  - Live audit (April 2026) found three documented parameter casings are silently ignored: `PIID` is dropped (use lowercase `piid`), `referencedIdvPIID` is dropped (use `referencedIDVPIID`), and `referencedIDVAgencyID` is dropped (use `referencedIDVAgencyId`). Wire-level names are now correct in the server
-
-## Part of
-
-[federal-contracting-mcps](https://github.com/1102tools-dev/federal-contracting-mcps): monorepo of 9 MCP servers for federal contracting data. Pair these sources with the [MCP prompt library](https://github.com/1102tools-dev/federal-contracting-prompts).
-
-## License
-
-MIT
+[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCP servers](../../#local-or-hosted)<br>
+MIT licensed. Independently built and not affiliated with or endorsed by any federal agency.
