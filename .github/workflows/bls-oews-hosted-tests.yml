@@ -60,4 +60,4 @@ jobs:
       - name: Deploy dry run
         working-directory: deploy/bls-oews
         # The retained container is not rebuilt here; the Worker bundle is what changed.
-        run: npx wrangler deploy --dry-run --env production --containers-rollout=none --outdir "$RUNNER_TEMP/bls-oews-dist"
+        run: npx wrangler deploy --dry-run --env production --outdir "$RUNNER_TEMP/bls-oews-dist"
