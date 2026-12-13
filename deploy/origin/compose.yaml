@@ -1,4 +1,4 @@
-# Five live-API MCP servers on origin-host, behind the Workers. Images are built
+# Four live-API MCP servers on origin-host, behind the Workers. Images are built
 # by update.sh from each server's release tag; nothing here builds or pulls code.
 name: mcp-origin
 
@@ -32,14 +32,6 @@ services:
   usaspending:
     <<: *server
     image: mcp-origin/usaspending:live
-  ecfr:
-    <<: *server
-    image: mcp-origin/ecfr:live
-    # Two caches: JSON answers and full regulation text (384 MiB together).
-    environment:
-      <<: *cache_room
-      MCP_RESPONSE_CACHE_MB: "128"
-      MCP_XML_CACHE_MB: "256"
   federal-register:
     <<: *server
     image: mcp-origin/federal-register:live
@@ -74,7 +66,7 @@ services:
       retries: 3
       start_period: 10s
     logging: *logging
-    depends_on: [usaspending, ecfr, federal-register, gsa-calc, regulations-gov]
+    depends_on: [usaspending, federal-register, gsa-calc, regulations-gov]
 
 networks:
   mcp:

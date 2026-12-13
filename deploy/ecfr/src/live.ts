@@ -1,0 +1,1463 @@
+// Direct TypeScript fetch() handlers for the 5 live eCFR API tools and
+// historical/raw_xml/fallback cases for the 8 D1 tools, calling
+// https://www.ecfr.gov/api/... directly from the Cloudflare Worker.
+import SERVER from "../../../servers/ecfr-mcp/server.json" with {type: "json"};
+import {ToolError, validateArgs} from "./args.ts";
+import {PAGE_CHARS, paginate, sizeOf} from "./assemble.ts";
+import {truthy} from "./data.ts";
+import {cleanQuery, closeMatches, definingBlock, find} from "./definitions.ts";
+import {dumps, dumpsPython, group, parseJson, repr, str, type Py} from "./pyjson.ts";
+import {cpLen, pyInt, strip} from "./text.ts";
+import {
+  COMMON_FAR_SECTIONS, alternateNamed, checkCitedTitle, checkTitle48Chapter, citedTitle, clamp, clampStrLen,
+  coerceCfrStr, stripOrNone, title48Chapter, validateChapter, validateDate, validateTitle,
+} from "./validate.ts";
+import {parseXmlToText, unescapeHtml} from "./xml.ts";
+
+export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+const BASE_URL = "https://www.ecfr.gov";
+const USER_AGENT = `ecfr-mcp/${SERVER.version as string}`;
+const DEFAULT_TIMEOUT_MS = 25_000;
+const ECFR_EARLIEST_DATE = "2017-01-01";
+const SEARCH_MAX_PER_PAGE = 5000;
+const SEARCH_MAX_TOTAL = 10000;
+const SEARCH_ORDERS = new Set(["relevance", "newest_first", "oldest_first", "hierarchy", "citations"]);
+const VERSION_PAGE = 1000;
+const MAX_VERSION_PAGES = 25;
+const CURRENT_CHECK_PARTS = 10;
+const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo";
+const SERVER_INFO = {name: "ecfr", version: SERVER.version as string};
+
+type Obj = Record<string, any>;
+
+const safeDict = (value: unknown): Obj => (value !== null && typeof value === "object" && !Array.isArray(value) ? value as Obj : {});
+const asList = (value: unknown): unknown[] => (value === null || value === undefined ? [] : Array.isArray(value) ? value : [value]);
+const safeInt = (value: unknown, fallback: number | null = null): number | null => {
+  if (value === null || value === undefined || value === "" || value === "null" || value === "None") return fallback;
+  if (typeof value === "number") return Number.isFinite(value) ? Math.trunc(value) : fallback;
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "string") {
+    const n = pyInt(value);
+    return n !== null ? Number(n) : fallback;
+  }
+  return fallback;
+};
+
+const cleanHeading = (name: unknown): unknown => (typeof name === "string" ? name.trim().replace(/\s+/g, " ") : name);
+
+const HTML_MARK_RE = /<(?:!doctype|html)/i;
+const TITLE_RE = /<title[^>]*>(.*?)<\/title>/is;
+const H1_RE = /<h1[^>]*>(.*?)<\/h1>/is;
+const HTML_PAGE_RE = /^(?:\ufeff)?\s*<(?:!doctype\s+html|html[\s>])/i;
+
+function cleanErrorBody(text: string | null | undefined): string {
+  if (!text) return "(empty body)";
+  if (!HTML_MARK_RE.test(text)) return text.slice(0, 400);
+  const pieces: string[] = [];
+  const title = TITLE_RE.exec(text);
+  if (title) pieces.push(title[1].replace(/\s+/g, " ").trim());
+  const h1 = H1_RE.exec(text);
+  if (h1) {
+    const h1Text = h1[1].replace(/\s+/g, " ").trim();
+    if (h1Text && (!pieces.length || h1Text !== pieces[0])) pieces.push(h1Text);
+  }
+  return pieces.length ? pieces.join(" - ") : "upstream returned HTML page";
+}
+
+function formatError(status: number, body: string): string {
+  const cleaned = cleanErrorBody(body);
+  const low = cleaned.toLowerCase();
+  if (status === 404) {
+    return "HTTP 404: Resource not found. Common causes: (1) the date exceeds "
+      + "the title's up_to_date_as_of value -- use get_latest_date() first; "
+      + "(2) the section/part does not exist at the requested date; "
+      + "(3) 'current' is not a valid date keyword -- use a specific YYYY-MM-DD date; "
+      + "(4) paragraph cites like '15.305(a)(2)' are not separate documents -- "
+      + "request the base section and read the paragraph from its text; "
+      + `(5) older snapshot availability varies by section (common baseline ${ECFR_EARLIEST_DATE}) -- consult get_version_history; `
+      + "(6) a chapter that doesn't own the section (Title 48: 52.x is chapter 1, "
+      + "252.x chapter 2, 552.x chapter 5) -- leave chapter out. "
+      + `API response: ${cleaned}`;
+  }
+  if (status === 406) {
+    return "HTTP 406: Not Acceptable. The eCFR content endpoint only returns XML. "
+      + "This server handles the XML parsing automatically -- if you see this "
+      + "error, the request path may be malformed.";
+  }
+  if (status === 400) {
+    if (low.includes("section") && (low.includes("filter") || low.includes("not supported"))) {
+      return "HTTP 400: The structure endpoint does not support section-level "
+        + "filtering. Use part or subpart filters instead, then walk the children to find sections.";
+    }
+    if (low.includes("per_page") || low.includes("9999")) {
+      return `HTTP 400: per_page value too high (max ${SEARCH_MAX_PER_PAGE}). API response: ${cleaned}`;
+    }
+    return `HTTP 400: ${cleaned}`;
+  }
+  if (status === 429) {
+    return "eCFR is temporarily rate-limiting requests. Try again in a moment.";
+  }
+  if (status >= 500 && status < 600) {
+    return `eCFR is temporarily unavailable (error ${status}). Try again in a moment.`;
+  }
+  return `HTTP ${status}: ${cleaned}`;
+}
+
+class NotFoundError extends ToolError {}
+
+function buildUrl(path: string, params?: Record<string, string | string[]>): string {
+  const url = new URL(path, BASE_URL);
+  if (params) {
+    for (const [key, value] of Object.entries(params)) {
+      if (Array.isArray(value)) {
+        for (const item of value) url.searchParams.append(key, item);
+      } else {
+        url.searchParams.set(key, value);
+      }
+    }
+  }
+  return url.toString();
+}
+
+function whatWasAsked(status: number, path: string, params?: Record<string, string | string[]>): string {
+  if (status !== 404) return "";
+  const entries = Object.entries(params ?? {}).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(",") : v}`);
+  return ` Request sent: ${path}${entries.length ? ` (${entries.join(", ")})` : ""}`;
+}
+
+async function ecfrFetch(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Response> {
+  const url = buildUrl(path, params);
+  let response: Response;
+  try {
+    response = await fetchFn(url, {
+      headers: {"User-Agent": USER_AGENT, Accept: "*/*"},
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+    throw new ToolError(`eCFR is temporarily unavailable (${isTimeout ? "timed out" : "could not connect"}). Try again in a moment.`);
+  }
+  if (response.status >= 400) {
+    const text = await response.text().catch(() => "");
+    if (response.status >= 500) {
+      throw new ToolError(`eCFR is temporarily unavailable (error ${response.status}). Try again in a moment.`);
+    }
+    const msg = formatError(response.status, text) + whatWasAsked(response.status, path, params);
+    if (response.status === 404) throw new NotFoundError(msg);
+    throw new ToolError(msg);
+  }
+  return response;
+}
+
+async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Obj> {
+  const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
+  const text = await response.text();
+  let parsed: unknown;
+  try {
+    parsed = parseJson(text);
+  } catch {
+    throw new ToolError("eCFR is temporarily unavailable (sent an unreadable response). Try again in a moment.");
+  }
+  if (parsed === null) return {};
+  if (Array.isArray(parsed)) return {_list: parsed};
+  if (typeof parsed !== "object") {
+    throw new ToolError("eCFR is temporarily unavailable (sent an unreadable response). Try again in a moment.");
+  }
+  return parsed as Obj;
+}
+
+async function getXml(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<string> {
+  const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
+  const text = await response.text();
+  if (HTML_PAGE_RE.test(text)) {
+    throw new ToolError("eCFR is temporarily unavailable (sent an unreadable response). Try again in a moment.");
+  }
+  return text;
+}
+
+// ---------- Shared live helpers ----------
+
+async function resolveDateLive(fetchFn: FetchFn, titleNumber: number): Promise<string> {
+  const data = await getJson(fetchFn, "/api/versioner/v1/titles.json");
+  const titles = asList(data.titles);
+  for (const item of titles) {
+    const t = safeDict(item);
+    if (safeInt(t.number) === titleNumber) {
+      const utd = t.up_to_date_as_of;
+      if (typeof utd !== "string" || !strip(utd)) {
+        const reason = truthy(t.reserved) ? "this title is marked 'reserved'" : "the API did not return up_to_date_as_of";
+        throw new ToolError(`Cannot resolve a date for title ${titleNumber}: ${reason}. Reserved or un-issued titles have no published content.`);
+      }
+      return utd;
+    }
+  }
+  throw new ToolError(`Title ${titleNumber} not found in eCFR titles list.`);
+}
+
+async function allVersions(fetchFn: FetchFn, titleNumber: number, params: Record<string, string>): Promise<{versions: Obj[]; meta: Obj; complete: boolean}> {
+  const path = `/api/versioner/v1/versions/title-${titleNumber}`;
+  const first = await getJson(fetchFn, path, params);
+  const versions = asList(first.content_versions).map(safeDict);
+  const meta = safeDict(first.meta);
+  const pages = safeInt(meta.total_pages, 1) || 1;
+  const maxPage = Math.min(pages, MAX_VERSION_PAGES);
+  for (let page = 2; page <= maxPage; page++) {
+    const more = await getJson(fetchFn, path, {...params, page: String(page)});
+    for (const v of asList(more.content_versions)) versions.push(safeDict(v));
+  }
+  return {versions, meta, complete: pages <= MAX_VERSION_PAGES};
+}
+
+function compareRank(a: [string, boolean, string], b: [string, boolean, string]): number {
+  if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+  if (a[1] !== b[1]) return a[1] ? 1 : -1;
+  if (a[2] !== b[2]) return a[2] < b[2] ? -1 : 1;
+  return 0;
+}
+
+function latestVersions(versions: Obj[]): Map<string, Obj> {
+  const latest = new Map<string, Obj>();
+  for (const v of versions) {
+    const ident = v.identifier;
+    if (!ident) continue;
+    const kept = latest.get(ident);
+    const rank: [string, boolean, string] = [String(v.date || ""), Boolean(v.removed), String(v.issue_date || "")];
+    if (!kept) {
+      latest.set(ident, v);
+    } else {
+      const keptRank: [string, boolean, string] = [String(kept.date || ""), Boolean(kept.removed), String(kept.issue_date || "")];
+      if (compareRank(rank, keptRank) > 0) latest.set(ident, v);
+    }
+  }
+  return latest;
+}
+
+const ROMAN_PAIRS: [number, string][] = [[10, "X"], [9, "IX"], [5, "V"], [4, "IV"], [1, "I"]];
+function toRoman(num: number): string {
+  let out = "";
+  let n = num;
+  for (const [val, letters] of ROMAN_PAIRS) {
+    while (n >= val) {
+      out += letters;
+      n -= val;
+    }
+  }
+  return out;
+}
+
+function walkStructure(node: unknown, targetType = "section"): Obj[] {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return [];
+  const n = node as Obj;
+  const collected: Obj[] = [];
+  if (n.type === targetType) {
+    collected.push({
+      identifier: n.identifier ?? null,
+      label: n.label ?? null,
+      label_description: n.label_description ?? null,
+      size: n.size ?? null,
+      received_on: n.received_on ?? null,
+    });
+  }
+  for (const child of asList(n.children)) {
+    collected.push(...walkStructure(child, targetType));
+  }
+  return collected;
+}
+
+const SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
+
+function validateAgencySlugs(value: unknown): string[] | null {
+  if (value === null || value === undefined) return null;
+  const items = typeof value === "string" ? [value] : Array.isArray(value) ? value : [value];
+  const slugs: string[] = [];
+  for (const item of items) {
+    const s = stripOrNone(item);
+    if (s === null) throw new ToolError("agency_slugs entries cannot be empty or whitespace.");
+    const low = s.toLowerCase();
+    if (low.length > 100 || !SLUG_RE.test(low)) {
+      throw new ToolError(`agency_slugs entry ${repr(item)} is not a valid agency slug (lowercase letters, digits, hyphens). Use list_agencies() to find slugs.`);
+    }
+    slugs.push(low);
+  }
+  return slugs.length ? slugs : null;
+}
+
+async function checkAgencySlugs(fetchFn: FetchFn, slugs: string[]): Promise<void> {
+  const data = await getJson(fetchFn, "/api/admin/v1/agencies.json");
+  const known = new Map<string, string>();
+  const aliases = new Map<string, string>();
+  const walk = (agency: Obj) => {
+    if (agency.slug) {
+      known.set(agency.slug, agency.name || agency.slug);
+      if (agency.short_name) aliases.set(String(agency.short_name).toLowerCase(), agency.slug);
+    }
+    for (const child of asList(agency.children)) walk(safeDict(child));
+  };
+  for (const agency of asList(data.agencies)) walk(safeDict(agency));
+  if (!known.size) return;
+  const knownKeys = [...known.keys()];
+  for (const slug of slugs) {
+    if (known.has(slug)) continue;
+    const guesses: string[] = [];
+    const alias = aliases.get(slug);
+    if (alias) guesses.push(alias);
+    const words = slug.split("-").filter(w => w.length > 2);
+    if (words.length) {
+      for (const k of knownKeys) {
+        if (words.every(w => k.includes(w))) guesses.push(k);
+      }
+    }
+    guesses.push(...closeMatches(slug, knownKeys, 3, 0.6));
+    const unique = [...new Set(guesses)].slice(0, 5);
+    const hint = unique.length ? ` Did you mean: ${unique.join(", ")}?` : "";
+    throw new ToolError(`agency_slugs entry ${repr(slug)} is not an eCFR agency, so the search would silently find nothing.${hint} list_agencies() lists every slug.`);
+  }
+}
+
+const EXCERPT_TAGS = /<[^>]+>/g;
+
+function plainExcerpts(data: Obj): Obj {
+  const out = {...data};
+  const rows: Obj[] = [];
+  for (const rawRow of asList(data.results)) {
+    const row = {...safeDict(rawRow)};
+    if (typeof row.full_text_excerpt === "string") {
+      row.full_text_excerpt = unescapeHtml(row.full_text_excerpt.replace(EXCERPT_TAGS, "")).trim().replace(/\s+/g, " ");
+    }
+    for (const key of ["hierarchy", "hierarchy_headings", "headings"]) {
+      if (row[key] && typeof row[key] === "object" && !Array.isArray(row[key])) {
+        row[key] = Object.fromEntries(Object.entries(row[key]).filter(([, v]) => v !== null && v !== undefined));
+      }
+    }
+    rows.push(row);
+  }
+  out.results = rows;
+  return out;
+}
+
+async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
+  const rows = asList(data.results).map(safeDict);
+  const parts: [string, string][] = [];
+  const seenParts = new Set<string>();
+  for (const row of rows) {
+    const h = safeDict(row.hierarchy);
+    const t = String(h.title || "");
+    const p = String(h.part || "");
+    const k = `${t}|${p}`;
+    if (t && p && !seenParts.has(k)) {
+      seenParts.add(k);
+      parts.push([t, p]);
+    }
+  }
+  const latest = new Map<string, Map<string, Obj>>();
+  for (const [titleS, partS] of parts.slice(0, CURRENT_CHECK_PARTS)) {
+    const titleN = safeInt(titleS);
+    if (titleN === null) continue;
+    const {versions} = await allVersions(fetchFn, titleN, {part: partS});
+    latest.set(`${titleS}|${partS}`, latestVersions(versions));
+  }
+
+  const kept: Obj[] = [];
+  const seen = new Set<string>();
+  let duplicates = 0;
+  const superseded = new Map<string, Obj>();
+  const removed = new Map<string, Obj>();
+  let unchecked = 0;
+  const currentIds = new Set<string>();
+
+  for (const row of rows) {
+    const h = safeDict(row.hierarchy);
+    const titleS = String(h.title || "");
+    const partS = String(h.part || "");
+    const ident: string | undefined = h.section || h.appendix;
+    const history = latest.get(`${titleS}|${partS}`);
+    const newest = history && ident ? history.get(ident) : undefined;
+    if (!newest || !ident) {
+      row.current_check = "not checked";
+      unchecked++;
+      kept.push(row);
+      continue;
+    }
+    const starts = String(row.starts_on || "");
+    if (newest.removed) {
+      if (!removed.has(ident)) {
+        removed.set(ident, {section: ident, removed_on: newest.date ?? null, matched_text_from: starts});
+      }
+      continue;
+    }
+    if (starts < String(newest.date || "")) {
+      if (!superseded.has(ident)) {
+        superseded.set(ident, {section: ident, matched_text_from: starts, current_version_from: newest.date ?? null});
+      }
+      continue;
+    }
+    const seenKey = `${titleS}|${ident}`;
+    if (seen.has(seenKey)) {
+      duplicates++;
+      continue;
+    }
+    seen.add(seenKey);
+    currentIds.add(ident);
+    kept.push(row);
+  }
+  const replaced = [...superseded.entries()].filter(([k]) => !currentIds.has(k)).map(([, v]) => v);
+  duplicates += superseded.size - replaced.length;
+
+  const result: Obj = {...data, results: kept};
+  const check: Obj = {
+    hits_on_page: rows.length,
+    kept: kept.length,
+    older_copies_dropped: duplicates,
+  };
+  if (replaced.length) check.superseded = replaced;
+  if (removed.size) check.removed = [...removed.values()];
+  if (unchecked) check.not_checked = unchecked;
+  const notes: string[] = [];
+  if (replaced.length) {
+    notes.push(`${replaced.length} hit(s) matched text that has since been replaced; the current version (current_version_from) does not match this search. Read it with get_cfr_content before relying on the old wording.`);
+  }
+  if (removed.size) {
+    notes.push(`${removed.size} hit(s) are sections that have been removed (removed_on).`);
+  }
+  if (unchecked) {
+    notes.push(`${unchecked} hit(s) could not be checked against the version history (marked current_check='not checked'); narrow the search to check them.`);
+  }
+  if (notes.length) check.note = notes.join(" ");
+  result.current_check = check;
+  return result;
+}
+
+// ---------- Paragraph diff for compare_versions ----------
+
+type Opcode = [op: "equal" | "replace" | "delete" | "insert", i1: number, i2: number, j1: number, j2: number];
+
+/** LCS-based sequence diff producing difflib-compatible opcodes. */
+function diffOpcodes(a: string[], b: string[]): Opcode[] {
+  const m = a.length;
+  const n = b.length;
+  // Trim common prefix and suffix first for speed.
+  let prefix = 0;
+  while (prefix < m && prefix < n && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < m - prefix && suffix < n - prefix && a[m - 1 - suffix] === b[n - 1 - suffix]) suffix++;
+
+  const ops: Opcode[] = [];
+  if (prefix > 0) ops.push(["equal", 0, prefix, 0, prefix]);
+
+  const am = m - prefix - suffix;
+  const bn = n - prefix - suffix;
+  if (am === 0 && bn > 0) {
+    ops.push(["insert", prefix, prefix, prefix, prefix + bn]);
+  } else if (bn === 0 && am > 0) {
+    ops.push(["delete", prefix, prefix + am, prefix, prefix]);
+  } else if (am > 0 && bn > 0) {
+    // Standard DP LCS on the middle slice (sections are typically < 500 paragraphs).
+    if (am * bn <= 2_000_000) {
+      const cols = bn + 1;
+      const dp = new Uint32Array((am + 1) * cols);
+      for (let i = am - 1; i >= 0; i--) {
+        const ai = a[prefix + i];
+        for (let j = bn - 1; j >= 0; j--) {
+          if (ai === b[prefix + j]) dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
+          else dp[i * cols + j] = Math.max(dp[(i + 1) * cols + j], dp[i * cols + (j + 1)]);
+        }
+      }
+      const matches: [number, number][] = [];
+      let i = 0;
+      let j = 0;
+      while (i < am && j < bn) {
+        if (a[prefix + i] === b[prefix + j]) {
+          matches.push([prefix + i, prefix + j]);
+          i++;
+          j++;
+        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+          i++;
+        } else {
+          j++;
+        }
+      }
+      matches.push([prefix + am, prefix + bn]);
+      let ci = prefix;
+      let cj = prefix;
+      for (const [mi, mj] of matches) {
+        if (ci < mi && cj < mj) ops.push(["replace", ci, mi, cj, mj]);
+        else if (ci < mi) ops.push(["delete", ci, mi, cj, mj]);
+        else if (cj < mj) ops.push(["insert", ci, mi, cj, mj]);
+        if (mi < prefix + am) {
+          // Merge contiguous equals
+          const last = ops[ops.length - 1];
+          if (last && last[0] === "equal" && last[2] === mi && last[4] === mj) {
+            last[2] = mi + 1;
+            last[4] = mj + 1;
+          } else {
+            ops.push(["equal", mi, mi + 1, mj, mj + 1]);
+          }
+        }
+        ci = mi + 1;
+        cj = mj + 1;
+      }
+    } else {
+      ops.push(["replace", prefix, prefix + am, prefix, prefix + bn]);
+    }
+  }
+
+  if (suffix > 0) ops.push(["equal", m - suffix, m, n - suffix, n]);
+  return ops;
+}
+
+function textChanges(before: Obj, after: Obj): Obj[] {
+  const changes: Obj[] = [];
+  if ((before.heading ?? null) !== (after.heading ?? null)) {
+    changes.push({change: "heading", before: before.heading ?? null, after: after.heading ?? null});
+  }
+  const oldP: string[] = before.paragraphs ?? [];
+  const newP: string[] = after.paragraphs ?? [];
+  const names: Record<string, string> = {replace: "changed", delete: "removed", insert: "added"};
+  for (const [op, i1, i2, j1, j2] of diffOpcodes(oldP, newP)) {
+    if (op === "equal") continue;
+    const change: Obj = {change: names[op], before_paragraph: i1 + 1, after_paragraph: j1 + 1};
+    if (i2 > i1) change.before = oldP.slice(i1, i2);
+    if (j2 > j1) change.after = newP.slice(j1, j2);
+    changes.push(change);
+  }
+  for (const key of ["tables", "notes", "examples"]) {
+    if (JSON.stringify(before[key] ?? []) !== JSON.stringify(after[key] ?? [])) {
+      changes.push({change: key, detail: `${key} differ; compare 'before' and 'after'`});
+    }
+  }
+  if (JSON.stringify(before.pending_amendments ?? []) !== JSON.stringify(after.pending_amendments ?? [])) {
+    changes.push({
+      change: "pending amendment link",
+      before: before.pending_amendments ?? [],
+      after: after.pending_amendments ?? [],
+    });
+  }
+  return changes;
+}
+
+// ---------- The 5 LIVE_TOOLS ----------
+
+async function searchCfr(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("search_cfr", raw);
+  const q0 = stripOrNone(a.query);
+  if (q0 === null) throw new ToolError("query is required and cannot be empty or whitespace-only.");
+  const q = clampStrLen(q0, "query", 500);
+  if (q.includes("\x00")) throw new ToolError("query contains null byte.");
+
+  const perPage = clamp(a.per_page, "per_page", 1, SEARCH_MAX_PER_PAGE);
+  const page = clamp(a.page, "page", 1, SEARCH_MAX_TOTAL);
+  if (page * perPage > SEARCH_MAX_TOTAL) {
+    throw new ToolError(`page ${page} of ${perPage} reaches past result ${group(String(SEARCH_MAX_TOTAL))}, eCFR's limit. Narrow the search with title, chapter or part filters instead.`);
+  }
+  let title: number | null = a.title !== null ? validateTitle(a.title, "title") : null;
+  for (const [field, rawVal] of [["section", a.section], ["part", a.part], ["subpart", a.subpart]] as const) {
+    const cited = citedTitle(rawVal);
+    if (cited !== null && title === null) title = Number(cited);
+    checkCitedTitle(rawVal, title !== null ? title : 48, field, "title");
+  }
+  let assumedTitle = false;
+  if (title === null && (a.chapter !== null || a.part !== null || a.subpart !== null || a.section !== null)) {
+    title = 48;
+    assumedTitle = true;
+  }
+  const chapter = validateChapter(a.chapter, title);
+  const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
+  const subpart = coerceCfrStr(a.subpart, "subpart", {stripPrefixes: true});
+  const section = coerceCfrStr(a.section, "section", {stripPrefixes: true, stripCites: true});
+  if (title === 48 && chapter) checkTitle48Chapter(chapter, part || subpart || section);
+  const lastModifiedAfter = validateDate(a.last_modified_after, "last_modified_after");
+  const lastModifiedBefore = validateDate(a.last_modified_before, "last_modified_before");
+  let orderClean = stripOrNone(a.order);
+  if (orderClean !== null) {
+    orderClean = orderClean.toLowerCase();
+    if (!SEARCH_ORDERS.has(orderClean)) {
+      const sorted = [...SEARCH_ORDERS].sort().map(s => `'${s}'`).join(", ");
+      throw new ToolError(`order must be one of [${sorted}]. Got ${repr(a.order)}.`);
+    }
+  }
+  const slugs = validateAgencySlugs(a.agency_slugs);
+  if (slugs) await checkAgencySlugs(fetchFn, slugs);
+
+  const params: Record<string, string | string[]> = {query: q};
+  if (title !== null) params["hierarchy[title]"] = String(title);
+  if (chapter) params["hierarchy[chapter]"] = chapter;
+  if (part) params["hierarchy[part]"] = part;
+  if (subpart) params["hierarchy[subpart]"] = subpart;
+  if (section) params["hierarchy[section]"] = section;
+  if (a.current_only) params.date = "current";
+  if (lastModifiedAfter) params.last_modified_on_or_after = lastModifiedAfter;
+  if (lastModifiedBefore) params.last_modified_on_or_before = lastModifiedBefore;
+  if (orderClean) params.order = orderClean;
+  if (slugs) params["agency_slugs[]"] = slugs;
+  params.per_page = String(perPage);
+  params.page = String(page);
+
+  const data = plainExcerpts(await getJson(fetchFn, "/api/search/v1/results", params));
+  if (!asList(data.results).length && title !== null && title !== 48 && chapter && /^\d+$/.test(chapter)) {
+    const chNum = Number(chapter);
+    if (chNum > 0 && chNum < 40) {
+      const roman = toRoman(chNum);
+      const probe = await getJson(fetchFn, "/api/search/v1/results", {...params, "hierarchy[chapter]": roman, per_page: "1", page: "1"});
+      if (asList(probe.results).length) {
+        throw new ToolError(`Title ${title} numbers its chapters in Roman numerals, so chapter='${chapter}' finds nothing. Use chapter='${roman}'.`);
+      }
+    }
+  }
+  if (assumedTitle) data.title_assumed = "48 (no title was given; pass title= to search another title)";
+  if (!a.current_only) return data as Py;
+  return await onlyCurrent(fetchFn, data) as Py;
+}
+
+async function getVersionHistory(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("get_version_history", raw);
+  const title = validateTitle(a.title_number);
+  checkCitedTitle(a.section, title, "section");
+  checkCitedTitle(a.part, title, "part");
+  checkCitedTitle(a.subpart, title, "subpart");
+  const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
+  const section = coerceCfrStr(a.section, "section", {stripPrefixes: true, stripCites: true});
+  const subpart = coerceCfrStr(a.subpart, "subpart", {stripPrefixes: true});
+  const sinceDate = validateDate(a.since_date, "since_date");
+  const untilDate = validateDate(a.until_date, "until_date");
+  const perPage = clamp(a.per_page, "per_page", 1, VERSION_PAGE);
+  const page = clamp(a.page, "page", 1, 10_000);
+
+  if (!(part || section || subpart)) {
+    throw new ToolError("get_version_history requires at least one of: part, subpart, section.");
+  }
+  const params: Record<string, string> = {};
+  if (part) params.part = part;
+  if (section) params.section = section;
+  if (subpart) params.subpart = subpart;
+
+  const {versions: rawVersions, meta, complete} = await allVersions(fetchFn, title, params);
+  if (!rawVersions.length) {
+    const what = section ? `section ${section}` : subpart ? `subpart ${subpart}` : `part ${part}`;
+    throw new ToolError(`eCFR has no version history for ${what} in title ${title}, so it is not listed for this filter; it may not be in this title. Check the identifier and title_number: for example 200.318 is 2 CFR, not 48 CFR.`);
+  }
+  const totalListed = rawVersions.length;
+  let versions = rawVersions;
+  if (sinceDate) versions = versions.filter(v => String(v.date || "") >= sinceDate);
+  if (untilDate) versions = versions.filter(v => String(v.date || "") <= untilDate);
+  versions.sort((x, y) => {
+    const a1 = String(x.identifier || "");
+    const b1 = String(y.identifier || "");
+    if (a1 !== b1) return a1 < b1 ? -1 : 1;
+    const a2 = String(x.date || "");
+    const b2 = String(y.date || "");
+    if (a2 !== b2) return a2 < b2 ? -1 : 1;
+    const a3 = String(x.issue_date || "");
+    const b3 = String(y.issue_date || "");
+    return a3 < b3 ? -1 : a3 > b3 ? 1 : 0;
+  });
+  const total = versions.length;
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  if (page > totalPages) {
+    throw new ToolError(`page=${page} does not exist; there are ${totalPages} page(s) of ${perPage}.`);
+  }
+  const shown = versions.slice((page - 1) * perPage, page * perPage).map(v => {
+    const copy = Object.fromEntries(Object.entries(v).filter(([k]) => k !== "title"));
+    copy.name = cleanHeading(copy.name);
+    return copy;
+  });
+  const result: Obj = {
+    title,
+    content_versions: shown,
+    total_count: total,
+    page,
+    per_page: perPage,
+    total_pages: totalPages,
+    latest_amendment_date: meta.latest_amendment_date ?? null,
+    latest_issue_date: meta.latest_issue_date ?? null,
+  };
+  for (const [k, v] of [["part", part], ["subpart", subpart], ["section", section], ["since_date", sinceDate], ["until_date", untilDate]] as const) {
+    if (v) result[k] = v;
+  }
+  if (total !== totalListed) result.total_before_date_filter = totalListed;
+  if (!complete) {
+    const cap = group(String(MAX_VERSION_PAGES * VERSION_PAGE));
+    result.truncated = true;
+    result.note = `eCFR lists more than ${cap} versions here; only the first ${cap} were read. Ask for a subpart or section.`;
+  } else if (page < totalPages) {
+    result.note = `Showing page ${page} of ${totalPages}; call again with page=${page + 1} for more.`;
+  } else if (total === 0) {
+    result.note = "No versions are dated in that range.";
+  }
+  return result as Py;
+}
+
+async function findRecentChanges(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("find_recent_changes", raw);
+  const sinceDate = validateDate(a.since_date, "since_date");
+  if (sinceDate === null) throw new ToolError("since_date is required (YYYY-MM-DD).");
+  const title = validateTitle(a.title, "title");
+  checkCitedTitle(a.part, title, "part", "title");
+  const chapter = validateChapter(a.chapter, title);
+  const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
+  const perPage = clamp(a.per_page, "per_page", 1, SEARCH_MAX_PER_PAGE);
+  const page = clamp(a.page, "page", 1, 10_000);
+
+  const params: Record<string, string> = {"issue_date[gte]": sinceDate};
+  if (part) params.part = part;
+  let {versions, complete} = await allVersions(fetchFn, title, params);
+
+  if (chapter) {
+    if (title === 48) {
+      versions = versions.filter(v => v.part !== null && v.part !== undefined && title48Chapter(String(v.part)) === chapter);
+    } else {
+      const date = await resolveDateLive(fetchFn, title);
+      const tree = await getJson(fetchFn, `/api/versioner/v1/structure/${date}/title-${title}.json`, {chapter});
+      const owned = new Set(walkStructure(tree, "part").map(n => String(n.identifier)));
+      versions = versions.filter(v => owned.has(String(v.part)));
+    }
+  }
+
+  const changes: Obj[] = versions.map(v => {
+    const change = v.removed ? "removed" : v.substantive ? "amended" : "re-issued, no text change";
+    return {
+      identifier: v.identifier ?? null,
+      name: cleanHeading(v.name ?? null),
+      type: v.type ?? null,
+      part: v.part ?? null,
+      subpart: v.subpart ?? null,
+      change,
+      amendment_date: v.amendment_date || v.date || null,
+      issue_date: v.issue_date ?? null,
+      substantive: v.substantive ?? null,
+      removed: Boolean(v.removed),
+    };
+  });
+  changes.sort((x, y) => {
+    const xi = String(x.issue_date || "");
+    const yi = String(y.issue_date || "");
+    if (xi !== yi) return xi > yi ? -1 : 1;
+    const xa = String(x.amendment_date || "");
+    const ya = String(y.amendment_date || "");
+    return xa > ya ? -1 : xa < ya ? 1 : 0;
+  });
+
+  const total = changes.length;
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  if (page > totalPages) {
+    throw new ToolError(`page=${page} does not exist; there are ${totalPages} page(s) of ${perPage}.`);
+  }
+  const shown = changes.slice((page - 1) * perPage, page * perPage);
+  const summary: Record<string, number> = {
+    amended: changes.filter(c => c.change === "amended").length,
+    removed: changes.filter(c => c.change === "removed").length,
+    "re-issued, no text change": changes.filter(c => c.change === "re-issued, no text change").length,
+  };
+  const result: Obj = {
+    title,
+    since_date: sinceDate,
+    total_count: total,
+    summary,
+    page,
+    per_page: perPage,
+    total_pages: totalPages,
+    changes: shown,
+  };
+  if (chapter) result.chapter = chapter;
+  if (part) result.part = part;
+  if (!complete) {
+    const cap = group(String(MAX_VERSION_PAGES * VERSION_PAGE));
+    result.truncated = true;
+    result.note = `eCFR lists more than ${cap} versions for this filter; only the first ${cap} were read. Use a later since_date or a part filter.`;
+  } else if (page < totalPages) {
+    result.note = `Showing page ${page} of ${totalPages}; call again with page=${page + 1} for more.`;
+  }
+  return result as Py;
+}
+
+async function getCorrections(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("get_corrections", raw);
+  const title = validateTitle(a.title_number);
+  const limit = clamp(a.limit, "limit", 1, 1000);
+  const sinceYear = a.since_year !== null ? clamp(a.since_year, "since_year", 1995, 2100) : null;
+  const section = coerceCfrStr(a.section, "section", {stripPrefixes: true, stripCites: true});
+  const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
+  const chapter = validateChapter(a.chapter, title);
+
+  const data = await getJson(fetchFn, "/api/admin/v1/corrections.json", {title: String(title)});
+  let corrections = asList(data.ecfr_corrections).map(safeDict);
+  const total = corrections.length;
+
+  if (sinceYear !== null) {
+    corrections = corrections.filter(c => (safeInt(c.year, 0) ?? 0) >= sinceYear);
+  }
+  if (section || part || chapter) {
+    corrections = corrections.filter(c =>
+      asList(c.cfr_references).some(ref => {
+        const h = safeDict(safeDict(ref).hierarchy);
+        return (!section || String(h.section) === section)
+          && (!part || String(h.part) === part)
+          && (!chapter || String(h.chapter) === chapter);
+      }),
+    );
+  }
+  corrections.sort((x, y) => {
+    const xc = String(x.error_corrected || "");
+    const yc = String(y.error_corrected || "");
+    if (xc !== yc) return xc > yc ? -1 : 1;
+    return (Number(y.position || 0)) - (Number(x.position || 0));
+  });
+
+  const filteredCount = corrections.length;
+  const truncated = filteredCount > limit;
+  corrections = corrections.slice(0, limit);
+
+  const result: Obj = {
+    title,
+    order: "newest first (by error_corrected)",
+    corrections,
+    count_returned: corrections.length,
+    count_filtered: filteredCount,
+    count_total: total,
+    truncated,
+    since_year: sinceYear,
+    limit,
+  };
+  if (section) result.section = section;
+  if (part) result.part = part;
+  if (chapter) result.chapter = chapter;
+  if (truncated) result.note = `Showing the newest ${limit} of ${filteredCount}; raise limit for older ones.`;
+  return result as Py;
+}
+
+async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("compare_versions", raw);
+  const title = validateTitle(a.title_number);
+  checkCitedTitle(a.section_id, title, "section_id");
+  const sectionId = coerceCfrStr(a.section_id, "section_id", {stripPrefixes: true, stripCites: true});
+  if (!sectionId) throw new ToolError("section_id is required. Pass a section like '15.305', not a whole part.");
+  const dateBefore = validateDate(a.date_before, "date_before");
+  const dateAfter = validateDate(a.date_after, "date_after");
+  if (dateBefore === null || dateAfter === null) {
+    throw new ToolError("Both date_before and date_after are required YYYY-MM-DD dates.");
+  }
+  if (dateBefore === dateAfter) {
+    throw new ToolError(`date_before and date_after are identical (${dateBefore}); there is nothing to compare. Pick two distinct dates.`);
+  }
+  if (dateBefore > dateAfter) {
+    throw new ToolError(`date_before (${dateBefore}) must be earlier than date_after (${dateAfter}).`);
+  }
+  let chapter = validateChapter(a.chapter, title);
+  if (title === 48) chapter = checkTitle48Chapter(chapter, sectionId);
+
+  const latest = await resolveDateLive(fetchFn, title);
+  if (dateAfter > latest) {
+    throw new ToolError(`date_after (${dateAfter}) exceeds the latest available eCFR snapshot (${latest}) for title ${title}. Choose a date on or before ${latest}; an unavailable snapshot does not mean the section was removed.`);
+  }
+
+  const baseParams: Record<string, string> = {};
+  if (chapter) baseParams.chapter = chapter;
+
+  const textOn = async (day: string): Promise<Obj> => {
+    try {
+      const xml = await getXml(fetchFn, `/api/versioner/v1/full/${day}/title-${title}.xml`, {...baseParams, section: sectionId});
+      return {date: day, ...parseXmlToText(xml, day)};
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) throw err;
+      if (day < ECFR_EARLIEST_DATE) {
+        throw new ToolError(`eCFR has no available text snapshot for section ${sectionId} in title ${title} on ${day}. Older availability varies by title and section; use get_version_history to choose a recorded date. An unavailable old snapshot does not mean the section was added or removed.`);
+      }
+      return {date: day, present: false};
+    }
+  };
+
+  const [before, after] = await Promise.all([textOn(dateBefore), textOn(dateAfter)]);
+  if (before.present === false && after.present === false) {
+    throw new ToolError(`Section ${sectionId} is not in the eCFR text of title ${title} on ${dateBefore} or on ${dateAfter}. Check the section number and title; get_version_history(section='${sectionId}', title_number=${title}) lists the dates it existed.`);
+  }
+  if (before.present === false || after.present === false) {
+    const added = before.present === false;
+    const missing = added ? dateBefore : dateAfter;
+    const there = added ? after : before;
+    const result: Obj = {
+      section: sectionId,
+      title,
+      identical: false,
+      change_count: 1,
+      changes: [{
+        change: added ? "section added" : "section removed",
+        detail: `${sectionId} is not in the eCFR text on ${missing}; it is on ${there.date}.`,
+      }],
+      before,
+      after,
+      note: `${sectionId} was ${added ? "added" : "removed"} between ${dateBefore} and ${dateAfter}. get_version_history(section='${sectionId}', title_number=${title}) gives the exact date.`,
+    };
+    if (a.changes_only || sizeOf(result) > PAGE_CHARS) {
+      result.before = {date: dateBefore, present: !added};
+      result.after = {date: dateAfter, present: added};
+      result.texts_omitted = true;
+    }
+    return result as Py;
+  }
+
+  const changes = textChanges(before, after);
+  const result: Obj = {
+    section: sectionId,
+    title,
+    identical: !changes.length,
+    change_count: changes.length,
+    changes,
+    before,
+    after,
+  };
+  if (!changes.length) {
+    result.note = `The parsed text is the same on ${dateBefore} and ${dateAfter}. A version history entry between these dates may be a re-issue or a link notice only.`;
+  }
+  if (!a.changes_only && sizeOf(result) <= PAGE_CHARS) return result as Py;
+
+  const dropKeys = ["paragraphs", "tables", "notes", "examples", "citations", "editorial_notes", "images", "table_note", "hierarchy_metadata", "sections"];
+  for (const side of [before, after]) {
+    for (const k of dropKeys) delete side[k];
+  }
+  result.texts_omitted = true;
+  result.note = (a.changes_only ? "Only the changes are shown (changes_only)." : "Both full texts together are too long to send, so only the changes are shown.")
+    + ` Read either full text with get_cfr_content(section='${sectionId}', title_number=${title}, `
+    + (chapter ? `chapter=${repr(chapter)}, ` : "")
+    + "date=...), which comes in pages.";
+  if (!changes.length) {
+    result.note = `The parsed text is the same on ${dateBefore} and ${dateAfter}. ${result.note}`;
+  }
+  let budget = PAGE_CHARS - sizeOf({...result, changes: []});
+  const kept: Obj[] = [];
+  for (const change of changes) {
+    budget -= sizeOf(change) + 1;
+    if (budget < 0) break;
+    kept.push(change);
+  }
+  if (kept.length < changes.length) {
+    result.changes = kept;
+    result.changes_truncated = true;
+    result.note += ` Only the first ${kept.length} of ${changes.length} changes fit; compare two dates closer together (get_version_history lists the amendment dates).`;
+  }
+  return result as Py;
+}
+
+// ---------- Live fallbacks for the 8 D1 tools ----------
+
+async function getLatestDateLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("get_latest_date", raw);
+  const title = validateTitle(a.title_number);
+  const data = await getJson(fetchFn, "/api/versioner/v1/titles.json");
+  for (const item of asList(data.titles)) {
+    const t = safeDict(item);
+    if (safeInt(t.number) === title) {
+      const utd = t.up_to_date_as_of;
+      if (typeof utd !== "string" || !strip(utd)) {
+        throw new ToolError(`Title ${title} has no available content (reserved=${str(t.reserved ?? null)}). Reserved titles are placeholders in the CFR numbering scheme without published regulations.`);
+      }
+      return {
+        title,
+        name: t.name ?? null,
+        up_to_date_as_of: utd,
+        latest_amended_on: t.latest_amended_on ?? null,
+        latest_issue_date: t.latest_issue_date ?? null,
+        reserved: truthy(t.reserved ?? false),
+      };
+    }
+  }
+  throw new ToolError(`Title ${title} not found.`);
+}
+
+function alternateNoteLive(section: string, alternate: string, date: string, parsed: Obj | null): string {
+  const head = `eCFR has no separate section for ${section} ${alternate}, so this is the basic clause ${section}`;
+  const where = `a paragraph headed ${alternate} and its date, then the changes it makes.`;
+  if (parsed === null) return `${head}. If it has an ${alternate}, it is printed inside its text: ${where}`;
+  const paragraphs: string[] = [...(parsed.paragraphs ?? []), ...(parsed.sections ?? []).flatMap((u: Obj) => u.paragraphs ?? [])];
+  const heading = new RegExp(`^\\*?${alternate}(?![A-Za-z0-9])`);
+  if (paragraphs.some(p => heading.test(p))) return `${head}, with ${alternate} printed inside it: ${where}`;
+  return `${head}. Its text on ${date} has no paragraph headed ${alternate}.`;
+}
+
+const laterDateNote = (asked: string, latest: string, title: number) =>
+  `eCFR's latest text for title ${title} is dated ${latest} (eCFR runs a few days behind), so this is the text as of ${latest}, not ${asked}.`;
+
+function addNote(answer: Obj, ...notes: string[]): Obj {
+  const text = [answer.note, ...notes].filter(Boolean).join(" ");
+  if (text) answer.note = text;
+  return answer;
+}
+
+async function cfrContentLive(fetchFn: FetchFn, a: Obj, alternateTaken: string | null = null): Promise<Py> {
+  const title = validateTitle(a.title_number);
+  let date = validateDate(a.date, "date");
+  checkCitedTitle(a.section, title, "section");
+  checkCitedTitle(a.part, title, "part");
+  checkCitedTitle(a.subpart, title, "subpart");
+  const alternate = alternateNamed(a.section) ?? alternateTaken;
+  const section = coerceCfrStr(a.section, "section", {stripPrefixes: true, stripCites: true, stripAlternates: true});
+  const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
+  const subpart = coerceCfrStr(a.subpart, "subpart", {stripPrefixes: true});
+  const chapter = validateChapter(a.chapter, title);
+  const appendix = coerceCfrStr(a.appendix, "appendix");
+  const page = clamp(a.page, "page", 1, 10_000);
+  if (title === 48 && chapter && !appendix) checkTitle48Chapter(chapter, section || subpart || part);
+  if (!(section || part || subpart || chapter || appendix)) {
+    throw new ToolError("get_cfr_content requires at least one of: section, subpart, part, chapter, appendix. Calling without any filter returns the entire title (often 20+ MB).");
+  }
+
+  const latest = await resolveDateLive(fetchFn, title);
+  const asked = date !== null && date > latest ? date : null;
+  if (date === null || asked) date = latest;
+  const notes = asked ? [laterDateNote(asked, latest, title)] : [];
+
+  const path = `/api/versioner/v1/full/${date}/title-${title}.xml`;
+  const params: Record<string, string> = {};
+  if (chapter) params.chapter = chapter;
+  if (part) params.part = part;
+  if (subpart) params.subpart = subpart;
+  if (section) params.section = section;
+  if (appendix) params.appendix = appendix;
+
+  let xmlContent: string;
+  try {
+    xmlContent = await getXml(fetchFn, path, params);
+  } catch (err) {
+    if (appendix && err instanceof NotFoundError) {
+      throw new ToolError(`${err.message} Appendix names must be eCFR's full name, like 'Appendix II to Part 200' (with part='200') or 'Appendix A to Chapter 2' (with chapter='2'); list_sections_in_part lists a part's appendices.`);
+    }
+    throw err;
+  }
+
+  if (a.raw_xml) {
+    if (alternate && section) notes.push(alternateNoteLive(section, alternate, date, null));
+    return addNote({date, title, xml: xmlContent}, ...notes) as Py;
+  }
+
+  const parsed = parseXmlToText(xmlContent, date);
+  parsed.date = date;
+  parsed.title = title;
+  if (section) parsed.section = section;
+  if (part) parsed.part = part;
+  if (subpart) parsed.subpart = subpart;
+  if (chapter) parsed.chapter = chapter;
+  if (appendix) parsed.appendix = appendix;
+  const narrower = Object.hasOwn(parsed, "sections")
+    ? "To read one section instead, call get_cfr_content with section= set to an identifier from 'sections' (list_sections_in_part lists them all)."
+    : section === "2.101" && title === 48 ? "For one FAR definition, find_far_definition returns just that term." : "";
+  if (alternate && section) notes.push(alternateNoteLive(section, alternate, date, parsed));
+  return addNote(paginate(parsed, page, narrower), ...notes) as Py;
+}
+
+async function getCfrContentLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  return await cfrContentLive(fetchFn, validateArgs("get_cfr_content", raw));
+}
+
+async function lookupFarClauseLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("lookup_far_clause", raw);
+  const alternate = alternateNamed(a.section_id);
+  const section = coerceCfrStr(a.section_id, "section_id", {stripPrefixes: true, stripCites: true, stripAlternates: true});
+  if (!section) {
+    throw new ToolError(`section_id is required. Pass a section like '15.305', '52.212-4' or '252.204-7012'. Common sections: ${COMMON_FAR_SECTIONS.slice(0, 5).join(", ")}.`);
+  }
+  const chapter = checkTitle48Chapter(validateChapter(a.chapter, 48), section);
+  const date = validateDate(a.date, "date");
+  return await cfrContentLive(fetchFn, {title_number: 48, date, chapter, section, page: a.page, part: null, subpart: null, appendix: null, raw_xml: false}, alternate);
+}
+
+const without = (node: Obj, key: string) => Object.fromEntries(Object.entries(node).filter(([k]) => k !== key));
+
+function trimTree(node: Obj, depth: number): Obj {
+  const out = without(node, "children");
+  const children = asList(node.children).map(safeDict);
+  if (!children.length) return out;
+  if (depth <= 0) {
+    out.children_omitted = children.length;
+    return out;
+  }
+  out.children = children.map(c => trimTree(c, depth - 1));
+  return out;
+}
+
+function trimBelow(node: Obj, anchor: string | null, depth: number): Obj {
+  if (anchor === null || node.type === anchor) return trimTree(node, depth);
+  const children = asList(node.children).map(safeDict);
+  const out = without(node, "children");
+  if (children.length) out.children = children.map(c => trimBelow(c, anchor, depth));
+  return out;
+}
+
+async function getCfrStructureLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("get_cfr_structure", raw);
+  const title = validateTitle(a.title_number);
+  let date = validateDate(a.date, "date");
+  checkCitedTitle(a.part, title, "part");
+  checkCitedTitle(a.subpart, title, "subpart");
+  const chapter = validateChapter(a.chapter, title);
+  const subchapter = coerceCfrStr(a.subchapter, "subchapter", {maxlen: 8});
+  const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
+  const subpart = coerceCfrStr(a.subpart, "subpart", {stripPrefixes: true});
+  const appendix = coerceCfrStr(a.appendix, "appendix");
+  const depth = a.depth === null ? null : clamp(a.depth, "depth", 1, 10);
+  if (subchapter && !chapter && title === 48) {
+    throw new ToolError("subchapter needs chapter in Title 48: every chapter has its own subchapter A, B, ... (FAR subchapter A is chapter='1', DFARS subchapter A is chapter='2').");
+  }
+  if (date === null) date = await resolveDateLive(fetchFn, title);
+
+  const params: Record<string, string> = {};
+  if (chapter) params.chapter = chapter;
+  if (subchapter) params.subchapter = subchapter;
+  if (part) params.part = part;
+  if (subpart) params.subpart = subpart;
+
+  let tree = await getJson(fetchFn, `/api/versioner/v1/structure/${date}/title-${title}.json`, params);
+  if (appendix) {
+    const found: Obj[] = [];
+    const names: string[] = [];
+    const look = (node: unknown) => {
+      const n = safeDict(node);
+      if (n.type === "appendix") {
+        names.push(String(n.identifier));
+        if (String(n.identifier).toLowerCase() === appendix.toLowerCase()) found.push(n);
+      }
+      for (const child of asList(n.children)) look(child);
+    };
+    look(tree);
+    if (!found.length) {
+      const listed = names.length ? ` Appendices here: ${names.slice(0, 20).join(", ")}.` : " Give the part or chapter the appendix belongs to.";
+      throw new ToolError(`No appendix named ${repr(appendix)} in this structure.${listed}`);
+    }
+    tree = {...found[0]};
+  }
+
+  let result: Obj = {...tree, date};
+  const anchor = subpart ? "subpart" : part ? "part" : subchapter ? "subchapter" : chapter ? "chapter" : null;
+  if (depth !== null) {
+    result = trimBelow(result, anchor, depth);
+  } else if (sizeOf(result) > PAGE_CHARS) {
+    const full = sizeOf(result);
+    let level = 6;
+    let trimmed = result;
+    for (; level >= 1; level--) {
+      trimmed = trimBelow(result, anchor, level);
+      if (sizeOf(trimmed) <= PAGE_CHARS || level === 1) break;
+    }
+    result = trimmed;
+    result.note = `The full tree is about ${group(String(full))} characters, too long to send at once, so levels below depth ${level} are left out (see children_omitted). Ask for a part or subpart to see its sections.`;
+  }
+  return result as Py;
+}
+
+async function getAncestryLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("get_ancestry", raw);
+  const title = validateTitle(a.title_number);
+  let date = validateDate(a.date, "date");
+  checkCitedTitle(a.section, title, "section");
+  checkCitedTitle(a.part, title, "part");
+  checkCitedTitle(a.subpart, title, "subpart");
+  const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
+  const section = coerceCfrStr(a.section, "section", {stripPrefixes: true, stripCites: true});
+  const appendix = coerceCfrStr(a.appendix, "appendix");
+  const subpart = coerceCfrStr(a.subpart, "subpart", {stripPrefixes: true});
+  if (date === null) date = await resolveDateLive(fetchFn, title);
+
+  const params: Record<string, string> = {};
+  if (part) params.part = part;
+  if (section) params.section = section;
+  if (appendix) params.appendix = appendix;
+  if (subpart) params.subpart = subpart;
+
+  const result = await getJson(fetchFn, `/api/versioner/v1/ancestry/${date}/title-${title}.json`, params);
+  return {...result, date} as Py;
+}
+
+async function listSectionsInPartLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("list_sections_in_part", raw);
+  const title = validateTitle(a.title_number);
+  checkCitedTitle(a.part_number, title, "part_number");
+  checkCitedTitle(a.subpart, title, "subpart");
+  const part = coerceCfrStr(a.part_number, "part_number", {stripPrefixes: true});
+  if (!part) throw new ToolError("part_number is required. Pass something like '15' or '252'.");
+  const chapter = validateChapter(a.chapter, title);
+  const subpart = coerceCfrStr(a.subpart, "subpart", {stripPrefixes: true});
+  let date = validateDate(a.date, "date");
+  const page = clamp(a.page, "page", 1, 1000);
+  const detail: boolean = a.detail;
+  if (date === null) date = await resolveDateLive(fetchFn, title);
+
+  const params: Record<string, string> = {part};
+  if (chapter) params.chapter = chapter;
+  if (subpart) params.subpart = subpart;
+  const structure = await getJson(fetchFn, `/api/versioner/v1/structure/${date}/title-${title}.json`, params);
+
+  const entries: Obj[] = [];
+  const subparts: Obj[] = [];
+  let foundChapter: string | null = null;
+  const walk = (node: unknown, current: Obj | null) => {
+    const n = safeDict(node);
+    if (n.type === "chapter" && foundChapter === null && n.identifier !== undefined && n.identifier !== null) {
+      foundChapter = String(n.identifier);
+    }
+    if (n.type === "subpart") {
+      current = {identifier: n.identifier ?? null, heading: n.label_description ?? null, section_count: 0};
+      subparts.push(current);
+    }
+    if (n.type === "section" || n.type === "appendix") {
+      const item: Obj = {identifier: n.identifier ?? null, heading: n.label_description ?? null};
+      if (n.type === "appendix") item.type = "appendix";
+      if (truthy(n.reserved)) item.reserved = true;
+      if (detail) for (const k of ["label", "size", "received_on"]) item[k] = n[k] ?? null;
+      entries.push(item);
+      if (current !== null) {
+        current.section_count += 1;
+        if (!Object.hasOwn(current, "first_section")) current.first_section = item.identifier;
+        current.last_section = item.identifier;
+      }
+      return;
+    }
+    for (const child of asList(n.children)) walk(child, current);
+  };
+  walk(structure, null);
+  if (chapter && foundChapter !== null && foundChapter !== chapter) {
+    throw new ToolError(`Part ${part} is in chapter ${foundChapter}, not chapter ${chapter}. Leave chapter out; the part number is enough.`);
+  }
+  const result: Obj = {
+    title,
+    chapter: foundChapter ?? chapter,
+    part,
+    date,
+    section_count: entries.filter(e => e.type !== "appendix").length,
+    appendix_count: entries.filter(e => e.type === "appendix").length,
+  };
+  if (subpart) result.subpart = subpart;
+  if (subparts.length) result.subparts = subparts;
+  result.sections = entries;
+  if (sizeOf(result) <= PAGE_CHARS) {
+    if (page !== 1) throw new ToolError(`This list fits on one page; page=${page} does not exist.`);
+    return result as Py;
+  }
+  const budget = PAGE_CHARS - sizeOf({...result, sections: []}) - 600;
+  const pages: Obj[][] = [[]];
+  let used = 0;
+  for (const item of entries) {
+    const cost = sizeOf(item, 2) + 2;
+    if (pages[pages.length - 1].length && used + cost > budget) {
+      pages.push([]);
+      used = 0;
+    }
+    pages[pages.length - 1].push(item);
+    used += cost;
+  }
+  if (page > pages.length) throw new ToolError(`page=${page} does not exist; this list has ${pages.length} pages.`);
+  const shown = pages[page - 1];
+  result.sections = shown;
+  result.page = page;
+  result.total_pages = pages.length;
+  result.page_note = `This list is too long to send at once, so it comes in ${pages.length} pages. `
+    + `This is page ${page} of ${pages.length} (${shown[0].identifier} to ${shown[shown.length - 1].identifier}).`
+    + (page < pages.length ? ` Call again with page=${page + 1} for the rest.` : "")
+    + " subpart= lists one subpart.";
+  return result as Py;
+}
+
+const REF_KEYS = ["title", "subtitle", "chapter", "subchapter", "part"];
+
+function refsWithChildren(agency: Obj): Obj[] {
+  const refs: Obj[] = [];
+  const seen = new Set<string>();
+  const walk = (a: Obj) => {
+    for (const item of asList(a.cfr_references)) {
+      const r = safeDict(item);
+      const id = JSON.stringify(REF_KEYS.map(k => r[k] ?? null));
+      if (seen.has(id)) continue;
+      seen.add(id);
+      refs.push(r);
+    }
+    for (const child of asList(a.children)) walk(safeDict(child));
+  };
+  walk(agency);
+  return refs;
+}
+
+async function listAgenciesLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("list_agencies", raw);
+  const data = await getJson(fetchFn, "/api/admin/v1/agencies.json");
+  const agencies = asList(data.agencies);
+  if (!a.summary_only) return {agencies, count: agencies.length} as Py;
+  const summarized = agencies.map(item => {
+    const agency = safeDict(item);
+    return {
+      name: agency.name ?? null,
+      short_name: agency.short_name ?? null,
+      slug: agency.slug ?? null,
+      cfr_references: refsWithChildren(agency).map(r =>
+        Object.fromEntries(REF_KEYS.filter(k => (r[k] ?? null) !== null || k === "title" || k === "chapter").map(k => [k, r[k] ?? null]))),
+      child_count: asList(agency.children).length,
+    };
+  });
+  return {agencies: summarized, count: summarized.length, summary_only: true} as Py;
+}
+
+async function definedElsewhere(fetchFn: FetchFn, query: string, date: string, chapter = "1"): Promise<Obj[]> {
+  const data = await getJson(fetchFn, "/api/search/v1/results", {
+    query: `"${query}" means`,
+    "hierarchy[title]": "48",
+    "hierarchy[chapter]": chapter,
+    date,
+    per_page: "20",
+  });
+  const newest = new Map<string, Obj>();
+  for (const rawRow of asList(data.results)) {
+    const row = safeDict(rawRow);
+    const section = safeDict(row.hierarchy).section;
+    if (!section || section === "2.101") continue;
+    const kept = newest.get(section);
+    if (!kept || String(row.starts_on || "") > String(kept.starts_on || "")) newest.set(section, row);
+  }
+  const ordered = [...newest.entries()].sort(([, a], [, b]) => {
+    const aHas = String(safeDict(a.headings).section || "").toLowerCase().includes("definition") ? 0 : 1;
+    const bHas = String(safeDict(b.headings).section || "").toLowerCase().includes("definition") ? 0 : 1;
+    return aHas - bHas;
+  });
+  const out: Obj[] = [];
+  let read = 0;
+  for (const [section, row] of ordered) {
+    const entry: Obj = {section, heading: safeDict(row.headings).section ?? null};
+    if (chapter !== "1") entry.chapter = chapter;
+    if (read < 3) {
+      read++;
+      let xml: string | null = null;
+      try {
+        xml = await getXml(fetchFn, `/api/versioner/v1/full/${date}/title-48.xml`, {section});
+      } catch {
+        xml = null;
+      }
+      if (xml !== null) {
+        const block = definingBlock(parseXmlToText(xml, date).paragraphs ?? [], query);
+        if (block) entry.definition = block;
+        else entry.note = "uses the phrase, but no defining paragraph was found";
+      }
+    } else {
+      entry.note = "not read; only the first three matches are checked";
+    }
+    out.push(entry);
+    if (out.length >= 8) break;
+  }
+  out.sort((a, b) => (Object.hasOwn(a, "definition") ? 0 : 1) - (Object.hasOwn(b, "definition") ? 0 : 1));
+  return out;
+}
+
+async function findFarDefinitionLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const a = validateArgs("find_far_definition", raw);
+  let term = stripOrNone(a.term);
+  if (term === null) throw new ToolError("term is required and cannot be empty or whitespace-only.");
+  if (cpLen(term) < 3) {
+    throw new ToolError(`term must be at least 3 characters (got ${cpLen(term)}). Short terms match too broadly and return junk.`);
+  }
+  term = clampStrLen(term, "term", 100);
+  const maxMatches = clamp(a.max_matches, "max_matches", 1, 100);
+  let date = validateDate(a.date, "date");
+  if (!cleanQuery(term)) throw new ToolError(`term=${repr(a.term)} has no words left to look up.`);
+  if (date === null) date = await resolveDateLive(fetchFn, 48);
+
+  const xml = await getXml(fetchFn, `/api/versioner/v1/full/${date}/title-48.xml`, {section: "2.101"});
+  const paragraphs: string[] = parseXmlToText(xml, date).paragraphs ?? [];
+  const found = find(paragraphs, term);
+  const room = Math.max(0, maxMatches - found.definitions.length);
+  const matches = [...found.definitions, ...found.mentions.slice(0, room)];
+
+  const result: Obj = {
+    section: "2.101",
+    date,
+    search_term: term,
+    definition_count: found.definitions.length,
+    match_count: matches.length,
+    total_matches: found.definitions.length + found.mentions.length,
+    truncated: found.mentions.length > room,
+    max_matches: maxMatches,
+    matches,
+    total_paragraphs: paragraphs.length,
+  };
+  if (found.definitions.length) {
+    result.note = "Matches with kind='definition' come first and are complete: the defining paragraph and every paragraph under it. kind='mention' entries are other definitions that use the term.";
+    return result as Py;
+  }
+
+  result.did_you_mean = found.did_you_mean;
+  let elsewhere = await definedElsewhere(fetchFn, found.query, date, "1");
+  if (!elsewhere.some(e => e.definition)) {
+    const dfars = await definedElsewhere(fetchFn, found.query, date, "2");
+    if (dfars.some(e => e.definition)) elsewhere = [...dfars, ...elsewhere];
+  }
+  result.defined_elsewhere = elsewhere;
+  if (elsewhere.some(e => e.definition && e.chapter === "2")) {
+    result.note = `No matching FAR definition was found for '${found.query}'; the DFARS (Title 48 chapter 2) defines it: see defined_elsewhere (section, heading and the definition text).`;
+  } else if (elsewhere.some(e => e.definition)) {
+    result.note = `No matching FAR 2.101 definition was found for '${found.query}'. It is defined elsewhere in the FAR: see defined_elsewhere (section, heading and the definition text).`;
+  } else if (elsewhere.length) {
+    result.note = `No matching FAR 2.101 definition was found for '${found.query}'. These FAR sections use the phrase near 'means' but no definition paragraph was confirmed; read them with lookup_far_clause.`;
+  } else {
+    result.note = `No matching definition was found for '${found.query}' in FAR 2.101 or the searched FAR (chapter 1) and DFARS (chapter 2) sections. For another agency supplement, try search_cfr with query='"${found.query}" means', title=48 and that chapter.`
+      + (found.did_you_mean.length ? ` Close 2.101 terms: ${found.did_you_mean.join(", ")}.` : "");
+  }
+  return result as Py;
+}
+
+const LIVE_HANDLERS: Record<string, (fetchFn: FetchFn, args: Record<string, unknown>) => Promise<Py>> = {
+  search_cfr: searchCfr,
+  get_version_history: getVersionHistory,
+  find_recent_changes: findRecentChanges,
+  get_corrections: getCorrections,
+  compare_versions: compareVersions,
+  get_latest_date: getLatestDateLive,
+  get_cfr_content: getCfrContentLive,
+  lookup_far_clause: lookupFarClauseLive,
+  get_cfr_structure: getCfrStructureLive,
+  get_ancestry: getAncestryLive,
+  list_sections_in_part: listSectionsInPartLive,
+  list_agencies: listAgenciesLive,
+  find_far_definition: findFarDefinitionLive,
+};
+
+const textResult = (text: string, isError: boolean) => ({content: [{text, type: "text"}], isError});
+
+/** Execute any of the 13 eCFR tools directly against https://www.ecfr.gov/api/... */
+export async function callLiveTool(name: string, args: Record<string, unknown>, fetchFn: FetchFn = fetch): Promise<Record<string, Py>> {
+  const handler = Object.hasOwn(LIVE_HANDLERS, name) ? LIVE_HANDLERS[name] : undefined;
+  if (!handler) return textResult(`Unknown tool: ${name}`, true);
+  try {
+    const data = await handler(fetchFn, args);
+    const text = dumps(data, 2);
+    return {content: [{text, type: "text"}], isError: false, structuredContent: data};
+  } catch (error) {
+    if (error instanceof ToolError) {
+      return textResult(`Error executing tool ${name}: ${error.message}`, true);
+    }
+    const reason = error instanceof Error ? error.name : "Error";
+    console.log(JSON.stringify({event: "live_tool_error", tool: name, reason}));
+    return textResult(`Error executing tool ${name}: eCFR is temporarily unavailable. Try again in a moment.`, true);
+  }
+}
+
+function decorateModern(result: Record<string, Py>): Record<string, Py> {
+  const out: Record<string, Py> = {};
+  for (const key of Object.keys(result).sort()) out[key] = result[key];
+  out._meta = {[SERVER_INFO_KEY]: {...SERVER_INFO}};
+  return out;
+}
+
+/** Backend implementation that calls eCFR's public API directly from the Worker. */
+export function makeLiveBackend(defaultFetch: FetchFn = fetch) {
+  return async (request: Request, body: ArrayBuffer | null, env: {LIVE_FETCH?: FetchFn}): Promise<Response> => {
+    const fetchFn = env.LIVE_FETCH ?? defaultFetch;
+    const message = parseJson(new TextDecoder("utf-8", {fatal: true}).decode(body!)) as Obj;
+    const params = safeDict(message.params);
+    const name = String(params.name ?? "");
+    const args = safeDict(params.arguments);
+    const toolResult = await callLiveTool(name, args, fetchFn);
+    const version = request.headers.get("MCP-Protocol-Version");
+    const isModern = version !== null && !HANDSHAKE_VERSIONS.includes(version);
+    const payload = isModern
+      ? dumpsPython({jsonrpc: "2.0", id: message.id as Py, result: decorateModern({...toolResult, resultType: "complete"})})
+      : dumps({jsonrpc: "2.0", id: message.id as Py, result: toolResult});
+    return new Response(payload, {
+      status: 200,
+      headers: {"Content-Type": "application/json", "X-1102tools-Backend": "live"},
+    });
+  };
+}

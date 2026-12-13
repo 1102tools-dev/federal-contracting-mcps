@@ -13,11 +13,8 @@
     "package": "ecfr-mcp",
     "module": "ecfr_mcp",
     "worker": "ecfr-mcp",
-    "application": "ecfr-mcp-public",
     "endpoint": "https://ecfr.1102tools.com/mcp",
-    "tools": 13,
-    "application_id": "a03aa868-dd6a-4355-bf3e-6ee7d06a5958",
-    "origin": "https://ecfr-origin.1102tools.com"
+    "tools": 13
   },
   "gsa-calc": {
     "package": "gsa-calc-mcp",

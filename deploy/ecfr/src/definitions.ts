@@ -240,5 +240,88 @@ export function find(paragraphs: string[], term: string) {
     if (owner.has(i)) mention.term = owner.get(i);
     mentions.push(mention);
   }
-  return {query, definitions, mentions};
+  const suggestions: string[] = [];
+  if (!definitions.length) {
+    const nameMap = new Map<string, string>();
+    for (const block of blocks) {
+      for (const name of block.names) nameMap.set(name, block.term);
+    }
+    const stem = key(singular(query));
+    const starts: string[] = [];
+    for (const [name, bterm] of nameMap) {
+      if (stem && key(name).startsWith(stem)) starts.push(bterm);
+    }
+    const lowered = new Map<string, string>();
+    for (const [name, bterm] of nameMap) lowered.set(name.toLowerCase(), bterm);
+    const close = closeMatches(query.toLowerCase(), [...lowered.keys()], 5, 0.75);
+    const seen = new Set<string>();
+    for (const s of [...starts, ...close.map(c => lowered.get(c)!)]) {
+      if (!seen.has(s)) {
+        seen.add(s);
+        suggestions.push(s);
+        if (suggestions.length >= 8) break;
+      }
+    }
+  }
+  return {query, definitions, mentions, did_you_mean: suggestions};
+}
+
+/** Similarity ratio in [0, 1] using longest common subsequence (approximates difflib.SequenceMatcher.ratio). */
+export function similarityRatio(a: string, b: string): number {
+  if (!a.length && !b.length) return 1;
+  if (!a.length || !b.length) return 0;
+  if (a === b) return 1;
+  const m = a.length;
+  const n = b.length;
+  let prev = new Uint16Array(n + 1);
+  let curr = new Uint16Array(n + 1);
+  for (let i = 1; i <= m; i++) {
+    const ch = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      curr[j] = ch === b.charCodeAt(j - 1) ? prev[j - 1] + 1 : Math.max(prev[j], curr[j - 1]);
+    }
+    [prev, curr] = [curr, prev];
+    curr.fill(0);
+  }
+  return (2 * prev[n]) / (m + n);
+}
+
+/** Close string matches above cutoff, best first (like difflib.get_close_matches). */
+export function closeMatches(word: string, possibilities: string[], n = 3, cutoff = 0.6): string[] {
+  const scored: [number, string][] = [];
+  for (const p of possibilities) {
+    // Quick upper bound check: 2 * min(|a|,|b|) / (|a|+|b|) >= cutoff
+    const upper = (2 * Math.min(word.length, p.length)) / (word.length + p.length || 1);
+    if (upper < cutoff) continue;
+    const score = similarityRatio(word, p);
+    if (score >= cutoff) scored.push([score, p]);
+  }
+  scored.sort((a, b) => b[0] - a[0]);
+  return scored.slice(0, n).map(([, p]) => p);
+}
+
+/** In another section (19.001, a clause's definitions), the paragraphs that define term. */
+export function definingBlock(paragraphs: string[], term: string): string[] | null {
+  const q = singular(cleanQuery(term));
+  const words = strip(q).split(new RegExp(`[${SPACE}\\-\u2013\u2014]+`, "u")).filter(Boolean).map(escapeRegex);
+  if (!words.length) return null;
+  const name = `${words.join(`[${SPACE}\\-\u2013\u2014]*`)}(?:s|es)?`;
+  const defining = new RegExp(
+    `^(?:\\([a-z0-9]{1,4}\\)${S}*)?(?:Definitions?\\.${S}*)?${name}`
+    + `(?:[^A-Za-z0-9_]{0,3}\u2014|[^A-Za-z0-9_]{0,3}(?:\\([^)]{1,40}\\))?[^.;\u2014]{0,60}?(?<![A-Za-z0-9_])(?:means|has the meaning)(?![A-Za-z0-9_]))`,
+    "iu",
+  );
+  const subPara = /^\((?:\d{1,2}|[ivx]{1,5}|[A-Z]|\*\d+\*)\)/;
+  for (let i = 0; i < paragraphs.length; i++) {
+    const plain = paragraphs[i].replaceAll("*", "");
+    if (defining.test(plain)) {
+      const block = [paragraphs[i]];
+      for (let j = i + 1; j < paragraphs.length; j++) {
+        if (subPara.test(paragraphs[j]) && !LEAD.test(paragraphs[j])) block.push(paragraphs[j]);
+        else break;
+      }
+      return block;
+    }
+  }
+  return null;
 }

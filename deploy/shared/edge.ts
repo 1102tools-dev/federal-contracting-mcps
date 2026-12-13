@@ -181,14 +181,13 @@ export async function fetchWithRetry(send: () => Promise<Response>, pauseMs = RE
 // --- Origin, container fallback ----------------------------------------
 //
 // USAspending, eCFR, Federal Register, GSA CALC+ and Regulations.gov also run
-// on James's Origin behind a Cloudflare Tunnel (deploy/origin). The Worker tries
-// it first and falls back to the container, which then only wakes when the
-// Origin is unreachable. Tool responses are JSON, so their headers arrive only
-// when the tool finishes; a short header timeout would cut slow calls. A
-// cheap /health probe with a short timeout decides instead, cached per
-// isolate. Every tool is read-only, so retrying on the container is safe.
-// The Origin counts as up only when it runs this Worker's RELEASE_SHA, so after
-// a release the new container serves until the Origin's updater catches up.
+// on James's Origin behind a Cloudflare Tunnel (deploy/origin). The Worker sends
+// requests optimistically to the Origin first (no blocking /health pre-probe)
+// and falls back to the container if the Origin fails. On any origin failure
+// (gateway/tunnel error, timeout, network error, or release SHA mismatch on
+// /health), a per-isolate circuit breaker opens for ORIGIN_BREAKER_MS so
+// subsequent requests skip straight to the container without waiting. Every
+// tool is read-only, so retrying on the container is safe.
 
 export interface OriginEnv {
   ORIGIN_URL?: string;
@@ -196,8 +195,7 @@ export interface OriginEnv {
   RELEASE_SHA?: string;
 }
 
-export const ORIGIN_PROBE_MS = 5000;
-export const ORIGIN_PROBE_TTL_MS = 30_000;
+export const ORIGIN_BREAKER_MS = 30_000;
 // Just past the server's 55-second admission deadline.
 export const ORIGIN_DEADLINE_MS = 58_000;
 
@@ -209,38 +207,10 @@ const CLIENT_HEADERS = [
   "cf-ray", "cf-visitor", "cf-worker", "cdn-loop", "user-agent", "referer", "host",
 ];
 
-const probes = new Map<string, {checked: number; up: Promise<boolean>}>();
+const originBrokenUntil = new Map<string, number>();
 
 export function resetOriginProbes(): void {
-  probes.clear();
-}
-
-function markOrigin(base: string, up: boolean, now = Date.now()): void {
-  probes.set(base, {checked: now, up: Promise.resolve(up)});
-}
-
-export function originUp(base: string, releaseSha?: string, now = Date.now(), probeMs = ORIGIN_PROBE_MS, secret?: string): Promise<boolean> {
-  const cached = probes.get(base);
-  if (cached && now - cached.checked < ORIGIN_PROBE_TTL_MS) return cached.up;
-  // Concurrent requests share one probe.
-  const up = (async () => {
-    try {
-      const response = await fetch(`${base}/health`, {
-        headers: secret ? {"X-Origin-Auth": secret} : undefined,
-        signal: AbortSignal.timeout(probeMs),
-      });
-      if (!response.ok || !isJson(response)) {
-        await response.body?.cancel();
-        return false;
-      }
-      const health = await response.json() as {status?: string; release_sha?: string};
-      return health.status === "ok" && (!releaseSha || health.release_sha === releaseSha);
-    } catch {
-      return false;
-    }
-  })();
-  probes.set(base, {checked: now, up});
-  return up;
+  originBrokenUntil.clear();
 }
 
 function isJson(response: Response): boolean {
@@ -262,9 +232,10 @@ function tagged(response: Response, backend: string): Response {
 }
 
 /**
- * Sends the request to the Origin when it is configured and up, else to
- * `container`. `headers` are the container-bound headers; client-identifying
- * ones are removed for the origin. `extra` adds origin-only headers.
+ * Sends the request optimistically to the Origin when it is configured and
+ * its per-isolate circuit breaker is closed, else to `container`. `headers` are
+ * the container-bound headers; client-identifying ones are removed for the
+ * origin. `extra` adds origin-only headers.
  */
 export async function originFirst(
   env: OriginEnv,
@@ -272,30 +243,55 @@ export async function originFirst(
   init: {method: string; headers: Headers; body: ArrayBuffer | null},
   container: () => Promise<Response>,
   extra: Record<string, string> = {},
+  options?: {now?: () => number; breakerMs?: number; deadlineMs?: number},
 ): Promise<Response> {
   const base = env.ORIGIN_URL?.replace(/\/+$/, "");
   let reason = "not_configured";
   if (base && env.ORIGIN_SECRET) {
-    reason = "probe_failed";
-    if (await originUp(base, env.RELEASE_SHA, Date.now(), ORIGIN_PROBE_MS, env.ORIGIN_SECRET)) {
+    const now = options?.now ?? Date.now;
+    const breakerMs = options?.breakerMs ?? ORIGIN_BREAKER_MS;
+    const deadlineMs = options?.deadlineMs ?? ORIGIN_DEADLINE_MS;
+    if ((originBrokenUntil.get(base) ?? 0) > now()) {
+      reason = "circuit_open";
+    } else {
       const headers = new Headers(init.headers);
       for (const name of CLIENT_HEADERS) headers.delete(name);
       for (const [name, value] of Object.entries(extra)) if (value) headers.set(name, value);
       headers.set("X-Origin-Auth", env.ORIGIN_SECRET);
       try {
         const response = await fetch(`${base}${path}`, {
-          method: init.method, headers, body: init.body, signal: AbortSignal.timeout(ORIGIN_DEADLINE_MS),
+          method: init.method, headers, body: init.body, signal: AbortSignal.timeout(deadlineMs),
         });
-        if (!isOriginFailure(response)) {
+        if (isOriginFailure(response)) {
+          reason = `origin_${response.status}`;
+          await response.body?.cancel();
+        } else if (path === "/health") {
+          if (!response.ok || !isJson(response)) {
+            reason = `origin_${response.status}`;
+            await response.body?.cancel();
+          } else {
+            const text = await response.text();
+            let health: {status?: string; release_sha?: string} | null = null;
+            try {
+              const parsed = JSON.parse(text);
+              if (isObject(parsed)) health = parsed as {status?: string; release_sha?: string};
+            } catch {}
+            if (health?.status === "ok" && (!env.RELEASE_SHA || health.release_sha === env.RELEASE_SHA)) {
+              originBrokenUntil.delete(base);
+              console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status}));
+              return tagged(new Response(text, response), "origin");
+            }
+            reason = health?.status === "ok" ? "release_mismatch" : "origin_unhealthy";
+          }
+        } else {
+          originBrokenUntil.delete(base);
           console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status}));
           return tagged(response, "origin");
         }
-        reason = `origin_${response.status}`;
-        await response.body?.cancel();
       } catch (error) {
         reason = error instanceof Error && error.name === "TimeoutError" ? "origin_timeout" : "origin_unreachable";
       }
-      markOrigin(base, false);
+      originBrokenUntil.set(base, now() + breakerMs);
     }
   }
   const response = await container();

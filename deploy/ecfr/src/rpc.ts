@@ -50,12 +50,9 @@ export interface Env {
   AI_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
   RATE_COUNTER?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
-  // The Python server: the Origin first, then the ECFR container (src/index.ts).
-  BACKEND?: unknown;
-  ORIGIN_URL?: string;
-  ORIGIN_SECRET?: string;
   RELEASE_SHA?: string;
   ANSWER_CACHE?: AnswerCache; // tests only; deployed Workers use caches.default
+  LIVE_FETCH?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>; // tests only
 }
 
 // A JSON object (parseJson turns floats into PyFloat objects, which are not).

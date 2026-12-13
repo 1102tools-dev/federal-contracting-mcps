@@ -1,17 +1,20 @@
 import {MAX_BODY_BYTES, listenAtEdge, originLimited, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit, withinOriginLimit} from "../../shared/edge.ts";
 import {Forward} from "./args.ts";
+import {makeLiveBackend} from "./live.ts";
 import {handleModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
 import {RateLimited, SERVER_INFO, accepts, callTool, isObject, validId, type Env, type Trace} from "./rpc.ts";
 import {TOOLS} from "./tools.ts";
 
-// Edge L1 TTLs (seconds) for the Origin-backed search/history tools (current text
-// is served from D1 without reaching backend).
+// Edge L1 TTLs (seconds) for live eCFR API tools and historical/raw_xml fallbacks
+// (current text is served from D1 without reaching ecfr.gov).
 const ECFR_CACHE_TTL: Record<string, number> = {
   compare_versions: 21600,
   get_version_history: 21600,
   get_corrections: 21600,
+  find_recent_changes: 3600,
+  search_cfr: 3600,
   get_ancestry: 21600,
   list_agencies: 21600,
   get_latest_date: 900,
@@ -116,8 +119,8 @@ function local(response: Response, trace: Trace): Response {
   return response;
 }
 
-/** The MCP endpoint, given where forwarded tool calls go. */
-export function makeWorker(backend: Backend) {
+/** The MCP endpoint, given where live eCFR API calls go (defaults to direct fetch() in src/live.ts). */
+export function makeWorker(backend: Backend = makeLiveBackend()) {
   return {
     async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
       const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
@@ -131,11 +134,8 @@ export function makeWorker(backend: Backend) {
       if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil);
       if (url.pathname === "/health") {
         if (request.method !== "GET") return new Response(null, {status: 405});
-        // Production asks the Origin (then the container), as before the copy: the live tools
-        // still run there, and scripts/check_hosted_health.py checks it answers /health.
-        if (env.BACKEND) return await backend(request, null, env);
-        // RELEASE_SHA is a Worker var set at deploy; "development" is the container's default.
-        return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION});
+        // RELEASE_SHA is a Worker var set at deploy; "development" is the local default.
+        return local(json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}), {});
       }
       if (request.method !== "POST") return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
       if (Number(request.headers.get("Content-Length") ?? "0") > MAX_BODY_BYTES) return tooLarge();

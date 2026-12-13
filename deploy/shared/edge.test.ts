@@ -129,8 +129,8 @@ const containerHeaders = () => new Headers({
 });
 const init = () => ({method: "POST", headers: containerHeaders(), body: new TextEncoder().encode("{}").buffer as ArrayBuffer});
 
-test("uses the origin when it is up, without client IP headers", async () => {
-  const mock = withFetch(url => url.endsWith("/health") ? json({status: "ok"}) : json({result: "origin"}));
+test("sends directly to the origin in one fetch without a /health pre-probe or client IP headers", async () => {
+  const mock = withFetch(() => json({result: "origin"}));
   try {
     let containerCalls = 0;
     const response = await originFirst(ORIGIN, "/mcp", init(), async () => { containerCalls++; return json({}); },
@@ -138,7 +138,8 @@ test("uses the origin when it is up, without client IP headers", async () => {
     assert.equal(response.headers.get("X-1102tools-Backend"), "origin");
     assert.deepEqual(await response.json(), {result: "origin"});
     assert.equal(containerCalls, 0);
-    const call = mock.calls[1];
+    assert.equal(mock.calls.length, 1);  // optimistic: no /health pre-probe
+    const call = mock.calls[0];
     assert.equal(call.url, "https://x-origin.example/mcp");
     assert.equal(call.headers.get("X-Origin-Auth"), "s3cret");
     assert.equal(call.headers.get("X-Regulations-Key"), "k");
@@ -151,11 +152,12 @@ test("uses the origin when it is up, without client IP headers", async () => {
   }
 });
 
-test("falls back to the container when the probe fails, and caches that", async () => {
+test("trips the circuit breaker on network errors and skips the origin during cooldown", async () => {
   const mock = withFetch(() => { throw new TypeError("network"); });
   try {
+    let now = 1_000_000;
     for (let i = 0; i < 3; i++) {
-      const response = await originFirst(ORIGIN, "/mcp", init(), async () => json({result: "container"}));
+      const response = await originFirst(ORIGIN, "/mcp", init(), async () => json({result: "container"}), {}, {now: () => now, breakerMs: 30_000});
       assert.equal(response.headers.get("X-1102tools-Backend"), "container");
     }
     assert.equal(mock.calls.length, 1);
@@ -164,37 +166,69 @@ test("falls back to the container when the probe fails, and caches that", async 
   }
 });
 
-test("falls back when the tunnel or gateway answers instead of the server, then skips the origin", async () => {
-  const mock = withFetch(url => url.endsWith("/health") ? json({status: "ok"})
-    : new Response("<html>Error 1033</html>", {status: 530, headers: {"Content-Type": "text/html"}}));
+test("trips the circuit breaker on non-JSON 530/500/403 origin failures and skips the origin", async () => {
+  for (const [status, body] of [[530, "<html>Error 1033</html>"], [500, "Internal Server Error"], [403, "Forbidden"]] as const) {
+    const mock = withFetch(() => new Response(body, {status, headers: {"Content-Type": "text/plain"}}));
+    try {
+      let containerCalls = 0;
+      const send = async () => { containerCalls++; return json({result: "container"}); };
+      assert.equal((await originFirst(ORIGIN, "/mcp", init(), send)).headers.get("X-1102tools-Backend"), "container");
+      assert.equal((await originFirst(ORIGIN, "/mcp", init(), send)).headers.get("X-1102tools-Backend"), "container");
+      assert.equal(containerCalls, 2);
+      assert.equal(mock.calls.length, 1);  // failed once, then circuit open
+    } finally {
+      mock.restore();
+    }
+  }
+});
+
+test("trips the circuit breaker on timeout and recovers after cooldown", async () => {
+  let fail = true;
+  const mock = withFetch((_url, fetchInit) => {
+    if (fail) {
+      return new Promise<Response>((_resolve, reject) => {
+        fetchInit.signal?.addEventListener("abort", () => reject(fetchInit.signal?.reason));
+      });
+    }
+    return json({result: "origin"});
+  });
   try {
-    let containerCalls = 0;
-    const send = async () => { containerCalls++; return json({result: "container"}); };
-    assert.equal((await originFirst(ORIGIN, "/mcp", init(), send)).headers.get("X-1102tools-Backend"), "container");
-    assert.equal((await originFirst(ORIGIN, "/mcp", init(), send)).headers.get("X-1102tools-Backend"), "container");
-    assert.equal(containerCalls, 2);
-    assert.equal(mock.calls.length, 2);  // one probe, one origin call
+    let now = 1_000_000;
+    const opts = {now: () => now, breakerMs: 30_000, deadlineMs: 10};
+    // 1. First request times out -> falls back to container, trips breaker.
+    const r1 = await originFirst(ORIGIN, "/mcp", init(), async () => json({result: "container"}), {}, opts);
+    assert.equal(r1.headers.get("X-1102tools-Backend"), "container");
+    assert.deepEqual(await r1.json(), {result: "container"});
+    assert.equal(mock.calls.length, 1);
+
+    // 2. During cooldown (29.9s later), origin is skipped completely even though it would succeed.
+    fail = false;
+    now += 29_900;
+    const r2 = await originFirst(ORIGIN, "/mcp", init(), async () => json({result: "container"}), {}, opts);
+    assert.equal(r2.headers.get("X-1102tools-Backend"), "container");
+    assert.equal(mock.calls.length, 1);
+
+    // 3. After cooldown (30s elapsed), origin is tried again and succeeds.
+    now += 100;
+    const r3 = await originFirst(ORIGIN, "/mcp", init(), async () => assert.fail("container used"), {}, opts);
+    assert.equal(r3.headers.get("X-1102tools-Backend"), "origin");
+    assert.deepEqual(await r3.json(), {result: "origin"});
+    assert.equal(mock.calls.length, 2);
   } finally {
     mock.restore();
   }
 });
 
-test("falls back when the origin call throws", async () => {
-  const mock = withFetch(url => { if (url.endsWith("/health")) return json({status: "ok"}); throw new TypeError("reset"); });
+test("returns the server's own JSON errors instead of falling back or tripping the breaker", async () => {
+  const mock = withFetch(() => json({error: "busy"}, 503));
   try {
-    const response = await originFirst(ORIGIN, "/mcp", init(), async () => json({result: "container"}));
-    assert.deepEqual(await response.json(), {result: "container"});
-  } finally {
-    mock.restore();
-  }
-});
-
-test("returns the server's own JSON errors instead of falling back", async () => {
-  const mock = withFetch(url => url.endsWith("/health") ? json({status: "ok"}) : json({error: "busy"}, 503));
-  try {
-    const response = await originFirst(ORIGIN, "/mcp", init(), async () => assert.fail("container used"));
-    assert.equal(response.status, 503);
-    assert.equal(response.headers.get("X-1102tools-Backend"), "origin");
+    const r1 = await originFirst(ORIGIN, "/mcp", init(), async () => assert.fail("container used"));
+    assert.equal(r1.status, 503);
+    assert.equal(r1.headers.get("X-1102tools-Backend"), "origin");
+    // Breaker stays closed on server JSON errors.
+    const r2 = await originFirst(ORIGIN, "/mcp", init(), async () => assert.fail("container used"));
+    assert.equal(r2.status, 503);
+    assert.equal(mock.calls.length, 2);
   } finally {
     mock.restore();
   }
@@ -212,38 +246,32 @@ test("goes straight to the container when no origin is configured", async () => 
   }
 });
 
-test("concurrent requests share one probe", async () => {
-  const mock = withFetch(async url => {
-    if (url.endsWith("/health")) await new Promise(resolve => setTimeout(resolve, 10));
-    return json({status: "ok"});
-  });
-  try {
-    await Promise.all(Array.from({length: 5}, () => originFirst(ORIGIN, "/mcp", init(), async () => json({}))));
-    assert.equal(mock.calls.filter(call => call.url.endsWith("/health")).length, 1);
-  } finally {
-    mock.restore();
-  }
-});
-
 test("treats only non-JSON gateway and tunnel answers as origin failures", () => {
   const text = (status: number) => new Response("x", {status, headers: {"Content-Type": "text/plain"}});
-  for (const status of [403, 404, 502, 503, 504, 520, 530]) assert.ok(isOriginFailure(text(status)), String(status));
+  for (const status of [403, 404, 500, 502, 503, 504, 520, 530]) assert.ok(isOriginFailure(text(status)), String(status));
   for (const status of [200, 400, 405, 406, 413, 429]) assert.ok(!isOriginFailure(text(status)), String(status));
   assert.ok(!isOriginFailure(json({}, 503)));
 });
 
-test("skips an Origin that runs a different release than this Worker", async () => {
-  const mock = withFetch(url => url.endsWith("/health") ? json({status: "ok", release_sha: "old"}) : assert.fail("origin used"));
+test("on /health, trips the breaker on release_sha mismatch and serves matching origin in one fetch", async () => {
+  const healthInit = () => ({method: "GET", headers: containerHeaders(), body: null});
+  const mismatch = withFetch(() => json({status: "ok", release_sha: "old"}));
   try {
-    const response = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/mcp", init(), async () => json({}));
-    assert.equal(response.headers.get("X-1102tools-Backend"), "container");
+    const r1 = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/health", healthInit(), async () => json({status: "ok", release_sha: "new"}));
+    assert.equal(r1.headers.get("X-1102tools-Backend"), "container");
+    // Subsequent request skips origin while breaker is open.
+    const r2 = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/mcp", init(), async () => json({result: "container"}));
+    assert.equal(r2.headers.get("X-1102tools-Backend"), "container");
+    assert.equal(mismatch.calls.length, 1);
   } finally {
-    mock.restore();
+    mismatch.restore();
   }
-  const same = withFetch(url => url.endsWith("/health") ? json({status: "ok", release_sha: "new"}) : json({result: "origin"}));
+  const same = withFetch(() => json({status: "ok", release_sha: "new"}));
   try {
-    const response = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/mcp", init(), async () => assert.fail("container used"));
+    const response = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/health", healthInit(), async () => assert.fail("container used"));
     assert.equal(response.headers.get("X-1102tools-Backend"), "origin");
+    assert.deepEqual(await response.json(), {status: "ok", release_sha: "new"});
+    assert.equal(same.calls.length, 1);  // single fetch, no double-probe
   } finally {
     same.restore();
   }

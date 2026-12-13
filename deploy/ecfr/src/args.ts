@@ -11,7 +11,7 @@ export class ToolError extends Error {}
 /** Not answerable from the copy: the Worker sends the original request to the Python server. */
 export class Forward extends Error {}
 
-type Schema = {type?: string; anyOf?: Schema[]; default?: unknown};
+type Schema = {type?: string; anyOf?: Schema[]; items?: Schema; default?: unknown};
 type Issue = {loc: string; type: string; msg: string; input: unknown};
 type Result = {ok: true; value: unknown} | {ok: false; issues: Issue[]};
 
@@ -24,11 +24,16 @@ const SIGNATURES: Record<string, string[]> = {
   get_latest_date: ["title_number"],
   get_cfr_content: ["title_number", "date", "part", "subpart", "section", "chapter", "appendix", "raw_xml", "page"],
   get_cfr_structure: ["title_number", "date", "chapter", "subchapter", "part", "subpart", "appendix", "depth"],
+  get_version_history: ["title_number", "part", "section", "subpart", "since_date", "until_date", "per_page", "page"],
   get_ancestry: ["title_number", "date", "part", "section", "appendix", "subpart"],
+  search_cfr: ["query", "title", "chapter", "part", "subpart", "section", "current_only", "last_modified_after", "last_modified_before", "order", "agency_slugs", "per_page", "page"],
   list_agencies: ["summary_only"],
+  get_corrections: ["title_number", "limit", "since_year", "section", "part", "chapter"],
   lookup_far_clause: ["section_id", "chapter", "date", "page"],
+  compare_versions: ["section_id", "date_before", "date_after", "title_number", "chapter", "changes_only"],
   list_sections_in_part: ["part_number", "chapter", "title_number", "date", "subpart", "detail", "page"],
   find_far_definition: ["term", "date", "max_matches"],
+  find_recent_changes: ["since_date", "title", "chapter", "part", "per_page", "page"],
 };
 
 const PYDANTIC_DOCS = "https://errors.pydantic.dev/2.13/v/";
@@ -38,7 +43,7 @@ const RUST_EDGES = /^[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u
 const INT_TEXT = /^([+-]?)(\d(?:_?\d)*)(?:\.0+)?$/;
 const TRUE_TEXT = new Set(["1", "on", "t", "true", "y", "yes"]);
 const FALSE_TEXT = new Set(["0", "off", "f", "false", "n", "no"]);
-const SHORT: Record<string, string> = {string: "str", integer: "int", boolean: "bool"};
+const SHORT: Record<string, string> = {string: "str", integer: "int", boolean: "bool", array: "list[str]"};
 const utf8 = new TextEncoder();
 
 const ok = (value: unknown): Result => ({ok: true, value});
@@ -104,6 +109,20 @@ function validate(value: unknown, schema: Schema, loc: string): Result {
   if (schema.type === "string") return typeof value === "string" ? ok(value) : fail(loc, "string_type", "Input should be a valid string", value);
   if (schema.type === "integer") return laxInt(value, loc);
   if (schema.type === "boolean") return laxBool(value, loc);
+  if (schema.type === "array") {
+    if (!Array.isArray(value)) return fail(loc, "list_type", "Input should be a valid list", value);
+    if (schema.items) {
+      const items: unknown[] = [];
+      const issues: Issue[] = [];
+      value.forEach((item, idx) => {
+        const res = validate(item, schema.items!, `${loc}.${idx}`);
+        if (res.ok) items.push(res.value);
+        else issues.push(...res.issues);
+      });
+      return issues.length ? {ok: false, issues} : ok(items);
+    }
+    return ok(value);
+  }
   throw new Error(`unsupported schema at ${loc}`);
 }
 

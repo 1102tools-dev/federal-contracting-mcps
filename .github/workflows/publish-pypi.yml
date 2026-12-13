@@ -286,8 +286,8 @@ jobs:
           npm run test --if-present --prefix "deploy/$SLUG"
           node --test deploy/shared/edge.test.ts
           case "$SLUG" in
-            acquisition-gov|bls-oews|gsa-perdiem)
-              # Pure-D1 Workers have no Cloudflare Container; skip Docker image build and smoke-test.
+            acquisition-gov|bls-oews|ecfr|gsa-perdiem)
+              # Pure-Worker / D1 Workers have no Cloudflare Container; skip Docker image build and smoke-test.
               echo "has_container=false" >> "$GITHUB_OUTPUT"
               ;;
             *)
@@ -334,7 +334,7 @@ jobs:
         with:
           node-version: '24'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: matrix.slug != 'acquisition-gov' && matrix.slug != 'bls-oews' && matrix.slug != 'gsa-perdiem'
+        if: matrix.slug != 'acquisition-gov' && matrix.slug != 'bls-oews' && matrix.slug != 'ecfr' && matrix.slug != 'gsa-perdiem'
         with:
           name: hosted-${{ matrix.slug }}
       - name: Deploy verified service to Cloudflare
@@ -346,8 +346,8 @@ jobs:
           npm ci --prefix "deploy/$SLUG" --ignore-scripts
           python scripts/configure_hosted_image.py "$SLUG" "$GITHUB_SHA"
           case "$SLUG" in
-            acquisition-gov|bls-oews|gsa-perdiem)
-              # Pure-D1 Workers deploy the Worker only; no Cloudflare Container image push.
+            acquisition-gov|bls-oews|ecfr|gsa-perdiem)
+              # Pure-Worker / D1 Workers deploy the Worker only; no Cloudflare Container image push.
               cd "deploy/$SLUG"
               npx wrangler deployments list --config wrangler.release.json --env production > previous-worker.txt
               npx wrangler deploy --config wrangler.release.json --env production

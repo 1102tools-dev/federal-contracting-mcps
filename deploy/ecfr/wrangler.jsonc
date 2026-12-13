@@ -8,25 +8,11 @@
   ],
   "account_id": "846d3e41e48446abcd3570c0959f9fb5",
   "workers_dev": true,
-  "containers": [
-    {
-      "class_name": "ECFR",
-      "image": "Dockerfile",
-      "instance_type": "lite",
-      "max_instances": 1,
-      "name": "ecfr-mcp-public",
-      "image_build_context": "../.."
-    }
-  ],
   "durable_objects": {
     "bindings": [
       {
         "class_name": "RateCounter",
         "name": "RATE_COUNTER"
-      },
-      {
-        "class_name": "ECFR",
-        "name": "BACKEND"
       }
     ]
   },
@@ -41,6 +27,12 @@
       "tag": "v2",
       "new_sqlite_classes": [
         "RateCounter"
+      ]
+    },
+    {
+      "tag": "v3",
+      "deleted_classes": [
+        "ECFR"
       ]
     }
   ],
@@ -89,25 +81,11 @@
           "custom_domain": true
         }
       ],
-      "containers": [
-        {
-          "class_name": "ECFR",
-          "image": "Dockerfile",
-          "instance_type": "lite",
-          "max_instances": 1,
-          "name": "ecfr-mcp-public",
-          "image_build_context": "../.."
-        }
-      ],
       "durable_objects": {
         "bindings": [
           {
             "class_name": "RateCounter",
             "name": "RATE_COUNTER"
-          },
-          {
-            "class_name": "ECFR",
-            "name": "BACKEND"
           }
         ]
       },
@@ -135,10 +113,7 @@
             "period": 60
           }
         }
-      ],
-      "vars": {
-        "ORIGIN_URL": "https://ecfr-origin.1102tools.com"
-      }
+      ]
     }
   }
 }
