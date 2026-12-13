@@ -1475,3 +1475,41 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
     assert.match(p, /opportunity_changes_fts/, `Expected FTS5 plan on Silent Edits, got: ${p}`);
   }
 });
+
+test("archived keyword search folds no-response counts and skips bm25 when not sorting by relevance", async () => {
+  const act = database(true, [
+    notice(5001, {title: "Cloud Migration Solicitation", notice_type: "Solicitation", posted_date: "2026-09-20", posted_at: "2026-09-20 12:00:00"}),
+    notice(5002, {title: "Cloud Migration Award", notice_type: "Award Notice", posted_date: "2026-09-21", posted_at: "2026-09-21 12:00:00"}),
+  ]);
+  const hist = historyDatabase([
+    notice(5101, {title: "Cloud Archive Solicitation", notice_type: "Solicitation", posted_date: "2024-06-01", posted_at: "2024-06-01 10:00:00", archived_on: "2024-09-01", source_file: "FY2024_archived_opportunities.csv"}),
+    notice(5102, {title: "Cloud Archive Justification", notice_type: "Justification", posted_date: "2024-07-01", posted_at: "2024-07-01 10:00:00", archived_on: "2024-10-01", source_file: "FY2024_archived_opportunities.csv"}),
+  ]);
+  const histSql: string[] = [];
+  const spyHist = {
+    ...hist,
+    prepare: (sql: string) => {
+      histSql.push(sql);
+      return hist.prepare(sql);
+    },
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  };
+
+  const res = await searchOpportunities(act, {keywords: "cloud", include_archived: true, sort: "newest"}, NOW, spyHist as any);
+  assert.equal(res.total_matches, 4);
+  assert.ok(res.notes.some(n => /2 of the 4 matches are award notices or justifications/.test(n)), "folded award/justification note preserved");
+  const ftsQueries = histSql.filter(s => s.includes("archived_opportunities_fts"));
+  assert.equal(ftsQueries.length, 2, "only 1 count scan + 1 row scan on history shard (no separate noResponseQuery)");
+  assert.ok(ftsQueries.every(s => !s.includes("bm25(")), "sort=newest must not compute bm25() on archived FTS rows");
+
+  histSql.length = 0;
+  const sum = await summarizeOpportunities(act, {group_by: "agency", keywords: "cloud", include_archived: true}, NOW, spyHist as any);
+  assert.equal(sum.total_matches, 4);
+  assert.ok(sum.notes.some(n => /2 of the 4 matches are award notices or justifications/.test(n)), "summarize folded award/justification note preserved");
+  const sumFtsQueries = histSql.filter(s => s.includes("archived_opportunities_fts"));
+  assert.equal(sumFtsQueries.length, 1, "summarize runs a single GROUP BY scan per shard with folded no-response count");
+});
