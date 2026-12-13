@@ -7,10 +7,8 @@
 - **9 free MCP servers** in the Claude and ChatGPT directories (or run locally): SAM.gov, USAspending, GSA CALC+, BLS OEWS, GSA Per Diem, eCFR, Federal Register, Regulations.gov, and Acquisition.gov.
 - **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** live notices alongside 6 years of archived solicitations, closed Sources Sought, sole-source J&As, and daily silent edits.
 - **[Daily SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a day for new and updated opportunities matching your filters.
-- **[Prompt Guide](https://1102tools.com/prompts) ([PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf)):** ready-to-run capture, pricing, teaming, and FAR workflows.
+- **[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf):** ready-to-run capture, pricing, teaming, and FAR workflows.
 - **[Bulk SAM.gov Downloads](https://1102tools.com/sam-downloads):** direct no-login links to official active and archived fiscal-year CSV extracts back to FY1998.
-
-<a href="https://1102tools.com/sam-explorer"><img src="https://sam.1102tools.com/api/explorer/card.svg" alt="Open SAM.gov Explorer: Live and 6-year archived contract notices" width="560"></a>
 
 <a href="https://1102tools.com/usage"><img src="https://1102tools.com/data/usage-card.svg" alt="Live usage: 30-day hosted MCP tool calls across Claude, ChatGPT, Codex, and more" width="560"></a>
 
