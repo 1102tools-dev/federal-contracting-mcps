@@ -499,7 +499,7 @@ test("a digest shows 15, says how many more, and records every notice as sent", 
   assert.equal(w.sent.length, 1);
   const mail = w.sent[0];
   assert.match(mail.subject, /^20\ new\ or\ updated\ SAM\.gov\ notices:\ NAICS\ 541512 \(Dec \d{1,2}\)$/);
-  assert.match(mail.html, /20 new or updated matching notices in the latest SAM\.gov nightly refresh\./);
+  assert.match(mail.html, /20 new or updated matching notices in the latest SAM\.gov refresh\./);
   assert.match(mail.html, /NAICS 541512 \(20\)/);
   assert.equal((mail.html.match(/sam\.gov\/opp\//g) ?? []).length, 15);
   assert.match(mail.html, /Notice 20</); // the newest are the ones shown
