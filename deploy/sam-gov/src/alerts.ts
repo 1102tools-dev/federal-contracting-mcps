@@ -676,21 +676,21 @@ function buildConfirmationEmail(filters: AlertFilters, confirmUrl: string, now: 
 <html><body style="margin:0;padding:24px 16px;background:#fcfdfb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#172f2a;">
   <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #dbe4de;border-radius:10px;padding:24px;">
     <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:15px;font-weight:600;margin-bottom:14px;">1102<span style="color:#007a59;">tools</span> · SAM.gov Explorer</div>
-    <h2 style="margin:0 0 10px;font-size:20px;line-height:1.25;">Confirm your nightly SAM.gov alert</h2>
-    <p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#526961;">Open the link below, then press Confirm alert on the page to start this free nightly email alert. An email is sent only when new or updated matching notices post on SAM.gov (at most one digest per night).</p>
+    <h2 style="margin:0 0 10px;font-size:20px;line-height:1.25;">Confirm your daily SAM.gov alert</h2>
+    <p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#526961;">Open the link below, then press Confirm alert on the page to start this free daily email alert. An email is sent only when new or updated matching notices post on SAM.gov (at most one digest per day).</p>
     <div style="background:#f1f5f1;border:1px solid #dbe4de;border-radius:6px;padding:10px 12px;font-size:13.5px;font-weight:600;margin-bottom:18px;">${esc(summary)}</div>
     <a href="${esc(confirmUrl)}" style="display:inline-block;background:#007a59;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:11px 18px;border-radius:6px;">Confirm alert</a>
     <p style="margin:18px 0 0;font-size:12px;line-height:1.6;color:#526961;">Didn't request this? Ignore this email and nothing will be activated.<br><a href="${esc(explorerUrl)}" style="color:#007a59;">${explorerLabel}</a></p>
   </div>
 </body></html>`;
   const text = [
-    "Confirm your nightly SAM.gov alert (1102tools)",
+    "Confirm your daily SAM.gov alert (1102tools)",
     "",
     `Filters: ${summary}`,
     "",
     `Open this link, then press Confirm alert on the page: ${confirmUrl}`,
     "",
-    "An email is sent only when new or updated matching notices post on SAM.gov (at most one digest per night).",
+    "An email is sent only when new or updated matching notices post on SAM.gov (at most one digest per day).",
     "If you did not request this alert, simply ignore this email.",
   ].join("\n");
   return {subject, html, text};
@@ -873,8 +873,8 @@ export function buildDigestEmail(
   const html = `<!doctype html>
 <html><body style="margin:0;padding:24px 16px;background:#fcfdfb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#172f2a;">
   <div style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #dbe4de;border-radius:10px;padding:24px;">
-    <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:14px;font-weight:600;margin-bottom:12px;">1102<span style="color:#007a59;">tools</span> · SAM.gov Nightly Digest · ${esc(fileDate)}</div>
-    <p style="margin:0 0 18px;font-size:13.5px;color:#526961;">${totalLabel} new or updated matching ${noun} in the latest SAM.gov nightly refresh.</p>
+    <div style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:14px;font-weight:600;margin-bottom:12px;">1102<span style="color:#007a59;">tools</span> · SAM.gov Daily Digest · ${esc(fileDate)}</div>
+    <p style="margin:0 0 18px;font-size:13.5px;color:#526961;">${totalLabel} new or updated matching ${noun} in the latest SAM.gov refresh.</p>
     ${htmlSections}
     <div style="margin-top:20px;padding-top:14px;border-top:1px solid #dbe4de;font-size:12px;color:#526961;">
       Automated alert from <a href="${EXPLORER_URL}" style="color:#007a59;">SAM.gov Explorer</a> (no-reply address).<br>
@@ -885,7 +885,7 @@ export function buildDigestEmail(
 </body></html>`;
 
   const textLines = [
-    `1102tools SAM.gov Nightly Digest (${fileDate}) — ${totalLabel} new or updated ${noun}`,
+    `1102tools SAM.gov Daily Digest (${fileDate}) - ${totalLabel} new or updated ${noun}`,
     "",
   ];
   for (const sec of sections) {
@@ -1503,10 +1503,10 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
       return htmlPage(
         "Alert active",
         "SAM.gov alert is active",
-        `<p>SAM.gov is checked nightly. An email goes to <strong>${esc(sub.email)}</strong> only when new or updated notices match:</p>
+        `<p>SAM.gov is checked daily. An email goes to <strong>${esc(sub.email)}</strong> only when new or updated notices match:</p>
          <div class="pill">${esc(sub.summary)}</div>
          <p>${fresh
-           ? "Multiple alerts on the same email are grouped into one nightly digest."
+           ? "Multiple alerts on the same email are grouped into one daily digest."
            : "This alert was already confirmed. To change or remove it, use the Manage alerts link in any digest email."}</p>
          <div class="actions">
            <a class="btn btn-primary" href="${esc(explorerLinkForFilters(filters))}">View matching notices</a>
@@ -1524,7 +1524,7 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
       return htmlPage(
         "Confirm alert",
         "Confirm this SAM.gov alert",
-        `<p>Press the button to start nightly emails to <strong>${esc(sub.email)}</strong> for:</p>
+        `<p>Press the button to start daily emails to <strong>${esc(sub.email)}</strong> for:</p>
          <div class="pill">${esc(sub.summary)}</div>
          <p>Nothing is active until the button is pressed.</p>
          <div class="actions">
@@ -1588,7 +1588,7 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
     return htmlPage(
       "Manage alerts",
       "Your SAM.gov alerts",
-      `<p>Alerts for <strong>${esc(payload.email)}</strong> (up to ${MAX_ALERTS_PER_EMAIL} alerts, consolidated into one nightly digest):</p>
+      `<p>Alerts for <strong>${esc(payload.email)}</strong> (up to ${MAX_ALERTS_PER_EMAIL} alerts, consolidated into one daily digest):</p>
        ${listHtml}
        <div class="actions">
          <a class="btn btn-primary" href="${EXPLORER_URL}">Add another alert</a>
