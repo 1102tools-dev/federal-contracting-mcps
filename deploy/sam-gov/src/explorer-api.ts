@@ -1112,7 +1112,7 @@ function csvCell(val: unknown): string {
   return s;
 }
 
-function buildCsvFilename(f: FilterInput, now: Date, exportedRows: number, total: number): string {
+function buildExportFilename(f: FilterInput, now: Date, exportedRows: number, total: number, ext: "csv" | "md"): string {
   const parts: string[] = ["sam-explorer"];
   const addSlug = (raw?: string) => {
     if (!raw || parts.length >= 4) return;
@@ -1129,7 +1129,7 @@ function buildCsvFilename(f: FilterInput, now: Date, exportedRows: number, total
     parts.push(`top-${exportedRows}-of-${total}`);
   }
   parts.push(now.toISOString().slice(0, 10));
-  return `${parts.join("-")}.csv`;
+  return `${parts.join("-")}.${ext}`;
 }
 
 interface CsvExportPayload {
@@ -1137,6 +1137,18 @@ interface CsvExportPayload {
   filename: string;
   total: number;
   exportedRows: number;
+}
+
+interface MdExportPayload {
+  markdown: string;
+  filename: string;
+  total: number;
+  exportedRows: number;
+}
+
+function mdLineText(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  return String(val).replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim();
 }
 
 /** Handles GET /api/explorer/export.csv — RFC 4180 UTF-8 (with BOM) CSV export of up to 3,000 matching notices. */
@@ -1182,7 +1194,93 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
 
   return {
     csv: "\uFEFF" + lines.join("\r\n") + "\r\n",
-    filename: buildCsvFilename(f, now, slice.length, total),
+    filename: buildExportFilename(f, now, slice.length, total, "csv"),
+    total,
+    exportedRows: slice.length,
+  };
+}
+
+/** Handles GET /api/explorer/export.md — LLM- and notebook-ready Markdown export of up to 3,000 matching notices. */
+async function handleExportMd(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null): Promise<MdExportPayload> {
+  const f = parseFilters(sp);
+  const sort = resolveExplorerSort(sp, f);
+  const limit = parseIntParam(sp.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
+  const {total, merged} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
+  const slice = merged.slice(0, limit);
+
+  const filterSummary: string[] = [];
+  if (f.keywords) filterSummary.push(`Keywords: \`${mdLineText(f.keywords)}\``);
+  if (f.agency) filterSummary.push(`Agency: ${mdLineText(f.agency)}`);
+  if (f.naics_codes.length) filterSummary.push(`NAICS: ${f.naics_codes.join(", ")}`);
+  if (f.psc_codes.length) filterSummary.push(`PSC: ${f.psc_codes.join(", ")}`);
+  if (f.notice_types.length) filterSummary.push(`Notice Type: ${f.notice_types.join(", ")}`);
+  if (f.set_aside_codes.length) filterSummary.push(`Set-Aside: ${f.set_aside_codes.join(", ")}`);
+  if (f.office_state) filterSummary.push(`Office State: ${f.office_state}`);
+  if (f.place_of_performance_state) filterSummary.push(`Place of Performance: ${f.place_of_performance_state}`);
+  if (f.posted_from || f.posted_to) filterSummary.push(`Posted: ${f.posted_from ?? "..."} to ${f.posted_to ?? "..."}`);
+  if (f.deadline_from || f.deadline_to) filterSummary.push(`Deadline: ${f.deadline_from ?? "..."} to ${f.deadline_to ?? "..."}`);
+  if (f.open_only) filterSummary.push("Open only");
+  if (f.closed_only) filterSummary.push("Closed only");
+
+  const scopeLabel = f.scope === "active" ? "Live only" : f.scope === "archived" ? "Archived only" : "Live and Archived";
+  const blocks: string[] = [
+    "# SAM.gov Explorer Export",
+    "",
+    `- **Generated:** ${now.toISOString()}`,
+    `- **Source:** https://1102tools.com/sam-explorer`,
+    `- **Scope:** ${scopeLabel}`,
+    `- **Sort:** ${sort}`,
+    `- **Matches:** ${slice.length.toLocaleString("en-US")} of ${total.toLocaleString("en-US")}${total > slice.length ? ` (capped at top ${slice.length.toLocaleString("en-US")})` : ""}`,
+  ];
+  if (filterSummary.length) {
+    blocks.push(`- **Filters:** ${filterSummary.join(" | ")}`);
+  }
+  blocks.push("", "---");
+
+  for (let i = 0; i < slice.length; i++) {
+    const r = slice[i];
+    const title = mdLineText(r.title) || "(Untitled Notice)";
+    const status = r._archived
+      ? (r.archived_on ? `Archived (${mdLineText(r.archived_on)})` : "Archived")
+      : "Live";
+    const agencyParts = [r.department, r.sub_tier, r.office].map(mdLineText).filter(Boolean);
+    const naicsInfo = lookupNaics(r.naics_code);
+    const naicsDesc = naicsInfo
+      ? (naicsInfo.retired ? `${naicsInfo.title} (Retired ${naicsInfo.retired})` : naicsInfo.title)
+      : "";
+    const naicsText = r.naics_code ? (naicsDesc ? `${mdLineText(r.naics_code)} (${naicsDesc})` : mdLineText(r.naics_code)) : "";
+    const setAsideText = r.set_aside && r.set_aside_code && mdLineText(r.set_aside) !== mdLineText(r.set_aside_code)
+      ? `${mdLineText(r.set_aside)} (${mdLineText(r.set_aside_code)})`
+      : mdLineText(r.set_aside || r.set_aside_code);
+    const samUrl = r.notice_id ? `https://sam.gov/opp/${mdLineText(r.notice_id)}/view` : "";
+
+    blocks.push("", `## ${i + 1}. ${title}`, "");
+    blocks.push(`- **Status:** ${status}`);
+    if (r.notice_type) blocks.push(`- **Type:** ${mdLineText(r.notice_type)}`);
+    if (r.solicitation_number) blocks.push(`- **Solicitation #:** ${mdLineText(r.solicitation_number)}`);
+    if (r.notice_id) blocks.push(`- **Notice ID:** ${mdLineText(r.notice_id)}`);
+    if (r.posted_date) blocks.push(`- **Posted:** ${mdLineText(r.posted_date)}`);
+    if (r.response_deadline) blocks.push(`- **Response Deadline:** ${mdLineText(r.response_deadline)}`);
+    if (agencyParts.length) blocks.push(`- **Agency:** ${agencyParts.join(" / ")}`);
+    if (r.office_state) blocks.push(`- **Office State:** ${mdLineText(r.office_state)}`);
+    if (r.pop_state) blocks.push(`- **Place of Performance:** ${mdLineText(r.pop_state)}`);
+    if (naicsText) blocks.push(`- **NAICS:** ${naicsText}`);
+    if (r.psc_code) blocks.push(`- **PSC:** ${mdLineText(r.psc_code)}`);
+    if (setAsideText) blocks.push(`- **Set-Aside:** ${setAsideText}`);
+    if (r.award_number || r.award_date || r.award_amount || r.awardee) {
+      const awardParts: string[] = [];
+      if (r.awardee) awardParts.push(`Awardee: ${mdLineText(r.awardee)}`);
+      if (r.award_amount !== null && r.award_amount !== undefined && r.award_amount !== "") awardParts.push(`Amount: ${mdLineText(r.award_amount)}`);
+      if (r.award_number) awardParts.push(`Award #: ${mdLineText(r.award_number)}`);
+      if (r.award_date) awardParts.push(`Date: ${mdLineText(r.award_date)}`);
+      blocks.push(`- **Award:** ${awardParts.join(" | ")}`);
+    }
+    if (samUrl) blocks.push(`- **SAM.gov URL:** ${samUrl}`);
+  }
+
+  return {
+    markdown: blocks.join("\n") + "\n",
+    filename: buildExportFilename(f, now, slice.length, total, "md"),
     total,
     exportedRows: slice.length,
   };
@@ -1519,6 +1617,8 @@ export async function handleExplorerApi(
   const endpoint = url.pathname.replace(/^\/api\/explorer\/?/, "");
   const isCardSvg = endpoint === "card.svg";
   const isExportCsv = endpoint === "export.csv";
+  const isExportMd = endpoint === "export.md";
+  const isExport = isExportCsv || isExportMd;
   if (request.method !== "GET" && !(isCardSvg && request.method === "HEAD")) {
     return jsonResponse({error: "Method not allowed."}, request, 405);
   }
@@ -1558,7 +1658,7 @@ export async function handleExplorerApi(
     });
   }
 
-  if (!["overview", "search", "notice", "changes", "card.svg", "export.csv"].includes(endpoint)) {
+  if (!["overview", "search", "notice", "changes", "card.svg", "export.csv", "export.md"].includes(endpoint)) {
     return jsonResponse({error: "Not found."}, request, 404);
   }
 
@@ -1583,7 +1683,7 @@ export async function handleExplorerApi(
       }
       parseIntParam(url.searchParams.get("limit"), "limit", 25, 1, 50);
       parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
-    } else if (isExportCsv) {
+    } else if (isExport) {
       parseFilters(url.searchParams);
       const rs = url.searchParams.get("sort")?.trim();
       if (rs && !["deadline", "newest", "relevance"].includes(rs.toLowerCase())) {
@@ -1640,12 +1740,12 @@ export async function handleExplorerApi(
           headers: {...svgHeaders, "X-1102tools-Cache": "hit"},
         });
       }
-      if (isExportCsv) {
+      if (isExport) {
         return new Response(text, {
           status: 200,
           headers: {
-            "Content-Type": "text/csv; charset=utf-8",
-            "Content-Disposition": hit.headers.get("Content-Disposition") ?? 'attachment; filename="sam-explorer.csv"',
+            "Content-Type": isExportCsv ? "text/csv; charset=utf-8" : "text/markdown; charset=utf-8",
+            "Content-Disposition": hit.headers.get("Content-Disposition") ?? `attachment; filename="sam-explorer.${isExportCsv ? "csv" : "md"}"`,
             "Cache-Control": "public, max-age=0, must-revalidate",
             "Access-Control-Expose-Headers": csvExposeHeaders,
             "X-1102tools-Total-Matches": hit.headers.get("X-1102tools-Total-Matches") ?? "0",
@@ -1681,6 +1781,9 @@ export async function handleExplorerApi(
     }
     if (isExportCsv) {
       return handleExportCsv(db, historyDbs, url.searchParams, now, memStampKey);
+    }
+    if (isExportMd) {
+      return handleExportMd(db, historyDbs, url.searchParams, now, memStampKey);
     }
     if (endpoint === "notice") {
       const noticeId = url.searchParams.get("notice_id")?.trim();
@@ -1728,24 +1831,34 @@ export async function handleExplorerApi(
   }
 
   const csvPayload = isExportCsv ? (data as CsvExportPayload) : null;
+  const mdPayload = isExportMd ? (data as MdExportPayload) : null;
+  const exportPayload = csvPayload ?? mdPayload;
   const body = isCardSvg
     ? renderExplorerCardSvg(data as Awaited<ReturnType<typeof handleOverview>>)
     : csvPayload
       ? csvPayload.csv
-      : JSON.stringify(data);
-  const csvMetaHeaders: Record<string, string> = csvPayload ? {
-    "Content-Disposition": `attachment; filename="${csvPayload.filename}"`,
-    "X-1102tools-Total-Matches": String(csvPayload.total),
-    "X-1102tools-Exported-Rows": String(csvPayload.exportedRows),
-    "X-1102tools-Export-Capped": csvPayload.total > csvPayload.exportedRows ? "1" : "0",
+      : mdPayload
+        ? mdPayload.markdown
+        : JSON.stringify(data);
+  const exportMetaHeaders: Record<string, string> = exportPayload ? {
+    "Content-Disposition": `attachment; filename="${exportPayload.filename}"`,
+    "X-1102tools-Total-Matches": String(exportPayload.total),
+    "X-1102tools-Exported-Rows": String(exportPayload.exportedRows),
+    "X-1102tools-Export-Capped": exportPayload.total > exportPayload.exportedRows ? "1" : "0",
   } : {};
   const canCache = !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
   if (cache && cacheKey && canCache) {
     await cache.put(cacheKey, new Response(body, {
       headers: {
-        "Content-Type": isCardSvg ? "image/svg+xml; charset=utf-8" : isExportCsv ? "text/csv; charset=utf-8" : "application/json; charset=utf-8",
+        "Content-Type": isCardSvg
+          ? "image/svg+xml; charset=utf-8"
+          : isExportCsv
+            ? "text/csv; charset=utf-8"
+            : isExportMd
+              ? "text/markdown; charset=utf-8"
+              : "application/json; charset=utf-8",
         "Cache-Control": `public, max-age=${cacheTtl}`,
-        ...csvMetaHeaders,
+        ...exportMetaHeaders,
       },
     })).catch(() => {});
   }
@@ -1757,14 +1870,14 @@ export async function handleExplorerApi(
       headers: {...svgHeaders, "X-1102tools-Cache": "miss"},
     });
   }
-  if (csvPayload) {
+  if (exportPayload) {
     return new Response(body, {
       status: 200,
       headers: {
-        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Type": isExportCsv ? "text/csv; charset=utf-8" : "text/markdown; charset=utf-8",
         "Cache-Control": "public, max-age=0, must-revalidate",
         "Access-Control-Expose-Headers": csvExposeHeaders,
-        ...csvMetaHeaders,
+        ...exportMetaHeaders,
         "X-1102tools-Cache": "miss",
         ...explorerCorsHeaders(request),
       },
