@@ -1,14 +1,19 @@
-# Federal contracting MCPs
+# The Free GovCon Toolkit · Federal Contracting MCPs
 
 [![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![Cloudflare Workers](https://img.shields.io/badge/hosted%20on-Cloudflare%20Workers-007a59?logo=cloudflare&logoColor=white&labelColor=172f2a)](https://github.com/1102tools-dev/federal-contracting-mcps/tree/main/deploy)
 
-### Ask Claude or ChatGPT about federal contracts. Get answers from the government's own records.
+### Everything you'd normally pay thousands a year for in a GovCon platform, free and ready right now.
 
-Free MCP servers that plug your AI into SAM.gov, USAspending, GSA CALC+, BLS wage data, GSA Per Diem, the FAR, the Federal Register, Regulations.gov and Acquisition.gov. Find opportunities, size up the incumbent, price labor and travel, and check the rules without leaving the chat.
+Part of the free, open-source GovCon toolkit at **[1102tools.com](https://1102tools.com)** (no login, no paywall, no tracking):
 
-**[Install in Claude or ChatGPT](#local-or-hosted)** · [Watch a demo](https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4)<br>
-[Find a ready-made prompt](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [1102tools.com](https://1102tools.com) · [Live usage](https://1102tools.com/usage)<br>
-[SAM.gov Explorer (interactive dashboard)](https://1102tools.com/sam-explorer) · [Bulk SAM.gov download page](https://1102tools.com/sam-downloads)
+- **9 free MCP servers** in the Claude and ChatGPT directories (or run locally): SAM.gov (live + 6-year archive & edit history), USAspending, GSA CALC+, BLS OEWS, GSA Per Diem, eCFR, Federal Register, Regulations.gov, and Acquisition.gov.
+- **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** browser dashboard covering live notices alongside 6 years of archived solicitations, closed Sources Sought, sole-source J&As, and daily silent edits.
+- **[Nightly SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a night for new and updated opportunities matching your filters.
+- **[60-Prompt Guide](https://1102tools.com/prompts) ([PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf)):** ready-to-run capture, pricing, teaming, and FAR workflows.
+- **[Bulk SAM.gov Downloads](https://1102tools.com/sam-downloads):** direct no-login links to official active and archived fiscal-year CSV extracts back to FY1998.
+
+**[Install in Claude or ChatGPT](#local-or-hosted)** · [Open SAM.gov Explorer](https://1102tools.com/sam-explorer) · [Watch a demo](https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4)<br>
+[60-Prompt PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Nightly Alerts](https://1102tools.com/sam-alerts) · [Bulk SAM.gov CSVs](https://1102tools.com/sam-downloads) · [Live usage](https://1102tools.com/usage)
 
 <a href="https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4"><img src="https://1102tools.com/downloads/1102tools-sam-gov-free-ai.jpg" alt="Watch: You don't have to pay for AI on SAM.gov" width="560"></a>
 
@@ -30,10 +35,10 @@ Add them from the [install table](#local-or-hosted).
 
 | Instead of | You get |
 |---|---|
-| Paying hundreds to thousands of dollars a year for a GovCon platform | $0. No subscription, no credits, no 1102tools account |
-| Clicking through agency websites and spreadsheet exports | One question in the AI you already use |
-| An AI guessing at award amounts, labor rates and FAR text | Answers pulled from the government source, with the record and the date |
-| Waiting on IT to install software | Hosted versions in the Claude and ChatGPT directories. No key |
+| Paying thousands a year for HigherGov, GovWin, or GovTribe | $0. No login, no paywall, no subscription, MIT-licensed |
+| Live-only SAM.gov lookups (all an official connector would cover) | 6 years of archived notices, closed Sources Sought, sole-source J&As, daily edit history, and nightly email alerts |
+| An AI guessing at award amounts, labor rates, and FAR text | Answers pulled straight from official government records, with the source and date |
+| Waiting on IT to install software | Hosted versions in the Claude and ChatGPT directories with no key, or run locally |
 
 - **Built by a federal contracting officer.** It's made by someone who sits on the buying side, so it looks where the buyer looks.
 - **Checked against the source.** Every server is tested against its government source, and thousands of regression tests run before each release. [How it's tested](#testing)
@@ -58,7 +63,7 @@ Add them from the [install table](#local-or-hosted).
 | [Regulations.gov](https://1102tools.com/mcp/regulations-gov) | Reading what contractors said about a rule before you comment. | "What did other contractors say in their comments on this FAR rule?" | [Watch](https://1102tools.com/downloads/1102tools-regulations-gov-demo.mp4) |
 | [Acquisition.gov](https://1102tools.com/mcp/acquisition-gov) | Seeing which FAR Overhaul changes an agency has adopted. | "Has this agency issued a class deviation that affects my proposal?" | [Watch](https://1102tools.com/downloads/1102tools-acquisition-gov-demo.mp4) |
 
-Want a stronger starting point? The [prompt library](https://github.com/1102tools-dev/federal-contracting-prompts) has ready-made requests for capture, pricing, competitor research and FAR questions. Each one names the MCPs it needs.
+Want a stronger starting point? The [prompt library](https://1102tools.com/prompts) (and [free 60-prompt PDF](https://1102tools.com/downloads/1102tools-prompt-guide.pdf)) has ready-made requests for capture, pricing, competitor research, and FAR questions. Each one names the MCPs it needs.
 
 <a id="available-in-claude-and-chatgpt"></a>
 
@@ -134,7 +139,7 @@ If your app says it can't find `uvx`, use its full path instead: run `which uvx`
 
 ## Start with a question
 
-1. Pick a request from the [prompt library](https://github.com/1102tools-dev/federal-contracting-prompts), or start from one of the questions in [What you can ask](#what-you-can-ask).
+1. Pick a request from the [prompt library](https://1102tools.com/prompts), or start from one of the questions in [What you can ask](#what-you-can-ask).
 2. Connect the MCPs it needs, local or hosted, from the [install table](#local-or-hosted).
 3. Fill in the bracketed details, such as `[AGENCY]` or `[COMPANY]`, and send it. Ask for source links and dates.
 
