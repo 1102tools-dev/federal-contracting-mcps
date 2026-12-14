@@ -1695,6 +1695,30 @@ export async function handleExplorerApi(
     });
   }
 
+  if (endpoint === "attachments-status") {
+    if (!attachmentsR2) {
+      return jsonResponse({available: false, error: "Attachments bucket not configured."}, request, 200);
+    }
+    try {
+      const obj = await attachmentsR2.get("_status.json");
+      if (!obj || !obj.body) {
+        return jsonResponse({available: false, error: "No attachment sync heartbeat found."}, request, 200);
+      }
+      const raw = await new Response(obj.body).text();
+      const parsed = JSON.parse(raw);
+      return new Response(request.method === "HEAD" ? null : JSON.stringify({available: true, ...parsed}), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=60, stale-while-revalidate=120",
+          ...explorerCorsHeaders(request),
+        },
+      });
+    } catch {
+      return jsonResponse({available: false, error: "Failed to read attachment sync heartbeat."}, request, 503);
+    }
+  }
+
   if (endpoint.startsWith("attachments/")) {
     const rawNoticeId = decodeURIComponent(endpoint.slice("attachments/".length)).trim();
     if (!NOTICE_ID_RE.test(rawNoticeId)) {
