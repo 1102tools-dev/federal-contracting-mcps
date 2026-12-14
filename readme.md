@@ -71,7 +71,7 @@ Full threat model and vulnerability reporting: **[SECURITY.md](SECURITY.md)** ·
 
 ## Testing
 
-Over **6,000 automated offline tests** across the nine Python packages, Cloudflare Workers, shared edge/pacing layers, and data loaders — plus pinned `tools-contract.json` checks, live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
+Over **6,000 automated offline tests** across the nine Python packages, Cloudflare Workers, shared edge/pacing layers, and data loaders — plus verified tool-schema checks (`tools-contract.json`), live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
 
 Testing records: [SAM.gov](servers/sam-gov-mcp/testing.md) · [USAspending](servers/usaspending-gov-mcp/testing.md) · [GSA CALC+](servers/gsa-calc-mcp/testing.md) · [BLS OEWS](servers/bls-oews-mcp/testing.md) · [GSA Per Diem](servers/gsa-perdiem-mcp/testing.md) · [eCFR](servers/ecfr-mcp/testing.md) · [Federal Register](servers/federal-register-mcp/testing.md) · [Regulations.gov](servers/regulations-gov-mcp/testing.md) · [Acquisition.gov](servers/acquisition-gov-mcp/testing.md)
 
