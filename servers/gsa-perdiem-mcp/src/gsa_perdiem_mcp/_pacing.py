@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import tempfile
@@ -227,8 +228,25 @@ class FederalApiPacer:
     @staticmethod
     def _read_state(path: Path) -> dict[str, float]:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, OSError, ValueError, TypeError):
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "Unreadable pacing state at %s (%s); resetting state.", path, exc
+            )
+            return {}
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            logging.getLogger(__name__).warning(
+                "Corrupt pacing state at %s (%s); resetting state.", path, exc
+            )
+            return {}
+        if not isinstance(data, dict):
+            logging.getLogger(__name__).warning(
+                "Invalid pacing state at %s (expected JSON object); resetting state.", path
+            )
             return {}
         state: dict[str, float] = {}
         for key in ("last_completed", "cooldown_until"):
