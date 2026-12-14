@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.30
+
+Silent-error checkup across all 55 tools and the hosted Worker. `get_idv_children`, `get_transactions`, `get_award_funding`, and `search_subawards` now reject invalid or bare-PIID award IDs with guidance instead of returning empty lists; `search_awards` uppercases `award_ids` and strips padded whitespace keywords; `spending_by_transaction` and `spending_by_subaward_grouped` enforce required filters and valid ranges; `get_recipient_profile` and `get_recipient_children` enforce FY2008–current FY bounds; federal account snapshot/object-class/program-activity lookups add clear notes on empty responses; HTTP 4xx guidance survives MCP SDK 2.3+; and the hosted Worker adds 15-minute Edge L1 TTLs, release-header checks on `/mcp`, and bypasses caching on non-object arguments. Tool names, inputs and descriptions are unchanged.
+
 ## 1.0.29
 
 The IDV tools accept the ids AI apps most often send. `get_idv_amounts`, `get_idv_funding`, `get_idv_funding_rollup` and `get_idv_activity` now take the numeric award id from `lookup_piid` or `search_awards`, and those four plus `get_idv_children` take a bare IDV PIID such as `GS00Q14OADU131` and answer for its IDV, saying so in `award_id_note`. A PIID shared by several IDVs gets a message naming them. Tool names, inputs and descriptions are unchanged.

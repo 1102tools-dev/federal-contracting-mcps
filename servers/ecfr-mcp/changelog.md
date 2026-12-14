@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.16
+
+Silent-error checkup across all 13 tools in both the Python package and hosted Cloudflare Worker. Both now reject empty 200 XML responses, propagate upstream 429/5xx errors in `find_far_definition` fallbacks, validate Title 48 chapter/part conflicts, cited-title mismatches, and inverted date ranges, key `search_cfr(current_only=True)` by `(title, section)`, and summarize omitted table/note/example diffs plus `citations`/`authority`/`source` edits in `compare_versions`. Python raises `ToolError` subclasses for 4xx responses (surviving MCP SDK 2.3+) and fixes HTML-entity XML caching; the hosted Worker aligns 429/5xx error wording with `Retry-After`, isolates Edge L1 cache by MCP protocol era, avoids double-counting rate limits on forwarded D1 calls, forwards explicit newer dates live, expands HTML named entities, and updates `parity.py` and `/privacy`. Tools are unchanged.
+
 ## 1.1.15
 
 `get_cfr_content` and `lookup_far_clause` fix two common slips instead of failing. A date later than eCFR's latest text for the title (today's date, say) returns that latest text, with a note giving the date used. A clause alternate after the number, such as `52.219-14 Alt I`, `Alternate II` or `(Alt. III)`, returns the basic clause, with a note that the alternate is printed inside it (or that this clause's text has no such alternate). Invalid dates are still errors. Tools are unchanged.
