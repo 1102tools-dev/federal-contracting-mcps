@@ -40,6 +40,11 @@ Live tests are paced automatically. See [tests/README.md](tests/README.md) for w
 
 ## History
 
+### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.0.23`)
+
+- Added `tzdata` to `pyproject.toml` and both Dockerfiles, hardened `http.py`, `server.py`, and `deploy/federal-register/src/index.ts`, and synced `_pacing.py` and `_admission.py`.
+- **Verification:** Added `tests/test_audit_fixes_20261214.py` and expanded `deploy/federal-register/test/index.test.ts`. Offline Python **228 passed, 105 skipped, 0 failed**; Worker **7 passed, 0 failed**; `check_hosted_contract.py federal-register` (8/8 unchanged).
+
 ### 2026-12-14 Silent-Error Audit & Fixes (1.0.22)
 
 - Fixed short-acronym agency matching in `get_public_inspection` (exact/boundary match instead of raw substring), added warning `note` on `includes_sub_agencies: false` fallback, and aligned Worker L1 TTL to 600s.

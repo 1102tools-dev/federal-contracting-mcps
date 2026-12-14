@@ -533,3 +533,105 @@ def test_reparse_preserves_unposted_resources_but_aborts_on_transient_cache(tmp_
         assert stats['requests'] == stats['downloads'] == 0
         assert stats['fetch_errors'] == 2 and stats['parsed'] == 8
         assert rows(path, "SELECT key,error,doc FROM sources WHERE snapshot=2 AND key IN ('part:20','part:21') ORDER BY key") == unposted
+
+
+@pytest.mark.asyncio
+async def test_acq1_loader_download_accepts_gzip_content_encoding(monkeypatch, tmp_path):
+    """ACQ-1: Fetcher._download() accepts gzip Content-Encoding returned by server._get_client()."""
+    import gzip
+    import httpx
+
+    payload = b"<html><body><h1>FAR Part 10</h1></body></html>"
+    compressed = gzip.compress(payload)
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
+            content=compressed,
+        )
+    )
+    client = httpx.AsyncClient(transport=transport, follow_redirects=False)
+
+    class NoWait:
+        from contextlib import asynccontextmanager
+        @asynccontextmanager
+        async def request_slot(self):
+            class Slot:
+                def observe_response(self, r): pass
+                def raise_if_rate_limited(self, r, **kw): pass
+            yield Slot()
+
+    monkeypatch.setattr(loader.server, "_client", client)
+    monkeypatch.setattr(loader.server, "_pacer", NoWait())
+    try:
+        recorder = loader.Recorder(tmp_path / "raw")
+        f = loader.Fetcher(raw_cache=recorder)
+        res = await f._download("https://www.acquisition.gov/far-overhaul/far-part-deviation-guide/far-overhaul-part-10", loader.HTML)
+        assert res["body"] == payload
+    finally:
+        await client.aclose()
+
+
+def test_acq2_agency_table_matches_whole_word_and_mixed_case_acronyms():
+    """ACQ-2: agency_table() aligns with server._matching_agency_names() on DoD/DoE and whole words."""
+    parts = [{
+        "part": 10,
+        "agency_deviations": [
+            {"agency": "Department of Defense (DoD)"},
+            {"agency": "DoD"},
+            {"agency": "Department of Energy (DoE)"},
+            {"agency": "Department of State"},
+            {"agency": "United States Treasury"},
+        ],
+    }]
+    table = loader.agency_table(parts)
+    by_name = {name: (norm, acr) for name, norm, acr in table}
+    assert by_name["Department of Defense (DoD)"][1] == "DOD"
+    assert by_name["DoD"][1] == "DOD"
+    assert by_name["Department of Energy (DoE)"][1] == "DOE"
+
+
+def test_acq3_fatal_and_transient_match_unified_server_messages():
+    """ACQ-3: fatal() and transient() recognize current server.py error wording."""
+    assert loader.fatal("The government's Acquisition.gov API is limiting requests right now. This is on the government's side. Try again in about 2 minutes.")
+    assert loader.transient("The government's Acquisition.gov API isn't responding right now (error 503). This is on the government's side; try again in a few minutes.")
+    assert loader.transient("The government's Acquisition.gov API isn't responding right now (timed out). This is on the government's side; try again in a few minutes.")
+
+
+def test_acq4_extract_pdf_pages_once_preserves_text_on_outlined_check_exception(monkeypatch):
+    """ACQ-4: non-TypeError exceptions in _has_outlined_text() do not wipe readable page text."""
+    from pypdf import PdfWriter
+    import io
+
+    # Minimal valid PDF with readable text
+    pdf_bytes = (Path(__file__).resolve().parents[1] / "servers/acquisition-gov-mcp/tests/fixtures").exists()
+    from acquisition_gov_mcp import _pdf as acq_pdf
+    # Build a 1-page PDF using reportlab/minimal raw PDF bytes with "Hello FAR"
+    raw_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+        b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+        b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>endobj\n"
+        b"4 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
+        b"5 0 obj<</Length 44>>stream\nBT /F1 12 Tf 72 720 Td (Hello FAR text) Tj ET\nendstream endobj\n"
+        b"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000056 00000 n \n0000000111 00000 n \n0000000238 00000 n \n0000000306 00000 n \n"
+        b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n399\n%%EOF\n"
+    )
+    monkeypatch.setattr(acq_pdf, "_has_outlined_text", lambda *a, **kw: (_ for _ in ()).throw(KeyError("bad font")))
+    pages, failure = loader._extract_pdf_pages_once(raw_pdf)
+    assert failure is None
+    assert len(pages) == 1
+    assert "Hello FAR text" in pages[0][1]
+    assert any("outlined-text check failed: KeyError" in w for w in pages[0][2])
+
+
+def test_acq5_parse_html_verifies_guidance_resource_identity():
+    """ACQ-5: parse_html(resource='faq') rejects WAF/error pages lacking guidance headings."""
+    waf_html = b"<html><body><main><h1>Access Denied</h1><p>Blocked by WAF.</p></main></body></html>"
+    res = loader.parse_html(waf_html, part=None, resource="faq")
+    assert "error" in res["info"]
+    assert "could not be verified" in res["info"]["error"]
+
+    good_html = b"<html><body><main><h1>FAR Overhaul Frequently Asked Questions</h1><p>Answer text.</p></main></body></html>"
+    ok = loader.parse_html(good_html, part=None, resource="faq")
+    assert ok["info"].get("error") is None

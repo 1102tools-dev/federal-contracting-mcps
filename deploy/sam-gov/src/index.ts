@@ -9,7 +9,7 @@ import type {AttachmentsBucket} from "./attachments.ts";
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.16";
+const SERVER_VERSION = "1.3.17";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -161,6 +161,7 @@ export interface Env {
   // the exact per-IP alert sign-up count.
   RATE_COUNTER?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
   RELEASE_SHA?: string;
+  MONITOR_SECRET?: string;
   // Cloudflare Workers Analytics Engine (90-day retention, non-PII call metrics).
   METRICS?: {writeDataPoint(event?: {blobs?: string[]; doubles?: number[]; indexes?: string[]}): void};
   ANSWER_CACHE?: AnswerCache; // tests only; production uses caches.default
@@ -437,7 +438,7 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     const stamp = (!isWarm && !isAttachments && (request.method === "GET" || request.method === "HEAD"))
       ? await getLoadStamp(useEdgeMemCache, "opportunities", db, new Date(), needsHist ? historyDbs[0] : undefined, needsHist ? historyDbs[1] : undefined)
       : null;
-    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, env.ATTACHMENTS_R2);
+    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, env.ATTACHMENTS_R2, env.MONITOR_SECRET);
   }
   if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
     const headers: Record<string, string> = {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"};
@@ -452,7 +453,15 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (!await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
   if (url.pathname === "/health") {
     if (request.method !== "GET") return new Response(null, {status: 405});
-    return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null});
+    try {
+      const row = (await readSession(env.DB).prepare("SELECT key FROM load_status LIMIT 1").bind().all<{key: string}>()).results[0];
+      if (!row) {
+        return json({status: "unavailable", error: "Database not loaded", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null}, 503);
+      }
+      return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null});
+    } catch {
+      return json({status: "unavailable", error: "Database check failed", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null}, 503);
+    }
   }
   if (request.method !== "POST") return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
   if (Number(request.headers.get("Content-Length") ?? "0") > MAX_BODY_BYTES) return new Response("Request body too large.", {status: 413});

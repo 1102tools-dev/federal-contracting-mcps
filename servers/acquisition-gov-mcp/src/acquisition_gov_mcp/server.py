@@ -211,7 +211,10 @@ def _validate_response_headers(
             raise GovernmentApiError("Acquisition.gov returned a redirect without Location.")
         if redirect_count >= MAX_REDIRECTS:
             raise GovernmentApiError("Acquisition.gov exceeded the redirect limit.")
-        return _validated_url(urljoin(current, location)), ""
+        try:
+            return _validated_url(urljoin(current, location)), ""
+        except ValueError as exc:
+            raise GovernmentApiError(str(exc)) from exc
     if not 200 <= response.status_code < 300:
         # Never echo the response body.
         if response.status_code >= 500:
@@ -390,7 +393,7 @@ async def _curl_once(url: str, *, max_bytes: int) -> tuple[httpx.Response, bytes
     url = _validated_url(url)
     executable = shutil.which("curl")
     if not executable:
-        raise RuntimeError("System curl fallback is unavailable.")
+        raise GovernmentApiError("System curl fallback is unavailable.")
     with tempfile.TemporaryDirectory(prefix="acquisition-gov-mcp-") as temporary:
         headers_path = Path(temporary) / "headers"
         process = await asyncio.create_subprocess_exec(
@@ -408,7 +411,7 @@ async def _curl_once(url: str, *, max_bytes: int) -> tuple[httpx.Response, bytes
             while chunk := await stream.read(65536):
                 size += len(chunk)
                 if size > limit:
-                    raise RuntimeError(f"Acquisition.gov curl response exceeds the {limit}-byte limit.")
+                    raise GovernmentApiError(f"Acquisition.gov curl response exceeds the {limit}-byte limit.")
                 chunks.append(chunk)
             return b"".join(chunks)
         tasks = [asyncio.create_task(bounded_read(process.stdout, max_bytes)),
@@ -424,11 +427,11 @@ async def _curl_once(url: str, *, max_bytes: int) -> tuple[httpx.Response, bytes
                 if process.returncode == _CURL_TIMEOUT:
                     raise _unavailable("timed out")
                 if process.returncode == _CURL_FILESIZE_EXCEEDED:
-                    raise RuntimeError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
+                    raise GovernmentApiError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
                 raise _unavailable("could not connect")
             metadata = dict(line.split(":", 1) for line in errors.decode("utf-8", "replace").splitlines() if ":" in line)
             if not {"STATUS", "TYPE", "REDIRECT"}.issubset(metadata):
-                raise RuntimeError("System curl returned incomplete response metadata.")
+                raise GovernmentApiError("System curl returned incomplete response metadata.")
             status = int(metadata["STATUS"])
             raw_headers = headers_path.read_text(encoding="iso-8859-1")
             blocks = [block for block in re.split(r"\r?\n\r?\n", raw_headers) if block.strip()]
@@ -517,14 +520,19 @@ async def _index() -> tuple[list[dict[str, Any]], str, str, str]:
     return entry
 
 
-async def _read_pdf_safely(body: bytes, *, page_start: int, page_end: int | None):
+async def _read_pdf_safely(body: bytes, *, page_start: int, page_end: int | None, allow_all_pages: bool = False):
     """Keep PDF CPU/memory faults and cancellation outside the main event loop."""
     if len(body) > MAX_PDF_BYTES:
         raise UserInputError("PDF input exceeds the download limit.")
+    args = [
+        sys.executable, "-m", "acquisition_gov_mcp._pdf_worker",
+        str(page_start), "none" if page_end is None else str(page_end),
+    ]
+    if allow_all_pages:
+        args.append("all")
     async with _pdf_slots:
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "acquisition_gov_mcp._pdf_worker",
-            str(page_start), "none" if page_end is None else str(page_end),
+            *args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -825,7 +833,7 @@ async def get_rfo_guidance(
             url, allowed_types=("application/pdf",), max_bytes=MAX_PDF_BYTES
         )
         text, status, warnings, fields, total_pages, _ = await _read_pdf_safely(
-            body, page_start=1, page_end=MAX_PDF_PAGES
+            body, page_start=1, page_end=None, allow_all_pages=True
         )
         if heading:
             lines = text.splitlines()

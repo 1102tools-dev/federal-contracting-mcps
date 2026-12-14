@@ -1,10 +1,69 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL } from "../src/cache-ttl.ts";
 import { publicDocs } from "../src/public-docs.ts";
+import {
+  PROVIDER_RETRY_AFTER_HEADER,
+  RollingBudget,
+  USASPENDING_MAX_REQUESTS,
+  USASPENDING_WINDOW_MS,
+  budgetMessage,
+  budgetRejectedResponse,
+  toolBudgetCost,
+} from "../src/rolling-budget.ts";
+import { withEdgeCache, type EdgeAnswerCache } from "../../shared/edge.ts";
+
+function makeMemorySqlStorage() {
+  const db = new DatabaseSync(":memory:");
+  return {
+    sql: {
+      exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
+        const stmt = db.prepare(query);
+        const trimmed = query.trim().toUpperCase();
+        if (trimmed.startsWith("SELECT")) {
+          const rows = stmt.all(...(bindings as never[])) as T[];
+          return {
+            one: () => rows[0],
+            toArray: () => rows,
+          };
+        }
+        stmt.run(...(bindings as never[]));
+        return {
+          one: () => undefined as T,
+          toArray: () => [] as T[],
+        };
+      },
+    },
+    transactionSync<T>(fn: () => T): T {
+      db.exec("BEGIN");
+      try {
+        const out = fn();
+        db.exec("COMMIT");
+        return out;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    },
+  } as unknown as Pick<DurableObjectStorage, "sql" | "transactionSync">;
+}
+
+function makeMemoryEdgeCache(): EdgeAnswerCache {
+  const store = new Map<string, Response>();
+  return {
+    async match(key: Request) {
+      const hit = store.get(key.url);
+      return hit ? hit.clone() : undefined;
+    },
+    async put(key: Request, response: Response) {
+      store.set(key.url, response.clone());
+    },
+  };
+}
 
 const toolsContractPath = resolve(import.meta.dirname, "..", "tools-contract.json");
 const toolsContract: { tools?: Array<{ name: string }> } = JSON.parse(
@@ -40,9 +99,127 @@ test("publicDocs privacy notice reflects 15-minute edge cache TTL", () => {
   assert.ok(publicDocs["/.well-known/openai-apps-challenge"]);
 });
 
-test("index.ts wires DEFAULT_CACHE_TTL and USASPENDING_CACHE_TTL into withEdgeCache", () => {
+test("index.ts wires DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL, request, and shared budget DO", () => {
   const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
   assert.ok(indexSource.includes("ttl: USASPENDING_CACHE_TTL"));
   assert.ok(indexSource.includes("defaultTtl: DEFAULT_CACHE_TTL"));
   assert.ok(!indexSource.includes("defaultTtl: 7200"));
+  // USA-1: request passed into withEdgeCache
+  assert.match(indexSource, /withEdgeCache\([\s\S]*?\brequest\b[\s\S]*?\)/);
+  // USA-7: shared budget & cooldown coordinated around originFirst and header stripped
+  assert.ok(indexSource.includes("BUDGET_RESERVE_PATH"));
+  assert.ok(indexSource.includes("BUDGET_COOLDOWN_PATH"));
+  assert.ok(indexSource.includes("PROVIDER_RETRY_AFTER_HEADER"));
+});
+
+test("USA-1: withEdgeCache isolates 2026-07-28 vs handshake protocol variants and honors Accept", async () => {
+  const cache = makeMemoryEdgeCache();
+  const payload = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "awards_last_updated", arguments: {} },
+  });
+  const body = new TextEncoder().encode(payload).buffer;
+  let originCalls = 0;
+  const fetchOrigin = async () => {
+    originCalls += 1;
+    return Response.json({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { content: [{ type: "text", text: JSON.stringify({ call: originCalls }) }] },
+    });
+  };
+
+  // Legacy handshake request populates handshake cache bucket
+  const legacyReq = new Request("https://usaspending.1102tools.com/mcp", {
+    method: "POST",
+    headers: { Accept: "application/json", "MCP-Protocol-Version": "2025-11-25" },
+  });
+  const r1 = await withEdgeCache(body, { service: "usaspending", ttl: 300, cache, request: legacyReq }, fetchOrigin);
+  assert.equal(r1.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(originCalls, 1);
+
+  // 2026-07-28 request must NOT get the handshake cache entry
+  const v2026Req = new Request("https://usaspending.1102tools.com/mcp", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "MCP-Protocol-Version": "2026-07-28",
+      "mcp-method": "tools/call",
+      "mcp-name": "awards_last_updated",
+    },
+  });
+  const r2 = await withEdgeCache(body, { service: "usaspending", ttl: 300, cache, request: v2026Req }, fetchOrigin);
+  assert.equal(r2.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(originCalls, 2);
+
+  // Accept: text/event-stream (no application/json) bypasses edge cache
+  const sseReq = new Request("https://usaspending.1102tools.com/mcp", {
+    method: "POST",
+    headers: { Accept: "text/event-stream", "MCP-Protocol-Version": "2025-11-25" },
+  });
+  await withEdgeCache(body, { service: "usaspending", ttl: 300, cache, request: sseReq }, fetchOrigin);
+  assert.equal(originCalls, 3);
+});
+
+test("USA-7: RollingBudget enforces 500/5-min window and provider Retry-After cooldown", () => {
+  const budget = new RollingBudget(makeMemorySqlStorage());
+  const t0 = 1_700_000_000_000;
+
+  assert.equal(toolBudgetCost("awards_last_updated"), 1);
+  assert.equal(toolBudgetCost("get_federal_account_program_activities"), 5);
+
+  // Reserve 499, then 1 -> fills 500
+  const first = budget.reserve(t0, 499);
+  assert.equal(first.allowed, true);
+  assert.equal(first.remaining, 1);
+
+  const second = budget.reserve(t0 + 1000, 1);
+  assert.equal(second.allowed, true);
+  assert.equal(second.remaining, 0);
+
+  // 501st within 5-minute window is rejected with budget reason
+  const third = budget.reserve(t0 + 2000, 1);
+  assert.equal(third.allowed, false);
+  assert.equal(third.reason, "budget");
+  assert.equal(third.remaining, 0);
+  assert.ok(third.retryAfter >= 298 && third.retryAfter <= 300);
+
+  // After 5-minute window expires, slots recover
+  const afterWindow = budget.reserve(t0 + USASPENDING_WINDOW_MS + 1, 1);
+  assert.equal(afterWindow.allowed, true);
+  assert.equal(afterWindow.remaining, USASPENDING_MAX_REQUESTS - 2);
+
+  // Provider cooldown blocks immediately and monotonically extends
+  budget.observeCooldown(30, t0 + USASPENDING_WINDOW_MS + 1000);
+  budget.observeCooldown(10, t0 + USASPENDING_WINDOW_MS + 1000); // shorter must not shrink cooldown
+  const duringCooldown = budget.reserve(t0 + USASPENDING_WINDOW_MS + 15_000, 1);
+  assert.equal(duringCooldown.allowed, false);
+  assert.equal(duringCooldown.reason, "provider");
+  assert.equal(duringCooldown.retryAfter, 16);
+
+  // After cooldown expires, requests resume
+  const afterCooldown = budget.reserve(t0 + USASPENDING_WINDOW_MS + 32_000, 1);
+  assert.equal(afterCooldown.allowed, true);
+});
+
+test("USA-7: budgetRejectedResponse produces valid JSON-RPC error with Retry-After and no-store", async () => {
+  const reqBody = new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "tools/call" })).buffer;
+  const res = budgetRejectedResponse(reqBody, {
+    allowed: false,
+    remaining: 0,
+    retryAfter: 45,
+    reason: "provider",
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("Retry-After"), "45");
+  assert.equal(res.headers.get("X-1102tools-Budget-Remaining"), "0");
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
+  assert.equal(res.headers.get(PROVIDER_RETRY_AFTER_HEADER), null);
+  const body = await res.json() as { id: number; result: { isError: boolean; content: Array<{ text: string }> } };
+  assert.equal(body.id, 42);
+  assert.equal(body.result.isError, true);
+  assert.ok(body.result.content[0].text.includes("USAspending API is limiting"));
+  assert.ok(budgetMessage({ reason: "budget", retryAfter: 120 }).includes("5-minute budget of 500"));
 });

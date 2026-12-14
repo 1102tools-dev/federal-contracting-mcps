@@ -152,3 +152,11 @@ test("explicit US two-letter state filters seek the existing index and preserve 
  assert.equal((await searchExclusions(db, {state_province: "ontario", country: "CAN"})).totalRecords, 1);
  sqlite.close();
 });
+
+test("SAM-6: search_exclusions caps page at 1000", async () => {
+ const {db, sqlite} = database();
+ await assert.rejects(() => searchExclusions(db, {page: 1001}), (err: unknown) => err instanceof ToolError && /0 to 1000/.test(err.message));
+ const ok = await searchExclusions(db, {page: 1000});
+ assert.equal(ok.page, 1000);
+ sqlite.close();
+});

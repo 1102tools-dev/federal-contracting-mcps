@@ -70,7 +70,7 @@ function validateHeading(section: string | null): string | null {
 // A section cited the way people write it, over squashed casefolded text:
 // "FAR 15.305", "48 CFR 52.212-4(c)", "§ 15.305(a)(2)". Group 1 is the bare
 // section number; trailing paragraph cites are dropped.
-const SECTION_CITE = /^(?:(?:far|part|section|48 ?c\.?f\.?r\.?) ?|§+ ?)*([0-9]{1,2}\.[0-9]{3,4}(?:-[0-9]+)?)(?: ?\([a-z0-9]{1,4}\))*\.?$/;
+const SECTION_CITE = /^(?:(?:far|part|section|48 ?c\.?f\.?r\.?) ?|§ ?)*([0-9]{1,2}\.[0-9]{3,4}(?:-[0-9]+)?)(?: ?\([a-z0-9]{1,4}\))*\.?$/;
 
 /** _section_number: the bare section number when the query is only a section citation. */
 function sectionNumber(section: string | null): string | null {

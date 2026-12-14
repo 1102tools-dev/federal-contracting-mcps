@@ -17,7 +17,9 @@ export async function readBounded(request: Request): Promise<ArrayBuffer | null>
     if (done) break;
     size += value.byteLength;
     if (size > MAX_BODY_BYTES) {
-      await reader.cancel();
+      // Do not await cancel(): on a tee'd request.clone(), cancel() waits for
+      // the other branch to cancel too, which would deadlock.
+      void reader.cancel().catch(() => {});
       return null;
     }
     chunks.push(value);
@@ -193,6 +195,7 @@ export interface OriginEnv {
   ORIGIN_URL?: string;
   ORIGIN_SECRET?: string;
   RELEASE_SHA?: string;
+  MONITOR_SECRET?: string;
 }
 
 export const ORIGIN_BREAKER_MS = 30_000;
@@ -205,7 +208,43 @@ const CLIENT_HEADERS = [
   "x-real-ip", "forwarded", "cf-ipcountry", "cf-ipcity", "cf-ipcontinent", "cf-iplatitude",
   "cf-iplongitude", "cf-postal-code", "cf-region", "cf-region-code", "cf-metro-code", "cf-timezone",
   "cf-ray", "cf-visitor", "cf-worker", "cdn-loop", "user-agent", "referer", "host",
+  "x-1102tools-monitor", "x-1102tools-monitor-secret", "x-origin-auth",
 ];
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const ab = new TextEncoder().encode(a);
+  const bb = new TextEncoder().encode(b);
+  if (ab.byteLength !== bb.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.byteLength; i++) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
+
+/** True only when the request carries X-1102tools-Monitor: 1 and a valid X-1102tools-Monitor-Secret matching env.MONITOR_SECRET. */
+export function isAuthenticatedMonitor(
+  headers: Headers,
+  env?: {MONITOR_SECRET?: string},
+): boolean {
+  const secret = env?.MONITOR_SECRET;
+  if (!secret) return false;
+  if (headers.get("X-1102tools-Monitor") !== "1") return false;
+  const presented = headers.get("X-1102tools-Monitor-Secret");
+  return presented !== null && timingSafeEqual(presented, secret);
+}
+
+/** Strips untrusted X-1102tools-Monitor, X-1102tools-Monitor-Secret, and X-Origin-Auth headers in-place,
+ * re-injecting X-1102tools-Monitor: 1 only when authenticated via env.MONITOR_SECRET. */
+export function sanitizeForwardHeaders(
+  headers: Headers,
+  env?: {MONITOR_SECRET?: string},
+): Headers {
+  const trustedMonitor = isAuthenticatedMonitor(headers, env);
+  headers.delete("X-1102tools-Monitor");
+  headers.delete("X-1102tools-Monitor-Secret");
+  headers.delete("X-Origin-Auth");
+  if (trustedMonitor) headers.set("X-1102tools-Monitor", "1");
+  return headers;
+}
 
 const originBrokenUntil = new Map<string, number>();
 
@@ -245,6 +284,10 @@ export async function originFirst(
   extra: Record<string, string> = {},
   options?: {now?: () => number; breakerMs?: number; deadlineMs?: number},
 ): Promise<Response> {
+  // Strip untrusted client-supplied monitor and origin-auth headers centrally
+  // so neither the Origin nor the container fallback sees spoofed values.
+  const trustedMonitor = isAuthenticatedMonitor(init.headers, env);
+  sanitizeForwardHeaders(init.headers, env);
   const base = env.ORIGIN_URL?.replace(/\/+$/, "");
   let reason = "not_configured";
   if (base && env.ORIGIN_SECRET) {
@@ -256,6 +299,7 @@ export async function originFirst(
     } else {
       const headers = new Headers(init.headers);
       for (const name of CLIENT_HEADERS) headers.delete(name);
+      if (trustedMonitor) headers.set("X-1102tools-Monitor", "1");
       for (const [name, value] of Object.entries(extra)) if (value) headers.set(name, value);
       headers.set("X-Origin-Auth", env.ORIGIN_SECRET);
       try {
@@ -285,7 +329,7 @@ export async function originFirst(
           }
         } else {
           const originRelease = response.headers.get("X-1102tools-Release");
-          if (env.RELEASE_SHA && originRelease && originRelease !== env.RELEASE_SHA) {
+          if (env.RELEASE_SHA && originRelease !== env.RELEASE_SHA) {
             reason = "release_mismatch";
             await response.body?.cancel();
           } else {
@@ -388,7 +432,66 @@ export function programName(userAgent: string | null): string {
 
 export type CallResult = {result: "ok" | "empty" | "not_found" | "bad_input" | "tool_error" | "upstream_error" | "unknown"; upstream: number | null};
 
-const MAX_RESULT_BYTES = 4 * 1024 * 1024;
+export const MAX_RESULT_BYTES = 4 * 1024 * 1024;
+
+/** Reads a response body up to `maxBytes` without OOMing on chunked responses.
+ * Returns `{text, response}` where `text` is null if the body exceeds `maxBytes`
+ * (while `response` still streams the full, uncorrupted body to the caller). */
+async function readResponseBounded(
+  response: Response,
+  headers: Headers = response.headers,
+  maxBytes = MAX_RESULT_BYTES,
+): Promise<{text: string | null; response: Response}> {
+  if (!response.body) {
+    return {text: null, response: new Response(null, {status: response.status, statusText: response.statusText, headers})};
+  }
+  const contentLength = Number(response.headers.get("Content-Length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return {text: null, response: new Response(response.body, {status: response.status, statusText: response.statusText, headers})};
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.byteLength;
+    if (size > maxBytes) {
+      const remaining = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+        },
+        async pull(controller) {
+          try {
+            const next = await reader.read();
+            if (next.done) {
+              controller.close();
+            } else {
+              controller.enqueue(next.value);
+            }
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+        cancel(reason) {
+          return reader.cancel(reason);
+        },
+      });
+      return {text: null, response: new Response(remaining, {status: response.status, statusText: response.statusText, headers})};
+    }
+  }
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const text = new TextDecoder().decode(out);
+  const outHeaders = new Headers(headers);
+  outHeaders.delete("Content-Length");
+  return {text, response: new Response(out, {status: response.status, statusText: response.statusText, headers: outHeaders})};
+}
 // Zero in any of these, at the top or one level down, means the search found nothing.
 const COUNT_KEYS = ["total_matches", "totalElements", "total_count", "totalResults", "total_records", "numberOfElements", "count", "total", "returned", "result_count", "matches", "total_rates", "total_matching_records"];
 const LIST_KEYS = ["results", "data", "items", "records", "hits", "matches", "documents", "suggestions"];
@@ -531,10 +634,25 @@ function stableJson(value: unknown): unknown {
   return value;
 }
 
+function decodeMcpHeader(value: string | null): string | null {
+  if (value === null) return null;
+  const match = /^=\?base64\?(.*)\?=$/s.exec(value);
+  if (!match) return value;
+  const payload = match[1];
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload) || payload.length % 4) return null;
+  try {
+    const bytes = Uint8Array.from(atob(payload), ch => ch.charCodeAt(0));
+    if (btoa(String.fromCharCode(...bytes)) !== payload) return null;
+    return new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 /** Edge L1 answer cache for Origin-backed MCP Workers (Cloudflare caches.default).
  * Caches successful JSON-RPC tools/call results under a SHA-256 fingerprint of
- * (service, release, tool, canonical args), never storing queries or user IDs.
- * Cache misses pass through to the Origin (L2) and populate the edge on success. */
+ * (service, release, protocolVariant[:variant], tool, canonical args), never storing
+ * queries or user IDs. Cache misses pass through to the Origin (L2) and populate the edge on success. */
 export async function withEdgeCache(
   body: ArrayBuffer | null,
   options: EdgeCacheOptions,
@@ -547,6 +665,8 @@ export async function withEdgeCache(
   } catch {
     return fetchOrigin();
   }
+  const protocolVersion = options.request?.headers.get("MCP-Protocol-Version") ?? null;
+  const protocolVariant = protocolVersion === LISTEN_VERSION ? LISTEN_VERSION : "handshake";
   if (options.request) {
     const accept = options.request.headers.get("Accept");
     if (accept && !/\bapplication\/json\b|\*\/\*/i.test(accept)) {
@@ -567,6 +687,16 @@ export async function withEdgeCache(
   const params = message.params;
   if (!isObject(params) || typeof params.name !== "string") return fetchOrigin();
   const name = params.name;
+  // For MCP 2026-07-28, bypass edge cache if mcp-method / mcp-name headers are missing
+  // or mismatched so the origin can return the spec-required -32020 HEADER_MISMATCH error.
+  if (protocolVariant === LISTEN_VERSION && options.request) {
+    if (
+      options.request.headers.get("mcp-method") !== "tools/call"
+      || decodeMcpHeader(options.request.headers.get("mcp-name")) !== name
+    ) {
+      return fetchOrigin();
+    }
+  }
   const seconds = typeof options.ttl === "number"
     ? options.ttl
     : (Object.hasOwn(options.ttl, name) ? options.ttl[name] : (options.defaultTtl ?? 0));
@@ -579,9 +709,8 @@ export async function withEdgeCache(
     return fetchOrigin();
   }
   const args = isObject(params.arguments) ? params.arguments : {};
-  const keyParts = options.variant
-    ? [options.service, options.release ?? "", options.variant, name, stableJson(args)]
-    : [options.service, options.release ?? "", name, stableJson(args)];
+  const combinedVariant = options.variant ? `${protocolVariant}:${options.variant}` : protocolVariant;
+  const keyParts = [options.service, options.release ?? "", combinedVariant, name, stableJson(args)];
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(JSON.stringify(keyParts)),
@@ -609,11 +738,14 @@ export async function withEdgeCache(
   if (response.headers.has(TURNED_AWAY_HEADER) || response.status === 429) return response;
   const headers = new Headers(response.headers);
   headers.set("X-1102tools-Cache", "miss");
-  const size = Number(response.headers.get("Content-Length") ?? "0");
-  if (!response.body || response.status !== 200 || size > MAX_RESULT_BYTES) {
+  if (!response.body || response.status !== 200) {
     return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
   }
-  const text = await response.text();
+  const bounded = await readResponseBounded(response, headers);
+  if (bounded.text === null) {
+    return bounded.response;
+  }
+  const text = bounded.text;
   const parsed = rpcAnswer(text);
   const skipEdgeStore = response.headers.get("X-1102tools-No-Edge-Cache") === "1"
     || /program_activity_list_complete\\?":\s*false/.test(text)
@@ -633,8 +765,7 @@ export async function withEdgeCache(
       await put;
     }
   }
-  headers.delete("Content-Length");
-  return new Response(text, {status: response.status, statusText: response.statusText, headers});
+  return bounded.response;
 }
 
 /** Logs a tools/call with its result and hands back an answer with the same body. */
@@ -651,11 +782,12 @@ export async function logToolCall(
   const client = clientApp(userAgent);
   let outcome: CallResult = {result: "unknown", upstream: null};
   let answer = response;
-  const size = Number(response.headers.get("Content-Length") ?? "0");
-  if (response.body && response.status === 200 && size <= MAX_RESULT_BYTES) {
-    const text = await response.text();
-    outcome = callResult(text);
-    answer = new Response(text, response);
+  if (response.body && response.status === 200) {
+    const bounded = await readResponseBounded(response);
+    answer = bounded.response;
+    if (bounded.text !== null) {
+      outcome = callResult(bounded.text);
+    }
   } else if (response.status >= 400) {
     outcome = {result: "tool_error", upstream: null};
   }
@@ -882,21 +1014,18 @@ async function sha256(text: string): Promise<string> {
 /** For a tools/call, its ChatGPT user ID (null when it has none); null for anything else. */
 async function toolCall(request: Request): Promise<{subject: string | null} | null> {
   if (request.method !== "POST") return null;
+  if (request.bodyUsed) return null;
   // An oversized body is turned away later; reading a clone of it here would
   // stall the handler's cancel of the original.
   if (Number(request.headers.get("Content-Length") ?? "0") > MAX_BODY_BYTES) return null;
-  const body = await readBounded(request.clone() as Request).catch(() => null);
-  if (!body?.byteLength) return null;
-  let message: unknown;
+  let clone: Request;
   try {
-    message = JSON.parse(new TextDecoder().decode(body));
+    clone = request.clone() as Request;
   } catch {
     return null;
   }
-  if (!isObject(message) || message.method !== "tools/call" || !isObject(message.params)) return null;
-  const meta = message.params._meta;
-  const subject = isObject(meta) ? meta["openai/subject"] : undefined;
-  return {subject: typeof subject === "string" && subject && subject.length <= MAX_SUBJECT_LENGTH ? subject : null};
+  const body = await readBounded(clone).catch(() => null);
+  return toolCallIn(body);
 }
 
 /** A SHA-256 of the tools/call's ChatGPT user ID, or null when there is none. */
@@ -947,18 +1076,20 @@ async function exactHit(counter: CounterNamespace, key: string, limit: number): 
 }
 
 /** Per-colo rate limit (free REQUEST_LIMITER / AI_LIMITER, plus per-ChatGPT-user).
- * Run this before checking L1 caches so cache hits never pay a RATE_COUNTER DO round-trip. */
+ * Run this before checking L1 caches so cache hits never pay a RATE_COUNTER DO round-trip.
+ * Pass `body` when the caller has already read `request.body` (e.g. via `readBounded`). */
 export async function withinLocalLimit(
   request: Request,
   env: {REQUEST_LIMITER: Limiter; AI_LIMITER?: Limiter},
   waitUntil?: (p: Promise<unknown>) => void,
+  body?: ArrayBuffer | null,
 ): Promise<boolean> {
   const key = request.headers.get("CF-Connecting-IP") || "unknown";
   const platform = Boolean(env.AI_LIMITER) && await isAiPlatformLive(key, waitUntil);
   const limiter = platform ? env.AI_LIMITER! : env.REQUEST_LIMITER;
   if (!(await limiter.limit({key})).success) return false;
   if (!platform) return true;
-  const call = await toolCall(request);
+  const call = body !== undefined ? toolCallIn(body) : await toolCall(request);
   const user = call?.subject ? await sha256(call.subject) : null;
   if (user !== null && !(await env.REQUEST_LIMITER.limit({key: `chatgpt-user:${user}`})).success) {
     USER_LIMITED.add(request);
@@ -1109,8 +1240,20 @@ export async function rateLimited(
   let text: string | null = null;
   if (body !== undefined) {
     text = body ? new TextDecoder().decode(body) : null;
-  } else if (!request.bodyUsed && Number(request.headers.get("Content-Length") || "0") <= 65536) {
-    text = await request.clone().text().catch(() => null);
+  } else if (!request.bodyUsed) {
+    const contentLength = Number(request.headers.get("Content-Length") ?? "0");
+    if (!Number.isFinite(contentLength) || contentLength <= MAX_BODY_BYTES) {
+      let clone: Request | null = null;
+      try {
+        clone = request.clone() as Request;
+      } catch {
+        clone = null;
+      }
+      if (clone) {
+        const raw = await readBounded(clone).catch(() => null);
+        text = raw ? new TextDecoder().decode(raw) : null;
+      }
+    }
   }
   return explain(rpcOf(text), message, 429, {[TURNED_AWAY_HEADER]: "1"});
 }

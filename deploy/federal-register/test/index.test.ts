@@ -157,3 +157,81 @@ test("withEdgeCache isolates keys by Eastern date variant and skips includes_sub
   );
   assert.equal(piCalls, 2);
 });
+
+test("FR-2 & FR-4: index.ts orders 405 -> readBounded -> listenAtEdge -> withinLocalLimit(body), strips spoofable headers, and logs unavailable errors", () => {
+  const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
+  const pos405 = indexSource.indexOf("status: 405");
+  const posRead = indexSource.indexOf("readBounded(request)");
+  const posListen = indexSource.indexOf("listenAtEdge(");
+  const posLimit = indexSource.indexOf("withinLocalLimit(request, env, waitUntil, body)");
+  assert.ok(pos405 > 0 && posRead > pos405 && posListen > posRead && posLimit > posListen);
+  assert.ok(indexSource.includes('rateLimited(request, "Federal Register", 20, waitUntil, body)'));
+  assert.ok(indexSource.includes("sanitizeForwardHeaders(headers"));
+  const catchIdx = indexSource.indexOf("} catch (error) {");
+  assert.ok(catchIdx > 0);
+  const catchBlock = indexSource.slice(catchIdx);
+  assert.ok(catchBlock.includes("logToolCall("));
+  assert.ok(catchBlock.includes("explainUnavailable("));
+});
+
+test("FR-6: withEdgeCache isolates 2026-07-28 vs handshake protocol versions alongside easternDateVariant", async () => {
+  const store = new Map<string, Response>();
+  const cache: EdgeAnswerCache = {
+    async match(key) {
+      const hit = store.get(key.url);
+      return hit ? hit.clone() : undefined;
+    },
+    async put(key, response) {
+      store.set(key.url, response.clone());
+    },
+  };
+  const body = new TextEncoder().encode(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "search_documents", arguments: { term: "far" } },
+    }),
+  ).buffer;
+
+  let calls = 0;
+  const origin = () => {
+    calls += 1;
+    return Promise.resolve(
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: `{"call":${calls}}` }] } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+  };
+
+  const legacyReq = new Request("https://federal-register.1102tools.com/mcp", {
+    method: "POST",
+    headers: { Accept: "application/json", "MCP-Protocol-Version": "2025-11-25" },
+  });
+  const v2026Req = new Request("https://federal-register.1102tools.com/mcp", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "MCP-Protocol-Version": "2026-07-28",
+      "mcp-method": "tools/call",
+      "mcp-name": "search_documents",
+    },
+  });
+  const v2026BadReq = new Request("https://federal-register.1102tools.com/mcp", {
+    method: "POST",
+    headers: { Accept: "application/json", "MCP-Protocol-Version": "2026-07-28" },
+  });
+
+  const rLegacy1 = await withEdgeCache(body, { service: "federal-register", ttl: FEDERAL_REGISTER_CACHE_TTL, defaultTtl: DEFAULT_CACHE_TTL, variant: "2026-12-14", request: legacyReq, cache }, origin);
+  assert.equal(rLegacy1.headers.get("X-1102tools-Cache"), "miss");
+
+  // 2026-07-28 must NOT hit legacy cache entry.
+  const r2026 = await withEdgeCache(body, { service: "federal-register", ttl: FEDERAL_REGISTER_CACHE_TTL, defaultTtl: DEFAULT_CACHE_TTL, variant: "2026-12-14", request: v2026Req, cache }, origin);
+  assert.equal(r2026.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(calls, 2);
+
+  // 2026-07-28 without mcp-method/mcp-name must bypass cache.
+  await withEdgeCache(body, { service: "federal-register", ttl: FEDERAL_REGISTER_CACHE_TTL, defaultTtl: DEFAULT_CACHE_TTL, variant: "2026-12-14", request: v2026BadReq, cache }, origin);
+  assert.equal(calls, 3);
+});

@@ -181,7 +181,7 @@ test("questions the copy can't answer exactly are forwarded", async () => {
   await forwards("get_cfr_content", {section: "15.305", date: "2026-10-01"});
   await forwards("get_cfr_content", {section: "15.305", raw_xml: true});
   await forwards("get_cfr_content", {section: "15.399"});
-  await forwards("get_cfr_content", {chapter: "1"});
+  assert.match(await errorText("get_cfr_content", {chapter: "1"}), /cannot return an entire chapter/);
   await forwards("get_cfr_content", {part: "15", section: "15.305", subpart: "15.4"});
   await forwards("get_latest_date", {title_number: 13});
   await forwards("get_cfr_structure", {appendix: "appendix a to chapter 2", chapter: "2"});
@@ -570,4 +570,46 @@ test("/privacy reflects pure Cloudflare Worker + D1 architecture in 1102tools vo
   assert.ok(!/\b(we|our|us)\b/i.test(text));
   assert.ok(!/plain\s+english/i.test(text));
   assert.match(text, /Cloudflare Workers/i);
+});
+
+test("ECFR-3, ECFR-5, ECFR-8: writing- version skips edge cache, punctuation term rejected, and /health checks D1 meta.version", async () => {
+  // ECFR-5: punctuation-only term rejected in D1 handler
+  assert.match(await errorText("find_far_definition", {term: "---"}), /no words left/);
+
+  // ECFR-8: /health returns 503 when meta.version is missing or D1 throws
+  const {worker} = recordingWorker();
+  const missingDb = {
+    prepare: () => ({all: async () => ({results: []})}),
+    batch: async () => [],
+  };
+  const missingHealth = await worker.fetch(new Request("https://ecfr.1102tools.com/health"), env(true, missingDb));
+  assert.equal(missingHealth.status, 503);
+  const brokenDb = {
+    prepare: () => ({all: async () => { throw new Error("D1_ERROR"); }}),
+    batch: async () => { throw new Error("D1_ERROR"); },
+  };
+  const brokenHealth = await worker.fetch(new Request("https://ecfr.1102tools.com/health"), env(true, brokenDb));
+  assert.equal(brokenHealth.status, 503);
+
+  // ECFR-3: writing- sentinel in meta.version bypasses answer cache put/match
+  const writingSqlite = new DatabaseSync(":memory:");
+  writingSqlite.exec(read("../schema.sql"));
+  writingSqlite.prepare("INSERT INTO titles VALUES (?, ?, ?)").run(48, JSON.stringify({number: 48, name: "FAR", up_to_date_as_of: "2026-10-29", reserved: false}), "h1");
+  writingSqlite.prepare("INSERT INTO meta VALUES ('version', 'writing-2026-12-14T00:00:00Z-abc12345')").run();
+  const writingDb = d1(writingSqlite);
+  const stored = new Map<string, Response>();
+  const fakeCache = {
+    match: async (k: Request) => stored.get(k.url),
+    put: async (k: Request, r: Response) => { stored.set(k.url, r); },
+  };
+  const prevCaches = (globalThis as any).caches;
+  (globalThis as any).caches = {default: fakeCache};
+  try {
+    const res = await worker.fetch(post(toolCall("get_latest_date", {title_number: 48})), env(true, writingDb));
+    assert.equal(res.status, 200);
+    assert.equal(stored.size, 0, "responses during writing- version must not be cached");
+  } finally {
+    (globalThis as any).caches = prevCaches;
+    writingSqlite.close();
+  }
 });

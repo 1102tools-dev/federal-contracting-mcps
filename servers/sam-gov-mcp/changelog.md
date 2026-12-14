@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.20
+
+Round 2 P0-P2 audit maintenance release (hosted Worker `1.3.17`). Syncs the shared pacing helper (`_pacing.py`) atomic lock/corrupt-state fix, hardens hosted SAM.gov Worker tools, alerts, exclusions, Explorer API multi-NAICS parsing, and D1 loader checks, and aligns `deploy/sam-gov/tools-contract.json`.
+
 ## 1.0.19
 
 Silent-error audit and parity release (Round 11):

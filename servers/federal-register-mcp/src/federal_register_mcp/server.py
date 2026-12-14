@@ -16,9 +16,15 @@ import json
 import re
 import time
 import urllib.parse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
+
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+
+    _EASTERN_TZ: Any = _ZoneInfo("America/New_York")
+except Exception:  # no tz database in the image: fall back to the US rules below
+    _EASTERN_TZ = None
 
 import httpx
 from mcp.server import MCPServer
@@ -63,11 +69,34 @@ class UpstreamValidationError(RuntimeError, ToolError):
 
 
 _SERVICE = "Federal Register"
-_EASTERN_TZ = ZoneInfo("America/New_York")
+
+
+def _nth_sunday_utc(year: int, month: int, n: int, hour_utc: int) -> datetime:
+    """The nth Sunday of a month (n=-1: the last one) at hour_utc, in UTC."""
+    if n > 0:
+        first = datetime(year, month, 1, hour_utc, tzinfo=timezone.utc)
+        return first + timedelta(days=(6 - first.weekday()) % 7 + 7 * (n - 1))
+    nxt = datetime(year + (month == 12), month % 12 + 1, 1, hour_utc, tzinfo=timezone.utc)
+    last = nxt - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - 6) % 7)
+
+
+def _eastern_fallback(moment: datetime) -> datetime:
+    """US Eastern wall time without a tz database (2:00 AM local switch rules)."""
+    year = moment.year
+    if year >= 2007:
+        start, end = _nth_sunday_utc(year, 3, 2, 7), _nth_sunday_utc(year, 11, 1, 6)
+    else:
+        start, end = _nth_sunday_utc(year, 4, 1, 7), _nth_sunday_utc(year, 10, -1, 6)
+    if start <= moment < end:
+        return moment - timedelta(hours=4)
+    return moment - timedelta(hours=5)
 
 
 def _eastern_today() -> str:
-    return datetime.now(_EASTERN_TZ).date().isoformat()
+    if _EASTERN_TZ is not None:
+        return datetime.now(_EASTERN_TZ).date().isoformat()
+    return _eastern_fallback(datetime.now(timezone.utc)).date().isoformat()
 
 
 def _unavailable(reason: str) -> GovernmentApiError:
@@ -392,13 +421,27 @@ async def _fetch(url: str) -> bytes:
     return r.content
 
 
+def _uses_data_version(url: str) -> bool:
+    """True for search/facet URLs whose cache entries retire on a new daily issue."""
+    path = urllib.parse.urlsplit(url).path
+    if path == f"{_API_PATH}/public-inspection-documents/current.json":
+        return False
+    if path == f"{_API_PATH}/agencies.json":
+        return False
+    if path.startswith(f"{_API_PATH}/documents/") and not path.startswith(f"{_API_PATH}/documents/facets/"):
+        return False
+    return True
+
+
 async def _data_version() -> str | None:
     """The newest publication date, read at most every 15 minutes (hosted only).
 
-    Hosted answers are filed under it, so each new daily issue retires the
-    searches kept from the day before. It is read straight from the Federal
-    Register, outside the cache, so it never counts as a hit or miss. If it
-    can't be read, answers use the shorter times and it is read again after a minute.
+    Hosted search and facet answers are filed under it, so each new daily issue
+    retires the searches kept from the day before. It is read straight from the
+    Federal Register, outside the cache, so it never counts as a hit or miss.
+    If another coroutine is already refreshing it and we have a previous date,
+    return the previous date instead of stalling behind the lock. If it can't
+    be read, answers use the shorter times and it is read again after a minute.
     """
     global _version, _version_lock
     if not _cache.enabled:
@@ -408,6 +451,8 @@ async def _data_version() -> str | None:
         return value
     if _version_lock is None:
         _version_lock = asyncio.Lock()
+    if _version_lock.locked() and value is not None:
+        return value
     async with _version_lock:
         value, read_at = _version
         if time.monotonic() - read_at < 15 * MINUTE:
@@ -427,7 +472,7 @@ async def _data_version() -> str | None:
 
 
 async def _get(url: str) -> Any:
-    version = await _data_version()
+    version = await _data_version() if _uses_data_version(url) else None
     key = cache_key("GET", url)
     if version:
         key = f"{version}|{key}"
@@ -447,6 +492,10 @@ async def _get(url: str) -> Any:
         raise _unavailable("timed out") from e
     except httpx.RequestError as e:
         raise _unavailable("could not connect") from e
+    except ToolError:
+        raise
+    except RuntimeError as e:
+        raise ToolError(str(e)) from e
 
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f]")

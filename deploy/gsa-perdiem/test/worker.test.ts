@@ -316,6 +316,7 @@ test("a wait beyond the deadline gets the readable busy answer", async () => {
 
 test("provider cooldown beyond maxWait surfaces limitedMessage and does not burn hourly quota", async () => {
   const db = d1(new DatabaseSync(DB_FILE));
+  setup({db});
   let now = 1_000_000_000_000;
   const pacer = createPacer();
   pacer.cooldownUntil = now / 1000 + MAX_SLOT_WAIT + 30;
@@ -340,11 +341,10 @@ test("a request still running at the deadline gets the busy answer", async () =>
   assert.equal(REQUEST_DEADLINE_MS, 55_000);
 });
 
-test("the hourly budget is enforced in isolate memory without D1 writes", async () => {
+test("the hourly budget is enforced across isolates via D1", async () => {
   const db = d1(new DatabaseSync(DB_FILE));
   setup({db});
-  const pacer = createPacer();
-  const make = () => new Upstream({db, key: KEY, pacer, fetch: gsa({a: {body: {}}, b: {body: {}}, c: {body: {}}}), interval: 0, hourlyCap: 2});
+  const make = () => new Upstream({db, key: KEY, pacer: createPacer(), fetch: gsa({a: {body: {}}, b: {body: {}}, c: {body: {}}}), interval: 0, hourlyCap: 2});
   await make().get("a");
   await make().get("b");
   await assert.rejects(make().get("c"), {message: "The hosted GSA Per Diem server has used its shared hourly budget of 2 calls. Try again in about 60 minutes. For no shared limit, install it locally: https://1102tools.com/#local-or-hosted"});
@@ -806,4 +806,94 @@ test("unbundled county normalization, compare_locations unknown keys / full erro
   const emptyMie = (await callEmpty("get_mie_breakdown", {fiscal_year: 2020})).structuredContent;
   assert.deepEqual(emptyMie.tiers, []);
   assert.match(emptyMie.note, /no M&IE breakdown data/);
+});
+
+test("PD-1: reserveHourly runs before waitForSlot and coordinates budget + 429 cooldown across isolates via D1", async () => {
+  const db = d1(new DatabaseSync(DB_FILE));
+  setup({db});
+  let now = 1_700_000_000_000;
+  const sleeps: number[] = [];
+  const sleep = async (ms: number) => { sleeps.push(ms); now += ms; };
+  // Separate createPacer() per call simulates separate Cloudflare Worker isolates.
+  const isolate = (responses: Record<string, any>, hourlyCap = 2) => new Upstream({
+    db, key: KEY, pacer: createPacer(), fetch: gsa(responses),
+    clock: () => now, sleep, hourlyCap, interval: 0.6,
+  });
+
+  // Isolate 1 uses slot 1.
+  await isolate({a: {body: {ok: 1}}}).get("a");
+  // Isolate 2 uses slot 2 and sleeps 600ms due to D1-coordinated next_start.
+  await isolate({b: {body: {ok: 2}}}).get("b");
+  assert.equal(sleeps.length, 1);
+
+  // Isolate 3 hits hourlyCap=2: reserveHourly rejects BEFORE waitForSlot, so no sleep and next_start is not advanced.
+  const beforeNextStart = (db.sqlite.prepare("SELECT next_start FROM upstream_state WHERE id = 1").get() as any).next_start;
+  sleeps.length = 0;
+  await assert.rejects(isolate({c: {body: {ok: 3}}}).get("c"), /shared hourly budget of 2 calls/);
+  assert.equal(sleeps.length, 0, "exhausted budget must reject before waiting for a pacing slot");
+  const afterNextStart = (db.sqlite.prepare("SELECT next_start FROM upstream_state WHERE id = 1").get() as any).next_start;
+  assert.equal(afterNextStart, beforeNextStart, "exhausted budget must not advance next_start");
+
+  // 429 cooldown recorded by Isolate 1 is honored by Isolate 2 via D1.
+  setup({db});
+  await assert.rejects(
+    isolate({lim: {status: 429, body: "{}", headers: {"retry-after": "120"}}}, 10).get("lim"),
+    /Try again in about 2 minutes/,
+  );
+  await assert.rejects(
+    isolate({after: {body: {ok: 1}}}, 10).get("after"),
+    /Try again in about 2 minutes/,
+  );
+});
+
+test("PD-3: /health returns 503 when PERDIEM_API_KEY, D1 release, or D1 itself is missing/unavailable", async () => {
+  const {env} = setup();
+  const noKey = await serve(new Request("https://gsa-perdiem.1102tools.com/health"), {...env, PERDIEM_API_KEY: ""});
+  assert.equal(noKey.status, 503);
+  assert.equal((await noKey.json() as any).reason, "missing_api_key");
+
+  const emptySql = new DatabaseSync(":memory:");
+  emptySql.exec(schema);
+  const noRelease = await serve(new Request("https://gsa-perdiem.1102tools.com/health"), {...env, DB: d1(emptySql)});
+  assert.equal(noRelease.status, 503);
+  assert.equal((await noRelease.json() as any).reason, "no_active_release");
+
+  const brokenStmt: any = {bind: () => brokenStmt, all: async () => { throw new Error("D1_ERROR"); }};
+  const brokenDb = {
+    prepare: () => brokenStmt,
+    batch: async () => { throw new Error("D1_ERROR"); },
+  };
+  const d1Down = await serve(new Request("https://gsa-perdiem.1102tools.com/health"), {...env, DB: brokenDb});
+  assert.equal(d1Down.status, 503);
+  assert.equal((await d1Down.json() as any).reason, "d1_unavailable");
+});
+
+test("PD-4: withEdgeCache keys omitted fiscal_year on UTC date/FY and D1 release", async () => {
+  const {db, env} = setup();
+  const edgeCache = new MemoryCache();
+  const req = () => post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "lookup_zip_perdiem", arguments: {zip_code: "22201"}}});
+
+  // Sep 30, 2026 -> FY 2026
+  const sep30 = await serve(req(), env, {now: () => new Date("2026-09-30T23:59:00Z"), edgeCache});
+  assert.equal(sep30.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal((await sep30.json() as any).result.structuredContent.fiscal_year, 2026);
+
+  // Same UTC day -> cache hit
+  const sep30Hit = await serve(req(), env, {now: () => new Date("2026-09-30T23:59:30Z"), edgeCache});
+  assert.equal(sep30Hit.headers.get("X-1102tools-Cache"), "hit");
+
+  // Oct 1, 2026 -> FY 2027 rollover must miss edge cache and return FY 2027!
+  const oct1 = await serve(req(), env, {now: () => new Date("2026-10-01T00:00:01Z"), edgeCache});
+  assert.equal(oct1.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal((await oct1.json() as any).result.structuredContent.fiscal_year, 2027);
+
+  // D1 release change must also bust edge cache.
+  const origRelease = (db.sqlite.prepare("SELECT release FROM release WHERE id = 1").get() as any).release;
+  try {
+    db.sqlite.prepare("UPDATE release SET release = ? WHERE id = 1").run(`${origRelease}-v2`);
+    const afterLoad = await serve(req(), env, {now: () => new Date("2026-10-01T00:05:00Z"), edgeCache});
+    assert.equal(afterLoad.headers.get("X-1102tools-Cache"), "miss");
+  } finally {
+    db.sqlite.prepare("UPDATE release SET release = ? WHERE id = 1").run(origRelease);
+  }
 });

@@ -657,3 +657,52 @@ test("S1-S5 & S7: audit regressions in Worker tool handlers", async () => {
   assert.match(await errorText("get_wage_data", {occ_code: "-151252"}), /SOC code/);
   assert.match(await errorText("get_wage_data", {occ_code: "15-12-52"}), /SOC code/);
 });
+
+test("BLS-1: /health returns 503 when active_release is missing or D1 fails", async () => {
+  const {sqlite: emptySql, db: emptyDb} = database();
+  emptySql.exec("DELETE FROM active_release");
+  const missing = await worker.fetch(new Request("https://bls-oews.1102tools.com/health"), env(true, emptyDb));
+  assert.equal(missing.status, 503);
+  assert.equal((await missing.json() as any).reason, "no_active_release");
+
+  const brokenDb = {
+    prepare: () => ({bind: () => ({all: async () => { throw new Error("D1_ERROR"); }}), all: async () => { throw new Error("D1_ERROR"); }}),
+    batch: async () => { throw new Error("D1_ERROR"); },
+  };
+  const broken = await worker.fetch(new Request("https://bls-oews.1102tools.com/health"), env(true, brokenDb));
+  assert.equal(broken.status, 503);
+  assert.equal((await broken.json() as any).reason, "d1_unavailable");
+});
+
+test("BLS-2: withEdgeCache invalidates when D1 active_release version switches", async () => {
+  const store = new Map<string, Response>();
+  const fakeCaches = {
+    default: {
+      match: async (req: Request) => store.get(req.url)?.clone(),
+      put: async (req: Request, res: Response) => { store.set(req.url, res.clone()); },
+    },
+  };
+  const prevCaches = (globalThis as {caches?: unknown}).caches;
+  (globalThis as {caches?: unknown}).caches = fakeCaches;
+  try {
+    const {sqlite: swSql, db: swDb} = database();
+    addVersion(swSql, 2, value => (value === "148100" ? "155000" : value));
+    const req = () => post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_wage_data", arguments: {occ_code: "151252", datatypes: ["04"]}}});
+
+    const r1 = await worker.fetch(req(), env(true, swDb));
+    assert.equal(r1.headers.get("X-1102tools-Cache"), "miss");
+    assert.equal((await r1.json() as any).result.structuredContent.wages["Annual Mean Wage"].numeric, 148100);
+
+    const r1Hit = await worker.fetch(req(), env(true, swDb));
+    assert.equal(r1Hit.headers.get("X-1102tools-Cache"), "hit");
+
+    // Atomic release switch in D1 must bust edge cache immediately without Worker redeploy.
+    swSql.exec("UPDATE active_release SET version = 2 WHERE id = 1");
+    const r2 = await worker.fetch(req(), env(true, swDb));
+    assert.equal(r2.headers.get("X-1102tools-Cache"), "miss");
+    assert.equal((await r2.json() as any).result.structuredContent.wages["Annual Mean Wage"].numeric, 155000);
+  } finally {
+    if (prevCaches === undefined) delete (globalThis as {caches?: unknown}).caches;
+    else (globalThis as {caches?: unknown}).caches = prevCaches;
+  }
+});

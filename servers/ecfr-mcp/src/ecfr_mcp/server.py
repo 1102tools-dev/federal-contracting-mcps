@@ -1361,7 +1361,7 @@ async def search_cfr(
     for field, raw in (("section", section), ("part", part), ("subpart", subpart)):
         cited = _cited_title(raw)
         if cited is not None and title is None:
-            title = cited
+            title = _validate_title_number(cited, field="title")
         _check_cited_title(raw, title if title is not None else 48, field, title_field="title")
     assumed_title = False
     if title is None and any(v is not None for v in (chapter, part, subpart, section)):
@@ -1369,12 +1369,15 @@ async def search_cfr(
         title, assumed_title = 48, True
     chapter = _validate_chapter(chapter, title_number=title)
     part = _coerce_cfr_str(part, field="part", strip_prefixes=True)
-    if title == 48 and chapter and part:
-        _check_title48_chapter(chapter, part)
     subpart = _coerce_cfr_str(subpart, field="subpart", strip_prefixes=True)
     section = _coerce_cfr_str(section, field="section", strip_prefixes=True, strip_cites=True)
     if title == 48 and chapter:
-        _check_title48_chapter(chapter, part or subpart or section)
+        if part:
+            _check_title48_chapter(chapter, part)
+        if subpart:
+            _check_title48_chapter(chapter, subpart)
+        if section:
+            _check_title48_chapter(chapter, section)
     last_modified_after = _validate_date_ymd(last_modified_after, field="last_modified_after")
     last_modified_before = _validate_date_ymd(last_modified_before, field="last_modified_before")
     if last_modified_after and last_modified_before and last_modified_after > last_modified_before:
@@ -2220,7 +2223,8 @@ async def find_far_definition(
     term_clean = _clamp_str_len(term_clean, field="term", maximum=100)
     max_matches = _clamp(max_matches, field="max_matches", lo=1, hi=100)
     date = _validate_date_ymd(date, field="date")
-    if not _definitions.clean_query(term_clean):
+    cleaned_term = _definitions.clean_query(term_clean)
+    if not cleaned_term or not _definitions.key(cleaned_term):
         raise UserInputError(f"term={term!r} has no words left to look up.")
 
     if date is None:

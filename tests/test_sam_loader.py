@@ -476,3 +476,144 @@ def test_repair_flips_stale_latest_rows_across_live_history_and_older():
              lite("o4", "SOL-AW", "2021-03-01 10:00:00", 1, "Award Notice", award_number="A2", awardee="Y")]
     flips = repair.compute_flips(live, [history, older])
     assert flips == [{"h2": 0}, {"o1": 0}]
+
+
+def test_sam1_rollover_writes_older_before_deleting_from_history(tmp_path, d1, monkeypatch):
+    """SAM-1/EXP-2: A transient failure writing HISTORY_DB_OLDER must not lose aged-off notices from HISTORY_DB."""
+    d1.history = SqliteD1()
+    d1.history_older = SqliteD1()
+
+    day1 = [notice("1" * 32, PostedDate="2026-09-01 09:00:00", ArchiveDate="2026-12-01")]
+    p1 = tmp_path / "r1.csv"
+    p1.write_bytes(csv_bytes(day1))
+    loader.main(["--local", "--csv", str(p1), "--file-date", "2026-09-25", "--allow-small"])
+
+    template = dict(d1.query(f"SELECT * FROM opportunities WHERE notice_id = '{'1'*32}'")[0])
+    row_3yr = {**template, "notice_id": "3" * 32, "solicitation_number": "SOL-ROLL-FAIL",
+               "posted_date": "2023-09-20", "posted_at": "2023-09-20 09:00:00",
+               "archive_date": "2023-10-05", "archived_on": "2023-10-05", "source_file": "FY23.csv"}
+    d1.history.execute_file([loader.archived_upsert_sql(row_3yr)])
+
+    real_older_exec = d1.history_older.execute_file
+    def fail_on_roll(statements):
+        if any("INSERT INTO archived_opportunities" in s for s in statements):
+            raise RuntimeError("transient D1 write error on older shard")
+        return real_older_exec(statements)
+
+    monkeypatch.setattr(d1.history_older, "execute_file", fail_on_roll)
+
+    day2 = [day1[0], notice("2" * 32, PostedDate="2026-09-26 09:00:00", ArchiveDate="2026-12-01")]
+    p2 = tmp_path / "r2.csv"
+    p2.write_bytes(csv_bytes(day2))
+    with pytest.raises(RuntimeError, match="transient D1 write error"):
+        loader.main(["--local", "--csv", str(p2), "--file-date", "2026-09-26", "--allow-small"])
+
+    # Aged-off row must STILL exist in HISTORY_DB because HISTORY_DB_OLDER write failed!
+    still_in_hist = [r["notice_id"] for r in d1.history.query("SELECT notice_id FROM archived_opportunities")]
+    assert still_in_hist == ["3" * 32]
+    assert d1.history_older.query("SELECT notice_id FROM archived_opportunities") == []
+
+    # Next run succeeds: row rolls to HISTORY_DB_OLDER and is then deleted from HISTORY_DB.
+    monkeypatch.setattr(d1.history_older, "execute_file", real_older_exec)
+    loader.main(["--local", "--csv", str(p2), "--file-date", "2026-09-26", "--allow-small"])
+    assert d1.history.query("SELECT notice_id FROM archived_opportunities") == []
+    assert [r["notice_id"] for r in d1.history_older.query("SELECT notice_id FROM archived_opportunities")] == ["3" * 32]
+
+
+def test_sam2_rollup_failure_preserves_prior_and_never_wipes_older_shard(tmp_path, d1, monkeypatch, capsys):
+    """SAM-2/EXP-1: Transient rollup failures log cleanly, preserve prior rollups, and never emit partial Years 1-3 mirrors."""
+    # 1. Unit check on build_active_archive_mirror: when has_older is True and older_st lacks dropdown rollups,
+    #    do not emit archive_explorer_nt_rollups / archive_explorer_sa_rollups.
+    hist_st = {
+        "archived_notices": 100, "latest_versions": 90, "earliest_posted_date": "2024-01-01",
+        "latest_posted_date": "2026-09-25", "loaded_at": "2026-09-26T00:00:00Z",
+        "explorer_overview_rollup": {"total": 90, "timeline": [], "agency": [], "notice_type": [], "set_aside": [], "naics": []},
+        "explorer_nt_rollups": {"Solicitation": {"total": 90, "timeline": [], "agency": [], "notice_type": [], "set_aside": [], "naics": []}},
+        "explorer_sa_rollups": {"SBA": {"total": 10, "timeline": [], "agency": [], "notice_type": [], "set_aside": [], "naics": []}},
+    }
+    older_partial = {
+        "archived_notices": 50, "latest_versions": 45, "earliest_posted_date": "2021-01-01",
+        "latest_posted_date": "2023-12-31", "loaded_at": "2026-09-26T00:00:00Z",
+        "explorer_overview_rollup": {"total": 45, "timeline": [], "agency": [], "notice_type": [], "set_aside": [], "naics": []},
+    }
+    mirror = loader.build_active_archive_mirror(hist_st, older_partial)
+    assert "archive_explorer_overview_rollup" in mirror
+    assert mirror["archive_explorer_overview_rollup"]["total"] == 135
+    assert "archive_explorer_nt_rollups" not in mirror
+    assert "archive_explorer_sa_rollups" not in mirror
+
+    # 2. End-to-end: seed both shards with valid rollups, then fail build_dropdown_rollups on day 2.
+    d1.history = SqliteD1()
+    d1.history_older = SqliteD1()
+    day1 = [notice("1" * 32, PostedDate="2026-09-01 09:00:00", ArchiveDate="2026-12-01")]
+    p1 = tmp_path / "m1.csv"
+    p1.write_bytes(csv_bytes(day1))
+    loader.main(["--local", "--csv", str(p1), "--file-date", "2026-09-25", "--allow-small"])
+
+    template = dict(d1.query(f"SELECT * FROM opportunities WHERE notice_id = '{'1'*32}'")[0])
+    d1.history.execute_file([loader.archived_upsert_sql({
+        **template, "notice_id": "a" * 32, "posted_date": "2025-06-01", "posted_at": "2025-06-01 09:00:00",
+        "archived_on": "2025-07-01", "source_file": "FY25.csv",
+    })])
+    d1.history_older.execute_file([loader.archived_upsert_sql({
+        **template, "notice_id": "b" * 32, "posted_date": "2022-06-01", "posted_at": "2022-06-01 09:00:00",
+        "archived_on": "2022-07-01", "source_file": "FY22.csv",
+    })])
+
+    day2 = [day1[0], notice("2" * 32, PostedDate="2026-09-26 09:00:00", ArchiveDate="2026-12-01")]
+    p2 = tmp_path / "m2.csv"
+    p2.write_bytes(csv_bytes(day2))
+    loader.main(["--local", "--csv", str(p2), "--file-date", "2026-09-26", "--allow-small"])
+    st2 = status(d1)
+    assert st2["archive_explorer_nt_rollups"]["Solicitation"]["total"] == 2
+
+    # Now fail build_dropdown_rollups on both shards on day 3: prior rollups must be preserved and warnings logged!
+    def boom(_shard):
+        raise RuntimeError("D1 timeout during rollup")
+    monkeypatch.setattr(loader, "build_dropdown_rollups", boom)
+
+    day3 = [*day2, notice("3" * 32, PostedDate="2026-09-27 09:00:00", ArchiveDate="2026-12-01")]
+    p3 = tmp_path / "m3.csv"
+    p3.write_bytes(csv_bytes(day3))
+    loader.main(["--local", "--csv", str(p3), "--file-date", "2026-09-27", "--allow-small"])
+
+    captured = capsys.readouterr()
+    assert "older archive rollup build failed" in captured.err
+    assert "history archive rollup build failed" in captured.err
+    st3 = status(d1)
+    assert st3["archive_explorer_nt_rollups"]["Solicitation"]["total"] == 2
+
+
+def test_sam7_d1_run_retries_and_clears_loading_marker_on_failure(tmp_path, d1, monkeypatch):
+    """SAM-7: D1.run() retries transient subprocess failures; main() clears loading_started_at on write failure."""
+    import subprocess
+    calls = []
+    sleeps = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) < 3:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout='[{"results": []}]')
+
+    monkeypatch.setattr(loader.subprocess, "run", fake_run)
+    monkeypatch.setattr(loader.time, "sleep", sleeps.append)
+    monkeypatch.setattr(loader, "D1_RETRY_BASE_SECONDS", 0.5)
+
+    real_d1 = loader.D1("local")
+    out = real_d1.run("--json", "--command", "SELECT 1", capture=True)
+    assert out == '[{"results": []}]'
+    assert len(calls) == 3
+    assert sleeps == [0.5, 1.0]
+
+    # Now verify loading_started_at is cleared if a data chunk write fails in main().
+    real_exec = d1.execute_file
+    def fail_on_insert(statements):
+        if any("INSERT INTO opportunities (" in s for s in statements):
+            raise RuntimeError("wrangler chunk write failed")
+        return real_exec(statements)
+
+    monkeypatch.setattr(d1, "execute_file", fail_on_insert)
+    with pytest.raises(RuntimeError, match="wrangler chunk write failed"):
+        load(tmp_path, [notice("a" * 32)], "--allow-small")
+    assert loader.LOADING_KEY not in status(d1)

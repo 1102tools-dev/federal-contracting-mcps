@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.8
+
+Round 2 P0-P2 audit maintenance release. Hardens BLS OEWS local snapshot handling, hosted Worker request/cache behavior, and shared `_pacing.py`.
+
 ## 1.1.7
 
 Hardens input checks, comparison errors, and the hosted Worker edge cache. `igce_wage_benchmark` now clears an ignored `area_code` under `scope="national"` and keeps the warning in `_note`, and rejects `NaN` or infinite burden multipliers. Booleans are rejected before numeric coercion across all tools, SOC codes allow only a single dash after the first two digits, and `compare_occupations` rejects blank entries and warns when `area_code` is ignored at national scope. `compare_metros` and `compare_occupations` now identify unknown area vs. occupation codes in `no_data_reason`, clear `data_year` when no series match, and stop marking nonexistent codes as privacy-suppressed. Local SQLite URIs percent-encode paths with `#` or `?`, `/health` verifies snapshot readiness, and the hosted edge cache isolates protocol eras, runs after request and rate-limit checks, and preserves `.0` floats and large integer IDs on cache hits.

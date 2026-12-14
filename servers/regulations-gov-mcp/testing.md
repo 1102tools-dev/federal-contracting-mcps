@@ -42,6 +42,8 @@ Live tests need a free [api.data.gov key](https://api.data.gov/signup/) and are 
 
 ## History
 
+- **2026-12-14 Round 2 P0–P2 Audit Maintenance (`2.0.12`):** Added Worker-layer hourly budget coordination (`deploy/regulations-gov/src/hourly-budget.ts`), hardened `http.py`, `server.py`, and `deploy/regulations-gov/src/index.ts`, and synced `_pacing.py` and `_admission.py`. Added `tests/test_audit_fixes_20261214.py` and expanded Worker tests. Verified offline Python **223 passed, 119 skipped, 0 failed**, Worker **8 passed, 0 failed**, and `check_hosted_contract.py regulations-gov` (9/9 unchanged).
+
 - **2026-12-14 Silent-Error Audit & Fixes (`2.0.11`):** Hardened HTTP 200 `null`/empty detail responses, `_flag_no_data` pagination boundaries, `_add_organizations` null-attribute handling and systemic error short-circuiting, `_compact_listing` empty-`meta` cleanup and boolean facets, `401`/`403`/`3xx` error handling, consistent empty-string validation, `<li>` text spacing, hosted `X-1102tools-Release` header and scoped logger suppression, and Cloudflare Worker header hygiene, rate-limiter ordering, `withEdgeCache` request forwarding, and catch-block telemetry. Added 20 offline Python regression tests (`test_silent_error_audit.py`) and 5 Worker tests (`deploy/regulations-gov/test/index.test.ts`).
 
 Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md).

@@ -157,6 +157,10 @@ class Fetcher:
                     self.last_xml_end = time.monotonic()
             if status == 403:
                 raise Stop(f"403 from eCFR on {path} {params}; stopping")
+            if status == 200 and xml:
+                stripped = body.lstrip()
+                if not stripped or re.match(rb"(?:<!doctype\s+html|<html[\s>])", stripped[:256], re.I):
+                    status, error = None, "empty or HTML body on XML request"
             if status in (200, 404):
                 return status, body, round(time.monotonic() - started, 2)
             pause = 60 * attempt if status == 429 else 10 * attempt
@@ -791,8 +795,16 @@ class Writer:
         if not statements:
             return 0
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        version = f"{stamp}-{sha(stamp + chr(10).join(statements))[:8]}"
-        return self.db.execute(statements + upserts("meta", ("key", "value"), ("key",), [["version", version]]))
+        digest = sha(stamp + chr(10).join(statements))[:8]
+        final_version = f"{stamp}-{digest}"
+        suffix = upserts("meta", ("key", "value"), ("key",), [["version", final_version]])
+        total_bytes = sum(size(s) + 1 for s in statements) + sum(size(s) + 1 for s in suffix)
+        if total_bytes > REQUEST_BYTES:
+            # Multi-batch writes span separate D1 requests: mark writing in batch 1
+            # so concurrent Worker reads skip the 24h edge cache during torn states.
+            prefix = upserts("meta", ("key", "value"), ("key",), [["version", f"writing-{stamp}-{digest}"]])
+            return self.db.execute(prefix + statements + suffix)
+        return self.db.execute(statements + suffix)
 
     def stored_nodes(self, title: int, columns: tuple[str, ...] = ("key", "chunks", "hash")) -> dict[str, dict[str, Any]]:
         stored: dict[str, dict[str, Any]] = {}
@@ -895,7 +907,9 @@ class Writer:
                 planned += 1
                 title_changed = True
         if statements:
-            planned += 1  # meta version
+            planned += 1  # meta version (plus 1 more if multi-batch)
+            if sum(size(s) + 1 for s in statements) > REQUEST_BYTES - 512:
+                planned += 1
         self.db.room(planned, f"Title {title}")
         written = self.write(statements)
         return {"title": title, "changed": len(changed), "deleted": len(removed), "title_row": title_changed,

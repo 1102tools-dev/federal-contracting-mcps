@@ -16,7 +16,13 @@ def main():
     if len(body) > MAX_PDF_BYTES:
         raise ValueError("PDF input too large")
     try:
-        result = _read_pdf(body, page_start=int(sys.argv[1]), page_end=None if sys.argv[2] == "none" else int(sys.argv[2]))
+        allow_all = len(sys.argv) > 3 and sys.argv[3] == "all"
+        result = _read_pdf(
+            body,
+            page_start=int(sys.argv[1]),
+            page_end=None if sys.argv[2] == "none" else int(sys.argv[2]),
+            allow_all_pages=allow_all,
+        )
     except PdfPageRangeError as exc:
         result = ("", "error", [str(exc)], {}, exc.total_pages, 0)
     except Exception as exc:

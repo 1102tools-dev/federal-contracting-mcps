@@ -827,3 +827,52 @@ def test_audit_remote_sums_rows_written_respects_the_cap_and_keeps_work_on_a_403
     assert f"48 CFR {SG}" in fixed
     saved = json.loads(fake_d1.db.execute("SELECT value FROM meta WHERE key = 'audit_cursor'").fetchone()[0])
     assert saved["after"] == P2
+
+
+def test_ecfr3_multibatch_write_marks_writing_before_data_rows(monkeypatch):
+    """ECFR-3: multi-batch D1 writes set writing-... version in batch 1 and final version in last batch."""
+    fake_d1 = FakeD1()
+    db = remote(fake_d1)
+    loader.ensure_schema(db)
+    # Lower REQUEST_BYTES so a two-statement write splits into multiple batches.
+    monkeypatch.setattr(loader, "REQUEST_BYTES", 300)
+    batches: list[str] = []
+    orig_results = db._results
+
+    def spy_results(body):
+        batches.append(body["sql"])
+        return orig_results(body)
+
+    monkeypatch.setattr(db, "_results", spy_results)
+    writer = loader.Writer(db, log=quiet)
+    stmts = [
+        f"INSERT INTO meta (key, value) VALUES ('k{i}', '{'v' * 120}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
+        for i in range(4)
+    ]
+    writer.write(stmts)
+    assert len(batches) > 1
+    assert "writing-" in batches[0]
+    final_version = fake_d1.db.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()[0]
+    assert not final_version.startswith("writing-")
+
+
+def test_ecfr4_fetcher_rejects_empty_and_html_bodies_on_xml():
+    """ECFR-4: Fetcher.get(xml=True) treats empty or HTML 200 bodies as retryable errors."""
+    responses = iter([
+        httpx.Response(200, text="   "),
+        httpx.Response(200, text="<!DOCTYPE html><html><body>Maintenance</body></html>"),
+        httpx.Response(200, text="<DIV8 N='1.1'><P>ok</P></DIV8>"),
+    ])
+    client = httpx.Client(transport=httpx.MockTransport(lambda req: next(responses)), base_url=loader.BASE)
+    f = loader.Fetcher(client, sleep=lambda s: None)
+    status, body, _ = f.get("/api/versioner/v1/full/2026-10-29/title-48.xml", {"part": "1"}, xml=True)
+    assert status == 200 and b"<DIV8" in body and f.requests == 3
+
+    # Persistent HTML maintenance page raises Stop after retries exhaust.
+    html_client = httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text="<html><body>WAF</body></html>")),
+        base_url=loader.BASE,
+    )
+    f2 = loader.Fetcher(html_client, sleep=lambda s: None)
+    with pytest.raises(loader.Stop, match="empty or HTML body"):
+        f2.get("/api/versioner/v1/full/2026-10-29/title-48.xml", {"part": "1"}, xml=True)

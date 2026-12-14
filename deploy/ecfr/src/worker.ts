@@ -134,6 +134,14 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
       if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil);
       if (url.pathname === "/health") {
         if (request.method !== "GET") return new Response(null, {status: 405});
+        try {
+          const {results} = await env.DB.prepare("SELECT value FROM meta WHERE key = 'version'").all<{value: string}>();
+          if (!results[0]?.value) {
+            return local(json({status: "error", detail: "database not initialized", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}, 503), {});
+          }
+        } catch {
+          return local(json({status: "error", detail: "database unavailable", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}, 503), {});
+        }
         // RELEASE_SHA is a Worker var set at deploy; "development" is the local default.
         return local(json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}), {});
       }

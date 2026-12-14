@@ -36,24 +36,37 @@ class AdmissionControl(AdmissionQueue):
                 "cache": server._cache.stats(),
             })(scope, receive, send)
         release = os.environ.get("RELEASE_SHA", "").strip()
-        if scope["type"] == "http" and release:
-            release_header = (b"x-1102tools-release", release.encode("latin-1"))
+        retry_box: list[int] = []
+        if scope["type"] == "http":
+            release_header = (
+                (b"x-1102tools-release", release.encode("latin-1")) if release else None
+            )
             original_send = send
 
-            async def send_with_release(message):
+            async def send_with_headers(message):
                 if message["type"] == "http.response.start":
                     headers = list(message.get("headers", []))
-                    if not any(k.lower() == b"x-1102tools-release" for k, _ in headers):
+                    if release_header and not any(
+                        k.lower() == b"x-1102tools-release" for k, _ in headers
+                    ):
                         headers.append(release_header)
+                    if retry_box and not any(
+                        k.lower() == b"x-1102tools-provider-retry-after" for k, _ in headers
+                    ):
+                        headers.append(
+                            (b"x-1102tools-provider-retry-after", str(max(retry_box)).encode("ascii"))
+                        )
                     message = {**message, "headers": headers}
                 await original_send(message)
 
-            send = send_with_release
+            send = send_with_headers
         # 1102tools' own health checks are counted apart from real users.
         token = mark_monitor_call(scope["type"] == "http" and is_monitor_scope(scope))
+        retry_token = server._provider_retry_after.set(retry_box)
         try:
             return await super().__call__(scope, receive, send)
         finally:
+            server._provider_retry_after.reset(retry_token)
             reset_monitor_call(token)
 
 

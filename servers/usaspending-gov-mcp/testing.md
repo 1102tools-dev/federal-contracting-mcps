@@ -46,6 +46,11 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.0.31`)
+
+- Applied USA-2 through USA-8 fixes across `server.py`, `http.py`, `deploy/usaspending/src/index.ts`, and `deploy/usaspending/src/rolling-budget.ts`, updated `deploy/usaspending/tools-contract.json` (3 description updates, 55/55 tools verified), and synced `_pacing.py` and `_admission.py`.
+- **Verification:** Added 46 regression tests in `tests/test_audit_p0_p2_fixes_1214.py` and expanded `deploy/usaspending/test/index.test.ts`. Offline Python **2,064 passed, 415 skipped, 0 failed**; Worker **6 passed, 0 failed**.
+
 ### 2026-12-14 Silent-Error Audit & Fixes
 
 - **Edge L1 TTL & release verification (`deploy/usaspending/src/cache-ttl.ts`, `src/index.ts`, `src/public-docs.ts`, `http.py`):** Added `get_agency_overview` and `get_agency_awards` to `USASPENDING_CACHE_TTL`, shortened Edge L1 TTLs to 15 minutes (`900s`, with `awards_last_updated` at `300s`) to align with Python's `_data_version()` retirement window, updated `/privacy` TTL disclosures, and emitted `X-1102tools-Release: <RELEASE_SHA>` on `/mcp` responses when `RELEASE_SHA` is set.

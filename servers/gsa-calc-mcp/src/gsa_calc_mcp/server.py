@@ -805,6 +805,21 @@ def _title_summary(data: Any, top_n: int) -> dict[str, Any]:
     return out
 
 
+def _wildcard_match(keyword: str, text: str) -> bool:
+    """Case-insensitive '*' wildcard substring match in linear time (no regex backtracking)."""
+    parts = [part for part in keyword.casefold().split("*") if part]
+    if not parts:
+        return True
+    haystack = text.casefold()
+    pos = 0
+    for part in parts:
+        idx = haystack.find(part, pos)
+        if idx == -1:
+            return False
+        pos = idx + len(part)
+    return True
+
+
 def _population_scope(data: Any, keyword: str) -> dict[str, Any]:
     """Identify off-title matches from GSA's cross-field keyword search.
 
@@ -816,14 +831,13 @@ def _population_scope(data: Any, keyword: str) -> dict[str, Any]:
     """
     aggs = _safe_dict(_safe_dict(data).get("aggregations"))
     agg = _safe_dict(aggs.get("labor_category"))
-    pattern = re.compile(re.escape(keyword).replace(r"\*", ".*"), re.IGNORECASE)
     raw_buckets = agg.get("buckets")
     has_valid_buckets = isinstance(raw_buckets, list)
     titles = [
         p for p in (_safe_bucket_key(b) for b in (raw_buckets if has_valid_buckets else []))
         if p is not None and isinstance(p[0], str)
     ]
-    off_title = [p for p in titles if not pattern.search(p[0])]
+    off_title = [p for p in titles if not _wildcard_match(keyword, p[0])]
     other = _as_int(agg.get("sum_other_doc_count"))
     err_bound = _as_int(agg.get("doc_count_error_upper_bound"))
     wage_count = _as_int(_safe_dict(aggs.get("wage_stats")).get("count"))
@@ -1024,9 +1038,13 @@ async def exact_search(
             isinstance(count, int) and not isinstance(count, bool)
             and agg.get("sum_other_doc_count") == 0
             and agg.get("doc_count_error_upper_bound") == 0
-            and all(p is not None and isinstance(p[0], str)
-                    and p[0].casefold() == value.casefold() for p in pairs)
-            and sum(p[1] for p in pairs if p is not None) == count
+            and all(
+                p is not None and isinstance(p[0], str)
+                and _as_int(p[1]) is not None
+                and p[0].casefold() == value.casefold()
+                for p in pairs
+            )
+            and sum(n for p in pairs if p is not None and (n := _as_int(p[1])) is not None) == count
             and (count == 0 or bool(pairs))
         )
         if not verified:

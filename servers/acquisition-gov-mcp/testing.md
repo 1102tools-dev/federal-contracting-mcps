@@ -1,5 +1,10 @@
 # Acquisition.gov MCP test record
 
+## December 14, 2026 — Round 2 P0–P2 Audit Maintenance (`1.0.19`)
+
+- Hardened HTML/PDF/PDF-worker handling (`_html.py`, `_pdf.py`, `_pdf_worker.py`, `server.py`), hosted Worker (`deploy/acquisition-gov/src/tools.ts`, `worker.ts`), `scripts/load_acquisition_gov.py`, and synced `_pacing.py`.
+- **Verification:** Offline Python **374 passed, 3 skipped, 0 failed**; Worker `deploy/acquisition-gov` **29 passed, 0 failed**; `tests/test_acquisition_gov_loader.py` **29 passed, 0 failed**; `check_hosted_contract.py acquisition-gov` (5/5 unchanged).
+
 ## December 14, 2026 — Silent-Error & Speed Optimization Audit (v1.0.17+)
 
 ### Verification summary (offline suites)

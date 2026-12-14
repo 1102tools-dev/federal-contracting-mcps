@@ -14,8 +14,10 @@ rulemaking docket structure, public comments, and comment period status.
 from __future__ import annotations
 
 import collections
+import contextvars
 import html as _html
 import json as _json
+import math
 import os
 import time
 import re
@@ -54,6 +56,14 @@ from .constants import (
 
 class UserInputError(ValueError, ToolError):
     """Anticipated input repair guidance, compatible with helpers and MCP SDKs."""
+
+
+class GovernmentApiError(ToolError):
+    """Regulations.gov is down, slow, limiting, or returned a systemic error."""
+
+
+class RateLimitError(GovernmentApiError):
+    """Regulations.gov or the local hourly budget rejected the request due to rate limits."""
 
 
 mcp = MCPServer(
@@ -482,8 +492,11 @@ def _pacer(api_key: str) -> FederalApiPacer:
 # api.data.gov limits a registered key per rolling hour (1,000 by default), not per
 # second, so a registered key can burst.
 REGISTERED_KEY_INTERVAL = 0.6
-HOURLY_UPSTREAM_CAP = int(os.environ.get("API_DATA_GOV_HOURLY_CAP", "950"))
+HOURLY_UPSTREAM_CAP = max(1, int(os.environ.get("API_DATA_GOV_HOURLY_CAP", "950")))
 _upstream_starts: collections.deque[float] = collections.deque()
+_provider_retry_after: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
+    "regulations_provider_retry_after", default=None
+)
 
 # Hosted only (MCP_RESPONSE_CACHE=1): a bounded cache of Regulations.gov answers,
 # stored after the API key is redacted from them. Docket, document and comment
@@ -503,17 +516,18 @@ def _reserve_hourly_upstream() -> None:
     now = time.monotonic()
     while _upstream_starts and _upstream_starts[0] <= now - 3600:
         _upstream_starts.popleft()
-    if len(_upstream_starts) >= HOURLY_UPSTREAM_CAP:
-        retry = minutes_text(_upstream_starts[0] + 3600 - now)
+    cap = max(1, HOURLY_UPSTREAM_CAP)
+    if len(_upstream_starts) >= cap:
+        retry = minutes_text(_upstream_starts[0] + 3600 - now) if _upstream_starts else "a minute"
         if _hosted():
-            raise ToolError(
+            raise RateLimitError(
                 f"The hosted Regulations.gov server has used its shared hourly budget of "
-                f"{HOURLY_UPSTREAM_CAP:,} calls. Try again in {retry}. "
+                f"{cap:,} calls. Try again in {retry}. "
                 f"For no shared limit, install it locally: https://1102tools.com/#local-or-hosted"
             )
-        raise ToolError(
+        raise RateLimitError(
             f"This Regulations.gov install has used its hourly budget of "
-            f"{HOURLY_UPSTREAM_CAP:,} government calls. Try again in {retry}."
+            f"{cap:,} government calls. Try again in {retry}."
         )
     _upstream_starts.append(now)
 
@@ -645,32 +659,44 @@ async def _fetch(path: str, params: dict[str, Any] | None) -> bytes:
             _reserve_hourly_upstream()
             r = await _get_client().get(url, headers={"X-Api-Key": key})
             pacing.observe_response(r)
+            if r.status_code == 429:
+                wait_s = (
+                    max(1, math.ceil(pacing.cooldown_until - pacing.now()))
+                    if pacing.cooldown_until > pacing.now()
+                    else 60
+                )
+                box = _provider_retry_after.get()
+                if box is not None:
+                    box.append(wait_s)
             pacing.raise_if_rate_limited(
                 r,
                 service=_SERVICE,
                 guidance=_rate_limit_detail(),
-                error_type=ToolError,
+                error_type=RateLimitError,
             )
     except httpx.TimeoutException:
         # No exception text: it can carry the request URL or headers.
-        raise ToolError(government_unavailable_message(_SERVICE, "timed out")) from None
+        raise GovernmentApiError(government_unavailable_message(_SERVICE, "timed out")) from None
     except httpx.RequestError:
-        raise ToolError(government_unavailable_message(_SERVICE, "could not connect")) from None
+        raise GovernmentApiError(government_unavailable_message(_SERVICE, "could not connect")) from None
     except OSError:
-        raise ToolError(
+        raise GovernmentApiError(
             government_unavailable_message(_SERVICE, "could not acquire a request pacing slot")
         ) from None
     except RuntimeError as e:
         raise ToolError(_redact_sensitive_text(str(e), key)) from e
     if not (200 <= r.status_code < 300):
-        raise ToolError(
-            _format_error(
-                r.status_code,
-                r.text,
-                key,
-                has_search_terms=bool((params or {}).get("filter[searchTerm]")),
-            )
+        message = _format_error(
+            r.status_code,
+            r.text,
+            key,
+            has_search_terms=bool((params or {}).get("filter[searchTerm]")),
         )
+        if r.status_code == 429:
+            raise RateLimitError(message)
+        if r.status_code >= 500 or r.status_code == 401:
+            raise GovernmentApiError(message)
+        raise ToolError(message)
     try:
         data = r.json()
     except (ValueError, _json.JSONDecodeError):
@@ -791,7 +817,7 @@ def _eastern_deadline(value: Any) -> str | None:
     )
 
 
-_BREAK_RE = re.compile(r"<\s*(?:br\s*/?|/p|/div|/?li(?:\s+[^<>]*)?)\s*>", re.IGNORECASE)
+_BREAK_RE = re.compile(r"<\s*(?:br\s*/?|/(?:p|div)\s*|/?li(?:\s[^<>]*)?)>", re.IGNORECASE)
 _TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
 _TRAILING_SPACE_RE = re.compile(r"[ \t]+\n")
@@ -1309,18 +1335,23 @@ async def search_comments(
 
 
 _ORG_LOOKUP_MAX_ROWS = 25
+_ORG_LOOKUP_BUDGET_SECONDS = 30.0
 
 
 def _is_systemic_lookup_error(exc: Exception) -> bool:
     """True when a sub-call error will also hit remaining rows (429, cap, 5xx, auth, network)."""
     if not isinstance(exc, ToolError) or isinstance(exc, UserInputError):
         return False
+    if isinstance(exc, (RateLimitError, GovernmentApiError)):
+        return True
     msg = str(exc).lower()
     return any(
         marker in msg
         for marker in (
             "429",
             "rate limit",
+            "is limiting requests",
+            "isn't responding right now",
             "too many requests",
             "hourly budget",
             "temporarily unavailable",
@@ -1342,9 +1373,11 @@ async def _add_organizations(response: dict[str, Any]) -> None:
     Details go through the same cache, pacing, and hourly budget as any
     other call; a failed lookup is marked on the row instead of failing
     the search. Systemic failures (rate limits, hourly cap, 5xx, auth)
-    short-circuit remaining lookups instead of burning quota."""
+    or exceeding the wall-clock budget short-circuit remaining lookups
+    instead of burning quota or breaching request deadlines."""
     found = failed = 0
     short_circuit = False
+    deadline = time.monotonic() + _ORG_LOOKUP_BUDGET_SECONDS
     for row in _as_list(response.get("data")):
         if not isinstance(row, dict):
             failed += 1
@@ -1352,6 +1385,8 @@ async def _add_organizations(response: dict[str, Any]) -> None:
         if not isinstance(row.get("attributes"), dict):
             row["attributes"] = {}
         attrs = row["attributes"]
+        if not short_circuit and time.monotonic() >= deadline:
+            short_circuit = True
         if short_circuit:
             attrs["organizationLookupFailed"] = True
             failed += 1

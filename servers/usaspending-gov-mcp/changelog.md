@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.31
+
+Round 2 P0-P2 audit maintenance release. Caps `get_federal_account_program_activities` internal pagination at 5 pages / 25s wall-clock budget, enforces strict path/control-char allowlists and `page <= 1000` across paginated tools, accepts numeric internal IDs in award-depth tools, aligns `award_type_codes` guidance and `tools-contract.json`, wraps non-`ToolError` `RuntimeError`s in `_cached()`, propagates `X-1102tools-Provider-Retry-After`, adds Worker rolling-budget enforcement, and syncs `_pacing.py` and `_admission.py`.
+
 ## 1.0.30
 
 Silent-error checkup across all 55 tools and the hosted Worker. `get_idv_children`, `get_transactions`, `get_award_funding`, and `search_subawards` now reject invalid or bare-PIID award IDs with guidance instead of returning empty lists; `search_awards` uppercases `award_ids` and strips padded whitespace keywords; `spending_by_transaction` and `spending_by_subaward_grouped` enforce required filters and valid ranges; `get_recipient_profile` and `get_recipient_children` enforce FY2008–current FY bounds; federal account snapshot/object-class/program-activity lookups add clear notes on empty responses; HTTP 4xx guidance survives MCP SDK 2.3+; and the hosted Worker adds 15-minute Edge L1 TTLs, release-header checks on `/mcp`, and bypasses caching on non-object arguments. Tool names, inputs and descriptions are unchanged.

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, RateCounter} from "./rate-counter.ts";
-import {callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser} from "./edge.ts";
+import {callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -928,5 +928,285 @@ test("callResult classifies USAspending validation phrases as bad_input", () => 
   ]) {
     const out = callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: {isError: true, content: [{type: "text", text: msg}]}}));
     assert.equal(out.result, "bad_input", `expected bad_input for: ${msg}`);
+  }
+});
+
+// --- SHR regression tests ----------------------------------------------------
+
+test("SHR-1: withinLocalLimit accepts pre-read body after request.body is drained and toolCall guards bodyUsed", async () => {
+  const counts = new Map<string, number>();
+  const limiter = (name: string, max: number) => ({limit: async ({key}: {key: string}) => {
+    const n = (counts.get(`${name}:${key}`) ?? 0) + 1;
+    counts.set(`${name}:${key}`, n);
+    return {success: n <= max};
+  }});
+  const env = {REQUEST_LIMITER: limiter("normal", 1), AI_LIMITER: limiter("ai", 600)};
+  const makeReq = (ip: string, subject?: string) => new Request("https://x.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"CF-Connecting-IP": ip, "Content-Type": "application/json"},
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: {name: "search_documents", arguments: {}, ...(subject ? {_meta: {"openai/subject": subject}} : {})},
+    }),
+  });
+
+  // Drain request.body first (as regulations-gov does), then call withinLocalLimit on AI platform IPs.
+  const claudeReq = makeReq("160.79.106.12");
+  const claudeBody = await readBounded(claudeReq);
+  assert.equal(claudeReq.bodyUsed, true);
+  assert.equal(await withinLocalLimit(claudeReq, env, undefined, claudeBody), true);
+  // Even without passing body, an already-drained request must not throw TypeError.
+  assert.equal(await withinLocalLimit(claudeReq, env), true);
+  assert.equal(await chatgptUser(claudeReq), null);
+
+  // With pre-read body on OpenAI IP, per-user ChatGPT rate limit is still enforced.
+  const gpt1 = makeReq("4.14.111.5", "user-shr1");
+  const gpt1Body = await readBounded(gpt1);
+  assert.equal(await withinLocalLimit(gpt1, env, undefined, gpt1Body), true);
+
+  const gpt2 = makeReq("4.14.111.5", "user-shr1");
+  const gpt2Body = await readBounded(gpt2);
+  assert.equal(await withinLocalLimit(gpt2, env, undefined, gpt2Body), false);
+});
+
+test("SHR-8: withEdgeCache isolates 2026-07-28 vs handshake protocol variants and validates 2026-07-28 headers", async () => {
+  const store = new Map<string, Response>();
+  const cache = {
+    async match(req: Request) { return store.get(req.url)?.clone(); },
+    async put(req: Request, res: Response) { store.set(req.url, res.clone()); },
+  };
+  const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).buffer as ArrayBuffer;
+  const body = enc({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_award_detail", arguments: {id: "A1"}}});
+
+  // 1. Legacy handshake request populates handshake bucket.
+  const legacyReq = new Request("https://x.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"Accept": "application/json", "MCP-Protocol-Version": "2025-11-25"},
+  });
+  const legacyMiss = await withEdgeCache(
+    body,
+    {service: "usaspending", ttl: 60, variant: "2026-12-14", request: legacyReq, cache},
+    async () => Response.json({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "legacy"}]}}),
+  );
+  assert.equal(legacyMiss.headers.get("X-1102tools-Cache"), "miss");
+
+  // 2. Valid 2026-07-28 request must MISS the handshake cache and populate its own bucket.
+  const modernReq = new Request("https://x.1102tools.com/mcp", {
+    method: "POST",
+    headers: {
+      "Accept": "application/json",
+      "MCP-Protocol-Version": "2026-07-28",
+      "mcp-method": "tools/call",
+      "mcp-name": "get_award_detail",
+    },
+  });
+  const modernMiss = await withEdgeCache(
+    body,
+    {service: "usaspending", ttl: 60, variant: "2026-12-14", request: modernReq, cache},
+    async () => Response.json({jsonrpc: "2.0", id: 1, result: {resultType: "complete", content: [{type: "text", text: "modern"}]}}),
+  );
+  assert.equal(modernMiss.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(store.size, 2);
+
+  // Second valid 2026-07-28 call hits the 2026-07-28 bucket (also works with base64 mcp-name).
+  const modernB64Req = new Request("https://x.1102tools.com/mcp", {
+    method: "POST",
+    headers: {
+      "Accept": "application/json",
+      "MCP-Protocol-Version": "2026-07-28",
+      "mcp-method": "tools/call",
+      "mcp-name": `=?base64?${btoa("get_award_detail")}?=`,
+    },
+  });
+  const modernHit = await withEdgeCache(
+    body,
+    {service: "usaspending", ttl: 60, variant: "2026-12-14", request: modernB64Req, cache},
+    async () => assert.fail("origin should not be called on valid 2026-07-28 cache hit"),
+  );
+  assert.equal(modernHit.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal((await modernHit.json() as any).result.resultType, "complete");
+
+  // 3. Malformed 2026-07-28 headers (missing or mismatched mcp-method / mcp-name) MUST bypass cache.
+  for (const badHeaders of [
+    {"Accept": "application/json", "MCP-Protocol-Version": "2026-07-28"},
+    {"Accept": "application/json", "MCP-Protocol-Version": "2026-07-28", "mcp-method": "tools/list", "mcp-name": "get_award_detail"},
+    {"Accept": "application/json", "MCP-Protocol-Version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "wrong_tool"},
+  ]) {
+    let originCalls = 0;
+    const badRes = await withEdgeCache(
+      body,
+      {service: "usaspending", ttl: 60, variant: "2026-12-14", request: new Request("https://x.1102tools.com/mcp", {method: "POST", headers: badHeaders}), cache},
+      async () => {
+        originCalls++;
+        return Response.json({jsonrpc: "2.0", id: 1, error: {code: -32020, message: "HEADER_MISMATCH"}}, {status: 400});
+      },
+    );
+    assert.equal(originCalls, 1);
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.headers.get("X-1102tools-Cache"), null);
+  }
+});
+
+test("SHR-2: rateLimited bounds chunked POST bodies via readBounded without unbounded .text()", async () => {
+  // Chunked stream > MAX_BODY_BYTES (no Content-Length header) stops reading at cap.
+  let chunksProduced = 0;
+  const chunk = new Uint8Array(16384).fill(97); // 16 KB
+  const hugeStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      chunksProduced++;
+      if (chunksProduced > 100) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(chunk);
+    },
+  });
+  const req = new Request("https://x.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"CF-Connecting-IP": "8.8.8.8", "Content-Type": "application/json"},
+    body: hugeStream,
+    duplex: "half",
+  } as RequestInit);
+  const res = await rateLimited(req, "Federal Register", 20);
+  assert.equal(res.status, 429);
+  assert.ok(chunksProduced < 10, `expected bounded read to stop early, got ${chunksProduced} chunks`);
+
+  // Small chunked POST (no Content-Length) still extracts JSON-RPC id/method.
+  const smallPayload = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 42, method: "tools/call", params: {name: "x"}}));
+  const smallStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(smallPayload);
+      controller.close();
+    },
+  });
+  const smallReq = new Request("https://x.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"CF-Connecting-IP": "8.8.8.8", "Content-Type": "application/json"},
+    body: smallStream,
+    duplex: "half",
+  } as RequestInit);
+  const smallRes = await rateLimited(smallReq, "Federal Register", 20);
+  assert.equal(smallRes.status, 200);
+  assert.equal((await smallRes.json() as any).id, 42);
+});
+
+test("SHR-5: withEdgeCache and logToolCall bound chunked responses at MAX_RESULT_BYTES while streaming full body", async () => {
+  const totalBytes = MAX_RESULT_BYTES + 16384;
+  const makeChunkedResponse = () => {
+    const chunkSize = 65536;
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= totalBytes) {
+          controller.close();
+          return;
+        }
+        const n = Math.min(chunkSize, totalBytes - sent);
+        controller.enqueue(new Uint8Array(n).fill(65)); // 'A'
+        sent += n;
+      },
+    });
+    return new Response(stream, {status: 200, headers: {"Content-Type": "application/json"}});
+  };
+
+  // withEdgeCache skips caching > MAX_RESULT_BYTES chunked response but returns every byte.
+  const store = new Map<string, Response>();
+  const cache = {
+    async match(req: Request) { return store.get(req.url)?.clone(); },
+    async put(req: Request, res: Response) { store.set(req.url, res.clone()); },
+  };
+  const body = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "big", arguments: {}}})).buffer as ArrayBuffer;
+  const cachedRes = await withEdgeCache(body, {service: "test", ttl: 60, cache}, async () => makeChunkedResponse());
+  assert.equal(store.size, 0);
+  assert.equal(cachedRes.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal((await cachedRes.arrayBuffer()).byteLength, totalBytes);
+
+  // logToolCall logs result "unknown" for > MAX_RESULT_BYTES chunked response and returns every byte.
+  const lines: string[] = [];
+  const origLog = console.log;
+  console.log = (line: string) => { lines.push(line); };
+  let loggedRes: Response;
+  try {
+    loggedRes = await logToolCall("test", body, makeChunkedResponse(), Date.now(), "Claude-User");
+  } finally {
+    console.log = origLog;
+  }
+  assert.equal(JSON.parse(lines[0]).result, "unknown");
+  assert.equal((await loggedRes.arrayBuffer()).byteLength, totalBytes);
+});
+
+test("SHR-6: originFirst strips untrusted X-1102tools-Monitor and X-Origin-Auth and re-injects monitor only with MONITOR_SECRET", async () => {
+  // Helper unit checks.
+  assert.equal(isAuthenticatedMonitor(new Headers({"X-1102tools-Monitor": "1"}), {}), false);
+  assert.equal(isAuthenticatedMonitor(new Headers({"X-1102tools-Monitor": "1", "X-1102tools-Monitor-Secret": "wrong"}), {MONITOR_SECRET: "good"}), false);
+  assert.equal(isAuthenticatedMonitor(new Headers({"X-1102tools-Monitor": "1", "X-1102tools-Monitor-Secret": "good"}), {MONITOR_SECRET: "good"}), true);
+
+  const h = new Headers({"X-1102tools-Monitor": "1", "X-1102tools-Monitor-Secret": "wrong", "X-Origin-Auth": "spoofed", "Accept": "application/json"});
+  sanitizeForwardHeaders(h, {MONITOR_SECRET: "good"});
+  assert.equal(h.get("X-1102tools-Monitor"), null);
+  assert.equal(h.get("X-1102tools-Monitor-Secret"), null);
+  assert.equal(h.get("X-Origin-Auth"), null);
+  assert.equal(h.get("Accept"), "application/json");
+
+  // Spoofed headers are stripped before both origin AND container fallback.
+  const spoofedMock = withFetch(() => json({result: "origin"}));
+  try {
+    const reqHeaders = new Headers({"X-1102tools-Monitor": "1", "X-1102tools-Monitor-Secret": "bad", "X-Origin-Auth": "spoof"});
+    await originFirst({...ORIGIN, MONITOR_SECRET: "real-mon"}, "/mcp", {method: "POST", headers: reqHeaders, body: null}, async () => json({}));
+    assert.equal(spoofedMock.calls[0].headers.get("X-1102tools-Monitor"), null);
+    assert.equal(spoofedMock.calls[0].headers.get("X-1102tools-Monitor-Secret"), null);
+    assert.equal(spoofedMock.calls[0].headers.get("X-Origin-Auth"), "s3cret");
+    // Also stripped from init.headers so container fallback never sees spoofed headers.
+    assert.equal(reqHeaders.get("X-1102tools-Monitor"), null);
+    assert.equal(reqHeaders.get("X-Origin-Auth"), null);
+  } finally {
+    spoofedMock.restore();
+  }
+
+  // Authenticated monitor request re-injects X-1102tools-Monitor: 1 (without leaking secret).
+  const authedMock = withFetch(() => json({result: "origin"}));
+  try {
+    const reqHeaders = new Headers({"X-1102tools-Monitor": "1", "X-1102tools-Monitor-Secret": "real-mon"});
+    await originFirst({...ORIGIN, MONITOR_SECRET: "real-mon"}, "/mcp", {method: "POST", headers: reqHeaders, body: null}, async () => json({}));
+    assert.equal(authedMock.calls[0].headers.get("X-1102tools-Monitor"), "1");
+    assert.equal(authedMock.calls[0].headers.get("X-1102tools-Monitor-Secret"), null);
+  } finally {
+    authedMock.restore();
+  }
+});
+
+test("SHR-7: originFirst fails closed on /mcp when RELEASE_SHA is set and X-1102tools-Release is missing", async () => {
+  const missingMock = withFetch(() => new Response(
+    JSON.stringify({jsonrpc: "2.0", id: 1, result: {}}),
+    {status: 200, headers: {"Content-Type": "application/json"}},
+  ));
+  try {
+    let containerCalls = 0;
+    const res = await originFirst(
+      {ORIGIN_URL: "https://origin-release-missing.example", ORIGIN_SECRET: "sec", RELEASE_SHA: "expected-sha"},
+      "/mcp",
+      {method: "POST", headers: new Headers(), body: new TextEncoder().encode("{}").buffer as ArrayBuffer},
+      async () => { containerCalls++; return Response.json({jsonrpc: "2.0", id: 1, result: {from: "container"}}); },
+    );
+    assert.equal(containerCalls, 1);
+    assert.equal(res.headers.get("X-1102tools-Backend"), "container");
+  } finally {
+    missingMock.restore();
+  }
+
+  const matchingMock = withFetch(() => new Response(
+    JSON.stringify({jsonrpc: "2.0", id: 1, result: {from: "origin"}}),
+    {status: 200, headers: {"Content-Type": "application/json", "X-1102tools-Release": "expected-sha"}},
+  ));
+  try {
+    const res = await originFirst(
+      {ORIGIN_URL: "https://origin-release-match.example", ORIGIN_SECRET: "sec", RELEASE_SHA: "expected-sha"},
+      "/mcp",
+      {method: "POST", headers: new Headers(), body: new TextEncoder().encode("{}").buffer as ArrayBuffer},
+      async () => assert.fail("container should not be called when release matches"),
+    );
+    assert.equal(res.headers.get("X-1102tools-Backend"), "origin");
+  } finally {
+    matchingMock.restore();
   }
 });

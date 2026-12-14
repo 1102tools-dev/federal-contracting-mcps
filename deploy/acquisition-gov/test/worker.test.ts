@@ -541,3 +541,26 @@ test("exact RATE_COUNTER limit rejection works when overlapped with D1", async (
   assert.equal(body.result.isError, true);
   assert.match(body.result.content[0].text, /limit of 120 calls per minute/);
 });
+
+test("ACQ-8 & ACQ-9: SECTION_CITE resists ReDoS and /health returns 503 when D1 meta.current is missing or failing", async () => {
+  // ACQ-8: repeated section symbols must fail fast without catastrophic backtracking
+  const start = performance.now();
+  const res = await worker.fetch(post({
+    jsonrpc: "2.0",
+    id: 99,
+    method: "tools/call",
+    params: {name: "get_rfo_part", arguments: {part: 10, section: "§".repeat(45) + "x"}},
+  }), env());
+  const elapsed = performance.now() - start;
+  assert.equal(res.status, 200);
+  assert.ok(elapsed < 500, `ReDoS check took ${elapsed.toFixed(1)}ms`);
+
+  // ACQ-9: /health returns 503 when meta.current is missing or D1 throws
+  const url = "https://acquisition-gov.1102tools.com/health";
+  const emptyDb = {prepare: () => ({all: async () => ({results: []})}), batch: async () => []};
+  const missing = await worker.fetch(new Request(url), {...env(), DB: emptyDb as any});
+  assert.equal(missing.status, 503);
+  const brokenDb = {prepare: () => ({all: async () => { throw new Error("D1_ERROR"); }}), batch: async () => { throw new Error("D1_ERROR"); }};
+  const broken = await worker.fetch(new Request(url), {...env(), DB: brokenDb as any});
+  assert.equal(broken.status, 503);
+});

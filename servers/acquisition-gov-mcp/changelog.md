@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.19
+
+Round 2 P0-P2 audit maintenance release. Hardens HTML/PDF extraction, PDF worker guards, Acquisition.gov Worker tools/routing, D1 loader validation, and shared `_pacing.py`.
+
 ## 1.0.18
 
 Silent-error and speed optimization release (Round 12):

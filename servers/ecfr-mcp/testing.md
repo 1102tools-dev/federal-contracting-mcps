@@ -42,6 +42,11 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 
 ## History
 
+### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.1.17`)
+
+- Hardened definitions, live Worker RPC/fallback handling (`deploy/ecfr/src/`), `scripts/load_ecfr.py`, Python 3.10-compatible `_admission.py` timeout handling (synced across `shared/hosted_admission.py` and all 7 hosted packages), and synced `_pacing.py`.
+- **Verification:** Offline Python **429 passed, 118 skipped, 0 failed**; Worker `deploy/ecfr` **34 passed, 0 failed**; `tests/test_ecfr_loader.py` **31 passed, 0 failed**; `check_hosted_contract.py ecfr` (13/13 unchanged).
+
 ### 2026-12-14 Silent-Error Audit & Fixes
 - **Upstream telemetry & `Retry-After` (`deploy/ecfr/src/live.ts`):** Aligned 429, 5xx, timeout, connection, and unreadable-response wording with Python (`"The government's eCFR API ..."` + `HTTP 429`/`HTTP 5xx` + `Retry-After` parsing) so `deploy/shared/edge.ts` classifies them as `upstream_error`; separated unexpected internal JS exceptions from upstream eCFR outages in `callLiveTool`.
 - **Edge L1 protocol-era isolation (`deploy/ecfr/src/worker.ts`):** Passed `variant: modern ? "modern" : "legacy"` to `withEdgeCache` so `2026-07-28` and legacy handshake clients never share or poison each other's Edge L1 entries.

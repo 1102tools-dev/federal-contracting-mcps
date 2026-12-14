@@ -2,7 +2,7 @@ import {MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded, tooLarge, withEd
 import {handleModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, dumpsPython, parseJson, type Py} from "./pyjson.ts";
-import {SERVER_INFO, accepts, callTool, isObject, validId, type Env} from "./rpc.ts";
+import {SERVER_INFO, accepts, callTool, isObject, readSession, validId, type Env} from "./rpc.ts";
 import {TOOLS} from "./tools.ts";
 
 export {callTool, type Env};
@@ -99,6 +99,16 @@ export default {
     if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "BLS OEWS", 120, waitUntil);
     if (url.pathname === "/health") {
       if (request.method !== "GET") return new Response(null, {status: 405});
+      try {
+        const {results} = await readSession(env.DB)
+          .prepare("SELECT version FROM active_release WHERE id = 1")
+          .all<{version: number}>();
+        if (!results.length || typeof results[0]?.version !== "number") {
+          return json({status: "error", reason: "no_active_release"}, 503);
+        }
+      } catch {
+        return json({status: "error", reason: "d1_unavailable"}, 503);
+      }
       // RELEASE_SHA is a Worker var set at deploy; "development" is the container's default.
       return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION});
     }
@@ -123,9 +133,20 @@ export default {
       serialize: (payload: Py) => string,
       run: () => Promise<Response>,
     ): Promise<Response> => {
+      let activeVersion: number | null = null;
+      try {
+        const {results} = await readSession(env.DB)
+          .prepare("SELECT version FROM active_release WHERE id = 1")
+          .all<{version: number}>();
+        if (typeof results[0]?.version === "number") activeVersion = results[0].version;
+      } catch {
+        // If D1 is unreachable, skip edge cache and let callTool handle retry/error reporting.
+      }
+      if (activeVersion === null) return tagD1(await run());
+      const release = `${env.RELEASE_SHA || SERVER_INFO.version}:r${activeVersion}`;
       const cached = await withEdgeCache(
         body,
-        {service: "bls-oews", ttl: 3600, release: env.RELEASE_SHA || SERVER_INFO.version, variant, request, waitUntil},
+        {service: "bls-oews", ttl: 3600, release, variant, request, waitUntil},
         async () => tagD1(await run()),
       );
       if (cached.headers.get("X-1102tools-Cache") !== "hit") return cached;

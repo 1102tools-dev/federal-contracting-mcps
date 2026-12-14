@@ -1,4 +1,5 @@
 import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
 import {
@@ -23,7 +24,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const STATE_RE = /^[A-Za-z]{2}$/;
 const NOTICE_ID_RE = /^[0-9a-f]{32}$/i;
 const NO_RESPONSE_TYPES = ["Award Notice", "Justification", "Justification and Approval (J&A)"];
-const EXPLORER_FTS = {keepOperatorWords: true, prefixDigitTokens: true};
+export const EXPLORER_FTS = {keepOperatorWords: true, prefixDigitTokens: true};
 /** A notice with no response deadline counts as open only if posted within this many days. */
 const OPEN_NO_DEADLINE_DAYS = 365;
 
@@ -72,16 +73,22 @@ function parseList(raw: string | null, fieldName: string, allowed?: string[], pa
   const items = raw.split(",").map(s => s.trim()).filter(Boolean);
   if (items.length > 20) throw new ToolError(`${fieldName} accepts at most 20 values.`);
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const item of items) {
+    let val: string;
     if (allowed) {
       const hit = allowed.find(a => a.toLowerCase() === item.toLowerCase());
       if (!hit) throw new ToolError(`${fieldName}: ${JSON.stringify(item)} is not a valid ${hint ?? fieldName}.`);
-      out.push(hit);
+      val = hit;
     } else if (pattern) {
       if (!pattern.test(item)) throw new ToolError(`${fieldName}: ${JSON.stringify(item)} is not ${hint ?? "valid"}.`);
-      out.push(item.toUpperCase());
+      val = item.toUpperCase();
     } else {
-      out.push(item.toUpperCase());
+      val = item.toUpperCase();
+    }
+    if (!seen.has(val)) {
+      seen.add(val);
+      out.push(val);
     }
   }
   return out;
@@ -1319,7 +1326,6 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
   const department = (sp.get("agency") ?? "").trim().slice(0, 200);
   const naicsList = parseList(sp.get("naics_codes"), "naics_codes", undefined, /^\d{2,6}$/, "a 2- to 6-digit NAICS code");
-  const naics = naicsList[0];
   const keywords = (sp.get("keywords") ?? "").trim().slice(0, 200);
   if (!historyDb) return {total: 0, returned: 0, changes: []};
 
@@ -1331,15 +1337,19 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
     where.push(ap.sql);
     params.push(...ap.params);
   }
-  if (naics && /^\d{2,6}$/.test(naics)) {
-    if (naics.length >= 6) {
-      where.push("c.naics_code = ?");
-      params.push(naics);
-    } else {
-      const upper = naics.slice(0, -1) + String.fromCharCode(naics.charCodeAt(naics.length - 1) + 1);
-      where.push("(c.naics_code >= ? AND c.naics_code < ?)");
-      params.push(naics, upper);
+  if (naicsList.length) {
+    const clauses: string[] = [];
+    for (const code of naicsList) {
+      if (code.length >= 6) {
+        clauses.push("c.naics_code = ?");
+        params.push(code);
+      } else {
+        const upper = code.slice(0, -1) + String.fromCharCode(code.charCodeAt(code.length - 1) + 1);
+        clauses.push("(c.naics_code >= ? AND c.naics_code < ?)");
+        params.push(code, upper);
+      }
     }
+    where.push(`(${clauses.join(" OR ")})`);
   }
   if (keywords) {
     if (NOTICE_ID_RE.test(keywords)) {
@@ -1644,8 +1654,9 @@ export async function handleExplorerApi(
   rawMetrics?: ExplorerMetrics,
   waitUntil?: (promise: Promise<unknown>) => void,
   attachmentsR2?: AttachmentsBucket,
+  monitorSecret?: string,
 ): Promise<Response> {
-  const metrics = request.headers.get("X-1102tools-Monitor") === "1" ? undefined : rawMetrics;
+  const metrics = isAuthenticatedMonitor(request.headers, {MONITOR_SECRET: monitorSecret}) ? undefined : rawMetrics;
   const started = Date.now();
   if (request.method === "OPTIONS") {
     return new Response(null, {status: 204, headers: explorerCorsHeaders(request)});
@@ -1721,7 +1732,13 @@ export async function handleExplorerApi(
   }
 
   if (endpoint.startsWith("attachments/")) {
-    const rawNoticeId = decodeURIComponent(endpoint.slice("attachments/".length)).trim();
+    let rawNoticeId: string;
+    try {
+      rawNoticeId = decodeURIComponent(endpoint.slice("attachments/".length)).trim();
+    } catch {
+      recordExplorerMetric(metrics, "attachments", url.searchParams, "", 400, Date.now() - started);
+      return jsonResponse({error: "Malformed percent-encoding in notice_id."}, request, 400);
+    }
     if (!NOTICE_ID_RE.test(rawNoticeId)) {
       recordExplorerMetric(metrics, "attachments", url.searchParams, "", 400, Date.now() - started);
       return jsonResponse({error: "notice_id must be a 32-character hex ID."}, request, 400);

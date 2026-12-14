@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.17
+
+Round 2 P0-P2 audit maintenance release. Hardens eCFR definitions, live Worker RPC/fallback handling, D1 loader validation, Python 3.10-compatible `_admission.py` request timeout handling (synced across all hosted packages), and shared `_pacing.py`.
+
 ## 1.1.16
 
 Silent-error checkup across all 13 tools in both the Python package and hosted Cloudflare Worker. Both now reject empty 200 XML responses, propagate upstream 429/5xx errors in `find_far_definition` fallbacks, validate Title 48 chapter/part conflicts, cited-title mismatches, and inverted date ranges, key `search_cfr(current_only=True)` by `(title, section)`, and summarize omitted table/note/example diffs plus `citations`/`authority`/`source` edits in `compare_versions`. Python raises `ToolError` subclasses for 4xx responses (surviving MCP SDK 2.3+) and fixes HTML-entity XML caching; the hosted Worker aligns 429/5xx error wording with `Retry-After`, isolates Edge L1 cache by MCP protocol era, avoids double-counting rate limits on forwarded D1 calls, forwards explicit newer dates live, expands HTML named entities, and updates `parity.py` and `/privacy`. Tools are unchanged.

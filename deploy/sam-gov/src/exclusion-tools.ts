@@ -26,7 +26,7 @@ export const EXCLUSION_TOOL = {
       excluding_agency_code: {type: "string", maxLength: 100},
       state_province: {type: "string", maxLength: 100},
       country: {type: "string", pattern: "^[A-Za-z]{3}$", description: "3-character ISO alpha-3 country code, e.g. USA."},
-      page: {type: "integer", minimum: 0, maximum: 100000, default: 0},
+      page: {type: "integer", minimum: 0, maximum: 1000, default: 0},
       size: {type: "integer", minimum: 1, maximum: 100, default: 10},
     },
     additionalProperties: false,
@@ -127,7 +127,7 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
   const country = text(args, "country")?.toUpperCase();
   if (country && !/^[A-Z]{3}$/.test(country)) throw new ToolError("country must be 3-character ISO alpha-3 (USA, CAN, GBR).");
   const indexedState = country === "USA" && !!state && /^[A-Za-z]{2}$/.test(state);
-  const page = integer(args, "page", 0, 0, 100000);
+  const page = integer(args, "page", 0, 0, 1000);
   const size = integer(args, "size", 10, 1, 100);
   // One statement snapshots rows and metadata together, even across a loader swap.
   const predicates: string[] = [];

@@ -120,9 +120,13 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
         version = cachedVersion.value;
       } else {
         version = ((await db.prepare(VERSION_SQL).all<{value: string}>()).results[0]?.value) ?? null;
-        versionCache.set(env.DB, {value: version, expires: Date.now() + VERSION_TTL_MS});
+        if (version === null || !version.startsWith("writing-")) {
+          versionCache.set(env.DB, {value: version, expires: Date.now() + VERSION_TTL_MS});
+        } else {
+          versionCache.delete(env.DB);
+        }
       }
-      if (version !== null) {
+      if (version !== null && !version.startsWith("writing-")) {
         key = await answerKey(name, validated, version, env.RELEASE_SHA || SERVER_INFO.version);
         const hit = await cache.match(key).catch(() => undefined);
         const text = hit && await hit.text().catch(() => undefined);
@@ -144,7 +148,7 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
     const data = await handler(seen?.db ?? db, args);
     const text = dumps(data, 2);
     // Stored only when every read saw the version the key names (no load in between).
-    if (cache && key && seen!.versions.length) {
+    if (cache && key && version && !version.startsWith("writing-") && seen!.versions.length) {
       if (seen!.versions.every(v => v === version)) {
         const put = cache.put(key, new Response(text, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${CACHE_SECONDS}`}})).catch(() => {});
         if (trace.waitUntil) trace.waitUntil(put);

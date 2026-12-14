@@ -17,7 +17,7 @@ _GUIDANCE_IDENTITY_RE = re.compile(
 # "FAR 15.305", "48 CFR 52.212-4(c)", "§ 15.305(a)(2)". Group 1 is the bare
 # section number; trailing paragraph cites are dropped.
 _SECTION_CITE_RE = re.compile(
-    r"(?:(?:far|part|section|48 ?c\.?f\.?r\.?) ?|§+ ?)*"
+    r"(?:(?:far|part|section|48 ?c\.?f\.?r\.?) ?|§ ?)*"
     r"([0-9]{1,2}\.[0-9]{3,4}(?:-[0-9]+)?)(?: ?\([a-z0-9]{1,4}\))*\.?"
 )
 

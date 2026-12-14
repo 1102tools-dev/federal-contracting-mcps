@@ -214,7 +214,7 @@ def _has_outlined_text(page, reader, extracted_text: str | None = None) -> bool:
 
 
 def _read_pdf(
-    body: bytes, *, page_start: int, page_end: int | None
+    body: bytes, *, page_start: int, page_end: int | None, allow_all_pages: bool = False
 ) -> tuple[str, str, list[str], dict[str, Any], int, int]:
     warnings: list[str] = []
     try:
@@ -233,10 +233,13 @@ def _read_pdf(
         return "", "unextractable", ["The PDF contains no pages."], {}, 0, 0
     if page_start < 1 or page_start > total:
         raise PdfPageRangeError(f"page_start must be between 1 and {total}; this PDF has {total} page(s).", total)
-    end = min(total, page_end if page_end is not None else min(total, page_start + 9))
+    if allow_all_pages and page_end is None:
+        end = total
+    else:
+        end = min(total, page_end if page_end is not None else min(total, page_start + 9))
     if end < page_start:
         raise UserInputError("page_end must be greater than or equal to page_start.")
-    if end - page_start + 1 > MAX_PDF_PAGES:
+    if not allow_all_pages and end - page_start + 1 > MAX_PDF_PAGES:
         raise UserInputError(f"A single call may retrieve at most {MAX_PDF_PAGES} pages.")
     pages: list[tuple[int, str]] = []
     empty = 0

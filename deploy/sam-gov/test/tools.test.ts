@@ -1537,3 +1537,31 @@ test("archived keyword search folds no-response counts and skips bm25 when not s
   const sumFtsQueries = histSql.filter(s => s.includes("archived_opportunities_fts"));
   assert.equal(sumFtsQueries.length, 1, "summarize runs a single GROUP BY scan per shard with folded no-response count");
 });
+
+test("SAM-6: include_archived caps offset + limit at 3,000", async () => {
+  const act = database(true, [notice(6001)]);
+  const hist = historyDatabase([notice(6101, {posted_date: "2024-06-01", posted_at: "2024-06-01 10:00:00", archived_on: "2024-09-01", source_file: "FY2024.csv"})]);
+  await assert.rejects(
+    () => searchOpportunities(act, {include_archived: true, offset: 2950, limit: 100}, NOW, hist),
+    (err: unknown) => err instanceof ToolError && /offset \+ limit up to 3000/.test(err.message),
+  );
+  // Boundary: offset + limit === 3000 is allowed.
+  const ok = await searchOpportunities(act, {include_archived: true, offset: 2900, limit: 100}, NOW, hist);
+  assert.equal(ok.returned, 0);
+});
+
+test("SAM-9: GET /health queries load_status and returns 503 when empty or failing", async () => {
+  const okRes = await worker.fetch(new Request("https://sam.1102tools.com/health"), env() as any);
+  assert.equal(okRes.status, 200);
+  assert.equal((await okRes.json() as any).status, "ok");
+
+  const emptyDb = database(false, []);
+  const emptyRes = await worker.fetch(new Request("https://sam.1102tools.com/health"), {...env(), DB: emptyDb} as any);
+  assert.equal(emptyRes.status, 503);
+  assert.equal((await emptyRes.json() as any).status, "unavailable");
+
+  const brokenDb = {prepare: () => { throw new Error("D1_ERROR: down"); }};
+  const errRes = await worker.fetch(new Request("https://sam.1102tools.com/health"), {...env(), DB: brokenDb} as any);
+  assert.equal(errRes.status, 503);
+  assert.equal((await errRes.json() as any).status, "unavailable");
+});

@@ -148,8 +148,9 @@ function indexDefinitions(paragraphs: string[]): Block[] {
   return blocks;
 }
 
-function phrasePattern(text: string): RegExp {
+function phrasePattern(text: string): RegExp | null {
   const words = strip(text).split(new RegExp(`[${SPACE}\\-\u2013\u2014]+`, "u")).filter(Boolean).map(escapeRegex);
+  if (!words.length) return null;
   return new RegExp(`(?<![A-Za-z0-9])${words.join(`[${SPACE}\\-\u2013\u2014]*`)}(?:s|es)?(?![A-Za-z0-9])`, "iu");
 }
 
@@ -160,6 +161,9 @@ const intersects = (a: Set<string>, b: Iterable<string>) => [...b].some(x => a.h
 export function find(paragraphs: string[], term: string) {
   const query = cleanQuery(term);
   const blocks = indexDefinitions(paragraphs);
+  if (!key(query)) {
+    return {query, definitions: [], mentions: [], did_you_mean: [], block_count: blocks.length};
+  }
   const wanted = [key(query), key(singular(query))];
   const how = new Map<number, string>();
   blocks.forEach((block, n) => {
@@ -233,12 +237,14 @@ export function find(paragraphs: string[], term: string) {
   const owner = new Map<number, string>();
   for (const block of blocks) for (let i = block.start; i < block.end; i++) owner.set(i, block.term);
   const mentions = [];
-  for (let i = 0; i < paragraphs.length; i++) {
-    if (covered.has(i)) continue;
-    if (!pattern.test(paragraphs[i].replaceAll("*", ""))) continue;
-    const mention: Record<string, unknown> = {kind: "mention", paragraph_index: i, context: [paragraphs[i]]};
-    if (owner.has(i)) mention.term = owner.get(i);
-    mentions.push(mention);
+  if (pattern !== null) {
+    for (let i = 0; i < paragraphs.length; i++) {
+      if (covered.has(i)) continue;
+      if (!pattern.test(paragraphs[i].replaceAll("*", ""))) continue;
+      const mention: Record<string, unknown> = {kind: "mention", paragraph_index: i, context: [paragraphs[i]]};
+      if (owner.has(i)) mention.term = owner.get(i);
+      mentions.push(mention);
+    }
   }
   const suggestions: string[] = [];
   if (!definitions.length) {

@@ -71,6 +71,11 @@ Full read-only silent-error audit of `src/sam_gov_mcp/` (`server.py`, `_pacing.p
 2. **`vendor_responsibility_check` partial-failure tests:** Add offline tests where step 1 (entity) succeeds and step 2 (exclusion) raises 429/5xx/timeout (and vice versa) to confirm no partial-clear response can leak.
 3. **Live smoke rerun (`pytest -m live_smoke`):** When a federal/system key is available, re-run live smoke tests to confirm `ESB`/`NONE` set-asides and `include_sections` normalization against live SAM.gov endpoints.
 
+## December 14, 2026 — Round 2 P0–P2 Audit Maintenance (`1.0.20` / hosted `1.3.17`)
+
+- Synced `_pacing.py` from `shared/federal_api_pacing.py` (`SHR-4`), hardened hosted Worker tools/alerts/exclusions/Explorer API (`deploy/sam-gov/src/`) and `scripts/load_sam_opportunities.py`, and updated `deploy/sam-gov/tools-contract.json`.
+- **Verification:** Python offline suite **844 passed, 374 skipped, 0 failed**; Worker `deploy/sam-gov` **195 passed, 0 failed**; `tests/test_sam_loader.py` and shared `deploy/shared/edge.test.ts` (**43 passed**) all green.
+
 ## History
 
 Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md). The Round 10 paced live campaign referenced in the tests is in this file's git history.

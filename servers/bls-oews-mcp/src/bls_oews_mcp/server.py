@@ -273,6 +273,11 @@ def get_data_status() -> dict[str, Any]:
             f"BLS publishes the next OEWS release (May {int(meta['data_year']) + 1} estimates) "
             f"in spring {int(meta['data_year']) + 2}."
         ),
+        "update_note": (
+            "BLS publishes OEWS wage data once a year, in the spring. "
+            "This server checks weekly for a new release. "
+            "You can check as often as you like, but lookups return the same numbers until BLS publishes the next one."
+        ),
         "source": snapshot.source(),
     }
 

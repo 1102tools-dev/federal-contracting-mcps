@@ -43,6 +43,11 @@ Live tests are paced automatically. See [tests/README.md](tests/README.md) for w
 
 ## History
 
+### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.0.26`)
+
+- Hardened `server.py`, Worker `deploy/gsa-calc/src/index.ts` (protocol-era edge cache isolation and `HourlyBudget`/cooldown coordination across Origin and Container fallback), and synced `_pacing.py` and `_admission.py`.
+- **Verification:** Added `tests/test_calc_audit_fixes.py` and `deploy/gsa-calc/tests/worker-coordination.test.mjs`. Offline Python **385 passed, 122 skipped, 0 failed**; Worker **10 passed** + **2 coordination tests passed** (12/12); `check_hosted_contract.py gsa-calc` (8/8 unchanged).
+
 - **2026-12-14 Silent-Error Audit & Fixes (1.0.25):** Fixed 11 silent-error findings across `http.py`, `_throughput.py`, `server.py`, and `deploy/gsa-calc/src/{index.ts,hourly-budget.ts}`: `X-1102tools-Release` rollout header, `withEdgeCache` request validation, JSON-RPC `-32700` parse errors, stripping `X-1102tools-Provider-Retry-After`, preserving `X-1102tools-Cache`, 2-slot `vendor_rate_card` hourly budget without retry double-charging, rejecting `:` in `suggest_contains` and using verified colon fallback in `vendor_rate_card`, surfacing discovery truncation and uncapped `wage_stats.count`, blocking lowercase acronym false matches (`saic` vs `MOSAIC`), rejecting booleans on numeric parameters and whitespace-only/control-char optional filters, failing closed (uncached) on ES `timed_out`/`_shards.failed > 0`, tightening `_title_summary`/`_population_scope` and open-ended min bounds, and isolating corrupt pacing state from non-API MCP endpoints. Verified with 382 offline Python tests (0 failures, 122 live-gated skipped), 8 Worker `hourly-budget.test.mjs` tests, `npx tsc --noEmit`, and `scripts/check_hosted_contract.py gsa-calc` (8/8 tools unchanged).
 
 Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md). Pacing test results are in [keyless throughput evidence](../../docs/keyless-throughput.md).

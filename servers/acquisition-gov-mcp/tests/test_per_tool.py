@@ -166,7 +166,7 @@ async def test_get_rfo_guidance_contract(rig,scenario):
         assert ''.join(chunks)=='FAQ\n'+('test '*10000).strip()
     elif scenario=='pdf_heading':assert result['content'].startswith('Requested heading') and 'Introductory' not in result['content']
     elif scenario=='encrypted_pdf':assert result['text_extraction_status']=='encrypted' and result['content']==''
-    elif scenario=='pdf_page_cap':assert result['total_pages']==30 and '[Page 25]' in result['content'] and '[Page 26]' not in result['content'] and any('elsewhere' in w for w in result['warnings'])
+    elif scenario=='pdf_page_cap':assert result['total_pages']==30 and '[Page 25]' in result['content'] and '[Page 30]' in result['content'] and not any('elsewhere' in w for w in result['warnings'])
     else:assert result['agency']=='FAR Council' and result['issuance_date']=='2025-05-02' and result['effective_date']=='2025-06-01' and result['far_parts']==[]
 
 @pytest.mark.p1

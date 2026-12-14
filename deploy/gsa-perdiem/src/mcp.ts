@@ -55,7 +55,8 @@ function context(env: WorkerEnv, runtime: Runtime): Context {
   const db = readSession(env.DB);
   return {
     snapshot: new Snapshot(db),
-    upstream: new Upstream({db, key: env.PERDIEM_API_KEY, cache, fetch: runtime.fetch, waitUntil: runtime.waitUntil, ...runtime.upstream}),
+    // Upstream writes/reads shared budget & cooldown against primary DB (not a read replica).
+    upstream: new Upstream({db: env.DB, key: env.PERDIEM_API_KEY, cache, fetch: runtime.fetch, waitUntil: runtime.waitUntil, ...runtime.upstream}),
     today: runtime.now ? runtime.now() : new Date(),
   };
 }
@@ -146,6 +147,19 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil);
   if (url.pathname === "/health") {
     if (request.method !== "GET") return new Response(null, {status: 405});
+    if (!env.PERDIEM_API_KEY?.trim()) {
+      return json({status: "error", reason: "missing_api_key"}, 503);
+    }
+    try {
+      const {results} = await readSession(env.DB)
+        .prepare("SELECT release FROM release WHERE id = 1")
+        .all<{release: string}>();
+      if (!results.length || !results[0]?.release) {
+        return json({status: "error", reason: "no_active_release"}, 503);
+      }
+    } catch {
+      return json({status: "error", reason: "d1_unavailable"}, 503);
+    }
     // As the container reported it: "development" when no release is recorded.
     return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION});
   }
@@ -211,13 +225,42 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   };
   if (rt.cache && !rt.edgeCache) return answerD1();
   if (isModern && !isCacheableModernToolCall(request, raw)) return answerD1();
+  let d1Release: string | null = null;
+  try {
+    const {results} = await readSession(env.DB)
+      .prepare("SELECT release FROM release WHERE id = 1")
+      .all<{release: string}>();
+    if (typeof results[0]?.release === "string" && results[0].release) {
+      d1Release = results[0].release;
+    }
+  } catch {
+    // If D1 is unreachable, skip edge cache and let answerD1 handle retry/error reporting.
+  }
+  if (d1Release === null) return answerD1();
+  const today = rt.now ? rt.now() : new Date();
+  const utcDate = today.toISOString().slice(0, 10);
+  const resolvedFy = today.getUTCMonth() + 1 >= 10 ? today.getUTCFullYear() + 1 : today.getUTCFullYear();
+  let omitsFiscalYear = false;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(raw));
+    if (parsed && typeof parsed === "object" && parsed.method === "tools/call") {
+      const args = parsed.params?.arguments;
+      if (args === undefined || args === null || (typeof args === "object" && !Array.isArray(args) && (args.fiscal_year === undefined || args.fiscal_year === null))) {
+        omitsFiscalYear = true;
+      }
+    }
+  } catch {
+    // Non-JSON bodies bypass edge cache inside withEdgeCache.
+  }
+  const baseVariant = isModern ? "modern" : "legacy";
+  const variant = omitsFiscalYear ? `${baseVariant}:${utcDate}:fy${resolvedFy}` : baseVariant;
   return withEdgeCache(
     raw,
     {
       service: "gsa-perdiem",
       ttl: 3600,
-      release: env.RELEASE_SHA || SERVER_VERSION,
-      variant: isModern ? "modern" : "legacy",
+      release: `${env.RELEASE_SHA || SERVER_VERSION}:${d1Release}`,
+      variant,
       request,
       cache: rt.edgeCache ?? undefined,
       waitUntil,

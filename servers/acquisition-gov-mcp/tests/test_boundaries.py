@@ -66,7 +66,7 @@ async def test_redirect_allowlist_and_chain_limit_for_both_transports(monkeypatc
     monkeypatch.setattr(s,'_prefer_system_curl',use_curl);monkeypatch.setattr(s,'_curl_once',curl)
     monkeypatch.setattr(s.shutil,'which',lambda n:'/usr/bin/curl')
     try:
-        with pytest.raises(ValueError,match='allowlist'):await s._fetch_bytes(s.RFO_INDEX_URL,allowed_types=('text/html',),max_bytes=100)
+        with pytest.raises(s.GovernmentApiError,match='allowlist'):await s._fetch_bytes(s.RFO_INDEX_URL,allowed_types=('text/html',),max_bytes=100)
         assert len(calls)==2 and all('169.254' not in url for url in calls)
         calls.clear();locations[:]=['/loop']
         with pytest.raises(RuntimeError,match='redirect limit'):await s._fetch_bytes(s.RFO_INDEX_URL,allowed_types=('text/html',),max_bytes=100)

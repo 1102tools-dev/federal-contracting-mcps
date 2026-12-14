@@ -174,8 +174,9 @@ def _extract_pdf_pages_once(body: bytes) -> tuple[list[tuple[int, str, list[str]
             text = page.extract_text() or ""
             try:
                 outlined = _pdf._has_outlined_text(page, reader, extracted_text=text)
-            except TypeError:
-                outlined = _pdf._has_outlined_text(page, reader)
+            except Exception as exc:
+                outlined = False
+                warnings.append(f"Page {number} outlined-text check failed: {type(exc).__name__}.")
             if outlined:
                 text = "[Parser notice: This page contains text drawn as outlines. Important words could not be extracted. Read the official PDF before deciding which rule applies.]"
                 warnings.append(f"Page {number} contains outlined text that could not be recovered; important words may be missing. Consult the official PDF.")
@@ -336,7 +337,7 @@ def section_spans(node) -> tuple[str, list]:
     return "\n".join(lines), rows
 
 
-def parse_html(body: bytes, part: int | None, verify: int = 40) -> dict:
+def parse_html(body: bytes, part: int | None, verify: int = 40, resource: str | None = None) -> dict:
     """A part or guidance page as _parse_html_document reads it, plus every heading's section."""
     original, captured = _html._extract_section, {}
 
@@ -347,7 +348,7 @@ def parse_html(body: bytes, part: int | None, verify: int = 40) -> dict:
     _html._extract_section = capture
     text_error = None
     try:
-        page = _html._parse_html_document(body, part=part, heading=None, cursor=None, maximum=constants.MAX_OUTPUT_CHARACTERS)
+        page = _html._parse_html_document(body, part=part, resource=resource, heading=None, cursor=None, maximum=constants.MAX_OUTPUT_CHARACTERS)
         dates = {"issuance_date": page["issuance_date"], "updated_date": page["updated_date"]}
     except (ValueError, RuntimeError) as exc:
         if "node" not in captured:
@@ -387,7 +388,7 @@ def parse_worker(kind: str, arguments: dict) -> None:
     if kind == "index":
         result = parse_index(body, arguments["final_url"])
     elif kind == "html":
-        result = parse_html(body, arguments.get("part"))
+        result = parse_html(body, arguments.get("part"), resource=arguments.get("resource"))
     elif kind == "guidance_pdf":
         result = parse_guidance_pdf(body)
     else:
@@ -413,7 +414,8 @@ async def parse(kind: str, body: bytes, **arguments) -> dict:
 # ---------- fetching ----------
 
 def fatal(message: str) -> bool:
-    return ("rate limited the request" in message or "cooldown remains active" in message
+    return ("rate limited the request" in message or "is limiting requests right now" in message
+            or "cooldown remains active" in message
             or message.startswith("Acquisition.gov returned HTTP 403"))
 
 
@@ -425,6 +427,7 @@ def unavailable(result: dict | None) -> bool:
 
 def transient(message: str) -> bool:
     return (message.startswith(("Network error calling", "System curl"))
+            or "isn't responding right now" in message
             or any(message.startswith(f"Acquisition.gov returned HTTP {code}") for code in range(500, 600)))
 
 
@@ -668,6 +671,14 @@ class Fetcher:
                     self.log(f"Acquisition.gov asked us to wait {cooldown.group(1)} s; waiting.")
                     await asyncio.sleep(int(cooldown.group(1)) + 5)
                     continue
+                if "is limiting requests right now" in message and self.max_cooldown and waits < 5:
+                    mins = re.search(r"Try again in about (\d+) minutes?\.", message)
+                    wait_seconds = int(mins.group(1)) * 60 if mins else None
+                    if wait_seconds is not None and wait_seconds <= self.max_cooldown:
+                        waits += 1
+                        self.log(f"Acquisition.gov asked us to wait ~{wait_seconds} s; waiting.")
+                        await asyncio.sleep(wait_seconds + 5)
+                        continue
                 if "rate limited the request" in message and self.max_cooldown and "Retry-After=" in message and waits < 5:
                     waits += 1
                     continue  # the next attempt reports the recorded cooldown
@@ -742,8 +753,8 @@ class Fetcher:
             content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type not in allowed:
                 raise RuntimeError(f"Unexpected Content-Type {content_type!r} from Acquisition.gov.")
-            if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
-                raise RuntimeError("Unexpected compressed Acquisition.gov response; identity encoding is required.")
+            if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity", "gzip"):
+                raise RuntimeError("Unexpected compressed Acquisition.gov response; only identity or gzip encoding is supported.")
             self.downloads += 1
             self.bytes += len(body)
             return {"url": url, "final_url": current, "content_type": content_type, "body": body,
@@ -924,15 +935,23 @@ def agency_table(parts: list) -> list:
     normalize = lambda text: re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()  # noqa: E731
 
     def acronym(name):
-        match = re.search(r"(?:\(([A-Z][A-Z0-9]{1,9})\)|(?:^|\s)([A-Z][A-Z0-9]{1,9}))$", name)
-        return (match.group(1) or match.group(2)) if match else None
+        match = re.search(
+            r"(?:\(([A-Za-z][A-Za-z0-9]{1,9})\)|(?:^|\s)((?:Do[A-Z]|[A-Z][A-Z0-9]{1,9})))$",
+            name,
+        )
+        if not match:
+            return None
+        token = match.group(1) or match.group(2)
+        if sum(ch.isupper() for ch in token) >= 2:
+            return token.upper()
+        return None
 
     table = [[name, normalize(name), acronym(name)] for name in names]
     # Cross-check against the package's matcher.
     for name, norm, _ in table:
         if not norm:
             continue
-        direct = {n for n, m, _ in table if norm in m}
+        direct = {n for n, m, _ in table if f" {norm} " in f" {m} "}
         aliases = {a for n, _, a in table if n in direct} - {None}
         expected = direct | {n for n, _, a in table if a in aliases}
         if expected != server._matching_agency_names(parts, name):
@@ -1112,7 +1131,7 @@ class Loader:
         for name, url in constants.GUIDANCE_URLS.items():
             pdf = name == "deviation_guidance"
             fetched = await self.fetcher.fetch(url, PDF if pdf else HTML)
-            fetched_pages.append((f"guidance:{name}", fetched, "guidance", "guidance_pdf" if pdf else "html", {}))
+            fetched_pages.append((f"guidance:{name}", fetched, "guidance", "guidance_pdf" if pdf else "html", {} if pdf else {"resource": name}))
         self.prefetch_existing([
             doc_id(pk, f["sha256"], **inp, **({"generation": self.generation} if self.generation else {}))
             for _, f, _, pk, inp in fetched_pages if "error" not in f and f.get("sha256")

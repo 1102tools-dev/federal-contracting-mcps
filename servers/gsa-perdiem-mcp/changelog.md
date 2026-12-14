@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.2.10
+
+Round 2 P0-P2 audit maintenance release. Hardens snapshot builder validation (`build_snapshot.py`), hosted Worker MCP/upstream error handling, and syncs `_pacing.py` and `_admission.py`.
+
 ## 1.2.9
 
 Fixes silent county, ZIP, comparison, M&IE and hosted caching edge cases found during the December 2026 audit:

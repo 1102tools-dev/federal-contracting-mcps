@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {callResult} from "../../shared/edge.ts";
-import {callLiveTool, makeLiveBackend, type FetchFn} from "../src/live.ts";
+import {callLiveTool, configureLiveGate, makeLiveBackend, type FetchFn} from "../src/live.ts";
+import {find as findDefinitions} from "../src/definitions.ts";
 import {makeWorker} from "../src/worker.ts";
 import {parseXmlToText, unescapeHtml} from "../src/xml.ts";
 
@@ -170,12 +171,15 @@ test("historical get_cfr_content, raw_xml, and /health work standalone without O
     return new Response("Not Found", {status: 404});
   };
 
-  const emptyDb = {
-    prepare: () => ({bind: () => ({all: async () => ({results: []})}), all: async () => ({results: []})}),
+  const readyDb = {
+    prepare: (sql: string) => ({
+      bind: () => ({all: async () => ({results: []})}),
+      all: async () => ({results: sql.includes("meta") ? [{value: "v1"}] : []}),
+    }),
     batch: async (stmts: unknown[]) => stmts.map(() => ({results: []})),
   };
   const worker = makeWorker(makeLiveBackend(mockFetch));
-  const env = {DB: emptyDb, REQUEST_LIMITER: {limit: async () => ({success: true})}, RELEASE_SHA: "standalone-sha"} as any;
+  const env = {DB: readyDb, REQUEST_LIMITER: {limit: async () => ({success: true})}, RELEASE_SHA: "standalone-sha"} as any;
 
   // /health answered directly with X-1102tools-Backend: d1
   const health = await worker.fetch(new Request("https://ecfr.1102tools.com/health"), env);
@@ -370,4 +374,106 @@ test("live validation catches cited titles, chapter conflicts, and inverted date
 
   // Full HTML4 named entities in xml.ts
   assert.equal(unescapeHtml("caf&eacute; &dagger; m&sup2; 5&permil; &OElig;"), "caf\u00e9 \u2020 m\u00b2 5\u2030 \u0152");
+});
+
+test("ECFR-1: live.ts rejects chapter-only get_cfr_content and oversized raw_xml with streaming cap", async () => {
+  const unusedFetch: FetchFn = async () => { throw new Error("should not fetch"); };
+  const chapterErr = await callLiveTool("get_cfr_content", {title_number: 48, chapter: "1"}, unusedFetch) as any;
+  assert.equal(chapterErr.isError, true);
+  assert.match(chapterErr.content[0].text, /cannot return an entire chapter/);
+
+  const hugeFetch: FetchFn = async (input) => {
+    const url = String(input);
+    if (url.includes("/titles.json")) {
+      return jsonResp({titles: [{number: 48, up_to_date_as_of: "2026-10-29", reserved: false}]});
+    }
+    const chunk = new TextEncoder().encode("x".repeat(500_000));
+    let count = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (count++ < 10) controller.enqueue(chunk);
+        else controller.close();
+      },
+    });
+    return new Response(stream, {status: 200, headers: {"Content-Type": "application/xml"}});
+  };
+  const bigRes = await callLiveTool("get_cfr_content", {section: "15.305", raw_xml: true}, hugeFetch) as any;
+  assert.equal(bigRes.isError, true);
+  assert.match(bigRes.content[0].text, /exceeds the hosted 4 MB size limit/);
+});
+
+test("ECFR-2: onlyCurrent degrades per-part errors to not checked, caps subrequests, and honors 429 cooldown + pacing", async () => {
+  let versionCalls = 0;
+  const results = Array.from({length: 10}, (_, i) => ({
+    hierarchy: {title: 48, part: String(i + 1), section: `${i + 1}.1`},
+    starts_on: "2026-01-01",
+    full_text_excerpt: `hit ${i}`,
+  }));
+  const mockFetch: FetchFn = async (input) => {
+    const url = String(input);
+    if (url.includes("/api/search/v1/results")) {
+      return jsonResp({results, meta: {total_count: results.length}});
+    }
+    if (url.includes("/api/versioner/v1/versions/title-48")) {
+      versionCalls++;
+      if (url.includes("part=1&") || url.endsWith("part=1")) {
+        return new Response("server error", {status: 503});
+      }
+      // Each remaining part claims 3 pages -> without cap, 9*3 = 27 calls; cap must stop at 15.
+      return jsonResp({
+        content_versions: [{identifier: "2.1", date: "2026-01-01", issue_date: "2026-01-01", removed: false}],
+        meta: {total_pages: 3},
+      });
+    }
+    return new Response("Not Found", {status: 404});
+  };
+  const res = await callLiveTool("search_cfr", {query: "contract"}, mockFetch) as any;
+  assert.equal(res.isError, false);
+  assert.ok(versionCalls <= 15, `expected <= 15 subrequests, got ${versionCalls}`);
+  assert.equal(res.structuredContent.results[0].current_check, "not checked");
+  assert.ok(res.structuredContent.current_check.not_checked >= 2);
+
+  // Pacing + 429 cooldown gate
+  let nowMs = 1_000_000;
+  const sleeps: number[] = [];
+  let hits = 0;
+  const gatedFetch: FetchFn = async () => {
+    hits++;
+    if (hits === 2) return new Response("rate limited", {status: 429, headers: {"Retry-After": "120"}});
+    return jsonResp({titles: [{number: 48, up_to_date_as_of: "2026-10-29", reserved: false}]});
+  };
+  configureLiveGate(gatedFetch, {
+    minIntervalMs: 250,
+    now: () => nowMs,
+    sleep: async (ms) => { sleeps.push(ms); nowMs += ms; },
+  });
+  const ok1 = await callLiveTool("get_latest_date", {title_number: 48}, gatedFetch) as any;
+  assert.equal(ok1.isError, false);
+  const limited = await callLiveTool("get_latest_date", {title_number: 48}, gatedFetch) as any;
+  assert.equal(limited.isError, true);
+  assert.match(limited.content[0].text, /limiting requests/);
+  assert.deepEqual(sleeps, [250]);
+  // During cooldown, third call fails fast without calling fetchFn
+  const blocked = await callLiveTool("get_latest_date", {title_number: 48}, gatedFetch) as any;
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /limiting requests/);
+  assert.equal(hits, 2);
+});
+
+test("ECFR-5 & ECFR-6: punctuation-only definitions and search_cfr cited-title + independent chapter validation", async () => {
+  const unusedFetch: FetchFn = async () => { throw new Error("should not fetch"); };
+  const punct = await callLiveTool("find_far_definition", {term: "---"}, unusedFetch) as any;
+  assert.equal(punct.isError, true);
+  assert.match(punct.content[0].text, /no words left/);
+  assert.deepEqual(findDefinitions(["*Acquisition* means buying.", "Other paragraph."], "---").mentions, []);
+
+  // ECFR-6: invalid adopted cited title 999
+  const badTitle = await callLiveTool("search_cfr", {query: "x", section: "999 CFR 200.320"}, unusedFetch) as any;
+  assert.equal(badTitle.isError, true);
+  assert.match(badTitle.content[0].text, /must be between 1 and 50/);
+
+  // ECFR-6: independent part + section chapter check in Title 48
+  const conflict = await callLiveTool("search_cfr", {query: "x", title: 48, chapter: "1", part: "15", section: "252.204-7012"}, unusedFetch) as any;
+  assert.equal(conflict.isError, true);
+  assert.match(conflict.content[0].text, /252\.204-7012 is in Title 48 chapter 2/);
 });

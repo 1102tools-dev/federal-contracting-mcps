@@ -333,3 +333,115 @@ async def test_cancel_waiting_for_file_lock_does_not_leave_an_orphan_acquire(tmp
     assert entered.is_set()
     with FileLock(holder.lock_file).acquire(timeout=0.2):
         pass
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_interval_sleep_does_not_update_last_completed(tmp_path: Path) -> None:
+    """SHR-4: Cancelling while waiting in self.sleep() must not distort last_completed."""
+    from filelock import FileLock
+
+    clock = FakeClock(now=1_000.0)
+    sleep_started = asyncio.Event()
+    never_finish = asyncio.Event()
+
+    async def blocking_sleep(_seconds: float) -> None:
+        sleep_started.set()
+        await never_finish.wait()
+
+    pacer = FederalApiPacer(
+        bucket="cancel-sleep.gov",
+        default_interval=10.0,
+        environment={},
+        clock=clock.now,
+        sleep=clock.sleep,
+        pacing_dir=tmp_path,
+    )
+    async with pacer.request_slot():
+        pass
+    state_path = tmp_path / f"{pacer._identity()}.json"
+    initial_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert initial_state["last_completed"] == pytest.approx(1_000.0)
+
+    # Advance clock by 2s (within 10s interval), then cancel during sleep.
+    clock.value = 1_002.0
+    pacer.sleep = blocking_sleep
+
+    async def cancelled_caller() -> None:
+        async with pacer.request_slot():
+            pytest.fail("should never enter slot when cancelled during sleep")
+
+    task = asyncio.create_task(cancelled_caller())
+    await sleep_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # State file must keep the original last_completed (1000.0), not 1002.0.
+    after_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert after_state["last_completed"] == pytest.approx(1_000.0)
+    # Lock must be cleanly released.
+    with FileLock(str(tmp_path / f"{pacer._identity()}.lock")).acquire(timeout=0.2):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_state_write_holds_lock_until_write_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SHR-4: Cancelling while _write_state runs off-loop must not release lock early."""
+    import threading
+
+    clock = FakeClock(now=2_000.0)
+    pacer = FederalApiPacer(
+        bucket="cancel-write.gov",
+        default_interval=1.0,
+        environment={},
+        clock=clock.now,
+        sleep=clock.sleep,
+        pacing_dir=tmp_path,
+    )
+
+    events: list[str] = []
+    write_started = threading.Event()
+    allow_write_finish = threading.Event()
+    real_write = FederalApiPacer._write_state
+
+    def slow_write(path: Path, state: dict[str, float]) -> None:
+        events.append("write_start")
+        write_started.set()
+        assert allow_write_finish.wait(timeout=5.0)
+        real_write(path, state)
+        events.append("write_end")
+
+    class TrackingLock:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def acquire(self, **_kwargs) -> None:
+            events.append("lock_acquire")
+
+        def release(self) -> None:
+            events.append("lock_release")
+
+    monkeypatch.setattr(pacing_module, "FileLock", TrackingLock)
+    monkeypatch.setattr(pacer, "_write_state", slow_write)
+
+    async def caller() -> None:
+        async with pacer.request_slot():
+            pass
+
+    task = asyncio.create_task(caller())
+    # Wait until the background thread enters slow_write.
+    while not write_started.is_set():
+        await asyncio.sleep(0.01)
+
+    # Cancel the task while _write_state is in flight.
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert "lock_release" not in events, "lock must not be released while _write_state is still running"
+
+    allow_write_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events == ["lock_acquire", "write_start", "write_end", "lock_release"]

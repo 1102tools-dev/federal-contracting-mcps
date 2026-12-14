@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 2.0.12
+
+Round 2 P0-P2 audit maintenance release. Adds Worker-layer hourly budget coordination (`hourly-budget.ts`), hardens HTTP/server edge cases and hosted Worker checks, and syncs `_pacing.py` and `_admission.py`.
+
 ## 2.0.11
 
 Silent-error fixes across local and hosted deployments (tools and contracts unchanged):

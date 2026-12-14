@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.23
+
+Round 2 P0-P2 audit maintenance release. Adds `tzdata` to package dependencies and Docker images for reliable Eastern-time `ZoneInfo` lookups, hardens HTTP/server validation and hosted Worker routing, and syncs `_pacing.py` and `_admission.py`.
+
 ## 1.0.22
 
 Silent-error audit fixes across the server and hosted Worker. Tool names and parameters are unchanged.

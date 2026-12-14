@@ -293,6 +293,7 @@ class FederalApiPacer:
                     await asyncio.sleep(0.05)
             slot = RequestSlot(now=self.clock)
             state: dict[str, float] = {}
+            entered = False
             try:
                 state = self._read_state(state_path)
                 now = self.clock()
@@ -302,14 +303,27 @@ class FederalApiPacer:
                 )
                 if ready_at > now:
                     await self.sleep(ready_at - now)
+                entered = True
                 yield slot
             finally:
-                state["last_completed"] = self.clock()
-                state["cooldown_until"] = max(
-                    state.get("cooldown_until", 0.0), slot.cooldown_until
-                )
                 try:
-                    await asyncio.to_thread(self._write_state, state_path, state)
+                    if entered:
+                        state["last_completed"] = self.clock()
+                        state["cooldown_until"] = max(
+                            state.get("cooldown_until", 0.0), slot.cooldown_until
+                        )
+                        write_task = asyncio.create_task(
+                            asyncio.to_thread(self._write_state, state_path, state)
+                        )
+                        cancelled: asyncio.CancelledError | None = None
+                        while True:
+                            try:
+                                await asyncio.shield(write_task)
+                                break
+                            except asyncio.CancelledError as exc:
+                                cancelled = exc
+                        if cancelled is not None:
+                            raise cancelled
                 finally:
                     lock.release()
 

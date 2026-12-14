@@ -37,6 +37,8 @@ MIN_ROWS = 20000
 SQL_CHUNK_BYTES = 20_000_000
 DELETE_BATCH = 500
 PAGE = 20000
+D1_MAX_ATTEMPTS = 3
+D1_RETRY_BASE_SECONDS = 2.0
 
 # Source column -> D1 column. None means the column is read but not stored.
 COLUMNS = {
@@ -445,15 +447,18 @@ def build_active_archive_mirror(hist_st, older_st=None, latest_50_rows=None):
             "shard_bounds": bounds,
         },
     }
-    ov_parts = [s.get("explorer_overview_rollup") for s in (hist_st, older_st) if isinstance(s, dict) and s.get("explorer_overview_rollup")]
-    if ov_parts:
-        mirror["archive_explorer_overview_rollup"] = merge_rollup_shapes(ov_parts, DEEP_CAPS)
-    nt_parts = [s.get("explorer_nt_rollups") for s in (hist_st, older_st) if isinstance(s, dict) and s.get("explorer_nt_rollups")]
-    if nt_parts:
-        mirror["archive_explorer_nt_rollups"] = merge_rollup_maps(nt_parts)
-    sa_parts = [s.get("explorer_sa_rollups") for s in (hist_st, older_st) if isinstance(s, dict) and s.get("explorer_sa_rollups")]
-    if sa_parts:
-        mirror["archive_explorer_sa_rollups"] = merge_rollup_maps(sa_parts)
+    def emit_rollup(key, merge_fn, *merge_args):
+        hist_val = hist_st.get(key) if isinstance(hist_st, dict) else None
+        older_val = older_st.get(key) if isinstance(older_st, dict) else None
+        if has_older:
+            if hist_val and older_val:
+                mirror[f"archive_{key}"] = merge_fn([hist_val, older_val], *merge_args)
+        elif hist_val:
+            mirror[f"archive_{key}"] = merge_fn([hist_val], *merge_args)
+
+    emit_rollup("explorer_overview_rollup", merge_rollup_shapes, DEEP_CAPS)
+    emit_rollup("explorer_nt_rollups", merge_rollup_maps)
+    emit_rollup("explorer_sa_rollups", merge_rollup_maps)
     if isinstance(latest_50_rows, list):
         mirror["archive_latest_50_rows"] = latest_50_rows
     return mirror
@@ -580,9 +585,21 @@ class D1:
 
     def run(self, *args, capture=False):
         cmd = ["npx", "--no-install", "wrangler", "d1", "execute", self.database, f"--{self.target}", "--yes", *args]
-        result = subprocess.run(cmd, cwd=WORKER_DIR, check=True, text=True,
-                                stdout=subprocess.PIPE if capture else sys.stderr)
-        return result.stdout
+        for attempt in range(1, D1_MAX_ATTEMPTS + 1):
+            try:
+                result = subprocess.run(cmd, cwd=WORKER_DIR, check=True, text=True,
+                                        stdout=subprocess.PIPE if capture else sys.stderr)
+                return result.stdout
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                if attempt >= D1_MAX_ATTEMPTS:
+                    raise
+                delay = D1_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+                print(
+                    f"WARN: D1 command failed on {self.database} (attempt {attempt}/{D1_MAX_ATTEMPTS}, "
+                    f"{type(exc).__name__}); retrying in {delay:.1f}s",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
 
     def query(self, sql):
         return json.loads(self.run("--json", "--command", sql, capture=True))[0]["results"]
@@ -620,7 +637,7 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
         history.execute_file([(WORKER_DIR / "history-schema.sql").read_text()])
     hist_status = {
         r["key"]: json.loads(r["value"])
-        for r in history.query("SELECT key, value FROM history_status WHERE key NOT IN ('explorer_overview_rollup', 'explorer_nt_rollups', 'explorer_sa_rollups')")
+        for r in history.query("SELECT key, value FROM history_status")
     }
 
     added_ids = [i for i in active_rows if i not in existing_active]
@@ -705,25 +722,35 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
     arch_cols = [*FIELDS, "archived_on", "source_file", "row_hash"]
     aging_ids = [r["notice_id"] for r in history.query(f"SELECT notice_id FROM archived_opportunities WHERE {age_off_where}")]
     aging_rows = list(history.fetch_rows_by_ids("archived_opportunities", aging_ids, ", ".join(arch_cols)).values()) if (aging_ids and older is not None) else []
-    stmts.append(f"DELETE FROM archived_opportunities WHERE {age_off_where};")
     stmts.append(f"DELETE FROM opportunity_changes WHERE detected_date < {quote(cutoff_3yr)};")
+    age_off_deletes = []
+    for start in range(0, len(aging_ids), DELETE_BATCH):
+        batch_ids = ", ".join(quote(i) for i in aging_ids[start:start + DELETE_BATCH])
+        age_off_deletes.append(f"DELETE FROM archived_opportunities WHERE notice_id IN ({batch_ids});")
 
     history.execute_file(status_sql({LOADING_KEY: now_iso}, table="history_status"))
     try:
         db.execute_file(status_sql({"archive_loading_started_at": now_iso}, table="load_status"))
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"WARN: failed to set archive_loading_started_at: {type(exc).__name__}: {exc}", file=sys.stderr)
     older_moved = 0
     older_status = None
+    prev_older_status = {}
     try:
         for chunk in chunks(stmts):
             history.execute_file(chunk)
 
-        # Roll aging rows into HISTORY_DB_OLDER and prune >6yr rows gracefully
+        # Roll aging rows into HISTORY_DB_OLDER BEFORE deleting them from HISTORY_DB
+        # so a transient D1 write failure on HISTORY_DB_OLDER never loses notices.
         if older is not None:
             older_init = bool(older.query("SELECT name FROM sqlite_master WHERE type='table' AND name='history_status'"))
             if not older_init:
                 older.execute_file([(WORKER_DIR / "history-schema.sql").read_text()])
+            else:
+                prev_older_status = {
+                    r["key"]: json.loads(r["value"])
+                    for r in older.query("SELECT key, value FROM history_status")
+                }
             roll_stmts = [
                 archived_upsert_sql(r) for r in aging_rows
                 if r.get("posted_date") and r["posted_date"] >= cutoff_6yr
@@ -736,6 +763,11 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
             ]
             for chunk in chunks(older_stmts):
                 older.execute_file(chunk)
+
+        # Now that aging rows are durably written to HISTORY_DB_OLDER (or no older shard exists),
+        # delete those exact aged-off IDs from HISTORY_DB.
+        for chunk in chunks(age_off_deletes):
+            history.execute_file(chunk)
 
         # 5. Refresh cross-DB is_latest across active + both archive shards for solicitations touched today.
         #    IMPORTANT: use `solicitation_number COLLATE NOCASE IN (...)` (never `upper(...)`)
@@ -798,7 +830,6 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 "SELECT COUNT(*) AS n, COALESCE(SUM(is_latest), 0) AS lat, "
                 "MIN(posted_date) AS min_p, MAX(posted_date) AS max_p FROM archived_opportunities"
             )[0]
-            older_rollup = overview_rollup(older, older_agg["lat"])
             older_status = {
                 "file_date": file_date,
                 "loaded_at": utc_now(),
@@ -808,12 +839,15 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
                 "latest_versions": older_agg["lat"],
                 "earliest_posted_date": older_agg["min_p"],
                 "latest_posted_date": older_agg["max_p"],
-                "explorer_overview_rollup": older_rollup,
             }
             try:
+                older_status["explorer_overview_rollup"] = overview_rollup(older, older_agg["lat"])
                 older_status.update(build_dropdown_rollups(older))
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"WARN: older archive rollup build failed; preserving prior rollups: {type(exc).__name__}: {exc}", file=sys.stderr)
+                for k in ("explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups"):
+                    if k in prev_older_status and k not in older_status:
+                        older_status[k] = prev_older_status[k]
             older.execute_file(status_sql(older_status, table="history_status"))
 
         # 6. Summary bookkeeping for get_data_status
@@ -841,7 +875,8 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
         try:
             new_hist_status["explorer_overview_rollup"] = overview_rollup(history, agg["lat"])
             new_hist_status.update(build_dropdown_rollups(history))
-        except Exception:
+        except Exception as exc:
+            print(f"WARN: history archive rollup build failed; preserving prior rollups: {type(exc).__name__}: {exc}", file=sys.stderr)
             for k in ("explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups"):
                 if k in hist_status and k not in new_hist_status:
                     new_hist_status[k] = hist_status[k]
@@ -859,8 +894,8 @@ def sync_history(db, history, active_rows, past_archive_rows, existing_active, f
             )
             mirror_payload = build_active_archive_mirror(new_hist_status, older_status, top50)
             db.execute_file(status_sql(mirror_payload, table="load_status"))
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"WARN: failed to mirror archive status to active DB: {type(exc).__name__}: {exc}", file=sys.stderr)
     finally:
         history.execute_file([f"DELETE FROM history_status WHERE key = {quote(LOADING_KEY)};"])
         try:
@@ -928,9 +963,16 @@ def main(argv=None):
     if history_summary is not None:
         status["history"] = history_summary
     db.execute_file(status_sql({LOADING_KEY: utc_now()}))
-    for chunk in chunks(statements):
-        db.execute_file(chunk)
-    db.execute_file(status_sql(status) + [f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
+    try:
+        for chunk in chunks(statements):
+            db.execute_file(chunk)
+        db.execute_file(status_sql(status) + [f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
+    except Exception:
+        try:
+            db.execute_file([f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
+        except Exception as cleanup_exc:
+            print(f"WARN: failed to clear {LOADING_KEY} after load error: {type(cleanup_exc).__name__}: {cleanup_exc}", file=sys.stderr)
+        raise
     print(json.dumps(status, indent=2))
 
 

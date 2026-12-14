@@ -5,7 +5,7 @@ import SERVER from "../../../servers/ecfr-mcp/server.json" with {type: "json"};
 import {ToolError, validateArgs} from "./args.ts";
 import {PAGE_CHARS, paginate, sizeOf} from "./assemble.ts";
 import {truthy} from "./data.ts";
-import {cleanQuery, closeMatches, definingBlock, find} from "./definitions.ts";
+import {cleanQuery, closeMatches, definingBlock, find, key} from "./definitions.ts";
 import {dumps, dumpsPython, group, parseJson, repr, str, type Py} from "./pyjson.ts";
 import {cpLen, pyInt, strip} from "./text.ts";
 import {
@@ -26,6 +26,11 @@ const SEARCH_ORDERS = new Set(["relevance", "newest_first", "oldest_first", "hie
 const VERSION_PAGE = 1000;
 const MAX_VERSION_PAGES = 25;
 const CURRENT_CHECK_PARTS = 10;
+const MAX_ONLY_CURRENT_SUBREQUESTS = 15;
+const MAX_LIVE_XML_BYTES = 4_000_000;
+const MAX_LIVE_JSON_BYTES = 16_000_000;
+const DEFAULT_LIVE_MIN_INTERVAL_MS = 200;
+const DEFAULT_COOLDOWN_SECONDS = 60;
 const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo";
 const SERVER_INFO = {name: "ecfr", version: SERVER.version as string};
@@ -154,7 +159,113 @@ function whatWasAsked(status: number, path: string, params?: Record<string, stri
   return ` Request sent: ${path}${entries.length ? ` (${entries.join(", ")})` : ""}`;
 }
 
+export interface LiveGateOptions {
+  minIntervalMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+interface LiveGate {
+  minIntervalMs: number;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  cooldownUntil: number;
+  lastRequestAt: number;
+  queue: Promise<void>;
+}
+
+const liveGates = new WeakMap<FetchFn, LiveGate>();
+const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+function getLiveGate(fetchFn: FetchFn): LiveGate {
+  let gate = liveGates.get(fetchFn);
+  if (!gate) {
+    gate = {
+      minIntervalMs: fetchFn === fetch ? DEFAULT_LIVE_MIN_INTERVAL_MS : 0,
+      now: Date.now,
+      sleep: defaultSleep,
+      cooldownUntil: 0,
+      lastRequestAt: 0,
+      queue: Promise.resolve(),
+    };
+    liveGates.set(fetchFn, gate);
+  }
+  return gate;
+}
+
+/** Configure pacing/clock overrides for a fetch function (primarily for tests). */
+export function configureLiveGate(fetchFn: FetchFn, options: LiveGateOptions): void {
+  const gate = getLiveGate(fetchFn);
+  if (options.minIntervalMs !== undefined) gate.minIntervalMs = options.minIntervalMs;
+  if (options.now !== undefined) gate.now = options.now;
+  if (options.sleep !== undefined) gate.sleep = options.sleep;
+}
+
+async function acquireLiveSlot(gate: LiveGate): Promise<void> {
+  const now = gate.now();
+  if (now < gate.cooldownUntil) {
+    const remainingSec = Math.ceil((gate.cooldownUntil - now) / 1000);
+    throw new ToolError(governmentLimitedMessage(remainingSec));
+  }
+  if (gate.minIntervalMs <= 0) return;
+  const run = async () => {
+    const current = gate.now();
+    if (current < gate.cooldownUntil) {
+      const remainingSec = Math.ceil((gate.cooldownUntil - current) / 1000);
+      throw new ToolError(governmentLimitedMessage(remainingSec));
+    }
+    const waitMs = gate.lastRequestAt + gate.minIntervalMs - current;
+    if (waitMs > 0) await gate.sleep(waitMs);
+    const afterWait = gate.now();
+    if (afterWait < gate.cooldownUntil) {
+      const remainingSec = Math.ceil((gate.cooldownUntil - afterWait) / 1000);
+      throw new ToolError(governmentLimitedMessage(remainingSec));
+    }
+    gate.lastRequestAt = afterWait;
+  };
+  const next = gate.queue.then(run, run);
+  gate.queue = next.catch(() => {});
+  await next;
+}
+
+async function readBoundedText(response: Response, maxBytes: number, tooLargeMessage: string): Promise<string> {
+  const rawLength = response.headers.get("content-length");
+  if (rawLength && /^\d+$/.test(rawLength.trim()) && Number(rawLength.trim()) > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new ToolError(tooLargeMessage);
+  }
+  if (response.body) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    const parts: string[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new ToolError(tooLargeMessage);
+        }
+        parts.push(decoder.decode(value, {stream: true}));
+      }
+      parts.push(decoder.decode());
+      return parts.join("");
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const text = await response.text();
+  if (new TextEncoder().encode(text).byteLength > maxBytes) {
+    throw new ToolError(tooLargeMessage);
+  }
+  return text;
+}
+
 async function ecfrFetch(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Response> {
+  const gate = getLiveGate(fetchFn);
+  await acquireLiveSlot(gate);
   const url = buildUrl(path, params);
   let response: Response;
   try {
@@ -169,7 +280,9 @@ async function ecfrFetch(fetchFn: FetchFn, path: string, params?: Record<string,
   if (response.status >= 400) {
     const text = await response.text().catch(() => "");
     if (response.status === 429) {
-      const retryAfter = parseRetryAfterSeconds(response.headers.get("Retry-After"));
+      const retryAfter = parseRetryAfterSeconds(response.headers.get("Retry-After"), gate.now());
+      const cooldownSec = retryAfter !== null ? retryAfter : DEFAULT_COOLDOWN_SECONDS;
+      gate.cooldownUntil = Math.max(gate.cooldownUntil, gate.now() + cooldownSec * 1000);
       throw new ToolError(governmentLimitedMessage(retryAfter));
     }
     if (response.status >= 500) {
@@ -184,7 +297,11 @@ async function ecfrFetch(fetchFn: FetchFn, path: string, params?: Record<string,
 
 async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Obj> {
   const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
-  const text = await response.text();
+  const text = await readBoundedText(
+    response,
+    MAX_LIVE_JSON_BYTES,
+    "This eCFR API response exceeds the hosted 16 MB size limit. Narrow the request with a part, subpart, or section filter."
+  );
   let parsed: unknown;
   try {
     parsed = parseJson(text);
@@ -201,7 +318,11 @@ async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, s
 
 async function getXml(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<string> {
   const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
-  const text = await response.text();
+  const text = await readBoundedText(
+    response,
+    MAX_LIVE_XML_BYTES,
+    "This eCFR XML response exceeds the hosted 4 MB size limit. Narrow the request to a specific section, subpart, or smaller part (or omit raw_xml for paginated text)."
+  );
   if (!text.trim() || HTML_PAGE_RE.test(text)) {
     throw new ToolError(governmentUnavailableMessage("sent an unreadable response"));
   }
@@ -227,18 +348,33 @@ async function resolveDateLive(fetchFn: FetchFn, titleNumber: number): Promise<s
   throw new ToolError(`Title ${titleNumber} not found in eCFR titles list.`);
 }
 
-async function allVersions(fetchFn: FetchFn, titleNumber: number, params: Record<string, string>): Promise<{versions: Obj[]; meta: Obj; complete: boolean}> {
+async function allVersions(
+  fetchFn: FetchFn,
+  titleNumber: number,
+  params: Record<string, string>,
+  budget?: {remaining: number},
+): Promise<{versions: Obj[]; meta: Obj; complete: boolean}> {
+  if (budget && budget.remaining <= 0) {
+    return {versions: [], meta: {}, complete: false};
+  }
+  if (budget) budget.remaining--;
   const path = `/api/versioner/v1/versions/title-${titleNumber}`;
   const first = await getJson(fetchFn, path, params);
   const versions = asList(first.content_versions).map(safeDict);
   const meta = safeDict(first.meta);
   const pages = safeInt(meta.total_pages, 1) || 1;
   const maxPage = Math.min(pages, MAX_VERSION_PAGES);
+  let fetched = 1;
   for (let page = 2; page <= maxPage; page++) {
+    if (budget && budget.remaining <= 0) {
+      return {versions, meta, complete: false};
+    }
+    if (budget) budget.remaining--;
     const more = await getJson(fetchFn, path, {...params, page: String(page)});
     for (const v of asList(more.content_versions)) versions.push(safeDict(v));
+    fetched = page;
   }
-  return {versions, meta, complete: pages <= MAX_VERSION_PAGES};
+  return {versions, meta, complete: pages <= MAX_VERSION_PAGES && fetched >= pages};
 }
 
 function compareRank(a: [string, boolean, string], b: [string, boolean, string]): number {
@@ -384,13 +520,30 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
   }
   const latest = new Map<string, Map<string, Obj>>();
   const incompleteParts = new Set<string>();
-  for (const [titleS, partS] of parts.slice(0, CURRENT_CHECK_PARTS)) {
+  const budget = {remaining: MAX_ONLY_CURRENT_SUBREQUESTS};
+  const checkedParts = parts.slice(0, CURRENT_CHECK_PARTS);
+  for (let i = 0; i < checkedParts.length; i++) {
+    const [titleS, partS] = checkedParts[i];
+    const partKey = `${titleS}|${partS}`;
     const titleN = safeInt(titleS);
     if (titleN === null) continue;
-    const {versions, complete} = await allVersions(fetchFn, titleN, {part: partS});
-    const partKey = `${titleS}|${partS}`;
-    if (!complete) incompleteParts.add(partKey);
-    else latest.set(partKey, latestVersions(versions));
+    if (budget.remaining <= 0) {
+      incompleteParts.add(partKey);
+      continue;
+    }
+    try {
+      const {versions, complete} = await allVersions(fetchFn, titleN, {part: partS}, budget);
+      if (!complete) incompleteParts.add(partKey);
+      else latest.set(partKey, latestVersions(versions));
+    } catch (err) {
+      incompleteParts.add(partKey);
+      if (err instanceof ToolError && err.message.includes("limiting requests")) {
+        for (let j = i + 1; j < checkedParts.length; j++) {
+          incompleteParts.add(`${checkedParts[j][0]}|${checkedParts[j][1]}`);
+        }
+        break;
+      }
+    }
   }
 
   const kept: Obj[] = [];
@@ -617,7 +770,7 @@ async function searchCfr(fetchFn: FetchFn, raw: Record<string, unknown>): Promis
   let title: number | null = a.title !== null ? validateTitle(a.title, "title") : null;
   for (const [field, rawVal] of [["section", a.section], ["part", a.part], ["subpart", a.subpart]] as const) {
     const cited = citedTitle(rawVal);
-    if (cited !== null && title === null) title = Number(cited);
+    if (cited !== null && title === null) title = validateTitle(Number(cited), "title");
     checkCitedTitle(rawVal, title !== null ? title : 48, field, "title");
   }
   let assumedTitle = false;
@@ -629,7 +782,11 @@ async function searchCfr(fetchFn: FetchFn, raw: Record<string, unknown>): Promis
   const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
   const subpart = coerceCfrStr(a.subpart, "subpart", {stripPrefixes: true});
   const section = coerceCfrStr(a.section, "section", {stripPrefixes: true, stripCites: true});
-  if (title === 48 && chapter) checkTitle48Chapter(chapter, part || subpart || section);
+  if (title === 48 && chapter) {
+    if (part) checkTitle48Chapter(chapter, part);
+    if (subpart) checkTitle48Chapter(chapter, subpart);
+    if (section) checkTitle48Chapter(chapter, section);
+  }
   const lastModifiedAfter = validateDate(a.last_modified_after, "last_modified_after");
   const lastModifiedBefore = validateDate(a.last_modified_before, "last_modified_before");
   if (lastModifiedAfter && lastModifiedBefore && lastModifiedAfter > lastModifiedBefore) {
@@ -1096,6 +1253,12 @@ async function cfrContentLive(fetchFn: FetchFn, a: Obj, alternateTaken: string |
   if (!(section || part || subpart || chapter || appendix)) {
     throw new ToolError("get_cfr_content requires at least one of: section, subpart, part, chapter, appendix. Calling without any filter returns the entire title (often 20+ MB).");
   }
+  if (!(section || part || subpart || appendix)) {
+    throw new ToolError(
+      "get_cfr_content cannot return an entire chapter in the hosted server (chapters can exceed 20 MB of XML). "
+      + "Narrow the request with part=, subpart=, section=, or appendix= (use get_cfr_structure or list_parts_in_title to list parts in this chapter)."
+    );
+  }
 
   const latest = await resolveDateLive(fetchFn, title);
   const asked = date !== null && date > latest ? date : null;
@@ -1455,7 +1618,8 @@ async function findFarDefinitionLive(fetchFn: FetchFn, raw: Record<string, unkno
   term = clampStrLen(term, "term", 100);
   const maxMatches = clamp(a.max_matches, "max_matches", 1, 100);
   let date = validateDate(a.date, "date");
-  if (!cleanQuery(term)) throw new ToolError(`term=${repr(a.term)} has no words left to look up.`);
+  const cleaned = cleanQuery(term);
+  if (!cleaned || !key(cleaned)) throw new ToolError(`term=${repr(a.term)} has no words left to look up.`);
   if (date === null) date = await resolveDateLive(fetchFn, 48);
 
   const xml = await getXml(fetchFn, `/api/versioner/v1/full/${date}/title-48.xml`, {section: "2.101"});

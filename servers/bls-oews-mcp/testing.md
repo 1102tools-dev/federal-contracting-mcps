@@ -38,6 +38,11 @@ BLS_LIVE_TESTS=1 uv run pytest tests/test_live_parity.py   # live BLS API parity
 
 ## History
 
+### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.1.8`)
+
+- Hardened `server.py` snapshot handling, `deploy/bls-oews/src/worker.ts`, and synced `_pacing.py`.
+- **Verification:** Offline Python **326 passed, 1 skipped, 0 failed**; Worker `deploy/bls-oews` **37 passed, 0 failed**; `check_hosted_contract.py bls-oews` (8/8 unchanged).
+
 ### 2026-12-14 Silent-Error Audit & Fixes
 
 Hardened input validation, comparison error reporting, local snapshot readiness, and the hosted Worker edge cache (v1.1.7) while keeping all 8 tool definitions in `tools-contract.json` unchanged:

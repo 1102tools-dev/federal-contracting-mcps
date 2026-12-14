@@ -5,25 +5,34 @@
 # or `<slug>/v*` tag, which is what publish-pypi.yml releases. Usage:
 #   update.sh [slug ...]       (default: all four)
 set -euo pipefail
-ROOT=/opt/mcp-origin
+ROOT=${MCP_ORIGIN_ROOT:-/opt/mcp-origin}
 REPO=$ROOT/repo
+STAMP_DIR=$ROOT/.applied-config
+ORIGIN_ENV_FILE=${MCP_ORIGIN_ENV_FILE:-/etc/mcp-origin/origin.env}
+HEALTH_URL=${MCP_ORIGIN_HEALTH_URL:-http://127.0.0.1:8790/health}
 LABEL=org.1102tools.release-sha
 slugs=(usaspending federal-register gsa-calc regulations-gov)
 (($#)) && slugs=("$@")
 
-prev_main=$(git -C "$REPO" rev-parse origin/main 2>/dev/null || true)
+file_hash() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
 git -C "$REPO" fetch -q --tags --force origin
 new_main=$(git -C "$REPO" rev-parse origin/main 2>/dev/null || true)
 
-# Sync Origin config files when origin/main updates them.
+# Always compare origin/main config files against disk AND against the
+# applied-config stamp so a mid-run compose failure self-heals on the next run.
 config_changed=0
 gateway_changed=0
 regs_key_changed=0
-if [[ -n $new_main && $new_main != "$prev_main" ]]; then
-  for f in gateway.conf.template compose.yaml regulations_key.py; do
-    if [[ -n $prev_main ]] && git -C "$REPO" diff --quiet "$prev_main" "$new_main" -- "deploy/origin/$f" 2>/dev/null; then
-      continue
-    fi
+config_files=(gateway.conf.template compose.yaml regulations_key.py)
+if [[ -n $new_main ]]; then
+  for f in "${config_files[@]}"; do
     if git -C "$REPO" cat-file -e "$new_main:deploy/origin/$f" 2>/dev/null; then
       tmp=$(mktemp "$ROOT/.$f.XXXXXX")
       git -C "$REPO" show "$new_main:deploy/origin/$f" > "$tmp"
@@ -31,33 +40,50 @@ if [[ -n $new_main && $new_main != "$prev_main" ]]; then
         chmod 0644 "$tmp"
         mv -f "$tmp" "$ROOT/$f"
         echo "config: synced $f from $new_main"
+      else
+        rm -f "$tmp"
+      fi
+    fi
+    if [[ -f "$ROOT/$f" ]]; then
+      current_hash=$(file_hash "$ROOT/$f")
+      applied_hash=$(cat "$STAMP_DIR/$f.sha256" 2>/dev/null || true)
+      if [[ $current_hash != "$applied_hash" ]]; then
         config_changed=1
         [[ $f == "gateway.conf.template" ]] && gateway_changed=1
         [[ $f == "regulations_key.py" ]] && regs_key_changed=1
-      else
-        rm -f "$tmp"
       fi
     fi
   done
 fi
 
-built=()
+deploy_list=()
 for slug in "${slugs[@]}"; do
   tag=$(git -C "$REPO" for-each-ref --sort=-creatordate --count=1 \
     --format='%(refname:short)' 'refs/tags/v*' "refs/tags/$slug/")
   sha=$(git -C "$REPO" rev-parse "$tag^{commit}")
-  live=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/$slug:live" 2>/dev/null || true)
-  [[ $live == "$sha" ]] && continue
+  live_sha=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/$slug:live" 2>/dev/null || true)
+  cid=$(docker compose -f "$ROOT/compose.yaml" ps -q "$slug" 2>/dev/null || true)
+  running_sha=""
+  running_state=""
+  if [[ -n $cid ]]; then
+    running_sha=$(docker inspect -f "{{index .Config.Labels \"$LABEL\"}}" "$cid" 2>/dev/null || true)
+    running_state=$(docker inspect -f "{{.State.Status}}" "$cid" 2>/dev/null || true)
+  fi
+  [[ $live_sha == "$sha" && $running_sha == "$sha" && $running_state == "running" ]] && continue
 
-  echo "$slug: building $tag ($sha)"
-  src=$ROOT/src/$slug
-  rm -rf "$src" && mkdir -p "$src"
-  git -C "$REPO" archive "$sha" | tar -x -C "$src"
-  docker build -q --build-arg RELEASE_SHA="$sha" --label "$LABEL=$sha" \
-    -f "$src/deploy/$slug/Dockerfile" -t "mcp-origin/$slug:$sha" -t "mcp-origin/$slug:live" "$src" >/dev/null
-  built+=("$slug:$sha")
+  built_sha=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/$slug:$sha" 2>/dev/null || true)
+  if [[ $built_sha != "$sha" ]]; then
+    echo "$slug: building $tag ($sha)"
+    src=$ROOT/src/$slug
+    rm -rf "$src" && mkdir -p "$src"
+    git -C "$REPO" archive "$sha" | tar -x -C "$src"
+    docker build -q --build-arg RELEASE_SHA="$sha" --label "$LABEL=$sha" \
+      -f "$src/deploy/$slug/Dockerfile" -t "mcp-origin/$slug:$sha" "$src" >/dev/null
+  fi
+  docker tag "mcp-origin/$slug:$sha" "mcp-origin/$slug:live"
+  deploy_list+=("$slug:$sha")
 done
-((${#built[@]} || config_changed)) || exit 0
+((${#deploy_list[@]} || config_changed)) || exit 0
 
 # Recreates only the services whose image or compose definition changed.
 docker compose -f "$ROOT/compose.yaml" up -d --quiet-pull
@@ -68,24 +94,37 @@ if ((regs_key_changed)); then
   docker compose -f "$ROOT/compose.yaml" up -d --force-recreate --no-deps regulations-gov
 fi
 
-ORIGIN_SECRET=""
-if [[ -r /etc/mcp-origin/origin.env ]]; then
-  ORIGIN_SECRET=$(grep -m1 '^ORIGIN_SECRET=' /etc/mcp-origin/origin.env | cut -d= -f2- || true)
+if ((config_changed)); then
+  mkdir -p "$STAMP_DIR"
+  for f in "${config_files[@]}"; do
+    if [[ -f "$ROOT/$f" ]]; then
+      file_hash "$ROOT/$f" > "$STAMP_DIR/$f.sha256"
+    fi
+  done
 fi
 
-for entry in "${built[@]}"; do
-  slug=${entry%%:*} sha=${entry#*:} health=
-  for _ in $(seq 30); do
-    health=$(curl -s -m 5 -H "Host: $slug-origin.1102tools.com" \
-      -H "X-Origin-Auth: $ORIGIN_SECRET" http://127.0.0.1:8790/health || true)
-    [[ $health == *"$sha"* ]] && break
-    sleep 2
+ORIGIN_SECRET=""
+if [[ -r $ORIGIN_ENV_FILE ]]; then
+  ORIGIN_SECRET=$(grep -m1 '^ORIGIN_SECRET=' "$ORIGIN_ENV_FILE" | cut -d= -f2- || true)
+fi
+
+if ((${#deploy_list[@]})); then
+  for entry in "${deploy_list[@]}"; do
+    slug=${entry%%:*} sha=${entry#*:} health=
+    for _ in $(seq 30); do
+      health=$(curl -s -m 5 -H "Host: $slug-origin.1102tools.com" \
+        -H "X-Origin-Auth: $ORIGIN_SECRET" "$HEALTH_URL" || true)
+      [[ $health == *"$sha"* ]] && break
+      sleep 2
+    done
+    [[ $health == *"$sha"* ]] || { echo "$slug: not healthy on $sha" >&2; exit 1; }
+    echo "$slug: live on $sha"
+    old_tags=$(docker image ls --format '{{.Tag}}' "mcp-origin/$slug" | grep -vxE "live|$sha" || true)
+    if [[ -n $old_tags ]]; then
+      printf '%s\n' "$old_tags" | sed "s|^|mcp-origin/$slug:|" | xargs docker image rm -f >/dev/null
+    fi
   done
-  [[ $health == *"$sha"* ]] || { echo "$slug: not healthy on $sha" >&2; exit 1; }
-  echo "$slug: live on $sha"
-  docker image ls --format '{{.Tag}}' "mcp-origin/$slug" | grep -vxE "live|$sha" \
-    | sed "s|^|mcp-origin/$slug:|" | xargs -r docker image rm -f >/dev/null
-done
+fi
 
 # Reclaim dangling build layers so disk usage never accumulates.
 docker image prune -f >/dev/null

@@ -150,8 +150,10 @@ def index_definitions(paragraphs: list[str]) -> list[dict[str, Any]]:
     return blocks
 
 
-def _phrase_pattern(text: str) -> re.Pattern[str]:
+def _phrase_pattern(text: str) -> re.Pattern[str] | None:
     words = [re.escape(w) for w in re.split(r"[\s\-–—]+", text.strip()) if w]
+    if not words:
+        return None
     return re.compile(r"(?<![A-Za-z0-9])" + r"[\s\-–—]*".join(words) + r"(?:s|es)?(?![A-Za-z0-9])", re.IGNORECASE)
 
 
@@ -159,6 +161,8 @@ def find(paragraphs: list[str], term: str) -> dict[str, Any]:
     """Definition blocks for term (best first) and the other paragraphs that mention it."""
     query = clean_query(term)
     blocks = index_definitions(paragraphs)
+    if not key(query):
+        return {"query": query, "definitions": [], "mentions": [], "did_you_mean": [], "block_count": len(blocks)}
     wanted = {key(query), key(singular(query))}
     how: dict[int, str] = {}
     for n, block in enumerate(blocks):
@@ -226,14 +230,15 @@ def find(paragraphs: list[str], term: str) -> dict[str, Any]:
         for i in range(block["start"], block["end"]):
             owner[i] = block["term"]
     mentions = []
-    for i, p in enumerate(paragraphs):
-        if i in covered:
-            continue
-        if pattern.search(p.replace("*", "")):
-            mention = {"kind": "mention", "paragraph_index": i, "context": [p]}
-            if i in owner:
-                mention["term"] = owner[i]
-            mentions.append(mention)
+    if pattern is not None:
+        for i, p in enumerate(paragraphs):
+            if i in covered:
+                continue
+            if pattern.search(p.replace("*", "")):
+                mention = {"kind": "mention", "paragraph_index": i, "context": [p]}
+                if i in owner:
+                    mention["term"] = owner[i]
+                mentions.append(mention)
     suggestions: list[str] = []
     if not definitions:
         names = {name: block["term"] for block in blocks for name in block["names"]}

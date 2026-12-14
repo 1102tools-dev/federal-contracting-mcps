@@ -169,6 +169,7 @@ def test_data_status_needs_no_key():
     assert data["api_key_required"] is False
     assert data["data_year"] == constants.OEWS_CURRENT_YEAR
     assert set(data["sources"]) == set(snapshot.manifest()["sources"])
+    assert "update_note" in data and "BLS publishes OEWS wage data once a year" in data["update_note"]
 
 
 @pytest.mark.golden

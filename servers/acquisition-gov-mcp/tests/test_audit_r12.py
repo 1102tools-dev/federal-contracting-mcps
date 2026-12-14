@@ -423,3 +423,71 @@ async def test_http_admission_control_timeout_is_py310_compatible():
     await app(scope, receive, send)
     assert any(m.get("type") == "http.response.start" and m.get("status") == 504 for m in sent)
     assert app.active == 0
+
+
+@pytest.mark.p0
+def test_acq8_section_cite_regex_resists_redos():
+    """ACQ-8: repeated section symbols do not cause catastrophic backtracking."""
+    import time
+
+    started = time.monotonic()
+    assert _html._section_number("§" * 45 + "x") is None
+    assert time.monotonic() - started < 0.2
+    assert _html._section_number("§ 15.305(a)(2)") == "15.305"
+
+
+@pytest.mark.p2
+async def test_acq7_curl_and_redirect_errors_raise_government_api_error(monkeypatch):
+    """ACQ-7: redirect allowlist and curl error paths raise GovernmentApiError (ToolError)."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    # 1. Redirect allowlist rejection in _validate_response_headers
+    resp = httpx.Response(302, headers={"Location": "https://evil.example/x"})
+    with pytest.raises(s.GovernmentApiError) as exc_info:
+        s._validate_response_headers(resp, current=s.RFO_INDEX_URL, redirect_count=0, allowed_types=("text/html",), max_bytes=100)
+    assert isinstance(exc_info.value, ToolError)
+
+    # 2. Curl fallback unavailable
+    monkeypatch.setattr(s.shutil, "which", lambda name: None)
+    with pytest.raises(s.GovernmentApiError) as exc_info:
+        await s._curl_once(s.RFO_INDEX_URL, max_bytes=100)
+    assert isinstance(exc_info.value, ToolError)
+
+    # 3. Curl exit 63 (filesize exceeded)
+    class FakeProc:
+        def __init__(self, rc, stdout=b"", stderr=b""):
+            self.returncode = rc
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(stdout)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_data(stderr)
+            self.stderr.feed_eof()
+        async def wait(self):
+            return self.returncode
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(s.shutil, "which", lambda name: "/usr/bin/curl")
+    async def fake_exec_63(*args, **kwargs):
+        return FakeProc(63)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_63)
+    with pytest.raises(s.GovernmentApiError, match="exceeds the 100-byte limit") as exc_info:
+        await s._curl_once(s.RFO_INDEX_URL, max_bytes=100)
+    assert isinstance(exc_info.value, ToolError)
+
+    # 4. Curl incomplete metadata
+    async def fake_exec_meta(*args, **kwargs):
+        return FakeProc(0, stdout=b"ok", stderr=b"STATUS:200\n")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_meta)
+    with pytest.raises(s.GovernmentApiError, match="incomplete response metadata") as exc_info:
+        await s._curl_once(s.RFO_INDEX_URL, max_bytes=100)
+    assert isinstance(exc_info.value, ToolError)
+
+    # 5. Curl streaming byte cap exceeded
+    async def fake_exec_big(*args, **kwargs):
+        return FakeProc(0, stdout=b"x" * 200, stderr=b"STATUS:200\nTYPE:text/html\nREDIRECT:\n")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_big)
+    with pytest.raises(s.GovernmentApiError, match="exceeds the 100-byte limit") as exc_info:
+        await s._curl_once(s.RFO_INDEX_URL, max_bytes=100)
+    assert isinstance(exc_info.value, ToolError)

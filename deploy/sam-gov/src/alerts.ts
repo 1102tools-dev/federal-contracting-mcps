@@ -1,5 +1,5 @@
 import {agencyPredicate, ftsQuery, loadingMarkerFresh, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
-import {explorerCorsHeaders, openOnlyClause} from "./explorer-api.ts";
+import {EXPLORER_FTS, explorerCorsHeaders, openOnlyClause} from "./explorer-api.ts";
 import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, sesThrottled, type SesCredentials, type SesSender} from "./ses.ts";
 import type {Statement} from "./public-types.ts";
 import {exactCount, type CounterNamespace} from "../../shared/edge.ts";
@@ -926,7 +926,7 @@ async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: strin
       where.push("o.notice_id = ?");
       params.push(kw.toLowerCase());
     } else if (SOL_TOKEN_RE.test(kw) && /\d/.test(kw)) {
-      const match = ftsQuery(kw);
+      const match = ftsQuery(kw, EXPLORER_FTS);
       if (match) {
         where.push("o.rowid IN (SELECT rowid FROM opportunities_fts WHERE opportunities_fts MATCH ? UNION SELECT rowid FROM opportunities WHERE solicitation_number = ? COLLATE NOCASE)");
         params.push(match, kw);
@@ -935,7 +935,7 @@ async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: strin
         params.push(kw);
       }
     } else {
-      const match = ftsQuery(kw);
+      const match = ftsQuery(kw, EXPLORER_FTS);
       if (!match) return [];
       from = "opportunities_fts JOIN opportunities o ON o.rowid = opportunities_fts.rowid";
       where.push("opportunities_fts MATCH ?");
@@ -1084,6 +1084,33 @@ function sesAccountProblem(err: unknown): boolean {
 }
 
 const SES_EVENT_TEXT = {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"};
+const SES_EVENT_MAX_BYTES = 256_000;
+
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<string | null> {
+  const cl = Number(request.headers.get("Content-Length") ?? "0");
+  if (Number.isFinite(cl) && cl > maxBytes) return null;
+  const reader = request.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(out);
+}
 
 /** An address as SES lists it, possibly "Name <a@b>", lower-cased. */
 function eventAddress(raw: unknown): string | null {
@@ -1095,10 +1122,15 @@ function eventAddress(raw: unknown): string | null {
 
 async function handleSesEvents(request: Request, env: AlertsEnv, alertsDb: Database, deps: AlertDeps): Promise<Response> {
   const fetcher = deps.snsFetch ?? ((url: string) => fetch(url, {signal: AbortSignal.timeout(5_000)}));
+  let text: string | null;
+  try {
+    text = await readBoundedBytes(request, SES_EVENT_MAX_BYTES);
+  } catch {
+    return new Response("Bad request", {status: 400, headers: SES_EVENT_TEXT});
+  }
+  if (text === null) return new Response("Too large", {status: 413, headers: SES_EVENT_TEXT});
   let msg: SnsMessage;
   try {
-    const text = await request.text();
-    if (text.length > 256_000) return new Response("Too large", {status: 413, headers: SES_EVENT_TEXT});
     msg = JSON.parse(text) as SnsMessage;
     if (!msg || typeof msg !== "object" || typeof msg.Type !== "string") throw new Error("not an SNS message");
   } catch {
@@ -2043,7 +2075,9 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
     // Too many refusals to believe they are about the addresses. Nothing is
     // counted against anyone and nobody is removed. Those subscribers keep
     // their watermark and are tried again on a later tick or the next night.
-    console.log(JSON.stringify({event: "nightly_alerts_breaker", rejected: sendsRejected, answered: sendsAnswered, stopped: breakerTripped}));
+    const stoppedEarly = breakerTripped;
+    breakerTripped = true;
+    console.log(JSON.stringify({event: "nightly_alerts_breaker", rejected: sendsRejected, answered: sendsAnswered, stopped: stoppedEarly}));
   } else {
     // Refusals that look like real dead addresses: count the night and move
     // the watermark so later ticks tonight do not try again; on the third
@@ -2074,7 +2108,7 @@ export async function runNightlyAlerts(env: AlertsEnv, deps: AlertDeps = {}): Pr
 
   // Close out. Counters add up across resumed ticks.
   const reachedEnd = !budgetStopped && !earlyStopped;
-  let complete = reachedEnd && retryableErrors === 0;
+  let complete = reachedEnd && retryableErrors === 0 && !breakerTripped;
   // A pass counts as an attempt when it could not finish for a reason other
   // than the budget: errors remain at the end, the run stopped early, or the
   // budget ran out with no subscriber handled at all.

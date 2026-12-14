@@ -6,6 +6,21 @@ export { RateCounter } from "../../shared/rate-counter";
 
 const BUDGET_KEY_HEADER = "X-1102tools-Budget-Key";
 const PROVIDER_RETRY_AFTER_HEADER = "X-1102tools-Provider-Retry-After";
+const BUDGET_RESERVE_PATH = "/__budget/reserve";
+const BUDGET_COOLDOWN_PATH = "/__budget/cooldown";
+
+function parseToolCall(body: ArrayBuffer | null): {id: unknown; name: unknown} | null {
+  if (!body || !body.byteLength) return null;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(body));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.method === "tools/call") {
+      return {id: parsed.id ?? null, name: parsed.params?.name};
+    }
+  } catch {
+    // Non-JSON bodies are validated downstream.
+  }
+  return null;
+}
 
 export class GSACalc extends Container {
   defaultPort = 8080;
@@ -13,8 +28,37 @@ export class GSACalc extends Container {
   private readonly hourlyBudget = new HourlyBudget(this.ctx.storage);
   private readonly reservedRequests = new Map<string, number>();
 
+  private rememberReservation(budgetKey: string, remaining: number): void {
+    if (this.reservedRequests.size >= 500) {
+      const oldestKey = this.reservedRequests.keys().next().value;
+      if (oldestKey !== undefined) this.reservedRequests.delete(oldestKey);
+    }
+    this.reservedRequests.set(budgetKey, remaining);
+  }
+
   override async fetch(request: Request): Promise<Response> {
-    if (request.method !== "POST" || new URL(request.url).pathname !== "/mcp") return super.fetch(request);
+    const pathname = new URL(request.url).pathname;
+    // Internal budget/cooldown endpoints run in DO SQLite without waking the container.
+    if (request.method === "POST" && pathname === BUDGET_RESERVE_PATH) {
+      const payload = await request.json() as {toolName?: unknown; budgetKey?: string};
+      const budgetKey = typeof payload?.budgetKey === "string" ? payload.budgetKey : undefined;
+      if (budgetKey && this.reservedRequests.has(budgetKey)) {
+        return Response.json({allowed: true, remaining: this.reservedRequests.get(budgetKey)!, retryAfter: 0, reason: "allowed"});
+      }
+      const slots = toolBudgetCost(payload?.toolName);
+      const budget = this.hourlyBudget.reserve(Date.now(), slots);
+      if (budget.allowed && budgetKey) this.rememberReservation(budgetKey, budget.remaining);
+      return Response.json(budget);
+    }
+    if (request.method === "POST" && pathname === BUDGET_COOLDOWN_PATH) {
+      const payload = await request.json() as {seconds?: unknown};
+      const seconds = Number(payload?.seconds);
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        this.hourlyBudget.observeCooldown(seconds);
+      }
+      return new Response(null, {status: 204});
+    }
+    if (request.method !== "POST" || pathname !== "/mcp") return super.fetch(request);
     let bytes;
     try { bytes = await readBoundedBody(request); }
     catch (error) {
@@ -44,13 +88,7 @@ export class GSACalc extends Container {
           }}, {headers: {"Retry-After": String(budget.retryAfter), "X-1102tools-Hourly-Remaining": String(budget.remaining), "Cache-Control": "no-store"}});
         }
         remaining = budget.remaining;
-        if (budgetKey) {
-          if (this.reservedRequests.size >= 500) {
-            const oldestKey = this.reservedRequests.keys().next().value;
-            if (oldestKey !== undefined) this.reservedRequests.delete(oldestKey);
-          }
-          this.reservedRequests.set(budgetKey, remaining);
-        }
+        if (budgetKey) this.rememberReservation(budgetKey, remaining);
       }
     }
     const forwardHeaders = new Headers(request.headers);
@@ -59,7 +97,10 @@ export class GSACalc extends Container {
     const response = await super.fetch(new Request(request.url, {method: request.method, headers: forwardHeaders, body: bytes}));
     if (budgetKey && !isContainerFailure(response)) this.reservedRequests.delete(budgetKey);
     const retryAfter = response.headers.get(PROVIDER_RETRY_AFTER_HEADER);
-    if (retryAfter !== null) this.hourlyBudget.observeCooldown(Number(retryAfter));
+    if (retryAfter !== null) {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds >= 0) this.hourlyBudget.observeCooldown(seconds);
+    }
     if (remaining === undefined && retryAfter === null) return response;
     const headers = new Headers(response.headers);
     headers.delete(PROVIDER_RETRY_AFTER_HEADER);
@@ -113,7 +154,7 @@ export default {
       };
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-gsa-calc");
-      // Edge L1 cache (12h, matching Origin L2) -> RATE_COUNTER DO -> Origin -> container fallback.
+      // Edge L1 cache (12h, matching Origin L2) -> RATE_COUNTER DO -> HourlyBudget DO -> Origin -> container fallback.
       const started = Date.now();
       const response = await withEdgeCache(
         body,
@@ -122,8 +163,51 @@ export default {
           if (!await withinExactLimit(request, body, env, 10, waitUntil)) {
             return rateLimited(request, "GSA CALC+", 10, waitUntil, body);
           }
-          return originFirst(env, url.pathname, {method: request.method, headers, body},
+          let budgetRemaining: number | undefined;
+          const toolCall = url.pathname === "/mcp" ? parseToolCall(body) : null;
+          if (toolCall) {
+            const reserveRes = await backend.fetch(new Request(`http://container.internal${BUDGET_RESERVE_PATH}`, {
+              method: "POST",
+              headers: {"Content-Type": "application/json"},
+              body: JSON.stringify({toolName: toolCall.name, budgetKey}),
+            }));
+            const budget = await reserveRes.json() as {allowed: boolean; remaining: number; retryAfter: number; reason: string};
+            if (!budget.allowed) {
+              return Response.json(
+                {jsonrpc: "2.0", id: toolCall.id, result: {
+                  content: [{type: "text", text: budgetMessage(budget)}], isError: true,
+                }},
+                {headers: {
+                  "Retry-After": String(budget.retryAfter),
+                  "X-1102tools-Hourly-Remaining": String(budget.remaining),
+                  "Cache-Control": "no-store",
+                }},
+              );
+            }
+            budgetRemaining = budget.remaining;
+          }
+          const backendResponse = await originFirst(env, url.pathname, {method: request.method, headers, body},
             () => fetchWithRetry(() => backend.fetch(forwarded())));
+          const retryAfter = backendResponse.headers.get(PROVIDER_RETRY_AFTER_HEADER);
+          if (retryAfter !== null) {
+            const seconds = Number(retryAfter);
+            if (Number.isFinite(seconds) && seconds >= 0) {
+              await backend.fetch(new Request(`http://container.internal${BUDGET_COOLDOWN_PATH}`, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({seconds}),
+              }));
+            }
+          }
+          if (retryAfter !== null || (budgetRemaining !== undefined && !backendResponse.headers.has("X-1102tools-Hourly-Remaining"))) {
+            const outHeaders = new Headers(backendResponse.headers);
+            outHeaders.delete(PROVIDER_RETRY_AFTER_HEADER);
+            if (budgetRemaining !== undefined && !outHeaders.has("X-1102tools-Hourly-Remaining")) {
+              outHeaders.set("X-1102tools-Hourly-Remaining", String(budgetRemaining));
+            }
+            return new Response(backendResponse.body, {status: backendResponse.status, statusText: backendResponse.statusText, headers: outHeaders});
+          }
+          return backendResponse;
         },
       );
       if (response.headers.has(TURNED_AWAY_HEADER)) return response;

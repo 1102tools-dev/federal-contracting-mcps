@@ -195,3 +195,56 @@ def test_pacing_read_state_warns_on_corrupt_json(tmp_path, caplog):
         state = FederalApiPacer._read_state(bad)
     assert state == {}
     assert any("Corrupt pacing state" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ecfr5_punctuation_only_definition_rejected():
+    """ECFR-5: punctuation-only query term is rejected and produces no bogus mentions."""
+    from ecfr_mcp import _definitions
+
+    assert _definitions.find(["*Acquisition* means buying.", "Other paragraph."], "---")["mentions"] == []
+    with pytest.raises(server.UserInputError, match="no words left"):
+        await server.find_far_definition(term="---")
+
+
+@pytest.mark.asyncio
+async def test_ecfr6_search_cfr_validates_adopted_title_and_independent_chapter():
+    """ECFR-6: search_cfr validates adopted cited title and checks part/subpart/section independently."""
+    with pytest.raises(server.UserInputError, match="must be between 1 and 50"):
+        await server.search_cfr(query="test", section="999 CFR 200.320")
+    with pytest.raises(server.UserInputError, match="252.204-7012 is in Title 48 chapter 2"):
+        await server.search_cfr(query="test", title=48, chapter="1", part="15", section="252.204-7012")
+
+
+@pytest.mark.asyncio
+async def test_ecfr7_admission_uses_wait_for_not_py311_timeout():
+    """ECFR-7: _admission.py is Python 3.10 compatible (uses asyncio.wait_for, not asyncio.timeout)."""
+    import asyncio
+    import inspect
+    from ecfr_mcp import _admission
+
+    source = inspect.getsource(_admission)
+    assert "asyncio.timeout" not in source
+    assert "asyncio.wait_for" in source
+
+    async def slow_app(scope, receive, send):
+        await asyncio.sleep(5)
+
+    app = _admission.AdmissionQueue(slow_app)
+    app.request_timeout = 0.05
+    sent = []
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg):
+        sent.append(msg)
+
+    await app({"type": "http", "path": "/mcp", "method": "POST"}, receive, send)
+    assert any(m.get("type") == "http.response.start" and m.get("status") == 504 for m in sent)

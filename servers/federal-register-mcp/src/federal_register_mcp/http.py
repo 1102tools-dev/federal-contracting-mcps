@@ -57,11 +57,24 @@ class AdmissionControl(AdmissionQueue):
             reset_monitor_call(token)
 
 
-def main():
+_NOISY_LOGGERS = ("mcp", "httpx", "httpcore", "uvicorn.access")
+
+
+def _suppress_noisy_loggers() -> None:
+    """Silence SDK and HTTP client loggers that may include raw tool arguments
+    or URLs without disabling application or pacing WARNING logs."""
     import logging
+
+    for name in _NOISY_LOGGERS:
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.CRITICAL)
+        logger.propagate = False
+
+
+def main():
     import uvicorn
-    logging.disable(logging.CRITICAL)  # SDK errors may include raw tool arguments.
-    uvicorn.run(create_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), access_log=False, log_level="critical")
+    _suppress_noisy_loggers()
+    uvicorn.run(create_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), access_log=False, log_level="warning")
 
 
 if __name__ == "__main__":

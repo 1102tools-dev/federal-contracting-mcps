@@ -1,13 +1,42 @@
 import { publicDocs } from "./public-docs";
 import { DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL } from "./cache-ttl";
+import {
+  BUDGET_COOLDOWN_PATH,
+  BUDGET_RESERVE_PATH,
+  PROVIDER_RETRY_AFTER_HEADER,
+  RollingBudget,
+  budgetRejectedResponse,
+  toolBudgetCost,
+  type BudgetReservation,
+} from "./rolling-budget";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, toolName, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 export { DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL };
 
 export class USASpending extends Container {
   defaultPort = 8080;
   sleepAfter = "2m";
+  private readonly rollingBudget = new RollingBudget(this.ctx.storage);
+
+  override async fetch(request: Request): Promise<Response> {
+    const pathname = new URL(request.url).pathname;
+    if (request.method === "POST" && pathname === BUDGET_RESERVE_PATH) {
+      const parsed = await request.json().catch(() => ({})) as {count?: unknown};
+      const count = typeof parsed.count === "number" && Number.isSafeInteger(parsed.count) && parsed.count >= 1
+        ? parsed.count
+        : 1;
+      return Response.json(this.rollingBudget.reserve(Date.now(), count));
+    }
+    if (request.method === "POST" && pathname === BUDGET_COOLDOWN_PATH) {
+      const parsed = await request.json().catch(() => ({})) as {seconds?: unknown};
+      if (typeof parsed.seconds === "number" && Number.isFinite(parsed.seconds) && parsed.seconds > 0) {
+        this.rollingBudget.observeCooldown(parsed.seconds);
+      }
+      return new Response(null, {status: 204});
+    }
+    return super.fetch(request);
+  }
 }
 
 export default {
@@ -49,23 +78,63 @@ export default {
       });
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-usaspending");
-      // Edge L1 cache -> RATE_COUNTER DO -> Origin L2 (deploy/origin) -> container fallback.
+      // Edge L1 cache -> RATE_COUNTER DO -> shared 5-min budget/cooldown DO -> Origin L2 -> container fallback.
       const started = Date.now();
       const response = await withEdgeCache(
         body,
-        {service: "usaspending", ttl: USASPENDING_CACHE_TTL, defaultTtl: DEFAULT_CACHE_TTL, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, waitUntil},
+        {service: "usaspending", ttl: USASPENDING_CACHE_TTL, defaultTtl: DEFAULT_CACHE_TTL, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, waitUntil, request},
         async () => {
           if (!await withinExactLimit(request, body, env, 20, waitUntil)) {
             return rateLimited(request, "USAspending", 20, waitUntil, body);
           }
-          return originFirst(env, url.pathname, {method: request.method, headers, body},
+          const calledTool = url.pathname === "/mcp" && request.method === "POST" ? toolName(body) : null;
+          if (calledTool !== null) {
+            const reserveRes = await backend.fetch(`http://container.internal${BUDGET_RESERVE_PATH}`, {
+              method: "POST",
+              headers: {"Content-Type": "application/json"},
+              body: JSON.stringify({count: toolBudgetCost(calledTool)}),
+            });
+            if (reserveRes.ok) {
+              const budget = await reserveRes.json() as BudgetReservation;
+              if (!budget.allowed) {
+                return budgetRejectedResponse(body, budget);
+              }
+            }
+          }
+          const upstream = await originFirst(env, url.pathname, {method: request.method, headers, body},
             () => fetchWithRetry(() => backend.fetch(forwarded())));
+          const retryAfter = upstream.headers.get(PROVIDER_RETRY_AFTER_HEADER);
+          if (retryAfter !== null) {
+            const seconds = Number(retryAfter);
+            if (Number.isFinite(seconds) && seconds > 0) {
+              const recordCooldown = backend.fetch(`http://container.internal${BUDGET_COOLDOWN_PATH}`, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({seconds}),
+              }).catch(() => {});
+              if (waitUntil) waitUntil(recordCooldown);
+              else await recordCooldown;
+            }
+            const cleanHeaders = new Headers(upstream.headers);
+            cleanHeaders.delete(PROVIDER_RETRY_AFTER_HEADER);
+            return new Response(upstream.body, {status: upstream.status, statusText: upstream.statusText, headers: cleanHeaders});
+          }
+          return upstream;
         },
       );
       if (response.headers.has(TURNED_AWAY_HEADER)) return response;
       const backendTag = response.headers.get("X-1102tools-Backend");
-      const explained = explainCapacity(response, body, "USAspending");
-      if (backendTag && explained !== response) explained.headers.set("X-1102tools-Backend", backendTag);
+      const cacheTag = response.headers.get("X-1102tools-Cache");
+      let explained = explainCapacity(response, body, "USAspending");
+      if (explained !== response) {
+        if (backendTag) explained.headers.set("X-1102tools-Backend", backendTag);
+        if (cacheTag) explained.headers.set("X-1102tools-Cache", cacheTag);
+      }
+      if (explained.headers.has(PROVIDER_RETRY_AFTER_HEADER)) {
+        const cleanHeaders = new Headers(explained.headers);
+        cleanHeaders.delete(PROVIDER_RETRY_AFTER_HEADER);
+        explained = new Response(explained.body, {status: explained.status, statusText: explained.statusText, headers: cleanHeaders});
+      }
       return await logToolCall("usaspending", body, explained, started, request.headers.get("User-Agent"));
     } catch (error) {
       console.log(JSON.stringify({event: "backend_unavailable", reason: "container_request_failed"}));

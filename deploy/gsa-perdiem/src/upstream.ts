@@ -1,8 +1,7 @@
 // Live GSA Per Diem API calls with the operator's api.data.gov key, guarded
 // like the package's hosted mode (server.py _get, _pacing.py): a 24-hour
-// response cache, an hourly upstream budget below api.data.gov's 1,000
-// requests/hour, spacing between calls, and the provider's 429 cooldown.
-// Budget and spacing live in isolate memory so live GSA misses never pay D1 primary writes.
+// response cache, a D1-coordinated hourly upstream budget below api.data.gov's
+// 1,000 requests/hour, spacing between calls, and the provider's 429 cooldown.
 import PACKAGE from "../../../servers/gsa-perdiem-mcp/server.json" with {type: "json"};
 import type {Database} from "./data.ts";
 import {PyFloat, dumps, loads, quote, quotePlus, squash, strip, pySlice} from "./py.ts";
@@ -180,6 +179,7 @@ function networkReason(error: unknown): string {
 // ---------- the client ----------
 
 export class Upstream {
+  private db?: Database;
   private pacer: UpstreamPacer;
   private key: string;
   private cache: CacheLike | null;
@@ -194,6 +194,7 @@ export class Upstream {
   private waitUntil?: (promise: Promise<unknown>) => void;
 
   constructor(options: UpstreamOptions) {
+    this.db = options.db;
     this.pacer = options.pacer ?? DEFAULT_PACER;
     this.key = strip(options.key ?? "");
     this.cache = options.cache ?? null;
@@ -216,14 +217,47 @@ export class Upstream {
     return this.cache && this.cacheSeconds > 0 ? new Request(`${this.cacheOrigin}/__gsa-api-cache/v1/${path}`) : null;
   }
 
-  /** Reserve one call in the rolling hour (minute buckets in isolate memory), or explain when to retry. */
-  private reserveHourly(): void {
+  /** Reserve one call in the rolling hour (D1-coordinated across isolates when db is set),
+   * checking provider cooldown first so a long 429 cooldown never burns hourly quota. */
+  private async reserveHourly(): Promise<void> {
     const now = this.clock() / 1000;
     const minute = Math.floor(now / 60);
+    const cutoff = minute - 60;
+    if (this.db) {
+      const effectiveMaxWait = this.interval > 0 ? this.maxWait : 1e12;
+      const results = await this.db.batch<any>([
+        this.db.prepare("INSERT OR IGNORE INTO upstream_state (id, next_start, cooldown_until) VALUES (1, 0, 0)"),
+        this.db.prepare("SELECT next_start, cooldown_until FROM upstream_state WHERE id = 1"),
+        this.db.prepare("DELETE FROM upstream_calls WHERE minute <= ?1").bind(cutoff),
+        this.db.prepare("SELECT COALESCE(SUM(calls), 0) AS total, MIN(first_at) AS oldest FROM upstream_calls"),
+        this.db.prepare(
+          "INSERT INTO upstream_calls (minute, calls, first_at) " +
+          "SELECT ?1, 1, ?2 " +
+          "WHERE (SELECT COALESCE(SUM(calls), 0) FROM upstream_calls) < ?3 " +
+          "AND (SELECT cooldown_until FROM upstream_state WHERE id = 1) - ?2 <= ?4 " +
+          "AND ?5 - ?2 <= ?4 " +
+          "ON CONFLICT(minute) DO UPDATE SET calls = calls + 1",
+        ).bind(minute, now, this.hourlyCap, effectiveMaxWait, this.pacer.cooldownUntil),
+      ]);
+      const stateRow = results[1]?.results[0] as {next_start?: number; cooldown_until?: number} | undefined;
+      const cooldownUntil = Math.max(stateRow?.cooldown_until ?? 0, this.pacer.cooldownUntil);
+      if (this.interval > 0 && cooldownUntil > now && cooldownUntil - now > this.maxWait) {
+        throw new ToolError(limitedMessage(cooldownUntil - now));
+      }
+      const budgetRow = results[3]?.results[0] as {total?: number; oldest?: number | null} | undefined;
+      const total = Number(budgetRow?.total ?? 0);
+      if (total < this.hourlyCap) return;
+      const oldest = typeof budgetRow?.oldest === "number" ? budgetRow.oldest : now;
+      const retry = Math.max(1, Math.ceil(oldest + 3600 - now));
+      throw new ToolError(`The hosted ${SERVICE} server has used its shared hourly budget of ${this.hourlyCap} calls. Try again in ${minutesText(retry)}. For no shared limit, install it locally: https://1102tools.com/#local-or-hosted`);
+    }
+    if (this.interval > 0 && this.pacer.cooldownUntil > now && this.pacer.cooldownUntil - now > this.maxWait) {
+      throw new ToolError(limitedMessage(this.pacer.cooldownUntil - now));
+    }
     let total = 0;
     let oldest = now;
     for (const [m, bucket] of this.pacer.calls) {
-      if (m <= minute - 60) {
+      if (m <= cutoff) {
         this.pacer.calls.delete(m);
       } else {
         total += bucket.count;
@@ -244,19 +278,49 @@ export class Upstream {
   private async waitForSlot(): Promise<void> {
     if (this.interval <= 0) return;
     const now = this.clock() / 1000;
-    if (this.pacer.cooldownUntil > now && this.pacer.cooldownUntil - now > this.maxWait) {
-      throw new ToolError(limitedMessage(this.pacer.cooldownUntil - now));
+    let start: number;
+    if (this.db) {
+      const localFloor = Math.max(now, this.pacer.nextStart, this.pacer.cooldownUntil);
+      const results = await this.db.batch<any>([
+        this.db.prepare("INSERT OR IGNORE INTO upstream_state (id, next_start, cooldown_until) VALUES (1, 0, 0)"),
+        this.db.prepare("SELECT next_start, cooldown_until FROM upstream_state WHERE id = 1"),
+        this.db.prepare(
+          "UPDATE upstream_state " +
+          "SET next_start = MAX(next_start, cooldown_until, ?1) + ?2 " +
+          "WHERE id = 1 AND MAX(next_start, cooldown_until, ?1) - ?3 <= ?4",
+        ).bind(localFloor, this.interval, now, this.maxWait),
+      ]);
+      const row = results[1]?.results[0] as {next_start?: number; cooldown_until?: number} | undefined;
+      const cooldownUntil = Math.max(row?.cooldown_until ?? 0, this.pacer.cooldownUntil);
+      const nextStart = Math.max(row?.next_start ?? 0, this.pacer.nextStart);
+      if (cooldownUntil > now && cooldownUntil - now > this.maxWait) {
+        throw new ToolError(limitedMessage(cooldownUntil - now));
+      }
+      start = Math.max(nextStart, now, cooldownUntil);
+      if (start - now > this.maxWait) throw new DeadlineExceeded();
+      this.pacer.nextStart = start + this.interval;
+      this.pacer.cooldownUntil = Math.max(this.pacer.cooldownUntil, cooldownUntil);
+    } else {
+      if (this.pacer.cooldownUntil > now && this.pacer.cooldownUntil - now > this.maxWait) {
+        throw new ToolError(limitedMessage(this.pacer.cooldownUntil - now));
+      }
+      start = Math.max(this.pacer.nextStart, now, this.pacer.cooldownUntil);
+      if (start - now > this.maxWait) throw new DeadlineExceeded();
+      this.pacer.nextStart = start + this.interval;
     }
-    const start = Math.max(this.pacer.nextStart, now, this.pacer.cooldownUntil);
-    if (start - now > this.maxWait) throw new DeadlineExceeded();
-    this.pacer.nextStart = start + this.interval;
     const wait = start - now;
     if (wait > 0) await this.sleep(wait * 1000);
   }
 
-  private recordCooldown(until: number): void {
+  private async recordCooldown(until: number): Promise<void> {
     if (this.interval <= 0) return;
     if (until > this.pacer.cooldownUntil) this.pacer.cooldownUntil = until;
+    if (this.db) {
+      await this.db.prepare(
+        "INSERT INTO upstream_state (id, next_start, cooldown_until) VALUES (1, 0, ?1) " +
+        "ON CONFLICT(id) DO UPDATE SET cooldown_until = MAX(cooldown_until, excluded.cooldown_until)",
+      ).bind(until).all();
+    }
   }
 
   /** GET a GSA Per Diem API path (after /rates/) and return its parsed, redacted JSON. */
@@ -275,8 +339,8 @@ export class Upstream {
     }
     const key = this.key;
     if (!key) throw new ToolError(HOSTED_KEY_MISSING);
+    await this.reserveHourly();
     await this.waitForSlot();
-    this.reserveHourly();
     // The key travels in api.data.gov's X-Api-Key header, never in the URL.
     let response: Response;
     let text: string;
@@ -294,7 +358,7 @@ export class Upstream {
     if (response.status === 429) {
       const now = this.clock() / 1000;
       const until = retryAfterEpoch(safeHeaders(response.headers).retry_after, now);
-      if (until !== null) this.recordCooldown(until);
+      if (until !== null) await this.recordCooldown(until);
       throw new ToolError(limitedMessage(until === null ? null : until - now));
     }
     if (response.status >= 400) throw new ToolError(formatError(response.status));

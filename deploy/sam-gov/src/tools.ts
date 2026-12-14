@@ -746,6 +746,13 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   }
 
   // Cross-DB search across active DB + rolling 6-year archive shards in parallel
+  const MAX_ARCHIVED_FETCH_WINDOW = 3000;
+  const fetchWindow = offset + limit;
+  if (fetchWindow > MAX_ARCHIVED_FETCH_WINDOW) {
+    throw new ToolError(
+      `include_archived paging supports offset + limit up to ${MAX_ARCHIVED_FETCH_WINDOW} (got ${fetchWindow}). Narrow filters (e.g. posted_from/posted_to, agency, or naics_codes) to inspect older matches.`
+    );
+  }
   const hq = buildQuery(args, now, {archivedTable: true, includeArchivedMode: true});
   const activeOrder = orderFor("opportunities_fts", false);
   const histOrder = orderFor("archived_opportunities_fts", true);
@@ -755,7 +762,6 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const activeWhere = whereSql(q);
   const histWhere = whereSql(hq);
   const activeOffice = officeStateQuery(db, args, now, {includeArchivedMode: true});
-  const fetchWindow = offset + limit;
   const unfilteredArch =
     !hq.fts &&
     parsedList(args, "notice_types").length === 0 &&
@@ -892,8 +898,9 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     notes.push(`No active or archived notices matched within the ${windowLabel} history window. Try fewer filters, a NAICS prefix, or a wider date range.`);
   }
   const rawNext = offset + results.length < total ? offset + results.length : null;
-  if (rawNext !== null && rawNext > 10000) {
-    notes.push("Paging stops at offset 10,000; narrow filters (e.g. posted_from/posted_to, agency, or naics_codes) to inspect older matches.");
+  const maxArchOffset = Math.max(0, MAX_ARCHIVED_FETCH_WINDOW - limit);
+  if (rawNext !== null && rawNext > maxArchOffset) {
+    notes.push(`Archived paging stops at offset + limit = ${MAX_ARCHIVED_FETCH_WINDOW.toLocaleString("en-US")}; narrow filters (e.g. posted_from/posted_to, agency, or naics_codes) to inspect older matches.`);
   }
   return {
     total_matches: total,
@@ -901,7 +908,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     archived_matches: archivedTotal,
     returned: results.length,
     offset,
-    next_offset: rawNext !== null && rawNext <= 10000 ? rawNext : null,
+    next_offset: rawNext !== null && rawNext <= maxArchOffset ? rawNext : null,
     data_as_of: actSnap.asOf,
     ...freshness,
     results,

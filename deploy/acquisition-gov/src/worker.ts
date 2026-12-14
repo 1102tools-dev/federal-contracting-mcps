@@ -99,6 +99,15 @@ export default {
     if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "Acquisition.gov", 120, waitUntil);
     if (url.pathname === "/health") {
       if (request.method !== "GET") return new Response(null, {status: 405});
+      try {
+        const {results} = await env.DB.prepare("SELECT value FROM meta WHERE key = 'current'").all();
+        const row = results[0] as {value?: string} | undefined;
+        if (!row?.value) {
+          return json({status: "error", detail: "database not initialized", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}, 503);
+        }
+      } catch {
+        return json({status: "error", detail: "database unavailable", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}, 503);
+      }
       // RELEASE_SHA is a Worker var set at deploy; "development" is the container's default.
       return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION});
     }

@@ -108,16 +108,63 @@ def fail(msg: str) -> None:
 # Download and table reading
 # ---------------------------------------------------------------------------
 
-def fetch(url: str, cache: Path) -> tuple[bytes, dict[str, object]]:
+def _request(url: str, method: str = "GET") -> urllib.request.Request:
+    return urllib.request.Request(url, method=method, headers={"User-Agent": "gsa-perdiem-mcp snapshot builder"})
+
+
+def head(url: str) -> dict[str, object]:
+    with urllib.request.urlopen(_request(url, "HEAD"), timeout=60) as r:
+        modified = r.headers.get("Last-Modified")
+        length = r.headers.get("Content-Length")
+        return {
+            "last_modified_raw": modified,
+            "etag": r.headers.get("ETag"),
+            "bytes": int(length) if length and length.isdigit() else None,
+        }
+
+
+def fetch(url: str, cache: Path, *, no_cache: bool = False) -> tuple[bytes, dict[str, object]]:
+    """Download one source file into the cache, revalidating cached copies via
+    HEAD (ETag/Last-Modified/Content-Length) unless --no-cache is set."""
     name = urllib.parse.unquote(url.rsplit("/", 1)[1])
     path = cache / name
-    if not path.exists():
-        req = urllib.request.Request(url, headers={"User-Agent": "gsa-perdiem-mcp snapshot builder"})
-        with urllib.request.urlopen(req, timeout=120) as r:
+    meta_path = cache / f".{name}.meta.json"
+    cache_fresh = False
+    if not no_cache and path.exists():
+        info = head(url)
+        cached_meta: dict[str, object] = {}
+        if meta_path.exists():
+            try:
+                cached_meta = json.loads(meta_path.read_text())
+            except (OSError, ValueError):
+                cached_meta = {}
+        last_mod_validator = info.get("last_modified_raw")
+        cache_fresh = (
+            info["bytes"] is not None
+            and path.stat().st_size == info["bytes"]
+            and cached_meta.get("bytes") == info["bytes"]
+            and (info.get("etag") is not None or last_mod_validator is not None)
+            and cached_meta.get("etag") == info.get("etag")
+            and cached_meta.get("last_modified_raw") == last_mod_validator
+        )
+    if not cache_fresh:
+        with urllib.request.urlopen(_request(url), timeout=120) as r:
             data = r.read()
+            expected_len = r.headers.get("Content-Length")
+            etag = r.headers.get("ETag")
+            last_mod = r.headers.get("Last-Modified")
         if not data:
             fail(f"Empty download: {url}")
-        path.write_bytes(data)
+        if expected_len and expected_len.isdigit() and len(data) != int(expected_len):
+            fail(f"{name}: downloaded {len(data)} bytes but the server reports {expected_len}")
+        tmp = path.with_suffix(path.suffix + ".part")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        meta_path.write_text(json.dumps({
+            "bytes": len(data),
+            "etag": etag,
+            "last_modified_raw": last_mod,
+        }) + "\n")
     data = path.read_bytes()
     return data, {"url": url, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
@@ -363,11 +410,13 @@ def build_census(files: dict[str, bytes]) -> tuple[set[str], dict[str, list[list
 # Fiscal-year assembly
 # ---------------------------------------------------------------------------
 
-def build_year(fy: int, cache: Path, census_counties: set[str], prior: dict | None) -> tuple[dict, dict]:
+def build_year(
+    fy: int, cache: Path, census_counties: set[str], prior: dict | None, *, no_cache: bool = False,
+) -> tuple[dict, dict]:
     src = SOURCES[fy]
-    rate_data, rate_meta = fetch(src["rates"], cache)
-    zip_data, zip_meta = fetch(src["zip"], cache)
-    mie_data, mie_meta = fetch(src["mie"], cache)
+    rate_data, rate_meta = fetch(src["rates"], cache, no_cache=no_cache)
+    zip_data, zip_meta = fetch(src["zip"], cache, no_cache=no_cache)
+    mie_data, mie_meta = fetch(src["mie"], cache, no_cache=no_cache)
     rates = parse_rate_workbook(read_rows(rate_data, src["rates"]), fy, src["rates"])
     zrows = parse_zip_workbook(read_rows(zip_data, src["zip"]), fy, src["zip"])
     tiers = parse_mie_docx(mie_data, src["mie"])
@@ -495,6 +544,7 @@ def write_gz(path: Path, obj: object) -> None:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--cache", type=Path, required=True, help="directory for downloaded source files")
+    p.add_argument("--no-cache", action="store_true", help="ignore cached source files and re-download")
     p.add_argument("--out", type=Path, default=PKG / "data")
     p.add_argument("--years", default=f"{min(SOURCES)}-{max(SOURCES)}")
     args = p.parse_args(argv)
@@ -505,14 +555,14 @@ def main(argv: list[str] | None = None) -> int:
 
     census_raw, census_meta = {}, {}
     for key, url in CENSUS_FILES.items():
-        census_raw[key], census_meta[key] = fetch(url, args.cache)
+        census_raw[key], census_meta[key] = fetch(url, args.cache, no_cache=args.no_cache)
     counties, places = build_census(census_raw)
 
     manifest = {"schema": SCHEMA_VERSION, "builder": BUILDER_VERSION, "census": census_meta, "fiscal_years": {}}
     prior = None
     try:
         for fy in years:
-            snap, meta = build_year(fy, args.cache, counties, prior)
+            snap, meta = build_year(fy, args.cache, counties, prior, no_cache=args.no_cache)
             prior = {"zip_rows": meta["counts"]["zip_rows"], "destinations": meta["counts"]["destinations"]}
             staged = args.out / f".fy{fy}.json.gz.tmp"
             write_gz(staged, snap)

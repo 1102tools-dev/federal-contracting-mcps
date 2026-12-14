@@ -225,7 +225,7 @@ async def test_hostile_redirect_is_rejected(monkeypatch):
     client = httpx.AsyncClient(transport=transport, follow_redirects=False)
     monkeypatch.setattr(server, "_client", client)
     monkeypatch.setattr(server, "_pacer", NoWaitPacer())
-    with pytest.raises(ValueError, match="allowlist"):
+    with pytest.raises(server.GovernmentApiError, match="allowlist"):
         await server._fetch_bytes(server.RFO_INDEX_URL, allowed_types=("text/html",), max_bytes=1000)
     await client.aclose()
 

@@ -14,7 +14,7 @@ import {
   belowStatement, checkDate, chunksStatement, contents, docStatement, joinDoc, json, only, resolveDate, targetStatement,
   titleEntry, titleStatement, truthy, type Database, type NodeRow, type Step,
 } from "./data.ts";
-import {cleanQuery, find} from "./definitions.ts";
+import {cleanQuery, find, key} from "./definitions.ts";
 import {repr, str, type Py} from "./pyjson.ts";
 import {STRUCTURE_HANDLERS} from "./structure.ts";
 import {cpLen, strip} from "./text.ts";
@@ -97,7 +97,12 @@ async function nodeText(db: Database, title: number, date: string | null, target
   const node = only(candidates, filters);
   // A DIV parse() can't be rebuilt from (flag 1), or a scope too big to send through the Worker.
   if (node.flags! & 1) throw new Forward("flagged");
-  if (Number(json(node.structure).size) > MAX_XML_BYTES) throw new Forward("too_big");
+  if (Number(json(node.structure).size) > MAX_XML_BYTES) {
+    throw new ToolError(
+      "This eCFR section or part exceeds the hosted 4 MB size limit. "
+      + "Narrow the request with subpart= or section= (use list_sections_in_part to list sections in this part)."
+    );
+  }
   const texts = contents([node, ...(below ?? [])], chunks);
   const contentOf = (key: string): Content => {
     const content = texts.get(key);
@@ -142,12 +147,17 @@ async function cfrContent(db: Database, a: ContentArgs, alternateTaken: string |
     throw new ToolError("get_cfr_content requires at least one of: section, subpart, part, "
       + "chapter, appendix. Calling without any filter returns the entire title (often 20+ MB).");
   }
-  // Raw XML, a whole chapter, or a section and an appendix at once: the Python server answers.
+  if (!(section || part || subpart || appendix)) {
+    throw new ToolError(
+      "get_cfr_content cannot return an entire chapter in the hosted server (chapters can exceed 20 MB of XML). "
+      + "Narrow the request with part=, subpart=, section=, or appendix= (use get_cfr_structure or list_parts_in_title to list parts in this chapter)."
+    );
+  }
+  // Raw XML or a section and an appendix at once: answered by the live backend.
   if (a.raw_xml) throw new Forward("raw_xml");
   if (section && appendix) throw new Forward("two_targets");
-  const target: Step | null = appendix ? {type: "appendix", identifier: appendix} : section ? {type: "section", identifier: section}
-    : subpart ? {type: "subpart", identifier: subpart} : part ? {type: "part", identifier: part} : null;
-  if (!target) throw new Forward("chapter_scope");
+  const target: Step = appendix ? {type: "appendix", identifier: appendix} : section ? {type: "section", identifier: section}
+    : subpart ? {type: "subpart", identifier: subpart} : {type: "part", identifier: part!};
 
   const text = await nodeText(db, title, date, target, {chapter, part, subpart}, true);
   const parsed = text.parsed;
@@ -198,7 +208,8 @@ async function findFarDefinition(db: Database, raw: Record<string, unknown>) {
   term = clampStrLen(term, "term", 100);
   const maxMatches = clamp(a.max_matches, "max_matches", 1, 100);
   const date = validateDate(a.date, "date");
-  if (!cleanQuery(term)) throw new ToolError(`term=${repr(a.term)} has no words left to look up.`);
+  const cleaned = cleanQuery(term);
+  if (!cleaned || !key(cleaned)) throw new ToolError(`term=${repr(a.term)} has no words left to look up.`);
 
   const text = await nodeText(db, 48, date, {type: "section", identifier: "2.101"}, {});
   const paragraphs: string[] = text.parsed.paragraphs ?? [];

@@ -804,7 +804,7 @@ test("refusals: dead addresses never hold up healthy ones, and a systemic refusa
       for (let tick = 0; tick < 4; tick++) await runNightlyAlerts(sys.env, sys.deps);
     }
   });
-  assert.equal(tries, 4 * 5); // one try each per night
+  assert.equal(tries, 4 * 3 * 5); // retried up to RUN_MAX_ATTEMPTS (3) per night when end-of-pass breaker trips
   assert.deepEqual(sys.rowsOf("SELECT send_failures AS f, last_sent_file_date AS d FROM alert_subscriptions").map(r => `${r.f} ${r.d}`), Array(5).fill("2 2026-12-10"));
   assert.equal(sys.rowsOf("SELECT COUNT(*) AS n FROM alert_sent_notices")[0].n, 0);
   assert.equal(sys.stats().removed, undefined);
@@ -827,7 +827,7 @@ test("refusals: dead addresses never hold up healthy ones, and a systemic refusa
   list(mixed, r, {send_failures: 2});
   refuse(to => ["d1", "d3", "d4", "d6"].some(n => to.startsWith(n)), r);
   const half = await quiet(() => runNightlyAlerts(r.env, r.deps));
-  assert.equal(half.complete, true);
+  assert.equal(half.complete, false); // end-of-pass breaker trips -> leave incomplete for 5-minute retry
   assert.deepEqual(r.sent.map(m => m.to), ["d2@example.com", "d5@example.com", "d7@example.com"]);
   assert.equal(r.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions")[0].n, 7);
   assert.deepEqual(r.rowsOf("SELECT email FROM alert_subscriptions WHERE last_sent_file_date = '2026-12-11' ORDER BY email").map(x => x.email.slice(0, 2)), ["d2", "d5", "d7"]);
@@ -1698,4 +1698,64 @@ test("B: every SES send names the configuration set when one is set", async () =
   w.deps.send = async (creds: any) => { seen = creds; return {messageId: "m"}; };
   await subscribe(w, "a@example.com", {naics: "541512"});
   assert.equal(seen.configurationSet, "sam-alerts");
+});
+
+test("SAM-3/EXP-3: POST /api/explorer/alerts/ses-events rejects oversized Content-Length and streaming bodies > 256 KB", async () => {
+  const w = world();
+  // 1. Oversized Content-Length rejected upfront with 413 without buffering.
+  let readCalled = false;
+  const fakeStream = new ReadableStream({
+    pull(controller) {
+      readCalled = true;
+      controller.enqueue(new Uint8Array(1024));
+    },
+  }, {highWaterMark: 0});
+  const clReq = new Request("https://sam.1102tools.com/api/explorer/alerts/ses-events", {
+    method: "POST",
+    headers: {"Content-Type": "text/plain", "Content-Length": String(300_000)},
+    body: fakeStream,
+    // @ts-expect-error Node fetch Request duplex option
+    duplex: "half",
+  });
+  const clRes = await handleAlertsApi(clReq, new URL(clReq.url), w.env, w.deps);
+  assert.equal(clRes.status, 413);
+  assert.equal(readCalled, false);
+  assert.equal(clReq.bodyUsed, false);
+
+  // 2. Chunked stream without Content-Length exceeding 256 KB is cancelled early with 413.
+  let chunksPulled = 0;
+  let cancelled = false;
+  const bigStream = new ReadableStream({
+    pull(controller) {
+      chunksPulled++;
+      controller.enqueue(new Uint8Array(64_000));
+      if (chunksPulled >= 20) controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const streamReq = new Request("https://sam.1102tools.com/api/explorer/alerts/ses-events", {
+    method: "POST",
+    headers: {"Content-Type": "text/plain"},
+    body: bigStream,
+    // @ts-expect-error Node fetch Request duplex option
+    duplex: "half",
+  });
+  const streamRes = await handleAlertsApi(streamReq, new URL(streamReq.url), w.env, w.deps);
+  assert.equal(streamRes.status, 413);
+  assert.equal(cancelled, true);
+  assert.ok(chunksPulled <= 6, `expected early cancel after ~5 chunks, got ${chunksPulled}`);
+});
+
+test("EXP-5: nightly alerts use EXPLORER_FTS options so compound-code searches like F-35 match F-35A", async () => {
+  const w = world([
+    notice(1, {title: "F-35A sustainment support parts", solicitation_number: "FA8615-26-R-0001"}),
+  ]);
+  w.addActive("pilot@example.com", {keywords: "F-35"});
+  const out = await quiet(() => runNightlyAlerts(w.env, w.deps));
+  assert.equal(out.usersEmailed, 1);
+  assert.equal(out.alertsMatched, 1);
+  assert.equal(w.sent.length, 1);
+  assert.match(w.sent[0].text, /F-35A sustainment/);
 });

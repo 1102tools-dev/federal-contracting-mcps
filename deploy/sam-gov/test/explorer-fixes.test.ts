@@ -156,3 +156,96 @@ test("D4 + D9: cached CSV keeps its byte-order mark; pages never run past the 3,
   const body: any = await res.json();
   assert.ok(body.offset + body.returned <= 3000);
 });
+
+test("SAM-4/EXP-6: duplicate notice_types and set_aside_codes do not double-count archived rollups", async () => {
+  const archSqlite = new DatabaseSync(":memory:");
+  archSqlite.exec(historySchema);
+  const row = {archived_on: day(-400), source_file: "x.csv", ...notice(5001, {posted_date: day(-500), posted_at: `${day(-500)} 09:00:00`, set_aside_code: "SBA"})};
+  const cols = Object.keys(row);
+  archSqlite.prepare(`INSERT INTO archived_opportunities (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...(Object.values(row) as any[]));
+  const ntRollup = {Solicitation: {total: 1, timeline: [{value: day(-500).slice(0, 7), count: 1}], agency: [{value: "DEPT OF DEFENSE", count: 1}], notice_type: [{value: "Solicitation", count: 1}], set_aside: [{value: "SBA", count: 1}], naics: [{value: "541512", count: 1}]}};
+  const saRollup = {SBA: {total: 1, timeline: [{value: day(-500).slice(0, 7), count: 1}], agency: [{value: "DEPT OF DEFENSE", count: 1}], notice_type: [{value: "Solicitation", count: 1}], set_aside: [{value: "SBA", count: 1}], naics: [{value: "541512", count: 1}]}};
+  const st = {
+    file_date: day(0), loaded_at: `${day(0)}T06:21:00Z`, archived_notices: 1, latest_versions: 1,
+    earliest_posted_date: "2021-01-01", latest_posted_date: day(-1), changes_tracked_since: day(-3), logged_changes_count: 0,
+    explorer_nt_rollups: ntRollup, explorer_sa_rollups: saRollup,
+  };
+  for (const [k, v] of Object.entries(st)) archSqlite.prepare("INSERT INTO history_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+
+  const env = envFor(liveDb([notice(1, {set_aside_code: "SBA"})]), d1(archSqlite));
+  const ntRes: any = await (await get(env, "overview?scope=both&notice_types=Solicitation,Solicitation,solicitation")).json();
+  assert.equal(ntRes.totals.archived, 1);
+  assert.equal(ntRes.totals.active, 1);
+  const saRes: any = await (await get(env, "overview?scope=both&set_aside_codes=SBA,SBA,sba")).json();
+  assert.equal(saRes.totals.archived, 1);
+});
+
+test("SAM-5/EXP-7: malformed percent-encoding in attachments endpoint returns HTTP 400 JSON with CORS headers", async () => {
+  const env = envFor(liveDb([notice(1)]));
+  const req = new Request("https://sam.1102tools.com/api/explorer/attachments/%E0%A4%A", {
+    headers: {Origin: "https://1102tools.com"},
+  });
+  const res = await worker.fetch(req, env);
+  assert.equal(res.status, 400);
+  assert.equal(res.headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
+  const body: any = await res.json();
+  assert.match(body.error, /Malformed percent-encoding/);
+});
+
+test("EXP-8: handleChanges filters across all comma-separated naics_codes", async () => {
+  const archSqlite = new DatabaseSync(":memory:");
+  archSqlite.exec(historySchema);
+  archSqlite.prepare(
+    "INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, department, naics_code, changed_fields, old_values, new_values) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(id(101), "SOL-A", day(-1), `${day(-1)}T10:00:00Z`, "DEPT OF DEFENSE", "541512", '["title"]', '{}', '{}');
+  archSqlite.prepare(
+    "INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, department, naics_code, changed_fields, old_values, new_values) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(id(102), "SOL-B", day(-1), `${day(-1)}T11:00:00Z`, "DEPT OF DEFENSE", "541611", '["title"]', '{}', '{}');
+  archSqlite.prepare(
+    "INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, department, naics_code, changed_fields, old_values, new_values) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(id(103), "SOL-C", day(-1), `${day(-1)}T12:00:00Z`, "DEPT OF DEFENSE", "236220", '["title"]', '{}', '{}');
+  const env = envFor(liveDb([notice(1)]), d1(archSqlite));
+  const res = await get(env, "changes?naics_codes=5415,5416");
+  assert.equal(res.status, 200);
+  const body: any = await res.json();
+  assert.equal(body.total, 2);
+  assert.deepEqual(body.changes.map((c: any) => c.solicitation_number).sort(), ["SOL-A", "SOL-B"]);
+});
+
+test("EXP-9: unauthenticated X-1102tools-Monitor header cannot suppress Explorer METRICS", async () => {
+  const points: unknown[] = [];
+  const metrics = {writeDataPoint: (pt: unknown) => points.push(pt)};
+  const env = envFor(liveDb([notice(1)]), undefined, {METRICS: metrics, MONITOR_SECRET: "top-secret-monitor"});
+
+  // Spoofed header without secret MUST still record metrics.
+  const spoofed = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?scope=active", {
+    headers: {"X-1102tools-Monitor": "1"},
+  }), env);
+  assert.equal(spoofed.status, 200);
+  assert.equal(points.length, 1);
+
+  // Wrong secret MUST still record metrics.
+  const wrong = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?scope=active", {
+    headers: {"X-1102tools-Monitor": "1", "X-1102tools-Monitor-Secret": "wrong"},
+  }), env);
+  assert.equal(wrong.status, 200);
+  assert.equal(points.length, 2);
+
+  // Valid secret suppresses metrics.
+  const authed = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?scope=active", {
+    headers: {"X-1102tools-Monitor": "1", "X-1102tools-Monitor-Secret": "top-secret-monitor"},
+  }), env);
+  assert.equal(authed.status, 200);
+  assert.equal(points.length, 2);
+});
+
+test("EXP-4: sam-explorer.js preserves comma-separated multi-NAICS links instead of mangling them", () => {
+  const src = readFileSync("<local-path>", "utf8");
+  const fnMatch = src.match(/function parseNaicsList\(raw\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(fnMatch, "parseNaicsList helper exists in sam-explorer.js");
+  const parseNaicsList = new Function(`${fnMatch[0]}; return parseNaicsList;`)() as (raw: string) => string;
+  assert.equal(parseNaicsList("5415,5416"), "5415,5416");
+  assert.equal(parseNaicsList("541512, 541611, 541512, 1, abc"), "541512,541611");
+  assert.equal(parseNaicsList("54151299"), "541512");
+  assert.equal(parseNaicsList("5"), "");
+});

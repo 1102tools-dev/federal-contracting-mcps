@@ -17,7 +17,9 @@ import json as _json
 import os
 import re
 import time
+from contextvars import ContextVar
 from datetime import date, timedelta
+import math
 from typing import Any, Literal
 
 import httpx
@@ -258,6 +260,11 @@ def _load_json(content: bytes) -> Any:
         raise _unavailable("sent an unreadable response") from exc
 
 
+_provider_retry_after: ContextVar[list[int] | None] = ContextVar(
+    "usaspending_provider_retry_after", default=None,
+)
+
+
 async def _send(
     method: str, path: str, *, params: dict[str, Any] | None = None, body: Any = None,
 ) -> bytes:
@@ -270,6 +277,10 @@ async def _send(
         else:
             r = await _get_client().get(path, params=params)
         pacing.observe_response(r)
+        if pacing.cooldown_until:
+            holder = _provider_retry_after.get()
+            if holder is not None:
+                holder.append(max(1, math.ceil(pacing.cooldown_until - _pacer.clock())))
         pacing.raise_if_rate_limited(r, service=_SERVICE, error_type=GovernmentApiError)
     r.raise_for_status()
     return r.content
@@ -327,6 +338,10 @@ async def _cached(method: str, path: str, parse, *, params=None, body=None):
         raise _unavailable("timed out") from e
     except httpx.RequestError as e:
         raise _unavailable("could not connect") from e
+    except RuntimeError as e:
+        if isinstance(e, ToolError):
+            raise
+        raise ToolError(str(e)) from e
 
 
 async def _post(path: str, json: dict[str, Any]) -> dict[str, Any]:
@@ -485,6 +500,21 @@ def _echo_fiscal_year(
     return result
 
 
+_MAX_PAGE = 1000
+
+
+def _validate_page(page: int, *, cap: int = _MAX_PAGE, field: str = "page") -> int:
+    """Validate pagination page number within [1, cap]."""
+    if page < 1:
+        raise UserInputError(f"{field} must be >= 1. Got {page}.")
+    if page > cap:
+        raise UserInputError(
+            f"{field} exceeds maximum of {cap}. Got {page}. "
+            f"Narrow your filters instead of paginating past page {cap}."
+        )
+    return page
+
+
 def _clamp_limit(limit: int, *, cap: int, field: str = "limit") -> int:
     """Clamp a limit to valid bounds, raising on nonsense values."""
     if limit < 1:
@@ -581,6 +611,7 @@ def _build_filters(
     place_of_performance_state: str | None = None,
     def_codes: list[str | int] | None = None,
     program_numbers: list[str | int] | None = None,
+    award_type_param: str = "award_type_codes",
 ) -> dict[str, Any]:
     """Build a USASpending filters object from flattened parameters."""
     filters: dict[str, Any] = {}
@@ -739,10 +770,20 @@ def _build_filters(
     programs = _normalize_program_numbers(program_numbers)
     if programs:
         if award_type_codes and set(award_type_codes) <= _PROCUREMENT_CODES:
+            if award_type_param == "award_type":
+                hint = (
+                    "Use award_type='grants', 'loans', "
+                    "'direct_payments', or 'other'"
+                )
+            else:
+                hint = (
+                    "Use assistance award_type_codes (e.g. ['02', '03', '04', '05'] "
+                    "for grants, ['07', '08'] for loans, ['06', '10'] for direct "
+                    "payments, ['09', '11'] for other) or omit award_type_codes"
+                )
             raise UserInputError(
                 "program_numbers are assistance listing (CFDA) numbers, which only "
-                "exist on financial assistance. Use award_type='grants', 'loans', "
-                "'direct_payments', or 'other'; contracts and IDVs have none."
+                f"exist on financial assistance. {hint}; contracts and IDVs have none."
             )
         filters["program_numbers"] = programs
 
@@ -893,8 +934,7 @@ async def search_awards(
     """
     codes = _resolve_award_type(award_type)
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
 
     # Reject control characters in free-text inputs. USASpending either
     # 500s on these or silently treats them as whitespace, both bad UX.
@@ -957,6 +997,7 @@ async def search_awards(
         place_of_performance_state=place_of_performance_state,
         def_codes=def_codes,
         program_numbers=program_numbers,
+        award_type_param="award_type",
     )
     # award_type_codes is always present because we always set it, but it's
     # a scope not a filter. Require at least one real filter so that empty
@@ -1019,8 +1060,8 @@ async def get_award_count(
     competed vs sole-source, how many small business set-asides, etc.
 
     Unlike search_awards, this returns total counts across ALL award categories
-    in a single call (not just the one specified in award_type). The award_type
-    parameter is ignored here; filters apply to the count query directly.
+    in a single call and does not accept an award_type parameter; filters apply
+    to the count query directly.
 
     def_codes filters to Disaster Emergency Fund codes; see
     get_def_codes_reference().
@@ -1040,9 +1081,9 @@ async def get_award_count(
     date_type needs time_period_start and/or time_period_end.
 
     program_numbers filters assistance awards by assistance listing (CFDA)
-    number, e.g. ['93.778'] for Medicaid; use it with award_type='grants',
-    'loans', 'direct_payments', or 'other'. autocomplete_cfda() finds numbers
-    by program name.
+    number, e.g. ['93.778'] for Medicaid (counts appear in the assistance
+    categories: grants, loans, direct_payments, other). autocomplete_cfda()
+    finds numbers by program name.
     """
     _validate_strings_no_control_chars(keywords, field="keywords")
     _validate_no_control_chars(awarding_agency, field="awarding_agency")
@@ -1166,6 +1207,7 @@ async def spending_over_time(
         date_type=date_type,
         def_codes=def_codes,
         program_numbers=program_numbers,
+        award_type_param="award_type",
     )
     # award_type_codes alone (without other filters) is not enough: the API
     # treats award_type_codes as a scope, not a filter, and still 400s.
@@ -1245,8 +1287,7 @@ async def spending_by_category(
     by program name.
     """
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     _validate_strings_no_control_chars(keywords, field="keywords")
     _validate_no_control_chars(awarding_agency, field="awarding_agency")
     award_type_codes = _resolve_award_type(award_type) if award_type else None
@@ -1267,6 +1308,7 @@ async def spending_by_category(
         date_type=date_type,
         def_codes=def_codes,
         program_numbers=program_numbers,
+        award_type_param="award_type",
     )
     # Same guard as search_awards: award_type_codes is a scope, not a filter.
     # Without it an unfiltered call returns an all-time all-agency aggregate
@@ -1322,7 +1364,9 @@ async def get_award_detail(generated_award_id: str) -> dict[str, Any]:
     # request onto arbitrary API endpoints ('../references/toptier_agencies'
     # returned the agency list dressed up as award detail).
     if not award_id.isdigit():
-        award_id = _validate_generated_award_id(award_id, field="generated_award_id")
+        award_id = _validate_generated_award_id(
+            award_id, field="generated_award_id", allow_numeric_hint=True,
+        )
     result = await _get(f"/api/v2/awards/{award_id}/")
     return _add_note(result, "Award-level outlays and total_account_obligation come from File C. "
                      "They can be partial or lagged and do not establish the amount paid to the contractor. "
@@ -1349,8 +1393,7 @@ async def get_transactions(
     """
     limit = _clamp_limit(limit, cap=5000)
     award_id = _validate_award_id_or_numeric(generated_award_id, field="generated_award_id")
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     return await _post(
         "/api/v2/transactions/",
         {
@@ -1382,8 +1425,7 @@ async def get_award_funding(
     """
     limit = _clamp_limit(limit, cap=100)
     award_id = _validate_award_id_or_numeric(generated_award_id, field="generated_award_id")
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     result = await _post(
         "/api/v2/awards/funding/",
         {
@@ -1426,8 +1468,7 @@ async def get_idv_children(
     orders (often the largest) and is no proof of completeness.
     """
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     idv_id, id_note = await _resolve_idv_award_id(generated_idv_id, field="generated_idv_id")
     return _with_id_note(await _post(
         "/api/v2/idvs/awards/",
@@ -1848,13 +1889,15 @@ async def get_psc_filter_tree(
     'Product/5' for product codes starting with 5.
     """
     # The drill-down path is interpolated into the URL: '/' is the legitimate
-    # level separator, but '..' segments would walk the request onto other
-    # API endpoints and '%' smuggles encoded forms. Round 10 audit hardening,
-    # same class as the get_award_detail path escape.
-    if path and any(tok in path for tok in ("..", "%", "\\")):
+    # level separator, and spaces appear in top-level names like
+    # 'Research and Development'. Reject control characters, '..' segments,
+    # and any character outside the strict allowlist (including '?', '#', '%',
+    # and '\\') so query/fragment injection and path traversal cannot occur.
+    _validate_no_control_chars(path, field="path")
+    if path and (".." in path or not _PSC_TREE_PATH_RE.fullmatch(path)):
         raise UserInputError(
-            f"path={path!r} contains URL path characters ('..', '%', or '\\\\'). "
-            f"PSC tree paths look like 'Service/R' or 'Product/5'."
+            f"path={path!r} contains invalid URL path characters. "
+            f"PSC tree paths look like 'Service/R', 'Product/5', or 'Research and Development'."
         )
     # P2 bug fix in 0.2.8: USASpending PSC filter tree endpoint requires
     # a trailing slash. Without it, the API returns HTTP 301 redirect.
@@ -1941,8 +1984,7 @@ async def search_subawards(
     Pagination uses page (1-indexed) and limit (1-100).
     """
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     payload: dict[str, Any] = {
         "sort": sort,
         "order": order,
@@ -1994,13 +2036,13 @@ async def spending_by_subaward_grouped(
     above 1 is a reporting artefact, not more subcontracting than the prime.
 
     program_numbers filters assistance awards by assistance listing (CFDA)
-    number, e.g. ['93.778'] for Medicaid; use it with award_type='grants',
-    'loans', 'direct_payments', or 'other'. autocomplete_cfda() finds numbers
-    by program name.
+    number, e.g. ['93.778'] for Medicaid; omit award_type_codes or pass
+    assistance codes (e.g. ['02', '03', '04', '05'] for grants, ['07', '08']
+    for loans, ['06', '10'] for direct payments, ['09', '11'] for other).
+    autocomplete_cfda() finds numbers by program name.
     """
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     _validate_no_control_chars(sort, field="sort")
     coerced_award_types = _coerce_code_list(award_type_codes, "award_type_codes")
     if coerced_award_types:
@@ -2081,8 +2123,7 @@ async def search_recipients(
     top recipients ranked by `sort`.
     """
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     keyword = _validate_no_control_chars(keyword, field="keyword")
     payload: dict[str, Any] = {
         "limit": limit,
@@ -2341,8 +2382,7 @@ async def get_agency_sub_agencies(
     toptier_code = _normalize_toptier(toptier_code)
     defaulted = fiscal_year is None
     fy = str(_last_completed_fiscal_year()) if defaulted else _validate_fy(fiscal_year)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     limit = _clamp_limit(limit, cap=100)
     params: dict[str, Any] = {
         "page": str(page), "limit": str(limit), "order": order, "sort": sort, "fiscal_year": fy,
@@ -2374,8 +2414,7 @@ async def get_agency_federal_accounts(
     toptier_code = _normalize_toptier(toptier_code)
     defaulted = fiscal_year is None
     fy = str(_last_completed_fiscal_year()) if defaulted else _validate_fy(fiscal_year)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     limit = _clamp_limit(limit, cap=100)
     params: dict[str, Any] = {
         "page": str(page), "limit": str(limit), "order": order, "sort": sort, "fiscal_year": fy,
@@ -2406,8 +2445,7 @@ async def get_agency_object_classes(
     toptier_code = _normalize_toptier(toptier_code)
     defaulted = fiscal_year is None
     fy = str(_last_completed_fiscal_year()) if defaulted else _validate_fy(fiscal_year)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     limit = _clamp_limit(limit, cap=100)
     params: dict[str, Any] = {
         "page": str(page), "limit": str(limit), "order": order, "sort": sort, "fiscal_year": fy,
@@ -2438,8 +2476,7 @@ async def get_agency_program_activities(
     toptier_code = _normalize_toptier(toptier_code)
     defaulted = fiscal_year is None
     fy = str(_last_completed_fiscal_year()) if defaulted else _validate_fy(fiscal_year)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     limit = _clamp_limit(limit, cap=100)
     params: dict[str, Any] = {
         "page": str(page), "limit": str(limit), "order": order, "sort": sort, "fiscal_year": fy,
@@ -2480,30 +2517,34 @@ async def get_agency_obligations_by_award_category(
 # Award depth
 # ---------------------------------------------------------------------------
 
-def _validate_generated_award_id(award_id: str, *, field: str = "award_id") -> str:
+_PSC_TREE_PATH_RE = re.compile(r"^[A-Za-z0-9_ /-]+$")
+_GENERATED_AWARD_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_generated_award_id(
+    award_id: str, *, field: str = "award_id", allow_numeric_hint: bool = False,
+) -> str:
     """Generated award IDs look like 'CONT_AWD_W912QR25C0022_9700_...' or
     'CONT_IDV_GS00Q14OADU131_4732_...' or 'ASST_NON_FA86502125028_097'.
     """
     if not award_id or not award_id.strip():
         raise UserInputError(f"{field} cannot be empty.")
     award_id = _validate_no_control_chars(award_id.strip(), field=field) or ""
-    # These ids are interpolated into URL paths. Reject URL path
-    # metacharacters outright: '..' segments walk the request onto other
-    # API endpoints, '/' splits the path, '%' smuggles encoded forms of
-    # both. Real generated ids never contain any of them. Round 10 audit
-    # finding ('../references/toptier_agencies' returned the agency list
-    # through get_award_detail).
-    if any(tok in award_id for tok in ("/", "\\", "..", "%")):
+    # These ids are interpolated into URL paths. Enforce a strict allowlist so
+    # path traversal ('..', '/', '\\'), encoding ('%'), and query/fragment
+    # injection ('?', '#') are rejected outright.
+    if not _GENERATED_AWARD_ID_RE.fullmatch(award_id):
         raise UserInputError(
-            f"{field}={award_id!r} contains URL path characters "
-            f"('/', '\\\\', '..', or '%'). Generated award ids never contain "
-            f"these; pass the id exactly as returned by search_awards()."
+            f"{field}={award_id!r} contains invalid URL path characters. "
+            f"Generated award ids may only contain letters, digits, '_', and '-'; "
+            f"pass the id exactly as returned by search_awards()."
         )
     if not award_id.startswith(("CONT_AWD_", "CONT_IDV_", "ASST_NON_", "ASST_AGG_")):
+        numeric_hint = " (or a numeric internal award id)" if allow_numeric_hint else ""
         raise UserInputError(
             f"{field}={award_id!r} is not a valid generated award id. "
-            f"Expected prefix: CONT_AWD_, CONT_IDV_, ASST_NON_, or ASST_AGG_ "
-            f"(or a numeric internal award id). If you have a bare PIID, resolve it "
+            f"Expected prefix: CONT_AWD_, CONT_IDV_, ASST_NON_, or ASST_AGG_"
+            f"{numeric_hint}. If you have a bare PIID, resolve it "
             f"first with lookup_piid() or find the generated_internal_id from search_awards() results."
         )
     return award_id
@@ -2516,7 +2557,7 @@ def _validate_award_id_or_numeric(value: str, *, field: str = "generated_award_i
     award_id = _validate_no_control_chars(value.strip(), field=field) or ""
     if award_id.isdigit():
         return award_id
-    return _validate_generated_award_id(award_id, field=field)
+    return _validate_generated_award_id(award_id, field=field, allow_numeric_hint=True)
 
 
 @mcp.tool(annotations={"title": "Get Award Funding Rollup", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
@@ -2527,7 +2568,7 @@ async def get_award_funding_rollup(award_id: str) -> dict[str, Any]:
     funding agency count, and federal account count for a single award.
     Useful for a one-line summary of an award's funding picture.
     """
-    award_id = _validate_generated_award_id(award_id)
+    award_id = _validate_award_id_or_numeric(award_id, field="award_id")
     result = await _post("/api/v2/awards/funding_rollup/", {"award_id": award_id})
     return _add_note(result, "File C funding can be partial or lagged; this rollup is not "
                      "the full award obligation or amount paid. Compare with "
@@ -2537,21 +2578,21 @@ async def get_award_funding_rollup(award_id: str) -> dict[str, Any]:
 @mcp.tool(annotations={"title": "Get Award Subaward Count", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def get_award_subaward_count(award_id: str) -> dict[str, Any]:
     """Count of subawards (FFATA subcontracts/subawards) reported on an award."""
-    award_id = _validate_generated_award_id(award_id)
+    award_id = _validate_award_id_or_numeric(award_id, field="award_id")
     return await _get(f"/api/v2/awards/count/subaward/{award_id}/")
 
 
 @mcp.tool(annotations={"title": "Get Award Federal Account Count", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def get_award_federal_account_count(award_id: str) -> dict[str, Any]:
     """Count of distinct federal accounts (TAS) funding an award."""
-    award_id = _validate_generated_award_id(award_id)
+    award_id = _validate_award_id_or_numeric(award_id, field="award_id")
     return await _get(f"/api/v2/awards/count/federal_account/{award_id}/")
 
 
 @mcp.tool(annotations={"title": "Get Award Transaction Count", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def get_award_transaction_count(award_id: str) -> dict[str, Any]:
     """Count of transactions (modifications) on an award."""
-    award_id = _validate_generated_award_id(award_id)
+    award_id = _validate_award_id_or_numeric(award_id, field="award_id")
     return await _get(f"/api/v2/awards/count/transaction/{award_id}/")
 
 
@@ -2609,8 +2650,7 @@ async def spending_by_transaction(
     """
     codes = _resolve_award_type(award_type)
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     _validate_no_control_chars(sort, field="sort")
     if award_amount_min is not None and award_amount_min < 0:
         raise UserInputError(
@@ -2636,6 +2676,7 @@ async def spending_by_transaction(
         time_period_end=time_period_end,
         award_amount_min=award_amount_min,
         award_amount_max=award_amount_max,
+        award_type_param="award_type",
     )
     has_real_filter = any(k for k in filters if k != "award_type_codes")
     if not has_real_filter:
@@ -2701,6 +2742,7 @@ async def spending_by_geography(
         time_period_end=time_period_end,
         def_codes=def_codes,
         program_numbers=program_numbers,
+        award_type_param="award_type",
     )
     # Same guard as search_awards. Unfiltered calls 500 upstream; award_type
     # alone is a scope, not a filter.
@@ -2887,8 +2929,7 @@ async def get_idv_funding(
     and get_idv_activity() or get_idv_children() for child-order records.
     """
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     award_id, id_note = await _resolve_idv_award_id(award_id)
     payload = {
         "award_id": award_id, "sort": sort, "order": order,
@@ -2930,8 +2971,7 @@ async def get_idv_activity(
     amounts or end dates.
     """
     limit = _clamp_limit(limit, cap=100)
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     award_id, id_note = await _resolve_idv_award_id(award_id)
     payload = {
         "award_id": award_id, "hide_edge_cases": hide_edge_cases,
@@ -3012,8 +3052,7 @@ async def get_glossary(
     limit: int = 50,
 ) -> dict[str, Any]:
     """Get the full USASpending glossary of acquisition + spending terms."""
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     limit = _clamp_limit(limit, cap=500)
     return await _get("/api/v2/references/glossary/", params={"page": str(page), "limit": str(limit)})
 
@@ -3069,8 +3108,7 @@ async def list_federal_accounts(
     differ from the current fiscal year; check the returned fy value.
     sort is a dict like {'field':'budgetary_resources','direction':'desc'}.
     """
-    if page < 1:
-        raise UserInputError(f"page must be >= 1. Got {page}.")
+    page = _validate_page(page)
     limit = _clamp_limit(limit, cap=100)
     keyword = _validate_no_control_chars(keyword, field="keyword")
     fy = _validate_fy(fiscal_year)
@@ -3140,6 +3178,10 @@ async def get_federal_account_object_classes(account_code: str) -> dict[str, Any
     return result
 
 
+_PROGRAM_ACTIVITIES_MAX_PAGES = 5
+_PROGRAM_ACTIVITIES_BUDGET_SECONDS = 25.0
+
+
 @mcp.tool(annotations={"title": "Get Federal Account Program Activities", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def get_federal_account_program_activities(
     account_code: str,
@@ -3152,10 +3194,11 @@ async def get_federal_account_program_activities(
     retained for compatibility, but does not filter this list. The response
     explicitly discloses any requested year that was not applied.
 
-    Retrieves source pages internally, up to 2,000 records, and reports whether
-    the list is complete. For single-year account resources and obligations,
-    use get_federal_account_fy_snapshot with the numeric account_id returned
-    by list_federal_accounts. get_agency_program_activities provides fiscal-year
+    Retrieves up to 5 source pages internally (up to 500 records, subject to a
+    25-second wall-clock budget) and reports whether the list is complete. For
+    single-year account resources and obligations, use
+    get_federal_account_fy_snapshot with the numeric account_id returned by
+    list_federal_accounts. get_agency_program_activities provides fiscal-year
     program amounts for an agency, not for this individual federal account.
     """
     account_code = _validate_tas(account_code)
@@ -3164,8 +3207,13 @@ async def get_federal_account_program_activities(
     first: dict[str, Any] | None = None
     metadata: dict[str, Any] = {}
     complete = False
+    stopped_for_time_budget = False
     pages_retrieved = 0
-    for page in range(1, 21):
+    started = time.monotonic()
+    for page in range(1, _PROGRAM_ACTIVITIES_MAX_PAGES + 1):
+        if page > 1 and (time.monotonic() - started) >= _PROGRAM_ACTIVITIES_BUDGET_SECONDS:
+            stopped_for_time_budget = True
+            break
         part = await _get(
             f"/api/v2/federal_accounts/{account_code}/program_activities/",
             params={"page": page, "limit": 100},
@@ -3186,7 +3234,7 @@ async def get_federal_account_program_activities(
             break
     assert first is not None
     result = {**first, "results": results}
-    if pages_retrieved > 1:
+    if pages_retrieved > 1 or not complete:
         first_meta = first.get("page_metadata")
         base_meta = first_meta if isinstance(first_meta, dict) else {}
         result["page_metadata"] = {
@@ -3201,6 +3249,8 @@ async def get_federal_account_program_activities(
         program_activity_list_complete=complete,
         source_pages_retrieved=pages_retrieved,
     )
+    if stopped_for_time_budget:
+        result["stopped_for_time_budget"] = True
     note = (
         "Program activity codes and names span all reported fiscal years; "
         "this source does not filter by fiscal year or return program dollar amounts. "
@@ -3209,8 +3259,18 @@ async def get_federal_account_program_activities(
         note += f"The requested FY{fy} was not applied to this list. "
     if complete:
         note += f"The complete source list contains {len(results)} records. "
+    elif stopped_for_time_budget:
+        note += (
+            f"Only partial source pages ({pages_retrieved}) were retrieved before "
+            f"the {int(_PROGRAM_ACTIVITIES_BUDGET_SECONDS)}-second time budget was reached; "
+            "the list is incomplete. "
+        )
     else:
-        note += "Only partial source pages were retrieved (up to 2,000 records); the list is incomplete. "
+        note += (
+            f"Only partial source pages were retrieved (capped at "
+            f"{_PROGRAM_ACTIVITIES_MAX_PAGES} pages / {_PROGRAM_ACTIVITIES_MAX_PAGES * 100} records); "
+            "the list is incomplete. "
+        )
     if not results:
         note += (
             f"No program activities were returned for account_code={account_code!r}; "

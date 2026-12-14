@@ -42,6 +42,11 @@ The offline suite ignores any `PERDIEM_API_KEY` in your shell, so it runs the sa
 
 ## History
 
+### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.2.10`)
+
+- Hardened `scripts/build_snapshot.py`, hosted Worker `deploy/gsa-perdiem/src/mcp.ts` and `upstream.ts`, and synced `_pacing.py` and `_admission.py`.
+- **Verification:** Added `tests/test_build_snapshot.py` and expanded `deploy/gsa-perdiem/test/worker.test.ts`. Offline Python **356 passed, 267 skipped, 0 failed**; Worker **41 passed, 0 failed**; `check_hosted_contract.py gsa-perdiem` (7/7 unchanged).
+
 ### 2026-12-14 Silent-Error Audit & Fixes (`1.2.9`)
 
 - Audited both the local Python server and the hosted Cloudflare Worker for silent failures, stale caches and mismatched edge cases.

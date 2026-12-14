@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.26
+
+Round 2 P0-P2 audit maintenance release. Hardens GSA CALC+ server checks, Worker-layer `HourlyBudget`/cooldown coordination across Origin and Container fallback, protocol-era edge cache isolation, and syncs `_pacing.py` and `_admission.py`.
+
 ## 1.0.25
 
 Hardened edge, pacing, and response checks from the December 14, 2026 silent-error audit:
