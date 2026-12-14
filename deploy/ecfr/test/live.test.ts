@@ -2,9 +2,10 @@
 // and XML-to-text parser (src/xml.ts).
 import assert from "node:assert/strict";
 import {test} from "node:test";
+import {callResult} from "../../shared/edge.ts";
 import {callLiveTool, makeLiveBackend, type FetchFn} from "../src/live.ts";
 import {makeWorker} from "../src/worker.ts";
-import {parseXmlToText} from "../src/xml.ts";
+import {parseXmlToText, unescapeHtml} from "../src/xml.ts";
 
 function jsonResp(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {status, headers: {"Content-Type": "application/json"}});
@@ -198,4 +199,175 @@ test("historical get_cfr_content, raw_xml, and /health work standalone without O
   assert.equal(body.result.isError, false);
   assert.equal(body.result.structuredContent.date, "2025-06-01");
   assert.ok(body.result.structuredContent.xml.includes("Proposal evaluation."));
+});
+
+test("429 with Retry-After, 5xx, timeout, and empty XML classify as upstream_error; internal errors classify as tool_error", async () => {
+  // 429 with numeric Retry-After
+  const fetch429: FetchFn = async () => new Response("rate limited", {status: 429, headers: {"Retry-After": "120"}});
+  const res429 = await callLiveTool("get_corrections", {section: "15.305"}, fetch429) as any;
+  assert.equal(res429.isError, true);
+  assert.match(res429.content[0].text, /The government's eCFR API is limiting requests right now \(HTTP 429\)/);
+  assert.match(res429.content[0].text, /Try again in about 2 minutes\./);
+  assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: res429})), {result: "upstream_error", upstream: 429});
+
+  // 503
+  const fetch503: FetchFn = async () => new Response("down", {status: 503});
+  const res503 = await callLiveTool("get_corrections", {section: "15.305"}, fetch503) as any;
+  assert.equal(res503.isError, true);
+  assert.match(res503.content[0].text, /The government's eCFR API isn't responding right now \(HTTP 503\)/);
+  assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: res503})), {result: "upstream_error", upstream: 503});
+
+  // Timeout
+  const fetchTimeout: FetchFn = async () => {
+    const err = new Error("aborted");
+    err.name = "TimeoutError";
+    throw err;
+  };
+  const resTimeout = await callLiveTool("get_corrections", {section: "15.305"}, fetchTimeout) as any;
+  assert.equal(resTimeout.isError, true);
+  assert.match(resTimeout.content[0].text, /The government's eCFR API isn't responding right now \(timed out\)/);
+  assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: resTimeout})), {result: "upstream_error", upstream: null});
+
+  // Empty 200 OK XML rejected as unreadable government response
+  const fetchEmptyXml: FetchFn = async (input) => {
+    if (String(input).includes("titles.json")) return jsonResp({titles: [{number: 48, up_to_date_as_of: "2026-10-29", reserved: false}]});
+    return xmlResp("   \n  ");
+  };
+  const resEmpty = await callLiveTool("get_cfr_content", {section: "15.305"}, fetchEmptyXml) as any;
+  assert.equal(resEmpty.isError, true);
+  assert.match(resEmpty.content[0].text, /The government's eCFR API isn't responding right now \(sent an unreadable response\)/);
+  assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: resEmpty})), {result: "upstream_error", upstream: null});
+
+  // Internal JS error is separated from upstream eCFR outage
+  const fetchBug: FetchFn = async () => ({status: 200, text: async () => { throw new TypeError("boom"); }} as any);
+  const resBug = await callLiveTool("get_corrections", {section: "15.305"}, fetchBug) as any;
+  assert.equal(resBug.isError, true);
+  assert.match(resBug.content[0].text, /internal error while processing the eCFR response \(TypeError\)/);
+  assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: resBug})), {result: "tool_error", upstream: null});
+});
+
+test("find_far_definition fallback propagates 429/503 and notes genuine 404s", async () => {
+  const baseFetch = (sectionStatus: number): FetchFn => async (input) => {
+    const url = String(input);
+    if (url.includes("titles.json")) return jsonResp({titles: [{number: 48, up_to_date_as_of: "2026-10-29", reserved: false}]});
+    if (url.includes("section=2.101")) return xmlResp("<DIV8 N='2.101'><HEAD>2.101 Definitions.</HEAD><P>Other term means something else.</P></DIV8>");
+    if (url.includes("/api/search/v1/results")) {
+      return jsonResp({
+        results: [{starts_on: "2026-01-01", hierarchy: {title: "48", chapter: "1", part: "19", section: "19.001"}, headings: {section: "Definitions."}}],
+      });
+    }
+    if (url.includes("section=19.001")) {
+      return new Response("err", {status: sectionStatus, headers: sectionStatus === 429 ? {"Retry-After": "60"} : {}});
+    }
+    return new Response("Not Found", {status: 404});
+  };
+
+  // 429 must propagate as an error, not silently return no definition
+  const res429 = await callLiveTool("find_far_definition", {term: "widget"}, baseFetch(429)) as any;
+  assert.equal(res429.isError, true);
+  assert.match(res429.content[0].text, /HTTP 429/);
+
+  // 404 is tolerated with explicit note
+  const res404 = await callLiveTool("find_far_definition", {term: "widget"}, baseFetch(404)) as any;
+  assert.equal(res404.isError, false);
+  assert.equal(res404.structuredContent.defined_elsewhere[0].note, "not in force on 2026-10-29");
+});
+
+test("compare_versions summarizes table/note/example diffs when texts_omitted, detects citations/authority/source, and serializes XML fetches", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const mockFetch: FetchFn = async (input) => {
+    const url = String(input);
+    if (url.includes("titles.json")) return jsonResp({titles: [{number: 48, up_to_date_as_of: "2026-10-29", reserved: false}]});
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(r => setTimeout(r, 5));
+    inFlight--;
+    if (url.includes("/2025-01-01/")) {
+      return xmlResp("<DIV8 N='15.305'><HEAD>15.305 Eval</HEAD><P>Same.</P><TABLE><TR><TD>Old</TD></TR></TABLE><CITA>[62 FR 1]</CITA></DIV8>");
+    }
+    return xmlResp("<DIV8 N='15.305'><HEAD>15.305 Eval</HEAD><P>Same.</P><TABLE><TR><TD>New</TD></TR></TABLE><CITA>[90 FR 2]</CITA></DIV8>");
+  };
+
+  const res = await callLiveTool("compare_versions", {section_id: "15.305", date_before: "2025-01-01", date_after: "2026-10-29", changes_only: true}, mockFetch) as any;
+  assert.equal(res.isError, false);
+  assert.equal(maxInFlight, 1, "XML fetches must be serialized, not concurrent");
+  const sc = res.structuredContent;
+  assert.equal(sc.identical, false);
+  assert.equal(sc.texts_omitted, true);
+  const tableChange = sc.changes.find((c: any) => c.change === "tables");
+  assert.ok(tableChange);
+  assert.equal(tableChange.before_count, 1);
+  assert.equal(tableChange.after_count, 1);
+  assert.ok(!tableChange.detail.includes("compare 'before' and 'after'"));
+  assert.match(tableChange.detail, /full texts omitted/);
+  const citaChange = sc.changes.find((c: any) => c.change === "citations");
+  assert.deepEqual(citaChange, {change: "citations", before: ["[62 FR 1]"], after: ["[90 FR 2]"]});
+});
+
+test("search_cfr current_only isolates titles, marks truncated histories and missing starts_on as not checked, and survives Roman probe failure", async () => {
+  const mockFetch: FetchFn = async (input) => {
+    const url = String(input);
+    if (url.includes("/api/search/v1/results")) {
+      if (url.includes("hierarchy%5Bchapter%5D=II")) return new Response("err", {status: 503});
+      if (url.includes("hierarchy%5Bchapter%5D=2")) return jsonResp({results: [], meta: {total_count: 0}});
+      return jsonResp({
+        results: [
+          {starts_on: "2026-01-01", hierarchy: {title: "48", part: "1", section: "1.1"}, headings: {section: "FAR 1.1"}},
+          {starts_on: "2020-01-01", hierarchy: {title: "2", part: "1", section: "1.1"}, headings: {section: "2 CFR 1.1"}},
+          {starts_on: "", hierarchy: {title: "48", part: "1", section: "1.2"}, headings: {section: "Missing starts_on"}},
+          {starts_on: "2026-01-01", hierarchy: {title: "48", part: "99", section: "99.1"}, headings: {section: "Truncated part"}},
+        ],
+      });
+    }
+    if (url.includes("title-48") && url.includes("part=1")) {
+      return jsonResp({
+        content_versions: [
+          {identifier: "1.1", date: "2026-01-01", issue_date: "2026-01-01", removed: false},
+          {identifier: "1.2", date: "2026-01-01", issue_date: "2026-01-01", removed: false},
+        ],
+        meta: {total_pages: 1},
+      });
+    }
+    if (url.includes("title-2") && url.includes("part=1")) {
+      return jsonResp({
+        content_versions: [{identifier: "1.1", date: "2025-01-01", issue_date: "2025-01-01", removed: false}],
+        meta: {total_pages: 1},
+      });
+    }
+    if (url.includes("title-48") && url.includes("part=99")) {
+      return jsonResp({content_versions: [{identifier: "99.1", date: "2026-01-01"}], meta: {total_pages: 26}});
+    }
+    return jsonResp({content_versions: [], meta: {total_pages: 1}});
+  };
+
+  const res = await callLiveTool("search_cfr", {query: "test"}, mockFetch) as any;
+  assert.equal(res.isError, false);
+  const sc = res.structuredContent;
+  // Title 2 section 1.1 is reported as superseded (not dropped as duplicate of Title 48 section 1.1)
+  assert.equal(sc.current_check.superseded.length, 1);
+  assert.equal(sc.current_check.superseded[0].section, "1.1");
+  assert.equal(sc.current_check.older_copies_dropped, 0);
+  // Missing starts_on (1.2) and truncated part (99.1) are both marked not checked
+  assert.equal(sc.current_check.not_checked, 2);
+  assert.equal(sc.results.filter((r: any) => r.current_check === "not checked").length, 2);
+
+  // Roman-numeral probe 503 does not overwrite valid 0-result search
+  const zeroRes = await callLiveTool("search_cfr", {query: "nothing", title: 2, chapter: "2", current_only: false}, mockFetch) as any;
+  assert.equal(zeroRes.isError, false);
+  assert.deepEqual(zeroRes.structuredContent.results, []);
+});
+
+test("live validation catches cited titles, chapter conflicts, and inverted date ranges; xml.ts decodes full HTML4 entities", async () => {
+  const unusedFetch: FetchFn = async () => { throw new Error("should not fetch"); };
+  assert.match(((await callLiveTool("get_corrections", {section: "2 CFR 200.320"}, unusedFetch) as any).content[0].text), /is in title 2, but title_number is 48/);
+  assert.match(((await callLiveTool("lookup_far_clause", {section_id: "2 CFR 200.320"}, unusedFetch) as any).content[0].text), /is in title 2, but title_number is 48/);
+  assert.match(((await callLiveTool("find_recent_changes", {since_date: "2026-01-01", chapter: "2", part: "15"}, unusedFetch) as any).content[0].text), /15 is in Title 48 chapter 1/);
+  assert.match(((await callLiveTool("get_cfr_structure", {title_number: 48, chapter: "1", part: "252"}, unusedFetch) as any).content[0].text), /252 is in Title 48 chapter 2/);
+  assert.match(((await callLiveTool("get_cfr_content", {title_number: 48, chapter: "1", part: "252", subpart: "A"}, unusedFetch) as any).content[0].text), /252 is in Title 48 chapter 2/);
+  assert.match(((await callLiveTool("get_version_history", {section: "15.305", since_date: "2026-06-01", until_date: "2025-01-01"}, unusedFetch) as any).content[0].text), /since_date \(2026-06-01\) is after until_date \(2025-01-01\)/);
+  assert.match(((await callLiveTool("search_cfr", {query: "test", last_modified_after: "2026-06-01", last_modified_before: "2025-01-01"}, unusedFetch) as any).content[0].text), /last_modified_after \(2026-06-01\) is after last_modified_before \(2025-01-01\)/);
+
+  // Full HTML4 named entities in xml.ts
+  assert.equal(unescapeHtml("caf&eacute; &dagger; m&sup2; 5&permil; &OElig;"), "caf\u00e9 \u2020 m\u00b2 5\u2030 \u0152");
 });

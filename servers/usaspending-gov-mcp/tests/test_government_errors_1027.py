@@ -108,11 +108,14 @@ def test_rate_limited_post_tool(monkeypatch):
 
 
 def test_client_404_keeps_request_guidance(monkeypatch):
-    """A 404 describes the request, not an outage: it keeps its own guidance."""
+    """A 404 describes the request, not an outage: it stays visible to clients."""
     monkeypatch.setattr(srv, "_get_client", lambda: _Client((404, b'{"detail":"nope"}', {})))
     with pytest.raises(Exception) as caught:
         asyncio.run(srv.mcp.call_tool("get_award_detail", {"generated_award_id": "CONT_AWD_X_9700_-NONE-_-NONE-"}))
     text = str(caught.value)
-    assert "government's" not in text or "Error executing tool" in text
-    cause = caught.value.__cause__
-    assert type(cause) is RuntimeError and "HTTP 404" in str(cause)
+    assert "government's" not in text
+    assert "HTTP 404" in text
+    err = caught.value
+    while err is not None and type(err).__name__ != "UpstreamValidationError":
+        err = err.__cause__
+    assert err is not None and isinstance(err, RuntimeError)

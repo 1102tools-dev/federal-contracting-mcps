@@ -1,10 +1,10 @@
-// The Worker side of scripts/parity.py: POST each request body to the Worker
-// over a SQLite copy of D1 built by scripts/load_ecfr.py, forwarding what the
-// copy can't answer to the Python server at <python-url>, and print one JSON
-// line per request with the HTTP status, the raw response body, who answered
-// (d1 or forwarded), and how many D1 statements and round trips it took.
+// The Worker side of scripts/parity.py: POST each request body to the pure
+// Cloudflare Worker (D1 copy + live.ts + xml.ts) over a SQLite copy of D1
+// built by scripts/load_ecfr.py, answering ecfr.gov fetches from <ecfr-url>,
+// and print one JSON line per request with the HTTP status, raw response body,
+// backend (d1 or live), and how many D1 statements and round trips it took.
 //
-//   node scripts/parity-run.ts <d1.sqlite> <requests.json> <python-url>
+//   node scripts/parity-run.ts <d1.sqlite> <requests.json> <ecfr-url>
 //
 // requests.json is a list of {name, body, headers}; parity.py writes it from
 // test/parity-cases.json so both servers receive the same bytes and headers.
@@ -17,10 +17,11 @@ import {copyFileSync, mkdtempSync, readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
+import {makeLiveBackend, type FetchFn} from "../src/live.ts";
 import {makeWorker} from "../src/worker.ts";
 import {d1} from "../test/d1.ts";
 
-const [database, requestsFile, python] = process.argv.slice(2);
+const [database, requestsFile, ecfrBase] = process.argv.slice(2);
 const caching = process.env.PARITY_CACHE === "1";
 function open(): DatabaseSync {
   const sqlite = new DatabaseSync(database, {readOnly: true});
@@ -41,15 +42,13 @@ const ANSWER_CACHE = {
 const env = {DB: db, REQUEST_LIMITER: {limit: async () => ({success: true})}, RELEASE_SHA: "parity", ...(caching ? {ANSWER_CACHE} : {})};
 const requests: {name: string; body: string; headers: Record<string, string>}[] = JSON.parse(readFileSync(requestsFile, "utf8"));
 
-// The Python server receives the request as the client sent it.
-const worker = makeWorker(async (request, body) => {
-  const headers = new Headers(request.headers);
-  headers.delete("content-length");
-  const response = await fetch(`${python}/mcp`, {method: "POST", headers, body});
-  const forwarded = new Response(await response.arrayBuffer(), {status: response.status, headers: response.headers});
-  forwarded.headers.set("X-1102tools-Backend", "forwarded");
-  return forwarded;
-});
+// Pure Worker: live eCFR API calls go through src/live.ts + src/xml.ts against the local recording server.
+const recordingFetch: FetchFn = (input, init) => {
+  const target = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+  const rewritten = `${ecfrBase}${target.pathname}${target.search}`;
+  return fetch(rewritten, init);
+};
+const worker = makeWorker(makeLiveBackend(recordingFetch));
 
 for (const {name, body, headers} of requests) {
   delete headers.host;

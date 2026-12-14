@@ -1,6 +1,6 @@
 # USAspending.gov MCP: Testing
 
-2,322 regression tests: 1,943 run by default on every release, and 379 call the live USAspending API when you turn them on.
+2,433 Python regression tests (`2,018` passed, `415` skipped in offline mode: `379` live-gated plus `36` skipped when optional `_real_responses.json` is absent), plus `3` Cloudflare Worker tests in `deploy/usaspending/test/index.test.ts`.
 
 ## What is tested
 
@@ -45,5 +45,14 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 - **Pending upstream change.** USAspending plans to replace the `subawards` flag with `spending_level`; the server does not expose `spending_level` yet.
 
 ## History
+
+### 2026-12-14 Silent-Error Audit & Fixes
+
+- **Edge L1 TTL & release verification (`deploy/usaspending/src/cache-ttl.ts`, `src/index.ts`, `src/public-docs.ts`, `http.py`):** Added `get_agency_overview` and `get_agency_awards` to `USASPENDING_CACHE_TTL`, shortened Edge L1 TTLs to 15 minutes (`900s`, with `awards_last_updated` at `300s`) to align with Python's `_data_version()` retirement window, updated `/privacy` TTL disclosures, and emitted `X-1102tools-Release: <RELEASE_SHA>` on `/mcp` responses when `RELEASE_SHA` is set.
+- **IDV & award ID validation (`server.py`):** Made `get_idv_children` call `_resolve_idv_award_id` unconditionally and normalize lowercase `cont_idv_` prefixes; validated `generated_award_id`/`award_id` (generated ID or numeric internal ID) in `get_transactions`, `get_award_funding`, and `search_subawards` with guidance pointing bare PIIDs to `lookup_piid()` / `search_awards()`.
+- **Filter & query guards (`server.py`):** Added no-filter guard, `< 0` amount checks, `_UEI_RE`/non-empty `recipient_uei` validation, control-character checks, and `sort`-in-`fields` syncing to `spending_by_transaction`; stripped `keywords` before length checks, rejected whitespace-only agency/recipient filters, uppercased `award_ids`, and centralized control-character checks in `_build_filters`; added no-filter guard and `_coerce_code_list` normalization for `award_type_codes` in `spending_by_subaward_grouped`.
+- **Federal accounts, recipient years, and response resilience (`server.py`):** Rejected negative `account_id` and attached `data_note` on empty explicit-FY `get_federal_account_fy_snapshot` and empty `object_classes`/`program_activities`; bounded `_normalize_year` to `2008..current_fy` (plus `"all"`/`"latest"`) in `get_recipient_profile` and `get_recipient_children`; guarded missing/null response keys in `new_awards_over_time(group="fiscal_year")` and `get_federal_account_program_activities` (preserving accumulated pages); requested 500 rows in `autocomplete_naics(exclude_retired=True)` and disclosed upstream-cap truncation in `_note`.
+- **Visible 4xx guidance (`server.py`, `_sdk_error_assertions.py`):** Raised `UpstreamValidationError(RuntimeError, ToolError)` from `_cached` on HTTP 4xx so `_format_http_error` repair guidance survives `mcp>=2.3` without masking.
+- **Test hygiene & new coverage:** Replaced the no-op `test_awards_last_updated_no_args` with a real mocked call, marked `test_q20_real_fixture_passes` `skipif` when `_real_responses.json` is absent, added 70 offline regression tests (`tests/test_silent_error_audit_1214.py`), 2 HTTP release-header tests (`tests/test_http.py`), and 3 Worker tests (`deploy/usaspending/test/index.test.ts`). Verified `2,018 passed, 415 skipped` offline Python (`0` failures), `3/3` Worker tests, and `55/55` hosted tool contract parity.
 
 Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md). The Round 11 paced live campaign referenced in `tests/test_audit_r11.py` is in this file's git history.

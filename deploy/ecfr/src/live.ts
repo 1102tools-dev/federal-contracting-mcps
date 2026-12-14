@@ -66,7 +66,34 @@ function cleanErrorBody(text: string | null | undefined): string {
   return pieces.length ? pieces.join(" - ") : "upstream returned HTML page";
 }
 
-function formatError(status: number, body: string): string {
+function minutesText(seconds: number): string {
+  const minutes = Math.max(1, Math.ceil(seconds / 60));
+  return minutes === 1 ? "about 1 minute" : `about ${minutes} minutes`;
+}
+
+function parseRetryAfterSeconds(header: string | null, nowMs = Date.now()): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (Number.isFinite(num) && num >= 0) return num;
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isNaN(parsedMs)) return Math.max(0, (parsedMs - nowMs) / 1000);
+  return null;
+}
+
+function governmentUnavailableMessage(reason: string): string {
+  return `The government's eCFR API isn't responding right now (${reason}). This is on the government's side; try again in a few minutes.`;
+}
+
+function governmentLimitedMessage(retryAfterSeconds: number | null = null): string {
+  const wait = retryAfterSeconds !== null
+    ? `Try again in ${minutesText(retryAfterSeconds)}.`
+    : "Wait a few minutes before trying again.";
+  return `The government's eCFR API is limiting requests right now (HTTP 429). This is on the government's side. ${wait}`;
+}
+
+function formatError(status: number, body: string, retryAfterSeconds: number | null = null): string {
   const cleaned = cleanErrorBody(body);
   const low = cleaned.toLowerCase();
   if (status === 404) {
@@ -97,10 +124,10 @@ function formatError(status: number, body: string): string {
     return `HTTP 400: ${cleaned}`;
   }
   if (status === 429) {
-    return "eCFR is temporarily rate-limiting requests. Try again in a moment.";
+    return governmentLimitedMessage(retryAfterSeconds);
   }
   if (status >= 500 && status < 600) {
-    return `eCFR is temporarily unavailable (error ${status}). Try again in a moment.`;
+    return governmentUnavailableMessage(`HTTP ${status}`);
   }
   return `HTTP ${status}: ${cleaned}`;
 }
@@ -137,12 +164,16 @@ async function ecfrFetch(fetchFn: FetchFn, path: string, params?: Record<string,
     });
   } catch (err) {
     const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-    throw new ToolError(`eCFR is temporarily unavailable (${isTimeout ? "timed out" : "could not connect"}). Try again in a moment.`);
+    throw new ToolError(governmentUnavailableMessage(isTimeout ? "timed out" : "could not connect"));
   }
   if (response.status >= 400) {
     const text = await response.text().catch(() => "");
+    if (response.status === 429) {
+      const retryAfter = parseRetryAfterSeconds(response.headers.get("Retry-After"));
+      throw new ToolError(governmentLimitedMessage(retryAfter));
+    }
     if (response.status >= 500) {
-      throw new ToolError(`eCFR is temporarily unavailable (error ${response.status}). Try again in a moment.`);
+      throw new ToolError(governmentUnavailableMessage(`HTTP ${response.status}`));
     }
     const msg = formatError(response.status, text) + whatWasAsked(response.status, path, params);
     if (response.status === 404) throw new NotFoundError(msg);
@@ -158,12 +189,12 @@ async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, s
   try {
     parsed = parseJson(text);
   } catch {
-    throw new ToolError("eCFR is temporarily unavailable (sent an unreadable response). Try again in a moment.");
+    throw new ToolError(governmentUnavailableMessage("sent an unreadable response"));
   }
   if (parsed === null) return {};
   if (Array.isArray(parsed)) return {_list: parsed};
   if (typeof parsed !== "object") {
-    throw new ToolError("eCFR is temporarily unavailable (sent an unreadable response). Try again in a moment.");
+    throw new ToolError(governmentUnavailableMessage("sent an unreadable response"));
   }
   return parsed as Obj;
 }
@@ -171,8 +202,8 @@ async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, s
 async function getXml(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<string> {
   const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
   const text = await response.text();
-  if (HTML_PAGE_RE.test(text)) {
-    throw new ToolError("eCFR is temporarily unavailable (sent an unreadable response). Try again in a moment.");
+  if (!text.trim() || HTML_PAGE_RE.test(text)) {
+    throw new ToolError(governmentUnavailableMessage("sent an unreadable response"));
   }
   return text;
 }
@@ -352,11 +383,14 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
     }
   }
   const latest = new Map<string, Map<string, Obj>>();
+  const incompleteParts = new Set<string>();
   for (const [titleS, partS] of parts.slice(0, CURRENT_CHECK_PARTS)) {
     const titleN = safeInt(titleS);
     if (titleN === null) continue;
-    const {versions} = await allVersions(fetchFn, titleN, {part: partS});
-    latest.set(`${titleS}|${partS}`, latestVersions(versions));
+    const {versions, complete} = await allVersions(fetchFn, titleN, {part: partS});
+    const partKey = `${titleS}|${partS}`;
+    if (!complete) incompleteParts.add(partKey);
+    else latest.set(partKey, latestVersions(versions));
   }
 
   const kept: Obj[] = [];
@@ -372,7 +406,8 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
     const titleS = String(h.title || "");
     const partS = String(h.part || "");
     const ident: string | undefined = h.section || h.appendix;
-    const history = latest.get(`${titleS}|${partS}`);
+    const partKey = `${titleS}|${partS}`;
+    const history = incompleteParts.has(partKey) ? undefined : latest.get(partKey);
     const newest = history && ident ? history.get(ident) : undefined;
     if (!newest || !ident) {
       row.current_check = "not checked";
@@ -380,26 +415,32 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
       kept.push(row);
       continue;
     }
+    const rowKey = `${titleS}|${ident}`;
     const starts = String(row.starts_on || "");
     if (newest.removed) {
-      if (!removed.has(ident)) {
-        removed.set(ident, {section: ident, removed_on: newest.date ?? null, matched_text_from: starts});
+      if (!removed.has(rowKey)) {
+        removed.set(rowKey, {section: ident, removed_on: newest.date ?? null, matched_text_from: starts});
       }
+      continue;
+    }
+    if (!starts) {
+      row.current_check = "not checked";
+      unchecked++;
+      kept.push(row);
       continue;
     }
     if (starts < String(newest.date || "")) {
-      if (!superseded.has(ident)) {
-        superseded.set(ident, {section: ident, matched_text_from: starts, current_version_from: newest.date ?? null});
+      if (!superseded.has(rowKey)) {
+        superseded.set(rowKey, {section: ident, matched_text_from: starts, current_version_from: newest.date ?? null});
       }
       continue;
     }
-    const seenKey = `${titleS}|${ident}`;
-    if (seen.has(seenKey)) {
+    if (seen.has(rowKey)) {
       duplicates++;
       continue;
     }
-    seen.add(seenKey);
-    currentIds.add(ident);
+    seen.add(rowKey);
+    currentIds.add(rowKey);
     kept.push(row);
   }
   const replaced = [...superseded.entries()].filter(([k]) => !currentIds.has(k)).map(([, v]) => v);
@@ -434,7 +475,7 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
 type Opcode = [op: "equal" | "replace" | "delete" | "insert", i1: number, i2: number, j1: number, j2: number];
 
 /** LCS-based sequence diff producing difflib-compatible opcodes. */
-function diffOpcodes(a: string[], b: string[]): Opcode[] {
+function diffOpcodes(a: string[], b: string[]): {ops: Opcode[]; coarse: boolean} {
   const m = a.length;
   const n = b.length;
   // Trim common prefix and suffix first for speed.
@@ -444,6 +485,7 @@ function diffOpcodes(a: string[], b: string[]): Opcode[] {
   while (suffix < m - prefix && suffix < n - prefix && a[m - 1 - suffix] === b[n - 1 - suffix]) suffix++;
 
   const ops: Opcode[] = [];
+  let coarse = false;
   if (prefix > 0) ops.push(["equal", 0, prefix, 0, prefix]);
 
   const am = m - prefix - suffix;
@@ -499,15 +541,16 @@ function diffOpcodes(a: string[], b: string[]): Opcode[] {
         cj = mj + 1;
       }
     } else {
+      coarse = true;
       ops.push(["replace", prefix, prefix + am, prefix, prefix + bn]);
     }
   }
 
   if (suffix > 0) ops.push(["equal", m - suffix, m, n - suffix, n]);
-  return ops;
+  return {ops, coarse};
 }
 
-function textChanges(before: Obj, after: Obj): Obj[] {
+function textChanges(before: Obj, after: Obj): {changes: Obj[]; coarse: boolean} {
   const changes: Obj[] = [];
   if ((before.heading ?? null) !== (after.heading ?? null)) {
     changes.push({change: "heading", before: before.heading ?? null, after: after.heading ?? null});
@@ -515,7 +558,8 @@ function textChanges(before: Obj, after: Obj): Obj[] {
   const oldP: string[] = before.paragraphs ?? [];
   const newP: string[] = after.paragraphs ?? [];
   const names: Record<string, string> = {replace: "changed", delete: "removed", insert: "added"};
-  for (const [op, i1, i2, j1, j2] of diffOpcodes(oldP, newP)) {
+  const {ops, coarse} = diffOpcodes(oldP, newP);
+  for (const [op, i1, i2, j1, j2] of ops) {
     if (op === "equal") continue;
     const change: Obj = {change: names[op], before_paragraph: i1 + 1, after_paragraph: j1 + 1};
     if (i2 > i1) change.before = oldP.slice(i1, i2);
@@ -523,8 +567,27 @@ function textChanges(before: Obj, after: Obj): Obj[] {
     changes.push(change);
   }
   for (const key of ["tables", "notes", "examples"]) {
-    if (JSON.stringify(before[key] ?? []) !== JSON.stringify(after[key] ?? [])) {
-      changes.push({change: key, detail: `${key} differ; compare 'before' and 'after'`});
+    const oldItems = asList(before[key]);
+    const newItems = asList(after[key]);
+    if (JSON.stringify(oldItems) !== JSON.stringify(newItems)) {
+      changes.push({
+        change: key,
+        before_count: oldItems.length,
+        after_count: newItems.length,
+        detail: `${key} differ (${oldItems.length} before, ${newItems.length} after); compare 'before' and 'after'`,
+      });
+    }
+  }
+  for (const key of ["citations", "editorial_notes", "images"]) {
+    const oldItems = asList(before[key]);
+    const newItems = asList(after[key]);
+    if (JSON.stringify(oldItems) !== JSON.stringify(newItems)) {
+      changes.push({change: key, before: oldItems, after: newItems});
+    }
+  }
+  for (const key of ["authority", "source"]) {
+    if ((before[key] ?? null) !== (after[key] ?? null)) {
+      changes.push({change: key, before: before[key] ?? null, after: after[key] ?? null});
     }
   }
   if (JSON.stringify(before.pending_amendments ?? []) !== JSON.stringify(after.pending_amendments ?? [])) {
@@ -534,7 +597,7 @@ function textChanges(before: Obj, after: Obj): Obj[] {
       after: after.pending_amendments ?? [],
     });
   }
-  return changes;
+  return {changes, coarse};
 }
 
 // ---------- The 5 LIVE_TOOLS ----------
@@ -569,6 +632,9 @@ async function searchCfr(fetchFn: FetchFn, raw: Record<string, unknown>): Promis
   if (title === 48 && chapter) checkTitle48Chapter(chapter, part || subpart || section);
   const lastModifiedAfter = validateDate(a.last_modified_after, "last_modified_after");
   const lastModifiedBefore = validateDate(a.last_modified_before, "last_modified_before");
+  if (lastModifiedAfter && lastModifiedBefore && lastModifiedAfter > lastModifiedBefore) {
+    throw new ToolError(`last_modified_after (${lastModifiedAfter}) is after last_modified_before (${lastModifiedBefore}).`);
+  }
   let orderClean = stripOrNone(a.order);
   if (orderClean !== null) {
     orderClean = orderClean.toLowerCase();
@@ -599,8 +665,14 @@ async function searchCfr(fetchFn: FetchFn, raw: Record<string, unknown>): Promis
     const chNum = Number(chapter);
     if (chNum > 0 && chNum < 40) {
       const roman = toRoman(chNum);
-      const probe = await getJson(fetchFn, "/api/search/v1/results", {...params, "hierarchy[chapter]": roman, per_page: "1", page: "1"});
-      if (asList(probe.results).length) {
+      let probe: Obj | null = null;
+      try {
+        probe = await getJson(fetchFn, "/api/search/v1/results", {...params, "hierarchy[chapter]": roman, per_page: "1", page: "1"});
+      } catch (err) {
+        if (!(err instanceof ToolError)) throw err;
+        probe = null;
+      }
+      if (probe && asList(probe.results).length) {
         throw new ToolError(`Title ${title} numbers its chapters in Roman numerals, so chapter='${chapter}' finds nothing. Use chapter='${roman}'.`);
       }
     }
@@ -621,6 +693,9 @@ async function getVersionHistory(fetchFn: FetchFn, raw: Record<string, unknown>)
   const subpart = coerceCfrStr(a.subpart, "subpart", {stripPrefixes: true});
   const sinceDate = validateDate(a.since_date, "since_date");
   const untilDate = validateDate(a.until_date, "until_date");
+  if (sinceDate && untilDate && sinceDate > untilDate) {
+    throw new ToolError(`since_date (${sinceDate}) is after until_date (${untilDate}).`);
+  }
   const perPage = clamp(a.per_page, "per_page", 1, VERSION_PAGE);
   const page = clamp(a.page, "page", 1, 10_000);
 
@@ -696,6 +771,7 @@ async function findRecentChanges(fetchFn: FetchFn, raw: Record<string, unknown>)
   checkCitedTitle(a.part, title, "part", "title");
   const chapter = validateChapter(a.chapter, title);
   const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
+  if (title === 48 && chapter && part) checkTitle48Chapter(chapter, part);
   const perPage = clamp(a.per_page, "per_page", 1, SEARCH_MAX_PER_PAGE);
   const page = clamp(a.page, "page", 1, 10_000);
 
@@ -776,9 +852,15 @@ async function getCorrections(fetchFn: FetchFn, raw: Record<string, unknown>): P
   const title = validateTitle(a.title_number);
   const limit = clamp(a.limit, "limit", 1, 1000);
   const sinceYear = a.since_year !== null ? clamp(a.since_year, "since_year", 1995, 2100) : null;
+  checkCitedTitle(a.section, title, "section");
+  checkCitedTitle(a.part, title, "part");
   const section = coerceCfrStr(a.section, "section", {stripPrefixes: true, stripCites: true});
   const part = coerceCfrStr(a.part, "part", {stripPrefixes: true});
   const chapter = validateChapter(a.chapter, title);
+  if (title === 48 && chapter) {
+    if (section) checkTitle48Chapter(chapter, section);
+    if (part) checkTitle48Chapter(chapter, part);
+  }
 
   const data = await getJson(fetchFn, "/api/admin/v1/corrections.json", {title: String(title)});
   let corrections = asList(data.ecfr_corrections).map(safeDict);
@@ -867,7 +949,8 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
     }
   };
 
-  const [before, after] = await Promise.all([textOn(dateBefore), textOn(dateAfter)]);
+  const before = await textOn(dateBefore);
+  const after = await textOn(dateAfter);
   if (before.present === false && after.present === false) {
     throw new ToolError(`Section ${sectionId} is not in the eCFR text of title ${title} on ${dateBefore} or on ${dateAfter}. Check the section number and title; get_version_history(section='${sectionId}', title_number=${title}) lists the dates it existed.`);
   }
@@ -896,7 +979,7 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
     return result as Py;
   }
 
-  const changes = textChanges(before, after);
+  const {changes, coarse} = textChanges(before, after);
   const result: Obj = {
     section: sectionId,
     title,
@@ -906,6 +989,9 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
     before,
     after,
   };
+  if (coarse) {
+    result.note = "Paragraph-level diffing was skipped because the section is too large; the differing block is shown as a single change.";
+  }
   if (!changes.length) {
     result.note = `The parsed text is the same on ${dateBefore} and ${dateAfter}. A version history entry between these dates may be a re-issue or a link notice only.`;
   }
@@ -915,11 +1001,17 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
   for (const side of [before, after]) {
     for (const k of dropKeys) delete side[k];
   }
+  for (const c of changes) {
+    if (c.change === "tables" || c.change === "notes" || c.change === "examples") {
+      c.detail = `${c.change} differ (${c.before_count} before, ${c.after_count} after); full texts omitted — read each date with get_cfr_content to inspect them`;
+    }
+  }
   result.texts_omitted = true;
-  result.note = (a.changes_only ? "Only the changes are shown (changes_only)." : "Both full texts together are too long to send, so only the changes are shown.")
+  const omittedNote = (a.changes_only ? "Only the changes are shown (changes_only)." : "Both full texts together are too long to send, so only the changes are shown.")
     + ` Read either full text with get_cfr_content(section='${sectionId}', title_number=${title}, `
     + (chapter ? `chapter=${repr(chapter)}, ` : "")
     + "date=...), which comes in pages.";
+  result.note = coarse ? `${result.note} ${omittedNote}` : omittedNote;
   if (!changes.length) {
     result.note = `The parsed text is the same on ${dateBefore} and ${dateAfter}. ${result.note}`;
   }
@@ -996,7 +1088,11 @@ async function cfrContentLive(fetchFn: FetchFn, a: Obj, alternateTaken: string |
   const chapter = validateChapter(a.chapter, title);
   const appendix = coerceCfrStr(a.appendix, "appendix");
   const page = clamp(a.page, "page", 1, 10_000);
-  if (title === 48 && chapter && !appendix) checkTitle48Chapter(chapter, section || subpart || part);
+  if (title === 48 && chapter && !appendix) {
+    if (section) checkTitle48Chapter(chapter, section);
+    if (part) checkTitle48Chapter(chapter, part);
+    if (subpart) checkTitle48Chapter(chapter, subpart);
+  }
   if (!(section || part || subpart || chapter || appendix)) {
     throw new ToolError("get_cfr_content requires at least one of: section, subpart, part, chapter, appendix. Calling without any filter returns the entire title (often 20+ MB).");
   }
@@ -1050,6 +1146,7 @@ async function getCfrContentLive(fetchFn: FetchFn, raw: Record<string, unknown>)
 
 async function lookupFarClauseLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
   const a = validateArgs("lookup_far_clause", raw);
+  checkCitedTitle(a.section_id, 48, "section_id");
   const alternate = alternateNamed(a.section_id);
   const section = coerceCfrStr(a.section_id, "section_id", {stripPrefixes: true, stripCites: true, stripAlternates: true});
   if (!section) {
@@ -1096,6 +1193,10 @@ async function getCfrStructureLive(fetchFn: FetchFn, raw: Record<string, unknown
   const depth = a.depth === null ? null : clamp(a.depth, "depth", 1, 10);
   if (subchapter && !chapter && title === 48) {
     throw new ToolError("subchapter needs chapter in Title 48: every chapter has its own subchapter A, B, ... (FAR subchapter A is chapter='1', DFARS subchapter A is chapter='2').");
+  }
+  if (title === 48 && chapter && !appendix) {
+    if (part) checkTitle48Chapter(chapter, part);
+    if (subpart) checkTitle48Chapter(chapter, subpart);
   }
   if (date === null) date = await resolveDateLive(fetchFn, title);
 
@@ -1324,8 +1425,10 @@ async function definedElsewhere(fetchFn: FetchFn, query: string, date: string, c
       let xml: string | null = null;
       try {
         xml = await getXml(fetchFn, `/api/versioner/v1/full/${date}/title-48.xml`, {section});
-      } catch {
+      } catch (err) {
+        if (!(err instanceof NotFoundError)) throw err;
         xml = null;
+        entry.note = `not in force on ${date}`;
       }
       if (xml !== null) {
         const block = definingBlock(parseXmlToText(xml, date).paragraphs ?? [], query);
@@ -1429,8 +1532,8 @@ export async function callLiveTool(name: string, args: Record<string, unknown>, 
       return textResult(`Error executing tool ${name}: ${error.message}`, true);
     }
     const reason = error instanceof Error ? error.name : "Error";
-    console.log(JSON.stringify({event: "live_tool_error", tool: name, reason}));
-    return textResult(`Error executing tool ${name}: eCFR is temporarily unavailable. Try again in a moment.`, true);
+    console.log(JSON.stringify({event: "live_tool_internal_error", tool: name, reason}));
+    return textResult(`Error executing tool ${name}: internal error while processing the eCFR response (${reason}).`, true);
   }
 }
 

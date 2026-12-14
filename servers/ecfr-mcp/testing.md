@@ -1,6 +1,6 @@
 # eCFR MCP: Testing
 
-464 regression tests: 346 run offline on every release, and 118 call the live eCFR API when you turn them on.
+544 regression tests: 426 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 30 hosted Worker unit tests in `deploy/ecfr`).
 
 ## What is tested
 
@@ -41,5 +41,18 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 - **Not a legal edition.** eCFR is not the official annual CFR. Pending amendment links and editorial notes do not by themselves establish legal effect, and codified text does not establish whether a rule or agency deviation applies to a particular procurement.
 
 ## History
+
+### 2026-12-14 Silent-Error Audit & Fixes
+- **Upstream telemetry & `Retry-After` (`deploy/ecfr/src/live.ts`):** Aligned 429, 5xx, timeout, connection, and unreadable-response wording with Python (`"The government's eCFR API ..."` + `HTTP 429`/`HTTP 5xx` + `Retry-After` parsing) so `deploy/shared/edge.ts` classifies them as `upstream_error`; separated unexpected internal JS exceptions from upstream eCFR outages in `callLiveTool`.
+- **Edge L1 protocol-era isolation (`deploy/ecfr/src/worker.ts`):** Passed `variant: modern ? "modern" : "legacy"` to `withEdgeCache` so `2026-07-28` and legacy handshake clients never share or poison each other's Edge L1 entries.
+- **Rate-limit accounting (`deploy/ecfr/src/worker.ts`, `rpc.ts`):** Prevented double-counting `RATE_COUNTER` (`withinExactLimit`) when a D1-eligible tool throws `Forward` into `withEdgeCache`, and ran `validateArgs` on `LIVE_TOOLS` before charging rate limits.
+- **Newer-date forwarding (`deploy/ecfr/src/tools.ts`):** Forwarded explicit `date > D1 up_to_date_as_of` in `nodeText` (`Forward("newer_date")`) so `live.ts` checks `ecfr.gov` before clamping.
+- **Definition fallback errors (`server.py`, `live.ts`):** Restricted `_defined_elsewhere` / `definedElsewhere` catch blocks to `SourceNotFoundError` / `NotFoundError` (adding an explicit `"not in force on <date>"` note on 404) so 429/5xx/timeouts propagate.
+- **`compare_versions` completeness (`server.py`, `live.ts`):** Replaced stripped-field pointers when `texts_omitted` is true with concise `tables`/`notes`/`examples` before/after counts, added change detection for `citations`, `editorial_notes`, `images`, `authority`, and `source`, serialized the two XML fetches in `live.ts`, and noted when `diffOpcodes` hits its DP cap.
+- **`search_cfr(current_only=True)` accuracy (`server.py`, `live.ts`):** Keyed `superseded`, `removed`, and `current_ids` by `(title, identifier)` to prevent cross-title collisions, marked truncated version histories (`complete=False`) and missing `starts_on` as `not checked`, and guarded the secondary Roman-numeral probe so probe failures never clobber a valid 0-result search.
+- **Empty XML & 4xx `ToolError` preservation (`server.py`, `live.ts`):** Rejected empty/whitespace-only 200 OK XML responses as unreadable government responses, and raised `UserInputError` (400/406/422) / `GovernmentApiError` (403/429/5xx) in `_raise_for_status` so recovery hints survive `mcp>=2.3`.
+- **Validation & entity parity (`server.py`, `tools.ts`, `structure.ts`, `live.ts`, `xml.ts`, `_xml_cache.py`, `_pacing.py`):** Added cited-title checks on `lookup_far_clause` and `get_corrections`, Title 48 chapter checks on `get_cfr_structure`, `get_corrections`, `find_recent_changes`, and separately across `section`/`part`/`subpart` in `get_cfr_content`, inverted date-range rejections in `get_version_history` and `search_cfr`, full HTML4/XML named entity decoding in `xml.ts`, `_fix_entities` before `ET.fromstring` in `_xml_cache.py`, and warning logs on corrupt/unreadable pacing state in `_pacing.py`.
+- **Parity harness & `/privacy` (`deploy/ecfr/scripts/parity.py`, `parity-run.ts`, `public-docs.ts`):** Updated `parity.py` / `parity-run.ts` to test the pure Worker (`live.ts` + `xml.ts`) directly against the recording server (plus `--worker-only`), and updated `/privacy` to reflect the pure Cloudflare Worker + D1 architecture.
+- **Verification:** `deploy/ecfr` (`npm test`): **30 passed, 0 failed** (`live.test.ts`: 10, `worker.test.ts`: 20); `servers/ecfr-mcp` (`.venv/bin/python -m pytest -q`): **426 passed, 118 skipped, 0 failed**.
 
 Earlier audit rounds, bug-hunt findings and fixes are in this file's git history and in [changelog.md](changelog.md). The earlier note that this file once documented only `ECFR_LIVE_TESTS` (referenced in `tests/test_validation.py`) is also in git history.

@@ -553,7 +553,12 @@ def _raise_for_status(r: Any, path: str, params: dict[str, Any] | None) -> None:
         return
     if r.status_code >= 500:
         raise _unavailable(f"error {r.status_code}")
-    error_type = SourceNotFoundError if r.status_code == 404 else RuntimeError
+    if r.status_code == 404:
+        error_type: type[Exception] = SourceNotFoundError
+    elif r.status_code in (400, 406, 422):
+        error_type = UserInputError
+    else:
+        error_type = GovernmentApiError
     raise error_type(_format_error(r.status_code, r.text) + _what_was_asked(r.status_code, path, params))
 
 
@@ -634,7 +639,7 @@ async def _get_xml_uncached(path: str, params: dict[str, Any] | None = None) -> 
     text = r.text
     if not isinstance(text, str):
         text = str(text)
-    if _HTML_PAGE_RE.match(text):
+    if not text.strip() or _HTML_PAGE_RE.match(text):
         raise _unavailable(_UNREADABLE)
     return text
 
@@ -900,7 +905,12 @@ async def _cfr_content(
     appendix = _coerce_cfr_str(appendix, field="appendix")
     page = _clamp(page, field="page", lo=1, hi=10_000)
     if title_number == 48 and chapter and not appendix:
-        _check_title48_chapter(chapter, section or subpart or part)
+        if section:
+            _check_title48_chapter(chapter, section)
+        if part:
+            _check_title48_chapter(chapter, part)
+        if subpart:
+            _check_title48_chapter(chapter, subpart)
 
     if not any((section, part, subpart, chapter, appendix)):
         raise UserInputError(
@@ -1025,6 +1035,11 @@ async def get_cfr_structure(
             "subchapter needs chapter in Title 48: every chapter has its own subchapter "
             "A, B, ... (FAR subchapter A is chapter='1', DFARS subchapter A is chapter='2')."
         )
+    if title_number == 48 and chapter and not appendix:
+        if part:
+            _check_title48_chapter(chapter, part)
+        if subpart:
+            _check_title48_chapter(chapter, subpart)
 
     if date is None:
         date = await _resolve_date(title_number)
@@ -1154,6 +1169,10 @@ async def get_version_history(
     subpart = _coerce_cfr_str(subpart, field="subpart", strip_prefixes=True)
     since_date = _validate_date_ymd(since_date, field="since_date")
     until_date = _validate_date_ymd(until_date, field="until_date")
+    if since_date and until_date and since_date > until_date:
+        raise UserInputError(
+            f"since_date ({since_date}) is after until_date ({until_date})."
+        )
     per_page = _clamp(per_page, field="per_page", lo=1, hi=_VERSION_PAGE)
     page = _clamp(page, field="page", lo=1, hi=10_000)
 
@@ -1350,12 +1369,18 @@ async def search_cfr(
         title, assumed_title = 48, True
     chapter = _validate_chapter(chapter, title_number=title)
     part = _coerce_cfr_str(part, field="part", strip_prefixes=True)
+    if title == 48 and chapter and part:
+        _check_title48_chapter(chapter, part)
     subpart = _coerce_cfr_str(subpart, field="subpart", strip_prefixes=True)
     section = _coerce_cfr_str(section, field="section", strip_prefixes=True, strip_cites=True)
     if title == 48 and chapter:
         _check_title48_chapter(chapter, part or subpart or section)
     last_modified_after = _validate_date_ymd(last_modified_after, field="last_modified_after")
     last_modified_before = _validate_date_ymd(last_modified_before, field="last_modified_before")
+    if last_modified_after and last_modified_before and last_modified_after > last_modified_before:
+        raise UserInputError(
+            f"last_modified_after ({last_modified_after}) is after last_modified_before ({last_modified_before})."
+        )
     order_clean = _strip_or_none(order)
     if order_clean is not None:
         order_clean = order_clean.lower()
@@ -1397,9 +1422,12 @@ async def search_cfr(
             and chapter.isdigit() and 0 < int(chapter) < 40):
         # Most titles number chapters in Roman numerals: '2' finds nothing in 2 CFR.
         roman = _roman(int(chapter))
-        probe = await _get_json("/api/search/v1/results",
-                                {**params, "hierarchy[chapter]": roman, "per_page": "1", "page": "1"})
-        if _as_list(_safe_dict(probe).get("results")):
+        try:
+            probe = await _get_json("/api/search/v1/results",
+                                    {**params, "hierarchy[chapter]": roman, "per_page": "1", "page": "1"})
+        except (GovernmentApiError, SourceNotFoundError):
+            probe = None
+        if probe is not None and _as_list(_safe_dict(probe).get("results")):
             raise UserInputError(
                 f"Title {title} numbers its chapters in Roman numerals, so chapter='{chapter}' "
                 f"finds nothing. Use chapter='{roman}'."
@@ -1464,45 +1492,55 @@ async def _only_current(data: dict[str, Any]) -> dict[str, Any]:
         if key[0] and key[1] and key not in parts:
             parts.append(key)
     latest: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    incomplete_parts: set[tuple[str, str]] = set()
     for title_s, part_s in parts[:_CURRENT_CHECK_PARTS]:
         title_n = _safe_int(title_s)
         if title_n is None:
             continue
-        versions, _, _ = await _all_versions(title_n, {"part": part_s})
-        latest[(title_s, part_s)] = _latest_versions(versions)
+        versions, _, complete = await _all_versions(title_n, {"part": part_s})
+        if not complete:
+            incomplete_parts.add((title_s, part_s))
+        else:
+            latest[(title_s, part_s)] = _latest_versions(versions)
 
     kept: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     duplicates = 0
-    superseded: dict[str, dict[str, Any]] = {}
-    removed: dict[str, dict[str, Any]] = {}
+    superseded: dict[tuple[str, str], dict[str, Any]] = {}
+    removed: dict[tuple[str, str], dict[str, Any]] = {}
     unchecked = 0
-    current_ids: set[str] = set()
+    current_ids: set[tuple[str, str]] = set()
     for row in rows:
         h = _safe_dict(row.get("hierarchy"))
         title_s, part_s = str(h.get("title") or ""), str(h.get("part") or "")
         ident = h.get("section") or h.get("appendix")
-        history = latest.get((title_s, part_s))
+        history = None if (title_s, part_s) in incomplete_parts else latest.get((title_s, part_s))
         newest = history.get(ident) if (history is not None and ident) else None
         if newest is None:
             row["current_check"] = "not checked"
             unchecked += 1
             kept.append(row)
             continue
+        row_key = (title_s, ident)
         starts = row.get("starts_on") or ""
         if newest.get("removed"):
-            removed.setdefault(ident, {"section": ident, "removed_on": newest.get("date"),
-                                       "matched_text_from": starts})
+            removed.setdefault(row_key, {"section": ident, "removed_on": newest.get("date"),
+                                         "matched_text_from": starts})
+            continue
+        if not starts:
+            row["current_check"] = "not checked"
+            unchecked += 1
+            kept.append(row)
             continue
         if starts < (newest.get("date") or ""):
-            superseded.setdefault(ident, {"section": ident, "matched_text_from": starts,
-                                          "current_version_from": newest.get("date")})
+            superseded.setdefault(row_key, {"section": ident, "matched_text_from": starts,
+                                            "current_version_from": newest.get("date")})
             continue
-        if (title_s, ident) in seen:
+        if row_key in seen:
             duplicates += 1
             continue
-        seen.add((title_s, ident))
-        current_ids.add(ident)
+        seen.add(row_key)
+        current_ids.add(row_key)
         kept.append(row)
     # A section whose current version is also in the results was only a duplicate.
     replaced = [v for k, v in superseded.items() if k not in current_ids]
@@ -1671,9 +1709,16 @@ async def get_corrections(
     limit = _clamp(limit, field="limit", lo=1, hi=1000)
     if since_year is not None:
         since_year = _clamp(since_year, field="since_year", lo=1995, hi=2100)
+    _check_cited_title(section, title_number, "section")
+    _check_cited_title(part, title_number, "part")
     section = _coerce_cfr_str(section, field="section", strip_prefixes=True, strip_cites=True)
     part = _coerce_cfr_str(part, field="part", strip_prefixes=True)
     chapter = _validate_chapter(chapter, title_number=title_number)
+    if title_number == 48 and chapter:
+        if section:
+            _check_title48_chapter(chapter, section)
+        if part:
+            _check_title48_chapter(chapter, part)
 
     data = await _get_json(
         "/api/admin/v1/corrections.json",
@@ -1757,6 +1802,7 @@ async def lookup_far_clause(
     15.305 (Proposal Evaluation), 19.502-2 (Small Business Set-Asides),
     52.212-4 (Commercial Terms), 52.212-5 (Required Commercial Terms).
     """
+    _check_cited_title(section_id, 48, "section_id")
     alternate = _alternate_named(section_id)
     section_id = _coerce_cfr_str(
         section_id, field="section_id", strip_prefixes=True, strip_cites=True, strip_alternates=True
@@ -1923,6 +1969,13 @@ async def compare_versions(
         for key in ("paragraphs", "tables", "notes", "examples", "citations", "editorial_notes",
                     "images", "table_note", "hierarchy_metadata", "sections"):
             side.pop(key, None)
+    for change in changes:
+        if change.get("change") in ("tables", "notes", "examples"):
+            change["detail"] = (
+                f"{change['change']} differ ({change['before_count']} before, "
+                f"{change['after_count']} after); full texts omitted — read each date "
+                f"with get_cfr_content to inspect them"
+            )
     result["texts_omitted"] = True
     result["note"] = (
         ("Only the changes are shown (changes_only)." if changes_only else
@@ -1968,8 +2021,21 @@ def _text_changes(before: dict[str, Any], after: dict[str, Any]) -> list[dict[st
             change["after"] = new[j1:j2]
         changes.append(change)
     for key in ("tables", "notes", "examples"):
-        if before.get(key, []) != after.get(key, []):
-            changes.append({"change": key, "detail": f"{key} differ; compare 'before' and 'after'"})
+        old_items, new_items = before.get(key, []), after.get(key, [])
+        if old_items != new_items:
+            changes.append({
+                "change": key,
+                "before_count": len(old_items),
+                "after_count": len(new_items),
+                "detail": f"{key} differ ({len(old_items)} before, {len(new_items)} after); compare 'before' and 'after'",
+            })
+    for key in ("citations", "editorial_notes", "images"):
+        old_items, new_items = before.get(key, []), after.get(key, [])
+        if old_items != new_items:
+            changes.append({"change": key, "before": old_items, "after": new_items})
+    for key in ("authority", "source"):
+        if before.get(key) != after.get(key):
+            changes.append({"change": key, "before": before.get(key), "after": after.get(key)})
     if before.get("pending_amendments", []) != after.get("pending_amendments", []):
         changes.append({
             "change": "pending amendment link",
@@ -2269,8 +2335,9 @@ async def _defined_elsewhere(query: str, date: str, chapter: str = "1") -> list[
                 xml = await _get_xml(
                     f"/api/versioner/v1/full/{date}/title-48.xml", {"section": section},
                 )
-            except RuntimeError:
+            except SourceNotFoundError:
                 xml = None  # not in force on this date; leave it as a pointer
+                entry["note"] = f"not in force on {date}"
             if xml is not None:
                 block = _definitions.defining_block(_parse_xml_to_text(xml, date).get("paragraphs", []), query)
                 if block:
@@ -2319,6 +2386,8 @@ async def find_recent_changes(
     _check_cited_title(part, title, "part", title_field="title")
     chapter = _validate_chapter(chapter, title_number=title)
     part = _coerce_cfr_str(part, field="part", strip_prefixes=True)
+    if title == 48 and chapter and part:
+        _check_title48_chapter(chapter, part)
     per_page = _clamp(per_page, field="per_page", lo=1, hi=SEARCH_MAX_PER_PAGE)
     page = _clamp(page, field="page", lo=1, hi=10_000)
 

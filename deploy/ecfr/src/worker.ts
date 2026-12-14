@@ -144,9 +144,11 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
       // Long-lived 2026-07-28 listen streams, as the Worker served them before.
       const listen = listenAtEdge(request.headers, body);
       if (listen) return listen;
+      let countedExact = false;
       const trace: Trace = {
         waitUntil,
         onCacheMiss: async () => {
+          countedExact = true;
           if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) throw new RateLimited();
         },
       };
@@ -155,12 +157,14 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
       } catch (error) {
         if (error instanceof RateLimited) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
         if (!(error instanceof Forward)) throw error;
-        // Edge L1 cache -> RATE_COUNTER DO -> Origin L2 -> container fallback.
+        const version = request.headers.get("MCP-Protocol-Version");
+        const modern = version !== null && !HANDSHAKE_VERSIONS.includes(version);
+        // Edge L1 cache -> RATE_COUNTER DO -> direct live fetch() to ecfr.gov.
         return await withEdgeCache(
           body,
-          {service: "ecfr", ttl: ECFR_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, waitUntil},
+          {service: "ecfr", ttl: ECFR_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, variant: modern ? "modern" : "legacy", waitUntil},
           async () => {
-            if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) {
+            if (!countedExact && !await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) {
               return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
             }
             if (!await withinOriginLimit(request, body, env, LIVE_PER_MINUTE, waitUntil)) {

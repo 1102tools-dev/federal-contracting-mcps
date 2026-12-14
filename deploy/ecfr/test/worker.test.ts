@@ -163,7 +163,7 @@ test("one D1 round trip per tool call", async () => {
   assert.equal(await trips("get_cfr_content", {section: "2.101", page: 2}), 1);
   assert.equal(await trips("get_cfr_content", {part: "52", page: 2}), 1);
   assert.equal(await trips("lookup_far_clause", {section_id: "15.305"}), 1);
-  assert.equal(await trips("lookup_far_clause", {section_id: "52.219-9 Alt I", date: "2026-11-03"}), 1);
+  assert.equal(await trips("lookup_far_clause", {section_id: "52.219-9 Alt I", date: "2026-10-29"}), 1);
   assert.equal(await trips("get_cfr_structure", {part: "15"}), 1);
   assert.equal(await trips("get_cfr_structure", {}), 1);
   assert.equal(await trips("get_ancestry", {appendix: "Appendix A to Chapter 2"}), 1);
@@ -191,14 +191,13 @@ test("questions the copy can't answer exactly are forwarded", async () => {
   assert.match(await errorText("get_cfr_content", {title_number: 35, section: "1.1"}), /Cannot resolve a date for title 35: this title is marked 'reserved'/);
 });
 
-test("a date past the copy's and a clause alternate are answered from the copy, with a note", async () => {
+test("explicit newer dates forward live; clause alternates are answered from the copy with a note", async () => {
   const plain = await data("get_cfr_content", {section: "52.219-9"});
   assert.equal(plain.note, undefined);
-  const today = await data("get_cfr_content", {section: "52.219-9", date: "2026-11-03"});
-  const {note, ...rest} = today;
-  assert.equal(note, "eCFR's latest text for title 48 is dated 2026-10-29 (eCFR runs a few days behind), so this is the text as of 2026-10-29, not 2026-11-03.");
-  assert.deepEqual(rest, plain);
-  assert.equal((await data("lookup_far_clause", {section_id: "52.219-9", date: "2026-11-03"})).note, note);
+  // Explicit date past D1's up_to_date_as_of forwards to live.ts so ecfr.gov is checked before clamping.
+  await forwards("get_cfr_content", {section: "52.219-9", date: "2026-11-03"});
+  await forwards("lookup_far_clause", {section_id: "52.219-9", date: "2026-11-03"});
+  await forwards("lookup_far_clause", {section_id: "52.219-9 Alt I", date: "2026-11-03"});
   assert.equal((await data("lookup_far_clause", {section_id: "52.219-9", date: "2026-10-29"})).note, undefined);
   for (const [raw, alternate] of [["52.219-9 Alt I", "Alternate I"], ["52.219-9 Alt. II", "Alternate II"], ["52.219-9 Alternate III", "Alternate III"],
     ["52.219-9 ALT IV", "Alternate IV"], ["FAR 52.219-9 (Alt I)", "Alternate I"], ["52.219-9, alt 2", "Alternate II"], ["§ 52.219-9(c) Alt I", "Alternate I"]]) {
@@ -215,15 +214,12 @@ test("a date past the copy's and a clause alternate are answered from the copy, 
     assert.equal((await data(name, args)).note, "eCFR has no separate section for 52.219-9 Alternate V, so this is the basic clause 52.219-9. "
       + "Its text on 2026-10-29 has no paragraph headed Alternate V.");
   }
-  // Both at once: the date's note comes first.
-  const both = await data("lookup_far_clause", {section_id: "52.219-9 Alt I", date: "2026-11-03"});
-  assert.match(both.note, /^eCFR's latest text for title 48 .* not 2026-11-03\. eCFR has no separate section for 52\.219-9 Alternate I,/);
   // An earlier date is still asked live, a bad date is still an error, and a reserved title has no latest date.
   await forwards("lookup_far_clause", {section_id: "52.219-9 Alt I", date: "2026-10-28"});
   assert.match(await errorText("get_cfr_content", {section: "52.219-9", date: "2026-11-31"}), /date='2026-11-31' is not a valid calendar date: day is out of range for month/);
   assert.match(await errorText("lookup_far_clause", {section_id: "52.219-9", date: "11/03/2026"}), /date must be YYYY-MM-DD/);
   assert.match(await errorText("get_cfr_content", {title_number: 35, section: "1.1", date: "2026-11-03"}), /Cannot resolve a date for title 35/);
-  // find_far_definition is unchanged: the Python server asks eCFR for any other date.
+  // find_far_definition is unchanged: live backend asks eCFR for any other date.
   await forwards("find_far_definition", {term: "surety", date: "2026-11-03"});
 });
 
@@ -477,4 +473,101 @@ test("a broken cache never breaks a call, and responses say hit or miss", async 
   const modernHit = await worker.fetch(modern("tools/call", {name: "get_cfr_content", arguments: {section: "15.305"}}), cached);
   assert.equal(modernHit.headers.get("X-1102tools-Cache"), "hit");
   assert.equal((await worker.fetch(post(toolCall("get_latest_date", {})), env())).headers.get("X-1102tools-Cache"), null);
+});
+
+test("Edge L1 cache isolates 2026-07-28 modern responses from legacy handshake clients", async () => {
+  const edgeStore = new Map<string, string>();
+  const prevCaches = (globalThis as any).caches;
+  (globalThis as any).caches = {
+    default: {
+      match: async (key: Request) => (edgeStore.has(key.url) ? new Response(edgeStore.get(key.url), {headers: {"Content-Type": "application/json"}}) : undefined),
+      put: async (key: Request, res: Response) => { edgeStore.set(key.url, await res.text()); },
+    },
+  };
+  let calls = 0;
+  try {
+    const worker = makeWorker(async (request, body) => {
+      calls++;
+      const msg = JSON.parse(new TextDecoder().decode(body!));
+      const ver = request.headers.get("MCP-Protocol-Version");
+      const isModern = ver !== null && !["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"].includes(ver);
+      const result: Record<string, unknown> = {content: [{text: "{}", type: "text"}], isError: false, structuredContent: {ok: true}};
+      if (isModern) {
+        result.resultType = "complete";
+        result._meta = {"io.modelcontextprotocol/serverInfo": {name: "ecfr", version: "1.1.15"}};
+      }
+      return new Response(JSON.stringify({jsonrpc: "2.0", id: msg.id, result}), {headers: {"Content-Type": "application/json", "X-1102tools-Backend": "live"}});
+    });
+    const reqArgs = {section: "15.305"};
+    const legacy1 = await worker.fetch(post(toolCall("get_corrections", reqArgs), {"MCP-Protocol-Version": "2025-11-25"}), env());
+    assert.equal(legacy1.headers.get("X-1102tools-Cache"), "miss");
+    const legacy1Json = await legacy1.json() as any;
+    assert.equal(legacy1Json.result.resultType, undefined);
+
+    // Subsequent 2026-07-28 call must MISS the legacy cache entry and return modern fields.
+    const modern1 = await worker.fetch(modern("tools/call", {name: "get_corrections", arguments: reqArgs}), env());
+    assert.equal(modern1.headers.get("X-1102tools-Cache"), "miss");
+    const modern1Json = await modern1.json() as any;
+    assert.equal(modern1Json.result.resultType, "complete");
+    assert.ok(modern1Json.result._meta?.["io.modelcontextprotocol/serverInfo"]);
+
+    // Second modern call hits the modern cache entry; second legacy call hits the legacy entry.
+    const modern2 = await worker.fetch(modern("tools/call", {name: "get_corrections", arguments: reqArgs}), env());
+    assert.equal(modern2.headers.get("X-1102tools-Cache"), "hit");
+    assert.equal((await modern2.json() as any).result.resultType, "complete");
+    const legacy2 = await worker.fetch(post(toolCall("get_corrections", reqArgs), {"MCP-Protocol-Version": "2025-11-25"}), env());
+    assert.equal(legacy2.headers.get("X-1102tools-Cache"), "hit");
+    assert.equal((await legacy2.json() as any).result.resultType, undefined);
+    assert.equal(calls, 2);
+  } finally {
+    (globalThis as any).caches = prevCaches;
+  }
+});
+
+test("forwarded D1 calls do not double-count RATE_COUNTER and invalid LIVE_TOOLS args burn zero quota", async () => {
+  const hits: {key: string; limit: number}[] = [];
+  const RATE_COUNTER = {
+    idFromName: (name: string) => name,
+    get: () => ({fetch: async (_url: string, init?: RequestInit) => {
+      const {key, limit} = JSON.parse(String(init?.body));
+      hits.push({key, limit});
+      return new Response(null, {status: 204});
+    }}),
+  };
+  const {worker, sent} = recordingWorker();
+  const limited = env(true, db, {RATE_COUNTER});
+  const from = (body: unknown) => post(body, {"CF-Connecting-IP": "1.2.3.4"});
+
+  // Forwarded D1 tool (past date) must charge the 120/min exact counter ONCE (plus 1 live 20/min counter), not twice.
+  const res = await worker.fetch(from(toolCall("get_cfr_content", {section: "15.305", date: "2025-01-01"})), limited);
+  assert.equal(res.status, 200);
+  assert.equal(sent.length, 1);
+  assert.equal(hits.filter(h => h.limit === 120).length, 1, "120/min counter must be incremented once, not twice");
+  assert.equal(hits.filter(h => h.limit === 20).length, 1, "20/min live counter must be incremented once");
+
+  // Invalid LIVE_TOOLS arguments fail validateArgs before charging any rate limit.
+  hits.length = 0;
+  const bad = await worker.fetch(from(toolCall("search_cfr", {bogus_param: 1})), limited);
+  assert.equal(bad.status, 200);
+  const badJson = await bad.json() as any;
+  assert.equal(badJson.result.isError, true);
+  assert.equal(hits.length, 0, "invalid LIVE_TOOLS args must not charge RATE_COUNTER");
+  assert.equal(sent.length, 1);
+});
+
+test("D1 validation catches cited-title mismatches and Title 48 chapter conflicts", async () => {
+  assert.match(await errorText("lookup_far_clause", {section_id: "2 CFR 200.320"}), /is in title 2, but title_number is 48/);
+  assert.match(await errorText("get_cfr_structure", {title_number: 48, chapter: "1", part: "252", depth: 1}), /252 is in Title 48 chapter 2/);
+  assert.match(await errorText("get_cfr_content", {title_number: 48, chapter: "1", part: "252", subpart: "A"}), /252 is in Title 48 chapter 2/);
+});
+
+test("/privacy reflects pure Cloudflare Worker + D1 architecture in 1102tools voice", async () => {
+  const {worker} = recordingWorker();
+  const res = await worker.fetch(new Request("https://ecfr.1102tools.com/privacy"), env());
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.ok(!/encrypted tunnel|Origin|container|backup keeps its own cache/i.test(text));
+  assert.ok(!/\b(we|our|us)\b/i.test(text));
+  assert.ok(!/plain\s+english/i.test(text));
+  assert.match(text, /Cloudflare Workers/i);
 });

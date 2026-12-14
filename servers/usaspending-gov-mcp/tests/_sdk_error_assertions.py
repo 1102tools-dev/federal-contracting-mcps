@@ -3,24 +3,22 @@ from mcp.server.mcpserver import exceptions as sdk_errors
 
 
 def unexpected_source_error_text(error, tool):
-    """Require the SDK wrapper and retain the original provider-fault assertions.
+    """Require expected 4xx upstream validation rejections to stay visible to clients.
 
-    SDK 2.3 deliberately hides unexpected exceptions from the client. These
-    injected source faults test causal status/detail/cleaning semantics, not
-    promises of a visible repair hint. Intentional user-input tests still assert
-    their visible message directly and never use this helper.
+    _cached raises UpstreamValidationError (a ToolError subclass) on HTTP 4xx so
+    actionable _format_http_error guidance is never masked as 'Error executing tool'
+    under MCP SDK 2.3+.
     """
     assert isinstance(error, sdk_errors.ToolError)
-    cause = error.__cause__
-    assert type(cause) is RuntimeError
-    unexpected = getattr(sdk_errors, 'UnexpectedToolError', None)
-    if unexpected is not None:
-        assert isinstance(error, unexpected)
-        assert str(error) == f'Error executing tool {tool}'
-    else:
-        # Retain the SDK 2.0 contract, including its original causal message.
-        assert str(cause) in str(error)
-    return str(cause)
+    err = error
+    while err is not None and type(err).__name__ != 'UpstreamValidationError':
+        err = err.__cause__
+    assert err is not None, f'{tool}: expected UpstreamValidationError, got {error!r}'
+    assert isinstance(err, sdk_errors.ToolError)
+    text = str(err)
+    assert text in str(error)
+    assert str(error) != f'Error executing tool {tool}'
+    return text
 
 
 def government_error_text(error, tool):

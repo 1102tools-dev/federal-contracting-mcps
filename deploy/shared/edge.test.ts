@@ -849,3 +849,84 @@ test("withEdgeCache schedules cache.put via waitUntil and withinLocalLimit/withi
   assert.equal(await withinExactLimit(req, body, {AI_LIMITER: open, RATE_COUNTER: ns}, 2), true);
   assert.equal(doCalls, 1);
 });
+
+test("withEdgeCache bypasses non-object arguments, isolates variant, and skips incomplete results", async () => {
+  const store = new Map<string, Response>();
+  const cache = {
+    async match(req: Request) { return store.get(req.url)?.clone(); },
+    async put(req: Request, res: Response) { store.set(req.url, res.clone()); },
+  };
+  const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).buffer as ArrayBuffer;
+
+  // Non-object arguments bypass cache completely
+  let originCalls = 0;
+  const badArgsBody = enc({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "t", arguments: ["bogus"]}});
+  const badRes = await withEdgeCache(
+    badArgsBody,
+    {service: "test", ttl: 60, cache},
+    async () => { originCalls++; return Response.json({jsonrpc: "2.0", id: 1, error: {code: -32602, message: "Invalid params"}}); },
+  );
+  assert.equal(originCalls, 1);
+  assert.equal(badRes.headers.get("X-1102tools-Cache"), null);
+  assert.equal(store.size, 0);
+
+  // Protocol variant isolates cache keys
+  const okBody = enc({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "t", arguments: {}}});
+  await withEdgeCache(
+    okBody,
+    {service: "test", ttl: 60, variant: "legacy", cache},
+    async () => Response.json({jsonrpc: "2.0", id: 2, result: {content: [{type: "text", text: "legacy"}]}}),
+  );
+  const modRes = await withEdgeCache(
+    okBody,
+    {service: "test", ttl: 60, variant: "modern", cache},
+    async () => Response.json({jsonrpc: "2.0", id: 2, result: {resultType: "complete", content: [{type: "text", text: "modern"}]}}),
+  );
+  assert.equal(modRes.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(store.size, 2);
+
+  // Truncated / no-edge-cache responses are not cached
+  const truncBody = enc({jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "t2", arguments: {}}});
+  await withEdgeCache(
+    truncBody,
+    {service: "test", ttl: 60, cache},
+    async () => Response.json({jsonrpc: "2.0", id: 3, result: {content: [{type: "text", text: '{"program_activity_list_complete":false}'}]}}),
+  );
+  assert.equal(store.size, 2);
+});
+
+test("originFirst trips breaker on X-1102tools-Release mismatch for POST /mcp", async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    let containerCalls = 0;
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({jsonrpc: "2.0", id: 1, result: {}}),
+      {status: 200, headers: {"Content-Type": "application/json", "X-1102tools-Release": "old-sha"}},
+    )) as typeof fetch;
+    const res = await originFirst(
+      {ORIGIN_URL: "https://origin-release-mcp-test.example", ORIGIN_SECRET: "sec", RELEASE_SHA: "new-sha"},
+      "/mcp",
+      {method: "POST", headers: new Headers(), body: new TextEncoder().encode("{}").buffer as ArrayBuffer},
+      async () => { containerCalls++; return Response.json({jsonrpc: "2.0", id: 1, result: {from: "container"}}); },
+    );
+    assert.equal(containerCalls, 1);
+    assert.equal(res.headers.get("X-1102tools-Backend"), "container");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("callResult classifies USAspending validation phrases as bad_input", () => {
+  for (const msg of [
+    "keywords cannot be empty",
+    "query contains control characters",
+    "award_type_codes was passed as an empty array",
+    "limit exceeds maximum of 100",
+    "time_period_start is after time_period_end",
+    "recipient_uei takes a UEI or DUNS",
+    "FA865021C0001 is not an IDV PIID",
+  ]) {
+    const out = callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: {isError: true, content: [{type: "text", text: msg}]}}));
+    assert.equal(out.result, "bad_input", `expected bad_input for: ${msg}`);
+  }
+});

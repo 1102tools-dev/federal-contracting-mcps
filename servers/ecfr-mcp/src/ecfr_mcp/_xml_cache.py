@@ -7,6 +7,7 @@ import time
 import xml.etree.ElementTree as ET
 from ._pacing import _process_lock
 from ._response_cache import monitor_call_active
+from ._xml_text import _fix_entities
 
 
 class XmlCache:
@@ -61,7 +62,7 @@ class XmlCache:
             if size>min(self.max_entry_bytes,self.max_bytes) or self.max_entries<1:
                 return value
             try:
-                ET.fromstring(value)
+                ET.fromstring(_fix_entities(value))
             except ET.ParseError:
                 return value
             while self.entries and (len(self.entries)>=self.max_entries or self.bytes+size>self.max_bytes):

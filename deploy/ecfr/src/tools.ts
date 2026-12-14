@@ -89,14 +89,11 @@ async function nodeText(db: Database, title: number, date: string | null, target
   if (container) statements.push(belowStatement(db, title, target, {withContent: true}));
   const [titles, candidates, chunks, below] = (await db.batch(statements)).map(r => r.results) as [any[], NodeRow[], any[], NodeRow[]?];
   const entry = titleEntry(titles);
-  let later: string | null = null;
-  if (latest) {
-    const newest = resolveDate(entry, title);
-    if (date !== null && date > newest) later = date;
-    if (date === null || later) date = newest;
-  }
-  date ??= resolveDate(entry, title);
+  const newest = resolveDate(entry, title);
+  if (date !== null && date > newest) throw new Forward("newer_date");
+  date ??= newest;
   checkDate(entry, date);
+  const later: string | null = null;
   const node = only(candidates, filters);
   // A DIV parse() can't be rebuilt from (flag 1), or a scope too big to send through the Worker.
   if (node.flags! & 1) throw new Forward("flagged");
@@ -136,7 +133,11 @@ async function cfrContent(db: Database, a: ContentArgs, alternateTaken: string |
   const chapter = validateChapter(a.chapter, title);
   const appendix = coerceCfrStr(a.appendix, "appendix");
   const page = clamp(a.page, "page", 1, 10_000);
-  if (title === 48 && chapter && !appendix) checkTitle48Chapter(chapter, section || subpart || part);
+  if (title === 48 && chapter && !appendix) {
+    if (section) checkTitle48Chapter(chapter, section);
+    if (part) checkTitle48Chapter(chapter, part);
+    if (subpart) checkTitle48Chapter(chapter, subpart);
+  }
   if (!(section || part || subpart || chapter || appendix)) {
     throw new ToolError("get_cfr_content requires at least one of: section, subpart, part, "
       + "chapter, appendix. Calling without any filter returns the entire title (often 20+ MB).");
@@ -171,6 +172,7 @@ async function getCfrContent(db: Database, raw: Record<string, unknown>) {
 
 async function lookupFarClause(db: Database, raw: Record<string, unknown>) {
   const a = validateArgs("lookup_far_clause", raw);
+  checkCitedTitle(a.section_id, 48, "section_id");
   const alternate = alternateNamed(a.section_id);
   const section = coerceCfrStr(a.section_id, "section_id", {stripPrefixes: true, stripCites: true, stripAlternates: true});
   if (!section) {

@@ -1,6 +1,6 @@
 # Test suite map
 
-2,322 tests (1,943 run by default, 379 live-gated), counted including
+2,433 tests (2,018 passed offline, 415 skipped offline: 379 live-gated plus 36 skipped when optional `_real_responses.json` is absent), counted including
 parametrized cases. Files are named by the audit round or fix release that
 produced them; keep those names so each test traces back to its fix in git
 history. [../testing.md](../testing.md) explains how to run them.
@@ -26,11 +26,12 @@ history. [../testing.md](../testing.md) explains how to run them.
 | `test_naics_current_retired_1021.py` | 1.0.21 retired codes versus codes cut by the limit | 3 | 0 |
 | `test_award_date_overlap_r6.py` | 1.0.22 award date windows versus dated transactions | 3 | 0 |
 | `test_sdk23_expected_guidance.py` | 1.0.23 input-error guidance under MCP SDK 2.3 | 4 | 0 |
-| `test_http.py` | Hosted HTTP application | 2 | 0 |
+| `test_http.py` | Hosted HTTP application and `X-1102tools-Release` header | 4 | 0 |
 | `test_response_cache_hosted.py` | Hosted response cache | 10 | 0 |
 | `test_throughput.py` | Request throughput and pacing | 9 | 0 |
 | `test_tool_profiles.py` | Tool profile selection | 3 | 0 |
-| **Total** | | **2,322** | **379** |
+| `test_silent_error_audit_1214.py` | 2026-12-14 silent-error audit regressions (Findings #5-#13) | 70 | 0 |
+| **Total** | *(plus `test_government_errors_1027.py`, `test_idv_id_forms_1103.py`, `test_program_numbers_filter.py`)* | **2,433** | **379** |
 
 Live tests need `USASPENDING_LIVE_TESTS=1` (the API is keyless), are paced
 1-2 s apart by `conftest.py`, and the minimal anchor set runs via

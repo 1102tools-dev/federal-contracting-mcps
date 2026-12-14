@@ -313,11 +313,13 @@ def test_award_count_control_char(tool):
                                     award_id="CONT_AWD_X\x00Y"))
 
 
-def test_awards_last_updated_no_args():
-    """No-arg endpoint should accept no params."""
-    # validation only - the call would hit network so any TypeError is unexpected
-    # (test passes if no validation error before network)
-    pass
+def test_awards_last_updated_no_args(monkeypatch):
+    """No-arg endpoint should accept no params and call /api/v2/awards/last_updated/."""
+    mock = _make_get_mock({"last_updated": "12/14/2026"})
+    monkeypatch.setattr(srv, "_get", mock)
+    out = _payload(asyncio.run(_call("awards_last_updated")))
+    assert out == {"last_updated": "12/14/2026"}
+    assert mock.calls == [("/api/v2/awards/last_updated/", {})]
 
 
 # --- search depth (transaction, geography, timeline) ---
@@ -1685,7 +1687,7 @@ def _patch_send(monkeypatch, *, exc=None, content=None):
 
 _POST_TOOLS = [
     ("search_subawards", {}, "/api/v2/subawards/"),
-    ("spending_by_subaward_grouped", {}, "/api/v2/search/spending_by_subaward_grouped/"),
+    ("spending_by_subaward_grouped", {"time_period_start": "2024-01-01"}, "/api/v2/search/spending_by_subaward_grouped/"),
     ("search_recipients", {}, "/api/v2/recipient/"),
     ("autocomplete_recipient", {"search_text": "x"}, "/api/v2/autocomplete/recipient/"),
     ("autocomplete_awarding_agency", {"search_text": "x"}, "/api/v2/autocomplete/awarding_agency/"),
@@ -1693,7 +1695,7 @@ _POST_TOOLS = [
     ("autocomplete_cfda", {"search_text": "x"}, "/api/v2/autocomplete/cfda/"),
     ("autocomplete_glossary", {"search_text": "x"}, "/api/v2/autocomplete/glossary/"),
     ("get_award_funding_rollup", {"award_id": AWARD_ID_CONTRACT}, "/api/v2/awards/funding_rollup/"),
-    ("spending_by_transaction", {}, "/api/v2/search/spending_by_transaction/"),
+    ("spending_by_transaction", {"time_period_start": "2024-01-01"}, "/api/v2/search/spending_by_transaction/"),
     # spending_by_geography requires at least one real filter since the
     # 2026-08-16 audit (the API 500s on an empty filter set).
     ("spending_by_geography", {"time_period_start": "2024-01-01"}, "/api/v2/search/spending_by_geography/"),
@@ -2097,6 +2099,7 @@ _FIXTURE_MAP = {
 }
 
 
+@pytest.mark.skipif(not _FIXTURES_PATH.exists(), reason="_real_responses.json not present")
 @pytest.mark.parametrize("tool,kwargs,_", _ALL_TOOLS)
 def test_q20_real_fixture_passes(tool, kwargs, _, monkeypatch):
     fixture_key = _FIXTURE_MAP.get(tool)

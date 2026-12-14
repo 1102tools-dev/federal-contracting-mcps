@@ -284,9 +284,15 @@ export async function originFirst(
             reason = health?.status === "ok" ? "release_mismatch" : "origin_unhealthy";
           }
         } else {
-          originBrokenUntil.delete(base);
-          console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status}));
-          return tagged(response, "origin");
+          const originRelease = response.headers.get("X-1102tools-Release");
+          if (env.RELEASE_SHA && originRelease && originRelease !== env.RELEASE_SHA) {
+            reason = "release_mismatch";
+            await response.body?.cancel();
+          } else {
+            originBrokenUntil.delete(base);
+            console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status}));
+            return tagged(response, "origin");
+          }
         }
       } catch (error) {
         reason = error instanceof Error && error.name === "TimeoutError" ? "origin_timeout" : "origin_unreachable";
@@ -389,7 +395,7 @@ const LIST_KEYS = ["results", "data", "items", "records", "hits", "matches", "do
 const EMPTY_STATUS = new Set(["unresolved", "not_found", "no_match", "no_matches", "none"]);
 const NO_MATCH_TEXT = /^(no (record|result|match|data|document|entit|opportunit|award|comment|docket)s?\b|nothing (matched|found))/i;
 // The tool rejected the request itself: a missing filter, a wrong value or type.
-const BAD_INPUT = /validation error|input should be|requires at least one|is required|are required|must be (one of|between|a |an |at least|at most|\d)|must (include|provide|supply|specify|use)|invalid |not a valid|unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|out of range|not supported|unsupported|use one of|did you mean/i;
+const BAD_INPUT = /validation error|input should be|requires at least one|is required|are required|must be (one of|between|a |an |at least|at most|\d)|must (include|provide|supply|specify|use)|invalid |not a valid|unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|out of range|not supported|unsupported|use one of|did you mean|cannot be empty|contains control characters|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid/i;
 const NOT_FOUND = /\bnot found\b|could not be found|couldn't be found|does not exist|doesn't exist|no such |no (document|docket|comment|award|record|entity|section|part|opportunity|notice) (with|for|matching|found)/i;
 const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error)|isn't responding right now/i;
 
@@ -508,6 +514,7 @@ export interface EdgeCacheOptions {
   ttl: Record<string, number> | number;
   defaultTtl?: number;
   release?: string;
+  variant?: string;
   cache?: EdgeAnswerCache;
   waitUntil?: (promise: Promise<unknown>) => void;
 }
@@ -552,10 +559,16 @@ export async function withEdgeCache(
   const cache = options.cache ?? (globalThis as {caches?: {default?: EdgeAnswerCache}}).caches?.default;
   if (!cache) return fetchOrigin();
 
+  if (params.arguments !== undefined && params.arguments !== null && !isObject(params.arguments)) {
+    return fetchOrigin();
+  }
   const args = isObject(params.arguments) ? params.arguments : {};
+  const keyParts = options.variant
+    ? [options.service, options.release ?? "", options.variant, name, stableJson(args)]
+    : [options.service, options.release ?? "", name, stableJson(args)];
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    new TextEncoder().encode(JSON.stringify([options.service, options.release ?? "", name, stableJson(args)])),
+    new TextEncoder().encode(JSON.stringify(keyParts)),
   );
   const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
   const key = new Request(`https://answer-cache.${options.service}.1102tools.com/${hex}`);
@@ -586,7 +599,9 @@ export async function withEdgeCache(
   }
   const text = await response.text();
   const parsed = rpcAnswer(text);
-  if (isObject(parsed) && isObject(parsed.result) && parsed.result.isError !== true && !isObject(parsed.error)) {
+  const skipEdgeStore = response.headers.get("X-1102tools-No-Edge-Cache") === "1"
+    || /program_activity_list_complete\\?":\s*false/.test(text);
+  if (!skipEdgeStore && isObject(parsed) && isObject(parsed.result) && parsed.result.isError !== true && !isObject(parsed.error)) {
     const put = cache.put(
       key,
       new Response(JSON.stringify(parsed.result), {

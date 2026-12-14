@@ -277,7 +277,7 @@ def test_autocomplete_naics_upstream_limit_not_starved(monkeypatch):
     asyncio.run(_call("autocomplete_naics", search_text="54", limit=100,
                       exclude_retired=True))
     _, body = mock.calls[-1]
-    assert body["limit"] == 300
+    assert body["limit"] == 500
 
 
 def test_autocomplete_naics_upstream_limit_exact_without_filter(monkeypatch):

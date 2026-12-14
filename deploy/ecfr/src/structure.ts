@@ -9,7 +9,7 @@ import {
   titleStatement, truthy, type Database, type NodeRow, type Step, type Target,
 } from "./data.ts";
 import {group} from "./pyjson.ts";
-import {checkCitedTitle, clamp, coerceCfrStr, validateChapter, validateDate, validateTitle} from "./validate.ts";
+import {checkCitedTitle, checkTitle48Chapter, clamp, coerceCfrStr, validateChapter, validateDate, validateTitle} from "./validate.ts";
 
 type Obj = Record<string, any>;
 
@@ -81,6 +81,10 @@ async function getCfrStructure(db: Database, raw: Record<string, unknown>) {
   if (subchapter && !chapter && title === 48) {
     throw new ToolError("subchapter needs chapter in Title 48: every chapter has its own subchapter "
       + "A, B, ... (FAR subchapter A is chapter='1', DFARS subchapter A is chapter='2').");
+  }
+  if (title === 48 && chapter && !appendix) {
+    if (part) checkTitle48Chapter(chapter, part);
+    if (subpart) checkTitle48Chapter(chapter, subpart);
   }
 
   // The node eCFR's filters name; an appendix is found by its exact name inside it.

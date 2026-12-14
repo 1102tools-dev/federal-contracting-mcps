@@ -48,6 +48,10 @@ class GovernmentApiError(RuntimeError, ToolError):
     """USASpending itself is down, slow, limiting or garbled; visible to clients."""
 
 
+class UpstreamValidationError(RuntimeError, ToolError):
+    """Expected 4xx validation/not-found rejection from USAspending; visible to clients."""
+
+
 _SERVICE = "USAspending"
 
 
@@ -318,7 +322,7 @@ async def _cached(method: str, path: str, parse, *, params=None, body=None):
             raise GovernmentApiError(government_limited_message(_SERVICE)) from e
         if status >= 500:
             raise _unavailable(f"error {status}") from e
-        raise RuntimeError(_format_http_error(e)) from e
+        raise UpstreamValidationError(_format_http_error(e)) from e
     except httpx.TimeoutException as e:
         raise _unavailable("timed out") from e
     except httpx.RequestError as e:
@@ -502,6 +506,8 @@ def _coerce_code_list(codes: list[Any] | None, field: str) -> list[str] | None:
         raise UserInputError(
             f"{field} was passed as an empty array. Omit the parameter instead of passing []."
         )
+    for i, c in enumerate(codes):
+        _validate_no_control_chars(str(c), field=f"{field}[{i}]")
     cleaned = [str(c).strip() for c in codes if str(c).strip()]
     if not cleaned:
         raise UserInputError(
@@ -585,16 +591,34 @@ def _build_filters(
                 "keywords was passed as an empty array. "
                 "Omit the parameter instead of passing []."
             )
+        _validate_strings_no_control_chars(keywords, field="keywords")
+        stripped_keywords = [k.strip() for k in keywords]
         # USASpending API requires each keyword to be at least 3 characters
-        short = [k for k in keywords if len(k) < 3]
+        short = [k for k in stripped_keywords if len(k) < 3]
         if short:
             raise UserInputError(
                 f"USASpending requires keywords of at least 3 characters. "
                 f"Too short: {short}. Use more specific terms."
             )
-        filters["keywords"] = keywords
+        filters["keywords"] = stripped_keywords
     if award_type_codes:
         filters["award_type_codes"] = award_type_codes
+
+    def _clean_text_filter(value: str | None, field_name: str) -> str | None:
+        if value is None:
+            return None
+        _validate_no_control_chars(value, field=field_name)
+        cleaned = value.strip()
+        if not cleaned:
+            raise UserInputError(
+                f"{field_name} cannot be empty or whitespace-only; omit the parameter instead."
+            )
+        return cleaned
+
+    awarding_agency = _clean_text_filter(awarding_agency, "awarding_agency")
+    awarding_subagency = _clean_text_filter(awarding_subagency, "awarding_subagency")
+    funding_agency = _clean_text_filter(funding_agency, "funding_agency")
+    recipient_name = _clean_text_filter(recipient_name, "recipient_name")
 
     agencies = []
     # Awarding agency: if subagency is specified, use a single subtier entry
@@ -630,13 +654,21 @@ def _build_filters(
     recipient_terms: list[str] = []
     if recipient_name:
         recipient_terms.append(recipient_name)
-    if recipient_uei:
-        recipient_terms.append(recipient_uei.strip().upper())
+    if recipient_uei is not None:
+        cleaned_uei = _clean_text_filter(recipient_uei, "recipient_uei")
+        assert cleaned_uei is not None
+        if not _UEI_RE.match(cleaned_uei):
+            raise UserInputError(
+                f"recipient_uei={recipient_uei!r} is not a valid 12-character UEI. "
+                f"Pass a 12-character alphanumeric UEI (e.g. 'ZFN2JJXBLZT3') or "
+                f"use search_recipients() to look up the UEI."
+            )
+        recipient_terms.append(cleaned_uei.upper())
     if recipient_terms:
         filters["recipient_search_text"] = recipient_terms
     coerced_award_ids = _coerce_code_list(award_ids, "award_ids")
     if coerced_award_ids:
-        filters["award_ids"] = coerced_award_ids
+        filters["award_ids"] = [c.upper() for c in coerced_award_ids]
     coerced_naics = _coerce_code_list(naics_codes, "naics_codes")
     if coerced_naics:
         filters["naics_codes"] = coerced_naics
@@ -689,7 +721,8 @@ def _build_filters(
         if award_amount_max is not None:
             bounds["upper_bound"] = award_amount_max
         filters["award_amounts"] = [bounds]
-    if place_of_performance_state:
+    if place_of_performance_state is not None:
+        _validate_no_control_chars(place_of_performance_state, field="place_of_performance_state")
         state = place_of_performance_state.strip().upper()
         if not re.match(r"^[A-Z]{2}$", state):
             raise UserInputError(
@@ -1314,16 +1347,14 @@ async def get_transactions(
     Returns per transaction: id, type, action_date, action_type,
     modification_number, description, federal_action_obligation.
     """
-    if not isinstance(generated_award_id, str) or not generated_award_id.strip():
-        raise UserInputError("generated_award_id cannot be empty.")
-    _validate_no_control_chars(generated_award_id, field="generated_award_id")
     limit = _clamp_limit(limit, cap=5000)
+    award_id = _validate_award_id_or_numeric(generated_award_id, field="generated_award_id")
     if page < 1:
         raise UserInputError(f"page must be >= 1. Got {page}.")
     return await _post(
         "/api/v2/transactions/",
         {
-            "award_id": generated_award_id.strip(),
+            "award_id": award_id,
             "limit": limit,
             "page": page,
             "sort": sort,
@@ -1350,15 +1381,13 @@ async def get_award_funding(
     transaction_obligated_amount, object_class.
     """
     limit = _clamp_limit(limit, cap=100)
-    if not isinstance(generated_award_id, str) or not generated_award_id.strip():
-        raise UserInputError("generated_award_id cannot be empty.")
-    _validate_no_control_chars(generated_award_id, field="generated_award_id")
+    award_id = _validate_award_id_or_numeric(generated_award_id, field="generated_award_id")
     if page < 1:
         raise UserInputError(f"page must be >= 1. Got {page}.")
     result = await _post(
         "/api/v2/awards/funding/",
         {
-            "award_id": generated_award_id.strip(),
+            "award_id": award_id,
             "limit": limit,
             "page": page,
             "sort": sort,
@@ -1396,16 +1425,10 @@ async def get_idv_children(
     finds orders whose description happens to cite the IDV, so it misses
     orders (often the largest) and is no proof of completeness.
     """
-    if not isinstance(generated_idv_id, str) or not generated_idv_id.strip():
-        raise UserInputError("generated_idv_id cannot be empty.")
-    _validate_no_control_chars(generated_idv_id, field="generated_idv_id")
     limit = _clamp_limit(limit, cap=100)
     if page < 1:
         raise UserInputError(f"page must be >= 1. Got {page}.")
-    idv_id, id_note = generated_idv_id.strip(), None
-    # Only a bare PIID is resolved; every other value goes upstream unchanged.
-    if not idv_id.isdigit() and not idv_id.upper().startswith(("CONT_", "ASST_")) and _BARE_PIID.match(idv_id):
-        idv_id, id_note = await _resolve_idv_award_id(idv_id, field="generated_idv_id")
+    idv_id, id_note = await _resolve_idv_award_id(generated_idv_id, field="generated_idv_id")
     return _with_id_note(await _post(
         "/api/v2/idvs/awards/",
         {
@@ -1659,11 +1682,9 @@ async def autocomplete_naics(
             f"search_text exceeds 200 chars (got {len(search_text)})."
         )
     limit = _clamp_limit(limit, cap=100)
-    # Request more from upstream so the client-side retired filter still yields
-    # enough results. The old cap of 50 silently starved results below the
-    # requested limit (verified live: 58 active codes matched '54' but only
-    # 41 were returned). Cap at 500, the API's autocomplete maximum.
-    upstream_limit = min(limit * 3, 500) if exclude_retired else limit
+    # Request the full 500-result upstream window when filtering retired codes
+    # so high-retired-ratio queries don't starve below the requested limit.
+    upstream_limit = 500 if exclude_retired else limit
     response = await _post(
         "/api/v2/autocomplete/naics/",
         {"search_text": search_text, "limit": upstream_limit},
@@ -1674,12 +1695,21 @@ async def autocomplete_naics(
         retired_count = len(results) - len(current)
         active = current[:limit]
         response["results"] = active
-        response["_note"] = (
-            f"Filtered {retired_count} retired codes from the fetched matches. "
-            f"{len(current) - len(active)} additional current codes were omitted by limit={limit}. "
-            "Increase limit to request more current matches. "
-            "Pass exclude_retired=False to include retired codes."
-        )
+        omitted = len(current) - len(active)
+        if len(results) >= upstream_limit and len(active) < limit:
+            response["_note"] = (
+                f"Filtered {retired_count} retired codes from the upstream {upstream_limit}-result "
+                f"window. Upstream cap ({upstream_limit}) was reached before {limit} current codes "
+                f"were found; additional matching current codes may exist beyond the upstream window. "
+                "Narrow search_text to find specific codes, or pass exclude_retired=False to include retired codes."
+            )
+        else:
+            response["_note"] = (
+                f"Filtered {retired_count} retired codes from the fetched matches. "
+                f"{omitted} additional current codes were omitted by limit={limit}. "
+                "Increase limit to request more current matches. "
+                "Pass exclude_retired=False to include retired codes."
+            )
     return response
 
 
@@ -1923,7 +1953,7 @@ async def search_subawards(
         award_id = _validate_no_control_chars(award_id, field="award_id")
         if not award_id.strip():
             raise UserInputError("award_id cannot be empty whitespace; omit instead.")
-        payload["award_id"] = award_id.strip()
+        payload["award_id"] = _validate_award_id_or_numeric(award_id, field="award_id")
     return await _post("/api/v2/subawards/", payload)
 
 
@@ -1971,8 +2001,12 @@ async def spending_by_subaward_grouped(
     limit = _clamp_limit(limit, cap=100)
     if page < 1:
         raise UserInputError(f"page must be >= 1. Got {page}.")
+    _validate_no_control_chars(sort, field="sort")
+    coerced_award_types = _coerce_code_list(award_type_codes, "award_type_codes")
+    if coerced_award_types:
+        coerced_award_types = [c.upper() for c in coerced_award_types]
     filters = _build_filters(
-        award_type_codes=award_type_codes,
+        award_type_codes=coerced_award_types,
         awarding_agency=awarding_agency,
         funding_agency=funding_agency,
         naics_codes=naics_codes,
@@ -1983,6 +2017,12 @@ async def spending_by_subaward_grouped(
         def_codes=def_codes,
         program_numbers=program_numbers,
     )
+    has_real_filter = any(k for k in filters if k != "award_type_codes")
+    if not has_real_filter:
+        raise UserInputError(
+            "spending_by_subaward_grouped requires at least one filter beyond award_type_codes. "
+            "Typical: time_period_start + time_period_end, or awarding_agency, or naics_codes/psc_codes."
+        )
     payload: dict[str, Any] = {
         "filters": filters,
         "limit": limit,
@@ -2086,13 +2126,18 @@ def _validate_recipient_hash(value: str, *, field: str = "recipient_hash") -> st
 
 
 def _normalize_year(year: str | int | None, *, field: str = "year") -> str | None:
-    """Coerce the recipient 'year' query param: int 2026 and str '2026' are
-    both fine, as are the keywords 'all' and 'latest'. Returns None for
-    None/blank so the param is omitted entirely."""
+    """Coerce and validate the recipient 'year' query param: 2008..current FY,
+    or the keywords 'all' and 'latest'. Returns None for None/blank so the
+    param is omitted entirely."""
     if year is None:
         return None
     s = str(year).strip()
-    return s or None
+    if not s:
+        return None
+    lower = s.lower()
+    if lower in ("all", "latest"):
+        return lower
+    return str(_validate_fiscal_year(_parse_year_int(s, field=field)))
 
 
 @mcp.tool(annotations={"title": "Get Recipient Profile", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
@@ -2457,10 +2502,21 @@ def _validate_generated_award_id(award_id: str, *, field: str = "award_id") -> s
     if not award_id.startswith(("CONT_AWD_", "CONT_IDV_", "ASST_NON_", "ASST_AGG_")):
         raise UserInputError(
             f"{field}={award_id!r} is not a valid generated award id. "
-            f"Expected prefix: CONT_AWD_, CONT_IDV_, ASST_NON_, or ASST_AGG_. "
-            f"Find the right id from search_awards() results."
+            f"Expected prefix: CONT_AWD_, CONT_IDV_, ASST_NON_, or ASST_AGG_ "
+            f"(or a numeric internal award id). If you have a bare PIID, resolve it "
+            f"first with lookup_piid() or find the generated_internal_id from search_awards() results."
         )
     return award_id
+
+
+def _validate_award_id_or_numeric(value: str, *, field: str = "generated_award_id") -> str:
+    """Accept a valid generated award id or a numeric internal database id."""
+    if not isinstance(value, str) or not value.strip():
+        raise UserInputError(f"{field} cannot be empty.")
+    award_id = _validate_no_control_chars(value.strip(), field=field) or ""
+    if award_id.isdigit():
+        return award_id
+    return _validate_generated_award_id(award_id, field=field)
 
 
 @mcp.tool(annotations={"title": "Get Award Funding Rollup", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
@@ -2555,6 +2611,17 @@ async def spending_by_transaction(
     limit = _clamp_limit(limit, cap=100)
     if page < 1:
         raise UserInputError(f"page must be >= 1. Got {page}.")
+    _validate_no_control_chars(sort, field="sort")
+    if award_amount_min is not None and award_amount_min < 0:
+        raise UserInputError(
+            f"award_amount_min must be >= 0. Got {award_amount_min}. "
+            f"Negative minimums are silently ignored by USASpending and "
+            f"return unfiltered results."
+        )
+    if award_amount_max is not None and award_amount_max < 0:
+        raise UserInputError(
+            f"award_amount_max must be >= 0. Got {award_amount_max}."
+        )
     filters = _build_filters(
         keywords=keywords,
         award_type_codes=codes,
@@ -2570,11 +2637,20 @@ async def spending_by_transaction(
         award_amount_min=award_amount_min,
         award_amount_max=award_amount_max,
     )
+    has_real_filter = any(k for k in filters if k != "award_type_codes")
+    if not has_real_filter:
+        raise UserInputError(
+            "spending_by_transaction requires at least one filter beyond award_type. "
+            "Typical: time_period_start + time_period_end, or awarding_agency, "
+            "or recipient_uei, or keywords/naics_codes/psc_codes."
+        )
     fields = [
         "Action Date", "Mod", "Award ID", "Action Type",
         "Awarding Agency", "Recipient Name", "Transaction Amount",
         "Transaction Description", "internal_id", "generated_internal_id",
     ]
+    if sort not in fields:
+        fields.append(sort)
     payload = {
         "filters": filters, "fields": fields,
         "sort": sort, "order": order, "limit": limit, "page": page,
@@ -2682,17 +2758,25 @@ async def new_awards_over_time(
     payload = {"group": source_group, "filters": filters}
     result = await _post("/api/v2/search/new_awards_over_time/", payload)
     if group == "fiscal_year":
+        rows = result.get("results")
         by_year: dict[str, int] = {}
-        for row in result["results"]:
-            year = row["time_period"]["fiscal_year"]
-            by_year[year] = by_year.get(year, 0) + row["new_award_count_in_period"]
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                tp = row.get("time_period")
+                year = tp.get("fiscal_year") if isinstance(tp, dict) else None
+                count = row.get("new_award_count_in_period")
+                if year is not None and isinstance(count, (int, float)):
+                    year_key = str(year)
+                    by_year[year_key] = by_year.get(year_key, 0) + int(count)
         result = {
             **result,
             "group": "fiscal_year",
             "results": [
                 {"new_award_count_in_period": by_year[year],
                  "time_period": {"fiscal_year": year}}
-                for year in sorted(by_year, key=int)
+                for year in sorted(by_year, key=lambda y: (0, int(y)) if y.isdigit() else (1, y))
             ],
         }
     result = _add_note(result, _dod_lag_note(end, award_types=None))
@@ -2743,6 +2827,8 @@ async def _resolve_idv_award_id(award_id: str, *, field: str = "award_id") -> tu
     if raw.isdigit():
         return raw, None
     if raw.upper().startswith(("CONT_", "ASST_")) or not _BARE_PIID.match(raw):
+        if raw.lower().startswith("cont_idv_") and not raw.startswith("CONT_IDV_"):
+            raw = raw.upper()
         return _validate_idv_award_id(raw, field=field), None
     piid = raw.upper()
     found = await _piid_search({"award_ids": list(dict.fromkeys([piid, raw]))}, "idv", 5)
@@ -3044,7 +3130,14 @@ async def get_federal_account_object_classes(account_code: str) -> dict[str, Any
     sub-endpoints). Live audit caught this; the body is empty.
     """
     account_code = _validate_tas(account_code)
-    return await _post(f"/api/v2/federal_accounts/{account_code}/object_classes/total/", {})
+    result = await _post(f"/api/v2/federal_accounts/{account_code}/object_classes/total/", {})
+    if isinstance(result, dict) and not (result.get("results") or []):
+        result = _add_note(
+            result,
+            f"No object class rows were returned for account_code={account_code!r}. "
+            f"Verify that the account exists with get_federal_account_detail(account_code={account_code!r}).",
+        )
+    return result
 
 
 @mcp.tool(annotations={"title": "Get Federal Account Program Activities", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
@@ -3069,26 +3162,35 @@ async def get_federal_account_program_activities(
     fy = _validate_fy(fiscal_year)
     results: list[dict[str, Any]] = []
     first: dict[str, Any] | None = None
+    metadata: dict[str, Any] = {}
     complete = False
+    pages_retrieved = 0
     for page in range(1, 21):
         part = await _get(
             f"/api/v2/federal_accounts/{account_code}/program_activities/",
             params={"page": page, "limit": 100},
         )
-        if "results" not in part:
-            return part
+        part_results = part.get("results") if isinstance(part, dict) else None
+        if not isinstance(part_results, list):
+            if first is None:
+                return part
+            break
+        pages_retrieved = page
         if first is None:
             first = part
-        results.extend(part["results"])
-        metadata = part.get("page_metadata", {})
+        results.extend(part_results)
+        raw_meta = part.get("page_metadata")
+        metadata = raw_meta if isinstance(raw_meta, dict) else {}
         if not metadata.get("hasNext"):
             complete = True
             break
     assert first is not None
     result = {**first, "results": results}
-    if page > 1:
+    if pages_retrieved > 1:
+        first_meta = first.get("page_metadata")
+        base_meta = first_meta if isinstance(first_meta, dict) else {}
         result["page_metadata"] = {
-            **first["page_metadata"], "page": 1, "limit": len(results),
+            **base_meta, "page": 1, "limit": len(results),
             "next": None if complete else metadata.get("next"),
             "hasNext": not complete,
         }
@@ -3097,7 +3199,7 @@ async def get_federal_account_program_activities(
         fiscal_year_filter_applied=False,
         program_activity_scope="all_reported_fiscal_years",
         program_activity_list_complete=complete,
-        source_pages_retrieved=page,
+        source_pages_retrieved=pages_retrieved,
     )
     note = (
         "Program activity codes and names span all reported fiscal years; "
@@ -3108,7 +3210,12 @@ async def get_federal_account_program_activities(
     if complete:
         note += f"The complete source list contains {len(results)} records. "
     else:
-        note += "Only the first 2,000 source records were retrieved; the list is incomplete. "
+        note += "Only partial source pages were retrieved (up to 2,000 records); the list is incomplete. "
+    if not results:
+        note += (
+            f"No program activities were returned for account_code={account_code!r}; "
+            f"verify that the account exists with get_federal_account_detail(account_code={account_code!r}). "
+        )
     note += (
         "For single-year account resources and obligations, use "
         "get_federal_account_fy_snapshot with the numeric account_id from "
@@ -3133,16 +3240,25 @@ async def get_federal_account_fy_snapshot(
     aid = str(account_id).strip()
     if not aid:
         raise UserInputError("account_id cannot be empty.")
-    if not aid.lstrip("-").isdigit():
+    if not aid.isdigit():
         raise UserInputError(
-            f"account_id={account_id!r} must be a numeric integer ID (e.g. 4595). "
+            f"account_id={account_id!r} must be a positive numeric integer ID (e.g. 4595). "
             f"This endpoint differs from get_federal_account_detail which takes "
             f"the alphanumeric account_number. Pull both fields from "
             f"list_federal_accounts and pass the right one to each tool."
         )
     fy = _validate_fy(fiscal_year)
     if fy:
-        return await _get(f"/api/v2/federal_accounts/{aid}/fiscal_year_snapshot/{fy}/")
+        result = await _get(f"/api/v2/federal_accounts/{aid}/fiscal_year_snapshot/{fy}/")
+        if isinstance(result, dict) and not result:
+            result = _add_note(
+                dict(result),
+                f"No fiscal year snapshot data was returned for account_id={aid} in FY{fy}. "
+                f"USAspending may not have published FY{fy} snapshot data yet or the account "
+                f"had no reported activity in FY{fy}. Omit fiscal_year to retrieve the latest "
+                f"available snapshot, or verify account_id via list_federal_accounts().",
+            )
+        return result
     return await _get(f"/api/v2/federal_accounts/{aid}/fiscal_year_snapshot/")
 
 

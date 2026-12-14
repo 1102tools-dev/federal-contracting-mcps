@@ -96,7 +96,15 @@ const result = (text: string, data: Py) => ({content: [{text, type: "text"}], is
  * Forward when the Python server must answer: a live tool, a question the
  * copy can't answer exactly, or any failure reading it. */
 export async function callTool(name: string, args: Record<string, unknown>, env: Env, trace: Trace = {}): Promise<{[key: string]: Py}> {
-  if (LIVE_TOOLS.has(name)) throw new Forward("live");
+  if (LIVE_TOOLS.has(name)) {
+    try {
+      validateArgs(name, args);
+    } catch (error) {
+      if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);
+      throw error;
+    }
+    throw new Forward("live");
+  }
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return textResult(`Unknown tool: ${name}`, true);
   const db = readSession(env.DB);

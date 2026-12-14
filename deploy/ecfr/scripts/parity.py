@@ -1,19 +1,16 @@
-"""Parity check: the hybrid eCFR Worker against the Python ecfr-mcp server.
+"""Parity check: the pure Cloudflare eCFR Worker (D1 + live.ts + xml.ts)
+against the Python ecfr-mcp server.
 
 Sends every case in test/parity-cases.json to both and compares the HTTP
 status and the raw response body byte for byte (tool results carry
 content[0].text, structuredContent and isError, so this covers all three).
 
-- Python: ecfr_mcp.http.create_app() (the app the container runs), served on
-  localhost, with its eCFR client answered by a recording and its pacers off.
-  titles.json and agencies.json come from the loader's recording (--base,
-  whose date is the copy's date); every other eCFR request a case makes is
-  recorded once from www.ecfr.gov into --rec (with --record: one XML request
-  at a time, 3 s after the previous one ends; JSON 0.6 s apart) and replayed.
-- Worker: src/worker.ts over a SQLite copy of D1 that scripts/load_ecfr.py
-  builds (--db). What it forwards goes to the same Python server, so a
-  forwarded case matches by construction; each case reports whether D1
-  answered it or it was forwarded.
+- Python: ecfr_mcp.http.create_app(), served on localhost, with its eCFR client
+  answered by a recording and its pacers off.
+- Worker: src/worker.ts + src/live.ts + src/xml.ts over a SQLite copy of D1
+  that scripts/load_ecfr.py builds (--db), with live ecfr.gov fetches answered
+  by the exact same recording server (no Python subprocess forwarding).
+  Use --worker-only to exercise the pure Worker without starting Python.
 
 Run from the repository root with the package's Python (3.12):
 
@@ -25,7 +22,7 @@ Run from the repository root with the package's Python (3.12):
 
 Exits 1 on any difference not listed in DOCUMENTED.
 """
-import argparse, asyncio, difflib, hashlib, json, os, random, socket, sqlite3, subprocess, sys, tempfile, threading, time
+import argparse, asyncio, difflib, hashlib, http.server, json, os, random, socket, sqlite3, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -219,6 +216,26 @@ class Recording:
             return entry
 
 
+def start_recording_server(recording):
+    """Serve the eCFR Recording over localhost HTTP for pure-Worker live.ts fetches."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, content_type, body = recording.answer(self.path, self.headers.get("User-Agent", ""))
+            self.send_response(status)
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
 def start_python(recording, record):
     """The Python server on a free localhost port, answered by the recording; returns its base URL."""
     sys.path.insert(0, str(SRC))
@@ -296,6 +313,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=20261029)
     parser.add_argument("--only", help="run only cases whose name contains this text")
     parser.add_argument("--python-only", action="store_true", help="just run (and record) the Python side")
+    parser.add_argument("--worker-only", action="store_true", help="run only the pure Worker (D1 + live.ts) without starting Python")
     parser.add_argument("--cache", action="store_true", help="give the Worker an answer cache: send each case twice and "
                         "compare the second (cached) answer; any change between the two is unexpected")
     parser.add_argument("--show", action="store_true", help="print every case's backend, statements and round trips")
@@ -312,23 +330,37 @@ def main(argv=None):
     requests = [request(case) for case in cases]
 
     recording = Recording(args.base, args.rec, args.record)
+    if args.worker_only:
+        ecfr_url = start_recording_server(recording)
+        with tempfile.TemporaryDirectory(prefix="ecfr-parity-") as scratch:
+            worker = run_worker(requests, args.db, scratch, ecfr_url, args.cache)
+        d1_count = sum(1 for n in names if worker[n]["backend"] == "d1")
+        live_count = len(names) - d1_count
+        if args.show:
+            for name in names:
+                ts = worker[name]
+                print(f"{(ts['backend'] or 'live'):9} {ts['statements']:2} statements {ts['round_trips']} trips  {name}")
+        print(f"{len(names)} cases sent to pure Worker: {d1_count} answered from D1, {live_count} answered via live.ts; {len(recording.missing)} missing.")
+        return 1 if recording.missing else 0
+
     base = start_python(recording, args.record)
     python = run_python(requests, base)
     if args.python_only:
         print(f"{len(names)} cases sent to Python; {recording.fetched} answers recorded; {len(recording.missing)} missing.")
         return 0
+    ecfr_url = start_recording_server(recording)
     with tempfile.TemporaryDirectory(prefix="ecfr-parity-") as scratch:
-        worker = run_worker(requests, args.db, scratch, base, args.cache)
+        worker = run_worker(requests, args.db, scratch, ecfr_url, args.cache)
     if recording.missing:
         print(f"The recording lacks {len(set(recording.missing))} answers (run with --record):")
         for key in sorted(set(recording.missing))[:20]:
             print(f"  {key}")
 
     unexpected = documented = 0
-    counts = {"d1": 0, "forwarded": 0, "hits": 0}
+    counts = {"d1": 0, "live": 0, "hits": 0}
     for name in names:
         py, ts = python[name], worker[name]
-        backend = "d1" if ts["backend"] == "d1" else "forwarded"
+        backend = "d1" if ts["backend"] == "d1" else "live"
         counts[backend] += 1
         counts["hits"] += ts.get("cache") == "hit"
         if ts.get("changed"):
@@ -348,7 +380,7 @@ def main(argv=None):
             pretty(py["body"]), pretty(ts["body"]), "python", "worker", lineterm="", n=2))
     print(f"{len(names)} cases: {len(names) - unexpected - documented} identical, "
           f"{documented} documented differences, {unexpected} unexpected differences; "
-          f"{counts['d1']} answered from D1, {counts['forwarded']} forwarded"
+          f"{counts['d1']} answered from D1, {counts['live']} answered via live.ts"
           + (f"; {counts['hits']} second answers came from the cache." if args.cache else "."))
     return 1 if unexpected or recording.missing else 0
 
