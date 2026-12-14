@@ -4,7 +4,7 @@
 
 <!-- mcp-name: com.1102tools/sam-gov-mcp -->
 
-Search active SAM.gov opportunities alongside 6 years of archived notices, closed Sources Sought, sole-source J&As, daily edit history, entity registrations, and exclusions straight from your AI chat.
+Search active SAM.gov opportunities alongside 6 years of archived notices, 90 days of active solicitation attachments (PDF, DOCX, XLSX, ZIP with OCR), closed Sources Sought, sole-source J&As, daily edit history, entity registrations, and exclusions straight from your AI chat.
 
 [Server page](https://1102tools.com/mcp/sam-gov) · [Watch demo](https://1102tools.com/downloads/1102tools-sam-gov-free-ai.mp4?v=20261213k) · [1102tools.com](https://1102tools.com)<br>
 Also free on the web: [SAM.gov Explorer](https://1102tools.com/sam-explorer) · [Daily Email Alerts](https://1102tools.com/sam-alerts) · [Bulk SAM.gov Downloads](https://1102tools.com/sam-downloads)
@@ -20,18 +20,18 @@ Also free on the web: [SAM.gov Explorer](https://1102tools.com/sam-explorer) · 
 | | Hosted (6 tools) | Local full edition (20 tools) |
 |---|---|---|
 | API key | None | Free SAM.gov key (`SAM_API_KEY`, expires every 90 days) |
-| Opportunities | Active notices + rolling 6-year archive, J&As, award notices, daily edit history | Live SAM.gov Opportunities API (active notices only; no 6-year archive) |
+| Opportunities | 6 years of history, plus 90 days of active attachments (extracted text from public PDF, DOCX, XLSX, and ZIP files, including OCR on scanned PDFs), J&As, award notices, daily edit history | Live SAM.gov Opportunities API (active notices only; no 6-year archive or attachment text) |
 | Entities & exclusions | Public entity registrations, SBA/business codes, and exclusions from SAM.gov public files | Live Entity Management, Exclusions, reps & certs, FAPIIS integrity records |
 | Extra data | — | Contract awards (FPDS), FFATA subawards, Federal Hierarchy, PSC lookup |
 | Best for | Daily capture, archive research, quick vetting on web, desktop, or phone | Full FAR 9.104-1 checks, reps & certs, contract award mods, and your own API limits |
 
-Hosted answers include source file names and dates. Opted-out entities and attachments are not in the hosted public mirror; confirm current registration, SBA certification status, and deadlines on SAM.gov.
+Hosted answers include source file names and dates. Extracted attachment text covers public active SAM.gov PDF, DOCX, XLSX, and ZIP files in a rolling 90-day window (including Tesseract OCR on scanned PDFs); external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and opted-out entities are not in the hosted public mirror. Always confirm official solicitation documents, current registration, SBA certification status, and deadlines on SAM.gov.
 
 ## What you can ask
 
 - "Find open small business set-aside solicitations for NAICS 541512 closing in the next 30 days."
 - "Search archived sole-source justifications and award notices mentioning ServiceNow over the past 6 years."
-- "Pull solicitation [NOTICE ID] with its archived earlier notices and any deadline or set-aside changes."
+- "Pull solicitation [NOTICE ID] with its extracted attachment text, archived earlier notices, and any deadline or set-aside changes."
 - "Run a vendor check on [COMPANY or UEI]: registration status, socioeconomic codes, and any active exclusions."
 
 ## Tools

@@ -1,7 +1,7 @@
 [
   {
     "name": "search_opportunities",
-    "description": "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed as well as undated notices posted over a year ago (award notices and justifications are always kept). Set include_past_deadlines to true to include other active past-deadline or older undated notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, and change history.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Attachments are not included.",
+    "description": "Search SAM.gov contract opportunity notices: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices, and justifications.\n\nAll filters combine. Keyword search covers titles and full descriptions. By default, searches active notices only, shows only the latest version of each amended notice, and leaves out notices whose response deadline has passed as well as undated notices posted over a year ago (award notices and justifications are always kept). Set include_past_deadlines to true to include other active past-deadline or older undated notices, or set include_archived to true to search across both active notices and archived notices from the rolling 6-year history window (useful for prior solicitations, past sole-source J&As, award notices, and market research). Results are sorted by soonest deadline, newest posted date, or keyword relevance, up to 100 notices per call with the total match count; use offset to page. Use get_opportunity for a notice's full description, contacts, related notices, change history, and extracted attachment text.\n\nData comes from SAM.gov's public daily and archived files, not live SAM.gov. Keyword search covers notice titles and descriptions; use get_opportunity to read extracted text from active SAM.gov attachments in a rolling 90-day window.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -380,7 +380,7 @@
   },
   {
     "name": "get_data_status",
-    "description": "Report source file names and dates, load times, row counts, 6-year history coverage, and limitations for public opportunities, entity registrations and exclusions. Includes opportunity counts by type, archived history coverage, and last-load changes. Use it to judge how current results are.",
+    "description": "Report source file names and dates, load times, row counts, 6-year history and 90-day active attachment coverage, and limitations for public opportunities, entity registrations and exclusions. Includes opportunity counts by type, archived history coverage, and last-load changes. Use it to judge how current results are.",
     "inputSchema": {
       "type": "object",
       "properties": {},
