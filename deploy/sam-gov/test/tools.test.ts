@@ -1565,3 +1565,39 @@ test("SAM-9: GET /health queries load_status and returns 503 when empty or faili
   assert.equal(errRes.status, 503);
   assert.equal((await errRes.json() as any).status, "unavailable");
 });
+
+test("active search_opportunities uses deferred-rowid opp_rid_facets for FTS and non-FTS page scans", async () => {
+  const act = database(true, [
+    notice(7001, {title: "Cloud security engineering services", department: "DEPT OF THE ARMY", posted_date: "2026-10-01", posted_at: "2026-10-01 10:00:00"}),
+    notice(7002, {title: "Cloud network support services", department: "DEPT OF THE ARMY", posted_date: "2026-10-02", posted_at: "2026-10-02 10:00:00"}),
+  ]);
+  const executedSql: string[] = [];
+  const spyAct = {
+    ...act,
+    prepare(sql: string) {
+      executedSql.push(sql);
+      return act.prepare(sql);
+    },
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  };
+
+  for (const args of [
+    {keywords: "cloud", sort: "relevance"},
+    {keywords: "cloud", sort: "newest"},
+    {keywords: "cloud", sort: "deadline"},
+    {agency: "ARMY", sort: "newest"},
+    {agency: "ARMY", sort: "deadline"},
+  ]) {
+    executedSql.length = 0;
+    const res = await searchOpportunities(spyAct as any, args, NOW);
+    assert.equal(res.total_matches, 2);
+    assert.equal(res.returned, 2);
+    const pageSql = executedSql.find(s => s.includes("JOIN opportunities o ON o.rowid = top._rid"));
+    assert.ok(pageSql, `expected deferred-rowid page query for ${JSON.stringify(args)}`);
+    assert.ok(pageSql.includes("INDEXED BY opp_rid_facets"), `expected opp_rid_facets covering index for ${JSON.stringify(args)}`);
+  }
+});

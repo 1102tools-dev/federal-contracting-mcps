@@ -702,14 +702,81 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     throw new ToolError("sort must be deadline, newest, or relevance.");
   };
 
+  // Deferred-rowid covering scan for active opportunities: evaluates WHERE + ORDER BY
+  // inside opp_rid_facets (and opportunities_fts for keywords) without touching full
+  // main-table description pages until after LIMIT/OFFSET narrows to the page rows.
+  const canDeferActive = str(args, "solicitation_number", 100) === undefined;
+  const buildActiveRowsStmt = (where: string, rowLimit: number, rowOffset?: number, includeScore = false): Statement => {
+    const order = orderFor("opportunities_fts", false);
+    const limitClause = rowOffset !== undefined ? "LIMIT ? OFFSET ?" : "LIMIT ?";
+    const tailParams = rowOffset !== undefined ? [rowLimit, rowOffset] : [rowLimit];
+    if (!canDeferActive) {
+      const scoreSel = includeScore && q.fts && sort === "relevance" ? `, ${relevanceScoreSql("opportunities_fts", false)} AS _score` : "";
+      return db.prepare(`SELECT ${SUMMARY_COLUMNS}${scoreSel} FROM ${q.from}${where} ORDER BY ${order} ${limitClause}`).bind(...q.params, ...tailParams);
+    }
+    const innerFrom = q.fts
+      ? "opportunities_fts JOIN opportunities o INDEXED BY opp_rid_facets ON o.rowid = opportunities_fts.rowid"
+      : "opportunities o INDEXED BY opp_rid_facets";
+    if (sort === "relevance") {
+      if (!q.fts) throw new ToolError("sort=relevance needs keywords.");
+      const scoreExpr = includeArchived && historyDb ? relevanceScoreSql("opportunities_fts", false) : "bm25(opportunities_fts, 10.0, 1.0)";
+      const outerScore = includeScore ? ", top._score" : "";
+      return db.prepare(
+        `SELECT ${SUMMARY_COLUMNS}${outerScore}
+         FROM (
+           SELECT o.rowid AS _rid, ${scoreExpr} AS _score, o.posted_date AS _pd, o.notice_id AS _nid
+           FROM ${innerFrom}${where}
+           ORDER BY _score ASC, _pd DESC, _nid ASC
+           ${limitClause}
+         ) top
+         JOIN opportunities o ON o.rowid = top._rid
+         ORDER BY top._score ASC, top._pd DESC, top._nid ASC`
+      ).bind(...q.params, ...tailParams);
+    }
+    if (sort === "newest") {
+      return db.prepare(
+        `SELECT ${SUMMARY_COLUMNS}
+         FROM (
+           SELECT o.rowid AS _rid, o.posted_at AS _pa, o.notice_id AS _nid
+           FROM ${innerFrom}${where}
+           ORDER BY o.posted_at DESC, o.notice_id ASC
+           ${limitClause}
+         ) top
+         JOIN opportunities o ON o.rowid = top._rid
+         ORDER BY top._pa DESC, top._nid ASC`
+      ).bind(...q.params, ...tailParams);
+    }
+    if (sort === "deadline") {
+      const dlCond = includePastDeadlines && !includeArchived
+        ? `o.response_deadline_utc IS NOT NULL`
+        : `o.response_deadline_utc IS NOT NULL AND o.response_deadline_utc >= '${nowUtc}'`;
+      const actionableSql = `(o.notice_type NOT IN (${noRespSqlList}) AND ${dlCond})`;
+      return db.prepare(
+        `SELECT ${SUMMARY_COLUMNS}
+         FROM (
+           SELECT o.rowid AS _rid,
+                  CASE WHEN ${actionableSql} THEN 0 ELSE 1 END AS _act,
+                  CASE WHEN ${actionableSql} THEN o.response_deadline_utc END AS _dl,
+                  o.posted_at AS _pa,
+                  o.notice_id AS _nid
+           FROM ${innerFrom}${where}
+           ORDER BY _act ASC, _dl ASC, _pa DESC, _nid ASC
+           ${limitClause}
+         ) top
+         JOIN opportunities o ON o.rowid = top._rid
+         ORDER BY top._act ASC, top._dl ASC, top._pa DESC, top._nid ASC`
+      ).bind(...q.params, ...tailParams);
+    }
+    throw new ToolError("sort must be deadline, newest, or relevance.");
+  };
+
   const noRespSelect = noResponseSelect(args);
   if (!includeArchived || !historyDb) {
-    const order = orderFor("opportunities_fts");
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
     const {asOf, results: [count, page, officeRows]} = await readSnapshot(db, now, [
       db.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(q, args, false)}${where}`).bind(...q.params),
-      db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM ${q.from}${where} ORDER BY ${order} LIMIT ? OFFSET ?`).bind(...q.params, limit, offset),
+      buildActiveRowsStmt(where, limit, offset, false),
       office?.statement,
     ]);
     const total = count?.[0]?.n ?? 0;
@@ -754,10 +821,8 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     );
   }
   const hq = buildQuery(args, now, {archivedTable: true, includeArchivedMode: true});
-  const activeOrder = orderFor("opportunities_fts", false);
   const histOrder = orderFor("archived_opportunities_fts", true);
   const wantRelevanceScore = sort === "relevance";
-  const activeScore = q.fts && wantRelevanceScore ? `, ${relevanceScoreSql("opportunities_fts", false)} AS _score` : "";
   const histScore = hq.fts && wantRelevanceScore ? `, ${relevanceScoreSql("archived_opportunities_fts", true)} AS _score` : "";
   const activeWhere = whereSql(q);
   const histWhere = whereSql(hq);
@@ -834,7 +899,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
       db.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(q, args, false)}${activeWhere}`).bind(...q.params),
-      db.prepare(`SELECT ${SUMMARY_COLUMNS}${activeScore} FROM ${q.from}${activeWhere} ORDER BY ${activeOrder} LIMIT ?`).bind(...q.params, fetchWindow),
+      buildActiveRowsStmt(activeWhere, fetchWindow, undefined, wantRelevanceScore),
       activeOffice?.statement,
     ]),
     ...histDbs.map(async hdb => {
