@@ -1831,7 +1831,23 @@ export async function handleExplorerApi(
       });
     };
 
-    const bundle = await fetchAttachmentBundle(attachmentsR2, noticeId, {useMemCache: useEdgeMemCache});
+    let bundle: RawAttachmentBundle | null;
+    try {
+      bundle = await fetchAttachmentBundle(attachmentsR2, noticeId, {useMemCache: useEdgeMemCache, throwOnError: true});
+    } catch {
+      recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 503, Date.now() - started);
+      return new Response(
+        JSON.stringify({error: "Extracted attachments are temporarily unavailable. Try again in a moment."}),
+        {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            ...explorerCorsHeaders(request),
+          },
+        },
+      );
+    }
     if (!bundle) {
       return respondCached(
         {

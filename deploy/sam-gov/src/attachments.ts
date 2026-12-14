@@ -208,7 +208,7 @@ export function filterByPageRange(text: string, pageStart?: number, pageEnd?: nu
 export async function fetchAttachmentBundle(
   bucket: AttachmentsBucket | undefined,
   noticeId: string,
-  opts?: {useMemCache?: boolean},
+  opts?: {useMemCache?: boolean; throwOnError?: boolean},
 ): Promise<RawAttachmentBundle | null> {
   if (!bucket) return null;
   const normalizedId = noticeId.toLowerCase();
@@ -240,7 +240,8 @@ export async function fetchAttachmentBundle(
         setCachedBundle(normalizedId, parsed, jsonText.length * 2);
       }
       return parsed;
-    } catch {
+    } catch (err) {
+      if (opts?.throwOnError) throw err;
       return null;
     }
   })();
@@ -328,7 +329,7 @@ export function extractAttachmentFileSlice(
     status: file.status ?? "unknown",
     pdf_pages: typeof file.pdf_pages === "number" ? file.pdf_pages : 0,
     scanned_pages: typeof file.scanned_pages === "number" ? file.scanned_pages : 0,
-    chars: typeof file.chars === "number" ? file.chars : (file.text?.length ?? 0),
+    chars: totalChars,
     total_chars: totalChars,
     offset,
     returned_chars: slice.length,

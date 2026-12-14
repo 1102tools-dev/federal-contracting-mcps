@@ -894,7 +894,7 @@ function oneNoticeCte(table: string, statusTable: string, hit: string) {
 }
 
 function formatRelatedItem(raw: Row, isArchived: boolean) {
-  const {is_latest, award_number, awardee, award_amount, posted_at: _pa, archived_on, ...r} = raw;
+  const {is_latest, award_number, awardee, award_amount, posted_at: _pa, archived_on, _tot: _unusedTot, ...r} = raw;
   return {
     ...r,
     ...(r.notice_type === "Award Notice" ? {award_number, awardee, award_amount} : {}),
@@ -967,9 +967,15 @@ function buildAttachmentNotes(
 ): string[] {
   const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
   if (hasExtractedFiles) return [...freshnessNotes];
-  if (att.hasBucket && !att.attachments && (requestedSpecificAttachment || isRecentActive)) {
+  if (att.hasBucket && !att.attachments) {
+    if (isRecentActive) {
+      return [
+        "No extracted attachments are available for this notice (it may have no attachments, be newly posted, or host files on an external portal such as PIEE/NECO/DIBBS or behind Login.gov/CUI restrictions); open the sam.gov link for official documents.",
+        ...freshnessNotes,
+      ];
+    }
     return [
-      "No extracted attachments are available for this notice (files hosted on external portals such as PIEE/NECO/DIBBS or behind Login.gov/CUI restrictions are not mirrored); open the sam.gov link for official documents.",
+      "Extracted attachments are kept for active notices in a rolling 90-day window; open the sam.gov link for original files.",
       ...freshnessNotes,
     ];
   }
@@ -1415,7 +1421,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
         return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[], [{n: 0}]] as (Row[] | undefined)[]};
       }
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
-      if (unfilteredArchSum && rollupGroupKey && !hOff) {
+      if (unfilteredArchSum && rollupGroupKey && groupBy !== "naics" && !hOff) {
         const snap = await readSnapshot(hdb, now, [
           hdb.prepare("SELECT value FROM history_status WHERE key = 'explorer_overview_rollup' LIMIT 1").bind(),
         ], HISTORY_LOAD_SQL);
@@ -1546,7 +1552,10 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
   const windowText = mirroredHistory
     ? (mirroredHistory.retention_window ?? "6 years rolling")
     : (hasOlder ? "6 years rolling" : (hs.retention_window ?? "3 years rolling"));
-  const histObj = mirroredHistory ?? {
+  const cleanMirrored = mirroredHistory
+    ? (({shard_bounds: _sb, ...rest}) => rest)(mirroredHistory)
+    : null;
+  const histObj = cleanMirrored ?? {
     retention_window: windowText,
     retention_cutoff_posted_date: cutoffDate,
     archived_notices: totalArchived,
