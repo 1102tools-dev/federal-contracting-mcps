@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import re
 import shutil
 import json
 import sys
 import tempfile
+import time
+import zlib
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -50,10 +53,66 @@ from .constants import (
 mcp = MCPServer("acquisition-gov", version=__version__)
 _client: httpx.AsyncClient | None = None
 _prefer_system_curl = False
+_prefer_system_curl_until = 0.0
+_CURL_FALLBACK_COOLDOWN_SECONDS = 300.0
 # Share the memory budget: never run a PDF and HTML parser child together.
 _pdf_slots = asyncio.Semaphore(1)
 _html_slots = _pdf_slots
 MAX_HTML_PARSE_SECONDS = 40
+CACHE_TTL_SECONDS = 300.0
+
+
+class _TTLCache:
+    """Bounded in-memory LRU cache with monotonic TTL."""
+
+    def __init__(self, *, max_entries: int, max_bytes: int | None = None, ttl: float = CACHE_TTL_SECONDS):
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._ttl = ttl
+        self._entries: OrderedDict[str, tuple[float, int, Any]] = OrderedDict()
+        self._total_bytes = 0
+
+    def get(self, key: str) -> Any | None:
+        item = self._entries.get(key)
+        if item is None:
+            return None
+        expires_at, size, value = item
+        if time.monotonic() >= expires_at:
+            self._entries.pop(key, None)
+            self._total_bytes -= size
+            return None
+        self._entries.move_to_end(key)
+        return value
+
+    def set(self, key: str, value: Any, *, size: int = 0) -> None:
+        if self._max_bytes is not None and size > self._max_bytes:
+            return
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self._total_bytes -= old[1]
+        self._entries[key] = (time.monotonic() + self._ttl, size, value)
+        self._total_bytes += size
+        while len(self._entries) > self._max_entries or (
+            self._max_bytes is not None and self._total_bytes > self._max_bytes
+        ):
+            _, (_, evicted_size, _) = self._entries.popitem(last=False)
+            self._total_bytes -= evicted_size
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._total_bytes = 0
+
+
+_index_cache = _TTLCache(max_entries=1)
+_html_cache = _TTLCache(max_entries=16, max_bytes=20 * 1024 * 1024)
+_pdf_cache = _TTLCache(max_entries=8, max_bytes=50 * 1024 * 1024)
+
+
+def clear_caches() -> None:
+    """Clear all in-memory TTL caches (index, HTML documents, and PDF bytes)."""
+    _index_cache.clear()
+    _html_cache.clear()
+    _pdf_cache.clear()
 
 async def _bounded_pacing_sleep(seconds: float) -> None:
     # Preserve the provider's full persisted cooldown, but do not occupy a tool
@@ -114,9 +173,68 @@ def _get_client() -> httpx.AsyncClient:
         _client = httpx.AsyncClient(
             timeout=DEFAULT_TIMEOUT,
             follow_redirects=False,
-            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/pdf", "Accept-Encoding": "identity"},
+            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/pdf", "Accept-Encoding": "gzip, identity"},
         )
     return _client
+
+
+def _bounded_gunzip(data: bytes, *, max_bytes: int) -> bytes:
+    """Decompress gzip bytes with a strict output cap to prevent zip bombs."""
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = decompressor.decompress(data, max_bytes + 1)
+        if len(out) > max_bytes or decompressor.unconsumed_tail:
+            raise GovernmentApiError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
+        tail = decompressor.flush(max_bytes - len(out) + 1)
+    except zlib.error as exc:
+        raise GovernmentApiError("Acquisition.gov returned an invalid gzip response.") from exc
+    total = len(out) + len(tail)
+    if total > max_bytes:
+        raise GovernmentApiError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
+    if not decompressor.eof:
+        raise GovernmentApiError("Acquisition.gov returned an invalid gzip response.")
+    return out + tail
+
+
+def _validate_response_headers(
+    response: httpx.Response,
+    *,
+    current: str,
+    redirect_count: int,
+    allowed_types: tuple[str, ...],
+    max_bytes: int,
+) -> tuple[str | None, str]:
+    """Validate status, redirects, content-type, encoding, and content-length before reading body."""
+    if response.status_code in _REDIRECTS:
+        location = response.headers.get("location")
+        if not location:
+            raise GovernmentApiError("Acquisition.gov returned a redirect without Location.")
+        if redirect_count >= MAX_REDIRECTS:
+            raise GovernmentApiError("Acquisition.gov exceeded the redirect limit.")
+        return _validated_url(urljoin(current, location)), ""
+    if not 200 <= response.status_code < 300:
+        # Never echo the response body.
+        if response.status_code >= 500:
+            raise _unavailable(f"error {response.status_code}")
+        raise GovernmentApiError(
+            f"Acquisition.gov returned HTTP {response.status_code} for this page."
+        )
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in ("", "identity", "gzip"):
+        raise GovernmentApiError(
+            "Unexpected compressed Acquisition.gov response; only identity or gzip encoding is supported."
+        )
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type not in allowed_types:
+        raise GovernmentApiError(
+            f"Unexpected Content-Type {content_type!r} from Acquisition.gov."
+        )
+    length = response.headers.get("content-length")
+    if encoding != "gzip" and length and length.isdigit() and int(length) > max_bytes:
+        raise GovernmentApiError(
+            f"Acquisition.gov content exceeds the {max_bytes}-byte limit."
+        )
+    return None, content_type
 
 
 async def _fetch_bytes(
@@ -125,83 +243,140 @@ async def _fetch_bytes(
     allowed_types: tuple[str, ...],
     max_bytes: int,
 ) -> tuple[bytes, str, str]:
-    global _prefer_system_curl
+    global _prefer_system_curl, _prefer_system_curl_until
     current = _validated_url(url)
     for redirect_count in range(MAX_REDIRECTS + 1):
         try:
             async with _pacer.request_slot() as pacing:
-                if _prefer_system_curl and shutil.which("curl"):
+                use_curl = _prefer_system_curl
+                if use_curl and _prefer_system_curl_until and time.monotonic() >= _prefer_system_curl_until:
+                    _prefer_system_curl = False
+                    _prefer_system_curl_until = 0.0
+                    use_curl = False
+                if use_curl and shutil.which("curl"):
                     response, response_body = await _curl_once(current, max_bytes=max_bytes)
-                else:
-                    try:
-                        async with _get_client().stream("GET", current) as streamed:
-                            response_body = await _bounded_httpx_body(
-                                streamed, max_bytes=max_bytes
-                            )
-                            response = streamed
-                    except httpx.RequestError:
-                        if not shutil.which("curl"):
-                            raise
-                        # Acquisition.gov's CDN has intermittently stalled Python/OpenSSL
-                        # clients while serving the same allowlisted URL to system curl.
-                        # Cache the fallback choice for the process after the first failure.
-                        _prefer_system_curl = True
-                        response, response_body = await _curl_once(
-                            current, max_bytes=max_bytes
+                    pacing.observe_response(response)
+                    pacing.raise_if_rate_limited(
+                        response, service=_SERVICE, error_type=GovernmentApiError
+                    )
+                    redirect_target, content_type = _validate_response_headers(
+                        response,
+                        current=current,
+                        redirect_count=redirect_count,
+                        allowed_types=allowed_types,
+                        max_bytes=max_bytes,
+                    )
+                    if redirect_target is not None:
+                        current = redirect_target
+                        continue
+                    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                    if encoding == "gzip":
+                        response_body = _bounded_gunzip(response_body, max_bytes=max_bytes)
+                    return response_body, content_type, current
+                try:
+                    async with _get_client().stream("GET", current) as streamed:
+                        pacing.observe_response(streamed)
+                        pacing.raise_if_rate_limited(
+                            streamed, service=_SERVICE, error_type=GovernmentApiError
                         )
-                pacing.observe_response(response)
-                pacing.raise_if_rate_limited(
-                    response, service=_SERVICE, error_type=GovernmentApiError
-                )
-                if response.status_code in _REDIRECTS:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise RuntimeError("Acquisition.gov returned a redirect without Location.")
-                    if redirect_count >= MAX_REDIRECTS:
-                        raise RuntimeError("Acquisition.gov exceeded the redirect limit.")
-                    current = _validated_url(urljoin(current, location))
-                    continue
-                if not 200 <= response.status_code < 300:
-                    # Never echo the response body.
-                    if response.status_code >= 500:
-                        raise _unavailable(f"error {response.status_code}")
-                    raise GovernmentApiError(
-                        f"Acquisition.gov returned HTTP {response.status_code} for this page."
+                        redirect_target, content_type = _validate_response_headers(
+                            streamed,
+                            current=current,
+                            redirect_count=redirect_count,
+                            allowed_types=allowed_types,
+                            max_bytes=max_bytes,
+                        )
+                        if redirect_target is not None:
+                            current = redirect_target
+                            continue
+                        response_body = await _bounded_httpx_body(
+                            streamed, max_bytes=max_bytes
+                        )
+                        return response_body, content_type, current
+                except httpx.RequestError:
+                    if not shutil.which("curl"):
+                        raise
+                    # Acquisition.gov's CDN has intermittently stalled Python/OpenSSL
+                    # clients while serving the same allowlisted URL to system curl.
+                    # Use a temporary 5-minute cooldown before retrying pooled httpx.
+                    _prefer_system_curl = True
+                    _prefer_system_curl_until = time.monotonic() + _CURL_FALLBACK_COOLDOWN_SECONDS
+                    response, response_body = await _curl_once(
+                        current, max_bytes=max_bytes
                     )
-                if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
-                    raise RuntimeError("Unexpected compressed Acquisition.gov response; identity encoding is required.")
-                content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                if content_type not in allowed_types:
-                    raise RuntimeError(
-                        f"Unexpected Content-Type {content_type!r} from Acquisition.gov."
+                    pacing.observe_response(response)
+                    pacing.raise_if_rate_limited(
+                        response, service=_SERVICE, error_type=GovernmentApiError
                     )
-                length = response.headers.get("content-length")
-                if length and length.isdigit() and int(length) > max_bytes:
-                    raise RuntimeError(
-                        f"Acquisition.gov content exceeds the {max_bytes}-byte limit."
+                    redirect_target, content_type = _validate_response_headers(
+                        response,
+                        current=current,
+                        redirect_count=redirect_count,
+                        allowed_types=allowed_types,
+                        max_bytes=max_bytes,
                     )
-                return response_body, content_type, current
+                    if redirect_target is not None:
+                        current = redirect_target
+                        continue
+                    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                    if encoding == "gzip":
+                        response_body = _bounded_gunzip(response_body, max_bytes=max_bytes)
+                    return response_body, content_type, current
         except httpx.TimeoutException as exc:
             raise _unavailable("timed out") from exc
         except httpx.RequestError as exc:
             raise _unavailable("could not connect") from exc
-    raise RuntimeError("Acquisition.gov exceeded the redirect limit.")
+    raise GovernmentApiError("Acquisition.gov exceeded the redirect limit.")
 
 
 async def _bounded_httpx_body(
     response: httpx.Response, *, max_bytes: int
 ) -> bytes:
-    if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
-        raise RuntimeError("Unexpected compressed Acquisition.gov response; identity encoding is required.")
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in ("", "identity", "gzip"):
+        raise GovernmentApiError(
+            "Unexpected compressed Acquisition.gov response; only identity or gzip encoding is supported."
+        )
     length = response.headers.get("content-length")
-    if length and length.isdigit() and int(length) > max_bytes:
-        raise RuntimeError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
+    if encoding != "gzip" and length and length.isdigit() and int(length) > max_bytes:
+        raise GovernmentApiError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
     chunks: list[bytes] = []
     size = 0
+    if encoding == "gzip":
+        if response.is_stream_consumed:
+            data = response.content
+            if len(data) > max_bytes:
+                raise GovernmentApiError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
+            return data
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        async for chunk in response.aiter_raw():
+            if not chunk:
+                continue
+            try:
+                out = decompressor.decompress(chunk, max_bytes - size + 1)
+            except zlib.error as exc:
+                raise GovernmentApiError("Acquisition.gov returned an invalid gzip response.") from exc
+            size += len(out)
+            if size > max_bytes or decompressor.unconsumed_tail:
+                raise GovernmentApiError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
+            if out:
+                chunks.append(out)
+        try:
+            tail = decompressor.flush(max_bytes - size + 1)
+        except zlib.error as exc:
+            raise GovernmentApiError("Acquisition.gov returned an invalid gzip response.") from exc
+        size += len(tail)
+        if size > max_bytes:
+            raise GovernmentApiError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
+        if not decompressor.eof:
+            raise GovernmentApiError("Acquisition.gov returned an invalid gzip response.")
+        if tail:
+            chunks.append(tail)
+        return b"".join(chunks)
     async for chunk in response.aiter_bytes():
         size += len(chunk)
         if size > max_bytes:
-            raise RuntimeError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
+            raise GovernmentApiError(f"Acquisition.gov content exceeds the {max_bytes}-byte limit.")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -222,7 +397,7 @@ async def _curl_once(url: str, *, max_bytes: int) -> tuple[httpx.Response, bytes
             executable, "--disable", "--silent", "--show-error", "--proto", "=https",
             "--max-time", str(int(DEFAULT_TIMEOUT)), "--max-filesize", str(max_bytes),
             "--max-redirs", "0", "--header", f"User-Agent: {USER_AGENT}",
-            "--header", "Accept: text/html,application/pdf", "--header", "Accept-Encoding: identity",
+            "--header", "Accept: text/html,application/pdf", "--header", "Accept-Encoding: gzip, identity",
             "--dump-header", str(headers_path), "--output", "-",
             "--write-out", "%{stderr}\nSTATUS:%{http_code}\nTYPE:%{content_type}\nREDIRECT:%{redirect_url}\n", url,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -278,7 +453,7 @@ async def _curl_once(url: str, *, max_bytes: int) -> tuple[httpx.Response, bytes
 async def _read_html_safely(body: bytes, operation: str, **arguments):
     """Isolate CPU-heavy HTML parsing so health, deadlines and cancellation work."""
     if len(body) > MAX_HTML_BYTES:
-        raise RuntimeError("HTML source exceeds the size limit.")
+        raise GovernmentApiError("HTML source exceeds the size limit.")
     async with _html_slots:
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "acquisition_gov_mcp._html_worker", operation,
@@ -289,23 +464,22 @@ async def _read_html_safely(body: bytes, operation: str, **arguments):
             try:
                 output, _ = await asyncio.wait_for(process.communicate(body), MAX_HTML_PARSE_SECONDS)
             except asyncio.TimeoutError as exc:
-                raise RuntimeError("HTML parsing exceeded its 40-second time budget.") from exc
+                raise GovernmentApiError("HTML parsing exceeded its 40-second time budget.") from exc
             if process.returncode or len(output) > MAX_HTML_WORKER_BYTES:
-                raise RuntimeError("HTML parsing failed or exceeded its resource budget.")
+                raise GovernmentApiError("HTML parsing failed or exceeded its resource budget.")
             try:
                 result = json.loads(output)
                 if not isinstance(result, dict):
                     raise ValueError("invalid parser envelope")
             except (ValueError, TypeError) as exc:
-                raise RuntimeError("HTML parser returned an invalid result.") from exc
+                raise GovernmentApiError("HTML parser returned an invalid result.") from exc
             if "error" in result:
-                # Input errors stay visible: MCP SDK 2.3 hides anything that is not a ToolError.
-                if result.get("kind") == "UserInputError":
+                # Input and upstream errors stay visible: MCP SDK 2.3 hides non-ToolError exceptions.
+                if result.get("kind") in ("UserInputError", "ValueError"):
                     raise UserInputError(result["error"])
-                error = ValueError if result.get("kind") == "ValueError" else RuntimeError
-                raise error(result["error"])
+                raise GovernmentApiError(result["error"])
             if "result" not in result:
-                raise RuntimeError("HTML parser returned an invalid result.")
+                raise GovernmentApiError("HTML parser returned an invalid result.")
             return result["result"]
         finally:
             if process.returncode is None:
@@ -313,20 +487,40 @@ async def _read_html_safely(body: bytes, operation: str, **arguments):
             await process.wait()
 
 
+async def _fetch_cached(
+    cache: _TTLCache,
+    url: str,
+    *,
+    allowed_types: tuple[str, ...],
+    max_bytes: int,
+) -> tuple[bytes, str, str]:
+    cached = cache.get(url)
+    if cached is not None:
+        return cached
+    fetched = await _fetch_bytes(url, allowed_types=allowed_types, max_bytes=max_bytes)
+    cache.set(url, fetched, size=len(fetched[0]))
+    return fetched
+
+
 async def _index() -> tuple[list[dict[str, Any]], str, str, str]:
+    cached = _index_cache.get(RFO_INDEX_URL)
+    if cached is not None:
+        return cached
     body, _, final_url = await _fetch_bytes(
         RFO_INDEX_URL, allowed_types=("text/html",), max_bytes=MAX_HTML_BYTES
     )
     parts = await _read_html_safely(body, "index", source_url=final_url)
     if not parts:
-        raise RuntimeError("The Acquisition.gov index structure was not recognized; no results can be confirmed.")
-    return parts, final_url, _sha(body), _now()
+        raise GovernmentApiError("The Acquisition.gov index structure was not recognized; no results can be confirmed.")
+    entry = (parts, final_url, _sha(body), _now())
+    _index_cache.set(RFO_INDEX_URL, entry)
+    return entry
 
 
 async def _read_pdf_safely(body: bytes, *, page_start: int, page_end: int | None):
     """Keep PDF CPU/memory faults and cancellation outside the main event loop."""
     if len(body) > MAX_PDF_BYTES:
-        raise ValueError("PDF input exceeds the download limit.")
+        raise UserInputError("PDF input exceeds the download limit.")
     async with _pdf_slots:
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "acquisition_gov_mcp._pdf_worker",
@@ -384,8 +578,16 @@ def _matching_agency_names(parts, query):
     # Partial agency names still work, and explicit acronym aliases expand below.
     direct = {name for name in names if f" {needle} " in f" {normalize(name)} "}
     def acronym(name):
-        match = re.search(r"(?:\(([A-Z][A-Z0-9]{1,9})\)|(?:^|\s)([A-Z][A-Z0-9]{1,9}))$", name)
-        return (match.group(1) or match.group(2)) if match else None
+        match = re.search(
+            r"(?:\(([A-Za-z][A-Za-z0-9]{1,9})\)|(?:^|\s)((?:Do[A-Z]|[A-Z][A-Z0-9]{1,9})))$",
+            name,
+        )
+        if not match:
+            return None
+        token = match.group(1) or match.group(2)
+        if sum(ch.isupper() for ch in token) >= 2:
+            return token.upper()
+        return None
     aliases = {acronym(name) for name in direct} - {None}
     return direct | {name for name in names if acronym(name) in aliases}
 
@@ -461,7 +663,8 @@ async def get_rfo_part(
         adjusted.append(f"Section {number} is in FAR part {home}, so part {home} was read instead of part {wanted}.")
         wanted = home
     try:
-        body, _, final_url = await _fetch_bytes(
+        body, _, final_url = await _fetch_cached(
+            _html_cache,
             f"{RFO_INDEX_URL}/far-overhaul-part-{wanted}",
             allowed_types=("text/html",),
             max_bytes=MAX_HTML_BYTES,
@@ -565,7 +768,8 @@ async def get_rfo_agency_deviation(
     target = discovered[0] | {
         "far_parts": sorted({part for item in discovered for part in item["far_parts"]})
     }
-    body, _, final_url = await _fetch_bytes(
+    body, _, final_url = await _fetch_cached(
+        _pdf_cache,
         target["source_url"], allowed_types=("application/pdf",), max_bytes=MAX_PDF_BYTES
     )
     text, status, warnings, fields, total_pages, selected_end = await _read_pdf_safely(
@@ -616,7 +820,8 @@ async def get_rfo_guidance(
         raise UserInputError("resource must be faq, policy_and_guidance, or deviation_guidance.")
     url = GUIDANCE_URLS[resource]
     if resource == "deviation_guidance":
-        body, _, final_url = await _fetch_bytes(
+        body, _, final_url = await _fetch_cached(
+            _pdf_cache,
             url, allowed_types=("application/pdf",), max_bytes=MAX_PDF_BYTES
         )
         text, status, warnings, fields, total_pages, _ = await _read_pdf_safely(
@@ -645,10 +850,11 @@ async def get_rfo_guidance(
             "heading": heading,
             **page,
         }
-    body, _, final_url = await _fetch_bytes(
+    body, _, final_url = await _fetch_cached(
+        _html_cache,
         url, allowed_types=("text/html",), max_bytes=MAX_HTML_BYTES
     )
-    page = await _read_html_safely(body, "document", heading=heading, cursor=cursor)
+    page = await _read_html_safely(body, "document", resource=resource, heading=heading, cursor=cursor)
     return {
         "source_id": _source_id("guidance", final_url),
         "source_kind": "nonregulatory_guidance",

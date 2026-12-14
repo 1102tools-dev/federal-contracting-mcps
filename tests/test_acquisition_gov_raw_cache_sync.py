@@ -81,7 +81,7 @@ def test_exactly_eighty_percent_allowed_and_shared_removed_hashes(monkeypatch,tm
 
 def test_failed_fetch_preserves_good_body_and_defers_pruning(monkeypatch,tmp_path):
     old=[BASE+str(i)+'.pdf' for i in range(5)]
-    cache,fetch=setup(monkeypatch,tmp_path,old,old[:4],errors={old[0]:'Acquisition.gov returned HTTP 404: absent'})
+    cache,fetch=setup(monkeypatch,tmp_path,old,old[:4],errors={old[0]:'Acquisition.gov returned HTTP 503: busy'})
     status=run(cache,fetch)
     assert status['errors']==1 and status['removed']==0
     assert cache.load(old[0],loader.PDF)['body']==b'%PDF-small'
@@ -90,6 +90,48 @@ def test_failed_fetch_preserves_good_body_and_defers_pruning(monkeypatch,tmp_pat
     fetch._fetch = lambda url,kind: good(url,kind,old[:4])
     status=run(loader.Recorder(tmp_path),fetch)
     assert status['errors']==0 and status['removed']==1
+
+
+def test_previously_cached_404_recorded_as_degraded_without_wedging_index_commit(monkeypatch, tmp_path):
+    old = [BASE + str(i) + '.pdf' for i in range(5)]
+    cache, fetch = setup(monkeypatch, tmp_path, old, old[:4], errors={old[0]: 'Acquisition.gov returned HTTP 404: absent'})
+    status = run(cache, fetch)
+    assert status['errors'] == 0
+    assert status['degraded_unavailable'] == 1
+    assert [d['url'] for d in status['degraded_details']] == [old[0]]
+    assert status['removed'] == 1
+    assert cache.load(old[0], loader.PDF)['body'] == b'%PDF-small'
+    assert cache.load(old[4], loader.PDF) is None
+
+
+def test_sync_304_uses_peek_without_reading_body_and_prunes_orphans(monkeypatch, tmp_path):
+    urls = [BASE + str(i) + '.pdf' for i in range(3)]
+    cache, fetch = setup(monkeypatch, tmp_path, urls, urls)
+    orphan = tmp_path / 'bodies' / ('0' * 64)
+    orphan.write_bytes(b'orphan bytes')
+    load_calls = []
+    real_load = cache.load
+
+    def tracked_load(url, kind):
+        load_calls.append((url, kind))
+        return real_load(url, kind)
+
+    cache.load = tracked_load
+
+    async def not_modified(url, kind):
+        fetch.requests += 1
+        if kind == loader.HTML:
+            return dict(cache.peek(url, kind), _not_modified=True, fetched_at='2026-10-12T00:00:00Z')
+        fetch.checks += 1
+        return dict(cache.peek(url, kind), _not_modified=True, fetched_at='2026-10-12T00:00:00Z')
+
+    fetch._fetch = not_modified
+    status = run(cache, fetch)
+    assert status['errors'] == 0 and status['conditional_checks'] == 3
+    assert status['orphans_pruned'] == 1
+    assert not orphan.exists()
+    # Only the index HTML is loaded; none of the 304 PDFs read body bytes from disk.
+    assert [u for u, k in load_calls if k == loader.PDF] == []
 
 
 async def good(url,kind,urls):

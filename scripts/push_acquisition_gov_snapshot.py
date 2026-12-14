@@ -126,16 +126,21 @@ def publish(local, remote, log=print):
     # INSERT, never replacement: concurrent allocation must fail closed.
     remote.execute([f"INSERT INTO snapshots (id,started_at) VALUES ({staging},{loader.quote(dt.datetime.now(dt.timezone.utc).isoformat())});"])
     ids = sorted({r["doc"] for r in sources if r["doc"]})
+    existing_all = set()
+    for start in range(0, len(ids), 90):
+        batch90 = ids[start:start + 90]
+        existing_all |= {r["id"] for r in document_rows(remote, "docs", batch90)}
     for start in range(0, len(ids), 10):
         batch = ids[start:start + 10]
-        existing = {r["id"] for r in document_rows(remote, "docs", batch)}
-        new = [doc for doc in batch if doc not in existing]
-        existing_rows = all_document_rows(remote, sorted(existing)) if existing else {}
-        for table, columns in TABLES.items():
-            # Existing content IDs must match every parsed row. Never replace
-            # documents reachable by the current serving generation.
-            if existing and fingerprint(document_rows(local, table, sorted(existing)), columns) != fingerprint(existing_rows[table], columns):
-                raise loader.Abort(f"Existing parsed document differs in {table}; not publishing.")
+        existing = [doc for doc in batch if doc in existing_all]
+        new = [doc for doc in batch if doc not in existing_all]
+        if existing:
+            existing_rows = all_document_rows(remote, existing)
+            for table, columns in TABLES.items():
+                # Existing content IDs must match every parsed row. Never replace
+                # documents reachable by the current serving generation.
+                if fingerprint(document_rows(local, table, existing), columns) != fingerprint(existing_rows[table], columns):
+                    raise loader.Abort(f"Existing parsed document differs in {table}; not publishing.")
         if new:
             # Clear only uncommitted documents (docs is the completion marker).
             # This also repairs rows left by an interrupted previous upload.
@@ -153,10 +158,11 @@ def publish(local, remote, log=print):
                 statements += [statement.replace("INSERT OR REPLACE INTO", "INSERT OR IGNORE INTO", 1)
                                for statement in loader.inserts(table, list(columns), [[r[c] for c in columns] for r in rows])]
             remote.execute(statements)
-        uploaded_rows = all_document_rows(remote, batch)
-        for table, columns in TABLES.items():
-            if fingerprint(document_rows(local, table, batch), columns) != fingerprint(uploaded_rows[table], columns):
-                raise loader.Abort(f"Upload verification failed for {table}; current snapshot is unchanged.")
+            # Only verify newly uploaded docs; existing docs were already verified above.
+            uploaded_rows = all_document_rows(remote, new)
+            for table, columns in TABLES.items():
+                if fingerprint(document_rows(local, table, new), columns) != fingerprint(uploaded_rows[table], columns):
+                    raise loader.Abort(f"Upload verification failed for {table}; current snapshot is unchanged.")
         log(f"verified {min(start + 10, len(ids))}/{len(ids)} parsed documents")
     remapped = [{**row, "snapshot": staging} for row in sources]
     remote.execute(loader.inserts("sources", list(SOURCE_COLUMNS), [[r[c] for c in SOURCE_COLUMNS] for r in remapped]))

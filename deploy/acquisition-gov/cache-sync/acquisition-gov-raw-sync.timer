@@ -1,8 +1,8 @@
 [Unit]
-Description=Nightly Acquisition.gov raw-file cache synchronization
+Description=Weekly Acquisition.gov raw-file cache synchronization
 
 [Timer]
-OnCalendar=*-*-* 03:30:00 America/Chicago
+OnCalendar=Sun *-*-* 09:30:00 UTC
 Persistent=true
 AccuracySec=1s
 Unit=acquisition-gov-raw-sync.service

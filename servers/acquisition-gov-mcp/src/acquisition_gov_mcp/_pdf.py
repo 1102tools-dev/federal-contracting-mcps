@@ -37,7 +37,7 @@ def _normalize_date(raw: str | None) -> str | None:
 # usually about another document ("OMB memorandum M-25-26 issued on May 2,
 # 2025"), not this one.
 _LINE_START_LABELS = {"date", "issued"}
-_DATE_TEXT = (r"([A-Z][a-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Z][a-z]+\s+\d{4}"
+_DATE_TEXT = (r"([A-Z][a-z]+\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[A-Z][a-z]+\.?\s+\d{4}"
               r"|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})")
 # A letterhead date, optionally followed by an explicit signing timestamp.
 # GSA supplements use "2/20/2026 | 11:48:46 GMT" before the older attached memo.
@@ -55,8 +55,11 @@ def _standalone_date_matches(text: str) -> list[re.Match]:
     selected = []
     previous = None
     for match in _STANDALONE_DATE.finditer(text):
+        normalized = _normalize_date(match.group(1))
+        if normalized is None:
+            continue
         if previous is not None and not text[previous.end():match.start()].strip():
-            if (_normalize_date(match.group(1)) or "") > (_normalize_date(selected[-1].group(1)) or ""):
+            if normalized > (_normalize_date(selected[-1].group(1)) or ""):
                 selected[-1] = match
         else:
             selected.append(match)
@@ -126,7 +129,7 @@ def _extract_document_fields(page_texts: list[tuple[int, str]]) -> dict[str, Any
     issuance = (_labeled_date(joined, "Issued") or _labeled_date(joined, "Date")
                 or next((date for _, text in page_texts if (date := _standalone_date(text))), None))
     effective = _labeled_date(joined, "Effective")
-    if _EFFECTIVE_RELATIVE.search(joined):
+    if _EFFECTIVE_RELATIVE.search(joined) and (issuance is not None or effective is None):
         effective = issuance
     return {
         "issuance_date": issuance,
@@ -237,8 +240,8 @@ def _read_pdf(
         raise UserInputError(f"A single call may retrieve at most {MAX_PDF_PAGES} pages.")
     pages: list[tuple[int, str]] = []
     empty = 0
+    outlined_pages = 0
     extracted = 0
-    outlined_missing = False
     for number in range(page_start, end + 1):
         try:
             page = reader.pages[number - 1]
@@ -246,8 +249,13 @@ def _read_pdf(
             if contents is not None and len(contents.get_data()) > MAX_PDF_PAGE_STREAM_BYTES:
                 raise RuntimeError("decoded page content exceeds the parser limit")
             text = page.extract_text() or ""
-            if _has_outlined_text(page, reader):
-                outlined_missing = True
+            try:
+                is_outlined = _has_outlined_text(page, reader, extracted_text=text)
+            except Exception as exc:
+                is_outlined = False
+                warnings.append(f"Page {number} outlined-text check failed: {type(exc).__name__}.")
+            if is_outlined:
+                outlined_pages += 1
                 # Extractable fragments can retain deleted wording while the
                 # replacement rule is drawn as outlines. Do not expose those
                 # fragments as a usable account of this page's requirements.
@@ -275,12 +283,14 @@ def _read_pdf(
             break
     if page_start > 1 or end < total:
         warnings.append(f"Only pages {page_start} through {end} of {total} were examined; dates and applicability may appear elsewhere.")
-    if empty == len(pages):
+    if empty + outlined_pages == len(pages):
         status = "unextractable"
-        warnings.append("Selected pages contain no extractable text and may be scanned images.")
-    elif empty or outlined_missing or any("parser limit" in warning for warning in warnings):
+        if empty == len(pages):
+            warnings.append("Selected pages contain no extractable text and may be scanned images.")
+    elif empty or outlined_pages or any("parser limit" in warning for warning in warnings):
         status = "partial"
-        warnings.append(f"{empty} selected page(s) contained no extractable text.")
+        if empty:
+            warnings.append(f"{empty} selected page(s) contained no extractable text.")
     else:
         status = "complete"
     numbered = "\n\n".join(f"[Page {page}]\n{text}" for page, text in pages)

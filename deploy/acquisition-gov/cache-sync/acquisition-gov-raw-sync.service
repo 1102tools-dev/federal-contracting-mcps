@@ -3,6 +3,7 @@ Description=Synchronize the isolated Acquisition.gov raw-file cache
 Wants=network-online.target
 After=network-online.target
 ConditionPathIsDirectory=/var/lib/acquisition-gov-raw
+# Optional: set OnFailure=acquisition-gov-raw-sync-alert@%n.service to notify on nonzero exit.
 
 [Service]
 Type=oneshot
@@ -10,6 +11,9 @@ User=origin
 Group=origin
 WorkingDirectory=/var/lib/acquisition-gov-raw/work
 ExecStart=/var/lib/acquisition-gov-raw/work/servers/acquisition-gov-mcp/.venv/bin/python /var/lib/acquisition-gov-raw/work/scripts/sync_acquisition_gov_raw_cache.py --raw-cache /var/lib/acquisition-gov-raw
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=acquisition-gov-raw-sync
 TimeoutStartSec=3h
 Nice=10
 IOSchedulingClass=best-effort

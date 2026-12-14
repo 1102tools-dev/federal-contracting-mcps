@@ -151,3 +151,20 @@ def test_remote_verification_batches_all_tables_and_quotes_ids():
     assert len(payloads) == 1
     assert payloads[0]["sql"].count("SELECT") == len(push.TABLES)
     assert "'doc''quoted'" in payloads[0]["sql"]
+
+
+def test_publish_skips_redundant_second_read_when_no_new_docs(tmp_path, monkeypatch):
+    local = seed(tmp_path / "local.sqlite")
+    remote = seed(tmp_path / "remote.sqlite", snapshot=3)
+    calls = []
+    real_all = push.all_document_rows
+
+    def counted_all(db, ids):
+        calls.append(list(ids))
+        return real_all(db, ids)
+
+    monkeypatch.setattr(push, "all_document_rows", counted_all)
+    stats = push.publish(local, remote, log=lambda _: None)
+    assert stats["snapshot"] == 4
+    # All 3 docs already exist in remote: only ONE all_document_rows call (no redundant 2nd download).
+    assert len(calls) == 1

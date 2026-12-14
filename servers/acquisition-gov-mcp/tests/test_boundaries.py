@@ -36,7 +36,7 @@ async def test_forbidden_initial_url_never_opens_transport(monkeypatch,url):
  (429,{'Retry-After':'19'},'limiting requests right now'),
  (302,{},'without Location'),
  (200,{'Content-Type':'text/html-extra'},'Content-Type'),
- (200,{'Content-Type':'text/html','Content-Encoding':'gzip'},'compressed'),
+ (200,{'Content-Type':'text/html','Content-Encoding':'br'},'compressed'),
 ])
 async def test_both_transports_enforce_same_response_policy(monkeypatch,use_curl,status,headers,expect):
     calls=[]

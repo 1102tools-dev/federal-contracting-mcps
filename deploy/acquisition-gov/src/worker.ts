@@ -1,5 +1,5 @@
 import {MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
-import {handleModern} from "./modern.ts";
+import {MODERN_VERSION, executeModern, validateModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
 import {SERVER_INFO, accepts, callTool, isObject, validId, type Env} from "./rpc.ts";
@@ -25,8 +25,8 @@ const ADMISSION = {processing: 16, waiting: 32, total: 48, deadline_seconds: 55}
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any; result?: unknown; error?: unknown};
 
-const json = (body: Py, status = 200) =>
-  new Response(dumps(body), {status, headers: {"Content-Type": "application/json"}});
+const json = (body: Py, status = 200, extraHeaders?: Record<string, string>) =>
+  new Response(dumps(body), {status, headers: {"Content-Type": "application/json", ...extraHeaders}});
 const rpcError = (id: unknown, code: number, message: string, data?: Py) =>
   ({jsonrpc: "2.0", id: (id ?? null) as Py, error: {code, message, data}});
 
@@ -112,40 +112,70 @@ export default {
     if (!(request.headers.get("Content-Type") ?? "").toLowerCase().startsWith("application/json")) {
       return new Response("Invalid Content-Type header", {status: 400});
     }
-    const answerD1 = async (): Promise<Response> => {
-      if (!await withinExactLimit(request, body, env, 120, waitUntil)) return rateLimited(request, "Acquisition.gov", 120, waitUntil, body);
-      // Like the SDK: any protocol-version header that is not a handshake version is the 2026-07-28 path.
-      const version = request.headers.get("MCP-Protocol-Version");
-      let response: Response;
-      if (version !== null && !HANDSHAKE_VERSIONS.includes(version)) {
-        response = await handleModern(request, body, env);
-      } else {
-        if (!accepts(request.headers.get("Accept")).json) {
-          return json(rpcError(null, -32600, "Not Acceptable: Client must accept application/json"), 406);
-        }
-        if (!(request.headers.get("Content-Type") ?? "").split(";")[0].split(",").some(part => part.trim() === "application/json")) {
-          return json(rpcError(null, -32600, "Unsupported Media Type: Content-Type must be application/json"), 415);
-        }
-        let message: unknown;
-        try {
-          message = parseJson(new TextDecoder("utf-8", {fatal: true}).decode(body));
-        } catch {
-          return json(rpcError(null, -32700, "Parse error: the body is not valid JSON."), 400);
-        }
-        // Invalid messages get the SDK's status and code, without its pydantic dump.
-        if (!isObject(message)) return json(rpcError(null, -32602, "Validation error: send one JSON-RPC message (an object) per request."), 400);
-        const kind = classify(message);
-        if (kind === "invalid") return json(rpcError(null, -32602, "Validation error: not a valid JSON-RPC request, notification, or response."), 400);
-        if (kind === "accepted") return new Response(null, {status: 202});
-        response = json(await handleMessage(message, env));
-      }
-      const tagged = new Response(response.body, response);
+    // Like the SDK: any protocol-version header that is not a handshake version is the 2026-07-28 path.
+    const version = request.headers.get("MCP-Protocol-Version");
+    const isModern = version !== null && !HANDSHAKE_VERSIONS.includes(version);
+    const tagBackend = (res: Response): Response => {
+      const tagged = new Response(res.body, res);
       tagged.headers.set("X-1102tools-Backend", "d1");
       return tagged;
     };
+
+    // Validate protocol headers, JSON body, and envelope BEFORE edge cache lookup
+    // so cache hits never bypass header/envelope checks or cross protocol eras.
+    let execute: () => Promise<Response>;
+    if (isModern) {
+      const checked = validateModern(request, body);
+      if (!checked.ok) return tagBackend(checked.response);
+      execute = () => executeModern(checked.request, env);
+    } else {
+      if (!accepts(request.headers.get("Accept")).json) {
+        return json(rpcError(null, -32600, "Not Acceptable: Client must accept application/json"), 406);
+      }
+      if (!(request.headers.get("Content-Type") ?? "").split(";")[0].split(",").some(part => part.trim().toLowerCase() === "application/json")) {
+        return json(rpcError(null, -32600, "Unsupported Media Type: Content-Type must be application/json"), 415);
+      }
+      let message: unknown;
+      try {
+        message = parseJson(new TextDecoder("utf-8", {fatal: true}).decode(body));
+      } catch {
+        return json(rpcError(null, -32700, "Parse error: the body is not valid JSON."), 400);
+      }
+      // Invalid messages get the SDK's status and code, without its pydantic dump.
+      if (!isObject(message)) return json(rpcError(null, -32602, "Validation error: send one JSON-RPC message (an object) per request."), 400);
+      const kind = classify(message);
+      if (kind === "invalid") return json(rpcError(null, -32602, "Validation error: not a valid JSON-RPC request, notification, or response."), 400);
+      if (kind === "accepted") return new Response(null, {status: 202});
+      execute = async () => {
+        const answer: unknown = await handleMessage(message, env);
+        const result: unknown = isObject(answer) ? answer.result : undefined;
+        const structured: unknown = isObject(result) ? result.structuredContent : undefined;
+        const noEdgeCache = isObject(structured) && structured.text_extraction_status === "error";
+        return json(answer as Py, 200, noEdgeCache ? {"X-1102tools-No-Edge-Cache": "1"} : undefined);
+      };
+    }
+
+    const answerD1 = async (): Promise<Response> => {
+      // Every tool is read-only; overlap the RATE_COUNTER DO check with D1 reads.
+      const [allowed, response] = await Promise.all([
+        withinExactLimit(request, body, env, 120, waitUntil),
+        execute(),
+      ]);
+      if (!allowed) {
+        await response.body?.cancel();
+        return rateLimited(request, "Acquisition.gov", 120, waitUntil, body);
+      }
+      return tagBackend(response);
+    };
     return withEdgeCache(
       body,
-      {service: "acquisition-gov", ttl: 3600, release: env.RELEASE_SHA || SERVER_INFO.version, waitUntil},
+      {
+        service: "acquisition-gov",
+        ttl: 600,
+        release: env.RELEASE_SHA || SERVER_INFO.version,
+        variant: isModern ? MODERN_VERSION : "handshake",
+        waitUntil,
+      },
       answerD1,
     );
   },

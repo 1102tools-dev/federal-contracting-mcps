@@ -119,7 +119,8 @@ test("one D1 round trip per call; two for a section, heading or agency filter", 
   assert.equal(await trips("get_rfo_part", {part: 12}), 1);
   assert.equal(await trips("get_rfo_part", {part: 12, section: "12.101 policy."}), 2);
   assert.equal(await trips("get_rfo_part", {part: 11}), 2, "a missing part reads the index's parts");
-  assert.equal(await trips("list_rfo_agency_deviations", {part: 10}), 2);
+  assert.equal(await trips("list_rfo_agency_deviations", {part: 10}), 1);
+  assert.equal(await trips("list_rfo_agency_deviations", {agency: "aeronautics"}), 2);
   assert.equal(await trips("get_rfo_agency_deviation", {source_id: gsa, page_start: 1, page_end: 25}), 1);
   assert.equal(await trips("get_rfo_guidance", {resource: "deviation_guidance"}), 1);
   assert.equal(await trips("get_rfo_guidance", {resource: "deviation_guidance", heading: "background"}), 2);
@@ -381,4 +382,162 @@ test("audit State filter excludes United States Treasury token", async () => {
   sqlite.prepare("UPDATE index_deviations SET agency = CASE WHEN agency LIKE '%Aeronautics%' THEN 'Department of State (DOS)' ELSE 'United States Department of Treasury' END WHERE doc = ?").run(doc);
   assert.equal((await data("list_rfo_agency_deviations", {agency: "State"}, stateDb)).count, 1);
   sqlite.close();
+});
+
+// ---------- Audit R12: edge cache isolation, headers, readPdf, D1 speed ----------
+
+function memoryCache() {
+  const store = new Map<string, Response>();
+  return {
+    store,
+    cache: {
+      async match(key: Request) {
+        return store.get(key.url)?.clone();
+      },
+      async put(key: Request, response: Response) {
+        store.set(key.url, response.clone());
+      },
+    },
+  };
+}
+
+test("edge cache isolates 2025 handshake and 2026-07-28 modern eras and validates headers first", async () => {
+  const {store, cache} = memoryCache();
+  const prevCaches = (globalThis as any).caches;
+  (globalThis as any).caches = {default: cache};
+  try {
+    const legacyReq = () => post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "list_rfo_parts", arguments: {part: 10}}});
+    const modernReq = (extraHeaders: Record<string, string> = {}) =>
+      modern("tools/call", {name: "list_rfo_parts", arguments: {part: 10}}, extraHeaders);
+
+    // 1. Legacy miss populates handshake variant with 600s TTL.
+    const r1 = await worker.fetch(legacyReq(), env());
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("X-1102tools-Cache"), "miss");
+    const b1 = await r1.json() as any;
+    assert.deepEqual(Object.keys(b1.result), ["content", "isError", "structuredContent"]);
+
+    // 2. Modern call with same args must NOT hit legacy cache; must carry _meta and resultType.
+    const r2 = await worker.fetch(modernReq(), env());
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("X-1102tools-Cache"), "miss");
+    const b2 = await r2.json() as any;
+    assert.deepEqual(Object.keys(b2.result), ["content", "isError", "resultType", "structuredContent", "_meta"]);
+
+    // 3. Subsequent hits stay isolated per era.
+    const r3 = await worker.fetch(legacyReq(), env());
+    assert.equal(r3.headers.get("X-1102tools-Cache"), "hit");
+    assert.deepEqual(Object.keys((await r3.json() as any).result), ["content", "isError", "structuredContent"]);
+
+    const r4 = await worker.fetch(modernReq(), env());
+    assert.equal(r4.headers.get("X-1102tools-Cache"), "hit");
+    assert.deepEqual(Object.keys((await r4.json() as any).result), ["content", "isError", "resultType", "structuredContent", "_meta"]);
+
+    // 4. Invalid headers on cached args must still be rejected before cache lookup.
+    const badModern = await worker.fetch(modernReq({"Mcp-Name": "wrong_tool"}), env());
+    assert.equal(badModern.status, 400);
+    assert.equal((await badModern.json() as any).error.code, -32020);
+
+    const badAccept = await worker.fetch(post({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "list_rfo_parts", arguments: {part: 10}}}, {Accept: "text/plain"}), env());
+    assert.equal(badAccept.status, 406);
+
+    // 5. Stored cache entries use 600s TTL.
+    assert.equal(store.size, 2);
+    for (const cached of store.values()) {
+      assert.equal(cached.headers.get("Cache-Control"), "public, max-age=600");
+    }
+  } finally {
+    if (prevCaches === undefined) delete (globalThis as any).caches;
+    else (globalThis as any).caches = prevCaches;
+  }
+});
+
+test("text_extraction_status error sets X-1102tools-No-Edge-Cache and is not cached", async () => {
+  const {store, cache} = memoryCache();
+  const prevCaches = (globalThis as any).caches;
+  (globalThis as any).caches = {default: cache};
+  try {
+    const nsf = (await data("list_rfo_agency_deviations", {part: 10})).results[2].source_id;
+    const req = () => post({jsonrpc: "2.0", id: 5, method: "tools/call", params: {name: "get_rfo_agency_deviation", arguments: {source_id: nsf, page_start: 999}}});
+    const r1 = await worker.fetch(req(), env());
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("X-1102tools-No-Edge-Cache"), "1");
+    assert.equal(r1.headers.get("X-1102tools-Cache"), "miss");
+    const b1 = await r1.json() as any;
+    assert.equal(b1.result.isError, false);
+    assert.equal(b1.result.structuredContent.text_extraction_status, "error");
+    assert.equal(store.size, 0);
+
+    // Second call must also miss (never cached).
+    const r2 = await worker.fetch(req(), env());
+    assert.equal(r2.headers.get("X-1102tools-Cache"), "miss");
+    assert.equal(store.size, 0);
+
+    // Modern path also marks X-1102tools-No-Edge-Cache.
+    const r3 = await worker.fetch(modern("tools/call", {name: "get_rfo_agency_deviation", arguments: {source_id: nsf, page_start: 999}}), env());
+    assert.equal(r3.headers.get("X-1102tools-No-Edge-Cache"), "1");
+    assert.equal(store.size, 0);
+  } finally {
+    if (prevCaches === undefined) delete (globalThis as any).caches;
+    else (globalThis as any).caches = prevCaches;
+  }
+});
+
+test("handshake Content-Type check is case-insensitive", async () => {
+  const res = await worker.fetch(
+    post({jsonrpc: "2.0", id: 9, method: "tools/list"}, {"Content-Type": "Application/JSON; charset=utf-8"}),
+    env(),
+  );
+  assert.equal(res.status, 200);
+  assert.equal((await res.json() as any).result.tools.length, 5);
+});
+
+test("readPdf suppresses '0 selected page(s)' on over_cap and preserves explicit Effective date when issuance is null", async () => {
+  const {sqlite, db: local} = copy();
+  const nsf = (await data("list_rfo_agency_deviations", {part: 10}, local)).results[2];
+  const doc = sqlite.prepare("SELECT doc FROM sources WHERE key = ? AND snapshot = (SELECT value FROM meta WHERE key = 'current')").get(`pdf:${nsf.source_url}`)!.doc as string;
+
+  // 1. Mark page 1 over_cap with non-empty text -> partial, no "0 selected page(s)" warning.
+  sqlite.prepare("UPDATE pages SET over_cap = 1 WHERE doc = ? AND page = 1").run(doc);
+  const capped = await data("get_rfo_agency_deviation", {source_id: nsf.source_id, page_start: 1, page_end: 1}, local);
+  assert.equal(capped.text_extraction_status, "partial");
+  assert.ok(capped.warnings.some((w: string) => w.includes("parser limit")));
+  assert.ok(!capped.warnings.some((w: string) => w.includes("0 selected page(s)")));
+
+  // 2. EffectiveRelative present while issuance is null must keep explicit Effective date.
+  const info = JSON.parse(sqlite.prepare("SELECT info FROM docs WHERE id = ?").get(doc)!.info as string);
+  info.dates = {
+    Issued: [], Date: [], Standalone: [],
+    Effective: [[0, 10, "2026-04-01"]],
+    EffectiveRelative: [[0, 10, "effective immediately"]],
+    Expiration: [], Expires: [],
+  };
+  sqlite.prepare("UPDATE docs SET info = ? WHERE id = ?").run(JSON.stringify(info), doc);
+  const dated = await data("get_rfo_agency_deviation", {source_id: nsf.source_id, page_start: 1, page_end: 1}, local);
+  assert.equal(dated.issuance_date, null);
+  assert.equal(dated.effective_date, "2026-04-01");
+  sqlite.close();
+});
+
+test("htmlDocument with section skips unused STREAM_END query", async () => {
+  const start = db.log.length;
+  await data("get_rfo_part", {part: 12, section: "12.101 policy."});
+  const queries = db.log.slice(start).map(s => s.sql);
+  assert.ok(!queries.some(sql => sql.includes("start + length AS total")), "section lookup should not run STREAM_END");
+});
+
+test("exact RATE_COUNTER limit rejection works when overlapped with D1", async () => {
+  const rejectingEnv = {
+    ...env(),
+    RATE_COUNTER: {
+      idFromName: (name: string) => name,
+      get: () => ({fetch: async () => new Response(null, {status: 429})}),
+    },
+  };
+  const res = await worker.fetch(post({jsonrpc: "2.0", id: 12, method: "tools/call", params: {name: "list_rfo_parts", arguments: {}}}), rejectingEnv);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get(TURNED_AWAY_HEADER), "1");
+  const body = await res.json() as any;
+  assert.equal(body.result.isError, true);
+  assert.match(body.result.content[0].text, /limit of 120 calls per minute/);
 });

@@ -64,6 +64,10 @@ class Abort(SystemExit):
     """Stop without switching snapshots; the current one keeps serving."""
 
 
+class ParseTimeoutError(RuntimeError):
+    """Subprocess parser exceeded its wall-clock budget; treat as transient."""
+
+
 # ---------- parsing (child processes) ----------
 
 def source_id(kind: str, url: str) -> str:
@@ -143,18 +147,79 @@ def applicability(page: int, text: str) -> list:
     return [list(span) for span in _pdf._applicability_spans(text)]
 
 
+def _extract_pdf_pages_once(body: bytes) -> tuple[list[tuple[int, str, list[str]]] | None, list | None]:
+    """Open PdfReader once and extract all pages with _pdf._read_pdf semantics."""
+    try:
+        reader = _pdf.PdfReader(_pdf.io.BytesIO(body))
+    except Exception as exc:  # noqa: BLE001 - mirrors _pdf._read_pdf
+        return None, ["", "error", [f"PDF parsing failed: {type(exc).__name__}: {exc}"], {}, 0, 0]
+    if reader.is_encrypted:
+        try:
+            unlocked = reader.decrypt("")
+        except Exception:  # noqa: BLE001
+            unlocked = 0
+        if not unlocked:
+            return None, ["", "encrypted", ["The official PDF is encrypted and could not be extracted."], {}, 0, 0]
+    total = len(reader.pages)
+    if total == 0:
+        return None, ["", "unextractable", ["The PDF contains no pages."], {}, 0, 0]
+    extracted_pages: list[tuple[int, str, list[str]]] = []
+    for number in range(1, total + 1):
+        warnings: list[str] = []
+        try:
+            page = reader.pages[number - 1]
+            contents = page.get_contents()
+            if contents is not None and len(contents.get_data()) > constants.MAX_PDF_PAGE_STREAM_BYTES:
+                raise RuntimeError("decoded page content exceeds the parser limit")
+            text = page.extract_text() or ""
+            try:
+                outlined = _pdf._has_outlined_text(page, reader, extracted_text=text)
+            except TypeError:
+                outlined = _pdf._has_outlined_text(page, reader)
+            if outlined:
+                text = "[Parser notice: This page contains text drawn as outlines. Important words could not be extracted. Read the official PDF before deciding which rule applies.]"
+                warnings.append(f"Page {number} contains outlined text that could not be recovered; important words may be missing. Consult the official PDF.")
+            glyphs = re.findall(r"/(?:i?\d+)(?=/|\s|$)", text)
+            if len(glyphs) >= 20 and text.count("/i255") >= 10 and sum(map(len, glyphs)) > len(text) * 0.5:
+                raise _pdf.UnreadableFontEncoding("unresolved glyph identifiers")
+        except Exception as exc:  # noqa: BLE001 - mirrors _pdf._read_pdf
+            warnings.append(f"Page {number} extraction failed: {type(exc).__name__}.")
+            text = ""
+            if isinstance(exc, _pdf.UnreadableFontEncoding):
+                warnings.append(f"Page {number} has unreadable font encoding; consult the official PDF for its text.")
+        cleaned = text.strip()
+        if len(cleaned) > constants.MAX_PDF_TEXT_CHARACTERS:
+            cleaned = cleaned[:constants.MAX_PDF_TEXT_CHARACTERS]
+            warnings.append(f"Extracted text reached the {constants.MAX_PDF_TEXT_CHARACTERS}-character parser limit; request a smaller page range.")
+        extracted_pages.append((number, cleaned, warnings))
+    return extracted_pages, None
+
+
+_DEFAULT_READ_PDF = read_pdf
+
+
 def parse_pdf(body: bytes, source_url: str | None = None) -> dict:
     """Agency deviation PDF: each page as _read_pdf extracts it, for any page range."""
-    first = read_pdf(body, 1, 1)
-    if first[4] == 0:
-        return {"kind": "pdf", "info": {"failure": first}}
-    total, pages, offset = first[4], [], 0
-    for number in range(1, total + 1):
-        text, _, warnings, _, _, _ = first if number == 1 else read_pdf(body, number, number)
-        prefix = f"[Page {number}]\n"
-        if not text.startswith(prefix):
-            raise RuntimeError(f"unexpected page text layout on page {number}")
-        text = text[len(prefix):]
+    if read_pdf is _DEFAULT_READ_PDF:
+        extracted_pages, failure_info = _extract_pdf_pages_once(body)
+        if failure_info is not None:
+            return {"kind": "pdf", "info": {"failure": failure_info}}
+        total = len(extracted_pages)
+        page_entries = extracted_pages
+    else:
+        first = read_pdf(body, 1, 1)
+        if first[4] == 0:
+            return {"kind": "pdf", "info": {"failure": first}}
+        total = first[4]
+        page_entries = []
+        for number in range(1, total + 1):
+            text, _, warnings, _, _, _ = first if number == 1 else read_pdf(body, number, number)
+            prefix = f"[Page {number}]\n"
+            if not text.startswith(prefix):
+                raise RuntimeError(f"unexpected page text layout on page {number}")
+            page_entries.append((number, text[len(prefix):], warnings))
+    pages, offset = [], 0
+    for number, text, warnings in page_entries:
         failure = next((m.group(1) for w in warnings if (m := re.fullmatch(rf"Page {number} extraction failed: (\w+)\.", w))), None)
         over_cap = any("parser limit" in w for w in warnings)
         # The existing Worker reconstructs PDF warnings from page failure
@@ -178,7 +243,47 @@ def parse_pdf(body: bytes, source_url: str | None = None) -> dict:
 
 
 def parse_guidance_pdf(body: bytes) -> dict:
-    text, status, warnings, fields, total, _ = read_pdf(body, 1, constants.MAX_PDF_PAGES)
+    """Parse all pages of the guidance PDF (not capped at MAX_PDF_PAGES)."""
+    if read_pdf is _DEFAULT_READ_PDF:
+        extracted_pages, failure_info = _extract_pdf_pages_once(body)
+        if failure_info is not None:
+            text, status, warnings, fields, total, _ = failure_info
+        else:
+            total = len(extracted_pages)
+            warnings, page_tuples = [], []
+            empty = extracted = 0
+            outlined_missing = False
+            end = total
+            for number, cleaned, page_warnings in extracted_pages:
+                warnings.extend(page_warnings)
+                if any("contains outlined text that could not be recovered" in w for w in page_warnings):
+                    outlined_missing = True
+                remaining = constants.MAX_PDF_TEXT_CHARACTERS - extracted
+                if len(cleaned) > remaining:
+                    cleaned = cleaned[:remaining]
+                    warnings.append(f"Extracted text reached the {constants.MAX_PDF_TEXT_CHARACTERS}-character parser limit; request a smaller page range.")
+                extracted += len(cleaned)
+                if not cleaned:
+                    empty += 1
+                page_tuples.append((number, cleaned))
+                if extracted >= constants.MAX_PDF_TEXT_CHARACTERS:
+                    end = number
+                    break
+            if end < total:
+                warnings.append(f"Only pages 1 through {end} of {total} were examined; dates and applicability may appear elsewhere.")
+            if empty == len(page_tuples):
+                status = "unextractable"
+                warnings.append("Selected pages contain no extractable text and may be scanned images.")
+            elif empty or outlined_missing or any("parser limit" in w for w in warnings):
+                status = "partial"
+                if empty:
+                    warnings.append(f"{empty} selected page(s) contained no extractable text.")
+            else:
+                status = "complete"
+            text = "\n\n".join(f"[Page {p}]\n{t}" for p, t in page_tuples)
+            fields = _pdf._extract_document_fields(page_tuples)
+    else:
+        text, status, warnings, fields, total, _ = read_pdf(body, 1, constants.MAX_PDF_PAGES)
     lines = text.splitlines()
     keys, offset = [], 0
     for i, line in enumerate(lines):
@@ -296,14 +401,10 @@ async def parse(kind: str, body: bytes, **arguments) -> dict:
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         output, errors = await asyncio.wait_for(process.communicate(body), PARSE_SECONDS)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
         process.kill()
         await process.wait()
-        if kind in ("pdf", "guidance_pdf"):
-            failure = ["", "error", ["PDF parsing exceeded its time budget; request fewer pages or inspect the source document."], {}, 0, 0]
-            return {"kind": kind, "info": {"failure": failure} if kind == "pdf" else
-                    {"status": "error", "warnings": failure[2], "fields": {}, "total_pages": 0}, "streams": {"text": "", "lines": ""}, "headings": []}
-        return {"kind": kind, "info": {"error": "HTML parsing exceeded its 40-second time budget."}}
+        raise ParseTimeoutError(f"{kind} parsing exceeded its {PARSE_SECONDS}-second time budget.") from exc
     if process.returncode:
         raise RuntimeError(f"{kind} parser failed: {errors.decode('utf-8', 'replace')[-2000:]}")
     return json.loads(output)
@@ -340,9 +441,16 @@ class Recorder:
     def key(url: str, kind) -> str:
         return f"{url} {kind[0][0]}"
 
-    def save(self, url: str, kind, result: dict):
-        entry = {k: v for k, v in result.items() if k not in ("body", "parsed")}
-        if "body" in result:
+    def flush(self):
+        """Atomically persist the in-memory manifest to disk."""
+        manifest = self.path / "manifest.json"
+        partial = manifest.with_suffix(".partial")
+        partial.write_text(json.dumps(self.entries, indent=1, sort_keys=True))
+        os.replace(partial, manifest)
+
+    def save(self, url: str, kind, result: dict, *, flush: bool = True):
+        entry = {k: v for k, v in result.items() if k not in ("body", "parsed", "_not_modified")}
+        if "body" in result and not result.get("_not_modified"):
             if hashlib.sha256(result["body"]).hexdigest() != result.get("sha256"):
                 raise Abort(f"Raw response hash mismatch for {url}")
             body = self.path / "bodies" / result["sha256"]
@@ -361,10 +469,43 @@ class Recorder:
                 finally:
                     partial.unlink(missing_ok=True)
         self.entries[self.key(url, kind)] = entry
-        manifest = self.path / "manifest.json"
-        partial = manifest.with_suffix(".partial")
-        partial.write_text(json.dumps(self.entries, indent=1, sort_keys=True))
-        os.replace(partial, manifest)
+        if flush:
+            self.flush()
+
+    def peek(self, url: str, kind) -> dict | None:
+        """Metadata-only lookup; verifies body existence without reading or hashing bytes."""
+        entry = self.entries.get(self.key(url, kind))
+        if entry is None:
+            return None
+        result = dict(entry)
+        if result.get("url") != url:
+            raise Abort(f"Corrupt raw cache metadata for {url}: URL mismatch")
+        if "sha256" in entry:
+            sha = entry["sha256"]
+            if not re.fullmatch(r"[a-f0-9]{64}", sha):
+                raise Abort(f"Corrupt raw cache for {url}: invalid hash")
+            path = self.path / "bodies" / sha
+            if not path.is_file():
+                raise Abort(f"Corrupt raw cache for {url}: missing body file")
+            if entry.get("content_type") not in kind[0]:
+                raise Abort(f"Corrupt raw cache for {url}: metadata mismatch")
+            try:
+                server._validated_url(entry["final_url"])
+            except (ValueError, KeyError) as exc:
+                raise Abort(f"Corrupt raw cache for {url}: {exc}") from exc
+        return result
+
+    def prune_orphans(self) -> int:
+        """Remove unreferenced body files no longer cited by manifest.json."""
+        referenced = {entry.get("sha256") for entry in self.entries.values() if entry.get("sha256")}
+        removed = 0
+        bodies_dir = self.path / "bodies"
+        if bodies_dir.is_dir():
+            for path in list(bodies_dir.iterdir()):
+                if path.is_file() and not path.name.endswith(".partial") and path.name not in referenced:
+                    path.unlink(missing_ok=True)
+                    removed += 1
+        return removed
 
     def has(self, url: str, kind) -> bool:
         """A recorded body, or an error that a retry would not change."""
@@ -500,10 +641,14 @@ class Fetcher:
         if result is not None and "body" in result:
             if self.replay:
                 self.bytes += len(result["body"])
-        if self.raw_cache and not self.reparse and result is not None and ("body" in result or unavailable(result)):
+        if self.raw_cache and not self.reparse and result is not None and ("body" in result or result.get("_not_modified") or unavailable(result)):
             # Guard failures and temporary outages never replace verified raw data.
             self.raw_cache.save(url, kind, result)
-        if self.recorder:
+        if self.recorder and result is not None:
+            if result.get("_not_modified") and "body" not in result and self.raw_cache:
+                loaded = self.raw_cache.load(url, kind)
+                if loaded and "body" in loaded:
+                    result = dict(result, body=loaded["body"])
             self.recorder.save(url, kind, result)
         self.cache[key] = result
         return result
@@ -512,8 +657,8 @@ class Fetcher:
         attempt = waits = 0
         while attempt < 2:
             try:
-                cached = self.raw_cache.load(url, kind) if self.raw_cache else None
-                result = await self._download(url, kind, cached if cached and "body" in cached else None)
+                cached = self.raw_cache.peek(url, kind) if self.raw_cache else None
+                result = await self._download(url, kind, cached if cached and "sha256" in cached else None)
             except (RuntimeError, ValueError) as exc:
                 message = str(exc)
                 cooldown = re.search(r"cooldown remains active for approximately (\d+) seconds", message)
@@ -547,9 +692,9 @@ class Fetcher:
             self.bytes += len(body)
             return {"url": url, "final_url": final_url, "content_type": content_type, "body": body,
                     "sha256": hashlib.sha256(body).hexdigest(), "fetched_at": server._now()}
-        # Cached HTML is refreshed normally; cached PDFs use origin validators.
+        # Both PDFs and HTML pages on Acquisition.gov return ETag/Last-Modified validators.
         headers = {}
-        if cached and kind == PDF:
+        if cached and kind in (PDF, HTML):
             if cached.get("etag"):
                 headers["If-None-Match"] = cached["etag"]
             if cached.get("last_modified"):
@@ -558,13 +703,13 @@ class Fetcher:
         for redirect in range(constants.MAX_REDIRECTS + 1):
             self.requests += 1
             async with server._pacer.request_slot() as pacing:
-                if shutil.which("curl"):
-                    response, body = await _conditional_curl_once(current, max_bytes=max_bytes, headers=headers)
-                else:
-                    try:
-                        async with server._get_client().stream("GET", current, headers=headers) as response:
-                            body = await server._bounded_httpx_body(response, max_bytes=max_bytes)
-                    except httpx.RequestError as exc:
+                try:
+                    async with server._get_client().stream("GET", current, headers=headers) as response:
+                        body = await server._bounded_httpx_body(response, max_bytes=max_bytes)
+                except httpx.RequestError as exc:
+                    if shutil.which("curl"):
+                        response, body = await _conditional_curl_once(current, max_bytes=max_bytes, headers=headers)
+                    else:
                         raise RuntimeError(f"Network error calling Acquisition.gov: {exc}") from exc
                 pacing.observe_response(response)
                 pacing.raise_if_rate_limited(response, service="Acquisition.gov")
@@ -581,8 +726,14 @@ class Fetcher:
                 if not cached or not headers or current != cached["final_url"]:
                     raise RuntimeError("Acquisition.gov returned an unexpected HTTP 304.")
                 self.checks += 1
-                self.cache_bytes += len(cached["body"])
-                result = dict(cached, fetched_at=server._now())
+                if "body" in cached:
+                    self.cache_bytes += len(cached["body"])
+                elif self.raw_cache and cached.get("sha256"):
+                    try:
+                        self.cache_bytes += (self.raw_cache.path / "bodies" / cached["sha256"]).stat().st_size
+                    except OSError:
+                        pass
+                result = dict(cached, fetched_at=server._now(), _not_modified=True)
                 result["etag"] = response.headers.get("etag", cached.get("etag"))
                 result["last_modified"] = response.headers.get("last-modified", cached.get("last_modified"))
                 return result
@@ -799,7 +950,11 @@ class Loader:
         self.parsers = asyncio.Semaphore(2)
         self.pending: list[asyncio.Task] = []
         self.stored: set[str] = set()  # source keys this run wrote fresh rows for
-        self.counts = {"fetched": 0, "parsed": 0, "reused": 0, "fetch_errors": 0, "transient_kept": 0, "carried_forward": 0}
+        self._existing_known: set[str] = set()
+        self._existing_checked: set[str] = set()
+        self._source_buffer: list[dict] = []
+        self.counts = {"fetched": 0, "parsed": 0, "reused": 0, "fetch_errors": 0,
+                       "parse_errors": 0, "parse_timeouts": 0, "transient_kept": 0, "carried_forward": 0}
 
     def meta(self) -> dict:
         return {r["key"]: r["value"] for r in self.db.query("SELECT key, value FROM meta")}
@@ -825,7 +980,31 @@ class Loader:
             found |= {r["id"] for r in self.db.query(f"SELECT id FROM docs WHERE id IN ({', '.join('?' * len(batch))})", batch)}
         return found
 
-    async def store(self, snapshot: int, key: str, fetched: dict, kind: str, parse_kind: str | None, **inputs) -> dict:
+    def prefetch_existing(self, ids: list[str]) -> None:
+        missing = [i for i in dict.fromkeys(ids) if i not in self._existing_checked]
+        if missing:
+            self._existing_known |= self.existing_docs(missing)
+            self._existing_checked.update(missing)
+
+    def flush_sources(self) -> None:
+        if not self._source_buffer:
+            return
+        rows, self._source_buffer = self._source_buffer, []
+        columns = list(rows[0])
+        for start in range(0, len(rows), 80):
+            batch = rows[start:start + 80]
+            self.db.execute(inserts("sources", columns, [[r[c] for c in columns] for r in batch]))
+
+    def _has_doc(self, doc: str) -> bool:
+        if doc in self._existing_checked:
+            return doc in self._existing_known
+        found = self.existing_docs([doc])
+        self._existing_checked.add(doc)
+        self._existing_known |= found
+        return doc in found
+
+    async def store(self, snapshot: int, key: str, fetched: dict, kind: str, parse_kind: str | None,
+                    *, batch_sources: bool = False, previous_source: dict | None = None, **inputs) -> dict:
         """Write one source row, parsing and storing its content unless it is already stored."""
         row = {"snapshot": snapshot, "key": key, "url": fetched["url"], "final_url": fetched.get("final_url"),
                "source_id": None, "retrieved_at": fetched["fetched_at"], "content_sha256": fetched.get("sha256"),
@@ -840,18 +1019,53 @@ class Loader:
                 if parse_kind == "index":
                     inputs["final_url"] = fetched["final_url"]
                 row["doc"] = doc_id(parse_kind, fetched["sha256"], **inputs, **({"generation": self.generation} if self.generation else {}))
-                if row["doc"] not in self.existing_docs([row["doc"]]):
-                    async with self.parsers:
-                        parse_arguments = dict(inputs)
-                        if parse_kind == "pdf":
-                            parse_arguments["source_url"] = fetched["final_url"]
-                        parsed = await parse(parse_kind, fetched["body"], **parse_arguments)
-                    self.db.execute(doc_statements(row["doc"], parsed))
-                    self.counts["parsed"] += 1
-                    fetched["parsed"] = parsed
+                if not self._has_doc(row["doc"]):
+                    body = fetched.get("body")
+                    if body is None and self.fetcher.raw_cache is not None:
+                        raw_kind = PDF if parse_kind in ("pdf", "guidance_pdf") else HTML
+                        loaded = self.fetcher.raw_cache.load(fetched["url"], raw_kind)
+                        body = loaded["body"] if loaded and "body" in loaded else None
+                    if body is None:
+                        raise Abort(f"Missing raw body for {fetched['url']} during parse")
+                    try:
+                        async with self.parsers:
+                            parse_arguments = dict(inputs)
+                            if parse_kind == "pdf":
+                                parse_arguments["source_url"] = fetched["final_url"]
+                            parsed = await parse(parse_kind, body, **parse_arguments)
+                    except ParseTimeoutError as exc:
+                        self.counts["parse_timeouts"] += 1
+                        self.counts["parse_errors"] += 1
+                        if previous_source and not previous_source.get("error") and previous_source.get("doc"):
+                            self.counts["transient_kept"] += 1
+                            if not key.startswith("pdf:"):
+                                kept = {**previous_source, "snapshot": snapshot}
+                                if batch_sources:
+                                    self._source_buffer.append(kept)
+                                    if len(self._source_buffer) >= 80:
+                                        self.flush_sources()
+                                else:
+                                    self.db.execute(inserts("sources", list(kept), [list(kept.values())]))
+                                self.stored.add(key)
+                            return previous_source
+                        row["doc"] = None
+                        row["error"] = str(exc)
+                    else:
+                        if "error" in parsed.get("info", {}) or "failure" in parsed.get("info", {}):
+                            self.counts["parse_errors"] += 1
+                        self.db.execute(doc_statements(row["doc"], parsed))
+                        self._existing_known.add(row["doc"])
+                        self._existing_checked.add(row["doc"])
+                        self.counts["parsed"] += 1
+                        fetched["parsed"] = parsed
                 else:
                     self.counts["reused"] += 1
-        self.db.execute(inserts("sources", list(row), [list(row.values())]))
+        if batch_sources:
+            self._source_buffer.append(row)
+            if len(self._source_buffer) >= 80:
+                self.flush_sources()
+        else:
+            self.db.execute(inserts("sources", list(row), [list(row.values())]))
         self.stored.add(key)
         return row
 
@@ -891,13 +1105,21 @@ class Loader:
             raise Abort(f"The index lists {len(urls)} deviation PDFs but the current snapshot has {old_count}; stopping.")
         self.log(f"index: {info['parts']} parts, {len(deviations)} deviation links, {len(urls)} PDFs")
 
+        fetched_pages = []
         for n in PARTS:
             fetched = await self.fetcher.fetch(f"{constants.RFO_INDEX_URL}/far-overhaul-part-{n}", HTML)
-            self.later(self.store(staging, f"part:{n}", fetched, "model-part", "html", part=n))
+            fetched_pages.append((f"part:{n}", fetched, "model-part", "html", {"part": n}))
         for name, url in constants.GUIDANCE_URLS.items():
             pdf = name == "deviation_guidance"
             fetched = await self.fetcher.fetch(url, PDF if pdf else HTML)
-            self.later(self.store(staging, f"guidance:{name}", fetched, "guidance", "guidance_pdf" if pdf else "html"))
+            fetched_pages.append((f"guidance:{name}", fetched, "guidance", "guidance_pdf" if pdf else "html", {}))
+        self.prefetch_existing([
+            doc_id(pk, f["sha256"], **inp, **({"generation": self.generation} if self.generation else {}))
+            for _, f, _, pk, inp in fetched_pages if "error" not in f and f.get("sha256")
+        ])
+        for key, fetched, kind, parse_kind, inp in fetched_pages:
+            self.later(self.store(staging, key, fetched, kind, parse_kind,
+                                  batch_sources=True, previous_source=previous_sources.get(key), **inp))
         await self.drain()
 
         # Deviation PDFs: new ones, failed ones, and the least recently checked.
@@ -921,6 +1143,12 @@ class Loader:
         if self.revalidate_urls:
             self.counts["forced_rechecks"] = len(forced) + sum(url in self.revalidate_urls for url in new)
         self.log(f"PDFs: {len(new)} new or failed, {len(fetch) - len(new)} rechecked, {len(done)} already staged")
+        # Pre-check existing doc IDs for known PDFs in batches of 90.
+        self.prefetch_existing([
+            doc_id("pdf", previous_sources[f"pdf:{u}"]["content_sha256"],
+                   **({"generation": self.generation} if self.generation else {}))
+            for u in fetch if f"pdf:{u}" in previous_sources and previous_sources[f"pdf:{u}"].get("content_sha256")
+        ])
         for i, url in enumerate(fetch, 1):
             fetched = await self.fetcher.fetch(url, PDF)
             if fetched is None:  # --allow-missing: absent from a partial recording
@@ -930,10 +1158,21 @@ class Loader:
             if fetched.get("transient") and old and not old["error"]:
                 self.counts["transient_kept"] += 1  # keep the last good copy
                 continue
-            self.later(self.store(staging, f"pdf:{url}", fetched, None, "pdf"))
+            self.later(self.store(staging, f"pdf:{url}", fetched, None, "pdf",
+                                  batch_sources=True, previous_source=old))
             if i % 50 == 0:
                 self.log(f"  {i}/{len(fetch)} PDFs ({time.monotonic() - started:.0f}s)")
         await self.drain()
+
+        # Guard against site-wide HTML DOM drift or 200-OK error pages overwriting live parts.
+        part_docs = self.db.query(
+            "SELECT d.info FROM sources s JOIN docs d ON d.id = s.doc WHERE s.snapshot = ? AND s.key LIKE 'part:%' AND s.error IS NULL",
+            [staging],
+        )
+        if part_docs:
+            failed_parts = sum(1 for r in part_docs if json.loads(r["info"]).get("error"))
+            if failed_parts / len(part_docs) > 0.2:
+                raise Abort(f"{failed_parts}/{len(part_docs)} fetched part pages failed to parse; stopping without switching.")
 
         # Indexed PDFs that neither this run nor the resumed one stored fresh
         # (not rechecked, or a transient failure) carry over from the current
@@ -958,6 +1197,7 @@ class Loader:
         while self.pending:
             pending, self.pending = self.pending, []
             await asyncio.gather(*pending)
+        self.flush_sources()
 
     def switch(self, current: int | None, staging: int, started: float, pdfs: int) -> dict:
         stats = {"snapshot": staging, "completed_at": self.now(), "parser_version": PARSER_VERSION, "pdfs": pdfs,

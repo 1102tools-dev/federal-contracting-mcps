@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.18
+
+Silent-error and speed optimization release (Round 12):
+
+- **Speed:** Added a bounded 5-minute in-memory LRU cache for the RFO index, HTML parts, and PDFs (dropping repeat/pagination calls from ~3.6s+ to <10ms), enabled bounded gzip decompression for HTML downloads (cutting Part 52 transfer ~6x), narrowed page-level date scanning to the leading 8 KB, and made `curl` fallback a 5-minute cooldown instead of permanent.
+- **Reliability & silent errors:** Failed closed if `.agency-deviations` disappears from the index or if `get_rfo_guidance` HTML receives an unrecognized 200 error/WAF page; checked HTTP status, `Retry-After` rate limits, redirects, and `Content-Type` before reading compressed response bodies; isolated `_has_outlined_text` errors so valid PDF text is never wiped; fixed `"0 selected page(s)"` warnings and `unextractable` status on all-outlined PDFs; fixed 3 PDF date-extraction edge cases (`Oct. 1, 2025`, `Sept. 30, 2025`, non-date lines before letterhead dates, and `EffectiveRelative` overwriting valid explicit dates); matched mixed-case acronyms (`DoD`, `DoE`, `DoI`, `DoS`); ensured upstream/HTML errors raise `ToolError` subclasses visible under MCP SDK 2.3; and restored Python 3.10 compatibility in `http.py`.
+- **Hosted & pipeline:** Isolated `2025-11-25` vs. `2026-07-28` edge caches (with 10-min TTL and no caching of error payloads), overlapped exact rate limiting with D1 reads, cut `list_rfo_agency_deviations(part=N)` to 1 D1 round-trip, dropped the unused `headings_key` index, fixed O(N²) `PdfReader` parsing, batched D1 loader/publisher calls, eliminated 4× SHA-256 + 1,480× manifest rewrites on unchanged Origin syncs, enabled HTML conditional GETs, and wired all 8 pipeline test suites into CI.
+
 ## 1.0.17
 
 - `get_rfo_part` corrects slightly-off inputs instead of failing: a `max_characters` outside 1000–40000 is moved into range with a warning; section citations such as "15.305(a)(2)", "FAR 15.305", "48 CFR 52.212-4" or "§ 15.305" look up the base section; a section number from another part (part 15, section "52.212-4") reads that part, with a warning; and a part with no RFO page (20 or 21) names the parts that have one. A section that is not in the part is still an error.

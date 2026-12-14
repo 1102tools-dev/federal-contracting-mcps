@@ -45,8 +45,8 @@ class RpcError extends Error {
 }
 const invalidParams = () => new RpcError(INVALID_PARAMS, "Invalid request parameters", "");
 
-function respond(body: Py, status = 200): Response {
-  return new Response(dumpsPython(body), {status, headers: {"Content-Type": "application/json"}});
+function respond(body: Py, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(dumpsPython(body), {status, headers: {"Content-Type": "application/json", ...extraHeaders}});
 }
 
 function errorResponse(id: Py, error: RpcError): Response {
@@ -172,28 +172,55 @@ async function dispatch(method: string, params: Record<string, any>, env: Env): 
   }
 }
 
-/** One 2026-07-28 POST: everything after the edge checks and the listen stream. */
-export async function handleModern(request: Request, body: ArrayBuffer, env: Env): Promise<Response> {
+export type ValidatedModern = {id: Py; method: string; params: Record<string, any>};
+
+/** Validate headers, JSON body, envelope, and per-method params before caching or D1. */
+export function validateModern(
+  request: Request,
+  body: ArrayBuffer,
+): {ok: true; request: ValidatedModern} | {ok: false; response: Response} {
   const accept = accepts(request.headers.get("Accept"));
-  if (!accept.json) return new Response(null, {status: 406});
+  if (!accept.json) return {ok: false, response: new Response(null, {status: 406})};
   let message: unknown;
   try {
     message = parseJson(new TextDecoder("utf-8", {fatal: true}).decode(body));
   } catch {
-    return errorResponse(null, new RpcError(PARSE_ERROR, "Parse error"));
+    return {ok: false, response: errorResponse(null, new RpcError(PARSE_ERROR, "Parse error"))};
   }
   if (!isObject(message) || message.jsonrpc !== "2.0" || !validId(message.id) || typeof message.method !== "string"
     || !(message.params === undefined || message.params === null || isObject(message.params))) {
-    return errorResponse(null, new RpcError(INVALID_REQUEST, "Body must be a single JSON-RPC request object"));
+    return {ok: false, response: errorResponse(null, new RpcError(INVALID_REQUEST, "Body must be a single JSON-RPC request object"))};
   }
   const id = message.id as Py;
-  if (message.method === "subscriptions/listen" && !accept.sse) return new Response(null, {status: 406});
+  if (message.method === "subscriptions/listen" && !accept.sse) return {ok: false, response: new Response(null, {status: 406})};
   const rejection = ladder(message, request.headers);
-  if (rejection) return errorResponse(id, rejection);
+  if (rejection) return {ok: false, response: errorResponse(id, rejection)};
   try {
-    return respond({jsonrpc: "2.0", id, result: await dispatch(message.method, message.params, env)});
+    if (!SURFACE.has(message.method)) throw new RpcError(METHOD_NOT_FOUND, "Method not found", message.method);
+    checkParams(message.method, message.params);
   } catch (error) {
-    if (error instanceof RpcError) return errorResponse(id, error);
+    if (error instanceof RpcError) return {ok: false, response: errorResponse(id, error)};
     throw error;
   }
+  return {ok: true, request: {id, method: message.method, params: message.params}};
+}
+
+/** Execute a pre-validated 2026-07-28 request against D1. */
+export async function executeModern(validated: ValidatedModern, env: Env): Promise<Response> {
+  try {
+    const res = await dispatch(validated.method, validated.params, env);
+    const structured: unknown = res.structuredContent;
+    const noEdgeCache = isObject(structured) && structured.text_extraction_status === "error";
+    return respond({jsonrpc: "2.0", id: validated.id, result: res}, 200, noEdgeCache ? {"X-1102tools-No-Edge-Cache": "1"} : undefined);
+  } catch (error) {
+    if (error instanceof RpcError) return errorResponse(validated.id, error);
+    throw error;
+  }
+}
+
+/** One 2026-07-28 POST: everything after the edge checks and the listen stream. */
+export async function handleModern(request: Request, body: ArrayBuffer, env: Env): Promise<Response> {
+  const checked = validateModern(request, body);
+  if (!checked.ok) return checked.response;
+  return executeModern(checked.request, env);
 }

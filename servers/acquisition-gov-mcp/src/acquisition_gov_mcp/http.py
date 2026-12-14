@@ -79,43 +79,46 @@ class AdmissionControl:
                 started = True
             await send(message)
 
-        try:
-            async with asyncio.timeout(self.request_timeout):
-                body = bytearray()
+        async def handle():
+            nonlocal tasks
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > 65536:
+                    return await JSONResponse({"error": "Request body too large."}, status_code=413)(scope, receive, send)
+                body.extend(chunk)
+                if not message.get("more_body", False):
+                    break
+            disconnected = asyncio.Event()
+            delivered = False
+
+            async def replay_receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+
+            async def watch_disconnect():
                 while True:
-                    message = await receive()
-                    if message["type"] == "http.disconnect":
+                    if (await receive())["type"] == "http.disconnect":
+                        disconnected.set()
                         return
-                    chunk = message.get("body", b"")
-                    if len(body) + len(chunk) > 65536:
-                        return await JSONResponse({"error": "Request body too large."}, status_code=413)(scope, receive, send)
-                    body.extend(chunk)
-                    if not message.get("more_body", False):
-                        break
-                disconnected = asyncio.Event()
-                delivered = False
 
-                async def replay_receive():
-                    nonlocal delivered
-                    if not delivered:
-                        delivered = True
-                        return {"type": "http.request", "body": bytes(body), "more_body": False}
-                    await disconnected.wait()
-                    return {"type": "http.disconnect"}
+            app_task = asyncio.create_task(self.app(scope, replay_receive, tracked_send))
+            disconnect_task = asyncio.create_task(watch_disconnect())
+            tasks = [app_task, disconnect_task]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if app_task in done:
+                await app_task
 
-                async def watch_disconnect():
-                    while True:
-                        if (await receive())["type"] == "http.disconnect":
-                            disconnected.set()
-                            return
-
-                app_task = asyncio.create_task(self.app(scope, replay_receive, tracked_send))
-                disconnect_task = asyncio.create_task(watch_disconnect())
-                tasks = [app_task, disconnect_task]
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                if app_task in done:
-                    await app_task
-        except TimeoutError:
+        try:
+            await asyncio.wait_for(handle(), timeout=self.request_timeout)
+        except (TimeoutError, asyncio.TimeoutError):
             if not started:
                 await JSONResponse({"error": BUSY_MESSAGE}, status_code=504)(scope, receive, send)
             else:

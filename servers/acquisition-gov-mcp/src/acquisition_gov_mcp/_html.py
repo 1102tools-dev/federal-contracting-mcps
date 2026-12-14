@@ -10,6 +10,9 @@ from ._errors import UserInputError
 from ._pdf import _labeled_date
 from .constants import ALLOWED_HOSTS, MAX_HTML_BYTES, MAX_OUTPUT_CHARACTERS, RFO_INDEX_URL, DEFAULT_MAX_CHARACTERS
 _PART_RE = re.compile(r"(?:FAR\s*)?Part\s*[-:]?\s*(\d{1,2})", re.I)
+_GUIDANCE_IDENTITY_RE = re.compile(
+    r"\b(?:far\s+overhaul|rfo|frequently\s+asked|faqs?|policy|guidance)\b", re.I
+)
 # A section cited the way people write it, over squashed casefolded text:
 # "FAR 15.305", "48 CFR 52.212-4(c)", "§ 15.305(a)(2)". Group 1 is the bare
 # section number; trailing paragraph cites are dropped.
@@ -243,9 +246,18 @@ def _parse_index(html: bytes, source_url: str) -> list[dict[str, Any]]:
                 "warnings": index_warnings,
             }
         )
+    if (
+        results
+        and not any(item["agency_deviations"] for item in results)
+        and not any(item["warnings"] for item in results)
+    ):
+        raise RuntimeError(
+            "The Acquisition.gov index contains FAR part cards but no agency deviations; "
+            "the page structure may have changed."
+        )
     return results
 
-def _parse_html_document(body, *, part=None, heading=None, cursor=None, maximum=DEFAULT_MAX_CHARACTERS):
+def _parse_html_document(body, *, part=None, resource=None, heading=None, cursor=None, maximum=DEFAULT_MAX_CHARACTERS):
     node = _main_content(body)
     if part is not None:
         hidden_classes = {"visual-hidden", "hidden", "usa-sr-only"}
@@ -261,10 +273,17 @@ def _parse_html_document(body, *, part=None, heading=None, cursor=None, maximum=
         title_part = _PART_RE.search(title.get_text(" ", strip=True)) if title else None
         if title_part is None or int(title_part.group(1)) != part:
             raise RuntimeError(f"The returned HTML could not be verified as FAR Overhaul Part {part}.")
+    elif resource in {"faq", "policy_and_guidance"}:
+        headings = node.find_all(["h1", "h2"])
+        if not any(_GUIDANCE_IDENTITY_RE.search(h.get_text(" ", strip=True)) for h in headings):
+            raise RuntimeError(
+                f"The returned HTML could not be verified as Acquisition.gov RFO {resource} guidance."
+            )
     text = _extract_section(node, heading)
     full_text = text if heading is None else "\n".join(_text_lines(node))
+    date_window = full_text[:8192]
     return {
         **_chunk(text, cursor, maximum),
-        "issuance_date": (_labeled_date(full_text, "Issuance") or _labeled_date(full_text, "Issued") or _labeled_date(full_text, "Published")),
-        "updated_date": _labeled_date(full_text, "Update") or _labeled_date(full_text, "Updated"),
+        "issuance_date": (_labeled_date(date_window, "Issuance") or _labeled_date(date_window, "Issued") or _labeled_date(date_window, "Published")),
+        "updated_date": _labeled_date(date_window, "Update") or _labeled_date(date_window, "Updated"),
     }

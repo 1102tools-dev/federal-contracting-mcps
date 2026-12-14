@@ -63,7 +63,6 @@ CREATE TABLE IF NOT EXISTS headings (
   end INTEGER NOT NULL,
   PRIMARY KEY (doc, idx)
 );
-CREATE INDEX IF NOT EXISTS headings_key ON headings(doc, key);
 
 -- Agency deviation PDF pages, as the package extracts them one page at a time.
 CREATE TABLE IF NOT EXISTS pages (

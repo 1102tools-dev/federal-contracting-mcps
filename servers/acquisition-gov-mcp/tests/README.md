@@ -6,6 +6,8 @@ Run from the repository root. Offline tests use captured HTML, generated PDFs an
 FEDERAL_API_MIN_INTERVAL_SECONDS=0 ACQUISITION_GOV_LIVE_TESTS=0 uv run --project servers/acquisition-gov-mcp pytest -q servers/acquisition-gov-mcp/tests
 ```
 
+*(If a moved checkout has a stale `.venv/bin/pytest` shebang, run `servers/acquisition-gov-mcp/.venv/bin/python -m pytest -q servers/acquisition-gov-mcp/tests` directly. `tests/conftest.py` clears the server's in-memory TTL caches automatically before and after each test via `clear_caches()`.)*
+
 Select a priority with `-m p0`, `-m p1`, `-m p2` or `-m p3`. The 23 original tests remain unranked and are included in the full run. P3 uses the real MCP stdio client and HTTP application locally; mock transport replaces government access.
 
 The new live suite covers every tool and the actual cached-curl path. It is opt-in and serialized. Retain the three-second delay; do not run live tests in parallel.
@@ -43,8 +45,9 @@ python3 servers/acquisition-gov-mcp/tests/live_hosted_probe.py --output /tmp/acq
 
 Add `--expected-sha COMMIT_SHA` to require a particular deployed release. The output records source hashes, timestamps, extraction states and timing; the test stops and preserves its observations on a failure. Review changed upstream source content instead of treating captured hashes as permanent expectations.
 
-## Independent-review regressions
+## Independent-review and audit regressions
 
-`test_fable_regressions.py` adds 55 cases for actual HTTP task/process ownership, simultaneous timeouts and recovery, HTML process bounds and responsiveness, source text completeness, agency aliases, parser errors, and installation-version pins. Test body receivers model a connected ASGI client rather than repeating the initial upload indefinitely.
+- `test_fable_regressions.py` adds 55 cases for actual HTTP task/process ownership, simultaneous timeouts and recovery, HTML process bounds and responsiveness, source text completeness, agency aliases, parser errors, and installation-version pins. Test body receivers model a connected ASGI client rather than repeating the initial upload indefinitely.
+- `test_audit_r12.py` adds 23 cases from the December 14, 2026 silent-error and speed optimization audit covering index/guidance fail-closed checks, PDF outlined-text and date edge cases, compressed error handling, bounded gzip decompression and zip-bomb caps, mixed-case agency acronyms, curl fallback cooldown, in-memory TTL caching, and Python 3.10 HTTP timeout compatibility.
 
-The 1.0.8 suite has 236 offline cases and three opt-in live tests. The constrained-runtime workflow tests the production image with the current basic allocation (1/4 CPU and 1 GiB RAM), including the actual NSF Part 1 PDF and full Part 52 HTML.
+As of December 14, 2026 (v1.0.17+), the offline suites pass **372 package tests** (with 3 opt-in live tests skipped), **91 root loader/sync/push/OCR-guard tests** (`tests/test_acquisition_gov_*.py`, all 8 files run in CI), **28 hosted Worker tests** (`deploy/acquisition-gov`), and **179 fixture parity cases** (169 identical, 10 documented differences, 0 unexpected differences). See [testing.md](../testing.md) and [deploy/acquisition-gov/testing.md](../../../deploy/acquisition-gov/testing.md).

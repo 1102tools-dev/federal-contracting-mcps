@@ -1,5 +1,68 @@
 # Acquisition.gov MCP test record
 
+## December 14, 2026 — Silent-Error & Speed Optimization Audit (v1.0.17+)
+
+### Verification summary (offline suites)
+
+- **Package suite (`servers/acquisition-gov-mcp/tests`):** **372 passed, 3 opt-in live tests skipped, 0 failed** (+23 new tests in `tests/test_audit_r12.py`; run via `.venv/bin/python -m pytest -q`).
+- **Hosted Worker (`deploy/acquisition-gov`):** **28 passed, 0 failed** (+6 new tests in `test/worker.test.ts`), `tsc --noEmit` clean, `tools-contract.json` verbatim; `deploy/shared/edge.test.ts` **37 passed**.
+- **Root loader / sync / push / OCR guard (`tests/test_acquisition_gov_*.py`, all 8 files):** **91 passed, 0 failed** (+8 new tests); CI (`.github/workflows/acquisition-gov-hosted-tests.yml`) expanded from 3 to all 8 suites.
+- **Python / Worker fixture parity (`deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/test/fixture-cases.json`):** **179 cases: 169 identical, 10 documented differences, 0 unexpected differences** (added `"content-type uppercase"` to `DOCUMENTED` for RFC 9110 case-insensitive media type vs Python MCP SDK's case-sensitive 415).
+
+### Live baseline context (observed 2026-12-14, read-only)
+
+- Hosted D1 snapshot (`https://acquisition-gov.1102tools.com`): fresh (`2026-12-13T09:40:27Z`), **51 RFO parts**, **1,576 agency-deviation links** across **40 agency labels**, **0 `tool_failed` events** in 7 days.
+- 7-day real external traffic (440 calls excluding 424 `1102tools` probes): `get_rfo_part` 172 (39.1%), `list_rfo_agency_deviations` 102 (23.2%), `list_rfo_parts` 71 (16.1%), `get_rfo_agency_deviation` 48 (10.9%), `get_rfo_guidance` 20 (4.5%), unknown 27 (6.1%). Agency deviations represent **34%** of real usage.
+- Origin `origin-host` raw cache: **1,480 resources** (1,464 active bodies = 527.2 MB + 16 upstream 404s), of which **1,423 (96.1%)** are agency deviation PDFs. See [deploy/acquisition-gov/testing.md](../../deploy/acquisition-gov/testing.md) for hosted Worker and pipeline details.
+
+### Local package silent-error fixes & speed wins (`servers/acquisition-gov-mcp/`)
+
+- **HTML fail-closed guards & date-scan speed (`_html.py`):**
+  - `_parse_index` now fails closed if FAR part cards exist but total agency deviations across all cards is `0` (with no off-domain skip warnings), preventing silent 0-deviation selector collapse.
+  - `_parse_html_document` now verifies `faq` and `policy_and_guidance` page identity (`_GUIDANCE_IDENTITY_RE`), preventing HTTP 200 WAF/maintenance/soft-404 pages from returning `complete`.
+  - Bounded page-level `Issuance`/`Update` date scanning to `full_text[:8192]` (eliminating 5× full-text scans over 1.91M chars on Part 52).
+- **PDF extraction & date fixes (`_pdf.py`):**
+  - Guarded `"N selected page(s) contained no extractable text."` with `if empty:` and tracked `outlined_pages` separately so all-outlined PDFs return `status="unextractable"` (no more `"0 selected page(s)..."`).
+  - Isolated `_has_outlined_text(page, reader, extracted_text=text)` in its own `try/except` so malformed graphics operands preserve already-extracted text with a non-fatal warning and avoid a redundant second `page.extract_text()`.
+  - Discarded `None` normalizations in `_standalone_date_matches` so non-date lines (e.g., `"Part 19 2025"`) before a real letterhead date no longer poison `matches[0]`.
+  - Extended `_DATE_TEXT` for optional `.` after abbreviated months and optional `,` after day (`Oct. 1, 2025`, `Sept. 30, 2025`, `October 1 2025`).
+  - Prevented `_EFFECTIVE_RELATIVE` from overwriting a valid explicit `effective_date` when `issuance` is `None`.
+- **Transport, gzip, error visibility, agency matching & TTL cache (`server.py`, `http.py`):**
+  - Validated `observe_response`, `raise_if_rate_limited`, redirects, 4xx/5xx status, encoding, and `Content-Type` on headers **before** reading the response body (so compressed 429/404/503 responses retain `Retry-After` and error classification).
+  - Enabled `Accept-Encoding: gzip, identity` on both `httpx` and `curl` with bounded streaming decompression enforcing `max_bytes` on decompressed output (blocking zip bombs; ~83% wire reduction on Part 52's 3.19 MB HTML).
+  - Raised `ToolError` subclasses (`GovernmentApiError`/`UserInputError`) instead of bare `RuntimeError`/`ValueError` so MCP SDK 2.3 preserves error messages.
+  - Fixed `_matching_agency_names` `acronym()` regex for mixed-case acronyms (`DoD`, `DoE`, `DoI`, `DoS`, `DoL`).
+  - Changed `_prefer_system_curl` fallback from permanent to a 5-minute cooldown (`_CURL_FALLBACK_COOLDOWN_SECONDS = 300.0`).
+  - Added bounded in-memory LRU TTL caches (`_TTLCache`, 5-min TTL) for parsed index, fetched HTML, and fetched PDFs (cutting repeat/pagination calls from >=3.6s down to <10ms), with `clear_caches()` hooked into `tests/conftest.py`.
+  - Replaced Python 3.11+ `asyncio.timeout()` in `http.py` with Python 3.10-compatible `asyncio.wait_for()`.
+- **New regression tests (`tests/test_audit_r12.py`, 23 collected cases):**
+  - `test_parse_index_fails_closed_when_all_agency_deviations_missing`
+  - `test_parse_index_allows_empty_deviations_when_skip_warning_recorded`
+  - `test_get_rfo_guidance_html_rejects_unverified_200_error_page`
+  - `test_parse_html_document_date_scan_bounded_to_leading_8kb`
+  - `test_outlined_only_pdf_is_unextractable_without_zero_empty_warning`
+  - `test_partial_outlined_pdf_suppresses_zero_empty_warning`
+  - `test_outlined_detector_exception_preserves_extracted_text`
+  - `test_outlined_detector_receives_extracted_text_without_second_extract`
+  - `test_standalone_date_ignores_non_date_line_before_real_letterhead`
+  - `test_labeled_date_accepts_abbreviated_month_periods_and_no_comma`
+  - `test_effective_relative_does_not_overwrite_explicit_effective_with_none`
+  - `test_compressed_error_responses_handled_before_body_check`
+  - `test_gzip_streaming_decompression_succeeds_and_blocks_zip_bomb`
+  - `test_curl_gzip_decompression_and_zip_bomb_cap`
+  - `test_matching_agency_names_handles_mixed_case_acronyms`
+  - `test_curl_fallback_cooldown_expires_back_to_httpx`
+  - `test_in_memory_ttl_cache_deduplicates_index_html_and_pdf_fetches`
+  - `test_http_admission_control_timeout_is_py310_compatible`
+
+### Next-test ideas for future audits
+
+1. **Reusable parser worker subprocess:** Measure and test keeping one long-lived bounded HTML/PDF worker subprocess (respawned on crash/timeout/memory cap) to eliminate the ~300ms cold-spawn overhead on uncached local parses.
+2. **Generalize broken PDF font-encoding detection:** `UnreadableFontEncoding` in `_pdf.py` still checks `text.count("/i255") >= 10`; test broader glyph-name/PUA corruption patterns across real agency PDFs.
+3. **Single-pass HTML guard + parse:** Combine `_validate_html_body` tag/depth checks with the BeautifulSoup parse to avoid double-parsing Part 52's 3.19 MB HTML.
+4. **Python 3.10 CI coverage:** Add a Python 3.10 matrix job (or bump `requires-python` to `>=3.11`) so future 3.11+ stdlib regressions are caught in CI.
+5. **Pacing error edge case:** Verify `_pacing.py` does not record `last_completed = now` when `_bounded_pacing_sleep` raises or is cancelled before sending an upstream request.
+
 ## Version 1.0.10 — content audit and timestamp regression (2026-10-10)
 
 The package suite was executed under Python 3.12: **252 passed, three opt-in live cases skipped (255 collected)**. The Worker suite passed **12 cases**; its type check passed. The loader suite passed **12 cases**, including same-source parser-version reparse and incremental carry-forward regressions. Python/Worker fixture parity executed **169 cases: 160 identical, nine previously documented protocol differences, zero unexpected differences**. Package build, version consistency and the unchanged five-tool metadata contract passed.

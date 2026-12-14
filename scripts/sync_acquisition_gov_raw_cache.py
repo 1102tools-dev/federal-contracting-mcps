@@ -115,9 +115,11 @@ def mutation(cache):
 async def sync(cache, *, fetcher=None, log=print, limit=None):
     fetcher = fetcher or loader.Fetcher(raw_cache=cache, log=log)
     status = dict(finished_at=None, index_count=0, cached_count=0, added=0, changed=0, removed=0, errors=0,
-                  expected_unavailable=0, error_details=[], mode='limited' if limit is not None else 'full',
+                  expected_unavailable=0, degraded_unavailable=0, degraded_details=[], orphans_pruned=0,
+                  error_details=[], mode='limited' if limit is not None else 'full',
                   limit=limit, checked_count=0, checked_unavailable=0, source_commit=source_commit())
     active = set()
+    manifest_dirty = False
     try:
         old_index = cache.load(loader.constants.RFO_INDEX_URL, loader.HTML)
         previous = set(index_urls(old_index)) if old_index and 'body' in old_index else set()
@@ -135,6 +137,8 @@ async def sync(cache, *, fetcher=None, log=print, limit=None):
         status['index_count'] = len(previous)
         # Do not save a redesigned/failed index over the last usable offline index.
         index = await fetcher._fetch(loader.constants.RFO_INDEX_URL, loader.HTML)
+        if index.get('_not_modified') and 'body' not in index and old_index and 'body' in old_index:
+            index = dict(index, body=old_index['body'])
         if 'body' not in index:
             raise RuntimeError('Index unavailable: ' + index.get('error', 'no body'))
         active = set(index_urls(index))
@@ -149,26 +153,39 @@ async def sync(cache, *, fetcher=None, log=print, limit=None):
         urls = sorted(active) if limit is None else sorted(active)[:limit]
         resources += [(url, loader.PDF, None) for url in urls]
         for number, (url, kind, fetched) in enumerate(resources, 1):
-            old = cache.load(url, kind)
+            old = cache.peek(url, kind)
             if kind == loader.PDF and url in active:
                 status['checked_count'] += 1
             result = fetched if fetched is not None else await fetcher._fetch(url, kind)
-            if 'body' in result:
-                with mutation(cache):
-                    cache.save(url, kind, result)
+            if 'body' in result or result.get('_not_modified'):
+                flush_now = (number % 50 == 0)
+                if 'body' in result or flush_now:
+                    with mutation(cache):
+                        cache.save(url, kind, result, flush=flush_now)
+                    manifest_dirty = not flush_now
+                else:
+                    cache.save(url, kind, result, flush=False)
+                    manifest_dirty = True
                 if kind == loader.PDF and url in active:
-                    if old is None or 'body' not in old:
+                    if old is None or 'sha256' not in old:
                         status['added'] += 1
-                    elif old['sha256'] != result['sha256']:
+                    elif not result.get('_not_modified') and old['sha256'] != result['sha256']:
                         status['changed'] += 1
             elif loader.unavailable(result) and (old is None or loader.unavailable(old) or
                   (kind == loader.HTML and url.endswith(('/far-overhaul-part-20', '/far-overhaul-part-21')))):
                 # Newly indexed or already recorded 404/410s (with no prior PDF bytes to overwrite)
-                # are absent upstream resources, not sync failures. Retry them each night.
+                # are absent upstream resources, not sync failures. Retry them each sync.
+                flush_now = (number % 50 == 0)
                 with mutation(cache):
-                    cache.save(url, kind, result)
+                    cache.save(url, kind, result, flush=flush_now)
+                manifest_dirty = not flush_now
                 if kind == loader.PDF and url in active:
                     status['checked_unavailable'] += 1
+            elif loader.unavailable(result) and kind == loader.PDF and old is not None and 'sha256' in old:
+                # Previously cached PDF now returns 404/410: keep the verified cached body
+                # and record it as degraded without wedging index updates or pruning.
+                status['degraded_unavailable'] += 1
+                status['degraded_details'].append({'url': url, 'error': result.get('error', 'no body')})
             else:
                 status['errors'] += 1
                 status['error_details'].append({'url': url, 'error': result.get('error', 'no body')})
@@ -181,13 +198,18 @@ async def sync(cache, *, fetcher=None, log=print, limit=None):
             removed = sorted(previous - active)
             with mutation(cache):
                 archive_removed(cache, removed)
-                cache.save(loader.constants.RFO_INDEX_URL, loader.HTML, index)
+                cache.save(loader.constants.RFO_INDEX_URL, loader.HTML, index, flush=True)
+                manifest_dirty = False
                 atomic_json(state_path, {'urls': sorted(active)})
+                status['orphans_pruned'] = cache.prune_orphans()
             status['removed'] = len(removed)
     except (loader.Abort, Exception) as exc:
         status['errors'] += 1
         status['error_details'].append({'error': str(exc)})
     finally:
+        if manifest_dirty:
+            with mutation(cache):
+                cache.flush()
         status['finished_at'] = loader.server._now()
         status.update(cache_accounting(cache, active))
         status['requests'] = fetcher.requests

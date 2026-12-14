@@ -347,10 +347,13 @@ def test_reparse_bad_raw_cache_aborts_without_download_or_switch(tmp_path, recor
 
 
 def test_conditional_pdf_reload_downloads_only_new_or_changed_and_keeps_pacing(tmp_path, monkeypatch):
-    """Real fetch logic and pacer, with a fake origin and clock instead of waits."""
+    """Real fetch logic and pacer, with a fake pooled httpx origin and clock instead of waits."""
+    from contextlib import asynccontextmanager
     new_url = f'{fixture.UPLOADS}/NEW_RFO_Deviation_Part-10.pdf'
-    bodies = {GSA: fixture.pdf([['Original GSA']]), NASA: fixture.pdf([['Original NASA']])}
-    versions = {GSA: 'gsa-1', NASA: 'nasa-1'}
+    html_url = f'{loader.constants.RFO_INDEX_URL}/far-overhaul-part-10'
+    bodies = {GSA: fixture.pdf([['Original GSA']]), NASA: fixture.pdf([['Original NASA']]),
+              html_url: b'<html><body><h1>Part 10</h1></body></html>'}
+    versions = {GSA: 'gsa-1', NASA: 'nasa-1', html_url: 'part10-1'}
     now = [1_800_000_000.0]
     requests = []
 
@@ -363,42 +366,143 @@ def test_conditional_pdf_reload_downloads_only_new_or_changed_and_keeps_pacing(t
         pacing_dir=tmp_path / 'pacing', clock=lambda: now[0], sleep=sleep,
     )
     monkeypatch.setattr(loader.server, '_pacer', pacer)
-    monkeypatch.setattr(loader.shutil, 'which', lambda executable: '/fixture/curl')
 
-    async def origin(url, *, max_bytes, headers):
-        requests.append((url, now[0], dict(headers)))
-        etag = f'"{versions[url]}"'
-        response_headers = {'etag': etag, 'last-modified': 'Wed, 01 Oct 2025 12:00:00 GMT'}
-        if headers.get('If-None-Match') == etag:
-            return loader.httpx.Response(304, headers=response_headers), b''
-        response_headers['content-type'] = 'application/pdf'
-        assert len(bodies[url]) < max_bytes
-        return loader.httpx.Response(200, headers=response_headers), bodies[url]
+    class FakeClient:
+        @asynccontextmanager
+        async def stream(self, method, url, headers=None):
+            hdrs = dict(headers or {})
+            requests.append((url, now[0], hdrs))
+            etag = f'"{versions[url]}"'
+            response_headers = {'etag': etag, 'last-modified': 'Wed, 01 Oct 2025 12:00:00 GMT'}
+            if hdrs.get('If-None-Match') == etag:
+                yield loader.httpx.Response(304, headers=response_headers, content=b'')
+                return
+            response_headers['content-type'] = 'text/html' if url == html_url else 'application/pdf'
+            yield loader.httpx.Response(200, headers=response_headers, content=bodies[url])
 
-    monkeypatch.setattr(loader, '_conditional_curl_once', origin)
+    monkeypatch.setattr(loader.server, '_get_client', lambda: FakeClient())
     cache_path = tmp_path / 'raw-cache'
 
-    async def reload(urls):
+    async def reload(items):
         fetcher = loader.Fetcher(raw_cache=loader.Recorder(cache_path), retry_pause=0, log=lambda _: None)
-        results = {url: await fetcher.fetch(url, loader.PDF) for url in urls}
+        results = {url: await fetcher.fetch(url, kind) for url, kind in items}
         return fetcher, results
 
-    first, _ = asyncio.run(reload([GSA, NASA]))
-    assert (first.downloads, first.checks) == (2, 0)
-    unchanged, _ = asyncio.run(reload([GSA, NASA]))
-    assert (unchanged.downloads, unchanged.checks, unchanged.bytes) == (0, 2, 0)
+    first, _ = asyncio.run(reload([(GSA, loader.PDF), (NASA, loader.PDF), (html_url, loader.HTML)]))
+    assert (first.downloads, first.checks) == (3, 0)
+    unchanged, _ = asyncio.run(reload([(GSA, loader.PDF), (NASA, loader.PDF), (html_url, loader.HTML)]))
+    assert (unchanged.downloads, unchanged.checks, unchanged.bytes) == (0, 3, 0)
     bodies[NASA] = fixture.pdf([['Changed NASA']])
     versions[NASA] = 'nasa-2'
     bodies[new_url] = fixture.pdf([['New agency']])
     versions[new_url] = 'new-1'
-    changed, results = asyncio.run(reload([GSA, NASA, new_url]))
+    changed, results = asyncio.run(reload([(GSA, loader.PDF), (NASA, loader.PDF), (new_url, loader.PDF)]))
     assert (changed.downloads, changed.checks) == (2, 1)
     assert results[NASA]['body'] == bodies[NASA]
     assert results[new_url]['body'] == bodies[new_url]
     assert results[NASA]['sha256'] == hashlib.sha256(bodies[NASA]).hexdigest()
     assert all(later[1] - earlier[1] >= 3 for earlier, later in zip(requests, requests[1:]))
-    assert requests[2][2] == {'If-None-Match': '"gsa-1"', 'If-Modified-Since': 'Wed, 01 Oct 2025 12:00:00 GMT'}
+    assert requests[3][2] == {'If-None-Match': '"gsa-1"', 'If-Modified-Since': 'Wed, 01 Oct 2025 12:00:00 GMT'}
+    assert requests[5][2] == {'If-None-Match': '"part10-1"', 'If-Modified-Since': 'Wed, 01 Oct 2025 12:00:00 GMT'}
     assert requests[-1][2] == {}, 'a new URL must not inherit another PDF’s validators'
+
+
+def test_conditional_download_falls_back_to_curl_on_httpx_error(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    body = fixture.pdf([['Curl fallback']])
+    now = [1_800_000_000.0]
+
+    async def sleep(seconds):
+        now[0] += seconds
+
+    pacer = loader.server.FederalApiPacer(
+        bucket='www.acquisition.gov', default_interval=3.0,
+        environment={'FEDERAL_API_MIN_INTERVAL_SECONDS': '3'},
+        pacing_dir=tmp_path / 'pacing', clock=lambda: now[0], sleep=sleep,
+    )
+    monkeypatch.setattr(loader.server, '_pacer', pacer)
+    monkeypatch.setattr(loader.shutil, 'which', lambda executable: '/fixture/curl')
+
+    class BrokenClient:
+        @asynccontextmanager
+        async def stream(self, method, url, headers=None):
+            raise loader.httpx.ConnectError('simulated TLS error')
+            yield  # pragma: no cover
+
+    curl_calls = []
+
+    async def fake_curl(url, *, max_bytes, headers):
+        curl_calls.append(url)
+        return loader.httpx.Response(200, headers={'content-type': 'application/pdf', 'etag': '"c1"'}, content=body), body
+
+    monkeypatch.setattr(loader.server, '_get_client', lambda: BrokenClient())
+    monkeypatch.setattr(loader, '_conditional_curl_once', fake_curl)
+    fetcher = loader.Fetcher(raw_cache=loader.Recorder(tmp_path / 'raw-cache'), retry_pause=0, log=lambda _: None)
+    result = asyncio.run(fetcher.fetch(GSA, loader.PDF))
+    assert curl_calls == [GSA]
+    assert result['body'] == body
+
+
+def test_parse_pdf_opens_pdf_reader_once_for_multipage_pdf(monkeypatch):
+    body = fixture.pdf([['Page one'], ['Page two'], ['Page three'], ['Page four'], ['Page five']])
+    opens = 0
+    real_reader = loader._pdf.PdfReader
+
+    def counted_reader(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return real_reader(*args, **kwargs)
+
+    monkeypatch.setattr(loader._pdf, 'PdfReader', counted_reader)
+    parsed = loader.parse_pdf(body)
+    assert opens == 1
+    assert parsed['info']['total_pages'] == 5
+    assert [p['text'] for p in parsed['pages']] == ['Page one', 'Page two', 'Page three', 'Page four', 'Page five']
+
+
+def test_guidance_pdf_extracts_beyond_25_pages():
+    body = fixture.pdf([[f'Guidance page {i}'] for i in range(1, 28)])
+    parsed = loader.parse_guidance_pdf(body)
+    assert parsed['info']['total_pages'] == 27
+    assert parsed['info']['status'] == 'complete'
+    assert '[Page 27]\nGuidance page 27' in parsed['streams']['text']
+
+
+def test_parse_timeout_treated_as_transient_and_keeps_prior_good_copy(tmp_path, recording, monkeypatch, compact_parts):
+    path = tmp_path / 'd1.sqlite'
+    run(loader.LocalD1(path), Fetcher(recording))
+    good = rows(path, 'SELECT doc, error FROM sources WHERE snapshot = 1 AND key = ?', f'pdf:{NASA}')
+    real_parse = loader.parse
+
+    async def timeout_nasa(kind, body, **arguments):
+        if kind == 'pdf' and arguments.get('source_url') == NASA:
+            raise loader.ParseTimeoutError('pdf parsing exceeded its 300-second time budget.')
+        return await real_parse(kind, body, **arguments)
+
+    monkeypatch.setattr(loader, 'parse', timeout_nasa)
+    monkeypatch.setattr(loader, 'PARSER_VERSION', loader.PARSER_VERSION + '+timeout-test')
+    stats = run(loader.LocalD1(path), Fetcher(recording), full=True)
+    assert stats['parse_timeouts'] == 1
+    assert stats['parse_errors'] == 1
+    assert stats['transient_kept'] == 1
+    assert rows(path, 'SELECT doc, error FROM sources WHERE snapshot = 2 AND key = ?', f'pdf:{NASA}') == good
+
+
+def test_part_parse_error_threshold_aborts_before_switch(tmp_path, recording, monkeypatch, compact_parts):
+    path = tmp_path / 'd1.sqlite'
+    run(loader.LocalD1(path), Fetcher(recording))
+    real_parse = loader.parse
+
+    async def broken_parts(kind, body, **arguments):
+        if kind == 'html' and arguments.get('part') is not None:
+            return {'kind': 'html', 'info': {'error': 'DOM changed'}}
+        return await real_parse(kind, body, **arguments)
+
+    monkeypatch.setattr(loader, 'parse', broken_parts)
+    monkeypatch.setattr(loader, 'PARSER_VERSION', loader.PARSER_VERSION + '+dom-drift')
+    with pytest.raises(loader.Abort, match='fetched part pages failed to parse'):
+        run(loader.LocalD1(path), Fetcher(recording), full=True)
+    assert meta(path)['current'] == '1'
 
 
 @pytest.mark.parametrize('transient_error', [False, True], ids=['unposted-404', 'incomplete-503'])

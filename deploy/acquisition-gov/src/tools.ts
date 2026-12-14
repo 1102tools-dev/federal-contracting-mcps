@@ -151,41 +151,44 @@ function streamText(rows: Row[], from: number, to: number): string {
  * for a section its headings, in one round trip, then the text it returns. */
 async function htmlDocument(db: Database, key: string, heading: string | null, cursor: string | null,
   maximum: number): Promise<{src: Source; page: Record<string, Py>}> {
-  // Without a heading the page is a window of the text stream, known up front.
-  const first = cursor === null ? 0 : Number(cursor);
-  const [source, end, rows, headings] = await db.batch([
+  if (heading === null) {
+    // Without a heading the page is a window of the text stream, known up front.
+    const first = cursor === null ? 0 : Number(cursor);
+    const [source, end, rows] = await db.batch([
+      db.prepare(SOURCE + "?").bind(key),
+      db.prepare(STREAM_END).bind(key, "text"),
+      db.prepare(STREAM_ROWS).bind(key, "text", first + maximum, first),
+    ]);
+    const src = fetched(source.results, key);
+    const info = src.info;
+    if (info.error) throw new ToolError(info.error);
+    if (info.text_error) throw new ToolError(info.text_error);
+    const length = end.results[0]?.total ?? 0;
+    const window = chunkWindow(length, cursor, maximum);
+    const content = streamText(rows.results, window[0], window[1]);
+    return {src, page: {...chunkResult(content, window, length), issuance_date: info.issuance_date, updated_date: info.updated_date}};
+  }
+  const [source, headings] = await db.batch([
     db.prepare(SOURCE + "?").bind(key),
-    db.prepare(STREAM_END).bind(key, "text"),
-    db.prepare(STREAM_ROWS).bind(key, "text", heading === null ? first + maximum : 0, first),
-    db.prepare(`SELECT key, start, end FROM headings WHERE doc = ${DOC_OF} AND ? ORDER BY idx`).bind(key, heading === null ? 0 : 1),
+    db.prepare(`SELECT key, start, end FROM headings WHERE doc = ${DOC_OF} ORDER BY idx`).bind(key),
   ]);
   const src = fetched(source.results, key);
   const info = src.info;
   if (info.error) throw new ToolError(info.error);
-  let content: string;
-  let window: [number, number];
-  let length: number;
-  if (heading === null) {
-    if (info.text_error) throw new ToolError(info.text_error);
-    length = end.results[0]?.total ?? 0;
-    window = chunkWindow(length, cursor, maximum);
-    content = streamText(rows.results, window[0], window[1]);
-  } else {
-    // Only a complete section citation is reduced to its section number.
-    const number = sectionNumber(heading);
-    const searched = number !== null && number !== casefold(heading) ? ` (searched for section ${number})` : "";
-    const needle = number ?? casefold(heading);
-    const pattern = new RegExp(`(?<![${WORD}.])${escapeRegex(needle)}(?![${WORD}.])`, "u");
-    const exact = headings.results.filter(h => h.key === needle);
-    const candidates = exact.length ? exact : headings.results.filter(h => pattern.test(h.key));
-    if (!candidates.length) throw new ToolError(`section ${repr(heading)} was not found in the official source${searched}.`);
-    if (candidates.length > 1) throw new ToolError(`section ${repr(heading)} matches multiple headings; use a more specific heading.`);
-    const {start, end: stop} = candidates[0];
-    length = stop - start;
-    window = chunkWindow(length, cursor, maximum);
-    const {results} = await db.prepare(DOC_ROWS).bind(src.doc, "sections", start + window[1], start + window[0]).all();
-    content = streamText(results, start + window[0], start + window[1]);
-  }
+  // Only a complete section citation is reduced to its section number.
+  const number = sectionNumber(heading);
+  const searched = number !== null && number !== casefold(heading) ? ` (searched for section ${number})` : "";
+  const needle = number ?? casefold(heading);
+  const pattern = new RegExp(`(?<![${WORD}.])${escapeRegex(needle)}(?![${WORD}.])`, "u");
+  const exact = headings.results.filter(h => h.key === needle);
+  const candidates = exact.length ? exact : headings.results.filter(h => pattern.test(h.key));
+  if (!candidates.length) throw new ToolError(`section ${repr(heading)} was not found in the official source${searched}.`);
+  if (candidates.length > 1) throw new ToolError(`section ${repr(heading)} matches multiple headings; use a more specific heading.`);
+  const {start, end: stop} = candidates[0];
+  const length = stop - start;
+  const window = chunkWindow(length, cursor, maximum);
+  const {results} = await db.prepare(DOC_ROWS).bind(src.doc, "sections", start + window[1], start + window[0]).all();
+  const content = streamText(results, start + window[0], start + window[1]);
   return {src, page: {...chunkResult(content, window, length), issuance_date: info.issuance_date, updated_date: info.updated_date}};
 }
 
@@ -318,39 +321,60 @@ async function listRfoAgencyDeviations(db: Database, args: Args): Promise<Py> {
   const limit = Number(a.limit);
   const wanted = a.part !== null ? validatePart(a.part) : null;
   const agencyFilter = agencyFilterOf(a.agency);
-  const index = await loadIndex(db);
-  const matched = matchingAgencyNames(index.agencies, agencyFilter);
+  let sourceUrl: string;
+  let retrievedAt: string;
+  let contentSha256: string;
+  let cardWarnings: string[];
   let matches: Row[] = [];
   let selected: Row[] = [];
-  if (!agencyFilter || matched.size) {
-    let where = "doc = ?";
-    const values: unknown[] = [index.doc];
-    if (wanted !== null) {
-      where += " AND part = ?";
-      values.push(wanted);
-    }
-    if (agencyFilter) {
+  if (!agencyFilter) {
+    // Part-only lookup needs no agency-alias expansion: one D1 round trip.
+    const [source, parts, matchRes, selectRes] = await db.batch([
+      db.prepare(SOURCE + "'index'"),
+      db.prepare(`SELECT item FROM index_parts WHERE doc = ${DOC_OF} AND part = ? ORDER BY ordinal`).bind("index", wanted),
+      db.prepare(`SELECT agency, source_id, part FROM index_deviations WHERE doc = ${DOC_OF} AND part = ? ORDER BY seq`).bind("index", wanted),
+      db.prepare(`SELECT item FROM index_deviations WHERE doc = ${DOC_OF} AND part = ? ORDER BY seq LIMIT ?`).bind("index", wanted, limit),
+    ]);
+    const row = source.results[0];
+    if (!row || row.info === null) throw new DataMissing("no index in the current snapshot");
+    sourceUrl = row.final_url;
+    retrievedAt = row.retrieved_at;
+    contentSha256 = row.content_sha256;
+    cardWarnings = parts.results.flatMap(r => JSON.parse(r.item).warnings ?? []);
+    matches = matchRes.results;
+    selected = selectRes.results;
+  } else {
+    const index = await loadIndex(db);
+    sourceUrl = index.source_url;
+    retrievedAt = index.retrieved_at;
+    contentSha256 = index.content_sha256;
+    cardWarnings = index.cards.filter(c => wanted === null || c.part === wanted).flatMap(c => c.item.warnings ?? []);
+    const matched = matchingAgencyNames(index.agencies, agencyFilter);
+    if (matched.size) {
+      let where = "doc = ?";
+      const values: unknown[] = [index.doc];
+      if (wanted !== null) {
+        where += " AND part = ?";
+        values.push(wanted);
+      }
       where += ` AND agency IN (${placeholders(matched.size)})`;
       values.push(...matched);
+      [{results: matches}, {results: selected}] = await db.batch([
+        db.prepare(`SELECT agency, source_id, part FROM index_deviations WHERE ${where} ORDER BY seq`).bind(...values),
+        db.prepare(`SELECT item FROM index_deviations WHERE ${where} ORDER BY seq LIMIT ?`).bind(...values, limit),
+      ]);
     }
-    [{results: matches}, {results: selected}] = await db.batch([
-      db.prepare(`SELECT agency, source_id, part FROM index_deviations WHERE ${where} ORDER BY seq`).bind(...values),
-      db.prepare(`SELECT item FROM index_deviations WHERE ${where} ORDER BY seq LIMIT ?`).bind(...values, limit),
-    ]);
   }
-  const results = selected.map(r => ({...JSON.parse(r.item), retrieved_at: index.retrieved_at}));
+  const results = selected.map(r => ({...JSON.parse(r.item), retrieved_at: retrievedAt}));
   const names = pySorted(new Set(matches.map(m => m.agency)));
-  const warnings = ["Documents are listed as posted; retrieve the PDF before relying on dates or applicability."];
-  for (const card of index.cards) {
-    if (wanted === null || card.part === wanted) warnings.push(...(card.item.warnings ?? []));
-  }
+  const warnings = ["Documents are listed as posted; retrieve the PDF before relying on dates or applicability.", ...cardWarnings];
   if (agencyFilter && names.length > 1) warnings.push(`The agency filter matched multiple normalized names: ${repr(names)}.`);
   if (matches.length > limit) {
     warnings.push(`Results were truncated from ${matches.length} to ${limit}. Narrow the agency filter or query individual FAR parts to retrieve the remaining entries.`);
   }
   const duplicates = matches.length - new Set(matches.map(m => `${m.source_id} ${m.part}`)).size;
   if (duplicates) warnings.push(`The official index contains ${duplicates} duplicate entry or entries; they were preserved.`);
-  return {source_url: index.source_url, retrieved_at: index.retrieved_at, content_sha256: index.content_sha256,
+  return {source_url: sourceUrl, retrieved_at: retrievedAt, content_sha256: contentSha256,
     count: results.length, total_matches: matches.length, results, warnings};
 }
 
@@ -394,9 +418,10 @@ function documentFields(pages: Page[], dates: Record<string, [number, number, st
     return match ? match[2] : null;
   };
   const issuance = labeled("Issued") ?? labeled("Date") ?? labeled("Standalone");
+  const explicitEffective = labeled("Effective");
   return {
     issuance_date: issuance,
-    effective_date: labeled("EffectiveRelative") ? issuance : labeled("Effective"),
+    effective_date: labeled("EffectiveRelative") && issuance !== null ? issuance : explicitEffective,
     expiration_date: labeled("Expiration") ?? labeled("Expires"),
     applicability_text: applicability || null,
   };
@@ -448,7 +473,7 @@ function readPdf(info: Record<string, any>, rows: Row[], pageStart: PyInt, pageE
     warnings.push("Selected pages contain no extractable text and may be scanned images.");
   } else if (empty || warnings.some(w => w.includes("parser limit"))) {
     status = "partial";
-    warnings.push(`${empty} selected page(s) contained no extractable text.`);
+    if (empty) warnings.push(`${empty} selected page(s) contained no extractable text.`);
   } else {
     status = "complete";
   }
