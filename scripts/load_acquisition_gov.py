@@ -713,6 +713,7 @@ class Fetcher:
         current = server._validated_url(url)
         for redirect in range(constants.MAX_REDIRECTS + 1):
             self.requests += 1
+            used_curl = False
             async with server._pacer.request_slot() as pacing:
                 try:
                     async with server._get_client().stream("GET", current, headers=headers) as response:
@@ -720,6 +721,7 @@ class Fetcher:
                 except httpx.RequestError as exc:
                     if shutil.which("curl"):
                         response, body = await _conditional_curl_once(current, max_bytes=max_bytes, headers=headers)
+                        used_curl = True
                     else:
                         raise RuntimeError(f"Network error calling Acquisition.gov: {exc}") from exc
                 pacing.observe_response(response)
@@ -753,8 +755,11 @@ class Fetcher:
             content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type not in allowed:
                 raise RuntimeError(f"Unexpected Content-Type {content_type!r} from Acquisition.gov.")
-            if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity", "gzip"):
+            encoding = response.headers.get("content-encoding", "identity").strip().lower()
+            if encoding not in ("", "identity", "gzip"):
                 raise RuntimeError("Unexpected compressed Acquisition.gov response; only identity or gzip encoding is supported.")
+            if used_curl and encoding == "gzip":
+                body = server._bounded_gunzip(body, max_bytes=max_bytes)
             self.downloads += 1
             self.bytes += len(body)
             return {"url": url, "final_url": current, "content_type": content_type, "body": body,
