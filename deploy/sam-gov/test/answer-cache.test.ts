@@ -69,7 +69,7 @@ test("errors are not cached, a new release starts fresh, and cache lifetimes are
   await handleMessage(call("get_data_status", {}), env);
   assert.match([...cache.store.values()][0].control, /max-age=60$/);
   await handleMessage(call("get_opportunity", {notice_id: "c".repeat(32)}), env);
-  assert.ok([...cache.store.values()].some(e => /max-age=86400$/.test(e.control)));
+  assert.ok([...cache.store.values()].some(e => /max-age=3600$/.test(e.control)));
   const next: any = {};
   await handleMessage(call("get_data_status", {}), {...env, RELEASE_SHA: "r2"}, next);
   assert.equal(next.cache, "miss");

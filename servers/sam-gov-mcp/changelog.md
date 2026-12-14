@@ -2,6 +2,18 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.19
+
+Silent-error audit and parity release (Round 11):
+
+- `vendor_responsibility_check` now inspects all registration records for a UEI (flagging `MULTIPLE_ENTITY_RECORDS` instead of silently dropping extra records), requests up to 100 exclusion records and flags `EXCLUSION_RESULTS_TRUNCATED` or `EXCLUSION_SHAPE_UNEXPECTED` instead of returning a false clear, and flags lapsed SBA certifications (`SBA_CERTIFICATION_LAPSED`) from `certificationExitDate`.
+- Upstream `200` responses that are empty or non-JSON now raise a clear unreadable-response error instead of silently falling back to `totalRecords: 0`.
+- `search_opportunities` notes when `agency_keyword` filters only the current page, stops rewriting short string `zip_code` prefixes, and rejects reversed `response_deadline` ranges.
+- Empty UEI or CAGE inputs now raise a clear input error consistently across `lookup_entity_by_uei`, `lookup_entity_by_cage`, and `check_exclusion_by_uei`.
+- `lookup_entity_by_cage` and `search_entities` now validate `include_sections` and keep `entityRegistration`; `get_entity_reps_and_certs` and `get_entity_integrity_info` include the public-display opt-out note and preserve `financialAssistanceResponses` and `pdfLinks`.
+- Tightened validation for numeric bracket ranges, reversed award/subaward dates, bare NAICS operators, the 400,000 award pagination ceiling, whitespace-only filters, and `search_deleted_awards` safety checks.
+- Added `ESB` and `NONE` set-aside codes (matching the hosted edition), marked SBA code `A4` as no longer active, normalized empty Federal Hierarchy responses, and exposed `additionalProperties: false` in `list_tools()`.
+
 ## 1.0.18
 
 Clearer error messages: when the government's API is down, slow or limiting requests, the message says so and how long to wait, and it no longer shows raw server text. It also no longer blames your search terms when the government's server fails. Limits are unchanged. Tools and answers are unchanged.

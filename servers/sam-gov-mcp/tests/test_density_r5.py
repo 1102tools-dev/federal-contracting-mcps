@@ -95,48 +95,35 @@ FORMAT_INVALID_UEI_CASES = [
 ALL_INVALID_UEI_CASES = EMPTY_UEI_CASES + FORMAT_INVALID_UEI_CASES
 
 
-# lookup_entity_by_uei returns empty result dict for empty/whitespace UEI;
-# only format-invalid (non-empty) UEIs raise.
-@pytest.mark.parametrize("uei,match", FORMAT_INVALID_UEI_CASES)
+# lookup_entity_by_uei strictly raises UserInputError on empty, whitespace,
+# and format-invalid UEIs (Round 11 fix: avoids silent totalRecords=0).
+@pytest.mark.parametrize("uei,match", ALL_INVALID_UEI_CASES)
 def test_uei_invalid_lookup_entity_by_uei(uei, match):
     asyncio.run(_call_expect_error("lookup_entity_by_uei", match, uei=uei))
 
 
-def test_uei_empty_lookup_entity_by_uei_returns_empty_result():
-    result = asyncio.run(_call("lookup_entity_by_uei", uei=""))
-    payload = result.structured_content if hasattr(result, "structured_content") else (result[1] if isinstance(result, tuple) else result)
-    if isinstance(payload, dict):
-        assert payload.get("totalRecords", 0) == 0
+def test_uei_empty_lookup_entity_by_uei_raises():
+    asyncio.run(_call_expect_error("lookup_entity_by_uei", "cannot be empty", uei=""))
 
 
-def test_uei_whitespace_lookup_entity_by_uei_returns_empty_result():
-    result = asyncio.run(_call("lookup_entity_by_uei", uei="   "))
-    payload = result.structured_content if hasattr(result, "structured_content") else (result[1] if isinstance(result, tuple) else result)
-    if isinstance(payload, dict):
-        assert payload.get("totalRecords", 0) == 0
+def test_uei_whitespace_lookup_entity_by_uei_raises():
+    asyncio.run(_call_expect_error("lookup_entity_by_uei", "cannot be empty", uei="   "))
 
 
-# check_exclusion_by_uei returns empty result dict for empty/whitespace
-# (graceful handling) and only raises on format errors.
-@pytest.mark.parametrize("uei,match", FORMAT_INVALID_UEI_CASES)
+# check_exclusion_by_uei strictly raises UserInputError on empty, whitespace,
+# and format-invalid UEIs (Round 11 fix: avoids silent false clearance).
+@pytest.mark.parametrize("uei,match", ALL_INVALID_UEI_CASES)
 def test_uei_invalid_check_exclusion_by_uei(uei, match):
     asyncio.run(_call_expect_error("check_exclusion_by_uei", match, uei=uei))
 
 
-def test_uei_empty_check_exclusion_returns_empty_result():
-    """Empty UEI returns dict with totalRecords=0 instead of raising."""
-    result = asyncio.run(_call("check_exclusion_by_uei", uei=""))
-    # Result is wrapped: CallToolResult on mcp>=2, (content, payload) tuple on 1.x
-    payload = result.structured_content if hasattr(result, "structured_content") else (result[1] if isinstance(result, tuple) else result)
-    if isinstance(payload, dict):
-        assert payload.get("totalRecords", 0) == 0
+def test_uei_empty_check_exclusion_raises():
+    """Empty UEI raises UserInputError instead of returning totalRecords=0."""
+    asyncio.run(_call_expect_error("check_exclusion_by_uei", "cannot be empty", uei=""))
 
 
-def test_uei_whitespace_check_exclusion_returns_empty_result():
-    result = asyncio.run(_call("check_exclusion_by_uei", uei="   "))
-    payload = result.structured_content if hasattr(result, "structured_content") else (result[1] if isinstance(result, tuple) else result)
-    if isinstance(payload, dict):
-        assert payload.get("totalRecords", 0) == 0
+def test_uei_whitespace_check_exclusion_raises():
+    asyncio.run(_call_expect_error("check_exclusion_by_uei", "cannot be empty", uei="   "))
 
 
 @pytest.mark.parametrize("uei,match", ALL_INVALID_UEI_CASES)
@@ -235,17 +222,7 @@ INVALID_CAGE_CASES = [
 
 @pytest.mark.parametrize("cage,match", INVALID_CAGE_CASES)
 def test_cage_invalid_lookup_entity_by_cage(cage, match):
-    """Invalid CAGE raises validation error.
-
-    Note: lookup_entity_by_cage returns an empty-result dict for empty/
-    whitespace input rather than raising, so empty cases hit a different
-    path. We assert the returned shape for those, format errors for the rest.
-    """
-    if cage.strip() == "":
-        # Empty/whitespace returns empty result dict, doesn't raise
-        result = asyncio.run(_call("lookup_entity_by_cage", cage_code=cage))
-        # Result is CallToolResult on mcp>=2, (call_result, payload) tuple on 1.x
-        return
+    """Invalid, empty, or whitespace CAGE raises UserInputError (Round 11 fix)."""
     asyncio.run(_call_expect_error("lookup_entity_by_cage", match, cage_code=cage))
 
 

@@ -19,6 +19,8 @@ the server returns an actionable regeneration message.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import urllib.parse
@@ -43,6 +45,7 @@ from .constants import (
     DEFAULT_TIMEOUT,
     ENTITY_MAX_SIZE,
     ENTITY_PATH,
+    ENTITY_SECTIONS,
     EXCLUSION_MAX_SIZE,
     EXCLUSIONS_PATH,
     FH_HIERARCHY_PATH,
@@ -104,6 +107,11 @@ def _coerce_str(value: Any, *, field: str) -> str | None:
     )
 
 
+def _parse_mmddyyyy(value: str) -> date:
+    mm, dd, yyyy = value.split("/")
+    return date(int(yyyy), int(mm), int(dd))
+
+
 def _validate_date_mmddyyyy(
     value: str | None, *, field: str, allow_range: bool = True
 ) -> str | None:
@@ -124,6 +132,12 @@ def _validate_date_mmddyyyy(
         parts = value.strip("[]").split(",")
         for p in parts:
             _validate_date_mmddyyyy(p, field=f"{field} (range part)")
+        start_d = _parse_mmddyyyy(parts[0])
+        end_d = _parse_mmddyyyy(parts[1])
+        if start_d > end_d:
+            raise UserInputError(
+                f"{field}={value!r} has start date ({parts[0]}) after end date ({parts[1]})."
+            )
         return value
     if not _MMDDYYYY_RE.match(value):
         range_hint = " or bracketed range [MM/DD/YYYY,MM/DD/YYYY]" if allow_range else ""
@@ -132,8 +146,7 @@ def _validate_date_mmddyyyy(
             f"Got {value!r}. ISO 8601 and YYYY-MM-DD are rejected."
         )
     try:
-        mm, dd, yyyy = value.split("/")
-        date(int(yyyy), int(mm), int(dd))
+        _parse_mmddyyyy(value)
     except ValueError as exc:
         raise UserInputError(f"{field}={value!r} is not a valid calendar date: {exc}") from exc
     return value
@@ -341,6 +354,47 @@ def _clamp_str_len(value: str | None, *, field: str, maximum: int) -> str | None
     return value
 
 
+def _clean_text(
+    value: str | None, *, field: str, maximum: int | None = None
+) -> str | None:
+    """Validate control chars, strip surrounding whitespace, drop empty strings, and clamp length."""
+    if value is None:
+        return None
+    _validate_waf_safe(value, field=field)
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if maximum is not None:
+        _clamp_str_len(stripped, field=field, maximum=maximum)
+    return stripped
+
+
+def _normalize_entity_sections(include_sections: list[str] | None) -> list[str]:
+    """Validate Entity Management includeSections against ENTITY_SECTIONS and
+    ensure entityRegistration is always included unless All is requested."""
+    if include_sections is None:
+        return ["entityRegistration", "coreData"]
+    if len(include_sections) == 0:
+        raise UserInputError(
+            "include_sections cannot be empty. Omit it for defaults "
+            "(['entityRegistration', 'coreData']) or pass one or more of: "
+            f"{', '.join(sorted(ENTITY_SECTIONS))}."
+        )
+    cleaned: list[str] = []
+    for sec in include_sections:
+        if not isinstance(sec, str) or sec.strip() not in ENTITY_SECTIONS:
+            raise UserInputError(
+                f"include_sections contains invalid section {sec!r}. "
+                f"Valid sections: {', '.join(sorted(ENTITY_SECTIONS))}."
+            )
+        s = sec.strip()
+        if s not in cleaned:
+            cleaned.append(s)
+    if "entityRegistration" not in cleaned and "All" not in cleaned:
+        cleaned.insert(0, "entityRegistration")
+    return cleaned
+
+
 def _validate_code_in_dict(
     value: str | None,
     *,
@@ -380,6 +434,7 @@ def _validate_naics(value: Any, *, field: str = "naics_code", allow_operators: b
     # Allow SAM.gov boolean operators on Contract Awards
     if allow_operators:
         parts = re.split(r"[~!]", s)
+        valid_parts = 0
         for p in parts:
             p = p.strip()
             if not p:
@@ -389,6 +444,11 @@ def _validate_naics(value: Any, *, field: str = "naics_code", allow_operators: b
                     f"{field}={value!r}: NAICS code {p!r} must be 2-6 digits. "
                     f"Use ~ for OR, ! for NOT (e.g. '541511~541512', '!541511')."
                 )
+            valid_parts += 1
+        if valid_parts == 0:
+            raise UserInputError(
+                f"{field}={value!r} must contain at least one 2-6 digit NAICS code."
+            )
         return s
     if not _NAICS_RE.match(s):
         raise UserInputError(
@@ -403,7 +463,7 @@ def _validate_bracket_range(
     field: str,
     inner_validator: Any = None,
 ) -> str | None:
-    """Validate [min,max] bracket range format used for dollars_obligated etc."""
+    """Validate [min,max] numeric bracket range format used for dollars_obligated etc."""
     if value is None:
         return None
     s = value.strip()
@@ -413,7 +473,31 @@ def _validate_bracket_range(
         raise UserInputError(
             f"{field}={value!r} must use bracket format '[min,max]' (e.g. '[1000,50000]')."
         )
-    return s
+    parts = [p.strip() for p in s[1:-1].split(",")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise UserInputError(
+            f"{field}={value!r} must contain exactly two numeric bounds '[min,max]' "
+            f"(e.g. '[1000,50000]', without currency symbols or thousands commas)."
+        )
+    if inner_validator is not None:
+        for p in parts:
+            inner_validator(p)
+        return f"[{parts[0]},{parts[1]}]"
+    try:
+        lo = float(parts[0])
+        hi = float(parts[1])
+    except ValueError as exc:
+        raise UserInputError(
+            f"{field}={value!r} bounds must be plain numbers '[min,max]' "
+            f"(e.g. '[1000,50000]')."
+        ) from exc
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise UserInputError(f"{field}={value!r} bounds must be finite numbers.")
+    if lo > hi:
+        raise UserInputError(
+            f"{field}={value!r} has min ({parts[0]}) greater than max ({parts[1]})."
+        )
+    return f"[{parts[0]},{parts[1]}]"
 
 
 # ---------------------------------------------------------------------------
@@ -616,7 +700,7 @@ async def _get(
         r.raise_for_status()
         # Most endpoints return JSON; opportunity description endpoint returns
         # a JSON object with a "description" HTML field.
-        content_type = r.headers.get("content-type", "")
+        content_type = r.headers.get("content-type", "").lower()
         if "json" in content_type:
             try:
                 parsed = r.json()
@@ -633,13 +717,22 @@ async def _get(
         # Contract Awards returns plain text for certain errors even on 200
         # (e.g. "Max value allowed for parameter \"limit\" is 100").
         # Also returns HTML for auth errors (e.g. <h1>API_KEY_INVALID</h1>).
-        body = _redact_sensitive_text(r.text.strip(), api_key)
-        if body and not body.startswith("{"):
-            if "api_key_invalid" in body.lower():
-                raise ToolError(_format_error(403, "", api_key))
+        raw_body = r.text.strip()
+        if not raw_body:
             raise ToolError(_UNREADABLE)
-        # Sometimes SAM.gov returns text/html for errors even on 200
-        return {"raw_response": _redact_sensitive_text(r.text, api_key)}
+        if raw_body.startswith("{"):
+            try:
+                parsed = json.loads(raw_body)
+            except ValueError as e:
+                raise ToolError(_UNREADABLE) from e
+            data = _redact_sensitive_payload(parsed, api_key)
+            if not isinstance(data, dict):
+                raise ToolError(_UNREADABLE)
+            return data
+        body = _redact_sensitive_text(raw_body, api_key)
+        if "api_key_invalid" in body.lower():
+            raise ToolError(_format_error(403, "", api_key))
+        raise ToolError(_UNREADABLE)
     except httpx.HTTPStatusError as e:
         raise ToolError(
             _format_error(e.response.status_code, e.response.text, api_key)
@@ -722,15 +815,8 @@ async def lookup_entity_by_uei(
     sam_registered='Yes' (default) returns only fully registered entities.
     Use 'No' to find entities with a UEI assigned but incomplete registration.
     """
-    if not uei or not uei.strip():
-        return {"totalRecords": 0, "entityData": [], "_note": "Empty UEI provided."}
-
     uei = _validate_uei(uei)
-
-    if include_sections is None:
-        include_sections = ["entityRegistration", "coreData"]
-    elif "entityRegistration" not in include_sections and "All" not in include_sections:
-        include_sections = ["entityRegistration"] + list(include_sections)
+    include_sections = _normalize_entity_sections(include_sections)
 
     params = {
         "ueiSAM": uei,
@@ -753,13 +839,8 @@ async def lookup_entity_by_cage(
     Public records only: entities that opted out of public display never
     appear, so zero results does not mean the entity is unregistered.
     """
-    if not cage_code or not cage_code.strip():
-        return {"totalRecords": 0, "entityData": [], "_note": "Empty CAGE code provided."}
-
     cage_code = _validate_cage(cage_code)
-
-    if include_sections is None:
-        include_sections = ["entityRegistration", "coreData"]
+    include_sections = _normalize_entity_sections(include_sections)
     params = {
         "cageCode": cage_code,
         "samRegistered": "Yes",
@@ -871,17 +952,12 @@ async def search_entities(
             sba_business_type_code, field="sba_business_type_code",
             valid_codes=SBA_BUSINESS_TYPE_CODES,
         )
-    # WAF-safe + length clamp on user-controlled strings
-    legal_business_name = _clamp_str_len(
-        _validate_waf_safe(legal_business_name, field="legal_business_name"),
-        field="legal_business_name", maximum=200,
+    # WAF-safe + strip + length clamp on user-controlled strings
+    legal_business_name = _clean_text(
+        legal_business_name, field="legal_business_name", maximum=200
     )
-    free_text = _clamp_str_len(
-        _validate_waf_safe(free_text, field="free_text"),
-        field="free_text", maximum=500,
-    )
-    if include_sections is None:
-        include_sections = ["entityRegistration", "coreData"]
+    free_text = _clean_text(free_text, field="free_text", maximum=500)
+    include_sections = _normalize_entity_sections(include_sections)
 
     params: dict[str, Any] = {
         "samRegistered": "Yes",
@@ -946,7 +1022,7 @@ async def get_entity_reps_and_certs(
     data = await _get(ENTITY_PATH, params)
 
     if not summary_only and not clause_filter:
-        return data
+        return _note_if_no_public_record(data)
 
     # Normalize XML-to-JSON single-item collapse: SAM sometimes returns entityData
     # as a dict instead of a list when there's one match.
@@ -954,7 +1030,7 @@ async def get_entity_reps_and_certs(
     if entity_data:
         data["entityData"] = entity_data
     if not entity_data:
-        return data
+        return _note_if_no_public_record(data)
 
     def _ci_get_list(container: Any, *names: str) -> list[Any]:
         """Case-insensitive key lookup tolerating SAM's mixed-case JSON keys.
@@ -993,6 +1069,9 @@ async def get_entity_reps_and_certs(
             _ci_get_list(qualifications, "architectEngineerResponses")
             or _ci_get_list(certifications, "architectEngineerResponses")
         )
+        fin_assist_responses = _ci_get_list(
+            certifications, "financialAssistanceResponses"
+        )
 
         def _clause_matches(item: dict[str, Any]) -> bool:
             if not clause_filter:
@@ -1004,29 +1083,35 @@ async def get_entity_reps_and_certs(
         def _summarize(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             out: list[dict[str, Any]] = []
             for item in items:
+                if not isinstance(item, dict):
+                    continue
                 if not _clause_matches(item):
                     continue
                 if summary_only:
                     out.append({
                         "provisionId": item.get("provisionId"),
                         "title": item.get("title"),
-                        "answerCount": len(item.get("listOfAnswers") or []),
+                        "answerCount": len(_as_list(item.get("listOfAnswers"))),
                     })
                 else:
                     out.append(item)
             return out
 
-        entity["repsAndCerts"] = {
+        new_rc: dict[str, Any] = {
             "certifications": {
                 "farResponses": _summarize(far_responses),
                 "dfarsResponses": _summarize(dfars_responses),
                 "architectEngineerResponses": _summarize(architect_responses),
+                "financialAssistanceResponses": _summarize(fin_assist_responses),
             },
             "_summary_only": summary_only,
             "_clause_filter": clause_filter,
         }
+        if "pdfLinks" in rc:
+            new_rc["pdfLinks"] = rc["pdfLinks"]
+        entity["repsAndCerts"] = new_rc
 
-    return data
+    return _note_if_no_public_record(data)
 
 
 @mcp.tool(annotations={"title": "Get Entity Integrity Info", "readOnlyHint": True, "destructiveHint": False})
@@ -1044,7 +1129,7 @@ async def get_entity_integrity_info(uei: str) -> dict[str, Any]:
         "includeSections": "entityRegistration,integrityInformation",
         "proceedingsData": "Yes",
     }
-    return await _get(ENTITY_PATH, params)
+    return _note_if_no_public_record(await _get(ENTITY_PATH, params))
 
 
 # ---------------------------------------------------------------------------
@@ -1063,8 +1148,6 @@ async def check_exclusion_by_uei(uei: str) -> dict[str, Any]:
     This is the single most important check for FAR 9.104-1 responsibility
     determinations and FAR 9.405 debarment prohibitions.
     """
-    if not uei or not uei.strip():
-        return {"totalRecords": 0, "excludedEntity": [], "_note": "Empty UEI provided."}
     uei = _validate_uei(uei)
     params = {"ueiSAM": uei}
     return await _get(EXCLUSIONS_PATH, params)
@@ -1108,14 +1191,12 @@ async def search_exclusions(
     activation_date_range = _validate_date_mmddyyyy(
         activation_date_range, field="activation_date_range"
     )
-    entity_name = _clamp_str_len(
-        _validate_waf_safe(entity_name, field="entity_name"),
-        field="entity_name", maximum=200,
+    entity_name = _clean_text(entity_name, field="entity_name", maximum=200)
+    free_text = _clean_text(free_text, field="free_text", maximum=500)
+    excluding_agency_code = _clean_text(
+        excluding_agency_code, field="excluding_agency_code", maximum=100
     )
-    free_text = _clamp_str_len(
-        _validate_waf_safe(free_text, field="free_text"),
-        field="free_text", maximum=500,
-    )
+    state_province = _clean_text(state_province, field="state_province", maximum=100)
     if cage_code:
         cage_code = _validate_cage(cage_code)
 
@@ -1237,9 +1318,6 @@ async def search_opportunities(
     )
 
     # 364-day cap + reversed-range check (SAM API enforces both; pre-check here)
-    def _parse_mmddyyyy(s: str) -> date:
-        mm, dd, yyyy = s.split("/")
-        return date(int(yyyy), int(mm), int(dd))
     pf = _parse_mmddyyyy(posted_from)
     pt = _parse_mmddyyyy(posted_to)
     if pf > pt:
@@ -1253,13 +1331,22 @@ async def search_opportunities(
             f"({(pt - pf).days} days). SAM.gov hard-caps this range; "
             f"chain multiple calls with sequential date windows to cover longer periods."
         )
+    if response_deadline_from and response_deadline_to:
+        if _parse_mmddyyyy(response_deadline_from) > _parse_mmddyyyy(response_deadline_to):
+            raise UserInputError(
+                f"response_deadline_from ({response_deadline_from}) is after "
+                f"response_deadline_to ({response_deadline_to}). "
+                f"SAM.gov requires response_deadline_from <= response_deadline_to."
+            )
 
     naics_code = _validate_naics(naics_code, field="naics_code")
     psc_code = _coerce_str(psc_code, field="psc_code")
+    raw_zip_is_int = isinstance(zip_code, int) and not isinstance(zip_code, bool)
     zip_code = _coerce_str(zip_code, field="zip_code")
-    if zip_code and zip_code.isdigit() and len(zip_code) < 5:
+    if raw_zip_is_int and zip_code and zip_code.isdigit() and len(zip_code) < 5:
         # An int zip like 6511 lost its leading zero in coercion; New Haven
-        # is 06511 and the API silently returns nothing for '6511'.
+        # is 06511 and the API silently returns nothing for '6511'. Only pad
+        # int inputs so string prefixes aren't silently rewritten.
         zip_code = zip_code.zfill(5)
     if state is not None:
         state = state.strip().upper()
@@ -1271,14 +1358,12 @@ async def search_opportunities(
     if set_aside:
         # BICiv is documented mixed-case; validation upcased it for lookup.
         set_aside = SET_ASIDE_WIRE_CASING.get(set_aside, set_aside)
-    title = _clamp_str_len(
-        _validate_waf_safe(title, field="title"),
-        field="title", maximum=500,
+    title = _clean_text(title, field="title", maximum=500)
+    solicitation_number = _clean_text(
+        solicitation_number, field="solicitation_number", maximum=100
     )
-    solicitation_number = _clamp_str_len(
-        _validate_waf_safe(solicitation_number, field="solicitation_number"),
-        field="solicitation_number", maximum=100,
-    )
+    notice_id = _clean_text(notice_id, field="notice_id", maximum=100)
+    agency_keyword = _clean_text(agency_keyword, field="agency_keyword", maximum=200)
 
     params: dict[str, Any] = {
         "postedFrom": posted_from,
@@ -1312,15 +1397,25 @@ async def search_opportunities(
     result = await _get(OPPORTUNITIES_PATH, params)
 
     # Post-filter by agency if requested (the deptname/subtier API params are broken)
-    if agency_keyword and isinstance(result.get("opportunitiesData"), list):
+    if agency_keyword and result.get("opportunitiesData") is not None:
+        raw_opps = _as_list(result.get("opportunitiesData"))
         keyword_upper = agency_keyword.upper()
         filtered = [
-            o for o in result["opportunitiesData"]
-            if keyword_upper in (o.get("fullParentPathName") or "").upper()
+            o for o in raw_opps
+            if isinstance(o, dict)
+            and keyword_upper in (o.get("fullParentPathName") or "").upper()
         ]
         result["opportunitiesData"] = filtered
         result["totalRecords_postFilter"] = len(filtered)
         result["_postFilter"] = f"agency_keyword={agency_keyword!r}"
+        total_unfiltered = _safe_int(result.get("totalRecords"), default=0)
+        if total_unfiltered > len(raw_opps):
+            result["_note"] = (
+                f"agency_keyword={agency_keyword!r} only post-filtered this page "
+                f"({len(raw_opps)} of {total_unfiltered} totalRecords). "
+                f"Additional matches may exist on subsequent pages; paginate with "
+                f"offset or narrow posted_from/posted_to."
+            )
 
     return result
 
@@ -1512,6 +1607,13 @@ async def search_contract_awards(
     limit = _clamp(limit, field="limit", lo=1, hi=CONTRACT_AWARDS_MAX_LIMIT)
     if offset < 0:
         raise UserInputError(f"offset must be >= 0. Got {offset}.")
+    if offset * limit >= 400_000:
+        raise UserInputError(
+            f"offset ({offset}) * limit ({limit}) = {offset * limit:,} reaches or "
+            f"exceeds SAM.gov's hard 400,000-record pagination ceiling (which "
+            f"triggers HTTP 500/400 upstream). Narrow the search with filters "
+            f"(e.g. fiscal_year, date_signed, agency, NAICS) before paging."
+        )
 
     # UEI / CAGE format validation (only when provided)
     if awardee_uei:
@@ -1535,15 +1637,25 @@ async def search_contract_awards(
     date_signed = _validate_date_mmddyyyy(date_signed, field="date_signed")
     last_modified_date = _validate_date_mmddyyyy(last_modified_date, field="last_modified_date")
 
-    # WAF-safe string check on free_text and awardee_name (SAM drops connection on
-    # quotes/angle brackets/SQL). Length clamps too.
-    free_text = _clamp_str_len(
-        _validate_waf_safe(free_text, field="free_text"),
-        field="free_text", maximum=500,
+    # WAF-safe + strip + length clamps on user-controlled strings
+    free_text = _clean_text(free_text, field="free_text", maximum=500)
+    awardee_name = _clean_text(awardee_name, field="awardee_name", maximum=200)
+    piid = _clean_text(piid, field="piid", maximum=100)
+    psc_code = _clean_text(psc_code, field="psc_code", maximum=100)
+    contracting_office_code = _clean_text(
+        contracting_office_code, field="contracting_office_code", maximum=100
     )
-    awardee_name = _clamp_str_len(
-        _validate_waf_safe(awardee_name, field="awardee_name"),
-        field="awardee_name", maximum=200,
+    type_of_contract_pricing_code = _clean_text(
+        type_of_contract_pricing_code, field="type_of_contract_pricing_code", maximum=100
+    )
+    type_of_set_aside_code = _clean_text(
+        type_of_set_aside_code, field="type_of_set_aside_code", maximum=100
+    )
+    extent_competed_code = _clean_text(
+        extent_competed_code, field="extent_competed_code", maximum=100
+    )
+    include_sections = _clean_text(
+        include_sections, field="include_sections", maximum=200
     )
 
     params: dict[str, Any] = {
@@ -1693,12 +1805,21 @@ async def search_deleted_awards(
     limit = _clamp(limit, field="limit", lo=1, hi=CONTRACT_AWARDS_MAX_LIMIT)
     if offset < 0:
         raise UserInputError(f"offset must be >= 0. Got {offset}.")
+    if offset * limit >= 400_000:
+        raise UserInputError(
+            f"offset ({offset}) * limit ({limit}) = {offset * limit:,} reaches or "
+            f"exceeds SAM.gov's hard 400,000-record pagination ceiling (which "
+            f"triggers HTTP 500/400 upstream). Narrow the search with filters "
+            f"(e.g. fiscal_year, date_signed, agency, NAICS) before paging."
+        )
     contracting_department_code = _coerce_str(
         contracting_department_code, field="contracting_department_code"
     )
     last_modified_date = _validate_date_mmddyyyy(
         last_modified_date, field="last_modified_date"
     )
+    piid = _clean_text(piid, field="piid", maximum=100)
+    awardee_name = _clean_text(awardee_name, field="awardee_name", maximum=200)
 
     params: dict[str, Any] = {
         "deletedStatus": "Y",
@@ -1722,6 +1843,67 @@ async def search_deleted_awards(
 # Composite workflow tools
 # ---------------------------------------------------------------------------
 
+def _is_cert_lapsed(exit_date: Any, today: date | None = None) -> bool | None:
+    """Return True if an ISO YYYY-MM-DD certificationExitDate is in the past."""
+    if not isinstance(exit_date, str) or len(exit_date) < 10:
+        return None
+    prefix = exit_date[:10]
+    if not _YYYY_MM_DD_RE.match(prefix):
+        return None
+    try:
+        yyyy, mm, dd = prefix.split("-")
+        parsed = date(int(yyyy), int(mm), int(dd))
+    except ValueError:
+        return None
+    return parsed < (today or date.today())
+
+
+def _summarize_entity_record(entity: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Extract normalized registration summary and SBA certification statuses from one entityData item."""
+    reg = entity.get("entityRegistration") or {}
+    if not isinstance(reg, dict):
+        reg = {}
+    core = entity.get("coreData") or {}
+    if not isinstance(core, dict):
+        core = {}
+    business_types_obj = core.get("businessTypes") or {}
+    if not isinstance(business_types_obj, dict):
+        business_types_obj = {}
+    biz_types = _as_list(business_types_obj.get("businessTypeList"))
+    sba_types = _as_list(business_types_obj.get("sbaBusinessTypeList"))
+
+    sba_statuses: list[dict[str, Any]] = []
+    for st in sba_types:
+        if not isinstance(st, dict):
+            continue
+        exit_date = st.get("certificationExitDate")
+        sba_statuses.append({
+            "sbaBusinessTypeCode": st.get("sbaBusinessTypeCode"),
+            "sbaBusinessTypeDesc": st.get("sbaBusinessTypeDesc"),
+            "certificationExitDate": exit_date,
+            "lapsed": _is_cert_lapsed(exit_date),
+        })
+
+    summary = {
+        "legalBusinessName": reg.get("legalBusinessName"),
+        "status": reg.get("registrationStatus"),
+        "activationDate": reg.get("activationDate"),
+        "expirationDate": reg.get("registrationExpirationDate"),
+        "cageCode": reg.get("cageCode"),
+        "ueiStatus": reg.get("ueiStatus"),
+        "exclusionStatusFlag": reg.get("exclusionStatusFlag"),
+        "publicDisplayFlag": reg.get("publicDisplayFlag"),
+        "businessTypes": [
+            bt.get("businessTypeDesc") for bt in biz_types if isinstance(bt, dict)
+        ],
+        "sbaBusinessTypes": [
+            st.get("sbaBusinessTypeDesc") for st in sba_types if isinstance(st, dict)
+        ],
+        "sbaCertificationStatus": sba_statuses,
+    }
+    return summary, sba_statuses
+
+
 @mcp.tool(annotations={"title": "Vendor Responsibility Check", "readOnlyHint": True, "destructiveHint": False})
 async def vendor_responsibility_check(uei: str) -> dict[str, Any]:
     """Composite pre-award vendor responsibility check per FAR 9.104-1.
@@ -1732,7 +1914,8 @@ async def vendor_responsibility_check(uei: str) -> dict[str, Any]:
     2. Exclusions lookup (active debarment/suspension records)
 
     Returns a structured summary with:
-    - registration: full registration details, or None when no public record matched
+    - registration: primary registration details, or None when no public record matched
+    - additionalRegistrations: (when UEI has >1 record) summaries of remaining records
     - exclusion: exclusion record count and active exclusion details
     - flags: list of responsibility concern flags
 
@@ -1742,8 +1925,13 @@ async def vendor_responsibility_check(uei: str) -> dict[str, Any]:
       is not proof the entity is unregistered; confirm registration on SAM.gov
       with federal access before applying FAR 4.1102
     - REGISTRATION_NOT_ACTIVE: registration expired or inactive
+    - MULTIPLE_ENTITY_RECORDS: UEI matched multiple SAM.gov registration records
+    - SBA_CERTIFICATION_LAPSED: an SBA certification exit date is in the past
     - EXCLUSION_FLAG_ON_ENTITY: entity record indicates exclusion exists
     - ACTIVE_EXCLUSION_FOUND: confirmed active exclusion (FAR 9.405 prohibits award)
+    - EXCLUSION_RESULTS_TRUNCATED: exclusion records exceeded single-page limit
+    - ENTITY_LOOKUP_FAILED / EXCLUSION_LOOKUP_FAILED: upstream lookup failed
+    - ENTITY_SHAPE_UNEXPECTED / EXCLUSION_SHAPE_UNEXPECTED: malformed upstream payload
 
     No flags = clear for responsibility determination.
     """
@@ -1754,15 +1942,19 @@ async def vendor_responsibility_check(uei: str) -> dict[str, Any]:
         "flags": [],
     }
 
+    def _add_flag(flag: str) -> None:
+        if flag not in result["flags"]:
+            result["flags"].append(flag)
+
     if not uei or not uei.strip():
-        result["flags"].append("EMPTY_UEI")
+        _add_flag("EMPTY_UEI")
         result["_note"] = "Cannot perform responsibility check without a UEI."
         return result
 
     try:
         uei = _validate_uei(uei)
     except ValueError as e:
-        result["flags"].append("INVALID_UEI_FORMAT")
+        _add_flag("INVALID_UEI_FORMAT")
         result["_note"] = str(e)
         return result
 
@@ -1780,92 +1972,110 @@ async def vendor_responsibility_check(uei: str) -> dict[str, Any]:
         )
     except Exception as e:
         result["registration"] = {"error": str(e)}
-        result["flags"].append("ENTITY_LOOKUP_FAILED")
+        _add_flag("ENTITY_LOOKUP_FAILED")
         entity_resp = None
 
     if entity_resp is not None:
-        total = _safe_int(entity_resp.get("totalRecords"), default=0)
-        entity_data = _as_list(entity_resp.get("entityData"))
-        if total == 0 or not entity_data:
-            result["flags"].append("NO_PUBLIC_RECORD")
-            result["_note"] = _PUBLIC_ONLY_NOTE
+        if "totalRecords" not in entity_resp and "entityData" not in entity_resp:
+            _add_flag("ENTITY_SHAPE_UNEXPECTED")
         else:
-            entity = entity_data[0]
-            if not isinstance(entity, dict):
-                result["flags"].append("ENTITY_SHAPE_UNEXPECTED")
-                entity = {}
-            reg = entity.get("entityRegistration") or {}
-            if not isinstance(reg, dict):
-                reg = {}
-            core = entity.get("coreData") or {}
-            if not isinstance(core, dict):
-                core = {}
-            business_types_obj = core.get("businessTypes") or {}
-            if not isinstance(business_types_obj, dict):
-                business_types_obj = {}
-            biz_types = _as_list(business_types_obj.get("businessTypeList"))
-            sba_types = _as_list(business_types_obj.get("sbaBusinessTypeList"))
+            total = _safe_int(entity_resp.get("totalRecords"), default=0)
+            entity_data = _as_list(entity_resp.get("entityData"))
+            if total == 0 and not entity_data:
+                _add_flag("NO_PUBLIC_RECORD")
+                result["_note"] = _PUBLIC_ONLY_NOTE
+            elif total > 0 and not entity_data:
+                _add_flag("ENTITY_SHAPE_UNEXPECTED")
+            else:
+                summaries: list[dict[str, Any]] = []
+                any_active = False
+                for entity in entity_data:
+                    if not isinstance(entity, dict):
+                        _add_flag("ENTITY_SHAPE_UNEXPECTED")
+                        continue
+                    summary, sba_statuses = _summarize_entity_record(entity)
+                    summaries.append(summary)
+                    if summary.get("status") == "Active":
+                        any_active = True
+                    if summary.get("exclusionStatusFlag") == "Y":
+                        _add_flag("EXCLUSION_FLAG_ON_ENTITY")
+                    if any(s.get("lapsed") is True for s in sba_statuses):
+                        _add_flag("SBA_CERTIFICATION_LAPSED")
 
-            result["registration"] = {
-                "legalBusinessName": reg.get("legalBusinessName"),
-                "status": reg.get("registrationStatus"),
-                "activationDate": reg.get("activationDate"),
-                "expirationDate": reg.get("registrationExpirationDate"),
-                "cageCode": reg.get("cageCode"),
-                "ueiStatus": reg.get("ueiStatus"),
-                "exclusionStatusFlag": reg.get("exclusionStatusFlag"),
-                "publicDisplayFlag": reg.get("publicDisplayFlag"),
-                "businessTypes": [
-                    bt.get("businessTypeDesc") for bt in biz_types
-                ],
-                "sbaBusinessTypes": [
-                    st.get("sbaBusinessTypeDesc") for st in sba_types
-                ],
-            }
-            if reg.get("registrationStatus") != "Active":
-                result["flags"].append("REGISTRATION_NOT_ACTIVE")
-            if reg.get("exclusionStatusFlag") == "Y":
-                result["flags"].append("EXCLUSION_FLAG_ON_ENTITY")
+                if summaries:
+                    result["registration"] = summaries[0]
+                    if not any_active:
+                        _add_flag("REGISTRATION_NOT_ACTIVE")
+                    if total > 1 or len(summaries) > 1:
+                        _add_flag("MULTIPLE_ENTITY_RECORDS")
+                        result["totalEntityRecords"] = max(total, len(summaries))
+                        result["additionalRegistrations"] = summaries[1:]
 
     # Step 2: Exclusions check
     try:
-        excl_resp = await _get(EXCLUSIONS_PATH, {"ueiSAM": uei})
+        excl_resp = await _get(EXCLUSIONS_PATH, {"ueiSAM": uei, "size": "100"})
     except Exception as e:
         result["exclusion"] = {"error": str(e)}
-        result["flags"].append("EXCLUSION_LOOKUP_FAILED")
+        _add_flag("EXCLUSION_LOOKUP_FAILED")
         excl_resp = None
 
     if excl_resp is not None:
-        total = _safe_int(excl_resp.get("totalRecords"), default=0)
-        records = _as_list(excl_resp.get("excludedEntity"))
-        if total == 0 or not records:
-            result["exclusion"] = {"totalRecords": 0, "status": "NO_EXCLUSIONS_ON_RECORD"}
-        else:
-            active: list[dict[str, Any]] = []
-            for r in records:
-                if not isinstance(r, dict):
-                    continue
-                actions_obj = r.get("exclusionActions") or {}
-                if not isinstance(actions_obj, dict):
-                    actions_obj = {}
-                actions = _as_list(actions_obj.get("listOfActions"))
-                if any(isinstance(a, dict) and a.get("recordStatus") == "Active" for a in actions):
-                    details = r.get("exclusionDetails") or {}
-                    if not isinstance(details, dict):
-                        details = {}
-                    active.append({
-                        "exclusionType": details.get("exclusionType"),
-                        "exclusionProgram": details.get("exclusionProgram"),
-                        "excludingAgency": details.get("excludingAgencyName"),
-                        "classification": details.get("classificationType"),
-                    })
+        if "totalRecords" not in excl_resp and "excludedEntity" not in excl_resp:
             result["exclusion"] = {
-                "totalRecords": total,
-                "activeCount": len(active),
-                "activeDetails": active,
+                "error": "Unexpected exclusion response shape (missing totalRecords/excludedEntity)."
             }
-            if active:
-                result["flags"].append("ACTIVE_EXCLUSION_FOUND")
+            _add_flag("EXCLUSION_SHAPE_UNEXPECTED")
+        else:
+            total = _safe_int(excl_resp.get("totalRecords"), default=0)
+            records = _as_list(excl_resp.get("excludedEntity"))
+            if total == 0 and not records:
+                result["exclusion"] = {"totalRecords": 0, "status": "NO_EXCLUSIONS_ON_RECORD"}
+            elif total > 0 and not records:
+                result["exclusion"] = {
+                    "totalRecords": total,
+                    "activeCount": None,
+                    "status": "EXCLUSION_RECORDS_MISSING",
+                }
+                _add_flag("EXCLUSION_SHAPE_UNEXPECTED")
+            else:
+                active: list[dict[str, Any]] = []
+                for r in records:
+                    if not isinstance(r, dict):
+                        continue
+                    actions_obj = r.get("exclusionActions") or {}
+                    if not isinstance(actions_obj, dict):
+                        actions_obj = {}
+                    actions = _as_list(actions_obj.get("listOfActions"))
+                    if any(
+                        isinstance(a, dict)
+                        and str(a.get("recordStatus") or "").strip().lower() == "active"
+                        for a in actions
+                    ):
+                        details = r.get("exclusionDetails") or {}
+                        if not isinstance(details, dict):
+                            details = {}
+                        active.append({
+                            "exclusionType": details.get("exclusionType"),
+                            "exclusionProgram": details.get("exclusionProgram"),
+                            "excludingAgency": details.get("excludingAgencyName"),
+                            "classification": details.get("classificationType"),
+                        })
+                excl_summary: dict[str, Any] = {
+                    "totalRecords": total,
+                    "returnedRecords": len(records),
+                    "activeCount": len(active),
+                    "activeDetails": active,
+                }
+                if total > len(records):
+                    _add_flag("EXCLUSION_RESULTS_TRUNCATED")
+                    excl_summary["_note"] = (
+                        f"SAM.gov reported {total} exclusion records, but only "
+                        f"{len(records)} were returned on page 0; inspect "
+                        f"remaining pages before clearing."
+                    )
+                result["exclusion"] = excl_summary
+                if active:
+                    _add_flag("ACTIVE_EXCLUSION_FOUND")
 
     return result
 
@@ -1876,8 +2086,8 @@ async def vendor_responsibility_check(uei: str) -> dict[str, Any]:
 
 def _normalize_fh_response(data: dict[str, Any]) -> dict[str, Any]:
     """Federal Hierarchy uses lowercase 'totalrecords' and 'orglist' (different from
-    the rest of SAM.gov which uses camelCase). Normalize so callers can rely on
-    consistent keys, but preserve the originals too.
+    the rest of SAM.gov which uses camelCase). Normalize missing keys and coerce
+    types so callers can rely on consistent keys.
     """
     if not isinstance(data, dict):
         return {"totalrecords": 0, "orglist": [], "_note": "Unexpected response shape."}
@@ -1885,6 +2095,12 @@ def _normalize_fh_response(data: dict[str, Any]) -> dict[str, Any]:
         data["totalrecords"] = _safe_int(data["totalrecords"], default=0)
     if "orglist" in data:
         data["orglist"] = _as_list(data["orglist"])
+    elif "totalrecords" in data:
+        data["orglist"] = []
+    else:
+        data["totalrecords"] = 0
+        data["orglist"] = []
+        data["_note"] = "Empty or unrecognized response shape from upstream."
     return data
 
 
@@ -1935,14 +2151,8 @@ async def search_federal_organizations(
         # CGAC codes are 3 digits with meaningful leading zeros (HHS is
         # '075'); an int input like 75 lost its zero in coercion.
         cgac = cgac.zfill(3)
-    fh_org_name = _clamp_str_len(
-        _validate_waf_safe(fh_org_name, field="fh_org_name"),
-        field="fh_org_name", maximum=200,
-    )
-    fh_org_type = _clamp_str_len(
-        _validate_waf_safe(fh_org_type, field="fh_org_type"),
-        field="fh_org_type", maximum=100,
-    )
+    fh_org_name = _clean_text(fh_org_name, field="fh_org_name", maximum=200)
+    fh_org_type = _clean_text(fh_org_type, field="fh_org_type", maximum=100)
 
     params: dict[str, Any] = {
         "limit": str(limit),
@@ -2078,21 +2288,20 @@ async def search_acquisition_subawards(
     agency_id = _coerce_str(agency_id, field="agency_id")
     from_date = _validate_date_yyyy_mm_dd(from_date, field="from_date")
     to_date = _validate_date_yyyy_mm_dd(to_date, field="to_date")
-    prime_contract_key = _clamp_str_len(
-        _validate_waf_safe(prime_contract_key, field="prime_contract_key"),
-        field="prime_contract_key", maximum=100,
+    if from_date and to_date and from_date > to_date:
+        raise UserInputError(
+            f"from_date ({from_date}) is after to_date ({to_date}). "
+            f"SAM.gov requires from_date <= to_date."
+        )
+    prime_contract_key = _clean_text(
+        prime_contract_key, field="prime_contract_key", maximum=100
     )
-    piid = _clamp_str_len(
-        _validate_waf_safe(piid, field="piid"),
-        field="piid", maximum=100,
+    piid = _clean_text(piid, field="piid", maximum=100)
+    referenced_idv_piid = _clean_text(
+        referenced_idv_piid, field="referenced_idv_piid", maximum=100
     )
-    referenced_idv_piid = _clamp_str_len(
-        _validate_waf_safe(referenced_idv_piid, field="referenced_idv_piid"),
-        field="referenced_idv_piid", maximum=100,
-    )
-    prime_award_type = _clamp_str_len(
-        _validate_waf_safe(prime_award_type, field="prime_award_type"),
-        field="prime_award_type", maximum=100,
+    prime_award_type = _clean_text(
+        prime_award_type, field="prime_award_type", maximum=100
     )
 
     params: dict[str, Any] = {
@@ -2170,14 +2379,15 @@ async def search_assistance_subawards(
     agency_code = _coerce_str(agency_code, field="agency_code")
     from_date = _validate_date_yyyy_mm_dd(from_date, field="from_date")
     to_date = _validate_date_yyyy_mm_dd(to_date, field="to_date")
-    prime_award_key = _clamp_str_len(
-        _validate_waf_safe(prime_award_key, field="prime_award_key"),
-        field="prime_award_key", maximum=100,
+    if from_date and to_date and from_date > to_date:
+        raise UserInputError(
+            f"from_date ({from_date}) is after to_date ({to_date}). "
+            f"SAM.gov requires from_date <= to_date."
+        )
+    prime_award_key = _clean_text(
+        prime_award_key, field="prime_award_key", maximum=100
     )
-    fain = _clamp_str_len(
-        _validate_waf_safe(fain, field="fain"),
-        field="fain", maximum=100,
-    )
+    fain = _clean_text(fain, field="fain", maximum=100)
 
     params: dict[str, Any] = {
         "pageNumber": str(page_number),
@@ -2223,6 +2433,7 @@ def _forbid_extra_params_on_all_tools() -> None:
         am = tool.fn_metadata.arg_model
         am.model_config = {**am.model_config, "extra": "forbid"}
         am.model_rebuild(force=True)
+        tool.parameters = am.model_json_schema()
 
 
 _forbid_extra_params_on_all_tools()

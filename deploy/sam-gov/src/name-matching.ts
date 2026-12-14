@@ -80,6 +80,8 @@ export async function possibleNameMatches(db: Database, options: {
   // trigrams (up to 4 anchors x 500 rowids = max 2,000 PK lookups) instead of
   // running an unindexed 900k-row instr() scan over entities.
   let indexedIds: string | undefined;
+  let trigramTruncated = false;
+  const degradedNote = "Close-name suggestions are temporarily unavailable because the name index is unavailable or out of sync with the current extract. Confirm current status on SAM.gov.";
   if (nameIndexDb) {
     const keyChars = [...key];
     const triAnchors = [...new Set([
@@ -91,16 +93,26 @@ export async function possibleNameMatches(db: Database, options: {
     }
     try {
       const unionSql = triAnchors
-        .map(() => `SELECT rowid FROM (SELECT rowid FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT 500)`)
-        .join(" UNION ");
+        .map((_, idx) => `SELECT rowid, ${idx} AS anchor_idx FROM (SELECT rowid FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT 500)`)
+        .join(" UNION ALL ");
       const triParams = triAnchors.map(g => `"${g.replaceAll('"', '""')}"`);
       const idxRow = (await nameIndexDb.prepare(
         `SELECT s.source_sha AS sha256, s.source_loaded_at AS loaded_at,
-          (SELECT json_group_array(rowid) FROM (${unionSql})) AS ids
+          (SELECT json_group_array(json_array(rowid, anchor_idx)) FROM (${unionSql})) AS pairs
          FROM name_index_status s WHERE s.kind = ?`
       ).bind(...triParams, kind).all<Record<string, any>>()).results[0];
       if (idxRow?.sha256 && idxRow.sha256 === snapshot.sha256 && idxRow.loaded_at === snapshot.loaded_at) {
-        const ids = JSON.parse(idxRow.ids) as number[];
+        const pairs = JSON.parse(idxRow.pairs) as [number, number][];
+        const anchorCounts = new Map<number, number>();
+        const uniqueIds = new Set<number>();
+        for (const [rid, aIdx] of pairs) {
+          uniqueIds.add(rid);
+          anchorCounts.set(aIdx, (anchorCounts.get(aIdx) ?? 0) + 1);
+        }
+        for (const count of anchorCounts.values()) {
+          if (count >= 500) trigramTruncated = true;
+        }
+        const ids = [...uniqueIds];
         if (!ids.length) {
           return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
         }
@@ -110,11 +122,11 @@ export async function possibleNameMatches(db: Database, options: {
       // Index query failed: for the 900k-row entities table, skip the full scan
       // rather than stalling for 27s; exclusions is smaller and can fall back.
       if (table === "entities") {
-        return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
+        return {possibleMatches: [], possibleMatchNote: degradedNote, possibleMatchCandidatesTruncated: false, possibleMatchDegraded: true};
       }
     }
     if (!indexedIds && table === "entities") {
-      return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
+      return {possibleMatches: [], possibleMatchNote: degradedNote, possibleMatchCandidatesTruncated: false, possibleMatchDegraded: true};
     }
   }
 
@@ -153,7 +165,7 @@ export async function possibleNameMatches(db: Database, options: {
       uei: row.uei ?? null, cage_code: row.cage_code ?? null, state: row.state ?? null, city: row.city ?? null, zip_code: row.zip_code ?? null, address_line_1: row.address_line_1 ?? null,
       ...(table === "exclusions" ? {exclusion_id: row.exclusion_id, classification: row.classification} : {entity_id: row.entity_id})};
   }).filter(row => row.similarity >= 0.65).sort((a, b) => b.similarity - a.similarity || a.matched_name.localeCompare(b.matched_name)).slice(0, 5);
-  return {possibleMatches: ranked, possibleMatchNote: "Possible matches, not confirmed. Bounded close-name suggestions are not an exhaustive search or an identity, exclusion, registration or eligibility determination. Compare identifiers and addresses; confirm current status on SAM.gov.", possibleMatchCandidatesTruncated: ranked.length > 0 && candidates.length === 501};
+  return {possibleMatches: ranked, possibleMatchNote: "Possible matches, not confirmed. Bounded close-name suggestions are not an exhaustive search or an identity, exclusion, registration or eligibility determination. Compare identifiers and addresses; confirm current status on SAM.gov.", possibleMatchCandidatesTruncated: trigramTruncated || (ranked.length > 0 && candidates.length === 501)};
 }
 
 // Trigram name index (separate sam-gov-name-index D1). It only narrows the

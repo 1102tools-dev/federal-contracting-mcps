@@ -193,18 +193,33 @@ function unknownKeys(args: Args, allowed: string[]) {
   if (extra.length) throw new ToolError(`Unknown argument${extra.length > 1 ? "s" : ""}: ${extra.join(", ")}. Allowed: ${allowed.join(", ")}.`);
 }
 
+function parsedList(args: Args, key: string): string[] {
+  const value = args[key];
+  if (value === undefined || value === null || value === "") return [];
+  if (typeof value === "string") return value.split(",").map(s => s.trim()).filter(Boolean);
+  return Array.isArray(value) ? value.map(item => String(item).trim()).filter(Boolean) : [];
+}
+
 /** Turn user keywords into an FTS5 query: every word and quoted phrase must match. */
-export function ftsQuery(
+function parseFtsQuery(
   keywords: string,
   opts: {keepOperatorWords?: boolean; prefixDigitTokens?: boolean} = {},
-): string | undefined {
+): {match: string | undefined; droppedOperators: string[]; strippedTokens: string[]} {
   const terms: string[] = [];
+  const droppedOperators: string[] = [];
+  const strippedTokens: string[] = [];
   for (const [, phrase, word] of keywords.matchAll(/"([^"]*)"|(\S+)/g)) {
     const text = (phrase ?? word).replace(/[^\p{L}\p{N}\s]+/gu, " ").trim();
     if (!text) continue;
     // The MCP tool drops upper-case operator words (models often write "a AND b");
     // the Explorer offers no boolean search, so it searches them as words.
-    if (!phrase && !opts.keepOperatorWords && /^(AND|OR|NOT|NEAR)$/.test(text)) continue;
+    if (!phrase && !opts.keepOperatorWords && /^(AND|OR|NOT|NEAR)$/.test(text)) {
+      if (text !== "AND" && !droppedOperators.includes(text)) droppedOperators.push(text);
+      continue;
+    }
+    if (!phrase && word && /[^\p{L}\p{N}\s]/u.test(word) && text.length === 1 && word.length > 1) {
+      if (!strippedTokens.includes(word)) strippedTokens.push(word);
+    }
     // A bare compound code with a digit also matches longer forms: "F-35" finds "F-35A".
     // Only when the last part has 2+ characters: a one-character prefix ("1=1" -> "1"*)
     // expands to a huge share of the index and times out.
@@ -213,7 +228,14 @@ export function ftsQuery(
       parts[parts.length - 1].length >= 2 ? "*" : "";
     terms.push(`"${text.replace(/\s+/g, " ")}"${prefix}`);
   }
-  return terms.length ? terms.join(" ") : undefined;
+  return {match: terms.length ? terms.join(" ") : undefined, droppedOperators, strippedTokens};
+}
+
+export function ftsQuery(
+  keywords: string,
+  opts: {keepOperatorWords?: boolean; prefixDigitTokens?: boolean} = {},
+): string | undefined {
+  return parseFtsQuery(keywords, opts).match;
 }
 
 // ---------- query building ----------
@@ -275,12 +297,18 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   const q: Query = {from: `${table} o`, where: [], params: [], fts: false, notes: []};
   const keywords = str(args, "keywords");
   if (keywords !== undefined) {
-    const match = ftsQuery(keywords);
+    const {match, droppedOperators, strippedTokens} = parseFtsQuery(keywords);
     if (!match) throw new ToolError("keywords has no searchable words.");
     q.from = `${ftsTable} JOIN ${table} o ON o.rowid = ${ftsTable}.rowid`;
     q.where.push(`${ftsTable} MATCH ?`);
     q.params.push(match);
     q.fts = true;
+    if (droppedOperators.length) {
+      q.notes.push(`Boolean operator${droppedOperators.length > 1 ? "s" : ""} (${droppedOperators.join(", ")}) ${droppedOperators.length > 1 ? "are" : "is"} not supported in keyword search and ${droppedOperators.length > 1 ? "were" : "was"} ignored; all remaining words are matched with AND.`);
+    }
+    if (strippedTokens.length) {
+      q.notes.push(`Special characters were stripped from keyword token${strippedTokens.length > 1 ? "s" : ""} (${strippedTokens.join(", ")}), which may broaden matches.`);
+    }
   }
   const types = list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES);
   if (types.length) {
@@ -313,7 +341,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   }
   const agency = str(args, "agency", 200);
   if (agency !== undefined) {
-    const ap = agencyPredicate(agency);
+    const ap = agencyPredicate(agency, undefined, {escapeWildcards: true});
     q.where.push(ap.sql);
     q.params.push(...ap.params);
   }
@@ -383,16 +411,20 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
   if (bool(args, "include_earlier_versions")) return q.from;
   if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) return q.from;
   if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
+  const pscList = parsedList(args, "psc_codes");
+  const naicsList = parsedList(args, "naics_codes");
+  const setAsideList = parsedList(args, "set_aside_codes");
+  const noticeTypeList = parsedList(args, "notice_types");
   const hasFullFilter = forceFullFacets ||
     str(args, "agency", 200) !== undefined ||
-    (Array.isArray(args.psc_codes) && args.psc_codes.length > 0) ||
+    pscList.length > 0 ||
     str(args, "place_of_performance_state", 2) !== undefined;
   const groupCovered = !groupBy || LEAN_COVERED_GROUPS.has(groupBy) || (groupBy === "office_state" && str(args, "office_state", 2) !== undefined);
   if (!hasFullFilter && groupCovered) {
     if (str(args, "office_state", 2) !== undefined) return "archived_opportunities o INDEXED BY arch_state_posted";
-    if (Array.isArray(args.naics_codes) && args.naics_codes.length > 0) return "archived_opportunities o INDEXED BY arch_naics_posted";
-    if (Array.isArray(args.set_aside_codes) && args.set_aside_codes.length > 0) return "archived_opportunities o INDEXED BY arch_set_aside_posted";
-    if (Array.isArray(args.notice_types) && args.notice_types.length > 0) return "archived_opportunities o INDEXED BY arch_type_posted";
+    if (naicsList.length > 0) return "archived_opportunities o INDEXED BY arch_naics_posted";
+    if (setAsideList.length > 0) return "archived_opportunities o INDEXED BY arch_set_aside_posted";
+    if (noticeTypeList.length > 0) return "archived_opportunities o INDEXED BY arch_type_posted";
   }
   return "archived_opportunities o INDEXED BY arch_facets";
 }
@@ -400,24 +432,24 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
 function sortedArchScanFrom(q: Query, args: Args): string {
   if (q.fts || str(args, "solicitation_number", 100) !== undefined || bool(args, "include_earlier_versions")) return q.from;
   if (date(args, "deadline_from") || date(args, "deadline_to")) return q.from;
-  if (str(args, "agency", 200) !== undefined || (Array.isArray(args.psc_codes) && args.psc_codes.length > 0) || str(args, "place_of_performance_state", 2) !== undefined) {
+  const pscList = parsedList(args, "psc_codes");
+  const naicsList = parsedList(args, "naics_codes");
+  const setAsideList = parsedList(args, "set_aside_codes");
+  const noticeTypeList = parsedList(args, "notice_types");
+  if (str(args, "agency", 200) !== undefined || pscList.length > 0 || str(args, "place_of_performance_state", 2) !== undefined) {
     return q.from;
   }
   if (str(args, "office_state", 2) !== undefined) return "archived_opportunities o INDEXED BY arch_state_posted";
-  if (Array.isArray(args.naics_codes) && args.naics_codes.length === 1 && String(args.naics_codes[0]).length === 6) {
+  if (naicsList.length === 1 && naicsList[0].length === 6) {
     return "archived_opportunities o INDEXED BY arch_naics_posted";
   }
-  if (Array.isArray(args.set_aside_codes) && args.set_aside_codes.length === 1) {
+  if (setAsideList.length === 1) {
     return "archived_opportunities o INDEXED BY arch_set_aside_posted";
   }
-  if (Array.isArray(args.notice_types) && args.notice_types.length === 1) {
+  if (noticeTypeList.length === 1) {
     return "archived_opportunities o INDEXED BY arch_type_posted";
   }
-  if (
-    !(Array.isArray(args.naics_codes) && args.naics_codes.length) &&
-    !(Array.isArray(args.set_aside_codes) && args.set_aside_codes.length) &&
-    !(Array.isArray(args.notice_types) && args.notice_types.length)
-  ) {
+  if (!naicsList.length && !setAsideList.length && !noticeTypeList.length) {
     return "archived_opportunities o INDEXED BY arch_latest_posted";
   }
   return q.from;
@@ -726,10 +758,10 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const fetchWindow = offset + limit;
   const unfilteredArch =
     !hq.fts &&
-    !Array.isArray(args.notice_types) &&
-    !Array.isArray(args.naics_codes) &&
-    !Array.isArray(args.psc_codes) &&
-    !Array.isArray(args.set_aside_codes) &&
+    parsedList(args, "notice_types").length === 0 &&
+    parsedList(args, "naics_codes").length === 0 &&
+    parsedList(args, "psc_codes").length === 0 &&
+    parsedList(args, "set_aside_codes").length === 0 &&
     str(args, "agency", 200) === undefined &&
     str(args, "place_of_performance_state", 2) === undefined &&
     str(args, "office_state", 2) === undefined &&
@@ -747,7 +779,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     !bool(args, "include_earlier_versions") &&
     !date(args, "deadline_from") &&
     !date(args, "deadline_to") &&
-    (str(args, "agency", 200) !== undefined || (Array.isArray(args.psc_codes) && args.psc_codes.length > 0) || str(args, "place_of_performance_state", 2) !== undefined);
+    (str(args, "agency", 200) !== undefined || parsedList(args, "psc_codes").length > 0 || str(args, "place_of_performance_state", 2) !== undefined);
   const archRowScanFrom = sortedArchScanFrom(hq, args);
   const buildHistRowsStmt = (hdb: Database): Statement => {
     if (useArchCoveringFacetWindow) {
@@ -840,7 +872,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const merged = [
     ...(actSnap.results[1] ?? []).map(r => ({row: r, isArchived: false})),
     ...histSnaps.flatMap(s => (s.results[1] ?? []).map(r => ({row: r, isArchived: true}))),
-  ].sort((a, b) => compareEntries(a, b, sort, includePastDeadlines, nowUtc));
+  ].sort((a, b) => compareEntries(a, b, sort, includePastDeadlines && !includeArchived, nowUtc));
   const results = merged.slice(offset, offset + limit).map(x => summary(x.row, x.isArchived));
 
   const combinedOfficeCount = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
@@ -964,7 +996,14 @@ function buildAttachmentNotes(
   freshnessNotes: string[],
   requestedSpecificAttachment: boolean,
   isRecentActive = false,
+  bundleError = false,
 ): string[] {
+  if (bundleError) {
+    return [
+      "Extracted attachments are temporarily unavailable for this notice; try again in a minute or open the sam.gov link for official documents.",
+      ...freshnessNotes,
+    ];
+  }
   const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
   if (hasExtractedFiles) return [...freshnessNotes];
   if (att.hasBucket && !att.attachments) {
@@ -1010,6 +1049,11 @@ export async function getOpportunity(
   const attachmentMaxChars = int(args, "attachment_max_chars", DEFAULT_MCP_ATTACHMENT_MAX_CHARS, 100, MAX_MCP_ATTACHMENT_MAX_CHARS);
   const attachmentOpts = {attachmentIndex, attachmentFilename, attachmentOffset, attachmentMaxChars};
   const requestedSpecificAttachment = attachmentIndex !== undefined || attachmentFilename !== undefined;
+  const hasExplicitAttachmentSlice = (args.attachment_offset !== undefined && args.attachment_offset !== null)
+    || (args.attachment_max_chars !== undefined && args.attachment_max_chars !== null);
+  if (!requestedSpecificAttachment && hasExplicitAttachmentSlice) {
+    throw new ToolError("attachment_offset and attachment_max_chars require attachment_index or attachment_filename.");
+  }
   const hasBucket = Boolean(attachmentsR2);
   let activeHit: string, histHit: string, hitParams: unknown[];
   if (id !== undefined) {
@@ -1030,7 +1074,7 @@ export async function getOpportunity(
 
   // When notice_id is already known, fetch R2 attachments in parallel with D1 so R2 adds ~0 ms.
   const earlyBundlePromise = (id !== undefined && attachmentsR2)
-    ? fetchAttachmentBundle(attachmentsR2, id.toLowerCase())
+    ? fetchAttachmentBundle(attachmentsR2, id.toLowerCase(), {throwOnError: true})
     : undefined;
 
   if (!historyDb) {
@@ -1039,6 +1083,7 @@ export async function getOpportunity(
     const asOf = row?.file_date_json ? JSON.parse(row.file_date_json) : null;
     const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
     if (!row?.notice_id) {
+      earlyBundlePromise?.catch(() => {});
       return {
         found: false,
         data_as_of: asOf,
@@ -1050,12 +1095,24 @@ export async function getOpportunity(
     }
     const related = (JSON.parse(row.related_json) as Row[]).map(r => formatRelatedItem(r, false));
     const relatedTotal: number = row.related_total;
-    const bundle = earlyBundlePromise
-      ? await earlyBundlePromise
-      : (attachmentsR2 ? await fetchAttachmentBundle(attachmentsR2, row.notice_id) : null);
+    let bundle: RawAttachmentBundle | null = null;
+    let bundleError = false;
+    try {
+      bundle = earlyBundlePromise
+        ? await earlyBundlePromise
+        : (attachmentsR2 ? await fetchAttachmentBundle(attachmentsR2, row.notice_id, {throwOnError: true}) : null);
+    } catch {
+      bundleError = true;
+    }
+    if (bundleError && requestedSpecificAttachment) {
+      throw new ToolError("Attachments are temporarily unavailable. Try again in a minute or open the sam.gov link for official documents.");
+    }
     const att = resolveOpportunityAttachmentsFromBundle(hasBucket, bundle, row.notice_id, attachmentOpts);
-    const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment, isWithin90Days(row.posted_at, now));
+    const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment, isWithin90Days(row.posted_at, now), bundleError);
     if (requestedSpecificAttachment && att.attachmentText) {
+      if (attachmentOffset >= att.attachmentText.total_chars && att.attachmentText.total_chars > 0) {
+        notes.push(`attachment_offset (${attachmentOffset}) is at or past the end of this file (${att.attachmentText.total_chars} characters).`);
+      }
       return {
         found: true,
         data_as_of: asOf,
@@ -1120,22 +1177,27 @@ export async function getOpportunity(
   // Parallel lookup across active DB, Years 1-3 HISTORY_DB, and optional Years 4-6 HISTORY_DB_OLDER
   const changeStmt = id !== undefined
     ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(id.toLowerCase())
-    : historyDb.prepare("SELECT * FROM opportunity_changes WHERE solicitation_number = ? COLLATE NOCASE ORDER BY detected_date DESC, id DESC LIMIT 50").bind(sol);
+    : undefined;
 
   const [activeSettled, histSettled, olderSettled] = await Promise.allSettled([
     db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>(),
-    historyDb.batch
-      ? historyDb.batch([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams), changeStmt])
-      : Promise.all([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>(), changeStmt.all<Row>()]),
+    changeStmt
+      ? (historyDb.batch
+          ? historyDb.batch([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams), changeStmt])
+          : Promise.all([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>(), changeStmt.all<Row>()]))
+      : historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>().then(r => [r, {results: [] as Row[]}]),
     historyDbOlder
       ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>()
       : Promise.resolve(null),
   ]);
-  if (activeSettled.status === "rejected") throw activeSettled.reason;
+  if (activeSettled.status === "rejected") {
+    earlyBundlePromise?.catch(() => {});
+    throw activeSettled.reason;
+  }
   const activeRes = activeSettled.value;
   const histBatch = histSettled.status === "fulfilled" ? histSettled.value : null;
   const olderRes = olderSettled.status === "fulfilled" ? olderSettled.value : null;
-  const degradedShards = (histSettled.status === "rejected" ? 1 : 0) + (olderSettled.status === "rejected" ? 1 : 0);
+  let degradedShards = (histSettled.status === "rejected" ? 1 : 0) + (olderSettled.status === "rejected" ? 1 : 0);
 
   const actRow = activeRes.results[0];
   const histRow = histBatch?.[0]?.results?.[0];
@@ -1143,10 +1205,12 @@ export async function getOpportunity(
   let changeRows = (histBatch?.[1]?.results ?? []) as Row[];
   // If active missed and an archive shard failed, propagate the archive error rather than returning a false not-found.
   if (!actRow?.notice_id && !histRow?.notice_id && !olderRow?.notice_id) {
+    earlyBundlePromise?.catch(() => {});
     if (histSettled.status === "rejected") throw histSettled.reason;
     if (olderSettled.status === "rejected") throw olderSettled.reason;
   }
   if (loadingMarkerFresh(actRow?.loading_json, now) || loadingMarkerFresh(histRow?.loading_json, now) || loadingMarkerFresh(olderRow?.loading_json, now)) {
+    earlyBundlePromise?.catch(() => {});
     throw new ToolError(REFRESHING);
   }
 
@@ -1170,6 +1234,7 @@ export async function getOpportunity(
   const windowYears = historyDbOlder ? 6 : 3;
 
   if (!row?.notice_id) {
+    earlyBundlePromise?.catch(() => {});
     return {
       found: false,
       data_as_of: asOf,
@@ -1208,11 +1273,11 @@ export async function getOpportunity(
   };
 
   // Kick off R2 attachment fetch as soon as notice_id is resolved (already in flight when looked up by notice_id),
-  // running in parallel with the secondary cross-DB sibling queries.
+  // running in parallel with the secondary cross-DB sibling queries and solicitation-number change lookup.
   const bundlePromise = earlyBundlePromise
-    ?? (attachmentsR2 ? fetchAttachmentBundle(attachmentsR2, row.notice_id) : Promise.resolve(null));
+    ?? (attachmentsR2 ? fetchAttachmentBundle(attachmentsR2, row.notice_id, {throwOnError: true}) : Promise.resolve(null));
 
-  const [activeExtraRes, histSibRes, olderSibRes, bundleSettled] = await Promise.allSettled([
+  const [activeExtraRes, histSibRes, olderSibRes, solChangeRes, bundleSettled] = await Promise.allSettled([
     (id !== undefined && row.solicitation_number && isArchived && !actRow?.notice_id)
       ? db.prepare(
           `SELECT notice_id, notice_type, title, posted_date, posted_at, response_deadline, award_number, awardee, award_amount, is_latest,
@@ -1223,12 +1288,25 @@ export async function getOpportunity(
       : Promise.resolve(null),
     collectArchShard(historyDb, histRow),
     collectArchShard(historyDbOlder, olderRow),
+    (sol !== undefined && histSettled.status === "fulfilled")
+      ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(row.notice_id).all<Row>()
+      : Promise.resolve(null),
     bundlePromise,
   ]);
   const activeExtra = activeExtraRes.status === "fulfilled" ? activeExtraRes.value : null;
   const histSib = histSibRes.status === "fulfilled" ? histSibRes.value : {rows: [] as Row[], total: 0};
   const olderSib = olderSibRes.status === "fulfilled" ? olderSibRes.value : {rows: [] as Row[], total: 0};
+  if (activeExtraRes.status === "rejected" || histSibRes.status === "rejected" || olderSibRes.status === "rejected" || solChangeRes.status === "rejected") {
+    degradedShards += 1;
+  }
+  if (solChangeRes.status === "fulfilled" && solChangeRes.value) {
+    changeRows = solChangeRes.value.results;
+  }
+  const bundleError = bundleSettled.status === "rejected";
   const bundle = bundleSettled.status === "fulfilled" ? bundleSettled.value : null;
+  if (bundleError && requestedSpecificAttachment) {
+    throw new ToolError("Attachments are temporarily unavailable. Try again in a minute or open the sam.gov link for official documents.");
+  }
   if (activeExtra) {
     activeSiblings = activeExtra.results;
     activeSibTotal = Number(activeExtra.results[0]?._tot ?? 0);
@@ -1243,10 +1321,6 @@ export async function getOpportunity(
   }
   const archivedSibTotal = histSib.total + olderSib.total;
 
-  // Filter changeRows to the resolved primary notice_id when looked up by solicitation_number
-  if (sol !== undefined) {
-    changeRows = changeRows.filter(c => c.notice_id === row.notice_id);
-  }
   const revisionHistory = changeRows.map(formatChangeRow);
 
   const combinedRaw = [
@@ -1261,8 +1335,11 @@ export async function getOpportunity(
   const relatedTotal = activeSibTotal + archivedSibTotal;
 
   const att = resolveOpportunityAttachmentsFromBundle(hasBucket, bundle, row.notice_id, attachmentOpts);
-  const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment, !isArchived && isWithin90Days(row.posted_at, now));
+  const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment, !isArchived && isWithin90Days(row.posted_at, now), bundleError);
   if (requestedSpecificAttachment && att.attachmentText) {
+    if (attachmentOffset >= att.attachmentText.total_chars && att.attachmentText.total_chars > 0) {
+      notes.push(`attachment_offset (${attachmentOffset}) is at or past the end of this file (${att.attachmentText.total_chars} characters).`);
+    }
     return {
       found: true,
       ...(isArchived ? {archived: true, archived_on: row.archived_on, archive_source_file: row.source_file} : {}),
@@ -1393,10 +1470,10 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const unfilteredArchSum =
     Boolean(rollupGroupKey) &&
     !hq.fts &&
-    !Array.isArray(args.notice_types) &&
-    !Array.isArray(args.naics_codes) &&
-    !Array.isArray(args.psc_codes) &&
-    !Array.isArray(args.set_aside_codes) &&
+    parsedList(args, "notice_types").length === 0 &&
+    parsedList(args, "naics_codes").length === 0 &&
+    parsedList(args, "psc_codes").length === 0 &&
+    parsedList(args, "set_aside_codes").length === 0 &&
     str(args, "agency", 200) === undefined &&
     str(args, "place_of_performance_state", 2) === undefined &&
     str(args, "office_state", 2) === undefined &&
@@ -1428,9 +1505,11 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
         const rawRollup = snap.results[0]?.[0]?.value;
         if (typeof rawRollup === "string") {
           try {
-            const parsed = JSON.parse(rawRollup) as Record<string, {value: string | null; count: number}[]>;
-            const rows = parsed?.[rollupGroupKey];
-            if (Array.isArray(rows) && rows.length > 0) {
+            const parsed = JSON.parse(rawRollup) as {total?: number; notice_type?: {value: string | null; count: number}[]; [k: string]: unknown};
+            const rows = parsed?.[rollupGroupKey] as {value: string | null; count: number}[] | undefined;
+            const rowSum = Array.isArray(rows) ? rows.reduce((s, r) => s + Number(r.count ?? 0), 0) : -1;
+            const expectedTotal = typeof parsed?.total === "number" ? parsed.total : null;
+            if (Array.isArray(rows) && rows.length > 0 && expectedTotal !== null && rowSum === expectedTotal) {
               const nrTotal = groupBy === "notice_type"
                 ? 0
                 : (parsed.notice_type ?? []).reduce(
@@ -1524,8 +1603,10 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
         historyDb ? status(historyDb, "history_status") : Promise.resolve({} as Row),
         historyDbOlder ? status(historyDbOlder, "history_status") : Promise.resolve({} as Row),
       ]);
-  const hs = hsSettled.status === "fulfilled" ? hsSettled.value : ({} as Row);
-  const hso = hsoSettled.status === "fulfilled" ? hsoSettled.value : ({} as Row);
+  if (hsSettled.status === "rejected") throw hsSettled.reason;
+  if (hsoSettled.status === "rejected") throw hsoSettled.reason;
+  const hs = hsSettled.value;
+  const hso = hsoSettled.value;
   const freshness = dataFreshness("opportunities", s.file_date ?? null, now);
   if (!s.file_date) {
     return {...freshness, status: "not_loaded", api_key_required: false, message: "The opportunities database has not been loaded yet.", source: SOURCE};

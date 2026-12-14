@@ -149,9 +149,27 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   exact("e.uei", uei); exact("e.cage_code", cage);
   const name = text(args, "legal_business_name");
   const nameFilter = name ? namePredicate(["e.legal_business_name", "e.dba_name"], name) : undefined;
-  exact("e.primary_naics", naics(args, "primary_naics"));
+  const primaryNaics = naics(args, "primary_naics");
+  if (primaryNaics) {
+    if (primaryNaics.length >= 6) {
+      exact("e.primary_naics", primaryNaics);
+    } else {
+      const upper = primaryNaics.slice(0, -1) + String.fromCharCode(primaryNaics.charCodeAt(primaryNaics.length - 1) + 1);
+      where.push("(e.primary_naics >= ? AND e.primary_naics < ?)");
+      params.push(primaryNaics, upper);
+    }
+  }
   const anyNaics = naics(args, "any_naics");
-  if (anyNaics) {where.push("e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code = ?)"); params.push(anyNaics);}
+  if (anyNaics) {
+    if (anyNaics.length >= 6) {
+      where.push("e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code = ?)");
+      params.push(anyNaics);
+    } else {
+      const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
+      where.push("e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code >= ? AND code < ?)");
+      params.push(anyNaics, upper);
+    }
+  }
   const state = text(args, "state_code", 2)?.toUpperCase();
   if (state && !/^[A-Z]{2}$/.test(state)) throw new ToolError(`state_code must be 2-letter USPS (e.g. 'VA', 'CA'). Got ${JSON.stringify(args.state_code)}.`);
   exact("e.state", state);

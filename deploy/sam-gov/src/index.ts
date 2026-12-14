@@ -9,7 +9,7 @@ import type {AttachmentsBucket} from "./attachments.ts";
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.15";
+const SERVER_VERSION = "1.3.16";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -28,11 +28,11 @@ const readSession = (db: ReplicatedDatabase): Database => db.withSession?.("firs
 // served again. Data status keeps a short fixed lifetime.
 const CACHE_SECONDS: Record<string, number> = {
   get_data_status: 60,
-  search_opportunities: 86400,
-  get_opportunity: 86400,
-  summarize_opportunities: 86400,
-  search_entities: 86400,
-  search_exclusions: 86400,
+  search_opportunities: 300,
+  get_opportunity: 3600,
+  summarize_opportunities: 300,
+  search_entities: 3600,
+  search_exclusions: 3600,
 };
 const LOAD_KEYED: Record<string, "opportunities" | "public"> = {
   search_opportunities: "opportunities",
@@ -358,9 +358,15 @@ export async function handleMessage(
         : "";
       // Bucket deadline-filtered queries into 5-minute UTC intervals (dividing :00/:05/:15/:30/:45 boundaries exactly)
       // so expired solicitation deadlines drop out of cached answers immediately when their deadline passes.
-      const stamp = rawStamp !== null && usesLiveDeadlines
-        ? `${rawStamp}@${Math.floor(Date.now() / 300_000)}`
-        : rawStamp;
+      // Bucket other load-keyed tools (get_opportunity, search_entities, search_exclusions) into hourly UTC intervals
+      // so file_age_hours, stale flags, and SBA certification lapsed status never freeze for 24 hours.
+      const stamp = rawStamp === null
+        ? null
+        : usesLiveDeadlines
+          ? `${rawStamp}@${Math.floor(Date.now() / 300_000)}`
+          : keyed
+            ? `${rawStamp}@h${Math.floor(Date.now() / 3_600_000)}`
+            : rawStamp;
       const key = cache && stamp !== null ? await answerKey(name, args, env.RELEASE_SHA ?? SERVER_VERSION, stamp) : undefined;
       if (cache && key) {
         const hit = await cache.match(key).catch(() => undefined);

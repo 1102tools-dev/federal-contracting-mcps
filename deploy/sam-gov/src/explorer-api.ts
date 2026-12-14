@@ -8,6 +8,7 @@ import {
   fetchAttachmentBundle,
   MAX_EXPLORER_SINGLE_FILE_CHARS,
   type AttachmentsBucket,
+  type RawAttachmentBundle,
 } from "./attachments.ts";
 
 async function runBatch(db: Database, stmts: Statement[]): Promise<{results: Row[]}[]> {

@@ -273,7 +273,7 @@ export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNot
     files: files.map((f, index) => ({
       index,
       filename: f.filename,
-      chars: typeof f.chars === "number" ? f.chars : (f.text?.length ?? 0),
+      chars: f.text !== undefined ? getCleanedFileText(bundle, index, f.text).length : (typeof f.chars === "number" ? f.chars : 0),
       pdf_pages: typeof f.pdf_pages === "number" ? f.pdf_pages : 0,
       scanned_pages: typeof f.scanned_pages === "number" ? f.scanned_pages : 0,
       status: f.status ?? "unknown",

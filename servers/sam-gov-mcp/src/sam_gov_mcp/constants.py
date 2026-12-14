@@ -64,6 +64,8 @@ SET_ASIDE_CODES: dict[str, str] = {
     "BICIV": "Buy Indian Set-Aside (specific to Department of Health and Human Services, Indian Health Services)",
     "VSA": "Veteran Set-Aside",
     "VSS": "Veteran Sole Source",
+    "ESB": "Emerging Small Business",
+    "NONE": "No Set-Aside Used",
 }
 
 # The documented wire casing where it differs from the uppercase lookup key.
@@ -109,7 +111,7 @@ SBA_BUSINESS_TYPE_CODES: dict[str, str] = {
     "A6": "SBA Certified 8(a) Program Participant",
     "JT": "SBA Certified 8(a) Joint Venture",
     "XX": "SBA Certified HUBZone Firm",
-    "A4": "SBA Certified Small Disadvantaged Business",
+    "A4": "SBA Certified Small Disadvantaged Business (No longer Active)",
     "A9": "SBA-Certified Women-Owned Small Business",
     "A0": "SBA-Certified Economically Disadvantaged Women-Owned Small Business",
 }
