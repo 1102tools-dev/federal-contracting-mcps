@@ -78,24 +78,49 @@ def head(url: str) -> dict[str, object]:
     with urllib.request.urlopen(_request(url, "HEAD"), timeout=60) as r:
         modified = r.headers.get("Last-Modified")
         length = r.headers.get("Content-Length")
+        parsed_modified = parsedate_to_datetime(modified) if modified else None
         return {
-            "last_modified": parsedate_to_datetime(modified).date().isoformat() if modified else None,
+            "last_modified": parsed_modified.date().isoformat() if parsed_modified else None,
+            "last_modified_raw": modified,
             "etag": r.headers.get("ETag"),
             "bytes": int(length) if length else None,
         }
 
 
 def fetch(name: str, cache: Path) -> tuple[Path, dict[str, object]]:
-    """Download one BLS file into the cache (reusing a cached copy whose size
-    matches the server's), and return its path and manifest metadata."""
+    """Download one BLS file into the cache (reusing a cached copy only when
+    its size and recorded ETag/Last-Modified validators match the server's),
+    and return its path and manifest metadata."""
     url = BASE + name
     info = head(url)
     path = cache / name
-    if not path.exists() or (info["bytes"] is not None and path.stat().st_size != info["bytes"]):
+    meta_path = cache / f".{name}.meta.json"
+    cached_meta: dict[str, object] = {}
+    if meta_path.exists():
+        try:
+            cached_meta = json.loads(meta_path.read_text())
+        except (OSError, ValueError):
+            cached_meta = {}
+    last_mod_validator = info.get("last_modified_raw") or info.get("last_modified")
+    cache_fresh = (
+        path.exists()
+        and info["bytes"] is not None
+        and path.stat().st_size == info["bytes"]
+        and cached_meta.get("bytes") == info["bytes"]
+        and (info.get("etag") is not None or last_mod_validator is not None)
+        and cached_meta.get("etag") == info.get("etag")
+        and cached_meta.get("last_modified_raw") == last_mod_validator
+    )
+    if not cache_fresh:
         tmp = path.with_suffix(path.suffix + ".part")
         with urllib.request.urlopen(_request(url), timeout=600) as r, tmp.open("wb") as out:
             shutil.copyfileobj(r, out, 1 << 20)
         tmp.replace(path)
+        meta_path.write_text(json.dumps({
+            "bytes": info["bytes"],
+            "etag": info.get("etag"),
+            "last_modified_raw": last_mod_validator,
+        }) + "\n")
     size = path.stat().st_size
     if not size:
         fail(f"Empty download: {url}")
@@ -262,7 +287,7 @@ def check_prior(counts: dict[str, int], prior_manifest: Path) -> None:
     if not prior_manifest.exists():
         return
     prior = json.loads(prior_manifest.read_text()).get("counts", {})
-    for label in ("data_rows", "cells", "areas", "occupations"):
+    for label in ("data_rows", "cells", "areas", "industries", "occupations"):
         before, now = prior.get(label), counts[label]
         if before and abs(now - before) > 0.1 * before:
             fail(f"{label} changed by more than 10% from the bundled build ({before} -> {now})")
@@ -288,9 +313,9 @@ def build(cache: Path, out: Path) -> dict[str, object]:
     counts = {
         "data_rows": rows,
         "cells": len(cells),
-        "areas": len({k[4:11] for k in cells}),
-        "industries": len({k[11:17] for k in cells}),
-        "occupations": len({k[17:23] for k in cells}),
+        "areas": len(areas),
+        "industries": len(industries),
+        "occupations": len(occupations),
     }
     check_prior(counts, out / "manifest.json")
 

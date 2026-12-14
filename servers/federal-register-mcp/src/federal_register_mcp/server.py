@@ -16,8 +16,9 @@ import json
 import re
 import time
 import urllib.parse
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import httpx
 from mcp.server import MCPServer
@@ -57,7 +58,16 @@ class GovernmentApiError(RuntimeError, ToolError):
     """The Federal Register itself is down, slow, limiting or garbled; visible to clients."""
 
 
+class UpstreamValidationError(RuntimeError, ToolError):
+    """The Federal Register API rejected the request (4xx); keep guidance visible to clients."""
+
+
 _SERVICE = "Federal Register"
+_EASTERN_TZ = ZoneInfo("America/New_York")
+
+
+def _eastern_today() -> str:
+    return datetime.now(_EASTERN_TZ).date().isoformat()
 
 
 def _unavailable(reason: str) -> GovernmentApiError:
@@ -162,7 +172,7 @@ def _validate_doc_number(value: str, *, field: str = "document_number") -> str:
         raise _UserInputError(f"{field} cannot be empty.")
     if not isinstance(value, str):
         raise _UserInputError(f"{field} must be a string. Got {type(value).__name__}.")
-    stripped = value.strip()
+    stripped = value.strip().upper()
     if not stripped:
         raise _UserInputError(f"{field} cannot be empty.")
     if not _DOC_NUMBER_RE.match(stripped):
@@ -220,6 +230,16 @@ def _validate_cfr(
                 f"cfr_part={cfr_part!r} must be a part number ('52') or a "
                 f"part range ('1-50'). Section syntax like '52.212-4' is not "
                 f"accepted; pass the part ('52')."
+            )
+        bounds = [int(p) for p in part_str.split("-")]
+        if any(b < 1 for b in bounds):
+            raise _UserInputError(
+                f"cfr_part={cfr_part!r} must use positive part numbers (>= 1)."
+            )
+        if len(bounds) == 2 and bounds[0] > bounds[1]:
+            raise _UserInputError(
+                f"cfr_part={cfr_part!r} has start ({bounds[0]}) greater than end "
+                f"({bounds[1]}). Pass an ascending range like '{bounds[1]}-{bounds[0]}'."
             )
     return title_str, part_str
 
@@ -279,6 +299,11 @@ def _get_client() -> httpx.AsyncClient:
 
 def _format_error(status: int, body: str) -> str:
     cleaned = _clean_error_body(body)
+    if status == 400:
+        return (
+            f"HTTP 400: Bad request. Check parameter syntax, date formats (YYYY-MM-DD), "
+            f"agency slugs, and document numbers. API response: {cleaned}"
+        )
     if status == 404:
         return (
             f"HTTP 404: Resource not found. For get_document/get_documents_batch, "
@@ -301,17 +326,32 @@ def _format_error(status: int, body: str) -> str:
     return f"HTTP {status}: {cleaned}"
 
 
-def _ensure_json_container(data: Any, *, url: str) -> dict[str, Any] | list[Any]:
-    """Guarantee a JSON container (dict OR list) return from the Federal
+def _expected_container_for_url(url: str) -> type[dict[str, Any]] | type[list[Any]] | tuple[type, ...]:
+    path = urllib.parse.urlsplit(url).path
+    if path == f"{_API_PATH}/agencies.json":
+        return list
+    if path.startswith(f"{_API_PATH}/documents") or path.startswith(f"{_API_PATH}/public-inspection-documents"):
+        return dict
+    return (dict, list)
+
+
+def _ensure_json_container(
+    data: Any,
+    *,
+    url: str,
+    expected: type[dict[str, Any]] | type[list[Any]] | tuple[type, ...] | None = None,
+) -> dict[str, Any] | list[Any]:
+    """Guarantee the expected JSON container (dict OR list) from the Federal
     Register API. Document/facet/pi endpoints return dicts; /agencies.json
-    returns a list. Anything else (None, int, string) indicates a
-    CDN/proxy issue rather than a real empty result, and used to leak
-    into tool output as a type confusion. Surface it clearly.
+    returns a list. Anything else (wrong container, None, int, string)
+    indicates a CDN/proxy issue rather than a real empty result, and used to
+    leak into tool output as a type confusion. Surface it clearly.
     """
-    if isinstance(data, (dict, list)):
+    want = _expected_container_for_url(url) if expected is None else expected
+    if isinstance(data, want):
         return data
-    # None (an empty body), a number or a string: a CDN, proxy or outage
-    # problem on the government's side, never a real empty result.
+    # Wrong container type, None (an empty body), a number or a string: a CDN,
+    # proxy or outage problem on the government's side, never a real empty result.
     raise _unavailable("sent an unreadable response")
 
 
@@ -373,13 +413,16 @@ async def _data_version() -> str | None:
         if time.monotonic() - read_at < 15 * MINUTE:
             return value
         try:
-            results = json.loads(await _fetch(_NEWEST)).get("results") or []
+            payload = json.loads(await _fetch(_NEWEST))
+            results = (payload.get("results") or []) if isinstance(payload, dict) else []
             found = results[0].get("publication_date") if results and isinstance(results[0], dict) else None
-            value = found if isinstance(found, str) and found else None
-            _version = (value, time.monotonic())
+            if isinstance(found, str) and found:
+                value = found
+                _version = (value, time.monotonic())
+            else:
+                _version = (value, time.monotonic() - 14 * MINUTE)
         except Exception:
-            value = None
-            _version = (None, time.monotonic() - 14 * MINUTE)
+            _version = (value, time.monotonic() - 14 * MINUTE)
     return value
 
 
@@ -399,7 +442,7 @@ async def _get(url: str) -> Any:
             raise GovernmentApiError(government_limited_message(_SERVICE)) from e
         if status >= 500:
             raise _unavailable(f"error {status}") from e
-        raise RuntimeError(_format_error(status, e.response.text[:500])) from e
+        raise UpstreamValidationError(_format_error(status, e.response.text[:500])) from e
     except httpx.TimeoutException as e:
         raise _unavailable("timed out") from e
     except httpx.RequestError as e:
@@ -431,15 +474,15 @@ def _reject_empty_strings_in_list(
     `_reject_empty_list` only catches the empty-list case."""
     if value is None:
         return None
-    cleaned = [v for v in value if v is not None and str(v).strip()]
+    for i, v in enumerate(value):
+        if isinstance(v, str):
+            _validate_no_control_chars(v, field=f"{field}[{i}]")
+    cleaned = [str(v).strip() for v in value if v is not None and str(v).strip()]
     if not cleaned:
         raise _UserInputError(
             f"{field}={value!r} contains only empty / whitespace strings. "
             f"Pass real values or omit the parameter."
         )
-    # Also reject control chars per-entry
-    for i, v in enumerate(cleaned):
-        _validate_no_control_chars(v, field=f"{field}[{i}]")
     return cleaned
 
 
@@ -787,6 +830,13 @@ async def search_documents(
         executive_order_number=executive_order_number,
     )
     if far_council:
+        max_far_page = -(-_FAR_COUNCIL_SCAN_CAP // per_page)
+        if page > max_far_page:
+            raise _UserInputError(
+                f"page={page} exceeds the FAR Council scan cap of {_FAR_COUNCIL_SCAN_CAP} "
+                f"documents (max page {max_far_page} at per_page={per_page}). "
+                f"Use a smaller page, a larger per_page, or narrow with a publication date range."
+            )
         data = await _far_council_search(filters, per_page=per_page, page=page, order=order)
         _drop_null_presidential_fields(data)
         return data
@@ -810,8 +860,8 @@ async def search_documents(
     )
     data = await _get(f"{BASE_URL}/documents.json?{qs}")
     if isinstance(data, dict):
-        if "results" not in data:
-            data["results"] = []  # zero-hit answers come back without the key
+        if not isinstance(data.get("results"), list):
+            data["results"] = []  # zero-hit answers can omit the key or return null
         if pick is not None:
             data["results"] = data["results"][pick:pick + 1]
         if isinstance(data.get("count"), int) and data["count"] >= _COUNT_CAP:
@@ -869,9 +919,13 @@ async def get_documents_batch(
     # by the API) can come back as the bare document object with no
     # count/results wrapper. Normalize so callers can always iterate
     # data["results"].
-    if isinstance(data, dict) and "results" not in data:
+    if isinstance(data, dict) and "results" not in data and "document_number" in data:
         data = {"count": 1, "results": [data]}
-    if isinstance(data, dict) and isinstance(data.get("results"), list):
+    if isinstance(data, dict):
+        if not isinstance(data.get("results"), list):
+            data["results"] = []
+        if data.get("count") is None:
+            data["count"] = len(data["results"])
         position = {n.upper(): i for i, n in reversed(list(enumerate(validated)))}
         results = [d for d in data["results"] if isinstance(d, dict)]
         for d in results:
@@ -1018,7 +1072,7 @@ async def get_public_inspection(
 
     data = await _get(f"{BASE_URL}/public-inspection-documents/current.json")
 
-    results = data.get("results", [])
+    results = data.get("results") or []
     includes_sub_agencies: bool | None = None
 
     if agency_filter:
@@ -1026,11 +1080,26 @@ async def get_public_inspection(
         # slug-only matching made parent-agency filters silently return
         # nothing. Match against slug, name, and raw_name, and also try
         # the filter with hyphens as spaces so slug-style input can hit
-        # the human-readable names.
+        # the human-readable names. Short single-token acronyms (e.g. 'EPA',
+        # 'DOD', 'VA') use exact short_name/slug equality or word/hyphen-
+        # boundary tokens so 'EPA' does not match 'dEPAartment'.
         agency_lower = agency_filter.lower()
         agency_spaced = agency_lower.replace("-", " ")
+        short_token_re = (
+            re.compile(rf"(?<![a-z0-9]){re.escape(agency_lower)}(?![a-z0-9])")
+            if re.fullmatch(r"[a-z0-9]{1,5}", agency_lower)
+            else None
+        )
 
         def _text_match(a: dict[str, Any], keys: tuple[str, ...]) -> bool:
+            if short_token_re is not None:
+                for k in ("short_name", "slug"):
+                    if k in keys and str(a.get(k) or "").strip().lower() == agency_lower:
+                        return True
+                return any(
+                    short_token_re.search(str(a.get(k) or "").lower()) is not None
+                    for k in keys
+                )
             blob = " ".join(str(a.get(k) or "") for k in keys).lower()
             return agency_lower in blob or agency_spaced in blob
 
@@ -1065,7 +1134,9 @@ async def get_public_inspection(
             family_ids = set()
 
         def _agency_match(doc: dict[str, Any]) -> bool:
-            for a in doc.get("agencies", []):
+            for a in (doc.get("agencies") or []):
+                if not isinstance(a, dict):
+                    continue
                 if _text_match(a, ("slug", "name", "raw_name")):
                     return True
                 if a.get("id") in family_ids or a.get("parent_id") in family_ids:
@@ -1085,8 +1156,8 @@ async def get_public_inspection(
     truncated = total_matched > limit
     results = results[:limit]
 
-    return {
-        "total_pi_documents": data.get("count", 0),
+    answer: dict[str, Any] = {
+        "total_pi_documents": data.get("count") or 0,
         "filtered_count": total_matched,
         "returned": len(results),
         "truncated": truncated,
@@ -1098,6 +1169,14 @@ async def get_public_inspection(
         },
         "documents": results,
     }
+    if includes_sub_agencies is False:
+        answer["note"] = (
+            "The Federal Register agency hierarchy could not be loaded, so "
+            "sub-agency filings under a parent agency were not expanded. "
+            "Results reflect direct filing-agency text matches only; retry "
+            "or filter by the specific sub-agency name."
+        )
+    return answer
 
 
 @mcp.tool(annotations={"title": "List Agencies", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
@@ -1135,11 +1214,9 @@ async def list_agencies(
     data = await _get(f"{BASE_URL}/agencies.json")
 
     if not isinstance(data, list):
-        raise RuntimeError(
-            f"Unexpected response shape from /agencies.json: {type(data).__name__}"
-        )
+        raise _unavailable("sent an unreadable response")
 
-    results = data
+    results = [a for a in data if isinstance(a, dict)]
     if query:
         q = query.lower()
         results = [
@@ -1228,7 +1305,7 @@ async def open_comment_periods(
     agencies = _reject_empty_list(agencies, "agencies")
     limit = _clamp(limit, field="limit", lo=1, hi=100)
 
-    today = date.today().isoformat()
+    today = _eastern_today()
 
     results: list[dict[str, Any]] = []
     total_open = 0
@@ -1246,13 +1323,13 @@ async def open_comment_periods(
             order="oldest",
             far_council=far_council,
         )
-        total_open = data.get("count", 0)
+        total_open = data.get("count") or 0
         count_is_lower_bound = count_is_lower_bound or bool(
             data.get("count_is_lower_bound") or data.get("count_capped")
         )
         if far_council and isinstance(data.get("far_council"), dict):
             far_scan = data["far_council"]
-        page_results = data.get("results", [])
+        page_results = data.get("results") or []
         results.extend(page_results)
         if len(page_results) < _OPEN_COMMENT_PAGE_SIZE or len(results) >= total_open:
             break
@@ -1353,8 +1430,8 @@ async def far_case_history(docket_id: str) -> dict[str, Any]:
         merged.values(), key=lambda d: d.get("publication_date") or "9999-99-99"
     )
 
-    docket_count = docket_data.get("count", 0)
-    term_count = term_data.get("count", 0)
+    docket_count = docket_data.get("count") or 0
+    term_count = term_data.get("count") or 0
     truncated = (
         docket_count > len(docket_results) or term_count > len(term_results)
     )

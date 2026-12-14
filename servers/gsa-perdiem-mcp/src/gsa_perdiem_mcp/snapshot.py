@@ -95,27 +95,49 @@ class Year:
     def destination_id(self, state: str, name: str) -> int | None:
         return self.by_state_name.get((state, name))
 
+    def _resolve_county_key(self, state: str, county: str) -> str | None:
+        ck = county_key(state, county)
+        if _is_county(ck):
+            return ck
+        alt = county_key(state, county + " city")
+        if _is_county(alt):
+            return alt
+        return None
+
     def area_for_county(self, state: str, county: str, place: str | None = None) -> Any | None:
         """Area for a county (plus optional place for carve-outs). None if not a county."""
-        ck = county_key(state, county)
-        if ck not in places():
-            alt = county_key(state, county + " city")
-            if alt not in places():
-                return None
-            ck = alt
+        ck = self._resolve_county_key(state, county)
+        if ck is None:
+            return None
         if place:
             pk = place_key(state, place)
+            # A supplied city with Census place/town records must lie in the supplied county.
+            # Keep unlisted installations without Census records working by county alone.
+            hits = [h for h in places().get(pk, []) if h[1] != "county"]
+            if hits and ck not in {h[0] for h in hits}:
+                return None
             if pk in self.place_map:
-                # A city-limit carve-out cannot silently override a conflicting
-                # supplied county. Keep installations without Census records.
-                hits = [h for h in places().get(pk, []) if h[1] != "county"]
-                if hits and ck not in {h[0] for h in hits}:
-                    return None
                 return self.place_map[pk]
         dest = self.county_map.get(ck)
         if dest is not None and place and place_key(state, place) in self.excluded.get(dest, set()):
             return None
         return dest if dest is not None else STANDARD
+
+    def areas_for_county(self, state: str, county: str) -> set[Any]:
+        """All rate areas in (state, county), including sub-county carve-outs."""
+        ck = self._resolve_county_key(state, county)
+        if ck is None:
+            return set()
+        dest = self.county_map.get(ck)
+        out: set[Any] = {dest if dest is not None else STANDARD}
+        prefix = f"{state.strip().upper()}|"
+        for pk, carve_dest in self.place_map.items():
+            if not pk.startswith(prefix):
+                continue
+            hits = [h for h in places().get(pk, []) if h[1] != "county"]
+            if any(h[0] == ck for h in hits):
+                out.add(carve_dest)
+        return out
 
     def census_areas(self, state: str, place: str) -> tuple[set[Any], list[str]]:
         """Areas a Census place/town/county of this name falls in, and its counties.
@@ -184,3 +206,7 @@ def load_year(fiscal_year: int) -> Year | None:
 def places() -> dict[str, list[list[str]]]:
     raw = _read("places.json.gz")
     return json.loads(gzip.decompress(raw)) if raw else {}
+
+
+def _is_county(key: str) -> bool:
+    return any(kind == "county" for _, kind in places().get(key, []))

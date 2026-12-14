@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { HourlyBudget, budgetMessage, readBoundedBody, BodyTimeoutError } from '../src/hourly-budget.ts';
+import { HourlyBudget, budgetMessage, readBoundedBody, BodyTimeoutError, toolBudgetCost } from '../src/hourly-budget.ts';
 
 function storage(db) {
   return {
@@ -63,4 +63,24 @@ test('turned-away tool calls read plainly, in minutes',()=>{
   assert.equal(budgetMessage({reason:'hourly',retryAfter:1}),'The hosted GSA CALC+ server has used its shared hourly budget of 500 calls. Try again in about 1 minute. For no shared limit, install it locally: https://1102tools.com/#local-or-hosted');
   assert.equal(budgetMessage({reason:'provider',retryAfter:1921}),"The government's GSA CALC+ API is limiting requests right now. This is on the government's side. Try again in about 33 minutes.");
   assert.equal(budgetMessage({reason:'provider',retryAfter:61}),"The government's GSA CALC+ API is limiting requests right now. This is on the government's side. Try again in about 2 minutes.");
+});
+
+test('vendor_rate_card reserves 2 slots and denies cleanly when only 1 slot remains',()=>{
+  assert.equal(toolBudgetCost('vendor_rate_card'),2);
+  assert.equal(toolBudgetCost('keyword_search'),1);
+  assert.equal(toolBudgetCost(undefined),1);
+  const db=new DatabaseSync(':memory:');const store=storage(db);const budget=new HourlyBudget(store);
+  for(let i=0;i<499;i++) assert.equal(budget.reserve(1_000_000+i*600,1).allowed,true);
+  // 1 slot left: a 2-slot vendor_rate_card call is denied without consuming the last slot.
+  const denied=budget.reserve(1_300_000,2);
+  assert.equal(denied.allowed,false);
+  assert.equal(denied.remaining,1);
+  assert.equal(denied.reason,'hourly');
+  assert.equal(denied.retryAfter,3300);
+  // A 1-slot tool can still use the remaining slot.
+  assert.deepEqual(budget.reserve(1_300_000,1),{allowed:true,remaining:0,retryAfter:0,reason:'allowed'});
+  // Once 2 oldest attempts expire (1_000_000 and 1_000_600), a 2-slot reservation succeeds.
+  assert.deepEqual(budget.reserve(4_600_600,2),{allowed:true,remaining:0,retryAfter:0,reason:'allowed'});
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM calc_hourly_attempts_v1').get().count,500);
+  db.close();
 });

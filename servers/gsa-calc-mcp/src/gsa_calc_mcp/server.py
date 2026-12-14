@@ -85,6 +85,11 @@ def _safe_bucket_key(b: Any) -> tuple[Any, Any] | None:
     return (key, count)
 
 
+def _as_int(value: Any) -> int | None:
+    """Return value if it is an int (excluding bool), else None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _safe_number(value: Any) -> float | int | None:
     """Coerce to a real number, rejecting None, NaN, Inf. Used for stats values."""
     if value is None:
@@ -156,8 +161,8 @@ def _validate_waf_safe(value: str | None, *, field: str) -> str | None:
             raise UserInputError(
                 f"{field}={value!r} contains characters that trigger GSA CALC+'s "
                 f"web application firewall ({description}). Remove the offending "
-                f"characters and try again (empirically: quotes, SQL keywords, "
-                f"angle brackets, path traversal, semicolons all trigger 403/503)."
+                f"characters and try again (GSA's WAF blocks HTML angle brackets, "
+                f"path traversal sequences '../', and null bytes)."
             )
     return value
 
@@ -231,7 +236,7 @@ def _attach_pagination_flags(response: dict[str, Any], *, page: int, page_size: 
     """
     if not isinstance(response, dict):
         return response
-    if not isinstance(total, int) or total <= 0:
+    if not isinstance(total, int) or isinstance(total, bool) or total <= 0:
         return response
     offset = (page - 1) * page_size
     if offset >= total:
@@ -248,9 +253,15 @@ def _validate_ordering(value: str | None) -> str:
     """Validate against ORDERING_FIELDS whitelist. Returns default if None."""
     if value is None:
         return "current_price"
+    _validate_no_control_chars(value, field="ordering")
+    if isinstance(value, str) and value == "":
+        return "current_price"
     s = value.strip() if isinstance(value, str) else str(value).strip()
     if not s:
-        return "current_price"
+        raise UserInputError(
+            f"ordering={value!r} cannot be whitespace-only. Omit it for the default ('current_price'), "
+            f"or pass one of: {', '.join(ORDERING_FIELDS)}."
+        )
     if s not in ORDERING_FIELDS:
         raise UserInputError(
             f"ordering={value!r} is not a valid field. "
@@ -262,6 +273,7 @@ def _validate_ordering(value: str | None) -> str:
 def _validate_sort(value: str) -> str:
     if value is None:
         return "asc"
+    _validate_no_control_chars(value, field="sort")
     s = value.strip().lower() if isinstance(value, str) else str(value).strip().lower()
     if s not in ("asc", "desc"):
         raise UserInputError(f"sort must be 'asc' or 'desc'. Got {value!r}.")
@@ -272,9 +284,15 @@ def _validate_education_level(value: str | None) -> str | None:
     """Validate an education level. Supports pipe-delimited OR (e.g. 'BA|MA')."""
     if value is None:
         return None
+    _validate_no_control_chars(value, field="education_level")
+    if isinstance(value, str) and value == "":
+        return None
     s = value.strip() if isinstance(value, str) else str(value).strip()
     if not s:
-        return None
+        valid = ", ".join(sorted(EDUCATION_LEVELS.keys()))
+        raise UserInputError(
+            f"education_level={value!r} cannot be whitespace-only. Omit it or pass a valid code ({valid})."
+        )
     parts = [p.strip() for p in s.split("|")]
     for p in parts:
         if not p:
@@ -300,9 +318,15 @@ def _validate_worksite(value: str | None) -> None:
     """
     if value is None:
         return None
+    _validate_no_control_chars(value, field="worksite")
+    if isinstance(value, str) and value == "":
+        return None
     s = value.strip() if isinstance(value, str) else str(value).strip()
     if not s:
-        return None
+        raise UserInputError(
+            f"worksite={value!r} cannot be whitespace-only, and worksite filtering is not supported "
+            "by the CALC+ v3 API. Omit the worksite argument."
+        )
     raise UserInputError(
         "worksite filtering is not supported by the CALC+ v3 API; the filter "
         "is silently ignored upstream (every value returns unfiltered "
@@ -328,7 +352,21 @@ def _reject_bool_pre(value: Any) -> Any:
     return value
 
 
+def _reject_bool_num_pre(value: Any) -> Any:
+    """pydantic BeforeValidator that rejects booleans before int/float coercion."""
+    if isinstance(value, bool):
+        raise UserInputError(
+            f"Expected a number, not a boolean. Got {value!r}. "
+            f"This usually means the caller passed the wrong argument type."
+        )
+    return value
+
+
 SinInput = Annotated[Union[str, int, None], BeforeValidator(_reject_bool_pre)]
+IntInput = Annotated[int, BeforeValidator(_reject_bool_num_pre)]
+OptIntInput = Annotated[Union[int, None], BeforeValidator(_reject_bool_num_pre)]
+FloatInput = Annotated[float, BeforeValidator(_reject_bool_num_pre)]
+OptFloatInput = Annotated[Union[float, None], BeforeValidator(_reject_bool_num_pre)]
 
 
 def _validate_sin(value: Any) -> str | None:
@@ -342,9 +380,14 @@ def _validate_sin(value: Any) -> str | None:
             f"sin={value!r} is a boolean, not a SIN. "
             f"Pass a string like '54151S' or an int like 541611."
         )
+    _validate_no_control_chars(value, field="sin")
+    if isinstance(value, str) and value == "":
+        return None
     s = str(value).strip()
     if not s:
-        return None
+        raise UserInputError(
+            f"sin={value!r} cannot be whitespace-only. Omit it or pass an alphanumeric SIN (e.g. '54151S')."
+        )
     if len(s) > 20:
         raise UserInputError(
             f"sin={value!r} exceeds 20 chars ({len(s)}). Real SINs are <=10 chars "
@@ -365,6 +408,11 @@ def _validate_experience_range(emin: int | None, emax: int | None) -> tuple[int 
         raise UserInputError(f"experience_min must be >= 0. Got {emin}.")
     if emax is not None and emax < 0:
         raise UserInputError(f"experience_max must be >= 0. Got {emax}.")
+    if emin is not None and emax is None and emin > 999:
+        raise UserInputError(
+            f"experience_min ({emin}) exceeds maximum supported open-ended lower bound of 999 "
+            f"when experience_max is omitted. Pass experience_min <= 999 or set experience_max."
+        )
     if emin is not None and emax is not None and emin > emax:
         raise UserInputError(
             f"experience_min ({emin}) must be <= experience_max ({emax})."
@@ -383,6 +431,11 @@ def _validate_price_range(pmin: float | None, pmax: float | None) -> tuple[float
         raise UserInputError(
             f"price_max must be > 0. Got {pmax}. A zero or negative ceiling "
             f"matches no rates and returns silent empty results."
+        )
+    if pmin is not None and pmax is None and pmin > 999999:
+        raise UserInputError(
+            f"price_min (${pmin}) exceeds maximum supported open-ended lower bound of $999,999 "
+            f"when price_max is omitted. Pass price_min <= 999999 or set price_max."
         )
     if pmin is not None and pmax is not None and pmin > pmax:
         raise UserInputError(
@@ -439,9 +492,9 @@ def _format_error(status: int, body: str) -> str:
     if status == 403:
         return (
             "HTTP 403: Forbidden. GSA's web application firewall blocked this request. "
-            "This typically happens when the query contains characters that look like "
-            "injection attempts (single quotes, angle brackets, path traversal sequences). "
-            "Remove special characters from your search terms and try again."
+            "This typically happens when the query contains characters that trigger "
+            "the WAF (HTML angle brackets, path traversal sequences '../', or null bytes). "
+            "Remove those characters from your search terms and try again."
         )
     if status == 406:
         return (
@@ -497,6 +550,16 @@ def _parse_body(content: bytes) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise GovernmentApiError(
             government_unavailable_message(_SERVICE, "sent an unreadable response")
+        )
+    if data.get("timed_out") is True:
+        raise GovernmentApiError(
+            government_unavailable_message(_SERVICE, "returned a timed-out partial response")
+        )
+    shards = _safe_dict(data.get("_shards"))
+    shards_failed = _as_int(shards.get("failed"))
+    if shards_failed is not None and shards_failed > 0:
+        raise GovernmentApiError(
+            government_unavailable_message(_SERVICE, "returned a partial response from failed search shards")
         )
     return data
 
@@ -625,6 +688,19 @@ def _build_query_string(
     return "&".join(parts)
 
 
+def _extract_hits_total(data: Any) -> tuple[int, bool]:
+    """Return (total, capped) from ES hits.total, coercing safely to non-bool int."""
+    hits = _safe_dict(_safe_dict(data).get("hits"))
+    hits_total = hits.get("total")
+    if isinstance(hits_total, dict):
+        val = _as_int(hits_total.get("value"))
+        return (val if val is not None else 0), hits_total.get("relation") == "gte"
+    val = _as_int(hits_total)
+    if val is not None:
+        return val, False
+    return 0, False
+
+
 def _extract_stats(data: Any) -> dict[str, Any]:
     """Extract key statistics from the aggregations in a response.
 
@@ -646,21 +722,10 @@ def _extract_stats(data: Any) -> dict[str, Any]:
     worksites = _as_list(_safe_dict(aggs.get("worksite")).get("buckets"))
     std_bounds = _safe_dict(wage_stats.get("std_deviation_bounds"))
 
-    hits = _safe_dict(data.get("hits"))
-    hits_total = hits.get("total")
-    if isinstance(hits_total, dict):
-        total_value = hits_total.get("value", 0)
-        capped = hits_total.get("relation") == "gte"
-    elif isinstance(hits_total, int):
-        # ES 6 legacy format: total is just an int
-        total_value = hits_total
-        capped = False
-    else:
-        total_value = 0
-        capped = False
+    total_value, capped = _extract_hits_total(data)
 
-    wage_count = wage_stats.get("count")
-    true_count = wage_count if isinstance(wage_count, int) else total_value
+    wage_count = _as_int(wage_stats.get("count"))
+    true_count = wage_count if wage_count is not None else total_value
 
     def _round_or_none(v: Any) -> float | None:
         n = _safe_number(v)
@@ -717,18 +782,24 @@ def _title_summary(data: Any, top_n: int) -> dict[str, Any]:
     aggregation (case-sensitive, most records first).
 
     GSA caps that aggregation at 500 buckets. When titles were left off
-    (sum_other_doc_count > 0) the distinct count is unknown: distinct is
-    None and distinct_min gives the floor.
+    (sum_other_doc_count > 0) or the aggregation is missing/incomplete,
+    the distinct count is unknown: distinct is None and distinct_min gives
+    the floor when sum_other_doc_count > 0.
     """
     agg = _safe_dict(_safe_dict(_safe_dict(data).get("aggregations")).get("labor_category"))
-    pairs = [p for p in (_safe_bucket_key(b) for b in _as_list(agg.get("buckets"))) if p is not None]
-    other = agg.get("sum_other_doc_count")
-    complete = not (isinstance(other, int) and other > 0)
+    raw_buckets = agg.get("buckets")
+    has_valid_buckets = isinstance(raw_buckets, list)
+    pairs = [
+        p for p in (_safe_bucket_key(b) for b in (raw_buckets if has_valid_buckets else []))
+        if p is not None
+    ]
+    other = _as_int(agg.get("sum_other_doc_count"))
+    complete = has_valid_buckets and other == 0
     out: dict[str, Any] = {
         "top": [{"title": k, "count": c} for k, c in pairs[:top_n]],
         "distinct": len(pairs) if complete else None,
     }
-    if not complete:
+    if other is not None and other > 0:
         out["distinct_min"] = len(pairs)
         out["records_in_titles_not_listed"] = other
     return out
@@ -743,19 +814,35 @@ def _population_scope(data: Any, keyword: str) -> dict[str, Any]:
     and distributed counts approximate, so give examples rather than a
     purported exact count of unrelated rows.
     """
-    agg = _safe_dict(_safe_dict(_safe_dict(data).get("aggregations")).get("labor_category"))
+    aggs = _safe_dict(_safe_dict(data).get("aggregations"))
+    agg = _safe_dict(aggs.get("labor_category"))
     pattern = re.compile(re.escape(keyword).replace(r"\*", ".*"), re.IGNORECASE)
-    off_title = [p for p in (_safe_bucket_key(b) for b in _as_list(agg.get("buckets")))
-                 if p is not None and isinstance(p[0], str) and not pattern.search(p[0])]
-    buckets = agg.get("buckets")
-    complete = (
-        isinstance(buckets, list) and bool(buckets)
-        and all((p := _safe_bucket_key(b)) is not None and isinstance(p[0], str) and bool(p[0]) for b in buckets)
-        and agg.get("sum_other_doc_count") == 0
-        and agg.get("doc_count_error_upper_bound", 0) == 0
+    raw_buckets = agg.get("buckets")
+    has_valid_buckets = isinstance(raw_buckets, list)
+    titles = [
+        p for p in (_safe_bucket_key(b) for b in (raw_buckets if has_valid_buckets else []))
+        if p is not None and isinstance(p[0], str)
+    ]
+    off_title = [p for p in titles if not pattern.search(p[0])]
+    other = _as_int(agg.get("sum_other_doc_count"))
+    err_bound = _as_int(agg.get("doc_count_error_upper_bound"))
+    wage_count = _as_int(_safe_dict(aggs.get("wage_stats")).get("count"))
+    bucket_counts_valid = (
+        has_valid_buckets and bool(raw_buckets)
+        and all(
+            (p := _safe_bucket_key(b)) is not None
+            and isinstance(p[0], str) and bool(p[0])
+            and _as_int(p[1]) is not None
+            for b in raw_buckets
+        )
     )
-    titles = [p for p in (_safe_bucket_key(b) for b in _as_list(buckets))
-              if p is not None and isinstance(p[0], str)]
+    bucket_sum = sum(p[1] for p in titles if _as_int(p[1]) is not None)
+    complete = (
+        bucket_counts_valid
+        and other == 0
+        and err_bound == 0
+        and (wage_count is None or bucket_sum == wage_count)
+    )
     exact = [p for p in titles if p[0].casefold() == keyword.casefold()]
     variants = [p for p in titles if p[0].casefold() != keyword.casefold()]
     return {
@@ -778,16 +865,16 @@ def _population_scope(data: Any, keyword: str) -> dict[str, Any]:
 async def keyword_search(
     keyword: str,
     education_level: str | None = None,
-    experience_min: int | None = None,
-    experience_max: int | None = None,
-    price_min: float | None = None,
-    price_max: float | None = None,
+    experience_min: OptIntInput = None,
+    experience_max: OptIntInput = None,
+    price_min: OptFloatInput = None,
+    price_max: OptFloatInput = None,
     business_size: Literal["S", "O"] | None = None,
     security_clearance: Literal["yes", "no"] | None = None,
     sin: SinInput = None,
     worksite: str | None = None,
-    page: int = 1,
-    page_size: int = 100,
+    page: IntInput = 1,
+    page_size: IntInput = 100,
     ordering: str = "current_price",
     sort: Literal["asc", "desc"] = "asc",
     exclude: str | None = None,
@@ -841,10 +928,13 @@ async def keyword_search(
     sin = _validate_sin(sin)
     ordering = _validate_ordering(ordering)
     sort = _validate_sort(sort)
-    _validate_no_control_chars(exclude, field="exclude")
-    exclude = _strip_or_none(exclude)
-    exclude = _clamp_text_len(exclude, field="exclude", maximum=500)
-    exclude = _validate_waf_safe(exclude, field="exclude")
+    if exclude is not None:
+        _validate_no_control_chars(exclude, field="exclude")
+        if isinstance(exclude, str) and exclude != "" and not exclude.strip():
+            raise UserInputError("exclude cannot be whitespace-only. Omit it or pass pipe-delimited hit _id values.")
+        exclude = _strip_or_none(exclude)
+        exclude = _clamp_text_len(exclude, field="exclude", maximum=500)
+        exclude = _validate_waf_safe(exclude, field="exclude")
 
     filters = _build_filters(
         education_level=education_level, experience_min=experience_min,
@@ -867,13 +957,13 @@ async def exact_search(
     field: Literal["labor_category", "vendor_name", "idv_piid"],
     value: str,
     education_level: str | None = None,
-    experience_min: int | None = None,
-    experience_max: int | None = None,
-    price_min: float | None = None,
-    price_max: float | None = None,
+    experience_min: OptIntInput = None,
+    experience_max: OptIntInput = None,
+    price_min: OptFloatInput = None,
+    price_max: OptFloatInput = None,
     business_size: Literal["S", "O"] | None = None,
-    page: int = 1,
-    page_size: int = 100,
+    page: IntInput = 1,
+    page_size: IntInput = 100,
     ordering: str = "current_price",
     sort: Literal["asc", "desc"] = "asc",
 ) -> dict[str, Any]:
@@ -990,6 +1080,13 @@ async def suggest_contains(
         )
     term = _clamp_text_len(term, field="term", maximum=500)
     term = _validate_waf_safe(term, field="term")
+    if ":" in term:
+        raise UserInputError(
+            f"suggest_contains cannot search terms containing a colon ({term!r}): "
+            "GSA CALC+'s suggest-contains endpoint splits on ':' and silently "
+            "ignores everything after it. Search with a colon-free prefix (at "
+            "least 2 characters before the colon) or use keyword_search() instead."
+        )
 
     qs = _build_query_string(suggest_field=field, suggest_term=term)
     data = await _get(qs)
@@ -1016,14 +1113,7 @@ async def suggest_contains(
                 "count_is_approximate": counts_are_approximate,
             })
 
-    hits = _safe_dict(data.get("hits"))
-    total_obj = hits.get("total")
-    if isinstance(total_obj, dict):
-        total = total_obj.get("value", 0)
-    elif isinstance(total_obj, int):
-        total = total_obj
-    else:
-        total = 0
+    total, total_is_lower_bound = _extract_hits_total(data)
 
     result = {
         "field": field,
@@ -1032,9 +1122,7 @@ async def suggest_contains(
         "counts_are_approximate": counts_are_approximate,
         "doc_count_error_upper_bound": error_bound,
         "total_matching_records": total,
-        "total_matching_records_is_lower_bound": (
-            isinstance(total_obj, dict) and total_obj.get("relation") == "gte"
-        ),
+        "total_matching_records_is_lower_bound": total_is_lower_bound,
         "truncated": other_records > 0,
         "other_records": other_records,
     }
@@ -1064,16 +1152,16 @@ async def suggest_contains(
 @mcp.tool(annotations={"title": "Filtered Browse", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def filtered_browse(
     education_level: str | None = None,
-    experience_min: int | None = None,
-    experience_max: int | None = None,
-    price_min: float | None = None,
-    price_max: float | None = None,
+    experience_min: OptIntInput = None,
+    experience_max: OptIntInput = None,
+    price_min: OptFloatInput = None,
+    price_max: OptFloatInput = None,
     business_size: Literal["S", "O"] | None = None,
     security_clearance: Literal["yes", "no"] | None = None,
     sin: SinInput = None,
     worksite: str | None = None,
-    page: int = 1,
-    page_size: int = 100,
+    page: IntInput = 1,
+    page_size: IntInput = 100,
     ordering: str = "current_price",
     sort: Literal["asc", "desc"] = "asc",
 ) -> dict[str, Any]:
@@ -1127,8 +1215,8 @@ async def filtered_browse(
 async def igce_benchmark(
     labor_category: str,
     education_level: str | None = None,
-    experience_min: int | None = None,
-    experience_max: int | None = None,
+    experience_min: OptIntInput = None,
+    experience_max: OptIntInput = None,
     business_size: Literal["S", "O"] | None = None,
     sin: SinInput = None,
     security_clearance: Literal["yes", "no"] | None = None,
@@ -1214,10 +1302,10 @@ async def igce_benchmark(
 @mcp.tool(annotations={"title": "Price Reasonableness Check", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def price_reasonableness_check(
     labor_category: str,
-    proposed_rate: float,
+    proposed_rate: FloatInput,
     education_level: str | None = None,
-    experience_min: int | None = None,
-    experience_max: int | None = None,
+    experience_min: OptIntInput = None,
+    experience_max: OptIntInput = None,
     business_size: Literal["S", "O"] | None = None,
     sin: SinInput = None,
     security_clearance: Literal["yes", "no"] | None = None,
@@ -1407,6 +1495,7 @@ async def price_reasonableness_check(
 
 
 _ACRONYM_RE = re.compile(r"[A-Z0-9&]{2,6}")
+_ACRONYM_CI_RE = re.compile(r"[A-Za-z0-9&]{2,6}")
 _LEGAL_SUFFIX_RE = re.compile(
     r"[\s,]+(INC|INCORPORATED|LLC|L\.L\.C|CORP|CORPORATION|CO|COMPANY|LTD|LLP|LP|PLLC|PC)\.?$",
     re.IGNORECASE,
@@ -1419,11 +1508,17 @@ def _contains_whole_word(name: str, term: str) -> bool:
     ) is not None
 
 
+def _contains_word_prefix(name: str, term: str) -> bool:
+    return re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(term)}", name, re.IGNORECASE
+    ) is not None
+
+
 @mcp.tool(annotations={"title": "Vendor Rate Card", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def vendor_rate_card(
     vendor_name: str,
-    page: int = 1,
-    page_size: int = 100,
+    page: IntInput = 1,
+    page_size: IntInput = 100,
     ordering: str = "labor_category",
     sort: Literal["asc", "desc"] = "asc",
 ) -> dict[str, Any]:
@@ -1482,36 +1577,84 @@ async def vendor_rate_card(
     ordering = _validate_ordering(ordering)
     sort = _validate_sort(sort)
 
-    # Step 1: discover exact name
-    discovery = await suggest_contains("vendor_name", vendor_name)
+    # Step 1: discover exact name.
+    # GSA's suggest-contains splits on ':', so use literal keyword discovery
+    # when the caller's search term contains a colon.
+    if ":" in vendor_name:
+        disc_qs = _build_query_string(keyword=vendor_name, page=1, page_size=1)
+        disc_data = await _get(disc_qs)
+        field_agg = _safe_dict(_safe_dict(disc_data.get("aggregations")).get("vendor_name"))
+        other = _as_int(field_agg.get("sum_other_doc_count"))
+        other_records = other if other is not None and other > 0 else 0
+        raw_error_bound = _as_int(field_agg.get("doc_count_error_upper_bound"))
+        counts_are_approximate = raw_error_bound != 0
+        suggestions = []
+        for b in _as_list(field_agg.get("buckets")):
+            pair = _safe_bucket_key(b)
+            if pair is not None and isinstance(pair[0], str) and vendor_name.casefold() in pair[0].casefold():
+                suggestions.append({
+                    "value": pair[0], "count": pair[1],
+                    "count_is_approximate": counts_are_approximate,
+                })
+        discovery = {
+            "suggestions": suggestions,
+            "truncated": other_records > 0,
+            "other_records": other_records,
+            "counts_are_approximate": counts_are_approximate,
+        }
+    else:
+        discovery = await suggest_contains("vendor_name", vendor_name)
     suggestions = discovery.get("suggestions", [])
+    discovery_truncated = bool(discovery.get("truncated"))
+    discovery_other_records = _as_int(discovery.get("other_records")) or 0
+    truncation_warning = (
+        f" GSA truncated vendor discovery to the top {len(suggestions)} matches "
+        f"({discovery_other_records} additional rate records under unlisted vendors "
+        f"were not shown); pass a more specific vendor name if your target vendor was not listed."
+        if discovery_truncated
+        else ""
+    )
     if not suggestions:
-        return {
+        resp_not_found: dict[str, Any] = {
             "vendor_search": vendor_name,
             "error": (
                 f"No vendor found matching '{vendor_name}'. CALC+ lists vendors "
                 f"by their registered legal name, not acronyms or brand names: "
                 f"for example SAIC is 'SCIENCE APPLICATIONS INTERNATIONAL "
                 f"CORPORATION', so search 'Science Applications'. Try part of "
-                f"the legal name, or a shorter or different term."
+                f"the legal name, or a shorter or different term.{truncation_warning}"
             ),
         }
+        if discovery_truncated:
+            resp_not_found["vendor_discovery_truncated"] = True
+            resp_not_found["vendor_discovery_other_records"] = discovery_other_records
+        return resp_not_found
 
     # GSA's suggest-contains is a substring match, so 'SAIC' also finds
-    # 'SAICAM CORPORATION, INC.'. Prefer names that contain the term as a
-    # whole word; an acronym found only inside longer names is not that
-    # vendor, so say so instead of returning someone else's card.
+    # 'SAICAM CORPORATION, INC.' and lowercase 'saic' finds 'MOSAIC TECHNOLOGIES'.
+    # Prefer names that contain the term as a whole word; reject acronyms
+    # (uppercase 2-6 chars, or lowercase 2-6 chars that are not even a word
+    # prefix like 'lockh' -> 'LOCKHEED') and legal-suffix names found only
+    # inside longer names.
     whole_word = [
         s for s in suggestions
         if _contains_whole_word(str(s.get("value") or ""), vendor_name)
     ]
+    word_prefix = [
+        s for s in suggestions
+        if _contains_word_prefix(str(s.get("value") or ""), vendor_name)
+    ]
     match_note = None
     if whole_word:
         suggestions = whole_word + [s for s in suggestions if s not in whole_word]
-    elif _ACRONYM_RE.fullmatch(vendor_name) or _LEGAL_SUFFIX_RE.search(vendor_name):
+    elif (
+        _ACRONYM_RE.fullmatch(vendor_name)
+        or (_ACRONYM_CI_RE.fullmatch(vendor_name) and not word_prefix)
+        or _LEGAL_SUFFIX_RE.search(vendor_name)
+    ):
         # An acronym, or a full name ending in INC/LLC/..., is a specific
         # company: 'PACT, INC.' found inside 'REEL IMPACT, INC.' is not it.
-        return {
+        resp_miss: dict[str, Any] = {
             "vendor_search": vendor_name,
             "error": (
                 f"No vendor named '{vendor_name}'. It only appears inside longer "
@@ -1519,14 +1662,20 @@ async def vendor_rate_card(
                 f"CALC+ lists vendors by their registered legal name, not acronyms "
                 f"or brand names: for example SAIC is 'SCIENCE APPLICATIONS "
                 f"INTERNATIONAL CORPORATION', so search 'Science Applications'. "
-                f"Try part of the legal name."
+                f"Try part of the legal name.{truncation_warning}"
             ),
             "_candidates": [
                 {"value": s.get("value"), "count": s.get("count")}
                 for s in suggestions[:10]
             ],
         }
+        if discovery_truncated:
+            resp_miss["vendor_discovery_truncated"] = True
+            resp_miss["vendor_discovery_other_records"] = discovery_other_records
+        return resp_miss
     else:
+        if word_prefix:
+            suggestions = word_prefix + [s for s in suggestions if s not in word_prefix]
         match_note = (
             f"'{vendor_name}' matched only inside the longer name "
             f"'{suggestions[0]['value']}', not as a whole word. Confirm this "
@@ -1543,12 +1692,40 @@ async def vendor_rate_card(
             f"If this isn't the intended vendor, pass a more specific term."
         )
 
-    # Step 2: pull one page of rates for that vendor
+    # Step 2: pull one page of rates for that vendor.
+    # GSA exact-field search truncates values at a colon, so use literal
+    # keyword search and verify the full vendor_name aggregation when ':' is present.
+    literal_fallback = ":" in exact_name
     qs = _build_query_string(
-        search_field="vendor_name", search_value=exact_name,
+        keyword=exact_name if literal_fallback else None,
+        search_field=None if literal_fallback else "vendor_name",
+        search_value=None if literal_fallback else exact_name,
         page=page, page_size=page_size, ordering=ordering, sort=sort,
     )
     data = await _get(qs)
+    if literal_fallback:
+        aggs = _safe_dict(data.get("aggregations"))
+        count = _as_int(_safe_dict(aggs.get("wage_stats")).get("count"))
+        agg = _safe_dict(aggs.get("vendor_name"))
+        buckets = _as_list(agg.get("buckets"))
+        pairs = [_safe_bucket_key(b) for b in buckets]
+        verified = (
+            count is not None
+            and agg.get("sum_other_doc_count") == 0
+            and agg.get("doc_count_error_upper_bound") == 0
+            and all(p is not None and isinstance(p[0], str)
+                    and p[0].casefold() == exact_name.casefold() for p in pairs)
+            and sum(p[1] for p in pairs if p is not None and _as_int(p[1]) is not None) == count
+            and (count == 0 or bool(pairs))
+        )
+        if not verified:
+            raise UserInputError(
+                f"GSA cannot verify the complete exact vendor_name population for "
+                f"'{exact_name}'. Its exact-field search truncates values at a colon; "
+                "literal keyword search can also include other field matches, "
+                "and capped or approximate aggregations cannot prove exactness. "
+                "Use keyword_search with the full vendor name to inspect actual rows."
+            )
 
     hits_list = _as_list(_safe_dict(data.get("hits")).get("hits"))
     rates: list[dict[str, Any]] = []
@@ -1572,13 +1749,8 @@ async def vendor_rate_card(
             "contract_end": src.get("contract_end"),
         })
 
-    hits_total = _safe_dict(data.get("hits")).get("total")
-    if isinstance(hits_total, dict):
-        total = hits_total.get("value", 0)
-    elif isinstance(hits_total, int):
-        total = hits_total
-    else:
-        total = 0
+    stats = _extract_stats(data)
+    total = stats["total_rates"]
 
     # Pagination metadata: without it, a 100-row page of a 1,886-row card
     # presents as the complete rate card (the CALC-3 field finding).
@@ -1595,14 +1767,14 @@ async def vendor_rate_card(
     response: dict[str, Any] = {
         "vendor": exact_name,
         "total_rates": total,
-        "distinct_labor_categories": titles["distinct"] or None,
+        "distinct_labor_categories": titles["distinct"],
         "page": page,
         "returned": returned,
         "returned_range": f"rows {start_row}-{end_row} of {total}" if returned else None,
         "has_more": has_more,
         "next_page": page + 1 if has_more else None,
         "rates": rates,
-        "_stats": _extract_stats(data),
+        "_stats": stats,
     }
     if "distinct_min" in titles:
         response["distinct_labor_categories_min"] = titles["distinct_min"]
@@ -1619,18 +1791,23 @@ async def vendor_rate_card(
     if match_note:
         response["_match_note"] = match_note
     if multi_match_note:
-        response["_note"] = multi_match_note
+        response["_note"] = multi_match_note + truncation_warning
         response["_candidates"] = [
             {"value": s.get("value"), "count": s.get("count")}
             for s in suggestions[:10]
         ]
-    return _attach_pagination_flags(response, page=page, page_size=page_size, total=total if isinstance(total, int) else None)
+    elif discovery_truncated:
+        response["_note"] = truncation_warning.strip()
+    if discovery_truncated:
+        response["vendor_discovery_truncated"] = True
+        response["vendor_discovery_other_records"] = discovery_other_records
+    return _attach_pagination_flags(response, page=page, page_size=page_size, total=total)
 
 
 @mcp.tool(annotations={"title": "SIN Analysis", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def sin_analysis(
     sin_code: Annotated[Union[str, int], BeforeValidator(_reject_bool_pre)],
-    page_size: int = 100,
+    page_size: IntInput = 100,
 ) -> dict[str, Any]:
     """Get rate distribution and statistics for a specific SIN.
 

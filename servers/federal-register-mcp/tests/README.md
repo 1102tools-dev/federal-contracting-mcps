@@ -1,6 +1,6 @@
 # Test suite map
 
-295 collected tests (190 offline, 105 live-gated), counted by pytest collection
+327 collected tests (222 offline, 105 live-gated), counted by pytest collection
 including parametrized cases. Files are named by the audit round or fix release
 that produced them; keep those names so each test traces back to its fix in
 git history. [../testing.md](../testing.md) explains how to run them.
@@ -15,7 +15,9 @@ git history. [../testing.md](../testing.md) explains how to run them.
 | `test_round_9.py` | 1.0.14 MCP-pipeline regressions: disclose partial comment scans, preserve FAR lower-bound metadata, distinguish scan completeness from returned limits | 4 | 0 |
 | `test_deadline_source_round6.py` | 1.0.15 real reopening metadata/DATES mismatch: zero/nonzero guidance and accurate-source count/date/sort control | 3 | 0 |
 | `test_sdk23_guidance.py` | 1.0.17 ordinary validation guidance, supported recovery, direct helper compatibility and unexpected-fault classification | 6 | 0 |
-| `test_http.py` | Hosted HTTP tool catalog and request guards | 2 | 0 |
+| `test_government_errors_1027.py` | 1.0.21 / 1.0.22 government-side error wording, rate limits, and visible 400/404 `ToolError` guidance | 16 | 0 |
+| `test_audit_20261214.py` | **2026-12-14 Silent-Error Audit & Fixes (1.0.22):** PI acronym boundary matching, `includes_sub_agencies: false` warning note, Eastern-time `open_comment_periods`, container type guards, `_data_version()` resilience, null JSON fields, batch bare-dict guard, doc-number/list/CFR/FAR-page validation | 14 | 0 |
+| `test_http.py` | Hosted HTTP tool catalog, request guards, and `X-1102tools-Release` header | 4 | 0 |
 | `test_response_cache_hosted.py` | Hosted response caching, expiry, and issue-date invalidation | 9 | 0 |
 | `test_throughput.py` | Shared pacing, cross-process serialization, and budgets | 9 | 0 |
 

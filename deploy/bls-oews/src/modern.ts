@@ -173,7 +173,12 @@ async function dispatch(method: string, params: Record<string, any>, env: Env): 
 }
 
 /** One 2026-07-28 POST: everything after the edge checks and the listen stream. */
-export async function handleModern(request: Request, body: ArrayBuffer, env: Env): Promise<Response> {
+export async function handleModern(
+  request: Request,
+  body: ArrayBuffer,
+  env: Env,
+  cacheToolsCall?: (id: Py, run: () => Promise<Response>) => Promise<Response>,
+): Promise<Response> {
   const accept = accepts(request.headers.get("Accept"));
   if (!accept.json) return new Response(null, {status: 406});
   let message: unknown;
@@ -191,6 +196,12 @@ export async function handleModern(request: Request, body: ArrayBuffer, env: Env
   const rejection = ladder(message, request.headers);
   if (rejection) return errorResponse(id, rejection);
   try {
+    if (message.method === "tools/call" && cacheToolsCall) {
+      checkParams(message.method, message.params);
+      return await cacheToolsCall(id, async () =>
+        respond({jsonrpc: "2.0", id, result: await dispatch(message.method, message.params, env)}),
+      );
+    }
     return respond({jsonrpc: "2.0", id, result: await dispatch(message.method, message.params, env)});
   } catch (error) {
     if (error instanceof RpcError) return errorResponse(id, error);

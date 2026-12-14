@@ -156,11 +156,11 @@ def test_property_validate_date_ymd_valid(year, month, day):
 
 def test_check_date_range_reversed():
     with pytest.raises(ValueError):
-        _check_date_range("2025-12-31", "2025-01-01", field_pair="pub_date")
+        _check_date_range("2025-12-31", "2025-01-01", field_pair=("pub_date_ge", "pub_date_le"))
 
 
 def test_check_date_range_same():
-    _check_date_range("2025-01-01", "2025-01-01", field_pair="pub_date")
+    _check_date_range("2025-01-01", "2025-01-01", field_pair=("pub_date_ge", "pub_date_le"))
 
 
 # ===========================================================================

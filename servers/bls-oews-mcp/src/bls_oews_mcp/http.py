@@ -28,6 +28,17 @@ def create_app():
 class AdmissionControl(AdmissionQueue):
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and scope["path"] == "/health":
+            try:
+                snapshot.verify()
+            except Exception as e:  # noqa: BLE001
+                return await JSONResponse(
+                    {
+                        "status": "error",
+                        "error": f"Bundled OEWS data unavailable: {type(e).__name__}",
+                        "release_sha": os.environ.get("RELEASE_SHA", "development"),
+                    },
+                    status_code=503,
+                )(scope, receive, send)
             return await JSONResponse({
                 "status": "ok", "tools": len(await mcp.list_tools()),
                 "release_sha": os.environ.get("RELEASE_SHA", "development"),

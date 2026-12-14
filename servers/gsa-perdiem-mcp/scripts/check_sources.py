@@ -50,7 +50,11 @@ def main() -> int:
     latest = max(int(y) for y in manifest["fiscal_years"])
     try:
         page = _get(FILES_PAGE).decode("utf-8", "replace")
-        newer = sorted({int(y) for y in re.findall(r"FY\s?(20\d\d)", page) if int(y) > latest})
+        newer = sorted({
+            2000 + int(y) if len(y) == 2 else int(y)
+            for y in re.findall(r"\bFY\s?(20\d\d|\d\d)\b", page, re.IGNORECASE)
+            if (2000 + int(y) if len(y) == 2 else int(y)) > latest
+        })
         if newer:
             problems.append(f"- GSA lists fiscal year(s) {newer} newer than bundled FY{latest}: {FILES_PAGE}")
     except Exception as e:  # noqa: BLE001

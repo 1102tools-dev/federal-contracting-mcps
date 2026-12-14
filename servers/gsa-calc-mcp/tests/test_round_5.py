@@ -338,9 +338,14 @@ def test_validate_worksite_rejects_every_value(ws):
         _validate_worksite(ws)
 
 
-@pytest.mark.parametrize("ws", [None, "", "   "])
+@pytest.mark.parametrize("ws", [None, ""])
 def test_validate_worksite_none_and_empty_pass(ws):
     assert _validate_worksite(ws) is None
+
+
+def test_validate_worksite_whitespace_only_rejected():
+    with pytest.raises(ValueError, match="whitespace-only"):
+        _validate_worksite("   ")
 
 
 @PUNISHMENT

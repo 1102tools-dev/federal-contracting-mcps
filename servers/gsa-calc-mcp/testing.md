@@ -1,6 +1,6 @@
 # GSA CALC+ MCP: Testing
 
-443 regression tests: 322 run offline on every release, and 121 call the live GSA CALC+ API when you turn them on.
+504 regression tests: 382 run offline on every release, and 122 call the live GSA CALC+ API when you turn them on.
 
 ## What is tested
 
@@ -42,5 +42,7 @@ Live tests are paced automatically. See [tests/README.md](tests/README.md) for w
 - **Rate limits.** GSA does not publish a numeric limit for CALC+. The server shares a budget of 500 requests per rolling hour, starts requests at least 0.6 seconds apart with two in flight, and honors `Retry-After` without automatic retries.
 
 ## History
+
+- **2026-12-14 Silent-Error Audit & Fixes (1.0.25):** Fixed 11 silent-error findings across `http.py`, `_throughput.py`, `server.py`, and `deploy/gsa-calc/src/{index.ts,hourly-budget.ts}`: `X-1102tools-Release` rollout header, `withEdgeCache` request validation, JSON-RPC `-32700` parse errors, stripping `X-1102tools-Provider-Retry-After`, preserving `X-1102tools-Cache`, 2-slot `vendor_rate_card` hourly budget without retry double-charging, rejecting `:` in `suggest_contains` and using verified colon fallback in `vendor_rate_card`, surfacing discovery truncation and uncapped `wage_stats.count`, blocking lowercase acronym false matches (`saic` vs `MOSAIC`), rejecting booleans on numeric parameters and whitespace-only/control-char optional filters, failing closed (uncached) on ES `timed_out`/`_shards.failed > 0`, tightening `_title_summary`/`_population_scope` and open-ended min bounds, and isolating corrupt pacing state from non-API MCP endpoints. Verified with 382 offline Python tests (0 failures, 122 live-gated skipped), 8 Worker `hourly-budget.test.mjs` tests, `npx tsc --noEmit`, and `scripts/check_hosted_contract.py gsa-calc` (8/8 tools unchanged).
 
 Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md). Pacing test results are in [keyless throughput evidence](../../docs/keyless-throughput.md).

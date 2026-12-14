@@ -390,12 +390,12 @@ export type CallResult = {result: "ok" | "empty" | "not_found" | "bad_input" | "
 
 const MAX_RESULT_BYTES = 4 * 1024 * 1024;
 // Zero in any of these, at the top or one level down, means the search found nothing.
-const COUNT_KEYS = ["total_matches", "totalElements", "total_count", "totalResults", "total_records", "numberOfElements", "count", "total", "returned", "result_count", "matches"];
-const LIST_KEYS = ["results", "data", "items", "records", "hits", "matches", "documents"];
-const EMPTY_STATUS = new Set(["unresolved", "not_found", "no_match", "no_matches", "none"]);
+const COUNT_KEYS = ["total_matches", "totalElements", "total_count", "totalResults", "total_records", "numberOfElements", "count", "total", "returned", "result_count", "matches", "total_rates", "total_matching_records"];
+const LIST_KEYS = ["results", "data", "items", "records", "hits", "matches", "documents", "suggestions"];
+const EMPTY_STATUS = new Set(["unresolved", "not_found", "no_match", "no_matches", "none", "no_data"]);
 const NO_MATCH_TEXT = /^(no (record|result|match|data|document|entit|opportunit|award|comment|docket)s?\b|nothing (matched|found))/i;
 // The tool rejected the request itself: a missing filter, a wrong value or type.
-const BAD_INPUT = /validation error|input should be|requires at least one|is required|are required|must be (one of|between|a |an |at least|at most|\d)|must (include|provide|supply|specify|use)|invalid |not a valid|unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|out of range|not supported|unsupported|use one of|did you mean|cannot be empty|contains control characters|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid/i;
+const BAD_INPUT = /validation error|input should be|requires at least one|is required|are required|must be (one of|between|a |an |at least|at most|\d)|must (include|provide|supply|specify|use)|invalid |not a valid|unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|out of range|not supported|unsupported|use one of|did you mean|cannot be empty|contains control characters|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid|predates the federal register|yyyy-mm-dd format|is silently ignored|contains only empty|cannot be combined with|50-page limit|cfr_part requires|max 20 documents|cannot contain|colon/i;
 const NOT_FOUND = /\bnot found\b|could not be found|couldn't be found|does not exist|doesn't exist|no such |no (document|docket|comment|award|record|entity|section|part|opportunity|notice) (with|for|matching|found)/i;
 const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error)|isn't responding right now/i;
 
@@ -411,7 +411,8 @@ function countIn(value: Record<string, unknown>): number | null {
 function emptyAnswer(value: unknown): boolean {
   if (Array.isArray(value)) return value.length === 0;
   if (!isObject(value)) return false;
-  if (value.no_data === true) return true;
+  if (Object.keys(value).length === 0) return true;
+  if (value.no_data === true || value.paged_past_end === true) return true;
   if (typeof value.status === "string" && EMPTY_STATUS.has(value.status.toLowerCase())) return true;
   for (const key of ["summary", "note", "message"]) {
     if (typeof value[key] === "string" && NO_MATCH_TEXT.test((value[key] as string).trim())) return true;
@@ -463,7 +464,7 @@ export function callResult(text: string): CallResult {
   const first = content.find(item => isObject(item) && typeof item.text === "string") as {text: string} | undefined;
   const words = first?.text ?? "";
   if (result.isError === true) {
-    const code = words.match(/\bHTTP (\d{3})\b/);
+    const code = words.match(/\b(?:HTTP |error )(\d{3})\b/i);
     const upstream = code ? Number(code[1]) : null;
     if (GOVERNMENT_DOWN.test(words) || (upstream !== null && (upstream === 429 || upstream >= 500))) {
       return {result: "upstream_error", upstream: upstream ?? (/limit/i.test(words) ? 429 : null)};
@@ -515,6 +516,7 @@ export interface EdgeCacheOptions {
   defaultTtl?: number;
   release?: string;
   variant?: string;
+  request?: Request;
   cache?: EdgeAnswerCache;
   waitUntil?: (promise: Promise<unknown>) => void;
 }
@@ -545,7 +547,21 @@ export async function withEdgeCache(
   } catch {
     return fetchOrigin();
   }
-  if (!isObject(message) || message.method !== "tools/call" || message.id === undefined) {
+  if (options.request) {
+    const accept = options.request.headers.get("Accept");
+    if (accept && !/\bapplication\/json\b|\*\/\*/i.test(accept)) {
+      return fetchOrigin();
+    }
+  }
+  if (
+    !isObject(message)
+    || message.jsonrpc !== "2.0"
+    || message.method !== "tools/call"
+    || message.id === undefined
+    || message.id === null
+    || typeof message.id === "boolean"
+    || (typeof message.id !== "string" && (typeof message.id !== "number" || !Number.isSafeInteger(message.id)))
+  ) {
     return fetchOrigin();
   }
   const params = message.params;
@@ -600,7 +616,10 @@ export async function withEdgeCache(
   const text = await response.text();
   const parsed = rpcAnswer(text);
   const skipEdgeStore = response.headers.get("X-1102tools-No-Edge-Cache") === "1"
-    || /program_activity_list_complete\\?":\s*false/.test(text);
+    || /program_activity_list_complete\\?":\s*false/.test(text)
+    || /includes_sub_agencies\\?":\s*false/.test(text)
+    || /lookups_failed\\?":\s*[1-9]\d*/.test(text)
+    || /posted_comments_error\\?":\s*"/.test(text);
   if (!skipEdgeStore && isObject(parsed) && isObject(parsed.result) && parsed.result.isError !== true && !isObject(parsed.error)) {
     const put = cache.put(
       key,

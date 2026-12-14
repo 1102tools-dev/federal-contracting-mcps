@@ -225,5 +225,14 @@
   {"name": "teacher annual comparison followup", "tool": "compare_metros", "arguments": {"occ_code": "252031", "metro_codes": ["47900", "42660"]}},
   {"name": "performer annual comparison recovery", "tool": "compare_occupations", "arguments": {"occ_codes": ["272011", "272042"]}},
   {"name": "performer hourly comparison followup", "tool": "compare_occupations", "arguments": {"occ_codes": ["272011", "272042"], "datatype": "03"}},
-  {"name": "topcoded source floor explanation", "tool": "get_wage_data", "arguments": {"occ_code": "291214", "scope": "metro", "area_code": "47900"}}
+  {"name": "topcoded source floor explanation", "tool": "get_wage_data", "arguments": {"occ_code": "291214", "scope": "metro", "area_code": "47900"}},
+  {"name": "audit S2: igce inf+nan burden rejected", "tool": "igce_wage_benchmark", "arguments": {"occ_code": "151252", "burden_low": "inf", "burden_high": "nan"}},
+  {"name": "audit S3: area_code bool rejected", "tool": "get_wage_data", "arguments": {"occ_code": "151252", "scope": "state", "area_code": true}},
+  {"name": "audit S3: metro national area 0 rejected", "tool": "get_wage_data", "arguments": {"occ_code": "151252", "scope": "metro", "area_code": 0}},
+  {"name": "audit S4: compare_occupations national ignores area_code with note", "tool": "compare_occupations", "arguments": {"occ_codes": ["151252"], "scope": "national", "area_code": "47900"}},
+  {"name": "audit S5: compare_metros nonexistent metro only", "tool": "compare_metros", "arguments": {"occ_code": "151252", "metro_codes": ["99999"]}},
+  {"name": "audit S5: compare_occupations nonexistent area", "tool": "compare_occupations", "arguments": {"occ_codes": ["151252"], "scope": "metro", "area_code": "99999"}},
+  {"name": "audit S5: compare_occupations mixed valid and invalid SOC", "tool": "compare_occupations", "arguments": {"occ_codes": ["151252", "999999"]}},
+  {"name": "audit S7: leading dash SOC rejected", "tool": "get_wage_data", "arguments": {"occ_code": "-151252"}},
+  {"name": "audit S7: multi-dash SOC rejected", "tool": "get_wage_data", "arguments": {"occ_code": "15-12-52"}}
 ]

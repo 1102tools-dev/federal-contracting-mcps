@@ -100,9 +100,23 @@ def test_rate_limited_without_retry_after(monkeypatch):
 
 
 def test_client_404_keeps_request_guidance(monkeypatch):
-    """A 404 describes the request, not an outage: it keeps its own guidance."""
+    """A 404 describes the request, not an outage: it stays visible through ToolError."""
     monkeypatch.setattr(srv, "_get_client", lambda: _Client((404, b"not here", {})))
     with pytest.raises(ToolError) as caught:
         asyncio.run(srv.mcp.call_tool("get_document", {"document_number": "2026-03065"}))
-    cause = caught.value.__cause__
-    assert type(cause) is RuntimeError and str(cause).startswith("HTTP 404")
+    error = caught.value
+    assert type(error) is ToolError
+    assert "HTTP 404" in str(error)
+    cause = error.__cause__
+    assert isinstance(cause, srv.UpstreamValidationError) and str(cause).startswith("HTTP 404")
+
+
+def test_client_400_keeps_request_guidance(monkeypatch):
+    """A 400 describes a bad request and keeps actionable guidance visible."""
+    monkeypatch.setattr(srv, "_get_client", lambda: _Client((400, b"bad syntax", {})))
+    with pytest.raises(ToolError) as caught:
+        asyncio.run(srv.mcp.call_tool("search_documents", {"term": "commercial"}))
+    error = caught.value
+    assert type(error) is ToolError
+    assert "HTTP 400: Bad request" in str(error)
+    assert isinstance(error.__cause__, srv.UpstreamValidationError)

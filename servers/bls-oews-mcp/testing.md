@@ -1,6 +1,6 @@
 # BLS OEWS MCP: Testing
 
-298 regression tests: 297 run offline on every release, and 1 optional parity check compares the bundled data with the live BLS API when you turn it on.
+327 regression tests: 326 run offline on every release, and 1 optional parity check compares the bundled data with the live BLS API when you turn it on.
 
 ## What is tested
 
@@ -37,5 +37,14 @@ BLS_LIVE_TESTS=1 uv run pytest tests/test_live_parity.py   # live BLS API parity
 - **BLS footnote file.** Direct download of BLS's flat footnote file returned HTTP 403 during October 2026 checks; footnotes were confirmed through the BLS API instead.
 
 ## History
+
+### 2026-12-14 Silent-Error Audit & Fixes
+
+Hardened input validation, comparison error reporting, local snapshot readiness, and the hosted Worker edge cache (v1.1.7) while keeping all 8 tool definitions in `tools-contract.json` unchanged:
+
+- **Hosted Worker (`deploy/bls-oews/`):** Passed protocol-era `variant` (`"2026-07-28"` vs. `"handshake"`) and `request` to `withEdgeCache` after request, header, JSON-RPC, and exact rate-limit checks; preserved `.0` float formatting (`structuredContent`), `dumpsPython` escaping, and large integer IDs on cache hits; switched `/privacy` to release-neutral wording.
+- **Shared tool logic (`server.py` & `tools.ts`):** Cleared ignored `area_code` and preserved the ignored-area `_note` in `igce_wage_benchmark` at national scope; rejected `NaN`/`inf` burden multipliers; rejected booleans before numeric coercion across all tools; tightened SOC dash validation (`^\d{6}$|^\d{2}-\d{4}$`) and non-finite cell parsing; rejected blank `occ_codes` and emitted `_note` on ignored national `area_code` in `compare_occupations`; checked occupation and area existence in `compare_metros` and `compare_occupations` so `no_data_reason` names the actual cause, `data_year` is `null` when no series match, and nonexistent codes are not flagged `suppressed: true`.
+- **Local Python & build pipeline:** Percent-encoded SQLite URIs via `Path.resolve().as_uri()`, added `snapshot.verify()` readiness checks to `/health` (HTTP 503 on failure), aligned `build_oews_db.py` manifest counts and cache validators (`ETag`/`Last-Modified`), and updated `check_sources.py` timestamp comparison and refresh instructions.
+- **Verification:** Fixed 11 vacuous `try/except` tests in `tests/test_audit_r6.py` and added regression suites in `tests/test_audit_fixes.py`, `deploy/bls-oews/test/tools.test.ts`, and `deploy/bls-oews/test/parity-cases.json`. Results: `pytest` **326 passed, 1 skipped** (live parity), Worker `npm run check && npm test` **35 passed, 0 failed**, `parity.py` **236 cases (222 identical, 14 documented differences, 0 unexpected differences)**, `check_hosted_contract.py bls-oews`, `sync_pacing.py --check`, and `validate_versions.py` all green.
 
 Earlier audit rounds, fixes and release checks are in this file's git history and in [changelog.md](changelog.md).

@@ -140,6 +140,8 @@ def _clean_error_body(text: Any, api_key: str | None = None) -> str:
             text = repr(text)
     if not isinstance(text, str):
         text = str(text)
+    if not text.strip():
+        return "(empty body)"
     text = _redact_sensitive_text(text, api_key)
     if not _HTML_MARK_RE.search(text):
         return text[:400]
@@ -184,7 +186,9 @@ def _validate_sort(value: Any, *, field: str, valid_fields: set[str]) -> str | N
         raise UserInputError(f"{field} must be a string like '-postedDate'.")
     s = value.strip()
     if not s:
-        return None
+        raise UserInputError(
+            f"{field} cannot be empty or whitespace. Omit {field} to use the default sort."
+        )
     parts = [p.strip() for p in s.split(",")]
     if any(not p for p in parts):
         raise UserInputError(f"{field}={value!r} has an empty entry in the comma list.")
@@ -208,7 +212,10 @@ def _validate_date_ymd(value: str | None, *, field: str) -> str | None:
         raise UserInputError(f"{field} must be a YYYY-MM-DD string. Got {type(value).__name__}.")
     s = value.strip()
     if not s:
-        return None
+        raise UserInputError(
+            f"{field} cannot be empty or whitespace. Pass None to skip the filter "
+            f"or a YYYY-MM-DD date."
+        )
     if not _YYYYMMDD_RE.match(s):
         raise UserInputError(
             f"{field}={value!r} must be YYYY-MM-DD (e.g. '2026-04-18'). "
@@ -231,7 +238,10 @@ def _validate_datetime_ymdhms(value: str | None, *, field: str) -> str | None:
         raise UserInputError(f"{field} must be a datetime string.")
     s = value.strip()
     if not s:
-        return None
+        raise UserInputError(
+            f"{field} cannot be empty or whitespace. Pass None to skip the filter "
+            f"or 'YYYY-MM-DD HH:MM:SS'."
+        )
     if not _YYYYMMDD_HMS_RE.match(s):
         raise UserInputError(
             f"{field}={value!r} must be 'YYYY-MM-DD HH:MM:SS' (space-separated, "
@@ -268,7 +278,9 @@ def _validate_search_term(value: str | None, *, field: str = "search_term") -> s
         )
     s = value.strip()
     if not s:
-        return None
+        raise UserInputError(
+            f"{field} cannot be empty or whitespace. Pass None to skip the filter."
+        )
     if len(s) > _SEARCH_TERM_MAX:
         raise UserInputError(
             f"{field} exceeds {_SEARCH_TERM_MAX} chars. Regulations.gov silently "
@@ -515,10 +527,27 @@ def _rate_limit_detail() -> str | None:
     return None if _hosted() else _LOCAL_KEY_LIMIT
 
 
-def _format_error(status: int, body: Any, api_key: str | None = None) -> str:
+def _format_error(
+    status: int,
+    body: Any,
+    api_key: str | None = None,
+    *,
+    has_search_terms: bool = True,
+) -> str:
     cleaned = _clean_error_body(body, api_key)
     low = cleaned.lower() if isinstance(cleaned, str) else ""
     mode = _live_access_mode()
+    if status == 401:
+        if mode.startswith("hosted"):
+            return (
+                "HTTP 401: api.data.gov rejected this service's Regulations.gov "
+                "credential. This is a server-side problem with the hosted "
+                "service, not something the user can fix; try again later."
+            )
+        return (
+            "HTTP 401: api.data.gov rejected the configured REGULATIONS_GOV_API_KEY. "
+            "Check the key at https://open.gsa.gov/api/regulationsgov/#getting-started"
+        )
     if status == 403:
         # 403 from api.data.gov means key rejected (API_KEY_INVALID /
         # API_KEY_MISSING). 403 from regulations.gov itself usually means its
@@ -534,11 +563,13 @@ def _format_error(status: int, body: Any, api_key: str | None = None) -> str:
                 "HTTP 403: api.data.gov rejected the configured REGULATIONS_GOV_API_KEY. "
                 "Check the key at https://open.gsa.gov/api/regulationsgov/#getting-started"
             )
-        return (
-            "HTTP 403: Request blocked. Common cause: Regulations.gov's WAF "
-            "rejects angle brackets and a handful of other patterns. Remove "
-            "special characters from search terms."
-        )
+        if has_search_terms:
+            return (
+                "HTTP 403: Request blocked. Common cause: Regulations.gov's WAF "
+                "rejects angle brackets and a handful of other patterns. Remove "
+                "special characters from search terms."
+            )
+        return f"HTTP 403: Request blocked by Regulations.gov. API response: {cleaned}"
     if status == 429:
         return government_limited_message(_SERVICE, None, _rate_limit_detail())
     if status == 400:
@@ -583,31 +614,35 @@ def _format_error(status: int, body: Any, api_key: str | None = None) -> str:
             f"'FAR-2023-0008-0001' is documentId; 'FAR-2023-0008' is docketId). "
             f"API response: {cleaned}"
         )
+    if 300 <= status < 400:
+        return f"HTTP {status}: Regulations.gov returned an unexpected redirect."
     if status >= 500:
         return government_unavailable_message(_SERVICE, f"error {status}")
     return f"HTTP {status}: The government's {_SERVICE} API rejected this request."
 
 
 async def _get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    """GET helper. Returns parsed JSON; empty/null bodies become {}."""
+    """GET helper. Returns parsed JSON dict; empty/null bodies raise ToolError."""
     try:
         return await _cache.get_or_fetch(
             cache_key("GET", path, params), _cache_seconds(path),
             lambda: _fetch(path, params), _json.loads,
         )
     except _EmptyBody:
-        return {}
+        raise ToolError(
+            government_unavailable_message(_SERVICE, "sent an empty response")
+        ) from None
 
 
 async def _fetch(path: str, params: dict[str, Any] | None) -> bytes:
     """One paced, budgeted Regulations.gov request; only cache misses get here."""
     key = _get_api_key()
-    _reserve_hourly_upstream()
     # The key travels in the X-Api-Key header (as Regulations.gov documents),
     # never in the URL, so upstream and infrastructure URL logs cannot hold it.
     url = f"{BASE_URL}/{path}?{urllib.parse.urlencode(dict(params or {}))}"
     try:
         async with _pacer(key).request_slot() as pacing:
+            _reserve_hourly_upstream()
             r = await _get_client().get(url, headers={"X-Api-Key": key})
             pacing.observe_response(r)
             pacing.raise_if_rate_limited(
@@ -621,10 +656,21 @@ async def _fetch(path: str, params: dict[str, Any] | None) -> bytes:
         raise ToolError(government_unavailable_message(_SERVICE, "timed out")) from None
     except httpx.RequestError:
         raise ToolError(government_unavailable_message(_SERVICE, "could not connect")) from None
+    except OSError:
+        raise ToolError(
+            government_unavailable_message(_SERVICE, "could not acquire a request pacing slot")
+        ) from None
     except RuntimeError as e:
         raise ToolError(_redact_sensitive_text(str(e), key)) from e
-    if r.status_code >= 400:
-        raise ToolError(_format_error(r.status_code, r.text, key))
+    if not (200 <= r.status_code < 300):
+        raise ToolError(
+            _format_error(
+                r.status_code,
+                r.text,
+                key,
+                has_search_terms=bool((params or {}).get("filter[searchTerm]")),
+            )
+        )
     try:
         data = r.json()
     except (ValueError, _json.JSONDecodeError):
@@ -698,6 +744,22 @@ def _eastern_fallback(moment: _datetime) -> tuple[_datetime, str]:
     return moment - _timedelta(hours=5), "EST"
 
 
+_TZ_NO_COLON_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_FRAC_SEC_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)")
+
+
+def _normalize_iso_timestamp(text: str) -> str:
+    """Normalize Z, +HHMM offsets, and arbitrary fractional digits for Python 3.10+."""
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    else:
+        text = _TZ_NO_COLON_RE.sub(r"\1:\2", text)
+    return _FRAC_SEC_RE.sub(
+        lambda m: "." + (m.group(1) + "000000")[:6],
+        text,
+    )
+
+
 def _eastern_deadline(value: Any) -> str | None:
     """Regulations.gov stores deadlines as UTC instants: 11:59:59 PM Eastern on
     the closing day is written as 03:59:59Z or 04:59:59Z on the NEXT day.
@@ -712,7 +774,7 @@ def _eastern_deadline(value: Any) -> str | None:
             return None
         return f"{day.strftime('%b')} {day.day}, {day.year}"
     try:
-        moment = _datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+        moment = _datetime.fromisoformat(_normalize_iso_timestamp(text))
     except ValueError:
         return None
     if moment.tzinfo is None:
@@ -729,7 +791,7 @@ def _eastern_deadline(value: Any) -> str | None:
     )
 
 
-_BREAK_RE = re.compile(r"<\s*(?:br\s*/?|/p|/div|/li)\s*>", re.IGNORECASE)
+_BREAK_RE = re.compile(r"<\s*(?:br\s*/?|/p|/div|/?li(?:\s+[^<>]*)?)\s*>", re.IGNORECASE)
 _TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
 _TRAILING_SPACE_RE = re.compile(r"[ \t]+\n")
@@ -760,8 +822,8 @@ def _deadline_verification(attrs: dict[str, Any], document_id: Any) -> dict[str,
             "If those sources are unavailable, the controlling date cannot be established."
         ),
     }
-    if document_id:
-        verification["document_url"] = f"https://www.regulations.gov/document/{document_id}"
+    if isinstance(document_id, str) and document_id.strip():
+        verification["document_url"] = f"https://www.regulations.gov/document/{document_id.strip()}"
     if attrs.get("docketId"):
         verification["docket_url"] = f"https://www.regulations.gov/docket/{attrs['docketId']}"
     if attrs.get("frDocNum"):
@@ -824,9 +886,10 @@ def _compact_listing(
         counts = {}
         for entry in _as_list(entries):
             entry = _safe_dict(entry)
-            label = entry.get("value") or entry.get("label")
+            raw_value = entry.get("value")
+            label = raw_value if raw_value not in (None, "") else entry.get("label")
             count = entry.get("docCount")
-            if label is not None and isinstance(count, int) and count > 0:
+            if label is not None and isinstance(count, int) and not isinstance(count, bool) and count > 0:
                 counts[str(label)] = count
         if not counts:
             continue
@@ -838,14 +901,19 @@ def _compact_listing(
         meta["facets"] = facets
     if meta:
         response["meta"] = meta
+    else:
+        response.pop("meta", None)
     return response
 
 
 def _compact_detail(response: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+        raise ToolError(
+            government_unavailable_message(_SERVICE, "sent an empty response")
+        )
     response = dict(response)
     response.pop("links", None)
-    if isinstance(response.get("data"), dict):
-        response["data"] = _compact_record(response["data"])
+    response["data"] = _compact_record(response["data"])
     if isinstance(response.get("included"), list):
         response["included"] = [_compact_record(r) for r in response["included"]]
     return response
@@ -873,7 +941,8 @@ def _flag_no_data(
     if data_items:
         return response
     response = dict(response)
-    if total in (0, None):
+    is_int_total = isinstance(total, int) and not isinstance(total, bool)
+    if total is None or (is_int_total and total == 0):
         checks = [
             "agency_id is an exact Regulations.gov agency code (e.g. FAR, DARS, GSA, DOD); "
             "codes are matched case-insensitively and unknown codes return zero "
@@ -889,12 +958,17 @@ def _flag_no_data(
         codes = _agency_codes_from_aggregations(meta)
         if codes and "agency_id=None" not in context:
             response["agency_codes_with_most_records"] = codes
-    elif isinstance(total, int) and page_number * page_size > total:
+    elif is_int_total and (page_number - 1) * page_size >= total:
         response["paged_past_end"] = True
         response["paged_past_end_reason"] = (
             f"No data on page {page_number} (page_size={page_size}), but total "
             f"matching records = {total}. You paged past the end. Last page "
             f"with data is page {max(1, (total + page_size - 1) // page_size)}."
+        )
+    elif is_int_total and total > 0:
+        response["empty_page_warning"] = (
+            f"Regulations.gov reported {total} matching records, but returned no items "
+            f"on page {page_number} (page_size={page_size}). Retry the request or narrow the query."
         )
     return response
 
@@ -910,7 +984,7 @@ def _flag_page_ceiling(
     meta = _safe_dict(response.get("meta"))
     total = meta.get("totalElements")
     reachable = _MAX_PAGE_NUMBER * page_size
-    if not isinstance(total, int) or total <= reachable:
+    if not isinstance(total, int) or isinstance(total, bool) or total <= reachable:
         return response
     beyond = total - reachable
     split = (
@@ -948,7 +1022,7 @@ _POSTED_COUNT_NOTE = (
 
 def _label_posted_count(response: dict[str, Any]) -> dict[str, Any]:
     total = _safe_dict(response.get("meta")).get("totalElements")
-    if isinstance(total, int):
+    if isinstance(total, int) and not isinstance(total, bool):
         response["posted_comments"] = total
         response["count_note"] = _POSTED_COUNT_NOTE
     return response
@@ -1237,25 +1311,70 @@ async def search_comments(
 _ORG_LOOKUP_MAX_ROWS = 25
 
 
+def _is_systemic_lookup_error(exc: Exception) -> bool:
+    """True when a sub-call error will also hit remaining rows (429, cap, 5xx, auth, network)."""
+    if not isinstance(exc, ToolError) or isinstance(exc, UserInputError):
+        return False
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "429",
+            "rate limit",
+            "too many requests",
+            "hourly budget",
+            "temporarily unavailable",
+            "unavailable",
+            "timed out",
+            "could not connect",
+            "http 401",
+            "http 403",
+            "http 5",
+            "error 5",
+            "credential",
+        )
+    )
+
+
 async def _add_organizations(response: dict[str, Any]) -> None:
     """Fill attributes.organization on each row from its comment detail.
 
     Details go through the same cache, pacing, and hourly budget as any
     other call; a failed lookup is marked on the row instead of failing
-    the search."""
+    the search. Systemic failures (rate limits, hourly cap, 5xx, auth)
+    short-circuit remaining lookups instead of burning quota."""
     found = failed = 0
+    short_circuit = False
     for row in _as_list(response.get("data")):
-        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+        if not isinstance(row, dict):
+            failed += 1
             continue
-        attrs = row.setdefault("attributes", {})
-        try:
-            comment_id = _validate_id(row["id"], field="comment_id")
-            detail = await _get(f"comments/{comment_id}", {})
-        except (ToolError, ValueError):
+        if not isinstance(row.get("attributes"), dict):
+            row["attributes"] = {}
+        attrs = row["attributes"]
+        if short_circuit:
             attrs["organizationLookupFailed"] = True
             failed += 1
             continue
-        org = _safe_dict(_safe_dict(detail.get("data")).get("attributes")).get("organization")
+        raw_id = row.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            attrs["organizationLookupFailed"] = True
+            failed += 1
+            continue
+        try:
+            comment_id = _validate_id(raw_id, field="comment_id")
+            detail = await _get(f"comments/{comment_id}", {})
+        except (ToolError, ValueError) as exc:
+            attrs["organizationLookupFailed"] = True
+            failed += 1
+            if _is_systemic_lookup_error(exc):
+                short_circuit = True
+            continue
+        if not isinstance(detail, dict) or not isinstance(detail.get("data"), dict):
+            attrs["organizationLookupFailed"] = True
+            failed += 1
+            continue
+        org = _safe_dict(detail["data"].get("attributes")).get("organization")
         if isinstance(org, str) and org.strip():
             attrs["organization"] = org.strip()
             found += 1
@@ -1394,7 +1513,7 @@ def _page_fields(total: Any, page_size: int, page_number: int, returned: int) ->
     """Pagination metadata shared by the workflow tools."""
     fields: dict[str, Any] = {"page_number": page_number, "page_size": page_size, "returned": returned}
     shown_through = (page_number - 1) * page_size + returned
-    if isinstance(total, int) and total > shown_through and returned == page_size:
+    if isinstance(total, int) and not isinstance(total, bool) and total > shown_through and returned == page_size:
         fields["truncated"] = True
         if page_number < 40:  # the API serves at most 40 pages
             fields["next_page_number"] = page_number + 1
@@ -1406,7 +1525,7 @@ def _workflow_diagnostics(result: dict[str, Any]) -> dict[str, Any]:
     return {
         key: result[key] for key in (
             "no_data", "no_data_reason", "paged_past_end", "paged_past_end_reason",
-            "page_limit_note", "records_beyond_page_limit",
+            "empty_page_warning", "page_limit_note", "records_beyond_page_limit",
         ) if key in result
     }
 
@@ -1462,6 +1581,11 @@ async def open_comment_periods(
             )
         validated = []
         for i, a in enumerate(agency_ids):
+            if isinstance(a, str) and "," in a:
+                raise UserInputError(
+                    f"agency_ids[{i}]={a!r} must be a single agency code without commas; "
+                    f"pass each agency as a separate list item."
+                )
             validated.append(_validate_agency_id(a, field=f"agency_ids[{i}]"))
         agencies = validated
     else:
@@ -1487,8 +1611,9 @@ async def open_comment_periods(
     for item in _as_list(result.get("data")):
         item = _safe_dict(item)
         attrs = _safe_dict(item.get("attributes"))
-        all_docs.append({
-            "document_id": item.get("id"),
+        doc_id = item.get("id")
+        doc_entry: dict[str, Any] = {
+            "document_id": doc_id,
             "agency": attrs.get("agencyId"),
             "title": attrs.get("title"),
             "document_type": attrs.get("documentType"),
@@ -1499,15 +1624,19 @@ async def open_comment_periods(
             **({"comment_deadline_verification": attrs["commentDeadlineVerification"]}
                if "commentDeadlineVerification" in attrs else {}),
             "docket_id": attrs.get("docketId"),
-            "url": f"https://www.regulations.gov/document/{item.get('id')}",
-        })
+        }
+        if isinstance(doc_id, str) and doc_id.strip():
+            doc_entry["url"] = f"https://www.regulations.gov/document/{doc_id.strip()}"
+        all_docs.append(doc_entry)
 
     dated = [d for d in all_docs if d.get("comment_end_date_utc")]
     dated.sort(key=lambda x: x["comment_end_date_utc"] or "")
     undated = [d for d in all_docs if not d.get("comment_end_date_utc")]
 
     api_total = _safe_dict(result.get("meta")).get("totalElements")
-    total_open = api_total if isinstance(api_total, int) else len(all_docs)
+    total_open = (
+        api_total if isinstance(api_total, int) and not isinstance(api_total, bool) else len(all_docs)
+    )
 
     response: dict[str, Any] = {
         "agencies_searched": agencies,
@@ -1579,8 +1708,9 @@ async def far_case_history(
     for item in _as_list(docs_result.get("data")):
         item = _safe_dict(item)
         attrs = _safe_dict(item.get("attributes"))
-        documents.append({
-            "document_id": item.get("id"),
+        doc_id = item.get("id")
+        doc_entry: dict[str, Any] = {
+            "document_id": doc_id,
             "document_type": attrs.get("documentType"),
             "subtype": attrs.get("subtype"),
             "title": attrs.get("title"),
@@ -1591,11 +1721,16 @@ async def far_case_history(
             **({"comment_deadline_verification": attrs["commentDeadlineVerification"]}
                if "commentDeadlineVerification" in attrs else {}),
             "within_comment_period": attrs.get("withinCommentPeriod"),
-            "url": f"https://www.regulations.gov/document/{item.get('id')}",
-        })
+        }
+        if isinstance(doc_id, str) and doc_id.strip():
+            doc_entry["url"] = f"https://www.regulations.gov/document/{doc_id.strip()}"
+        documents.append(doc_entry)
     meta = _safe_dict(docs_result.get("meta"))
     facets = _safe_dict(meta.get("facets"))
     api_total = meta.get("totalElements")
+    total_documents = (
+        api_total if isinstance(api_total, int) and not isinstance(api_total, bool) else len(documents)
+    )
 
     out: dict[str, Any] = {
         "docket_id": docket_id,
@@ -1604,12 +1739,15 @@ async def far_case_history(
         "rin": docket_attrs.get("rin"),
         "agency": docket_attrs.get("agencyId"),
         "url": f"https://www.regulations.gov/docket/{docket_id}",
-        "total_documents": api_total if isinstance(api_total, int) else len(documents),
+        "total_documents": total_documents,
     }
     if facets.get("documentType"):
         out["documents_by_type"] = facets["documentType"]
     if "withinCommentPeriod" in facets:
-        out["open_for_comment"] = _safe_dict(facets["withinCommentPeriod"]).get("true", 0)
+        wcp = _safe_dict(facets["withinCommentPeriod"])
+        out["open_for_comment"] = wcp.get("true", wcp.get("True", 0))
+    elif total_documents == 0:
+        out["open_for_comment"] = 0
     if page_number == 1:
         try:
             comments = await _get("comments", {
@@ -1619,9 +1757,13 @@ async def far_case_history(
             out["posted_comments_error"] = f"Comment count unavailable: {e}"
         else:
             posted = _safe_dict(comments.get("meta")).get("totalElements")
-            if isinstance(posted, int):
+            if isinstance(posted, int) and not isinstance(posted, bool):
                 out["posted_comments"] = posted
                 out["count_note"] = _POSTED_COUNT_NOTE
+            else:
+                out["posted_comments_error"] = (
+                    "Comment count unavailable: Regulations.gov did not return a comment total."
+                )
     out.update(_workflow_diagnostics(docs_result))
     out.update(_page_fields(api_total, page_size, page_number, len(documents)))
     out["documents"] = documents

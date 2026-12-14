@@ -244,6 +244,9 @@ export class Upstream {
   private async waitForSlot(): Promise<void> {
     if (this.interval <= 0) return;
     const now = this.clock() / 1000;
+    if (this.pacer.cooldownUntil > now && this.pacer.cooldownUntil - now > this.maxWait) {
+      throw new ToolError(limitedMessage(this.pacer.cooldownUntil - now));
+    }
     const start = Math.max(this.pacer.nextStart, now, this.pacer.cooldownUntil);
     if (start - now > this.maxWait) throw new DeadlineExceeded();
     this.pacer.nextStart = start + this.interval;
@@ -272,8 +275,8 @@ export class Upstream {
     }
     const key = this.key;
     if (!key) throw new ToolError(HOSTED_KEY_MISSING);
-    this.reserveHourly();
     await this.waitForSlot();
+    this.reserveHourly();
     // The key travels in api.data.gov's X-Api-Key header, never in the URL.
     let response: Response;
     let text: string;

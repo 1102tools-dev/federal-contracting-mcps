@@ -1,6 +1,6 @@
 # Federal Register MCP: Testing
 
-295 regression tests: 190 run offline on every release, and 105 call the live Federal Register API when you turn them on.
+327 Python regression tests (222 run offline on every release, 105 call the live Federal Register API when enabled) plus 5 Cloudflare Worker tests in `deploy/federal-register/test/index.test.ts`.
 
 ## What is tested
 
@@ -39,5 +39,12 @@ Live tests are paced automatically. See [tests/README.md](tests/README.md) for w
 - **Dates are not legal conclusions.** Effective dates and comment deadlines come from the published documents; they do not establish whether a rule applies to a given contract.
 
 ## History
+
+### 2026-12-14 Silent-Error Audit & Fixes (1.0.22)
+
+- Fixed short-acronym agency matching in `get_public_inspection` (exact/boundary match instead of raw substring), added warning `note` on `includes_sub_agencies: false` fallback, and aligned Worker L1 TTL to 600s.
+- Switched 4xx/shape failures to `ToolError` subclasses (`UpstreamValidationError`, `GovernmentApiError`) with HTTP 400 guidance so hints survive `mcp>=2.3`.
+- Added `X-1102tools-Release` ASGI header forwarding, Eastern-time (`America/New_York`) date rollover in `open_comment_periods` and Worker edge cache keys, expected JSON container enforcement, prior `_version` preservation in `_data_version()`, null JSON field normalization, `get_documents_batch` bare-dict guard, and input normalization/bounds checks.
+- Mocked `_get` in offline `test_validation.py` tests and added 14 audit regression tests (`test_audit_20261214.py`), 2 HTTP header tests, 1 HTTP 400 error test, and 5 Worker tests (`deploy/federal-register/test/index.test.ts`).
 
 Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md).

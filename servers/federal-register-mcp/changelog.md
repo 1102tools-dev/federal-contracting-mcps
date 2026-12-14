@@ -2,6 +2,16 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.22
+
+Silent-error audit fixes across the server and hosted Worker. Tool names and parameters are unchanged.
+
+- `get_public_inspection`: short acronyms such as `EPA` now match `short_name` and `slug` on exact or word/hyphen boundaries instead of matching substrings like `dEPAartment`, and a warning `note` is included when sub-agency expansion falls back to `includes_sub_agencies: false`.
+- Upstream 4xx rejections (including HTTP 400) and unexpected response shapes now raise `ToolError` subclasses so corrective hints stay visible under MCP SDK 2.3+.
+- `open_comment_periods` now computes `today` in `America/New_York` rather than UTC, and the hosted Worker keys its edge cache by Eastern date and aligns `get_public_inspection` edge caching to 10 minutes (600 seconds).
+- Hosted HTTP responses now include `X-1102tools-Release` when `RELEASE_SHA` is set, and `_data_version()` keeps the prior publication date during transient refresh errors instead of clearing versioned cache keys.
+- Tightened response and input handling: enforces expected JSON container types (`list` vs `dict`), normalizes null `results`/`count`/`agencies` fields, wraps bare `get_documents_batch` dicts only when `document_number` is present, uppercases document numbers, strips whitespace from list entries, validates CFR part bounds (`start <= end`, `>= 1`), and rejects out-of-bounds `far_council` pages before scanning.
+
 ## 1.0.21
 
 Clearer error messages: when the government's API is down, slow or limiting requests, the message says so and how long to wait, and it no longer shows raw server text. Limits are unchanged. Tools and answers are unchanged.

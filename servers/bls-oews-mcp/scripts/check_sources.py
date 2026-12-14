@@ -43,14 +43,22 @@ def main() -> int:
                     length = r.headers.get("Content-Length")
                     modified = r.headers.get("Last-Modified")
                     etag = r.headers.get("ETag")
-                modified = parsedate_to_datetime(modified).date().isoformat() if modified else None
-                changed = modified != src["last_modified"] or (etag and etag != src.get("etag"))
+                parsed_modified = parsedate_to_datetime(modified) if modified else None
+                bundled_modified = src["last_modified"]
+                if parsed_modified is None:
+                    modified_str = None
+                elif bundled_modified and "T" in bundled_modified:
+                    modified_str = parsed_modified.isoformat()
+                else:
+                    modified_str = parsed_modified.date().isoformat()
+                changed = modified_str != bundled_modified or (etag and etag != src.get("etag"))
                 if length is not None and int(length) != src["bytes"]:
                     changed = True
                 if changed:
                     problems.append(
-                        f"- {name}: now modified {modified}, ETag {etag}, {length or '?'} bytes "
-                        f"(bundled {src['last_modified']}, {src.get('etag')}, {src['bytes']} bytes) {src['url']}"
+                        f"- {name}: now modified {parsed_modified.isoformat() if parsed_modified else None}, "
+                        f"ETag {etag}, {length or '?'} bytes "
+                        f"(bundled {bundled_modified}, {src.get('etag')}, {src['bytes']} bytes) {src['url']}"
                     )
                 continue
             with _open(src["url"]) as r:
@@ -70,8 +78,8 @@ def main() -> int:
         print("BLS OEWS source files differ from the bundled database:\n")
         print("\n".join(problems))
         print("\nRefresh with `uv run python scripts/build_oews_db.py --cache <dir>` from "
-              "servers/bls-oews-mcp, update OEWS_CURRENT_YEAR/OEWS_RELEASE_NAME and the "
-              "golden values in tests/test_snapshot.py, run the live parity test "
+              "servers/bls-oews-mcp (or `scripts/refresh_data.py`), update the "
+              "golden values in tests/test_snapshot.py if needed, run the live parity test "
               "(BLS_LIVE_TESTS=1), bump the version, and release.")
         return 1
     print(f"All {len(manifest['sources'])} BLS OEWS source files match the bundled "

@@ -20,6 +20,18 @@ export class RegulationsGov extends Container {
   envVars = {REGULATIONS_GOV_API_KEY: (this.env as Env).REGULATIONS_GOV_API_KEY ?? ""};
 }
 
+function sanitizeErrorDetail(error: unknown, env: Env): {error_name: string; error_message: string} {
+  const name = error instanceof Error && error.name ? error.name : "Error";
+  let message = error instanceof Error ? error.message : String(error ?? "unknown error");
+  for (const secret of [env.REGULATIONS_GOV_API_KEY, env.ORIGIN_SECRET]) {
+    if (secret) message = message.split(secret).join("[REDACTED]");
+  }
+  return {
+    error_name: name.slice(0, 80),
+    error_message: message.replace(/\s+/g, " ").trim().slice(0, 200),
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
@@ -30,9 +42,6 @@ export default {
     }
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-    if (!await withinLocalLimit(request, env, waitUntil)) {
-      return rateLimited(request, "Regulations.gov", 10, waitUntil);
-    }
     if (url.pathname === "/mcp" && request.method !== "POST") {
       return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
     }
@@ -41,12 +50,17 @@ export default {
     // hold one of the single container's admission slots.
     let body: ArrayBuffer | null = null;
     if (request.method === "POST") {
-      if (Number(request.headers.get("Content-Length") ?? "0") > MAX_BODY_BYTES) return tooLarge();
+      const contentLength = Number(request.headers.get("Content-Length") ?? "0");
+      if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) return tooLarge();
       body = await readBounded(request);
       if (body === null) return tooLarge();
     }
     const listen = listenAtEdge(request.headers, body);
     if (listen) return listen;
+    if (!await withinLocalLimit(request, env, waitUntil)) {
+      return rateLimited(request, "Regulations.gov", 10, waitUntil, body);
+    }
+    const started = Date.now();
     try {
       const headers = new Headers(request.headers);
       headers.set("Host", "container.internal");
@@ -54,16 +68,18 @@ export default {
       headers.delete("Cookie");
       headers.delete("Authorization");
       headers.delete("Content-Length");
+      headers.delete("X-1102tools-Monitor");
+      headers.delete("X-Regulations-Key");
+      headers.delete("X-Origin-Auth");
       const forwarded = () => new Request(`http://container.internal${url.pathname}`, {
         method: request.method, headers, body,
       });
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-regulations-gov");
       // Edge L1 cache -> RATE_COUNTER DO -> Origin L2 (deploy/origin) -> container fallback.
-      const started = Date.now();
       const response = await withEdgeCache(
         body,
-        {service: "regulations-gov", ttl: REGULATIONS_CACHE_TTL, defaultTtl: 900, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, waitUntil},
+        {service: "regulations-gov", ttl: REGULATIONS_CACHE_TTL, defaultTtl: 900, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, request, waitUntil},
         async () => {
           if (!await withinExactLimit(request, body, env, 10, waitUntil)) {
             return rateLimited(request, "Regulations.gov", 10, waitUntil, body);
@@ -78,8 +94,18 @@ export default {
       if (backendTag && explained !== response) explained.headers.set("X-1102tools-Backend", backendTag);
       return await logToolCall("regulations-gov", body, explained, started, request.headers.get("User-Agent"));
     } catch (error) {
-      console.log(JSON.stringify({event: "backend_unavailable", reason: "container_request_failed"}));
-      return explainUnavailable(body, "Regulations.gov");
+      console.log(JSON.stringify({
+        event: "backend_unavailable",
+        reason: "container_request_failed",
+        ...sanitizeErrorDetail(error, env),
+      }));
+      return await logToolCall(
+        "regulations-gov",
+        body,
+        explainUnavailable(body, "Regulations.gov"),
+        started,
+        request.headers.get("User-Agent"),
+      );
     }
   },
 } satisfies ExportedHandler<Env>;

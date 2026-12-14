@@ -29,3 +29,19 @@ def test_host_origin_and_size_guards():
         assert client.get('/health').json()['admission'] == {'processing':16,'waiting':32,'total':48,'deadline_seconds':55}
         assert client.get('/health').json()['tools'] == 8
 
+
+def test_release_header_added_when_release_sha_is_set(monkeypatch):
+    monkeypatch.setenv("RELEASE_SHA", "abc123def")
+    with TestClient(create_app()) as client:
+        resp = client.post('/mcp', headers=HEADERS, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert resp.status_code == 200
+        assert resp.headers.get("x-1102tools-release") == "abc123def"
+
+
+def test_release_header_omitted_when_release_sha_unset(monkeypatch):
+    monkeypatch.delenv("RELEASE_SHA", raising=False)
+    with TestClient(create_app()) as client:
+        resp = client.post('/mcp', headers=HEADERS, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert resp.status_code == 200
+        assert "x-1102tools-release" not in resp.headers
+

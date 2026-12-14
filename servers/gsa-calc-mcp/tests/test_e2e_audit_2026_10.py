@@ -42,7 +42,7 @@ def test_unavailable_z_score_does_not_claim_zero(monkeypatch, std, proposed):
     async def upstream(qs):
         return {'hits': {'total': {'value': 20}}, 'aggregations': {
             'wage_stats': {'count': 20, 'avg': 100, 'std_deviation': std},
-            'labor_category': {'buckets': [{'key': 'Engineer', 'doc_count': 20}], 'sum_other_doc_count': 0},
+            'labor_category': {'buckets': [{'key': 'Engineer', 'doc_count': 20}], 'sum_other_doc_count': 0, 'doc_count_error_upper_bound': 0},
             'histogram_percentiles': {'values': {'25.0': 100, '50.0': 100, '75.0': 100}}}}
     monkeypatch.setattr(srv, '_get', upstream)
     result = call('price_reasonableness_check', labor_category='Engineer', proposed_rate=proposed)
@@ -55,7 +55,7 @@ def test_missing_average_does_not_invent_zero_average(monkeypatch):
     async def upstream(qs):
         return {'hits': {'total': {'value': 20}}, 'aggregations': {
             'wage_stats': {'count': 20, 'std_deviation': 20},
-            'labor_category': {'buckets': [{'key': 'Engineer', 'doc_count': 20}], 'sum_other_doc_count': 0}}}
+            'labor_category': {'buckets': [{'key': 'Engineer', 'doc_count': 20}], 'sum_other_doc_count': 0, 'doc_count_error_upper_bound': 0}}}
     monkeypatch.setattr(srv, '_get', upstream)
     result = call('price_reasonableness_check', labor_category='Engineer', proposed_rate=150)
     assert result['analysis']['z_score'] is None
@@ -71,7 +71,7 @@ def mixed_population():
         'labor_category': {'buckets': [
             {'key': 'Admin/IT Support II', 'doc_count': 2},
             {'key': 'Computer Systems Engineering Technician - Level I', 'doc_count': 2},
-        ], 'sum_other_doc_count': 0}}}
+        ], 'sum_other_doc_count': 0, 'doc_count_error_upper_bound': 0}}}
 
 
 def test_igce_discloses_cross_field_population(monkeypatch):

@@ -1,6 +1,6 @@
 # GSA Per Diem Rates MCP: Testing
 
-588 regression tests: 321 run offline on every release, and 267 call the live GSA Per Diem API when you turn them on.
+622 regression tests: 355 run offline on every release, and 267 call the live GSA Per Diem API when you turn them on.
 
 ## What is tested
 
@@ -41,5 +41,12 @@ The offline suite ignores any `PERDIEM_API_KEY` in your shell, so it runs the sa
 - **Rate limits.** A free api.data.gov key allows 1,000 requests per hour. The server spaces keyed requests (0.6 seconds by default, set with `FEDERAL_API_MIN_INTERVAL_SECONDS`), caps itself at 950 upstream calls per rolling hour, shares the api.data.gov pacing bucket with Regulations.gov when both use the same key, and honors `Retry-After` without automatic retries.
 
 ## History
+
+### 2026-12-14 Silent-Error Audit & Fixes (`1.2.9`)
+
+- Audited both the local Python server and the hosted Cloudflare Worker for silent failures, stale caches and mismatched edge cases.
+- Fixed county validation (`area_for_county` / `areaForCounty` now require a `"county"` Census entry and reject contradictory city-county pairs), multi-state ZIP `"S"` collisions, sub-county carve-out ZIP county filtering, unbundled `county` normalization, `_is_full_state_list` for unbundled years and 1-NSA states, `compare_locations` unknown-key validation and full error preservation, `OverflowError` handling in `_safe_int`/`safeInt`, unbundled M&IE fallback filtering and empty-tier notes, and `scripts/check_sources.py` 2-digit FY matching.
+- Fixed hosted D1 retry promise eviction (`Snapshot.year`), `YEAR_CACHE` eviction races, protocol-era `withEdgeCache` isolation and `X-1102tools-No-Edge-Cache: 1` for `compare_locations` per-row errors, `modern.ts` (`2026-07-28`) method surface / `prompts/get` / lone-surrogate checks, and upstream slot-before-quota pacing + cooldown messaging.
+- Added 16 offline Python regression tests (`tests/test_silent_error_audit.py`), strengthened `tests/test_live_audit_r6.py`, and expanded `deploy/gsa-perdiem/test/worker.test.ts` to 38 tests.
 
 Earlier audit rounds, fixes and release checks, including the Round 6 to Round 10 audits referenced in test file names, are in this file's git history and in [changelog.md](changelog.md).

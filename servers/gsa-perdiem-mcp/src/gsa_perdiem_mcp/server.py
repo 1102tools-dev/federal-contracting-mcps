@@ -35,7 +35,7 @@ import httpx
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import __version__, snapshot
+from . import __version__, _geo, snapshot
 from ._pacing import (
     FederalApiPacer,
     government_limited_message,
@@ -90,10 +90,10 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         try:
             return int(float(value))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
 
@@ -460,7 +460,7 @@ def _reserve_hourly_upstream() -> None:
     while _upstream_starts and _upstream_starts[0] <= now - 3600:
         _upstream_starts.popleft()
     if len(_upstream_starts) >= HOURLY_UPSTREAM_CAP:
-        retry = int(_upstream_starts[0] + 3600 - now) + 1
+        retry = int(_upstream_starts[0] + 3600 - now) + 1 if _upstream_starts else 3600
         wait = minutes_text(retry)
         if _hosted():
             raise ToolError(
@@ -825,12 +825,20 @@ def _area_id_for(snap: snapshot.Year, state: str, p: dict[str, Any]) -> Any:
     return snap.destination_id(state, p["city"])
 
 
+_COUNTY_WORD_RE = re.compile(r"\b(counties|county|parishes|parish)\b", re.IGNORECASE)
+
+
+def _norm_county(text: str) -> str:
+    """Fold accents, St./Saint, punctuation, and County/Parish words for unbundled matching."""
+    return _geo.norm(_COUNTY_WORD_RE.sub("", text))
+
+
 def _is_full_state_list(snap: snapshot.Year | None, state: str, nsa: list[dict[str, Any]]) -> bool:
     """GSA answers an unrecognized city with every rate area in the state."""
     if snap is None:
-        return len(nsa) >= 2
+        return False
     names = {snap.destinations[i]["name"] for i in snap.state_destination_ids(state)}
-    return bool(names) and names <= {p["city"] for p in nsa}
+    return len(names) >= 2 and names <= {p["city"] for p in nsa}
 
 
 def _census_suggestion(snap: snapshot.Year | None, state: str, city: str) -> dict[str, Any] | None:
@@ -867,16 +875,17 @@ def _resolve_city(
     if exact:
         return {"status": "resolved", "rate": exact[0], "match_type": "exact"}
 
-    # A list of every rate area in the state means GSA did not recognize the
-    # city; no name match inside that list is GSA's answer.
     standard = [p for p in parsed if p["is_standard_rate"]]
     nsa = [p for p in parsed if not p["is_standard_rate"]]
-    if standard and nsa and _is_full_state_list(snap, state, nsa):
-        return {"status": "unresolved", "suggestion": _census_suggestion(snap, state, city)}
 
     composite = [p for p in nsa if _is_composite_part(city, p["city"])]
     if len(composite) == 1:
         return {"status": "resolved", "rate": composite[0], "match_type": "composite"}
+
+    # A list of every rate area in the state means GSA did not recognize the
+    # city; no name match inside that list is GSA's answer.
+    if standard and nsa and _is_full_state_list(snap, state, nsa):
+        return {"status": "unresolved", "suggestion": _census_suggestion(snap, state, city)}
 
     candidates = nsa + standard[:1]
     if len(candidates) == 1:
@@ -957,9 +966,9 @@ async def _lookup_city(
     response = await _get(path)
     if county:
         # No bundled data for this year: filter GSA's candidates by county text.
-        cq = _normalize_for_match(county)
+        cq = _norm_county(county)
         parsed = [p for p in _parsed_entries(response)
-                  if cq and cq in _normalize_for_match(str(p.get("county") or ""))]
+                  if cq and cq in _norm_county(str(p.get("county") or ""))]
         if len(parsed) == 1:
             return {"status": "resolved", "rate": parsed[0], "match_type": "county"}, _api_source(path)
         return {"status": "invalid_county"}, _api_source(path)
@@ -1176,21 +1185,24 @@ async def lookup_zip_perdiem(
         candidates = [_from_area_record(snap.area_rate(a, st)) for a, st in areas]
         source = snap.source
         if county_clean and candidates:
-            wanted = {snap.area_for_county(st, county_clean) for st in {st for _, st in areas}}
-            wanted.discard(None)
+            wanted: set[tuple[Any, str]] = set()
+            for st in {st for _, st in areas}:
+                for area in snap.areas_for_county(st, county_clean):
+                    area_st = st if area == snapshot.STANDARD else snap.destinations[int(area)]["state"]
+                    wanted.add((area, area_st))
             if not wanted:
                 return {**base, "status": "invalid_county",
                         "note": "No county or county-equivalent in this ZIP's state(s) matches the supplied county.",
                         "source": source}
-            candidates = [p for p in candidates if p["_area_id"] in wanted]
+            candidates = [p for p in candidates if (p["_area_id"], p["state"]) in wanted]
     else:
         path = f"zip/{zip5}/year/{year}"
         candidates = _parsed_entries(await _get(path))
         source = _api_source(path)
         if county_clean:
-            cq = _normalize_for_match(county_clean)
+            cq = _norm_county(county_clean)
             candidates = [p for p in candidates
-                          if cq in _normalize_for_match(str(p.get("county") or ""))]
+                          if cq and cq in _norm_county(str(p.get("county") or ""))]
 
     if not candidates:
         return {
@@ -1380,11 +1392,10 @@ async def get_mie_breakdown(fiscal_year: int | None = None) -> dict[str, Any]:
     for t in tiers_raw:
         t = _safe_dict(t)
         total = _safe_number(t.get("total"))
-        first_last = t.get("FirstLastDay")
-        if first_last is None:
-            first_last = round(total * 0.75, 2) if total else 0.0
-        else:
-            first_last = _safe_number(first_last)
+        if total <= 0:
+            continue
+        raw_fl = _safe_number(t.get("FirstLastDay"))
+        first_last = raw_fl if raw_fl > 0 else round(total * 0.75, 2)
         out.append({
             "total": total,
             "breakfast": _safe_number(t.get("breakfast")),
@@ -1394,7 +1405,10 @@ async def get_mie_breakdown(fiscal_year: int | None = None) -> dict[str, Any]:
             "first_last_day_75pct": first_last,
         })
 
-    return {"fiscal_year": year, "tiers": out, "source": _api_source(path)}
+    result: dict[str, Any] = {"fiscal_year": year, "tiers": out, "source": _api_source(path)}
+    if not out:
+        result["note"] = f"The API returned no M&IE breakdown data for FY{year}." + _no_rates_hint(year)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1571,6 +1585,7 @@ async def estimate_travel_cost(
 
 
 _MAX_COMPARE_LOCATIONS = 25
+_COMPARE_LOC_KEYS = frozenset({"city", "state", "county"})
 
 
 @mcp.tool(annotations={"title": "Compare Locations", **_OPEN_WORLD})
@@ -1605,6 +1620,11 @@ async def compare_locations(
         if not isinstance(loc, dict):
             raise UserInputError(
                 f"locations[{i}] must be a dict with 'city' and 'state'. Got {type(loc).__name__}."
+            )
+        extra = sorted(k for k in loc if k not in _COMPARE_LOC_KEYS)
+        if extra:
+            raise UserInputError(
+                f"locations[{i}] has unknown key(s): {', '.join(extra)}. Allowed keys: city, state, county."
             )
         try:
             city_clean = _validate_city(loc.get("city"), field=f"locations[{i}].city")
@@ -1659,7 +1679,7 @@ async def compare_locations(
         except (RuntimeError, ToolError) as e:
             results.append({
                 "location": label,
-                "error": str(e)[:200],
+                "error": str(e),
             })
 
     results.sort(key=lambda x: x.get("max_daily_total", 0), reverse=True)

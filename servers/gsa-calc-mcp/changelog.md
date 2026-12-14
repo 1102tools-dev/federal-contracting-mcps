@@ -2,6 +2,15 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.25
+
+Hardened edge, pacing, and response checks from the December 14, 2026 silent-error audit:
+
+- **Hosted edge & rollout safety:** `http.py` now attaches `X-1102tools-Release` on HTTP responses so the Worker detects stale origin builds during rollouts. The Worker passes `request` into `withEdgeCache`, returns JSON-RPC `-32700` on invalid JSON, strips `X-1102tools-Provider-Retry-After` from public responses, preserves `X-1102tools-Cache` on capacity rewrites, and tags `backend_unavailable` logs with `service: "gsa-calc"`.
+- **Hosted hourly budget:** `vendor_rate_card` reserves 2 budget slots (matching its two upstream calls) and container startup retries no longer double-charge the hourly budget.
+- **Colons & vendor discovery:** `suggest_contains` rejects terms containing `:` instead of letting GSA silently truncate at the colon; `vendor_rate_card` uses verified literal-keyword fallback for colon-containing names, surfaces truncated vendor discovery warnings, uses uncapped `wage_stats.count` when available, preserves `0` distinct titles, tolerates `hits.total.value: null`, and blocks lowercase acronyms like `"saic"` from matching inside longer words like `"MOSAIC"` while keeping prefix matches like `"lockh"`.
+- **Strict input & response checks:** Numeric tool parameters reject booleans before Pydantic coercion; whitespace-only optional filters and control characters in padded filters raise errors; open-ended `experience_min > 999` and `price_min > 999999` are rejected; partial Elasticsearch responses (`timed_out: true` or `_shards.failed > 0`) fail closed without caching; `_title_summary` and `_population_scope` require explicit zero error/other bounds and bucket-sum agreement; corrupt pacing state no longer crashes non-API MCP calls; concurrency slots wait until after cooldown sleep; and 403/WAF error messages match active WAF rules.
+
 ## 1.0.24
 
 A full company name no longer matches inside a different company's name. "PACT, INC." found "REEL IMPACT, INC." and returned its rates; a name ending in Inc., LLC, Corp. or similar now has to match as a whole word, or it returns no card and lists the near matches. Found by a sweep of 2,234 real company names.

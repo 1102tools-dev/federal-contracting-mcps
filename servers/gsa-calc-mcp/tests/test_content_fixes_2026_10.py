@@ -131,7 +131,7 @@ def _stats_response(n: int, price: float = 71.65) -> dict:
 @pytest.mark.parametrize("n", [1, 5, 19])
 def test_g2_price_check_low_sample_has_no_verdict(monkeypatch, n):
     body = _stats_response(n)
-    body["aggregations"]["labor_category"] = {"buckets": [{"key": "Help Desk Specialist Tier 1", "doc_count": n}], "sum_other_doc_count": 0}
+    body["aggregations"]["labor_category"] = {"buckets": [{"key": "Help Desk Specialist Tier 1", "doc_count": n}], "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0}
     monkeypatch.setattr(srv, "_get", _MockGet(body))
     r = _payload(asyncio.run(_call(
         "price_reasonableness_check", labor_category="Help Desk Specialist Tier 1", proposed_rate=95,
@@ -147,7 +147,7 @@ def test_g2_price_check_low_sample_has_no_verdict(monkeypatch, n):
 
 def test_g2_price_check_twenty_rates_gets_verdict(monkeypatch):
     body = _stats_response(20)
-    body["aggregations"]["labor_category"] = {"buckets": [{"key": "Help Desk Specialist", "doc_count": 20}], "sum_other_doc_count": 0}
+    body["aggregations"]["labor_category"] = {"buckets": [{"key": "Help Desk Specialist", "doc_count": 20}], "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0}
     monkeypatch.setattr(srv, "_get", _MockGet(body))
     r = _payload(asyncio.run(_call(
         "price_reasonableness_check", labor_category="Help Desk Specialist", proposed_rate=95,
@@ -189,6 +189,7 @@ def test_live_g2_help_desk_full_population_keeps_verdict():
 def _card_with_titles(total: int, titles: list[tuple[str, int]], other: int) -> dict:
     body = _booz_pair_response()
     body["hits"]["total"] = {"value": total, "relation": "eq"}
+    body["aggregations"]["wage_stats"]["count"] = total
     body["aggregations"]["vendor_name"]["buckets"][0]["doc_count"] = total
     body["aggregations"]["labor_category"] = {
         "buckets": [{"key": k, "doc_count": c} for k, c in titles],

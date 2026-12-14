@@ -1,16 +1,9 @@
 import { publicDocs } from "./public-docs";
+import { DEFAULT_CACHE_TTL, FEDERAL_REGISTER_CACHE_TTL, easternDateVariant } from "./cache-ttl";
 import { Container, getContainer } from "@cloudflare/containers";
 import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
-
-// Edge L1 TTLs (seconds): Federal Register publishes once per business day;
-// documents/agencies stay fresh 12h, searches 1h, intraday public inspection 15m.
-const FEDERAL_REGISTER_CACHE_TTL: Record<string, number> = {
-  get_document: 43200,
-  get_documents_batch: 43200,
-  list_agencies: 43200,
-  get_public_inspection: 900,
-};
+export { DEFAULT_CACHE_TTL, FEDERAL_REGISTER_CACHE_TTL, easternDateVariant };
 
 export class FederalRegister extends Container {
   defaultPort = 8080;
@@ -60,7 +53,15 @@ export default {
       const started = Date.now();
       const response = await withEdgeCache(
         body,
-        {service: "federal-register", ttl: FEDERAL_REGISTER_CACHE_TTL, defaultTtl: 3600, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, waitUntil},
+        {
+          service: "federal-register",
+          ttl: FEDERAL_REGISTER_CACHE_TTL,
+          defaultTtl: DEFAULT_CACHE_TTL,
+          release: (env as {RELEASE_SHA?: string}).RELEASE_SHA,
+          variant: easternDateVariant(),
+          request,
+          waitUntil,
+        },
         async () => {
           if (!await withinExactLimit(request, body, env, 20, waitUntil)) {
             return rateLimited(request, "Federal Register", 20, waitUntil, body);

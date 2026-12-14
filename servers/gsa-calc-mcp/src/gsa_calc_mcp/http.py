@@ -35,6 +35,20 @@ class AdmissionControl(AdmissionQueue):
                 "admission": self.admission_limits,
                 "cache": server._cache.stats(),
             })(scope, receive, send)
+        release = os.environ.get("RELEASE_SHA", "").strip()
+        if scope["type"] == "http" and release:
+            release_header = (b"x-1102tools-release", release.encode("latin-1"))
+            original_send = send
+
+            async def send_with_release(message):
+                if message["type"] == "http.response.start":
+                    headers = list(message.get("headers", []))
+                    if not any(k.lower() == b"x-1102tools-release" for k, _ in headers):
+                        headers.append(release_header)
+                    message = {**message, "headers": headers}
+                await original_send(message)
+
+            send = send_with_release
         # 1102tools' own health checks are counted apart from real users.
         token = mark_monitor_call(scope["type"] == "http" and is_monitor_scope(scope))
         try:
@@ -44,7 +58,12 @@ class AdmissionControl(AdmissionQueue):
 
     async def response_start(self, message):
         # Preserve the provider cooldown in the outer Durable Object.
-        cooldown = await server._pacer.cooldown_remaining()
+        # Corrupt pacing state must fail closed on upstream GSA calls, not
+        # crash initialize, tools/list, cached responses, or validation errors.
+        try:
+            cooldown = await server._pacer.cooldown_remaining()
+        except (RuntimeError, OSError):
+            cooldown = 0
         if cooldown:
             message = dict(message)
             message["headers"] = list(message.get("headers", [])) + [

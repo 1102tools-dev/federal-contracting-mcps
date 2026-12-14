@@ -2,6 +2,16 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 2.0.11
+
+Silent-error fixes across local and hosted deployments (tools and contracts unchanged):
+
+- **Empty upstream answers fail instead of pretending to succeed.** An HTTP 200 `null` body or missing `data` object on a detail call now raises an error instead of returning `{}` or getting cached. `far_case_history` flags missing or malformed comment totals with `posted_comments_error`.
+- **Cleaner pagination and facet output.** Fixed an off-by-one bug that could mark an empty page 1 as `paged_past_end`; `_compact_listing` now drops empty `meta` instead of leaking raw `aggregations`, keeps boolean `False` facets, and defaults `open_for_comment` to `0` on empty dockets.
+- **Safer organization lookups.** `search_comments(include_organization=True)` handles rows with `"attributes": null`, counts rows missing an ID as failed, and stops early after a systemic rate limit, hourly cap, auth, or server error instead of burning remaining quota.
+- **Stricter input and error handling.** Added HTTP `401` and redirect (`3xx`) handling, scoped `403` WAF guidance to queries with search terms, rejected empty strings consistently on search/date/sort filters, disallowed commas inside `open_comment_periods` `agency_ids` items, omitted broken `document/None` URLs, fixed `<li>` spacing in comment text, and normalized ISO timestamps for Python 3.10.
+- **Hosted HTTP and Worker hardening.** Hosted HTTP now emits `X-1102tools-Release` on `/mcp` responses and silences only noisy SDK/HTTP loggers so pacing warnings stay visible. The Cloudflare Worker passes `request` to `withEdgeCache`, strips spoofable headers (`X-1102tools-Monitor`, `X-Regulations-Key`, `X-Origin-Auth`), runs `405` and `listenAtEdge` before local rate limiting, and logs sanitized error details plus `logToolCall()` on backend failures.
+
 ## 2.0.10
 
 Clearer error messages: when the government's API is down, slow or limiting requests, the message says so and how long to wait, and it no longer shows raw server text. It also no longer blames your search terms when the government's server fails. Limits are unchanged. Tools and answers are unchanged.

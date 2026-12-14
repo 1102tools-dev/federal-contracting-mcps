@@ -85,7 +85,7 @@ const STATE_FIPS = [
   "42", "44", "45", "46", "47", "48", "49", "50", "51", "53", "54", "55", "56", "66", "72", "78",
 ];
 const PREFIX: Record<string, string> = {national: "OEUN", state: "OEUS", metro: "OEUM"};
-const NO_DATA = () => new Map<string, Py>([["raw", null], ["formatted", "No data"], ["numeric", null], ["suppressed", true]]);
+const NO_DATA = (suppressed = true) => new Map<string, Py>([["raw", null], ["formatted", "No data"], ["numeric", null], ["suppressed", suppressed]]);
 const BLS_NOTICE = "BLS.gov cannot vouch for the data or analyses derived from these data after the data have been retrieved from BLS.gov.";
 
 // ---------- argument validation (pydantic, as the SDK runs it) ----------
@@ -152,9 +152,9 @@ const fail = (loc: string, type: string, msg: string, input: unknown): Result =>
 const isNumber = (v: unknown): v is number | PyFloat => typeof v === "number" || v instanceof PyFloat;
 const numberOf = (v: number | PyFloat) => (v instanceof PyFloat ? v.value : v);
 
-/** int in lax mode: bools and whole floats convert. */
+/** int in lax mode: whole floats convert, bools are rejected before coercion. */
 function laxInt(value: unknown, loc: string): Result {
-  if (typeof value === "boolean") return ok(value ? 1 : 0);
+  if (typeof value === "boolean") return fail(loc, "value_error", "Value error, Input should not be a boolean", value);
   if (typeof value === "bigint" || (typeof value === "number" && Number.isInteger(value))) return ok(value);
   if (isNumber(value)) {
     const f = numberOf(value);
@@ -173,6 +173,8 @@ function validate(value: unknown, schema: Schema, loc: string): Result {
     const branches = schema.anyOf.filter(s => s.type !== "null");
     if (value === null && branches.length < schema.anyOf.length) return ok(null);
     if (branches.length === 1) return validate(value, branches[0], loc);
+    // Annotated[Union[str, int], BeforeValidator(_reject_bool)]: reject bool before union branches.
+    if (typeof value === "boolean") return fail(loc, "value_error", "Value error, Input should not be a boolean", value);
     // Union[str, int] in smart mode: an exact type first, then lax int;
     // when both fail pydantic reports each branch (loc.str, loc.int).
     if (typeof value === "string") return ok(value);
@@ -189,7 +191,7 @@ function validate(value: unknown, schema: Schema, loc: string): Result {
     case "string":
       return typeof value === "string" ? ok(value) : fail(loc, "string_type", "Input should be a valid string", value);
     case "number": {
-      if (typeof value === "boolean") return ok(new PyFloat(value ? 1 : 0));
+      if (typeof value === "boolean") return fail(loc, "value_error", "Value error, Input should not be a boolean", value);
       if (isNumber(value)) return ok(new PyFloat(numberOf(value)));
       if (typeof value === "bigint" && Number.isFinite(Number(value))) return ok(new PyFloat(Number(value)));
       if (typeof value === "string") {
@@ -272,6 +274,7 @@ export function validateArgs(name: string, args: Args): Record<string, any> {
 // ---------- validators and normalizers (server.py) ----------
 
 const ASCII_DIGITS = /^[0-9]+$/;
+const SOC_DASH = /^[0-9]{2}-[0-9]+$/;
 
 function coerceDigits(value: unknown, field: string, length?: number): string {
   if (value === null || value === undefined) throw new ToolError(`${field} cannot be None.`);
@@ -297,7 +300,16 @@ function validateSoc(value: unknown, field = "occ_code"): string {
     if (/[\0\n\r\t]/.test(value)) {
       throw new ToolError(`${field}=${repr(value)} contains control characters. SOC codes are 6 digits with an optional single dash: '15-1252'.`);
     }
-    s = strip(value).replaceAll("-", "");
+    const rawS = strip(value);
+    if (!rawS) throw new ToolError(`${field} cannot be empty.`);
+    if (rawS.includes("-")) {
+      if (!SOC_DASH.test(rawS)) {
+        throw new ToolError(`${field}=${repr(value)} must be a SOC code like '15-1252' or '151252' (6 ASCII digits, optional single dash after the first 2). No letters, whitespace, or Unicode digits.`);
+      }
+      s = rawS.replaceAll("-", "");
+    } else {
+      s = rawS;
+    }
   } else throw new ToolError(`${field} must be an integer or string. Got ${pyType(value)}.`);
   if (!s) throw new ToolError(`${field} cannot be empty.`);
   if (!ASCII_DIGITS.test(s)) {
@@ -319,6 +331,7 @@ function validateDatatype(value: unknown, field = "datatype"): string {
 
 function normalizeArea(input: unknown): string {
   if (input === null || input === undefined) throw new ToolError("area_code cannot be None.");
+  if (typeof input === "boolean") throw new ToolError("area_code must be an integer or digit-string, not bool.");
   const area = typeof input === "number" || typeof input === "bigint" ? str(input) : strip(str(input));
   if (!area) throw new ToolError("area_code cannot be empty.");
   if (!ASCII_DIGITS.test(area)) throw new ToolError(`area_code=${repr(input)} must contain only ASCII digits 0-9. Got characters other than digits.`);
@@ -338,6 +351,8 @@ function checkAreaForScope(scope: string, area: string, field = "area_code") {
     if (!STATE_FIPS.includes(fips)) {
       throw new ToolError(`${field} FIPS ${repr(fips)} is not a state/territory OEWS publishes. Valid FIPS: ${STATE_FIPS.join(", ")}.`);
     }
+  } else if (scope === "metro" && area === "0000000") {
+    throw new ToolError(`${field}=${repr(area)} is the national area code, not an MSA code. scope='metro' takes a 5-digit MSA (e.g. '47900' for the DC metro). For national estimates use scope='national'.`);
   } else if (scope === "metro" && area.endsWith("00000")) {
     throw new ToolError(`${field}=${repr(area)} looks like a 2-digit state FIPS, not an MSA code. scope='metro' takes a 5-digit MSA (e.g. '47900' for the DC metro). For states use scope='state'.`);
   }
@@ -463,10 +478,10 @@ function parseValue(raw: string, dt: string, notes: string[]): Map<string, Py> {
     new Map<string, Py>([["raw", raw], ["formatted", formatted], ["numeric", numeric], ["suppressed", suppressed]]);
   const stripped = strip(raw);
   if (SPECIAL_VALUES.has(stripped) || stripped === "") {
-    return out(notes.length ? `[Not published] ${notes[0]}` : `[Suppressed: ${stripped || "(empty)"}]`, null, true);
+    return out(notes.length ? `[Not published] ${notes.join(" ")}` : `[Suppressed: ${stripped || "(empty)"}]`, null, true);
   }
   const n = pyFloat(stripped);
-  if (n === undefined) return out(`[Unparseable: ${stripped}]`, null, false);
+  if (n === undefined || !Number.isFinite(n)) return out(`[Unparseable: ${stripped}]`, null, false);
   if (COUNT.has(dt)) return out(group(intStr(Math.trunc(n))), Math.trunc(n), false);
   if (RSE.has(dt)) return out(`${group(fixed(n, 1))}%`, new PyFloat(n), false);
   // BLS publishes employment per 1,000 jobs (16) to 3 decimals, the location quotient (17) to 2.
@@ -475,9 +490,9 @@ function parseValue(raw: string, dt: string, notes: string[]): Map<string, Py> {
   return out(`$${group(intStr(Math.trunc(n)))}`, Math.trunc(n), false);
 }
 
-const parsed = (data: Lookup, sid: string, dt: string) => {
+const parsed = (data: Lookup, sid: string, dt: string, suppressedIfMissing = true) => {
   const hit = entry(data, sid);
-  return hit ? parseValue(hit.value, dt, hit.notes) : NO_DATA();
+  return hit ? parseValue(hit.value, dt, hit.notes) : NO_DATA(suppressedIfMissing);
 };
 const hasNumeric = (values: Iterable<Py>) => [...values].some(v => v instanceof Map && v.get("numeric") !== null);
 const title = (data: Lookup, occ: string) => data.occupations.get(occ) ?? (COMMON_SOC_CODES.get(occ) as string | undefined) ?? null;
@@ -584,6 +599,9 @@ export async function compareMetros(db: Database, args: Args) {
   for (const code of a.metro_codes) {
     const label = strip(str(code));
     const area = normalizeArea(code);
+    if (area === "0000000") {
+      throw new ToolError(`metro_codes[${repr(code)}] is the national area code, not an MSA code. compare_metros requires MSA codes (5 or 7 digits).`);
+    }
     if (area.endsWith("00000")) {
       throw new ToolError(`metro_codes[${repr(code)}] looks like a 2-digit state FIPS. compare_metros requires MSA codes (5 or 7 digits). For states, use compare_occupations with scope='state' instead.`);
     }
@@ -594,20 +612,44 @@ export async function compareMetros(db: Database, args: Args) {
   const ids = [...labels.keys()];
   checkSeriesCount(ids);
   const data = await lookup(db, year, ids.map(id => id.slice(0, 23)), [occ], ids.map(id => id.slice(4, 11)));
-  const metros = new Map<string, Py>(ids.map(id => [labels.get(id)!, parsed(data, id, datatype)]));
+  const occExists = data.occupations.has(occ);
+  const metroNames = new Map<string, Py>(ids.map(id => [labels.get(id)!, data.areas.get(id.slice(4, 11)) ?? null]));
+  let anyFound = false;
+  const metros = new Map<string, Py>(ids.map(id => {
+    const label = labels.get(id)!;
+    const hit = entry(data, id);
+    if (hit) anyFound = true;
+    const areaExists = metroNames.get(label) !== null;
+    return [label, hit ? parseValue(hit.value, datatype, hit.notes) : NO_DATA(occExists && areaExists)];
+  }));
   const response = new Map<string, Py>([
     ["occ_code", occ],
     ["occ_title", title(data, occ)],
     ["datatype", DATATYPE_LABELS[datatype]],
-    ["data_year", data.rel.year],
+    ["data_year", anyFound ? data.rel.year : null],
     ["metros", metros],
-    ["metro_names", new Map(ids.map(id => [labels.get(id)!, data.areas.get(id.slice(4, 11)) ?? null]))],
+    ["metro_names", metroNames],
   ]);
-  if (metros.size && !hasNumeric(metros.values())) {
+  const hasValues = hasNumeric(metros.values());
+  const unknownMetros = [...metroNames.entries()].filter(([, name]) => name === null).map(([label]) => label);
+  if (metros.size && !hasValues) {
     response.set("no_data", true);
-    response.set("no_data_reason", unpublishedReason(metros.values(), [datatype]) ?? `No BLS data for occ_code=${occ} across any of the requested metros. Likely cause: the SOC code does not exist, is retired, or is not surveyed at MSA level. Verify the SOC at bls.gov/soc.`);
+    let cause: string;
+    if (!occExists) {
+      cause = `occ_code=${occ} is not an occupation in the ${data.rel.name} OEWS release; the SOC code may not exist or may have been retired. Verify it at bls.gov/soc.`;
+    } else if (unknownMetros.length === metros.size) {
+      cause = `None of the requested metro codes (${unknownMetros.join(", ")}) are OEWS areas in the ${data.rel.name} release.`;
+    } else {
+      cause = unpublishedReason(metros.values(), [datatype]) ?? `BLS publishes no estimate for occ_code=${occ} in the requested metros.`;
+    }
+    response.set("no_data_reason", cause);
   }
-  if (collapsed.length) response.set("_note", `Inputs ${repr(collapsed)} normalized to the same series as another input and were collapsed (first spelling wins).`);
+  const notes: string[] = [];
+  if (collapsed.length) notes.push(`Inputs ${repr(collapsed)} normalized to the same series as another input and were collapsed (first spelling wins).`);
+  if (unknownMetros.length && hasValues) {
+    notes.push(`Unrecognized OEWS metro code(s) not in the ${data.rel.name} release: ${unknownMetros.join(", ")}.`);
+  }
+  if (notes.length) response.set("_note", notes.join(" "));
   response.set("source", source(data.rel));
   return response;
 }
@@ -633,33 +675,55 @@ export async function compareOccupations(db: Database, args: Args) {
   const collapsed: string[] = [];
   for (const code of a.occ_codes) {
     const label = strip(str(code));
-    if (!label) continue;
     const occ = validateSoc(code);
     const id = seriesId(PREFIX[scope], area, "000000", occ, datatype);
     if (codes.has(id)) collapsed.push(label);
     else codes.set(id, occ);
   }
   const ids = [...codes.keys()];
-  if (!ids.length) throw new ToolError("occ_codes contained no usable SOC codes.");
   checkSeriesCount(ids);
   const data = await lookup(db, year, ids.map(id => id.slice(0, 23)), [...codes.values()], [area]);
+  const areaName = data.areas.get(area) ?? null;
+  const areaExists = areaName !== null;
+  const unknownOccs = [...codes.values()].filter(occ => !data.occupations.has(occ));
+  let anyFound = false;
   const occupations = new Map<string, Py>(ids.map(id => {
     const occ = codes.get(id)!;
-    return [`${occ} (${title(data, occ) ?? occ})`, parsed(data, id, datatype)];
+    const hit = entry(data, id);
+    if (hit) anyFound = true;
+    const occExists = data.occupations.has(occ);
+    return [`${occ} (${title(data, occ) ?? occ})`, hit ? parseValue(hit.value, datatype, hit.notes) : NO_DATA(occExists && areaExists)];
   }));
   const response = new Map<string, Py>([
     ["scope", scope],
     ["area_code", scope !== "national" ? area_code : null],
-    ["area_name", data.areas.get(area) ?? null],
+    ["area_name", areaName],
     ["datatype", DATATYPE_LABELS[datatype]],
-    ["data_year", data.rel.year],
+    ["data_year", anyFound ? data.rel.year : null],
     ["occupations", occupations],
   ]);
-  if (!hasNumeric(occupations.values())) {
+  const hasValues = hasNumeric(occupations.values());
+  if (!hasValues) {
     response.set("no_data", true);
-    response.set("no_data_reason", unpublishedReason(occupations.values(), [datatype]) ?? `No BLS data for any requested occupation at scope=${scope} area_code=${repr(area_code)}. Likely causes: nonexistent or retired SOC codes, or SOCs not surveyed at this geographic level. Verify at bls.gov/soc.`);
+    let cause: string;
+    if (!areaExists) {
+      cause = `area_code=${repr(area_code)} is not an OEWS area in the ${data.rel.name} release.`;
+    } else if (unknownOccs.length === codes.size) {
+      cause = `None of the requested SOC codes (${unknownOccs.join(", ")}) are occupations in the ${data.rel.name} OEWS release. Verify at bls.gov/soc.`;
+    } else {
+      cause = unpublishedReason(occupations.values(), [datatype]) ?? `No BLS data for any requested occupation at scope=${scope} area_code=${repr(area_code)}. BLS publishes no estimate for these occupations at this geographic level.`;
+    }
+    response.set("no_data_reason", cause);
   }
-  if (collapsed.length) response.set("_note", `Inputs ${repr(collapsed)} normalized to the same series as another input and were collapsed (first spelling wins).`);
+  const notes: string[] = [];
+  if (scope === "national" && area_code !== null) {
+    notes.push(`area_code=${repr(area_code)} was ignored because scope='national'. Use scope='state' or scope='metro' for geographic breakdowns.`);
+  }
+  if (collapsed.length) notes.push(`Inputs ${repr(collapsed)} normalized to the same series as another input and were collapsed (first spelling wins).`);
+  if (unknownOccs.length && hasValues) {
+    notes.push(`Unrecognized SOC code(s) not in the ${data.rel.name} release: ${unknownOccs.join(", ")}.`);
+  }
+  if (notes.length) response.set("_note", notes.join(" "));
   response.set("source", source(data.rel));
   return response;
 }
@@ -668,6 +732,9 @@ export async function igceWageBenchmark(db: Database, args: Args) {
   const a = validateArgs("igce_wage_benchmark", args);
   const low: PyFloat = a.burden_low;
   const high: PyFloat = a.burden_high;
+  if (!Number.isFinite(low.value) || !Number.isFinite(high.value)) {
+    throw new ToolError(`Burden multipliers must be finite numbers. Got low=${floatRepr(low)}, high=${floatRepr(high)}.`);
+  }
   if (low.value <= 0 || high.value <= 0) {
     throw new ToolError(`Burden multipliers must be positive. Got low=${floatRepr(low)}, high=${floatRepr(high)}.`);
   }
@@ -722,7 +789,7 @@ export async function igceWageBenchmark(db: Database, args: Args) {
     ["occ_code", a.occ_code],
     ["occ_title", occTitle ?? a.occ_code],
     ["scope", a.scope],
-    ["area_code", a.area_code],
+    ["area_code", a.scope !== "national" ? a.area_code : null],
     ["area_name", wage.get("area_name")!],
     ["data_year", wage.get("data_year") || data.rel.year],
     ["wage_period", data.rel.name],
@@ -742,7 +809,8 @@ export async function igceWageBenchmark(db: Database, args: Args) {
   if (imprecise.length) {
     response.set("_reliability_warning", `Thin estimate: ${imprecise.join(", ")} (relative standard error; the larger it is, the less precise the estimate). Employment here is ${formatted("Employment")}. Cross-check against the state or national figure before relying on it.`);
   }
-  response.set("_note", "BLS wages are base wages only (no fringe/overhead/G&A/profit). Burdened rates are estimates.");
+  const baseNote = "BLS wages are base wages only (no fringe/overhead/G&A/profit). Burdened rates are estimates.";
+  response.set("_note", wage.has("_note") ? `${wage.get("_note")} ${baseNote}` : baseNote);
   // Employment and RSEs can be published for a cell with no wage estimate,
   // so the IGCE judges "no data" by its wage benchmarks alone.
   const hasBenchmark = [...benchmarks.values()].some(b => Object.hasOwn(b as object, "numeric_annual") || Object.hasOwn(b as object, "numeric_hourly"));

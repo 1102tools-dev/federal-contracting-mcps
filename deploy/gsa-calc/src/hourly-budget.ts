@@ -1,4 +1,8 @@
-/** Durable hosted request budget. Current CALC+ tools each make at most one API call. */
+/** Durable hosted request budget. Most CALC+ tools make at most one API call; vendor_rate_card makes up to two. */
+export function toolBudgetCost(toolName: unknown): number {
+  return toolName === "vendor_rate_card" ? 2 : 1;
+}
+
 export class HourlyBudget {
   private storage: Pick<DurableObjectStorage, "sql" | "transactionSync">;
   constructor(storage: Pick<DurableObjectStorage, "sql" | "transactionSync">) {
@@ -11,8 +15,9 @@ export class HourlyBudget {
     if (!Number.isFinite(seconds) || seconds < 0 || !Number.isSafeInteger(until)) throw new Error("Invalid provider cooldown");
     this.storage.sql.exec("INSERT INTO calc_provider_cooldown_v1 (id, until_ms) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET until_ms = MAX(until_ms, excluded.until_ms)", until);
   }
-  reserve(now = Date.now()) {
+  reserve(now = Date.now(), count = 1) {
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid budget clock");
+    if (!Number.isSafeInteger(count) || count < 1 || count > 500) throw new Error("Invalid budget count");
     return this.storage.transactionSync(() => {
       const sql = this.storage.sql;
       sql.exec("DELETE FROM calc_hourly_attempts_v1 WHERE started_ms <= ?", now - 3_600_000);
@@ -21,11 +26,15 @@ export class HourlyBudget {
       if (cooldown > now) {
         return {allowed: false, remaining: Math.max(0, 500 - row.count), retryAfter: Math.ceil((cooldown-now)/1000), reason: "provider"};
       }
-      if (row.count >= 500) {
-        return {allowed: false, remaining: 0, retryAfter: Math.max(1, Math.ceil(((row.oldest ?? now) + 3_600_000 - now) / 1000)), reason: "hourly"};
+      if (row.count + count > 500) {
+        const need = row.count + count - 500;
+        const nth = sql.exec<{started_ms: number}>("SELECT started_ms FROM calc_hourly_attempts_v1 ORDER BY started_ms ASC LIMIT 1 OFFSET ?", need - 1).one();
+        return {allowed: false, remaining: Math.max(0, 500 - row.count), retryAfter: Math.max(1, Math.ceil((nth.started_ms + 3_600_000 - now) / 1000)), reason: "hourly"};
       }
-      sql.exec("INSERT INTO calc_hourly_attempts_v1 (started_ms) VALUES (?)", now);
-      return {allowed: true, remaining: 499 - row.count, retryAfter: 0, reason: "allowed"};
+      for (let i = 0; i < count; i++) {
+        sql.exec("INSERT INTO calc_hourly_attempts_v1 (started_ms) VALUES (?)", now);
+      }
+      return {allowed: true, remaining: 500 - row.count - count, retryAfter: 0, reason: "allowed"};
     });
   }
 }

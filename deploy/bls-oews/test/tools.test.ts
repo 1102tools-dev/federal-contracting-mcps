@@ -181,9 +181,10 @@ test("compare tools keep the caller's labels, in order, and collapse duplicates"
   const metros = await call("compare_metros", {occ_code: "151252", metro_codes: [" 47900", "0047900", "99999"]});
   assert.deepEqual([...metros.structuredContent.get("metros").keys()], ["47900", "99999"]);
   assert.match(metros.content[0].text, /"_note": "Inputs \['0047900'\] normalized to the same series/);
-  const occupations = await data("compare_occupations", {occ_codes: ["151252", "", "15-1252", "252021"], scope: "state", area_code: "51", datatype: "17"});
+  const occupations = await data("compare_occupations", {occ_codes: ["151252", "15-1252", "252021"], scope: "state", area_code: "51", datatype: "17"});
   assert.deepEqual(Object.keys(occupations.occupations), ["151252 (Software Developers)", "252021 (Elementary School Teachers, Except Special Education)"]);
   assert.equal(occupations.occupations["151252 (Software Developers)"].formatted, "1.98");
+  assert.match(await errorText("compare_occupations", {occ_codes: ["151252", ""]}), /cannot be empty/);
 });
 
 test("list_common_metros keeps Python's key order for numeric-looking codes", async () => {
@@ -241,9 +242,10 @@ test("argument errors use pydantic's text, fields in signature order", async () 
   assert.match(union, /occ_code\.int\n {2}Input should be a valid integer, got a number with a fractional part \[type=int_from_float/);
   assert.match(union, /metro_codes\n {2}Input should be a valid list \[type=list_type, input_value='x', input_type=str\]/);
   assert.match(union, /input_value='éééééééééééé\.\.\.ééééééééééé', input_type=str/);
-  // pre_parse_json, lax coercions, and pydantic's float parsing.
-  assert.deepEqual(validateArgs("get_wage_data", {occ_code: true, datatypes: '["04"]', year: "null"}),
-    {occ_code: 1, scope: "national", area_code: null, industry: "000000", datatypes: ["04"], year: null});
+  // pre_parse_json, boolean rejection before numeric coercion, and pydantic's float parsing.
+  assert.throws(() => validateArgs("get_wage_data", {occ_code: true, datatypes: '["04"]', year: "null"}), /value_error/);
+  assert.deepEqual(validateArgs("get_wage_data", {occ_code: "151252", datatypes: '["04"]', year: "null"}),
+    {occ_code: "151252", scope: "national", area_code: null, industry: "000000", datatypes: ["04"], year: null});
   const burdens = validateArgs("igce_wage_benchmark", {occ_code: 151252.0, burden_low: "1_5e-1", burden_high: "\u2003inf "});
   assert.deepEqual([burdens.burden_low.value, burdens.burden_high.value], [1.5, Infinity]);
   assert.throws(() => validateArgs("igce_wage_benchmark", {occ_code: "1", burden_low: " 1_0 "}), /float_parsing/);
@@ -549,4 +551,109 @@ test("performer annual comparison completes recovery to published hourly wages",
   assert.match(annual.no_data_reason, /Try an hourly wage measure/);
   const hourly = await data("compare_occupations", {...args, datatype: "03"});
   assert.deepEqual(Object.values(hourly.occupations).map((v: any) => v.numeric), [58.29, 60.46]);
+});
+
+// ---------- 2026-12-14 silent-error audit regressions (H1-H3, H5, S1-S5, S7) ----------
+
+test("H1-H3: edge cache isolates protocol eras, runs after validation/rate-limit, and preserves .0 floats & dumpsPython", async () => {
+  const store = new Map<string, Response>();
+  const fakeCaches = {
+    default: {
+      match: async (req: Request) => store.get(req.url)?.clone(),
+      put: async (req: Request, res: Response) => { store.set(req.url, res.clone()); },
+    },
+  };
+  const prevCaches = (globalThis as {caches?: unknown}).caches;
+  (globalThis as {caches?: unknown}).caches = fakeCaches;
+  try {
+    // H1: 2026-07-28 cache entry must not leak resultType/_meta into 2025-11-25 handshake, and vice versa.
+    const modernReq = () => modern("tools/call", {name: "list_common_soc_codes", arguments: {}});
+    const handshakeReq = () => post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "list_common_soc_codes", arguments: {}}});
+
+    const m1 = await worker.fetch(modernReq(), env());
+    assert.equal(m1.headers.get("X-1102tools-Cache"), "miss");
+    const m1Json = await m1.json() as any;
+    assert.equal(m1Json.result.resultType, "complete");
+    assert.ok(m1Json.result._meta);
+
+    const h1 = await worker.fetch(handshakeReq(), env());
+    assert.equal(h1.headers.get("X-1102tools-Cache"), "miss");
+    const h1Json = await h1.json() as any;
+    assert.equal(h1Json.result.resultType, undefined);
+    assert.equal(h1Json.result._meta, undefined);
+
+    const m2 = await worker.fetch(modernReq(), env());
+    assert.equal(m2.headers.get("X-1102tools-Cache"), "hit");
+    const m2Json = await m2.json() as any;
+    assert.equal(m2Json.result.resultType, "complete");
+    assert.ok(m2Json.result._meta);
+
+    const h2 = await worker.fetch(handshakeReq(), env());
+    assert.equal(h2.headers.get("X-1102tools-Cache"), "hit");
+    const h2Json = await h2.json() as any;
+    assert.equal(h2Json.result.resultType, undefined);
+    assert.equal(h2Json.result._meta, undefined);
+
+    // H2: validation and rate limits are not bypassed on cache hit.
+    const badName = await worker.fetch(modern("tools/call", {name: "list_common_soc_codes", arguments: {}}, {"Mcp-Name": "WRONG"}), env());
+    assert.equal(badName.status, 400);
+    const badAccept = await worker.fetch(post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "list_common_soc_codes", arguments: {}}}, {Accept: "text/plain"}), env());
+    assert.equal(badAccept.status, 406);
+    const floatIdNotif = await worker.fetch(post('{"jsonrpc":"2.0","id":1.0,"method":"tools/call","params":{"name":"list_common_soc_codes","arguments":{}}}'), env());
+    assert.equal(floatIdNotif.status, 202);
+    const limited = await worker.fetch(handshakeReq(), env(false));
+    assert.equal(limited.headers.get(TURNED_AWAY_HEADER), "1");
+
+    // H3: float .0 preserved in structuredContent on cache hit, and bigint IDs are not mangled.
+    const floatReq = () => post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_wage_data", arguments: {occ_code: "151252", scope: "metro", area_code: "47900", datatypes: ["02", "05"]}}});
+    const fMiss = await worker.fetch(floatReq(), env());
+    assert.equal(fMiss.headers.get("X-1102tools-Cache"), "miss");
+    const fMissText = await fMiss.text();
+    assert.ok(fMissText.includes('"numeric":1.0'), "miss keeps 1.0");
+    const fHit = await worker.fetch(floatReq(), env());
+    assert.equal(fHit.headers.get("X-1102tools-Cache"), "hit");
+    const fHitText = await fHit.text();
+    assert.equal(fHitText, fMissText, "cache hit matches miss byte for byte including 1.0");
+
+    const bigIdBody = '{"jsonrpc":"2.0","id":1180591620717411303424,"method":"tools/call","params":{"name":"list_common_soc_codes","arguments":{}}}';
+    const bigRes = await worker.fetch(post(bigIdBody), env());
+    assert.ok((await bigRes.text()).includes('"id":1180591620717411303424'));
+  } finally {
+    if (prevCaches === undefined) delete (globalThis as {caches?: unknown}).caches;
+    else (globalThis as {caches?: unknown}).caches = prevCaches;
+  }
+});
+
+test("H5: /privacy uses release-neutral wording", async () => {
+  const privacy = await (await worker.fetch(new Request("https://bls-oews.1102tools.com/privacy"), env())).text();
+  assert.doesNotMatch(privacy, /May 2025 release/);
+  assert.match(privacy, /current bundled release/);
+});
+
+test("S1-S5 & S7: audit regressions in Worker tool handlers", async () => {
+  // S1
+  const igceNat = await data("igce_wage_benchmark", {occ_code: "151252", area_code: "47900"});
+  assert.equal(igceNat.area_code, null);
+  assert.match(igceNat._note, /area_code='47900' was ignored/);
+  // S2
+  assert.match(await errorText("igce_wage_benchmark", {occ_code: "151252", burden_low: "nan"}), /finite/);
+  assert.match(await errorText("igce_wage_benchmark", {occ_code: "151252", burden_low: "inf", burden_high: "nan"}), /finite/);
+  // S3
+  assert.match(await errorText("get_wage_data", {occ_code: "151252", scope: "state", area_code: true}), /boolean/);
+  assert.match(await errorText("igce_wage_benchmark", {occ_code: "151252", burden_low: true}), /boolean/);
+  assert.match(await errorText("get_wage_data", {occ_code: "151252", scope: "metro", area_code: 0}), /national area code/);
+  // S4
+  const cmpNat = await data("compare_occupations", {occ_codes: ["151252"], scope: "national", area_code: "47900"});
+  assert.equal(cmpNat.area_code, null);
+  assert.match(cmpNat._note, /area_code='47900' was ignored/);
+  // S5
+  const badMetro = await data("compare_metros", {occ_code: "151252", metro_codes: ["99999"]});
+  assert.equal(badMetro.no_data, true);
+  assert.equal(badMetro.data_year, null);
+  assert.equal(badMetro.metros["99999"].suppressed, false);
+  assert.match(badMetro.no_data_reason, /99999/);
+  assert.doesNotMatch(badMetro.no_data_reason, /SOC code does not exist/);
+  // S7
+  assert.match(await errorText("get_wage_data", {occ_code: "-151252"}), /SOC code/);
+  assert.match(await errorText("get_wage_data", {occ_code: "15-12-52"}), /SOC code/);
 });

@@ -95,10 +95,9 @@ def test_errors_null_bodies_and_refusals_are_not_cached(hosted):
         httpx.Response(429, headers={"Retry-After": "1"}, text="slow down"),
         httpx.Response(200, text="null"),
     ]
-    for _ in range(2):
+    for _ in range(3):
         with pytest.raises(ToolError):
             asyncio.run(server._get("dockets/FAR-2023-0008"))
-    assert asyncio.run(server._get("dockets/FAR-2023-0008")) == {}
     asyncio.run(server._get("dockets/FAR-2023-0008"))
     asyncio.run(server._get("dockets/FAR-2023-0008"))
     assert len(calls) == 4

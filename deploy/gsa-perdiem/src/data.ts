@@ -117,26 +117,51 @@ export class Year {
     return (this.data.excluded[String(dest)] ?? []).includes(key);
   }
 
+  private static isCounty(hits: Hits | undefined): boolean {
+    return Boolean(hits?.some(([, kind]) => kind === "county"));
+  }
+
   /** Area for a county (plus optional place for carve-outs). null if not a county. */
   async areaForCounty(state: string, county: string, place?: string | null): Promise<Area | null> {
     let ck = countyKey(state, county);
     const alt = countyKey(state, county + " city");
-    const known = await this.places.get([ck, alt]);
-    if (!known.has(ck)) {
-      if (!known.has(alt)) return null;
+    const pk = place ? placeKey(state, place) : null;
+    const keys = pk ? [ck, alt, pk] : [ck, alt];
+    const known = await this.places.get(keys);
+    if (!Year.isCounty(known.get(ck))) {
+      if (!Year.isCounty(known.get(alt))) return null;
       ck = alt;
     }
-    if (place) {
-      const pk = placeKey(state, place);
-      if (pk in this.data.place_map) {
-        const hits = ((await this.places.get([pk])).get(pk) ?? []).filter(([, kind]) => kind !== "county");
-        if (hits.length && !hits.some(([county]) => county === ck)) return null;
-        return this.data.place_map[pk];
-      }
+    if (pk) {
+      // A supplied city with Census place/town records must lie in the supplied county.
+      // Keep unlisted installations without Census records working by county alone.
+      const hits = (known.get(pk) ?? []).filter(([, kind]) => kind !== "county");
+      if (hits.length && !hits.some(([c]) => c === ck)) return null;
+      if (pk in this.data.place_map) return this.data.place_map[pk];
     }
     const dest = this.data.county_map[ck];
-    if (dest !== undefined && place && this.excludes(dest, placeKey(state, place))) return null;
+    if (dest !== undefined && pk && this.excludes(dest, pk)) return null;
     return dest !== undefined ? dest : STANDARD;
+  }
+
+  /** All rate areas in (state, county), including sub-county carve-outs. */
+  async areasForCounty(state: string, county: string): Promise<Set<Area>> {
+    let ck = countyKey(state, county);
+    const alt = countyKey(state, county + " city");
+    const prefix = `${strip(state).toUpperCase()}|`;
+    const statePlaceKeys = Object.keys(this.data.place_map).filter(k => k.startsWith(prefix));
+    const known = await this.places.get([ck, alt, ...statePlaceKeys]);
+    if (!Year.isCounty(known.get(ck))) {
+      if (!Year.isCounty(known.get(alt))) return new Set();
+      ck = alt;
+    }
+    const dest = this.data.county_map[ck];
+    const out = new Set<Area>([dest !== undefined ? dest : STANDARD]);
+    for (const pk of statePlaceKeys) {
+      const hits = (known.get(pk) ?? []).filter(([, kind]) => kind !== "county");
+      if (hits.some(([c]) => c === ck)) out.add(this.data.place_map[pk]);
+    }
+    return out;
   }
 
   /** Areas a Census place/town/county of this name falls in, and its counties. */
@@ -185,7 +210,12 @@ export class Places {
 
 // Parsed year files by part id. Parts are immutable, so entries never go stale.
 const YEAR_CACHE = new Map<string, YearData>();
-const YEAR_CACHE_MAX = 8;
+const YEAR_CACHE_MAX = 16;
+
+/** Test helper to clear the isolate year cache. */
+export function clearYearCache(): void {
+  YEAR_CACHE.clear();
+}
 
 const PART = "(SELECT json_extract(parts, '$.' || ?1) FROM release WHERE id = 1)";
 
@@ -202,7 +232,15 @@ export class Snapshot {
 
   private async fetchYear(fy: number, zip?: string): Promise<[Year | null, (number | string)[]]> {
     const name = `fy${fy}`;
-    const cachedPart = [...YEAR_CACHE.keys()].find(k => YEAR_CACHE.get(k)!.fiscal_year === fy) ?? "";
+    let cachedPart = "";
+    let cachedData: YearData | undefined;
+    for (const [k, v] of YEAR_CACHE) {
+      if (v && v.fiscal_year === fy) {
+        cachedPart = k;
+        cachedData = v;
+        break;
+      }
+    }
     const yearSql = `SELECT r.release, y.part, CASE WHEN y.part = ?2 THEN NULL ELSE y.data END AS data
       FROM release r LEFT JOIN years y ON y.part = json_extract(r.parts, '$.' || ?1) WHERE r.id = 1`;
     const statements = [this.db.prepare(yearSql).bind(name, cachedPart)];
@@ -212,10 +250,19 @@ export class Snapshot {
     if (!row) throw new DataUnavailable("GSA per diem data has not been loaded.");
     let year: Year | null = null;
     if (row.part) {
-      let data = YEAR_CACHE.get(row.part);
+      let data: YearData | undefined = YEAR_CACHE.get(row.part) ?? (row.part === cachedPart ? cachedData : undefined);
       if (!data) {
-        data = loads(row.data) as YearData;
-        for (const [k, v] of YEAR_CACHE) if (v.fiscal_year === fy) YEAR_CACHE.delete(k);
+        if (typeof row.data !== "string") {
+          throw new DataUnavailable(`GSA per diem data for FY${fy} could not be loaded.`);
+        }
+        const parsed = loads(row.data);
+        if (!parsed || typeof parsed !== "object") {
+          throw new DataUnavailable(`GSA per diem data for FY${fy} is invalid.`);
+        }
+        data = parsed as YearData;
+      }
+      if (!YEAR_CACHE.has(row.part)) {
+        for (const [k, v] of YEAR_CACHE) if (!v || v.fiscal_year === fy) YEAR_CACHE.delete(k);
         YEAR_CACHE.set(row.part, data);
         while (YEAR_CACHE.size > YEAR_CACHE_MAX) YEAR_CACHE.delete(YEAR_CACHE.keys().next().value!);
       }
@@ -227,7 +274,16 @@ export class Snapshot {
 
   /** snapshot.load_year(): null when the fiscal year is not bundled. */
   year(fy: number): Promise<Year | null> {
-    if (!this.years.has(fy)) this.years.set(fy, this.fetchYear(fy).then(([y]) => y));
+    if (!this.years.has(fy)) {
+      const pending = this.fetchYear(fy).then(
+        ([y]) => y,
+        error => {
+          this.years.delete(fy);
+          throw error;
+        },
+      );
+      this.years.set(fy, pending);
+    }
     return this.years.get(fy)!;
   }
 

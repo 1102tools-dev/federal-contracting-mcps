@@ -2,6 +2,7 @@
   "name": "1102tools-federal-register-remote",
   "private": true,
   "scripts": {
+    "test": "node --test test/*.test.ts",
     "check": "wrangler types && tsc --noEmit",
     "dry-run": "wrangler deploy --dry-run --env production",
     "deploy": "wrangler deploy --env production"

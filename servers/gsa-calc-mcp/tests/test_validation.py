@@ -618,7 +618,7 @@ def test_vendor_rate_card_hits_null():
 
     async def fake(qs):
         if "suggest-contains" in qs:
-            return {"aggregations": {"vendor_name": {"buckets": [{"key": "X", "doc_count": 1}]}}, "hits": {"total": {"value": 1}}}
+            return {"aggregations": {"vendor_name": {"buckets": [{"key": "XX CORP", "doc_count": 1}]}}, "hits": {"total": {"value": 1}}}
         return {"hits": {"hits": None, "total": {"value": 0}}}
 
     orig = S._get
@@ -635,7 +635,7 @@ def test_vendor_rate_card_source_null():
 
     async def fake(qs):
         if "suggest-contains" in qs:
-            return {"aggregations": {"vendor_name": {"buckets": [{"key": "X", "doc_count": 1}]}}, "hits": {"total": {"value": 1}}}
+            return {"aggregations": {"vendor_name": {"buckets": [{"key": "XX CORP", "doc_count": 1}]}}, "hits": {"total": {"value": 1}}}
         return {"hits": {"hits": [{"_source": None}], "total": {"value": 1}}}
 
     orig = S._get
@@ -652,7 +652,7 @@ def test_vendor_rate_card_hits_nondict_items():
 
     async def fake(qs):
         if "suggest-contains" in qs:
-            return {"aggregations": {"vendor_name": {"buckets": [{"key": "X", "doc_count": 1}]}}, "hits": {"total": {"value": 1}}}
+            return {"aggregations": {"vendor_name": {"buckets": [{"key": "XX CORP", "doc_count": 1}]}}, "hits": {"total": {"value": 1}}}
         return {"hits": {"hits": [None, "str_item", 42, {"_source": {"labor_category": "Dev"}}], "total": {"value": 4}}}
 
     orig = S._get
@@ -710,7 +710,7 @@ def test_price_reasonableness_vs_median_unknown_when_missing():
     import gsa_calc_mcp.server as S
 
     async def fake(qs):
-        return {"hits": {"total": {"value": 50}}, "aggregations": {"wage_stats": {"count": 50, "avg": 100, "std_deviation": 20}, "histogram_percentiles": {"values": {"10.0": 50}}, "labor_category": {"buckets": [{"key": "test", "doc_count": 50}], "sum_other_doc_count": 0}}}
+        return {"hits": {"total": {"value": 50}}, "aggregations": {"wage_stats": {"count": 50, "avg": 100, "std_deviation": 20}, "histogram_percentiles": {"values": {"10.0": 50}}, "labor_category": {"buckets": [{"key": "test", "doc_count": 50}], "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0}}}
 
     orig = S._get
     S._get = fake

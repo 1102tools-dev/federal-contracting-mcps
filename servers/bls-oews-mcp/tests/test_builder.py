@@ -58,7 +58,13 @@ def source_dir(tmp_path, monkeypatch):
 
     def write(files):
         for name, text in files.items():
-            (src / name).write_bytes(text.encode("utf-8"))
+            raw = text.encode("utf-8")
+            (src / name).write_bytes(raw)
+            (src / f".{name}.meta.json").write_text(json.dumps({
+                "bytes": len(raw),
+                "etag": '"x"',
+                "last_modified_raw": "2026-05-15",
+            }) + "\n")
 
     def fake_head(url):
         return {"last_modified": "2026-05-15", "etag": '"x"', "bytes": (src / url.rsplit("/", 1)[1]).stat().st_size}

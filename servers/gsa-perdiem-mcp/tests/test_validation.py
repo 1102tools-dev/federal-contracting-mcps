@@ -602,8 +602,8 @@ def test_mie_breakdown_handles_none_tier():
     orig = _mock_get([{"total": 68}, None, {"total": 80}])
     try:
         r = asyncio.run(srv.get_mie_breakdown(fiscal_year=2020))
-        assert len(r["tiers"]) == 3
-        assert r["tiers"][1]["total"] == 0  # None tier coerced to zeros
+        assert len(r["tiers"]) == 2
+        assert [t["total"] for t in r["tiers"]] == [68.0, 80.0]
     finally:
         _restore_get(orig)
 

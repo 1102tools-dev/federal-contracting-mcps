@@ -6,7 +6,9 @@ import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
 import {TURNED_AWAY_HEADER} from "../../shared/edge.ts";
+import {clearYearCache} from "../src/data.ts";
 import {REQUEST_DEADLINE_MS, SERVER_VERSION, handleMessage, serve, type Runtime} from "../src/mcp.ts";
+import {MODERN_VERSION} from "../src/modern.ts";
 import {loads, dumps, repr, round2, float} from "../src/py.ts";
 import {DataUnavailable, TOOLS} from "../src/tools.ts";
 import {BASE_URL, MAX_SLOT_WAIT, USER_AGENT, Upstream, createPacer, type CacheLike} from "../src/upstream.ts";
@@ -304,12 +306,28 @@ test("a wait beyond the deadline gets the readable busy answer", async () => {
   const path = CITY("Boise", []).path;
   const {env} = setup({db});
   const pacer = createPacer();
-  pacer.cooldownUntil = now / 1000 + MAX_SLOT_WAIT + 5;
+  pacer.nextStart = now / 1000 + MAX_SLOT_WAIT + 5;
   const response = await serve(post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "lookup_city_perdiem", arguments: {city: "Boise", state: "VA"}}}), env,
     {now: () => TODAY, cache: null, fetch: gsa({[path]: {body: {}}}), upstream: {pacer}});
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Retry-After"), "60");
   assert.deepEqual(await response.json(), {jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: BUSY}], isError: true}});
+});
+
+test("provider cooldown beyond maxWait surfaces limitedMessage and does not burn hourly quota", async () => {
+  const db = d1(new DatabaseSync(DB_FILE));
+  let now = 1_000_000_000_000;
+  const pacer = createPacer();
+  pacer.cooldownUntil = now / 1000 + MAX_SLOT_WAIT + 30;
+  const up = new Upstream({db, key: KEY, pacer, fetch: gsa({a: {body: {}}}), clock: () => now, hourlyCap: 1});
+  await assert.rejects(
+    up.get("a"),
+    {message: "The government's GSA Per Diem API is limiting requests right now. This is on the government's side. Try again in about 2 minutes."},
+  );
+  assert.equal(pacer.calls.size, 0, "cooldown rejection must not burn an hourly slot");
+  // Advance past cooldown; the single hourly slot is still intact.
+  now += (MAX_SLOT_WAIT + 35) * 1000;
+  assert.deepEqual(await up.get("a"), {});
 });
 
 test("a request still running at the deadline gets the busy answer", async () => {
@@ -533,4 +551,259 @@ test("White Sands valid accented/plain county completes lookup, ZIP, estimate an
     assert.equal(comparison.locations[0].status, "resolved");
     assert.equal(comparison.locations[0].max_daily_total, 181);
   }
+});
+
+// ---------- Silent-Error Audit Regression Tests (2026-12-14) ----------
+
+test("Snapshot.year(fy) evicts rejected Promise so D1 retry succeeds on non-ZIP tools", async () => {
+  const real = d1(new DatabaseSync(DB_FILE));
+  for (const [tool, args] of [
+    ["lookup_state_rates", {state: "VA", fiscal_year: 2027}],
+    ["lookup_city_perdiem", {city: "Arlington", state: "VA", fiscal_year: 2027}],
+  ] as const) {
+    let failures = 1;
+    const flaky = {
+      ...real,
+      batch: async (stmts: any[]) => {
+        if (failures-- > 0) throw new Error("D1_ERROR: transient hiccup");
+        return real.batch(stmts);
+      },
+    };
+    const {call} = setup({db: flaky as any});
+    const result = await call(tool, args);
+    assert.equal(result.isError, false, `${tool} should recover on D1 retry: ${result.content[0].text}`);
+  }
+});
+
+test("YEAR_CACHE async eviction race holds YearData locally and never caches null", async () => {
+  clearYearCache();
+  const real = d1(new DatabaseSync(DB_FILE));
+  // Prime YEAR_CACHE with FY2027.
+  const primed = setup({db: real});
+  assert.equal((await primed.call("lookup_state_rates", {state: "VA", fiscal_year: 2027})).isError, false);
+  // Evict YEAR_CACHE while db.batch is in flight (D1 returns data=NULL for cachedPart).
+  let evicted = false;
+  const racing = {
+    ...real,
+    batch: async (stmts: any[]) => {
+      if (!evicted) {
+        evicted = true;
+        clearYearCache();
+      }
+      return real.batch(stmts);
+    },
+  };
+  const {call} = setup({db: racing as any});
+  const first = await call("lookup_state_rates", {state: "VA", fiscal_year: 2027});
+  assert.equal(first.isError, false, first.content[0].text);
+  // Isolate cache must remain healthy for subsequent requests.
+  const second = await primed.call("lookup_state_rates", {state: "VA", fiscal_year: 2027});
+  assert.equal(second.isError, false, second.content[0].text);
+});
+
+test("withEdgeCache isolates modern vs legacy variants, enforces modern validation, and skips compare_locations errors", async () => {
+  const edgeCache = new MemoryCache();
+  const {env} = setup();
+  const modernHeaders = (method: string, name?: string) => ({
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "MCP-Protocol-Version": MODERN_VERSION,
+    "MCP-Method": method,
+    ...(name ? {"MCP-Name": name} : {}),
+  });
+  const modernBody = (name: string, args: Record<string, unknown>) => JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: {
+      name,
+      arguments: args,
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {},
+      },
+    },
+  });
+  const legacyReq = post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "lookup_zip_perdiem", arguments: {zip_code: "22201", fiscal_year: 2027}}});
+  const modernReq = () => new Request("https://gsa-perdiem.1102tools.com/mcp", {
+    method: "POST",
+    headers: modernHeaders("tools/call", "lookup_zip_perdiem"),
+    body: modernBody("lookup_zip_perdiem", {zip_code: "22201", fiscal_year: 2027}),
+  });
+
+  // Prime legacy cache, then verify modern request misses legacy entry and returns modern shape.
+  const r1 = await serve(legacyReq, env, {now: () => TODAY, edgeCache});
+  assert.equal(r1.headers.get("X-1102tools-Cache"), "miss");
+  const r2 = await serve(modernReq(), env, {now: () => TODAY, edgeCache});
+  assert.equal(r2.headers.get("X-1102tools-Cache"), "miss");
+  const r2Json: any = await r2.json();
+  assert.equal(r2Json.result.resultType, "complete");
+  assert.ok(r2Json.result._meta?.["io.modelcontextprotocol/serverInfo"]);
+
+  // Second modern request hits modern edge cache.
+  const r3 = await serve(modernReq(), env, {now: () => TODAY, edgeCache});
+  assert.equal(r3.headers.get("X-1102tools-Cache"), "hit");
+
+  // Invalid modern request (missing Accept: application/json) must NOT hit edge cache.
+  const badAccept = new Request("https://gsa-perdiem.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "MCP-Protocol-Version": MODERN_VERSION, "MCP-Method": "tools/call", "MCP-Name": "lookup_zip_perdiem"},
+    body: modernBody("lookup_zip_perdiem", {zip_code: "22201", fiscal_year: 2027}),
+  });
+  assert.equal((await serve(badAccept, env, {now: () => TODAY, edgeCache})).status, 406);
+
+  // compare_locations with per-row error sets X-1102tools-No-Edge-Cache: 1 and is not cached.
+  const cmpBody = {jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "compare_locations", arguments: {locations: [{city: "Boise", state: "VA"}], fiscal_year: 2027}}};
+  const failFetch = gsa({[CITY("Boise", []).path]: {status: 500, body: "boom"}});
+  const c1 = await serve(post(cmpBody), env, {now: () => TODAY, edgeCache, fetch: failFetch});
+  assert.equal(c1.headers.get("X-1102tools-No-Edge-Cache"), "1");
+  assert.equal(c1.headers.get("X-1102tools-Cache"), "miss");
+  const c2 = await serve(post(cmpBody), env, {now: () => TODAY, edgeCache, fetch: failFetch});
+  assert.equal(c2.headers.get("X-1102tools-Cache"), "miss", "per-row error must not be served from edge cache");
+});
+
+test("modern.ts (2026-07-28): rejects completion/complete, returns INVALID_PARAMS for prompts/get, and rejects lone surrogates", async () => {
+  const {env} = setup();
+  const modernPost = (method: string, params: Record<string, unknown>, name?: string) => new Request("https://gsa-perdiem.1102tools.com/mcp", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "MCP-Protocol-Version": MODERN_VERSION,
+      "MCP-Method": method,
+      ...(name ? {"MCP-Name": name} : {}),
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params: {
+        ...params,
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+      },
+    }),
+  });
+
+  const comp = await serve(modernPost("completion/complete", {ref: {}, argument: {}}), env, {now: () => TODAY, cache: null});
+  assert.equal(comp.status, 404);
+  assert.equal((await comp.json() as any).error.code, -32601);
+
+  const prompt = await serve(modernPost("prompts/get", {name: "nope"}, "nope"), env, {now: () => TODAY, cache: null});
+  assert.equal(prompt.status, 400);
+  const promptJson: any = await prompt.json();
+  assert.equal(promptJson.error.code, -32602);
+  assert.match(promptJson.error.message, /Unknown prompt: nope/);
+
+  const surrogate = new Request("https://gsa-perdiem.1102tools.com/mcp", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "MCP-Protocol-Version": MODERN_VERSION,
+      "MCP-Method": "tools/call",
+      "MCP-Name": "lookup_city_perdiem",
+    },
+    body: '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup_city_perdiem","arguments":{"city":"\\ud800","state":"VA"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}',
+  });
+  const surRes = await serve(surrogate, env, {now: () => TODAY, cache: null});
+  assert.equal(surRes.status, 400);
+  assert.equal((await surRes.json() as any).error.code, -32700);
+});
+
+test("county validation rejects towns/cities and contradictory city-county pairs, fixes multi-state ZIP S collision and carve-out ZIPs", async () => {
+  const {call} = setup();
+  // #6: Towns/cities are not counties.
+  assert.equal((await call("lookup_city_perdiem", {city: "Chester", state: "MA", fiscal_year: 2027, county: "Chester"})).structuredContent.status, "invalid_county");
+  assert.equal((await call("lookup_city_perdiem", {city: "McLean", state: "VA", fiscal_year: 2027, county: "McLean"})).structuredContent.status, "invalid_county");
+  assert.equal((await call("lookup_zip_perdiem", {zip_code: "01054", fiscal_year: 2027, county: "Boston"})).structuredContent.status, "invalid_county");
+
+  // #7: Contradictory city vs county rejected outside place_map carve-outs.
+  assert.equal((await call("lookup_city_perdiem", {city: "Dallas", state: "TX", fiscal_year: 2027, county: "Harris"})).structuredContent.status, "invalid_county");
+
+  // #8: Cross-state Standard Rate "S" collision in multi-state ZIPs.
+  const vestal = (await call("lookup_zip_perdiem", {zip_code: "13850", fiscal_year: 2027, county: "Allegany"})).structuredContent;
+  assert.match(vestal.error, /No rate area for this ZIP matches the supplied county/);
+
+  // #9: Sub-county carve-out ZIPs accept their true county.
+  const cambridge = (await call("lookup_zip_perdiem", {zip_code: "02138", fiscal_year: 2027, county: "Middlesex"})).structuredContent;
+  assert.equal(cambridge.status, "resolved");
+  assert.equal(cambridge.matched_city, "Boston / Cambridge");
+  const santaMonica = (await call("lookup_zip_perdiem", {zip_code: "90401", fiscal_year: 2027, county: "Los Angeles"})).structuredContent;
+  assert.equal(santaMonica.status, "resolved");
+  assert.equal(santaMonica.matched_city, "Santa Monica");
+  const hershey = (await call("lookup_zip_perdiem", {zip_code: "17033", fiscal_year: 2027, county: "Dauphin"})).structuredContent;
+  assert.equal(hershey.status, "resolved");
+  assert.equal(hershey.matched_city, "Hershey");
+});
+
+test("unbundled county normalization, compare_locations unknown keys / full error / inf safeInt, and M&IE fallback", async () => {
+  // #10: Unbundled county normalization & non-empty cq guard.
+  const zip2020 = "zip/22030/year/2020";
+  const mie2020 = "conus/mie/2020";
+  const city2020 = "city/Las%20Cruces/state/NM/year/2020";
+  const {call} = setup({
+    runtime: {
+      fetch: gsa({
+        [zip2020]: {
+          body: {
+            rates: [{
+              rate: [{
+                city: "District of Columbia",
+                county: "Fairfax County",
+                meals: 76,
+                months: {month: [{short: "Jan", value: 250}]},
+              }],
+            }],
+          },
+        },
+        [city2020]: {
+          body: {
+            rates: [{
+              rate: [{
+                city: "Las Cruces",
+                county: "Doña Ana",
+                meals: 60,
+                months: {month: [{short: "Jan", value: "inf"}]},
+              }],
+            }],
+          },
+        },
+        [mie2020]: {
+          body: [{total: 0}, {total: 68, FirstLastDay: ""}, {total: 80, FirstLastDay: "null"}],
+        },
+      }),
+    },
+  });
+
+  // Punctuation-only county must not match all candidates on unbundled years.
+  const dotZip = (await call("lookup_zip_perdiem", {zip_code: "22030", fiscal_year: 2020, county: "."})).structuredContent;
+  assert.match(dotZip.error, /No rate area for this ZIP matches/);
+  const fairfaxZip = (await call("lookup_zip_perdiem", {zip_code: "22030", fiscal_year: 2020, county: "Fairfax County"})).structuredContent;
+  assert.equal(fairfaxZip.status, "resolved");
+  assert.equal(fairfaxZip.matched_city, "District of Columbia");
+
+  // Accent-folded county + "inf" in lodging value handled without OverflowError crash.
+  const lasCruces = (await call("lookup_city_perdiem", {city: "Las Cruces", state: "NM", fiscal_year: 2020, county: "Dona Ana County"})).structuredContent;
+  assert.equal(lasCruces.status, "resolved");
+  assert.equal(lasCruces.matched_city, "Las Cruces");
+
+  // #12: compare_locations rejects unknown keys.
+  const badKey = await call("compare_locations", {locations: [{city: "Austin", state: "TX", conty: "Travis"}], fiscal_year: 2027});
+  assert.equal(badKey.isError, true);
+  assert.match(badKey.content[0].text, /unknown key\(s\): conty/);
+
+  // #13: get_mie_breakdown unbundled skips total <= 0 and computes 0.75 * total for blank/null FirstLastDay.
+  const mie = (await call("get_mie_breakdown", {fiscal_year: 2020})).structuredContent;
+  assert.equal(mie.tiers.length, 2);
+  assert.equal(mie.tiers[0].first_last_day_75pct.value, 51);
+  assert.equal(mie.tiers[1].first_last_day_75pct.value, 60);
+
+  // Empty unbundled M&IE includes a note.
+  const {call: callEmpty} = setup({runtime: {fetch: gsa({[mie2020]: {body: []}})}});
+  const emptyMie = (await callEmpty("get_mie_breakdown", {fiscal_year: 2020})).structuredContent;
+  assert.deepEqual(emptyMie.tiers, []);
+  assert.match(emptyMie.note, /no M&IE breakdown data/);
 });

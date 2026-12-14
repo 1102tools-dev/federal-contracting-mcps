@@ -15,19 +15,28 @@ const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
-const INTERNAL_ERROR = -32603;
 const HEADER_MISMATCH = -32020;
 const UNSUPPORTED_PROTOCOL_VERSION = -32022;
 const HTTP_STATUS: Record<number, number> = {
   [PARSE_ERROR]: 400, [INVALID_REQUEST]: 400, [INVALID_PARAMS]: 400, [HEADER_MISMATCH]: 400,
   [UNSUPPORTED_PROTOCOL_VERSION]: 400, [METHOD_NOT_FOUND]: 404,
 };
-const SURFACE = new Set(["completion/complete", "prompts/get", "prompts/list", "resources/list", "resources/read",
+const SURFACE = new Set(["prompts/get", "prompts/list", "resources/list", "resources/read",
   "resources/templates/list", "server/discover", "subscriptions/listen", "tools/call", "tools/list"]);
 const NAME_PARAM: Record<string, string> = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"};
 const DISCOVER_CAPABILITIES = {
   prompts: {listChanged: true}, resources: {listChanged: true, subscribe: true}, tools: {listChanged: true},
 };
+
+// With the u flag a surrogate pair is one code point; only a lone half matches.
+const LONE_SURROGATE = /\p{Cs}/u;
+
+export function wellFormed(value: unknown): boolean {
+  if (typeof value === "string") return !LONE_SURROGATE.test(value);
+  if (Array.isArray(value)) return value.every(wellFormed);
+  if (value && typeof value === "object") return Object.entries(value).every(([k, v]) => !LONE_SURROGATE.test(k) && wellFormed(v));
+  return true;
+}
 
 const isObject = (value: unknown): value is Record<string, any> =>
   typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
@@ -136,13 +145,34 @@ function checkParams(method: string, params: Record<string, any>) {
         return typeof params.name === "string" && optionalObject(params.arguments);
       case "subscriptions/listen":
         return isObject(params.notifications);
-      case "completion/complete":
-        return isObject(params.ref) && isObject(params.argument);
       default:
         return true;
     }
   })();
   if (!ok) throw invalidParams();
+}
+
+/** True only when a 2026-07-28 request passes Accept, JSON, envelope, and tools/call checks. */
+export function isCacheableModernToolCall(request: Request, body: ArrayBuffer): boolean {
+  if (!accepts(request.headers.get("Accept")).json) return false;
+  let message: unknown;
+  try {
+    message = loads(new TextDecoder("utf-8", {fatal: true}).decode(body), {bigints: true});
+    if (!wellFormed(message)) return false;
+  } catch {
+    return false;
+  }
+  if (!isObject(message) || message.jsonrpc !== "2.0" || !validId(message.id) || message.method !== "tools/call"
+    || !isObject(message.params)) {
+    return false;
+  }
+  if (ladder(message, request.headers) !== null) return false;
+  try {
+    checkParams("tools/call", message.params);
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 export async function handleModern(
@@ -155,6 +185,7 @@ export async function handleModern(
   let message: unknown;
   try {
     message = loads(new TextDecoder("utf-8", {fatal: true}).decode(body), {bigints: true});
+    if (!wellFormed(message)) throw new SyntaxError("lone surrogate");
   } catch {
     return errorResponse(null, new RpcError(PARSE_ERROR, "Parse error"));
   }
@@ -194,7 +225,7 @@ export async function handleModern(
       case "resources/read":
         throw new RpcError(INVALID_PARAMS, `Unknown resource: ${params.uri}`, {uri: params.uri});
       case "prompts/get":
-        throw new RpcError(INTERNAL_ERROR, "Internal server error");
+        throw new RpcError(INVALID_PARAMS, `Unknown prompt: ${params.name}`, {name: params.name});
       case "subscriptions/listen":
         throw invalidParams();
       default:

@@ -1,6 +1,6 @@
 # Regulations.gov MCP: Testing
 
-298 regression tests: 179 run offline on every release, and 119 call the live Regulations.gov API when you turn them on with a key.
+336 regression tests: 217 run offline on every release, and 119 call the live Regulations.gov API when you turn them on with a key.
 
 ## What is tested
 
@@ -41,5 +41,7 @@ Live tests need a free [api.data.gov key](https://api.data.gov/signup/) and are 
 - **Read-only.** Posting comments and bulk downloads are out of scope.
 
 ## History
+
+- **2026-12-14 Silent-Error Audit & Fixes (`2.0.11`):** Hardened HTTP 200 `null`/empty detail responses, `_flag_no_data` pagination boundaries, `_add_organizations` null-attribute handling and systemic error short-circuiting, `_compact_listing` empty-`meta` cleanup and boolean facets, `401`/`403`/`3xx` error handling, consistent empty-string validation, `<li>` text spacing, hosted `X-1102tools-Release` header and scoped logger suppression, and Cloudflare Worker header hygiene, rate-limiter ordering, `withEdgeCache` request forwarding, and catch-block telemetry. Added 20 offline Python regression tests (`test_silent_error_audit.py`) and 5 Worker tests (`deploy/regulations-gov/test/index.test.ts`).
 
 Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md).

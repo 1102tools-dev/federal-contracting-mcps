@@ -106,7 +106,7 @@ def database_path() -> Path:
 @lru_cache(maxsize=1)
 def _connection() -> sqlite3.Connection:
     path = database_path()
-    return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, check_same_thread=False)
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True, check_same_thread=False)
 
 
 def verify() -> None:

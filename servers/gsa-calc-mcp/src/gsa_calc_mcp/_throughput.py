@@ -156,6 +156,20 @@ class GsaCalcPacer(FederalApiPacer):
             state = self._budget_state(path)
             return max(0, math.ceil(state.get("cooldown_until", 0) - self.clock()))
 
+    async def _wait_cooldown(self):
+        while True:
+            async with self._state_lock() as path:
+                state = self._budget_state(path)
+                now = self.clock()
+                remaining = state.get("cooldown_until", 0) - now
+                if remaining > 30:
+                    raise CalcBudgetUnavailable(
+                        government_limited_message("GSA CALC+", remaining)
+                    )
+                if remaining <= 0:
+                    return
+            await self.sleep(remaining)
+
     @asynccontextmanager
     async def request_slot(self):
         interval = self.configured_interval()
@@ -166,6 +180,8 @@ class GsaCalcPacer(FederalApiPacer):
             return
         # A positive override may slow this provider, never exceed our policy.
         interval = max(0.6, interval)
+        # Sleep through any active provider cooldown before taking a concurrency slot.
+        await self._wait_cooldown()
         async with self._concurrency_slot():
             await self._reserve(interval)
             slot = RequestSlot(now=self.clock)

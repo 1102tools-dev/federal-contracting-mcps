@@ -1,7 +1,7 @@
 import {MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
 import {handleModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
-import {dumps, parseJson, type Py} from "./pyjson.ts";
+import {dumps, dumpsPython, parseJson, type Py} from "./pyjson.ts";
 import {SERVER_INFO, accepts, callTool, isObject, validId, type Env} from "./rpc.ts";
 import {TOOLS} from "./tools.ts";
 
@@ -112,41 +112,90 @@ export default {
     if (!(request.headers.get("Content-Type") ?? "").toLowerCase().startsWith("application/json")) {
       return new Response("Invalid Content-Type header", {status: 400});
     }
-    const answerD1 = async (): Promise<Response> => {
-      if (!await withinExactLimit(request, body, env, 120, waitUntil)) return rateLimited(request, "BLS OEWS", 120, waitUntil, body);
-      // Like the SDK: any protocol-version header that is not a handshake version is the 2026-07-28 path.
-      const version = request.headers.get("MCP-Protocol-Version");
-      let response: Response;
-      if (version !== null && !HANDSHAKE_VERSIONS.includes(version)) {
-        response = await handleModern(request, body, env);
-      } else {
-        if (!accepts(request.headers.get("Accept")).json) {
-          return json(rpcError(null, -32600, "Not Acceptable: Client must accept application/json"), 406);
-        }
-        if (!(request.headers.get("Content-Type") ?? "").split(";")[0].split(",").some(part => part.trim() === "application/json")) {
-          return json(rpcError(null, -32600, "Unsupported Media Type: Content-Type must be application/json"), 415);
-        }
-        let message: unknown;
-        try {
-          message = parseJson(new TextDecoder("utf-8", {fatal: true}).decode(body));
-        } catch {
-          return json(rpcError(null, -32700, "Parse error: the body is not valid JSON."), 400);
-        }
-        // Invalid messages get the SDK's status and code, without its pydantic dump.
-        if (!isObject(message)) return json(rpcError(null, -32602, "Validation error: send one JSON-RPC message (an object) per request."), 400);
-        const kind = classify(message);
-        if (kind === "invalid") return json(rpcError(null, -32602, "Validation error: not a valid JSON-RPC request, notification, or response."), 400);
-        if (kind === "accepted") return new Response(null, {status: 202});
-        response = json(await handleMessage(message, env));
-      }
+    const tagD1 = (response: Response): Response => {
       const tagged = new Response(response.body, response);
       tagged.headers.set("X-1102tools-Backend", "d1");
       return tagged;
     };
-    return withEdgeCache(
-      body,
-      {service: "bls-oews", ttl: 3600, release: env.RELEASE_SHA || SERVER_INFO.version, waitUntil},
-      answerD1,
-    );
+    const cacheToolsCall = async (
+      id: Py,
+      variant: "handshake" | "2026-07-28",
+      serialize: (payload: Py) => string,
+      run: () => Promise<Response>,
+    ): Promise<Response> => {
+      const cached = await withEdgeCache(
+        body,
+        {service: "bls-oews", ttl: 3600, release: env.RELEASE_SHA || SERVER_INFO.version, variant, request, waitUntil},
+        async () => tagD1(await run()),
+      );
+      if (cached.headers.get("X-1102tools-Cache") !== "hit") return cached;
+      const text = await cached.text();
+      let parsed: unknown;
+      try {
+        parsed = parseJson(text);
+      } catch {
+        return new Response(text, cached);
+      }
+      if (!isObject(parsed) || !isObject(parsed.result)) return new Response(text, cached);
+      const result = parsed.result as Record<string, Py>;
+      const firstContent: unknown = Array.isArray(result.content) ? result.content[0] : undefined;
+      if (
+        isObject(firstContent)
+        && typeof firstContent.text === "string"
+        && result.structuredContent !== undefined
+      ) {
+        try {
+          result.structuredContent = parseJson(firstContent.text) as Py;
+        } catch {
+          // Keep cached structuredContent if text is not JSON.
+        }
+      }
+      const headers = new Headers(cached.headers);
+      headers.delete("Content-Length");
+      return new Response(serialize({jsonrpc: "2.0", id, result}), {
+        status: cached.status,
+        statusText: cached.statusText,
+        headers,
+      });
+    };
+
+    if (!await withinExactLimit(request, body, env, 120, waitUntil)) return rateLimited(request, "BLS OEWS", 120, waitUntil, body);
+    // Like the SDK: any protocol-version header that is not a handshake version is the 2026-07-28 path.
+    const version = request.headers.get("MCP-Protocol-Version");
+    if (version !== null && !HANDSHAKE_VERSIONS.includes(version)) {
+      const response = await handleModern(
+        request,
+        body,
+        env,
+        (id, run) => cacheToolsCall(id, "2026-07-28", dumpsPython, run),
+      );
+      return response.headers.has("X-1102tools-Backend") ? response : tagD1(response);
+    }
+    if (!accepts(request.headers.get("Accept")).json) {
+      return json(rpcError(null, -32600, "Not Acceptable: Client must accept application/json"), 406);
+    }
+    if (!(request.headers.get("Content-Type") ?? "").split(";")[0].split(",").some(part => part.trim() === "application/json")) {
+      return json(rpcError(null, -32600, "Unsupported Media Type: Content-Type must be application/json"), 415);
+    }
+    let message: unknown;
+    try {
+      message = parseJson(new TextDecoder("utf-8", {fatal: true}).decode(body));
+    } catch {
+      return json(rpcError(null, -32700, "Parse error: the body is not valid JSON."), 400);
+    }
+    // Invalid messages get the SDK's status and code, without its pydantic dump.
+    if (!isObject(message)) return json(rpcError(null, -32602, "Validation error: send one JSON-RPC message (an object) per request."), 400);
+    const kind = classify(message);
+    if (kind === "invalid") return json(rpcError(null, -32602, "Validation error: not a valid JSON-RPC request, notification, or response."), 400);
+    if (kind === "accepted") return new Response(null, {status: 202});
+    if (
+      message.method === "tools/call"
+      && isObject(message.params)
+      && typeof message.params.name === "string"
+      && isObject(message.params.arguments ?? {})
+    ) {
+      return cacheToolsCall(message.id as Py, "handshake", dumps, async () => json(await handleMessage(message, env)));
+    }
+    return tagD1(json(await handleMessage(message, env)));
   },
 } satisfies ExportedHandler<Env>;

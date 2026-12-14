@@ -143,12 +143,11 @@ def test_live_get_wage_data_state_fips_padded():
 
 def test_live_get_wage_data_state_no_area_raises():
     """State scope requires area_code."""
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call("get_wage_data", occ_code="151252", scope="state")
         )
-    except Exception as e:
-        assert "area_code" in str(e).lower() or "required" in str(e).lower()
+    assert "area_code" in str(exc_info.value).lower() or "required" in str(exc_info.value).lower()
 
 
 # ===========================================================================
@@ -216,12 +215,11 @@ def test_live_get_wage_data_metro_padded():
 
 
 def test_live_get_wage_data_metro_no_area_raises():
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call("get_wage_data", occ_code="151252", scope="metro")
         )
-    except Exception as e:
-        assert "area_code" in str(e).lower() or "required" in str(e).lower()
+    assert "area_code" in str(exc_info.value).lower() or "required" in str(exc_info.value).lower()
 
 
 # ===========================================================================
@@ -342,21 +340,19 @@ def test_live_get_wage_data_prior_year_rejected():
 
 def test_live_get_wage_data_year_2023_rejected():
     """Historical years are rejected: BLS public API only serves latest."""
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call("get_wage_data", occ_code="151252", scope="national", year=2023)
         )
-    except Exception as e:
-        assert "before the current" in str(e) or "latest year" in str(e).lower()
+    assert "before the current" in str(exc_info.value) or "latest year" in str(exc_info.value).lower()
 
 
 def test_live_get_wage_data_year_2022_rejected():
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call("get_wage_data", occ_code="151252", scope="national", year=2022)
         )
-    except Exception as e:
-        assert "before the current" in str(e) or "latest year" in str(e).lower()
+    assert "before the current" in str(exc_info.value) or "latest year" in str(exc_info.value).lower()
 
 
 def test_live_get_wage_data_year_str_or_int():
@@ -509,16 +505,15 @@ def test_live_compare_metros_hourly_mean():
 
 def test_live_compare_metros_state_fips_rejected():
     """compare_metros should reject state FIPS codes."""
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call("compare_metros", occ_code="151252", metro_codes=["51"])
         )
-    except Exception as e:
-        assert "metro" in str(e).lower() or "state" in str(e).lower()
+    assert "metro" in str(exc_info.value).lower() or "state" in str(exc_info.value).lower()
 
 
 def test_live_compare_metros_with_year_2023_rejected():
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call(
                 "compare_metros",
@@ -527,8 +522,7 @@ def test_live_compare_metros_with_year_2023_rejected():
                 year=2023,
             )
         )
-    except Exception as e:
-        assert "before the current" in str(e) or "latest year" in str(e).lower()
+    assert "before the current" in str(exc_info.value) or "latest year" in str(exc_info.value).lower()
 
 
 # ===========================================================================
@@ -599,7 +593,7 @@ def test_live_compare_occupations_dedup():
 
 
 def test_live_compare_occupations_state_no_area_raises():
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call(
                 "compare_occupations",
@@ -607,12 +601,11 @@ def test_live_compare_occupations_state_no_area_raises():
                 scope="state",
             )
         )
-    except Exception as e:
-        assert "area_code" in str(e).lower() or "required" in str(e).lower()
+    assert "area_code" in str(exc_info.value).lower() or "required" in str(exc_info.value).lower()
 
 
 def test_live_compare_occupations_metro_no_area_raises():
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call(
                 "compare_occupations",
@@ -620,8 +613,7 @@ def test_live_compare_occupations_metro_no_area_raises():
                 scope="metro",
             )
         )
-    except Exception as e:
-        assert "area_code" in str(e).lower() or "required" in str(e).lower()
+    assert "area_code" in str(exc_info.value).lower() or "required" in str(exc_info.value).lower()
 
 
 def test_live_compare_occupations_with_median_datatype():
@@ -638,7 +630,7 @@ def test_live_compare_occupations_with_median_datatype():
 
 
 def test_live_compare_occupations_with_year_2023_rejected():
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call(
                 "compare_occupations",
@@ -647,8 +639,7 @@ def test_live_compare_occupations_with_year_2023_rejected():
                 year=2023,
             )
         )
-    except Exception as e:
-        assert "before the current" in str(e) or "latest year" in str(e).lower()
+    assert "before the current" in str(exc_info.value) or "latest year" in str(exc_info.value).lower()
 
 
 # ===========================================================================
@@ -727,7 +718,7 @@ def test_live_igce_benchmark_engineer_national():
 
 
 def test_live_igce_benchmark_with_year_2023_rejected():
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call(
                 "igce_wage_benchmark",
@@ -736,8 +727,7 @@ def test_live_igce_benchmark_with_year_2023_rejected():
                 year=2023,
             )
         )
-    except Exception as e:
-        assert "before the current" in str(e) or "latest year" in str(e).lower()
+    assert "before the current" in str(exc_info.value) or "latest year" in str(exc_info.value).lower()
 
 
 def test_live_igce_benchmark_int_inputs():
@@ -901,6 +891,8 @@ def test_live_wage_data_nonexistent_soc():
     r = asyncio.run(_call("get_wage_data", occ_code="999999", scope="national"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("no_data") is True
+    assert "999999" in data.get("no_data_reason", "")
 
 
 def test_live_wage_data_state_fips_dc():
@@ -945,7 +937,7 @@ def test_live_wage_data_state_fips_hawaii():
 
 def test_live_wage_data_state_with_industry_rejected():
     """Industry filter only works at national scope; rejection is correct."""
-    try:
+    with pytest.raises(Exception) as exc_info:
         asyncio.run(
             _call(
                 "get_wage_data",
@@ -955,12 +947,11 @@ def test_live_wage_data_state_with_industry_rejected():
                 industry="541000",
             )
         )
-    except Exception as e:
-        assert "national" in str(e).lower() or "industry" in str(e).lower()
+    assert "national" in str(exc_info.value).lower() or "industry" in str(exc_info.value).lower()
 
 
 def test_live_wage_data_area_at_national_warns():
-    """area_code is ignored at national scope; should not crash."""
+    """area_code is ignored at national scope; should emit _note warning."""
     r = asyncio.run(
         _call(
             "get_wage_data",
@@ -971,6 +962,8 @@ def test_live_wage_data_area_at_national_warns():
     )
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("area_code") is None
+    assert "ignored" in data.get("_note", "").lower()
 
 
 def test_live_wage_data_low_volume_occupation():

@@ -6,7 +6,7 @@
 // text of every message.
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {ArgumentError, validateArguments, type PyInt} from "./args.ts";
-import {DataUnavailable, STANDARD, Snapshot, type Area, type AreaRecord, type Database, type Year} from "./data.ts";
+import {DataUnavailable, STANDARD, Snapshot, norm, type Area, type AreaRecord, type Database, type Year} from "./data.ts";
 import {
   add, cmp, dumps, float, isDict, isFloat, mul, num, numStr, pyLen, pySlice, quote, repr, round2,
   squash, strip, title, PyFloat,
@@ -130,14 +130,14 @@ function intOfFloat(value: number): number {
 
 const isPyNull = (value: unknown) => value === null || value === undefined || value === "" || value === "null" || value === "None";
 
-/** _safe_int: None/''/'null'/unparseable -> default. OverflowError escapes, as in Python. */
+/** _safe_int: None/''/'null'/unparseable/infinite -> default. */
 function safeInt(value: unknown, fallback = 0): number {
   if (isPyNull(value)) return fallback;
   const attempt = (convert: () => number | null): number | null => {
     try {
       return convert();
     } catch (error) {
-      if (error instanceof ValueError) return null;
+      if (error instanceof ValueError || error instanceof PythonError) return null;
       throw error;
     }
   };
@@ -447,11 +447,17 @@ function areaIdFor(snap: Year, state: string, p: Rate): Area | undefined {
   return snap.destinationId(state, p.city!);
 }
 
+const COUNTY_WORD_RE = /\b(counties|county|parishes|parish)\b/gi;
+
+function normCounty(text: string): string {
+  return norm(text.replace(COUNTY_WORD_RE, ""));
+}
+
 function isFullStateList(snap: Year | null, state: string, nsa: Rate[]): boolean {
-  if (snap === null) return nsa.length >= 2;
+  if (snap === null) return false;
   const names = new Set(snap.stateDestinationIds(state).map(i => snap.destinations.get(i)!.name));
   const cities = new Set(nsa.map(p => p.city));
-  return names.size > 0 && [...names].every(n => cities.has(n));
+  return names.size >= 2 && [...names].every(n => cities.has(n));
 }
 
 async function censusSuggestion(snap: Year | null, state: string, city: string): Promise<Dict | null> {
@@ -484,16 +490,17 @@ async function resolveCity(ctx: Context, response: unknown, city: string, state:
   const exact = parsed.filter(p => normalizeForMatch(p.city!) === q);
   if (exact.length) return {status: "resolved", rate: exact[0], match_type: "exact"};
 
-  // A list of every rate area in the state means GSA did not recognize the
-  // city; no name match inside that list is GSA's answer.
   const standard = parsed.filter(p => p.is_standard_rate);
   const nsa = parsed.filter(p => !p.is_standard_rate);
-  if (standard.length && nsa.length && isFullStateList(snap, state, nsa)) {
-    return {status: "unresolved", suggestion: await censusSuggestion(snap, state, city)};
-  }
 
   const composite = nsa.filter(p => isCompositePart(city, p.city!));
   if (composite.length === 1) return {status: "resolved", rate: composite[0], match_type: "composite"};
+
+  // A list of every rate area in the state means GSA did not recognize the
+  // city; no name match inside that list is GSA's answer.
+  if (standard.length && nsa.length && isFullStateList(snap, state, nsa)) {
+    return {status: "unresolved", suggestion: await censusSuggestion(snap, state, city)};
+  }
 
   const candidates = [...nsa, ...standard.slice(0, 1)];
   if (candidates.length === 1) {
@@ -553,8 +560,8 @@ async function lookupCity(ctx: Context, city: string, state: string, year: numbe
   const response = await ctx.upstream.get(path);
   if (county) {
     // No bundled data for this year: filter GSA's candidates by county text.
-    const cq = normalizeForMatch(county);
-    const parsed = parsedEntries(response).filter(p => cq && normalizeForMatch(pyStr(p.county || "")).includes(cq));
+    const cq = normCounty(county);
+    const parsed = parsedEntries(response).filter(p => cq && normCounty(pyStr(p.county || "")).includes(cq));
     if (parsed.length === 1) return [{status: "resolved", rate: parsed[0], match_type: "county"}, apiSource(path)];
     return [{status: "invalid_county"}, apiSource(path)];
   }
@@ -702,10 +709,12 @@ async function lookupZipPerdiem(ctx: Context, args: Dict): Promise<Dict> {
     candidates = areas.map(([a, st]) => fromAreaRecord(snap.areaRate(a, st)));
     source = snap.source;
     if (county && candidates.length) {
-      const wanted = new Set<Area>();
+      const wanted = new Set<string>();
       for (const st of new Set(areas.map(([, st]) => st))) {
-        const area = await snap.areaForCounty(st, county);
-        if (area !== null) wanted.add(area);
+        for (const area of await snap.areasForCounty(st, county)) {
+          const areaSt = area === STANDARD ? st : snap.destinations.get(area)!.state;
+          wanted.add(`${area}\0${areaSt}`);
+        }
       }
       if (!wanted.size) {
         return {
@@ -714,15 +723,15 @@ async function lookupZipPerdiem(ctx: Context, args: Dict): Promise<Dict> {
           source,
         };
       }
-      candidates = candidates.filter(p => wanted.has(p._area_id!));
+      candidates = candidates.filter(p => wanted.has(`${p._area_id}\0${p.state}`));
     }
   } else {
     const path = `zip/${zip5}/year/${year}`;
     candidates = parsedEntries(await ctx.upstream.get(path));
     source = apiSource(path);
     if (county) {
-      const cq = normalizeForMatch(county);
-      candidates = candidates.filter(p => normalizeForMatch(pyStr(p.county || "")).includes(cq));
+      const cq = normCounty(county);
+      candidates = candidates.filter(p => cq && normCounty(pyStr(p.county || "")).includes(cq));
     }
   }
 
@@ -858,25 +867,27 @@ async function getMieBreakdown(ctx: Context, args: Dict): Promise<Dict> {
     tiersRaw = d.mieData;
     if (tiersRaw === null || tiersRaw === undefined) tiersRaw = d.rates;
   }
-  const out = asList(tiersRaw).map(item => {
+  const out: Dict[] = [];
+  for (const item of asList(tiersRaw)) {
     const t = safeDict(item);
     const total = safeNumber(t.total);
-    let firstLast: PyFloat;
-    if (t.FirstLastDay === null || t.FirstLastDay === undefined) {
-      firstLast = total.value ? round2(total.value * 0.75) : float(0);
-    } else {
-      firstLast = safeNumber(t.FirstLastDay);
-    }
-    return {
+    if (total.value <= 0) continue;
+    const rawFl = safeNumber(t.FirstLastDay);
+    const firstLast = rawFl.value > 0 ? rawFl : round2(total.value * 0.75);
+    out.push({
       total,
       breakfast: safeNumber(t.breakfast),
       lunch: safeNumber(t.lunch),
       dinner: safeNumber(t.dinner),
       incidental: safeNumber(t.incidental),
       first_last_day_75pct: firstLast,
-    };
-  });
-  return {fiscal_year: year, tiers: out, source: apiSource(path)};
+    });
+  }
+  const result: Dict = {fiscal_year: year, tiers: out, source: apiSource(path)};
+  if (!out.length) {
+    result.note = `The API returned no M&IE breakdown data for FY${year}.` + noRatesHint(ctx, year);
+  }
+  return result;
 }
 
 const MONTH_NUMBER = new Map(MONTH_SHORTS.map((m, i) => [m, i + 1]));
@@ -994,6 +1005,7 @@ async function estimateTravelCost(ctx: Context, args: Dict): Promise<Dict> {
 }
 
 const MAX_COMPARE_LOCATIONS = 25;
+const COMPARE_LOC_KEYS = new Set(["city", "state", "county"]);
 
 async function compareLocations(ctx: Context, args: Dict): Promise<Dict> {
   const locations: Record<string, string>[] = args.locations;
@@ -1010,6 +1022,10 @@ async function compareLocations(ctx: Context, args: Dict): Promise<Dict> {
   // Pre-validate everything first so bad input fails before any API call.
   const prepared: [string, string, string | null][] = [];
   locations.forEach((loc, i) => {
+    const extra = Object.keys(loc).filter(k => !COMPARE_LOC_KEYS.has(k)).sort();
+    if (extra.length) {
+      throw new ValueError(`locations[${i}] has unknown key(s): ${extra.join(", ")}. Allowed keys: city, state, county.`);
+    }
     try {
       const city = validateCity(loc.city ?? null, `locations[${i}].city`);
       const state = validateState(loc.state ?? null, `locations[${i}].state`);
@@ -1056,7 +1072,7 @@ async function compareLocations(ctx: Context, args: Dict): Promise<Dict> {
       }
     } catch (error) {
       if (!(error instanceof ToolError)) throw error;
-      results.push({location: label, error: pySlice(error.message, 200)});
+      results.push({location: label, error: error.message});
     }
   }
 

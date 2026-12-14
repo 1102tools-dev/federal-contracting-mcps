@@ -1,5 +1,5 @@
 import {MAX_BODY_BYTES, explainCapacity, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
-import {handleModern} from "./modern.ts";
+import {handleModern, isCacheableModernToolCall, wellFormed} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {Snapshot, type Database} from "./data.ts";
 import {dumps, loads} from "./py.ts";
@@ -36,6 +36,7 @@ export interface WorkerEnv {
 export interface Runtime {
   now?: () => Date;
   cache?: CacheLike | null;
+  edgeCache?: CacheLike | null;
   fetch?: typeof fetch;
   upstream?: Partial<ConstructorParameters<typeof Upstream>[0]>;
   deadlineMs?: number;
@@ -118,14 +119,11 @@ export async function handleMessage(message: Message, env: WorkerEnv, runtime: R
   }
 }
 
-// With the u flag a surrogate pair is one code point; only a lone half matches.
-const LONE_SURROGATE = /\p{Cs}/u;
-
-function wellFormed(value: unknown): boolean {
-  if (typeof value === "string") return !LONE_SURROGATE.test(value);
-  if (Array.isArray(value)) return value.every(wellFormed);
-  if (value && typeof value === "object") return Object.entries(value).every(([k, v]) => !LONE_SURROGATE.test(k) && wellFormed(v));
-  return true;
+function hasCompareLocationErrors(result: unknown): boolean {
+  const sc = (result as {structuredContent?: {locations?: unknown}} | null)?.structuredContent;
+  return Array.isArray(sc?.locations) && sc.locations.some(
+    row => row !== null && typeof row === "object" && "error" in row,
+  );
 }
 
 /** Tool arguments with Python's int/float distinction kept (1.0 is a float). */
@@ -158,21 +156,26 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   // Long-lived 2026-07-28 listen streams, served at the edge.
   const listen = listenAtEdge(request.headers, raw);
   if (listen) return listen;
+  const version = request.headers.get("MCP-Protocol-Version");
+  const isModern = version !== null && !PROTOCOL_VERSIONS.includes(version);
   const answerD1 = async (): Promise<Response> => {
     if (!await withinExactLimit(request, raw, env, 120, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil, raw);
-    const version = request.headers.get("MCP-Protocol-Version");
-    if (version !== null && !PROTOCOL_VERSIONS.includes(version)) {
+    if (isModern) {
       let modernRes: Response;
+      let noEdgeCache = false;
       try {
-        modernRes = await handleModern(request, raw, async (name, args) => ({
-          ...await withDeadline(callTool(context(env, rt), name, args), rt.deadlineMs ?? REQUEST_DEADLINE_MS),
-        }));
+        modernRes = await handleModern(request, raw, async (name, args) => {
+          const res = await withDeadline(callTool(context(env, rt), name, args), rt.deadlineMs ?? REQUEST_DEADLINE_MS);
+          if (hasCompareLocationErrors(res)) noEdgeCache = true;
+          return {...res};
+        });
       } catch (error) {
         if (!(error instanceof DeadlineExceeded)) throw error;
         return explainCapacity(new Response(null, {status: 504}), raw, "GSA Per Diem");
       }
       const tagged = new Response(modernRes.body, modernRes);
       tagged.headers.set("X-1102tools-Backend", "d1");
+      if (noEdgeCache) tagged.headers.set("X-1102tools-No-Edge-Cache", "1");
       return tagged;
     }
     let message: unknown;
@@ -199,14 +202,26 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
       return explainCapacity(new Response(null, {status: 504}), raw, "GSA Per Diem");
     }
     // dumps keeps Python's float text and dict key order in structuredContent.
-    return response
-      ? new Response(dumps(response, null), {headers: {"Content-Type": "application/json", "X-1102tools-Backend": "d1"}})
-      : new Response(null, {status: 202});
+    if (!response) return new Response(null, {status: 202});
+    const headers: Record<string, string> = {"Content-Type": "application/json", "X-1102tools-Backend": "d1"};
+    if (hasCompareLocationErrors((response as {result?: unknown}).result)) {
+      headers["X-1102tools-No-Edge-Cache"] = "1";
+    }
+    return new Response(dumps(response, null), {headers});
   };
-  if (rt.cache) return answerD1();
+  if (rt.cache && !rt.edgeCache) return answerD1();
+  if (isModern && !isCacheableModernToolCall(request, raw)) return answerD1();
   return withEdgeCache(
     raw,
-    {service: "gsa-perdiem", ttl: 3600, release: env.RELEASE_SHA || SERVER_VERSION, waitUntil},
+    {
+      service: "gsa-perdiem",
+      ttl: 3600,
+      release: env.RELEASE_SHA || SERVER_VERSION,
+      variant: isModern ? "modern" : "legacy",
+      request,
+      cache: rt.edgeCache ?? undefined,
+      waitUntil,
+    },
     answerD1,
   );
 }

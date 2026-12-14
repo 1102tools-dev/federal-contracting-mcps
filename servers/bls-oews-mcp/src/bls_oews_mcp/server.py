@@ -14,11 +14,13 @@ the latest BLS has published. Do NOT query the current calendar year.
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Any, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import BeforeValidator
 
 from . import __version__, snapshot
 from .constants import (
@@ -55,8 +57,20 @@ _NO_DATA = {"raw": None, "formatted": "No data", "numeric": None, "suppressed": 
 
 # ASCII-only digit regex (Python's .isdigit() accepts Unicode digits like fullwidth)
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_SOC_DASH_RE = re.compile(r"^[0-9]{2}-[0-9]+$")
 _DATATYPE_RE = re.compile(r"^[0-9]{2}$")
 _YEAR_RE = re.compile(r"^[0-9]{4}$")
+
+
+def _reject_bool(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("Input should not be a boolean")
+    return value
+
+
+_NonBoolStrInt = Annotated[Union[str, int], BeforeValidator(_reject_bool)]
+_NonBoolOptStrInt = Annotated[Union[str, int, None], BeforeValidator(_reject_bool)]
+_NonBoolFloat = Annotated[float, BeforeValidator(_reject_bool)]
 
 # OEWS data is available from 1997 onward (earliest published year), but only
 # the current release is bundled. Historical OEWS tables are at
@@ -125,9 +139,22 @@ def _validate_soc(value: Any, *, field: str = "occ_code") -> str:
                 f"{field}={value!r} contains control characters. "
                 f"SOC codes are 6 digits with an optional single dash: '15-1252'."
             )
-        # SOC codes are officially written as XX-XXXX. Strip the dash so users
-        # can paste "15-1252" directly from BLS publications.
-        s = value.strip().replace("-", "")
+        # SOC codes are officially written as XX-XXXX. Accept a single dash
+        # after the first 2 digits so users can paste "15-1252" directly from
+        # BLS publications, while rejecting misplaced or repeated dashes.
+        raw_s = value.strip()
+        if not raw_s:
+            raise UserInputError(f"{field} cannot be empty.")
+        if "-" in raw_s:
+            if not _SOC_DASH_RE.match(raw_s):
+                raise UserInputError(
+                    f"{field}={value!r} must be a SOC code like '15-1252' or '151252' "
+                    f"(6 ASCII digits, optional single dash after the first 2). "
+                    f"No letters, whitespace, or Unicode digits."
+                )
+            s = raw_s.replace("-", "")
+        else:
+            s = raw_s
     else:
         raise UserInputError(
             f"{field} must be an integer or string. Got {type(value).__name__}."
@@ -316,6 +343,8 @@ def _normalize_area(area_input: Any) -> str:
     """
     if area_input is None:
         raise UserInputError("area_code cannot be None.")
+    if isinstance(area_input, bool):
+        raise UserInputError("area_code must be an integer or digit-string, not bool.")
     if isinstance(area_input, int):
         area = str(area_input)
     else:
@@ -365,6 +394,12 @@ def _check_area_for_scope(scope: str, area: str, *, field: str = "area_code") ->
                 f"publishes. Valid FIPS: {', '.join(sorted(STATE_FIPS))}."
             )
     elif scope == "metro":
+        if area == "0000000":
+            raise UserInputError(
+                f"{field}={area!r} is the national area code, not an MSA code. "
+                f"scope='metro' takes a 5-digit MSA (e.g. '47900' "
+                f"for the DC metro). For national estimates use scope='national'."
+            )
         if area.endswith("00000"):
             raise UserInputError(
                 f"{field}={area!r} looks like a 2-digit state FIPS, not an "
@@ -388,29 +423,29 @@ def _parse_value(value: Any, datatype: str, footnotes: list[str] | None = None) 
         # BLS attaches a footnote explaining WHY the cell is unpublished
         # (annual-only occupation, sample too small, etc). Don't editorialize:
         # wage top-coding ended, so "-" no longer implies a cap.
-        msg = f"[Not published] {footnotes[0]}" if footnotes else f"[Suppressed: {stripped or '(empty)'}]"
+        msg = f"[Not published] {' '.join(footnotes)}" if footnotes else f"[Suppressed: {stripped or '(empty)'}]"
         return {"raw": raw, "formatted": msg, "numeric": None, "suppressed": True}
 
     try:
+        parsed = float(stripped)
+        if not math.isfinite(parsed):
+            return {"raw": raw, "formatted": f"[Unparseable: {stripped}]", "numeric": None, "suppressed": False}
         if datatype in COUNT_DATATYPES:
-            n = int(float(stripped))
+            n = int(parsed)
             return {"raw": raw, "formatted": f"{n:,}", "numeric": n, "suppressed": False}
         elif datatype in RSE_DATATYPES:
-            n = float(stripped)
-            return {"raw": raw, "formatted": f"{n:,.1f}%", "numeric": n, "suppressed": False}
+            return {"raw": raw, "formatted": f"{parsed:,.1f}%", "numeric": parsed, "suppressed": False}
         elif datatype in RATIO_DATATYPES:
             # BLS publishes employment per 1,000 jobs (16) to 3 decimals and
             # the location quotient (17) to 2.
-            n = float(stripped)
             places = 3 if datatype == "16" else 2
-            return {"raw": raw, "formatted": f"{n:,.{places}f}", "numeric": n, "suppressed": False}
+            return {"raw": raw, "formatted": f"{parsed:,.{places}f}", "numeric": parsed, "suppressed": False}
         elif datatype in HOURLY_DATATYPES:
-            n = float(stripped)
-            return {"raw": raw, "formatted": f"${n:,.2f}/hr", "numeric": n, "suppressed": False}
+            return {"raw": raw, "formatted": f"${parsed:,.2f}/hr", "numeric": parsed, "suppressed": False}
         else:
-            n = int(float(stripped))
+            n = int(parsed)
             return {"raw": raw, "formatted": f"${n:,}", "numeric": n, "suppressed": False}
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return {"raw": raw, "formatted": f"[Unparseable: {stripped}]", "numeric": None, "suppressed": False}
 
 
@@ -483,12 +518,12 @@ def _series_id_from(series_item: Any, fallback: str = "") -> str:
 
 @mcp.tool(annotations={"title": "Get Wage Data", **_LOCAL_ONLY})
 async def get_wage_data(
-    occ_code: Union[str, int],
+    occ_code: _NonBoolStrInt,
     scope: Literal["national", "state", "metro"] = "national",
-    area_code: Union[str, int, None] = None,
-    industry: Union[str, int] = "000000",
+    area_code: _NonBoolOptStrInt = None,
+    industry: _NonBoolStrInt = "000000",
     datatypes: list[str] | None = None,
-    year: Union[str, int, None] = None,
+    year: _NonBoolOptStrInt = None,
 ) -> dict[str, Any]:
     """Get wage data for an occupation by SOC code.
 
@@ -654,10 +689,10 @@ async def get_wage_data(
 
 @mcp.tool(annotations={"title": "Compare Metros", **_LOCAL_ONLY})
 async def compare_metros(
-    occ_code: Union[str, int],
-    metro_codes: list[Union[str, int]],
-    datatype: Union[str, int] = "04",
-    year: Union[str, int, None] = None,
+    occ_code: _NonBoolStrInt,
+    metro_codes: list[_NonBoolStrInt],
+    datatype: _NonBoolStrInt = "04",
+    year: _NonBoolOptStrInt = None,
 ) -> dict[str, Any]:
     """Compare wages for one occupation across multiple metro areas.
 
@@ -688,6 +723,11 @@ async def compare_metros(
         # valid-looking 7-digit series component, but it means the national
         # state record, not a metro. That silently produces zero-result
         # series. Enforce that metro_codes look like metros.
+        if area == "0000000":
+            raise UserInputError(
+                f"metro_codes[{code!r}] is the national area code, not an MSA code. "
+                f"compare_metros requires MSA codes (5 or 7 digits)."
+            )
         if area.endswith("00000"):
             raise UserInputError(
                 f"metro_codes[{code!r}] looks like a 2-digit state FIPS. "
@@ -703,7 +743,12 @@ async def compare_metros(
 
     data = await _query_series(series_ids, start_year=year)
 
+    occ_exists = snapshot.occupation_name(occ_code) is not None
+    metro_names = {
+        label: snapshot.area_name(sid[4:11]) for sid, label in metro_labels.items()
+    }
     metros: dict[str, Any] = {}
+    any_found = False
     series_list = _as_list(data.get("Results", {}).get("series"))
     for series in series_list:
         if not isinstance(series, dict):
@@ -712,53 +757,80 @@ async def compare_metros(
         code = metro_labels.get(sid, sid or "unknown")
         entry = _extract_first_data_entry(series)
         if entry:
+            any_found = True
             metros[code] = _parse_value(entry.get("value"), datatype, _safe_footnotes(entry))
         else:
-            metros[code] = {"raw": None, "formatted": "No data", "numeric": None, "suppressed": True}
+            area_exists = metro_names.get(code) is not None
+            metros[code] = {
+                "raw": None, "formatted": "No data", "numeric": None,
+                "suppressed": occ_exists and area_exists,
+            }
 
     # Seed requested metros missing from the response entirely.
     for sid, code in metro_labels.items():
         if code not in metros:
-            metros[code] = {"raw": None, "formatted": "No data", "numeric": None, "suppressed": True}
+            area_exists = metro_names.get(code) is not None
+            metros[code] = {
+                "raw": None, "formatted": "No data", "numeric": None,
+                "suppressed": occ_exists and area_exists,
+            }
 
     response: dict[str, Any] = {
         "occ_code": occ_code,
         "occ_title": _occupation_title(occ_code),
         "datatype": DATATYPE_LABELS.get(datatype, datatype),
-        "data_year": OEWS_CURRENT_YEAR,
+        "data_year": OEWS_CURRENT_YEAR if any_found else None,
         "metros": metros,
-        "metro_names": {
-            label: snapshot.area_name(sid[4:11]) for sid, label in metro_labels.items()
-        },
+        "metro_names": metro_names,
     }
     # Flag the all-no-data case: every metro returned empty.
     metros_with_values = [
         v for v in metros.values()
         if isinstance(v, dict) and v.get("numeric") is not None
     ]
+    unknown_metros = [label for label, name in metro_names.items() if name is None]
     if metros and not metros_with_values:
         response["no_data"] = True
-        response["no_data_reason"] = _unpublished_reason(list(metros.values()), [datatype]) or (
-            f"No BLS data for occ_code={occ_code} across any of the requested "
-            f"metros. Likely cause: the SOC code does not exist, is retired, "
-            f"or is not surveyed at MSA level. Verify the SOC at bls.gov/soc."
-        )
+        if not occ_exists:
+            cause = (
+                f"occ_code={occ_code} is not an occupation in the "
+                f"{OEWS_RELEASE_NAME} OEWS release; the SOC code may not exist "
+                f"or may have been retired. Verify it at bls.gov/soc."
+            )
+        elif len(unknown_metros) == len(metros):
+            cause = (
+                f"None of the requested metro codes ({', '.join(unknown_metros)}) "
+                f"are OEWS areas in the {OEWS_RELEASE_NAME} release."
+            )
+        else:
+            cause = _unpublished_reason(list(metros.values()), [datatype]) or (
+                f"BLS publishes no estimate for occ_code={occ_code} in the requested metros."
+            )
+        response["no_data_reason"] = cause
+    notes: list[str] = []
     if collapsed:
-        response["_note"] = (
+        notes.append(
             f"Inputs {collapsed} normalized to the same series as another "
             f"input and were collapsed (first spelling wins)."
         )
+    if unknown_metros and metros_with_values:
+        notes.append(
+            f"Unrecognized OEWS metro code(s) not in the {OEWS_RELEASE_NAME} release: "
+            f"{', '.join(unknown_metros)}."
+        )
+    if notes:
+        response["_note"] = " ".join(notes)
     response["source"] = snapshot.source()
     return response
 
 
 @mcp.tool(annotations={"title": "Compare Occupations", **_LOCAL_ONLY})
 async def compare_occupations(
-    occ_codes: list[Union[str, int]],
+    occ_codes: list[_NonBoolStrInt],
     scope: Literal["national", "state", "metro"] = "national",
-    area_code: Union[str, int, None] = None,
-    datatype: Union[str, int] = "04",
-    year: Union[str, int, None] = None,
+    area_code: _NonBoolOptStrInt = None,
+    datatype: _NonBoolStrInt = "04",
+    year: _NonBoolOptStrInt = None,
 ) -> dict[str, Any]:
     """Compare wages across multiple occupations in one location.
 
@@ -793,8 +865,6 @@ async def compare_occupations(
     collapsed: list[str] = []
     for code in occ_codes:
         raw_label = str(code).strip()
-        if not raw_label:
-            continue
         validated = _validate_soc(code)
         sid = _build_series_id(prefix, area, "000000", validated, datatype)
         if sid in occ_labels:
@@ -803,12 +873,16 @@ async def compare_occupations(
         series_ids.append(sid)
         occ_labels[sid] = validated
 
-    if not series_ids:
-        raise UserInputError("occ_codes contained no usable SOC codes.")
-
     data = await _query_series(series_ids, start_year=year)
 
+    area_name = snapshot.area_name(area)
+    area_exists = area_name is not None
+    unknown_occs = [
+        code for code in occ_labels.values()
+        if snapshot.occupation_name(code) is None
+    ]
     occupations: dict[str, Any] = {}
+    any_found = False
     series_list = _as_list(data.get("Results", {}).get("series"))
     for series in series_list:
         if not isinstance(series, dict):
@@ -818,12 +892,15 @@ async def compare_occupations(
         label = _occupation_title(code) or code
         entry = _extract_first_data_entry(series)
         if entry:
+            any_found = True
             occupations[f"{code} ({label})"] = _parse_value(
                 entry.get("value"), datatype, _safe_footnotes(entry)
             )
         else:
+            occ_exists = snapshot.occupation_name(code) is not None
             occupations[f"{code} ({label})"] = {
-                "raw": None, "formatted": "No data", "numeric": None, "suppressed": True,
+                "raw": None, "formatted": "No data", "numeric": None,
+                "suppressed": occ_exists and area_exists,
             }
 
     # Seed requested occupations missing from the response entirely.
@@ -831,16 +908,18 @@ async def compare_occupations(
         label = _occupation_title(code) or code
         key = f"{code} ({label})"
         if key not in occupations:
+            occ_exists = snapshot.occupation_name(code) is not None
             occupations[key] = {
-                "raw": None, "formatted": "No data", "numeric": None, "suppressed": True,
+                "raw": None, "formatted": "No data", "numeric": None,
+                "suppressed": occ_exists and area_exists,
             }
 
     response: dict[str, Any] = {
         "scope": scope,
         "area_code": area_code if scope != "national" else None,
-        "area_name": snapshot.area_name(area),
+        "area_name": area_name,
         "datatype": DATATYPE_LABELS.get(datatype, datatype),
-        "data_year": OEWS_CURRENT_YEAR,
+        "data_year": OEWS_CURRENT_YEAR if any_found else None,
         "occupations": occupations,
     }
     # Flag the all-no-data case, mirroring compare_metros: without this,
@@ -851,17 +930,38 @@ async def compare_occupations(
     ]
     if not occ_with_values:
         response["no_data"] = True
-        response["no_data_reason"] = _unpublished_reason(list(occupations.values()), [datatype]) or (
-            f"No BLS data for any requested occupation at scope={scope} "
-            f"area_code={area_code!r}. Likely causes: nonexistent or retired "
-            f"SOC codes, or SOCs not surveyed at this geographic level. "
-            f"Verify at bls.gov/soc."
+        if not area_exists:
+            cause = f"area_code={area_code!r} is not an OEWS area in the {OEWS_RELEASE_NAME} release."
+        elif len(unknown_occs) == len(occ_labels):
+            cause = (
+                f"None of the requested SOC codes ({', '.join(unknown_occs)}) "
+                f"are occupations in the {OEWS_RELEASE_NAME} OEWS release. Verify at bls.gov/soc."
+            )
+        else:
+            cause = _unpublished_reason(list(occupations.values()), [datatype]) or (
+                f"No BLS data for any requested occupation at scope={scope} "
+                f"area_code={area_code!r}. BLS publishes no estimate for these "
+                f"occupations at this geographic level."
+            )
+        response["no_data_reason"] = cause
+    notes: list[str] = []
+    if scope == "national" and area_code is not None:
+        notes.append(
+            f"area_code={area_code!r} was ignored because scope='national'. "
+            "Use scope='state' or scope='metro' for geographic breakdowns."
         )
     if collapsed:
-        response["_note"] = (
+        notes.append(
             f"Inputs {collapsed} normalized to the same series as another "
             f"input and were collapsed (first spelling wins)."
         )
+    if unknown_occs and occ_with_values:
+        notes.append(
+            f"Unrecognized SOC code(s) not in the {OEWS_RELEASE_NAME} release: "
+            f"{', '.join(unknown_occs)}."
+        )
+    if notes:
+        response["_note"] = " ".join(notes)
     response["source"] = snapshot.source()
     return response
 
@@ -883,12 +983,12 @@ _RSE_WARNING = 10.0
 
 @mcp.tool(annotations={"title": "IGCE Wage Benchmark", **_LOCAL_ONLY})
 async def igce_wage_benchmark(
-    occ_code: Union[str, int],
+    occ_code: _NonBoolStrInt,
     scope: Literal["national", "state", "metro"] = "national",
-    area_code: Union[str, int, None] = None,
-    burden_low: float = 1.8,
-    burden_high: float = 2.2,
-    year: Union[str, int, None] = None,
+    area_code: _NonBoolOptStrInt = None,
+    burden_low: _NonBoolFloat = 1.8,
+    burden_high: _NonBoolFloat = 2.2,
+    year: _NonBoolOptStrInt = None,
 ) -> dict[str, Any]:
     """Get wage benchmarks formatted for IGCE development.
 
@@ -918,8 +1018,17 @@ async def igce_wage_benchmark(
     Burden multipliers must be positive and burden_low <= burden_high.
     Reasonable range: 1.3 (lean) to 4.0 (high-overhead/clearance).
     """
-    if not isinstance(burden_low, (int, float)) or not isinstance(burden_high, (int, float)):
+    if (
+        isinstance(burden_low, bool)
+        or isinstance(burden_high, bool)
+        or not isinstance(burden_low, (int, float))
+        or not isinstance(burden_high, (int, float))
+    ):
         raise UserInputError("burden_low and burden_high must be numeric.")
+    if not math.isfinite(burden_low) or not math.isfinite(burden_high):
+        raise UserInputError(
+            f"Burden multipliers must be finite numbers. Got low={burden_low}, high={burden_high}."
+        )
     if burden_low <= 0 or burden_high <= 0:
         raise UserInputError(
             f"Burden multipliers must be positive. Got low={burden_low}, high={burden_high}."
@@ -992,7 +1101,7 @@ async def igce_wage_benchmark(
         "occ_code": occ_code,
         "occ_title": occ_title_lookup or occ_code,
         "scope": scope,
-        "area_code": area_code,
+        "area_code": area_code if scope != "national" else None,
         "area_name": wage_data.get("area_name"),
         "data_year": wage_data.get("data_year") or OEWS_CURRENT_YEAR,
         "wage_period": OEWS_RELEASE_NAME,
@@ -1023,7 +1132,8 @@ async def igce_wage_benchmark(
             f"here is {response['reliability']['employment']}. Cross-check "
             f"against the state or national figure before relying on it."
         )
-    response["_note"] = "BLS wages are base wages only (no fringe/overhead/G&A/profit). Burdened rates are estimates."
+    base_note = "BLS wages are base wages only (no fringe/overhead/G&A/profit). Burdened rates are estimates."
+    response["_note"] = f"{wage_data['_note']} {base_note}" if wage_data.get("_note") else base_note
 
     # Propagate the no_data flag from the underlying wage_data call so the
     # caller knows the benchmarks are all zero-value, not real suppressions.

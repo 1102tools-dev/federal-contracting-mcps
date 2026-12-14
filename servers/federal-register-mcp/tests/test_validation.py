@@ -319,22 +319,31 @@ def test_get_document_rejects_spaces_in_number():
     ))
 
 
-def test_get_document_accepts_valid_format():
-    """Sanity: well-formed number passes validation (network call may still 404 but won't raise ValueError)."""
-    # Use a bogus-but-well-formed number; we only check it passed validation
-    try:
-        asyncio.run(_call("get_document", document_number="9999-99999"))
-    except Exception as e:
-        # Accept network/404 errors; reject ValueError from our validator
-        msg = str(e).lower()
-        assert "invalid format" not in msg, f"validator wrongly rejected valid format: {e}"
+def test_get_document_accepts_valid_format(monkeypatch):
+    """Sanity: well-formed number passes validation without hitting the live network."""
+    seen = []
+
+    async def fake_get(url):
+        seen.append(url)
+        return {"document_number": "9999-99999", "title": "Test"}
+
+    monkeypatch.setattr(srv, "_get", fake_get)
+    result = _payload(asyncio.run(_call("get_document", document_number="9999-99999")))
+    assert result["document_number"] == "9999-99999"
+    assert len(seen) == 1 and seen[0].endswith("/documents/9999-99999.json")
 
 
-def test_get_document_accepts_correction_prefix():
-    try:
-        asyncio.run(_call("get_document", document_number="C1-2026-01234"))
-    except Exception as e:
-        assert "invalid format" not in str(e).lower(), f"correction prefix wrongly rejected: {e}"
+def test_get_document_accepts_correction_prefix(monkeypatch):
+    seen = []
+
+    async def fake_get(url):
+        seen.append(url)
+        return {"document_number": "C1-2026-01234", "title": "Correction"}
+
+    monkeypatch.setattr(srv, "_get", fake_get)
+    result = _payload(asyncio.run(_call("get_document", document_number="C1-2026-01234")))
+    assert result["document_number"] == "C1-2026-01234"
+    assert len(seen) == 1 and seen[0].endswith("/documents/C1-2026-01234.json")
 
 
 def test_user_agent_version_matches():

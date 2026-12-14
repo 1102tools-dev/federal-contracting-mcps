@@ -98,24 +98,28 @@ def test_live_city_st_louis_with_period():
     r = asyncio.run(_call("lookup_city_perdiem", city="St. Louis", state="MO"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_st_louis_no_period():
     r = asyncio.run(_call("lookup_city_perdiem", city="St Louis", state="MO"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_winston_salem_hyphen():
     r = asyncio.run(_call("lookup_city_perdiem", city="Winston-Salem", state="NC"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_winston_salem_space():
     r = asyncio.run(_call("lookup_city_perdiem", city="Winston Salem", state="NC"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_apostrophe_typographic():
@@ -123,30 +127,35 @@ def test_live_city_apostrophe_typographic():
     r = asyncio.run(_call("lookup_city_perdiem", city="Coeur d\u2019Alene", state="ID"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_apostrophe_ascii():
     r = asyncio.run(_call("lookup_city_perdiem", city="Coeur d'Alene", state="ID"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_lowercase_state_normalized():
     r = asyncio.run(_call("lookup_city_perdiem", city="Boston", state="ma"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_mixed_case_state_normalized():
     r = asyncio.run(_call("lookup_city_perdiem", city="Boston", state="Ma"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_with_padding_stripped():
     r = asyncio.run(_call("lookup_city_perdiem", city="  Boston  ", state="MA"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") == "resolved"
 
 
 def test_live_city_unmatched_returns_marker():
@@ -154,6 +163,7 @@ def test_live_city_unmatched_returns_marker():
     r = asyncio.run(_call("lookup_city_perdiem", city="Zyxwvutsr", state="MA"))
     data = _payload(r)
     assert isinstance(data, dict)
+    assert data.get("status") in ("unresolved", "no_data") or "error" in data
 
 
 # ===========================================================================
