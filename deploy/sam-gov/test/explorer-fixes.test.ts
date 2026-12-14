@@ -1,6 +1,6 @@
 // Regression tests for the December 2026 Explorer audit (D2, D3, D4, D5, D7, D8, D9).
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
+import {existsSync, readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
 import worker from "../src/index.ts";
@@ -239,8 +239,13 @@ test("EXP-9: unauthenticated X-1102tools-Monitor header cannot suppress Explorer
   assert.equal(points.length, 2);
 });
 
-test("EXP-4: sam-explorer.js preserves comma-separated multi-NAICS links instead of mangling them", () => {
-  const src = readFileSync("<local-path>", "utf8");
+test("EXP-4: sam-explorer.js preserves comma-separated multi-NAICS links instead of mangling them", (t) => {
+  const explorerPath = new URL("../../../../1102tools-deploy/explorer/sam-explorer.js", import.meta.url);
+  if (!existsSync(explorerPath)) {
+    t.skip("sibling 1102tools-deploy checkout not present");
+    return;
+  }
+  const src = readFileSync(explorerPath, "utf8");
   const fnMatch = src.match(/function parseNaicsList\(raw\)\s*\{[\s\S]*?\n  \}/);
   assert.ok(fnMatch, "parseNaicsList helper exists in sam-explorer.js");
   const parseNaicsList = new Function(`${fnMatch[0]}; return parseNaicsList;`)() as (raw: string) => string;
