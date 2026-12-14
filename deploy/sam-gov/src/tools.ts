@@ -963,13 +963,23 @@ function buildAttachmentNotes(
   att: ReturnType<typeof resolveOpportunityAttachmentsFromBundle>,
   freshnessNotes: string[],
   requestedSpecificAttachment: boolean,
+  isRecentActive = false,
 ): string[] {
   const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
   if (hasExtractedFiles) return [...freshnessNotes];
-  if (att.hasBucket && !att.attachments && requestedSpecificAttachment) {
-    return ["No extracted attachments are available for this notice; open the sam.gov link for them.", ...freshnessNotes];
+  if (att.hasBucket && !att.attachments && (requestedSpecificAttachment || isRecentActive)) {
+    return [
+      "No extracted attachments are available for this notice (files hosted on external portals such as PIEE/NECO/DIBBS or behind Login.gov/CUI restrictions are not mirrored); open the sam.gov link for official documents.",
+      ...freshnessNotes,
+    ];
   }
   return ["Attachments and amendment documents are not included; open the sam.gov link for them.", ...freshnessNotes];
+}
+
+function isWithin90Days(postedAt: string | null | undefined, now: Date): boolean {
+  if (!postedAt) return false;
+  const t = Date.parse(postedAt);
+  return Number.isFinite(t) && (now.getTime() - t) <= 92 * 86_400_000;
 }
 
 export async function getOpportunity(
@@ -1038,7 +1048,25 @@ export async function getOpportunity(
       ? await earlyBundlePromise
       : (attachmentsR2 ? await fetchAttachmentBundle(attachmentsR2, row.notice_id) : null);
     const att = resolveOpportunityAttachmentsFromBundle(hasBucket, bundle, row.notice_id, attachmentOpts);
-    const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment);
+    const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment, isWithin90Days(row.posted_at, now));
+    if (requestedSpecificAttachment && att.attachmentText) {
+      return {
+        found: true,
+        data_as_of: asOf,
+        ...freshness,
+        notice_id: row.notice_id,
+        title: row.title,
+        solicitation_number: row.solicitation_number,
+        links: {sam_gov: publicLink(row.notice_id), additional_info: row.additional_info_link},
+        attachments_summary: {
+          total_files: att.attachments?.total_files ?? 0,
+          extracted_at: att.attachments?.extracted_at ?? null,
+        },
+        attachment_text: att.attachmentText,
+        notes,
+        source: SOURCE,
+      };
+    }
     if (row.is_latest === 0) notes.unshift("A newer version of this notice exists; related_notices entries with latest_version true are current.");
     if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
       notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
@@ -1227,7 +1255,26 @@ export async function getOpportunity(
   const relatedTotal = activeSibTotal + archivedSibTotal;
 
   const att = resolveOpportunityAttachmentsFromBundle(hasBucket, bundle, row.notice_id, attachmentOpts);
-  const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment);
+  const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment, !isArchived && isWithin90Days(row.posted_at, now));
+  if (requestedSpecificAttachment && att.attachmentText) {
+    return {
+      found: true,
+      ...(isArchived ? {archived: true, archived_on: row.archived_on, archive_source_file: row.source_file} : {}),
+      data_as_of: asOf,
+      ...freshness,
+      notice_id: row.notice_id,
+      title: row.title,
+      solicitation_number: row.solicitation_number,
+      links: {sam_gov: publicLink(row.notice_id), additional_info: row.additional_info_link},
+      attachments_summary: {
+        total_files: att.attachments?.total_files ?? 0,
+        extracted_at: att.attachments?.extracted_at ?? null,
+      },
+      attachment_text: att.attachmentText,
+      notes,
+      source: isArchived || archivedSibTotal > 0 || revisionHistory.length > 0 ? ARCHIVED_SOURCE : SOURCE,
+    };
+  }
   if (isArchived) {
     notes.unshift(`This notice is archived on SAM.gov (archived ${row.archived_on}).`);
   }
