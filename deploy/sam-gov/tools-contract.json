@@ -164,7 +164,7 @@
   },
   {
     "name": "get_opportunity",
-    "description": "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). Attachments are not retrieved; open the sam.gov link for them.",
+    "description": "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -177,6 +177,29 @@
           "type": "string",
           "maxLength": 100,
           "description": "Solicitation number, used when notice_id is not given."
+        },
+        "attachment_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0-based index from the attachments manifest to read extracted text for one attachment."
+        },
+        "attachment_filename": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Filename from the attachments manifest to read extracted text for one attachment."
+        },
+        "attachment_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Character offset into the selected attachment's extracted text (default 0)."
+        },
+        "attachment_max_chars": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 30000,
+          "default": 12000,
+          "description": "Maximum characters of extracted attachment text to return per call (default 12000, max 30000)."
         }
       },
       "additionalProperties": false

@@ -4,6 +4,7 @@ import {handleAlertsApi, runNightlyAlerts, withAlertCors} from "./alerts.ts";
 import {rateLimited, withToolCallLog, withinLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
+import type {AttachmentsBucket} from "./attachments.ts";
 
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
@@ -142,6 +143,7 @@ export interface Env {
   // virtual tables, and the public loader exports ENTITY_DB to rehearse costs.
   NAME_INDEX_DB?: ReplicatedDatabase;
   ALERTS_DB?: ReplicatedDatabase;
+  ATTACHMENTS_R2?: AttachmentsBucket;
   AWS_SES_ACCESS_KEY_ID?: string;
   AWS_SES_SECRET_ACCESS_KEY?: string;
   ALERTS_SIGNING_SECRET?: string;
@@ -372,7 +374,7 @@ export async function handleMessage(
       }
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
-      const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb, historyDbOlder);
+      const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb, historyDbOlder, env.ATTACHMENTS_R2);
       let data: unknown;
       try {
         // One quiet retry for a passing D1 failure; a ToolError is an answer, not a failure.
@@ -425,10 +427,11 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     const rawScope = (url.searchParams.get("scope") ?? "both").trim().toLowerCase();
     const needsHist = rawScope !== "active";
     const isWarm = url.pathname === "/api/explorer/warm";
-    const stamp = (!isWarm && (request.method === "GET" || request.method === "HEAD"))
+    const isAttachments = url.pathname.startsWith("/api/explorer/attachments/");
+    const stamp = (!isWarm && !isAttachments && (request.method === "GET" || request.method === "HEAD"))
       ? await getLoadStamp(useEdgeMemCache, "opportunities", db, new Date(), needsHist ? historyDbs[0] : undefined, needsHist ? historyDbs[1] : undefined)
       : null;
-    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil);
+    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, env.ATTACHMENTS_R2);
   }
   if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
     const headers: Record<string, string> = {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"};

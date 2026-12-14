@@ -42,6 +42,12 @@
       "database_id": "d6ffccfd-7844-49d8-ac48-6c4aabf8db53"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "ATTACHMENTS_R2",
+      "bucket_name": "1102tools-sam-attachments"
+    }
+  ],
   // Every 5 minutes: a tick on a finished night is two cheap reads.
   "triggers": {
     "crons": [
@@ -162,6 +168,12 @@
           "binding": "ALERTS_DB",
           "database_name": "sam-gov-alerts",
           "database_id": "d6ffccfd-7844-49d8-ac48-6c4aabf8db53"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "ATTACHMENTS_R2",
+          "bucket_name": "1102tools-sam-attachments"
         }
       ],
       "triggers": {

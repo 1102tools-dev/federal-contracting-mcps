@@ -1,6 +1,14 @@
 import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
+import {
+  buildAttachmentAllFiles,
+  buildAttachmentManifest,
+  extractAttachmentFileSlice,
+  fetchAttachmentBundle,
+  MAX_EXPLORER_SINGLE_FILE_CHARS,
+  type AttachmentsBucket,
+} from "./attachments.ts";
 
 async function runBatch(db: Database, stmts: Statement[]): Promise<{results: Row[]}[]> {
   if (db.batch) return db.batch(stmts) as Promise<{results: Row[]}[]>;
@@ -1634,6 +1642,7 @@ export async function handleExplorerApi(
   answerCache?: {match(key: Request): Promise<Response | undefined>; put(key: Request, response: Response): Promise<void>},
   rawMetrics?: ExplorerMetrics,
   waitUntil?: (promise: Promise<unknown>) => void,
+  attachmentsR2?: AttachmentsBucket,
 ): Promise<Response> {
   const metrics = request.headers.get("X-1102tools-Monitor") === "1" ? undefined : rawMetrics;
   const started = Date.now();
@@ -1684,6 +1693,106 @@ export async function handleExplorerApi(
         ...explorerCorsHeaders(request),
       },
     });
+  }
+
+  if (endpoint.startsWith("attachments/")) {
+    const rawNoticeId = decodeURIComponent(endpoint.slice("attachments/".length)).trim();
+    if (!NOTICE_ID_RE.test(rawNoticeId)) {
+      recordExplorerMetric(metrics, "attachments", url.searchParams, "", 400, Date.now() - started);
+      return jsonResponse({error: "notice_id must be a 32-character hex ID."}, request, 400);
+    }
+    const noticeId = rawNoticeId.toLowerCase();
+    const fileParam = url.searchParams.get("file")?.trim();
+    const allParam = url.searchParams.get("all")?.trim();
+    const wantAll = allParam === "1" || allParam === "true";
+
+    let offset: number | undefined;
+    let maxChars: number | undefined;
+    let pageStart: number | undefined;
+    let pageEnd: number | undefined;
+    try {
+      if (url.searchParams.has("offset")) offset = parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, 10_000_000);
+      if (url.searchParams.has("max_chars")) maxChars = parseIntParam(url.searchParams.get("max_chars"), "max_chars", MAX_EXPLORER_SINGLE_FILE_CHARS, 100, MAX_EXPLORER_SINGLE_FILE_CHARS);
+      if (url.searchParams.has("page_start")) pageStart = parseIntParam(url.searchParams.get("page_start"), "page_start", 1, 1, 100_000);
+      if (url.searchParams.has("page_end")) pageEnd = parseIntParam(url.searchParams.get("page_end"), "page_end", 100_000, 1, 100_000);
+    } catch (err) {
+      if (err instanceof ToolError) {
+        recordExplorerMetric(metrics, "attachments", url.searchParams, "", 400, Date.now() - started);
+        return jsonResponse({error: err.message}, request, 400);
+      }
+      throw err;
+    }
+
+    const bundle = await fetchAttachmentBundle(attachmentsR2, noticeId);
+    if (!bundle) {
+      recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 200, Date.now() - started);
+      return jsonResponse(
+        {
+          available: false,
+          notice_id: noticeId,
+          total_files: 0,
+          extracted_at: null,
+          files: [],
+          skipped: [],
+        },
+        request,
+        200,
+        {"Cache-Control": "public, max-age=300, stale-while-revalidate=600"},
+      );
+    }
+
+    if (fileParam) {
+      let slice = /^\d+$/.test(fileParam)
+        ? extractAttachmentFileSlice(bundle, {index: Number(fileParam)}, {offset, maxChars: maxChars ?? MAX_EXPLORER_SINGLE_FILE_CHARS, pageStart, pageEnd})
+        : null;
+      if (!slice) {
+        slice = extractAttachmentFileSlice(bundle, {filename: fileParam}, {offset, maxChars: maxChars ?? MAX_EXPLORER_SINGLE_FILE_CHARS, pageStart, pageEnd});
+      }
+      if (!slice) {
+        recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 404, Date.now() - started);
+        return jsonResponse(
+          {
+            available: true,
+            error: "Attachment file not found.",
+            notice_id: noticeId,
+            total_files: Array.isArray(bundle.files) ? bundle.files.length : 0,
+          },
+          request,
+          404,
+          {"Cache-Control": "public, max-age=60"},
+        );
+      }
+      recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 200, Date.now() - started);
+      return jsonResponse(
+        {
+          available: true,
+          notice_id: (bundle.notice_id || noticeId).toLowerCase(),
+          extracted_at: bundle.extracted_at ?? null,
+          file: slice,
+        },
+        request,
+        200,
+        {"Cache-Control": "public, max-age=600, stale-while-revalidate=3600"},
+      );
+    }
+
+    if (wantAll) {
+      recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 200, Date.now() - started);
+      return jsonResponse(
+        buildAttachmentAllFiles(bundle, noticeId),
+        request,
+        200,
+        {"Cache-Control": "public, max-age=600, stale-while-revalidate=3600"},
+      );
+    }
+
+    recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 200, Date.now() - started);
+    return jsonResponse(
+      buildAttachmentManifest(bundle, noticeId),
+      request,
+      200,
+      {"Cache-Control": "public, max-age=600, stale-while-revalidate=3600"},
+    );
   }
 
   if (!["overview", "search", "notice", "changes", "card.svg", "export.csv", "export.md"].includes(endpoint)) {

@@ -2,6 +2,14 @@ import {dataFreshness} from "./data-freshness.ts";
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
 import {EXCLUSION_TOOL, searchExclusions, getPublicDataStatus} from "./exclusion-tools.ts";
 import {lookupNaics} from "./naics-labels.ts";
+import {
+  buildAttachmentManifest,
+  DEFAULT_MCP_ATTACHMENT_MAX_CHARS,
+  extractAttachmentFileSlice,
+  fetchAttachmentBundle,
+  MAX_MCP_ATTACHMENT_MAX_CHARS,
+  type AttachmentsBucket,
+} from "./attachments.ts";
 
 // Hosted SAM.gov tools query separate D1 mirrors of public opportunities,
 // entity registrations and exclusions. No SAM.gov API key is used.
@@ -86,12 +94,16 @@ export const TOOLS = [
   },
   {
     name: "get_opportunity",
-    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). Attachments are not retrieved; open the sam.gov link for them.",
+    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks.",
     inputSchema: {
       type: "object",
       properties: {
         notice_id: {type: "string", pattern: "^[0-9a-fA-F]{32}$", description: "32-character SAM.gov notice ID."},
         solicitation_number: {type: "string", maxLength: 100, description: "Solicitation number, used when notice_id is not given."},
+        attachment_index: {type: "integer", minimum: 0, description: "0-based index from the attachments manifest to read extracted text for one attachment."},
+        attachment_filename: {type: "string", maxLength: 300, description: "Filename from the attachments manifest to read extracted text for one attachment."},
+        attachment_offset: {type: "integer", minimum: 0, default: 0, description: "Character offset into the selected attachment's extracted text (default 0)."},
+        attachment_max_chars: {type: "integer", minimum: 100, maximum: 30000, default: 12000, description: "Maximum characters of extracted attachment text to return per call (default 12000, max 30000)."},
       },
       additionalProperties: false,
     },
@@ -902,10 +914,71 @@ function formatChangeRow(c: Row) {
   };
 }
 
-export async function getOpportunity(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
-  unknownKeys(args, ["notice_id", "solicitation_number"]);
+async function resolveOpportunityAttachments(
+  attachmentsR2: AttachmentsBucket | undefined,
+  noticeId: string,
+  opts: {
+    attachmentIndex?: number;
+    attachmentFilename?: string;
+    attachmentOffset: number;
+    attachmentMaxChars: number;
+  },
+) {
+  if (!attachmentsR2) {
+    return {hasBucket: false as const, attachments: undefined, attachmentText: undefined};
+  }
+  const bundle = await fetchAttachmentBundle(attachmentsR2, noticeId);
+  if (!bundle) {
+    return {hasBucket: true as const, attachments: null, attachmentText: undefined};
+  }
+  const manifest = buildAttachmentManifest(bundle, noticeId);
+  const attachments = {
+    total_files: manifest.total_files,
+    extracted_at: manifest.extracted_at,
+    files: manifest.files,
+    skipped: manifest.skipped,
+    hint: "Pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a file.",
+  };
+  let attachmentText;
+  if (opts.attachmentIndex !== undefined || opts.attachmentFilename !== undefined) {
+    const slice = extractAttachmentFileSlice(
+      bundle,
+      {index: opts.attachmentIndex, filename: opts.attachmentFilename},
+      {offset: opts.attachmentOffset, maxChars: opts.attachmentMaxChars},
+    );
+    if (!slice) {
+      throw new ToolError(
+        opts.attachmentIndex !== undefined
+          ? `attachment_index ${opts.attachmentIndex} is out of range (this notice has ${manifest.total_files} extracted file${manifest.total_files === 1 ? "" : "s"}).`
+          : `No extracted attachment matches filename "${opts.attachmentFilename}". Check attachments.files for available filenames.`,
+      );
+    }
+    attachmentText = slice;
+  }
+  return {hasBucket: true as const, attachments, attachmentText};
+}
+
+export async function getOpportunity(
+  db: Database,
+  args: Args,
+  now = new Date(),
+  historyDb?: Database,
+  historyDbOlder?: Database,
+  attachmentsR2?: AttachmentsBucket,
+) {
+  unknownKeys(args, ["notice_id", "solicitation_number", "attachment_index", "attachment_filename", "attachment_offset", "attachment_max_chars"]);
   const id = str(args, "notice_id", 32);
   const sol = str(args, "solicitation_number", 100);
+  const attachmentIndex = args.attachment_index === undefined || args.attachment_index === null
+    ? undefined
+    : int(args, "attachment_index", 0, 0, 10_000);
+  const attachmentFilename = str(args, "attachment_filename", 300);
+  if (attachmentIndex !== undefined && attachmentFilename !== undefined) {
+    throw new ToolError("Pass either attachment_index or attachment_filename, not both.");
+  }
+  const attachmentOffset = int(args, "attachment_offset", 0, 0, 10_000_000);
+  const attachmentMaxChars = int(args, "attachment_max_chars", DEFAULT_MCP_ATTACHMENT_MAX_CHARS, 100, MAX_MCP_ATTACHMENT_MAX_CHARS);
+  const attachmentOpts = {attachmentIndex, attachmentFilename, attachmentOffset, attachmentMaxChars};
   let activeHit: string, histHit: string, hitParams: unknown[];
   if (id !== undefined) {
     if (!NOTICE_ID.test(id)) throw new ToolError("notice_id must be the 32-character hexadecimal notice ID from SAM.gov.");
@@ -940,7 +1013,14 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
     }
     const related = (JSON.parse(row.related_json) as Row[]).map(r => formatRelatedItem(r, false));
     const relatedTotal: number = row.related_total;
-    const notes = ["Attachments and amendment documents are not included; open the sam.gov link for them.", ...freshnessNotes];
+    const att = await resolveOpportunityAttachments(attachmentsR2, row.notice_id, attachmentOpts);
+    const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
+    const notes = hasExtractedFiles
+      ? [...freshnessNotes]
+      : ["Attachments and amendment documents are not included; open the sam.gov link for them.", ...freshnessNotes];
+    if (att.hasBucket && !att.attachments && (attachmentIndex !== undefined || attachmentFilename !== undefined)) {
+      notes.unshift("No extracted attachments are available for this notice; open the sam.gov link for them.");
+    }
     if (row.is_latest === 0) notes.unshift("A newer version of this notice exists; related_notices entries with latest_version true are current.");
     if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
       notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
@@ -978,6 +1058,8 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
       description: row.description,
       links: {sam_gov: publicLink(row.notice_id), additional_info: row.additional_info_link},
       related_notices: related,
+      ...(att.hasBucket ? {attachments: att.attachments} : {}),
+      ...(att.attachmentText ? {attachment_text: att.attachmentText} : {}),
       notes,
       source: SOURCE,
     };
@@ -1119,7 +1201,14 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
   const related = combinedRaw.slice(0, 20).map(x => formatRelatedItem(x.r, x.arch));
   const relatedTotal = activeSibTotal + archivedSibTotal;
 
-  const notes = ["Attachments and amendment documents are not included; open the sam.gov link for them.", ...freshnessNotes];
+  const att = await resolveOpportunityAttachments(attachmentsR2, row.notice_id, attachmentOpts);
+  const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
+  const notes = hasExtractedFiles
+    ? [...freshnessNotes]
+    : ["Attachments and amendment documents are not included; open the sam.gov link for them.", ...freshnessNotes];
+  if (att.hasBucket && !att.attachments && (attachmentIndex !== undefined || attachmentFilename !== undefined)) {
+    notes.unshift("No extracted attachments are available for this notice; open the sam.gov link for them.");
+  }
   if (isArchived) {
     notes.unshift(`This notice is archived on SAM.gov (archived ${row.archived_on}).`);
   }
@@ -1164,6 +1253,8 @@ export async function getOpportunity(db: Database, args: Args, now = new Date(),
     links: {sam_gov: publicLink(row.notice_id), additional_info: row.additional_info_link},
     related_notices: related,
     ...(revisionHistory.length ? {revision_history: revisionHistory} : {}),
+    ...(att.hasBucket ? {attachments: att.attachments} : {}),
+    ...(att.attachmentText ? {attachment_text: att.attachmentText} : {}),
     notes,
     source: isArchived || archivedSibTotal > 0 || revisionHistory.length > 0 ? ARCHIVED_SOURCE : SOURCE,
   };
@@ -1421,9 +1512,9 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
   };
 }
 
-export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database) => Promise<unknown>> = {
+export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket) => Promise<unknown>> = {
   search_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => searchOpportunities(db, args, new Date(), historyDb, historyDbOlder),
-  get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => getOpportunity(db, args, new Date(), historyDb, historyDbOlder),
+  get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2) => getOpportunity(db, args, new Date(), historyDb, historyDbOlder, attachmentsR2),
   summarize_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => summarizeOpportunities(db, args, new Date(), historyDb, historyDbOlder),
   get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder) => {
     const [opportunities, publicFiles] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!)]);
