@@ -1723,10 +1723,93 @@ export async function handleExplorerApi(
       throw err;
     }
 
-    const bundle = await fetchAttachmentBundle(attachmentsR2, noticeId);
-    if (!bundle) {
+    const edgeDefaultCache = (globalThis as {caches?: {default?: {match(k: Request): Promise<Response | undefined>; put(k: Request, r: Response): Promise<void>}}}).caches?.default;
+    const attCache = answerCache ?? edgeDefaultCache;
+    const useEdgeMemCache = Boolean(edgeDefaultCache) && !answerCache;
+    const browserCacheControl = "public, max-age=300, stale-while-revalidate=600";
+    const ifNoneMatch = request.headers.get("If-None-Match");
+
+    let attCacheKey: Request | undefined;
+    if (attCache) {
+      const normalizedAttParams = {
+        file: fileParam ?? null,
+        all: wantAll,
+        offset: offset ?? null,
+        max_chars: maxChars ?? null,
+        page_start: pageStart ?? null,
+        page_end: pageEnd ?? null,
+      };
+      const digest = await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(JSON.stringify(["explorer-att-v1", release, noticeId, normalizedAttParams])),
+      );
+      const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+      attCacheKey = new Request(`https://explorer-cache.sam.1102tools.com/att/${hex}`);
+      const hit = await attCache.match(attCacheKey).catch(() => undefined);
+      if (hit) {
+        const etag = hit.headers.get("ETag") ?? undefined;
+        const baseHeaders: Record<string, string> = {
+          "Cache-Control": browserCacheControl,
+          "X-1102tools-Cache": "hit",
+          ...(etag ? {ETag: etag} : {}),
+          ...explorerCorsHeaders(request),
+        };
+        if (etag && ifNoneMatch && ifNoneMatch.split(",").map(s => s.trim()).includes(etag)) {
+          recordExplorerMetric(metrics, "attachments", url.searchParams, "hit", 304, Date.now() - started);
+          return new Response(null, {status: 304, headers: baseHeaders});
+        }
+        const text = await hit.text();
+        recordExplorerMetric(metrics, "attachments", url.searchParams, "hit", 200, Date.now() - started);
+        return new Response(request.method === "HEAD" ? null : text, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            ...baseHeaders,
+          },
+        });
+      }
+    }
+
+    const respondCached = async (payload: unknown, edgeTtlSeconds: number, etagStamp: string): Promise<Response> => {
+      const body = JSON.stringify(payload);
+      const etag = `W/"${noticeId.slice(0, 8)}-${etagStamp}-${body.length}"`;
+      if (attCache && attCacheKey) {
+        const putPromise = attCache.put(
+          attCacheKey,
+          new Response(body, {
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": `public, max-age=${edgeTtlSeconds}`,
+              ETag: etag,
+            },
+          }),
+        ).catch(() => {});
+        if (waitUntil) waitUntil(putPromise);
+        else await putPromise;
+      }
+      const baseHeaders: Record<string, string> = {
+        "Cache-Control": browserCacheControl,
+        ETag: etag,
+        "X-1102tools-Cache": "miss",
+        ...explorerCorsHeaders(request),
+      };
+      if (ifNoneMatch && ifNoneMatch.split(",").map(s => s.trim()).includes(etag)) {
+        recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 304, Date.now() - started);
+        return new Response(null, {status: 304, headers: baseHeaders});
+      }
       recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 200, Date.now() - started);
-      return jsonResponse(
+      return new Response(request.method === "HEAD" ? null : body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...baseHeaders,
+        },
+      });
+    };
+
+    const bundle = await fetchAttachmentBundle(attachmentsR2, noticeId, {useMemCache: useEdgeMemCache});
+    if (!bundle) {
+      return respondCached(
         {
           available: false,
           notice_id: noticeId,
@@ -1735,11 +1818,12 @@ export async function handleExplorerApi(
           files: [],
           skipped: [],
         },
-        request,
-        200,
-        {"Cache-Control": "public, max-age=300, stale-while-revalidate=600"},
+        300,
+        "none",
       );
     }
+
+    const etagStamp = (bundle.extracted_at ?? "ok").replace(/[^A-Za-z0-9]/g, "").slice(0, 16) || "ok";
 
     if (fileParam) {
       let slice = /^\d+$/.test(fileParam)
@@ -1762,37 +1846,23 @@ export async function handleExplorerApi(
           {"Cache-Control": "public, max-age=60"},
         );
       }
-      recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 200, Date.now() - started);
-      return jsonResponse(
+      return respondCached(
         {
           available: true,
           notice_id: (bundle.notice_id || noticeId).toLowerCase(),
           extracted_at: bundle.extracted_at ?? null,
           file: slice,
         },
-        request,
-        200,
-        {"Cache-Control": "public, max-age=600, stale-while-revalidate=3600"},
+        600,
+        `${etagStamp}-f${slice.index}`,
       );
     }
 
     if (wantAll) {
-      recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 200, Date.now() - started);
-      return jsonResponse(
-        buildAttachmentAllFiles(bundle, noticeId),
-        request,
-        200,
-        {"Cache-Control": "public, max-age=600, stale-while-revalidate=3600"},
-      );
+      return respondCached(buildAttachmentAllFiles(bundle, noticeId), 600, `${etagStamp}-all`);
     }
 
-    recordExplorerMetric(metrics, "attachments", url.searchParams, "miss", 200, Date.now() - started);
-    return jsonResponse(
-      buildAttachmentManifest(bundle, noticeId),
-      request,
-      200,
-      {"Cache-Control": "public, max-age=600, stale-while-revalidate=3600"},
-    );
+    return respondCached(buildAttachmentManifest(bundle, noticeId), 600, `${etagStamp}-m`);
   }
 
   if (!["overview", "search", "notice", "changes", "card.svg", "export.csv", "export.md"].includes(endpoint)) {

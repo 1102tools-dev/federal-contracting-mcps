@@ -84,6 +84,93 @@ export const MAX_MCP_ATTACHMENT_MAX_CHARS = 30_000;
 export const MAX_EXPLORER_SINGLE_FILE_CHARS = 500_000;
 export const MAX_EXPLORER_ALL_FILES_CHARS = 500_000;
 
+// Short-lived bounded in-isolate LRU cache for parsed R2 attachment bundles.
+// Eliminates repeat R2 GET + gunzip + JSON.parse across sequential MCP chunk reads
+// and multi-file Explorer clicks within the same Worker isolate.
+const BUNDLE_MEM_CACHE_MAX = 12;
+const BUNDLE_MEM_CACHE_TTL_MS = 60_000;
+const BUNDLE_MISS_TTL_MS = 30_000;
+const BUNDLE_MEM_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+
+interface BundleCacheEntry {
+  bundle: RawAttachmentBundle | null;
+  bytes: number;
+  expiresAt: number;
+}
+
+const bundleMemCache = new Map<string, BundleCacheEntry>();
+let bundleMemCacheBytes = 0;
+const inFlightBundleFetches = new Map<string, Promise<RawAttachmentBundle | null>>();
+const cleanedTextCache = new WeakMap<RawAttachmentBundle, Map<number, string>>();
+
+function hasEdgeRuntime(): boolean {
+  return Boolean((globalThis as {caches?: {default?: unknown}}).caches?.default);
+}
+
+/** Clears the in-isolate attachment bundle LRU cache (used by tests). */
+export function clearAttachmentBundleCache(): void {
+  bundleMemCache.clear();
+  bundleMemCacheBytes = 0;
+  inFlightBundleFetches.clear();
+}
+
+function getCachedBundle(key: string): {hit: true; bundle: RawAttachmentBundle | null} | {hit: false} {
+  const entry = bundleMemCache.get(key);
+  if (!entry) return {hit: false};
+  if (entry.expiresAt <= Date.now()) {
+    bundleMemCache.delete(key);
+    bundleMemCacheBytes = Math.max(0, bundleMemCacheBytes - entry.bytes);
+    return {hit: false};
+  }
+  // Refresh LRU recency
+  bundleMemCache.delete(key);
+  bundleMemCache.set(key, entry);
+  return {hit: true, bundle: entry.bundle};
+}
+
+function setCachedBundle(key: string, bundle: RawAttachmentBundle | null, bytes: number): void {
+  if (bytes > BUNDLE_MEM_CACHE_MAX_BYTES) return;
+  const now = Date.now();
+  const existing = bundleMemCache.get(key);
+  if (existing) {
+    bundleMemCache.delete(key);
+    bundleMemCacheBytes = Math.max(0, bundleMemCacheBytes - existing.bytes);
+  }
+  // Sweep expired entries first
+  for (const [k, v] of bundleMemCache) {
+    if (v.expiresAt <= now) {
+      bundleMemCache.delete(k);
+      bundleMemCacheBytes = Math.max(0, bundleMemCacheBytes - v.bytes);
+    }
+  }
+  while (
+    bundleMemCache.size >= BUNDLE_MEM_CACHE_MAX ||
+    (bundleMemCacheBytes + bytes > BUNDLE_MEM_CACHE_MAX_BYTES && bundleMemCache.size > 0)
+  ) {
+    const oldestKey = bundleMemCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = bundleMemCache.get(oldestKey);
+    bundleMemCache.delete(oldestKey);
+    if (oldest) bundleMemCacheBytes = Math.max(0, bundleMemCacheBytes - oldest.bytes);
+  }
+  const ttl = bundle ? BUNDLE_MEM_CACHE_TTL_MS : BUNDLE_MISS_TTL_MS;
+  bundleMemCache.set(key, {bundle, bytes, expiresAt: now + ttl});
+  bundleMemCacheBytes += bytes;
+}
+
+function getCleanedFileText(bundle: RawAttachmentBundle, index: number, raw: string | undefined | null): string {
+  let perBundle = cleanedTextCache.get(bundle);
+  if (!perBundle) {
+    perBundle = new Map<number, string>();
+    cleanedTextCache.set(bundle, perBundle);
+  }
+  const cached = perBundle.get(index);
+  if (cached !== undefined) return cached;
+  const cleaned = cleanAttachmentText(raw);
+  perBundle.set(index, cleaned);
+  return cleaned;
+}
+
 /** Normalizes stray PDF bullet glyphs and collapses excessive blank lines. */
 export function cleanAttachmentText(raw: string | undefined | null): string {
   if (!raw) return "";
@@ -121,20 +208,54 @@ export function filterByPageRange(text: string, pageStart?: number, pageEnd?: nu
 export async function fetchAttachmentBundle(
   bucket: AttachmentsBucket | undefined,
   noticeId: string,
+  opts?: {useMemCache?: boolean},
 ): Promise<RawAttachmentBundle | null> {
   if (!bucket) return null;
-  const key = `notices/${noticeId.toLowerCase()}.json.gz`;
-  try {
-    const obj = await bucket.get(key);
-    if (!obj?.body) return null;
-    const decompressed = obj.body.pipeThrough(new DecompressionStream("gzip"));
-    const jsonText = await new Response(decompressed).text();
-    const parsed = JSON.parse(jsonText) as RawAttachmentBundle;
-    if (!parsed || typeof parsed !== "object") return null;
-    return parsed;
-  } catch {
-    return null;
+  const normalizedId = noticeId.toLowerCase();
+  const key = `notices/${normalizedId}.json.gz`;
+  const useCache = opts?.useMemCache ?? hasEdgeRuntime();
+  if (useCache) {
+    const cached = getCachedBundle(normalizedId);
+    if (cached.hit) return cached.bundle;
+    const inflight = inFlightBundleFetches.get(normalizedId);
+    if (inflight) return inflight;
   }
+
+  const load = (async (): Promise<RawAttachmentBundle | null> => {
+    try {
+      const obj = await bucket.get(key);
+      if (!obj?.body) {
+        if (useCache) setCachedBundle(normalizedId, null, 64);
+        return null;
+      }
+      const decompressed = obj.body.pipeThrough(new DecompressionStream("gzip"));
+      const jsonText = await new Response(decompressed).text();
+      const parsed = JSON.parse(jsonText) as RawAttachmentBundle;
+      if (!parsed || typeof parsed !== "object") {
+        if (useCache) setCachedBundle(normalizedId, null, 64);
+        return null;
+      }
+      if (useCache) {
+        // Estimate heap footprint (~2 bytes per UTF-16 char of the JSON payload).
+        setCachedBundle(normalizedId, parsed, jsonText.length * 2);
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  })();
+
+  if (useCache) {
+    inFlightBundleFetches.set(normalizedId, load);
+    try {
+      return await load;
+    } finally {
+      if (inFlightBundleFetches.get(normalizedId) === load) {
+        inFlightBundleFetches.delete(normalizedId);
+      }
+    }
+  }
+  return load;
 }
 
 /** Builds a lightweight manifest (no file text). */
@@ -191,7 +312,7 @@ export function extractAttachmentFileSlice(
   const hit = findAttachmentFile(bundle, selector);
   if (!hit) return null;
   const {index, file} = hit;
-  let cleaned = cleanAttachmentText(file.text);
+  let cleaned = getCleanedFileText(bundle, index, file.text);
   if (options.pageStart !== undefined || options.pageEnd !== undefined) {
     cleaned = filterByPageRange(cleaned, options.pageStart, options.pageEnd);
   }
@@ -228,13 +349,18 @@ export function buildAttachmentAllFiles(
   let remaining = Math.max(0, maxTotalChars);
   let anyTruncated = false;
   const files = manifest.files.map((item, idx) => {
-    const cleaned = cleanAttachmentText(rawFiles[idx]?.text);
+    if (remaining === 0) {
+      const hasAnyText = Boolean(rawFiles[idx]?.text && rawFiles[idx]!.text!.trim().length > 0);
+      if (hasAnyText) anyTruncated = true;
+      return {...item, text: "", truncated: hasAnyText};
+    }
+    const cleaned = getCleanedFileText(bundle, idx, rawFiles[idx]?.text);
     if (cleaned.length <= remaining) {
       remaining -= cleaned.length;
       return {...item, text: cleaned, truncated: false};
     }
     anyTruncated = true;
-    const text = remaining > 0 ? cleaned.slice(0, remaining) : "";
+    const text = cleaned.slice(0, remaining);
     remaining = 0;
     return {...item, text, truncated: true};
   });

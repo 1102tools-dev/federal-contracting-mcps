@@ -9,6 +9,7 @@ import {
   fetchAttachmentBundle,
   MAX_MCP_ATTACHMENT_MAX_CHARS,
   type AttachmentsBucket,
+  type RawAttachmentBundle,
 } from "./attachments.ts";
 
 // Hosted SAM.gov tools query separate D1 mirrors of public opportunities,
@@ -914,8 +915,9 @@ function formatChangeRow(c: Row) {
   };
 }
 
-async function resolveOpportunityAttachments(
-  attachmentsR2: AttachmentsBucket | undefined,
+function resolveOpportunityAttachmentsFromBundle(
+  hasBucket: boolean,
+  bundle: RawAttachmentBundle | null,
   noticeId: string,
   opts: {
     attachmentIndex?: number;
@@ -924,10 +926,9 @@ async function resolveOpportunityAttachments(
     attachmentMaxChars: number;
   },
 ) {
-  if (!attachmentsR2) {
+  if (!hasBucket) {
     return {hasBucket: false as const, attachments: undefined, attachmentText: undefined};
   }
-  const bundle = await fetchAttachmentBundle(attachmentsR2, noticeId);
   if (!bundle) {
     return {hasBucket: true as const, attachments: null, attachmentText: undefined};
   }
@@ -958,6 +959,19 @@ async function resolveOpportunityAttachments(
   return {hasBucket: true as const, attachments, attachmentText};
 }
 
+function buildAttachmentNotes(
+  att: ReturnType<typeof resolveOpportunityAttachmentsFromBundle>,
+  freshnessNotes: string[],
+  requestedSpecificAttachment: boolean,
+): string[] {
+  const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
+  if (hasExtractedFiles) return [...freshnessNotes];
+  if (att.hasBucket && !att.attachments && requestedSpecificAttachment) {
+    return ["No extracted attachments are available for this notice; open the sam.gov link for them.", ...freshnessNotes];
+  }
+  return ["Attachments and amendment documents are not included; open the sam.gov link for them.", ...freshnessNotes];
+}
+
 export async function getOpportunity(
   db: Database,
   args: Args,
@@ -979,6 +993,8 @@ export async function getOpportunity(
   const attachmentOffset = int(args, "attachment_offset", 0, 0, 10_000_000);
   const attachmentMaxChars = int(args, "attachment_max_chars", DEFAULT_MCP_ATTACHMENT_MAX_CHARS, 100, MAX_MCP_ATTACHMENT_MAX_CHARS);
   const attachmentOpts = {attachmentIndex, attachmentFilename, attachmentOffset, attachmentMaxChars};
+  const requestedSpecificAttachment = attachmentIndex !== undefined || attachmentFilename !== undefined;
+  const hasBucket = Boolean(attachmentsR2);
   let activeHit: string, histHit: string, hitParams: unknown[];
   if (id !== undefined) {
     if (!NOTICE_ID.test(id)) throw new ToolError("notice_id must be the 32-character hexadecimal notice ID from SAM.gov.");
@@ -995,6 +1011,11 @@ export async function getOpportunity(
   } else {
     throw new ToolError("Pass notice_id or solicitation_number.");
   }
+
+  // When notice_id is already known, fetch R2 attachments in parallel with D1 so R2 adds ~0 ms.
+  const earlyBundlePromise = (id !== undefined && attachmentsR2)
+    ? fetchAttachmentBundle(attachmentsR2, id.toLowerCase())
+    : undefined;
 
   if (!historyDb) {
     const [row] = (await db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>()).results;
@@ -1013,14 +1034,11 @@ export async function getOpportunity(
     }
     const related = (JSON.parse(row.related_json) as Row[]).map(r => formatRelatedItem(r, false));
     const relatedTotal: number = row.related_total;
-    const att = await resolveOpportunityAttachments(attachmentsR2, row.notice_id, attachmentOpts);
-    const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
-    const notes = hasExtractedFiles
-      ? [...freshnessNotes]
-      : ["Attachments and amendment documents are not included; open the sam.gov link for them.", ...freshnessNotes];
-    if (att.hasBucket && !att.attachments && (attachmentIndex !== undefined || attachmentFilename !== undefined)) {
-      notes.unshift("No extracted attachments are available for this notice; open the sam.gov link for them.");
-    }
+    const bundle = earlyBundlePromise
+      ? await earlyBundlePromise
+      : (attachmentsR2 ? await fetchAttachmentBundle(attachmentsR2, row.notice_id) : null);
+    const att = resolveOpportunityAttachmentsFromBundle(hasBucket, bundle, row.notice_id, attachmentOpts);
+    const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment);
     if (row.is_latest === 0) notes.unshift("A newer version of this notice exists; related_notices entries with latest_version true are current.");
     if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
       notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
@@ -1155,7 +1173,12 @@ export async function getOpportunity(
     return {rows: [], total: 0};
   };
 
-  const [activeExtraRes, histSibRes, olderSibRes] = await Promise.allSettled([
+  // Kick off R2 attachment fetch as soon as notice_id is resolved (already in flight when looked up by notice_id),
+  // running in parallel with the secondary cross-DB sibling queries.
+  const bundlePromise = earlyBundlePromise
+    ?? (attachmentsR2 ? fetchAttachmentBundle(attachmentsR2, row.notice_id) : Promise.resolve(null));
+
+  const [activeExtraRes, histSibRes, olderSibRes, bundleSettled] = await Promise.allSettled([
     (id !== undefined && row.solicitation_number && isArchived && !actRow?.notice_id)
       ? db.prepare(
           `SELECT notice_id, notice_type, title, posted_date, posted_at, response_deadline, award_number, awardee, award_amount, is_latest,
@@ -1166,10 +1189,12 @@ export async function getOpportunity(
       : Promise.resolve(null),
     collectArchShard(historyDb, histRow),
     collectArchShard(historyDbOlder, olderRow),
+    bundlePromise,
   ]);
   const activeExtra = activeExtraRes.status === "fulfilled" ? activeExtraRes.value : null;
   const histSib = histSibRes.status === "fulfilled" ? histSibRes.value : {rows: [] as Row[], total: 0};
   const olderSib = olderSibRes.status === "fulfilled" ? olderSibRes.value : {rows: [] as Row[], total: 0};
+  const bundle = bundleSettled.status === "fulfilled" ? bundleSettled.value : null;
   if (activeExtra) {
     activeSiblings = activeExtra.results;
     activeSibTotal = Number(activeExtra.results[0]?._tot ?? 0);
@@ -1201,14 +1226,8 @@ export async function getOpportunity(
   const related = combinedRaw.slice(0, 20).map(x => formatRelatedItem(x.r, x.arch));
   const relatedTotal = activeSibTotal + archivedSibTotal;
 
-  const att = await resolveOpportunityAttachments(attachmentsR2, row.notice_id, attachmentOpts);
-  const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
-  const notes = hasExtractedFiles
-    ? [...freshnessNotes]
-    : ["Attachments and amendment documents are not included; open the sam.gov link for them.", ...freshnessNotes];
-  if (att.hasBucket && !att.attachments && (attachmentIndex !== undefined || attachmentFilename !== undefined)) {
-    notes.unshift("No extracted attachments are available for this notice; open the sam.gov link for them.");
-  }
+  const att = resolveOpportunityAttachmentsFromBundle(hasBucket, bundle, row.notice_id, attachmentOpts);
+  const notes = buildAttachmentNotes(att, freshnessNotes, requestedSpecificAttachment);
   if (isArchived) {
     notes.unshift(`This notice is archived on SAM.gov (archived ${row.archived_on}).`);
   }

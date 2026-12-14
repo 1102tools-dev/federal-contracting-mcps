@@ -5,6 +5,7 @@ import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import {
   cleanAttachmentText,
+  clearAttachmentBundleCache,
   extractAttachmentFileSlice,
   fetchAttachmentBundle,
   type AttachmentsBucket,
@@ -209,4 +210,92 @@ test("Explorer API /api/explorer/attachments/:noticeId serves manifest, single f
   // Bad notice ID -> 400
   const r5 = await handleExplorerApi(makeReq(`/api/explorer/attachments/not-a-hex-id`), new URL(`https://sam.1102tools.com/api/explorer/attachments/not-a-hex-id`), db, [], null, "test", undefined, undefined, undefined, bucket);
   assert.equal(r5.status, 400);
+});
+
+test("in-isolate bundle cache avoids repeat R2 fetches and deduplicates concurrent reads", async () => {
+  clearAttachmentBundleCache();
+  let gets = 0;
+  const base = fakeR2({[`notices/${SAMPLE_ID}.json.gz`]: SAMPLE_BUNDLE});
+  const countingBucket: AttachmentsBucket = {
+    async get(key: string) {
+      gets += 1;
+      return base.get(key);
+    },
+  };
+  const [a, b] = await Promise.all([
+    fetchAttachmentBundle(countingBucket, SAMPLE_ID, {useMemCache: true}),
+    fetchAttachmentBundle(countingBucket, SAMPLE_ID, {useMemCache: true}),
+  ]);
+  assert.ok(a && b);
+  assert.equal(gets, 1);
+  const c = await fetchAttachmentBundle(countingBucket, SAMPLE_ID, {useMemCache: true});
+  assert.ok(c);
+  assert.equal(gets, 1);
+  clearAttachmentBundleCache();
+});
+
+test("Explorer attachments API caches in edge cache, supports ETag 304, and varies CORS by Origin", async () => {
+  const {db} = sqliteDb("schema.sql");
+  let gets = 0;
+  const base = fakeR2({[`notices/${SAMPLE_ID}.json.gz`]: SAMPLE_BUNDLE});
+  const countingBucket: AttachmentsBucket = {
+    async get(key: string) {
+      gets += 1;
+      return base.get(key);
+    },
+  };
+  const store = new Map<string, Response>();
+  const fakeCache = {
+    async match(k: Request) {
+      const hit = store.get(k.url);
+      return hit ? hit.clone() : undefined;
+    },
+    async put(k: Request, r: Response) {
+      store.set(k.url, r.clone());
+    },
+  };
+  const url = new URL(`https://sam.1102tools.com/api/explorer/attachments/${SAMPLE_ID}?file=0&max_chars=50000`);
+  const r1 = await handleExplorerApi(new Request(url, {headers: {Origin: "https://1102tools.com"}}), url, db, [], null, "test", fakeCache, undefined, undefined, countingBucket);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(r1.headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
+  const etag = r1.headers.get("ETag");
+  assert.ok(etag);
+  assert.equal(gets, 1);
+
+  // Second request from a different allowed Origin hits edge cache with its own CORS header and 0 R2 gets
+  const r2 = await handleExplorerApi(new Request(url, {headers: {Origin: "https://preview.1102tools.pages.dev"}}), url, db, [], null, "test", fakeCache, undefined, undefined, countingBucket);
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(r2.headers.get("Access-Control-Allow-Origin"), "https://preview.1102tools.pages.dev");
+  assert.equal(gets, 1);
+
+  // Conditional request with matching ETag returns 304 Not Modified
+  const r3 = await handleExplorerApi(new Request(url, {headers: {Origin: "https://1102tools.com", "If-None-Match": etag}}), url, db, [], null, "test", fakeCache, undefined, undefined, countingBucket);
+  assert.equal(r3.status, 304);
+  assert.equal(r3.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(r3.headers.get("Access-Control-Allow-Origin"), "https://1102tools.com");
+  assert.equal(gets, 1);
+});
+
+test("get_opportunity emits a single clean note when attachment_index is requested on a notice with no R2 bundle", async () => {
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-14T00:00:00Z"),
+    JSON.stringify("2026-12-14"),
+  );
+  const otherId = "b".repeat(32);
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h3')`).run(
+    otherId, "SOL-NO-ATT-2", "No Attachments 2", "Solicitation", "2026-12-10", "2026-12-10T12:00:00Z", "Desc.",
+  );
+  const bucket = fakeR2({});
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: bucket, REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({
+    jsonrpc: "2.0", id: 9, method: "tools/call",
+    params: {name: "get_opportunity", arguments: {notice_id: otherId, attachment_index: 0}},
+  }, env);
+  const notes: string[] = res.result.structuredContent.notes;
+  assert.ok(notes.some(n => /No extracted attachments are available/i.test(n)));
+  assert.equal(notes.some(n => /Attachments and amendment documents are not included/i.test(n)), false);
 });
