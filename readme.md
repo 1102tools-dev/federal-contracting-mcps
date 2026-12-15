@@ -9,7 +9,6 @@
 - **[Daily SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a day for new and updated opportunities matching your filters.
 - **[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf):** ready-to-run capture, pricing, teaming, and FAR workflows.
 - **[Bulk Federal Data Downloads](https://1102tools.com/bulk-downloads):** direct links to official public agency files — SAM.gov CSVs (FY1998+), eCFR XML (all 50 titles), BLS OEWS wages, and GSA Per Diem spreadsheets.
-- **[Bulk eCFR Downloads](https://1102tools.com/ecfr-downloads):** direct no-login links to official GovInfo bulk XML for Title 48 (FAR and agency supplements) and all 50 CFR titles.
 
 <a href="https://1102tools.com/usage"><img src="https://1102tools.com/data/usage-card.svg" alt="Live usage: 30-day hosted MCP tool calls across Claude, ChatGPT, Codex, and more" width="560"></a>
 
