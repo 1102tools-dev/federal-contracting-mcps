@@ -44,7 +44,8 @@ jobs:
         run: npm ci --prefix deploy/sam-gov --ignore-scripts
       - name: Load the latest SAM.gov file into D1
         run: |
-          python scripts/load_sam_opportunities.py --remote > status.json
+          # Active notices only: the unified 6-year archive + Silent Edits sync runs on origin-host (sam-history-sync.timer).
+          python scripts/load_sam_opportunities.py --remote --no-history > status.json
           { echo '```json'; cat status.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   alert:
