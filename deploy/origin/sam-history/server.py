@@ -26,10 +26,6 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-# Ensure any SQLite WAL -shm file created by the container is group-writable (0664)
-# for the samhist group so host sync (service user and group) shares WAL locks seamlessly.
-os.umask(0o002)
-
 DB_PATH = os.environ.get("SAM_HISTORY_DB", "/data/sam-history.sqlite")
 RELEASE_SHA = os.environ.get("RELEASE_SHA", "development")
 QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "5.0"))
@@ -87,7 +83,7 @@ def _get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=True)
     conn.execute("PRAGMA query_only = ON")
     conn.execute("PRAGMA trusted_schema = OFF")
-    conn.execute("PRAGMA busy_timeout = 3000")
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA temp_store = MEMORY")
     conn.execute(f"PRAGMA cache_size = {CACHE_SIZE_KIB}")
 

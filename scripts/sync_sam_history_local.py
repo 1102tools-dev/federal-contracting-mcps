@@ -138,19 +138,13 @@ class LocalSqlite:
         return rows
 
 
-def ensure_wal_permissions(db_path: Path) -> None:
-    """Keep .sqlite and -wal 0644 (read-only for container) and -shm 0664 (samhist writable)."""
-    try:
-        os.umask(0o002)
-    except OSError:
-        pass
-    for suffix, mode in (("", 0o644), ("-wal", 0o644), ("-shm", 0o664)):
-        p = Path(f"{db_path}{suffix}")
-        if p.exists():
-            try:
-                os.chmod(p, mode)
-            except OSError:
-                pass
+def ensure_db_permissions(db_path: Path) -> None:
+    """Keep sam-history.sqlite world-readable (0644) for the :ro non-root container."""
+    if db_path.exists():
+        try:
+            os.chmod(db_path, 0o644)
+        except OSError:
+            pass
 
 
 def init_snapshot_db(snap_path: Path) -> sqlite3.Connection:
@@ -336,7 +330,7 @@ def compute_top50(local_db: LocalSqlite) -> list[dict[str, Any]]:
     )
 
 
-def compute_and_store_status(
+def compute_status_payload(
     con: sqlite3.Connection,
     *,
     file_date: str,
@@ -346,6 +340,7 @@ def compute_and_store_status(
     last_load: dict[str, Any],
     backfill_sources: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compute history_status rollups + top50 using read-only queries (holds no write lock)."""
     local_db = LocalSqlite(con)
     agg = local_db.query(
         "SELECT COUNT(*) AS n, COALESCE(SUM(is_latest), 0) AS lat, "
@@ -380,7 +375,11 @@ def compute_and_store_status(
         new_status["source_last_modified"] = source_last_modified
     if backfill_sources is not None:
         new_status["backfill_sources"] = backfill_sources
+    top50 = compute_top50(local_db)
+    return new_status, top50
 
+
+def store_status_payload(con: sqlite3.Connection, new_status: dict[str, Any]) -> None:
     for k, v in new_status.items():
         con.execute(
             "INSERT INTO history_status (key, value) VALUES (?, ?) "
@@ -388,7 +387,28 @@ def compute_and_store_status(
             (k, json.dumps(v, separators=(",", ":"))),
         )
     con.execute("DELETE FROM history_status WHERE key = ?", (L.LOADING_KEY,))
-    top50 = compute_top50(local_db)
+
+
+def compute_and_store_status(
+    con: sqlite3.Connection,
+    *,
+    file_date: str,
+    source_sha: str | None,
+    source_last_modified: str | None,
+    changes_tracked_since: str,
+    last_load: dict[str, Any],
+    backfill_sources: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    new_status, top50 = compute_status_payload(
+        con,
+        file_date=file_date,
+        source_sha=source_sha,
+        source_last_modified=source_last_modified,
+        changes_tracked_since=changes_tracked_since,
+        last_load=last_load,
+        backfill_sources=backfill_sources,
+    )
+    store_status_payload(con, new_status)
     return new_status, top50
 
 
@@ -625,30 +645,22 @@ def bootstrap(
     )
     con.commit()
 
-    # 8. Switch to WAL mode and checkpoint cleanly
-    con.execute("PRAGMA journal_mode = WAL;")
+    # 8. Keep DELETE journal mode so the read-only container mounts /data:ro cleanly
+    con.execute("PRAGMA journal_mode = DELETE;")
     con.execute("PRAGMA synchronous = NORMAL;")
-    con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     con.close()
 
-    # Clean old sidecars before atomic move into live path
-    for sfx in ("-wal", "-shm"):
+    # Clean any stale sidecars before atomic move into live path
+    for sfx in ("-wal", "-shm", "-journal"):
         p = Path(f"{db_path}{sfx}")
         if p.exists():
             p.unlink()
     staging_path.replace(db_path)
-    for sfx in ("-wal", "-shm"):
+    for sfx in ("-wal", "-shm", "-journal"):
         sp = Path(f"{staging_path}{sfx}")
         if sp.exists():
             sp.unlink()
-
-    # Open once briefly in WAL mode so -shm is created with correct permissions for container
-    wal_con = sqlite3.connect(db_path)
-    wal_con.execute("PRAGMA journal_mode = WAL;")
-    wal_con.execute("SELECT value FROM history_status WHERE key = 'loaded_at' LIMIT 1").fetchone()
-    wal_con.execute("PRAGMA wal_checkpoint(PASSIVE);")
-    wal_con.close()
-    ensure_wal_permissions(db_path)
+    ensure_db_permissions(db_path)
 
     # Seed active-snapshot.sqlite from the exact same daily CSV
     write_snapshot_rows(snapshot_path, active_rows, file_date, daily_sha)
@@ -796,7 +808,7 @@ def sync_once(
 
         con = sqlite3.connect(db_path, isolation_level=None, timeout=60.0)
         try:
-            con.execute("PRAGMA journal_mode = WAL;")
+            con.execute("PRAGMA journal_mode = DELETE;")
             con.execute("PRAGMA synchronous = NORMAL;")
             con.execute("PRAGMA busy_timeout = 30000;")
             con.execute("PRAGMA temp_store = MEMORY;")
@@ -831,7 +843,8 @@ def sync_once(
                 + ", ".join(f"{c}=excluded.{c}" for c in upsert_cols if c != "notice_id")
             )
 
-            # Single atomic WAL write transaction: readers never observe partial state!
+            # Phase A: Short atomic write transaction (~0.5s) for daily row mutations.
+            # Keeps exclusive lock tiny so :ro readers (5s busy_timeout) never fail.
             con.execute("BEGIN IMMEDIATE")
             try:
                 # 1. Insert Silent Edits
@@ -908,34 +921,43 @@ def sync_once(
                                     )
                                     flips += 1
 
-                # 6. Recompute rollups & update history_status
-                tracked_since = hist_status.get("changes_tracked_since") or file_date
-                new_hist_status, top50 = compute_and_store_status(
-                    con,
-                    file_date=file_date,
-                    source_sha=source_sha,
-                    source_last_modified=source_lm or hist_status.get("source_last_modified"),
-                    changes_tracked_since=tracked_since,
-                    last_load={
-                        "archived_upserted": len(candidates),
-                        "changes_logged": len(change_stmts),
-                        "disjoint_deleted": disjoint_del,
-                        "pruned_6yr": pruned_arch,
-                        "is_latest_flips": flips,
-                    },
-                    backfill_sources=hist_status.get("backfill_sources"),
-                )
                 con.execute("COMMIT")
             except Exception:
                 con.execute("ROLLBACK")
                 raise
 
-            con.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            # Phase B: Compute Explorer rollups outside any write lock (zero reader contention).
+            tracked_since = hist_status.get("changes_tracked_since") or file_date
+            new_hist_status, top50 = compute_status_payload(
+                con,
+                file_date=file_date,
+                source_sha=source_sha,
+                source_last_modified=source_lm or hist_status.get("source_last_modified"),
+                changes_tracked_since=tracked_since,
+                last_load={
+                    "archived_upserted": len(candidates),
+                    "changes_logged": len(change_stmts),
+                    "disjoint_deleted": disjoint_del,
+                    "pruned_6yr": pruned_arch,
+                    "is_latest_flips": flips,
+                },
+                backfill_sources=hist_status.get("backfill_sources"),
+            )
+
+            # Phase C: Tiny (~5ms) commit of history_status rollups & metadata.
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                store_status_payload(con, new_hist_status)
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+
             con.execute("PRAGMA optimize;")
         finally:
             con.close()
 
-        ensure_wal_permissions(db_path)
+        ensure_db_permissions(db_path)
 
         # Update active-snapshot.sqlite ONLY after sam-history.sqlite committed cleanly
         write_snapshot_rows(snapshot_path, active_rows, file_date, source_sha)

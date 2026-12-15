@@ -7,7 +7,7 @@ ConditionPathIsDirectory=/var/lib/sam-history/db
 [Service]
 Type=oneshot
 User=origin
-Group=samhist
+Group=origin
 WorkingDirectory=/opt/mcp-origin/sync
 EnvironmentFile=/etc/sam-history/d1.env
 ExecStart=/usr/bin/python3 /opt/mcp-origin/sync/sync_sam_history_local.py --sync --db /var/lib/sam-history/db/sam-history.sqlite --snapshot /var/lib/sam-history/active-snapshot.sqlite --mirror-d1
@@ -18,7 +18,7 @@ TimeoutStartSec=30m
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
-UMask=0002
+UMask=0022
 Environment=PYTHONUNBUFFERED=1
 NoNewPrivileges=true
 PrivateTmp=true

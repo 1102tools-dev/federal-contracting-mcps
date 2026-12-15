@@ -53,11 +53,9 @@ services:
     cap_drop: [ALL]
     read_only: true
     tmpfs: [/tmp:size=64m]
-    # 65534=nobody, 980=samhist group on origin-host (allows WAL -shm mmap while
-    # keeping .sqlite, -wal, and directory kernel-enforced read-only).
-    user: "65534:980"
+    user: "65534:65534"
     volumes:
-      - /var/lib/sam-history/db:/data
+      - /var/lib/sam-history/db:/data:ro
     mem_limit: 512m
     cpus: 1.0
     cpu_shares: 256
