@@ -1,81 +1,65 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool package: 844 run offline on every release, and 374 call the live SAM.gov APIs when you turn them on with your own key.
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **206 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **114 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
-All 20 local tools, called through the MCP pipeline the way Claude or ChatGPT calls them (`mcp.call_tool`), not by calling the Python functions directly.
+- **Local 20-tool package (`servers/sam-gov-mcp/`):** All 20 tools called through the MCP pipeline (`mcp.call_tool`), covering input checks (UEI, CAGE, NAICS, PSC, set-aside, business/SBA codes, date formats and spans, page limits), SAM.gov API quirks (`exclusionName`, `offset` page indexing, 400,000-record Contract Awards ceiling, HTTP 200 error bodies), reps & certs, SBA certification exit dates, credential redaction, and shared pacing.
+- **Hosted 6-tool Worker & Explorer (`deploy/sam-gov/`):** In-memory `node:sqlite` tests against production D1 schemas (`schema.sql`, `history-schema.sql`, `entity-schema.sql`, `name-index-schema.sql`, `alerts-schema.sql`) and mock R2/Cache/origin bindings. Covers opportunity search and summaries, covering indexes (`opp_facets`, `opp_rid_facets`, `arch_facets`, `arch_rid_facets`, `arch_deadline_posted`), 6-year Origin archive integration (`remote-sqlite.ts`), graceful Origin-down degraded mode, 90-day R2 attachment gunzip/slicing, entity and exclusion search (trigram index, SBA lapsed status, 1,000-record cap, unfinished refresh fail-closed), answer caching, and nightly email alerts (SES/SNS).
+- **Origin archive sync & loaders (`scripts/sync_sam_history_local.py`, `scripts/load_sam_opportunities.py`):** Atomic SQLite index upgrades (`arch_deadline_posted`, `arch_rid_facets`), read-only `set_authorizer()` enforcement in `deploy/origin/sam-history/server.py`, pre-computed top-agency rollups mirrored to D1 `load_status`, and incremental sync/recovery locks.
 
-- **Input checks.** UEI and CAGE formats, NAICS, PSC, set-aside and business-type codes, country codes, date formats per API (MM/dd/yyyy for Contract Awards, yyyy-MM-dd for Subawards), the one-year Opportunities date span, page limits, and empty or misspelled parameters. Unknown parameters are rejected instead of silently ignored. Bad input gets a specific message saying how to fix it.
-- **Right answers, not just valid ones.** Live tests check that filters actually filter (state, NAICS, set-aside, classification, agency, and more), that exact PIID, CAGE, solicitation number and FAIN lookups round-trip, and that paging returns the records it claims to.
-- **SAM.gov API quirks.** Parameter casings the API silently ignores (for example `PIID` vs `piid` on Subawards), `exclusionName` vs `entityName`, `offset` meaning a page number on Opportunities and Contract Awards, the 400,000-record paging ceiling on Contract Awards, past-the-end pages that return a stray record or hang, and error bodies sent with HTTP 200.
-- **Reps and certs.** Summary mode returns the entity's real FAR and DFARS answers, checked against documented and live response shapes.
-- **SBA certifications.** 8(a), HUBZone and other SBA certification codes go through `sbaBusinessTypeCode`, so searches don't silently return zero.
-- **Response shapes.** Null, string and single-record responses from SAM.gov are normalized instead of crashing.
-- **Your key.** Missing, expired and rate-limited keys return clear guidance, and the key value never appears in tool output or errors.
-- **Request pacing.** Shared pacing and `Retry-After` handling across processes.
-
-The hosted 6-tool edition has its own 185-test suite and testing log in [../../deploy/sam-gov/testing.md](../../deploy/sam-gov/testing.md). Earlier October 2026 content audit results are in the [October 10, 2026 release record](../../docs/releases/2026-10-10-content-audit.md).
+Earlier October 2026 content audit results are in the [October 10, 2026 release record](../../docs/releases/2026-10-10-content-audit.md).
 
 ## How to run the tests
 
-From `servers/sam-gov-mcp`:
+Local Python package (from `servers/sam-gov-mcp`):
 
 ```sh
-uv run pytest                                                        # offline suite, no key needed
-SAM_LIVE_TESTS=1 SAM_API_KEY=your-key uv run pytest                  # add live tests
+uv run pytest                                                        # offline suite, no key needed (844 tests)
+SAM_LIVE_TESTS=1 SAM_API_KEY=your-key uv run pytest                  # add live tests (374 tests)
 SAM_LIVE_TESTS=1 SAM_API_KEY=your-key uv run pytest -m live_smoke    # small live anchor set (~10 calls)
 ```
 
-Live tests are paced 2-4 seconds apart, but a full live pass needs hundreds of calls. A personal key with no SAM role gets about 10 requests a day, so a full pass realistically needs a federal or system-account key. `SAM_TEST_UEI` sets the UEI used by one live lookup test. See [tests/README.md](tests/README.md) for what each test file covers, and [tests/live_audit/README.md](tests/live_audit/README.md) for the separate paced probe harness.
+Hosted Worker (from `deploy/sam-gov`):
+
+```sh
+npm run check                  # wrangler types + tsc --noEmit
+npm test                       # 206 offline Worker tests (~1.1s)
+npm run contract               # verify tools-contract.json parity
+```
+
+Origin archive sync & loader suites (from repo root):
+
+```sh
+uv run --with pytest --with starlette --with pyyaml pytest tests/test_sam_history_sync.py tests/test_sam_loader.py tests/test_release_guards.py
+```
+
+Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role gets about 10 requests a day, so a full live pass needs a federal or system-account key. See [tests/README.md](tests/README.md) and [tests/live_audit/README.md](tests/live_audit/README.md) for local suite details.
 
 ## Known limits
 
-- **Your key's daily limit applies.** From 10 a day (non-federal, no SAM role) to 10,000 a day (federal system account). Keys expire every 90 days.
-- **Public REST APIs only.** OASIS+ and login-required transactional endpoints are not covered. Behavior on the 10,000-a-day system-account plan has not been observed.
-- **Contract Awards paging stops at 400,000 records** (offset x limit), so only the first 400,000 records of any result can be paged.
-- **Contract Awards history reaches back to FY1970**, but volumes thin out before 1980.
-- **A UEI can return more than one registration record.**
-- **Hosted edition is not a full archive.** It serves notices that remain active in SAM.gov's public file, including some from earlier fiscal years. Archived notices and attachment contents are not included; results link to the notice on sam.gov.
-- **Hosted keyword search is literal.** A keyword hit is not the same as a good fit; read the full notice.
-- **Source data can be incomplete or contradictory.** Some notices have blank descriptions, missing work locations, unclear time zones on deadlines, or deadlines that differ between the data field and the notice text. The server reports what SAM.gov publishes and does not fill gaps.
-- **Notice amounts are not obligations.** Estimated values and award amounts in notices are not verified spending; use USAspending for that.
-
-## December 14, 2026 — Silent-Error Audit & Regression Round (Round 11)
-
-### Scope
-Full read-only silent-error audit of `src/sam_gov_mcp/` (`server.py`, `_pacing.py`, `constants.py`, `__init__.py`, `pyproject.toml`, `readme.md`) cross-checked against the hosted Worker (`deploy/sam-gov/`). All 9 silent-error findings and parity items were fixed with 30 new regression tests in `tests/test_audit_r11.py` plus updated empty-UEI/CAGE assertions in `tests/test_density_r5.py` (806 → 844 offline tests passing, 374 live-gated skipped).
-
-### Bugs fixed & regression tests
-1. **`vendor_responsibility_check` multi-record UEIs & SBA lapsed certifications (`server.py`):** Iterates all `entityData` records instead of only `[0]`, emits `MULTIPLE_ENTITY_RECORDS` / `totalEntityRecords` / `additionalRegistrations`, guards non-dict business-type entries, and adds `certificationExitDate` lapsed detection (`SBA_CERTIFICATION_LAPSED`, `sbaCertificationStatus`).
-   - Tests: `test_vendor_check_inspects_all_entity_records_and_flags_multiple`, `test_vendor_check_flags_lapsed_sba_certification_and_handles_non_dict_types`
-2. **`vendor_responsibility_check` exclusion paging truncation & false clears (`server.py`):** Passes `size="100"`, flags `EXCLUSION_RESULTS_TRUNCATED` when `total > len(records)`, and emits `EXCLUSION_SHAPE_UNEXPECTED` instead of `NO_EXCLUSIONS_ON_RECORD` when `total > 0` with empty `excludedEntity` or unrecognized response shapes.
-   - Tests: `test_vendor_check_flags_exclusion_truncation`, `test_vendor_check_never_false_clears_on_missing_or_empty_exclusion_shape`
-3. **`_get` empty 200 & Content-Type JSON mismatches (`server.py`):** Lowercases `content-type`, parses JSON object bodies starting with `{` under non-`json` content types, and raises `ToolError(_UNREADABLE)` on empty or non-JSON 200 bodies instead of returning `{"raw_response": ...}`.
-   - Tests: `test_get_parses_uppercase_application_json`, `test_get_parses_text_plain_json_object`, `test_get_raises_unreadable_on_empty_200_body`, `test_get_raises_unreadable_on_malformed_brace_text_plain_200`
-4. **`search_opportunities` `agency_keyword`, `zip_code`, and `response_deadline` (`server.py`):** Uses `_as_list`, `.strip()`s `agency_keyword`, emits a truncation `_note` when filtering a partial page, limits `zip_code` zero-padding to `int` inputs, and rejects reversed `response_deadline_from > response_deadline_to`.
-   - Tests: `test_opportunities_agency_keyword_adds_truncation_note_and_handles_single_dict`, `test_opportunities_whitespace_agency_keyword_ignored`, `test_opportunities_zip_only_pads_int_not_short_string`, `test_opportunities_rejects_reversed_response_deadline`
-5. **Empty UEI/CAGE consistency (`server.py`, `tests/test_density_r5.py`):** `lookup_entity_by_uei("")`, `lookup_entity_by_cage("")`, and `check_exclusion_by_uei("")` now raise `UserInputError` instead of returning silent `totalRecords: 0`.
-   - Tests: `test_uei_empty_lookup_entity_by_uei_raises`, `test_uei_whitespace_lookup_entity_by_uei_raises`, `test_uei_empty_check_exclusion_raises`, `test_uei_whitespace_check_exclusion_raises`, `test_cage_invalid_lookup_entity_by_cage`
-6. **Shared `include_sections` validation (`server.py`):** `_normalize_entity_sections()` validates against `constants.ENTITY_SECTIONS`, rejects `[]`, and auto-prepends `entityRegistration` across `lookup_entity_by_uei`, `lookup_entity_by_cage`, and `search_entities`.
-   - Test: `test_entity_tools_validate_include_sections_and_prepend_registration`
-7. **`get_entity_reps_and_certs` & `get_entity_integrity_info` (`server.py`):** Adds `_note_if_no_public_record` on empty results, preserves `financialAssistanceResponses` and `pdfLinks`, and uses `_as_list` on `listOfAnswers`.
-   - Tests: `test_reps_and_certs_and_integrity_add_public_only_note_on_empty`, `test_reps_and_certs_preserves_financial_assistance_pdf_links_and_single_dict_answer`
-8. **Input validation gaps (`server.py`):** Enforces finite numeric `[min,max]` (`min <= max`) in `_validate_bracket_range()`, `start <= end` on bracket and subaward date ranges, non-empty NAICS tokens (rejects bare `~`/`!`), `offset * limit < 400_000` ceiling guard, whitespace-stripping via `_clean_text()`, and WAF/length checks in `search_deleted_awards`.
-   - Tests: `test_dollars_obligated_rejects_malformed_and_reversed_ranges`, `test_reversed_bracket_date_ranges_and_subaward_dates_rejected`, `test_contract_awards_rejects_bare_operator_naics`, `test_contract_awards_guards_400k_ceiling`, `test_whitespace_filters_omitted_and_deleted_awards_validates_control_chars`
-9. **Federal Hierarchy normalization, `list_tools()` schema, and hosted parity (`server.py`, `constants.py`):** `_normalize_fh_response` fills missing `totalrecords`/`orglist` with `_note`; `_forbid_extra_params_on_all_tools` refreshes `tool.parameters` so `list_tools()` emits `additionalProperties: false`; added `ESB` and `NONE` to `SET_ASIDE_CODES` and marked `A4` as `(No longer Active)`.
-   - Tests: `test_normalize_fh_response_handles_empty_dict`, `test_list_tools_emits_additional_properties_false`, `test_constants_parity_set_aside_and_sba_a4`
-
-### Suggested next tests for future agents
-1. **Live SAM.gov Entity v3 2–5 digit NAICS probe:** Verify with a real `SAM_API_KEY` whether live SAM.gov Entity v3 accepts 2–5 digit `primaryNaics`/`naicsCode` prefixes or silently returns 0 (the hosted Worker now supports prefix range matching; local still forwards 2–6 digits verbatim).
-2. **`vendor_responsibility_check` partial-failure tests:** Add offline tests where step 1 (entity) succeeds and step 2 (exclusion) raises 429/5xx/timeout (and vice versa) to confirm no partial-clear response can leak.
-3. **Live smoke rerun (`pytest -m live_smoke`):** When a federal/system key is available, re-run live smoke tests to confirm `ESB`/`NONE` set-asides and `include_sections` normalization against live SAM.gov endpoints.
-
-## December 14, 2026 — Round 2 P0–P2 Audit Maintenance (`1.0.20` / hosted `1.3.17`)
-
-- Synced `_pacing.py` from `shared/federal_api_pacing.py` (`SHR-4`), hardened hosted Worker tools/alerts/exclusions/Explorer API (`deploy/sam-gov/src/`) and `scripts/load_sam_opportunities.py`, and updated `deploy/sam-gov/tools-contract.json`.
-- **Verification:** Python offline suite **844 passed, 374 skipped, 0 failed**; Worker `deploy/sam-gov` **195 passed, 0 failed**; `tests/test_sam_loader.py` and shared `deploy/shared/edge.test.ts` (**43 passed**) all green.
+- **Local key limits:** From 10 requests a day (non-federal, no SAM role) to 10,000 a day (federal system account). Keys expire every 90 days.
+- **Public REST APIs only (local):** OASIS+ and login-required transactional endpoints are not covered. Contract Awards paging stops at 400,000 records; history reaches back to FY1970 (volumes thin before 1980).
+- **Hosted edition coverage:** Serves active SAM.gov notices from D1 alongside a rolling 6-year archived history on the Origin SQLite origin, 90-day active public attachments (PDF, DOCX, XLSX, ZIP with OCR) from R2, and daily in-place edit tracking. External-portal attachments (such as PIEE/NECO/DIBBS) and Login.gov/CUI-restricted files are not included. If the 6-year archive origin is temporarily unavailable, Explorer `scope=both` and live `get_opportunity` calls degrade gracefully to live active notices (`archive_degraded: true`, `Cache-Control: no-store`).
+- **Entities and exclusions:** Public-display opt-outs are absent from SAM.gov's public files, so zero matches never proves an entity is unregistered or cleared. Active registration does not prove current SBA certification; check `certificationExitDate`.
+- **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
 
-Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md). The Round 10 paced live campaign referenced in the tests is in this file's git history.
+### 2026-12-15 6-Year Origin Archive Migration, Rounds 1–4 P0/P1 Audits & Graceful Degraded Mode (`0fe3dee`)
+
+- Migrated hosted 6-year archived opportunities to the hardened read-only Origin SQLite origin (`deploy/origin/sam-history/server.py`, `deploy/sam-gov/src/remote-sqlite.ts`) and switched GitHub Actions loads to `--no-history`.
+- Completed four read-only P0/P1 audit rounds across Worker code, Explorer API/UI, live production probes, and real-browser Origin-down/recovery simulations. Fixed all confirmed P1s: covering `arch_deadline_posted` (including `department, notice_type, set_aside_code, naics_code`) and `arch_rid_facets` (including `response_deadline`), pre-computed top-15 agency rollups mirrored to active D1 (`archive_explorer_agency_rollups`), immediate `.catch()` on `earlyBundlePromise` in `get_opportunity`, `scope=both` and `scope=active` graceful Origin-down degradation (HTTP 200 live results with `archive_degraded: true` and `Cache-Control: no-store`, plus per-channel `degradedState` in Explorer UI), and clear `HistoryOriginError` MCP guidance.
+- **Verification:** Hosted Worker **206 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean); Origin sync/loader/release-guard suites **114 passed, 0 failed**; Round 4 final live sweep confirmed **0 P0 / 0 P1** across 15 heavy multi-filter queries (94ms–2.1s, 22x–55x faster on archived deadline queries) and simulated Origin-down race tests.
+
+### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.0.20` / hosted `1.3.17`)
+
+- Synced `_pacing.py` from `shared/federal_api_pacing.py`, hardened hosted Worker tools/alerts/exclusions/Explorer API (`deploy/sam-gov/src/`) and `scripts/load_sam_opportunities.py`, and updated `deploy/sam-gov/tools-contract.json`.
+- **Verification:** Offline Python **844 passed, 374 skipped, 0 failed**; Worker **195 passed, 0 failed**; shared `deploy/shared/edge.test.ts` (**43 passed**) green.
+
+### 2026-12-14 Silent-Error Audit & Fixes (Local Round 11 & Hosted `1.3.15`)
+
+- Fixed 9 local silent-error findings (multi-record UEIs and SBA lapsed status in `vendor_responsibility_check`, exclusion truncation/shape guards, empty 200 and Content-Type handling, `agency_keyword` and `zip_code` edge cases, empty UEI/CAGE errors, shared `include_sections` validation, input range guards, and `SET_ASIDE_CODES` parity) with 30 new tests in `tests/test_audit_r11.py`.
+- Fixed 10 hosted Worker silent-error findings in `test/silent-error-audit.test.ts` (string-form array filters with `include_archived`, 2–5 digit entity NAICS prefixes, R2 error propagation, `ftsQuery` operator/symbol warnings, capped rollup fallback, hourly cache bucketing, SQL/JS deadline sort alignment, D1 error propagation, `possibleNameMatches` degraded/truncation flags, and `%`/`_` agency wildcard escaping).
+
+Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md).

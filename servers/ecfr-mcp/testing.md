@@ -42,6 +42,11 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 
 ## History
 
+### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.1.17`)
+
+- Audited `deploy/ecfr/src/` (versioned D1 answer cache, pre-forward `LIVE_TOOLS` validation, bounded XML/JSON streaming, pacing queue) and probed all 13 tools live across D1 and live eCFR fallback paths (including historical/future dates, `raw_xml`, string coercion, reserved title rejection, and error-cache bypass).
+- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py ecfr` ok).
+
 ### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.1.17`)
 
 - Hardened definitions, live Worker RPC/fallback handling (`deploy/ecfr/src/`), `scripts/load_ecfr.py`, Python 3.10-compatible `_admission.py` timeout handling (synced across `shared/hosted_admission.py` and all 7 hosted packages), and synced `_pacing.py`.

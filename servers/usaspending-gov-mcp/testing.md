@@ -46,6 +46,11 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.0.31`)
+
+- Audited `deploy/usaspending/src/` (`RollingBudget` DO, edge cache TTLs, header scrubbing) and probed live endpoints (`awards_last_updated`, `list_toptier_agencies`, `get_agency_overview`, `get_agency_awards`, `get_state_profile`, `get_naics_details`, `lookup_piid`, `search_recipients`, `get_glossary`, `search_awards` with string coercion and reversed dates, `get_award_detail`, and error-cache bypass).
+- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py usaspending` ok, Origin ok).
+
 ### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.0.31`)
 
 - Applied USA-2 through USA-8 fixes across `server.py`, `http.py`, `deploy/usaspending/src/index.ts`, and `deploy/usaspending/src/rolling-budget.ts`, updated `deploy/usaspending/tools-contract.json` (3 description updates, 55/55 tools verified), and synced `_pacing.py` and `_admission.py`.

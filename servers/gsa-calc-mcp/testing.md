@@ -43,6 +43,11 @@ Live tests are paced automatically. See [tests/README.md](tests/README.md) for w
 
 ## History
 
+### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.0.26`)
+
+- Audited `deploy/gsa-calc/src/` and `servers/gsa-calc-mcp/src/` (L1/L2 cache guards, 500/hr Durable Object budget, provider cooldown propagation) and probed all 8 hosted tools live (including rejected `worksite`/`sin=True` and coerced `experience_min="5"`).
+- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py gsa-calc` ok, Origin ok).
+
 ### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.0.26`)
 
 - Hardened `server.py`, Worker `deploy/gsa-calc/src/index.ts` (protocol-era edge cache isolation and `HourlyBudget`/cooldown coordination across Origin and Container fallback), and synced `_pacing.py` and `_admission.py`.

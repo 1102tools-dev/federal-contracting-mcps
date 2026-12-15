@@ -25,7 +25,7 @@
 
 ## Local or hosted
 
-**Hosted** runs on Cloudflare Workers with no account or user API key (works on web, desktop, and phone). **Local** runs on your computer via `uvx` with your own full rate limits and nothing passing through 1102tools. [Compare Local vs Hosted](https://1102tools.com/#local-or-hosted) · [Privacy](https://1102tools.com/privacy)
+**Hosted** runs on Cloudflare Workers with no account or user API key (works on web, desktop, and phone). **Local** runs on your computer via `uvx` with your own full rate limits and nothing passing through 1102tools. [Compare Local vs Hosted](https://1102tools.com/#local-or-hosted) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy)
 
 | MCP | Best for | Claude (hosted) | ChatGPT (hosted) | Local |
 |---|---|---|---|---|
@@ -72,7 +72,7 @@ Full threat model and vulnerability reporting: **[SECURITY.md](SECURITY.md)** ·
 
 Over **6,000 automated offline tests** across the nine Python packages, Cloudflare Workers, shared edge/pacing layers, and data loaders, plus verified tool-schema checks (`tools-contract.json`), live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
 
-Testing records: [SAM.gov](servers/sam-gov-mcp/testing.md) · [USAspending](servers/usaspending-gov-mcp/testing.md) · [GSA CALC+](servers/gsa-calc-mcp/testing.md) · [BLS OEWS](servers/bls-oews-mcp/testing.md) · [GSA Per Diem](servers/gsa-perdiem-mcp/testing.md) · [eCFR](servers/ecfr-mcp/testing.md) · [Federal Register](servers/federal-register-mcp/testing.md) · [Regulations.gov](servers/regulations-gov-mcp/testing.md) · [Acquisition.gov](servers/acquisition-gov-mcp/testing.md)
+Testing records: **[TESTING.md](TESTING.md)** (master summary & audit index) · [SAM.gov](servers/sam-gov-mcp/testing.md) · [USAspending](servers/usaspending-gov-mcp/testing.md) · [GSA CALC+](servers/gsa-calc-mcp/testing.md) · [BLS OEWS](servers/bls-oews-mcp/testing.md) · [GSA Per Diem](servers/gsa-perdiem-mcp/testing.md) · [eCFR](servers/ecfr-mcp/testing.md) · [Federal Register](servers/federal-register-mcp/testing.md) · [Regulations.gov](servers/regulations-gov-mcp/testing.md) · [Acquisition.gov](servers/acquisition-gov-mcp/testing.md)
 
 ## License
 

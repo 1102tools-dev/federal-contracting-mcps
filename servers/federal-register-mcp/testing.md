@@ -40,6 +40,11 @@ Live tests are paced automatically. See [tests/README.md](tests/README.md) for w
 
 ## History
 
+### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.0.23`)
+
+- Audited `deploy/federal-register/src/` and `servers/federal-register-mcp/src/` (Eastern-date L1 cache keys, error/degraded cache bypass, path-traversal and filter guards) and probed all 8 hosted tools across 19 live MCP calls (string-bool coercion, batch partial errors, FAR case history, and invalid-input rejections).
+- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py federal-register` ok, Origin ok).
+
 ### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.0.23`)
 
 - Added `tzdata` to `pyproject.toml` and both Dockerfiles, hardened `http.py`, `server.py`, and `deploy/federal-register/src/index.ts`, and synced `_pacing.py` and `_admission.py`.

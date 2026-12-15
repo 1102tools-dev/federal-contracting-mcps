@@ -38,6 +38,11 @@ BLS_LIVE_TESTS=1 uv run pytest tests/test_live_parity.py   # live BLS API parity
 
 ## History
 
+### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.1.8`)
+
+- Audited `deploy/bls-oews/src/` and `scripts/load_bls_oews.py` (version-keyed edge cache, `WITHOUT ROWID` bound queries, atomic release switch) and probed all 8 hosted tools across 16 live MCP calls (national/state/metro wages, string multipliers, annual-only occupations, and `2026-07-28` envelope validation).
+- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py bls-oews` ok).
+
 ### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.1.8`)
 
 - Hardened `server.py` snapshot handling, `deploy/bls-oews/src/worker.ts`, and synced `_pacing.py`.

@@ -42,6 +42,11 @@ The offline suite ignores any `PERDIEM_API_KEY` in your shell, so it runs the sa
 
 ## History
 
+### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.2.10`)
+
+- Audited `deploy/gsa-perdiem/src/` and `scripts/load_gsa_perdiem.py` (UTC-date + FY edge cache keys, `X-1102tools-No-Edge-Cache: 1` on `compare_locations` errors, key redaction, 950/hr D1 budget) and probed all 7 hosted tools across 18 live MCP calls (bundled + live GSA API city lookups, OCONUS handoffs, and partial-error cache bypass).
+- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py gsa-perdiem` ok).
+
 ### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.2.10`)
 
 - Hardened `scripts/build_snapshot.py`, hosted Worker `deploy/gsa-perdiem/src/mcp.ts` and `upstream.ts`, and synced `_pacing.py` and `_admission.py`.
