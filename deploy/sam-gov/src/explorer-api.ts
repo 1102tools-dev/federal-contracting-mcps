@@ -197,8 +197,7 @@ interface SqlParts {
   emptyMatch?: boolean;
 }
 
-function ridFacetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): string | null {
-  if (archivedTable && (f.deadline_from || f.deadline_to)) return null;
+function ridFacetFromSql(q: SqlParts, _f: FilterInput, archivedTable: boolean): string | null {
   const table = archivedTable ? "archived_opportunities" : "opportunities";
   const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
   const idx = archivedTable ? "arch_rid_facets" : "opp_rid_facets";

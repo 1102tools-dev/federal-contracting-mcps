@@ -806,3 +806,63 @@ test("Round 2 Graceful Origin-Down: Explorer scope=both degrades to live 200 (no
     "SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).",
   );
 });
+
+test("Round 3 P1: arch_deadline_posted covers COUNT+nr/facets and arch_rid_facets covers FTS5 + deadline", async () => {
+  const act = sqliteDb(ACTIVE_SCHEMA);
+  const hist = sqliteDb(HISTORY_SCHEMA);
+  seedActive(act.raw);
+  seedUnifiedHistory(hist.raw);
+  hist.raw.prepare("UPDATE archived_opportunities SET response_deadline = '2021-07-01T17:00:00-04:00', response_deadline_utc = '2021-07-01T21:00:00Z' WHERE notice_id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'").run();
+
+  const seenHistSql: string[] = [];
+  const spyHist: Database = {
+    retentionYears: 6,
+    prepare(sql: string) {
+      seenHistSql.push(sql);
+      return hist.db.prepare(sql);
+    },
+    batch: hist.db.batch,
+  };
+
+  // 1. MCP search_opportunities (sort="deadline" + deadline_from/to): COUNT+nr AND row scan are COVERING INDEX arch_deadline_posted
+  const mcpDl = await searchOpportunities(
+    act.db,
+    {include_archived: true, sort: "deadline", deadline_from: "2021-06-01", deadline_to: "2021-07-31", limit: 3},
+    NOW,
+    spyHist,
+  );
+  assert.equal(mcpDl.archived_matches, 1);
+  const countPlan = hist.raw.prepare(
+    "EXPLAIN QUERY PLAN SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN o.notice_type IN ('Award Notice', 'Justification', 'Justification and Approval (J&A)') THEN 1 ELSE 0 END), 0) AS nr FROM archived_opportunities o INDEXED BY arch_deadline_posted WHERE o.is_latest = 1 AND substr(o.response_deadline, 1, 10) >= ? AND substr(o.response_deadline, 1, 10) <= ?"
+  ).all("2021-06-01", "2021-07-31").map((r: any) => String(r.detail)).join(" | ");
+  assert.match(countPlan, /USING COVERING INDEX arch_deadline_posted/, countPlan);
+
+  const rowPlan = hist.raw.prepare(
+    "EXPLAIN QUERY PLAN SELECT o.rowid AS _rid FROM archived_opportunities o INDEXED BY arch_deadline_posted WHERE o.is_latest = 1 AND substr(o.response_deadline, 1, 10) >= ? AND substr(o.response_deadline, 1, 10) <= ? ORDER BY o.posted_date DESC, o.posted_at DESC, o.notice_id ASC LIMIT 3"
+  ).all("2021-06-01", "2021-07-31").map((r: any) => String(r.detail)).join(" | ");
+  assert.match(rowPlan, /USING COVERING INDEX arch_deadline_posted/, rowPlan);
+
+  // 2. FTS5 (keywords) + deadline_from/to uses COVERING INDEX arch_rid_facets in BOTH MCP and Explorer
+  seenHistSql.length = 0;
+  const mcpFtsDl = await searchOpportunities(
+    act.db,
+    {include_archived: true, keywords: "zero trust", deadline_from: "2021-06-01", deadline_to: "2021-07-31", limit: 3},
+    NOW,
+    spyHist,
+  );
+  assert.equal(mcpFtsDl.archived_matches, 1);
+  assert.ok(seenHistSql.some(s => s.includes("INDEXED BY arch_rid_facets")), "MCP FTS+deadline must use arch_rid_facets");
+
+  const ftsPlan = hist.raw.prepare(
+    "EXPLAIN QUERY PLAN SELECT o.rowid FROM archived_opportunities_fts JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid WHERE archived_opportunities_fts MATCH ? AND o.is_latest = 1 AND substr(o.response_deadline, 1, 10) >= ? AND substr(o.response_deadline, 1, 10) <= ?"
+  ).all('"zero" "trust"', "2021-06-01", "2021-07-31").map((r: any) => String(r.detail)).join(" | ");
+  assert.match(ftsPlan, /USING COVERING INDEX arch_rid_facets/, ftsPlan);
+
+  seenHistSql.length = 0;
+  const expFtsUrl = new URL("https://sam.1102tools.com/api/explorer/search?scope=archived&keywords=zero+trust&deadline_from=2021-06-01&deadline_to=2021-07-31&limit=5");
+  const expFtsRes = await handleExplorerApi(new Request(expFtsUrl), expFtsUrl, act.db, [spyHist], "stamp-1", "test-sha");
+  assert.equal(expFtsRes.status, 200);
+  const expFtsBody = await expFtsRes.json() as any;
+  assert.equal(expFtsBody.archived_matches, 1);
+  assert.ok(seenHistSql.some(s => s.includes("INDEXED BY arch_rid_facets")), "Explorer FTS+deadline must use arch_rid_facets");
+});

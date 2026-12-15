@@ -401,7 +401,6 @@ const LEAN_COVERED_GROUPS = new Set(["agency", "naics", "set_aside", "notice_typ
 
 function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string, forceFullFacets = false): string {
   if (q.fts) {
-    if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) return q.from;
     const table = archivedTable ? "archived_opportunities" : "opportunities";
     const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
     const idx = archivedTable ? "arch_rid_facets" : "opp_rid_facets";
@@ -885,7 +884,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
          ORDER BY ${histOrder}`
       ).bind(...hq.params, fetchWindow);
     }
-    if (hq.fts && !date(args, "deadline_from") && !date(args, "deadline_to")) {
+    if (hq.fts) {
       const innerScore = wantRelevanceScore ? `, ${relevanceScoreSql("archived_opportunities_fts", true)} AS _score` : "";
       const outerScore = wantRelevanceScore ? ", top._score" : "";
       const innerOrder = wantRelevanceScore ? "_score ASC, _pd DESC, _nid ASC" : "_pa DESC, _nid ASC";

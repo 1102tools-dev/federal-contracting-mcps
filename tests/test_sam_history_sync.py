@@ -572,3 +572,113 @@ def test_build_agency_rollups_matches_agency_predicate_and_stays_under_80kb(tmp_
         assert len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) < len(raw_bytes) - 10
     finally:
         con.close()
+
+
+def test_ensure_archive_indexes_upgrades_old_definitions_and_passes_authorizer(tmp_path: Path, monkeypatch):
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+    daily = csv_dir / "ContractOpportunitiesFullCSV.csv"
+    daily.write_bytes(make_csv([
+        base_row("a" * 32, "Active Notice", "SOL-ACT", "2026-12-10"),
+    ]))
+    write_empty_fy_files(csv_dir, {
+        "FY2025_archived_opportunities.csv": [
+            base_row(
+                "b" * 32, "Cloud Migration Archived 2024", "SOL-CLD", "2024-06-01",
+                ResponseDeadLine="2024-07-15T17:00:00-04:00", ArchiveDate="2024-08-01", Active="No",
+            ),
+        ],
+    })
+    S.bootstrap(csv_dir, db_path, snap_path)
+
+    # Simulate legacy origin-host DB with older non-covering definitions of both indexes
+    con = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        con.execute("DROP INDEX IF EXISTS arch_deadline_posted")
+        con.execute(
+            "CREATE INDEX arch_deadline_posted ON archived_opportunities("
+            "is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, notice_id ASC)"
+        )
+        con.execute("DROP INDEX IF EXISTS arch_rid_facets")
+        con.execute(
+            "CREATE INDEX arch_rid_facets ON archived_opportunities("
+            "rowid, is_latest, posted_date, posted_at, notice_id, notice_type, "
+            "set_aside_code, naics_code, psc_code, office_state, pop_state, department, sub_tier, office)"
+        )
+        assert len(S.archive_indexes_need_upgrade(con)) == 2
+        assert S.ensure_archive_indexes(con) is True
+        # Second call must be a clean no-op
+        assert S.archive_indexes_need_upgrade(con) == []
+        assert S.ensure_archive_indexes(con) is False
+
+        idx_sql = dict(
+            con.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'index' "
+                "AND name IN ('arch_deadline_posted', 'arch_rid_facets')"
+            ).fetchall()
+        )
+        assert "notice_type" in idx_sql["arch_deadline_posted"]
+        assert "response_deadline" in idx_sql["arch_rid_facets"]
+
+        # Verify EXPLAIN QUERY PLAN uses COVERING INDEX on both paths
+        plan_dl = " ".join(
+            str(r[-1]) for r in con.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) AS n, "
+                "COALESCE(SUM(CASE WHEN o.notice_type = 'Award Notice' THEN 1 ELSE 0 END), 0) AS nr "
+                "FROM archived_opportunities o INDEXED BY arch_deadline_posted "
+                "WHERE o.is_latest = 1 AND substr(o.response_deadline, 1, 10) >= '2024-01-01' "
+                "AND substr(o.response_deadline, 1, 10) <= '2024-12-31'"
+            ).fetchall()
+        )
+        assert "COVERING INDEX arch_deadline_posted" in plan_dl
+
+        plan_fts = " ".join(
+            str(r[-1]) for r in con.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) AS n "
+                "FROM archived_opportunities_fts "
+                "JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid "
+                "WHERE archived_opportunities_fts MATCH 'cloud' AND o.is_latest = 1 "
+                "AND substr(o.response_deadline, 1, 10) >= '2024-01-01' "
+                "AND substr(o.response_deadline, 1, 10) <= '2024-12-31'"
+            ).fetchall()
+        )
+        assert "COVERING INDEX arch_rid_facets" in plan_fts
+    finally:
+        con.close()
+
+    # Verify both upgraded indexes execute cleanly through server.py's set_authorizer()
+    sys.path.insert(0, str(ROOT / "deploy/origin/sam-history"))
+    import server as srv  # noqa: E402
+
+    monkeypatch.setattr(srv, "DB_PATH", str(db_path))
+    if hasattr(srv._TLS, "conn"):
+        srv._TLS.conn.close()
+        delattr(srv._TLS, "conn")
+    try:
+        out = srv._run_statements_sync([
+            (
+                "SELECT COUNT(*) AS n, "
+                "COALESCE(SUM(CASE WHEN o.notice_type = 'Award Notice' THEN 1 ELSE 0 END), 0) AS nr "
+                "FROM archived_opportunities o INDEXED BY arch_deadline_posted "
+                "WHERE o.is_latest = 1 AND substr(o.response_deadline, 1, 10) >= ? "
+                "AND substr(o.response_deadline, 1, 10) <= ?",
+                ["2024-01-01", "2024-12-31"],
+            ),
+            (
+                "SELECT o.notice_id FROM archived_opportunities_fts "
+                "JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid "
+                "WHERE archived_opportunities_fts MATCH ? AND o.is_latest = 1 "
+                "AND substr(o.response_deadline, 1, 10) >= ? AND substr(o.response_deadline, 1, 10) <= ?",
+                ['"cloud"', "2024-01-01", "2024-12-31"],
+            ),
+        ], is_batch=True)
+        assert out[0]["results"] == [{"n": 1, "nr": 0}]
+        assert out[1]["results"] == [{"notice_id": "b" * 32}]
+    finally:
+        if hasattr(srv._TLS, "conn"):
+            srv._TLS.conn.close()
+            delattr(srv._TLS, "conn")
+        if hasattr(srv._TLS, "inode"):
+            delattr(srv._TLS, "inode")

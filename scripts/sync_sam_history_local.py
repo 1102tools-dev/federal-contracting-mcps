@@ -60,21 +60,58 @@ ACTIVE_COLUMNS = [*L.FIELDS, "row_hash"]
 ARCH_DEADLINE_INDEX_NAME = "arch_deadline_posted"
 ARCH_DEADLINE_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS arch_deadline_posted "
-    "ON archived_opportunities(is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, notice_id ASC)"
+    "ON archived_opportunities(is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, "
+    "notice_id ASC, department, notice_type, set_aside_code, naics_code)"
+)
+ARCH_RID_FACETS_INDEX_NAME = "arch_rid_facets"
+ARCH_RID_FACETS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS arch_rid_facets "
+    "ON archived_opportunities(rowid, is_latest, posted_date, posted_at, notice_id, notice_type, "
+    "set_aside_code, naics_code, psc_code, office_state, pop_state, department, sub_tier, office, response_deadline)"
 )
 AGENCY_ROLLUP_LIMIT = 15
 AGENCY_ROLLUP_MAX_BYTES = 80_000
 
 
+def archive_indexes_need_upgrade(con: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Return [(index_name, create_sql), ...] for required archive indexes that are missing or outdated."""
+    specs = (
+        (ARCH_DEADLINE_INDEX_NAME, "notice_type", ARCH_DEADLINE_INDEX_SQL),
+        (ARCH_RID_FACETS_INDEX_NAME, "response_deadline", ARCH_RID_FACETS_INDEX_SQL),
+    )
+    rows = dict(
+        con.execute(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)",
+            (ARCH_DEADLINE_INDEX_NAME, ARCH_RID_FACETS_INDEX_NAME),
+        ).fetchall()
+    )
+    to_rebuild: list[tuple[str, str]] = []
+    for name, required_token, create_sql in specs:
+        existing_sql = rows.get(name, "")
+        if not existing_sql or required_token not in existing_sql:
+            to_rebuild.append((name, create_sql))
+    return to_rebuild
+
+
 def ensure_archive_indexes(con: sqlite3.Connection) -> bool:
-    """Idempotently ensure arch_deadline_posted exists on archived_opportunities. Returns True if created."""
-    exists = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
-        (ARCH_DEADLINE_INDEX_NAME,),
-    ).fetchone()
-    if exists:
+    """Atomically create or upgrade arch_deadline_posted and arch_rid_facets. Returns True if any changed."""
+    to_rebuild = archive_indexes_need_upgrade(con)
+    if not to_rebuild:
         return False
-    con.execute(ARCH_DEADLINE_INDEX_SQL)
+    started_tx = False
+    if not con.in_transaction:
+        con.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        for name, create_sql in to_rebuild:
+            con.execute(f"DROP INDEX IF EXISTS {name}")
+            con.execute(create_sql)
+        if started_tx:
+            con.execute("COMMIT")
+    except Exception:
+        if started_tx:
+            con.execute("ROLLBACK")
+        raise
     return True
 
 
@@ -908,23 +945,18 @@ def sync_once(
                 rec_con.close()
             ensure_db_permissions(db_path)
 
-        # Read existing history_status metadata and check for any missing indexes
+        # Read existing history_status metadata and check for any missing/outdated indexes
         ro_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             hist_status = {
                 k: json.loads(v)
                 for k, v in ro_con.execute("SELECT key, value FROM history_status").fetchall()
             }
-            has_deadline_idx = bool(
-                ro_con.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
-                    (ARCH_DEADLINE_INDEX_NAME,),
-                ).fetchone()
-            )
+            needs_idx_upgrade = bool(archive_indexes_need_upgrade(ro_con))
         finally:
             ro_con.close()
 
-        if not has_deadline_idx:
+        if needs_idx_upgrade:
             idx_con = sqlite3.connect(db_path, isolation_level=None, timeout=60.0)
             try:
                 idx_con.execute("PRAGMA busy_timeout = 30000;")
