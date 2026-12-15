@@ -279,3 +279,99 @@ test("resolveHistoryDbs switches cleanly between origin and D1 and /health expos
   const body = await healthRes.json() as any;
   assert.equal(body.status, "ok");
 });
+
+test("QA P0/P1 regressions: mismatched 2-shard bounds never hide Years 4-6, and degraded get_opportunity avoids double-timeout and skips cache", async () => {
+  const act = sqliteDb(ACTIVE_SCHEMA);
+  const hist = sqliteDb(HISTORY_SCHEMA);
+  seedActive(act.raw);
+  seedUnifiedHistory(hist.raw);
+
+  // Seed a stale 2-shard archive_history_meta where shard_bounds[0].minDate is 2024-01-01
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?)").run(
+    "archive_history_meta",
+    JSON.stringify({
+      retention_window: "6 years rolling",
+      retention_cutoff_posted_date: "2020-12-15",
+      archived_notices: 2,
+      archived_latest_versions: 2,
+      earliest_posted_date: "2021-03-10",
+      latest_posted_date: "2026-12-14",
+      loaded_at: "2026-12-15T06:25:00Z",
+      shard_bounds: [
+        {minDate: "2024-01-01", maxDate: "2026-12-14"},
+        {minDate: "2021-01-01", maxDate: "2023-12-31"},
+      ],
+    }),
+  );
+
+  // Use mock origin fetch via Explorer API with posted_to=2022-12-31 -> must still find the 2021 notice!
+  const calls: {url: string; auth: string | null; body: any}[] = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = makeMockOriginFetch(hist.raw, "sec", calls);
+  try {
+    const searchRes = await worker.fetch(
+      new Request("https://sam.1102tools.com/api/explorer/search?scope=archived&posted_to=2022-12-31"),
+      {
+        DB: act.db,
+        ENTITY_DB: act.db,
+        HISTORY_ORIGIN_URL: "https://sam-history-origin.1102tools.com",
+        ORIGIN_SECRET: "sec",
+        REQUEST_LIMITER: {limit: async () => ({success: true})},
+      },
+    );
+    assert.equal(searchRes.status, 200);
+    assert.equal(searchRes.headers.get("X-1102tools-History-Backend"), "origin");
+    const searchBody = await searchRes.json() as any;
+    assert.equal(searchBody.total_matches, 1);
+    assert.equal(searchBody.opportunities[0].notice_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Seed archive_loaded_stamp (mirroring production) so loadStamp stays on active D1
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?)").run(
+    "archive_loaded_stamp",
+    JSON.stringify([JSON.stringify("2026-12-15T06:25:00Z"), null]),
+  );
+
+  // Degraded get_opportunity during origin timeout: must hit origin only ONCE (no 16s double timeout) and must NOT cache!
+  let failCalls = 0;
+  let cachePuts = 0;
+  const fakeCache = {
+    async match() { return undefined; },
+    async put() { cachePuts++; },
+  };
+  globalThis.fetch = (async () => {
+    failCalls++;
+    return new Response("Gateway Timeout", {status: 504});
+  }) as typeof fetch;
+  try {
+    const mcpRes = await worker.fetch(
+      new Request("https://sam.1102tools.com/mcp", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {name: "get_opportunity", arguments: {notice_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+        }),
+      }),
+      {
+        DB: act.db,
+        ENTITY_DB: act.db,
+        HISTORY_ORIGIN_URL: "https://sam-history-origin.1102tools.com",
+        ORIGIN_SECRET: "sec",
+        ANSWER_CACHE: fakeCache,
+        REQUEST_LIMITER: {limit: async () => ({success: true})},
+      },
+    );
+    assert.equal(mcpRes.status, 200);
+    const rpc = await mcpRes.json() as any;
+    assert.equal(rpc.result.structuredContent.found, true);
+    assert.equal(failCalls, 1);
+    assert.equal(cachePuts, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

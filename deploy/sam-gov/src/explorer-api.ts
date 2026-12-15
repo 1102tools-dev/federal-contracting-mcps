@@ -583,13 +583,14 @@ async function shardMatchesDateRange(
   activeDb: Database,
   targetDb: Database,
   shardIdx: number,
+  expectedShards: number,
   postedFrom: string | undefined,
   postedTo: string | undefined,
   memStampKey: string | null,
 ): Promise<boolean> {
   if (!postedFrom && !postedTo) return true;
   const mirrored = await readMirroredArchiveBounds(activeDb, memStampKey);
-  if (mirrored && mirrored[shardIdx]) {
+  if (mirrored && mirrored.length === expectedShards && mirrored[shardIdx]) {
     const b = mirrored[shardIdx];
     if (postedFrom && b.maxDate && postedFrom > b.maxDate) return false;
     if (postedTo && b.minDate && postedTo < b.minDate) return false;
@@ -691,7 +692,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
       if (preTl) preTimeline = preTl.timeline;
     }
     if (archivedTable && (f.posted_from || f.posted_to)) {
-      const inRange = await shardMatchesDateRange(db, targetDb, shardIdx, f.posted_from, f.posted_to, memStampKey);
+      const inRange = await shardMatchesDateRange(db, targetDb, shardIdx, historyDbs.length, f.posted_from, f.posted_to, memStampKey);
       if (!inRange) {
         if (!keepTimeline) return EMPTY_ROLLUP;
         if (preTimeline) return {...EMPTY_ROLLUP, timeline: preTimeline};
@@ -842,7 +843,7 @@ async function queryMergedSearch(
       return {archived: archivedTable, total: 0, rows: [] as Row[]};
     }
     if (archivedTable && (f.posted_from || f.posted_to)) {
-      const inRange = await shardMatchesDateRange(db, targetDb, shardIdx, f.posted_from, f.posted_to, memStampKey);
+      const inRange = await shardMatchesDateRange(db, targetDb, shardIdx, historyDbs.length, f.posted_from, f.posted_to, memStampKey);
       if (!inRange) {
         return {archived: true, total: 0, rows: [] as Row[]};
       }
@@ -1485,13 +1486,18 @@ async function readNoticeDirect(db: Database, historyDbs: Database[], noticeId: 
     const settled = await Promise.allSettled(
       historyDbs.map(hdb => hdb.prepare("SELECT * FROM archived_opportunities WHERE notice_id = ? LIMIT 1").bind(id).all<Row>()),
     );
+    let firstRejection: unknown = undefined;
     for (const res of settled) {
       if (res.status === "fulfilled" && res.value.results?.[0]) {
         row = res.value.results[0];
         isArchived = true;
         break;
       }
+      if (res.status === "rejected" && firstRejection === undefined) {
+        firstRejection = res.reason;
+      }
     }
+    if (!row && firstRejection !== undefined) throw firstRejection;
   }
   if (!row) return {found: false};
   const contact = (prefix: string) => {
@@ -2079,8 +2085,11 @@ export async function handleExplorerApi(
     // At most one retry on transient D1 failure/overload (avoiding multi-layer retry amplification).
     data = await runEndpoint().catch(async err => {
       if (err instanceof ToolError) throw err;
+      if (err instanceof HistoryOriginError && (err.status === 504 || (err.status !== undefined && err.status >= 400 && err.status < 500))) {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      const overloaded = /7429|overloaded|10 second/i.test(msg);
+      const overloaded = /7429|overloaded|10 second/i.test(msg) || (err instanceof HistoryOriginError && err.status === 503);
       await new Promise(resolve => setTimeout(resolve, overloaded ? 750 : 200));
       return runEndpoint();
     });
@@ -2114,7 +2123,12 @@ export async function handleExplorerApi(
     "X-1102tools-Exported-Rows": String(exportPayload.exportedRows),
     "X-1102tools-Export-Capped": exportPayload.total > exportPayload.exportedRows ? "1" : "0",
   } : {};
-  const canCache = !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
+  const isDegradedNotice = endpoint === "notice" && Boolean(
+    data && typeof data === "object" && !Array.isArray(data) &&
+    Array.isArray((data as {notes?: unknown}).notes) &&
+    (data as {notes: unknown[]}).notes.some(n => typeof n === "string" && /temporarily unavailable/i.test(n)),
+  );
+  const canCache = !isDegradedNotice && !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
   if (cache && cacheKey && canCache) {
     const putPromise = cache.put(cacheKey, new Response(body, {
       headers: {

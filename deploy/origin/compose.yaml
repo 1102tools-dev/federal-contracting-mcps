@@ -56,7 +56,7 @@ services:
     user: "65534:65534"
     volumes:
       - /var/lib/sam-history/db:/data:ro
-    mem_limit: 512m
+    mem_limit: 768m
     cpus: 1.0
     cpu_shares: 256
     pids_limit: 64

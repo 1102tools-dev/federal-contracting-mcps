@@ -183,7 +183,8 @@
       },
       "vars": {
         "SES_CONFIGURATION_SET": "sam-alerts",
-        "SES_EVENTS_TOPIC_ARN": "arn:aws:sns:us-east-2:791374384172:ses-alerts-feedback"
+        "SES_EVENTS_TOPIC_ARN": "arn:aws:sns:us-east-2:791374384172:ses-alerts-feedback",
+        "HISTORY_ORIGIN_URL": "https://sam-history-origin.1102tools.com"
       },
       "durable_objects": {
         "bindings": [

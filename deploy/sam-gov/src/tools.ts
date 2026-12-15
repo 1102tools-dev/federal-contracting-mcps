@@ -1374,8 +1374,8 @@ export async function getOpportunity(
            ORDER BY is_latest DESC, posted_at DESC LIMIT 20`
         ).bind(row.solicitation_number, row.notice_id).all<Row>()
       : Promise.resolve(null),
-    collectArchShard(historyDb, histRow),
-    collectArchShard(historyDbOlder, olderRow),
+    histSettled.status === "fulfilled" ? collectArchShard(historyDb, histRow) : Promise.resolve({rows: [] as Row[], total: 0}),
+    olderSettled.status === "fulfilled" ? collectArchShard(historyDbOlder, olderRow) : Promise.resolve({rows: [] as Row[], total: 0}),
     (sol !== undefined && histSettled.status === "fulfilled")
       ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(row.notice_id).all<Row>()
       : Promise.resolve(null),
@@ -1541,7 +1541,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     };
   }
 
-  // Cross-DB summary across active DB + 3-year HISTORY_DB
+  // Cross-DB summary across active DB + rolling 6-year archive
   const q = buildQuery(args, now, {includeArchivedMode: true});
   const hq = buildQuery(args, now, {archivedTable: true, includeArchivedMode: true});
   const activeWhere = whereSql(q);

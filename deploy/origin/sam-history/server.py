@@ -32,7 +32,7 @@ QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "5.0
 MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_MAX_CONCURRENT", "8"))
 MAX_BATCH_STMTS = 16
 MAX_PARAMS = 500
-MAX_ROWS_PER_STMT = 5000
+MAX_ROWS_PER_STMT = 50_000
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_REQUEST_BYTES = 128 * 1024
 CACHE_SIZE_KIB = -16384  # 16 MiB per worker thread; OS page cache holds the hot B-tree
@@ -63,6 +63,7 @@ BLOCKED_FUNCTIONS = frozenset({
 })
 
 _EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT, thread_name_prefix="sqlite")
+_HEALTH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="health")
 _SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT)
 _TLS = threading.local()
 
@@ -76,9 +77,18 @@ class QueryTimeoutError(Exception):
 
 
 def _get_connection() -> sqlite3.Connection:
+    cur_inode = os.stat(DB_PATH).st_ino
     conn: sqlite3.Connection | None = getattr(_TLS, "conn", None)
+    cached_inode: int | None = getattr(_TLS, "inode", None)
     if conn is not None:
-        return conn
+        if cached_inode == cur_inode:
+            return conn
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        _TLS.conn = None
+        _TLS.inode = None
     uri = f"file:{DB_PATH}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=True)
     conn.execute("PRAGMA query_only = ON")
@@ -107,6 +117,7 @@ def _get_connection() -> sqlite3.Connection:
 
     conn.set_authorizer(authorizer)
     _TLS.conn = conn
+    _TLS.inode = cur_inode
     _TLS.allow_tx = False
     return conn
 
@@ -231,7 +242,7 @@ def _health_sync() -> dict[str, Any]:
 async def health(_request: Request) -> Response:
     loop = asyncio.get_running_loop()
     try:
-        info = await asyncio.wait_for(loop.run_in_executor(_EXECUTOR, _health_sync), timeout=3.0)
+        info = await asyncio.wait_for(loop.run_in_executor(_HEALTH_EXECUTOR, _health_sync), timeout=3.0)
         return JSONResponse(info, status_code=200)
     except Exception as exc:
         return JSONResponse(

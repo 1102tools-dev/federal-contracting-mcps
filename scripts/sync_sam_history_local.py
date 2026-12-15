@@ -165,7 +165,36 @@ def init_snapshot_db(snap_path: Path) -> sqlite3.Connection:
     return con
 
 
-def write_snapshot_rows(snap_path: Path, active_rows: dict[str, dict[str, Any]], file_date: str, source_sha: str) -> None:
+def read_snapshot_meta(snap_path: Path) -> dict[str, str]:
+    if not snap_path.exists():
+        return {}
+    con = sqlite3.connect(snap_path)
+    try:
+        return dict(con.execute("SELECT key, value FROM snapshot_meta").fetchall())
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+
+
+def set_snapshot_meta(snap_path: Path, key: str, value: str) -> None:
+    if not snap_path.exists():
+        return
+    con = sqlite3.connect(snap_path)
+    try:
+        with con:
+            con.execute("INSERT OR REPLACE INTO snapshot_meta (key, value) VALUES (?, ?)", (key, value))
+    finally:
+        con.close()
+
+
+def write_snapshot_rows(
+    snap_path: Path,
+    active_rows: dict[str, dict[str, Any]],
+    file_date: str,
+    source_sha: str,
+    extra_meta: dict[str, str] | None = None,
+) -> None:
     tmp_path = snap_path.with_name(f".{snap_path.name}.tmp")
     for sfx in ("", "-wal", "-shm"):
         p = Path(f"{tmp_path}{sfx}")
@@ -175,12 +204,12 @@ def write_snapshot_rows(snap_path: Path, active_rows: dict[str, dict[str, Any]],
     con.execute("PRAGMA journal_mode = DELETE;")
     con.execute("PRAGMA synchronous = OFF;")
     sql = f"INSERT INTO active_snapshot ({', '.join(ACTIVE_COLUMNS)}) VALUES ({', '.join('?' for _ in ACTIVE_COLUMNS)})"
+    meta_rows = [("file_date", file_date), ("source_sha256", source_sha), ("updated_at", L.utc_now())]
+    if extra_meta:
+        meta_rows.extend(extra_meta.items())
     with con:
         con.executemany(sql, ([r.get(c) for c in ACTIVE_COLUMNS] for r in active_rows.values()))
-        con.executemany(
-            "INSERT OR REPLACE INTO snapshot_meta (key, value) VALUES (?, ?)",
-            [("file_date", file_date), ("source_sha256", source_sha), ("updated_at", L.utc_now())],
-        )
+        con.executemany("INSERT OR REPLACE INTO snapshot_meta (key, value) VALUES (?, ?)", meta_rows)
     con.close()
     tmp_path.replace(snap_path)
 
@@ -252,9 +281,15 @@ def d1_rest_query(
 
 
 def mirror_archive_status_to_d1(mirror_payload: dict[str, Any], db_id: str = ACTIVE_D1_ID) -> None:
-    """Push compact archive rollup & metadata keys into active D1 load_status (1 key per call)."""
-    for key, val in mirror_payload.items():
-        val_json = json.dumps(val, separators=(",", ":"))
+    """Push compact archive rollup & metadata keys into active D1 load_status (1 key per call).
+
+    Writes archive_loaded_stamp LAST so Workers never cache old rollups under the new stamp.
+    """
+    ordered_keys = [k for k in mirror_payload if k != "archive_loaded_stamp"]
+    if "archive_loaded_stamp" in mirror_payload:
+        ordered_keys.append("archive_loaded_stamp")
+    for key in ordered_keys:
+        val_json = json.dumps(mirror_payload[key], separators=(",", ":"))
         d1_rest_query(
             db_id,
             "INSERT INTO load_status (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -668,6 +703,7 @@ def bootstrap(
     if mirror_d1:
         mirror_payload = L.build_active_archive_mirror(hist_status, None, top50)
         mirror_archive_status_to_d1(mirror_payload)
+        set_snapshot_meta(snapshot_path, "d1_mirrored_sha256", daily_sha)
 
     elapsed = round(time.time() - t0, 1)
     report = {
@@ -741,6 +777,25 @@ def sync_once(
         finally:
             ro_con.close()
 
+        snap_meta = read_snapshot_meta(snapshot_path)
+        pending_mirror = (
+            mirror_d1
+            and bool(hist_status.get("source_sha256"))
+            and snap_meta.get("d1_mirrored_sha256") != hist_status.get("source_sha256")
+        )
+
+        def maybe_catchup_mirror() -> bool:
+            if not pending_mirror:
+                return False
+            m_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                top50_cur = compute_top50(LocalSqlite(m_con))
+            finally:
+                m_con.close()
+            mirror_archive_status_to_d1(L.build_active_archive_mirror(hist_status, None, top50_cur))
+            set_snapshot_meta(snapshot_path, "d1_mirrored_sha256", str(hist_status["source_sha256"]))
+            return True
+
         source_lm: str | None = None
         if csv_path is not None:
             raw = csv_path.read_bytes()
@@ -748,7 +803,13 @@ def sync_once(
         else:
             head_lm = head_last_modified()
             if not force and head_lm and hist_status.get("source_last_modified") == head_lm:
-                res = {"skipped": "last_modified unchanged", "file_date": hist_status.get("file_date"), "last_modified": head_lm}
+                mirrored_catchup = maybe_catchup_mirror()
+                res = {
+                    "skipped": "last_modified unchanged",
+                    "file_date": hist_status.get("file_date"),
+                    "last_modified": head_lm,
+                    "mirrored_d1_catchup": mirrored_catchup,
+                }
                 print(json.dumps(res, indent=2))
                 return res
             raw, file_date, source_lm = download_with_meta()
@@ -757,7 +818,25 @@ def sync_once(
 
         source_sha = hashlib.sha256(raw).hexdigest()
         if not force and hist_status.get("source_sha256") == source_sha:
-            res = {"skipped": "source unchanged", "file_date": hist_status.get("file_date")}
+            if source_lm and hist_status.get("source_last_modified") != source_lm:
+                lm_con = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
+                try:
+                    lm_con.execute("PRAGMA busy_timeout = 30000;")
+                    lm_con.execute("BEGIN IMMEDIATE")
+                    lm_con.execute(
+                        "INSERT INTO history_status (key, value) VALUES ('source_last_modified', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (json.dumps(source_lm),),
+                    )
+                    lm_con.execute("COMMIT")
+                finally:
+                    lm_con.close()
+            mirrored_catchup = maybe_catchup_mirror()
+            res = {
+                "skipped": "source unchanged",
+                "file_date": hist_status.get("file_date"),
+                "mirrored_d1_catchup": mirrored_catchup,
+            }
             print(json.dumps(res, indent=2))
             return res
 
@@ -812,6 +891,7 @@ def sync_once(
             con.execute("PRAGMA synchronous = NORMAL;")
             con.execute("PRAGMA busy_timeout = 30000;")
             con.execute("PRAGMA temp_store = MEMORY;")
+            con.execute("PRAGMA cache_size = -131072;")  # keep dirty pages in RAM until commit
 
             # Check existing hashes for kept_past before opening write transaction
             if kept_past:
@@ -877,6 +957,7 @@ def sync_once(
                     for r in [
                         *(active_rows[i] for i in added_ids),
                         *(active_rows[i] for i in changed_ids),
+                        *(old_active[i] for i in changed_ids if i in old_active),
                         *candidates.values(),
                     ]
                     if r.get("solicitation_number")
@@ -952,19 +1033,24 @@ def sync_once(
             except Exception:
                 con.execute("ROLLBACK")
                 raise
-
-            con.execute("PRAGMA optimize;")
         finally:
             con.close()
 
         ensure_db_permissions(db_path)
 
         # Update active-snapshot.sqlite ONLY after sam-history.sqlite committed cleanly
-        write_snapshot_rows(snapshot_path, active_rows, file_date, source_sha)
+        write_snapshot_rows(
+            snapshot_path,
+            active_rows,
+            file_date,
+            source_sha,
+            extra_meta={"d1_mirrored_sha256": snap_meta["d1_mirrored_sha256"]} if "d1_mirrored_sha256" in snap_meta else None,
+        )
 
         if mirror_d1:
             mirror_payload = L.build_active_archive_mirror(new_hist_status, None, top50)
             mirror_archive_status_to_d1(mirror_payload)
+            set_snapshot_meta(snapshot_path, "d1_mirrored_sha256", source_sha)
 
         summary = {
             "file_date": file_date,

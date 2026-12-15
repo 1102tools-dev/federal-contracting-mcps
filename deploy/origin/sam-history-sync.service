@@ -11,6 +11,8 @@ Group=origin
 WorkingDirectory=/opt/mcp-origin/sync
 EnvironmentFile=/etc/sam-history/d1.env
 ExecStart=/usr/bin/python3 /opt/mcp-origin/sync/sync_sam_history_local.py --sync --db /var/lib/sam-history/db/sam-history.sqlite --snapshot /var/lib/sam-history/active-snapshot.sqlite --mirror-d1
+# If a sync is killed mid-commit leaving a hot rollback journal, immediately roll it back RW so :ro readers recover.
+ExecStopPost=/usr/bin/python3 -c "import os, sqlite3; p='/var/lib/sam-history/db/sam-history.sqlite'; os.path.exists(p+'-journal') and sqlite3.connect(p, timeout=30).execute('SELECT 1').fetchone()"
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sam-history-sync
@@ -20,6 +22,7 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 UMask=0022
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

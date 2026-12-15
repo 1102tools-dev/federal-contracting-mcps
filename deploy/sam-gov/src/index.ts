@@ -95,7 +95,7 @@ export async function loadStamp(kind: "opportunities" | "public", db: Database, 
         const archParts = JSON.parse(row.archive_loaded_stamp) as (string | null)[];
         if (Array.isArray(archParts)) {
           if (historyDbOlder && archParts[1]) return JSON.stringify([row.loaded_at, archParts[0] ?? null, archParts[1]]);
-          if (historyDb && archParts[0]) return JSON.stringify([row.loaded_at, archParts[0]]);
+          if (!historyDbOlder && historyDb && archParts[0]) return JSON.stringify([row.loaded_at, archParts[0]]);
         }
       } catch { /* fall through to direct shard query */ }
     }
@@ -412,9 +412,13 @@ export async function handleMessage(
       const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb, historyDbOlder, env.ATTACHMENTS_R2);
       let data: unknown;
       try {
-        // One quiet retry for a passing D1 failure; a ToolError is an answer, not a failure.
+        // One quiet retry for a passing D1 or transient origin failure; never retry
+        // ToolError, deterministic 4xx origin rejections, or 504 query timeouts.
         data = await run().catch(error => {
           if (error instanceof ToolError) throw error;
+          if (error instanceof HistoryOriginError && (error.status === 504 || (error.status !== undefined && error.status >= 400 && error.status < 500))) {
+            throw error;
+          }
           return run();
         });
       } catch (error) {
@@ -424,7 +428,12 @@ export async function handleMessage(
         return toolError("SAM.gov data is temporarily unavailable. Try again in a minute.");
       }
       populateTrace(trace, name, argRecord, data);
-      if (cache && key) {
+      const isDegradedResult = Boolean(
+        data && typeof data === "object" && !Array.isArray(data) &&
+        Array.isArray((data as {notes?: unknown}).notes) &&
+        (data as {notes: unknown[]}).notes.some(n => typeof n === "string" && /temporarily unavailable/i.test(n)),
+      );
+      if (cache && key && !isDegradedResult) {
         const body = JSON.stringify(data);
         const putPromise = cache.put(key, new Response(body, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`}})).catch(() => {});
         if (waitUntil) waitUntil(putPromise);
@@ -488,7 +497,7 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (!await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
   if (url.pathname === "/health") {
     if (request.method !== "GET") return new Response(null, {status: 405});
-    const historyBackend = (env.HISTORY_ORIGIN_URL?.trim() && env.ORIGIN_SECRET?.trim()) ? "origin" : (env.HISTORY_DB ? "d1" : "none");
+    const {backend: historyBackend} = resolveHistoryDbs(env);
     const withBackend = (res: Response) => {
       if (historyBackend !== "none") res.headers.set("X-1102tools-History-Backend", historyBackend);
       return res;

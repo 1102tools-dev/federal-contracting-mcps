@@ -177,7 +177,7 @@ if ((${#deploy_list[@]})); then
   for entry in "${deploy_list[@]}"; do
     slug=${entry%%:*} sha=${entry#*:} health=
     for _ in $(seq 30); do
-      health=$(curl -s -m 5 -H "Host: $slug-origin.1102tools.com" \
+      health=$(curl -fs -m 5 -H "Host: $slug-origin.1102tools.com" \
         -H "X-Origin-Auth: $ORIGIN_SECRET" "$HEALTH_URL" || true)
       [[ $health == *"$sha"* ]] && break
       sleep 2

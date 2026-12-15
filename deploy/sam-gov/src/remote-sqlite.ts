@@ -54,6 +54,7 @@ export function createRemoteHistoryDb(
         headers: {
           "Content-Type": "application/json",
           "X-Origin-Auth": originSecret,
+          "User-Agent": "1102tools-sam-worker/1.0",
         },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(timeoutMs),
@@ -68,6 +69,7 @@ export function createRemoteHistoryDb(
     }
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       if (response.status === 504) {
         throw new HistoryOriginError("history_origin_timeout", "History origin query timed out.", 504);
       }

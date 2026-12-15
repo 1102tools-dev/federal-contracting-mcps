@@ -226,7 +226,57 @@ def test_sam_history_server_authorizer_blocks_writes_and_allows_real_queries(tmp
         for bad_sql in blocked_queries:
             with pytest.raises(srv.ClientQueryError, match=r".+"):
                 srv._run_statements_sync([(bad_sql, [])], is_batch=False)
+
+        # 4. Inode swap detection: replacing DB file via atomic rename transparently reopens new DB
+        write_empty_fy_files(csv_dir, {
+            "FY2026_archived_opportunities.csv": [
+                base_row("b" * 32, "Zero Trust Cloud Archive", "SOL-2", "2026-01-15", ArchiveDate="2026-03-01", Active="No"),
+                base_row("c" * 32, "Second Archive After Swap", "SOL-3", "2026-02-01", ArchiveDate="2026-03-01", Active="No"),
+            ],
+        })
+        S.bootstrap(csv_dir, db_path, snap_path, force=True)
+        h2 = srv._health_sync()
+        assert h2["archived_notices"] == 2
     finally:
         if hasattr(srv._TLS, "conn"):
             srv._TLS.conn.close()
             delattr(srv._TLS, "conn")
+        if hasattr(srv._TLS, "inode"):
+            delattr(srv._TLS, "inode")
+
+
+def test_mirror_writes_loaded_stamp_last_and_retries_on_partial_failure(tmp_path: Path, monkeypatch):
+    written_keys: list[str] = []
+
+    def fake_d1(_db_id: str, sql: str, params=None, **_kw):
+        if "INSERT INTO load_status" in sql and params:
+            written_keys.append(params[0])
+        return []
+
+    monkeypatch.setattr(S, "d1_rest_query", fake_d1)
+    S.mirror_archive_status_to_d1({
+        "archive_loaded_stamp": ['"2026-12-15T00:00:00Z"', None],
+        "archive_history_meta": {"archived_notices": 1},
+        "archive_latest_50_rows": [],
+    })
+    assert written_keys[-1] == "archive_loaded_stamp"
+
+    # Simulate partial mirror catch-up on unchanged CSV
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+    daily = csv_dir / "ContractOpportunitiesFullCSV.csv"
+    daily.write_bytes(make_csv([base_row("a" * 32, "Active Notice", "SOL-1", "2026-12-10")]))
+    write_empty_fy_files(csv_dir)
+    S.bootstrap(csv_dir, db_path, snap_path, mirror_d1=False)
+    written_keys.clear()
+    res = S.sync_once(db_path, snap_path, csv_path=daily, file_date_override="2026-12-15", mirror_d1=True, allow_small=True)
+    assert res["skipped"] == "source unchanged"
+    assert res["mirrored_d1_catchup"] is True
+    assert written_keys[-1] == "archive_loaded_stamp"
+    # Second run with same CSV skips mirror too since d1_mirrored_sha256 now matches
+    written_keys.clear()
+    res2 = S.sync_once(db_path, snap_path, csv_path=daily, file_date_override="2026-12-15", mirror_d1=True, allow_small=True)
+    assert res2["mirrored_d1_catchup"] is False
+    assert written_keys == []
