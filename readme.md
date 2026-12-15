@@ -8,7 +8,7 @@
 - **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** 6 years of history, plus 90 days of active attachments (PDF, DOCX, XLSX, ZIP with OCR), closed Sources Sought, sole-source J&As, and daily silent edits.
 - **[Daily SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a day for new and updated opportunities matching your filters.
 - **[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf):** ready-to-run capture, pricing, teaming, and FAR workflows.
-- **[Bulk Federal Data Downloads](https://1102tools.com/bulk-downloads):** direct links to official public agency files — SAM.gov CSVs (FY1998+), eCFR XML (all 50 titles), BLS OEWS wages, and GSA Per Diem spreadsheets.
+- **[Bulk Federal Data Downloads](https://1102tools.com/bulk-downloads):** direct links to official public agency files: SAM.gov CSVs (FY1998+), eCFR XML (all 50 titles), BLS OEWS wages, and GSA Per Diem spreadsheets.
 
 <a href="https://1102tools.com/usage"><img src="https://1102tools.com/data/usage-card.svg" alt="Live usage: 30-day hosted MCP tool calls across Claude, ChatGPT, Codex, and more" width="560"></a>
 
@@ -62,15 +62,15 @@ For security and engineering teams evaluating 1102tools:
 
 - **MIT-licensed, auditable end to end:** All nine Python packages (`servers/`), Cloudflare Workers (`deploy/`), data loaders (`scripts/`), and release workflows (`.github/workflows/`) are public in this repo.
 - **Zero-trust local option:** Every server is published on PyPI (`uvx`) and runs 100% locally with zero traffic touching 1102tools.
-- **Zero query or IP logging on hosted:** Operational telemetry in [`deploy/shared/edge.ts`](deploy/shared/edge.ts) logs only `{service, tool, client, status, result, ms, param_names}` — never search terms, parameter values, results, user IDs, or IP addresses.
-- **Supply-chain provenance:** PyPI packages publish directly from SHA-pinned GitHub Actions via PyPI Trusted Publishing (OIDC) — no manual uploads; Worker deploys verify `release_sha`, `tools-contract.json` parity, and live lookups before completing.
+- **Zero query or IP logging on hosted:** Operational telemetry in [`deploy/shared/edge.ts`](deploy/shared/edge.ts) logs only `{service, tool, client, status, result, ms, param_names}`. Never search terms, parameter values, results, user IDs, or IP addresses.
+- **Supply-chain provenance:** PyPI packages publish directly from SHA-pinned GitHub Actions via PyPI Trusted Publishing (OIDC) with no manual uploads. Worker deploys verify `release_sha`, `tools-contract.json` parity, and live lookups before completing.
 - **Hardened edge & failover:** Cloudflare Workers with D1 read-replication and R2 storage, Origin with automatic Container failover and circuit breakers, streaming byte-bounded body readers, fail-closed protocol-versioned caching, and Durable Object / D1 upstream budget coordination.
 
 Full threat model and vulnerability reporting: **[SECURITY.md](SECURITY.md)** · **[Privacy](https://1102tools.com/privacy)**
 
 ## Testing
 
-Over **6,000 automated offline tests** across the nine Python packages, Cloudflare Workers, shared edge/pacing layers, and data loaders — plus verified tool-schema checks (`tools-contract.json`), live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
+Over **6,000 automated offline tests** across the nine Python packages, Cloudflare Workers, shared edge/pacing layers, and data loaders, plus verified tool-schema checks (`tools-contract.json`), live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
 
 Testing records: [SAM.gov](servers/sam-gov-mcp/testing.md) · [USAspending](servers/usaspending-gov-mcp/testing.md) · [GSA CALC+](servers/gsa-calc-mcp/testing.md) · [BLS OEWS](servers/bls-oews-mcp/testing.md) · [GSA Per Diem](servers/gsa-perdiem-mcp/testing.md) · [eCFR](servers/ecfr-mcp/testing.md) · [Federal Register](servers/federal-register-mcp/testing.md) · [Regulations.gov](servers/regulations-gov-mcp/testing.md) · [Acquisition.gov](servers/acquisition-gov-mcp/testing.md)
 
