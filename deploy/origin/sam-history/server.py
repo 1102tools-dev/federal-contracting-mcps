@@ -7,7 +7,7 @@ SQLite engine layer:
   2. C-level sqlite3.Connection.set_authorizer() allowlisting ONLY SELECT/READ
      on the 5 archive/FTS/status tables (denies writes, DDL, PRAGMA, ATTACH,
      WITH RECURSIVE, sqlite_master, and client-supplied transactions)
-  3. 5-second set_progress_handler() interrupt deadline per request
+  3. 10-second set_progress_handler() interrupt deadline per request
   4. Bounded batch size, row count, response size, and concurrency semaphore
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ from starlette.routing import Route
 
 DB_PATH = os.environ.get("SAM_HISTORY_DB", "/data/sam-history.sqlite")
 RELEASE_SHA = os.environ.get("RELEASE_SHA", "development")
-QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "5.0"))
+QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "10.0"))
 MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_MAX_CONCURRENT", "8"))
 MAX_BATCH_STMTS = 16
 MAX_PARAMS = 500

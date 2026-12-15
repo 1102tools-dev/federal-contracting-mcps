@@ -406,3 +406,169 @@ def test_sync_does_not_skip_when_active_snapshot_is_stale(tmp_path: Path, monkey
     # Now that snapshot matches history_status, the next run skips cleanly.
     res_skip = S.sync_once(db_path, snap_path, csv_path=day2_csv, file_date_override="2026-12-15", mirror_d1=False, allow_small=True)
     assert res_skip["skipped"] == "source unchanged"
+
+
+def test_arch_deadline_posted_index_and_authorizer_compat(tmp_path: Path, monkeypatch):
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+    daily = csv_dir / "ContractOpportunitiesFullCSV.csv"
+    daily.write_bytes(make_csv([
+        base_row("a" * 32, "Active Notice", "SOL-1", "2026-12-10"),
+    ]))
+    write_empty_fy_files(csv_dir, {
+        "FY2025_archived_opportunities.csv": [
+            base_row(
+                "b" * 32, "Deadline Match 2024", "SOL-2", "2024-06-01",
+                ResponseDeadLine="2024-07-15T17:00:00-04:00", ArchiveDate="2024-08-01", Active="No",
+            ),
+            base_row(
+                "c" * 32, "Deadline Out Of Range 2025", "SOL-3", "2025-02-01",
+                ResponseDeadLine="2025-03-10T17:00:00-05:00", ArchiveDate="2025-04-01", Active="No",
+            ),
+        ],
+    })
+    S.bootstrap(csv_dir, db_path, snap_path)
+
+    # 1. Index exists after bootstrap; dropping it and running sync_once recreates it idempotently.
+    con = sqlite3.connect(db_path)
+    try:
+        idx = con.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'arch_deadline_posted'"
+        ).fetchone()
+        assert idx is not None
+        con.execute("DROP INDEX arch_deadline_posted")
+        con.commit()
+    finally:
+        con.close()
+
+    S.sync_once(db_path, snap_path, csv_path=daily, file_date_override="2026-12-15", mirror_d1=False, allow_small=True)
+    con = sqlite3.connect(db_path)
+    try:
+        idx2 = con.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'arch_deadline_posted'"
+        ).fetchone()
+        assert idx2 is not None
+    finally:
+        con.close()
+
+    # 2. Expression index works cleanly through server.py's set_authorizer() + PRAGMA trusted_schema = OFF.
+    sys.path.insert(0, str(ROOT / "deploy/origin/sam-history"))
+    import server as srv  # noqa: E402
+
+    assert srv.QUERY_TIMEOUT_SECONDS == 10.0
+    gw = (ROOT / "deploy/origin/gateway.conf.template").read_text(encoding="utf-8")
+    assert "server_name sam-history-origin.1102tools.com;" in gw
+    assert "proxy_read_timeout 20s;" in gw.split("server_name sam-history-origin.1102tools.com;", 1)[1]
+
+    monkeypatch.setattr(srv, "DB_PATH", str(db_path))
+    if hasattr(srv._TLS, "conn"):
+        srv._TLS.conn.close()
+        delattr(srv._TLS, "conn")
+    try:
+        out = srv._run_statements_sync([
+            (
+                "SELECT notice_id, response_deadline FROM archived_opportunities "
+                "INDEXED BY arch_deadline_posted "
+                "WHERE is_latest = 1 AND substr(response_deadline, 1, 10) >= ? "
+                "AND substr(response_deadline, 1, 10) <= ? "
+                "ORDER BY posted_date DESC, posted_at DESC, notice_id ASC",
+                ["2024-01-01", "2024-12-31"],
+            ),
+        ], is_batch=False)
+        assert len(out) == 1
+        assert [r["notice_id"] for r in out[0]["results"]] == ["b" * 32]
+    finally:
+        if hasattr(srv._TLS, "conn"):
+            srv._TLS.conn.close()
+            delattr(srv._TLS, "conn")
+        if hasattr(srv._TLS, "inode"):
+            delattr(srv._TLS, "inode")
+
+
+def test_build_agency_rollups_matches_agency_predicate_and_stays_under_80kb(tmp_path: Path):
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+    long_dept = "HEALTH AND HUMAN SERVICES, DEPARTMENT OF SPECIAL PROGRAMS DIVISION"
+    assert len(f"%{long_dept}%".encode("utf-8")) > 50  # exercises instr(lower(...)) branch
+
+    (csv_dir / "ContractOpportunitiesFullCSV.csv").write_bytes(make_csv([
+        base_row("a" * 32, "Active Notice", "SOL-ACT", "2026-12-10"),
+    ]))
+    write_empty_fy_files(csv_dir, {
+        "FY2026_archived_opportunities.csv": [
+            base_row(
+                "1" * 32, "DoD Direct 1", "SOL-D1", "2026-03-10",
+                **{"Department/Ind.Agency": "DEPT OF DEFENSE", "NaicsCode": "541512", "Active": "No", "ArchiveDate": "2026-04-01"},
+            ),
+            base_row(
+                "2" * 32, "DoD Direct 2", "SOL-D2", "2026-04-12",
+                **{"Department/Ind.Agency": "DEPT OF DEFENSE", "NaicsCode": "541511", "Type": "Award Notice", "Active": "No", "ArchiveDate": "2026-05-01"},
+            ),
+            # Earlier version of SOL-D1 (is_latest=0) must NOT be counted
+            base_row(
+                "3" * 32, "DoD Earlier Version", "SOL-D1", "2026-02-01",
+                **{"Department/Ind.Agency": "DEPT OF DEFENSE", "Active": "No", "ArchiveDate": "2026-04-01"},
+            ),
+            # Cross-column match: different department, but office contains "DEPT OF DEFENSE" -> agencyPredicate MUST include it!
+            base_row(
+                "4" * 32, "GSA For DoD", "SOL-G1", "2026-05-01",
+                **{
+                    "Department/Ind.Agency": "GENERAL SERVICES ADMINISTRATION",
+                    "Sub-Tier": "FAS",
+                    "Office": "DEPT OF DEFENSE LIAISON OFFICE",
+                    "NaicsCode": "541512",
+                    "Active": "No",
+                    "ArchiveDate": "2026-06-01",
+                },
+            ),
+            # Long department name (>50 bytes) exercising instr(lower(...), ?) > 0 branch
+            base_row(
+                "5" * 32, "Long Dept Notice", "SOL-L1", "2026-05-15",
+                **{"Department/Ind.Agency": long_dept, "NaicsCode": "621111", "Active": "No", "ArchiveDate": "2026-06-15"},
+            ),
+        ],
+    })
+    S.bootstrap(csv_dir, db_path, snap_path)
+
+    con = sqlite3.connect(db_path)
+    try:
+        hist_st = {k: json.loads(v) for k, v in con.execute("SELECT key, value FROM history_status").fetchall()}
+        rollups = hist_st["explorer_agency_rollups"]
+        assert "DEPT OF DEFENSE" in rollups
+        assert long_dept.upper() in rollups
+        assert "GENERAL SERVICES ADMINISTRATION" in rollups
+
+        # Exact agencyPredicate parity: DoD matches rows 1, 2 (department) + row 4 (office), excluding row 3 (is_latest=0)
+        dod = rollups["DEPT OF DEFENSE"]
+        assert dod["total"] == 3
+        assert {r["value"]: r["count"] for r in dod["agency"]} == {
+            "DEPT OF DEFENSE": 2,
+            "GENERAL SERVICES ADMINISTRATION": 1,
+        }
+        assert {r["value"]: r["count"] for r in dod["naics"]} == {"541512": 2, "541511": 1}
+        assert {r["value"]: r["count"] for r in dod["notice_type"]} == {"Solicitation": 2, "Award Notice": 1}
+
+        # Long department name (>50 UTF-8 bytes) matched cleanly via instr(lower(...))
+        assert rollups[long_dept.upper()]["total"] == 1
+
+        # Payload stored in history_status and mirrored to D1 stays strictly <80 KB
+        raw_bytes = json.dumps(rollups, separators=(",", ":")).encode("utf-8")
+        assert len(raw_bytes) < 80_000
+        top50 = S.compute_top50(S.LocalSqlite(con))
+        mirror = S.build_mirror_payload(hist_st, top50)
+        assert mirror["archive_explorer_agency_rollups"] == rollups
+
+        # Direct call build_agency_rollups(con) without overview_rollup produces identical output
+        assert S.build_agency_rollups(con) == rollups
+
+        # Trimming guard: tight max_bytes drops lowest-volume agencies rather than exceeding limit
+        trimmed = S.build_agency_rollups(con, max_bytes=len(raw_bytes) - 10)
+        assert len(trimmed) < len(rollups)
+        assert "DEPT OF DEFENSE" in trimmed
+        assert len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) < len(raw_bytes) - 10
+    finally:
+        con.close()

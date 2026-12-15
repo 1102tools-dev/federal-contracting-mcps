@@ -210,7 +210,9 @@ function ridFacetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): s
 function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): string {
   if (q.isNoticeId) return q.from;
   if (q.fts || q.solCandidate) return ridFacetFromSql(q, f, archivedTable) ?? q.from;
-  if (archivedTable && (f.deadline_from || f.deadline_to)) return q.from;
+  if (archivedTable && (f.deadline_from || f.deadline_to)) {
+    return "archived_opportunities o INDEXED BY arch_deadline_posted";
+  }
   if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
   const needsFullFacets = Boolean(f.agency || f.psc_codes.length || f.place_of_performance_state);
   if (!needsFullFacets) {
@@ -223,7 +225,8 @@ function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): stri
 }
 
 function sortedRowScanFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): string {
-  if (!archivedTable || q.fts || q.solCandidate || q.isNoticeId || f.deadline_from || f.deadline_to) return q.from;
+  if (!archivedTable || q.fts || q.solCandidate || q.isNoticeId) return q.from;
+  if (f.deadline_from || f.deadline_to) return "archived_opportunities o INDEXED BY arch_deadline_posted";
   if (f.agency || f.psc_codes.length || f.place_of_performance_state) return q.from;
   if (f.office_state) return "archived_opportunities o INDEXED BY arch_state_posted";
   if (f.naics_codes.length === 1 && f.naics_codes[0].length === 6) return "archived_opportunities o INDEXED BY arch_naics_posted";
@@ -437,13 +440,20 @@ function setRollupMemCache(key: string, value: unknown, ttlMs = 60_000): void {
   shardRollupMemCache.set(key, {expiresAt: nowMs + ttlMs, value});
 }
 
-function archiveRollupSpec(f: FilterInput): {statusKey: string; codes: string[] | null} | null {
+const ARCHIVE_DEGRADED_REASON = "6-year historical archive is temporarily unavailable. Showing live SAM.gov notices only.";
+const ARCHIVE_ONLY_UNAVAILABLE_ERROR = "SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still available.";
+
+function archiveRollupSpec(f: FilterInput): {statusKey: string; codes: string[] | null; partialMap?: boolean} | null {
   if (
-    f.keywords || f.naics_codes.length || f.psc_codes.length || f.agency ||
+    f.keywords || f.naics_codes.length || f.psc_codes.length ||
     f.office_state || f.place_of_performance_state || f.posted_from || f.posted_to ||
     f.deadline_from || f.deadline_to || f.open_only
   ) {
     return null;
+  }
+  if (f.agency) {
+    if (f.notice_types.length || f.set_aside_codes.length) return null;
+    return {statusKey: "explorer_agency_rollups", codes: [f.agency.trim().toUpperCase()], partialMap: true};
   }
   if (!f.notice_types.length && !f.set_aside_codes.length) {
     return {statusKey: "explorer_overview_rollup", codes: null};
@@ -528,6 +538,9 @@ async function readPrecomputedArchiveRollup(
     return typeof r.total === "number" && Array.isArray(r.timeline) ? r : null;
   }
   const map = parsed as Record<string, RollupShape>;
+  if (spec.partialMap && spec.codes.some(code => !Object.hasOwn(map, code) || !map[code])) {
+    return null;
+  }
   const slices = spec.codes.map(code => map[code] ?? EMPTY_ROLLUP);
   return combineRollups(slices);
 }
@@ -766,18 +779,39 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     };
   };
 
+  let archiveDegraded = false;
   const [heroStatus, actRollup, mirroredCombinedArchive] = await Promise.all([
-    statusPromise,
+    f.scope !== "archived"
+      ? statusPromise.catch(err => {
+          if (err instanceof HistoryOriginError) {
+            archiveDegraded = true;
+            return getGlobalHeroStatus(db, [], now, memStampKey);
+          }
+          throw err;
+        })
+      : statusPromise,
     wantActive ? runFacetBatch(db, false, -1) : Promise.resolve(null),
     wantArchived
       ? readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null)
       : Promise.resolve(null),
   ]);
-  const histRollups: (RollupShape | null)[] = wantArchived
-    ? (mirroredCombinedArchive
-        ? [mirroredCombinedArchive]
-        : await Promise.all(historyDbs.map((hdb, idx) => runFacetBatch(hdb, true, idx))))
-    : [];
+  let histRollups: (RollupShape | null)[] = [];
+  if (wantArchived) {
+    if (mirroredCombinedArchive) {
+      histRollups = [mirroredCombinedArchive];
+    } else {
+      try {
+        histRollups = await Promise.all(historyDbs.map((hdb, idx) => runFacetBatch(hdb, true, idx)));
+      } catch (err) {
+        if (f.scope === "both" && err instanceof HistoryOriginError) {
+          archiveDegraded = true;
+          histRollups = [];
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
 
   const activeTotal = actRollup?.total ?? 0;
   const archivedTotal = histRollups.reduce((sum, r) => sum + (r?.total ?? 0), 0);
@@ -796,6 +830,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
   return {
     scope: f.scope,
     status: heroStatus,
+    ...(archiveDegraded ? {archive_degraded: true, archive_degraded_reason: ARCHIVE_DEGRADED_REASON} : {}),
     totals: {
       total: activeTotal + archivedTotal,
       active: activeTotal,
@@ -832,7 +867,7 @@ async function queryMergedSearch(
   fetchLimit: number,
   now: Date,
   memStampKey: string | null = null,
-): Promise<{activeMatches: number; archivedMatches: number; total: number; merged: Row[]}> {
+): Promise<{activeMatches: number; archivedMatches: number; total: number; merged: Row[]; archiveDegraded: boolean}> {
   const nowUtc = now.toISOString().slice(0, 19) + "Z";
   const noRespSet = new Set(NO_RESPONSE_TYPES);
   const noRespSqlList = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
@@ -969,7 +1004,20 @@ async function queryMergedSearch(
 
   const wantActive = f.scope === "both" || f.scope === "active";
   const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
+  let archiveDegraded = false;
   let shardResults: {archived: boolean; total: number; rows: Row[]}[];
+
+  const runHistoryShards = async (): Promise<{archived: boolean; total: number; rows: Row[]}[]> => {
+    try {
+      return await Promise.all(historyDbs.map((hdb, idx) => queryShard(hdb, true, idx)));
+    } catch (err) {
+      if (f.scope === "both" && err instanceof HistoryOriginError) {
+        archiveDegraded = true;
+        return [];
+      }
+      throw err;
+    }
+  };
 
   // Fast Path A: Unfiltered landing page (pages 1-2, sort=newest or sort=deadline) reads top-50 archive rows & total directly from hot active DB (0 queries to 6 GB archive replicas!).
   const tryFastPathA = wantArchived && isUnfiltered(f) && fetchLimit <= 50 && (sort === "newest" || sort === "deadline");
@@ -996,34 +1044,52 @@ async function queryMergedSearch(
     if (combinedRollup && olderMaxDate) {
       const [actRes, hist0Res] = await Promise.all([
         wantActive ? queryShard(db, false, -1) : Promise.resolve(null),
-        queryShard(historyDbs[0], true, 0),
+        queryShard(historyDbs[0], true, 0).catch(err => {
+          if (f.scope === "both" && err instanceof HistoryOriginError) {
+            archiveDegraded = true;
+            return null;
+          }
+          throw err;
+        }),
       ]);
-      const oldestHist0Date = hist0Res.rows.length > 0
-        ? String(hist0Res.rows[hist0Res.rows.length - 1].posted_date ?? "")
-        : "";
-      if (hist0Res.rows.length >= fetchLimit && oldestHist0Date > olderMaxDate) {
-        shardResults = [
-          ...(actRes ? [actRes] : []),
-          {archived: true, total: combinedRollup.total, rows: hist0Res.rows},
-        ];
+      if (!hist0Res) {
+        shardResults = [...(actRes ? [actRes] : [])];
       } else {
-        const hist1Res = await queryShard(historyDbs[1], true, 1);
-        shardResults = [
-          ...(actRes ? [actRes] : []),
-          {archived: true, total: combinedRollup.total, rows: [...hist0Res.rows, ...hist1Res.rows]},
-        ];
+        const oldestHist0Date = hist0Res.rows.length > 0
+          ? String(hist0Res.rows[hist0Res.rows.length - 1].posted_date ?? "")
+          : "";
+        if (hist0Res.rows.length >= fetchLimit && oldestHist0Date > olderMaxDate) {
+          shardResults = [
+            ...(actRes ? [actRes] : []),
+            {archived: true, total: combinedRollup.total, rows: hist0Res.rows},
+          ];
+        } else {
+          const hist1Res = await queryShard(historyDbs[1], true, 1).catch(err => {
+            if (f.scope === "both" && err instanceof HistoryOriginError) {
+              archiveDegraded = true;
+              return null;
+            }
+            throw err;
+          });
+          shardResults = [
+            ...(actRes ? [actRes] : []),
+            ...(hist1Res ? [{archived: true, total: combinedRollup.total, rows: [...hist0Res.rows, ...hist1Res.rows]}] : []),
+          ];
+        }
       }
     } else {
-      const tasks: Promise<{archived: boolean; total: number; rows: Row[]}>[] = [];
-      if (wantActive) tasks.push(queryShard(db, false, -1));
-      historyDbs.forEach((hdb, idx) => tasks.push(queryShard(hdb, true, idx)));
-      shardResults = await Promise.all(tasks);
+      const [actRes, histRes] = await Promise.all([
+        wantActive ? queryShard(db, false, -1) : Promise.resolve(null),
+        runHistoryShards(),
+      ]);
+      shardResults = [...(actRes ? [actRes] : []), ...histRes];
     }
   } else {
-    const tasks: Promise<{archived: boolean; total: number; rows: Row[]}>[] = [];
-    if (wantActive) tasks.push(queryShard(db, false, -1));
-    if (wantArchived) historyDbs.forEach((hdb, idx) => tasks.push(queryShard(hdb, true, idx)));
-    shardResults = await Promise.all(tasks);
+    const [actRes, histRes] = await Promise.all([
+      wantActive ? queryShard(db, false, -1) : Promise.resolve(null),
+      wantArchived ? runHistoryShards() : Promise.resolve([] as {archived: boolean; total: number; rows: Row[]}[]),
+    ]);
+    shardResults = [...(actRes ? [actRes] : []), ...histRes];
   }
   let activeMatches = 0;
   let archivedMatches = 0;
@@ -1065,7 +1131,7 @@ async function queryMergedSearch(
     return String(a.notice_id ?? "").localeCompare(String(b.notice_id ?? ""));
   });
 
-  return {activeMatches, archivedMatches, total: activeMatches + archivedMatches, merged};
+  return {activeMatches, archivedMatches, total: activeMatches + archivedMatches, merged, archiveDegraded};
 }
 
 /** Handles GET /api/explorer/search — live search across Present, Historical (all 6-year shards), or Both.
@@ -1078,7 +1144,7 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
   const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
   const fetchLimit = Math.min(offset + limit, MAX_SEARCH_WINDOW);
 
-  const {activeMatches, archivedMatches, total, merged} = await queryMergedSearch(db, historyDbs, f, sort, fetchLimit, now, memStampKey);
+  const {activeMatches, archivedMatches, total, merged, archiveDegraded} = await queryMergedSearch(db, historyDbs, f, sort, fetchLimit, now, memStampKey);
   const pageRows = merged.slice(offset, Math.min(offset + limit, MAX_SEARCH_WINDOW));
   const opportunities = pageRows.map(r => {
     const naicsInfo = lookupNaics(r.naics_code);
@@ -1120,6 +1186,7 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
     offset,
     max_window: MAX_SEARCH_WINDOW,
     has_more: offset + opportunities.length < effectiveMax,
+    ...(archiveDegraded ? {archive_degraded: true, archive_degraded_reason: ARCHIVE_DEGRADED_REASON} : {}),
     opportunities,
   };
 }
@@ -1173,6 +1240,7 @@ interface CsvExportPayload {
   filename: string;
   total: number;
   exportedRows: number;
+  archiveDegraded: boolean;
 }
 
 interface MdExportPayload {
@@ -1180,6 +1248,7 @@ interface MdExportPayload {
   filename: string;
   total: number;
   exportedRows: number;
+  archiveDegraded: boolean;
 }
 
 function mdLineText(val: unknown): string {
@@ -1192,7 +1261,7 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
   const f = parseFilters(sp);
   const sort = resolveExplorerSort(sp, f);
   const limit = parseIntParam(sp.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
-  const {total, merged} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
+  const {total, merged, archiveDegraded} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
   const slice = merged.slice(0, limit);
 
   const lines: string[] = [CSV_COLUMNS.join(",")];
@@ -1233,6 +1302,7 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
     filename: buildExportFilename(f, now, slice.length, total, "csv"),
     total,
     exportedRows: slice.length,
+    archiveDegraded,
   };
 }
 
@@ -1241,7 +1311,7 @@ async function handleExportMd(db: Database, historyDbs: Database[], sp: URLSearc
   const f = parseFilters(sp);
   const sort = resolveExplorerSort(sp, f);
   const limit = parseIntParam(sp.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
-  const {total, merged} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
+  const {total, merged, archiveDegraded} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
   const slice = merged.slice(0, limit);
 
   const filterSummary: string[] = [];
@@ -1319,6 +1389,7 @@ async function handleExportMd(db: Database, historyDbs: Database[], sp: URLSearc
     filename: buildExportFilename(f, now, slice.length, total, "md"),
     total,
     exportedRows: slice.length,
+    archiveDegraded,
   };
 }
 
@@ -1941,7 +2012,7 @@ export async function handleExplorerApi(
     "Access-Control-Allow-Origin": "*",
     "X-Content-Type-Options": "nosniff",
   };
-  const csvExposeHeaders = "Content-Disposition, X-1102tools-Total-Matches, X-1102tools-Exported-Rows, X-1102tools-Export-Capped, X-1102tools-Cache";
+  const csvExposeHeaders = "Content-Disposition, X-1102tools-Total-Matches, X-1102tools-Exported-Rows, X-1102tools-Export-Capped, X-1102tools-Cache, X-1102tools-Archive-Degraded";
 
   // Validate query parameters up front so malformed requests return 400 immediately without consulting cache or D1.
   try {
@@ -2104,6 +2175,14 @@ export async function handleExplorerApi(
       : (/timed? ?out|timeout/i.test(msg) ? "d1_timeout" : /D1_/.test(msg) ? "d1" : (err instanceof Error ? err.name : "unknown"));
     console.log(JSON.stringify({event: "explorer_failed", endpoint, error: cat}));
     recordExplorerMetric(metrics, endpoint, url.searchParams, "", 503, Date.now() - started);
+    if (err instanceof HistoryOriginError) {
+      return jsonResponse(
+        {error: ARCHIVE_ONLY_UNAVAILABLE_ERROR, archive_degraded: true},
+        request,
+        503,
+        {"Cache-Control": "no-store"},
+      );
+    }
     return jsonResponse({error: "SAM.gov data is temporarily unavailable. Try again in a minute."}, request, 503);
   }
 
@@ -2128,7 +2207,11 @@ export async function handleExplorerApi(
     Array.isArray((data as {notes?: unknown}).notes) &&
     (data as {notes: unknown[]}).notes.some(n => typeof n === "string" && /temporarily unavailable/i.test(n)),
   );
-  const canCache = !isDegradedNotice && !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
+  const isArchiveDegraded = Boolean(
+    (exportPayload && exportPayload.archiveDegraded) ||
+    (data && typeof data === "object" && !Array.isArray(data) && (data as {archive_degraded?: unknown}).archive_degraded === true),
+  );
+  const canCache = !isDegradedNotice && !isArchiveDegraded && !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
   if (cache && cacheKey && canCache) {
     const putPromise = cache.put(cacheKey, new Response(body, {
       headers: {
@@ -2151,7 +2234,11 @@ export async function handleExplorerApi(
   if (isCardSvg) {
     return new Response(request.method === "HEAD" ? null : body, {
       status: 200,
-      headers: {...svgHeaders, "X-1102tools-Cache": "miss"},
+      headers: {
+        ...svgHeaders,
+        ...(isArchiveDegraded ? {"Cache-Control": "no-store"} : {}),
+        "X-1102tools-Cache": "miss",
+      },
     });
   }
   if (exportPayload) {
@@ -2159,9 +2246,10 @@ export async function handleExplorerApi(
       status: 200,
       headers: {
         "Content-Type": isExportCsv ? "text/csv; charset=utf-8" : "text/markdown; charset=utf-8",
-        "Cache-Control": "public, max-age=0, must-revalidate",
+        "Cache-Control": isArchiveDegraded ? "no-store" : "public, max-age=0, must-revalidate",
         "Access-Control-Expose-Headers": csvExposeHeaders,
         ...exportMetaHeaders,
+        ...(isArchiveDegraded ? {"X-1102tools-Archive-Degraded": "true"} : {}),
         "X-1102tools-Cache": "miss",
         ...explorerCorsHeaders(request),
       },
@@ -2171,7 +2259,7 @@ export async function handleExplorerApi(
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": jsonBrowserCacheControl,
+      "Cache-Control": isArchiveDegraded ? "no-store" : jsonBrowserCacheControl,
       "X-1102tools-Cache": "miss",
       ...explorerCorsHeaders(request),
     },

@@ -57,6 +57,135 @@ FY_ARCHIVE_FILES = [
 ARCHIVED_COLUMNS = [*L.FIELDS, "archived_on", "source_file", "row_hash"]
 ACTIVE_COLUMNS = [*L.FIELDS, "row_hash"]
 
+ARCH_DEADLINE_INDEX_NAME = "arch_deadline_posted"
+ARCH_DEADLINE_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS arch_deadline_posted "
+    "ON archived_opportunities(is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, notice_id ASC)"
+)
+AGENCY_ROLLUP_LIMIT = 15
+AGENCY_ROLLUP_MAX_BYTES = 80_000
+
+
+def ensure_archive_indexes(con: sqlite3.Connection) -> bool:
+    """Idempotently ensure arch_deadline_posted exists on archived_opportunities. Returns True if created."""
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (ARCH_DEADLINE_INDEX_NAME,),
+    ).fetchone()
+    if exists:
+        return False
+    con.execute(ARCH_DEADLINE_INDEX_SQL)
+    return True
+
+
+def agency_predicate(agency: str) -> tuple[str, list[str]]:
+    """Match deploy/sam-gov/src/tools.ts agencyPredicate() 100% identically."""
+    text = agency.replace("%", "").replace("_", "")
+    like = f"%{text}%"
+    cols = ("department", "sub_tier", "office")
+    if len(like.encode("utf-8")) <= 50:
+        sql = "(" + " OR ".join(f"{c} LIKE ?" for c in cols) + ")"
+        return sql, [like, like, like]
+    needle = text.lower()
+    sql = "(" + " OR ".join(f"instr(lower({c}), ?) > 0" for c in cols) + ")"
+    return sql, [needle, needle, needle]
+
+
+def build_agency_rollups(
+    conn: sqlite3.Connection,
+    overview_rollup: dict[str, Any] | None = None,
+    *,
+    limit: int = AGENCY_ROLLUP_LIMIT,
+    max_bytes: int = AGENCY_ROLLUP_MAX_BYTES,
+) -> dict[str, dict[str, Any]]:
+    """Pre-compute Explorer ArchiveRollup slices for top departments, staying safely under D1's 100 KB value cap."""
+    agencies: list[str] = []
+    if isinstance(overview_rollup, dict):
+        raw_list = overview_rollup.get("agency") or overview_rollup.get("by_agency") or []
+        for item in raw_list:
+            val = item.get("value") if isinstance(item, dict) else None
+            if isinstance(val, str) and val.strip():
+                agencies.append(val.strip())
+                if len(agencies) >= limit:
+                    break
+    else:
+        rows = conn.execute(
+            "SELECT department AS value, COUNT(*) AS count "
+            "FROM archived_opportunities "
+            "WHERE is_latest = 1 AND department IS NOT NULL AND department != '' "
+            "GROUP BY department ORDER BY count DESC, department ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        agencies = [str(r[0]).strip() for r in rows if r[0] and str(r[0]).strip()]
+
+    has_arch_facets = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'arch_facets'"
+        ).fetchone()
+    )
+    from_clause = (
+        "archived_opportunities INDEXED BY arch_facets"
+        if has_arch_facets
+        else "archived_opportunities"
+    )
+    caps = L.SHALLOW_CAPS
+    out: dict[str, dict[str, Any]] = {}
+    for dept in agencies:
+        key = dept.strip().upper()
+        if not key or key in out:
+            continue
+        pred_sql, pred_params = agency_predicate(dept)
+        sql = (
+            f"WITH m AS MATERIALIZED ("
+            f"  SELECT substr(posted_date, 1, 7) AS ym, department AS dep, notice_type AS nt, "
+            f"         set_aside_code AS sa, naics_code AS na "
+            f"  FROM {from_clause} "
+            f"  WHERE is_latest = 1 AND {pred_sql}"
+            f") "
+            f"SELECT 'tot' AS k, '' AS value, COUNT(*) AS count FROM m "
+            f"UNION ALL "
+            f"SELECT * FROM (SELECT 'tl' AS k, ym AS value, COUNT(*) AS count FROM m WHERE ym IS NOT NULL GROUP BY ym ORDER BY ym DESC LIMIT 80) "
+            f"UNION ALL "
+            f"SELECT * FROM (SELECT 'ag' AS k, dep AS value, COUNT(*) AS count FROM m GROUP BY dep ORDER BY count DESC, dep ASC LIMIT {caps['agency']}) "
+            f"UNION ALL "
+            f"SELECT * FROM (SELECT 'nt' AS k, nt AS value, COUNT(*) AS count FROM m GROUP BY nt ORDER BY count DESC, nt ASC LIMIT {caps['notice_type']}) "
+            f"UNION ALL "
+            f"SELECT * FROM (SELECT 'sa' AS k, sa AS value, COUNT(*) AS count FROM m GROUP BY sa ORDER BY count DESC, sa ASC LIMIT {caps['set_aside']}) "
+            f"UNION ALL "
+            f"SELECT * FROM (SELECT 'na' AS k, na AS value, COUNT(*) AS count FROM m WHERE na IS NOT NULL AND na != '' GROUP BY na ORDER BY count DESC, na ASC LIMIT {caps['naics']})"
+        )
+        buckets: dict[str, list[dict[str, Any]]] = {"tl": [], "ag": [], "nt": [], "sa": [], "na": []}
+        total = 0
+        for k, val, cnt in conn.execute(sql, pred_params).fetchall():
+            n = int(cnt or 0)
+            if k == "tot":
+                total = n
+            elif k in buckets:
+                buckets[k].append({"value": val, "count": n})
+        rollup = {
+            "total": total,
+            "timeline": buckets["tl"],
+            "agency": buckets["ag"],
+            "notice_type": buckets["nt"],
+            "set_aside": buckets["sa"],
+            "naics": buckets["na"],
+        }
+        candidate = {**out, key: rollup}
+        encoded = json.dumps(candidate, separators=(",", ":")).encode("utf-8")
+        if len(encoded) >= max_bytes:
+            break
+        out[key] = rollup
+    return out
+
+
+def build_mirror_payload(hist_status: dict[str, Any], top50: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build active D1 load_status mirror payload including top-agency archive rollups."""
+    payload = L.build_active_archive_mirror(hist_status, None, top50)
+    agency_rollups = hist_status.get("explorer_agency_rollups")
+    if isinstance(agency_rollups, dict) and agency_rollups:
+        payload["archive_explorer_agency_rollups"] = agency_rollups
+    return payload
+
 
 def find_history_schema() -> Path:
     for candidate in (
@@ -388,6 +517,7 @@ def compute_status_payload(
     )
     by_type = {r["nt"]: int(r["c"]) for r in by_type_rows}
     cutoff_6yr = L.years_ago(file_date, UNIFIED_RETENTION_YEARS)
+    overview_r = L.overview_rollup(local_db, int(agg["lat"]))
     new_status: dict[str, Any] = {
         "file_date": file_date,
         "loaded_at": L.utc_now(),
@@ -401,7 +531,8 @@ def compute_status_payload(
         "logged_changes_count": int(agg["chg"]),
         "by_notice_type": by_type,
         "last_load": last_load,
-        "explorer_overview_rollup": L.overview_rollup(local_db, int(agg["lat"])),
+        "explorer_overview_rollup": overview_r,
+        "explorer_agency_rollups": build_agency_rollups(con, overview_r),
         **L.build_dropdown_rollups(local_db),
     }
     if source_sha:
@@ -653,6 +784,7 @@ def bootstrap(
     # 6. Build all B-tree covering indexes, FTS5 indexes, triggers, and ANALYZE
     print("[bootstrap] Building B-tree covering indexes...", flush=True)
     con.executescript(post_sql[0])
+    ensure_archive_indexes(con)
     print("[bootstrap] Building FTS5 indexes and triggers...", flush=True)
     con.executescript(post_sql[1])
     con.execute("INSERT INTO archived_opportunities_fts(archived_opportunities_fts) VALUES('rebuild');")
@@ -701,7 +833,7 @@ def bootstrap(
     write_snapshot_rows(snapshot_path, active_rows, file_date, daily_sha)
 
     if mirror_d1:
-        mirror_payload = L.build_active_archive_mirror(hist_status, None, top50)
+        mirror_payload = build_mirror_payload(hist_status, top50)
         mirror_archive_status_to_d1(mirror_payload)
         set_snapshot_meta(snapshot_path, "d1_mirrored_sha256", daily_sha)
 
@@ -776,15 +908,30 @@ def sync_once(
                 rec_con.close()
             ensure_db_permissions(db_path)
 
-        # Read existing history_status metadata
+        # Read existing history_status metadata and check for any missing indexes
         ro_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             hist_status = {
                 k: json.loads(v)
                 for k, v in ro_con.execute("SELECT key, value FROM history_status").fetchall()
             }
+            has_deadline_idx = bool(
+                ro_con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    (ARCH_DEADLINE_INDEX_NAME,),
+                ).fetchone()
+            )
         finally:
             ro_con.close()
+
+        if not has_deadline_idx:
+            idx_con = sqlite3.connect(db_path, isolation_level=None, timeout=60.0)
+            try:
+                idx_con.execute("PRAGMA busy_timeout = 30000;")
+                ensure_archive_indexes(idx_con)
+            finally:
+                idx_con.close()
+            ensure_db_permissions(db_path)
 
         snap_meta = read_snapshot_meta(snapshot_path)
         snapshot_in_sync = (
@@ -805,7 +952,7 @@ def sync_once(
                 top50_cur = compute_top50(LocalSqlite(m_con))
             finally:
                 m_con.close()
-            mirror_archive_status_to_d1(L.build_active_archive_mirror(hist_status, None, top50_cur))
+            mirror_archive_status_to_d1(build_mirror_payload(hist_status, top50_cur))
             set_snapshot_meta(snapshot_path, "d1_mirrored_sha256", str(hist_status["source_sha256"]))
             return True
 
@@ -1061,7 +1208,7 @@ def sync_once(
         )
 
         if mirror_d1:
-            mirror_payload = L.build_active_archive_mirror(new_hist_status, None, top50)
+            mirror_payload = build_mirror_payload(new_hist_status, top50)
             mirror_archive_status_to_d1(mirror_payload)
             set_snapshot_meta(snapshot_path, "d1_mirrored_sha256", source_sha)
 

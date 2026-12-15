@@ -428,6 +428,9 @@ export async function handleMessage(
         if (error instanceof ToolError) return toolError(error.message);
         // A category only: messages can echo request text.
         console.log(JSON.stringify({event: "tool_failed", tool: name, error: failureCategory(error)}));
+        if (error instanceof HistoryOriginError) {
+          return toolError("SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).");
+        }
         return toolError("SAM.gov data is temporarily unavailable. Try again in a minute.");
       }
       populateTrace(trace, name, argRecord, data);

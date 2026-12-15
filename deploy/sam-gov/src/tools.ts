@@ -409,7 +409,9 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
   }
   if (str(args, "solicitation_number", 100) !== undefined) return q.from;
   if (bool(args, "include_earlier_versions")) return q.from;
-  if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) return q.from;
+  if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) {
+    return "archived_opportunities o INDEXED BY arch_deadline_posted";
+  }
   if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
   const pscList = parsedList(args, "psc_codes");
   const naicsList = parsedList(args, "naics_codes");
@@ -431,7 +433,9 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
 
 function sortedArchScanFrom(q: Query, args: Args): string {
   if (q.fts || str(args, "solicitation_number", 100) !== undefined || bool(args, "include_earlier_versions")) return q.from;
-  if (date(args, "deadline_from") || date(args, "deadline_to")) return q.from;
+  if (date(args, "deadline_from") || date(args, "deadline_to")) {
+    return "archived_opportunities o INDEXED BY arch_deadline_posted";
+  }
   const pscList = parsedList(args, "psc_codes");
   const naicsList = parsedList(args, "naics_codes");
   const setAsideList = parsedList(args, "set_aside_codes");
@@ -575,8 +579,8 @@ function summary(row: Row, isArchived = false) {
 }
 
 const LARGE_ROLLUP_STATUS_KEYS = [
-  "explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups",
-  "archive_explorer_overview_rollup", "archive_explorer_nt_rollups", "archive_explorer_sa_rollups",
+  "explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups", "explorer_agency_rollups",
+  "archive_explorer_overview_rollup", "archive_explorer_nt_rollups", "archive_explorer_sa_rollups", "archive_explorer_agency_rollups",
   "archive_latest_50_rows", "archive_history_meta", "archive_loaded_stamp", "archive_loading_started_at",
 ].map(k => `'${k}'`).join(", ");
 
@@ -1167,6 +1171,9 @@ export async function getOpportunity(
   const earlyBundlePromise = (id !== undefined && attachmentsR2)
     ? fetchAttachmentBundle(attachmentsR2, id.toLowerCase(), {throwOnError: true})
     : undefined;
+  // Attach a no-op rejection handler immediately so a fast R2 failure never fires
+  // an unhandledRejection while D1/origin-host queries are still in flight.
+  earlyBundlePromise?.catch(() => {});
 
   if (!historyDb) {
     const [row] = (await db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>()).results;

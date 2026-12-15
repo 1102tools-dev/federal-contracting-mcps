@@ -24,7 +24,7 @@ export interface RemoteSqliteOptions {
 }
 
 const REMOTE_STMT = Symbol("remote_sqlite_stmt");
-const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_TIMEOUT_MS = 12_000;
 
 interface RemoteBoundStatement extends Statement {
   readonly [REMOTE_STMT]: {sql: string; params: unknown[]};

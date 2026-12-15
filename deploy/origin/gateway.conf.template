@@ -160,7 +160,7 @@ server {
     server_name sam-history-origin.1102tools.com;
     server_tokens off;
     client_max_body_size 128k;
-    proxy_read_timeout 15s;
+    proxy_read_timeout 20s;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }

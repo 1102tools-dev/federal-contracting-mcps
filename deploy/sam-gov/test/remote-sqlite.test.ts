@@ -3,6 +3,7 @@ import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import test from "node:test";
 import worker, {failureCategory, handleMessage, resolveHistoryDbs, type CallTrace} from "../src/index.ts";
+import {handleExplorerApi} from "../src/explorer-api.ts";
 import {createRemoteHistoryDb, HistoryOriginError} from "../src/remote-sqlite.ts";
 import {getDataStatus, getOpportunity, searchOpportunities, summarizeOpportunities, type Database} from "../src/tools.ts";
 
@@ -529,4 +530,279 @@ test("MCP P1 regressions: formatRelatedItem allowlist, degraded search_entities 
   const archTrace3: CallTrace = {};
   await handleMessage(archReq, archEnv, archTrace3);
   assert.equal(archTrace3.cache, "miss");
+});
+
+test("Round 2 P1 #3: getOpportunity with fast R2 failure never fires unhandledRejection while DB awaits", async () => {
+  const act = sqliteDb(ACTIVE_SCHEMA);
+  const hist = sqliteDb(HISTORY_SCHEMA);
+  seedActive(act.raw);
+  seedUnifiedHistory(hist.raw);
+
+  const makeSlowDb = (inner: Database): Database => ({
+    prepare(sql: string) {
+      const p = inner.prepare(sql);
+      return {
+        bind(...values: unknown[]) {
+          const b = p.bind(...values);
+          return {
+            async all<T = Record<string, unknown>>() {
+              await new Promise(r => setTimeout(r, 25));
+              return b.all<T>();
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const failingR2 = {
+    async get() {
+      throw new Error("R2 immediate transient failure");
+    },
+  };
+
+  let unhandled: unknown = null;
+  const onUnhandled = (reason: unknown) => { unhandled = reason; };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // Active-only path
+    const res1 = await getOpportunity(
+      makeSlowDb(act.db),
+      {notice_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      NOW,
+      undefined,
+      undefined,
+      failingR2,
+    ) as any;
+    assert.equal(res1.found, true);
+    assert.ok(res1.notes.some((n: string) => /temporarily unavailable/i.test(n)));
+
+    // Active + history path
+    const res2 = await getOpportunity(
+      makeSlowDb(act.db),
+      {notice_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      NOW,
+      makeSlowDb(hist.db),
+      undefined,
+      failingR2,
+    ) as any;
+    assert.equal(res2.found, true);
+    assert.ok(res2.notes.some((n: string) => /temporarily unavailable/i.test(n)));
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  assert.equal(unhandled, null);
+});
+
+test("Round 2 P1 #1: archived deadline_from/deadline_to uses arch_deadline_posted index in MCP and Explorer", async () => {
+  const act = sqliteDb(ACTIVE_SCHEMA);
+  const hist = sqliteDb(HISTORY_SCHEMA);
+  seedActive(act.raw);
+  seedUnifiedHistory(hist.raw);
+  // Give the archived row a response_deadline so it matches deadline_from/deadline_to
+  hist.raw.prepare("UPDATE archived_opportunities SET response_deadline = '2021-07-01T17:00:00-04:00', response_deadline_utc = '2021-07-01T21:00:00Z' WHERE notice_id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'").run();
+
+  const seenHistSql: string[] = [];
+  const spyHist: Database = {
+    retentionYears: 6,
+    prepare(sql: string) {
+      seenHistSql.push(sql);
+      return hist.db.prepare(sql);
+    },
+    batch: hist.db.batch,
+  };
+
+  // 1. MCP search_opportunities with include_archived + deadline_from/deadline_to
+  const mcpRes = await searchOpportunities(
+    act.db,
+    {include_archived: true, deadline_from: "2021-06-01", deadline_to: "2021-07-31", limit: 10},
+    NOW,
+    spyHist,
+  );
+  assert.equal(mcpRes.archived_matches, 1);
+  assert.ok(seenHistSql.some(s => s.includes("INDEXED BY arch_deadline_posted")), "MCP archive deadline query must use arch_deadline_posted");
+
+  // Verify SQLite query planner actually uses arch_deadline_posted
+  const plan = hist.raw.prepare(
+    "EXPLAIN QUERY PLAN SELECT o.rowid FROM archived_opportunities o INDEXED BY arch_deadline_posted WHERE o.is_latest = 1 AND substr(o.response_deadline, 1, 10) >= ? AND substr(o.response_deadline, 1, 10) <= ? ORDER BY o.posted_date DESC, o.posted_at DESC, o.notice_id ASC LIMIT 10"
+  ).all("2021-06-01", "2021-07-31").map((r: any) => String(r.detail)).join(" | ");
+  assert.match(plan, /USING (COVERING )?INDEX arch_deadline_posted/, plan);
+
+  // 2. Explorer /search and /overview with scope=archived + deadline_from/deadline_to
+  seenHistSql.length = 0;
+  const searchUrl = new URL("https://sam.1102tools.com/api/explorer/search?scope=archived&deadline_from=2021-06-01&deadline_to=2021-07-31&limit=5");
+  const searchRes = await handleExplorerApi(new Request(searchUrl), searchUrl, act.db, [spyHist], "stamp-1", "test-sha");
+  assert.equal(searchRes.status, 200);
+  const searchBody = await searchRes.json() as any;
+  assert.equal(searchBody.archived_matches, 1);
+  assert.ok(seenHistSql.some(s => s.includes("INDEXED BY arch_deadline_posted")), "Explorer search must use arch_deadline_posted");
+
+  seenHistSql.length = 0;
+  const ovUrl = new URL("https://sam.1102tools.com/api/explorer/overview?scope=archived&deadline_from=2021-06-01&deadline_to=2021-07-31");
+  const ovRes = await handleExplorerApi(new Request(ovUrl), ovUrl, act.db, [spyHist], "stamp-1", "test-sha");
+  assert.equal(ovRes.status, 200);
+  const ovBody = await ovRes.json() as any;
+  assert.equal(ovBody.totals.archived, 1);
+  assert.ok(seenHistSql.some(s => s.includes("INDEXED BY arch_deadline_posted")), "Explorer overview must use arch_deadline_posted");
+});
+
+test("Round 2 P1 #2: archive_explorer_agency_rollups serves top agencies with 0 origin-host queries and falls back for unlisted agencies", async () => {
+  const act = sqliteDb(ACTIVE_SCHEMA);
+  const hist = sqliteDb(HISTORY_SCHEMA);
+  seedActive(act.raw);
+  seedUnifiedHistory(hist.raw);
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?)").run(
+    "archive_history_meta",
+    JSON.stringify({retention_window: "6 years rolling", archived_notices: 100, archived_latest_versions: 80}),
+  );
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?)").run(
+    "archive_explorer_agency_rollups",
+    JSON.stringify({
+      "DEPT OF DEFENSE": {
+        total: 42,
+        timeline: [{value: "2024-05", count: 42}],
+        agency: [{value: "DEPT OF DEFENSE", count: 42}],
+        notice_type: [{value: "Solicitation", count: 42}],
+        set_aside: [{value: "SBA", count: 42}],
+        naics: [{value: "541512", count: 42}],
+      },
+    }),
+  );
+
+  let histQueries = 0;
+  const spyHist: Database = {
+    retentionYears: 6,
+    prepare(sql: string) {
+      histQueries++;
+      return hist.db.prepare(sql);
+    },
+    batch(stmts) {
+      histQueries++;
+      return hist.db.batch!(stmts);
+    },
+  };
+
+  // 1. Top agency in archive_explorer_agency_rollups -> 0 origin-host queries!
+  const dodUrl = new URL("https://sam.1102tools.com/api/explorer/overview?scope=both&agency=dept+of+defense");
+  const dodRes = await handleExplorerApi(new Request(dodUrl), dodUrl, act.db, [spyHist], "stamp-1", "test-sha");
+  assert.equal(dodRes.status, 200);
+  const dodBody = await dodRes.json() as any;
+  assert.equal(dodBody.totals.archived, 42);
+  assert.equal(dodBody.totals.active, 1);
+  assert.equal(histQueries, 0);
+
+  // 2. Agency NOT in top-15 rollup map -> must fall back to live archive query (never falsely return 0!)
+  const vaUrl = new URL("https://sam.1102tools.com/api/explorer/overview?scope=both&agency=VETERANS+AFFAIRS");
+  const vaRes = await handleExplorerApi(new Request(vaUrl), vaUrl, act.db, [spyHist], "stamp-1", "test-sha");
+  assert.equal(vaRes.status, 200);
+  const vaBody = await vaRes.json() as any;
+  assert.equal(vaBody.totals.archived, 1);
+  assert.ok(histQueries > 0);
+});
+
+test("Round 2 Graceful Origin-Down: Explorer scope=both degrades to live 200 (no-store, uncached), scope=archived/changes 503, MCP clear error", async () => {
+  const act = sqliteDb(ACTIVE_SCHEMA);
+  const ent = sqliteDb(ENTITY_SCHEMA);
+  seedActive(act.raw);
+
+  const downOriginDb: Database = {
+    retentionYears: 6,
+    prepare() {
+      return {
+        bind() {
+          return {
+            async all() {
+              throw new HistoryOriginError("history_origin_http", "History origin returned HTTP 502.", 502);
+            },
+          };
+        },
+      };
+    },
+    async batch() {
+      throw new HistoryOriginError("history_origin_http", "History origin returned HTTP 502.", 502);
+    },
+  };
+
+  const cacheStore = new Map<string, Response>();
+  const cache = {
+    async match(req: Request) { const r = cacheStore.get(req.url); return r ? r.clone() : undefined; },
+    async put(req: Request, res: Response) { cacheStore.set(req.url, res.clone()); },
+  };
+
+  // 1. Explorer /overview scope=both -> 200 live + archive_degraded + no-store + not cached
+  const ovBothUrl = new URL("https://sam.1102tools.com/api/explorer/overview?scope=both&agency=DEPT+OF+DEFENSE");
+  const ovBothRes = await handleExplorerApi(new Request(ovBothUrl), ovBothUrl, act.db, [downOriginDb], "stamp-1", "test-sha", cache);
+  assert.equal(ovBothRes.status, 200);
+  assert.equal(ovBothRes.headers.get("Cache-Control"), "no-store");
+  const ovBoth = await ovBothRes.json() as any;
+  assert.equal(ovBoth.archive_degraded, true);
+  assert.equal(ovBoth.archive_degraded_reason, "6-year historical archive is temporarily unavailable. Showing live SAM.gov notices only.");
+  assert.equal(ovBoth.totals.active, 1);
+  assert.equal(ovBoth.totals.archived, 0);
+  assert.equal(cacheStore.size, 0);
+
+  // 1b. Explorer /overview scope=active (no archive_history_meta in D1) -> 200 live + archive_degraded + no-store + not cached
+  const ovActUrl = new URL("https://sam.1102tools.com/api/explorer/overview?scope=active");
+  const ovActRes = await handleExplorerApi(new Request(ovActUrl), ovActUrl, act.db, [downOriginDb], "stamp-1", "test-sha", cache);
+  assert.equal(ovActRes.status, 200);
+  assert.equal(ovActRes.headers.get("Cache-Control"), "no-store");
+  const ovAct = await ovActRes.json() as any;
+  assert.equal(ovAct.archive_degraded, true);
+  assert.equal(ovAct.archive_degraded_reason, "6-year historical archive is temporarily unavailable. Showing live SAM.gov notices only.");
+  assert.equal(ovAct.totals.active, 1);
+  assert.equal(ovAct.totals.archived, 0);
+  assert.equal(cacheStore.size, 0);
+
+  // 2. Explorer /search scope=both -> 200 live + archive_degraded + no-store + not cached
+  const sBothUrl = new URL("https://sam.1102tools.com/api/explorer/search?scope=both&keywords=zero+trust");
+  const sBothRes = await handleExplorerApi(new Request(sBothUrl), sBothUrl, act.db, [downOriginDb], "stamp-1", "test-sha", cache);
+  assert.equal(sBothRes.status, 200);
+  assert.equal(sBothRes.headers.get("Cache-Control"), "no-store");
+  const sBoth = await sBothRes.json() as any;
+  assert.equal(sBoth.archive_degraded, true);
+  assert.equal(sBoth.active_matches, 1);
+  assert.equal(sBoth.archived_matches, 0);
+  assert.equal(sBoth.opportunities.length, 1);
+  assert.equal(cacheStore.size, 0);
+
+  // 3. Explorer /export.csv and /export.md scope=both -> 200 live + X-1102tools-Archive-Degraded: true + no-store + exposed header
+  for (const ep of ["export.csv", "export.md"]) {
+    const expUrl = new URL(`https://sam.1102tools.com/api/explorer/${ep}?scope=both&keywords=zero+trust`);
+    const expRes = await handleExplorerApi(new Request(expUrl), expUrl, act.db, [downOriginDb], "stamp-1", "test-sha", cache);
+    assert.equal(expRes.status, 200);
+    assert.equal(expRes.headers.get("Cache-Control"), "no-store");
+    assert.equal(expRes.headers.get("X-1102tools-Archive-Degraded"), "true");
+    assert.ok((expRes.headers.get("Access-Control-Expose-Headers") ?? "").includes("X-1102tools-Archive-Degraded"));
+    const body = await expRes.text();
+    assert.ok(body.includes("Active Zero Trust Modernization"));
+    assert.equal(cacheStore.size, 0);
+  }
+
+  // 4. Explorer scope=archived (/overview, /search) and /changes -> 503 with archive_degraded: true + no-store
+  for (const path of ["/api/explorer/overview?scope=archived", "/api/explorer/search?scope=archived", "/api/explorer/changes"]) {
+    const u = new URL(`https://sam.1102tools.com${path}`);
+    const r = await handleExplorerApi(new Request(u), u, act.db, [downOriginDb], "stamp-1", "test-sha", cache);
+    assert.equal(r.status, 503, path);
+    assert.equal(r.headers.get("Cache-Control"), "no-store", path);
+    const body = await r.json() as any;
+    assert.equal(body.archive_degraded, true, path);
+    assert.equal(body.error, "SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still available.");
+  }
+
+  // 5. MCP handleMessage catching HistoryOriginError -> clear tool error pointing to live notices
+  const mcpEnv = {
+    DB: act.db,
+    ENTITY_DB: ent.db,
+    HISTORY_DB: downOriginDb,
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  };
+  const mcpRes = await handleMessage(
+    {jsonrpc: "2.0", id: 9, method: "tools/call", params: {name: "search_opportunities", arguments: {keywords: "zero trust", include_archived: true}}},
+    mcpEnv,
+  ) as any;
+  assert.equal(mcpRes.result.isError, true);
+  assert.equal(
+    mcpRes.result.structuredContent.error,
+    "SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).",
+  );
 });
