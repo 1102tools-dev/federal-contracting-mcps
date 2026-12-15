@@ -62,4 +62,4 @@ You can also give this page to Claude or ChatGPT and ask it to set up the server
 ---
 
 [Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCP servers](../../#local-or-hosted)<br>
-MIT licensed. Independently built and not affiliated with or endorsed by any federal agency.
+MIT licensed ([license](license)). Independently built and not affiliated with or endorsed by any federal agency.

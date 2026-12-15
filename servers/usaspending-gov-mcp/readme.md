@@ -74,4 +74,4 @@ codex mcp add usaspending -- uvx --refresh-package usaspending-gov-mcp --from us
 ---
 
 [Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCP servers](../../#local-or-hosted)<br>
-MIT licensed. Independently built and not affiliated with or endorsed by any federal agency.
+MIT licensed ([license](license)). Independently built and not affiliated with or endorsed by any federal agency.

@@ -65,5 +65,5 @@ Restart your client and the 8 tools appear. On first run, the bundled database (
 
 ---
 
-[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCPs](../../#local-or-hosted)
+[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCP servers](../../#local-or-hosted)<br>
 MIT licensed ([license](license)). Independently built and not affiliated with or endorsed by any federal agency.
