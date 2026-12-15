@@ -1,0 +1,27 @@
+[Unit]
+Description=Sync SAM.gov 6-year archived opportunities and Silent Edits to local SQLite and mirror rollups to D1
+Wants=network-online.target
+After=network-online.target
+ConditionPathIsDirectory=/var/lib/sam-history/db
+
+[Service]
+Type=oneshot
+User=origin
+Group=samhist
+WorkingDirectory=/opt/mcp-origin/sync
+EnvironmentFile=/etc/sam-history/d1.env
+ExecStart=/usr/bin/python3 /opt/mcp-origin/sync/sync_sam_history_local.py --sync --db /var/lib/sam-history/db/sam-history.sqlite --snapshot /var/lib/sam-history/active-snapshot.sqlite --mirror-d1
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sam-history-sync
+TimeoutStartSec=30m
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+UMask=0002
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/sam-history

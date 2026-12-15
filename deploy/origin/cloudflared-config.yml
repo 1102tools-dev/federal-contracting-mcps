@@ -13,4 +13,6 @@ ingress:
     service: http://127.0.0.1:8790
   - hostname: regulations-gov-origin.1102tools.com
     service: http://127.0.0.1:8790
+  - hostname: sam-history-origin.1102tools.com
+    service: http://127.0.0.1:8790
   - service: http_status:404

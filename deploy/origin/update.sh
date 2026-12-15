@@ -12,7 +12,12 @@ ORIGIN_ENV_FILE=${MCP_ORIGIN_ENV_FILE:-/etc/mcp-origin/origin.env}
 HEALTH_URL=${MCP_ORIGIN_HEALTH_URL:-http://127.0.0.1:8790/health}
 LABEL=org.1102tools.release-sha
 slugs=(usaspending federal-register gsa-calc regulations-gov)
-(($#)) && slugs=("$@")
+if (($#)); then
+  slugs=()
+  for arg in "$@"; do
+    [[ $arg == "sam-history" ]] || slugs+=("$arg")
+  done
+fi
 
 file_hash() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -83,6 +88,66 @@ for slug in "${slugs[@]}"; do
   docker tag "mcp-origin/$slug:$sha" "mcp-origin/$slug:live"
   deploy_list+=("$slug:$sha")
 done
+
+# Build sam-history image from origin/main whenever deploy/origin/sam-history/** changes,
+# and sync the local history sync scripts into $ROOT/sync.
+if [[ -n $new_main ]]; then
+  mkdir -p "$ROOT/sync"
+  for pair in \
+    "scripts/sync_sam_history_local.py:sync_sam_history_local.py" \
+    "scripts/load_sam_opportunities.py:load_sam_opportunities.py" \
+    "deploy/sam-gov/history-schema.sql:history-schema.sql"; do
+    repo_path=${pair%%:*}
+    dest_name=${pair#*:}
+    if git -C "$REPO" cat-file -e "$new_main:$repo_path" 2>/dev/null; then
+      tmp=$(mktemp "$ROOT/sync/.$dest_name.XXXXXX")
+      git -C "$REPO" show "$new_main:$repo_path" > "$tmp"
+      if ! cmp -s "$tmp" "$ROOT/sync/$dest_name" 2>/dev/null; then
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$ROOT/sync/$dest_name"
+        echo "sync: updated $dest_name from $new_main"
+      else
+        rm -f "$tmp"
+      fi
+    fi
+  done
+fi
+
+want_sam_history=0
+if (($# == 0)); then
+  want_sam_history=1
+else
+  for arg in "$@"; do
+    [[ $arg == "sam-history" ]] && want_sam_history=1
+  done
+fi
+sam_history_tree=""
+if ((want_sam_history)) && [[ -n $new_main ]]; then
+  sam_history_tree=$(git -C "$REPO" rev-parse "$new_main:deploy/origin/sam-history" 2>/dev/null || true)
+fi
+if [[ -n $sam_history_tree ]]; then
+  sh_live=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/sam-history:live" 2>/dev/null || true)
+  sh_cid=$(docker compose -f "$ROOT/compose.yaml" ps -q sam-history 2>/dev/null || true)
+  sh_run_sha=""
+  sh_run_state=""
+  if [[ -n $sh_cid ]]; then
+    sh_run_sha=$(docker inspect -f "{{index .Config.Labels \"$LABEL\"}}" "$sh_cid" 2>/dev/null || true)
+    sh_run_state=$(docker inspect -f "{{.State.Status}}" "$sh_cid" 2>/dev/null || true)
+  fi
+  if [[ $sh_live != "$sam_history_tree" || $sh_run_sha != "$sam_history_tree" || $sh_run_state != "running" ]]; then
+    sh_built=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/sam-history:$sam_history_tree" 2>/dev/null || true)
+    if [[ $sh_built != "$sam_history_tree" ]]; then
+      echo "sam-history: building $sam_history_tree"
+      sh_src=$ROOT/src/sam-history
+      rm -rf "$sh_src" && mkdir -p "$sh_src"
+      git -C "$REPO" archive "$new_main" deploy/origin/sam-history | tar -x --strip-components=3 -C "$sh_src"
+      docker build -q --build-arg RELEASE_SHA="$sam_history_tree" --label "$LABEL=$sam_history_tree" \
+        -f "$sh_src/Dockerfile" -t "mcp-origin/sam-history:$sam_history_tree" "$sh_src" >/dev/null
+    fi
+    docker tag "mcp-origin/sam-history:$sam_history_tree" "mcp-origin/sam-history:live"
+    deploy_list+=("sam-history:$sam_history_tree")
+  fi
+fi
 ((${#deploy_list[@]} || config_changed)) || exit 0
 
 # Recreates only the services whose image or compose definition changed.

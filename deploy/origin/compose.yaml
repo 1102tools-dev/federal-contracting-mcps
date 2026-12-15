@@ -45,6 +45,31 @@ services:
     volumes: ["./regulations_key.py:/origin/regulations_key.py:ro"]
     command: ["/app/.venv/bin/python", "/origin/regulations_key.py"]
 
+  sam-history:
+    image: mcp-origin/sam-history:live
+    restart: unless-stopped
+    networks: [mcp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    # 65534=nobody, 980=samhist group on origin-host (allows WAL -shm mmap while
+    # keeping .sqlite, -wal, and directory kernel-enforced read-only).
+    user: "65534:980"
+    volumes:
+      - /var/lib/sam-history/db:/data
+    mem_limit: 512m
+    cpus: 1.0
+    cpu_shares: 256
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+
   gateway:
     image: nginx:1.29.1-alpine
     restart: unless-stopped
@@ -66,7 +91,7 @@ services:
       retries: 3
       start_period: 10s
     logging: *logging
-    depends_on: [usaspending, federal-register, gsa-calc, regulations-gov]
+    depends_on: [usaspending, federal-register, gsa-calc, regulations-gov, sam-history]
 
 networks:
   mcp:

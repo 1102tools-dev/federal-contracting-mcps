@@ -1,0 +1,124 @@
+import type {Database, Statement} from "./public-types.ts";
+
+export type HistoryOriginErrorCategory =
+  | "history_origin_timeout"
+  | "history_origin_http"
+  | "history_origin";
+
+export class HistoryOriginError extends Error {
+  readonly category: HistoryOriginErrorCategory;
+  readonly status?: number;
+
+  constructor(category: HistoryOriginErrorCategory, message: string, status?: number) {
+    super(message);
+    this.name = "HistoryOriginError";
+    this.category = category;
+    this.status = status;
+  }
+}
+
+export interface RemoteSqliteOptions {
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  retentionYears?: number;
+}
+
+const REMOTE_STMT = Symbol("remote_sqlite_stmt");
+const DEFAULT_TIMEOUT_MS = 8_000;
+
+interface RemoteBoundStatement extends Statement {
+  readonly [REMOTE_STMT]: {sql: string; params: unknown[]};
+}
+
+function isRemoteStatement(stmt: Statement): stmt is RemoteBoundStatement {
+  return typeof stmt === "object" && stmt !== null && REMOTE_STMT in stmt;
+}
+
+/** D1-compatible read-only SQLite client targeting the Origin sam-history origin
+ *  over Cloudflare Tunnel with X-Origin-Auth and atomic batch read snapshots. */
+export function createRemoteHistoryDb(
+  originUrl: string,
+  originSecret: string,
+  opts: RemoteSqliteOptions = {},
+): Database {
+  const endpoint = originUrl.replace(/\/+$/, "") + "/query";
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const retentionYears = opts.retentionYears ?? 6;
+
+  async function postQuery(payload: unknown): Promise<any> {
+    let response: Response;
+    try {
+      response = await fetchFn(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Origin-Auth": originSecret,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      const msg = err instanceof Error ? err.message : "";
+      if (name === "TimeoutError" || name === "AbortError" || /timed? ?out|abort/i.test(msg)) {
+        throw new HistoryOriginError("history_origin_timeout", "History origin request timed out.");
+      }
+      throw new HistoryOriginError("history_origin", "History origin request failed.");
+    }
+
+    if (!response.ok) {
+      if (response.status === 504) {
+        throw new HistoryOriginError("history_origin_timeout", "History origin query timed out.", 504);
+      }
+      throw new HistoryOriginError("history_origin_http", `History origin returned HTTP ${response.status}.`, response.status);
+    }
+
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch {
+      throw new HistoryOriginError("history_origin", "History origin returned invalid JSON.");
+    }
+    return data;
+  }
+
+  return {
+    retentionYears,
+    prepare(sql: string) {
+      return {
+        bind(...values: unknown[]): Statement {
+          const spec = {sql, params: values};
+          const stmt: RemoteBoundStatement = {
+            [REMOTE_STMT]: spec,
+            async all<T = Record<string, unknown>>(): Promise<{results: T[]}> {
+              const data = await postQuery(spec);
+              if (!data || typeof data !== "object" || !Array.isArray((data as {results?: unknown}).results)) {
+                throw new HistoryOriginError("history_origin", "History origin returned malformed query response.");
+              }
+              return {results: (data as {results: T[]}).results};
+            },
+          };
+          return stmt;
+        },
+      };
+    },
+    async batch(statements: Statement[]): Promise<{results: any[]}[]> {
+      if (!statements.length) return [];
+      if (!statements.every(isRemoteStatement)) {
+        return Promise.all(statements.map(s => s.all()));
+      }
+      const data = await postQuery({batch: statements.map(s => s[REMOTE_STMT])});
+      const items = (data as {batch?: unknown})?.batch;
+      if (!Array.isArray(items) || items.length !== statements.length) {
+        throw new HistoryOriginError("history_origin", "History origin returned malformed batch response.");
+      }
+      return items.map(item => {
+        if (!item || typeof item !== "object" || !Array.isArray((item as {results?: unknown}).results)) {
+          throw new HistoryOriginError("history_origin", "History origin returned malformed batch item.");
+        }
+        return {results: (item as {results: any[]}).results};
+      });
+    },
+  };
+}

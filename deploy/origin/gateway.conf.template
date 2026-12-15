@@ -49,6 +49,12 @@ upstream mcp_regulations_gov {
     keepalive 16;
 }
 
+upstream sam_history {
+    zone sam_history 64k;
+    server sam-history:8080 resolve;
+    keepalive 16;
+}
+
 server {
     listen 8080 default_server;
     server_tokens off;
@@ -144,6 +150,29 @@ server {
         proxy_set_header CF-Worker "";
         # The key goes only to the Regulations.gov server.
         proxy_set_header X-Regulations-Key $http_x_regulations_key;
+    }
+
+    location / { return 404; }
+}
+
+server {
+    listen 8080;
+    server_name sam-history-origin.1102tools.com;
+    server_tokens off;
+    client_max_body_size 128k;
+    proxy_read_timeout 15s;
+
+    if ($http_x_origin_auth = "") { return 403; }
+    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
+
+    location = /health {
+        limit_except GET { deny all; }
+        proxy_pass http://sam_history;
+    }
+
+    location = /query {
+        limit_except POST { deny all; }
+        proxy_pass http://sam_history;
     }
 
     location / { return 404; }

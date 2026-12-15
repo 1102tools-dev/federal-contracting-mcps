@@ -665,6 +665,10 @@ function compareEntries(
   return String(a.row.notice_id).localeCompare(String(b.row.notice_id));
 }
 
+function historyWindowYears(historyDb?: Database, historyDbOlder?: Database): 3 | 6 {
+  return historyDbOlder || (historyDb?.retentionYears ?? 0) >= 6 ? 6 : 3;
+}
+
 function relevanceScoreSql(ftsTable: string, archivedShard: boolean): string {
   const liveMult = archivedShard ? "1.0" : "1.75";
   return `(bm25(${ftsTable}, 10.0, 1.0) * ${liveMult} * (1.0 + 0.04 * MAX(0, MIN(6, COALESCE(CAST(substr(o.posted_date, 1, 4) AS INTEGER), 2020) - 2020))))`;
@@ -792,7 +796,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     if (total === 0) {
       const past = bool(args, "include_past_deadlines") ? "" : " include_past_deadlines,";
       const arch = historyDb ? " include_archived," : "";
-      const archWindow = historyDbOlder ? "6-year" : "3-year";
+      const archWindow = `${historyWindowYears(historyDb, historyDbOlder)}-year`;
       notes.push(`No active notices matched. Try fewer filters, a NAICS prefix,${past}${arch} or a wider date range.${historyDb ? ` Set include_archived to true to search the ${archWindow} archive.` : " Archived notices are not searchable here."}`);
     }
     const rawNext = offset + results.length < total ? offset + results.length : null;
@@ -940,17 +944,29 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const activeTotal = actSnap.results[0]?.[0]?.n ?? 0;
   const archivedTotal = histSnaps.reduce((sum, s) => sum + Number(s.results[0]?.[0]?.n ?? 0), 0);
   const total = activeTotal + archivedTotal;
-  const merged = [
-    ...(actSnap.results[1] ?? []).map(r => ({row: r, isArchived: false})),
-    ...histSnaps.flatMap(s => (s.results[1] ?? []).map(r => ({row: r, isArchived: true}))),
-  ].sort((a, b) => compareEntries(a, b, sort, includePastDeadlines && !includeArchived, nowUtc));
+  const seenIds = new Set<string>();
+  const merged: {row: Row; isArchived: boolean}[] = [];
+  for (const r of actSnap.results[1] ?? []) {
+    const id = String(r.notice_id ?? "");
+    if (id) seenIds.add(id);
+    merged.push({row: r, isArchived: false});
+  }
+  for (const s of histSnaps) {
+    for (const r of s.results[1] ?? []) {
+      const id = String(r.notice_id ?? "");
+      if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
+      merged.push({row: r, isArchived: true});
+    }
+  }
+  merged.sort((a, b) => compareEntries(a, b, sort, includePastDeadlines && !includeArchived, nowUtc));
   const results = merged.slice(offset, offset + limit).map(x => summary(x.row, x.isArchived));
 
   const combinedOfficeCount = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
   const hint = officeStateHint(activeOffice?.state, [{n: combinedOfficeCount}]);
   const noResponse = Number(actSnap.results[0]?.[0]?.nr ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[0]?.[0]?.nr ?? 0), 0);
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
-  const windowLabel = histDbs.length > 1 ? "6-year" : "3-year";
+  const windowLabel = `${historyWindowYears(historyDb, historyDbOlder)}-year`;
   const notes = [
     `Includes active notices (${activeTotal}) and archived notices (${archivedTotal}${earliestCutoff ? `, archived window since ${earliestCutoff}` : `, ${windowLabel} rolling archive`}).`,
     ...q.notes,
@@ -1303,7 +1319,7 @@ export async function getOpportunity(
   const bestArchRow = archCandidates[0];
   const isArchived = !actRow?.notice_id && !!bestArchRow?.notice_id;
   const row = actRow?.notice_id ? actRow : bestArchRow;
-  const windowYears = historyDbOlder ? 6 : 3;
+  const windowYears = historyWindowYears(historyDb, historyDbOlder);
 
   if (!row?.notice_id) {
     earlyBundlePromise?.catch(() => {});
@@ -1509,7 +1525,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     const typeNote = noResponseNote(Number(count?.nr ?? 0), total);
     const rows = byMonth ? [...groups].reverse() : groups;
     const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
-    const archWindow = historyDbOlder ? "6-year" : "3-year";
+    const archWindow = `${historyWindowYears(historyDb, historyDbOlder)}-year`;
     const monthNote = byMonth ? `Months are in order. Each month counts only notices still active today; SAM.gov archives notices over time, so earlier months look smaller and the counts are not a posting trend.${historyDb ? ` Set include_archived to true for full monthly counts across the ${archWindow} history window.` : ""}` : undefined;
     const archUnavailable = includeArchived && !historyDb ? "Archived notice history is not configured on this instance; counting active notices only." : undefined;
     return {
@@ -1637,7 +1653,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const hint = officeStateHint(activeOffice?.state, [{n: combinedOfficeCount}]);
   const typeNote = noResponseNote(noResponse, total);
   const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
-  const windowLabel = histDbs.length > 1 ? "6-year" : "3-year";
+  const windowLabel = `${historyWindowYears(historyDb, historyDbOlder)}-year`;
   const historyNote = `Includes active notices (${activeTotal}) and archived notices (${archivedTotal}${earliestCutoff ? `, archived window since ${earliestCutoff}` : `, ${windowLabel} rolling archive`}).`;
   const monthNote = byMonth ? `Months are in order and include both active and archived notices within the ${windowLabel} history window.` : undefined;
 
@@ -1685,9 +1701,10 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
   }
   const ageDays = Math.floor((now.getTime() - Date.parse(s.file_date + "T00:00:00Z")) / 86400000);
   const hasHistory = Boolean(mirroredHistory) || typeof hs.archived_notices === "number";
-  const hasOlder = mirroredHistory
+  const hasOlder = !mirroredHistory && typeof hso.archived_notices === "number" && hso.archived_notices > 0;
+  const isSixYear = mirroredHistory
     ? mirroredHistory.retention_window === "6 years rolling"
-    : (typeof hso.archived_notices === "number" && hso.archived_notices > 0);
+    : (hasOlder || hs.retention_window === "6 years rolling" || (historyDb?.retentionYears ?? 0) >= 6);
   const totalArchived = mirroredHistory
     ? Number(mirroredHistory.archived_notices ?? 0)
     : (hasHistory ? Number(hs.archived_notices) + (hasOlder ? Number(hso.archived_notices) : 0) : 0);
@@ -1704,7 +1721,7 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
     : ((hasOlder && hso.earliest_posted_date) ? hso.earliest_posted_date : (hs.earliest_posted_date ?? null));
   const windowText = mirroredHistory
     ? (mirroredHistory.retention_window ?? "6 years rolling")
-    : (hasOlder ? "6 years rolling" : (hs.retention_window ?? "3 years rolling"));
+    : (isSixYear ? "6 years rolling" : (hs.retention_window ?? "3 years rolling"));
   const cleanMirrored = mirroredHistory
     ? (({shard_bounds: _sb, ...rest}) => rest)(mirroredHistory)
     : null;
@@ -1733,7 +1750,7 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
     ...(hasHistory ? {history: histObj} : {}),
     refresh: "SAM.gov publishes contract opportunities and exclusions once a day and entity registrations once a month. This server checks for new opportunity files every two hours and new entity and exclusion files every four hours. You can check as often as you like, but searches return the same results until the next file loads; loaded_at shows when each file came in.",
     coverage: hasHistory
-      ? `Active notices plus a rolling ${hasOlder ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (hasOlder ? "6 years ago" : "3 years ago")}), plus observed daily in-place field and description changes tracked since ${histObj.in_place_changes_tracked_since ?? s.file_date}. Includes a rolling 90-day window of extracted text from public active SAM.gov PDF, DOCX, XLSX, and ZIP attachments (including OCR on scanned PDFs) via get_opportunity; external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and notices older than the rolling ${hasOlder ? "6-year" : "3-year"} window (unless still active on SAM.gov) are not included. Always confirm official solicitation documents on SAM.gov. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
+      ? `Active notices plus a rolling ${isSixYear ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (isSixYear ? "6 years ago" : "3 years ago")}), plus observed daily in-place field and description changes tracked since ${histObj.in_place_changes_tracked_since ?? s.file_date}. Includes a rolling 90-day window of extracted text from public active SAM.gov PDF, DOCX, XLSX, and ZIP attachments (including OCR on scanned PDFs) via get_opportunity; external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and notices older than the rolling ${isSixYear ? "6-year" : "3-year"} window (unless still active on SAM.gov) are not included. Always confirm official solicitation documents on SAM.gov. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
       : "Active notices only, including notices posted in earlier fiscal years that remain active. This is not a complete historical archive; archived notices and attachments are not included. active_notices counts every listed version of amended notices; latest_versions and by_notice_type count only the latest version of each.",
     source: hasHistory ? ARCHIVED_SOURCE : SOURCE,
     source_url: s.source_url,

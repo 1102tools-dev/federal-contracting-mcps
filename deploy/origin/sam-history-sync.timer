@@ -1,0 +1,11 @@
+[Unit]
+Description=Check SAM.gov daily file every two hours for 6-year local archive and Silent Edits sync
+
+[Timer]
+OnCalendar=*-*-* 00/2:20:00 UTC
+Persistent=true
+RandomizedDelaySec=60s
+Unit=sam-history-sync.service
+
+[Install]
+WantedBy=timers.target

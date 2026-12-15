@@ -5,6 +5,7 @@ import {rateLimited, withToolCallLog, withinLimit, type ToolCallRecord} from "..
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
+import {createRemoteHistoryDb, HistoryOriginError} from "./remote-sqlite.ts";
 
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
@@ -138,6 +139,8 @@ export interface Env {
   DB: ReplicatedDatabase;
   HISTORY_DB?: ReplicatedDatabase;
   HISTORY_DB_OLDER?: ReplicatedDatabase;
+  HISTORY_ORIGIN_URL?: string;
+  ORIGIN_SECRET?: string;
   ENTITY_DB: ReplicatedDatabase;
   // Trigram name index kept out of ENTITY_DB: D1 cannot export databases with
   // virtual tables, and the public loader exports ENTITY_DB to rehearse costs.
@@ -199,10 +202,36 @@ async function readBounded(request: Request): Promise<string | null> {
 
 /** What kind of failure a tool call hit, for the log; never the message text. */
 export function failureCategory(error: unknown): string {
+  if (error instanceof HistoryOriginError) return error.category;
   const message = error instanceof Error ? error.message : String(error);
   if (/timed? ?out|timeout/i.test(message)) return "d1_timeout";
   if (/D1_/.test(message)) return "d1";
   return error instanceof Error ? error.name : "unknown";
+}
+
+/** Resolves the active history backend: unified Origin SQLite origin when configured,
+ *  falling back to Cloudflare D1 HISTORY_DB / HISTORY_DB_OLDER bindings. */
+export function resolveHistoryDbs(env: Env): {
+  historyDb?: Database;
+  historyDbOlder?: Database;
+  backend: "origin" | "d1" | "none";
+} {
+  const originUrl = env.HISTORY_ORIGIN_URL?.trim();
+  const originSecret = env.ORIGIN_SECRET?.trim();
+  if (originUrl && originSecret) {
+    return {
+      historyDb: createRemoteHistoryDb(originUrl, originSecret),
+      historyDbOlder: undefined,
+      backend: "origin",
+    };
+  }
+  const historyDb = env.HISTORY_DB && readSession(env.HISTORY_DB);
+  const historyDbOlder = env.HISTORY_DB_OLDER && readSession(env.HISTORY_DB_OLDER);
+  return {
+    historyDb,
+    historyDbOlder,
+    backend: historyDb || historyDbOlder ? "d1" : "none",
+  };
 }
 
 export type OpportunityScope = "active" | "active_enriched" | "archived" | "archived_older";
@@ -345,8 +374,7 @@ export async function handleMessage(
       const usedParams = usedParamKeys(name, argRecord);
       if (usedParams.length) trace.params = usedParams;
       const db = readSession(env.DB), entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
-      const historyDb = env.HISTORY_DB && readSession(env.HISTORY_DB);
-      const historyDbOlder = env.HISTORY_DB_OLDER && readSession(env.HISTORY_DB_OLDER);
+      const {historyDb, historyDbOlder} = resolveHistoryDbs(env);
       const toolDb = name === "search_entities" || name === "search_exclusions" ? entityDb : db;
       const usesLiveDeadlines = name === "search_opportunities" || name === "summarize_opportunities";
       const ttl = usesLiveDeadlines ? 300 : CACHE_SECONDS[name];
@@ -429,7 +457,8 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (url.pathname.startsWith("/api/explorer/")) {
     if (request.method !== "OPTIONS" && !await withinLimit(request, env, 120)) return withExplorerCors(request, await rateLimited(request, "SAM.gov", 120));
     const db = readSession(env.DB);
-    const historyDbs = [env.HISTORY_DB, env.HISTORY_DB_OLDER].filter((d): d is ReplicatedDatabase => Boolean(d)).map(readSession);
+    const {historyDb, historyDbOlder, backend: historyBackend} = resolveHistoryDbs(env);
+    const historyDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
     const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
     const rawScope = (url.searchParams.get("scope") ?? "both").trim().toLowerCase();
     const needsHist = rawScope !== "active";
@@ -438,7 +467,13 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     const stamp = (!isWarm && !isAttachments && (request.method === "GET" || request.method === "HEAD"))
       ? await getLoadStamp(useEdgeMemCache, "opportunities", db, new Date(), needsHist ? historyDbs[0] : undefined, needsHist ? historyDbs[1] : undefined)
       : null;
-    return handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, env.ATTACHMENTS_R2, env.MONITOR_SECRET);
+    const res = await handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, env.ATTACHMENTS_R2, env.MONITOR_SECRET);
+    if (request.method !== "OPTIONS" && historyBackend !== "none") {
+      const headers = new Headers(res.headers);
+      headers.set("X-1102tools-History-Backend", historyBackend);
+      return new Response(res.body, {status: res.status, headers});
+    }
+    return res;
   }
   if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
     const headers: Record<string, string> = {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"};
@@ -453,14 +488,19 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (!await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
   if (url.pathname === "/health") {
     if (request.method !== "GET") return new Response(null, {status: 405});
+    const historyBackend = (env.HISTORY_ORIGIN_URL?.trim() && env.ORIGIN_SECRET?.trim()) ? "origin" : (env.HISTORY_DB ? "d1" : "none");
+    const withBackend = (res: Response) => {
+      if (historyBackend !== "none") res.headers.set("X-1102tools-History-Backend", historyBackend);
+      return res;
+    };
     try {
       const row = (await readSession(env.DB).prepare("SELECT key FROM load_status LIMIT 1").bind().all<{key: string}>()).results[0];
       if (!row) {
-        return json({status: "unavailable", error: "Database not loaded", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null}, 503);
+        return withBackend(json({status: "unavailable", error: "Database not loaded", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null}, 503));
       }
-      return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null});
+      return withBackend(json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null}));
     } catch {
-      return json({status: "unavailable", error: "Database check failed", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null}, 503);
+      return withBackend(json({status: "unavailable", error: "Database check failed", tools: TOOLS.length, release_sha: env.RELEASE_SHA ?? null}, 503));
     }
   }
   if (request.method !== "POST") return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});

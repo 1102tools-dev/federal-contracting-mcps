@@ -42,8 +42,8 @@ jobs:
           docker run --rm -e ORIGIN_SECRET=ci-placeholder \
             -v "$PWD/gateway.conf.template:/etc/nginx/templates/default.conf.template:ro" \
             "$image" sh -c '/docker-entrypoint.sh nginx -t'
-      - name: Regulations.gov key shim
-        run: python3 -m py_compile regulations_key.py
+      - name: Regulations.gov key shim and SAM history server
+        run: python3 -m py_compile regulations_key.py sam-history/server.py
       - name: Tunnel config
         run: |
           python3 -m pip install -q pyyaml

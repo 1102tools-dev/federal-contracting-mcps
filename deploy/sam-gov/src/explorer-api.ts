@@ -2,6 +2,7 @@ import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, 
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
+import {HistoryOriginError} from "./remote-sqlite.ts";
 import {
   buildAttachmentAllFiles,
   buildAttachmentManifest,
@@ -2089,7 +2090,9 @@ export async function handleExplorerApi(
       return jsonResponse({error: err.message}, request, 400);
     }
     const msg = err instanceof Error ? err.message : String(err);
-    const cat = /timed? ?out|timeout/i.test(msg) ? "d1_timeout" : /D1_/.test(msg) ? "d1" : (err instanceof Error ? err.name : "unknown");
+    const cat = err instanceof HistoryOriginError
+      ? err.category
+      : (/timed? ?out|timeout/i.test(msg) ? "d1_timeout" : /D1_/.test(msg) ? "d1" : (err instanceof Error ? err.name : "unknown"));
     console.log(JSON.stringify({event: "explorer_failed", endpoint, error: cat}));
     recordExplorerMetric(metrics, endpoint, url.searchParams, "", 503, Date.now() - started);
     return jsonResponse({error: "SAM.gov data is temporarily unavailable. Try again in a minute."}, request, 503);
