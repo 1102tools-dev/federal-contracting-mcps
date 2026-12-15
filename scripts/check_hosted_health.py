@@ -298,6 +298,7 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
     status = ov.get("status") or {}
     freshness = _check_age_hours("SAM opportunities", status.get("loaded_at"), SAM_MAX_AGE_HOURS, now=now)
     hist = status.get("history") or {}
+    arch_freshness = _check_age_hours("SAM 6-year archive", hist.get("loaded_at"), SAM_MAX_AGE_HOURS, now=now)
     arch_latest = int(hist.get("archived_latest_versions") or 0)
     tot_arch = int((ov.get("totals") or {}).get("archived") or 0)
     if arch_latest < 1_000_000 or tot_arch < 1_000_000:
@@ -306,7 +307,7 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
     slot = int(time.time() // 1800)
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_from=2025-01-01&naics_codes=54151{slot % 3 + 1}&limit=1")
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_to=2022-12-31&naics_codes=54151{slot % 3 + 1}&limit=1")
-    return f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm; {freshness}"
+    return f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm ({arch_freshness}); {freshness}"
 
 
 def check_usage_freshness(url=USAGE_DATA_URL, now=None):

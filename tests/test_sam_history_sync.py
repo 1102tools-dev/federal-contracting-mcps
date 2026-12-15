@@ -280,3 +280,129 @@ def test_mirror_writes_loaded_stamp_last_and_retries_on_partial_failure(tmp_path
     res2 = S.sync_once(db_path, snap_path, csv_path=daily, file_date_override="2026-12-15", mirror_d1=True, allow_small=True)
     assert res2["mirrored_d1_catchup"] is False
     assert written_keys == []
+
+
+def test_sync_recovers_hot_rollback_journal_before_ro_open(tmp_path: Path):
+    import shutil
+
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+    daily = csv_dir / "ContractOpportunitiesFullCSV.csv"
+    daily.write_bytes(make_csv([base_row("a" * 32, "Active Notice", "SOL-1", "2026-12-10")]))
+    write_empty_fy_files(csv_dir)
+    S.bootstrap(csv_dir, db_path, snap_path)
+
+    # Create a genuine hot rollback journal by forcing a cache spill in DELETE mode
+    # so SQLite writes original pages to -journal and dirty pages to the DB before commit,
+    # then snapshotting both files (simulating power loss mid-commit).
+    hot_db = tmp_path / "hot-sam-history.sqlite"
+    hot_journal = Path(f"{hot_db}-journal")
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        writer.execute("PRAGMA journal_mode = DELETE;")
+        writer.execute("PRAGMA cache_size = 1;")
+        writer.execute("BEGIN EXCLUSIVE")
+        for i in range(25):
+            writer.execute(
+                "INSERT INTO history_status (key, value) VALUES (?, ?)",
+                (f"uncommitted_marker_{i}", json.dumps("x" * 2048)),
+            )
+        src_journal = Path(f"{db_path}-journal")
+        assert src_journal.exists() and src_journal.stat().st_size > 0
+        shutil.copyfile(db_path, hot_db)
+        shutil.copyfile(src_journal, hot_journal)
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+
+    # Confirm ?mode=ro fails against the hot rollback journal before recovery.
+    ro = sqlite3.connect(f"file:{hot_db}?mode=ro", uri=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            ro.execute("SELECT key, value FROM history_status").fetchall()
+    finally:
+        ro.close()
+
+    # sync_once must recover the hot journal RW before opening ?mode=ro.
+    res = S.sync_once(hot_db, snap_path, csv_path=daily, file_date_override="2026-12-15", mirror_d1=False, allow_small=True)
+    assert res["skipped"] == "source unchanged"
+    assert not hot_journal.exists()
+
+    # Subsequent ?mode=ro reads succeed and the uncommitted writes were rolled back.
+    ro2 = sqlite3.connect(f"file:{hot_db}?mode=ro", uri=True)
+    try:
+        keys = {r[0] for r in ro2.execute("SELECT key FROM history_status").fetchall()}
+        assert "uncommitted_marker_0" not in keys
+        assert "loaded_at" in keys
+    finally:
+        ro2.close()
+
+    # Verify boot-time recovery unit orders before docker.service.
+    unit = (ROOT / "deploy/origin/sam-history-recovery.service").read_text()
+    assert "After=local-fs.target" in unit
+    assert "Before=docker.service" in unit
+    assert "ConditionPathExists=/var/lib/sam-history/db/sam-history.sqlite-journal" in unit
+    assert "User=origin" in unit and "Group=origin" in unit
+
+
+def test_sync_does_not_skip_when_active_snapshot_is_stale(tmp_path: Path, monkeypatch):
+    import hashlib
+    import shutil
+
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+    day1_csv = csv_dir / "ContractOpportunitiesFullCSV.csv"
+    day1_csv.write_bytes(make_csv([
+        base_row("a" * 32, "Alpha Notice", "SOL-10", "2026-12-10", ResponseDeadLine="2027-01-10T17:00:00-05:00"),
+        base_row("b" * 32, "Beta Notice", "SOL-20", "2026-12-11"),
+    ]))
+    write_empty_fy_files(csv_dir)
+    S.bootstrap(csv_dir, db_path, snap_path)
+    day1_snap_backup = tmp_path / "day1-snapshot.sqlite"
+    shutil.copyfile(snap_path, day1_snap_backup)
+
+    day2_bytes = make_csv([
+        base_row("a" * 32, "Alpha Notice", "SOL-10", "2026-12-10", ResponseDeadLine="2027-01-20T17:00:00-05:00"),
+    ])
+    day2_sha = hashlib.sha256(day2_bytes).hexdigest()
+    day2_csv = tmp_path / "day2.csv"
+    day2_csv.write_bytes(day2_bytes)
+    day2_lm = "Tue, 15 Dec 2026 04:30:00 GMT"
+
+    # Run Day 2 sync via HEAD/download path so source_last_modified is recorded.
+    monkeypatch.setattr(S, "head_last_modified", lambda: day2_lm)
+    monkeypatch.setattr(S, "download_with_meta", lambda: (day2_bytes, "2026-12-15", day2_lm))
+    res1 = S.sync_once(db_path, snap_path, mirror_d1=False, allow_small=True)
+    assert res1["changes_logged"] == 1
+    assert res1["archived_upserted"] == 1
+    assert S.read_snapshot_meta(snap_path)["source_sha256"] == day2_sha
+
+    # Simulate crash between Phase C commit and write_snapshot_rows by reverting active-snapshot.sqlite to Day 1.
+    shutil.copyfile(day1_snap_backup, snap_path)
+    assert S.read_snapshot_meta(snap_path)["source_sha256"] != day2_sha
+
+    # 1. HEAD Last-Modified matches, but stale snapshot must prevent early skip and repair active-snapshot.sqlite.
+    res_head = S.sync_once(db_path, snap_path, mirror_d1=False, allow_small=True)
+    assert "skipped" not in res_head
+    assert S.read_snapshot_meta(snap_path)["source_sha256"] == day2_sha
+
+    # 2. Local --csv path with matching SHA must also not skip when snapshot is stale.
+    shutil.copyfile(day1_snap_backup, snap_path)
+    res_csv = S.sync_once(db_path, snap_path, csv_path=day2_csv, file_date_override="2026-12-15", mirror_d1=False, allow_small=True)
+    assert "skipped" not in res_csv
+    assert S.read_snapshot_meta(snap_path)["source_sha256"] == day2_sha
+
+    # Verify idempotency: no duplicate opportunity_changes rows created across re-runs.
+    con = sqlite3.connect(db_path)
+    try:
+        assert con.execute("SELECT COUNT(*) FROM opportunity_changes").fetchone()[0] == 1
+    finally:
+        con.close()
+
+    # Now that snapshot matches history_status, the next run skips cleanly.
+    res_skip = S.sync_once(db_path, snap_path, csv_path=day2_csv, file_date_override="2026-12-15", mirror_d1=False, allow_small=True)
+    assert res_skip["skipped"] == "source unchanged"

@@ -767,6 +767,15 @@ def sync_once(
             print(json.dumps(res, indent=2))
             return res
 
+        # If an unclean reboot/crash left a hot rollback journal, recover it RW first so ?mode=ro never fails.
+        if Path(f"{db_path}-journal").exists():
+            rec_con = sqlite3.connect(db_path, timeout=30.0)
+            try:
+                rec_con.execute("SELECT 1").fetchone()
+            finally:
+                rec_con.close()
+            ensure_db_permissions(db_path)
+
         # Read existing history_status metadata
         ro_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
@@ -778,6 +787,10 @@ def sync_once(
             ro_con.close()
 
         snap_meta = read_snapshot_meta(snapshot_path)
+        snapshot_in_sync = (
+            bool(hist_status.get("source_sha256"))
+            and snap_meta.get("source_sha256") == hist_status.get("source_sha256")
+        )
         pending_mirror = (
             mirror_d1
             and bool(hist_status.get("source_sha256"))
@@ -802,7 +815,7 @@ def sync_once(
             file_date = file_date_override or dt.datetime.now(dt.timezone.utc).date().isoformat()
         else:
             head_lm = head_last_modified()
-            if not force and head_lm and hist_status.get("source_last_modified") == head_lm:
+            if not force and snapshot_in_sync and head_lm and hist_status.get("source_last_modified") == head_lm:
                 mirrored_catchup = maybe_catchup_mirror()
                 res = {
                     "skipped": "last_modified unchanged",
@@ -817,7 +830,7 @@ def sync_once(
                 file_date = file_date_override
 
         source_sha = hashlib.sha256(raw).hexdigest()
-        if not force and hist_status.get("source_sha256") == source_sha:
+        if not force and snapshot_in_sync and hist_status.get("source_sha256") == source_sha:
             if source_lm and hist_status.get("source_last_modified") != source_lm:
                 lm_con = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
                 try:

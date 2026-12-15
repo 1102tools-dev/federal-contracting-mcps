@@ -851,3 +851,39 @@ def test_outage_recovery_closes_issue_without_an_email(monkeypatch, tmp_path):
     oa.main()
     assert ('issue', 'close', '7') in calls
     assert not output.exists() or 'alert=' not in output.read_text()
+
+
+def test_sam_native_health_alerts_on_stale_or_missing_archive_loaded_at(monkeypatch):
+    from datetime import datetime, timezone
+
+    hc = _health_check()
+    now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+    def make_stub(hist_loaded_at):
+        def request(url, payload=None):
+            if url.endswith('/health'):
+                return {'status': 'ok', 'release_sha': '402470b6aecfb45f'}
+            if url.endswith('/mcp'):
+                return {'result': {'serverInfo': {'version': '1.3.18'}}}
+            if '/api/explorer/overview' in url:
+                hist = {'archived_latest_versions': 1_673_021}
+                if hist_loaded_at is not None:
+                    hist['loaded_at'] = hist_loaded_at
+                return {
+                    'status': {'loaded_at': '2026-12-15T06:20:18Z', 'history': hist},
+                    'totals': {'archived': 1_673_021},
+                }
+            return {'results': []}
+        return request
+
+    monkeypatch.setattr(hc._verify, 'request', make_stub('2026-12-15T07:53:34Z'))
+    detail = hc.check_sam_native('https://sam.example', now=now)
+    assert '1,673,021 archived warm (fresh (4.1h old))' in detail
+
+    monkeypatch.setattr(hc._verify, 'request', make_stub('2026-12-12T00:00:00Z'))
+    with pytest.raises(hc.DataStale, match='SAM 6-year archive'):
+        hc.check_sam_native('https://sam.example', now=now)
+
+    monkeypatch.setattr(hc._verify, 'request', make_stub(None))
+    with pytest.raises(hc.DataStale, match='SAM 6-year archive missing freshness timestamp'):
+        hc.check_sam_native('https://sam.example', now=now)

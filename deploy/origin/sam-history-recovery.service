@@ -1,0 +1,22 @@
+[Unit]
+Description=Recover any hot SQLite rollback journal for SAM.gov 6-year archive before Docker starts
+After=local-fs.target
+Before=docker.service
+ConditionPathExists=/var/lib/sam-history/db/sam-history.sqlite-journal
+
+[Service]
+Type=oneshot
+User=origin
+Group=origin
+ExecStart=/usr/bin/python3 -c "import os, sqlite3; p='/var/lib/sam-history/db/sam-history.sqlite'; con=sqlite3.connect(p, timeout=30); con.execute('SELECT 1').fetchone(); con.close(); os.chmod(p, 0o644)"
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sam-history-recovery
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/sam-history/db
+
+[Install]
+WantedBy=multi-user.target

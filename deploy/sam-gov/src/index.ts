@@ -264,13 +264,16 @@ export function usedParamKeys(name: string, args: Record<string, unknown>): stri
   return keys.sort();
 }
 
+const wantsArchived = (args: Record<string, unknown>): boolean =>
+  args.include_archived === true || args.include_archived === "true";
+
 /** Coarse, non-PII scope label for opportunity tool-call telemetry:
  * - search/summarize: active | archived | archived_older (posted_from < 3y cutoff)
  * - get_opportunity: archived (the notice itself is archived) | active_enriched
  *   (active notice with archived related_notices or change_history) | active */
 export function opportunityScope(name: string, args: Record<string, unknown>, data: unknown, now = new Date()): OpportunityScope | undefined {
   if (name === "search_opportunities" || name === "summarize_opportunities") {
-    if (args.include_archived !== true) return "active";
+    if (!wantsArchived(args)) return "active";
     const cutoff = new Date(Date.UTC(now.getUTCFullYear() - 3, now.getUTCMonth(), now.getUTCDate())).toISOString().slice(0, 10);
     const postedFrom = typeof args.posted_from === "string" ? args.posted_from.trim() : "";
     return /^\d{4}-\d{2}-\d{2}$/.test(postedFrom) && postedFrom < cutoff ? "archived_older" : "archived";
@@ -297,7 +300,7 @@ export function opportunityEdits(name: string, data: unknown): boolean {
 /** For include_archived searches/summaries, whether the archive actually
  * contributed matches: archived_only (pure rescue), both, or active_only. */
 export function archiveYield(name: string, args: Record<string, unknown>, data: unknown): ArchiveYield | undefined {
-  if ((name !== "search_opportunities" && name !== "summarize_opportunities") || args.include_archived !== true) return undefined;
+  if ((name !== "search_opportunities" && name !== "summarize_opportunities") || !wantsArchived(args)) return undefined;
   if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
   const rec = data as Record<string, unknown>;
   if (typeof rec.active_matches !== "number" || typeof rec.archived_matches !== "number") return undefined;
@@ -380,7 +383,7 @@ export async function handleMessage(
       const ttl = usesLiveDeadlines ? 300 : CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
       const keyed = LOAD_KEYED[name];
-      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || argRecord.include_archived === true);
+      const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || wantsArchived(argRecord));
       const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
       const rawStamp = cache && keyed
         ? await getLoadStamp(useEdgeMemCache, keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined)
@@ -429,9 +432,11 @@ export async function handleMessage(
       }
       populateTrace(trace, name, argRecord, data);
       const isDegradedResult = Boolean(
-        data && typeof data === "object" && !Array.isArray(data) &&
-        Array.isArray((data as {notes?: unknown}).notes) &&
-        (data as {notes: unknown[]}).notes.some(n => typeof n === "string" && /temporarily unavailable/i.test(n)),
+        data && typeof data === "object" && !Array.isArray(data) && (
+          (data as {possibleMatchDegraded?: unknown}).possibleMatchDegraded === true ||
+          (Array.isArray((data as {notes?: unknown}).notes) &&
+            (data as {notes: unknown[]}).notes.some(n => typeof n === "string" && /temporarily unavailable/i.test(n)))
+        ),
       );
       if (cache && key && !isDegradedResult) {
         const body = JSON.stringify(data);

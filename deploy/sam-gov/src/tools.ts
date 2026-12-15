@@ -1014,13 +1014,16 @@ function oneNoticeCte(table: string, statusTable: string, hit: string) {
 }
 
 function formatRelatedItem(raw: Row, isArchived: boolean) {
-  const {is_latest, award_number, awardee, award_amount, posted_at: _pa, archived_on, _tot: _unusedTot, ...r} = raw;
   return {
-    ...r,
-    ...(r.notice_type === "Award Notice" ? {award_number, awardee, award_amount} : {}),
-    ...(isArchived ? {archived: true, archived_on} : {}),
-    latest_version: is_latest === 1,
-    link: publicLink(r.notice_id),
+    notice_id: raw.notice_id,
+    notice_type: raw.notice_type,
+    title: raw.title,
+    posted_date: raw.posted_date,
+    response_deadline: raw.response_deadline,
+    ...(raw.notice_type === "Award Notice" ? {award_number: raw.award_number, awardee: raw.awardee, award_amount: raw.award_amount} : {}),
+    ...(isArchived ? {archived: true, archived_on: raw.archived_on} : {}),
+    latest_version: raw.is_latest === 1,
+    link: publicLink(raw.notice_id),
   };
 }
 

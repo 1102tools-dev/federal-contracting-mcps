@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import test from "node:test";
-import worker, {failureCategory, resolveHistoryDbs} from "../src/index.ts";
+import worker, {failureCategory, handleMessage, resolveHistoryDbs, type CallTrace} from "../src/index.ts";
 import {createRemoteHistoryDb, HistoryOriginError} from "../src/remote-sqlite.ts";
 import {getDataStatus, getOpportunity, searchOpportunities, summarizeOpportunities, type Database} from "../src/tools.ts";
 
 const ACTIVE_SCHEMA = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
 const HISTORY_SCHEMA = readFileSync(new URL("../history-schema.sql", import.meta.url), "utf8");
+const ENTITY_SCHEMA = readFileSync(new URL("../entity-schema.sql", import.meta.url), "utf8");
+const NAME_INDEX_SCHEMA = readFileSync(new URL("../name-index-schema.sql", import.meta.url), "utf8");
 const NOW = new Date("2026-12-15T12:00:00Z");
 
 function sqliteDb(schema: string): {raw: DatabaseSync; db: Database} {
@@ -374,4 +376,157 @@ test("QA P0/P1 regressions: mismatched 2-shard bounds never hide Years 4-6, and 
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("MCP P1 regressions: formatRelatedItem allowlist, degraded search_entities skip cache, and string include_archived stamp/scope", async () => {
+  // 1. get_opportunity by solicitation_number must not leak raw DB/CTE columns into related_notices
+  const act = sqliteDb(ACTIVE_SCHEMA);
+  const hist = sqliteDb(HISTORY_SCHEMA);
+  seedActive(act.raw);
+  seedUnifiedHistory(hist.raw);
+  hist.raw.prepare(
+    `INSERT INTO archived_opportunities (
+      notice_id, title, solicitation_number, department, posted_at, posted_date,
+      notice_type, base_type, archived_on, award_number, awardee, award_amount,
+      description, is_latest, source_file, row_hash
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+  ).run(
+    "cccccccccccccccccccccccccccccccc",
+    "Prior Archived Award on Same Sol",
+    "SOL-LIVE-1",
+    "DEPT OF DEFENSE",
+    "2026-11-01 09:00:00",
+    "2026-11-01",
+    "Award Notice",
+    "Award Notice",
+    "2026-11-15",
+    "W91234-26-C-0001",
+    "ACME CORP",
+    1250000,
+    "HUGE ARCHIVED DESCRIPTION THAT MUST NOT LEAK",
+    "FY2027_archived_opportunities.csv",
+    "h3",
+  );
+  // Remove overlapping live notice_id from archive so histHit returns the sibling row (cccccccc...)
+  hist.raw.prepare("DELETE FROM archived_opportunities WHERE notice_id = ?").run("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+  const opp = await getOpportunity(act.db, {solicitation_number: "SOL-LIVE-1"}, NOW, hist.db, undefined) as any;
+  assert.equal(opp.found, true);
+  assert.equal(opp.notice_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.equal(opp.related_notices.length, 1);
+  const rel = opp.related_notices[0];
+  assert.deepEqual(Object.keys(rel).sort(), [
+    "archived",
+    "archived_on",
+    "award_amount",
+    "award_number",
+    "awardee",
+    "latest_version",
+    "link",
+    "notice_id",
+    "notice_type",
+    "posted_date",
+    "response_deadline",
+    "title",
+  ]);
+  assert.equal(rel.notice_id, "cccccccccccccccccccccccccccccccc");
+  assert.equal(rel.archived, true);
+  assert.equal(rel.award_number, "W91234-26-C-0001");
+  assert.equal("description" in rel, false);
+  assert.equal("related_json" in rel, false);
+  assert.equal("row_hash" in rel, false);
+
+  // 2. search_entities degraded close-name suggestions (possibleMatchDegraded: true) must NOT be cached
+  const ent = sqliteDb(ENTITY_SCHEMA);
+  const idx = sqliteDb(NAME_INDEX_SCHEMA);
+  ent.raw.prepare(
+    "INSERT INTO extract_status(kind, file_name, file_date, source_url, sha256, loaded_at, row_count, database_bytes, load_seconds) VALUES (?,?,?,?,?,?,?,?,?)"
+  ).run("entities", "SAM_PUBLIC.dat", "2026-12-01", "https://sam.gov/file", "sha-new", "2026-12-01T10:00:00Z", 1, 1024, 1);
+  ent.raw.prepare(
+    "INSERT INTO entities(entity_id, uei, legal_business_name, registration_status) VALUES (?,?,?,?)"
+  ).run("1", "ABCDEF123456", "ACME FEDERAL SOLUTIONS LLC", "Active");
+  idx.raw.prepare(
+    "INSERT INTO name_index_status(kind, source_sha, source_loaded_at, row_count, synced_at) VALUES (?,?,?,?,?)"
+  ).run("entities", "sha-old", "2026-11-01T10:00:00Z", 1, "2026-11-01T10:05:00Z");
+
+  const entCacheStore = new Map<string, Response>();
+  const entCache = {
+    async match(req: Request) { const r = entCacheStore.get(req.url); return r ? r.clone() : undefined; },
+    async put(req: Request, res: Response) { entCacheStore.set(req.url, res.clone()); },
+  };
+  const entEnv = {
+    DB: act.db,
+    ENTITY_DB: ent.db,
+    NAME_INDEX_DB: idx.db,
+    ANSWER_CACHE: entCache,
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  };
+  const entReq = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: {name: "search_entities", arguments: {legal_business_name: "ACME FEDERL SOLUTIONS"}},
+  };
+  const entTrace1: CallTrace = {};
+  const entRes1 = await handleMessage(entReq, entEnv, entTrace1) as any;
+  assert.equal(entRes1.result.structuredContent.possibleMatchDegraded, true);
+  assert.equal(entCacheStore.size, 0);
+
+  // Once NAME_INDEX_DB catches up, the very next call succeeds with close matches and caches cleanly
+  idx.raw.prepare("UPDATE name_index_status SET source_sha = ?, source_loaded_at = ? WHERE kind = ?")
+    .run("sha-new", "2026-12-01T10:00:00Z", "entities");
+  idx.raw.prepare("INSERT INTO entities_name_index(rowid, legal, dba) VALUES (?, ?, ?)")
+    .run(1, "acmefederalsolutions", "");
+  const entTrace2: CallTrace = {};
+  const entRes2 = await handleMessage(entReq, entEnv, entTrace2) as any;
+  assert.equal(entTrace2.cache, "miss");
+  assert.equal(entRes2.result.structuredContent.possibleMatchDegraded, undefined);
+  assert.equal(entRes2.result.structuredContent.possibleMatches.length, 1);
+  assert.equal(entCacheStore.size, 1);
+
+  // 3. String include_archived: "true" participates in archive load-stamp invalidation and telemetry
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?)").run(
+    "archive_loaded_stamp",
+    JSON.stringify([JSON.stringify("2026-12-15T06:25:00Z"), null]),
+  );
+  const archCacheStore = new Map<string, Response>();
+  const archCache = {
+    async match(req: Request) { const r = archCacheStore.get(req.url); return r ? r.clone() : undefined; },
+    async put(req: Request, res: Response) { archCacheStore.set(req.url, res.clone()); },
+  };
+  const archEnv = {
+    DB: act.db,
+    ENTITY_DB: ent.db,
+    HISTORY_DB: hist.db,
+    ANSWER_CACHE: archCache,
+    REQUEST_LIMITER: {limit: async () => ({success: true})},
+  };
+  const archReq = {
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {name: "search_opportunities", arguments: {keywords: "zero trust", include_archived: "true"}},
+  };
+  const archTrace1: CallTrace = {};
+  const archRes1 = await handleMessage(archReq, archEnv, archTrace1) as any;
+  assert.equal(archTrace1.cache, "miss");
+  assert.equal(archTrace1.scope, "archived");
+  assert.equal(archTrace1.archiveYield, "both");
+  assert.equal(archRes1.result.structuredContent.archived_matches, 1);
+
+  // Same stamp -> cache hit
+  const archTrace2: CallTrace = {};
+  await handleMessage(archReq, archEnv, archTrace2);
+  assert.equal(archTrace2.cache, "hit");
+  assert.equal(archTrace2.scope, "archived");
+  assert.equal(archTrace2.archiveYield, "both");
+
+  // Bump archive_loaded_stamp only (active loaded_at unchanged) -> must invalidate cache!
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?)").run(
+    "archive_loaded_stamp",
+    JSON.stringify([JSON.stringify("2026-12-15T08:25:00Z"), null]),
+  );
+  const archTrace3: CallTrace = {};
+  await handleMessage(archReq, archEnv, archTrace3);
+  assert.equal(archTrace3.cache, "miss");
 });
