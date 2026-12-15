@@ -8,7 +8,7 @@
 - **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** 6 years of history, plus 90 days of active attachments (PDF, DOCX, XLSX, ZIP with OCR), closed Sources Sought, sole-source J&As, and daily silent edits.
 - **[Daily SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a day for new and updated opportunities matching your filters.
 - **[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf):** ready-to-run capture, pricing, teaming, and FAR workflows.
-- **[Bulk SAM.gov Downloads](https://1102tools.com/sam-downloads):** direct no-login links to official active and archived fiscal-year CSV extracts back to FY1998.
+- **[Bulk Federal Data Downloads](https://1102tools.com/bulk-downloads):** direct links to official public agency files — SAM.gov CSVs (FY1998+), eCFR XML (all 50 titles), BLS OEWS wages, and GSA Per Diem spreadsheets.
 - **[Bulk eCFR Downloads](https://1102tools.com/ecfr-downloads):** direct no-login links to official GovInfo bulk XML for Title 48 (FAR and agency supplements) and all 50 CFR titles.
 
 <a href="https://1102tools.com/usage"><img src="https://1102tools.com/data/usage-card.svg" alt="Live usage: 30-day hosted MCP tool calls across Claude, ChatGPT, Codex, and more" width="560"></a>
