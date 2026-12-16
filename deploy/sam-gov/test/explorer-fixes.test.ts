@@ -374,3 +374,64 @@ test("Silent Edits P1 #3 + P2: /notice returns full solicitation version-chain r
   assert.deepEqual(badJsonBody.revision_history[0].changed_fields, []);
   assert.deepEqual(badJsonBody.revision_history[0].old_values, {});
 });
+
+test("Round 3 P2: federal agency acronyms expand cleanly without false substring collisions and keep /overview === /search parity", async () => {
+  const archSqlite = new DatabaseSync(":memory:");
+  archSqlite.exec(historySchema);
+  const st = {
+    file_date: day(0), loaded_at: `${day(0)}T06:21:00Z`, archived_notices: 0, latest_versions: 0,
+    earliest_posted_date: "2021-01-01", latest_posted_date: day(-1), changes_tracked_since: "2021-01-01", logged_changes_count: 7,
+  };
+  for (const [k, v] of Object.entries(st)) {
+    archSqlite.prepare("INSERT INTO history_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+  }
+  const ins = archSqlite.prepare(
+    `INSERT INTO opportunity_changes
+       (notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  // Real targets
+  ins.run(id(401), "DHS-1", "2026-12-10", "2026-12-10T10:00:00Z", "HOMELAND SECURITY, DEPARTMENT OF", "US CUSTOMS AND BORDER PROTECTION", "OFFICE OF ACQUISITION", "541512", '["title"]', '{}', '{}', null);
+  ins.run(id(402), "EPA-1", "2026-12-10", "2026-12-10T10:00:00Z", "ENVIRONMENTAL PROTECTION AGENCY", "ENVIRONMENTAL PROTECTION AGENCY", "HEADQUARTERS ACQUISITION DIVISION", "541620", '["title"]', '{}', '{}', null);
+  ins.run(id(403), "ICE-1", "2026-12-10", "2026-12-10T10:00:00Z", "HOMELAND SECURITY, DEPARTMENT OF", "US IMMIGRATION AND CUSTOMS ENFORCEMENT", "OFFICE OF ACQUISITION MANAGEMENT", "541512", '["title"]', '{}', '{}', null);
+  ins.run(id(404), "USACE-1", "2026-12-10", "2026-12-10T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "W072 ENDIST LOUISVILLE", "237990", '["title"]', '{}', '{}', null);
+  ins.run(id(405), "NOAA-1", "2026-12-10", "2026-12-10T10:00:00Z", "COMMERCE, DEPARTMENT OF", "NATIONAL OCEANIC AND ATMOSPHERIC ADMINISTRATION", "AGO EASTERN ACQUISITION", "541715", '["title"]', '{}', '{}', null);
+  // Decoys that previously caused false substring collisions for EPA, IRS, ICE, ED, SBA, DOC
+  ins.run(id(406), "VA-DECOY", "2026-12-10", "2026-12-10T10:00:00Z", "VETERANS AFFAIRS, DEPARTMENT OF", "VETERANS AFFAIRS, DEPARTMENT OF", "SAC FREDERICK (36C10X)", "621111", '["title"]', '{}', '{}', null);
+  ins.run(id(407), "WHS-DECOY", "2026-12-10", "2026-12-10T10:00:00Z", "DEPT OF DEFENSE", "WASHINGTON HEADQUARTERS SERVICES (WHS)", "EM-CARLSBAD MODOC NATIONAL FOREST", "541512", '["title"]', '{}', '{}', null);
+
+  const liveRows = [
+    notice(401, {department: "HOMELAND SECURITY, DEPARTMENT OF", sub_tier: "US CUSTOMS AND BORDER PROTECTION", office: "OFFICE OF ACQUISITION"}),
+    notice(402, {department: "ENVIRONMENTAL PROTECTION AGENCY", sub_tier: "ENVIRONMENTAL PROTECTION AGENCY", office: "HEADQUARTERS ACQUISITION DIVISION"}),
+    notice(403, {department: "HOMELAND SECURITY, DEPARTMENT OF", sub_tier: "US IMMIGRATION AND CUSTOMS ENFORCEMENT", office: "OFFICE OF ACQUISITION MANAGEMENT"}),
+    notice(404, {department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W072 ENDIST LOUISVILLE"}),
+    notice(405, {department: "COMMERCE, DEPARTMENT OF", sub_tier: "NATIONAL OCEANIC AND ATMOSPHERIC ADMINISTRATION", office: "AGO EASTERN ACQUISITION"}),
+    notice(406, {department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "SAC FREDERICK (36C10X)"}),
+    notice(407, {department: "DEPT OF DEFENSE", sub_tier: "WASHINGTON HEADQUARTERS SERVICES (WHS)", office: "EM-CARLSBAD MODOC NATIONAL FOREST"}),
+  ];
+  const env = envFor(liveDb(liveRows), d1(archSqlite));
+
+  // Verify exact acronym hits and zero false substring matches on /changes
+  const checkChanges = async (agency: string, expectedSols: string[]) => {
+    const res = await get(env, `changes?agency=${encodeURIComponent(agency)}`);
+    assert.equal(res.status, 200, `changes?agency=${agency} should return 200`);
+    const body: any = await res.json();
+    assert.deepEqual(body.changes.map((c: any) => c.solicitation_number).sort(), expectedSols.sort(), `changes?agency=${agency}`);
+  };
+  await checkChanges("DHS", ["DHS-1", "ICE-1"]);
+  await checkChanges("EPA", ["EPA-1"]);       // must NOT match VETERANS AFFAIRS, D[EPA]RTMENT OF
+  await checkChanges("ICE", ["ICE-1"]);       // must NOT match WASHINGTON HEADQUARTERS SERV[ICE]S
+  await checkChanges("IRS", []);              // must NOT match VETERANS AFFA[IRS]
+  await checkChanges("ED", []);               // must NOT match SAC FR[ED]ERICK
+  await checkChanges("SBA", []);              // must NOT match EM-CARL[SBA]D
+  await checkChanges("DOC", ["NOAA-1"]);      // must NOT match MO[DOC] NATIONAL FOREST
+  await checkChanges("USACE", ["USACE-1"]);   // matches ENDIST
+  await checkChanges("NOAA", ["NOAA-1"]);     // >50 bytes falls back to instr() without D1 LIKE error
+
+  // Verify /overview === /search parity for both single-term and multi-term acronyms
+  for (const ag of ["DHS", "EPA", "ICE", "USACE", "NOAA"]) {
+    const ov: any = await (await get(env, `overview?scope=active&agency=${encodeURIComponent(ag)}`)).json();
+    const sr: any = await (await get(env, `search?scope=active&agency=${encodeURIComponent(ag)}`)).json();
+    assert.equal(ov.totals.total, sr.total_matches, `/overview === /search parity for agency=${ag}`);
+  }
+});

@@ -1,4 +1,4 @@
-import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {agencyPredicate, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
@@ -452,7 +452,9 @@ function archiveRollupSpec(f: FilterInput): {statusKey: string; codes: string[] 
   }
   if (f.agency) {
     if (f.notice_types.length || f.set_aside_codes.length) return null;
-    return {statusKey: "explorer_agency_rollups", codes: [f.agency.trim().toUpperCase()], partialMap: true};
+    const terms = expandAgencyTerms(f.agency);
+    if (terms.length !== 1) return null;
+    return {statusKey: "explorer_agency_rollups", codes: [terms[0].trim().toUpperCase()], partialMap: true};
   }
   if (!f.notice_types.length && !f.set_aside_codes.length) {
     return {statusKey: "explorer_overview_rollup", codes: null};

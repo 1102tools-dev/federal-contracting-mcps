@@ -95,7 +95,7 @@ export const TOOLS = [
   },
   {
     name: "get_opportunity",
-    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes observed in-place field or description changes when tracked.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks.",
+    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes tracked field, description, and version-to-version changes when available.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks.",
     inputSchema: {
       type: "object",
       properties: {
@@ -253,6 +253,80 @@ interface QueryOptions {
   includeArchivedMode?: boolean;
 }
 
+/** Whole-input federal agency acronym expansions to canonical SAM.gov spellings.
+ *  Prevents zero-hit acronyms (DHS, USACE, USPS) and false substring collisions
+ *  (EPA -> D[EPA]RTMENT, ICE -> SERV[ICE]S, IRS -> AFFA[IRS], ED -> UNIT[ED],
+ *  SBA -> CARL[SBA]D, DOS -> BARBA[DOS], DOC -> MO[DOC]). */
+const AGENCY_ACRONYM_MAP: Record<string, string | readonly string[]> = {
+  // Top-15 precomputed department rollup keys (exact canonical SAM.gov strings)
+  DOD: "DEPT OF DEFENSE",
+  VA: "VETERANS AFFAIRS, DEPARTMENT OF",
+  DOI: "INTERIOR, DEPARTMENT OF THE",
+  DHS: "HOMELAND SECURITY, DEPARTMENT OF",
+  USDA: "AGRICULTURE, DEPARTMENT OF",
+  HHS: "HEALTH AND HUMAN SERVICES, DEPARTMENT OF",
+  DOJ: "JUSTICE, DEPARTMENT OF",
+  GSA: "GENERAL SERVICES ADMINISTRATION",
+  DOS: "STATE, DEPARTMENT OF",
+  DOC: "COMMERCE, DEPARTMENT OF",
+  DOE: "ENERGY, DEPARTMENT OF",
+  NASA: "NATIONAL AERONAUTICS AND SPACE ADMINISTRATION",
+  DOT: "TRANSPORTATION, DEPARTMENT OF",
+  EPA: "ENVIRONMENTAL PROTECTION AGENCY",
+  TREASURY: "TREASURY, DEPARTMENT OF THE",
+  // Other canonical SAM.gov departments
+  USAID: "AGENCY FOR INTERNATIONAL DEVELOPMENT",
+  GPO: "UNITED STATES GOVERNMENT PUBLISHING OFFICE",
+  USPS: "POSTAL SERVICE",
+  DOL: "LABOR, DEPARTMENT OF",
+  SSA: "SOCIAL SECURITY ADMINISTRATION",
+  HUD: "HOUSING AND URBAN DEVELOPMENT, DEPARTMENT OF",
+  ED: "EDUCATION, DEPARTMENT OF",
+  NRC: "NUCLEAR REGULATORY COMMISSION",
+  SEC: "SECURITIES AND EXCHANGE COMMISSION",
+  NSF: "NATIONAL SCIENCE FOUNDATION",
+  FCC: "FEDERAL COMMUNICATIONS COMMISSION",
+  OPM: "OFFICE OF PERSONNEL MANAGEMENT",
+  SBA: "SMALL BUSINESS ADMINISTRATION",
+  // Canonical SAM.gov sub_tier / office spellings
+  DLA: "DEFENSE LOGISTICS AGENCY",
+  USN: "DEPT OF THE NAVY",
+  USAF: "DEPT OF THE AIR FORCE",
+  USCG: "US COAST GUARD",
+  BOP: "BUREAU OF PRISONS",
+  NPS: "NATIONAL PARK SERVICE",
+  IHS: "INDIAN HEALTH SERVICE",
+  NIH: "NATIONAL INSTITUTES OF HEALTH",
+  NOAA: "NATIONAL OCEANIC AND ATMOSPHERIC ADMINISTRATION",
+  USGS: "US GEOLOGICAL SURVEY",
+  DISA: "DEFENSE INFORMATION SYSTEMS AGENCY",
+  NIST: "NATIONAL INSTITUTE OF STANDARDS AND TECHNOLOGY",
+  DHA: "DEFENSE HEALTH AGENCY",
+  FAA: "FEDERAL AVIATION ADMINISTRATION",
+  CDC: "CENTERS FOR DISEASE CONTROL AND PREVENTION",
+  CBP: "US CUSTOMS AND BORDER PROTECTION",
+  FDA: "FOOD AND DRUG ADMINISTRATION",
+  FEMA: "FEDERAL EMERGENCY MANAGEMENT AGENCY",
+  FBI: "FEDERAL BUREAU OF INVESTIGATION",
+  DARPA: "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY",
+  ICE: "US IMMIGRATION AND CUSTOMS ENFORCEMENT",
+  IRS: "INTERNAL REVENUE SERVICE",
+  TSA: "TRANSPORTATION SECURITY ADMINISTRATION",
+  CMS: "CENTERS FOR MEDICARE AND MEDICAID SERVICES",
+  // USACE districts live under DEPT OF THE ARMY with ENDIST / US ARMY ENGINEER offices
+  USACE: ["ENDIST", "US ARMY ENGINEER", "CORPS OF ENGINEERS", "USACE"],
+};
+
+/** Expands a whole-input federal agency acronym to its canonical SAM.gov term(s). */
+export function expandAgencyTerms(agency: string): string[] {
+  const key = agency.trim().toUpperCase();
+  if (Object.hasOwn(AGENCY_ACRONYM_MAP, key)) {
+    const mapped = AGENCY_ACRONYM_MAP[key];
+    return Array.isArray(mapped) ? [...mapped] : [mapped as string];
+  }
+  return [agency];
+}
+
 /** Builds a case-insensitive substring predicate for agency/department columns.
  *  D1 rejects LIKE patterns over 50 UTF-8 bytes, so longer patterns fall back
  *  to instr(lower(...), ?) > 0 while shorter ones keep faster LIKE scans. */
@@ -261,34 +335,43 @@ export function agencyPredicate(
   columns: string[] = ["o.department", "o.sub_tier", "o.office"],
   opts?: {escapeWildcards?: boolean},
 ): {sql: string; params: unknown[]} {
-  if (opts?.escapeWildcards) {
-    const escaped = agency.replace(/[\\%_]/g, c => `\\${c}`);
-    const like = `%${escaped}%`;
-    if (new TextEncoder().encode(like).length <= 50) {
-      return {
-        sql: `(${columns.map(c => `${c} LIKE ? ESCAPE '\\'`).join(" OR ")})`,
-        params: columns.map(() => like),
-      };
+  const terms = expandAgencyTerms(agency);
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  for (const term of terms) {
+    if (opts?.escapeWildcards) {
+      const escaped = term.replace(/[\\%_]/g, c => `\\${c}`);
+      const like = `%${escaped}%`;
+      if (new TextEncoder().encode(like).length <= 50) {
+        for (const c of columns) {
+          clauses.push(`${c} LIKE ? ESCAPE '\\'`);
+          params.push(like);
+        }
+      } else {
+        const needle = term.toLowerCase();
+        for (const c of columns) {
+          clauses.push(`instr(lower(${c}), ?) > 0`);
+          params.push(needle);
+        }
+      }
+      continue;
     }
-    const needle = agency.toLowerCase();
-    return {
-      sql: `(${columns.map(c => `instr(lower(${c}), ?) > 0`).join(" OR ")})`,
-      params: columns.map(() => needle),
-    };
+    const text = term.replace(/[%_]/g, "");
+    const like = `%${text}%`;
+    if (new TextEncoder().encode(like).length <= 50) {
+      for (const c of columns) {
+        clauses.push(`${c} LIKE ?`);
+        params.push(like);
+      }
+    } else {
+      const needle = text.toLowerCase();
+      for (const c of columns) {
+        clauses.push(`instr(lower(${c}), ?) > 0`);
+        params.push(needle);
+      }
+    }
   }
-  const text = agency.replace(/[%_]/g, "");
-  const like = `%${text}%`;
-  if (new TextEncoder().encode(like).length <= 50) {
-    return {
-      sql: `(${columns.map(c => `${c} LIKE ?`).join(" OR ")})`,
-      params: columns.map(() => like),
-    };
-  }
-  const needle = text.toLowerCase();
-  return {
-    sql: `(${columns.map(c => `instr(lower(${c}), ?) > 0`).join(" OR ")})`,
-    params: columns.map(() => needle),
-  };
+  return {sql: `(${clauses.join(" OR ")})`, params};
 }
 
 function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
@@ -1812,7 +1895,7 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
     ...(hasHistory ? {history: histObj} : {}),
     refresh: "SAM.gov publishes contract opportunities and exclusions once a day and entity registrations once a month. This server checks for new opportunity files every two hours and new entity and exclusion files every four hours. You can check as often as you like, but searches return the same results until the next file loads; loaded_at shows when each file came in.",
     coverage: hasHistory
-      ? `Active notices plus a rolling ${isSixYear ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (isSixYear ? "6 years ago" : "3 years ago")}), plus observed daily in-place field and description changes tracked since ${histObj.in_place_changes_tracked_since ?? s.file_date}. Includes a rolling 90-day window of extracted text from public active SAM.gov PDF, DOCX, XLSX, and ZIP attachments (including OCR on scanned PDFs) via get_opportunity; external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and notices older than the rolling ${isSixYear ? "6-year" : "3-year"} window (unless still active on SAM.gov) are not included. Always confirm official solicitation documents on SAM.gov. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
+      ? `Active notices plus a rolling ${isSixYear ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (isSixYear ? "6 years ago" : "3 years ago")}), plus tracked field, description, and version-to-version changes since ${histObj.in_place_changes_tracked_since ?? s.file_date}. Includes a rolling 90-day window of extracted text from public active SAM.gov PDF, DOCX, XLSX, and ZIP attachments (including OCR on scanned PDFs) via get_opportunity; external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and notices older than the rolling ${isSixYear ? "6-year" : "3-year"} window (unless still active on SAM.gov) are not included. Always confirm official solicitation documents on SAM.gov. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
       : "Active notices only, including notices posted in earlier fiscal years that remain active. This is not a complete historical archive; archived notices and attachments are not included. active_notices counts every listed version of amended notices; latest_versions and by_notice_type count only the latest version of each.",
     source: hasHistory ? ARCHIVED_SOURCE : SOURCE,
     source_url: s.source_url,
