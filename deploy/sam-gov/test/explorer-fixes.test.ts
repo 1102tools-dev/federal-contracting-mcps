@@ -435,3 +435,44 @@ test("Round 3 P2: federal agency acronyms expand cleanly without false substring
     assert.equal(ov.totals.total, sr.total_matches, `/overview === /search parity for agency=${ag}`);
   }
 });
+
+test("Full Polish Pass: /notice omits contradictory attachment note when R2 configured, /export.md formats currency, export filenames include notice_type/psc, and /attachments rejects page_start > page_end", async () => {
+  const fakeR2 = {get: async () => null};
+  const env = envFor(
+    liveDb([
+      notice(501, {notice_type: "Award Notice", psc_code: "AJ11", award_number: "W912-AWD", award_date: "2026-12-15", award_amount: 1886772, awardee: "ACME CORP"}),
+      notice(502, {notice_type: "Award Notice", psc_code: "AJ11", award_number: "W912-AWD2", award_date: "2026-12-15", award_amount: 198004.95, awardee: "BETA LLC"}),
+    ]),
+    undefined,
+    {ATTACHMENTS_R2: fakeR2},
+  );
+
+  // #1.2: /notice strips contradictory "Attachments and amendment documents are not included..." note when ATTACHMENTS_R2 is configured
+  const noticeBody: any = await (await get(env, `notice?notice_id=${id(501)}`)).json();
+  assert.equal(noticeBody.found, true);
+  assert.ok(!noticeBody.notes.some((n: string) => /Attachments and amendment documents are not included/i.test(n)));
+
+  // #1.4 & #2.2: /export.md formats award amounts as USD currency and filename includes notice_type & psc_code
+  const mdRes = await get(env, "export.md?scope=active&notice_types=Award+Notice&psc_codes=AJ11");
+  assert.equal(mdRes.status, 200);
+  const mdDisp = mdRes.headers.get("Content-Disposition") ?? "";
+  assert.match(mdDisp, /award-notice/);
+  assert.match(mdDisp, /aj11/);
+  const mdText = await mdRes.text();
+  assert.match(mdText, /Amount: \$1,886,772\b/);
+  assert.match(mdText, /Amount: \$198,004\.95\b/);
+
+  // /export.csv keeps raw numeric amounts for Excel/Sheets and includes notice_type slug
+  const csvRes = await get(env, "export.csv?scope=active&notice_types=Award+Notice&psc_codes=AJ11");
+  assert.equal(csvRes.status, 200);
+  assert.match(csvRes.headers.get("Content-Disposition") ?? "", /award-notice/);
+  const csvText = await csvRes.text();
+  assert.match(csvText, /,1886772,/);
+  assert.match(csvText, /,198004\.95,/);
+
+  // #2.3: /attachments/<id> rejects page_start > page_end with HTTP 400
+  const badPages = await get(env, `attachments/${id(501)}?file=0&page_start=5&page_end=2`);
+  assert.equal(badPages.status, 400);
+  const badPagesBody: any = await badPages.json();
+  assert.match(badPagesBody.error, /page_start/i);
+});

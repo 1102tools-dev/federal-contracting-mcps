@@ -1225,7 +1225,9 @@ function buildExportFilename(f: FilterInput, now: Date, exportedRows: number, to
   };
   if (f.scope !== "both") addSlug(f.scope === "active" ? "live" : "archive");
   addSlug(f.agency);
+  addSlug(f.notice_types[0]);
   addSlug(f.naics_codes[0]);
+  addSlug(f.psc_codes[0]);
   addSlug(f.set_aside_codes[0]);
   addSlug(f.office_state);
   addSlug(f.keywords);
@@ -1255,6 +1257,18 @@ interface MdExportPayload {
 function mdLineText(val: unknown): string {
   if (val === null || val === undefined) return "";
   return String(val).replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function formatMdCurrency(val: unknown): string {
+  const raw = mdLineText(val);
+  if (!raw) return "";
+  const num = Number(raw.replace(/[$,\s]/g, ""));
+  if (!Number.isFinite(num)) return raw;
+  const hasCents = Math.abs(num - Math.trunc(num)) > 1e-9;
+  return "$" + num.toLocaleString("en-US", {
+    minimumFractionDigits: hasCents ? 2 : 0,
+    maximumFractionDigits: hasCents ? 2 : 0,
+  });
 }
 
 /** Handles GET /api/explorer/export.csv — RFC 4180 UTF-8 (with BOM) CSV export of up to 3,000 matching notices. */
@@ -1377,7 +1391,7 @@ async function handleExportMd(db: Database, historyDbs: Database[], sp: URLSearc
     if (r.award_number || r.award_date || r.award_amount || r.awardee) {
       const awardParts: string[] = [];
       if (r.awardee) awardParts.push(`Awardee: ${mdLineText(r.awardee)}`);
-      if (r.award_amount !== null && r.award_amount !== undefined && r.award_amount !== "") awardParts.push(`Amount: ${mdLineText(r.award_amount)}`);
+      if (r.award_amount !== null && r.award_amount !== undefined && r.award_amount !== "") awardParts.push(`Amount: ${formatMdCurrency(r.award_amount)}`);
       if (r.award_number) awardParts.push(`Award #: ${mdLineText(r.award_number)}`);
       if (r.award_date) awardParts.push(`Date: ${mdLineText(r.award_date)}`);
       blocks.push(`- **Award:** ${awardParts.join(" | ")}`);
@@ -1905,6 +1919,9 @@ export async function handleExplorerApi(
       if (url.searchParams.has("max_chars")) maxChars = parseIntParam(url.searchParams.get("max_chars"), "max_chars", MAX_EXPLORER_SINGLE_FILE_CHARS, 100, MAX_EXPLORER_SINGLE_FILE_CHARS);
       if (url.searchParams.has("page_start")) pageStart = parseIntParam(url.searchParams.get("page_start"), "page_start", 1, 1, 100_000);
       if (url.searchParams.has("page_end")) pageEnd = parseIntParam(url.searchParams.get("page_end"), "page_end", 100_000, 1, 100_000);
+      if (pageStart !== undefined && pageEnd !== undefined && pageStart > pageEnd) {
+        throw new ToolError("page_start must be less than or equal to page_end.");
+      }
     } catch (err) {
       if (err instanceof ToolError) {
         recordExplorerMetric(metrics, "attachments", url.searchParams, "", 400, Date.now() - started);
@@ -2213,7 +2230,11 @@ export async function handleExplorerApi(
       if (noticeId && !NOTICE_ID_RE.test(noticeId)) throw new ToolError("notice_id must be a 32-character hex ID.");
       const lookupArgs = noticeId ? {notice_id: noticeId} : {solicitation_number: sol};
       try {
-        return await getOpportunity(db, lookupArgs, now, historyDbs[0], historyDbs[1]) as Row;
+        const res = await getOpportunity(db, lookupArgs, now, historyDbs[0], historyDbs[1]) as Row;
+        if (attachmentsR2 && Array.isArray(res.notes)) {
+          res.notes = res.notes.filter((n: unknown) => n !== "Attachments and amendment documents are not included; open the sam.gov link for them.");
+        }
+        return res;
       } catch (e) {
         if (noticeId && e instanceof ToolError && /refreshing/i.test(e.message)) {
           return readNoticeDirect(db, historyDbs, noticeId);
