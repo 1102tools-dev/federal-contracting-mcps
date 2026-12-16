@@ -1,6 +1,6 @@
 # Test suite map
 
-298 tests: 297 offline and 1 optional live parity check. Files are named by the
+328 tests: 327 offline and 1 optional live parity check. Files are named by the
 audit round or fix release that produced them, so each test traces back to its
 fix in git history. [../testing.md](../testing.md) explains how to run them.
 
@@ -10,7 +10,7 @@ network access except the one `live_parity` test.
 
 | File | Origin and purpose | Tests |
 |---|---|---|
-| `test_validation.py` | Foundational input validation: SOC codes, area codes, series construction | 58 |
+| `test_validation.py` | Foundational input validation: SOC codes, area codes, series construction, `igce_wage_benchmark` `occ_code` normalization | 59 |
 | `test_audit_r6.py` | Round 6 sweep: every tool across states, metros, occupations, datatypes, industries, and the year guard | 154 |
 | `test_audit_r7.py` | Round 7 regressions: the hourly percentile-shift bug (Hourly Median returned the 75th percentile) and its cross-foot check | 19 |
 | `test_audit_r8.py` | Round 8 anchors: hourly x 2080 cross-foot vs annual median, bad-SOC clarity, latest-year sanity | 3 |

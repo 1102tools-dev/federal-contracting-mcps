@@ -1,6 +1,6 @@
 # Test suite map
 
-464 tests (346 offline, 118 live-gated), counted by pytest collection
+547 tests (429 offline, 118 live-gated), counted by pytest collection
 including parametrized cases. Files are named by the audit round or fix release
 that produced them; keep those names so each test traces back to its fix in
 git history. [../testing.md](../testing.md) explains how to run them.

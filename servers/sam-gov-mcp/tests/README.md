@@ -22,7 +22,7 @@ history. [../testing.md](../testing.md) explains how to run them.
 | `test_audit_r11.py` | Dec 14, 2026 silent-error audit & parity regressions (Round 11) | 30 | offline |
 
 These totals cover this Python package only. The keyless hosted mirror in
-`deploy/sam-gov` has its own 206-test Worker suite and 114-test Origin sync/origin suite documented in
+`deploy/sam-gov` has its own 211-test Worker suite and 117-test Origin sync/origin suite documented in
 [../testing.md](../testing.md).
 
 Live tests need `SAM_LIVE_TESTS=1` plus `SAM_API_KEY`, are paced 2-4 s apart

@@ -1,6 +1,6 @@
 # Test suite map
 
-443 tests (322 offline, 121 live). Files are named by the audit round or fix
+507 tests (385 offline, 122 live). Files are named by the audit round or fix
 release that produced them, so each test traces back to its fix in git history.
 [../testing.md](../testing.md) explains how to run them.
 

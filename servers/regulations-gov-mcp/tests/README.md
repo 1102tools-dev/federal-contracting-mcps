@@ -1,6 +1,6 @@
 # Test suite map
 
-336 tests (217 offline, 119 live). Files are named by the audit round or fix
+342 tests (223 offline, 119 live). Files are named by the audit round or fix
 release that produced them, so each test traces back to its fix in git history.
 [../testing.md](../testing.md) explains how to run them.
 
@@ -20,7 +20,7 @@ release that produced them, so each test traces back to its fix in git history.
 | `test_ordinary_recovery_guidance.py` | 2.0.7: filter and date fix-it guidance; unexpected errors stay unexpected | 3 | 0 |
 | `test_deadline_source_guidance.py` | 2.0.5: deadlines labeled as source metadata, with notice links for verification | 9 | 0 |
 | `test_workflow_content_audit.py` | 2.0.4: workflow recovery guidance and unknown organizations | 7 | 0 |
-| **Total** | | **336** | **119** |
+| **Total** | | **342** | **119** |
 
 Live tests need `REGULATIONS_LIVE_TESTS=1` and `REGULATIONS_GOV_API_KEY`.
 `conftest.py` paces them and resets the shared HTTP client between tests. Run
