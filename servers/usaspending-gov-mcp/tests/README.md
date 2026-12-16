@@ -31,7 +31,12 @@ history. [../testing.md](../testing.md) explains how to run them.
 | `test_throughput.py` | Request throughput and pacing | 9 | 0 |
 | `test_tool_profiles.py` | Tool profile selection | 3 | 0 |
 | `test_silent_error_audit_1214.py` | 2026-12-14 silent-error audit regressions (Findings #5-#13) | 70 | 0 |
-| **Total** | *(plus `test_government_errors_1027.py`, `test_idv_id_forms_1103.py`, `test_program_numbers_filter.py`)* | **2,481** | **379** |
+| `test_audit_p0_p2_fixes_1214.py` | 2026-12-14 Round 2 P0–P2 audit fixes (USA-2 through USA-8) | 46 | 0 |
+| `test_government_errors_1027.py` | Plain government-side error wording and rate-limit guidance | 16 | 0 |
+| `test_idv_id_forms_1103.py` | IDV numeric/PIID ID form handling and disambiguation | 10 | 0 |
+| `test_program_numbers_filter.py` | Assistance listing / program number filter handling | 12 | 0 |
+| `test_psc_family_tool_description.py` | PSC family tool description routing check | 1 | 0 |
+| **Total** | | **2,481** | **379** |
 
 Live tests need `USASPENDING_LIVE_TESTS=1` (the API is keyless), are paced
 1-2 s apart by `conftest.py`, and the minimal anchor set runs via

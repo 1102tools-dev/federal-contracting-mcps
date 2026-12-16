@@ -22,6 +22,7 @@ network access except the one `live_parity` test.
 | `test_content_e2e.py` | 1.1.2 hourly-only musicians/actors and unsupported national ratios | 3 |
 | `test_cli_guidance.py` | 1.1.3 installed CLI: national-ratio guidance and a valid Virginia follow-up | 1 |
 | `test_content_round2.py` | 1.1.4 teacher/performer alternate measures and published top-code floor | 3 |
+| `test_audit_fixes.py` | 2026-12-14 silent-error audit regressions (S1–S5, S7, P1–P4) | 29 |
 | `test_live_parity.py` | Bundled values vs the live BLS v1 API on a fixed 25-series sample (`BLS_LIVE_TESTS=1`, no key, one request) | 1 |
 
 - `scenarios/` holds standalone scenario scripts (not pytest; kept for

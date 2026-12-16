@@ -22,9 +22,12 @@ git history. [../testing.md](../testing.md) explains how to run them.
 | `test_content_round2.py` | 1.1.3 ordinary content research: COR original/canonical/acronym definitions, executable grants-comparison followup, intersected correction scopes using primary-source fixtures | 7 | offline |
 | `test_sdk_error_recovery.py` | 1.1.2 delivery correction: real stdio errors retain actionable guidance, then corrected questions complete | 1 | offline |
 | `test_http.py` | HTTP transport checks | 2 | offline |
-| `test_response_cache_hosted.py` | Hosted response-cache checks | 9 | offline |
+| `test_response_cache_hosted.py` | Hosted response-cache checks | 11 | offline |
 | `test_throughput.py` | Durable reservation policy, delayed persistence and concurrency checks | 10 | offline |
 | `test_xml_cache.py` | XML cache checks | 9 | offline |
+| `test_cots_near_match.py` | Near-name COTS lookups retaining the complete official FAR definition | 6 | offline |
+| `test_government_errors_1027.py` | Plain, visible government-side failure messages | 28 | offline |
+| `test_audit_2026_12_14.py` | 2026-12-14 silent-error audit regressions | 11 | offline |
 
 Live tests need `ECFR_LIVE_TESTS=1` or `MCP_LIVE_TESTS=1` (no API key), are paced automatically by `conftest.py` (which
 also resets the cached async client per test so batched live runs cannot hit

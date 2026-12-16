@@ -11,14 +11,20 @@ release that produced them, so each test traces back to its fix in git history.
 | `test_round_6.py` | 1.0.1 fixes: worksite filter dead upstream (now raises), experience_min corrected to >= from exact-match, 4 dead SINs removed, vendor_rate_card gained paging | 33 | 6 live |
 | `test_audit_r7.py` | Round 7 super-cycle: one-call-per-test live anchors (keyword rates, >= experience differential, live SIN) | 4 | 4 live_smoke |
 | `test_e2e_audit_2026_10.py` | 1.0.13: cross-field population, unverifiable title lists, capped suggestion counts and undefined statistics | 19 | 0 |
-| `test_content_fixes_2026_10.py` | 1.0.12 content-test regressions and direct government API comparisons | 30 | 12 live |
+| `test_content_fixes_2026_10.py` | 1.0.12 content-test regressions and direct government API comparisons | 31 | 13 live |
 | `test_grade_specific_comparison.py` | 1.0.16: no verdict when grades differ or the exact grade is missing; exact small-sample control | 3 | 0 |
 | `test_literal_colon_exact_title.py` | 1.0.17: exact titles containing a colon, MA eligibility, and controls for ordinary, nonexact and approximate results | 5 | 0 |
 | `test_sdk_worksite_recovery.py` | 1.0.15: worksite recovery guidance over real stdio on MCP 2.0 and 2.3 | 2 | 0 |
-| `test_http.py` | HTTP response handling and upstream error regressions | 2 | 0 |
+| `test_http.py` | HTTP response handling and upstream error regressions | 4 | 0 |
 | `test_throughput.py` | Request pacing, concurrency and budget regressions | 12 | 0 |
 | `test_response_cache_hosted.py` | Hosted response-cache behavior and safeguards | 5 | 0 |
 | `test_hosted_budget_contract.py` | Hosted budget: each tool call uses one GSA request | 9 | 0 |
+| `test_suggestion_count_uncertainty.py` | Suggestion counts preserving GSA aggregation uncertainty | 5 | 0 |
+| `test_vendor_card_description.py` | Vendor subset answers disclosing incomplete pagination | 1 | 0 |
+| `test_vendor_whole_word.py` | 1.0.23 whole-word vendor discovery (`vendor_rate_card` vs substring matches) | 5 | 0 |
+| `test_government_messages.py` | Plain government-side error messages (no raw bodies or exception text) | 15 | 0 |
+| `test_silent_errors_2026_12.py` | 2026-12-14 silent-error audit regressions (1.0.25) | 32 | 0 |
+| `test_calc_audit_fixes.py` | 2026-12-14 Round 2 audit fixes (CALC-1 ReDoS, CALC-4 non-int `doc_count`) | 3 | 0 |
 
 Separate hosted Worker tests are not included in this count.
 

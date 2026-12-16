@@ -16,6 +16,7 @@ release that produced them, so each test traces back to its fix in git history.
 | `test_government_messages.py` | 2.0.10: clearer government-side outage and rate-limit messages | 17 | 0 |
 | `test_round_4.py` | Round 4 property validation and live source audit | 125 | 106 |
 | `test_silent_error_audit.py` | 2026-12-14 Silent-Error Audit & Fixes (2.0.11): null bodies, pagination, org short-circuit, facets, 401/403/3xx, validation, HTTP release header & logging | 20 | 0 |
+| `test_audit_fixes_20261214.py` | 2026-12-14 Round 2 audit fixes (REG-1, REG-3, REG-4, REG-5, REG-7) | 6 | 0 |
 | `test_validation.py` | Foundational input validation and source checks | 51 | 5 |
 | `test_ordinary_recovery_guidance.py` | 2.0.7: filter and date fix-it guidance; unexpected errors stay unexpected | 3 | 0 |
 | `test_deadline_source_guidance.py` | 2.0.5: deadlines labeled as source metadata, with notice links for verification | 9 | 0 |

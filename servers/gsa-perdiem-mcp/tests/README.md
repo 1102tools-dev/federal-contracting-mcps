@@ -11,6 +11,7 @@ history. [../testing.md](../testing.md) explains how to run them.
 | `test_access_status.py` | Hosted key handling and bundled data status | 7 | 0 |
 | `test_audit_r7.py` | Round 7 rate-area resolution and OCONUS regressions | 22 | 3 |
 | `test_audit_r8.py` | Round 8 live smoke anchors | 4 | 4 |
+| `test_build_snapshot.py` | `scripts/build_snapshot.py` cache revalidation regression (PD-2) | 1 | 0 |
 | `test_builder.py` | Snapshot builder integrity | 14 | 0 |
 | `test_city_local.py` | Bundled local city-only resolution | 9 | 0 |
 | `test_city_resolution.py` | City and county resolution, including whole-part composite name matching | 38 | 0 |
