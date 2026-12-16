@@ -138,15 +138,17 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   const waitUntil = runtime.waitUntil ?? (ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined);
   const rt = waitUntil && !runtime.waitUntil ? {...runtime, waitUntil} : runtime;
   const url = new URL(request.url);
-  if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+  if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
+    return new Response(request.method === "HEAD" ? null : publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+  }
   if (url.pathname !== "/mcp" && url.pathname !== "/health") {
     return new Response("GSA Per Diem MCP by 1102tools. Connect at /mcp.", {status: url.pathname === "/" ? 200 : 404});
   }
   const origin = request.headers.get("Origin");
   if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-  if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil);
   if (url.pathname === "/health") {
-    if (request.method !== "GET") return new Response(null, {status: 405});
+    if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
+    if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil);
     if (!env.PERDIEM_API_KEY?.trim()) {
       return json({status: "error", reason: "missing_api_key"}, 503);
     }
@@ -170,6 +172,7 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   // Long-lived 2026-07-28 listen streams, served at the edge.
   const listen = listenAtEdge(request.headers, raw);
   if (listen) return listen;
+  if (!await withinLocalLimit(request, env, waitUntil, raw)) return rateLimited(request, "GSA Per Diem", 120, waitUntil, raw);
   const version = request.headers.get("MCP-Protocol-Version");
   const isModern = version !== null && !PROTOCOL_VERSIONS.includes(version);
   const answerD1 = async (): Promise<Response> => {

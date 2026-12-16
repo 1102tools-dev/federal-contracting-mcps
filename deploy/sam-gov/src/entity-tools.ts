@@ -178,12 +178,12 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   if (business && !/^[A-Z0-9]{2}$/.test(business)) throw new ToolError("business_type_code must be a 2-character code from the SAM Functional Data Dictionary (e.g. QF, A2, 8W, NB, A3).");
   if (sba && !Object.hasOwn(SBA, sba)) throw new ToolError(`sba_business_type_code must be one of: ${Object.keys(SBA).join(", ")}.`);
   for (const [kind, code] of [["business", business], ["sba", sba]]) if (code) {where.push("e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)"); params.push(kind, code);}
-  const status = text(args, "registration_status", 1) ?? (uei || cage ? undefined : "A");
+  const status = text(args, "registration_status", 1)?.toUpperCase() ?? (uei || cage ? undefined : "A");
   if (status && status !== "A" && status !== "E") throw new ToolError("registration_status must be A (Active) or E (expired, displayed as Inactive).");
   // Unary '+' suppresses the low-selectivity entities_status_name index when
   // an exact UEI or CAGE filter is present, so SQLite uses the UEI/CAGE index.
   if (status) {where.push(uei || cage ? "+e.registration_status = ?" : "e.registration_status = ?"); params.push(status === "A" ? "Active" : "Inactive");}
-  const purpose = text(args, "purpose_of_registration", 2);
+  const purpose = text(args, "purpose_of_registration", 2)?.toUpperCase();
   if (purpose && !/^Z[1-5]$/.test(purpose)) throw new ToolError("purpose_of_registration must be one of: Z1, Z2, Z3, Z4, Z5.");
   exact("e.purpose_of_registration", purpose);
   const requested = args.include_sections ?? ["entityRegistration", "coreData"];

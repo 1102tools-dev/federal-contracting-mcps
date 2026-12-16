@@ -90,15 +90,17 @@ export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
     const url = new URL(request.url);
-    if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+    if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
+      return new Response(request.method === "HEAD" ? null : publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+    }
     if (url.pathname !== "/mcp" && url.pathname !== "/health") {
       return new Response("BLS OEWS MCP by 1102tools. Connect at /mcp.", {status: url.pathname === "/" ? 200 : 404});
     }
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-    if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "BLS OEWS", 120, waitUntil);
     if (url.pathname === "/health") {
-      if (request.method !== "GET") return new Response(null, {status: 405});
+      if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
+      if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "BLS OEWS", 120, waitUntil);
       try {
         const {results} = await readSession(env.DB)
           .prepare("SELECT version FROM active_release WHERE id = 1")
@@ -119,6 +121,7 @@ export default {
     // Long-lived 2026-07-28 listen streams, as the Worker served them before.
     const listen = listenAtEdge(request.headers, body);
     if (listen) return listen;
+    if (!await withinLocalLimit(request, env, waitUntil, body)) return rateLimited(request, "BLS OEWS", 120, waitUntil, body);
     if (!(request.headers.get("Content-Type") ?? "").toLowerCase().startsWith("application/json")) {
       return new Response("Invalid Content-Type header", {status: 400});
     }
@@ -195,7 +198,7 @@ export default {
     if (!accepts(request.headers.get("Accept")).json) {
       return json(rpcError(null, -32600, "Not Acceptable: Client must accept application/json"), 406);
     }
-    if (!(request.headers.get("Content-Type") ?? "").split(";")[0].split(",").some(part => part.trim() === "application/json")) {
+    if (!(request.headers.get("Content-Type") ?? "").toLowerCase().split(";")[0].split(",").some(part => part.trim() === "application/json")) {
       return json(rpcError(null, -32600, "Unsupported Media Type: Content-Type must be application/json"), 415);
     }
     let message: unknown;

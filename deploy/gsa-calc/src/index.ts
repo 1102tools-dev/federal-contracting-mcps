@@ -1,7 +1,7 @@
 import { HourlyBudget, budgetMessage, readBoundedBody, BodyTimeoutError, toolBudgetCost } from "./hourly-budget";
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, isContainerFailure, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, isContainerFailure, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 
 const BUDGET_KEY_HEADER = "X-1102tools-Budget-Key";
@@ -113,19 +113,18 @@ export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
     const url = new URL(request.url);
-    if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+    if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
+      return new Response(request.method === "HEAD" ? null : publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+    }
     if (url.pathname !== "/mcp" && url.pathname !== "/health") {
       return new Response("GSA CALC+ MCP by 1102tools. Connect at /mcp.", {status: url.pathname === "/" ? 200 : 404});
     }
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-    if (!await withinLocalLimit(request, env, waitUntil)) {
-      return rateLimited(request, "GSA CALC+", 10, waitUntil);
-    }
     if (url.pathname === "/mcp" && request.method !== "POST") {
       return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
     }
-    if (url.pathname === "/health" && request.method !== "GET") return new Response(null, {status: 405});
+    if (url.pathname === "/health" && request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
     // Read the body at the edge, bounded, so slow or oversized uploads never
     // hold one of the single container's admission slots.
     let body: ArrayBuffer | null = null;
@@ -136,6 +135,10 @@ export default {
     }
     const listen = listenAtEdge(request.headers, body);
     if (listen) return listen;
+    if (!await withinLocalLimit(request, env, waitUntil, body)) {
+      return rateLimited(request, "GSA CALC+", 10, waitUntil, body);
+    }
+    const started = Date.now();
     try {
       const headers = new Headers(request.headers);
       headers.set("Host", "container.internal");
@@ -144,6 +147,7 @@ export default {
       headers.delete("Authorization");
       headers.delete("Content-Length");
       headers.delete(BUDGET_KEY_HEADER);
+      sanitizeForwardHeaders(headers, env as {MONITOR_SECRET?: string});
       const budgetKey = crypto.randomUUID();
       const forwarded = () => {
         const containerHeaders = new Headers(headers);
@@ -155,7 +159,6 @@ export default {
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-gsa-calc");
       // Edge L1 cache (12h, matching Origin L2) -> RATE_COUNTER DO -> HourlyBudget DO -> Origin -> container fallback.
-      const started = Date.now();
       const response = await withEdgeCache(
         body,
         {service: "gsa-calc", ttl: 43200, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, waitUntil, request},
@@ -226,7 +229,7 @@ export default {
       return await logToolCall("gsa-calc", body, explained, started, request.headers.get("User-Agent"));
     } catch (error) {
       console.log(JSON.stringify({event: "backend_unavailable", service: "gsa-calc", reason: "container_request_failed"}));
-      return explainUnavailable(body, "GSA CALC+");
+      return await logToolCall("gsa-calc", body, explainUnavailable(body, "GSA CALC+"), started, request.headers.get("User-Agent"));
     }
   },
 } satisfies ExportedHandler<Env>;

@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.24
+
+Polish release. Strips leading/trailing whitespace in `_validate_date()`, documents `presidential_document_type` in `get_facet_counts` help/errors, adds truncation guidance `note` to `far_case_history`, validates control characters/length in `list_agencies(query=...)`, and aligns hosted Worker `HEAD` docs, `Allow: GET` on `/health` 405, and `X-1102tools-Cache` preservation.
+
 ## 1.0.23
 
 Round 2 P0-P2 audit maintenance release. Adds `tzdata` to package dependencies and Docker images for reliable Eastern-time `ZoneInfo` lookups, hardens HTTP/server validation and hosted Worker routing, and syncs `_pacing.py` and `_admission.py`.

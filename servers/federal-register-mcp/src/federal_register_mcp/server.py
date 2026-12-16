@@ -110,16 +110,17 @@ _EARLIEST_FR_DATE = "1994-01-01"
 def _validate_date(value: str | None, field_name: str) -> str | None:
     if value is None:
         return None
-    if not _DATE_RE.match(value):
+    stripped = value.strip()
+    if not _DATE_RE.match(stripped):
         raise _UserInputError(
             f"{field_name} must be in YYYY-MM-DD format (e.g. '2026-01-15'). "
             f"Got {value!r}. ISO 8601 datetimes and 'YYYY/MM/DD' are rejected."
         )
     try:
-        date.fromisoformat(value)
+        date.fromisoformat(stripped)
     except ValueError as exc:
         raise _UserInputError(f"{field_name}={value!r} is not a valid calendar date: {exc}") from exc
-    return value
+    return stripped
 
 
 def _clamp(value: int, *, field: str, lo: int, hi: int) -> int:
@@ -1015,9 +1016,9 @@ async def get_facet_counts(
     determination, notice, presidential_order, other) narrows to one kind
     of presidential document, e.g. executive orders per month.
 
-    At least one filter (agencies, doc_types, term, pub_date_gte/lte, or
-    cfr_title) is required. An unfiltered facet query returns the entire
-    all-time aggregate.
+    At least one filter (agencies, doc_types, term, pub_date_gte/lte,
+    cfr_title, or presidential_document_type) is required. An unfiltered
+    facet query returns the entire all-time aggregate.
 
     FAR Council counts: facets cannot express "filed by DoD AND GSA AND
     NASA", and no single agency slug covers FAR documents (OFPP only from
@@ -1048,7 +1049,8 @@ async def get_facet_counts(
     ]):
         raise _UserInputError(
             "get_facet_counts requires at least one filter "
-            "(agencies, doc_types, term, pub_date_gte/lte, or cfr_title). "
+            "(agencies, doc_types, term, pub_date_gte/lte, cfr_title, or "
+            "presidential_document_type). "
             "An unfiltered query returns all-time aggregates and is rarely useful."
         )
 
@@ -1259,7 +1261,8 @@ async def list_agencies(
     - include_detail: if False (default), returns only id/name/short_name/slug/parent_id.
       If True, returns all fields (description, urls, etc.). The full dump is ~700KB.
     """
-    query = _strip_or_none(query)
+    _validate_no_control_chars(query, field="query")
+    query = _clamp_str_len(_strip_or_none(query), field="query", maximum=200)
     data = await _get(f"{BASE_URL}/agencies.json")
 
     if not isinstance(data, list):
@@ -1485,7 +1488,7 @@ async def far_case_history(docket_id: str) -> dict[str, Any]:
         docket_count > len(docket_results) or term_count > len(term_results)
     )
 
-    return {
+    answer: dict[str, Any] = {
         "docket_id": docket_id,
         "total_documents": len(documents),
         "docket_matches": docket_count,
@@ -1493,6 +1496,14 @@ async def far_case_history(docket_id: str) -> dict[str, Any]:
         "truncated": truncated,
         "documents": documents,
     }
+    if truncated:
+        answer["note"] = (
+            "One or both underlying searches hit the 100-document cap "
+            f"(docket_matches={docket_count}, term_matches={term_count}). "
+            "Pass a more specific docket_id (e.g. 'FAR Case 2023-008') or use "
+            "search_documents with a publication date range to retrieve the rest."
+        )
+    return answer
 
 
 # ---------------------------------------------------------------------------

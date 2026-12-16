@@ -85,7 +85,7 @@ test("no matches never claim clearance, and missing data fails closed", async ()
 
 test("invalid identifiers, countries, controls, pagination and unknown properties reject before query", async () => {
   const {db} = database();
-  for (const args of [{uei: "short"}, {uei: ""}, {cage_code: "123456"}, {country: "US"}, {entity_name: "a\u0000b"}, {size: 101}, {page: -1}, {classification: "firm"}, {free_text: "a*"}]) {
+  for (const args of [{uei: "short"}, {uei: ""}, {cage_code: "123456"}, {country: "US"}, {entity_name: "a\u0000b"}, {size: 101}, {page: -1}, {classification: "Bogus"}, {free_text: "a*"}]) {
     await assert.rejects(searchExclusions(db, args), ToolError);
   }
 });

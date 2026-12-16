@@ -706,3 +706,26 @@ test("BLS-2: withEdgeCache invalidates when D1 active_release version switches",
     else (globalThis as {caches?: unknown}).caches = prevCaches;
   }
 });
+
+test("Polish: HEAD publicDocs, Allow: GET on /health 405, case-insensitive Content-Type, normalized igce_wage_benchmark occ_code", async () => {
+  const e = env();
+  const headDoc = await worker.fetch(new Request("https://bls-oews.1102tools.com/privacy", {method: "HEAD"}), e);
+  assert.equal(headDoc.status, 200);
+  assert.equal(await headDoc.text(), "");
+
+  const health405 = await worker.fetch(new Request("https://bls-oews.1102tools.com/health", {method: "POST"}), e);
+  assert.equal(health405.status, 405);
+  assert.equal(health405.headers.get("Allow"), "GET");
+
+  const mixedCt = await worker.fetch(new Request("https://bls-oews.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"Content-Type": "Application/JSON", Accept: "application/json"},
+    body: JSON.stringify({jsonrpc: "2.0", id: 7, method: "ping"}),
+  }), e);
+  assert.equal(mixedCt.status, 200);
+
+  const igce = await callTool("igce_wage_benchmark", {occ_code: " 15-1252 "}, e);
+  assert.equal(igce.isError, false);
+  const parsed = JSON.parse((igce.content as any)[0].text);
+  assert.equal(parsed.occ_code, "151252");
+});

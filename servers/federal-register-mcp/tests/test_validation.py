@@ -645,6 +645,33 @@ def test_user_agent_matches_version():
     )
 
 
+def test_polish_date_strip_facet_error_list_agencies_and_far_case_note(monkeypatch):
+    # 1. _validate_date trims surrounding whitespace
+    assert srv._validate_date("  2026-01-15  ", "pub_date_gte") == "2026-01-15"
+
+    # 2. get_facet_counts error mentions presidential_document_type
+    asyncio.run(_call_expect_error(
+        "get_facet_counts", "presidential_document_type", facet="type"
+    ))
+
+    # 3. list_agencies rejects control chars and overly long query
+    asyncio.run(_call_expect_error(
+        "list_agencies", "control characters", query="defense\x00dept"
+    ))
+    asyncio.run(_call_expect_error(
+        "list_agencies", "maximum length", query="a" * 201
+    ))
+
+    # 4. far_case_history includes guidance note when truncated=True
+    async def fake_search(**_kwargs):
+        return {"count": 150, "results": [{"document_number": "2026-00001", "publication_date": "2026-01-01"}]}
+
+    monkeypatch.setattr(srv, "search_documents", fake_search)
+    res = asyncio.run(srv.far_case_history("FAR Case 2023-008"))
+    assert res["truncated"] is True
+    assert "note" in res and "100-document cap" in res["note"]
+
+
 # ---- LIVE tests ----
 
 

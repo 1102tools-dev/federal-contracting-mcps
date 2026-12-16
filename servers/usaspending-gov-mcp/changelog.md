@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.32
+
+Polish release. Strips leading/trailing whitespace in `_validate_date()` and aligns hosted Worker `HEAD` docs, `Allow: GET` on `/health` 405, `withinLocalLimit` ordering with JSON-RPC `id`, `sanitizeForwardHeaders`, and `logToolCall` on unavailable fallbacks.
+
 ## 1.0.31
 
 Round 2 P0-P2 audit maintenance release. Caps `get_federal_account_program_activities` internal pagination at 5 pages / 25s wall-clock budget, enforces strict path/control-char allowlists and `page <= 1000` across paginated tools, accepts numeric internal IDs in award-depth tools, aligns `award_type_codes` guidance and `tools-contract.json`, wraps non-`ToolError` `RuntimeError`s in `_cached()`, propagates `X-1102tools-Provider-Retry-After`, adds Worker rolling-budget enforcement, and syncs `_pacing.py` and `_admission.py`.

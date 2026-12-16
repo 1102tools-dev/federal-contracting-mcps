@@ -786,8 +786,8 @@ export async function igceWageBenchmark(db: Database, args: Args) {
   }
   const occTitle = title(data, normalized);
   const response = new Map<string, Py>([
-    ["occ_code", a.occ_code],
-    ["occ_title", occTitle ?? a.occ_code],
+    ["occ_code", normalized],
+    ["occ_title", occTitle ?? normalized],
     ["scope", a.scope],
     ["area_code", a.scope !== "national" ? a.area_code : null],
     ["area_name", wage.get("area_name")!],

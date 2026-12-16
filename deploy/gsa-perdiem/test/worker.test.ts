@@ -897,3 +897,14 @@ test("PD-4: withEdgeCache keys omitted fiscal_year on UTC date/FY and D1 release
     db.sqlite.prepare("UPDATE release SET release = ? WHERE id = 1").run(origRelease);
   }
 });
+
+test("Polish: HEAD publicDocs and Allow: GET on /health 405", async () => {
+  const {env} = setup();
+  const headDoc = await serve(new Request("https://gsa-perdiem.1102tools.com/privacy", {method: "HEAD"}), env);
+  assert.equal(headDoc.status, 200);
+  assert.equal(await headDoc.text(), "");
+
+  const health405 = await serve(new Request("https://gsa-perdiem.1102tools.com/health", {method: "POST"}), env);
+  assert.equal(health405.status, 405);
+  assert.equal(health405.headers.get("Allow"), "GET");
+});

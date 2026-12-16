@@ -369,16 +369,17 @@ _EARLIEST_SEARCH_DATE = "2007-10-01"
 
 def _validate_date(value: str, field_name: str) -> str:
     """Validate YYYY-MM-DD format and parseability."""
-    if not _DATE_RE.match(value):
+    s = value.strip()
+    if not _DATE_RE.match(s):
         raise UserInputError(
             f"{field_name} must be in YYYY-MM-DD format (e.g. '2026-01-15'). "
             f"Got {value!r}. ISO 8601 datetimes with timezones or 'YYYY/MM/DD' are rejected."
         )
     try:
-        date.fromisoformat(value)
+        date.fromisoformat(s)
     except ValueError as exc:
         raise UserInputError(f"{field_name}={value!r} is not a valid calendar date: {exc}") from exc
-    return value
+    return s
 
 
 def _today() -> date:

@@ -70,7 +70,11 @@ export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
     const url = new URL(request.url);
-    if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+    if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
+      const headers: Record<string, string> = {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"};
+      if (url.pathname === "/.well-known/openai-apps-challenge") headers["Cache-Control"] = "no-store";
+      return new Response(request.method === "HEAD" ? null : publicDocs[url.pathname], {headers});
+    }
     if (url.pathname !== "/mcp" && url.pathname !== "/health") {
       return new Response("Regulations.gov MCP by 1102tools. Connect at /mcp.", {status: url.pathname === "/" ? 200 : 404});
     }
@@ -79,7 +83,7 @@ export default {
     if (url.pathname === "/mcp" && request.method !== "POST") {
       return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
     }
-    if (url.pathname === "/health" && request.method !== "GET") return new Response(null, {status: 405});
+    if (url.pathname === "/health" && request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
     // Read the body at the edge, bounded, so slow or oversized uploads never
     // hold one of the single container's admission slots.
     let body: ArrayBuffer | null = null;
@@ -179,8 +183,12 @@ export default {
       );
       if (response.headers.has(TURNED_AWAY_HEADER)) return response;
       const backendTag = response.headers.get("X-1102tools-Backend");
+      const cacheTag = response.headers.get("X-1102tools-Cache");
       let explained = explainCapacity(response, body, "Regulations.gov");
-      if (backendTag && explained !== response) explained.headers.set("X-1102tools-Backend", backendTag);
+      if (explained !== response) {
+        if (backendTag) explained.headers.set("X-1102tools-Backend", backendTag);
+        if (cacheTag) explained.headers.set("X-1102tools-Cache", cacheTag);
+      }
       if (explained.headers.has(PROVIDER_RETRY_AFTER_HEADER)) {
         const cleanHeaders = new Headers(explained.headers);
         cleanHeaders.delete(PROVIDER_RETRY_AFTER_HEADER);

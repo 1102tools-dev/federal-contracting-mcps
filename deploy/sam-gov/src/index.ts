@@ -504,7 +504,7 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
   if (!await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
   if (url.pathname === "/health") {
-    if (request.method !== "GET") return new Response(null, {status: 405});
+    if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
     const {backend: historyBackend} = resolveHistoryDbs(env);
     const withBackend = (res: Response) => {
       if (historyBackend !== "none") res.headers.set("X-1102tools-History-Backend", historyBackend);

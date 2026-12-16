@@ -476,3 +476,30 @@ test("Full Polish Pass: /notice omits contradictory attachment note when R2 conf
   const badPagesBody: any = await badPages.json();
   assert.match(badPagesBody.error, /page_start/i);
 });
+
+test("9-MCP Polish: /health 405 sets Allow: GET, search_entities/search_exclusions accept lowercase enums and list Allowed args", async () => {
+  const env = envFor(liveDb([notice(601)]));
+  const health405 = await worker.fetch(new Request("https://sam.1102tools.com/health", {method: "POST"}), env);
+  assert.equal(health405.status, 405);
+  assert.equal(health405.headers.get("Allow"), "GET");
+
+  const mcp = async (name: string, args: Record<string, unknown>) => {
+    const res = await worker.fetch(new Request("https://sam.1102tools.com/mcp", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name, arguments: args}}),
+    }), env);
+    return (await res.json() as any).result;
+  };
+
+  // Unknown arg on search_exclusions now lists Allowed parameters
+  const badArg = await mcp("search_exclusions", {bad_arg: "x"});
+  assert.equal(badArg.isError, true);
+  assert.match(badArg.structuredContent.error, /Allowed:.*uei/);
+
+  // Lowercase enum params pass validation (no enum ToolError; only fails on missing extract_status table in minimal test DB)
+  const entRes = await mcp("search_entities", {registration_status: "a", purpose_of_registration: "z2"});
+  assert.doesNotMatch(entRes.structuredContent.error ?? "", /registration_status must be|purpose_of_registration must be/);
+  const excRes = await mcp("search_exclusions", {classification: "firm", exclusion_program: "procurement"});
+  assert.doesNotMatch(excRes.structuredContent.error ?? "", /classification must be|exclusion_program must be/);
+});

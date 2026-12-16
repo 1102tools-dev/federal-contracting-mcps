@@ -235,3 +235,11 @@ test("FR-6: withEdgeCache isolates 2026-07-28 vs handshake protocol versions alo
   await withEdgeCache(body, { service: "federal-register", ttl: FEDERAL_REGISTER_CACHE_TTL, defaultTtl: DEFAULT_CACHE_TTL, variant: "2026-12-14", request: v2026BadReq, cache }, origin);
   assert.equal(calls, 3);
 });
+
+test("HTTP edge polish: HEAD publicDocs, Allow: GET on /health 405, and X-1102tools-Cache preserved", () => {
+  const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
+  assert.ok(indexSource.includes('request.method === "GET" || request.method === "HEAD"'));
+  assert.ok(indexSource.includes('request.method === "HEAD" ? null : publicDocs[url.pathname]'));
+  assert.ok(indexSource.includes('{status: 405, headers: {Allow: "GET"}}'));
+  assert.ok(indexSource.includes('explained.headers.set("X-1102tools-Cache", cacheTag)'));
+});

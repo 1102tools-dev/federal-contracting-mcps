@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.9
+
+Polish release. Normalizes returned `occ_code` in `igce_wage_benchmark` (matching `get_wage_data` and `compare_metros`) and aligns hosted Worker `HEAD` docs, `Allow: GET` on `/health` 405, case-insensitive `Content-Type`, and `withinLocalLimit` ordering.
+
 ## 1.1.8
 
 Round 2 P0-P2 audit maintenance release. Hardens BLS OEWS local snapshot handling, hosted Worker request/cache behavior, and shared `_pacing.py`.

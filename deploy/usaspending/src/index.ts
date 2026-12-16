@@ -10,7 +10,7 @@ import {
   type BudgetReservation,
 } from "./rolling-budget";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, tooLarge, toolName, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, toolName, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 export { DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL };
 
@@ -43,19 +43,20 @@ export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
     const url = new URL(request.url);
-    if (publicDocs[url.pathname] && request.method === "GET") return new Response(publicDocs[url.pathname], {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}});
+    if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {
+      const headers: Record<string, string> = {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"};
+      if (url.pathname === "/.well-known/openai-apps-challenge") headers["Cache-Control"] = "no-store";
+      return new Response(request.method === "HEAD" ? null : publicDocs[url.pathname], {headers});
+    }
     if (url.pathname !== "/mcp" && url.pathname !== "/health") {
       return new Response("USAspending MCP by 1102tools. Connect at /mcp.", {status: url.pathname === "/" ? 200 : 404});
     }
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-    if (!await withinLocalLimit(request, env, waitUntil)) {
-      return rateLimited(request, "USAspending", 20, waitUntil);
-    }
     if (url.pathname === "/mcp" && request.method !== "POST") {
       return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
     }
-    if (url.pathname === "/health" && request.method !== "GET") return new Response(null, {status: 405});
+    if (url.pathname === "/health" && request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
     // Read the body at the edge, bounded, so slow or oversized uploads never
     // hold one of the single container's admission slots.
     let body: ArrayBuffer | null = null;
@@ -66,6 +67,10 @@ export default {
     }
     const listen = listenAtEdge(request.headers, body);
     if (listen) return listen;
+    if (!await withinLocalLimit(request, env, waitUntil, body)) {
+      return rateLimited(request, "USAspending", 20, waitUntil, body);
+    }
+    const started = Date.now();
     try {
       const headers = new Headers(request.headers);
       headers.set("Host", "container.internal");
@@ -73,13 +78,13 @@ export default {
       headers.delete("Cookie");
       headers.delete("Authorization");
       headers.delete("Content-Length");
+      sanitizeForwardHeaders(headers, env as {MONITOR_SECRET?: string});
       const forwarded = () => new Request(`http://container.internal${url.pathname}`, {
         method: request.method, headers, body,
       });
       // A single named instance preserves process/file pacing across all users.
       const backend = getContainer(env.BACKEND, "public-usaspending");
       // Edge L1 cache -> RATE_COUNTER DO -> shared 5-min budget/cooldown DO -> Origin L2 -> container fallback.
-      const started = Date.now();
       const response = await withEdgeCache(
         body,
         {service: "usaspending", ttl: USASPENDING_CACHE_TTL, defaultTtl: DEFAULT_CACHE_TTL, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, waitUntil, request},
@@ -138,7 +143,13 @@ export default {
       return await logToolCall("usaspending", body, explained, started, request.headers.get("User-Agent"));
     } catch (error) {
       console.log(JSON.stringify({event: "backend_unavailable", reason: "container_request_failed"}));
-      return explainUnavailable(body, "USAspending");
+      return await logToolCall(
+        "usaspending",
+        body,
+        explainUnavailable(body, "USAspending"),
+        started,
+        request.headers.get("User-Agent"),
+      );
     }
   },
 } satisfies ExportedHandler<Env>;

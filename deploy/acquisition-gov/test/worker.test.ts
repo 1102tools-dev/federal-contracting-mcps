@@ -564,3 +564,13 @@ test("ACQ-8 & ACQ-9: SECTION_CITE resists ReDoS and /health returns 503 when D1 
   const broken = await worker.fetch(new Request(url), {...env(), DB: brokenDb as any});
   assert.equal(broken.status, 503);
 });
+
+test("HTTP edge polish: HEAD publicDocs and Allow: GET on /health 405", async () => {
+  const headPrivacy = await worker.fetch(new Request("https://acquisition-gov.1102tools.com/privacy", {method: "HEAD"}), env());
+  assert.equal(headPrivacy.status, 200);
+  assert.equal(await headPrivacy.text(), "");
+
+  const postHealth = await worker.fetch(new Request("https://acquisition-gov.1102tools.com/health", {method: "POST"}), env());
+  assert.equal(postHealth.status, 405);
+  assert.equal(postHealth.headers.get("Allow"), "GET");
+});

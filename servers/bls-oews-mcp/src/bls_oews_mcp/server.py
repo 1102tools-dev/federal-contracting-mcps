@@ -1103,8 +1103,8 @@ async def igce_wage_benchmark(
     title_is_lookup_miss = occ_title_lookup is None
 
     response: dict[str, Any] = {
-        "occ_code": occ_code,
-        "occ_title": occ_title_lookup or occ_code,
+        "occ_code": normalized_soc,
+        "occ_title": occ_title_lookup or normalized_soc,
         "scope": scope,
         "area_code": area_code if scope != "national" else None,
         "area_name": wage_data.get("area_name"),

@@ -613,3 +613,20 @@ test("ECFR-3, ECFR-5, ECFR-8: writing- version skips edge cache, punctuation ter
     writingSqlite.close();
   }
 });
+
+test("HTTP edge polish: HEAD publicDocs, Allow: GET on /health 405, and case-insensitive Content-Type", async () => {
+  const {worker} = recordingWorker();
+  const headPrivacy = await worker.fetch(new Request("https://ecfr.1102tools.com/privacy", {method: "HEAD"}), env());
+  assert.equal(headPrivacy.status, 200);
+  assert.equal(await headPrivacy.text(), "");
+
+  const postHealth = await worker.fetch(new Request("https://ecfr.1102tools.com/health", {method: "POST"}), env());
+  assert.equal(postHealth.status, 405);
+  assert.equal(postHealth.headers.get("Allow"), "GET");
+
+  const mixedCt = await worker.fetch(
+    post({jsonrpc: "2.0", id: 1, method: "ping"}, {"Content-Type": "Application/JSON; charset=utf-8"}),
+    env(),
+  );
+  assert.equal(mixedCt.status, 200);
+});

@@ -63,8 +63,10 @@ function code(args: Args, key: string, length: number): string | undefined {
 
 function choice(args: Args, key: string, allowed: string[]): string | undefined {
   const value = text(args, key);
-  if (value && !allowed.includes(value)) throw new ToolError(`${key} must be one of: ${allowed.join(", ")}.`);
-  return value;
+  if (!value) return undefined;
+  const match = allowed.find(a => a.toLowerCase() === value.toLowerCase());
+  if (!match) throw new ToolError(`${key} must be one of: ${allowed.join(", ")}.`);
+  return match;
 }
 
 /** Both datasets are in the separate public extract database. */
@@ -114,9 +116,9 @@ function record(row: Row) {
 
 export async function searchExclusions(db: Database | undefined, args: Args, now = new Date(), nameIndexDb?: Database) {
   if (!db) throw new ToolError("SAM.gov public exclusions database is not configured; no exclusion determination can be made.");
-  for (const key of Object.keys(args)) {
-    if (!Object.hasOwn(EXCLUSION_TOOL.inputSchema.properties, key)) throw new ToolError(`Unknown argument: ${key}.`);
-  }
+  const allowed = Object.keys(EXCLUSION_TOOL.inputSchema.properties);
+  const extra = Object.keys(args).filter(k => !allowed.includes(k));
+  if (extra.length) throw new ToolError(`Unknown argument${extra.length > 1 ? "s" : ""}: ${extra.join(", ")}. Allowed: ${allowed.join(", ")}.`);
   const uei = code(args, "uei", 12);
   const cage = code(args, "cage_code", 5);
   const name = text(args, "entity_name");
