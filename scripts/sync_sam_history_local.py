@@ -69,8 +69,119 @@ ARCH_RID_FACETS_INDEX_SQL = (
     "ON archived_opportunities(rowid, is_latest, posted_date, posted_at, notice_id, notice_type, "
     "set_aside_code, naics_code, psc_code, office_state, pop_state, department, sub_tier, office, response_deadline)"
 )
+CHG_DETECTED_INDEX_NAME = "chg_detected"
+CHG_DETECTED_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS chg_detected "
+    "ON opportunity_changes(detected_date DESC, id DESC, naics_code, department, sub_tier, office)"
+)
+CHG_FTS_COVER_INDEX_NAME = "chg_fts_cover"
+CHG_FTS_COVER_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS chg_fts_cover "
+    "ON opportunity_changes(id, detected_date DESC, department, sub_tier, office, naics_code)"
+)
+CHANGES_FTS_SQL = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS opportunity_changes_fts USING fts5("
+    "notice_id, solicitation_number, department, sub_tier, office, naics_code, "
+    "changed_fields, old_values, new_values, description_diff, "
+    "content='opportunity_changes', content_rowid='id', tokenize='porter unicode61')"
+)
+CHANGES_TRIGGER_SQLS = (
+    "CREATE TRIGGER IF NOT EXISTS chg_fts_insert AFTER INSERT ON opportunity_changes BEGIN "
+    "INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, sub_tier, office, naics_code, "
+    "changed_fields, old_values, new_values, description_diff) "
+    "VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.sub_tier, new.office, new.naics_code, "
+    "new.changed_fields, new.old_values, new.new_values, new.description_diff); END;",
+    "CREATE TRIGGER IF NOT EXISTS chg_fts_delete AFTER DELETE ON opportunity_changes BEGIN "
+    "INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, "
+    "department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff) "
+    "VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.sub_tier, old.office, old.naics_code, "
+    "old.changed_fields, old.old_values, old.new_values, old.description_diff); END;",
+    "CREATE TRIGGER IF NOT EXISTS chg_fts_update AFTER UPDATE ON opportunity_changes BEGIN "
+    "INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, "
+    "department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff) "
+    "VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.sub_tier, old.office, old.naics_code, "
+    "old.changed_fields, old.old_values, old.new_values, old.description_diff); "
+    "INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, sub_tier, office, naics_code, "
+    "changed_fields, old_values, new_values, description_diff) "
+    "VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.sub_tier, new.office, new.naics_code, "
+    "new.changed_fields, new.old_values, new.new_values, new.description_diff); END;",
+)
 AGENCY_ROLLUP_LIMIT = 15
 AGENCY_ROLLUP_MAX_BYTES = 80_000
+
+
+def changes_schema_needs_upgrade(con: sqlite3.Connection) -> bool:
+    """True if opportunity_changes is missing sub_tier/office columns, updated FTS5, or covering indexes."""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(opportunity_changes)").fetchall()}
+    if "sub_tier" not in cols or "office" not in cols:
+        return True
+    fts_row = con.execute(
+        "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'opportunity_changes_fts'"
+    ).fetchone()
+    if not fts_row or "sub_tier" not in fts_row[0] or "office" not in fts_row[0]:
+        return True
+    idx_rows = dict(
+        con.execute(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)",
+            (CHG_DETECTED_INDEX_NAME, CHG_FTS_COVER_INDEX_NAME),
+        ).fetchall()
+    )
+    if "sub_tier" not in idx_rows.get(CHG_DETECTED_INDEX_NAME, "") or "office" not in idx_rows.get(CHG_DETECTED_INDEX_NAME, ""):
+        return True
+    if "sub_tier" not in idx_rows.get(CHG_FTS_COVER_INDEX_NAME, "") or "office" not in idx_rows.get(CHG_FTS_COVER_INDEX_NAME, ""):
+        return True
+    return False
+
+
+def ensure_changes_schema(con: sqlite3.Connection, *, rebuild_fts: bool = True) -> bool:
+    """Idempotently migrate opportunity_changes columns, FTS5 table/triggers, and covering indexes."""
+    if not changes_schema_needs_upgrade(con):
+        return False
+    started_tx = False
+    if not con.in_transaction:
+        con.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(opportunity_changes)").fetchall()}
+        if "sub_tier" not in cols:
+            con.execute("ALTER TABLE opportunity_changes ADD COLUMN sub_tier TEXT")
+        if "office" not in cols:
+            con.execute("ALTER TABLE opportunity_changes ADD COLUMN office TEXT")
+
+        fts_row = con.execute(
+            "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'opportunity_changes_fts'"
+        ).fetchone()
+        if not fts_row or "sub_tier" not in fts_row[0] or "office" not in fts_row[0]:
+            con.execute("DROP TRIGGER IF EXISTS chg_fts_insert")
+            con.execute("DROP TRIGGER IF EXISTS chg_fts_delete")
+            con.execute("DROP TRIGGER IF EXISTS chg_fts_update")
+            con.execute("DROP TABLE IF EXISTS opportunity_changes_fts")
+            con.execute(CHANGES_FTS_SQL)
+            for trig_sql in CHANGES_TRIGGER_SQLS:
+                con.execute(trig_sql)
+            if rebuild_fts:
+                con.execute("INSERT INTO opportunity_changes_fts(opportunity_changes_fts) VALUES('rebuild')")
+
+        idx_rows = dict(
+            con.execute(
+                "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)",
+                (CHG_DETECTED_INDEX_NAME, CHG_FTS_COVER_INDEX_NAME),
+            ).fetchall()
+        )
+        if "sub_tier" not in idx_rows.get(CHG_DETECTED_INDEX_NAME, "") or "office" not in idx_rows.get(CHG_DETECTED_INDEX_NAME, ""):
+            con.execute(f"DROP INDEX IF EXISTS {CHG_DETECTED_INDEX_NAME}")
+            con.execute(CHG_DETECTED_INDEX_SQL)
+        if "sub_tier" not in idx_rows.get(CHG_FTS_COVER_INDEX_NAME, "") or "office" not in idx_rows.get(CHG_FTS_COVER_INDEX_NAME, ""):
+            con.execute(f"DROP INDEX IF EXISTS {CHG_FTS_COVER_INDEX_NAME}")
+            con.execute(CHG_FTS_COVER_INDEX_SQL)
+
+        if started_tx:
+            con.execute("COMMIT")
+    except Exception:
+        if started_tx:
+            con.execute("ROLLBACK")
+        raise
+    return True
 
 
 def archive_indexes_need_upgrade(con: sqlite3.Connection) -> list[tuple[str, str]]:
@@ -390,19 +501,26 @@ def read_snapshot_hashes(snap_path: Path) -> dict[str, str]:
         con.close()
 
 
-def read_snapshot_latest_sol_ids(snap_path: Path) -> dict[str, str]:
-    """Map UPPER(TRIM(solicitation_number)) -> notice_id for yesterday's is_latest=1 active notices."""
+def read_snapshot_latest_by_group(snap_path: Path) -> dict[tuple[Any, ...], str]:
+    """Map change_group_key(row) -> newest notice_id for yesterday's is_latest=1 active notices."""
     if not snap_path.exists():
         return {}
     con = sqlite3.connect(snap_path)
     try:
-        out: dict[str, str] = {}
-        for nid, sol in con.execute(
-            "SELECT notice_id, solicitation_number FROM active_snapshot "
+        cols = ("notice_id", "solicitation_number", "department", "sub_tier", "notice_type", "award_number", "awardee", "posted_at")
+        best: dict[tuple[Any, ...], tuple[tuple[str, str], str]] = {}
+        for raw in con.execute(
+            f"SELECT {', '.join(cols)} FROM active_snapshot "
             "WHERE is_latest = 1 AND solicitation_number IS NOT NULL AND TRIM(solicitation_number) != ''"
         ):
-            out[sol.strip().upper()] = nid
-        return out
+            d = dict(zip(cols, raw))
+            gkey = L.change_group_key(d)
+            if gkey is None:
+                continue
+            rank = (d.get("posted_at") or "", d["notice_id"])
+            if gkey not in best or rank > best[gkey][0]:
+                best[gkey] = (rank, d["notice_id"])
+        return {k: v[1] for k, v in best.items()}
     finally:
         con.close()
 
@@ -800,14 +918,14 @@ def bootstrap(
         con.execute("BEGIN")
         con.executemany(
             "INSERT OR IGNORE INTO opportunity_changes "
-            "(notice_id, solicitation_number, detected_date, detected_at, department, naics_code, "
+            "(notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office, naics_code, "
             "changed_fields, old_values, new_values, description_diff) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
-                    r["notice_id"], r.get("solicitation_number"), r["detected_date"], r["detected_at"],
-                    r.get("department"), r.get("naics_code"), r["changed_fields"], r["old_values"],
-                    r["new_values"], r.get("description_diff"),
+                    r["notice_id"], r.get("solicitation_number"), r["detected_date"], L.to_iso_utc(r.get("detected_at")),
+                    r.get("department"), r.get("sub_tier"), r.get("office"), r.get("naics_code"),
+                    r["changed_fields"], r["old_values"], r["new_values"], r.get("description_diff"),
                 )
                 for r in changes_rows
             ],
@@ -910,7 +1028,16 @@ def bootstrap(
 
 
 def head_last_modified(url: str = L.SOURCE_URL) -> str | None:
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "1102tools-sam-loader"})
+    """Fetch Last-Modified without downloading the ~330 MB CSV.
+
+    SAM.gov 302-redirects to an S3 presigned URL signed for GET (HEAD returns 403),
+    so request a 1-byte Range GET instead.
+    """
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "1102tools-sam-loader", "Range": "bytes=0-0"},
+    )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.headers.get("Last-Modified")
@@ -970,14 +1097,18 @@ def sync_once(
                 for k, v in ro_con.execute("SELECT key, value FROM history_status").fetchall()
             }
             needs_idx_upgrade = bool(archive_indexes_need_upgrade(ro_con))
+            needs_chg_upgrade = changes_schema_needs_upgrade(ro_con)
         finally:
             ro_con.close()
 
-        if needs_idx_upgrade:
+        if needs_idx_upgrade or needs_chg_upgrade:
             idx_con = sqlite3.connect(db_path, isolation_level=None, timeout=60.0)
             try:
                 idx_con.execute("PRAGMA busy_timeout = 30000;")
-                ensure_archive_indexes(idx_con)
+                if needs_idx_upgrade:
+                    ensure_archive_indexes(idx_con)
+                if needs_chg_upgrade:
+                    ensure_changes_schema(idx_con, rebuild_fts=True)
             finally:
                 idx_con.close()
             ensure_db_permissions(db_path)
@@ -1062,20 +1193,25 @@ def sync_once(
         removed_ids = sorted(set(existing_active) - set(active_rows))
 
         # SAM.gov mints a new NoticeId on every amendment/edit rather than mutating in place.
-        # Match newly added is_latest=1 notices against yesterday's is_latest=1 notice for the same solicitation.
-        prev_latest_by_sol = read_snapshot_latest_sol_ids(snapshot_path) if added_ids else {}
-        version_pairs: list[tuple[str, str]] = []
-        seen_version_sols: set[str] = set()
+        # Match newly added is_latest=1 notices against yesterday's is_latest=1 notice in the same change_group_key
+        # (agency-scoped solicitation, with Award Notices separated by award_number/awardee).
+        prev_latest_by_group = read_snapshot_latest_by_group(snapshot_path) if added_ids else {}
+        new_best_by_group: dict[tuple[Any, ...], tuple[tuple[str, str], str]] = {}
         for nid in added_ids:
             new_row = active_rows[nid]
             if not new_row.get("is_latest"):
                 continue
-            sol = (new_row.get("solicitation_number") or "").strip().upper()
-            if not sol or sol in seen_version_sols:
+            gkey = L.change_group_key(new_row)
+            if gkey is None:
                 continue
-            old_nid = prev_latest_by_sol.get(sol)
+            rank = (new_row.get("posted_at") or "", nid)
+            if gkey not in new_best_by_group or rank > new_best_by_group[gkey][0]:
+                new_best_by_group[gkey] = (rank, nid)
+
+        version_pairs: list[tuple[str, str]] = []
+        for gkey, (_, nid) in new_best_by_group.items():
+            old_nid = prev_latest_by_group.get(gkey)
             if old_nid and old_nid != nid:
-                seen_version_sols.add(sol)
                 version_pairs.append((old_nid, nid))
 
         fetch_ids = sorted(set(changed_ids) | set(removed_ids) | {old_nid for old_nid, _ in version_pairs})
@@ -1083,20 +1219,22 @@ def sync_once(
 
         now_iso = L.utc_now()
         change_stmts: list[str] = []
-        # 1a. In-place edits on the same notice_id
+        # 1a. In-place edits on the same notice_id (detected_date = file_date, detected_at = now UTC)
         for nid in changed_ids:
             old_row = old_active.get(nid)
             if old_row:
                 stmt = L.build_change_statement(old_row, active_rows[nid], file_date, now_iso)
                 if stmt:
                     change_stmts.append(stmt)
-        # 1b. New-version edits (new notice_id superseding yesterday's latest for the same solicitation)
+        # 1b. New-version edits (standardized detected_date = posted_date or file_date, detected_at = ISO UTC posted_at)
         for old_nid, new_nid in version_pairs:
             old_row = old_active.get(old_nid)
             new_row = active_rows[new_nid]
             if old_row and not L.is_award_transition(old_row, new_row):
+                det_date = new_row.get("posted_date") or (new_row.get("posted_at") or "")[:10] or file_date
+                det_at = L.to_iso_utc(new_row.get("posted_at"), now_iso)
                 stmt = L.build_change_statement(
-                    old_row, new_row, file_date, now_iso, exclude_fields=L.VERSION_META_FIELDS
+                    old_row, new_row, det_date, det_at, exclude_fields=L.VERSION_META_FIELDS
                 )
                 if stmt:
                     change_stmts.append(stmt)
@@ -1164,11 +1302,14 @@ def sync_once(
 
             # Phase A: Short atomic write transaction (~0.5s) for daily row mutations.
             # Keeps exclusive lock tiny so :ro readers (5s busy_timeout) never fail.
+            changes_inserted = 0
             con.execute("BEGIN IMMEDIATE")
             try:
-                # 1. Insert Silent Edits
+                # 1. Insert Silent Edits (count actual inserted rows, not ignored dupes)
                 for stmt in change_stmts:
-                    con.execute(stmt)
+                    cur = con.execute(stmt)
+                    if cur.rowcount and cur.rowcount > 0:
+                        changes_inserted += cur.rowcount
 
                 # 2. Enforce strict active/archive disjointness across ALL active_rows
                 con.execute("CREATE TEMP TABLE IF NOT EXISTS _active_ids (notice_id TEXT PRIMARY KEY)")
@@ -1247,7 +1388,12 @@ def sync_once(
                 raise
 
             # Phase B: Compute Explorer rollups outside any write lock (zero reader contention).
-            tracked_since = hist_status.get("changes_tracked_since") or file_date
+            min_det_row = con.execute("SELECT MIN(detected_date) FROM opportunity_changes").fetchone()
+            tracked_since = (
+                (min_det_row[0] if min_det_row and min_det_row[0] else None)
+                or hist_status.get("changes_tracked_since")
+                or file_date
+            )
             new_hist_status, top50 = compute_status_payload(
                 con,
                 file_date=file_date,
@@ -1256,7 +1402,7 @@ def sync_once(
                 changes_tracked_since=tracked_since,
                 last_load={
                     "archived_upserted": len(candidates),
-                    "changes_logged": len(change_stmts),
+                    "changes_logged": changes_inserted,
                     "disjoint_deleted": disjoint_del,
                     "pruned_6yr": pruned_arch,
                     "is_latest_flips": flips,
@@ -1296,7 +1442,7 @@ def sync_once(
             "archived_notices": new_hist_status["archived_notices"],
             "latest_versions": new_hist_status["latest_versions"],
             "archived_upserted": len(candidates),
-            "changes_logged": len(change_stmts),
+            "changes_logged": changes_inserted,
             "disjoint_deleted": disjoint_del,
             "pruned_6yr": pruned_arch,
             "is_latest_flips": flips,
@@ -1332,8 +1478,8 @@ def backfill_changes(
         print(f"[backfill-changes] Staging copy of {db_path.name}...", flush=True)
         shutil.copy2(db_path, staged_path)
 
-        # Load active rows from snapshot (if present) keyed by normalized solicitation_number
-        active_by_sol: dict[str, list[dict[str, Any]]] = {}
+        # Load active rows from snapshot (if present) keyed by change_group_key
+        active_by_group: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         active_ids_set: set[str] = set()
         if snapshot_path.exists():
             con_snap = sqlite3.connect(f"file:{snapshot_path}?mode=ro", uri=True)
@@ -1342,9 +1488,9 @@ def backfill_changes(
                 for row in con_snap.execute(f"SELECT {cols_sql} FROM active_snapshot"):
                     d = dict(zip(ACTIVE_COLUMNS, row))
                     active_ids_set.add(d["notice_id"])
-                    sol = (d.get("solicitation_number") or "").strip().upper()
-                    if sol:
-                        active_by_sol.setdefault(sol, []).append(d)
+                    gkey = L.change_group_key(d)
+                    if gkey is not None:
+                        active_by_group.setdefault(gkey, []).append(d)
             finally:
                 con_snap.close()
 
@@ -1355,32 +1501,36 @@ def backfill_changes(
             con.execute("PRAGMA temp_store = MEMORY;")
             con.execute("PRAGMA cache_size = -262144;")
 
+            ensure_changes_schema(con, rebuild_fts=False)
+
             hist_status = {k: json.loads(v) for k, v in con.execute("SELECT key, value FROM history_status").fetchall()}
             file_date = str(hist_status.get("file_date") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"))
             cutoff_chg = L.years_ago(file_date, CHANGES_RETENTION_YEARS)
 
-            # Scan archived (notice_id, sol) to find every solicitation with >=2 versions across archived + active
-            print("[backfill-changes] Scanning multi-version solicitations...", flush=True)
-            arch_ids_by_sol: dict[str, list[str]] = {}
-            for nid, sol in con.execute(
-                "SELECT notice_id, solicitation_number FROM archived_opportunities "
+            # Scan archived rows to find every change_group_key with >=2 versions across archived + active
+            print("[backfill-changes] Scanning multi-version change groups...", flush=True)
+            arch_ids_by_group: dict[tuple[Any, ...], list[str]] = {}
+            scan_cols = ("notice_id", "solicitation_number", "department", "sub_tier", "notice_type", "award_number", "awardee")
+            for raw in con.execute(
+                f"SELECT {', '.join(scan_cols)} FROM archived_opportunities "
                 "WHERE solicitation_number IS NOT NULL AND TRIM(solicitation_number) != ''"
             ):
-                s = sol.strip().upper()
-                if s:
-                    arch_ids_by_sol.setdefault(s, []).append(nid)
+                d = dict(zip(scan_cols, raw))
+                gkey = L.change_group_key(d)
+                if gkey is not None:
+                    arch_ids_by_group.setdefault(gkey, []).append(d["notice_id"])
 
-            all_sols = set(arch_ids_by_sol.keys()) | set(active_by_sol.keys())
-            multi_sols = sorted(
-                s for s in all_sols
-                if len(arch_ids_by_sol.get(s, ())) + len(active_by_sol.get(s, ())) >= 2
+            all_groups = set(arch_ids_by_group.keys()) | set(active_by_group.keys())
+            multi_groups = sorted(
+                g for g in all_groups
+                if len(arch_ids_by_group.get(g, ())) + len(active_by_group.get(g, ())) >= 2
             )
             print(
-                f"[backfill-changes] Found {len(multi_sols):,} multi-version solicitations (cutoff={cutoff_chg})",
+                f"[backfill-changes] Found {len(multi_groups):,} multi-version groups (cutoff={cutoff_chg})",
                 flush=True,
             )
 
-            # Drop FTS5 triggers for fast bulk insert; rebuild FTS5 cleanly at the end
+            # Drop FTS5 triggers for fast clean rebuild; recreate and rebuild FTS5 at the end
             con.execute("DROP TRIGGER IF EXISTS chg_fts_insert;")
             con.execute("DROP TRIGGER IF EXISTS chg_fts_delete;")
             con.execute("DROP TRIGGER IF EXISTS chg_fts_update;")
@@ -1395,17 +1545,20 @@ def backfill_changes(
 
             inserted_total = 0
             pairs_checked = 0
-            sol_batch_size = 2500
+            group_batch_size = 2500
 
             con.execute("BEGIN IMMEDIATE")
             try:
-                for b_start in range(0, len(multi_sols), sol_batch_size):
-                    sol_batch = multi_sols[b_start:b_start + sol_batch_size]
-                    arch_nids: list[str] = []
-                    for s in sol_batch:
-                        arch_nids.extend(arch_ids_by_sol.get(s, ()))
+                # Rebuild opportunity_changes cleanly from scratch (removes any stale/duplicate rows)
+                con.execute("DELETE FROM opportunity_changes;")
 
-                    arch_rows_by_sol: dict[str, list[dict[str, Any]]] = {}
+                for b_start in range(0, len(multi_groups), group_batch_size):
+                    group_batch = multi_groups[b_start:b_start + group_batch_size]
+                    arch_nids: list[str] = []
+                    for g in group_batch:
+                        arch_nids.extend(arch_ids_by_group.get(g, ()))
+
+                    arch_rows_by_group: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
                     for i in range(0, len(arch_nids), 500):
                         sub = arch_nids[i:i + 500]
                         ph = ", ".join("?" for _ in sub)
@@ -1416,12 +1569,13 @@ def backfill_changes(
                             d = dict(zip(diff_cols, raw))
                             if d["notice_id"] in active_ids_set:
                                 continue
-                            s = (d.get("solicitation_number") or "").strip().upper()
-                            arch_rows_by_sol.setdefault(s, []).append(d)
+                            gkey = L.change_group_key(d)
+                            if gkey is not None:
+                                arch_rows_by_group.setdefault(gkey, []).append(d)
 
                     tuples_batch: list[tuple[Any, ...]] = []
-                    for s in sol_batch:
-                        versions = [*arch_rows_by_sol.get(s, ()), *active_by_sol.get(s, ())]
+                    for g in group_batch:
+                        versions = [*arch_rows_by_group.get(g, ()), *active_by_group.get(g, ())]
                         if len(versions) < 2:
                             continue
                         versions.sort(key=lambda r: (r.get("posted_at") or r.get("posted_date") or "", r["notice_id"]))
@@ -1436,7 +1590,7 @@ def backfill_changes(
                             det_date = curr_r.get("posted_date") or (curr_r.get("posted_at") or "")[:10] or file_date
                             if det_date < cutoff_chg:
                                 continue
-                            det_at = curr_r.get("posted_at") or now_iso
+                            det_at = L.to_iso_utc(curr_r.get("posted_at"), now_iso)
                             tup = L.build_change_tuple(
                                 prev_r, curr_r, det_date, det_at, exclude_fields=L.VERSION_META_FIELDS
                             )
@@ -1447,10 +1601,10 @@ def backfill_changes(
                         con.executemany(insert_sql, tuples_batch)
                         inserted_total += len(tuples_batch)
 
-                    if (b_start // sol_batch_size) % 20 == 0 or b_start + sol_batch_size >= len(multi_sols):
-                        done = min(b_start + sol_batch_size, len(multi_sols))
+                    if (b_start // group_batch_size) % 20 == 0 or b_start + group_batch_size >= len(multi_groups):
+                        done = min(b_start + group_batch_size, len(multi_groups))
                         print(
-                            f"[backfill-changes] {done:,}/{len(multi_sols):,} sols processed; "
+                            f"[backfill-changes] {done:,}/{len(multi_groups):,} groups processed; "
                             f"pairs={pairs_checked:,}, diffs={inserted_total:,}",
                             flush=True,
                         )
@@ -1461,34 +1615,11 @@ def backfill_changes(
                 con.execute("ROLLBACK")
                 raise
 
-            print("[backfill-changes] Rebuilding opportunity_changes_fts & triggers...", flush=True)
+            print("[backfill-changes] Rebuilding opportunity_changes_fts, triggers & covering indexes...", flush=True)
             con.execute("BEGIN IMMEDIATE")
             try:
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS chg_fts_insert AFTER INSERT ON opportunity_changes BEGIN "
-                    "INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, naics_code, "
-                    "changed_fields, old_values, new_values, description_diff) "
-                    "VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.naics_code, "
-                    "new.changed_fields, new.old_values, new.new_values, new.description_diff); END;"
-                )
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS chg_fts_delete AFTER DELETE ON opportunity_changes BEGIN "
-                    "INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, "
-                    "department, naics_code, changed_fields, old_values, new_values, description_diff) "
-                    "VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.naics_code, "
-                    "old.changed_fields, old.old_values, old.new_values, old.description_diff); END;"
-                )
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS chg_fts_update AFTER UPDATE ON opportunity_changes BEGIN "
-                    "INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, "
-                    "department, naics_code, changed_fields, old_values, new_values, description_diff) "
-                    "VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.naics_code, "
-                    "old.changed_fields, old.old_values, old.new_values, old.description_diff); "
-                    "INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, naics_code, "
-                    "changed_fields, old_values, new_values, description_diff) "
-                    "VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.naics_code, "
-                    "new.changed_fields, new.old_values, new.new_values, new.description_diff); END;"
-                )
+                for trig_sql in CHANGES_TRIGGER_SQLS:
+                    con.execute(trig_sql)
                 con.execute("INSERT INTO opportunity_changes_fts(opportunity_changes_fts) VALUES('rebuild');")
                 con.execute("ANALYZE opportunity_changes;")
                 con.execute("COMMIT")
@@ -1534,7 +1665,7 @@ def backfill_changes(
         summary = {
             "file_date": file_date,
             "cutoff_6yr": cutoff_chg,
-            "multi_version_solicitations": len(multi_sols),
+            "multi_version_solicitations": len(multi_groups),
             "pairs_checked": pairs_checked,
             "logged_changes_count": int(total_chg),
             "changes_tracked_since": tracked_since,

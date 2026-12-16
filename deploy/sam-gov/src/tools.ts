@@ -1030,13 +1030,32 @@ function formatRelatedItem(raw: Row, isArchived: boolean) {
   };
 }
 
+const PLACEHOLDER_SOLS = new Set([
+  "NONE", "N/A", "NA", "TBD", "TBA", "VARIOUS", "UNKNOWN", "BLANK",
+  "(BLANK)", "(NONE)", "(N/A)", "(1)", "0", "0000", "8675309",
+]);
+
+function isRealSolicitationNumber(sol: unknown): sol is string {
+  if (typeof sol !== "string") return false;
+  const trimmed = sol.trim();
+  if (!trimmed) return false;
+  if (PLACEHOLDER_SOLS.has(trimmed.toUpperCase())) return false;
+  return trimmed.replace(/[^A-Za-z0-9]/g, "").length >= 3;
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string") return fallback;
+  try { return JSON.parse(raw) as T; } catch { return fallback; }
+}
+
 function formatChangeRow(c: Row) {
   return {
+    ...(c.notice_id ? {notice_id: c.notice_id} : {}),
     detected_date: c.detected_date,
     detected_at: c.detected_at,
-    changed_fields: JSON.parse(c.changed_fields),
-    old_values: JSON.parse(c.old_values),
-    new_values: JSON.parse(c.new_values),
+    changed_fields: safeJsonParse<string[]>(c.changed_fields, []),
+    old_values: safeJsonParse<Record<string, unknown>>(c.old_values, {}),
+    new_values: safeJsonParse<Record<string, unknown>>(c.new_values, {}),
     ...(c.description_diff ? {description_diff: c.description_diff} : {}),
   };
 }
@@ -1374,6 +1393,11 @@ export async function getOpportunity(
   const bundlePromise = earlyBundlePromise
     ?? (attachmentsR2 ? fetchAttachmentBundle(attachmentsR2, row.notice_id, {throwOnError: true}) : Promise.resolve(null));
 
+  const canScopeBySol = isRealSolicitationNumber(row.solicitation_number) && row.notice_type !== "Award Notice";
+  const scopeAgency = (typeof row.sub_tier === "string" && row.sub_tier.trim())
+    ? row.sub_tier
+    : (typeof row.department === "string" ? row.department : "");
+
   const [activeExtraRes, histSibRes, olderSibRes, solChangeRes, bundleSettled] = await Promise.allSettled([
     (id !== undefined && row.solicitation_number && isArchived && !actRow?.notice_id)
       ? db.prepare(
@@ -1385,8 +1409,21 @@ export async function getOpportunity(
       : Promise.resolve(null),
     histSettled.status === "fulfilled" ? collectArchShard(historyDb, histRow) : Promise.resolve({rows: [] as Row[], total: 0}),
     olderSettled.status === "fulfilled" ? collectArchShard(historyDbOlder, olderRow) : Promise.resolve({rows: [] as Row[], total: 0}),
-    (sol !== undefined && histSettled.status === "fulfilled")
-      ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(row.notice_id).all<Row>()
+    histSettled.status === "fulfilled"
+      ? (canScopeBySol
+          ? historyDb.prepare(
+              `SELECT * FROM (
+                 SELECT * FROM opportunity_changes WHERE notice_id = ?
+                 UNION
+                 SELECT * FROM opportunity_changes
+                 WHERE solicitation_number = ? COLLATE NOCASE
+                   AND COALESCE(NULLIF(sub_tier, ''), department, '') = ?
+               )
+               ORDER BY detected_date DESC, id DESC LIMIT 50`
+            ).bind(row.notice_id, row.solicitation_number, scopeAgency).all<Row>()
+          : (sol !== undefined
+              ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(row.notice_id).all<Row>()
+              : Promise.resolve(null)))
       : Promise.resolve(null),
     bundlePromise,
   ]);
@@ -1397,7 +1434,23 @@ export async function getOpportunity(
     degradedShards += 1;
   }
   if (solChangeRes.status === "fulfilled" && solChangeRes.value) {
-    changeRows = solChangeRes.value.results;
+    if (changeRows.length === 0) {
+      changeRows = solChangeRes.value.results;
+    } else {
+      const seenChangeIds = new Set<number>();
+      const mergedChanges: Row[] = [];
+      for (const c of [...solChangeRes.value.results, ...changeRows]) {
+        const cid = Number(c.id);
+        if (Number.isFinite(cid) && seenChangeIds.has(cid)) continue;
+        if (Number.isFinite(cid)) seenChangeIds.add(cid);
+        mergedChanges.push(c);
+      }
+      mergedChanges.sort((a, b) =>
+        String(b.detected_date ?? "").localeCompare(String(a.detected_date ?? "")) ||
+        (Number(b.id ?? 0) - Number(a.id ?? 0))
+      );
+      changeRows = mergedChanges.slice(0, 50);
+    }
   }
   const bundleError = bundleSettled.status === "rejected";
   const bundle = bundleSettled.status === "fulfilled" ? bundleSettled.value : null;

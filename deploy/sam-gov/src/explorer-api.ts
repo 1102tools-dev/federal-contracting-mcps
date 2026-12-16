@@ -1399,15 +1399,27 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   const department = (sp.get("agency") ?? "").trim().slice(0, 200);
   const naicsList = parseList(sp.get("naics_codes"), "naics_codes", undefined, /^\d{2,6}$/, "a 2- to 6-digit NAICS code");
   const keywords = (sp.get("keywords") ?? "").trim().slice(0, 200);
-  if (!historyDb) return {total: 0, returned: 0, changes: []};
+  const dateFrom = parseDateParam(sp.get("date_from"), "date_from");
+  const dateTo = parseDateParam(sp.get("date_to"), "date_to");
+  if (dateFrom && dateTo && dateFrom > dateTo) {
+    throw new ToolError("date_from must be on or before date_to.");
+  }
+  if (!historyDb) {
+    return {total: 0, returned: 0, offset, max_window: MAX_SEARCH_WINDOW, has_more: false, changes: []};
+  }
 
-  let fromSql = "opportunity_changes c";
+  let useFts = false;
+  let emptyMatch = false;
+  let hasNonFtsFilters = false;
+  let ftsMatch: string | undefined;
   const where: string[] = [];
   const params: unknown[] = [];
+
   if (department) {
-    const ap = agencyPredicate(department, ["c.department"]);
+    const ap = agencyPredicate(department, ["c.department", "c.sub_tier", "c.office"]);
     where.push(ap.sql);
     params.push(...ap.params);
+    hasNonFtsFilters = true;
   }
   if (naicsList.length) {
     const clauses: string[] = [];
@@ -1422,38 +1434,91 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
       }
     }
     where.push(`(${clauses.join(" OR ")})`);
+    hasNonFtsFilters = true;
   }
+  if (dateFrom) {
+    where.push("c.detected_date >= ?");
+    params.push(dateFrom);
+    hasNonFtsFilters = true;
+  }
+  if (dateTo) {
+    where.push("c.detected_date <= ?");
+    params.push(dateTo);
+    hasNonFtsFilters = true;
+  }
+  const isNoticeIdKw = Boolean(keywords) && NOTICE_ID_RE.test(keywords);
   if (keywords) {
-    if (NOTICE_ID_RE.test(keywords)) {
+    if (isNoticeIdKw) {
       where.push("c.notice_id = ?");
       params.push(keywords.toLowerCase());
+      hasNonFtsFilters = true;
     } else {
-      const match = ftsQuery(keywords, EXPLORER_FTS);
-      if (match) {
-        fromSql = "opportunity_changes_fts JOIN opportunity_changes c ON c.id = opportunity_changes_fts.rowid";
+      ftsMatch = ftsQuery(keywords, EXPLORER_FTS);
+      if (ftsMatch) {
         where.push("opportunity_changes_fts MATCH ?");
-        params.push(match);
+        params.push(ftsMatch);
+        useFts = true;
       } else {
-        where.push("1 = 0");
+        emptyMatch = true;
       }
     }
   }
-  const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+  if (emptyMatch) {
+    return {total: 0, returned: 0, offset, max_window: MAX_SEARCH_WINDOW, has_more: false, changes: []};
+  }
 
-  const [countRes, rowsRes] = await runBatch(historyDb, [
-    historyDb.prepare(`SELECT COUNT(*) AS n FROM ${fromSql}${whereSql}`).bind(...params),
-    historyDb.prepare(
-      `SELECT c.id, c.notice_id, c.solicitation_number, c.detected_date, c.detected_at, c.department, c.naics_code,
-              c.changed_fields, c.old_values, c.new_values, c.description_diff
-       FROM ${fromSql}${whereSql}
-       ORDER BY c.detected_date DESC, c.id DESC
-       LIMIT ? OFFSET ?`
-    ).bind(...params, limit, offset),
-  ]);
+  const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+  const selectCols = `c.id, c.notice_id, c.solicitation_number, c.detected_date, c.detected_at,
+                      c.department, c.sub_tier, c.office, c.naics_code,
+                      c.changed_fields, c.old_values, c.new_values, c.description_diff`;
+
+  // Deferred-rowid join: evaluate WHERE + ORDER BY strictly inside covering B-tree indexes
+  // (chg_fts_cover for FTS, chg_detected for non-FTS scans) so SQLite never touches 16 KB
+  // description_diff main-table pages for non-top-N rows.
+  let countStmt: Statement;
+  let rowsStmt: Statement;
+  if (useFts) {
+    const ftsCoverFrom = "opportunity_changes_fts JOIN opportunity_changes c INDEXED BY chg_fts_cover ON c.id = opportunity_changes_fts.rowid";
+    countStmt = hasNonFtsFilters
+      ? historyDb.prepare(`SELECT COUNT(*) AS n FROM ${ftsCoverFrom}${whereSql}`).bind(...params)
+      : historyDb.prepare("SELECT COUNT(*) AS n FROM opportunity_changes_fts WHERE opportunity_changes_fts MATCH ?").bind(ftsMatch!);
+    rowsStmt = historyDb.prepare(
+      `SELECT ${selectCols}
+       FROM (
+         SELECT c.id AS _id, c.detected_date AS _dd
+         FROM ${ftsCoverFrom}${whereSql}
+         ORDER BY c.detected_date DESC, c.id DESC
+         LIMIT ? OFFSET ?
+       ) top
+       JOIN opportunity_changes c ON c.id = top._id
+       ORDER BY top._dd DESC, top._id DESC`
+    ).bind(...params, limit, offset);
+  } else {
+    const nonFtsFrom = isNoticeIdKw
+      ? "opportunity_changes c"
+      : "opportunity_changes c INDEXED BY chg_detected";
+    countStmt = historyDb.prepare(`SELECT COUNT(*) AS n FROM ${nonFtsFrom}${whereSql}`).bind(...params);
+    rowsStmt = historyDb.prepare(
+      `SELECT ${selectCols}
+       FROM (
+         SELECT c.id AS _id, c.detected_date AS _dd
+         FROM ${nonFtsFrom}${whereSql}
+         ORDER BY c.detected_date DESC, c.id DESC
+         LIMIT ? OFFSET ?
+       ) top
+       JOIN opportunity_changes c ON c.id = top._id
+       ORDER BY top._dd DESC, top._id DESC`
+    ).bind(...params, limit, offset);
+  }
+
+  const [countRes, rowsRes] = await runBatch(historyDb, [countStmt, rowsStmt]);
 
   const total = Number((countRes.results?.[0] as Row | undefined)?.n ?? 0);
   const rows = (rowsRes.results ?? []) as Row[];
-  if (!rows.length) return {total, returned: 0, offset, changes: []};
+  const effectiveMax = Math.min(total, MAX_SEARCH_WINDOW);
+  if (!rows.length) {
+    return {total, returned: 0, offset, max_window: MAX_SEARCH_WINDOW, has_more: false, changes: []};
+  }
 
   // Enrich with title & active/archived status
   const ids = [...new Set(rows.map(r => r.notice_id))];
@@ -1478,6 +1543,8 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
     total,
     returned: rows.length,
     offset,
+    max_window: MAX_SEARCH_WINDOW,
+    has_more: offset + rows.length < effectiveMax,
     changes: rows.map(r => {
       const m = metaMap.get(r.notice_id);
       return {
@@ -1489,6 +1556,8 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
         archived: m?.archived ?? false,
         detected_date: r.detected_date,
         department: r.department,
+        sub_tier: r.sub_tier ?? null,
+        office: r.office ?? null,
         naics_code: r.naics_code,
         changed_fields: safeJson(r.changed_fields) ?? [],
         old_values: safeJson(r.old_values) ?? {},
@@ -1503,7 +1572,7 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
 const ALLOWED_FILTER_KEYS = new Set([
   "keywords", "notice_types", "naics_codes", "psc_codes", "set_aside_codes",
   "agency", "office_state", "place_of_performance_state", "posted_from", "posted_to",
-  "deadline_from", "deadline_to", "open_only", "closed_only", "sort", "offset",
+  "deadline_from", "deadline_to", "date_from", "date_to", "open_only", "closed_only", "sort", "offset",
 ]);
 const ALLOWED_PRESETS = new Set(["all", "open-rfps", "closed-rfi", "ja", "awards", "edits", "custom"]);
 
@@ -2036,6 +2105,9 @@ export async function handleExplorerApi(
       parseIntParam(url.searchParams.get("limit"), "limit", 25, 1, 50);
       parseIntParam(url.searchParams.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
       parseList(url.searchParams.get("naics_codes"), "naics_codes", undefined, /^\d{2,6}$/, "a 2- to 6-digit NAICS code");
+      const df = parseDateParam(url.searchParams.get("date_from"), "date_from");
+      const dt = parseDateParam(url.searchParams.get("date_to"), "date_to");
+      if (df && dt && df > dt) throw new ToolError("date_from must be on or before date_to.");
     } else if (endpoint === "notice") {
       const noticeId = url.searchParams.get("notice_id")?.trim();
       const sol = url.searchParams.get("solicitation_number")?.trim();

@@ -859,3 +859,188 @@ def test_backfill_changes_builds_6yr_history_and_rebuilds_fts(tmp_path: Path):
         con.close()
 
 
+def test_changes_schema_migration_covering_index_and_grouping_filters_noise(tmp_path: Path, monkeypatch):
+    """Verify sub_tier/office migration, chg_fts_cover index, agency-scoped/award-separated grouping,
+    placeholder filtering, sync-vs-backfill dedup, ISO UTC timestamps, and Range GET."""
+    import re
+
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+
+    # Day 1 active notices:
+    # - GSA MAS 47QSMD20R0001 award #1 (KORYENTE)
+    # - Valid solicitation SOL-SYNC-1 (Army)
+    # - Placeholder sol "(blank)" (DoD)
+    # - Shared sol "SOL-SHARED-99" (DoD/Army)
+    day1_rows = [
+        base_row(
+            "1" * 32, "MAS Award 1", "47QSMD20R0001", "2026-12-10",
+            **{"Department/Ind.Agency": "GENERAL SERVICES ADMINISTRATION", "Sub-Tier": "FEDERAL ACQUISITION SERVICE",
+               "Office": "GSA FAS", "Type": "Award Notice", "AwardNumber": "47QSHA22D000C", "Awardee": "KORYENTE LLC",
+               "Award$": "100000"},
+        ),
+        base_row(
+            "2" * 32, "Army Cloud RFP", "SOL-SYNC-1", "2026-12-10",
+            **{"Department/Ind.Agency": "DEPT OF DEFENSE", "Sub-Tier": "DEPT OF THE ARMY", "Office": "ACC-APG",
+               "ResponseDeadLine": "2027-01-10T17:00:00-05:00"},
+        ),
+        base_row(
+            "3" * 32, "DoD Blank Sol", "(blank)", "2026-12-10",
+            **{"Department/Ind.Agency": "DEPT OF DEFENSE", "Sub-Tier": "DEPT OF THE ARMY"},
+        ),
+        base_row(
+            "4" * 32, "Army Shared Sol", "SOL-SHARED-99", "2026-12-10",
+            **{"Department/Ind.Agency": "DEPT OF DEFENSE", "Sub-Tier": "DEPT OF THE ARMY"},
+        ),
+    ]
+    (csv_dir / "ContractOpportunitiesFullCSV.csv").write_bytes(make_csv(day1_rows))
+    write_empty_fy_files(csv_dir, {
+        "FY2025_archived_opportunities.csv": [
+            # Distinct MAS awards in archive -> must produce ZERO diffs
+            base_row(
+                "a" * 32, "MAS Archive Award A", "47QSMD20R0001", "2025-02-01",
+                **{"Department/Ind.Agency": "GENERAL SERVICES ADMINISTRATION", "Sub-Tier": "FEDERAL ACQUISITION SERVICE",
+                   "Type": "Award Notice", "AwardNumber": "47QTCA21D0036", "Awardee": "MYTHICS INC",
+                   "ArchiveDate": "2025-03-01", "Active": "No"},
+            ),
+            base_row(
+                "b" * 32, "MAS Archive Award B", "47QSMD20R0001", "2025-02-02",
+                **{"Department/Ind.Agency": "GENERAL SERVICES ADMINISTRATION", "Sub-Tier": "FEDERAL ACQUISITION SERVICE",
+                   "Type": "Award Notice", "AwardNumber": "47QTCA21D0037", "Awardee": "ALTAGROVE LLC",
+                   "ArchiveDate": "2025-03-02", "Active": "No"},
+            ),
+            # Placeholder sol "8675309" across two departments -> must produce ZERO diffs
+            base_row(
+                "c" * 32, "VA Notice", "8675309", "2025-04-01",
+                **{"Department/Ind.Agency": "VETERANS AFFAIRS, DEPARTMENT OF", "Sub-Tier": "VHA",
+                   "ArchiveDate": "2025-05-01", "Active": "No"},
+            ),
+            base_row(
+                "d" * 32, "DOJ Notice", "8675309", "2025-04-02",
+                **{"Department/Ind.Agency": "JUSTICE, DEPARTMENT OF", "Sub-Tier": "BOP",
+                   "ArchiveDate": "2025-05-02", "Active": "No"},
+            ),
+        ],
+    })
+    S.bootstrap(csv_dir, db_path, snap_path)
+
+    # Simulate legacy schema (drop sub_tier/office from opportunity_changes & chg_fts_cover) and verify auto-migration
+    con = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        con.execute("DROP TRIGGER IF EXISTS chg_fts_insert")
+        con.execute("DROP TRIGGER IF EXISTS chg_fts_delete")
+        con.execute("DROP TRIGGER IF EXISTS chg_fts_update")
+        con.execute("DROP TABLE IF EXISTS opportunity_changes_fts")
+        con.execute("DROP TABLE IF EXISTS opportunity_changes")
+        con.execute(
+            "CREATE TABLE opportunity_changes ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, notice_id TEXT NOT NULL, solicitation_number TEXT, "
+            "detected_date TEXT NOT NULL, detected_at TEXT NOT NULL, department TEXT, naics_code TEXT, "
+            "changed_fields TEXT NOT NULL, old_values TEXT NOT NULL, new_values TEXT NOT NULL, "
+            "description_diff TEXT, UNIQUE(notice_id, detected_date, changed_fields))"
+        )
+        con.execute(
+            "CREATE VIRTUAL TABLE opportunity_changes_fts USING fts5("
+            "notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff, "
+            "content='opportunity_changes', content_rowid='id', tokenize='porter unicode61')"
+        )
+        assert S.changes_schema_needs_upgrade(con) is True
+        assert S.ensure_changes_schema(con, rebuild_fts=True) is True
+        assert S.changes_schema_needs_upgrade(con) is False
+    finally:
+        con.close()
+
+    # Day 2 active CSV:
+    # - New MAS award #2 (INDIPRO TOOLS CORP, different award_number/awardee) -> MUST NOT diff against KORYENTE!
+    # - New version of SOL-SYNC-1 posted 2026-12-15 (deadline slip) -> MUST log with detected_date=2026-12-15 & sub_tier/office!
+    # - New notice with placeholder "(blank)" from NASA -> MUST NOT diff against DoD!
+    # - New notice with "SOL-SHARED-99" from State Dept -> MUST NOT diff against Army!
+    day2_csv = tmp_path / "day2.csv"
+    day2_rows = [
+        *day1_rows,
+        base_row(
+            "5" * 32, "MAS Award 2", "47QSMD20R0001", "2026-12-15",
+            **{"Department/Ind.Agency": "GENERAL SERVICES ADMINISTRATION", "Sub-Tier": "FEDERAL ACQUISITION SERVICE",
+               "Office": "GSA FAS", "Type": "Award Notice", "AwardNumber": "47QSMS27D0072", "Awardee": "INDIPRO TOOLS CORP.",
+               "Award$": "250000"},
+        ),
+        base_row(
+            "6" * 32, "Army Cloud RFP", "SOL-SYNC-1", "2026-12-15",
+            **{"Department/Ind.Agency": "DEPT OF DEFENSE", "Sub-Tier": "DEPT OF THE ARMY", "Office": "ACC-APG",
+               "ResponseDeadLine": "2027-01-25T17:00:00-05:00"},
+        ),
+        base_row(
+            "7" * 32, "NASA Blank Sol", "(blank)", "2026-12-15",
+            **{"Department/Ind.Agency": "NATIONAL AERONAUTICS AND SPACE ADMINISTRATION", "Sub-Tier": "NASA"},
+        ),
+        base_row(
+            "8" * 32, "State Shared Sol", "SOL-SHARED-99", "2026-12-15",
+            **{"Department/Ind.Agency": "STATE, DEPARTMENT OF", "Sub-Tier": "DEPT OF STATE"},
+        ),
+    ]
+    day2_csv.write_bytes(make_csv(day2_rows))
+
+    res_sync = S.sync_once(
+        db_path, snap_path, csv_path=day2_csv, file_date_override="2026-12-16", mirror_d1=False, allow_small=True
+    )
+    assert res_sync["changes_logged"] == 1
+
+    # Running backfill_changes after sync_once MUST produce the exact same single row (zero duplicates!)
+    res_bf = S.backfill_changes(db_path, snap_path, mirror_d1=False)
+    assert res_bf["logged_changes_count"] == 1
+
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute(
+            "SELECT notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office "
+            "FROM opportunity_changes"
+        ).fetchall()
+        assert len(rows) == 1
+        nid, sol, det_date, det_at, dept, sub_tier, office = rows[0]
+        assert nid == "6" * 32
+        assert sol == "SOL-SYNC-1"
+        assert det_date == "2026-12-15"  # posted_date, not file_date!
+        assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", det_at)
+        assert dept == "DEPT OF DEFENSE"
+        assert sub_tier == "DEPT OF THE ARMY"
+        assert office == "ACC-APG"
+
+        # Verify FTS5 indexes sub_tier/office and EXPLAIN QUERY PLAN uses COVERING INDEX chg_fts_cover
+        fts_army = con.execute(
+            "SELECT rowid FROM opportunity_changes_fts WHERE opportunity_changes_fts MATCH '\"DEPT OF THE ARMY\"'"
+        ).fetchall()
+        assert len(fts_army) == 1
+
+        plan = " ".join(
+            str(r[-1]) for r in con.execute(
+                "EXPLAIN QUERY PLAN SELECT c.id FROM opportunity_changes_fts "
+                "JOIN opportunity_changes c INDEXED BY chg_fts_cover ON c.id = opportunity_changes_fts.rowid "
+                "WHERE opportunity_changes_fts MATCH '\"ACC\"' AND c.detected_date >= '2026-01-01' "
+                "ORDER BY c.detected_date DESC, c.id DESC LIMIT 25"
+            ).fetchall()
+        )
+        assert "COVERING INDEX chg_fts_cover" in plan
+    finally:
+        con.close()
+
+    # Verify head_last_modified uses Range GET (not HEAD)
+    seen_req = {}
+
+    class FakeResp:
+        headers = {"Last-Modified": "Wed, 16 Dec 2026 04:30:22 GMT"}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=30):
+        seen_req["method"] = req.get_method()
+        seen_req["range"] = req.get_header("Range")
+        return FakeResp()
+
+    monkeypatch.setattr(S.urllib.request, "urlopen", fake_urlopen)
+    assert S.head_last_modified("https://example.test/sam.csv") == "Wed, 16 Dec 2026 04:30:22 GMT"
+    assert seen_req == {"method": "GET", "range": "bytes=0-0"}
+
+
+

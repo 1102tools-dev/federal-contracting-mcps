@@ -95,9 +95,11 @@ CREATE TABLE IF NOT EXISTS opportunity_changes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   notice_id TEXT NOT NULL,
   solicitation_number TEXT,
-  detected_date TEXT NOT NULL, -- 'YYYY-MM-DD' file_date where the edit appeared
+  detected_date TEXT NOT NULL, -- 'YYYY-MM-DD' file_date or posted_date where the edit appeared
   detected_at TEXT NOT NULL,   -- 'YYYY-MM-DDTHH:MM:SSZ'
   department TEXT,
+  sub_tier TEXT,
+  office TEXT,
   naics_code TEXT,
   changed_fields TEXT NOT NULL, -- JSON array of field names
   old_values TEXT NOT NULL,     -- JSON object of prior field values (non-description fields)
@@ -108,26 +110,27 @@ CREATE TABLE IF NOT EXISTS opportunity_changes (
 
 CREATE INDEX IF NOT EXISTS chg_notice ON opportunity_changes(notice_id, detected_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS chg_solicitation ON opportunity_changes(solicitation_number COLLATE NOCASE, detected_date DESC, id DESC);
-CREATE INDEX IF NOT EXISTS chg_detected ON opportunity_changes(detected_date DESC, naics_code, department);
+CREATE INDEX IF NOT EXISTS chg_detected ON opportunity_changes(detected_date DESC, id DESC, naics_code, department, sub_tier, office);
+CREATE INDEX IF NOT EXISTS chg_fts_cover ON opportunity_changes(id, detected_date DESC, department, sub_tier, office, naics_code);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS opportunity_changes_fts USING fts5(
-  notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff,
+  notice_id, solicitation_number, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff,
   content='opportunity_changes', content_rowid='id', tokenize='porter unicode61'
 );
 
 CREATE TRIGGER IF NOT EXISTS chg_fts_insert AFTER INSERT ON opportunity_changes BEGIN
-  INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff)
-  VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.naics_code, new.changed_fields, new.old_values, new.new_values, new.description_diff);
+  INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff)
+  VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.sub_tier, new.office, new.naics_code, new.changed_fields, new.old_values, new.new_values, new.description_diff);
 END;
 CREATE TRIGGER IF NOT EXISTS chg_fts_delete AFTER DELETE ON opportunity_changes BEGIN
-  INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff)
-  VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.naics_code, old.changed_fields, old.old_values, old.new_values, old.description_diff);
+  INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff)
+  VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.sub_tier, old.office, old.naics_code, old.changed_fields, old.old_values, old.new_values, old.description_diff);
 END;
 CREATE TRIGGER IF NOT EXISTS chg_fts_update AFTER UPDATE ON opportunity_changes BEGIN
-  INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff)
-  VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.naics_code, old.changed_fields, old.old_values, old.new_values, old.description_diff);
-  INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, naics_code, changed_fields, old_values, new_values, description_diff)
-  VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.naics_code, new.changed_fields, new.old_values, new.new_values, new.description_diff);
+  INSERT INTO opportunity_changes_fts(opportunity_changes_fts, rowid, notice_id, solicitation_number, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff)
+  VALUES ('delete', old.id, old.notice_id, old.solicitation_number, old.department, old.sub_tier, old.office, old.naics_code, old.changed_fields, old.old_values, old.new_values, old.description_diff);
+  INSERT INTO opportunity_changes_fts(rowid, notice_id, solicitation_number, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff)
+  VALUES (new.id, new.notice_id, new.solicitation_number, new.department, new.sub_tier, new.office, new.naics_code, new.changed_fields, new.old_values, new.new_values, new.description_diff);
 END;
 
 -- Bookkeeping read by get_data_status and cache invalidation.

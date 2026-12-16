@@ -254,3 +254,123 @@ test("EXP-4: sam-explorer.js preserves comma-separated multi-NAICS links instead
   assert.equal(parseNaicsList("54151299"), "541512");
   assert.equal(parseNaicsList("5"), "");
 });
+
+test("Silent Edits P0 + P1 #4 + P2: /changes uses covering index deferred-rowid join, matches sub_tier/office, filters date_from/date_to, returns has_more/max_window", async () => {
+  const archSqlite = new DatabaseSync(":memory:");
+  archSqlite.exec(historySchema);
+  const st = {
+    file_date: day(0), loaded_at: `${day(0)}T06:21:00Z`, archived_notices: 0, latest_versions: 0,
+    earliest_posted_date: "2021-01-01", latest_posted_date: day(-1), changes_tracked_since: "2021-01-01", logged_changes_count: 3,
+  };
+  for (const [k, v] of Object.entries(st)) {
+    archSqlite.prepare("INSERT INTO history_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+  }
+  const ins = archSqlite.prepare(
+    `INSERT INTO opportunity_changes
+       (notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  ins.run(id(201), "W912-ARMY-1", "2026-12-10", "2026-12-10T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "W6QK ACC-APG", "541512", '["description"]', '{}', '{}', "-old contract\n+new contract");
+  ins.run(id(202), "GSA-MAS-2", "2026-12-12", "2026-12-12T10:00:00Z", "GENERAL SERVICES ADMINISTRATION", "FEDERAL ACQUISITION SERVICE", "GSA/FAS/QSD", "541519", '["description"]', '{}', '{}', "-old contract\n+updated contract");
+  ins.run(id(203), "VA-MED-3", "2026-12-15", "2026-12-15T10:00:00Z", "VETERANS AFFAIRS, DEPARTMENT OF", "VETERANS AFFAIRS, DEPARTMENT OF", "245-NETWORK VISN-4", "621111", '["title"]', '{}', '{}', null);
+
+  const seen: string[] = [];
+  const env = envFor(liveDb([notice(201), notice(202), notice(203)]), d1(archSqlite, seen));
+
+  // P0: FTS5 keyword query must use deferred-rowid join against chg_fts_cover.
+  const kwRes = await get(env, "changes?keywords=contract&limit=1");
+  assert.equal(kwRes.status, 200);
+  const kwBody: any = await kwRes.json();
+  assert.equal(kwBody.total, 2);
+  assert.equal(kwBody.returned, 1);
+  assert.equal(kwBody.max_window, 3000);
+  assert.equal(kwBody.has_more, true);
+  assert.equal(kwBody.changes[0].solicitation_number, "GSA-MAS-2");
+  assert.ok(seen.some(sql => /INDEXED BY chg_fts_cover/i.test(sql)), "FTS query must use chg_fts_cover covering index");
+  assert.ok(seen.some(sql => /FROM opportunity_changes_fts WHERE opportunity_changes_fts MATCH \?/i.test(sql)), "unfiltered FTS count uses FTS index directly");
+
+  // P1 #4: agency matches sub_tier ("Army") and office ("GSA").
+  const armyBody: any = await (await get(env, "changes?agency=Army")).json();
+  assert.equal(armyBody.total, 1);
+  assert.equal(armyBody.changes[0].solicitation_number, "W912-ARMY-1");
+  assert.equal(armyBody.changes[0].sub_tier, "DEPT OF THE ARMY");
+
+  const gsaBody: any = await (await get(env, "changes?agency=GSA")).json();
+  assert.equal(gsaBody.total, 1);
+  assert.equal(gsaBody.changes[0].solicitation_number, "GSA-MAS-2");
+  assert.equal(gsaBody.changes[0].office, "GSA/FAS/QSD");
+
+  // P2: date_from / date_to filtering and validation.
+  const dateBody: any = await (await get(env, "changes?date_from=2026-12-11&date_to=2026-12-14")).json();
+  assert.equal(dateBody.total, 1);
+  assert.equal(dateBody.has_more, false);
+  assert.equal(dateBody.changes[0].solicitation_number, "GSA-MAS-2");
+
+  const badRange = await get(env, "changes?date_from=2026-12-15&date_to=2026-12-10");
+  assert.equal(badRange.status, 400);
+  const badDate = await get(env, "changes?date_from=not-a-date");
+  assert.equal(badDate.status, 400);
+});
+
+test("Silent Edits P1 #3 + P2: /notice returns full solicitation version-chain revision_history, isolates placeholders/awards, and tolerates malformed JSON", async () => {
+  const archSqlite = new DatabaseSync(":memory:");
+  archSqlite.exec(historySchema);
+  const st = {
+    file_date: day(0), loaded_at: `${day(0)}T06:21:00Z`, archived_notices: 1, latest_versions: 1,
+    earliest_posted_date: "2021-01-01", latest_posted_date: day(-1), changes_tracked_since: "2021-01-01", logged_changes_count: 5,
+  };
+  for (const [k, v] of Object.entries(st)) {
+    archSqlite.prepare("INSERT INTO history_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+  }
+  const ins = archSqlite.prepare(
+    `INSERT INTO opportunity_changes
+       (notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  // Multi-version solicitation SOL-CHAIN: earlier edit on id(301), latest notice is id(302) (no edit on id(302) itself).
+  ins.run(id(301), "SOL-CHAIN", "2026-12-01", "2026-12-01T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "W6QK ACC-APG", "541512", '["response_deadline"]', '{"response_deadline":"2026-12-10"}', '{"response_deadline":"2026-12-20"}', null);
+  // Same sol# in a different sub_tier must NOT bleed into ARMY's notice.
+  ins.run(id(303), "SOL-CHAIN", "2026-12-02", "2026-12-02T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE NAVY", "NAVSUP", "541512", '["title"]', '{}', '{}', null);
+  // Placeholder solicitation "NONE" must stay scoped to notice_id only.
+  ins.run(id(304), "NONE", "2026-12-03", "2026-12-03T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "W6QK", "541512", '["title"]', '{}', '{}', null);
+  // Award Notice under shared MAS must stay scoped to notice_id only.
+  ins.run(id(306), "47QSMD20R0001", "2026-12-04", "2026-12-04T10:00:00Z", "GENERAL SERVICES ADMINISTRATION", "FEDERAL ACQUISITION SERVICE", "GSA/FAS", "541512", '["award_amount"]', '{}', '{}', null);
+  // Malformed JSON row on id(308) must not throw 503.
+  ins.run(id(308), "SOL-BADJSON", "2026-12-05", "2026-12-05T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "W6QK", "541512", '{broken', '{broken', '{broken', null);
+
+  const env = envFor(
+    liveDb([
+      notice(302, {solicitation_number: "SOL-CHAIN", sub_tier: "DEPT OF THE ARMY"}),
+      notice(305, {solicitation_number: "NONE", sub_tier: "DEPT OF THE ARMY"}),
+      notice(307, {solicitation_number: "47QSMD20R0001", notice_type: "Award Notice", department: "GENERAL SERVICES ADMINISTRATION", sub_tier: "FEDERAL ACQUISITION SERVICE"}),
+      notice(308, {solicitation_number: "SOL-BADJSON", sub_tier: "DEPT OF THE ARMY"}),
+    ]),
+    d1(archSqlite),
+  );
+
+  // Latest notice id(302) sees earlier id(301) edit, NOT Navy's id(303).
+  const byId: any = await (await get(env, `notice?notice_id=${id(302)}`)).json();
+  assert.equal(byId.found, true);
+  assert.equal(byId.revision_history?.length, 1);
+  assert.equal(byId.revision_history[0].notice_id, id(301));
+
+  // Lookup by solicitation_number matches too.
+  const bySol: any = await (await get(env, "notice?solicitation_number=SOL-CHAIN")).json();
+  assert.equal(bySol.revision_history?.length, 1);
+  assert.equal(bySol.revision_history[0].notice_id, id(301));
+
+  // Placeholder "NONE" notice id(305) does NOT pick up id(304).
+  const noneRes: any = await (await get(env, `notice?notice_id=${id(305)}`)).json();
+  assert.equal(noneRes.revision_history, undefined);
+
+  // Award Notice id(307) under MAS does NOT pick up another award id(306).
+  const awdRes: any = await (await get(env, `notice?notice_id=${id(307)}`)).json();
+  assert.equal(awdRes.revision_history, undefined);
+
+  // Malformed JSON row returns 200 with safe fallbacks instead of 503.
+  const badJsonRes = await get(env, `notice?notice_id=${id(308)}`);
+  assert.equal(badJsonRes.status, 200);
+  const badJsonBody: any = await badJsonRes.json();
+  assert.deepEqual(badJsonBody.revision_history[0].changed_fields, []);
+  assert.deepEqual(badJsonBody.revision_history[0].old_values, {});
+});

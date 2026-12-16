@@ -503,6 +503,61 @@ def archived_upsert_sql(row):
             f"ON CONFLICT(notice_id) DO UPDATE SET {updates};")
 
 
+PLACEHOLDER_SOLS = frozenset({
+    "NONE", "N/A", "NA", "TBD", "TBA", "VARIOUS", "UNKNOWN", "BLANK",
+    "(BLANK)", "(NONE)", "(N/A)", "(1)", "0", "0000", "8675309",
+})
+
+
+def is_placeholder_sol(sol):
+    """True when solicitation_number is missing, generic, or too short to link versions."""
+    if not sol:
+        return True
+    norm = sol.strip().upper()
+    if not norm or norm in PLACEHOLDER_SOLS:
+        return True
+    alnum = re.sub(r"[^A-Z0-9]", "", norm)
+    return len(alnum) < 3
+
+
+def change_group_key(row):
+    """Group key for linking new-version Silent Edits across NoticeIds without cross-entity collisions.
+
+    Non-award notices group by (agency_scope, sol_upper) so Presolicitation -> Solicitation
+    amendments link within the same agency/sub-tier without colliding across unrelated agencies.
+    Award Notices separate by (award_number, awardee) so distinct awards under an IDIQ/MAS
+    (e.g. 47QSMD20R0001) are never diffed against each other.
+    """
+    sol = row.get("solicitation_number")
+    if is_placeholder_sol(sol):
+        return None
+    sol_norm = sol.strip().upper()
+    scope = (row.get("sub_tier") or row.get("department") or "").strip().upper()
+    if row.get("notice_type") == "Award Notice":
+        award_num = (row.get("award_number") or "").strip().upper()
+        awardee = (row.get("awardee") or "").strip().upper()
+        if not (award_num or awardee):
+            return None
+        return ("AWARD", scope, sol_norm, award_num, awardee)
+    return ("NOTICE", scope, sol_norm)
+
+
+def to_iso_utc(value, fallback=None):
+    """Normalize a timestamp string (e.g. 'YYYY-MM-DD HH:MM:SS' or ISO) to 'YYYY-MM-DDTHH:MM:SSZ'."""
+    if value:
+        s = str(value).strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", s):
+            return s
+        try:
+            parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+    return fallback or utc_now()
+
+
 def is_award_transition(old_row, new_row):
     """True when a non-award solicitation advances to a newly posted Award Notice."""
     return new_row.get("notice_type") == "Award Notice" and old_row.get("notice_type") != "Award Notice"
@@ -510,7 +565,7 @@ def is_award_transition(old_row, new_row):
 
 CHANGE_COLUMNS = (
     "notice_id", "solicitation_number", "detected_date", "detected_at", "department",
-    "naics_code", "changed_fields", "old_values", "new_values", "description_diff",
+    "sub_tier", "office", "naics_code", "changed_fields", "old_values", "new_values", "description_diff",
 )
 
 
@@ -541,8 +596,10 @@ def build_change_tuple(old_row, new_row, file_date, detected_at, exclude_fields=
         new_row["notice_id"],
         new_row.get("solicitation_number") or old_row.get("solicitation_number"),
         file_date,
-        detected_at,
+        to_iso_utc(detected_at),
         new_row.get("department") or old_row.get("department"),
+        new_row.get("sub_tier") or old_row.get("sub_tier"),
+        new_row.get("office") or old_row.get("office"),
         new_row.get("naics_code") or old_row.get("naics_code"),
         json.dumps(changed),
         json.dumps(old_vals),
