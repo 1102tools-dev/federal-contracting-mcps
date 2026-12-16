@@ -416,7 +416,7 @@ def _dod_lag_note(window_end: date | str | None, *, agencies: tuple[str | None, 
     given = [a.strip().lower() for a in agencies if a and a.strip()]
     if given and not any(a in _DOD_NAMES or a == "097" for a in given):
         return None
-    end = date.fromisoformat(window_end) if isinstance(window_end, str) else window_end
+    end = date.fromisoformat(window_end.strip()) if isinstance(window_end, str) else window_end
     cutoff = _today() - timedelta(days=_DOD_LAG_DAYS)
     if end <= cutoff:
         return None
