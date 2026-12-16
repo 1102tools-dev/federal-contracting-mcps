@@ -66,7 +66,7 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ### 2026-12-14 Silent-Error Audit & Fixes (Local Round 11 & Hosted `1.3.15`)
 
-- Fixed 9 local silent-error findings (multi-record UEIs and SBA lapsed status in `vendor_responsibility_check`, exclusion truncation/shape guards, empty 200 and Content-Type handling, `agency_keyword` and `zip_code` edge cases, empty UEI/CAGE errors, shared `include_sections` validation, input range guards, and `SET_ASIDE_CODES` parity) with 30 new tests in `tests/test_audit_r11.py`.
+- Fixed 9 local silent-error findings (multi-record UEIs and SBA lapsed status in `vendor_responsibility_check`, exclusion truncation/shape guards, empty 200 and Content-Type handling, `agency_keyword` and `zip_code` edge cases, empty UEI/CAGE errors, shared `include_sections` validation, input range guards, and `SET_ASIDE_CODES` parity) with 30 new tests (now consolidated in `tests/test_audit_regressions.py`).
 - Fixed 10 hosted Worker silent-error findings in `test/silent-error-audit.test.ts` (string-form array filters with `include_archived`, 2–5 digit entity NAICS prefixes, R2 error propagation, `ftsQuery` operator/symbol warnings, capped rollup fallback, hourly cache bucketing, SQL/JS deadline sort alignment, D1 error propagation, `possibleNameMatches` degraded/truncation flags, and `%`/`_` agency wildcard escaping).
 
 Earlier audit rounds and fixes are in this file's git history and in [changelog.md](changelog.md).

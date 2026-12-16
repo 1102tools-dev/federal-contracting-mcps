@@ -55,13 +55,13 @@ The offline suite ignores any `PERDIEM_API_KEY` in your shell, so it runs the sa
 ### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.2.10`)
 
 - Hardened `scripts/build_snapshot.py`, hosted Worker `deploy/gsa-perdiem/src/mcp.ts` and `upstream.ts`, and synced `_pacing.py` and `_admission.py`.
-- **Verification:** Added `tests/test_build_snapshot.py` and expanded `deploy/gsa-perdiem/test/worker.test.ts`. Offline Python **356 passed, 267 skipped, 0 failed**; Worker **41 passed, 0 failed**; `check_hosted_contract.py gsa-perdiem` (7/7 unchanged).
+- **Verification:** Added PD-2 cache revalidation regression in `tests/test_builder.py` (formerly `test_build_snapshot.py`) and expanded `deploy/gsa-perdiem/test/worker.test.ts`. Offline Python **356 passed, 267 skipped, 0 failed**; Worker **41 passed, 0 failed**; `check_hosted_contract.py gsa-perdiem` (7/7 unchanged).
 
 ### 2026-12-14 Silent-Error Audit & Fixes (`1.2.9`)
 
 - Audited both the local Python server and the hosted Cloudflare Worker for silent failures, stale caches and mismatched edge cases.
 - Fixed county validation (`area_for_county` / `areaForCounty` now require a `"county"` Census entry and reject contradictory city-county pairs), multi-state ZIP `"S"` collisions, sub-county carve-out ZIP county filtering, unbundled `county` normalization, `_is_full_state_list` for unbundled years and 1-NSA states, `compare_locations` unknown-key validation and full error preservation, `OverflowError` handling in `_safe_int`/`safeInt`, unbundled M&IE fallback filtering and empty-tier notes, and `scripts/check_sources.py` 2-digit FY matching.
 - Fixed hosted D1 retry promise eviction (`Snapshot.year`), `YEAR_CACHE` eviction races, protocol-era `withEdgeCache` isolation and `X-1102tools-No-Edge-Cache: 1` for `compare_locations` per-row errors, `modern.ts` (`2026-07-28`) method surface / `prompts/get` / lone-surrogate checks, and upstream slot-before-quota pacing + cooldown messaging.
-- Added 16 offline Python regression tests (`tests/test_silent_error_audit.py`), strengthened `tests/test_live_audit_r6.py`, and expanded `deploy/gsa-perdiem/test/worker.test.ts` to 38 tests.
+- Added 16 offline Python regression tests (`tests/test_validation.py`, formerly `test_silent_error_audit.py`), strengthened `tests/test_live_api.py` (formerly `test_live_audit_r6.py`), and expanded `deploy/gsa-perdiem/test/worker.test.ts` to 38 tests.
 
 Earlier audit rounds, fixes and release checks, including the Round 6 to Round 10 audits referenced in test file names, are in this file's git history and in [changelog.md](changelog.md).

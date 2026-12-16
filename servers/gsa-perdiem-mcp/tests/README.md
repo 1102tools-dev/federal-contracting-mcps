@@ -1,32 +1,21 @@
 # Test suite map
 
-623 tests: 356 offline and 267 live-gated. Files are named by the audit round or
-fix release that produced them, so each test traces back to its fix in git
-history. [../testing.md](../testing.md) explains how to run them.
+623 tests: 356 offline and 267 live-gated. Tests are organized by topic (keeping
+distinct `autouse` fixture scopes cleanly separated), with each consolidated module
+preserving the full history of audit and release regressions.
+[../testing.md](../testing.md) explains how to run them.
 
-**2026-12-14 Silent-Error Audit & Fixes (`1.2.9`):** Added `test_silent_error_audit.py` (16 offline tests) and strengthened `test_live_audit_r6.py` assertions; updated counts below to match the current suite.
-
-| File | Origin and purpose | Tests | Live-gated |
+| File | Topics and origin | Tests | Live-gated |
 |---|---|---:|---:|
-| `test_access_status.py` | Hosted key handling and bundled data status | 7 | 0 |
-| `test_audit_r7.py` | Round 7 rate-area resolution and OCONUS regressions | 22 | 3 |
-| `test_audit_r8.py` | Round 8 live smoke anchors | 4 | 4 |
-| `test_build_snapshot.py` | `scripts/build_snapshot.py` cache revalidation regression (PD-2) | 1 | 0 |
-| `test_builder.py` | Snapshot builder integrity | 14 | 0 |
-| `test_city_local.py` | Bundled local city-only resolution | 9 | 0 |
-| `test_city_resolution.py` | City and county resolution, including whole-part composite name matching | 38 | 0 |
-| `test_content_e2e_20261010.py` | October 2026 content fixes: conflicting location input and split-trip totals | 12 | 0 |
-| `test_credential_redaction.py` | Credential redaction | 6 | 0 |
-| `test_directory_contract.py` | Published tool and description contract | 3 | 0 |
-| `test_discover_sources.py` | GSA source-page fiscal-year discovery | 3 | 0 |
-| `test_hosted_throughput.py` | Hosted pacing and concurrency | 6 | 0 |
-| `test_live_audit_r6.py` | Round 6 production API matrix | 240 | 240 |
-| `test_live_parity.py` | Bundled data vs the live GSA API | 12 | 12 |
-| `test_pacing.py` | Shared pacing | 3 | 0 |
-| `test_sdk23_input_guidance.py` | 1.2.6 input-mistake guidance under MCP SDK 2.3 | 5 | 0 |
-| `test_silent_error_audit.py` | 2026-12-14 silent-error audit regressions (#5–#14) | 16 | 0 |
-| `test_snapshot.py` | Bundled ZIP/state/M&IE data, notes and seasonal-month corrections | 44 | 0 |
-| `test_validation.py` | Input validation and API response handling | 178 | 8 |
+| `test_validation.py` | Input validation, API response handling, Round 7 rate-area/OCONUS regressions, SDK 2.3 input guidance, Oct 2026 content/split-trip fixes, and 2026-12-14 silent-error regressions (#5–#14) (formerly `test_validation.py`, `test_audit_r7.py`, `test_sdk23_input_guidance.py`, `test_silent_error_audit.py`, `test_content_e2e_20261010.py`) | 233 | 11 |
+| `test_city_resolution.py` | City and county resolution, including whole-part composite name matching (fixture-backed) | 38 | 0 |
+| `test_city_local.py` | Bundled local city-only resolution (no upstream GSA calls) | 9 | 0 |
+| `test_snapshot.py` | Bundled ZIP/state/M&IE data, notes, and seasonal-month corrections | 44 | 0 |
+| `test_builder.py` | Snapshot builder integrity, cache revalidation (PD-2), and GSA source-page fiscal-year discovery (formerly `test_builder.py`, `test_build_snapshot.py`, `test_discover_sources.py`) | 18 | 0 |
+| `test_hosted_and_pacing.py` | Hosted key handling, bundled data status, directory contract, and shared/hosted request pacing (formerly `test_access_status.py`, `test_directory_contract.py`, `test_hosted_throughput.py`, `test_pacing.py`) | 19 | 0 |
+| `test_credential_redaction.py` | Credential redaction across errors and logs | 6 | 0 |
+| `test_live_api.py` | Round 6 production GSA Per Diem API matrix and Round 8 live smoke anchors (formerly `test_live_audit_r6.py`, `test_audit_r8.py`) | 244 | 244 |
+| `test_live_parity.py` | Bundled data vs the live GSA API (pinned by CI `data-refresh.yml`) | 12 | 12 |
 
 Live tests need `MCP_LIVE_TESTS=1` and `PERDIEM_API_KEY`, and are paced
 automatically by `conftest.py` (which also resets the cached HTTP client per

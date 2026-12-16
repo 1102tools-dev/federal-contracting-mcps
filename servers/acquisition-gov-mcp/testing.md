@@ -57,7 +57,7 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 
 ### 2026-12-14 Silent-Error & Speed Optimization Audit (`1.0.17+`)
 
-- Added fail-closed HTML index/guidance guards, bounded date-scan windows, single-open PDF parsing (`_extract_pdf_pages_once`), gzip streaming bounds, mixed-case acronym matching, and in-memory TTL caches in the local package (+23 tests in `tests/test_audit_r12.py`).
+- Added fail-closed HTML index/guidance guards, bounded date-scan windows, single-open PDF parsing (`_extract_pdf_pages_once`), gzip streaming bounds, mixed-case acronym matching, and in-memory TTL caches in the local package (+23 tests, now consolidated in `tests/test_audit_regressions.py`).
 - Isolated `2025` vs `2026-07-28` Worker edge caches (600s TTL), blocked caching on `text_extraction_status === "error"`, reduced `list_rfo_agency_deviations(part=N)` to 1 D1 batch, hardened loader parse-timeout/error-rate guards, and expanded CI to all 8 `tests/test_acquisition_gov_*.py` suites (91 tests). Fixture parity: 179 cases, 0 unexpected differences.
 
 ### 2026-10-10 Content Audit & Release Verification (`1.0.10`)

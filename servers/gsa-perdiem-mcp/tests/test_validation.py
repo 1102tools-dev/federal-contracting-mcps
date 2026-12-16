@@ -1,10 +1,11 @@
+from __future__ import annotations
+
 # SPDX-License-Identifier: MIT
 """Validation tests for gsa-perdiem-mcp.
 
 All tests route through mcp.call_tool. Live tests (MCP_LIVE_TESTS=1) are
 gated, need PERDIEM_API_KEY for city lookups, and use few requests.
 """
-from __future__ import annotations
 
 import asyncio
 import json
@@ -1511,3 +1512,685 @@ def test_unknown_param_rejected():
             return
         raise AssertionError("expected extra-param rejection")
     asyncio.run(_run())
+
+
+# ===========================================================================
+# Consolidated from test_audit_r7.py
+# ===========================================================================
+
+# SPDX-License-Identifier: MIT
+"""Round 7 regression tests.
+
+The headline round-7 finding: the GSA city endpoint does city-to-county-to-NSA
+resolution server-side, so correct API-resolved answers (Washington ->
+'District of Columbia', Penasco -> 'Taos') were being stamped with a false
+'unmatched_nsa' WARNING. These tests pin the new api_resolved semantics plus
+the OCONUS guards, month-value hygiene, zero-rate refusal, and honest
+compare_locations labels.
+
+Offline tests mock srv._get. Live tests gate on MCP_LIVE_TESTS=1 to match the
+rest of this suite.
+"""
+
+
+import asyncio
+import os
+
+import pytest
+
+import gsa_perdiem_mcp.server as srv
+from gsa_perdiem_mcp import __version__
+from gsa_perdiem_mcp.server import mcp
+
+
+
+
+LIVE_audit_r7 = os.environ.get("MCP_LIVE_TESTS") == "1"
+live = pytest.mark.skipif(not LIVE_audit_r7, reason="requires MCP_LIVE_TESTS=1 + PERDIEM_API_KEY")
+
+
+
+
+async def _call_audit_r7(name: str, **kwargs):
+    return await mcp.call_tool(name, kwargs)
+
+
+def _payload_audit_r7(result):
+    if hasattr(result, "structured_content"):
+        return result.structured_content
+    return result[1] if isinstance(result, tuple) else result
+
+
+def _entry(city: str, county: str = "N/A", meals: int = 68, months: dict | None = None):
+    if months is None:
+        months = {m: 110 for m in ("Jan", "Feb", "Mar")}
+    return {
+        "city": city,
+        "county": county,
+        "meals": meals,
+        "standardRate": "false",
+        "months": {"month": [{"short": k, "value": v} for k, v in months.items()]},
+    }
+
+
+def _resp(entries: list) -> dict:
+    return {"rates": [{"rate": entries}]}
+
+
+def _patch_get(monkeypatch, response, calls: list | None = None):
+    async def fake_get(path):
+        if calls is not None:
+            calls.append(path)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(srv, "_get", fake_get)
+
+
+# ---------------------------------------------------------------------------
+# api_resolved semantics (finding 1)
+# ---------------------------------------------------------------------------
+
+def test_api_resolved_city_gets_neutral_note(monkeypatch):
+    # Washington/DC: API returns the DC NSA, no Standard Rate row, no name match.
+    _patch_get(monkeypatch, _resp([
+        _entry("District of Columbia", county="Washington", meals=92,
+               months={"Jan": 216, "Aug": 276}),
+    ]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "lookup_city_perdiem", city="Washington", state="DC")))
+    assert data["match_type"] == "api_resolved"
+    assert data["matched_city"] == "District of Columbia"
+    note = data["match_note"] or ""
+    assert "WARNING" not in note
+    assert "resolved" in note.lower()
+
+
+def test_multiple_api_candidates_broken_by_census_county(monkeypatch):
+    # Arlington, VA is a Census place in Arlington County, which GSA's DC
+    # definition includes; the other candidates are dropped, not guessed.
+    _patch_get(monkeypatch, _resp([
+        _entry("Loudoun", county="Loudoun"),
+        _entry("District of Columbia",
+               county="Washington; Arlington; Alexandria", meals=92),
+        _entry("Wallops Island", county="Accomack"),
+    ]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "lookup_city_perdiem", city="Arlington", state="VA")))
+    assert data["status"] == "resolved"
+    assert data["match_type"] == "census_tiebreak"
+    assert data["matched_city"] == "District of Columbia"
+    assert set(data["other_candidates"]) == {"Loudoun", "Wallops Island"}
+    assert "Loudoun" in (data["match_note"] or "")
+
+
+def test_standard_plus_nsa_without_tiebreak_is_ambiguous(monkeypatch):
+    # Previously this silently returned the Standard Rate.
+    _patch_get(monkeypatch, _resp([
+        _entry("Standard Rate", county="N/A", meals=68, months={"Jan": 110}),
+        _entry("Some Other NSA", county="Elsewhere"),
+    ]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "lookup_city_perdiem", city="Nowhereville", state="MA")))
+    assert data["status"] == "ambiguous"
+    assert "matched_city" not in data
+    assert {c["destination"] for c in data["candidates"]} == {"Standard Rate", "Some Other NSA"}
+
+
+def test_single_standard_row_is_standard_fallback(monkeypatch):
+    # GSA recognized a standard-rate city (e.g. Abingdon, VA).
+    _patch_get(monkeypatch, _resp([
+        _entry("Standard Rate", county="N/A", meals=68, months={"Jan": 110}),
+    ]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "lookup_city_perdiem", city="Abingdon", state="VA")))
+    assert data["match_type"] == "standard_fallback"
+    assert data["is_standard_rate"] is True
+
+
+def test_exact_match_unchanged(monkeypatch):
+    _patch_get(monkeypatch, _resp([_entry("Boston / Cambridge", county="Suffolk")]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "lookup_city_perdiem", city="Boston / Cambridge", state="MA")))
+    assert data["match_type"] == "exact"
+    assert data["match_note"] is None
+
+
+# ---------------------------------------------------------------------------
+# compare_locations honest labels (finding 2)
+# ---------------------------------------------------------------------------
+
+def test_compare_locations_labels_by_query(monkeypatch):
+    _patch_get(monkeypatch, _resp([
+        _entry("District of Columbia", county="Washington; Arlington", meals=92),
+    ]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "compare_locations",
+        locations=[{"city": "Arlington", "state": "VA"}])))
+    row = data["locations"][0]
+    assert row["location"] == "Arlington, VA"
+    assert row["matched_city"] == "District of Columbia"
+    assert row["match_type"] == "api_resolved"
+    assert row["is_standard_rate"] is False
+
+
+# ---------------------------------------------------------------------------
+# OCONUS guards (finding 3)
+# ---------------------------------------------------------------------------
+
+def test_state_rates_oconus_explains_instead_of_empty(monkeypatch):
+    calls: list = []
+    _patch_get(monkeypatch, _resp([]), calls=calls)
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7("lookup_state_rates", state="HI")))
+    assert data["oconus"] is True
+    assert "DoD" in data["error"]
+    assert calls == [], "OCONUS states should not burn an API call"
+
+
+def test_city_lookup_oconus(monkeypatch):
+    _patch_get(monkeypatch, _resp([]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "lookup_city_perdiem", city="Anchorage", state="AK")))
+    assert data["oconus"] is True
+    assert "CONUS" in data["error"]
+
+
+def test_estimate_oconus(monkeypatch):
+    _patch_get(monkeypatch, _resp([]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "estimate_travel_cost", city="Honolulu", state="HI", num_nights=3)))
+    assert data["oconus"] is True
+
+
+def test_zip_empty_result_mentions_oconus(monkeypatch):
+    _patch_get(monkeypatch, {"rates": []})
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7("lookup_zip_perdiem", zip_code="96813")))
+    assert "Alaska" in data["error"]
+
+
+# ---------------------------------------------------------------------------
+# Month value hygiene (finding 5)
+# ---------------------------------------------------------------------------
+
+def test_null_month_values_do_not_poison_min():
+    parsed = srv._parse_rate_entry({
+        "city": "Testville",
+        "meals": 68,
+        "months": {"month": [
+            {"short": "Jan", "value": None},
+            {"short": "Feb", "value": 250},
+        ]},
+    })
+    assert parsed["lodging_min"] == 250
+    assert parsed["lodging_max"] == 250
+    assert parsed["has_seasonal_variation"] is False
+    assert parsed["months_without_data"] == ["Jan"]
+
+
+def test_float_string_month_value_parses():
+    parsed = srv._parse_rate_entry({
+        "city": "Testville",
+        "meals": 68,
+        "months": {"month": [{"short": "Jan", "value": "107.0"}]},
+    })
+    assert parsed["lodging_by_month"]["Jan"] == 107
+
+
+# ---------------------------------------------------------------------------
+# estimate_travel_cost guards (finding 6)
+# ---------------------------------------------------------------------------
+
+def test_estimate_refuses_zero_lodging(monkeypatch):
+    _patch_get(monkeypatch, _resp([
+        _entry("Brokenville", months={"Jan": 0}),
+    ]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "estimate_travel_cost", city="Brokenville", state="MA", num_nights=2)))
+    assert "error" in data
+    assert "refusing" in data["error"]
+
+
+def test_estimate_reports_month_fallback_honestly(monkeypatch):
+    _patch_get(monkeypatch, _resp([
+        _entry("Testville", months={"Feb": 200, "Mar": 150}),
+    ]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "estimate_travel_cost", city="Testville", state="MA",
+        num_nights=2, travel_month="Jan")))
+    assert data["rate_month"] == "MAX"
+    assert data["nightly_lodging"] == 200
+    assert "month_fallback_note" in data
+
+
+def test_estimate_math_unchanged(monkeypatch):
+    # 4 nights DC in a $216 month at $92 M&IE:
+    # lodging 864; MIE = 92*3 + 69*2 = 414; total 1278.
+    _patch_get(monkeypatch, _resp([
+        _entry("District of Columbia", meals=92, months={"Mar": 216}),
+    ]))
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "estimate_travel_cost", city="Washington", state="DC",
+        num_nights=4, travel_month="Mar")))
+    assert data["lodging_total"] == 864
+    assert data["mie_total"] == 414.0
+    assert data["grand_total"] == 1278.0
+    assert data["rate_month"] == "Mar"
+
+
+# ---------------------------------------------------------------------------
+# travel_month exact matching (finding 4)
+# ---------------------------------------------------------------------------
+
+def test_travel_month_rejects_prefix_words():
+    for bad in ("Mayhem", "Janitor", "Decadent", "Marbles"):
+        with pytest.raises(ValueError, match="exact month"):
+            srv._validate_travel_month(bad)
+
+
+def test_travel_month_accepts_exact_forms():
+    assert srv._validate_travel_month("May") == "May"
+    assert srv._validate_travel_month("SEPTEMBER") == "Sep"
+    assert srv._validate_travel_month("january") == "Jan"
+
+
+# ---------------------------------------------------------------------------
+# Fiscal year floor (finding 7)
+# ---------------------------------------------------------------------------
+
+def test_fiscal_year_floor_2020():
+    assert srv._validate_fiscal_year(2020) == 2020
+    for dead in (2015, 2019):
+        with pytest.raises(ValueError, match="out of range"):
+            srv._validate_fiscal_year(dead)
+
+
+# ---------------------------------------------------------------------------
+# serverInfo version (finding 14)
+# ---------------------------------------------------------------------------
+
+def test_server_reports_package_version():
+    assert mcp.version == __version__
+    assert __version__ != ""
+
+
+# ---------------------------------------------------------------------------
+# Live confirmations
+# ---------------------------------------------------------------------------
+
+@live
+def test_live_washington_dc_no_false_warning():
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "lookup_city_perdiem", city="Washington", state="DC")))
+    assert data["match_type"] in ("exact", "composite", "api_resolved")
+    assert "WARNING" not in (data.get("match_note") or "")
+    assert data["mie_daily"] >= 80
+    assert data["is_standard_rate"] is False
+
+
+@live
+def test_live_arlington_resolves_to_dc_nsa():
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7(
+        "lookup_city_perdiem", city="Arlington", state="VA")))
+    assert data["match_type"] in ("exact", "composite", "api_resolved")
+    assert "WARNING" not in (data.get("match_note") or "")
+
+
+@live
+def test_live_hawaii_oconus_guard():
+    data = _payload_audit_r7(asyncio.run(_call_audit_r7("lookup_state_rates", state="HI")))
+    assert data.get("oconus") is True
+
+
+# ===========================================================================
+# Consolidated from test_sdk23_input_guidance.py
+# ===========================================================================
+
+"""Visible ordinary travel recovery and the anticipated/unexpected error boundary."""
+import asyncio
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver import exceptions as mcp_errors
+
+_UNEXPECTED_TOOL_ERROR_sdk23_input_guidance = getattr(mcp_errors, "UnexpectedToolError", ())
+import gsa_perdiem_mcp.server as srv
+
+
+@pytest.mark.parametrize('tool,bad,hint,recovery', [
+    ('lookup_city_perdiem', {'city':'Boston','state':'Massachusetts','county':'Suffolk','fiscal_year':2027}, 'USPS', {'city':'Boston','state':'MA','county':'Suffolk','fiscal_year':2027}),
+    ('estimate_travel_cost', {'city':'Boston','state':'MA','county':'Suffolk','fiscal_year':2027,'num_nights':3,'travel_month':'May 2027'}, 'exact month', {'city':'Boston','state':'MA','county':'Suffolk','fiscal_year':2027,'num_nights':3,'travel_month':'May'}),
+])
+def test_visible_guidance_and_bundled_trip_recovery(monkeypatch, tool, bad, hint, recovery):
+    requests=[]
+    async def no_provider(*args, **kwargs):
+        requests.append((args,kwargs))
+        raise AssertionError('Local input/recovery must not request provider data')
+    monkeypatch.setattr(srv, '_get', no_provider)
+    monkeypatch.delenv('PERDIEM_API_KEY', raising=False)
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(srv.mcp.call_tool(tool, bad))
+    assert not isinstance(exc.value, _UNEXPECTED_TOOL_ERROR_sdk23_input_guidance)
+    assert hint.lower() in str(exc.value).lower()
+    result=asyncio.run(srv.mcp.call_tool(tool, recovery)).structured_content
+    if tool=='estimate_travel_cost':
+        assert result['lodging_total']==915
+        assert result['mie_total']==322
+        assert result['grand_total']==1237
+    else:
+        assert result['query']['fiscal_year']==2027
+        assert result['mie_daily']==92
+    assert requests==[]
+
+
+@pytest.mark.parametrize('fault', [ValueError, RuntimeError])
+def test_unexpected_handler_fault_stays_masked(monkeypatch, fault):
+    async def broken(*args, **kwargs):
+        raise fault('private implementation detail')
+    monkeypatch.setattr(srv, '_lookup_city', broken)
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(srv.mcp.call_tool('lookup_city_perdiem', {'city':'Boston','state':'MA','county':'Suffolk','fiscal_year':2027}))
+    if _UNEXPECTED_TOOL_ERROR_sdk23_input_guidance:
+        assert isinstance(exc.value, _UNEXPECTED_TOOL_ERROR_sdk23_input_guidance)
+        assert 'private implementation detail' not in str(exc.value)
+    else:
+        # SDK 2.0 precedes crash masking; retain its causal failure semantics.
+        assert 'private implementation detail' in str(exc.value)
+    assert isinstance(exc.value.__cause__, fault)
+
+
+def test_expected_input_error_keeps_valueerror_helper_compatibility():
+    with pytest.raises(ValueError, match='USPS') as exc:
+        srv._validate_state('Massachusetts')
+    assert isinstance(exc.value, ToolError)
+    assert not isinstance(exc.value, _UNEXPECTED_TOOL_ERROR_sdk23_input_guidance)
+
+
+# ===========================================================================
+# Consolidated from test_silent_error_audit.py
+# ===========================================================================
+
+# SPDX-License-Identifier: MIT
+# Copyright (c) James Jenrette / 1102tools
+"""Regression tests for the 2026-12-14 silent-error audit findings (#5-#14)."""
+
+
+import asyncio
+import re
+from pathlib import Path
+
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from gsa_perdiem_mcp import server as srv
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def test_reserve_hourly_upstream_guards_zero_cap(monkeypatch):
+    """#5: HOURLY_UPSTREAM_CAP <= 0 raises ToolError instead of IndexError."""
+    monkeypatch.setattr(srv, "HOURLY_UPSTREAM_CAP", 0)
+    monkeypatch.setattr(srv, "_upstream_starts", srv.collections.deque())
+    with pytest.raises(ToolError, match="hourly budget of 0"):
+        srv._reserve_hourly_upstream()
+
+
+@pytest.mark.parametrize("city,state,county", [
+    ("Chester", "MA", "Chester"),
+    ("McLean", "VA", "McLean"),
+])
+def test_area_for_county_rejects_town_or_city_names(city, state, county):
+    """#6: Non-county Census places/towns must not be accepted as counties."""
+    r = _run(srv.lookup_city_perdiem(city, state, 2027, county=county))
+    assert r["status"] == "invalid_county"
+
+
+def test_lookup_zip_rejects_city_name_as_county():
+    """#6: Passing a city name (Boston) as county for a ZIP returns invalid_county."""
+    r = _run(srv.lookup_zip_perdiem("01054", 2027, county="Boston"))
+    assert r["status"] == "invalid_county"
+
+
+def test_area_for_county_rejects_contradictory_city_and_county():
+    """#7: Contradictory city vs county outside place_map carve-outs is rejected."""
+    r = _run(srv.lookup_city_perdiem("Dallas", "TX", 2027, county="Harris"))
+    assert r["status"] == "invalid_county"
+
+
+def test_unlisted_installation_still_resolves_by_county():
+    """#7: Unlisted bases/installations without Census records still resolve by county."""
+    r = _run(srv.lookup_city_perdiem("White Sands Missile Range", "NM", 2027, county="Dona Ana"))
+    assert r["status"] == "resolved"
+    assert r["is_standard_rate"] is True
+
+
+def test_multistate_zip_does_not_collide_on_standard_rate():
+    """#8: Cross-state 'S' collision must not match another state's Standard Rate."""
+    # 13850 spans NY (269) and PA ('S'); Allegany is a NY Standard-Rate county.
+    r = _run(srv.lookup_zip_perdiem("13850", 2027, county="Allegany"))
+    assert "error" in r
+    assert "No rate area for this ZIP matches the supplied county" in r["error"]
+    # 20135 spans WV ('S') and VA (Loudoun); Clarke is a VA Standard-Rate county.
+    r2 = _run(srv.lookup_zip_perdiem("20135", 2027, county="Clarke"))
+    assert "error" in r2
+    assert "No rate area for this ZIP matches the supplied county" in r2["error"]
+
+
+@pytest.mark.parametrize("zip_code,county,expected_city", [
+    ("02138", "Middlesex", "Boston / Cambridge"),
+    ("90401", "Los Angeles", "Santa Monica"),
+    ("17033", "Dauphin", "Hershey"),
+])
+def test_zip_county_includes_subcounty_carveout_destinations(zip_code, county, expected_city):
+    """#9: Carve-out ZIPs accept their true Census county."""
+    r = _run(srv.lookup_zip_perdiem(zip_code, 2027, county=county))
+    assert r["status"] == "resolved"
+    assert r["matched_city"] == expected_city
+
+
+def test_unbundled_county_normalization_and_empty_guard(monkeypatch):
+    """#10: Unbundled county filtering strips County/Parish, folds accents, guards empty cq."""
+    async def fake_get(path: str):
+        if path.startswith("zip/"):
+            return {"rates": [{"rate": [{
+                "city": "District of Columbia",
+                "county": "Fairfax County",
+                "meals": 76,
+                "months": {"month": [{"short": "Jan", "value": 250}]},
+            }]}]}
+        return {"rates": [{"rate": [{
+            "city": "Las Cruces",
+            "county": "Doña Ana",
+            "meals": 60,
+            "months": {"month": [{"short": "Jan", "value": 120}]},
+        }]}]}
+
+    monkeypatch.setattr(srv, "_get", fake_get)
+    # Punctuation-only county normalizes to "" and must not match everything.
+    dot = _run(srv.lookup_zip_perdiem("22030", 2020, county="."))
+    assert "error" in dot
+    assert "No rate area for this ZIP matches" in dot["error"]
+
+    # County suffix & accent folding work on unbundled years.
+    ffx = _run(srv.lookup_zip_perdiem("22030", 2020, county="Fairfax County"))
+    assert ffx["status"] == "resolved"
+    assert ffx["matched_city"] == "District of Columbia"
+
+    lc = _run(srv.lookup_city_perdiem("Las Cruces", "NM", 2020, county="Dona Ana County"))
+    assert lc["status"] == "resolved"
+    assert lc["matched_city"] == "Las Cruces"
+
+
+def test_is_full_state_list_unbundled_and_single_nsa_states():
+    """#11: Unbundled 2-NSA ambiguous cities and 1-NSA states are not treated as full-state dumps."""
+    two_nsa_plus_std = {"rates": [{"rate": [
+        {"city": "Alpha", "county": "A", "meals": 70, "months": {"month": [{"short": "Jan", "value": 150}]}},
+        {"city": "Beta", "county": "B", "meals": 75, "months": {"month": [{"short": "Jan", "value": 160}]}},
+        {"city": "Standard Rate", "county": "N/A", "standardRate": "true", "meals": 68, "months": {"month": [{"short": "Jan", "value": 110}]}},
+    ]}]}
+    # Unbundled year (2020): ambiguous with candidates, not unresolved.
+    res_unbundled = srv._resolve_city(two_nsa_plus_std, "BorderTown", "VA", 2020)
+    assert res_unbundled["status"] == "ambiguous"
+    assert len(res_unbundled["candidates"]) == 3
+
+    # 1-NSA state (AR has only Hot Springs in FY2027): [1 NSA, Standard Rate] is not a full-state dump.
+    ar_resp = {"rates": [{"rate": [
+        {"city": "Hot Springs", "county": "Garland", "meals": 74, "months": {"month": [{"short": "Jan", "value": 140}]}},
+        {"city": "Standard Rate", "county": "N/A", "standardRate": "true", "meals": 68, "months": {"month": [{"short": "Jan", "value": 113}]}},
+    ]}]}
+    res_ar = srv._resolve_city(ar_resp, "Hot Springs Village", "AR", 2027)
+    assert res_ar["status"] == "ambiguous"
+    assert len(res_ar["candidates"]) == 2
+
+
+def test_compare_locations_rejects_unknown_keys_and_preserves_full_error(monkeypatch):
+    """#12: Unknown keys in locations[i] raise UserInputError; per-row errors aren't truncated at 200 chars."""
+    with pytest.raises(srv.UserInputError, match=r"locations\[0\] has unknown key\(s\): conty"):
+        _run(srv.compare_locations([{"city": "Austin", "state": "TX", "conty": "Travis"}], 2027))
+
+    long_msg = "X" * 320
+    async def fail_get(path: str):
+        raise ToolError(long_msg)
+
+    monkeypatch.setattr(srv, "_get", fail_get)
+    r = _run(srv.compare_locations([{"city": "Boise", "state": "VA"}], 2027))
+    assert r["locations"][0]["error"] == long_msg
+
+
+def test_safe_int_catches_overflow():
+    """#12: _safe_int catches OverflowError on inf / 1e400 instead of crashing."""
+    assert srv._safe_int("inf") == 0
+    assert srv._safe_int("-inf", default=7) == 7
+    assert srv._safe_int("1e400", default=9) == 9
+    assert srv._safe_int(float("inf"), default=5) == 5
+
+
+def test_get_mie_breakdown_unbundled_fallback_filters_and_notes(monkeypatch):
+    """#13: Unbundled M&IE skips non-positive totals, computes 75% when FirstLastDay is blank/0, and notes empty."""
+    async def fake_tiers(path: str):
+        return [
+            None,
+            {"total": 0},
+            {"total": 68, "FirstLastDay": ""},
+            {"total": 80, "FirstLastDay": "null"},
+            {"total": 86, "FirstLastDay": 0},
+        ]
+
+    monkeypatch.setattr(srv, "_get", fake_tiers)
+    r = _run(srv.get_mie_breakdown(2020))
+    assert [t["total"] for t in r["tiers"]] == [68.0, 80.0, 86.0]
+    assert [t["first_last_day_75pct"] for t in r["tiers"]] == [51.0, 60.0, 64.5]
+    assert "note" not in r
+
+    async def fake_empty(path: str):
+        return []
+
+    monkeypatch.setattr(srv, "_get", fake_empty)
+    empty = _run(srv.get_mie_breakdown(2020))
+    assert empty["tiers"] == []
+    assert "no M&IE breakdown data" in empty["note"]
+
+
+def test_check_sources_matches_two_digit_and_four_digit_fy():
+    """#14: check_sources.py detects 2-digit FY28 as well as 4-digit FY2028 labels."""
+    src = Path(__file__).resolve().parents[1] / "scripts" / "check_sources.py"
+    text = src.read_text()
+    m = re.search(r're\.findall\(r"([^"]+)"', text)
+    assert m is not None
+    pattern = m.group(1)
+    sample = "<a>FY 28 Per Diem Rates</a> <a>FY29 Per Diem ZIP</a> <a>FY2030 Rates</a>"
+    found = sorted({
+        2000 + int(y) if len(y) == 2 else int(y)
+        for y in re.findall(pattern, sample, re.IGNORECASE)
+    })
+    assert found == [2028, 2029, 2030]
+
+
+# ===========================================================================
+# Consolidated from test_content_e2e_20261010.py
+# ===========================================================================
+
+"""Content audit: reject misleading location input and split-trip totals."""
+import asyncio
+
+import pytest
+
+from gsa_perdiem_mcp import server as srv
+
+
+@pytest.mark.parametrize("zip_code", ["12345-garbage", "12345-1234-extra", "12345-", "12345-123", "１２３４５"])
+def test_malformed_zip_is_rejected_before_lookup(zip_code):
+    with pytest.raises(ValueError, match="5-digit US ZIP"):
+        asyncio.run(srv.lookup_zip_perdiem(zip_code, 2027))
+
+
+@pytest.mark.parametrize("city,state,county", [
+    ("Cambridge", "MA", "Essex"),
+    ("Santa Monica", "CA", "San Diego"),
+    ("Sedona", "AZ", "Maricopa"),
+])
+def test_carveout_does_not_ignore_conflicting_county(city, state, county):
+    r = asyncio.run(srv.lookup_city_perdiem(city, state, 2027, county))
+    assert r["status"] == "invalid_county"
+    assert "mie_daily" not in r
+    assert "city or locality" in r["note"]
+    estimate = asyncio.run(srv.estimate_travel_cost(city, state, 2, "Oct", 2027, county))
+    assert "grand_total" not in estimate
+
+
+def test_split_month_guidance_separates_lodging_from_trip_mie():
+    def estimate(nights, month):
+        return asyncio.run(srv.estimate_travel_cost(
+            "Washington", "DC", nights, month, 2027, "District of Columbia"))
+    first, second, whole = estimate(2, "Oct"), estimate(2, "Nov"), estimate(4, "Oct")
+    # Each independent segment adds a calendar day; adding grand totals
+    # overstates M&IE by half a daily allowance at each join.
+    assert first["mie_total"] + second["mie_total"] - whole["mie_total"] == 46
+    assert whole["mie_total"] == 414
+    note = first["rate_month_note"]
+    assert "lodging_total" in note and "once for the entire trip" in note
+    assert "Do not add" in note and "grand_total" in note
+    assert "each month's nights separately and add them" not in note
+
+
+def test_comparison_keeps_each_rows_source():
+    r = asyncio.run(srv.compare_locations([
+        {"city": "Cambridge", "state": "MA", "county": "Middlesex"},
+        {"city": "Cambridge", "state": "MA", "county": "Essex"},
+    ], 2027))
+    assert {row["status"] for row in r["locations"]} == {"resolved", "invalid_county"}
+    for row in r["locations"]:
+        assert row["source"]["kind"] == "bundled_gsa_files"
+        assert row["source"]["fiscal_year"] == 2027
+        assert "gsa.gov" in row["source"]["rate_file"]
+
+
+def test_published_description_does_not_add_independent_trip_mie():
+    tools = asyncio.run(srv.mcp.list_tools())
+    description = next(t.description for t in tools if t.name == "estimate_travel_cost")
+    assert "add only each month's lodging_total" in description
+    assert "Calculate M&IE once across the actual trip days" in description
+    assert "Do not add" in description and "grand_total" in description
+    assert "month's nights separately and add them" not in description
+
+
+def test_no_key_boston_county_lookup_estimate_and_comparison(monkeypatch):
+    monkeypatch.delenv("PERDIEM_API_KEY", raising=False)
+    async def no_network(*args, **kwargs):
+        raise AssertionError("A bundled city-plus-county request must not call the API")
+    monkeypatch.setattr(srv, "_get", no_network)
+    city = dict(city="Boston", state="MA", county="Suffolk", fiscal_year=2027)
+    lookup = asyncio.run(srv.lookup_city_perdiem(**city))
+    assert lookup["lodging_by_month"]["Nov"] == 213 and lookup["mie_daily"] == 92
+    estimate = asyncio.run(srv.estimate_travel_cost(**city, num_nights=4, travel_month="Nov"))
+    assert estimate["grand_total"] == 1266 and estimate["source"]["kind"] == "bundled_gsa_files"
+    comparison = asyncio.run(srv.compare_locations([
+        {"city": "Boston", "state": "MA", "county": "Suffolk"},
+        {"city": "Washington", "state": "DC", "county": "District of Columbia"},
+    ], 2027))
+    assert [row["max_daily_total"] for row in comparison["locations"]] == [457, 387]
+    tools = asyncio.run(srv.mcp.list_tools())
+    description = next(t.description for t in tools if t.name == "get_data_status")
+    assert "supplied county for a bundled year also need no key or network call" in description
+    assert "supplied county" in srv.get_data_status()["access_note"]

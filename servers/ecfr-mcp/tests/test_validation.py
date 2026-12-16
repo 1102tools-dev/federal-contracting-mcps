@@ -1,3 +1,10 @@
+"""eCFR MCP: input validation, forgiving dates/alternates, SDK error recovery, and government error wording."""
+from __future__ import annotations
+
+# ===========================================================================
+# Section: test_validation.py
+# ===========================================================================
+
 # SPDX-License-Identifier: MIT
 """Validation tests for ecfr-mcp.
 
@@ -9,7 +16,6 @@ Tests split into:
 - offline: input validation, response-shape fuzzing via mocked _get_json/_get_xml
 - live: real eCFR API calls (skipped unless MCP_LIVE_TESTS=1)
 """
-from __future__ import annotations
 
 import asyncio
 import json
@@ -911,3 +917,414 @@ def test_decimal_section_survives_as_string(monkeypatch):
             assert "must be a string or integer" not in json.dumps(_payload(r))
     asyncio.run(_run())
     assert observed_sections == ["4.130", "4.13"]
+
+
+# ===========================================================================
+# Section: test_forgiving_inputs.py
+# ===========================================================================
+
+# SPDX-License-Identifier: MIT
+"""1.1.15: get_cfr_content and lookup_far_clause correct two common slips (offline).
+
+- A date past the title's latest available date (today's, say) used to be
+  eCFR's 404. The latest text is returned instead, with a note.
+- A clause alternate after the number ('52.219-14 Alt I') used to be a 404.
+  The basic clause is returned, with a note that the alternate is inside it
+  (or that the clause's text has no such alternate).
+"""
+
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+import ecfr_mcp.server as srv
+
+FIXTURES = Path(__file__).parent / "fixtures" / "ecfr_xml"
+LATEST = "2026-10-30"
+
+
+def _inside(alternate: str) -> str:
+    return (
+        f"eCFR has no separate section for 52.219-9 {alternate}, so this is the basic clause 52.219-9, "
+        f"with {alternate} printed inside it: a paragraph headed {alternate} and its date, then the changes it makes."
+    )
+
+
+@pytest.fixture
+def ecfr(monkeypatch):
+    """eCFR stand-in: the latest date is LATEST, and XML comes from a saved clause."""
+    calls: list[tuple[str, dict]] = []
+    resolved: list[int] = []
+
+    async def get_xml(path, params=None):
+        calls.append((path, dict(params or {})))
+        return (FIXTURES / "t48_52.219-9.xml").read_text(encoding="utf-8")
+
+    async def resolve(title_number):
+        resolved.append(title_number)
+        return LATEST
+
+    monkeypatch.setattr(srv, "_get_xml", get_xml)
+    monkeypatch.setattr(srv, "_resolve_date", resolve)
+    return {"calls": calls, "resolved": resolved}
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+# --- a date past the latest ---------------------------------------------------
+
+def test_todays_date_reads_the_latest_text_with_a_note(ecfr):
+    r = _run(srv.get_cfr_content(section="52.219-9", date="2026-11-03"))
+    assert ecfr["calls"][0][0] == f"/api/versioner/v1/full/{LATEST}/title-48.xml"
+    assert r["date"] == LATEST
+    assert r["note"] == (
+        f"eCFR's latest text for title 48 is dated {LATEST} (eCFR runs a few days behind), "
+        f"so this is the text as of {LATEST}, not 2026-11-03."
+    )
+    assert r["paragraphs"]
+
+
+@pytest.mark.parametrize("date", [LATEST, "2026-10-01", None])
+def test_the_latest_or_an_earlier_date_is_unchanged(ecfr, date):
+    r = _run(srv.get_cfr_content(section="52.219-9", date=date))
+    assert r["date"] == (date or LATEST)
+    assert "note" not in r
+
+
+def test_lookup_far_clause_moves_a_later_date_and_resolves_once(ecfr):
+    r = _run(srv.lookup_far_clause("52.219-9", date="2026-11-03"))
+    assert r["date"] == LATEST and "not 2026-11-03" in r["note"]
+    assert ecfr["calls"][0][1] == {"chapter": "1", "section": "52.219-9"}
+    assert ecfr["resolved"] == [48]
+
+
+def test_raw_xml_says_which_date_it_is(ecfr):
+    r = _run(srv.get_cfr_content(section="52.219-9", date="2027-01-01", raw_xml=True))
+    assert r["date"] == LATEST and "not 2027-01-01" in r["note"]
+
+
+@pytest.mark.parametrize("date,message", [
+    ("2026-11-31", "not a valid calendar date"),
+    ("11/03/2026", "YYYY-MM-DD"),
+    ("2026-11-03T00:00:00", "YYYY-MM-DD"),
+    ("today", "YYYY-MM-DD"),
+    ("current", "not accepted"),
+])
+def test_invalid_dates_are_still_errors(ecfr, date, message):
+    for call in (srv.get_cfr_content(section="52.219-9", date=date), srv.lookup_far_clause("52.219-9", date=date)):
+        with pytest.raises(ValueError, match=message):
+            _run(call)
+    assert ecfr["calls"] == [] and ecfr["resolved"] == []
+
+
+def test_a_later_date_through_the_mcp_pipeline(ecfr):
+    result = _run(srv.mcp.call_tool("lookup_far_clause", {"section_id": "52.219-9 Alt I", "date": "2026-11-03"}))
+    data = json.loads(result.content[0].text)
+    assert data == result.structured_content
+    assert data["date"] == LATEST and data["section"] == "52.219-9"
+    assert "not 2026-11-03." in data["note"] and "Alternate I printed inside it" in data["note"]
+
+
+# --- clause alternates ----------------------------------------------------------
+
+@pytest.mark.parametrize("raw,alternate", [
+    ("52.219-9 Alt I", "Alternate I"),
+    ("52.219-9 Alt. II", "Alternate II"),
+    ("52.219-9 Alternate III", "Alternate III"),
+    ("52.219-9 ALT IV", "Alternate IV"),
+    ("52.219-9 (Alt I)", "Alternate I"),
+    ("52.219-9 (Alternate II)", "Alternate II"),
+    ("FAR 52.219-9, Alternate II", "Alternate II"),
+    ("52.219-9 alt iii", "Alternate III"),
+    ("52.219-9 Alt 2", "Alternate II"),
+    ("§ 52.219-9(c) Alt I", "Alternate I"),
+])
+def test_alternates_return_the_basic_clause(ecfr, raw, alternate):
+    for call in (srv.lookup_far_clause(raw), srv.get_cfr_content(section=raw)):
+        r = _run(call)
+        assert ecfr["calls"][-1][1]["section"] == "52.219-9"
+        assert r["section"] == "52.219-9"
+        assert r["note"] == _inside(alternate)
+        assert any(p.startswith(f"*{alternate}* (") for p in r["paragraphs"])
+
+
+def test_an_alternate_the_clause_lacks_is_named(ecfr):
+    # 52.219-9 has Alternates I-IV; 52.219-14 has none in eCFR's text as of 2026-10-30.
+    for call in (srv.lookup_far_clause("48 CFR 52.219–9 Alt V"), srv.get_cfr_content(section="52.219-9 Alt 5")):
+        r = _run(call)
+        assert r["section"] == "52.219-9"
+        assert r["note"] == (
+            "eCFR has no separate section for 52.219-9 Alternate V, so this is the basic clause 52.219-9. "
+            f"Its text on {LATEST} has no paragraph headed Alternate V."
+        )
+
+
+def test_a_paged_clause_finds_its_alternate_on_any_page(monkeypatch):
+    body = "".join(f"<P>({n}) {'Long clause text. ' * 50}</P>" for n in range(100))
+    xml = (f'<DIV8 N="52.299-1" TYPE="SECTION"><HEAD>52.299-1 Test clause.</HEAD>{body}'
+           '<P><E T="04">Alternate I</E> (JAN 2026). Substitute the following paragraph (a).</P></DIV8>')
+
+    async def get_xml(path, params=None):
+        return xml
+
+    async def resolve(title_number):
+        return LATEST
+
+    monkeypatch.setattr(srv, "_get_xml", get_xml)
+    monkeypatch.setattr(srv, "_resolve_date", resolve)
+    first = _run(srv.lookup_far_clause("52.299-1 Alt I"))
+    assert first["total_pages"] > 1 and "with Alternate I printed inside it" in first["note"]
+    assert not any(p.startswith("*Alternate I* (") for p in first["paragraphs"])  # it is on the last page
+    last = _run(srv.lookup_far_clause("52.299-1 Alt I", page=first["total_pages"]))
+    assert last["paragraphs"][-1].startswith("*Alternate I* (JAN 2026)") and last["note"] == first["note"]
+
+
+def test_raw_xml_cannot_check_for_the_alternate(ecfr):
+    r = _run(srv.get_cfr_content(section="52.219-9 Alt I", raw_xml=True))
+    assert r["note"] == (
+        "eCFR has no separate section for 52.219-9 Alternate I, so this is the basic clause 52.219-9. "
+        "If it has an Alternate I, it is printed inside its text: a paragraph headed Alternate I and its date, "
+        "then the changes it makes."
+    )
+
+
+def test_a_later_date_and_an_alternate_get_both_notes(ecfr):
+    for call in (srv.lookup_far_clause("52.219-9 Alt I", date="2026-11-03"),
+                 srv.get_cfr_content(section="52.219-9 Alt I", date="2026-11-03")):
+        r = _run(call)
+        assert r["note"].startswith(f"eCFR's latest text for title 48 is dated {LATEST}")
+        assert r["note"].endswith("then the changes it makes.")
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("52.219-9 Alt VI", "52.219-9 Alt VI"),     # FAR alternates stop at V
+    ("52.219-9Alt I", "52.219-9Alt I"),         # no separator: not an alternate
+    ("Alt I", "Alt I"),
+    ("(Alt I)", None),
+    ("15.305(a)(2)", "15.305"),
+    ("FAR 52.212-5(b) Alt II", "52.212-5"),
+    ("DFARS 252.204-7012", "252.204-7012"),
+    ("§ 9.104-1", "9.104-1"),
+    ("48 CFR 15.305", "15.305"),
+])
+def test_alternate_stripping_keeps_the_other_cleanups(raw, expected):
+    assert srv._coerce_cfr_str(raw, field="section", strip_prefixes=True, strip_cites=True, strip_alternates=True) == expected
+
+
+def test_parts_and_subparts_are_not_touched(ecfr):
+    assert srv._coerce_cfr_str("52 Alt I", field="part", strip_prefixes=True) == "52 Alt I"
+    assert srv._alternate_named(52) is None and srv._alternate_named("52.219-9") is None
+
+
+# ===========================================================================
+# Section: test_sdk_error_recovery.py
+# ===========================================================================
+
+"""Ordinary user recovery through the actual stdio transport, without network."""
+import asyncio
+import json
+import sys
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+# Only upstream data is replaced. The real installed server, tool registry,
+# schema validation, SDK error serialization and stdio client are exercised.
+DRIVER = '''
+import ecfr_mcp.server as srv
+async def latest(title):
+    return "2026-10-07"
+async def xml(path, params=None):
+    return '<DIV8 N="15.305" TYPE="SECTION"><HEAD>15.305 Proposal evaluation.</HEAD><P>Evaluate proposals.</P></DIV8>'
+async def structure(*args, **kwargs):
+    return {"type":"title","identifier":"2","children":[
+        {"type":"part","identifier":"200","children":[
+            {"type":"section","identifier":"200.320","label":"200.320 Methods of procurement."}
+        ]}
+    ]}
+srv._resolve_date = latest
+srv._get_xml = xml
+srv._get_json = structure
+srv.main()
+'''
+
+
+def _data(result):
+    return result.structured_content or json.loads(result.content[0].text)
+
+
+def test_stdio_preserves_guidance_and_corrected_question_completes():
+    async def workflow():
+        async with stdio_client(StdioServerParameters(command=sys.executable, args=["-c", DRIVER])) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool("compare_versions", {
+                    "section_id": "15.305", "date_before": "2026-10-01", "date_after": "2026-10-10",
+                })
+                assert result.is_error
+                assert "latest available" in result.content[0].text
+                assert "2026-10-07" in result.content[0].text
+                corrected = await session.call_tool("compare_versions", {
+                    "section_id": "15.305", "date_before": "2026-10-01", "date_after": "2026-10-07",
+                })
+                assert not corrected.is_error and _data(corrected)["identical"] is True
+                result = await session.call_tool("list_sections_in_part", {"part_number": "2 CFR 200"})
+                assert result.is_error and "title_number=2" in result.content[0].text
+                corrected = await session.call_tool("list_sections_in_part", {
+                    "part_number": "2 CFR 200", "title_number": 2,
+                })
+                assert not corrected.is_error
+                data = _data(corrected)
+                assert data["title"] == 2 and data["sections"][0]["identifier"] == "200.320"
+    asyncio.run(workflow())
+
+
+# ===========================================================================
+# Section: test_government_errors_1027.py
+# ===========================================================================
+
+"""Government-side failures reach the client as plain, visible messages.
+
+Cases run through the real paced request paths (_fetch_json and
+_get_xml_uncached) with a mock transport: no network, exact wording pinned.
+"""
+import asyncio
+
+import httpx
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from ecfr_mcp import server as srv
+from ecfr_mcp.constants import DEFAULT_TIMEOUT_CONTENT
+
+RAW = "RAW-UPSTREAM-DETAIL-123"
+XML_PATH = "/api/versioner/v1/full/2026-10-01/title-48.xml"
+
+
+def _down(reason):
+    return (
+        f"The government's eCFR API isn't responding right now ({reason}). "
+        "This is on the government's side; try again in a few minutes."
+    )
+
+
+def _limited(wait):
+    return (
+        "The government's eCFR API is limiting requests right now. "
+        f"This is on the government's side. {wait}"
+    )
+
+
+def _use(monkeypatch, outcome):
+    def handler(request):
+        if isinstance(outcome, Exception):
+            raise outcome
+        status, body, headers = outcome
+        return httpx.Response(status, content=body, headers=headers)
+    client = httpx.AsyncClient(base_url="https://www.ecfr.gov", transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(srv, "_get_client", lambda: client)
+
+
+def _fail(monkeypatch, outcome, kind):
+    _use(monkeypatch, outcome)
+    with pytest.raises(srv.GovernmentApiError) as caught:
+        if kind == "xml":
+            asyncio.run(srv._get_xml_uncached(XML_PATH, {"section": "15.305"}))
+        else:
+            asyncio.run(srv._get_json("/api/admin/v1/agencies.json", None, 1))
+    error = caught.value
+    assert isinstance(error, ToolError) and isinstance(error, RuntimeError)
+    assert RAW not in str(error)
+    return str(error)
+
+
+def test_content_timeout_stays_under_hosted_deadline():
+    assert DEFAULT_TIMEOUT_CONTENT == 40.0
+
+
+@pytest.mark.parametrize("kind", ["xml", "json"])
+def test_timeout(monkeypatch, kind):
+    assert _fail(monkeypatch, httpx.ReadTimeout(RAW), kind) == _down("timed out")
+
+
+@pytest.mark.parametrize("kind", ["xml", "json"])
+def test_connect_failure(monkeypatch, kind):
+    assert _fail(monkeypatch, httpx.ConnectError(RAW), kind) == _down("could not connect")
+
+
+@pytest.mark.parametrize("kind", ["xml", "json"])
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_server_error(monkeypatch, kind, status):
+    msg = _fail(monkeypatch, (status, RAW.encode(), {}), kind)
+    assert msg == _down(f"error {status}")
+
+
+@pytest.mark.parametrize("body", [
+    b"<!doctype html><html><title>" + RAW.encode() + b"</title></html>",
+    b"",
+    b'"' + RAW.encode() + b'"',
+    b"42",
+])
+def test_garbage_200_json(monkeypatch, body):
+    assert _fail(monkeypatch, (200, body, {}), "json") == _down("sent an unreadable response")
+
+
+@pytest.mark.parametrize("body", [
+    b"<!DOCTYPE html><html><head><title>" + RAW.encode() + b"</title></head></html>",
+    b"\n  <html lang='en'><body>" + RAW.encode() + b"</body></html>",
+])
+def test_html_page_instead_of_xml(monkeypatch, body):
+    """An HTML outage page is not regulation text: no 'paragraphs' of it."""
+    msg = _fail(monkeypatch, (200, body, {"content-type": "text/html"}), "xml")
+    assert msg == _down("sent an unreadable response")
+
+
+def test_real_xml_still_passes(monkeypatch):
+    _use(monkeypatch, (200, b'<?xml version="1.0"?><DIV8 N="15.305" TYPE="SECTION"><HEAD>x</HEAD></DIV8>', {}))
+    assert "DIV8" in asyncio.run(srv._get_xml_uncached(XML_PATH, {}))
+
+
+@pytest.mark.parametrize("kind", ["xml", "json"])
+def test_rate_limited_with_retry_after(monkeypatch, kind):
+    msg = _fail(monkeypatch, (429, RAW.encode(), {"Retry-After": "120"}), kind)
+    assert msg == _limited("Try again in about 2 minutes.")
+
+
+@pytest.mark.parametrize("kind", ["xml", "json"])
+def test_rate_limited_without_retry_after(monkeypatch, kind):
+    msg = _fail(monkeypatch, (429, RAW.encode(), {}), kind)
+    assert msg == _limited("Wait a few minutes before trying again.")
+
+
+@pytest.mark.parametrize("kind", ["xml", "json"])
+def test_404_keeps_http_404_prefix(monkeypatch, kind):
+    """404 is a request problem, not an outage: callers rely on the prefix."""
+    _use(monkeypatch, (404, b'{"error":"No matching content found."}', {}))
+    with pytest.raises(srv.SourceNotFoundError) as caught:
+        if kind == "xml":
+            asyncio.run(srv._get_xml_uncached(XML_PATH, {}))
+        else:
+            asyncio.run(srv._fetch_json("/x", None, 1))
+    assert str(caught.value).startswith("HTTP 404")
+
+
+def test_visible_through_the_tool(monkeypatch):
+    _use(monkeypatch, (503, RAW.encode(), {}))
+    with pytest.raises(ToolError) as caught:
+        asyncio.run(srv.mcp.call_tool("list_agencies", {}))
+    assert _down("error 503") in str(caught.value)
+    assert RAW not in str(caught.value)
+
+
+def test_content_tool_html_page(monkeypatch):
+    _use(monkeypatch, (200, b"<!doctype html><html>" + RAW.encode() + b"</html>", {}))
+    with pytest.raises(ToolError) as caught:
+        asyncio.run(srv.mcp.call_tool(
+            "get_cfr_content", {"title_number": 48, "date": "2026-10-01", "section": "15.305"}))
+    assert _down("sent an unreadable response") in str(caught.value)
+    assert RAW not in str(caught.value)
