@@ -65,6 +65,8 @@ COLUMNS = {
 }
 FIELDS = [c for c in COLUMNS.values() if c] + ["posted_date", "response_deadline_utc", "is_latest"]
 DIFF_FIELDS = [c for c in COLUMNS.values() if c and c != "notice_id"]
+# Fields that always change when SAM.gov mints a new NoticeId for an amendment.
+VERSION_META_FIELDS = frozenset({"posted_at", "posted_date"})
 ARCHIVED_FIELDS = FIELDS + ["archived_on", "source_file"]
 
 EASTERN = ZoneInfo("America/New_York")
@@ -501,9 +503,23 @@ def archived_upsert_sql(row):
             f"ON CONFLICT(notice_id) DO UPDATE SET {updates};")
 
 
-def build_change_statement(old_row, new_row, file_date, detected_at):
-    """SQL INSERT for genuine in-place field edits on one NoticeId, or None if only is_latest flipped."""
-    changed = [f for f in DIFF_FIELDS if old_row.get(f) != new_row.get(f)]
+def is_award_transition(old_row, new_row):
+    """True when a non-award solicitation advances to a newly posted Award Notice."""
+    return new_row.get("notice_type") == "Award Notice" and old_row.get("notice_type") != "Award Notice"
+
+
+CHANGE_COLUMNS = (
+    "notice_id", "solicitation_number", "detected_date", "detected_at", "department",
+    "naics_code", "changed_fields", "old_values", "new_values", "description_diff",
+)
+
+
+def build_change_tuple(old_row, new_row, file_date, detected_at, exclude_fields=()):
+    """Return a CHANGE_COLUMNS value tuple for genuine field edits, or None if no substantive diff."""
+    excl = set(exclude_fields) if exclude_fields else set()
+    changed = [f for f in DIFF_FIELDS if f not in excl and old_row.get(f) != new_row.get(f)]
+    if "set_aside_code" in changed and "set_aside" in changed:
+        changed.remove("set_aside")
     if not changed:
         return None
     old_vals = {f: old_row.get(f) for f in changed if f != "description"}
@@ -521,9 +537,7 @@ def build_change_statement(old_row, new_row, file_date, detected_at):
         desc_diff = "\n".join(diff_lines)
         if len(desc_diff) > MAX_DIFF_CHARS:
             desc_diff = desc_diff[:MAX_DIFF_CHARS] + "\n... [diff truncated]"
-    cols = ("notice_id", "solicitation_number", "detected_date", "detected_at", "department",
-            "naics_code", "changed_fields", "old_values", "new_values", "description_diff")
-    vals = (
+    return (
         new_row["notice_id"],
         new_row.get("solicitation_number") or old_row.get("solicitation_number"),
         file_date,
@@ -535,7 +549,14 @@ def build_change_statement(old_row, new_row, file_date, detected_at):
         json.dumps(new_vals),
         desc_diff,
     )
-    return (f"INSERT OR IGNORE INTO opportunity_changes ({', '.join(cols)}) VALUES "
+
+
+def build_change_statement(old_row, new_row, file_date, detected_at, exclude_fields=()):
+    """SQL INSERT for genuine field edits on a notice (in-place or new version), or None if no substantive diff."""
+    vals = build_change_tuple(old_row, new_row, file_date, detected_at, exclude_fields=exclude_fields)
+    if vals is None:
+        return None
+    return (f"INSERT OR IGNORE INTO opportunity_changes ({', '.join(CHANGE_COLUMNS)}) VALUES "
             f"({', '.join(quote(v) for v in vals)});")
 
 

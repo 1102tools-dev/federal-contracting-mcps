@@ -682,3 +682,180 @@ def test_ensure_archive_indexes_upgrades_old_definitions_and_passes_authorizer(t
             delattr(srv._TLS, "conn")
         if hasattr(srv._TLS, "inode"):
             delattr(srv._TLS, "inode")
+
+
+def test_sync_detects_new_version_silent_edits_and_filters_noise(tmp_path: Path):
+    """SAM.gov mints a new NoticeId on every amendment; sync must diff latest-by-solicitation."""
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+
+    day1_rows = [
+        # 1. Solicitation whose deadline + set-aside + description will change under a NEW NoticeId
+        base_row(
+            "1" * 32, "Cyber Support RFP", "SOL-EDIT-1", "2026-12-10",
+            Type="Solicitation", SetASideCode="SBA", SetASide="Total Small Business Set-Aside",
+            ResponseDeadLine="2026-12-20T17:00:00-05:00",
+            Description="Original scope line.",
+        ),
+        # 2. Solicitation that advances to an Award Notice (should NOT log as a silent edit)
+        base_row(
+            "2" * 32, "Widget Procurement", "SOL-AWARD-2", "2026-12-01",
+            Type="Solicitation", ResponseDeadLine="2026-12-14T17:00:00-05:00",
+        ),
+        # 3. Solicitation with a posted_at-only new NoticeId (no substantive change -> skip)
+        base_row(
+            "3" * 32, "Attachment Bump Notice", "SOL-NOOP-3", "2026-12-05",
+            Type="Solicitation", ResponseDeadLine="2026-12-30T17:00:00-05:00",
+        ),
+        # 4. Existing Award Notice whose award amount gets corrected under a new NoticeId (SHOULD log)
+        base_row(
+            "4" * 32, "Award Correction Notice", "SOL-AWDEDIT-4", "2026-12-10",
+            Type="Award Notice", **{"Award$": "100000", "Awardee": "ACME CORP"},
+        ),
+    ]
+    (csv_dir / "ContractOpportunitiesFullCSV.csv").write_bytes(make_csv(day1_rows))
+    write_empty_fy_files(csv_dir)
+    S.bootstrap(csv_dir, db_path, snap_path)
+
+    day2_csv = tmp_path / "day2.csv"
+    day2_rows = [
+        *day1_rows,
+        # New NoticeId for SOL-EDIT-1 (amendment)
+        base_row(
+            "a" * 32, "Cyber Support RFP", "SOL-EDIT-1", "2026-12-16",
+            Type="Solicitation", SetASideCode="8A", SetASide="8(a) Set-Aside",
+            ResponseDeadLine="2026-12-28T17:00:00-05:00",
+            Description="Original scope line.\nExtended deadline and switched to 8(a).",
+        ),
+        # New NoticeId for SOL-AWARD-2 (Solicitation -> Award Notice transition -> excluded)
+        base_row(
+            "b" * 32, "Widget Procurement", "SOL-AWARD-2", "2026-12-16",
+            Type="Award Notice", **{"Award$": "250000", "Awardee": "WIDGET INC"},
+        ),
+        # New NoticeId for SOL-NOOP-3 (posted_at-only -> excluded)
+        base_row(
+            "c" * 32, "Attachment Bump Notice", "SOL-NOOP-3", "2026-12-16",
+            Type="Solicitation", ResponseDeadLine="2026-12-30T17:00:00-05:00",
+        ),
+        # New NoticeId for SOL-AWDEDIT-4 (Award Notice -> Award Notice with changed Award$ -> included)
+        base_row(
+            "d" * 32, "Award Correction Notice", "SOL-AWDEDIT-4", "2026-12-16",
+            Type="Award Notice", **{"Award$": "150000", "Awardee": "ACME CORP"},
+        ),
+    ]
+    day2_csv.write_bytes(make_csv(day2_rows))
+
+    res = S.sync_once(
+        db_path, snap_path,
+        csv_path=day2_csv, file_date_override="2026-12-16",
+        mirror_d1=False, allow_small=True,
+    )
+    assert res["changes_logged"] == 2
+
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute(
+            "SELECT notice_id, solicitation_number, changed_fields, old_values, new_values, description_diff "
+            "FROM opportunity_changes ORDER BY solicitation_number"
+        ).fetchall()
+        assert len(rows) == 2
+
+        by_sol = {r[1]: r for r in rows}
+        assert set(by_sol.keys()) == {"SOL-EDIT-1", "SOL-AWDEDIT-4"}
+
+        # SOL-EDIT-1: logged on new NoticeId, no posted_at noise, no duplicate set_aside
+        nid1, _, cf1_raw, old1_raw, new1_raw, diff1 = by_sol["SOL-EDIT-1"]
+        assert nid1 == "a" * 32
+        cf1 = json.loads(cf1_raw)
+        assert "posted_at" not in cf1
+        assert "set_aside" not in cf1  # deduplicated in favor of set_aside_code
+        assert set(cf1) == {"set_aside_code", "response_deadline", "description"}
+        assert json.loads(old1_raw)["set_aside_code"] == "SBA"
+        assert json.loads(new1_raw)["set_aside_code"] == "8A"
+        assert "Extended deadline and switched to 8(a)." in diff1
+
+        # SOL-AWDEDIT-4: award correction logged on new NoticeId
+        nid4, _, cf4_raw, old4_raw, new4_raw, _ = by_sol["SOL-AWDEDIT-4"]
+        assert nid4 == "d" * 32
+        assert json.loads(cf4_raw) == ["award_amount"]
+        assert json.loads(old4_raw)["award_amount"] == 100000.0
+        assert json.loads(new4_raw)["award_amount"] == 150000.0
+    finally:
+        con.close()
+
+
+def test_backfill_changes_builds_6yr_history_and_rebuilds_fts(tmp_path: Path):
+    """backfill_changes diffs archived + active versions chronologically, filters awards, and rebuilds FTS5."""
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+
+    # Active latest version of SOL-SPAN (its prior version is in FY2026 archive)
+    (csv_dir / "ContractOpportunitiesFullCSV.csv").write_bytes(make_csv([
+        base_row(
+            "3" * 32, "Spanning RFP", "SOL-SPAN", "2026-12-10",
+            ResponseDeadLine="2027-01-15T17:00:00-05:00",
+            Description="Active version with quantum networking requirement.",
+        ),
+    ]))
+    write_empty_fy_files(csv_dir, {
+        "FY2022_archived_opportunities.csv": [
+            base_row(
+                "1" * 32, "Old Archive RFP", "SOL-OLD-5YR", "2022-03-01",
+                ArchiveDate="2022-04-01", Active="No",
+                ResponseDeadLine="2022-03-20T17:00:00-05:00",
+                Description="Original 5-year-old scope.",
+            ),
+            base_row(
+                "2" * 32, "Old Archive RFP", "SOL-OLD-5YR", "2022-03-10",
+                ArchiveDate="2022-04-10", Active="No",
+                ResponseDeadLine="2022-03-28T17:00:00-05:00",
+                Description="Amended 5-year-old scope with deadline extension.",
+            ),
+            # Solicitation -> Award Notice in archive should be skipped
+            base_row(
+                "4" * 32, "Awarded RFP", "SOL-AWD", "2022-05-01",
+                Type="Solicitation", ArchiveDate="2022-06-01", Active="No",
+            ),
+            base_row(
+                "5" * 32, "Awarded RFP", "SOL-AWD", "2022-05-20",
+                Type="Award Notice", ArchiveDate="2022-06-20", Active="No",
+                **{"Award$": "500000", "Awardee": "BETA LLC"},
+            ),
+        ],
+        "FY2026_archived_opportunities.csv": [
+            base_row(
+                "6" * 32, "Spanning RFP", "SOL-SPAN", "2026-11-01",
+                ArchiveDate="2026-12-01", Active="No",
+                ResponseDeadLine="2026-12-20T17:00:00-05:00",
+                Description="Prior archived version.",
+            ),
+        ],
+    })
+
+    S.bootstrap(csv_dir, db_path, snap_path)
+    res = S.backfill_changes(db_path, snap_path, mirror_d1=False)
+    assert res["logged_changes_count"] == 2
+    assert res["changes_tracked_since"] == "2022-03-10"
+
+    con = sqlite3.connect(db_path)
+    try:
+        rows = con.execute(
+            "SELECT notice_id, solicitation_number, detected_date, changed_fields FROM opportunity_changes ORDER BY detected_date"
+        ).fetchall()
+        assert len(rows) == 2
+        assert rows[0][0] == "2" * 32 and rows[0][1] == "SOL-OLD-5YR" and rows[0][2] == "2022-03-10"
+        assert rows[1][0] == "3" * 32 and rows[1][1] == "SOL-SPAN" and rows[1][2] == "2026-12-10"
+
+        # FTS5 rebuilt cleanly
+        hits = con.execute(
+            "SELECT rowid FROM opportunity_changes_fts WHERE opportunity_changes_fts MATCH '\"quantum networking\"'"
+        ).fetchall()
+        assert len(hits) == 1
+    finally:
+        con.close()
+
+
