@@ -4,277 +4,27 @@
       "destructiveHint": false,
       "openWorldHint": true,
       "readOnlyHint": true,
-      "title": "Search Documents"
+      "title": "FAR Case History"
     },
-    "description": "Search Federal Register documents.\n\n    Finds proposed rules, final rules, notices, and presidential documents\n    published in the Federal Register since 1994.\n\n    Key parameters:\n    - agencies: list of agency URL slugs (OR logic). Use list_agencies() to find slugs.\n      Common: 'defense-department', 'general-services-administration',\n      'small-business-administration', 'defense-acquisition-regulations-system'\n      (DFARS), 'federal-procurement-policy-office' (OFPP and the CAS Board)\n    - far_council: True for FAR rules, proposed rules and notices (the FAR\n      Council's output). There is no single FAR agency slug: FAR documents\n      are filed jointly under DoD, GSA and NASA, OFPP was added only from\n      about mid-2025 (so the OFPP slug misses earlier FAR rules and adds CAS\n      Board documents), and 'federal-acquisition-regulation-system' holds 2\n      documents ever. far_council=True keeps documents filed by all three of\n      DoD, GSA and NASA; count is exact when far_council.complete is true\n      (narrow by date if not). Cannot be combined with agencies. For FAR\n      clause changes only, cfr_title=48 + cfr_part='1-99' also works.\n    - doc_types: PRORULE (proposed rule), RULE (final rule), NOTICE, PRESDOCU\n    - term: full-text keyword search (strips stop words)\n    - docket_id: docket identifier (token match). 'FAR Case 2023-008' = exact,\n      'FAR Case 2023' = all 2023 cases; partial tokens like 'FAR Case 20'\n      match nothing\n    - regulation_id_number: RIN (precise match, e.g., '9000-AO56')\n    - pub_date_gte/lte: publication date range (YYYY-MM-DD)\n    - comment_date_gte/lte: comment close date range\n    - effective_date_gte/lte: effective date range\n    - correction: True finds only the Office of the Federal Register's own\n      correction notices (C1- prefix documents). Agency-issued corrections\n      ('Final rule; correction.', 'Correcting amendment.') are ordinary RULE\n      documents and are not flagged: search doc_types=['RULE'] with\n      term='correction' and check each document's action.\n    - significant: True for EO 12866 significant rules only\n    - cfr_title + cfr_part: documents affecting a CFR location, e.g.\n      cfr_title=48, cfr_part='52' for FAR part 52 (part accepts ranges\n      like '1-99'; cfr_part requires cfr_title)\n    - presidential_document_type: executive_order, proclamation, memorandum,\n      determination, notice, presidential_order, other. Use\n      ['executive_order'] to count or list executive orders: doc_types=\n      ['PRESDOCU'] alone also returns proclamations, memoranda and notices.\n    - executive_order_number: one EO by number (e.g. 14275)\n    - order: 'executive_order_number' sorts EOs by number (pair it with\n      presidential_document_type=['executive_order'])\n\n    Presidential documents carry executive_order_number, subtype (Executive\n    Order, Proclamation, Memorandum, ...), signing_date and\n    presidential_document_number; other documents omit those keys.\n\n    Count caps at 10,000 for broad queries (count_capped=true says so); use\n    get_facet_counts for the true number, or narrower date ranges.\n    per_page capped at 100 to stay within MCP response size limits.\n\n    Paging: the Federal Register serves only pages 1-50 of any search (a\n    later page silently comes back as page 1), so page > 50 is refused.\n    total_pages is the true page count; when it passes 50,\n    max_reachable_page and paging_note say how to reach the rest (per_page=100\n    reaches 5,000 documents; split the publication date range beyond that).\n    ",
+    "description": "Get all Federal Register documents for a FAR/DFARS case or FAC.\n\n    Pass a docket ID like 'FAR Case 2023-008' (or a FAC number like\n    'FAC 2025-06'). Runs BOTH a docket-id search and a quoted full-text\n    search, then merges the two result sets (deduped by document number)\n    in chronological order to show the full rulemaking progression:\n    ANPRM -> proposed rule -> final rule -> corrections. The dual query\n    matters: FAC introduction and companion documents often carry only\n    internal docket numbers, so a docket-only search returns a partial set.\n\n    Docket matching is token-based, not substring: 'FAR Case 2023' matches\n    all 2023 cases (token '2023' matches '2023-008'), but a partial token\n    like 'FAR Case 20' matches nothing. Be specific to avoid false positives.\n\n    Each document carries matched_by: 'docket' or 'docket+text' when its\n    docket ids name the case, 'text' when it only mentions the case in its\n    text (regulatory agendas, related or companion cases, FAC\n    introductions, public meetings). Read 'text' matches with care.\n\n    Each underlying search returns at most 100 documents. truncated=True\n    flags that one of the searches hit that cap (docket_matches and\n    term_matches carry the API's full counts); narrow the docket_id if so.\n\n    Minimum docket_id length is 3 characters to prevent token matches that\n    return unrelated documents (e.g. 'x' matched 65 random dockets in 0.1.x).\n    ",
     "inputSchema": {
       "properties": {
-        "agencies": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Agencies"
-        },
-        "doc_types": {
-          "anyOf": [
-            {
-              "items": {
-                "enum": [
-                  "PRORULE",
-                  "RULE",
-                  "NOTICE",
-                  "PRESDOCU"
-                ],
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Doc Types"
-        },
-        "term": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Term"
-        },
         "docket_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Docket Id"
-        },
-        "regulation_id_number": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Regulation Id Number"
-        },
-        "pub_date_gte": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Pub Date Gte"
-        },
-        "pub_date_lte": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Pub Date Lte"
-        },
-        "comment_date_gte": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Comment Date Gte"
-        },
-        "comment_date_lte": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Comment Date Lte"
-        },
-        "effective_date_gte": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Effective Date Gte"
-        },
-        "effective_date_lte": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Effective Date Lte"
-        },
-        "correction": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Correction"
-        },
-        "significant": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Significant"
-        },
-        "cfr_title": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Cfr Title"
-        },
-        "cfr_part": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Cfr Part"
-        },
-        "per_page": {
-          "default": 20,
-          "title": "Per Page",
-          "type": "integer"
-        },
-        "page": {
-          "default": 1,
-          "title": "Page",
-          "type": "integer"
-        },
-        "order": {
-          "default": "newest",
-          "enum": [
-            "newest",
-            "oldest",
-            "relevance",
-            "executive_order_number"
-          ],
-          "title": "Order",
+          "title": "Docket Id",
           "type": "string"
-        },
-        "executive_order_number": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Executive Order Number"
-        },
-        "far_council": {
-          "default": false,
-          "title": "Far Council",
-          "type": "boolean"
-        },
-        "presidential_document_type": {
-          "anyOf": [
-            {
-              "items": {
-                "enum": [
-                  "executive_order",
-                  "proclamation",
-                  "memorandum",
-                  "determination",
-                  "notice",
-                  "presidential_order",
-                  "other"
-                ],
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Presidential Document Type"
         }
       },
-      "type": "object",
-      "title": "search_documentsArguments"
+      "required": [
+        "docket_id"
+      ],
+      "title": "far_case_historyArguments",
+      "type": "object"
     },
-    "name": "search_documents",
+    "name": "far_case_history",
     "outputSchema": {
-      "type": "object",
       "additionalProperties": true,
-      "title": "search_documentsDictOutput"
+      "title": "far_case_historyDictOutput",
+      "type": "object"
     }
   },
   {
@@ -295,14 +45,14 @@
       "required": [
         "document_number"
       ],
-      "type": "object",
-      "title": "get_documentArguments"
+      "title": "get_documentArguments",
+      "type": "object"
     },
     "name": "get_document",
     "outputSchema": {
-      "type": "object",
       "additionalProperties": true,
-      "title": "get_documentDictOutput"
+      "title": "get_documentDictOutput",
+      "type": "object"
     }
   },
   {
@@ -326,14 +76,14 @@
       "required": [
         "document_numbers"
       ],
-      "type": "object",
-      "title": "get_documents_batchArguments"
+      "title": "get_documents_batchArguments",
+      "type": "object"
     },
     "name": "get_documents_batch",
     "outputSchema": {
-      "type": "object",
       "additionalProperties": true,
-      "title": "get_documents_batchDictOutput"
+      "title": "get_documents_batchDictOutput",
+      "type": "object"
     }
   },
   {
@@ -343,23 +93,9 @@
       "readOnlyHint": true,
       "title": "Get Facet Counts"
     },
-    "description": "Get document counts grouped by type, agency, topic, or time period.\n\n    Accepts the same filter conditions as search_documents. Returns\n    aggregated counts without individual document results.\n\n    Facets: type, agency, topic (categorical) plus daily, weekly, monthly,\n    quarterly, yearly (publication-date buckets, useful for trend lines).\n\n    Useful for understanding the volume of rulemaking by agency, type, or\n    over time within a date range before drilling into specific documents.\n\n    presidential_document_type (executive_order, proclamation, memorandum,\n    determination, notice, presidential_order, other) narrows to one kind\n    of presidential document, e.g. executive orders per month.\n\n    At least one filter (agencies, doc_types, term, pub_date_gte/lte, or\n    cfr_title) is required. An unfiltered facet query returns the entire\n    all-time aggregate.\n\n    FAR Council counts: facets cannot express \"filed by DoD AND GSA AND\n    NASA\", and no single agency slug covers FAR documents (OFPP only from\n    about mid-2025; 'federal-acquisition-regulation-system' holds 2 documents\n    ever). Count FAR rules with search_documents(far_council=True,\n    doc_types=[...], pub_date_gte/lte=...) and read its count.\n    ",
+    "description": "Get document counts grouped by type, agency, topic, or time period.\n\n    Accepts the same filter conditions as search_documents. Returns\n    aggregated counts without individual document results.\n\n    Facets: type, agency, topic (categorical) plus daily, weekly, monthly,\n    quarterly, yearly (publication-date buckets, useful for trend lines).\n\n    Useful for understanding the volume of rulemaking by agency, type, or\n    over time within a date range before drilling into specific documents.\n\n    presidential_document_type (executive_order, proclamation, memorandum,\n    determination, notice, presidential_order, other) narrows to one kind\n    of presidential document, e.g. executive orders per month.\n\n    At least one filter (agencies, doc_types, term, pub_date_gte/lte,\n    cfr_title, or presidential_document_type) is required. An unfiltered\n    facet query returns the entire all-time aggregate.\n\n    FAR Council counts: facets cannot express \"filed by DoD AND GSA AND\n    NASA\", and no single agency slug covers FAR documents (OFPP only from\n    about mid-2025; 'federal-acquisition-regulation-system' holds 2 documents\n    ever). Count FAR rules with search_documents(far_council=True,\n    doc_types=[...], pub_date_gte/lte=...) and read its count.\n    ",
     "inputSchema": {
       "properties": {
-        "facet": {
-          "enum": [
-            "type",
-            "agency",
-            "topic",
-            "daily",
-            "weekly",
-            "monthly",
-            "quarterly",
-            "yearly"
-          ],
-          "title": "Facet",
-          "type": "string"
-        },
         "agencies": {
           "anyOf": [
             {
@@ -374,6 +110,33 @@
           ],
           "default": null,
           "title": "Agencies"
+        },
+        "cfr_part": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cfr Part"
+        },
+        "cfr_title": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cfr Title"
         },
         "doc_types": {
           "anyOf": [
@@ -396,17 +159,43 @@
           "default": null,
           "title": "Doc Types"
         },
-        "term": {
+        "facet": {
+          "enum": [
+            "type",
+            "agency",
+            "topic",
+            "daily",
+            "weekly",
+            "monthly",
+            "quarterly",
+            "yearly"
+          ],
+          "title": "Facet",
+          "type": "string"
+        },
+        "presidential_document_type": {
           "anyOf": [
             {
-              "type": "string"
+              "items": {
+                "enum": [
+                  "executive_order",
+                  "proclamation",
+                  "memorandum",
+                  "determination",
+                  "notice",
+                  "presidential_order",
+                  "other"
+                ],
+                "type": "string"
+              },
+              "type": "array"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "title": "Term"
+          "title": "Presidential Document Type"
         },
         "pub_date_gte": {
           "anyOf": [
@@ -432,69 +221,30 @@
           "default": null,
           "title": "Pub Date Lte"
         },
-        "cfr_title": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Cfr Title"
-        },
-        "cfr_part": {
+        "term": {
           "anyOf": [
             {
               "type": "string"
             },
             {
-              "type": "integer"
-            },
-            {
               "type": "null"
             }
           ],
           "default": null,
-          "title": "Cfr Part"
-        },
-        "presidential_document_type": {
-          "anyOf": [
-            {
-              "items": {
-                "enum": [
-                  "executive_order",
-                  "proclamation",
-                  "memorandum",
-                  "determination",
-                  "notice",
-                  "presidential_order",
-                  "other"
-                ],
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Presidential Document Type"
+          "title": "Term"
         }
       },
       "required": [
         "facet"
       ],
-      "type": "object",
-      "title": "get_facet_countsArguments"
+      "title": "get_facet_countsArguments",
+      "type": "object"
     },
     "name": "get_facet_counts",
     "outputSchema": {
-      "type": "object",
       "additionalProperties": true,
-      "title": "get_facet_countsDictOutput"
+      "title": "get_facet_countsDictOutput",
+      "type": "object"
     }
   },
   {
@@ -537,14 +287,14 @@
           "type": "integer"
         }
       },
-      "type": "object",
-      "title": "get_public_inspectionArguments"
+      "title": "get_public_inspectionArguments",
+      "type": "object"
     },
     "name": "get_public_inspection",
     "outputSchema": {
-      "type": "object",
       "additionalProperties": true,
-      "title": "get_public_inspectionDictOutput"
+      "title": "get_public_inspectionDictOutput",
+      "type": "object"
     }
   },
   {
@@ -557,6 +307,11 @@
     "description": "List agencies with their IDs, names, slugs, and parent agencies.\n\n    Use the 'slug' values with search_documents() and other tools.\n    Common procurement slugs:\n    - defense-department (DoD)\n    - general-services-administration (GSA)\n    - national-aeronautics-and-space-administration (NASA)\n    - defense-acquisition-regulations-system (DARS/DFARS)\n    - federal-procurement-policy-office (OFPP and the CAS Board)\n    - small-business-administration (SBA)\n    - veterans-affairs-department (VA)\n\n    The FAR has no single slug. FAR rules and notices are filed jointly\n    under DoD, GSA and NASA; OFPP was added only from about mid-2025, so\n    the OFPP slug misses earlier FAR rules. The agency named 'Federal\n    Acquisition Regulation System' (federal-acquisition-regulation-system)\n    holds 2 documents ever; it carries a note in these results. For FAR\n    documents use search_documents(far_council=True) or\n    open_comment_periods(far_council=True).\n\n    Parameters:\n    - query: optional case-insensitive substring match against name, short_name,\n      and slug. Recommended: narrow results before pulling full detail.\n    - include_detail: if False (default), returns only id/name/short_name/slug/parent_id.\n      If True, returns all fields (description, urls, etc.). The full dump is ~700KB.\n    ",
     "inputSchema": {
       "properties": {
+        "include_detail": {
+          "default": false,
+          "title": "Include Detail",
+          "type": "boolean"
+        },
         "query": {
           "anyOf": [
             {
@@ -568,21 +323,16 @@
           ],
           "default": null,
           "title": "Query"
-        },
-        "include_detail": {
-          "default": false,
-          "title": "Include Detail",
-          "type": "boolean"
         }
       },
-      "type": "object",
-      "title": "list_agenciesArguments"
+      "title": "list_agenciesArguments",
+      "type": "object"
     },
     "name": "list_agencies",
     "outputSchema": {
-      "type": "object",
       "additionalProperties": true,
-      "title": "list_agenciesDictOutput"
+      "title": "list_agenciesDictOutput",
+      "type": "object"
     }
   },
   {
@@ -610,6 +360,16 @@
           "default": null,
           "title": "Agencies"
         },
+        "far_council": {
+          "default": false,
+          "title": "Far Council",
+          "type": "boolean"
+        },
+        "limit": {
+          "default": 50,
+          "title": "Limit",
+          "type": "integer"
+        },
         "term": {
           "anyOf": [
             {
@@ -621,26 +381,16 @@
           ],
           "default": null,
           "title": "Term"
-        },
-        "limit": {
-          "default": 50,
-          "title": "Limit",
-          "type": "integer"
-        },
-        "far_council": {
-          "default": false,
-          "title": "Far Council",
-          "type": "boolean"
         }
       },
-      "type": "object",
-      "title": "open_comment_periodsArguments"
+      "title": "open_comment_periodsArguments",
+      "type": "object"
     },
     "name": "open_comment_periods",
     "outputSchema": {
-      "type": "object",
       "additionalProperties": true,
-      "title": "open_comment_periodsDictOutput"
+      "title": "open_comment_periodsDictOutput",
+      "type": "object"
     }
   },
   {
@@ -648,27 +398,277 @@
       "destructiveHint": false,
       "openWorldHint": true,
       "readOnlyHint": true,
-      "title": "FAR Case History"
+      "title": "Search Documents"
     },
-    "description": "Get all Federal Register documents for a FAR/DFARS case or FAC.\n\n    Pass a docket ID like 'FAR Case 2023-008' (or a FAC number like\n    'FAC 2025-06'). Runs BOTH a docket-id search and a quoted full-text\n    search, then merges the two result sets (deduped by document number)\n    in chronological order to show the full rulemaking progression:\n    ANPRM -> proposed rule -> final rule -> corrections. The dual query\n    matters: FAC introduction and companion documents often carry only\n    internal docket numbers, so a docket-only search returns a partial set.\n\n    Docket matching is token-based, not substring: 'FAR Case 2023' matches\n    all 2023 cases (token '2023' matches '2023-008'), but a partial token\n    like 'FAR Case 20' matches nothing. Be specific to avoid false positives.\n\n    Each document carries matched_by: 'docket' or 'docket+text' when its\n    docket ids name the case, 'text' when it only mentions the case in its\n    text (regulatory agendas, related or companion cases, FAC\n    introductions, public meetings). Read 'text' matches with care.\n\n    Each underlying search returns at most 100 documents. truncated=True\n    flags that one of the searches hit that cap (docket_matches and\n    term_matches carry the API's full counts); narrow the docket_id if so.\n\n    Minimum docket_id length is 3 characters to prevent token matches that\n    return unrelated documents (e.g. 'x' matched 65 random dockets in 0.1.x).\n    ",
+    "description": "Search Federal Register documents.\n\n    Finds proposed rules, final rules, notices, and presidential documents\n    published in the Federal Register since 1994.\n\n    Key parameters:\n    - agencies: list of agency URL slugs (OR logic). Use list_agencies() to find slugs.\n      Common: 'defense-department', 'general-services-administration',\n      'small-business-administration', 'defense-acquisition-regulations-system'\n      (DFARS), 'federal-procurement-policy-office' (OFPP and the CAS Board)\n    - far_council: True for FAR rules, proposed rules and notices (the FAR\n      Council's output). There is no single FAR agency slug: FAR documents\n      are filed jointly under DoD, GSA and NASA, OFPP was added only from\n      about mid-2025 (so the OFPP slug misses earlier FAR rules and adds CAS\n      Board documents), and 'federal-acquisition-regulation-system' holds 2\n      documents ever. far_council=True keeps documents filed by all three of\n      DoD, GSA and NASA; count is exact when far_council.complete is true\n      (narrow by date if not). Cannot be combined with agencies. For FAR\n      clause changes only, cfr_title=48 + cfr_part='1-99' also works.\n    - doc_types: PRORULE (proposed rule), RULE (final rule), NOTICE, PRESDOCU\n    - term: full-text keyword search (strips stop words)\n    - docket_id: docket identifier (token match). 'FAR Case 2023-008' = exact,\n      'FAR Case 2023' = all 2023 cases; partial tokens like 'FAR Case 20'\n      match nothing\n    - regulation_id_number: RIN (precise match, e.g., '9000-AO56')\n    - pub_date_gte/lte: publication date range (YYYY-MM-DD)\n    - comment_date_gte/lte: comment close date range\n    - effective_date_gte/lte: effective date range\n    - correction: True finds only the Office of the Federal Register's own\n      correction notices (C1- prefix documents). Agency-issued corrections\n      ('Final rule; correction.', 'Correcting amendment.') are ordinary RULE\n      documents and are not flagged: search doc_types=['RULE'] with\n      term='correction' and check each document's action.\n    - significant: True for EO 12866 significant rules only\n    - cfr_title + cfr_part: documents affecting a CFR location, e.g.\n      cfr_title=48, cfr_part='52' for FAR part 52 (part accepts ranges\n      like '1-99'; cfr_part requires cfr_title)\n    - presidential_document_type: executive_order, proclamation, memorandum,\n      determination, notice, presidential_order, other. Use\n      ['executive_order'] to count or list executive orders: doc_types=\n      ['PRESDOCU'] alone also returns proclamations, memoranda and notices.\n    - executive_order_number: one EO by number (e.g. 14275)\n    - order: 'executive_order_number' sorts EOs by number (pair it with\n      presidential_document_type=['executive_order'])\n\n    Presidential documents carry executive_order_number, subtype (Executive\n    Order, Proclamation, Memorandum, ...), signing_date and\n    presidential_document_number; other documents omit those keys.\n\n    Count caps at 10,000 for broad queries (count_capped=true says so); use\n    get_facet_counts for the true number, or narrower date ranges.\n    per_page capped at 100 to stay within MCP response size limits.\n\n    Paging: the Federal Register serves only pages 1-50 of any search (a\n    later page silently comes back as page 1), so page > 50 is refused.\n    total_pages is the true page count; when it passes 50,\n    max_reachable_page and paging_note say how to reach the rest (per_page=100\n    reaches 5,000 documents; split the publication date range beyond that).\n    ",
     "inputSchema": {
       "properties": {
+        "agencies": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Agencies"
+        },
+        "cfr_part": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cfr Part"
+        },
+        "cfr_title": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cfr Title"
+        },
+        "comment_date_gte": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Comment Date Gte"
+        },
+        "comment_date_lte": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Comment Date Lte"
+        },
+        "correction": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Correction"
+        },
+        "doc_types": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "PRORULE",
+                  "RULE",
+                  "NOTICE",
+                  "PRESDOCU"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Doc Types"
+        },
         "docket_id": {
-          "title": "Docket Id",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Docket Id"
+        },
+        "effective_date_gte": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effective Date Gte"
+        },
+        "effective_date_lte": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effective Date Lte"
+        },
+        "executive_order_number": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Executive Order Number"
+        },
+        "far_council": {
+          "default": false,
+          "title": "Far Council",
+          "type": "boolean"
+        },
+        "order": {
+          "default": "newest",
+          "enum": [
+            "newest",
+            "oldest",
+            "relevance",
+            "executive_order_number"
+          ],
+          "title": "Order",
           "type": "string"
+        },
+        "page": {
+          "default": 1,
+          "title": "Page",
+          "type": "integer"
+        },
+        "per_page": {
+          "default": 20,
+          "title": "Per Page",
+          "type": "integer"
+        },
+        "presidential_document_type": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "executive_order",
+                  "proclamation",
+                  "memorandum",
+                  "determination",
+                  "notice",
+                  "presidential_order",
+                  "other"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Presidential Document Type"
+        },
+        "pub_date_gte": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pub Date Gte"
+        },
+        "pub_date_lte": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pub Date Lte"
+        },
+        "regulation_id_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Regulation Id Number"
+        },
+        "significant": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Significant"
+        },
+        "term": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Term"
         }
       },
-      "required": [
-        "docket_id"
-      ],
-      "type": "object",
-      "title": "far_case_historyArguments"
+      "title": "search_documentsArguments",
+      "type": "object"
     },
-    "name": "far_case_history",
+    "name": "search_documents",
     "outputSchema": {
-      "type": "object",
       "additionalProperties": true,
-      "title": "far_case_historyDictOutput"
+      "title": "search_documentsDictOutput",
+      "type": "object"
     }
   }
 ]
