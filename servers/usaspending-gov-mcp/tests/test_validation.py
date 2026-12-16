@@ -237,6 +237,18 @@ def test_state_code_is_uppercased():
     assert filters["place_of_performance_locations"][0]["state"] == "MD"
 
 
+def test_validate_date_strips_surrounding_whitespace():
+    from usaspending_gov_mcp.server import _validate_date
+    assert _validate_date(" 2026-12-01 ", "time_period_start") == "2026-12-01"
+
+
+def test_dod_lag_note_strips_whitespace_window_end():
+    from usaspending_gov_mcp.server import _dod_lag_note
+    # Recent padded date should parse cleanly without ValueError
+    note = _dod_lag_note(" 2026-12-01 ")
+    assert note is None or isinstance(note, str)
+
+
 # ---------------------------------------------------------------------------
 # P3: error hygiene
 # ---------------------------------------------------------------------------

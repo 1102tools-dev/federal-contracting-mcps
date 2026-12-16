@@ -1,6 +1,6 @@
 # GSA Per Diem Rates MCP: Testing
 
-622 regression tests: 355 run offline on every release, and 267 call the live GSA Per Diem API when you turn them on.
+623 regression tests: 356 run offline on every release, and 267 call the live GSA Per Diem API when you turn them on.
 
 ## What is tested
 
@@ -41,6 +41,11 @@ The offline suite ignores any `PERDIEM_API_KEY` in your shell, so it runs the sa
 - **Rate limits.** A free api.data.gov key allows 1,000 requests per hour. The server spaces keyed requests (0.6 seconds by default, set with `FEDERAL_API_MIN_INTERVAL_SECONDS`), caps itself at 950 upstream calls per rolling hour, shares the api.data.gov pacing bucket with Regulations.gov when both use the same key, and honors `Retry-After` without automatic retries.
 
 ## History
+
+### 2026-12-16 9-MCP Polish Pass (`1.2.10`)
+
+- Updated hosted Worker `deploy/gsa-perdiem/src/mcp.ts` for cross-server edge parity: allow `HEAD` on `publicDocs` (null body), set `Allow: GET` on `/health` HTTP 405, and move `withinLocalLimit` after method/body/listen checks with `raw` body.
+- **Verification:** Added regression test in `deploy/gsa-perdiem/test/worker.test.ts`. Offline Python **356 passed, 267 skipped, 0 failed**; Worker `deploy/gsa-perdiem` `npm run check && npm test` (**42 passed, 0 failed**); deployed `gsa-perdiem-mcp` (`d04c0ce4-ae3a-4351-bfd7-5423788eb518`) and verified live (`HEAD /privacy` 200, `POST /health` 405 `Allow: GET`, `GET /health` 200, `initialize` + `tools/list` 7/7 tools).
 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.2.10`)
 

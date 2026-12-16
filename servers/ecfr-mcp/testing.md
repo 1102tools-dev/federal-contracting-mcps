@@ -1,6 +1,6 @@
 # eCFR MCP: Testing
 
-544 regression tests: 426 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 30 hosted Worker unit tests in `deploy/ecfr`).
+547 regression tests: 429 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 35 hosted Worker unit tests in `deploy/ecfr` and 31 loader tests in `tests/test_ecfr_loader.py`).
 
 ## What is tested
 
@@ -41,6 +41,11 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 - **Not a legal edition.** eCFR is not the official annual CFR. Pending amendment links and editorial notes do not by themselves establish legal effect, and codified text does not establish whether a rule or agency deviation applies to a particular procurement.
 
 ## History
+
+### 2026-12-16 All-9-MCP Polish Pass (`1.1.17`)
+
+- **Worker HTTP edge polish (`deploy/ecfr/src/worker.ts`):** Added `HEAD` support on `publicDocs` (`/privacy`, `/terms`, `/support`, `/.well-known/*` returning `200` with null body), added `Allow: GET` on `/health` HTTP 405, moved `withinLocalLimit()` after method/body validation (passing `body` on `/mcp` so 405/413 never burn rate tokens and rate-limited JSON-RPC errors preserve `id`), and lowercased the legacy `Content-Type` media-type check (`Application/JSON` → `200` instead of `415`).
+- **Verification:** Added Worker edge regression tests in `deploy/ecfr/test/worker.test.ts`. Worker `deploy/ecfr` (`npm test` + `tsc --noEmit`): **35 passed, 0 failed**; offline Python: **429 passed, 118 skipped, 0 failed** (`547` total); `tests/test_ecfr_loader.py`: **31 passed, 0 failed**. Deployed `ecfr-mcp` to production and verified `HEAD /privacy` (200), `POST /health` (405 `Allow: GET`), `Content-Type: Application/JSON` (200), and live `initialize`/`tools/list` (13 tools).
 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.1.17`)
 

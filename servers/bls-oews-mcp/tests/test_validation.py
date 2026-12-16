@@ -551,6 +551,12 @@ def test_igce_benchmark_software_devs():
     assert payload["benchmarks"]["Annual Mean Wage"]["numeric_annual"] == int(bundled)
 
 
+def test_igce_benchmark_normalizes_occ_code():
+    payload = _payload(asyncio.run(_call("igce_wage_benchmark", occ_code=" 15-1252 ")))
+    assert payload["occ_code"] == "151252"
+    assert payload["occ_title"] == "Software Developers"
+
+
 # ---------------------------------------------------------------------------
 # 0.2.1: extra='forbid' applied to every tool
 # ---------------------------------------------------------------------------

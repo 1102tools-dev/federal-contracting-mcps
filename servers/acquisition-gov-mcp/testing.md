@@ -1,6 +1,6 @@
 # Acquisition.gov MCP: Testing
 
-377 regression tests for the local 5-tool Python package (374 offline on every release, 3 opt-in live tests), plus **29 hosted Cloudflare Worker tests** (`deploy/acquisition-gov/test/worker.test.ts`), **91 loader/sync/push/OCR guard tests** (`tests/test_acquisition_gov_*.py`), and a **179-case Python/Worker fixture parity suite**.
+377 regression tests for the local 5-tool Python package (374 offline on every release, 3 opt-in live tests), plus **30 hosted Cloudflare Worker tests** (`deploy/acquisition-gov/test/worker.test.ts`), **91 loader/sync/push/OCR guard tests** (`tests/test_acquisition_gov_*.py`), and a **179-case Python/Worker fixture parity suite**.
 
 ## What is tested
 
@@ -22,7 +22,7 @@ ACQUISITION_GOV_LIVE_TESTS=1 uv run pytest        # add opt-in live tests (3 tes
 Hosted Worker (from `deploy/acquisition-gov`):
 
 ```sh
-npx tsc --noEmit && npm test                      # 29 offline Worker tests
+npx tsc --noEmit && npm test                      # 30 offline Worker tests
 ```
 
 Loader, sync, push, and parity suites (from repo root):
@@ -39,6 +39,11 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 - **Model text vs binding regulation:** RFO model text and agency class deviations are informational references; check your solicitation and agency supplement for binding contract clauses.
 
 ## History
+
+### 2026-12-16 All-9-MCP Polish Pass (`1.0.19`)
+
+- **Worker HTTP edge polish (`deploy/acquisition-gov/src/worker.ts`):** Added `HEAD` support on `publicDocs` (`/privacy`, `/terms`, `/support`, `/.well-known/*` returning `200` with null body), added `Allow: GET` on `/health` HTTP 405, and moved `withinLocalLimit()` after method/body validation (passing `body` on `/mcp` so 405/413 never burn rate tokens and rate-limited JSON-RPC errors preserve `id`).
+- **Verification:** Added Worker edge regression tests in `deploy/acquisition-gov/test/worker.test.ts`. Worker `deploy/acquisition-gov` (`npm test` + `tsc --noEmit`): **30 passed, 0 failed**; offline Python: **374 passed, 3 skipped, 0 failed** (`377` total); `tests/test_acquisition_gov_*.py`: **91 passed, 0 failed**. Deployed `acquisition-gov-mcp` to production and verified `HEAD /privacy` (200), `POST /health` (405 `Allow: GET`), and live `initialize`/`tools/list` (5 tools).
 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.0.19`)
 

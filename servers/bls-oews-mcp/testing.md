@@ -1,6 +1,6 @@
 # BLS OEWS MCP: Testing
 
-327 regression tests: 326 run offline on every release, and 1 optional parity check compares the bundled data with the live BLS API when you turn it on.
+328 regression tests: 327 run offline on every release, and 1 optional parity check compares the bundled data with the live BLS API when you turn it on.
 
 ## What is tested
 
@@ -37,6 +37,12 @@ BLS_LIVE_TESTS=1 uv run pytest tests/test_live_parity.py   # live BLS API parity
 - **BLS footnote file.** Direct download of BLS's flat footnote file returned HTTP 403 during October 2026 checks; footnotes were confirmed through the BLS API instead.
 
 ## History
+
+### 2026-12-16 9-MCP Polish Pass & PyPI Release (`1.1.9`)
+
+- Updated hosted Worker `deploy/bls-oews/src/worker.ts` for cross-server edge parity: allow `HEAD` on `publicDocs` (null body), set `Allow: GET` on `/health` HTTP 405, move `withinLocalLimit` after method/body/listen checks with `body`, and lowercase `Content-Type` before legacy media-type validation (so `Application/JSON` returns 200 instead of 415).
+- Normalized `occ_code` returned by `igce_wage_benchmark` in both `deploy/bls-oews/src/tools.ts` and `servers/bls-oews-mcp/src/bls_oews_mcp/server.py` (e.g. `" 15-1252 "` → `"151252"`, matching `get_wage_data` and `compare_metros` with full Python/TS parity).
+- **Verification:** Added Worker regression tests in `deploy/bls-oews/test/tools.test.ts` and Python regression test `test_igce_benchmark_normalizes_occ_code` in `tests/test_validation.py`. Offline Python **327 passed, 1 skipped, 0 failed**; Worker `deploy/bls-oews` `npm run check && npm test` (**38 passed, 0 failed**); deployed `bls-oews-mcp` (`657fcc1b-fa5e-4be2-9630-fe3d72fcf875`), published `bls-oews-mcp` **`1.1.9`** to PyPI, and verified live (`HEAD /privacy` 200, `POST /health` 405 `Allow: GET`, `Content-Type: Application/JSON` 200, `igce_wage_benchmark` normalized `occ_code: "151252"`).
 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.1.8`)
 

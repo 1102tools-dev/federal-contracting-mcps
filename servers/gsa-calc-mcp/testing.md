@@ -1,6 +1,6 @@
 # GSA CALC+ MCP: Testing
 
-504 regression tests: 382 run offline on every release, and 122 call the live GSA CALC+ API when you turn them on.
+507 regression tests: 385 run offline on every release, and 122 call the live GSA CALC+ API when you turn them on.
 
 ## What is tested
 
@@ -42,6 +42,11 @@ Live tests are paced automatically. See [tests/README.md](tests/README.md) for w
 - **Rate limits.** GSA does not publish a numeric limit for CALC+. The server shares a budget of 500 requests per rolling hour, starts requests at least 0.6 seconds apart with two in flight, and honors `Retry-After` without automatic retries.
 
 ## History
+
+### 2026-12-16 9-MCP Polish Pass (`1.0.26`)
+
+- Updated hosted Worker `deploy/gsa-calc/src/index.ts` for cross-server edge parity: allow `HEAD` on `publicDocs` (null body), set `Allow: GET` on `/health` HTTP 405, move `withinLocalLimit` after method/body/listen checks with `body`, call `sanitizeForwardHeaders(headers, env)`, and route `catch` (`explainUnavailable`) responses through `logToolCall`.
+- **Verification:** Offline Python **385 passed, 122 skipped, 0 failed**; Worker `deploy/gsa-calc` `npm run check` (`tsc --noEmit` + **10 passed, 0 failed**); deployed `gsa-calc-mcp` (`923cbbc6-3044-4404-882a-87b7dd28eaa4`) and verified live (`HEAD /privacy` 200, `POST /health` 405 `Allow: GET`, `GET /health` 200, `initialize` + `tools/list` 8/8 tools).
 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.0.26`)
 

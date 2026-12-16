@@ -1,6 +1,6 @@
 # Regulations.gov MCP: Testing
 
-336 regression tests: 217 run offline on every release, and 119 call the live Regulations.gov API when you turn them on with a key.
+342 Python regression tests (`223` offline on every release, `119` live-gated with a key), plus `8` Cloudflare Worker tests in `deploy/regulations-gov/test/index.test.ts`.
 
 ## What is tested
 
@@ -41,6 +41,11 @@ Live tests need a free [api.data.gov key](https://api.data.gov/signup/) and are 
 - **Read-only.** Posting comments and bulk downloads are out of scope.
 
 ## History
+
+### 2026-12-16 9-MCP Worker Edge Polish (`2.0.12` / `24cfef5`)
+
+- **Worker edge polish (`deploy/regulations-gov/src/index.ts`):** Enabled `GET || HEAD` on `publicDocs` (with `Cache-Control: no-store` on `/.well-known/openai-apps-challenge`), added `Allow: GET` on `/health` 405, and preserved `X-1102tools-Cache` alongside `X-1102tools-Backend` when `explainCapacity` rewrites responses.
+- **Verification:** Offline Python **223 passed, 119 skipped, 0 failed**; Worker **8 passed, 0 failed** (`tsc --noEmit` green); deployed `regulations-gov-mcp` to Cloudflare and verified live (`HEAD /privacy` 200, `POST /health` 405 `Allow: GET`, `GET /health` 200, 9/9 tools).
 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`2.0.12`)
 

@@ -1,6 +1,6 @@
 # USAspending.gov MCP: Testing
 
-2,433 Python regression tests (`2,018` passed, `415` skipped in offline mode: `379` live-gated plus `36` skipped when optional `_real_responses.json` is absent), plus `3` Cloudflare Worker tests in `deploy/usaspending/test/index.test.ts`.
+2,481 Python regression tests (`2,066` passed, `415` skipped in offline mode: `379` live-gated plus `36` skipped when optional `_real_responses.json` is absent), plus `6` Cloudflare Worker tests in `deploy/usaspending/test/index.test.ts`.
 
 ## What is tested
 
@@ -45,6 +45,12 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 - **Pending upstream change.** USAspending plans to replace the `subawards` flag with `spending_level`; the server does not expose `spending_level` yet.
 
 ## History
+
+### 2026-12-16 9-MCP Polish Pass & PyPI Release (`1.0.32` / `24cfef5`)
+
+- **Worker edge polish (`deploy/usaspending/src/index.ts`):** Enabled `GET || HEAD` on `publicDocs` (with `Cache-Control: no-store` on `/.well-known/openai-apps-challenge`), added `Allow: GET` on `/health` 405, moved `withinLocalLimit()` after method/body-size checks with `body`, added `sanitizeForwardHeaders(headers, env)`, and wrapped `catch` `explainUnavailable()` with `logToolCall()`.
+- **Python date-trimming polish (`servers/usaspending-gov-mcp/src/usaspending_gov_mcp/server.py`):** Added `.strip()` to `_validate_date()` and `_dod_lag_note()` so padded ISO dates (`" 2026-12-01 "`) parse cleanly; added 2 offline regression tests in `tests/test_validation.py`.
+- **Verification & Release:** Offline Python **2,066 passed, 415 skipped, 0 failed**; Worker **6 passed, 0 failed** (`tsc --noEmit` green); deployed `usaspending-mcp` to Cloudflare, rebuilt `origin-host` origin on `24cfef5`, published `usaspending-gov-mcp` `1.0.32` to PyPI, and verified live (`HEAD /privacy` 200, `POST /health` 405 `Allow: GET`, padded dates `isError: false`).
 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.0.31`)
 

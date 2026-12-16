@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **206 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **114 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **211 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 206 offline Worker tests (~1.1s)
+npm test                       # 211 offline Worker tests (~1.2s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -40,11 +40,18 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 - **Local key limits:** From 10 requests a day (non-federal, no SAM role) to 10,000 a day (federal system account). Keys expire every 90 days.
 - **Public REST APIs only (local):** OASIS+ and login-required transactional endpoints are not covered. Contract Awards paging stops at 400,000 records; history reaches back to FY1970 (volumes thin before 1980).
-- **Hosted edition coverage:** Serves active SAM.gov notices from D1 alongside a rolling 6-year archived history on the Origin SQLite origin, 90-day active public attachments (PDF, DOCX, XLSX, ZIP with OCR) from R2, and daily in-place edit tracking. External-portal attachments (such as PIEE/NECO/DIBBS) and Login.gov/CUI-restricted files are not included. If the 6-year archive origin is temporarily unavailable, Explorer `scope=both` and live `get_opportunity` calls degrade gracefully to live active notices (`archive_degraded: true`, `Cache-Control: no-store`).
+- **Hosted edition coverage:** Serves active SAM.gov notices from D1 alongside a rolling 6-year archived history on the Origin SQLite origin, 90-day active public attachments (PDF, DOCX, XLSX, ZIP with OCR) from R2, and 6-year tracked field, description, and version-to-version Silent Edits. External-portal attachments (such as PIEE/NECO/DIBBS) and Login.gov/CUI-restricted files are not included. If the 6-year archive origin is temporarily unavailable, Explorer `scope=both` and live `get_opportunity` calls degrade gracefully to live active notices (`archive_degraded: true`, `Cache-Control: no-store`).
 - **Entities and exclusions:** Public-display opt-outs are absent from SAM.gov's public files, so zero matches never proves an entity is unregistered or cleared. Active registration does not prove current SBA certification; check `certificationExitDate`.
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 6-Year Silent Edits Backfill, Rounds 1–3 Audits, Explorer Polish & MCP Polish (`c30a2a1`, `8521e00`, `3d70591`, `24cfef5`)
+
+- **6-Year Silent Edits & Rounds 1–2 Audits (`c30a2a1`):** Backfilled 6 years of version-to-version and in-place diffs on `origin-host` (`601,837` clean rows in `opportunity_changes`, eliminating ~24.5k duplicate/cross-entity/award-to-award rows via agency-scoped `change_group_key()` + `is_placeholder_sol()`). Fixed P0 FTS5 503 timeouts on common keywords (`contract`, `solicitation`, `amendment`, etc.) using deferred-rowid joins against covering index `chg_fts_cover` (`<1s`); added `sub_tier`/`office` to `opportunity_changes` + FTS5; scoped `getOpportunity()` `revision_history` across the solicitation version chain via indexed `UNION`; added `date_from`/`date_to` filtering and `has_more`/`max_window` to `/changes`; fixed `head_last_modified()` (`Range: bytes=0-0` GET instead of 403 `HEAD`), `changes_tracked_since` post-prune update, and `cur.rowcount` logging; fixed direct `?preset=edits` hero stats, `.diff-pre` 440px scrollbox, and out-of-range offset snap-back in Explorer UI.
+- **Round 3 Agency Acronym & Copy Polish (`8521e00`):** Added whole-input federal agency acronym expansion (`AGENCY_ACRONYM_MAP` + `expandAgencyTerms()` for 50+ federal acronyms including `DHS`, `USACE` `ENDIST`, `EPA`, `ICE`, `IRS`, `USPS`, `CBP`, `DOJ`, `GSA`, `SBA`, `ED`, `DOC`, `NOAA`) aligned 1:1 with `archiveRollupSpec()` for exact `/overview === /search` parity and zero false substring collisions; updated stale `"in-place"` copy in `tools.ts` + `tools-contract.json` and Explorer FAQ/JSON-LD, strict `isValidYmd()` URL validation, `aac_code`/`cgac` `FIELD_LABELS`, `description_length` `chars` formatting, and 16px mobile filter inputs.
+- **Full Explorer & 9-MCP Polish (`3d70591`, `24cfef5`):** Stripped contradictory attachment-unavailable note on `/api/explorer/notice` when `ATTACHMENTS_R2` is configured, formatted `/export.md` award amounts as USD currency, added `notice_type`/`psc_code` export filename slugs, rejected `page_start > page_end` (HTTP 400), added `Allow: GET` on `/health` 405, made `search_entities` (`registration_status`, `purpose_of_registration`) and `search_exclusions` (`classification`, `exclusion_program`) enum filters case-insensitive, and added `Allowed:` parameter lists to `search_exclusions` unknown-argument errors.
+- **Verification:** Hosted Worker **211 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean); Origin sync/loader/release-guard suites **117 passed, 0 failed**; live API, MCP, and Playwright desktop/mobile regression sweeps confirmed **0 P0 / 0 P1 / 0 regressions**.
 
 ### 2026-12-15 6-Year Origin Archive Migration, Rounds 1–4 P0/P1 Audits & Graceful Degraded Mode (`0fe3dee`)
 
