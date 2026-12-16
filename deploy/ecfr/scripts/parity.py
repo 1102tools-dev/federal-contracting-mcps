@@ -68,6 +68,11 @@ DOCUMENTED = {
         "for keys such as \"10\" come in a different order. Same errors otherwise.",
         lambda py, ts: py["status"] == ts["status"] and error_blocks(py) == error_blocks(ts),
     ),
+    "content-type uppercase": (
+        "Media types are case-insensitive (RFC 9110). The Python MCP SDK checks Content-Type "
+        "case-sensitively (HTTP 415); the Worker accepts Application/JSON (HTTP 200).",
+        lambda py, ts: py["status"] == 415 and ts["status"] == 200,
+    ),
 }
 
 
