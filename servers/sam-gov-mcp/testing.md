@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **216 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **218 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **118 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 216 offline Worker tests (~1.8s)
+npm test                       # 218 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,16 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Wave 6 Full-Feature Archive & Explorer Speed Fixes (`5854d18`, `36554c5`)
+
+- **Live 38-query full-feature sweep & 3-agent audit:** Timed every MCP tool (`search_opportunities`, `get_opportunity`, `summarize_opportunities`, `search_entities`, `search_exclusions`, `get_data_status`) plus Explorer HTTP endpoints. Confirmed active searches, attachments, and entity/exclusion paths were fast (`<500ms`), and isolated all slow calls (`1.6s–4.9s`) and 10s timeouts to 6-year archived queries on the Origin SQLite origin.
+- **Part B — Origin archive indexes & cache warm-up (`deploy/sam-gov/history-schema.sql`, `scripts/sync_sam_history_local.py`):** Built `arch_dept_posted` on `archived_opportunities` (covering all 28 canonical departments + date/facet columns) and `chg_dept_detected` on `opportunity_changes` live on `origin-host`, wired both into `ensure_archive_indexes()` / `archive_indexes_need_upgrade()`, and added `warm_archive_cache()` at the end of nightly `sync_once()` to keep hot covering indexes in OS page cache.
+- **Part A — Worker & Explorer query optimizations (`deploy/sam-gov/src/tools.ts`, `deploy/sam-gov/src/explorer-api.ts`):**
+  1. Added `canonicalDepartment()` for all 28 top-level SAM.gov departments (verified 100.0% match parity on live 6-year archive) so archive searches, summaries, and `/changes` seek `arch_dept_posted` / `chg_dept_detected` via exact `department = ?`.
+  2. Combined `COUNT` + `ROWS` into a single `WITH cand AS MATERIALIZED` pass (using `COUNT(_rid)` to satisfy `server.py`'s C-level `set_authorizer()`) for non-canonical agencies (`USACE`, PSC, pop-state), narrowed `USACE` to `office`/`sub_tier`, and reordered cheap date/facet predicates before `LIKE`.
+  3. Skipped the uncached `archiveShardInDateRange()` round-trip on single-shard archive deployments, sliced `explorer_overview_rollup.timeline` for month-aligned `posted_month` summaries, batched `get_opportunity` Hop-2 `historyDb` queries while skipping R2 on archived notices, and inlined `LEFT JOIN archived_opportunities` on Explorer `/changes` to eliminate the 2nd sequential Origin round-trip.
+- **Verification:** Hosted Worker **218 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Origin archive sync/loader/release-guard suites **118 passed** (including `server.py` authorizer tests for `arch_dept_posted`, `chg_dept_detected`, and the single-pass `cand` CTE), and SAM public Python suites **88 passed, 39 subtests passed**. Live verification on `sam.1102tools.com`: `VA` archived 2021+ ~2.5s → **449ms**, `USACE` archived 2022+ ~6.1s → **1.68s**, `USACE`+`TX` pop-state >10s timeout → **936ms**, `summarize_opportunities(posted_month, posted_from=2021-01-01)` 2.76s → **126ms**, `get_opportunity` archived → **121ms**, Explorer `/changes?agency=VA` 1.38s → **285ms**, Explorer `/changes?agency=DOD` (362k rows) → **255ms**, Explorer `/search?scope=archived&agency=VA` → **175ms**, Explorer `/search?scope=both&agency=USACE` ~6.2s → **1.61s**.
 
 ### 2026-12-16 Wave 5 Extreme-Path Sweep & `state`+`business` Composite Index Polish (`c0a480d`)
 
