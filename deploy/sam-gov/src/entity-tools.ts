@@ -195,9 +195,81 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   // length including common 6-digit codes like 541511, or 2-3 digit primary_naics),
   // run a tiny index-only count cap so 0-row/small sets drive from the filter
   // index while huge sets stay on EXISTS + covering sort-order indexes.
+  const canUseSbaCerts = Boolean(sba && !uei && !cage && !name && !business && !primaryNaics && !anyNaics && !purpose);
+  const canUseNaicsSorted = Boolean(anyNaics && anyNaics.length >= 6 && !uei && !cage && !name && !sba && !business && !primaryNaics && !purpose);
+  const requested = args.include_sections ?? ["entityRegistration", "coreData"];
+  if (!Array.isArray(requested) || requested.some(s => typeof s !== "string" || !["entityRegistration", "coreData", "assertions", "All"].includes(s))) throw new ToolError("include_sections supports only public entityRegistration, coreData, assertions, or All.");
+  const sections = new Set<string>(requested.includes("All") ? ["entityRegistration", "coreData", "assertions"] : requested as string[]);
+  const columns = ["entity_id", "uei", "cage_code", "legal_business_name", "dba_name", "registration_status",
+    "purpose_of_registration", "registration_date", "activation_date", "expiration_date", "last_update_date",
+    "uei_status", "exclusion_status_flag", "public_display_flag", "address_line_1", "address_line_2",
+    "city", "state", "zip_code", "country", "primary_naics", "entity_structure", "entity_url",
+    "naics_codes_json", "business_type_codes_json", "sba_business_type_codes_json", "record_json"];
+  const projection = columns.map(column => `'${column}', ${column}`).join(", ");
+  let snapshot: Row | undefined;
+  if (canUseSbaCerts) {
+    try {
+      const today = now.toISOString().slice(0, 10);
+      const w = ["code = ?"];
+      const p: unknown[] = [today, sba];
+      if (status) {w.push("registration_status = ?"); p.push(status === "A" ? "Active" : "Inactive");}
+      if (state) {w.push("state = ?"); p.push(state);}
+      w.push("NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying')");
+      const sql = `WITH sba_hits AS NOT MATERIALIZED (
+          SELECT entity_id,
+            CASE WHEN exit_date = '' THEN 1 WHEN exit_date >= ? THEN 0 ELSE 2 END AS sba_rank,
+            legal_business_name, uei
+          FROM entity_sba_certs WHERE ${w.join(" AND ")}
+        ),
+        selected AS (
+          SELECT e.* FROM (
+            SELECT entity_id, sba_rank, legal_business_name, uei FROM sba_hits
+            ORDER BY sba_rank, legal_business_name COLLATE NOCASE, uei, entity_id
+            LIMIT ? OFFSET ?
+          ) k
+          JOIN entities e ON e.entity_id = k.entity_id
+          ORDER BY k.sba_rank, e.legal_business_name COLLATE NOCASE, e.uei, e.entity_id
+        )
+        SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM sba_hits LIMIT ${TOTAL_RECORDS_CAP + 1})) AS total_records,
+          (SELECT json_group_array(json_object(${projection})) FROM selected) AS records,
+          EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying') AS refreshing,
+          EXISTS(SELECT 1 FROM entity_sba_certs LIMIT 1) AS covering_populated,
+          s.* FROM extract_status s WHERE s.kind = 'entities'`;
+      const covered = (await db.prepare(sql).bind(...p, size, page * size).all<Row>()).results[0];
+      if (covered?.covering_populated) snapshot = covered;
+    } catch { /* fall back to entities + entity_business_types if side table absent */ }
+  } else if (canUseNaicsSorted) {
+    try {
+      const w = ["code = ?"];
+      const p: unknown[] = [anyNaics];
+      if (status) {w.push("registration_status = ?"); p.push(status === "A" ? "Active" : "Inactive");}
+      if (state) {w.push("state = ?"); p.push(state);}
+      w.push("NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying')");
+      const sql = `WITH naics_hits AS NOT MATERIALIZED (
+          SELECT entity_id, legal_business_name, uei
+          FROM entity_naics_sorted WHERE ${w.join(" AND ")}
+        ),
+        selected AS (
+          SELECT e.* FROM (
+            SELECT entity_id FROM naics_hits
+            ORDER BY legal_business_name COLLATE NOCASE, uei, entity_id
+            LIMIT ? OFFSET ?
+          ) k
+          JOIN entities e ON e.entity_id = k.entity_id
+          ORDER BY e.legal_business_name COLLATE NOCASE, e.uei, e.entity_id
+        )
+        SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM naics_hits LIMIT ${TOTAL_RECORDS_CAP + 1})) AS total_records,
+          (SELECT json_group_array(json_object(${projection})) FROM selected) AS records,
+          EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying') AS refreshing,
+          EXISTS(SELECT 1 FROM entity_naics_sorted LIMIT 1) AS covering_populated,
+          s.* FROM extract_status s WHERE s.kind = 'entities'`;
+      const covered = (await db.prepare(sql).bind(...p, size, page * size).all<Row>()).results[0];
+      if (covered?.covering_populated) snapshot = covered;
+    } catch { /* fall back to entities + entity_naics if side table absent */ }
+  }
   let probeSelectiveBusiness = false;
   let probeSelectiveAnyNaics = false;
-  if (!selectiveFilter && !coveredByComposite && !name) {
+  if (!snapshot && !selectiveFilter && !coveredByComposite && !name) {
     const countCap = async (sql: string, bind: unknown[]) => {
       try {
         const row = (await db.prepare(sql).bind(...bind).all<{n: number}>()).results[0];
@@ -275,17 +347,9 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     if (status) {w.push(suppressStatusIndex ? "+e.registration_status = ?" : "e.registration_status = ?"); p.push(status === "A" ? "Active" : "Inactive");}
     return {w, p};
   };
-  const requested = args.include_sections ?? ["entityRegistration", "coreData"];
-  if (!Array.isArray(requested) || requested.some(s => typeof s !== "string" || !["entityRegistration", "coreData", "assertions", "All"].includes(s))) throw new ToolError("include_sections supports only public entityRegistration, coreData, assertions, or All.");
-  const sections = new Set<string>(requested.includes("All") ? ["entityRegistration", "coreData", "assertions"] : requested as string[]);
-  const columns = ["entity_id", "uei", "cage_code", "legal_business_name", "dba_name", "registration_status",
-    "purpose_of_registration", "registration_date", "activation_date", "expiration_date", "last_update_date",
-    "uei_status", "exclusion_status_flag", "public_display_flag", "address_line_1", "address_line_2",
-    "city", "state", "zip_code", "country", "primary_naics", "entity_structure", "entity_url",
-    "naics_codes_json", "business_type_codes_json", "sba_business_type_codes_json", "record_json"];
-  const projection = columns.map(column => `'${column}', ${column}`).join(", ");
-  const candidates = name ? await nameIndexCandidates(nameIndexDb, "entities", name) : undefined;
-  const runQuery = async (indexed: NameIndexCandidates | undefined) => {
+  if (!snapshot) {
+    const candidates = name ? await nameIndexCandidates(nameIndexDb, "entities", name) : undefined;
+    const runQuery = async (indexed: NameIndexCandidates | undefined) => {
     const {w: baseWhere, p: baseParams} = buildFilters(Boolean(indexed));
     const fullWhere = nameFilter ? [...baseWhere, nameFilter.sql] : baseWhere;
     const fullParams = nameFilter ? [...baseParams, ...nameFilter.values] : baseParams;
@@ -412,9 +476,10 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
       s.* FROM extract_status s WHERE s.kind = 'entities'`).bind(...queryParams, ...sortParams, size, page * size).all<Row>();
     return results[0];
   };
-  let snapshot = await runQuery(candidates);
-  // The index must describe the snapshot this search read; otherwise search without it.
-  if (!nameIndexMatches(candidates, snapshot)) snapshot = await runQuery(undefined);
+    snapshot = await runQuery(candidates);
+    // The index must describe the snapshot this search read; otherwise search without it.
+    if (!nameIndexMatches(candidates, snapshot)) snapshot = await runQuery(undefined);
+  }
   if (snapshot?.refreshing) throw new ToolError("SAM.gov public entity data is refreshing. Try again in about 30 minutes; confirm current registration on SAM.gov.");
   const quarantined = Number(snapshot?.quarantined_rows ?? snapshot?.rejected_rows ?? 0);
   const freshness = dataFreshness("entities", snapshot?.file_date, now);

@@ -2,6 +2,8 @@
 CREATE TABLE IF NOT EXISTS entities (entity_id TEXT PRIMARY KEY NOT NULL, uei TEXT, cage_code TEXT, legal_business_name TEXT, dba_name TEXT, registration_status TEXT, purpose_of_registration TEXT, registration_date TEXT, activation_date TEXT, expiration_date TEXT, last_update_date TEXT, uei_status TEXT, exclusion_status_flag TEXT, public_display_flag TEXT, address_line_1 TEXT, address_line_2 TEXT, city TEXT, state TEXT, zip_code TEXT, country TEXT, primary_naics TEXT, entity_structure TEXT, entity_url TEXT, naics_codes_json TEXT, business_type_codes_json TEXT, sba_business_type_codes_json TEXT, record_json TEXT);
 CREATE TABLE IF NOT EXISTS entity_naics (entity_id TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY(entity_id,code));
 CREATE TABLE IF NOT EXISTS entity_business_types (entity_id TEXT NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('business','sba')), PRIMARY KEY(entity_id,code,kind));
+CREATE TABLE IF NOT EXISTS entity_sba_certs (code TEXT NOT NULL, registration_status TEXT NOT NULL, exit_date TEXT NOT NULL DEFAULT '', legal_business_name TEXT NOT NULL, uei TEXT NOT NULL, entity_id TEXT NOT NULL, state TEXT, PRIMARY KEY(code, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS entity_naics_sorted (code TEXT NOT NULL, registration_status TEXT NOT NULL, legal_business_name TEXT NOT NULL, uei TEXT NOT NULL, entity_id TEXT NOT NULL, state TEXT, PRIMARY KEY(code, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS entities_0 ON entities (uei);
 CREATE INDEX IF NOT EXISTS entities_1 ON entities (cage_code);
 CREATE INDEX IF NOT EXISTS entities_4 ON entities (primary_naics);

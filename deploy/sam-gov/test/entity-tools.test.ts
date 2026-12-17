@@ -363,7 +363,7 @@ test("selective entity filters suppress entities_status_name and composite index
   queries.length = 0;
   const sbaRes = await searchEntities(db, {sba_business_type_code: "A6"}, new Date("2026-12-16T00:00:00Z"));
   assert.deepEqual(sbaRes.entityData.map((e: any) => e.entityRegistration.ueiSAM), ["ABCDEFGHIJK3", "ABCDEFGHIJK1"]);
-  assert.match(queries[0].sql, /JOIN entities e ON e\.rowid = k\.matched_rowid/);
+  assert.match(queries.at(-1)!.sql, /JOIN entities e ON e\.rowid = k\.matched_rowid/);
   // Zero-match name search combined with selective / EXISTS filters runs possibleNameMatches cleanly
   // and still enforces correlated business-type and NAICS predicates.
   const fuzzy = await searchEntities(db, {legal_business_name: "Alpha Systms", primary_naics: "541512", state_code: "VA", business_type_code: "QF", any_naics: "541511"});
@@ -514,7 +514,36 @@ test("Wave 7: 1-char name guard, bounded broad name scan, rare business+state/pu
   queries.length = 0;
   const sbaNamed = await searchEntities(db, {legal_business_name: "Alpha", sba_business_type_code: "A6"}, new Date("2026-12-16T00:00:00Z"));
   assert.deepEqual(sbaNamed.entityData.map((e: any) => e.entityRegistration.ueiSAM), ["ABCDEFGHIJK3", "ABCDEFGHIJK1"]);
-  assert.match(queries[0].sql, /JOIN entities e ON e\.rowid = k\.matched_rowid/);
+  assert.match(queries.at(-1)!.sql, /JOIN entities e ON e\.rowid = k\.matched_rowid/);
   assert.match(queries[0].sql, /instr\(record_json, 'certificationExitDate'\) = 0/);
   assert.match(queries[0].sql, /FROM matched_keys LIMIT 1001/);
+});
+
+test("Wave 9: entity_sba_certs and entity_naics_sorted covering WITHOUT ROWID fast paths", async () => {
+  const {db, sqlite, queries} = database();
+  sqlite.prepare("INSERT INTO entity_sba_certs VALUES (?,?,?,?,?,?,?)").run("A6", "Active", "2020-01-01", "Alpha Systems LLC", "ABCDEFGHIJK1", "ABCDEFGHIJK1-record", "VA");
+  sqlite.prepare("INSERT INTO entity_sba_certs VALUES (?,?,?,?,?,?,?)").run("A6", "Active", "2035-01-01", "Alpha_100% Incorporated", "ABCDEFGHIJK3", "ABCDEFGHIJK3-record", "VA");
+  sqlite.prepare("INSERT INTO entity_sba_certs VALUES (?,?,?,?,?,?,?)").run("A6", "Active", "", "Beta Tech LLC", "ABCDEFGHIJK2", "ABCDEFGHIJK2-record", "MD");
+  sqlite.prepare("INSERT INTO entity_naics_sorted VALUES (?,?,?,?,?,?)").run("541511", "Active", "Alpha Systems LLC", "ABCDEFGHIJK1", "ABCDEFGHIJK1-record", "VA");
+  sqlite.prepare("INSERT INTO entity_naics_sorted VALUES (?,?,?,?,?,?)").run("541511", "Active", "Beta Tech LLC", "ABCDEFGHIJK2", "ABCDEFGHIJK2-record", "MD");
+
+  // 1. SBA query hits entity_sba_certs in 1 query with zero json_each and preserves active -> unknown -> lapsed order
+  queries.length = 0;
+  const sbaRes = await searchEntities(db, {sba_business_type_code: "A6"}, new Date("2026-12-16T00:00:00Z"));
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].sql, /FROM entity_sba_certs/);
+  assert.doesNotMatch(queries[0].sql, /json_each/);
+  assert.deepEqual(sbaRes.entityData.map((e: any) => e.entityRegistration.ueiSAM), ["ABCDEFGHIJK3", "ABCDEFGHIJK2", "ABCDEFGHIJK1"]);
+  const sbaPlan = sqlite.prepare(`EXPLAIN QUERY PLAN ${queries[0].sql}`).all(...queries[0].values).map((r: any) => r.detail).join("\n");
+  assert.match(sbaPlan, /SEARCH entity_sba_certs USING PRIMARY KEY \(code=\? AND registration_status=\?\)/);
+
+  // 2. 6-digit any_naics (+ optional state) hits entity_naics_sorted in 1 query with zero temp B-tree and zero countCap
+  queries.length = 0;
+  const naicsRes = await searchEntities(db, {any_naics: "541511", state_code: "VA"});
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].sql, /FROM entity_naics_sorted/);
+  assert.deepEqual(naicsRes.entityData.map((e: any) => e.entityRegistration.ueiSAM), ["ABCDEFGHIJK1"]);
+  const naicsPlan = sqlite.prepare(`EXPLAIN QUERY PLAN ${queries[0].sql}`).all(...queries[0].values).map((r: any) => r.detail).join("\n");
+  assert.match(naicsPlan, /SEARCH entity_naics_sorted USING PRIMARY KEY \(code=\? AND registration_status=\?\)/);
+  assert.doesNotMatch(naicsPlan.split("SCAN k")[0], /USE TEMP B-TREE FOR ORDER BY/);
 });

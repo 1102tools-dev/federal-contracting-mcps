@@ -138,6 +138,21 @@ def memberships(row):
     return naics,types
 
 
+def covering_rows(row, entity_id):
+    from load_sam_public import sba_exit_dates
+    if not row:
+        return set(), set()
+    reg_status = row.get('registration_status') or ''
+    legal_name = row.get('legal_business_name') or ''
+    uei_val = row.get('uei') or ''
+    state_val = row.get('state')
+    naics_rows = {(code, reg_status, legal_name, uei_val, entity_id, state_val) for code in json.loads(row.get('naics_codes_json') or '[]')}
+    sba_codes = set(json.loads(row.get('sba_business_type_codes_json') or '[]'))
+    exits = sba_exit_dates(row.get('record_json')) if sba_codes else {}
+    sba_rows = {(code, reg_status, exits.get(code, ''), legal_name, uei_val, entity_id, state_val) for code in sba_codes}
+    return sba_rows, naics_rows
+
+
 def prune_candidates(db,tables):
     expected={'entities':{'2':{'legal_business_name'},'5':{'registration_status'},'6':{'expiration_date'}},'exclusions':{'5':{'activation_date'}}}
     result=[]
@@ -201,6 +216,25 @@ def record_delta(kind,old,new,fields,indexes,new_hash):
                 values=[stable_id,value] if table=='entity_naics' else [stable_id,*value]
                 statements.append(f"INSERT INTO {table} VALUES ({','.join(map(quote,values))});")
                 units+=1+len(indexes[table])
+        if 'entity_sba_certs' in indexes or 'entity_naics_sorted' in indexes:
+            before_sba,before_ns=covering_rows(old, stable_id)
+            after_sba,after_ns=covering_rows(new, stable_id)
+            if 'entity_sba_certs' in indexes:
+                for t in sorted(before_sba-after_sba, key=lambda x: tuple('' if v is None else v for v in x)):
+                    code,rs,_ed,lbn,uv,eid,_st=t
+                    statements.append(f'DELETE FROM entity_sba_certs WHERE code={quote(code)} AND registration_status={quote(rs)} AND legal_business_name={quote(lbn)} AND uei={quote(uv)} AND entity_id={quote(eid)};')
+                    units+=1+2*len(indexes['entity_sba_certs'])
+                for t in sorted(after_sba-before_sba, key=lambda x: tuple('' if v is None else v for v in x)):
+                    statements.append(f"INSERT INTO entity_sba_certs VALUES ({','.join(map(quote,t))});")
+                    units+=1+len(indexes['entity_sba_certs'])
+            if 'entity_naics_sorted' in indexes:
+                for t in sorted(before_ns-after_ns, key=lambda x: tuple('' if v is None else v for v in x)):
+                    code,rs,lbn,uv,eid,_st=t
+                    statements.append(f'DELETE FROM entity_naics_sorted WHERE code={quote(code)} AND registration_status={quote(rs)} AND legal_business_name={quote(lbn)} AND uei={quote(uv)} AND entity_id={quote(eid)};')
+                    units+=1+2*len(indexes['entity_naics_sorted'])
+                for t in sorted(after_ns-before_ns, key=lambda x: tuple('' if v is None else v for v in x)):
+                    statements.append(f"INSERT INTO entity_naics_sorted VALUES ({','.join(map(quote,t))});")
+                    units+=1+len(indexes['entity_naics_sorted'])
     if new is None:
         statements.append(f'DELETE FROM {kind} WHERE {key}={quote(stable_id)};')
         units+=1+2*len(indexes[kind])
@@ -216,7 +250,7 @@ def plan(db,kind,prepared_path,plan_path,allow_prune=True):
     """Disk-backed manifest/delta plan. No remote writes or digest bootstrap."""
     from load_sam_public import ENTITY_FIELDS,EXCLUSION_FIELDS
     fields=ENTITY_FIELDS if kind=='entities' else EXCLUSION_FIELDS
-    key=fields[0];tables=[kind]+(['entity_naics','entity_business_types'] if kind=='entities' else [])
+    key=fields[0];tables=[kind]+(['entity_naics','entity_business_types']+[t for t in ('entity_sba_certs','entity_naics_sorted') if table_exists(db,t)] if kind=='entities' else [])
     prune=prune_candidates(db,tables) if allow_prune else []
     indexes=index_columns(db,tables,prune)
     local=sqlite3.connect(prepared_path);local.row_factory=sqlite3.Row
@@ -273,7 +307,7 @@ def split_record(items,units):
     a run that stops between pieces replans this record and finishes it on resume.
     """
     from load_sam_public import MAX_STATEMENT_BYTES
-    child=re.compile(r'(INSERT INTO|DELETE FROM) (entity_naics|entity_business_types) ')
+    child=re.compile(r'(INSERT INTO|DELETE FROM) (entity_naics|entity_business_types|entity_sba_certs|entity_naics_sorted) ')
     children=[re.sub(r'^INSERT INTO ','INSERT OR IGNORE INTO ',s) for s in items if child.match(s)]
     final=[s for s in items if not child.match(s)]
     chunks=[];chunk=[];size=0
@@ -333,7 +367,7 @@ def incremental_load(db,kind,path,metadata,allow_small=False,diagnostic_max_writ
             oracle.db.row_factory=sqlite3.Row
             local_status=[dict(r) for r in oracle.db.execute(f"SELECT sha256,file_name,file_date,loaded_at,row_count FROM extract_status WHERE kind={quote(kind)}") ]
             if local_status!=current_status:raise ValueError('Local production snapshot source generation differs from D1; no writes attempted')
-            tables=[kind]+(['entity_naics','entity_business_types'] if kind=='entities' else [])
+            tables=[kind]+(['entity_naics','entity_business_types']+[t for t in ('entity_sba_certs','entity_naics_sorted') if table_exists(db,t)] if kind=='entities' else [])
             for table in tables:
                 local_count=oracle.db.execute('SELECT COUNT(*) FROM '+table).fetchone()[0]
                 if db.query('SELECT COUNT(*) n FROM '+table)[0]['n']!=local_count:raise ValueError('Local production snapshot counts differ from D1; no writes attempted')
@@ -424,7 +458,7 @@ def incremental_load(db,kind,path,metadata,allow_small=False,diagnostic_max_writ
             if kind=='entities':
                 local=sqlite3.connect(prepared)
                 try:
-                    for table in ['entity_naics','entity_business_types']:
+                    for table in ['entity_naics','entity_business_types']+[t for t in ('entity_sba_certs','entity_naics_sorted') if table_exists(db,t)]:
                         expected=local.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
                         if db.query(f'SELECT COUNT(*) n FROM {table}')[0]['n']!=expected:
                             raise ValueError('Applied child count differs from validated source; maintenance gate retained')

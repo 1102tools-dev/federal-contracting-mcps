@@ -45,12 +45,38 @@ ENTITY_FIELDS = 'entity_id uei cage_code legal_business_name dba_name registrati
 EXCLUSION_FIELDS = 'exclusion_id uei cage_code name first_name middle_name last_name suffix classification exclusion_type exclusion_program excluding_agency_code excluding_agency_name record_status activation_date termination_date creation_date last_update_date address_line_1 address_line_2 city state zip_code country description record_json'.split()
 
 
+def sba_exit_dates(record_json):
+    """Return {sba_code: max valid YYYY-MM-DD certificationExitDate} matching entity-tools.ts."""
+    if not record_json:
+        return {}
+    data = json.loads(record_json) if isinstance(record_json, str) else record_json
+    items = (((data or {}).get('coreData') or {}).get('businessTypes') or {}).get('sbaBusinessTypeList') or []
+    best = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        code = item.get('sbaBusinessTypeCode')
+        if not code:
+            continue
+        raw = str(item.get('certificationExitDate') or '')[:10]
+        if len(raw) == 10 and re.fullmatch(r'\d{4}-\d{2}-\d{2}', raw):
+            try:
+                dt.date.fromisoformat(raw)
+            except ValueError:
+                continue
+            if raw > best.get(code, ''):
+                best[code] = raw
+    return best
+
+
 def table_sql(kind, suffix=''):
     if kind == 'entities':
         columns = ', '.join(f'{f} TEXT' + (' PRIMARY KEY NOT NULL' if f == 'entity_id' else '') for f in ENTITY_FIELDS)
         sql = [f'CREATE TABLE entities{suffix} ({columns});',
                f'CREATE TABLE entity_naics{suffix} (entity_id TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY(entity_id,code));',
                f"CREATE TABLE entity_business_types{suffix} (entity_id TEXT NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('business','sba')), PRIMARY KEY(entity_id,code,kind));",
+               f"CREATE TABLE entity_sba_certs{suffix} (code TEXT NOT NULL, registration_status TEXT NOT NULL, exit_date TEXT NOT NULL DEFAULT '', legal_business_name TEXT NOT NULL, uei TEXT NOT NULL, entity_id TEXT NOT NULL, state TEXT, PRIMARY KEY(code, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id)) WITHOUT ROWID;",
+               f'CREATE TABLE entity_naics_sorted{suffix} (code TEXT NOT NULL, registration_status TEXT NOT NULL, legal_business_name TEXT NOT NULL, uei TEXT NOT NULL, entity_id TEXT NOT NULL, state TEXT, PRIMARY KEY(code, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id)) WITHOUT ROWID;',
                f'CREATE INDEX entities_0{suffix} ON entities{suffix} (uei);',
                f'CREATE INDEX entities_1{suffix} ON entities{suffix} (cage_code);',
                f'CREATE INDEX entities_4{suffix} ON entities{suffix} (primary_naics);',
@@ -168,19 +194,27 @@ def prepare(kind, path, local_path, audit=None):
                     if audit is not None:
                         audit['duplicate_rows'] = audit.get('duplicate_rows',0) + 1
                     continue
-            if kind == 'entities':
-                for key in ['naics_codes','business_type_codes','sba_business_type_codes']:
-                    row[key + '_json'] = json.dumps(row.get(key, []), separators=(',',':'))
-                for code in set(row.get('naics_codes', [])):
-                    db.execute('INSERT INTO entity_naics VALUES (?,?)', (row['entity_id'],code))
-                for key, group in [('business_type_codes','business'), ('sba_business_type_codes','sba')]:
-                    for code in set(row.get(key, [])):
-                        db.execute('INSERT INTO entity_business_types VALUES (?,?,?)', (row['entity_id'],code,group))
             if isinstance(row.get('record_json'), (dict,list)):
                 row['record_json'] = json.dumps(row['record_json'], ensure_ascii=False, separators=(',',':'))
             state=row.get('state') or ''
             if row.get('country')=='USA' and len(state)==2 and state.isascii() and state.isalpha():
                 row['state']=state.upper()
+            if kind == 'entities':
+                for key in ['naics_codes','business_type_codes','sba_business_type_codes']:
+                    row[key + '_json'] = json.dumps(row.get(key, []), separators=(',',':'))
+                reg_status = row.get('registration_status') or ''
+                legal_name = row.get('legal_business_name') or ''
+                uei_val = row.get('uei') or ''
+                state_val = row.get('state')
+                for code in set(row.get('naics_codes', [])):
+                    db.execute('INSERT INTO entity_naics VALUES (?,?)', (row['entity_id'],code))
+                    db.execute('INSERT INTO entity_naics_sorted VALUES (?,?,?,?,?,?)', (code, reg_status, legal_name, uei_val, row['entity_id'], state_val))
+                exits = sba_exit_dates(row.get('record_json'))
+                for key, group in [('business_type_codes','business'), ('sba_business_type_codes','sba')]:
+                    for code in set(row.get(key, [])):
+                        db.execute('INSERT INTO entity_business_types VALUES (?,?,?)', (row['entity_id'],code,group))
+                        if group == 'sba':
+                            db.execute('INSERT INTO entity_sba_certs VALUES (?,?,?,?,?,?,?)', (code, reg_status, exits.get(code, ''), legal_name, uei_val, row['entity_id'], state_val))
             values = [row.get(f) for f in fields]
             statement = f'INSERT INTO {kind} ({",".join(fields)}) VALUES ({",".join(quote(v) for v in values)});'
             if len(statement.encode()) > MAX_STATEMENT_BYTES:
@@ -308,7 +342,7 @@ class D1:
 def stage_statements(local_path, kind, suffix):
     db = sqlite3.connect(local_path)
     try:
-        tables = [kind] + (['entity_naics','entity_business_types'] if kind == 'entities' else [])
+        tables = [kind] + (['entity_naics','entity_business_types','entity_sba_certs','entity_naics_sorted'] if kind == 'entities' else [])
         for table in tables:
             prefix = f'INSERT INTO {table}{suffix} VALUES '
             values, size = [], len(prefix)
@@ -353,7 +387,7 @@ def quarantine_sql(rows):
 
 
 def promotion_sql(kind, suffix, status, quarantined=()):
-    tables = [kind] + (['entity_naics','entity_business_types'] if kind == 'entities' else [])
+    tables = [kind] + (['entity_naics','entity_business_types','entity_sba_certs','entity_naics_sorted'] if kind == 'entities' else [])
     statements = []
     for table in tables:
         statements += [f'ALTER TABLE {table} RENAME TO {table}_previous;', f'ALTER TABLE {table}{suffix} RENAME TO {table};']
@@ -378,7 +412,7 @@ def file_sha256(path):
 
 
 def refuse_leftovers(db):
-    pattern = re.compile(r'^(?:entities|entity_naics|entity_business_types|exclusions)_(?:stage_[0-9a-f]{12}|previous(?:_[0-9a-f]{12})?)$')
+    pattern = re.compile(r'^(?:entities|entity_naics|entity_business_types|entity_sba_certs|entity_naics_sorted|exclusions)_(?:stage_[0-9a-f]{12}|previous(?:_[0-9a-f]{12})?)$')
     names = sorted(row['name'] for row in db.query("SELECT name FROM sqlite_master WHERE type='table'") if pattern.fullmatch(row['name']))
     if names:
         raise ValueError('Reload refused: leftover tables require inspected cleanup: ' + ', '.join(names))
@@ -426,7 +460,7 @@ def load(db, kind, path, metadata, allow_small=False, prepared=None):
         if kind == 'entities':
             connection = sqlite3.connect(local_path)
             try:
-                child_counts = {table:connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in ['entity_naics','entity_business_types']}
+                child_counts = {table:connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in ['entity_naics','entity_business_types','entity_sba_certs','entity_naics_sorted']}
             finally:
                 connection.close()
         db.execute_file([STATUS_SQL] + [s.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ') for s in table_sql(kind) if not s.startswith('CREATE INDEX')])
@@ -437,7 +471,7 @@ def load(db, kind, path, metadata, allow_small=False, prepared=None):
         if existing_bytes + size > MAX_DATABASE_BYTES * .9:
             raise ValueError('Insufficient D1 capacity for live plus staged copy')
         suffix = '_stage_' + uuid.uuid4().hex[:12]
-        tables = [kind] + (['entity_naics','entity_business_types'] if kind == 'entities' else [])
+        tables = [kind] + (['entity_naics','entity_business_types','entity_sba_certs','entity_naics_sorted'] if kind == 'entities' else [])
         phase = 'creating empty staging tables'
         try:
             stage_schema = table_sql(kind,suffix)

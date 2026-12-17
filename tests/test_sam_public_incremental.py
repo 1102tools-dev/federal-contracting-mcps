@@ -28,7 +28,7 @@ class Incremental(unittest.TestCase):
         with patch(('sam_entity_extract' if kind=='entities' else 'sam_exclusion_extract')+'.iter_rows',return_value=iter(rows)):
             loader.prepare(kind,self.path,prepared)
         local=sqlite3.connect(prepared)
-        tables=[kind]+(['entity_naics','entity_business_types'] if kind=='entities' else [])
+        tables=[kind]+(['entity_naics','entity_business_types','entity_sba_certs','entity_naics_sorted'] if kind=='entities' else [])
         for table in tables:
             data=local.execute(f'SELECT * FROM {table}').fetchall()
             for row in data:self.db.db.execute(f'INSERT INTO {table} VALUES ({",".join("?" for _ in row)})',row)
@@ -68,6 +68,42 @@ class Incremental(unittest.TestCase):
         self.assertEqual(result['delta'],dict(inserted=1,changed=1,removed=1,unchanged=0))
         self.assertEqual(self.db.query('SELECT COUNT(*) n FROM entities')[0]['n'],2)
         self.assertEqual(self.db.query('SELECT COUNT(*) n FROM entity_naics')[0]['n'],2)
+
+    def test_covering_side_tables_stay_zero_drift_across_all_mutations(self):
+        def make_ent(name='Alpha LLC', status='Active', state='VA', naics=None, sba=None, exit_date=None):
+            sba_list=[{'sbaBusinessTypeCode':c,'certificationExitDate':exit_date} for c in (sba or [])]
+            return dict(
+                uei='UEI123456789', cage_code='1ABC2', legal_business_name=name,
+                registration_status=status, state=state, country='USA',
+                registration_date='2026-10-10', naics_codes=naics or ['541511','541512'],
+                business_type_codes=['2X'], sba_business_type_codes=sba or ['A6'],
+                record_json={'coreData':{'businessTypes':{'sbaBusinessTypeList':sba_list}}},
+            )
+        def assert_exact_parity():
+            ents={r['entity_id']:r for r in self.db.query('SELECT * FROM entities')}
+            exp_naics=sorted((r['code'], ents[r['entity_id']]['registration_status'] or '', ents[r['entity_id']]['legal_business_name'] or '', ents[r['entity_id']]['uei'] or '', r['entity_id'], ents[r['entity_id']]['state']) for r in self.db.query('SELECT * FROM entity_naics'))
+            got_naics=sorted((r['code'], r['registration_status'], r['legal_business_name'], r['uei'], r['entity_id'], r['state']) for r in self.db.query('SELECT * FROM entity_naics_sorted'))
+            self.assertEqual(got_naics, exp_naics)
+            exp_sba=[]
+            for r in self.db.query("SELECT * FROM entity_business_types WHERE kind='sba'"):
+                e=ents[r['entity_id']]
+                ed=loader.sba_exit_dates(e['record_json']).get(r['code'],'')
+                exp_sba.append((r['code'], e['registration_status'] or '', ed, e['legal_business_name'] or '', e['uei'] or '', r['entity_id'], e['state']))
+            got_sba=sorted((r['code'], r['registration_status'], r['exit_date'], r['legal_business_name'], r['uei'], r['entity_id'], r['state']) for r in self.db.query('SELECT * FROM entity_sba_certs'))
+            self.assertEqual(got_sba, sorted(exp_sba))
+
+        self.seed('entities', [make_ent(exit_date='2030-01-01')])
+        assert_exact_parity()
+        # Case-only rename + state change + exit date lapse + NAICS swap
+        self.run_load('entities', [make_ent(name='ALPHA LLC', status='Active', state='CA', naics=['541511','541611'], sba=['A6','A9'], exit_date='2020-05-01')])
+        assert_exact_parity()
+        # Full rename + status flip + remove one SBA code
+        self.run_load('entities', [make_ent(name='Beta Systems Inc', status='Inactive', state='TX', naics=['541611'], sba=['A9'], exit_date='')])
+        assert_exact_parity()
+        # Add a second entity, delete the first
+        second=dict(make_ent(name='Gamma Corp', state='MD', naics=['541511'], sba=['XX'], exit_date='2032-12-31'), uei='UEI999999999', cage_code='9ZZZ9')
+        self.run_load('entities', [second])
+        assert_exact_parity()
     def test_completed_refresh_replaces_quarantined_company_list(self):
         self.seed('entities',[self.entity()])
         def rows(skipped):
