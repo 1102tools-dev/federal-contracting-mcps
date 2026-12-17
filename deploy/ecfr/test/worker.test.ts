@@ -630,3 +630,43 @@ test("HTTP edge polish: HEAD publicDocs, Allow: GET on /health 405, and case-ins
   );
   assert.equal(mixedCt.status, 200);
 });
+
+test("whole-title get_cfr_structure (>MAX_ROWS nodes) answers from D1 in 1 batch without forwarding live", async () => {
+  let forwarded = false;
+  const worker = makeWorker(async () => { forwarded = true; return new Response("should not forward", {status: 500}); });
+  const titleJson = JSON.stringify({number: 48, name: "Federal Acquisition Regulations System", up_to_date_as_of: "2026-12-15", reserved: false});
+  const rootRow = {key: "", type: "title", identifier: "48", structure: JSON.stringify({identifier: "48", type: "title", label: "Title 48", children: true}), children: JSON.stringify(["chapter:1"])};
+  const chRow = {key: "chapter:1", type: "chapter", identifier: "1", structure: JSON.stringify({identifier: "1", type: "chapter", label: "Chapter 1", children: true}), children: JSON.stringify(["chapter:1/part:1"])};
+  const partRow = {key: "chapter:1/part:1", type: "part", identifier: "1", structure: JSON.stringify({identifier: "1", type: "part", label: "Part 1", children: true}), children: JSON.stringify(["chapter:1/part:1/subpart:1.1"])};
+  const subRow = {key: "chapter:1/part:1/subpart:1.1", type: "subpart", identifier: "1.1", structure: JSON.stringify({identifier: "1.1", type: "subpart", label: "Subpart 1.1", children: true}), children: JSON.stringify(["chapter:1/part:1/subpart:1.1/subject_group:A"])};
+  const grpRow = {key: "chapter:1/part:1/subpart:1.1/subject_group:A", type: "subject_group", identifier: "A", structure: JSON.stringify({identifier: "A", type: "subject_group", label: "Group A", children: true}), children: JSON.stringify(["chapter:1/part:1/subpart:1.1/subject_group:A/section:1.101"])};
+  let batches = 0;
+  const bigDb = {
+    withSession() { return bigDb; },
+    prepare(sql: string) {
+      return {
+        bind() { return {sql, async all() { return {results: []}; }}; },
+      };
+    },
+    async batch(stmts: any[]) {
+      batches++;
+      return stmts.map((s: any) => {
+        if (/FROM titles/i.test(s.sql)) return {results: [{json: titleJson}]};
+        if (/COUNT\(\*\) AS n/i.test(s.sql)) return {results: [{n: 25000, approx_chars: 8_300_000}]};
+        if (/key = ''/i.test(s.sql)) return {results: [rootRow]};
+        return {results: [chRow, partRow, subRow, grpRow]};
+      });
+    },
+  };
+  const res = await worker.fetch(
+    post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_cfr_structure", arguments: {title_number: 48}}}),
+    {...env(), DB: bigDb as any},
+  );
+  assert.equal(res.status, 200);
+  assert.equal(forwarded, false, "big whole-title structure must not forward to live ecfr.gov");
+  assert.equal(batches, 1, "must answer in a single D1 batch");
+  assert.equal(res.headers.get("X-1102tools-Backend"), "d1");
+  const body = JSON.parse(await res.text());
+  const parsed = JSON.parse(body.result.content[0].text);
+  assert.match(parsed.note, /8,300,000 characters/);
+});

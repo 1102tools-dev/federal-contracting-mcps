@@ -94,11 +94,38 @@ async function getCfrStructure(db: Database, raw: Record<string, unknown>) {
   const target: Target = appendix ? {type: "appendix", identifier: appendix} : named;
   // eCFR always answers from the title down; depth counts from the node asked for.
   const anchor = subpart ? "subpart" : part ? "part" : subchapter ? "subchapter" : chapter ? "chapter" : null;
-  // Without depth the whole subtree decides the size; with it, only depth levels below the anchor matter.
+  // Without depth, a whole big title (> MAX_ROWS nodes) would hit the row cap and
+  // forward to live ecfr.gov just to download 8-18 MB and trim to depth 1-3.
+  // Fetch all nodes when the title has <= MAX_ROWS nodes, or only the top 4 levels
+  // when it exceeds MAX_ROWS, plus a fast node/size summary in the same single
+  // D1 batch so whole-title structure answers directly from D1 in ~150ms.
+  const wholeTitleAuto = target === null && depth === null;
+  const SHALLOW_DEPTH = 4;
   const levels = appendix ? null : depth;
-  const statements = [titleStatement(db, title), targetStatement(db, title, target), belowStatement(db, title, target, {depth: levels})];
+  const belowStmt = wholeTitleAuto
+    ? db.prepare(
+        `SELECT key, type, identifier, structure, children FROM nodes
+         WHERE title = ?1 AND key > ''
+           AND (
+             (length(key) - length(replace(key, '/', '')) + 1) <= ${SHALLOW_DEPTH}
+             OR (SELECT COUNT(*) FROM nodes WHERE title = ?1 AND key > '') <= ${MAX_ROWS}
+           )
+         LIMIT ${MAX_ROWS + 1}`,
+      ).bind(title)
+    : belowStatement(db, title, target, {depth: levels});
+  const statements = [titleStatement(db, title), targetStatement(db, title, target), belowStmt];
   if (target) statements.push(ancestorsStatement(db, title, target));
-  const [titles, candidates, subtree, ancestors] = (await db.batch(statements)).map(r => r.results) as [any[], NodeRow[], NodeRow[], NodeRow[]?];
+  if (wholeTitleAuto) {
+    statements.push(
+      db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(length(structure) + 32), 0) AS approx_chars FROM nodes WHERE title = ?1 AND key > ''").bind(title),
+    );
+  }
+  const batchRes = (await db.batch(statements)).map(r => r.results);
+  const titles = batchRes[0] as any[];
+  const candidates = batchRes[1] as NodeRow[];
+  const subtree = batchRes[2] as NodeRow[];
+  const ancestors = target ? (batchRes[3] as NodeRow[]) : undefined;
+  const titleSummary = wholeTitleAuto ? (batchRes[3]?.[0] as {n?: number; approx_chars?: number} | undefined) : undefined;
 
   const entry = titleEntry(titles);
   date ??= resolveDate(entry, title);
@@ -109,10 +136,23 @@ async function getCfrStructure(db: Database, raw: Record<string, unknown>) {
   if (subtree.length > MAX_ROWS) throw new Forward("too_big");
   const rows = new Map<string, NodeRow>([...subtree, ...(ancestors ?? []), node].map(r => [r.key, r]));
 
-  let result: Obj = appendix ? build(node.key, rows, null) : chain(node, rows, levels);
+  const isShallowBigTitle = wholeTitleAuto && Number(titleSummary?.n ?? 0) > MAX_ROWS;
+  let result: Obj = appendix ? build(node.key, rows, null) : chain(node, rows, isShallowBigTitle ? SHALLOW_DEPTH : levels);
   result.date = date;
   if (depth !== null) {
     result = trimBelow(result, anchor, depth);
+  } else if (isShallowBigTitle) {
+    const approxFull = Math.max(sizeOf(result), Number(titleSummary?.approx_chars ?? 0));
+    let level = SHALLOW_DEPTH;
+    let trimmed = result;
+    for (; level >= 1; level--) {
+      trimmed = trimBelow(result, anchor, level);
+      if (sizeOf(trimmed) <= PAGE_CHARS || level === 1) break;
+    }
+    result = trimmed;
+    result.note = `The full tree is about ${group(String(approxFull))} characters, too long to send at once, so `
+      + `levels below depth ${level} are left out (see children_omitted). Ask for a `
+      + "part or subpart to see its sections.";
   } else if (sizeOf(result) > PAGE_CHARS) {
     const full = sizeOf(result);
     let level = 6;
