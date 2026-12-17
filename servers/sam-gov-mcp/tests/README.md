@@ -16,7 +16,7 @@ groups related regression suites and historical audit rounds; see
 | **Total** | | **1,218** | **374 live** |
 
 These totals cover this Python package only. The keyless hosted mirror in
-`deploy/sam-gov` has its own 214-test Worker suite and 117-test Origin sync/origin suite documented in
+`deploy/sam-gov` has its own 215-test Worker suite and 117-test Origin sync/origin suite documented in
 [../testing.md](../testing.md).
 
 Live tests need `SAM_LIVE_TESTS=1` plus `SAM_API_KEY`, are paced 2-4 s apart

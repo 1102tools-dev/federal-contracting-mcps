@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **214 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **215 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 214 offline Worker tests (~1.7s)
+npm test                       # 215 offline Worker tests (~1.9s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,17 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Wave 3 Live Speed-Sweep & Overload-Cascade Fixes (`a5e314d`)
+
+- **Live 44-query speed sweep & 40-way cache check:** Verified 40 simultaneous identical `search_entities` calls succeed 40/40 in 152ms total via the Cloudflare edge Answer Cache, and surfaced 5 remaining single-user slow paths (including 2 that tripped D1's 10-second resource window and caused cascading errors on subsequent calls).
+- **Fixes (`deploy/sam-gov/src/name-matching.ts`, `deploy/sam-gov/src/entity-tools.ts`):**
+  1. Tightened 2-character `fastGlobPredicate()` (`"GE Corp"` / `"3M"`) from broad `*g*e*` to adjacent or 1–2 non-alphanumeric separators (`*ge*`, `*g[^a-z0-9]e*`, `*g[^a-z0-9][^a-z0-9]e*`).
+  2. Built `sba` and `any_naics` `EXISTS`-vs-`IN` filters dynamically inside `runQuery(indexed)` so unindexed name fallbacks (`"tech"` + `sba="A6"`) drive from the small SBA/NAICS index instead of scanning all 900k entities.
+  3. Extended the 15k cardinality probe to 4-digit `any_naics` alone (`"5415"` flips to `EXISTS` on `entities_status_name` instead of materializing a 200k-row `IN` list).
+  4. Added an ASCII `instr(lower(col), ?) > 0 AND length(col) > compact.length + 35` fast partial-match path to skip 7-stage `compactSQL()` on obvious long partial matches.
+  5. Enabled composite sort-order index use (no `+e.registration_status`, no temp B-tree) for `state_code` + `purpose_of_registration`.
+- **Verification:** Hosted Worker **215 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Python public loader/incremental/cost/parity/name-index suites **88 passed, 39 subtests passed**. Re-running the exact same 44-query live sweep on `sam.1102tools.com` improved results from 17 `<500ms` / 13 overload errors to **30 `<500ms` / 0 non-name errors** (`tech`+`A6` 4.0s → `<500ms`, `any_naics=5415` 2.1s → `<500ms`, `Z1`+`VA` 1.5s → `<500ms`, `GE Corp` 7.55s → 2.99s, `solutions` 2.78s → 1.88s).
 
 ### 2026-12-16 Wave 2 Composite Entity & Exclusion Indexes (`aa3f2d2`)
 
