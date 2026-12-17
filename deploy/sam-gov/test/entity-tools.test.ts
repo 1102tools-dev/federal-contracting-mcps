@@ -417,3 +417,37 @@ test("Wave 3: unindexed name+SBA drives from SBA index, 2-char names tighten GLO
   assert.match(spPlan, /entities_state_status_name|entities_purpose_status/);
   assert.doesNotMatch(spPlan, /TEMP B-TREE/);
 });
+
+test("Wave 4: SBA+any_naics probes any_naics via EXISTS, broad NAICS+business stays on entities_status_name, and name+purpose skips nationwide DBA scan", async () => {
+  const {db, sqlite, queries} = database();
+  // 1. any_naics + sba_business_type_code drives from SBA (IN) and probes entity_naics via EXISTS.
+  queries.length = 0;
+  const sbaAny = await searchEntities(db, {any_naics: "5415", sba_business_type_code: "XX"});
+  assert.equal(sbaAny.totalRecords, 2);
+  assert.match(queries[0].sql, /EXISTS \(SELECT 1 FROM entity_naics en/);
+  assert.match(queries[0].sql, /e\.entity_id IN \(SELECT entity_id FROM entity_business_types WHERE kind = \? AND code = \?\)/);
+  // 2. High-cardinality 4-digit any_naics + business_type_code (and 3-digit primary_naics + business_type_code)
+  // stays on entities_status_name + EXISTS instead of materializing a 200k-row IN list.
+  const highCardDb = {
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          queries.push({sql, values});
+          if (/SELECT COUNT\(\*\) AS n FROM \(SELECT 1 FROM/.test(sql)) return {results: [{n: 50000}]};
+          return {results: sqlite.prepare(sql).all(...values as any[]) as any[]};
+        },
+      }),
+    }),
+  };
+  for (const args of [{any_naics: "5415", business_type_code: "QF"}, {primary_naics: "541", business_type_code: "QF"}]) {
+    queries.length = 0;
+    await searchEntities(highCardDb, args);
+    const main = queries.at(-1)!;
+    assert.doesNotMatch(main.sql, /\+e\.registration_status = \?/);
+    if ("any_naics" in args) assert.match(main.sql, /EXISTS \(SELECT 1 FROM entity_naics en/);
+  }
+  // 3. Unindexed name + purpose_of_registration uses single cand scan (no forced INDEXED BY entities_dba_name).
+  queries.length = 0;
+  await searchEntities(db, {legal_business_name: "Alpha", purpose_of_registration: "Z1"});
+  assert.doesNotMatch(queries[0].sql, /INDEXED BY entities_dba_name/);
+});

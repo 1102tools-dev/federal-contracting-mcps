@@ -187,17 +187,18 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   let selectiveFilter = Boolean(
     !coveredByComposite && (
       uei || cage || sba ||
-      (primaryNaics && (primaryNaics.length >= 4 || state || anyNaics || business || purpose)) ||
-      (anyNaics && (anyNaics.length >= 5 || state || primaryNaics || business || purpose)) ||
+      (primaryNaics && (primaryNaics.length >= 4 || state || anyNaics)) ||
+      (anyNaics && (anyNaics.length >= 5 || state || primaryNaics)) ||
       (state && business)
     ),
   );
-  // For a single potentially-sparse filter (rare business_type_code like A3,
-  // 2-3 digit primary_naics like 99, or 2-4 digit any_naics like 99 or 5415),
-  // run one tiny index-only count cap so 0-row/small sets use the filter index
-  // while huge prefixes (like 5415) stay on EXISTS + entities_status_name.
+  // For broad/potentially-sparse filters without a guaranteed small driver
+  // (rare business_type_code like A3, 2-3 digit primary_naics like 99 or 541+QF,
+  // or 2-4 digit any_naics like 99 or 5415+2X), run one tiny index-only count
+  // cap so 0-row/small sets use the filter index while huge prefixes stay on
+  // EXISTS + entities_status_name.
   let probeSelectiveBusiness = false;
-  if (!selectiveFilter && !coveredByComposite && !name && !purpose) {
+  if (!selectiveFilter && !coveredByComposite && !name) {
     const countCap = async (sql: string, bind: unknown[]) => {
       try {
         const row = (await db.prepare(sql).bind(...bind).all<{n: number}>()).results[0];
@@ -206,17 +207,17 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
         return Infinity;
       }
     };
-    if (business && !state && !primaryNaics && !anyNaics) {
+    if (business && !state && !primaryNaics && !anyNaics && !purpose) {
       if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entity_business_types WHERE kind = 'business' AND code = ? LIMIT 15001)", [business]) <= 15000) {
         selectiveFilter = true;
         probeSelectiveBusiness = true;
       }
-    } else if (primaryNaics && primaryNaics.length < 4 && !state && !anyNaics && !business) {
+    } else if (primaryNaics && primaryNaics.length < 4 && !state && !anyNaics) {
       const upper = primaryNaics.slice(0, -1) + String.fromCharCode(primaryNaics.charCodeAt(primaryNaics.length - 1) + 1);
       if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entities WHERE primary_naics >= ? AND primary_naics < ? LIMIT 15001)", [primaryNaics, upper]) <= 15000) {
         selectiveFilter = true;
       }
-    } else if (anyNaics && anyNaics.length < 5 && !state && !primaryNaics && !business) {
+    } else if (anyNaics && anyNaics.length < 5 && !state && !primaryNaics) {
       const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
       if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entity_naics WHERE code >= ? AND code < ? LIMIT 15001)", [anyNaics, upper]) <= 15000) {
         selectiveFilter = true;
@@ -227,10 +228,10 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   // correlated EXISTS for name searches when the trigram name index actually
   // supplied candidates (when name falls back to unindexed, sba/any_naics must
   // stay IN so SQLite drives from the small SBA/NAICS index instead of scanning
-  // all 900k entities).
+  // all 900k entities). Also probe any_naics via EXISTS whenever sba drives.
   const buildFilters = (hasIndexedName: boolean) => {
     const w = [...where], p = [...params];
-    const anyNaicsUseExists = Boolean(uei || cage || primaryNaics || state || hasIndexedName || !selectiveFilter);
+    const anyNaicsUseExists = Boolean(uei || cage || primaryNaics || state || sba || hasIndexedName || !selectiveFilter);
     if (anyNaics) {
       if (anyNaics.length >= 6) {
         w.push(anyNaicsUseExists
@@ -294,7 +295,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
         ? `CASE WHEN instr(lower(${col}), ?) > 0 AND length(${col}) > ${fastLen} THEN '_' || ? ELSE ${compactSQL(col, name)} END`
         : compactSQL(col, name);
       const normParams = canFastPartial ? [compact, compact] : [];
-      const hasOtherIndexedFilter = Boolean(uei || cage || state || primaryNaics || anyNaics || sba);
+      const hasOtherIndexedFilter = Boolean(uei || cage || state || primaryNaics || anyNaics || sba || purpose);
       if (indexed || hasOtherIndexedFilter) {
         // Single pass over either trigram candidates or the selective filter's
         // index: binds candidate IDs once, skips the 178k nationwide DBA scan,
