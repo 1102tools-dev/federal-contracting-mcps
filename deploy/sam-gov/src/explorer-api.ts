@@ -1914,6 +1914,7 @@ export async function handleExplorerApi(
   waitUntil?: (promise: Promise<unknown>) => void,
   attachmentsR2?: AttachmentsBucket,
   monitorSecret?: string,
+  onCacheMiss?: () => Promise<Response | null>,
 ): Promise<Response> {
   const metrics = isAuthenticatedMonitor(request.headers, {MONITOR_SECRET: monitorSecret}) ? undefined : rawMetrics;
   const started = Date.now();
@@ -1967,6 +1968,7 @@ export async function handleExplorerApi(
   }
 
   if (endpoint === "attachments-status") {
+    if (onCacheMiss) {const limited = await onCacheMiss(); if (limited) return limited;}
     if (!attachmentsR2) {
       return jsonResponse({available: false, error: "Attachments bucket not configured."}, request, 200);
     }
@@ -2073,6 +2075,7 @@ export async function handleExplorerApi(
         });
       }
     }
+    if (onCacheMiss) {const limited = await onCacheMiss(); if (limited) return limited;}
 
     const respondCached = async (payload: unknown, edgeTtlSeconds: number, etagStamp: string): Promise<Response> => {
       const body = JSON.stringify(payload);
@@ -2260,7 +2263,8 @@ export async function handleExplorerApi(
     ? (endpoint === "card.svg" || endpoint === "notice" ? 3600 : endpoint === "overview" && !isTimeSensitiveOverview ? 900 : 300)
     : 60;
   let cacheKey: Request | undefined;
-  if (cache) {
+  // Never read or populate edge cache while stamp is null (active refresh or load-stamp failure).
+  if (cache && stamp !== null) {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v11-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
@@ -2302,6 +2306,7 @@ export async function handleExplorerApi(
       });
     }
   }
+  if (onCacheMiss) {const limited = await onCacheMiss(); if (limited) return limited;}
 
   const now = new Date();
   const runEndpoint = async (): Promise<unknown> => {

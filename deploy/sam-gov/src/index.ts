@@ -505,7 +505,10 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     return handleAlertsApi(request, url, env);
   }
   if (url.pathname.startsWith("/api/explorer/")) {
-    if (request.method !== "OPTIONS" && !await withinLimit(request, env, 120)) return withExplorerCors(request, await rateLimited(request, "SAM.gov", 120));
+    if (request.method !== "OPTIONS" && !await withinLocalLimit(request, env, waitUntil)) return withExplorerCors(request, await rateLimited(request, "SAM.gov", 120));
+    const onExplorerCacheMiss = request.method !== "OPTIONS" && env.RATE_COUNTER
+      ? async () => (await withinExactLimit(request, null, env, 120, waitUntil) ? null : withExplorerCors(request, await rateLimited(request, "SAM.gov", 120)))
+      : undefined;
     const db = readSession(env.DB);
     const {historyDb, historyDbOlder, backend: historyBackend} = resolveHistoryDbs(env);
     const historyDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
@@ -517,7 +520,7 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     const stamp = (!isWarm && !isAttachments && (request.method === "GET" || request.method === "HEAD"))
       ? await getLoadStamp(useEdgeMemCache, "opportunities", db, new Date(), needsHist ? historyDbs[0] : undefined, needsHist ? historyDbs[1] : undefined)
       : null;
-    const res = await handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, env.ATTACHMENTS_R2, env.MONITOR_SECRET);
+    const res = await handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, env.ATTACHMENTS_R2, env.MONITOR_SECRET, onExplorerCacheMiss);
     if (request.method !== "OPTIONS" && historyBackend !== "none") {
       const headers = new Headers(res.headers);
       headers.set("X-1102tools-History-Backend", historyBackend);

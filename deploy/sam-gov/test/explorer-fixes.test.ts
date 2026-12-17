@@ -4,7 +4,7 @@ import {existsSync, readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
 import worker from "../src/index.ts";
-import {archiveRollupSpec} from "../src/explorer-api.ts";
+import {archiveRollupSpec, handleExplorerApi} from "../src/explorer-api.ts";
 import {HistoryOriginError} from "../src/remote-sqlite.ts";
 import {ftsQuery} from "../src/tools.ts";
 
@@ -989,4 +989,37 @@ test("Wave 8: /changes slims description_diff by default (opt-in ?include_diffs=
   const ftsSql = histSeen.find(s => /WITH fts_hits AS MATERIALIZED/i.test(s)) ?? "";
   assert.ok(ftsSql.length > 0, "expected fts_hits CTE");
   assert.doesNotMatch(ftsSql, /bm25\(/i, "sort=newest must not compute bm25()");
+});
+
+test("Explorer skips DO rate-limit RPC on cache hit and skips edge cache when stamp is null", async () => {
+  const db = liveDb([notice(950, {title: "Refresh Guard Test"})]);
+
+  const store = new Map<string, Response>();
+  let puts = 0;
+  const cache = {
+    async match(k: Request) { return store.get(k.url)?.clone(); },
+    async put(k: Request, r: Response) { puts++; store.set(k.url, r.clone()); },
+  };
+  let missRateCalls = 0;
+  const onCacheMiss = async () => { missRateCalls++; return null; };
+  const url = new URL("https://sam.1102tools.com/api/explorer/search?scope=active");
+  const req = new Request(url.toString());
+
+  // 1. With stamp === null (active refresh), edge cache is never populated
+  const midRefresh = await handleExplorerApi(req, url, db, [], null, "v1", cache, undefined, undefined, undefined, undefined, onCacheMiss);
+  assert.equal(midRefresh.status, 200);
+  assert.equal(puts, 0, "must not populate edge cache when stamp is null");
+  assert.equal(missRateCalls, 1);
+
+  // 2. With valid stamp: first call misses (calls onCacheMiss + populates cache), second hits (skips onCacheMiss!)
+  const first = await handleExplorerApi(req, url, db, [], "2026-12-16T00:00:00Z", "v1", cache, undefined, undefined, undefined, undefined, onCacheMiss);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(puts, 1);
+  assert.equal(missRateCalls, 2);
+
+  const second = await handleExplorerApi(req, url, db, [], "2026-12-16T00:00:00Z", "v1", cache, undefined, undefined, undefined, undefined, onCacheMiss);
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(missRateCalls, 2, "warm Explorer cache hit must skip onCacheMiss DO RPC");
 });
