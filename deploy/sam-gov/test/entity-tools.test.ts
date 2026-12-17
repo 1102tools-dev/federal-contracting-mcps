@@ -546,4 +546,9 @@ test("Wave 9: entity_sba_certs and entity_naics_sorted covering WITHOUT ROWID fa
   const naicsPlan = sqlite.prepare(`EXPLAIN QUERY PLAN ${queries[0].sql}`).all(...queries[0].values).map((r: any) => r.detail).join("\n");
   assert.match(naicsPlan, /SEARCH entity_naics_sorted USING PRIMARY KEY \(code=\? AND registration_status=\?\)/);
   assert.doesNotMatch(naicsPlan.split("SCAN k")[0], /USE TEMP B-TREE FOR ORDER BY/);
+
+  // 3. Unindexed broad name search includes a prefix seek arm so exact/prefix matches are never dropped by scanCap
+  queries.length = 0;
+  await searchEntities(db, {legal_business_name: "Alpha"});
+  assert.match(queries[0].sql, /e\.legal_business_name >= \? COLLATE NOCASE AND e\.legal_business_name < \? COLLATE NOCASE/);
 });

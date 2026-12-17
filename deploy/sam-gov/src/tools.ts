@@ -172,12 +172,12 @@ function list(args: Args, key: string, pattern: RegExp, hint: string, allowed?: 
   if (typeof value === "string") value = value.split(",");
   if (!Array.isArray(value)) throw new ToolError(`${key} must be a list.`);
   if (value.length > 20) throw new ToolError(`${key} accepts at most 20 values.`);
-  return value.map(item => {
+  return [...new Set(value.map(item => {
     const text = String(item).trim();
     const match = allowed?.find(a => a.toLowerCase() === text.toLowerCase()) ?? text;
     if (allowed ? !allowed.includes(match) : !pattern.test(match)) throw new ToolError(`${key}: ${JSON.stringify(text)} is not ${hint}.`);
     return allowed ? match : match.toUpperCase();
-  });
+  }))];
 }
 
 function bool(args: Args, key: string): boolean {
@@ -2207,9 +2207,11 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     if (!rollupGroupKey) return null;
     let combined: RollupObj;
     let combinedNaicsDistinct: number | undefined;
+    let combinedNaicsNullCount: number | undefined;
     if (rollupSpec.codes === null) {
       combined = parsed as RollupObj;
       if (typeof combined.naics_distinct === "number") combinedNaicsDistinct = combined.naics_distinct;
+      if (typeof combined.naics_null_count === "number") combinedNaicsNullCount = combined.naics_null_count;
     } else {
       const map = parsed as Record<string, RollupObj>;
       if (rollupSpec.partialMap && rollupSpec.codes.some(c => !Object.hasOwn(map, c) || !map[c])) {
@@ -2235,6 +2237,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
       };
       if (slices.length === 1 && typeof slices[0].naics_distinct === "number") {
         combinedNaicsDistinct = slices[0].naics_distinct;
+        if (typeof slices[0].naics_null_count === "number") combinedNaicsNullCount = slices[0].naics_null_count;
       }
     }
     const rows = combined[rollupGroupKey] as RollupBucket[] | undefined;
@@ -2248,7 +2251,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     if (rowSum !== expectedTotal && !truncatedNaicsOk) return null;
     const fromYm = postedFrom ? postedFrom.slice(0, 7) : undefined;
     const toYm = postedTo ? postedTo.slice(0, 7) : undefined;
-    const filteredRows = (fromYm || toYm)
+    const baseFiltered = (fromYm || toYm)
       ? rows.filter(r => {
           const ym = typeof r.value === "string" ? r.value : "";
           if (!ym) return false;
@@ -2257,6 +2260,9 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
           return true;
         })
       : rows;
+    const filteredRows = (truncatedNaicsOk && typeof combinedNaicsNullCount === "number" && combinedNaicsNullCount > 0 && !baseFiltered.some(r => r.value === null))
+      ? [...baseFiltered, {value: null, count: combinedNaicsNullCount}]
+      : baseFiltered;
     const isFullCoverage = filteredRows.length === rows.length;
     const nrTotal = (sumNoticeTypes.length > 0 || groupBy === "notice_type" || !isFullCoverage)
       ? 0

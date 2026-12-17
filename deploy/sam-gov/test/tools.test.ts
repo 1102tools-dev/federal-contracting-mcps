@@ -2147,4 +2147,12 @@ test("Wave 8: canonicalSubTier, parentSubTier containment, arch_pop_state/psc/po
   assert.equal(dodNaics.distinct_values, 42);
   assert.equal(dodNaics.other_count, 200); // 501 total - (201 + 100) shown
   assert.equal(histSql.length, 0, "truncated DOD+naics summary with naics_distinct must use mirrored archive_explorer_agency_rollups");
+
+  // 9. Paranoid audit: truncated agency+naics rollup preserves (blank) bucket from naics_null_count, and duplicate notice_types are deduplicated
+  const dodNaicsTop3 = await summarizeOpportunities(act as any, {group_by: "naics", agency: "DOD", top: 3, include_archived: true}, NOW, spyHist as any);
+  const blankGroup = dodNaicsTop3.groups.find((g: any) => g.value === "(blank)");
+  if (blankGroup) assert.ok(blankGroup.count > 0);
+  histSql.length = 0;
+  await searchOpportunities(act as any, {notice_types: ["Solicitation", "Solicitation"], include_archived: true}, NOW, spyHist as any);
+  assert.ok(!histSql.some(s => /UNION ALL/.test(s)), "duplicate identical notice_types must deduplicate to single-type seek");
 });

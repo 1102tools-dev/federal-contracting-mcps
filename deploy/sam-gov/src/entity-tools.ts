@@ -406,6 +406,27 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
         const scanCap = Math.max(TOTAL_RECORDS_CAP + 1, (page + 1) * size);
         const legalClause = [...baseWhere, legalPre.sql, stable].join(" AND ");
         const dbaClause = [...baseWhere, "e.dba_name IS NOT NULL", "e.dba_name <> ''", dbaPre.sql, stable].join(" AND ");
+        // Fast 1ms prefix seek on entities_status_name so exact/prefix matches
+        // ("Solutions", "Solutions LLC", "GE") are never missed when the broad
+        // alphabetical substring scan hits scanCap earlier in the alphabet.
+        const trimmedPrefix = name.trim().toLowerCase();
+        const hasPrefixSeek = trimmedPrefix.length >= 2 && /^[a-z0-9]/.test(trimmedPrefix);
+        const prefixUpper = hasPrefixSeek
+          ? trimmedPrefix.slice(0, -1) + String.fromCharCode(trimmedPrefix.charCodeAt(trimmedPrefix.length - 1) + 1)
+          : "";
+        const prefixClause = [...baseWhere, "e.legal_business_name >= ? COLLATE NOCASE", "e.legal_business_name < ? COLLATE NOCASE", stable].join(" AND ");
+        const prefixUnion = hasPrefixSeek
+          ? `UNION ALL
+          SELECT * FROM (
+            SELECT matched_rowid, is_dba, norm, key_name, key_uei, key_id FROM (
+              SELECT e.rowid AS matched_rowid, 0 AS is_dba, ${normExpr("e.legal_business_name")} AS norm, ${KEY_COLUMNS}
+              FROM entities e WHERE ${prefixClause}
+              ORDER BY e.legal_business_name COLLATE NOCASE, e.uei, e.entity_id
+              LIMIT 50
+            ) WHERE instr(norm, ?) > 0
+          )`
+          : "";
+        const prefixParams = hasPrefixSeek ? [...normParams, ...baseParams, trimmedPrefix, prefixUpper, compact] : [];
         matching = `name_raw AS (
           SELECT * FROM (
             SELECT matched_rowid, is_dba, norm, key_name, key_uei, key_id FROM (
@@ -414,6 +435,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
               ORDER BY e.legal_business_name COLLATE NOCASE, e.uei, e.entity_id
             ) WHERE instr(norm, ?) > 0 LIMIT ${scanCap}
           )
+          ${prefixUnion}
           UNION ALL
           SELECT * FROM (
             SELECT matched_rowid, is_dba, norm, key_name, key_uei, key_id FROM (
@@ -428,7 +450,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
             FROM name_raw),
           matched_keys AS MATERIALIZED (SELECT matched_rowid, min(name_rank) AS name_rank, key_name, key_uei, key_id FROM name_keys GROUP BY matched_rowid),
           matches AS NOT MATERIALIZED (SELECT e.rowid AS matched_rowid, e.*, k.name_rank FROM entities e JOIN matched_keys k ON e.rowid=k.matched_rowid)`;
-        queryParams = [...normParams, ...baseParams, ...legalPre.values, compact, ...normParams, ...baseParams, ...dbaPre.values, compact, compact, compact];
+        queryParams = [...normParams, ...baseParams, ...legalPre.values, compact, ...prefixParams, ...normParams, ...baseParams, ...dbaPre.values, compact, compact, compact];
       }
     }
     const order: string[] = [];
