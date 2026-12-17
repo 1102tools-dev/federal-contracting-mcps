@@ -751,9 +751,25 @@ def test_wave6_dept_indexes_and_warm_cache(tmp_path: Path, monkeypatch):
                 "WHERE c.department = ?",
                 ["VETERANS AFFAIRS, DEPARTMENT OF"],
             ),
+            (
+                "WITH cand AS MATERIALIZED ("
+                "  SELECT o.rowid AS _rid, COALESCE(o.posted_date, '') AS _pd "
+                "  FROM archived_opportunities o INDEXED BY arch_facets WHERE o.is_latest = 1"
+                "), totals AS (SELECT COUNT(_rid) AS _n FROM cand), "
+                "cutoff AS (SELECT _pd FROM cand ORDER BY _pd DESC LIMIT 1 OFFSET ?), "
+                "top_rows AS ("
+                "  SELECT o.notice_id, o.posted_date, o.posted_at FROM archived_opportunities o "
+                "  JOIN (SELECT _rid FROM cand WHERE _pd >= COALESCE((SELECT _pd FROM cutoff), '')) top ON o.rowid = top._rid "
+                "  ORDER BY o.posted_date DESC, o.posted_at DESC, o.notice_id ASC LIMIT ?"
+                ") "
+                "SELECT o.*, totals._n AS _cand_total FROM totals LEFT JOIN top_rows o ON 1 = 1 "
+                "ORDER BY o.posted_date DESC, o.posted_at DESC, o.notice_id ASC",
+                [0, 5],
+            ),
         ], is_batch=True)
         assert out[0]["results"] == [{"n": 1}]
         assert out[1]["results"] == [{"n": 0}]
+        assert out[2]["results"][0]["_cand_total"] == 1
     finally:
         if hasattr(srv._TLS, "conn"):
             srv._TLS.conn.close()

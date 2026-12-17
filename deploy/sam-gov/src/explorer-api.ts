@@ -945,7 +945,7 @@ async function queryMergedSearch(
              FROM archived_opportunities o INDEXED BY arch_facets${q.whereSql}
            ),
            totals AS (
-             SELECT COUNT(*) AS _n FROM cand
+             SELECT COUNT(_rid) AS _n FROM cand
            ),
            cutoff AS (
              SELECT _pd FROM cand ORDER BY _pd DESC LIMIT 1 OFFSET ?
