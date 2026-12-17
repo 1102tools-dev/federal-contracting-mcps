@@ -75,6 +75,36 @@ ARCH_RID_FACETS_INDEX_SQL = (
     "ON archived_opportunities(rowid, is_latest, posted_date, posted_at, notice_id, notice_type, "
     "set_aside_code, naics_code, psc_code, office_state, pop_state, department, sub_tier, office, response_deadline)"
 )
+ARCH_STATE_INDEX_NAME = "arch_state_posted"
+ARCH_STATE_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS arch_state_posted "
+    "ON archived_opportunities(is_latest, office_state, posted_date DESC, posted_at DESC, "
+    "notice_id ASC, department, notice_type, set_aside_code, naics_code, pop_state, psc_code)"
+)
+ARCH_SUBTIER_INDEX_NAME = "arch_subtier_posted"
+ARCH_SUBTIER_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS arch_subtier_posted "
+    "ON archived_opportunities(is_latest, sub_tier, posted_date DESC, posted_at DESC, "
+    "notice_id ASC, department, office, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state)"
+)
+ARCH_POP_STATE_INDEX_NAME = "arch_pop_state_posted"
+ARCH_POP_STATE_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS arch_pop_state_posted "
+    "ON archived_opportunities(is_latest, pop_state, posted_date DESC, posted_at DESC, "
+    "notice_id ASC, department, notice_type, set_aside_code, naics_code, psc_code, office_state)"
+)
+ARCH_PSC_INDEX_NAME = "arch_psc_posted"
+ARCH_PSC_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS arch_psc_posted "
+    "ON archived_opportunities(is_latest, psc_code, posted_date DESC, posted_at DESC, "
+    "notice_id ASC, department, notice_type, set_aside_code, naics_code, office_state, pop_state)"
+)
+ARCH_POSTED_FACETS_INDEX_NAME = "arch_posted_facets"
+ARCH_POSTED_FACETS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS arch_posted_facets "
+    "ON archived_opportunities(is_latest, posted_date DESC, posted_at DESC, "
+    "notice_id ASC, department, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state)"
+)
 CHG_DETECTED_INDEX_NAME = "chg_detected"
 CHG_DETECTED_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS chg_detected "
@@ -84,6 +114,11 @@ CHG_DEPT_INDEX_NAME = "chg_dept_detected"
 CHG_DEPT_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS chg_dept_detected "
     "ON opportunity_changes(department, detected_date DESC, id DESC, naics_code, sub_tier, office)"
+)
+CHG_SUBTIER_INDEX_NAME = "chg_subtier_detected"
+CHG_SUBTIER_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS chg_subtier_detected "
+    "ON opportunity_changes(sub_tier, detected_date DESC, id DESC, naics_code, department, office)"
 )
 CHG_FTS_COVER_INDEX_NAME = "chg_fts_cover"
 CHG_FTS_COVER_INDEX_SQL = (
@@ -201,12 +236,20 @@ def archive_indexes_need_upgrade(con: sqlite3.Connection) -> list[tuple[str, str
         (ARCH_DEADLINE_INDEX_NAME, "sub_tier", ARCH_DEADLINE_INDEX_SQL),
         (ARCH_RID_FACETS_INDEX_NAME, "response_deadline", ARCH_RID_FACETS_INDEX_SQL),
         (ARCH_DEPT_INDEX_NAME, "sub_tier", ARCH_DEPT_INDEX_SQL),
+        (ARCH_STATE_INDEX_NAME, "psc_code", ARCH_STATE_INDEX_SQL),
+        (ARCH_SUBTIER_INDEX_NAME, "office", ARCH_SUBTIER_INDEX_SQL),
+        (ARCH_POP_STATE_INDEX_NAME, "pop_state", ARCH_POP_STATE_INDEX_SQL),
+        (ARCH_PSC_INDEX_NAME, "psc_code", ARCH_PSC_INDEX_SQL),
+        (ARCH_POSTED_FACETS_INDEX_NAME, "posted_date", ARCH_POSTED_FACETS_INDEX_SQL),
         (CHG_DEPT_INDEX_NAME, "office", CHG_DEPT_INDEX_SQL),
+        (CHG_SUBTIER_INDEX_NAME, "sub_tier", CHG_SUBTIER_INDEX_SQL),
     )
+    names = tuple(name for name, _, _ in specs)
+    placeholders = ", ".join("?" for _ in names)
     rows = dict(
         con.execute(
-            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name IN (?, ?, ?, ?)",
-            (ARCH_DEADLINE_INDEX_NAME, ARCH_RID_FACETS_INDEX_NAME, ARCH_DEPT_INDEX_NAME, CHG_DEPT_INDEX_NAME),
+            f"SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name IN ({placeholders})",
+            names,
         ).fetchall()
     )
     to_rebuild: list[tuple[str, str]] = []
@@ -240,12 +283,16 @@ def ensure_archive_indexes(con: sqlite3.Connection) -> bool:
 
 
 def warm_archive_cache(con: sqlite3.Connection) -> None:
-    """Touch hot covering indexes after daily sync so OS page cache stays warm for live queries."""
+    """Touch hot covering indexes and FTS docsize B-tree after daily sync so OS page cache stays warm."""
     for sql in (
         "SELECT count(*) FROM archived_opportunities INDEXED BY arch_rid_facets",
         "SELECT count(*) FROM archived_opportunities INDEXED BY arch_dept_posted",
         "SELECT count(*) FROM archived_opportunities INDEXED BY arch_deadline_posted",
+        "SELECT count(*) FROM archived_opportunities INDEXED BY arch_subtier_posted",
+        "SELECT count(*) FROM archived_opportunities INDEXED BY arch_posted_facets",
+        "SELECT count(*) FROM archived_opportunities_fts_docsize",
         "SELECT count(*) FROM opportunity_changes INDEXED BY chg_dept_detected",
+        "SELECT count(*) FROM opportunity_changes INDEXED BY chg_subtier_detected",
         "PRAGMA optimize",
     ):
         try:
@@ -328,14 +375,24 @@ def build_agency_rollups(
             f"UNION ALL "
             f"SELECT * FROM (SELECT 'sa' AS k, sa AS value, COUNT(*) AS count FROM m GROUP BY sa ORDER BY count DESC, sa ASC LIMIT {caps['set_aside']}) "
             f"UNION ALL "
-            f"SELECT * FROM (SELECT 'na' AS k, na AS value, COUNT(*) AS count FROM m WHERE na IS NOT NULL AND na != '' GROUP BY na ORDER BY count DESC, na ASC LIMIT {caps['naics']})"
+            f"SELECT * FROM (SELECT 'na' AS k, na AS value, COUNT(*) AS count FROM m WHERE na IS NOT NULL AND na != '' GROUP BY na ORDER BY count DESC, na ASC LIMIT {caps['naics']}) "
+            f"UNION ALL "
+            f"SELECT 'na_dist' AS k, '' AS value, COUNT(DISTINCT CASE WHEN na IS NOT NULL AND na != '' THEN na END) AS count FROM m "
+            f"UNION ALL "
+            f"SELECT 'na_null' AS k, '' AS value, COALESCE(SUM(CASE WHEN na IS NULL OR na = '' THEN 1 ELSE 0 END), 0) AS count FROM m"
         )
         buckets: dict[str, list[dict[str, Any]]] = {"tl": [], "ag": [], "nt": [], "sa": [], "na": []}
         total = 0
+        naics_distinct = 0
+        naics_null_count = 0
         for k, val, cnt in conn.execute(sql, pred_params).fetchall():
             n = int(cnt or 0)
             if k == "tot":
                 total = n
+            elif k == "na_dist":
+                naics_distinct = n
+            elif k == "na_null":
+                naics_null_count = n
             elif k in buckets:
                 buckets[k].append({"value": val, "count": n})
         rollup = {
@@ -345,6 +402,8 @@ def build_agency_rollups(
             "notice_type": buckets["nt"],
             "set_aside": buckets["sa"],
             "naics": buckets["na"],
+            "naics_distinct": naics_distinct,
+            "naics_null_count": naics_null_count,
         }
         candidate = {**out, key: rollup}
         encoded = json.dumps(candidate, separators=(",", ":")).encode("utf-8")
@@ -354,12 +413,86 @@ def build_agency_rollups(
     return out
 
 
+SUMMARY_ROLLUP_DIMENSIONS: tuple[tuple[str, str], ...] = (
+    ("sub_tier", "sub_tier"),
+    ("office", "office"),
+    ("naics", "naics_code"),
+    ("psc", "psc_code"),
+    ("place_of_performance_state", "pop_state"),
+    ("office_state", "office_state"),
+)
+NO_RESPONSE_TYPES = frozenset({
+    "Award Notice",
+    "Justification",
+    "Special Notice",
+    "Sale of Surplus Property",
+    "Consolidate/(Substantially) Bundle",
+})
+
+
+def build_summary_rollups(
+    conn: sqlite3.Connection,
+    overview_rollup: dict[str, Any] | None = None,
+    *,
+    top_limit: int = 120,
+) -> dict[str, Any]:
+    """Pre-compute the 6 unfiltered summarize_opportunities dimensions not covered by overview_rollup."""
+    has_arch_facets = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'arch_facets'"
+        ).fetchone()
+    )
+    from_clause = (
+        "archived_opportunities INDEXED BY arch_facets"
+        if has_arch_facets
+        else "archived_opportunities"
+    )
+    dimensions: dict[str, dict[str, Any]] = {}
+    total = int(overview_rollup.get("total") or 0) if isinstance(overview_rollup, dict) else 0
+    for dim_name, col in SUMMARY_ROLLUP_DIMENSIONS:
+        rows = conn.execute(
+            f"SELECT {col} AS value, COUNT(*) AS count "
+            f"FROM {from_clause} WHERE is_latest = 1 "
+            f"GROUP BY value ORDER BY count DESC, value ASC"
+        ).fetchall()
+        dim_total = sum(int(cnt or 0) for _, cnt in rows)
+        if total == 0 and dim_total > 0:
+            total = dim_total
+        null_count = sum(int(cnt or 0) for val, cnt in rows if val is None)
+        dimensions[dim_name] = {
+            "distinct": len(rows),
+            "null_count": null_count,
+            "top": [{"value": val, "count": int(cnt or 0)} for val, cnt in rows[:top_limit]],
+        }
+    if isinstance(overview_rollup, dict) and isinstance(overview_rollup.get("notice_type"), list):
+        nr_total = sum(
+            int(r.get("count") or 0)
+            for r in overview_rollup["notice_type"]
+            if str(r.get("value") or "") in NO_RESPONSE_TYPES
+        )
+    else:
+        placeholders = ", ".join("?" for _ in NO_RESPONSE_TYPES)
+        nr_row = conn.execute(
+            f"SELECT COUNT(*) FROM {from_clause} WHERE is_latest = 1 AND notice_type IN ({placeholders})",
+            tuple(NO_RESPONSE_TYPES),
+        ).fetchone()
+        nr_total = int(nr_row[0] or 0) if nr_row else 0
+    return {
+        "total": total,
+        "nr_total": nr_total,
+        "dimensions": dimensions,
+    }
+
+
 def build_mirror_payload(hist_status: dict[str, Any], top50: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build active D1 load_status mirror payload including top-agency archive rollups."""
+    """Build active D1 load_status mirror payload including top-agency and summary archive rollups."""
     payload = L.build_active_archive_mirror(hist_status, None, top50)
     agency_rollups = hist_status.get("explorer_agency_rollups")
     if isinstance(agency_rollups, dict) and agency_rollups:
         payload["archive_explorer_agency_rollups"] = agency_rollups
+    summary_rollups = hist_status.get("explorer_summary_rollups")
+    if isinstance(summary_rollups, dict) and summary_rollups:
+        payload["archive_explorer_summary_rollups"] = summary_rollups
     return payload
 
 
@@ -733,6 +866,7 @@ def compute_status_payload(
         "last_load": last_load,
         "explorer_overview_rollup": overview_r,
         "explorer_agency_rollups": build_agency_rollups(con, overview_r),
+        "explorer_summary_rollups": build_summary_rollups(con, overview_r),
         **L.build_dropdown_rollups(local_db),
     }
     if source_sha:

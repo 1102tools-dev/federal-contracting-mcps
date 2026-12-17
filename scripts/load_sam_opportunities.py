@@ -348,8 +348,14 @@ def build_dropdown_rollups(shard):
                     grouped.setdefault(key, []).append({"value": r["value"], "count": int(r["count"] or 0)})
             for key, items in grouped.items():
                 items.sort(key=lambda x: (-x["count"], x["value"] or ""))
+                if bucket_name == "naics":
+                    out[key]["naics_distinct"] = len(items)
+                    out[key]["naics_null_count"] = max(0, out[key]["total"] - sum(x["count"] for x in items))
                 out[key][bucket_name] = items[:cap]
         for key, item in out.items():
+            if "naics_distinct" not in item:
+                item["naics_distinct"] = 0
+                item["naics_null_count"] = item["total"]
             item["timeline"].sort(key=lambda x: x["value"] or "", reverse=True)
             item["timeline"] = item["timeline"][:80]
         return out
@@ -371,6 +377,13 @@ SHALLOW_CAPS = {"agency": 25, "notice_type": 25, "set_aside": 25, "naics": 25}
 def overview_rollup(shard, total):
     """Explorer overview rollup for one archive database (read by the Worker in one row)."""
     q = shard.query
+    naics_meta = q(
+        "SELECT COUNT(DISTINCT CASE WHEN naics_code IS NOT NULL AND naics_code != '' THEN naics_code END) AS d, "
+        "COALESCE(SUM(CASE WHEN naics_code IS NULL OR naics_code = '' THEN 1 ELSE 0 END), 0) AS nc "
+        "FROM archived_opportunities WHERE is_latest = 1"
+    )
+    naics_distinct = int((naics_meta[0].get("d") if naics_meta else 0) or 0)
+    naics_null_count = int((naics_meta[0].get("nc") if naics_meta else 0) or 0)
     return {
         "total": total,
         "timeline": q("SELECT substr(posted_date, 1, 7) AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND posted_date IS NOT NULL GROUP BY value ORDER BY value DESC LIMIT 80"),
@@ -378,6 +391,8 @@ def overview_rollup(shard, total):
         "notice_type": q(f"SELECT notice_type AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT {DEEP_CAPS['notice_type']}"),
         "set_aside": q(f"SELECT set_aside_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 GROUP BY value ORDER BY count DESC LIMIT {DEEP_CAPS['set_aside']}"),
         "naics": q(f"SELECT naics_code AS value, COUNT(*) AS count FROM archived_opportunities WHERE is_latest = 1 AND naics_code IS NOT NULL AND naics_code != '' GROUP BY value ORDER BY count DESC LIMIT {DEEP_CAPS['naics']}"),
+        "naics_distinct": naics_distinct,
+        "naics_null_count": naics_null_count,
     }
 
 

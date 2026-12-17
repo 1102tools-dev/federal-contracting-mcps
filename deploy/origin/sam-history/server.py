@@ -77,7 +77,8 @@ _HEAVY_SQL_RE = re.compile(
     r"|archived_opportunities_fts|opportunity_changes_fts"
     r"|\bindexed\s+by\s+(?:arch_facets|arch_rid_facets|arch_dept_posted|arch_deadline_posted"
     r"|arch_type_posted|arch_naics_posted|arch_set_aside_posted|arch_state_posted"
-    r"|chg_detected|chg_dept_detected|chg_fts_cover)\b",
+    r"|arch_subtier_posted|arch_pop_state_posted|arch_psc_posted|arch_posted_facets"
+    r"|chg_detected|chg_dept_detected|chg_subtier_detected|chg_fts_cover)\b",
     re.IGNORECASE,
 )
 _FAST_SQL_RE = re.compile(

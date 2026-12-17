@@ -1,4 +1,4 @@
-import {agencyPredicate, canonicalDepartment, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {agencyPredicate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, parentSubTierForOfficeAgency, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
@@ -216,12 +216,17 @@ function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): stri
   if (canonicalDepartment(f.agency)) {
     return "archived_opportunities o INDEXED BY arch_dept_posted";
   }
-  const needsFullFacets = Boolean(f.agency || f.psc_codes.length || f.place_of_performance_state);
-  if (!needsFullFacets) {
+  if (canonicalSubTier(f.agency) || parentSubTierForOfficeAgency(f.agency)) {
+    return "archived_opportunities o INDEXED BY arch_subtier_posted";
+  }
+  if (!f.agency) {
     if (f.office_state) return "archived_opportunities o INDEXED BY arch_state_posted";
+    if (f.place_of_performance_state) return "archived_opportunities o INDEXED BY arch_pop_state_posted";
+    if (f.psc_codes.length) return "archived_opportunities o INDEXED BY arch_psc_posted";
     if (f.naics_codes.length) return "archived_opportunities o INDEXED BY arch_naics_posted";
     if (f.set_aside_codes.length) return "archived_opportunities o INDEXED BY arch_set_aside_posted";
     if (f.notice_types.length) return "archived_opportunities o INDEXED BY arch_type_posted";
+    if (f.posted_from || f.posted_to) return "archived_opportunities o INDEXED BY arch_posted_facets";
   }
   return "archived_opportunities o INDEXED BY arch_facets";
 }
@@ -230,13 +235,16 @@ function sortedRowScanFromSql(q: SqlParts, f: FilterInput, archivedTable: boolea
   if (!archivedTable || q.fts || q.solCandidate || q.isNoticeId) return q.from;
   if (f.deadline_from || f.deadline_to) return "archived_opportunities o INDEXED BY arch_deadline_posted";
   if (canonicalDepartment(f.agency)) return "archived_opportunities o INDEXED BY arch_dept_posted";
-  if (f.agency || f.psc_codes.length || f.place_of_performance_state) return q.from;
+  if (canonicalSubTier(f.agency) || parentSubTierForOfficeAgency(f.agency)) return "archived_opportunities o INDEXED BY arch_subtier_posted";
+  if (f.agency) return q.from;
   if (f.office_state) return "archived_opportunities o INDEXED BY arch_state_posted";
+  if (f.place_of_performance_state) return "archived_opportunities o INDEXED BY arch_pop_state_posted";
+  if (f.psc_codes.length) return "archived_opportunities o INDEXED BY arch_psc_posted";
   if (f.naics_codes.length === 1 && f.naics_codes[0].length === 6) return "archived_opportunities o INDEXED BY arch_naics_posted";
   if (f.set_aside_codes.length === 1 && f.set_aside_codes[0] !== "(Unspecified)") return "archived_opportunities o INDEXED BY arch_set_aside_posted";
   if (f.notice_types.length === 1) return "archived_opportunities o INDEXED BY arch_type_posted";
-  if (!f.naics_codes.length && !f.set_aside_codes.length && !f.notice_types.length) {
-    return "archived_opportunities o INDEXED BY arch_latest_posted";
+  if (f.posted_from || f.posted_to || (!f.naics_codes.length && !f.set_aside_codes.length && !f.notice_types.length)) {
+    return "archived_opportunities o INDEXED BY arch_posted_facets";
   }
   return q.from;
 }
@@ -321,8 +329,8 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
       params.push(...realCodes);
     }
   }
-  const isCanonAgency = Boolean(canonicalDepartment(f.agency));
-  if (f.agency && isCanonAgency) {
+  const isIndexedAgency = Boolean(canonicalDepartment(f.agency) || canonicalSubTier(f.agency) || parentSubTierForOfficeAgency(f.agency));
+  if (f.agency && isIndexedAgency) {
     const ap = agencyPredicate(f.agency);
     where.push(ap.sql);
     params.push(...ap.params);
@@ -351,7 +359,7 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     where.push("substr(o.response_deadline, 1, 10) <= ?");
     params.push(f.deadline_to);
   }
-  if (f.agency && !isCanonAgency) {
+  if (f.agency && !isIndexedAgency) {
     const ap = agencyPredicate(f.agency);
     where.push(ap.sql);
     params.push(...ap.params);
@@ -929,8 +937,7 @@ async function queryMergedSearch(
     const selectCols = `${selectColsBase}${rankSel}`;
     const useCoveringFacetWindow =
       archivedTable && !q.fts && !q.solCandidate && !q.isNoticeId && !f.deadline_from && !f.deadline_to &&
-      !canonicalDepartment(f.agency) &&
-      Boolean(f.agency || f.psc_codes.length || f.place_of_performance_state);
+      Boolean(f.agency) && !canonicalDepartment(f.agency) && !canonicalSubTier(f.agency) && !parentSubTierForOfficeAgency(f.agency);
     // Deferred rowid join: evaluates WHERE + ORDER BY (including FTS5 BM25 ranking) inside covering B-tree indexes
     // without touching 5 KB main-table description pages for non-matching or non-top-N rows.
     const rowScanFrom = sortedRowScanFromSql(q, f, archivedTable);
@@ -973,7 +980,7 @@ async function queryMergedSearch(
       : ftsRidFrom
         ? targetDb.prepare(
             `WITH fts_hits AS MATERIALIZED (
-               SELECT o.rowid AS _rid, ${relExpr} AS _rank,
+               SELECT o.rowid AS _rid${sort === "relevance" ? `, ${relExpr} AS _rank` : ""},
                       o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid${sort === "deadline" && !archivedTable ? `, ${actionableExpr} AS _act, o.response_deadline_utc AS _dl` : ""}
                FROM ${ftsRidFrom}${q.whereSql}
              ),
@@ -981,13 +988,13 @@ async function queryMergedSearch(
                SELECT COUNT(_rid) AS _n FROM fts_hits
              ),
              top_ids AS (
-               SELECT _rid, _rank, _pd, _pa, _nid${sort === "deadline" && !archivedTable ? ", _act, _dl" : ""}
+               SELECT _rid${sort === "relevance" ? ", _rank" : ""}, _pd, _pa, _nid${sort === "deadline" && !archivedTable ? ", _act, _dl" : ""}
                FROM fts_hits
                ORDER BY ${ftsInnerOrder}
                LIMIT ?
              ),
              top_rows AS (
-               SELECT ${selectColsBase}, top._rank, top._pd, top._pa, top._nid${sort === "deadline" && !archivedTable ? ", top._act, top._dl" : ""}
+               SELECT ${selectColsBase}${sort === "relevance" ? ", top._rank" : ""}, top._pd, top._pa, top._nid${sort === "deadline" && !archivedTable ? ", top._act, top._dl" : ""}
                FROM top_ids top
                JOIN ${baseTable} o ON o.rowid = top._rid
              )
@@ -1468,6 +1475,8 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   const keywords = (sp.get("keywords") ?? "").trim().slice(0, 200);
   const dateFrom = parseDateParam(sp.get("date_from"), "date_from");
   const dateTo = parseDateParam(sp.get("date_to"), "date_to");
+  const rawIncludeDiffs = (sp.get("include_diffs") ?? "").trim().toLowerCase();
+  const includeDiffs = rawIncludeDiffs === "1" || rawIncludeDiffs === "true";
   if (dateFrom && dateTo && dateFrom > dateTo) {
     throw new ToolError("date_from must be on or before date_to.");
   }
@@ -1481,7 +1490,8 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   const params: unknown[] = [];
 
   const isCanonDeptChange = Boolean(canonicalDepartment(department));
-  if (department && isCanonDeptChange) {
+  const isCanonSubTierChange = !isCanonDeptChange && Boolean(canonicalSubTier(department) || parentSubTierForOfficeAgency(department));
+  if (department && (isCanonDeptChange || isCanonSubTierChange)) {
     const ap = agencyPredicate(department, ["c.department", "c.sub_tier", "c.office"]);
     where.push(ap.sql);
     params.push(...ap.params);
@@ -1508,7 +1518,7 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
     where.push("c.detected_date <= ?");
     params.push(dateTo);
   }
-  if (department && !isCanonDeptChange) {
+  if (department && !isCanonDeptChange && !isCanonSubTierChange) {
     const ap = agencyPredicate(department, ["c.department", "c.sub_tier", "c.office"]);
     where.push(ap.sql);
     params.push(...ap.params);
@@ -1534,9 +1544,12 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   }
 
   const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+  const diffSelect = includeDiffs
+    ? "c.description_diff"
+    : "(c.description_diff IS NOT NULL AND c.description_diff != '') AS _has_diff";
   const selectCols = `c.id, c.notice_id, c.solicitation_number, c.detected_date, c.detected_at,
                       c.department, c.sub_tier, c.office, c.naics_code,
-                      c.changed_fields, c.old_values, c.new_values, c.description_diff,
+                      c.changed_fields, c.old_values, c.new_values, ${diffSelect},
                       a.title AS _arch_title, a.notice_type AS _arch_notice_type,
                       a.posted_date AS _arch_posted_date, a.archived_on AS _arch_archived_on`;
 
@@ -1585,7 +1598,9 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
       ? "opportunity_changes c"
       : isCanonDeptChange
         ? "opportunity_changes c INDEXED BY chg_dept_detected"
-        : "opportunity_changes c INDEXED BY chg_detected";
+        : isCanonSubTierChange
+          ? "opportunity_changes c INDEXED BY chg_subtier_detected"
+          : "opportunity_changes c INDEXED BY chg_detected";
     const countStmt = historyDb.prepare(`SELECT COUNT(*) AS n FROM ${nonFtsFrom}${whereSql}`).bind(...params);
     const rowsStmt = historyDb.prepare(
       `SELECT ${selectCols}
@@ -1658,8 +1673,8 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
         changed_fields: safeJson(r.changed_fields) ?? [],
         old_values: safeJson(r.old_values) ?? {},
         new_values: safeJson(r.new_values) ?? {},
-        has_description_diff: Boolean(r.description_diff),
-        description_diff: r.description_diff ?? null,
+        has_description_diff: includeDiffs ? Boolean(r.description_diff) : Boolean(r._has_diff),
+        description_diff: includeDiffs ? (r.description_diff ?? null) : null,
       };
     }),
   };

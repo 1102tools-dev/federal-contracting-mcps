@@ -915,3 +915,78 @@ test("Wave 7: /mcp skips RATE_COUNTER DO RPC on L1 cache hits and enforces it on
   assert.equal(r3.status, 429);
   assert.equal(doHits, 2);
 });
+
+test("Wave 8: /changes slims description_diff by default (opt-in ?include_diffs=1), uses chg_subtier_detected, and Explorer routes new covering archive indexes + narrows FTS CTE", async () => {
+  const act = liveDb([
+    notice(901, {title: "Active Cybersecurity Support", department: "DEPT OF DEFENSE", sub_tier: "DEFENSE LOGISTICS AGENCY", psc_code: "D302", pop_state: "VA"}),
+  ]);
+  const archSqlite = new DatabaseSync(":memory:");
+  archSqlite.exec(historySchema);
+  const st = {
+    file_date: day(0), loaded_at: `${day(0)}T06:21:00Z`, archived_notices: 3, latest_versions: 3,
+    earliest_posted_date: "2021-01-01", latest_posted_date: day(-1), changes_tracked_since: "2021-01-01", logged_changes_count: 2,
+  };
+  for (const [k, v] of Object.entries(st)) archSqlite.prepare("INSERT INTO history_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+  const archRows = [
+    {archived_on: day(-20), source_file: "FY2025.csv", ...notice(902, {title: "DLA Cybersecurity Spare Parts", department: "DEPT OF DEFENSE", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA LAND", psc_code: "D302", pop_state: "VA", posted_date: "2025-05-10", posted_at: "2025-05-10 10:00:00"})},
+    {archived_on: day(-20), source_file: "FY2025.csv", ...notice(903, {title: "USACE Levee Repair", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "US ARMY ENGINEER DISTRICT NORFOLK", psc_code: "Z2AA", pop_state: "VA", posted_date: "2025-06-15", posted_at: "2025-06-15 10:00:00"})},
+    {archived_on: day(-20), source_file: "FY2024.csv", ...notice(904, {title: "NAVFAC Pier Maintenance", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE NAVY", office: "NAVFAC MIDLANT", psc_code: "Z1QA", pop_state: "MD", posted_date: "2024-08-01", posted_at: "2024-08-01 10:00:00"})},
+  ];
+  for (const r of archRows) {
+    const cols = Object.keys(r);
+    archSqlite.prepare(`INSERT INTO archived_opportunities (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...(Object.values(r) as any[]));
+  }
+  const insChg = archSqlite.prepare(
+    "INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  );
+  insChg.run(id(902), "SOL-902", "2026-12-10", "2026-12-10T10:00:00Z", "DEPT OF DEFENSE", "DEFENSE LOGISTICS AGENCY", "DLA LAND", "541512", '["description"]', "{}", "{}", "-old text\n+new large diff payload");
+  insChg.run(id(903), "SOL-903", "2026-12-11", "2026-12-11T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "US ARMY ENGINEER DISTRICT NORFOLK", "237990", '["response_deadline"]', '{"response_deadline":"2026-12-15"}', '{"response_deadline":"2026-12-20"}', null);
+
+  const histSeen: string[] = [];
+  const env = envFor(act, d1(archSqlite, histSeen));
+
+  // 1. /changes omits description_diff by default, includes it on ?include_diffs=1
+  const chgDefault: any = await (await get(env, "changes?agency=DLA")).json();
+  assert.equal(chgDefault.total, 1);
+  assert.equal(chgDefault.changes[0].has_description_diff, true);
+  assert.equal(chgDefault.changes[0].description_diff, null);
+  assert.ok(histSeen.some(s => /INDEXED BY chg_subtier_detected/i.test(s)), "DLA /changes must use chg_subtier_detected");
+  assert.ok(histSeen.some(s => /AS _has_diff/i.test(s)), "default /changes must select _has_diff instead of raw description_diff");
+
+  const chgWithDiffs: any = await (await get(env, "changes?agency=DLA&include_diffs=1")).json();
+  assert.equal(chgWithDiffs.changes[0].has_description_diff, true);
+  assert.equal(chgWithDiffs.changes[0].description_diff, "-old text\n+new large diff payload");
+
+  // USACE parent sub_tier containment on /changes
+  histSeen.length = 0;
+  const chgUsace: any = await (await get(env, "changes?agency=USACE")).json();
+  assert.equal(chgUsace.total, 1);
+  assert.equal(chgUsace.changes[0].solicitation_number, "SOL-903");
+  assert.ok(histSeen.some(s => /INDEXED BY chg_subtier_detected/i.test(s)), "USACE /changes must use chg_subtier_detected");
+
+  // 2. /overview and /search route to new covering archive indexes
+  const checkIndex = async (qs: string, expectedIdx: string, expectedTotal: number) => {
+    histSeen.length = 0;
+    const r = await get(env, qs);
+    assert.equal(r.status, 200, `${qs} failed`);
+    const j: any = await r.json();
+    const tot = j.totals ? j.totals.archived : j.archived_matches;
+    assert.equal(tot, expectedTotal, `${qs} archived count mismatch`);
+    assert.ok(histSeen.some(s => s.includes(`INDEXED BY ${expectedIdx}`)), `${qs} expected INDEXED BY ${expectedIdx}, saw: ${histSeen.join(" | ")}`);
+  };
+
+  await checkIndex("overview?scope=archived&agency=DLA", "arch_subtier_posted", 1);
+  await checkIndex("search?scope=archived&agency=USACE", "arch_subtier_posted", 1);
+  await checkIndex("search?scope=archived&agency=NAVFAC", "arch_subtier_posted", 1);
+  await checkIndex("overview?scope=archived&place_of_performance_state=VA", "arch_pop_state_posted", 2);
+  await checkIndex("search?scope=archived&psc_codes=D3", "arch_psc_posted", 1);
+  await checkIndex("overview?scope=archived&posted_from=2025-01-01&posted_to=2025-12-31", "arch_posted_facets", 2);
+
+  // 3. Narrowed FTS CTE omits bm25() when sort=newest
+  histSeen.length = 0;
+  const newestFts = await get(env, "search?scope=archived&keywords=cybersecurity&sort=newest");
+  assert.equal(newestFts.status, 200);
+  const ftsSql = histSeen.find(s => /WITH fts_hits AS MATERIALIZED/i.test(s)) ?? "";
+  assert.ok(ftsSql.length > 0, "expected fts_hits CTE");
+  assert.doesNotMatch(ftsSql, /bm25\(/i, "sort=newest must not compute bm25()");
+});

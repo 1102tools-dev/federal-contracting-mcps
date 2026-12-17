@@ -1278,5 +1278,126 @@ def test_wave7_server_authorizer_fts_cte_and_lane_routing(tmp_path: Path, monkey
             srv._TLS.inode = None
 
 
+def test_wave8_indexes_summary_rollups_and_heavy_lane_routing(tmp_path: Path):
+    """Verify all 6 Wave 8 indexes, covering plans, explorer_summary_rollups + naics_distinct,
+    mirror payload, and server.py heavy-lane routing for the new index names."""
+    import importlib.util
+
+    db_path = tmp_path / "wave8.sqlite"
+    con = sqlite3.connect(db_path)
+    try:
+        con.executescript((ROOT / "deploy" / "sam-gov" / "history-schema.sql").read_text())
+        # Downgrade arch_state_posted and drop the 5 new Wave 8 indexes
+        con.execute("DROP INDEX arch_state_posted")
+        con.execute(
+            "CREATE INDEX arch_state_posted ON archived_opportunities("
+            "is_latest, office_state, posted_date DESC, posted_at DESC, notice_id ASC, "
+            "department, notice_type, set_aside_code, naics_code)"
+        )
+        for idx in (
+            "arch_subtier_posted",
+            "arch_pop_state_posted",
+            "arch_psc_posted",
+            "arch_posted_facets",
+            "chg_subtier_detected",
+        ):
+            con.execute(f"DROP INDEX IF EXISTS {idx}")
+
+        needed = {name for name, _ in S.archive_indexes_need_upgrade(con)}
+        assert {
+            "arch_state_posted",
+            "arch_subtier_posted",
+            "arch_pop_state_posted",
+            "arch_psc_posted",
+            "arch_posted_facets",
+            "chg_subtier_detected",
+        }.issubset(needed)
+
+        assert S.ensure_archive_indexes(con) is True
+        assert S.archive_indexes_need_upgrade(con) == []
+
+        # Seed sample rows and verify COVERING INDEX plans + rollup contracts
+        con.execute(
+            "INSERT INTO archived_opportunities (notice_id, title, solicitation_number, department, sub_tier, office, "
+            "posted_date, posted_at, notice_type, set_aside_code, naics_code, psc_code, pop_state, office_state, "
+            "archived_on, is_latest, source_file, row_hash, description) VALUES "
+            "(?, 'Cyber A', 'S1', 'DEPT OF DEFENSE', 'DEPT OF THE NAVY', 'NAVFAC', '2026-01-15', '2026-01-15 10:00:00', "
+            "'Solicitation', 'SBA', '541511', 'D302', 'VA', 'MD', '2026-02-01', 1, 'FY2026.csv', 'h1', 'desc1'),"
+            "(?, 'Award B', 'S2', 'DEPT OF DEFENSE', 'DEPT OF THE NAVY', 'NAVFAC', '2026-01-10', '2026-01-10 10:00:00', "
+            "'Award Notice', '', NULL, 'D307', 'CA', 'VA', '2026-02-01', 1, 'FY2026.csv', 'h2', 'desc2')",
+            ("a" * 32, "b" * 32),
+        )
+        con.execute(
+            "INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, "
+            "department, sub_tier, office, naics_code, changed_fields, old_values, new_values) VALUES "
+            "(?, 'S1', '2026-01-16', '2026-01-16T00:00:00Z', 'DEPT OF DEFENSE', 'DEPT OF THE NAVY', 'NAVFAC', '541511', '[\"title\"]', '{}', '{}')",
+            ("a" * 32,),
+        )
+        con.commit()
+
+        for label, sql, expected_idx in [
+            ("subtier", "SELECT rowid FROM archived_opportunities INDEXED BY arch_subtier_posted WHERE is_latest=1 AND sub_tier='DEPT OF THE NAVY' AND office LIKE '%NAVFAC%'", "COVERING INDEX arch_subtier_posted"),
+            ("pop_state", "SELECT rowid FROM archived_opportunities INDEXED BY arch_pop_state_posted WHERE is_latest=1 AND pop_state='VA'", "COVERING INDEX arch_pop_state_posted"),
+            ("state", "SELECT COUNT(*) FROM archived_opportunities INDEXED BY arch_state_posted WHERE is_latest=1 AND office_state='VA' AND pop_state IS NULL", "COVERING INDEX arch_state_posted"),
+            ("psc", "SELECT rowid FROM archived_opportunities INDEXED BY arch_psc_posted WHERE is_latest=1 AND psc_code='D302'", "COVERING INDEX arch_psc_posted"),
+            ("posted", "SELECT rowid FROM archived_opportunities INDEXED BY arch_posted_facets WHERE is_latest=1 AND posted_date>='2026-01-01'", "COVERING INDEX arch_posted_facets"),
+            ("chg_subtier", "SELECT id FROM opportunity_changes INDEXED BY chg_subtier_detected WHERE sub_tier='DEPT OF THE NAVY' ORDER BY detected_date DESC, id DESC LIMIT 10", "COVERING INDEX chg_subtier_detected"),
+        ]:
+            plan = " ".join(str(r[-1]) for r in con.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall())
+            assert expected_idx in plan, f"{label}: {plan}"
+
+        local_db = S.LocalSqlite(con)
+        overview_r = L.overview_rollup(local_db, 2)
+        assert overview_r["naics_distinct"] == 1
+        assert overview_r["naics_null_count"] == 1
+
+        agency_r = S.build_agency_rollups(con, overview_r)
+        assert agency_r["DEPT OF DEFENSE"]["naics_distinct"] == 1
+        assert agency_r["DEPT OF DEFENSE"]["naics_null_count"] == 1
+
+        dd = L.build_dropdown_rollups(local_db)
+        assert dd["explorer_nt_rollups"]["Solicitation"]["naics_distinct"] == 1
+        assert dd["explorer_nt_rollups"]["Award Notice"]["naics_distinct"] == 0
+        assert dd["explorer_nt_rollups"]["Award Notice"]["naics_null_count"] == 1
+
+        summary_r = S.build_summary_rollups(con, overview_r)
+        assert summary_r["total"] == 2
+        assert summary_r["nr_total"] == 1
+        assert set(summary_r["dimensions"].keys()) == {
+            "sub_tier", "office", "naics", "psc", "place_of_performance_state", "office_state"
+        }
+        assert summary_r["dimensions"]["naics"]["distinct"] == 2  # '541511' + NULL
+        assert summary_r["dimensions"]["naics"]["null_count"] == 1
+        assert summary_r["dimensions"]["sub_tier"]["top"] == [{"value": "DEPT OF THE NAVY", "count": 2}]
+
+        mirror = S.build_mirror_payload(
+            {
+                "loaded_at": "2026-12-17T00:00:00Z",
+                "archived_notices": 2,
+                "latest_versions": 2,
+                "explorer_overview_rollup": overview_r,
+                "explorer_agency_rollups": agency_r,
+                "explorer_summary_rollups": summary_r,
+                **dd,
+            },
+            [],
+        )
+        assert mirror["archive_explorer_summary_rollups"] == summary_r
+        assert mirror["archive_explorer_agency_rollups"]["DEPT OF DEFENSE"]["naics_distinct"] == 1
+        S.warm_archive_cache(con)
+    finally:
+        con.close()
+
+    # Verify server.py routes all new Wave 8 indexes to heavy lane
+    server_path = ROOT / "deploy" / "origin" / "sam-history" / "server.py"
+    spec = importlib.util.spec_from_file_location("sam_history_server_wave8", server_path)
+    assert spec and spec.loader
+    srv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(srv)
+    for idx in ("arch_subtier_posted", "arch_pop_state_posted", "arch_psc_posted", "arch_posted_facets", "chg_subtier_detected"):
+        assert srv._is_fast_query([(f"SELECT rowid FROM archived_opportunities INDEXED BY {idx} WHERE is_latest = 1", [])]) is False
+
+
+
 
 

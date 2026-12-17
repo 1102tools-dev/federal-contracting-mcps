@@ -1666,17 +1666,19 @@ test("Wave 6: canonical department archive index, single-pass USACE cand CTE, ti
     assert.match(plan, /COVERING INDEX arch_dept_posted/, `expected arch_dept_posted covering seek, got: ${plan}`);
   }
 
-  // 2. Non-canonical agency ("USACE") runs ONE single-pass WITH cand AS MATERIALIZED scan on arch_facets (not 2 scans)
+  // 2. USACE uses parent sub_tier containment (DEPT OF THE ARMY) seeking COVERING INDEX arch_subtier_posted
   histSql.length = 0;
   histPlans.length = 0;
   const usaceRes = await searchOpportunities(act as any, {agency: "USACE", posted_from: "2022-01-01", include_archived: true}, NOW, spyHist as any);
   assert.equal(usaceRes.total_matches, 2);
   assert.equal(usaceRes.returned, 2);
   const archQueries = histSql.filter(s => /FROM archived_opportunities/.test(s));
-  assert.equal(archQueries.length, 1, `expected single-pass cand CTE (1 query), got ${archQueries.length}`);
-  assert.ok(archQueries[0].includes("WITH cand AS MATERIALIZED"));
+  assert.ok(archQueries.length >= 2);
+  assert.ok(archQueries[0].includes("o.sub_tier = ?"), "USACE must constrain o.sub_tier = DEPT OF THE ARMY");
   assert.ok(!archQueries[0].includes("o.department LIKE"), "USACE must not scan o.department");
-  assert.match(histPlans[0], /COVERING INDEX arch_facets/);
+  for (const plan of histPlans) {
+    assert.match(plan, /COVERING INDEX arch_subtier_posted/, `expected arch_subtier_posted covering seek, got: ${plan}`);
+  }
 
   // 3. Zero-match single-pass cand CTE returns total_matches=0 and empty notices cleanly
   histSql.length = 0;
@@ -1922,13 +1924,13 @@ test("Wave 7: single-pass archive FTS5 CTE, folded pop_state hint, forced solici
   assert.ok(unionStmt!.includes("INDEXED BY arch_type_posted"));
   assert.ok(histPlans.some(p => /COVERING INDEX arch_type_posted/.test(p)), `expected COVERING INDEX arch_type_posted in UNION ALL plan, got: ${histPlans.join(" ;; ")}`);
 
-  // 5. facetFrom guards canonical department + group_by="sub_tier"/"office" to use covering arch_facets
+  // 5. Upgraded arch_dept_posted covers sub_tier/office so canonical department + group_by="sub_tier" seeks COVERING INDEX arch_dept_posted
   histSql.length = 0;
   histPlans.length = 0;
   const subTierSum = await summarizeOpportunities(spyAct as any, {group_by: "sub_tier", agency: "VA", include_archived: true}, NOW, spyHist as any);
   assert.equal(subTierSum.archived_matches, 2);
-  assert.ok(histSql.some(s => s.includes("INDEXED BY arch_facets")), "group_by=sub_tier must not force arch_dept_posted");
-  assert.match(histPlans[0], /COVERING INDEX arch_facets/);
+  assert.ok(histSql.some(s => s.includes("INDEXED BY arch_dept_posted")), "upgraded arch_dept_posted covers sub_tier");
+  assert.match(histPlans[0], /COVERING INDEX arch_dept_posted/);
 
   // 6. summarizeOpportunities uses active D1 mirrored archive_explorer_agency/sa/nt_rollups with 0 historyDb queries
   histSql.length = 0;
@@ -1964,4 +1966,185 @@ test("Wave 7: single-pass archive FTS5 CTE, folded pop_state hint, forced solici
   assert.equal((ds as any).history.archived_notices, 3);
   assert.equal(actSql.filter(s => s.includes("load_status")).length, 1, "getDataStatus must read load_status only once");
   assert.equal(histSql.length, 0, "getDataStatus must not hit historyDb when archive_history_meta is mirrored");
+});
+
+test("Wave 8: canonicalSubTier, parentSubTier containment, arch_pop_state/psc/posted_facets, earlier_versions covering, narrowed fts_hits, and summary/naics_distinct rollups", async () => {
+  const act = database(true, [
+    notice(9501, {
+      title: "Active DISA Zero Trust",
+      department: "DEPT OF DEFENSE",
+      sub_tier: "DEFENSE INFORMATION SYSTEMS AGENCY (DISA)",
+      office: "DISA DITCO",
+      posted_date: "2026-10-01",
+      posted_at: "2026-10-01 10:00:00",
+      naics_code: "541512",
+      psc_code: "D399",
+      pop_state: "VA",
+      office_state: "VA",
+    }),
+  ]);
+  const hist = historyDatabase([
+    archivedNotice(9601, {
+      title: "Archived DISA Cloud",
+      department: "DEPT OF DEFENSE",
+      sub_tier: "DEFENSE INFORMATION SYSTEMS AGENCY (DISA)",
+      office: "DISA DITCO",
+      posted_date: "2024-03-15",
+      posted_at: "2024-03-15 10:00:00",
+      naics_code: "541512",
+      psc_code: "D399",
+      pop_state: "VA",
+      office_state: "VA",
+    }),
+    archivedNotice(9602, {
+      title: "Archived NAVFAC Pier Repair",
+      department: "DEPT OF DEFENSE",
+      sub_tier: "DEPT OF THE NAVY",
+      office: "NAVFAC MID-ATLANTIC",
+      posted_date: "2024-04-20",
+      posted_at: "2024-04-20 10:00:00",
+      naics_code: "237990",
+      psc_code: "R425",
+      pop_state: null,
+      office_state: "VA",
+    }),
+    archivedNotice(9603, {
+      title: "Archived Earlier Version Notice",
+      department: "DEPT OF DEFENSE",
+      sub_tier: "DEPT OF THE AIR FORCE",
+      office: "AFMC WRIGHT PATTERSON",
+      posted_date: "2024-05-01",
+      posted_at: "2024-05-01 10:00:00",
+      naics_code: "541715",
+      psc_code: "R499",
+      pop_state: "OH",
+      office_state: "OH",
+      is_latest: 0,
+    }),
+  ]);
+
+  // Populate archive_explorer_summary_rollups + truncated naics_distinct agency rollup in active D1 load_status
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?), (?, ?), (?, ?)").run(
+    "archive_history_meta", JSON.stringify({retention_cutoff_posted_date: "2020-10-01"}),
+    "archive_explorer_summary_rollups", JSON.stringify({
+      total: 2,
+      nr_total: 0,
+      dimensions: {
+        sub_tier: {distinct: 2, null_count: 0, top: [{value: "DEFENSE INFORMATION SYSTEMS AGENCY (DISA)", count: 1}, {value: "DEPT OF THE NAVY", count: 1}]},
+        office: {distinct: 2, null_count: 0, top: [{value: "DISA DITCO", count: 1}, {value: "NAVFAC MID-ATLANTIC", count: 1}]},
+        naics: {distinct: 2, null_count: 0, top: [{value: "541512", count: 1}, {value: "237990", count: 1}]},
+        psc: {distinct: 2, null_count: 0, top: [{value: "D399", count: 1}, {value: "R425", count: 1}]},
+        place_of_performance_state: {distinct: 2, null_count: 1, top: [{value: "VA", count: 1}]},
+        office_state: {distinct: 1, null_count: 0, top: [{value: "VA", count: 2}]},
+      },
+    }),
+    "archive_explorer_agency_rollups", JSON.stringify({
+      "DEPT OF DEFENSE": {
+        total: 500,
+        naics_distinct: 42,
+        naics_null_count: 10,
+        notice_type: [{value: "Solicitation", count: 500}],
+        naics: [{value: "541512", count: 200}, {value: "237990", count: 100}],
+      },
+    }),
+  );
+
+  const histSql: string[] = [];
+  const histPlans: string[] = [];
+  const spyHist = {
+    ...hist,
+    prepare(sql: string) {
+      return {
+        bind: (...values: unknown[]) => ({
+          all: async () => {
+            histSql.push(sql);
+            if (/archived_opportunities/.test(sql)) {
+              const plan = hist.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
+              histPlans.push(plan);
+            }
+            return hist.prepare(sql).bind(...values).all();
+          },
+        }),
+      };
+    },
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  };
+
+  // 1. canonicalSubTier exact seek on arch_subtier_posted (DISA)
+  const disaRes = await searchOpportunities(act as any, {agency: "DISA", include_archived: true}, NOW, spyHist as any);
+  assert.equal(disaRes.total_matches, 2);
+  assert.ok(histPlans.every(p => /COVERING INDEX arch_subtier_posted/.test(p)), `expected arch_subtier_posted for DISA, got: ${histPlans.join(" ;; ")}`);
+
+  // 2. parentSubTierForOfficeAgency (NAVFAC -> DEPT OF THE NAVY) seeks arch_subtier_posted
+  histSql.length = 0;
+  histPlans.length = 0;
+  const navfacRes = await searchOpportunities(act as any, {agency: "NAVFAC", include_archived: true}, NOW, spyHist as any);
+  assert.equal(navfacRes.total_matches, 1);
+  assert.ok(histSql.some(s => s.includes("o.sub_tier = ?") && s.includes("o.office LIKE ?")));
+  assert.ok(histPlans.every(p => /COVERING INDEX arch_subtier_posted/.test(p)), `expected arch_subtier_posted for NAVFAC, got: ${histPlans.join(" ;; ")}`);
+
+  // 3. place_of_performance_state seeks arch_pop_state_posted, and officeStateQuery seeks arch_state_posted (not arch_facets)
+  histSql.length = 0;
+  histPlans.length = 0;
+  const popRes = await searchOpportunities(act as any, {place_of_performance_state: "VA", include_archived: true}, NOW, spyHist as any);
+  assert.equal(popRes.total_matches, 2);
+  assert.ok(popRes.notes.some(n => n.includes("1 more matching notices leave the place of performance blank")));
+  assert.ok(histPlans.some(p => /COVERING INDEX arch_pop_state_posted/.test(p)), `expected arch_pop_state_posted, got: ${histPlans.join(" ;; ")}`);
+  assert.ok(histPlans.some(p => /COVERING INDEX arch_state_posted/.test(p)), `expected arch_state_posted for officeStateQuery, got: ${histPlans.join(" ;; ")}`);
+  assert.ok(!histPlans.some(p => /arch_facets/.test(p)), `must not scan arch_facets for pop_state, got: ${histPlans.join(" ;; ")}`);
+
+  // 4. psc_codes exact 4-char & prefix both seek arch_psc_posted
+  histPlans.length = 0;
+  const pscExact = await searchOpportunities(act as any, {psc_codes: ["D399"], include_archived: true}, NOW, spyHist as any);
+  assert.equal(pscExact.total_matches, 2);
+  assert.ok(histPlans.every(p => /COVERING INDEX arch_psc_posted/.test(p)), `expected arch_psc_posted for exact PSC, got: ${histPlans.join(" ;; ")}`);
+
+  histSql.length = 0;
+  histPlans.length = 0;
+  const pscPref = await searchOpportunities(act as any, {psc_codes: ["R4"], include_archived: true}, NOW, spyHist as any);
+  assert.equal(pscPref.total_matches, 1);
+  assert.ok(histSql.some(s => s.includes("INDEXED BY arch_psc_posted")));
+  assert.match(histPlans[0], /COVERING INDEX arch_psc_posted/);
+
+  // 5. Date-only query seeks arch_posted_facets
+  histPlans.length = 0;
+  const dateOnly = await searchOpportunities(act as any, {posted_from: "2024-01-01", posted_to: "2024-12-31", include_archived: true}, NOW, spyHist as any);
+  assert.equal(dateOnly.total_matches, 2);
+  assert.ok(histPlans.every(p => /COVERING INDEX arch_posted_facets/.test(p)), `expected arch_posted_facets, got: ${histPlans.join(" ;; ")}`);
+
+  // 6. include_earlier_versions=true uses covering arch_posted_facets (unfiltered) & arch_facets (filtered)
+  histPlans.length = 0;
+  const earlierUnf = await searchOpportunities(act as any, {include_archived: true, include_earlier_versions: true}, NOW, spyHist as any);
+  assert.equal(earlierUnf.total_matches, 4); // 1 active + 3 archived (incl. is_latest=0)
+  assert.ok(histPlans.every(p => /COVERING INDEX arch_posted_facets/.test(p)), `expected arch_posted_facets for unfiltered earlier_versions, got: ${histPlans.join(" ;; ")}`);
+
+  // 7. Narrowed fts_hits CTE drops unused _pa on relevance and unused _pd on newest, with zero COUNT(*)
+  histSql.length = 0;
+  await searchOpportunities(act as any, {keywords: "cloud", include_archived: true, sort: "relevance"}, NOW, spyHist as any);
+  const relSql = histSql.find(s => s.includes("WITH fts_hits AS MATERIALIZED"))!;
+  assert.ok(relSql && !relSql.includes("o.posted_at AS _pa"), "relevance fts_hits must omit unused _pa");
+  assert.ok(!/COUNT\s*\(\s*\*\s*\)/i.test(relSql));
+
+  histSql.length = 0;
+  await searchOpportunities(act as any, {keywords: "cloud", include_archived: true, sort: "newest"}, NOW, spyHist as any);
+  const newSql = histSql.find(s => s.includes("WITH fts_hits AS MATERIALIZED"))!;
+  assert.ok(newSql && !newSql.includes("o.posted_date AS _pd"), "newest fts_hits must omit unused _pd");
+  assert.ok(!/COUNT\s*\(\s*\*\s*\)/i.test(newSql));
+
+  // 8. summarizeOpportunities reads archive_explorer_summary_rollups (0 historyDb queries) + naics_distinct on truncated agency rollup
+  histSql.length = 0;
+  const popSum = await summarizeOpportunities(act as any, {group_by: "place_of_performance_state", include_archived: true}, NOW, spyHist as any);
+  assert.equal(popSum.archived_matches, 2);
+  assert.equal(popSum.distinct_values, 2); // VA + (blank)
+  assert.equal(histSql.length, 0, "unfiltered place_of_performance_state summary must use mirrored archive_explorer_summary_rollups");
+
+  const dodNaics = await summarizeOpportunities(act as any, {group_by: "naics", agency: "DOD", top: 2, include_archived: true}, NOW, spyHist as any);
+  assert.equal(dodNaics.archived_matches, 500);
+  assert.equal(dodNaics.distinct_values, 42);
+  assert.equal(dodNaics.other_count, 200); // 501 total - (201 + 100) shown
+  assert.equal(histSql.length, 0, "truncated DOD+naics summary with naics_distinct must use mirrored archive_explorer_agency_rollups");
 });

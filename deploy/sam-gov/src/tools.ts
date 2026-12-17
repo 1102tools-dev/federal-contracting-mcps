@@ -293,28 +293,63 @@ const AGENCY_ACRONYM_MAP: Record<string, string | readonly string[]> = {
   USN: "DEPT OF THE NAVY",
   USAF: "DEPT OF THE AIR FORCE",
   USCG: "US COAST GUARD",
-  BOP: "BUREAU OF PRISONS",
+  BOP: "FEDERAL PRISON SYSTEM / BUREAU OF PRISONS",
   NPS: "NATIONAL PARK SERVICE",
   IHS: "INDIAN HEALTH SERVICE",
   NIH: "NATIONAL INSTITUTES OF HEALTH",
   NOAA: "NATIONAL OCEANIC AND ATMOSPHERIC ADMINISTRATION",
   USGS: "US GEOLOGICAL SURVEY",
-  DISA: "DEFENSE INFORMATION SYSTEMS AGENCY",
+  DISA: "DEFENSE INFORMATION SYSTEMS AGENCY (DISA)",
   NIST: "NATIONAL INSTITUTE OF STANDARDS AND TECHNOLOGY",
-  DHA: "DEFENSE HEALTH AGENCY",
+  DHA: "DEFENSE HEALTH AGENCY (DHA)",
   FAA: "FEDERAL AVIATION ADMINISTRATION",
   CDC: "CENTERS FOR DISEASE CONTROL AND PREVENTION",
   CBP: "US CUSTOMS AND BORDER PROTECTION",
   FDA: "FOOD AND DRUG ADMINISTRATION",
   FEMA: "FEDERAL EMERGENCY MANAGEMENT AGENCY",
   FBI: "FEDERAL BUREAU OF INVESTIGATION",
-  DARPA: "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY",
+  DARPA: "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY  (DARPA)",
   ICE: "US IMMIGRATION AND CUSTOMS ENFORCEMENT",
   IRS: "INTERNAL REVENUE SERVICE",
   TSA: "TRANSPORTATION SECURITY ADMINISTRATION",
   CMS: "CENTERS FOR MEDICARE AND MEDICAID SERVICES",
   // USACE districts live under DEPT OF THE ARMY with ENDIST / US ARMY ENGINEER offices
   USACE: ["ENDIST", "US ARMY ENGINEER", "CORPS OF ENGINEERS", "USACE"],
+};
+
+/** 23 verified 100.00%-parity SAM.gov sub_tier values (exact `sub_tier = ?` matches the
+ *  exact same rows as 3-column LIKE across active, archived, and changes tables). */
+const CANONICAL_SUB_TIERS = new Set<string>([
+  "DEPT OF THE ARMY",
+  "DEFENSE LOGISTICS AGENCY",
+  "DEPT OF THE NAVY",
+  "DEPT OF THE AIR FORCE",
+  "US COAST GUARD",
+  "FEDERAL PRISON SYSTEM / BUREAU OF PRISONS",
+  "INDIAN HEALTH SERVICE",
+  "NATIONAL INSTITUTES OF HEALTH",
+  "NATIONAL OCEANIC AND ATMOSPHERIC ADMINISTRATION",
+  "US GEOLOGICAL SURVEY",
+  "DEFENSE INFORMATION SYSTEMS AGENCY (DISA)",
+  "NATIONAL INSTITUTE OF STANDARDS AND TECHNOLOGY",
+  "DEFENSE HEALTH AGENCY (DHA)",
+  "CENTERS FOR DISEASE CONTROL AND PREVENTION",
+  "US CUSTOMS AND BORDER PROTECTION",
+  "FOOD AND DRUG ADMINISTRATION",
+  "FEDERAL EMERGENCY MANAGEMENT AGENCY",
+  "FEDERAL BUREAU OF INVESTIGATION",
+  "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY  (DARPA)",
+  "US IMMIGRATION AND CUSTOMS ENFORCEMENT",
+  "INTERNAL REVENUE SERVICE",
+  "TRANSPORTATION SECURITY ADMINISTRATION",
+  "CENTERS FOR MEDICARE AND MEDICAID SERVICES",
+]);
+
+/** Office-level agency acronyms with verified 100.00% containment under a single parent sub_tier. */
+const OFFICE_AGENCY_PARENT_SUB_TIER: Record<string, string> = {
+  NAVFAC: "DEPT OF THE NAVY",
+  AFMC: "DEPT OF THE AIR FORCE",
+  USACE: "DEPT OF THE ARMY",
 };
 
 const CANONICAL_DEPARTMENTS = new Set<string>([
@@ -368,10 +403,27 @@ export function canonicalDepartment(agency: string | undefined): string | undefi
   return CANONICAL_DEPARTMENTS.has(upper) ? upper : undefined;
 }
 
+/** Returns the exact canonical SAM.gov sub_tier string if `agency` maps to one of the
+ *  23 verified 100%-parity sub-tiers (allowing an exact B-tree seek on `sub_tier = ?`). */
+export function canonicalSubTier(agency: string | undefined): string | undefined {
+  if (!agency) return undefined;
+  const terms = expandAgencyTerms(agency);
+  if (terms.length !== 1) return undefined;
+  const upper = terms[0].trim().toUpperCase();
+  return CANONICAL_SUB_TIERS.has(upper) ? upper : undefined;
+}
+
+/** Returns the parent SAM.gov sub_tier when an office-level agency acronym (NAVFAC, AFMC,
+ *  USACE) has verified 100% containment under that sub_tier. */
+export function parentSubTierForOfficeAgency(agency: string | undefined): string | undefined {
+  if (!agency) return undefined;
+  return OFFICE_AGENCY_PARENT_SUB_TIER[agency.trim().toUpperCase()];
+}
+
 /** Builds a case-insensitive predicate for agency/department columns.
- *  Canonical top-level departments use exact `department = ?` so SQLite seeks covering
- *  department indexes; D1 rejects LIKE patterns over 50 UTF-8 bytes, so longer patterns
- *  fall back to instr(lower(...), ?) > 0 while shorter ones keep faster LIKE scans. */
+ *  Canonical departments use `department = ?`, canonical sub-tiers use `sub_tier = ?`,
+ *  and contained office-level agencies (NAVFAC, AFMC, USACE) add `sub_tier = ? AND (office LIKE ...)`
+ *  so SQLite seeks covering department/sub_tier indexes instead of scanning all 1.67M archive rows. */
 export function agencyPredicate(
   agency: string,
   columns: string[] = ["o.department", "o.sub_tier", "o.office"],
@@ -382,14 +434,22 @@ export function agencyPredicate(
   if (canon && deptCol) {
     return {sql: `${deptCol} = ?`, params: [canon]};
   }
-  const effectiveCols = agency.trim().toUpperCase() === "USACE"
-    ? (() => {
-        const nonDept = columns.filter(c => c !== "department" && !c.endsWith(".department"));
-        if (!nonDept.length) return columns;
-        // Put office first (100% of archive USACE matches are in office) so OR short-circuits fast.
-        return [...nonDept].sort((a, b) => Number(b.endsWith("office")) - Number(a.endsWith("office")));
-      })()
-    : columns;
+  const canonSub = canonicalSubTier(agency);
+  const subTierCol = columns.find(c => c === "sub_tier" || c.endsWith(".sub_tier"));
+  if (canonSub && subTierCol) {
+    return {sql: `${subTierCol} = ?`, params: [canonSub]};
+  }
+  const parentSub = parentSubTierForOfficeAgency(agency);
+  const officeCol = columns.find(c => c === "office" || c.endsWith(".office"));
+  const effectiveCols = (parentSub && subTierCol && officeCol)
+    ? [officeCol]
+    : (agency.trim().toUpperCase() === "USACE"
+        ? (() => {
+            const nonDept = columns.filter(c => c !== "department" && !c.endsWith(".department"));
+            if (!nonDept.length) return columns;
+            return [...nonDept].sort((a, b) => Number(b.endsWith("office")) - Number(a.endsWith("office")));
+          })()
+        : columns);
   const terms = expandAgencyTerms(agency);
   const clauses: string[] = [];
   const params: unknown[] = [];
@@ -425,6 +485,9 @@ export function agencyPredicate(
         params.push(needle);
       }
     }
+  }
+  if (parentSub && subTierCol && officeCol) {
+    return {sql: `(${subTierCol} = ? AND (${clauses.join(" OR ")}))`, params: [parentSub, ...params]};
   }
   return {sql: `(${clauses.join(" OR ")})`, params};
 }
@@ -478,7 +541,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     q.params.push(...setAsides);
   }
   const agency = str(args, "agency", 200);
-  const isCanonAgency = Boolean(canonicalDepartment(agency));
+  const isCanonAgency = Boolean(canonicalDepartment(agency) || canonicalSubTier(agency) || parentSubTierForOfficeAgency(agency));
   if (agency !== undefined && isCanonAgency) {
     const ap = agencyPredicate(agency, undefined, {escapeWildcards: true});
     q.where.push(ap.sql);
@@ -542,6 +605,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
 const whereSql = (q: Query) => (q.where.length ? " WHERE " + q.where.join(" AND ") : "");
 
 const LEAN_COVERED_GROUPS = new Set(["agency", "naics", "set_aside", "notice_type", "posted_month"]);
+const RICH_COVERED_GROUPS = new Set(["agency", "naics", "psc", "set_aside", "notice_type", "place_of_performance_state", "office_state", "posted_month"]);
 
 function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string, forceFullFacets = false): string {
   if (q.fts) {
@@ -555,37 +619,78 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
       ? "archived_opportunities o INDEXED BY arch_solicitation"
       : "opportunities o INDEXED BY opp_solicitation";
   }
-  if (bool(args, "include_earlier_versions")) return q.from;
-  if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) {
+  if (!archivedTable) {
+    return bool(args, "include_earlier_versions") ? q.from : "opportunities o INDEXED BY opp_facets";
+  }
+  const hasDeadline = Boolean(date(args, "deadline_from") || date(args, "deadline_to"));
+  if (bool(args, "include_earlier_versions")) {
+    if (hasDeadline) return q.from;
+    const hasAnyFilter =
+      str(args, "agency", 200) !== undefined ||
+      parsedList(args, "psc_codes").length > 0 ||
+      parsedList(args, "naics_codes").length > 0 ||
+      parsedList(args, "set_aside_codes").length > 0 ||
+      parsedList(args, "notice_types").length > 0 ||
+      str(args, "place_of_performance_state", 2) !== undefined ||
+      str(args, "office_state", 2) !== undefined ||
+      Boolean(date(args, "posted_from") || date(args, "posted_to"));
+    if (!hasAnyFilter && (!groupBy || RICH_COVERED_GROUPS.has(groupBy))) {
+      return "archived_opportunities o INDEXED BY arch_posted_facets";
+    }
+    return "archived_opportunities o INDEXED BY arch_facets";
+  }
+  if (hasDeadline) {
     return "archived_opportunities o INDEXED BY arch_deadline_posted";
   }
-  if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
   const agency = str(args, "agency", 200);
-  if (canonicalDepartment(agency) && groupBy !== "sub_tier" && groupBy !== "office") {
+  if (canonicalDepartment(agency)) {
     return "archived_opportunities o INDEXED BY arch_dept_posted";
+  }
+  if (canonicalSubTier(agency) || parentSubTierForOfficeAgency(agency)) {
+    return "archived_opportunities o INDEXED BY arch_subtier_posted";
   }
   const pscList = parsedList(args, "psc_codes");
   const naicsList = parsedList(args, "naics_codes");
   const setAsideList = parsedList(args, "set_aside_codes");
   const noticeTypeList = parsedList(args, "notice_types");
+  const richGroupCovered = !groupBy || RICH_COVERED_GROUPS.has(groupBy);
+  if (!forceFullFacets && agency === undefined && richGroupCovered) {
+    if (str(args, "place_of_performance_state", 2) !== undefined) {
+      return "archived_opportunities o INDEXED BY arch_pop_state_posted";
+    }
+    if (str(args, "office_state", 2) !== undefined) {
+      return "archived_opportunities o INDEXED BY arch_state_posted";
+    }
+    if (pscList.length > 0) {
+      return "archived_opportunities o INDEXED BY arch_psc_posted";
+    }
+  }
   const hasFullFilter = forceFullFacets ||
     agency !== undefined ||
     pscList.length > 0 ||
     str(args, "place_of_performance_state", 2) !== undefined;
   const groupCovered = !groupBy || LEAN_COVERED_GROUPS.has(groupBy) || (groupBy === "office_state" && str(args, "office_state", 2) !== undefined);
   if (!hasFullFilter && groupCovered) {
-    if (str(args, "office_state", 2) !== undefined) return "archived_opportunities o INDEXED BY arch_state_posted";
     if (naicsList.length > 0) return "archived_opportunities o INDEXED BY arch_naics_posted";
     if (setAsideList.length > 0) return "archived_opportunities o INDEXED BY arch_set_aside_posted";
     if (noticeTypeList.length > 0) return "archived_opportunities o INDEXED BY arch_type_posted";
+  }
+  if (!forceFullFacets && agency === undefined && richGroupCovered && (date(args, "posted_from") || date(args, "posted_to"))) {
+    return "archived_opportunities o INDEXED BY arch_posted_facets";
   }
   return "archived_opportunities o INDEXED BY arch_facets";
 }
 
 function sortedArchScanFrom(q: Query, args: Args): string {
-  if (q.fts || bool(args, "include_earlier_versions")) return q.from;
+  if (q.fts) return q.from;
   if (str(args, "solicitation_number", 100) !== undefined) {
     return "archived_opportunities o INDEXED BY arch_solicitation";
+  }
+  if (bool(args, "include_earlier_versions")) {
+    const hasUncovered =
+      str(args, "agency", 200) !== undefined ||
+      Boolean(date(args, "deadline_from") || date(args, "deadline_to"));
+    return hasUncovered ? q.from : "archived_opportunities o INDEXED BY arch_posted_facets";
   }
   if (date(args, "deadline_from") || date(args, "deadline_to")) {
     return "archived_opportunities o INDEXED BY arch_deadline_posted";
@@ -594,14 +699,28 @@ function sortedArchScanFrom(q: Query, args: Args): string {
   if (canonicalDepartment(agency)) {
     return "archived_opportunities o INDEXED BY arch_dept_posted";
   }
+  if (canonicalSubTier(agency) || parentSubTierForOfficeAgency(agency)) {
+    return "archived_opportunities o INDEXED BY arch_subtier_posted";
+  }
   const pscList = parsedList(args, "psc_codes");
   const naicsList = parsedList(args, "naics_codes");
   const setAsideList = parsedList(args, "set_aside_codes");
   const noticeTypeList = parsedList(args, "notice_types");
-  if (agency !== undefined || pscList.length > 0 || str(args, "place_of_performance_state", 2) !== undefined) {
+  if (agency !== undefined) {
     return q.from;
   }
-  if (str(args, "office_state", 2) !== undefined) return "archived_opportunities o INDEXED BY arch_state_posted";
+  if (str(args, "place_of_performance_state", 2) !== undefined) {
+    return "archived_opportunities o INDEXED BY arch_pop_state_posted";
+  }
+  if (str(args, "office_state", 2) !== undefined) {
+    return "archived_opportunities o INDEXED BY arch_state_posted";
+  }
+  if (pscList.length === 1 && pscList[0].length === 4) {
+    return "archived_opportunities o INDEXED BY arch_psc_posted";
+  }
+  if (pscList.length > 0) {
+    return q.from;
+  }
   if (naicsList.length === 1 && naicsList[0].length === 6) {
     return "archived_opportunities o INDEXED BY arch_naics_posted";
   }
@@ -612,7 +731,9 @@ function sortedArchScanFrom(q: Query, args: Args): string {
     return "archived_opportunities o INDEXED BY arch_type_posted";
   }
   if (!naicsList.length && !setAsideList.length && !noticeTypeList.length) {
-    return "archived_opportunities o INDEXED BY arch_latest_posted";
+    return (date(args, "posted_from") || date(args, "posted_to"))
+      ? "archived_opportunities o INDEXED BY arch_posted_facets"
+      : "archived_opportunities o INDEXED BY arch_latest_posted";
   }
   return q.from;
 }
@@ -647,7 +768,8 @@ function officeStateQuery(db: Database, args: Args, now: Date, opts: QueryOption
   const patchedArgs = {...args, place_of_performance_state: undefined, office_state: state};
   const q = buildQuery(patchedArgs, now, opts);
   q.where.push("o.pop_state IS NULL");
-  return {state, statement: db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, patchedArgs, Boolean(opts.archivedTable), undefined, true)}${whereSql(q)}`).bind(...q.params)};
+  // On archive, arch_state_posted covers pop_state & psc_code so we seek office_state directly instead of scanning arch_facets.
+  return {state, statement: db.prepare(`SELECT COUNT(*) AS n FROM ${facetFrom(q, patchedArgs, Boolean(opts.archivedTable), undefined, !opts.archivedTable)}${whereSql(q)}`).bind(...q.params)};
 }
 
 function officeStateHint(state: string | undefined, rows: Row[] | undefined): string | undefined {
@@ -737,8 +859,8 @@ function summary(row: Row, isArchived = false) {
 }
 
 const LARGE_ROLLUP_STATUS_KEYS = [
-  "explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups", "explorer_agency_rollups",
-  "archive_explorer_overview_rollup", "archive_explorer_nt_rollups", "archive_explorer_sa_rollups", "archive_explorer_agency_rollups",
+  "explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups", "explorer_agency_rollups", "explorer_summary_rollups",
+  "archive_explorer_overview_rollup", "archive_explorer_nt_rollups", "archive_explorer_sa_rollups", "archive_explorer_agency_rollups", "archive_explorer_summary_rollups",
   "archive_latest_50_rows", "archive_loaded_stamp", "archive_loading_started_at",
 ].map(k => `'${k}'`).join(", ");
 
@@ -1011,25 +1133,40 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     !bool(args, "include_earlier_versions");
 
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
-  const hasCanonDept = Boolean(canonicalDepartment(str(args, "agency", 200)));
+  const archAgency = str(args, "agency", 200);
+  const hasCanonDept = Boolean(canonicalDepartment(archAgency));
+  const hasCanonSubTier = Boolean(canonicalSubTier(archAgency));
+  const hasParentSubTier = Boolean(parentSubTierForOfficeAgency(archAgency));
+  const hasIndexedAgency = hasCanonDept || hasCanonSubTier || hasParentSubTier;
+  const archPscList = parsedList(args, "psc_codes");
+  const isPscRangeOnly =
+    archAgency === undefined &&
+    str(args, "place_of_performance_state", 2) === undefined &&
+    str(args, "office_state", 2) === undefined &&
+    archPscList.length > 0 &&
+    !(archPscList.length === 1 && archPscList[0].length === 4);
   const useArchCoveringFacetWindow =
     !hq.fts &&
-    !hasCanonDept &&
+    !hasIndexedAgency &&
     str(args, "solicitation_number", 100) === undefined &&
-    !bool(args, "include_earlier_versions") &&
     !date(args, "deadline_from") &&
     !date(args, "deadline_to") &&
-    (str(args, "agency", 200) !== undefined || parsedList(args, "psc_codes").length > 0 || str(args, "place_of_performance_state", 2) !== undefined);
+    (archAgency !== undefined || isPscRangeOnly);
+  const coveringWindowIndex = (!bool(args, "include_earlier_versions") && isPscRangeOnly)
+    ? "arch_psc_posted"
+    : "arch_facets";
   const archNoticeTypes = list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES);
   const useArchMultiTypeUnion =
     !hq.fts &&
-    !hasCanonDept &&
+    !hasIndexedAgency &&
     !useArchCoveringFacetWindow &&
     str(args, "solicitation_number", 100) === undefined &&
     !bool(args, "include_earlier_versions") &&
     !date(args, "deadline_from") &&
     !date(args, "deadline_to") &&
     str(args, "office_state", 2) === undefined &&
+    str(args, "place_of_performance_state", 2) === undefined &&
+    archPscList.length === 0 &&
     archNoticeTypes.length >= 2 &&
     archNoticeTypes.length <= 5;
   const popStateForFts = hq.fts && str(args, "office_state", 2) === undefined
@@ -1044,7 +1181,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
       return hdb.prepare(
         `WITH cand AS MATERIALIZED (
            SELECT o.rowid AS _rid, COALESCE(o.posted_date, '') AS _pd${noRespCol}
-           FROM archived_opportunities o INDEXED BY arch_facets${histWhere}
+           FROM archived_opportunities o INDEXED BY ${coveringWindowIndex}${histWhere}
          ),
          totals AS (
            SELECT COUNT(_rid) AS _n${noRespAgg} FROM cand
@@ -1068,6 +1205,9 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     if (hq.fts) {
       const noRespCol = noRespSelect ? `, CASE WHEN o.notice_type IN (${NO_RESPONSE_SQL_LIST}) THEN 1 ELSE 0 END AS _nr` : "";
       const outerScore = wantRelevanceScore ? ", top._score" : "";
+      // Narrow fts_hits columns: relevance sort only needs _pd (not _pa); newest/deadline sort only needs _pa (not _pd).
+      const sortColsSelect = wantRelevanceScore ? "o.posted_date AS _pd, o.notice_id AS _nid" : "o.posted_at AS _pa, o.notice_id AS _nid";
+      const sortColsInner = wantRelevanceScore ? "_score, _pd, _nid" : "_pa, _nid";
       const innerOrder = wantRelevanceScore ? "_score ASC, _pd DESC, _nid ASC" : "_pa DESC, _nid ASC";
       const finalOrder = wantRelevanceScore ? "o._score ASC, o.posted_date DESC, o.notice_id ASC" : "o.posted_at DESC, o.notice_id ASC";
       if (popStateForFts) {
@@ -1085,7 +1225,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
         const nrParams = noRespSelect ? [popStateForFts] : [];
         return hdb.prepare(
           `WITH fts_hits AS MATERIALIZED (
-             SELECT o.rowid AS _rid${scoreExpr}, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid,
+             SELECT o.rowid AS _rid${scoreExpr}, ${sortColsSelect},
                     o.pop_state AS _pop, o.office_state AS _off${noRespCol}
              FROM archived_opportunities_fts
              JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid${whereSql(hqFolded)}
@@ -1098,7 +1238,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
            top_rows AS (
              SELECT ${ARCHIVED_SUMMARY_COLUMNS}${outerScore}
              FROM (
-               SELECT _rid${wantRelevanceScore ? ", _score" : ""}, _pd, _pa, _nid
+               SELECT _rid, ${sortColsInner}
                FROM fts_hits
                WHERE _pop = ?
                ORDER BY ${innerOrder}
@@ -1117,7 +1257,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
       const noRespOut = noRespSelect ? ", totals._nr_tot AS _cand_nr" : "";
       return hdb.prepare(
         `WITH fts_hits AS MATERIALIZED (
-           SELECT o.rowid AS _rid${innerScore}, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid${noRespCol}
+           SELECT o.rowid AS _rid${innerScore}, ${sortColsSelect}${noRespCol}
            FROM archived_opportunities_fts
            JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid${histWhere}
          ),
@@ -1127,7 +1267,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
          top_rows AS (
            SELECT ${ARCHIVED_SUMMARY_COLUMNS}${outerScore}
            FROM (
-             SELECT _rid${wantRelevanceScore ? ", _score" : ""}, _pd, _pa, _nid
+             SELECT _rid, ${sortColsInner}
              FROM fts_hits
              ORDER BY ${innerOrder}
              LIMIT ?
@@ -1978,6 +2118,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     naics: "naics",
     posted_month: "timeline",
   };
+  const SUMMARY_ROLLUP_DIMS = new Set(["sub_tier", "office", "naics", "psc", "place_of_performance_state", "office_state"]);
   const rollupGroupKey = ROLLUP_KEY_FOR_GROUP[groupBy];
   const postedFrom = date(args, "posted_from");
   const postedTo = date(args, "posted_to");
@@ -1994,9 +2135,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     (!postedFrom || postedFrom.endsWith("-01")) &&
     (!postedTo || isMonthEnd(postedTo))
   );
-  const baseRollupEligible =
-    Boolean(rollupGroupKey) &&
-    dateOkForRollup &&
+  const noOtherFilters =
     !hq.fts &&
     parsedList(args, "naics_codes").length === 0 &&
     parsedList(args, "psc_codes").length === 0 &&
@@ -2007,9 +2146,14 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     !date(args, "deadline_to") &&
     !bool(args, "include_earlier_versions");
 
-  type SummaryRollupSpec = {statusKey: string; codes: string[] | null; partialMap?: boolean};
+  type SummaryRollupSpec = {statusKey: string; codes: string[] | null; partialMap?: boolean; summaryDims?: boolean};
   const rollupSpec: SummaryRollupSpec | null = (() => {
-    if (!baseRollupEligible) return null;
+    if (!noOtherFilters) return null;
+    // Unfiltered 6 extra dimensions (sub_tier, office, naics, psc, place_of_performance_state, office_state)
+    if (!postedFrom && !postedTo && sumAgency === undefined && !sumNoticeTypes.length && !sumSetAsides.length && SUMMARY_ROLLUP_DIMS.has(groupBy)) {
+      return {statusKey: "explorer_summary_rollups", codes: null, summaryDims: true};
+    }
+    if (!rollupGroupKey || !dateOkForRollup) return null;
     if (sumAgency !== undefined) {
       if (sumNoticeTypes.length || sumSetAsides.length) return null;
       const canon = canonicalDepartment(sumAgency);
@@ -2029,16 +2173,43 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   })();
 
   type RollupBucket = {value: string | null; count: number};
-  type RollupObj = {total?: number; notice_type?: RollupBucket[]; [k: string]: unknown};
-  const extractSummaryRollup = (rawRollup: unknown): Row[] | null => {
-    if (typeof rawRollup !== "string" || !rollupSpec || !rollupGroupKey) return null;
+  type RollupObj = {total?: number; notice_type?: RollupBucket[]; naics_distinct?: number; naics_null_count?: number; [k: string]: unknown};
+  type SummaryDimEntry = {distinct?: number; null_count?: number; top?: RollupBucket[]};
+  type SummaryDimsRollup = {total?: number; nr_total?: number; dimensions?: Record<string, SummaryDimEntry>};
+  type ExtractedRollup = {rows: Row[]; overrideTotal?: number; overrideDistinct?: number};
+
+  const extractSummaryRollup = (rawRollup: unknown): ExtractedRollup | null => {
+    if (typeof rawRollup !== "string" || !rollupSpec) return null;
     let parsed: unknown;
     try { parsed = JSON.parse(rawRollup); } catch { return null; }
     if (!parsed || typeof parsed !== "object") return null;
 
+    if (rollupSpec.summaryDims) {
+      const sr = parsed as SummaryDimsRollup;
+      const dim = sr.dimensions?.[groupBy];
+      if (typeof sr.total !== "number" || !dim || !Array.isArray(dim.top) || typeof dim.distinct !== "number") {
+        return null;
+      }
+      const rowsList: RollupBucket[] = dim.top.map(r => ({value: r.value ?? null, count: Number(r.count ?? 0)}));
+      if (typeof dim.null_count === "number" && dim.null_count > 0 && !rowsList.some(r => r.value === null)) {
+        rowsList.push({value: null, count: dim.null_count});
+      }
+      if (rowsList.length < top && rowsList.length < dim.distinct) return null;
+      const nrTotal = typeof sr.nr_total === "number" ? sr.nr_total : 0;
+      const mapped = rowsList.map((r, i) => ({
+        value: r.value,
+        count: r.count,
+        ...(i === 0 && nrTotal > 0 ? {nr: nrTotal} : {}),
+      }));
+      return {rows: mapped, overrideTotal: sr.total, overrideDistinct: dim.distinct};
+    }
+
+    if (!rollupGroupKey) return null;
     let combined: RollupObj;
+    let combinedNaicsDistinct: number | undefined;
     if (rollupSpec.codes === null) {
       combined = parsed as RollupObj;
+      if (typeof combined.naics_distinct === "number") combinedNaicsDistinct = combined.naics_distinct;
     } else {
       const map = parsed as Record<string, RollupObj>;
       if (rollupSpec.partialMap && rollupSpec.codes.some(c => !Object.hasOwn(map, c) || !map[c])) {
@@ -2062,11 +2233,19 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
         notice_type: sumBucket("notice_type"),
         [rollupGroupKey]: sumBucket(rollupGroupKey),
       };
+      if (slices.length === 1 && typeof slices[0].naics_distinct === "number") {
+        combinedNaicsDistinct = slices[0].naics_distinct;
+      }
     }
     const rows = combined[rollupGroupKey] as RollupBucket[] | undefined;
     const expectedTotal = typeof combined.total === "number" ? combined.total : null;
     const rowSum = Array.isArray(rows) ? rows.reduce((s, r) => s + Number(r.count ?? 0), 0) : -1;
-    if (!Array.isArray(rows) || expectedTotal === null || rowSum !== expectedTotal) return null;
+    if (!Array.isArray(rows) || expectedTotal === null) return null;
+    const truncatedNaicsOk =
+      groupBy === "naics" &&
+      combinedNaicsDistinct !== undefined &&
+      rows.length >= top;
+    if (rowSum !== expectedTotal && !truncatedNaicsOk) return null;
     const fromYm = postedFrom ? postedFrom.slice(0, 7) : undefined;
     const toYm = postedTo ? postedTo.slice(0, 7) : undefined;
     const filteredRows = (fromYm || toYm)
@@ -2085,19 +2264,30 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
           (s, r) => s + (NO_RESPONSE_TYPES.includes(String(r.value ?? "")) ? Number(r.count ?? 0) : 0),
           0,
         );
-    return filteredRows.map((r, i) => ({
+    const mapped = filteredRows.map((r, i) => ({
       value: r.value,
       count: Number(r.count ?? 0),
       ...(i === 0 && nrTotal > 0 ? {nr: nrTotal} : {}),
     }));
+    if (truncatedNaicsOk) {
+      return {rows: mapped, overrideTotal: expectedTotal, overrideDistinct: combinedNaicsDistinct};
+    }
+    return {rows: mapped};
   };
 
+  type HistSnapResult = {
+    asOf: string | null;
+    cutoff?: string | null;
+    results: (Row[] | undefined)[];
+    overrideTotal?: number;
+    overrideDistinct?: number;
+  };
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
   const actFacetFrom = facetFrom(q, args, false, groupBy);
   const histFacetFrom = facetFrom(hq, args, true, groupBy);
   const tryActiveMirror = Boolean(rollupSpec && !activeOffice);
 
-  const runHistSnaps = () => Promise.all(
+  const runHistSnaps = (): Promise<HistSnapResult[]> => Promise.all(
     histDbs.map(async hdb => {
       if (histDbs.length > 1 && !await archiveShardInDateRange(hdb, args)) {
         const metaOnly = await readSnapshot(hdb, now, [], HISTORY_LOAD_SQL);
@@ -2108,9 +2298,15 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
         const snap = await readSnapshot(hdb, now, [
           hdb.prepare("SELECT value FROM history_status WHERE key = ? LIMIT 1").bind(rollupSpec.statusKey),
         ], HISTORY_LOAD_SQL);
-        const mapped = extractSummaryRollup(snap.results[0]?.[0]?.value);
-        if (mapped !== null) {
-          return {asOf: snap.asOf, cutoff: snap.cutoff, results: [mapped, undefined] as (Row[] | undefined)[]};
+        const extracted = extractSummaryRollup(snap.results[0]?.[0]?.value);
+        if (extracted !== null) {
+          return {
+            asOf: snap.asOf,
+            cutoff: snap.cutoff,
+            results: [extracted.rows, undefined] as (Row[] | undefined)[],
+            overrideTotal: extracted.overrideTotal,
+            overrideDistinct: extracted.overrideDistinct,
+          };
         }
       }
       return readSnapshot(hdb, now, [
@@ -2121,7 +2317,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   );
 
   let actSnap: {asOf: string | null; cutoff?: string | null; results: (Row[] | undefined)[]};
-  let histSnaps: {asOf: string | null; cutoff?: string | null; results: (Row[] | undefined)[]}[];
+  let histSnaps: HistSnapResult[];
   if (tryActiveMirror && rollupSpec) {
     // Fast path: check active D1 mirrored archive rollups in the same batch as the active
     // summary (~15ms), avoiding Origin round-trips altogether when the mirror hits.
@@ -2131,14 +2327,20 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
       db.prepare("SELECT value FROM load_status WHERE key = ? LIMIT 1").bind(`archive_${rollupSpec.statusKey}`),
       db.prepare("SELECT value FROM load_status WHERE key = 'archive_history_meta' LIMIT 1").bind(),
     ]);
-    const mirroredRows = extractSummaryRollup(actSnap.results[2]?.[0]?.value);
-    if (mirroredRows !== null) {
+    const extracted = extractSummaryRollup(actSnap.results[2]?.[0]?.value);
+    if (extracted !== null) {
       let mirrorCutoff: string | null = null;
       const rawMeta = actSnap.results[3]?.[0]?.value;
       if (typeof rawMeta === "string") {
         try { mirrorCutoff = (JSON.parse(rawMeta) as Row)?.retention_cutoff_posted_date ?? null; } catch { /* ignore */ }
       }
-      histSnaps = [{asOf: actSnap.asOf, cutoff: mirrorCutoff, results: [mirroredRows, undefined]}];
+      histSnaps = [{
+        asOf: actSnap.asOf,
+        cutoff: mirrorCutoff,
+        results: [extracted.rows, undefined],
+        overrideTotal: extracted.overrideTotal,
+        overrideDistinct: extracted.overrideDistinct,
+      }];
     } else {
       histSnaps = await runHistSnaps();
     }
@@ -2154,7 +2356,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
   const earliestCutoff = histSnaps.map(s => s.cutoff).filter((c): c is string => Boolean(c)).sort()[0];
 
   const counts = new Map<string | null, number>();
-  let activeTotal = 0, archivedTotal = 0, noResponse = 0;
+  let activeTotal = 0, archivedTotal = 0, noResponse = 0, minDistinct = 0;
   for (const r of (actSnap.results[0] ?? []) as {value: string | null; count: number; nr?: number}[]) {
     const key = r.value ?? null;
     counts.set(key, (counts.get(key) ?? 0) + r.count);
@@ -2162,11 +2364,16 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     noResponse += Number(r.nr ?? 0);
   }
   for (const s of histSnaps) {
+    let shardSum = 0;
     for (const r of (s.results[0] ?? []) as {value: string | null; count: number; nr?: number}[]) {
       const key = r.value ?? null;
       counts.set(key, (counts.get(key) ?? 0) + r.count);
-      archivedTotal += r.count;
+      shardSum += r.count;
       noResponse += Number(r.nr ?? 0);
+    }
+    archivedTotal += s.overrideTotal !== undefined ? s.overrideTotal : shardSum;
+    if (s.overrideDistinct !== undefined && s.overrideDistinct > minDistinct) {
+      minDistinct = s.overrideDistinct;
     }
   }
   const total = activeTotal + archivedTotal;
@@ -2193,7 +2400,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     total_matches: total,
     active_matches: activeTotal,
     archived_matches: archivedTotal,
-    distinct_values: counts.size,
+    distinct_values: Math.max(counts.size, minDistinct),
     groups: rows.map(({rawKey, count}) => formatGroupRow(groupBy, rawKey, count)),
     other_count: total - shown,
     data_as_of: actSnap.asOf,
