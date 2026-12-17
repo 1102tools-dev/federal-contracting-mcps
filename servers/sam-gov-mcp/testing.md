@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **229 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **121 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **230 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **121 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 229 offline Worker tests (~1.9s)
+npm test                       # 230 offline Worker tests (~1.9s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,13 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Wave 9 Covering `WITHOUT ROWID` Entity Side Tables (`d62b67e`)
+
+- **Covering side tables & zero-drift loader sync (`deploy/sam-gov/entity-schema.sql`, `scripts/load_sam_public.py`, `scripts/sam_public_incremental.py`):** Added `entity_sba_certs` (`code, registration_status, exit_date, legal_business_name, uei, entity_id, state`) and `entity_naics_sorted` (`code, registration_status, legal_business_name, uei, entity_id, state`) as `WITHOUT ROWID` tables using deterministic `entity_id` (no non-deterministic `rowid`). Wired both into `table_sql()`, `prepare()`, `stage_statements()`, `promotion_sql()`, `refuse_leftovers()`, and `sam_public_incremental.py` (`covering_rows(row, stable_id)` exact tuple set-diff inside atomic record transactions, `split_record()` idempotent `INSERT OR IGNORE` resume, cost-oracle pre-check, and post-apply exact row-count verification before lifting the maintenance gate).
+- **Live D1 build (`sam-gov-entities`):** Populated `entity_sba_certs` (**25,650 / 25,650** exact parity, 25,650 writes) and `entity_naics_sorted` (**3,222,596 / 3,222,596** exact parity, 3,222,596 writes) in 105 paced 3-digit/4-digit NAICS chunks with 1:1 write efficiency (zero write amplification).
+- **Entity query fast paths (`deploy/sam-gov/src/entity-tools.ts`):** Added 1-query covering fast paths for `sba_business_type_code` (+ optional `state_code`) via `entity_sba_certs` (zero `record_json` reads, zero `json_each`) and 6-digit `any_naics` (+ optional `state_code`) via `entity_naics_sorted` (zero `countCap` round-trip, zero temp B-tree on the key scan), with automatic graceful fallback if either table is unpopulated.
+- **Verification:** Hosted Worker **230 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Origin sync/loader/release-guard suites **121 passed**, and SAM public Python suites **89 passed, 39 subtests passed** (including `test_covering_side_tables_stay_zero_drift_across_all_mutations` covering insert, case-only rename, full rename, status flip, state change, SBA exit-date change, NAICS swap, and delete). Live cold verification on `sam.1102tools.com`: `any_naics=541611` (79k rows) **75ms**, `any_naics=541512`+`VA` **82ms**, `any_naics=541511` page 200 **88ms**, `any_naics=541511` 1.1–10.9s → **123ms**, `SBA=XX` 823ms → **91ms**, `SBA=A9` page 200 **90ms**, `SBA=A9`+`VA` **124ms**, `SBA=A6`+`CA` **128ms**.
 
 ### 2026-12-16 Wave 8 Zero-Drift Origin Covering Indexes, All-10 Summary Rollups & Slim Explorer Changes (`3ff6d88`)
 
