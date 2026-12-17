@@ -143,11 +143,18 @@ test("unfinished incremental exclusions refresh hides partial records until comp
  sqlite.close();
 });
 
-test("explicit US two-letter state filters seek the existing index and preserve case-insensitive input", async () => {
+test("two-letter state filters seek exclusions_3 with or without country and use materialized counts + deferred rowid sort", async () => {
  const {db, sqlite, plans} = database();
- const result = await searchExclusions(db, {state_province: "md", country: "usa"});
- assert.equal(result.totalRecords, 2);
+ const withCountry = await searchExclusions(db, {state_province: "md", country: "usa"});
+ assert.equal(withCountry.totalRecords, 2);
+ assert.equal(withCountry.activeRecordsInFile, 1);
  assert.ok(plans.some(plan => plan.includes("exclusions_3")));
+ plans.length = 0;
+ const withoutCountry = await searchExclusions(db, {state_province: "md"});
+ assert.equal(withoutCountry.totalRecords, 2);
+ assert.equal(withoutCountry.activeRecordsInFile, 1);
+ assert.ok(plans.some(plan => plan.includes("exclusions_3")));
+ assert.ok(plans.some(plan => plan.includes("MATERIALIZE counts")));
  sqlite.prepare("UPDATE exclusions SET state='Ontario' WHERE exclusion_id='3'").run();
  assert.equal((await searchExclusions(db, {state_province: "ontario", country: "CAN"})).totalRecords, 1);
  sqlite.close();

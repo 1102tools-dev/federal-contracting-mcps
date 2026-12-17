@@ -71,6 +71,13 @@ jobs:
           # Writes only changed names. Large rebuilds wait for the billing-cycle ceiling.
           python scripts/sync_sam_name_index.py --remote > name-index-status.json
           { echo '### Name-search index'; echo '```json'; cat name-index-status.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import json
+          for item in json.load(open("name-index-status.json")):
+              skipped = item.get("skipped") or ""
+              if skipped.startswith("waiting:"):
+                  print(f"::warning title=Name index sync deferred ({item.get('kind')})::{skipped}")
+          PY
       - name: Warn if monthly entities reload is explicitly paused
         if: always() && !inputs.credential_check_only && vars.SAM_PUBLIC_ENTITIES_RELOAD_ENABLED == 'false'
         run: |

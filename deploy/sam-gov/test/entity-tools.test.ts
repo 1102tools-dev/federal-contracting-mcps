@@ -288,20 +288,65 @@ test("selective entity filters suppress entities_status_name and preserve exact 
   const p1 = await searchEntities(db, {primary_naics: "541512", state_code: "VA", size: 1, page: 1});
   assert.equal(p0.entityData[0].entityRegistration.ueiSAM, "ABCDEFGHIJK1");
   assert.equal(p1.entityData[0].entityRegistration.ueiSAM, "ABCDEFGHIJK3");
-  // Broad single filters keep e.registration_status unsuppressed so page 0 stays fast,
+  // Sparse single filters (0-row or small sets) probe cardinality and flip to selectiveFilter
+  // so they never walk all 825k Active rows via entities_status_name.
+  for (const args of [{business_type_code: "A3"}, {primary_naics: "99"}, {any_naics: "99"}, {state_code: "ZZ"}]) {
+    queries.length = 0;
+    const empty = await searchEntities(db, args);
+    assert.equal(empty.totalRecords, 0);
+    const main = queries.at(-1)!;
+    assert.match(main.sql, /\+e\.registration_status = \?/);
+    const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + main.sql).all(...main.values as any[]) as any[])
+      .map(r => r.detail)
+      .join("\n");
+    assert.doesNotMatch(plan, /entities_status_name/);
+  }
+  // High-cardinality single filters (probe > cap) stay on entities_status_name for fast page 0,
   // and business_type_code uses EXISTS so common codes like 2X never materialize 660k-row IN lists.
+  const highCardDb = {
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          queries.push({sql, values});
+          if (/SELECT COUNT\(\*\) AS n FROM \(SELECT 1 FROM/.test(sql)) return {results: [{n: 50000}]};
+          return {results: sqlite.prepare(sql).all(...values as any[]) as any[]};
+        },
+      }),
+    }),
+  };
   for (const args of [{state_code: "VA"}, {business_type_code: "QF"}, {primary_naics: "54"}]) {
     queries.length = 0;
-    await searchEntities(db, args);
-    assert.doesNotMatch(queries[0].sql, /\+e\.registration_status = \?/);
+    await searchEntities(highCardDb, args);
+    const main = queries.at(-1)!;
+    assert.doesNotMatch(main.sql, /\+e\.registration_status = \?/);
     if ("business_type_code" in args) {
-      assert.match(queries[0].sql, /EXISTS \(SELECT 1 FROM entity_business_types bt/);
-      const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + queries[0].sql).all(...queries[0].values as any[]) as any[])
+      assert.match(main.sql, /EXISTS \(SELECT 1 FROM entity_business_types bt/);
+      const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + main.sql).all(...main.values as any[]) as any[])
         .map(r => r.detail)
         .join("\n");
       assert.doesNotMatch(plan, /LIST SUBQUERY/);
     }
   }
+  // Unindexed name search with state_code or primary_naics does NOT force INDEXED BY entities_dba_name.
+  queries.length = 0;
+  const named = await searchEntities(db, {legal_business_name: "Alpha", state_code: "VA"});
+  assert.equal(named.totalRecords, 2);
+  assert.doesNotMatch(queries[0].sql, /INDEXED BY entities_dba_name/);
+  // SBA search uses deferred-rowid sort (record_json not copied into temp B-tree) and preserves active -> unknown -> lapsed order.
+  sqlite.prepare("INSERT INTO entity_business_types VALUES (?,?,?)").run("ABCDEFGHIJK1-record", "A6", "sba");
+  sqlite.prepare("INSERT INTO entity_business_types VALUES (?,?,?)").run("ABCDEFGHIJK3-record", "A6", "sba");
+  sqlite.prepare("UPDATE entities SET record_json=? WHERE uei=?").run(
+    JSON.stringify({entityRegistration: {ueiSAM: "ABCDEFGHIJK1", legalBusinessName: "Alpha Systems LLC"}, coreData: {businessTypes: {sbaBusinessTypeList: [{sbaBusinessTypeCode: "A6", certificationExitDate: "2020-01-01"}]}}}),
+    "ABCDEFGHIJK1",
+  );
+  sqlite.prepare("UPDATE entities SET record_json=? WHERE uei=?").run(
+    JSON.stringify({entityRegistration: {ueiSAM: "ABCDEFGHIJK3", legalBusinessName: "Alpha_100% Incorporated"}, coreData: {businessTypes: {sbaBusinessTypeList: [{sbaBusinessTypeCode: "A6", certificationExitDate: "2035-01-01"}]}}}),
+    "ABCDEFGHIJK3",
+  );
+  queries.length = 0;
+  const sbaRes = await searchEntities(db, {sba_business_type_code: "A6"}, new Date("2026-12-16T00:00:00Z"));
+  assert.deepEqual(sbaRes.entityData.map((e: any) => e.entityRegistration.ueiSAM), ["ABCDEFGHIJK3", "ABCDEFGHIJK1"]);
+  assert.match(queries[0].sql, /JOIN entities e ON e\.rowid = k\.matched_rowid/);
   // Zero-match name search combined with selective / EXISTS filters runs possibleNameMatches cleanly
   // and still enforces correlated business-type and NAICS predicates.
   const fuzzy = await searchEntities(db, {legal_business_name: "Alpha Systms", primary_naics: "541512", state_code: "VA", business_type_code: "QF", any_naics: "541511"});

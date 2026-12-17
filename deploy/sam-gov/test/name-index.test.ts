@@ -6,7 +6,7 @@ import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
 import {searchEntities} from "../src/entity-tools.ts";
 import {searchExclusions} from "../src/exclusion-tools.ts";
-import {normalizedName, trigramMatch} from "../src/name-matching.ts";
+import {MAX_TRIGRAM_TERMS, normalizedName, trigramMatch} from "../src/name-matching.ts";
 
 function adapter(sqlite: DatabaseSync, log: string[] = []) {
   return {prepare: (sql: string) => ({bind: (...values: unknown[]) => ({all: async () => {
@@ -59,8 +59,47 @@ test("an index built for another source generation, or a missing index, is not u
   assert.equal((await searchExclusions(adapter(source), {entity_name: "allen"}, undefined, broken as any)).totalRecords, 2);
 });
 
-test("short queries skip the index", async () => {
+test("short queries skip the index and long queries cap trigram term count", () => {
   assert.equal(trigramMatch("ab"), undefined);
   assert.equal(trigramMatch("Co, Inc."), undefined);
   assert.equal(trigramMatch("abcd"), '"abc" AND "bcd"');
+  const longQuery = "advanced aerospace defense cyber logistics consulting engineering enterprise systems federal integration solutions";
+  const match = trigramMatch(longQuery)!;
+  const terms = match.split(" AND ");
+  assert.equal(terms.length, MAX_TRIGRAM_TERMS);
+  assert.equal(terms[0], '"adv"');
+});
+
+test("possibleNameMatches finds real contractors on 1-char typos despite >500 common 3-char prefix decoys", async () => {
+  const {source, index} = databases();
+  const insertEnt = source.prepare("INSERT INTO entities (entity_id,uei,legal_business_name,dba_name,registration_status) VALUES (?,?,?,?,?)");
+  const insertIdx = index.prepare("INSERT INTO entities_name_index(rowid,legal,dba) VALUES (?,?,?)");
+  // Insert 550 decoys sharing "pal", "car", "man", "tec" 3-char prefixes BEFORE the real targets
+  // so single-trigram LIMIT 500 would truncate before reaching the real rows.
+  for (let i = 0; i < 550; i++) {
+    const id = `decoy-${i}`;
+    const name = `Palace Cargo Manor Tech ${i} LLC`;
+    const r = insertEnt.run(id, `DEC${String(i).padStart(9, "0")}`, name, null, "Active");
+    insertIdx.run(r.lastInsertRowid, normalizedName(name), "");
+  }
+  const targets = [
+    {uei: "PALANTIR0001", legal: "Palantir Technologies Inc", typo: "Palantr Technologies"},
+    {uei: "CARAHSOFT001", legal: "Carahsoft Technology Corp", typo: "Carahsoft Technlogy"},
+    {uei: "MANTECH00001", legal: "ManTech International Corp", typo: "ManTech Internatonal"},
+  ];
+  for (const t of targets) {
+    const r = insertEnt.run(`real-${t.uei}`, t.uei, t.legal, null, "Active");
+    insertIdx.run(r.lastInsertRowid, normalizedName(t.legal), "");
+  }
+  for (const t of targets) {
+    const idxLog: string[] = [];
+    const res = await searchEntities(adapter(source), {legal_business_name: t.typo}, undefined, adapter(index, idxLog));
+    assert.equal(res.totalRecords, 0);
+    // D1 enforces <= 5 terms in compound SELECTs; verify UNION ALL stays <= 4 anchors.
+    for (const sql of idxLog) {
+      assert.ok((sql.match(/UNION ALL/g)?.length ?? 0) <= 3, `too many UNION ALL terms for D1: ${sql}`);
+    }
+    const ueis = ((res as any).possibleMatches ?? []).map((m: any) => m.uei);
+    assert.ok(ueis.includes(t.uei), `expected ${t.uei} in possibleMatches for "${t.typo}", got ${JSON.stringify(ueis)}`);
+  }
 });

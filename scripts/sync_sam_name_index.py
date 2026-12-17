@@ -176,12 +176,18 @@ def main(argv=None):
     if not args.dry_run:
         schema = (WORKER_DIR / "name-index-schema.sql").read_text()
         index.api({"sql": "\n".join(line for line in schema.splitlines() if not line.startswith("--"))})
-    output, written = [], 0
+    output, written, failed = [], 0, False
     for kind in ["entities", "exclusions"] if args.kind == "all" else [args.kind]:
-        result = sync(source, index, kind, args.max_rows, args.allow_paid_rows, written, dry_run=args.dry_run)
-        written += result.get("rows_written", 0)
-        output.append(result)
+        try:
+            result = sync(source, index, kind, args.max_rows, args.allow_paid_rows, written, dry_run=args.dry_run)
+            written += result.get("rows_written", 0)
+            output.append(result)
+        except Exception as exc:
+            failed = True
+            output.append({"kind": kind, "error": str(exc)})
     print(json.dumps(output, indent=2))
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

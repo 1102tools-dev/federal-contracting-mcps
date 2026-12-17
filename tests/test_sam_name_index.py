@@ -113,6 +113,35 @@ class NameIndex(unittest.TestCase):
         source.db.execute("INSERT INTO public_refresh_runs VALUES ('entities','applying')")
         self.assertIn('refreshing', name_index.sync(source, index, 'entities', 10_000, 0, 0, account=0)['skipped'])
 
+    def test_main_isolates_entities_failure_and_still_syncs_exclusions(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        calls = []
+
+        def fake_sync(source, index, kind, *args, **kwargs):
+            calls.append(kind)
+            if kind == 'entities':
+                raise RuntimeError('simulated entities failure')
+            return {'kind': kind, 'current': True, 'rows_written': 4}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(name_index, 'D1', return_value=index_db()),
+            mock.patch.object(name_index, 'sync', side_effect=fake_sync),
+            redirect_stdout(buf),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                name_index.main(['--remote', '--dry-run'])
+        self.assertEqual(cm.exception.code, 1)
+        self.assertEqual(calls, ['entities', 'exclusions'])
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload[0]['kind'], 'entities')
+        self.assertIn('simulated entities failure', payload[0]['error'])
+        self.assertTrue(payload[1]['current'])
+
 
 if __name__ == '__main__':
     unittest.main()

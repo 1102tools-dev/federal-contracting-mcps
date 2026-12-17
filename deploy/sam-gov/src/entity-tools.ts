@@ -174,15 +174,49 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   exact("e.purpose_of_registration", purpose);
   // Unary '+' suppresses the low-selectivity entities_status_name index when a
   // selective indexed filter is present, so SQLite uses that filter's index
-  // instead of walking ~900k Active rows in alphabetical order. Keep it
-  // unsuppressed for unfiltered discovery and broad single filters (e.g. a
-  // whole state, 2-digit NAICS, or a common business type like 2X).
-  const selectiveFilter = Boolean(
+  // instead of walking ~825k Active rows in alphabetical order. Keep it
+  // unsuppressed for unfiltered discovery and high-cardinality single filters
+  // (e.g. CA, 2-digit NAICS 54, or common business type 2X).
+  let selectiveFilter = Boolean(
     uei || cage || sba ||
     (primaryNaics && (primaryNaics.length >= 4 || state || anyNaics || business || purpose)) ||
     (anyNaics && (anyNaics.length >= 4 || state || primaryNaics || business || purpose)) ||
     (state && (business || purpose)),
   );
+  // For a single potentially-sparse filter (rare business_type_code like A3,
+  // 2-3 digit NAICS like 99, or a small/unknown state like WY/ZZ), run one
+  // tiny index-only count cap so 0-row or small sets never walk 825k Active rows.
+  let probeSelectiveBusiness = false;
+  if (!selectiveFilter && !name && !purpose) {
+    const countCap = async (sql: string, bind: unknown[]) => {
+      try {
+        const row = (await db.prepare(sql).bind(...bind).all<{n: number}>()).results[0];
+        return Number(row?.n ?? Infinity);
+      } catch {
+        return Infinity;
+      }
+    };
+    if (business && !state && !primaryNaics && !anyNaics) {
+      if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entity_business_types WHERE kind = 'business' AND code = ? LIMIT 15001)", [business]) <= 15000) {
+        selectiveFilter = true;
+        probeSelectiveBusiness = true;
+      }
+    } else if (primaryNaics && primaryNaics.length < 4 && !state && !anyNaics && !business) {
+      const upper = primaryNaics.slice(0, -1) + String.fromCharCode(primaryNaics.charCodeAt(primaryNaics.length - 1) + 1);
+      if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entities WHERE primary_naics >= ? AND primary_naics < ? LIMIT 15001)", [primaryNaics, upper]) <= 15000) {
+        selectiveFilter = true;
+      }
+    } else if (anyNaics && anyNaics.length < 4 && !state && !primaryNaics && !business) {
+      const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
+      if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entity_naics WHERE code >= ? AND code < ? LIMIT 15001)", [anyNaics, upper]) <= 15000) {
+        selectiveFilter = true;
+      }
+    } else if (state && !primaryNaics && !anyNaics && !business) {
+      if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entities WHERE state = ? LIMIT 10001)", [state]) <= 10000) {
+        selectiveFilter = true;
+      }
+    }
+  }
   // Use correlated EXISTS (probing the PK (entity_id, code[, kind])) whenever
   // entities already has another driver or a broad filter (like 2X, ~660k rows)
   // would otherwise materialize a huge IN list before reading page 0.
@@ -202,7 +236,9 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     }
   }
   if (business) {
-    where.push("EXISTS (SELECT 1 FROM entity_business_types bt WHERE bt.entity_id = e.entity_id AND bt.kind = ? AND bt.code = ?)");
+    where.push(probeSelectiveBusiness
+      ? "e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)"
+      : "EXISTS (SELECT 1 FROM entity_business_types bt WHERE bt.entity_id = e.entity_id AND bt.kind = ? AND bt.code = ?)");
     params.push("business", business);
   }
   if (sba) {
@@ -234,45 +270,87 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     if (name) {
       // D1 has no ANALYZE statistics, so a plain rowid IN filter lets SQLite
       // walk every active registration. CROSS JOIN fixes the order: candidates first.
-      const legalSource = indexed ? "json_each(?) AS c CROSS JOIN entities e ON e.rowid = c.value" : "entities e";
-      const dbaSource = indexed ? legalSource : `entities e ${uei || cage ? "" : "INDEXED BY entities_dba_name"}`;
-      const narrowedParams = indexed ? [indexed.ids] : [];
-      const legal = namePredicate(["e.legal_business_name"], name), dba = namePredicate(["e.dba_name"], name);
       const stable = "NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying')";
-      const legalClause = [...baseWhere, legal.sql, stable].join(" AND ");
-      const dbaClause = [...baseWhere, "e.dba_name IS NOT NULL", "e.dba_name <> ''", dba.sql, stable].join(" AND ");
-      matching = `name_keys AS MATERIALIZED (
-        SELECT e.rowid AS matched_rowid, CASE WHEN ${compactSQL("e.legal_business_name", name)} = ? THEN 0 ELSE 3 END AS name_rank, ${KEY_COLUMNS} FROM ${legalSource} WHERE ${legalClause}
-        UNION ALL SELECT e.rowid AS matched_rowid, CASE WHEN ${compactSQL("e.dba_name", name)} = ? THEN 1 ELSE 2 END AS name_rank, ${KEY_COLUMNS} FROM ${dbaSource} WHERE ${dbaClause}),
-        matched_keys AS MATERIALIZED (SELECT matched_rowid, min(name_rank) AS name_rank, key_name, key_uei, key_id FROM name_keys GROUP BY matched_rowid),
-        matches AS NOT MATERIALIZED (SELECT e.*, k.name_rank FROM entities e JOIN matched_keys k ON e.rowid=k.matched_rowid)`;
-      queryParams = [normalizedName(name), ...narrowedParams, ...baseParams, ...legal.values, normalizedName(name), ...narrowedParams, ...baseParams, ...dba.values];
+      const compact = normalizedName(name);
+      const legalPred = namePredicate(["e.legal_business_name"], name);
+      const globPattern = legalPred.values[0];
+      const hasOtherIndexedFilter = Boolean(uei || cage || state || primaryNaics || anyNaics || sba);
+      if (indexed || hasOtherIndexedFilter) {
+        // Single pass over either trigram candidates or the selective filter's
+        // index: binds candidate IDs once, skips the 178k nationwide DBA scan,
+        // and evaluates compactSQL() at most once per GLOB survivor.
+        const source = indexed ? "json_each(?) AS c CROSS JOIN entities e ON e.rowid = c.value" : "entities e";
+        const narrowedParams = indexed ? [indexed.ids] : [];
+        const baseClause = [...baseWhere, stable].join(" AND ");
+        matching = `cand AS (
+          SELECT e.rowid AS matched_rowid, ${KEY_COLUMNS},
+            CASE WHEN lower(replace(coalesce(e.legal_business_name, ''), '&', 'and')) GLOB ? THEN ${compactSQL("e.legal_business_name", name)} ELSE '' END AS legal_norm,
+            CASE WHEN e.dba_name IS NOT NULL AND e.dba_name <> '' AND lower(replace(coalesce(e.dba_name, ''), '&', 'and')) GLOB ? THEN ${compactSQL("e.dba_name", name)} ELSE '' END AS dba_norm
+          FROM ${source} WHERE ${baseClause}),
+          matched_keys AS MATERIALIZED (
+            SELECT matched_rowid,
+              min(
+                CASE WHEN instr(legal_norm, ?) > 0 THEN (CASE WHEN legal_norm = ? THEN 0 ELSE 3 END) ELSE 9 END,
+                CASE WHEN instr(dba_norm, ?) > 0 THEN (CASE WHEN dba_norm = ? THEN 1 ELSE 2 END) ELSE 9 END
+              ) AS name_rank,
+              key_name, key_uei, key_id
+            FROM cand
+            WHERE instr(legal_norm, ?) > 0 OR instr(dba_norm, ?) > 0),
+          matches AS NOT MATERIALIZED (SELECT e.*, k.name_rank FROM entities e JOIN matched_keys k ON e.rowid=k.matched_rowid)`;
+        queryParams = [globPattern, globPattern, ...narrowedParams, ...baseParams, compact, compact, compact, compact, compact, compact];
+      } else {
+        // Unindexed broad name search with no other indexed filter: scan legal
+        // names and partial entities_dba_name once each, computing compactSQL()
+        // once per GLOB survivor instead of twice.
+        const legalClause = [...baseWhere, "lower(replace(coalesce(e.legal_business_name, ''), '&', 'and')) GLOB ?", stable].join(" AND ");
+        const dbaClause = [...baseWhere, "e.dba_name IS NOT NULL", "e.dba_name <> ''", "lower(replace(coalesce(e.dba_name, ''), '&', 'and')) GLOB ?", stable].join(" AND ");
+        matching = `name_raw AS (
+          SELECT e.rowid AS matched_rowid, 0 AS is_dba, ${compactSQL("e.legal_business_name", name)} AS norm, ${KEY_COLUMNS} FROM entities e WHERE ${legalClause}
+          UNION ALL
+          SELECT e.rowid AS matched_rowid, 1 AS is_dba, ${compactSQL("e.dba_name", name)} AS norm, ${KEY_COLUMNS} FROM entities e INDEXED BY entities_dba_name WHERE ${dbaClause}),
+          name_keys AS (
+            SELECT matched_rowid,
+              CASE WHEN is_dba = 0 THEN (CASE WHEN norm = ? THEN 0 ELSE 3 END) ELSE (CASE WHEN norm = ? THEN 1 ELSE 2 END) END AS name_rank,
+              key_name, key_uei, key_id
+            FROM name_raw WHERE instr(norm, ?) > 0),
+          matched_keys AS MATERIALIZED (SELECT matched_rowid, min(name_rank) AS name_rank, key_name, key_uei, key_id FROM name_keys GROUP BY matched_rowid),
+          matches AS NOT MATERIALIZED (SELECT e.*, k.name_rank FROM entities e JOIN matched_keys k ON e.rowid=k.matched_rowid)`;
+        queryParams = [...baseParams, globPattern, ...baseParams, globPattern, compact, compact, compact];
+      }
     }
     const order: string[] = [];
     const sortParams: unknown[] = [];
+    let sbaRankExpr: string | undefined;
     if (sba) {
       const entries = "json_each(coalesce(json_extract(record_json, '$.coreData.businessTypes.sbaBusinessTypeList'), '[]'))";
       const code = "json_extract(value, '$.sbaBusinessTypeCode') = ?";
       const exit = "substr(json_extract(value, '$.certificationExitDate'), 1, 10)";
       const valid = `length(${exit})=10 AND ${exit} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND date(${exit}, '+0 days')=${exit}`;
-      order.push(`CASE WHEN EXISTS(SELECT 1 FROM ${entries} WHERE ${code} AND ${valid} AND ${exit} >= ?) THEN 0 WHEN EXISTS(SELECT 1 FROM ${entries} WHERE ${code} AND ${valid} AND ${exit} < ?) THEN 2 ELSE 1 END`);
-      sortParams.push(sba, now.toISOString().slice(0,10), sba, now.toISOString().slice(0,10));
+      const today = now.toISOString().slice(0, 10);
+      // Single json_each scan per row (instead of two) producing identical rank:
+      // 0 = active (exit >= today), 2 = lapsed (exit < today), 1 = no valid exit date.
+      sbaRankExpr = `COALESCE((SELECT CASE MAX(CASE WHEN ${valid} AND ${exit} >= ? THEN 2 WHEN ${valid} AND ${exit} < ? THEN 1 ELSE 0 END) WHEN 2 THEN 0 WHEN 1 THEN 2 ELSE 1 END FROM ${entries} WHERE ${code}), 1)`;
+      sortParams.push(today, today, sba);
     }
     if (name) order.push("name_rank");
     order.push("legal_business_name COLLATE NOCASE", "uei", "entity_id");
     // A name search without an SBA sort orders and counts its matches by the keys
     // the name scan already read, then reads full records for the one page only.
-    // Filtered non-name searches without an SBA sort likewise defer full-row
-    // reads until after LIMIT/OFFSET so temp B-tree sorts do not copy record_json.
+    // Filtered non-name searches (including SBA) likewise defer full-row reads
+    // until after LIMIT/OFFSET so temp B-tree sorts never copy record_json.
     const byKeys = name && !sba;
+    const deferredSba = !name && Boolean(sba);
     const deferredSort = !name && !sba && selectiveFilter;
     const selected = byKeys
       ? `selected AS (SELECT e.*, k.name_rank FROM (SELECT * FROM matched_keys ORDER BY name_rank, key_name COLLATE NOCASE, key_uei, key_id LIMIT ? OFFSET ?) k
           JOIN entities e ON e.rowid = k.matched_rowid ORDER BY ${order.join(", ")})`
-      : deferredSort
-        ? `selected AS (SELECT e.* FROM (SELECT matched_rowid FROM matches ORDER BY ${order.join(", ")} LIMIT ? OFFSET ?) k
-            JOIN entities e ON e.rowid = k.matched_rowid ORDER BY ${order.join(", ")})`
-        : `selected AS (SELECT * FROM matches ORDER BY ${order.join(", ")} LIMIT ? OFFSET ?)`;
+      : deferredSba
+        ? `selected AS (SELECT e.* FROM (SELECT matched_rowid, ${sbaRankExpr} AS sba_rank, legal_business_name, uei, entity_id FROM matches ORDER BY sba_rank, ${order.join(", ")} LIMIT ? OFFSET ?) k
+            JOIN entities e ON e.rowid = k.matched_rowid ORDER BY k.sba_rank, e.legal_business_name COLLATE NOCASE, e.uei, e.entity_id)`
+        : deferredSort
+          ? `selected AS (SELECT e.* FROM (SELECT matched_rowid FROM matches ORDER BY ${order.join(", ")} LIMIT ? OFFSET ?) k
+              JOIN entities e ON e.rowid = k.matched_rowid ORDER BY ${order.join(", ")})`
+          : `selected AS (SELECT * FROM matches ORDER BY ${[...(sbaRankExpr ? [sbaRankExpr] : []), ...order].join(", ")} LIMIT ? OFFSET ?)`;
     const {results} = await db.prepare(`WITH ${matching},
       ${selected}
       SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM ${byKeys ? "matched_keys" : "matches"} LIMIT ${TOTAL_RECORDS_CAP + 1})) AS total_records,

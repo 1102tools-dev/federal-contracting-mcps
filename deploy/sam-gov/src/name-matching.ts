@@ -76,31 +76,58 @@ export async function possibleNameMatches(db: Database, options: {
   const anchors = [...new Set([key.slice(0, 2), key.slice(-2), ...words.filter(w => w.length >= 3).map(w => w.slice(0, 3))])].filter(a => a.length >= 2);
   if (!anchors.length) return {possibleMatches: [], possibleMatchCandidatesTruncated: false, possibleMatchNote: "No close candidates found. No match is not a clearance; verify identifiers and current SAM.gov status."};
 
-  // When the trigram name index is configured, narrow candidates via FTS5
-  // trigrams (up to 4 anchors x 500 rowids = max 2,000 PK lookups) instead of
-  // running an unindexed 900k-row instr() scan over entities.
+  // When the trigram name index is configured, narrow candidates via selective
+  // FTS5 multi-trigram anchors (full-word conjunctions for >=4-char words plus
+  // 4-5 char prefix/suffix windows so single-character typos never drown in
+  // 50,000-row single-trigram hits under LIMIT 500).
   let indexedIds: string | undefined;
   let trigramTruncated = false;
   const degradedNote = "Close-name suggestions are temporarily unavailable because the name index is unavailable or out of sync with the current extract. Confirm current status on SAM.gov.";
   if (nameIndexDb) {
-    const keyChars = [...key];
-    const triAnchors = [...new Set([
-      ...(keyChars.length >= 3 ? [keyChars.slice(0, 3).join(""), keyChars.slice(-3).join("")] : []),
-      ...words.map(w => [...w]).filter(c => c.length >= 3).map(c => c.slice(0, 3).join("")),
-    ])].slice(0, 4);
-    if (!triAnchors.length) {
+    const triExprs: string[] = [];
+    const seenExpr = new Set<string>();
+    const addExpr = (expr: string | undefined) => {
+      if (expr && !seenExpr.has(expr)) {
+        seenExpr.add(expr);
+        triExprs.push(expr);
+      }
+    };
+    const meaningful = [...new Set(words.filter(w => w !== "and" && [...w].length >= 4))];
+    const firstWord = meaningful[0];
+    const otherWords = meaningful.slice(1).sort((a, b) => [...b].length - [...a].length);
+    if (firstWord) {
+      addExpr(trigramMatch(firstWord));
+      const chars = [...firstWord];
+      if (chars.length >= 5) {
+        addExpr(trigramMatch(chars.slice(0, 5).join("")));
+        addExpr(trigramMatch(chars.slice(-5).join("")));
+      } else {
+        addExpr(trigramMatch(chars.slice(0, 3).join("")));
+        addExpr(trigramMatch(chars.slice(-3).join("")));
+      }
+    }
+    for (const w of otherWords) addExpr(trigramMatch(w));
+    if (!triExprs.length) {
+      const keyChars = [...key];
+      if (keyChars.length >= 3) {
+        addExpr(trigramMatch(keyChars.slice(0, 3).join("")));
+        addExpr(trigramMatch(keyChars.slice(-3).join("")));
+      }
+    }
+    // D1 enforces a strict compound SELECT term limit (max 5); keep <= 4 anchors.
+    const activeExprs = triExprs.slice(0, 4);
+    if (!activeExprs.length) {
       return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
     }
     try {
-      const unionSql = triAnchors
+      const unionSql = activeExprs
         .map((_, idx) => `SELECT rowid, ${idx} AS anchor_idx FROM (SELECT rowid FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT 500)`)
         .join(" UNION ALL ");
-      const triParams = triAnchors.map(g => `"${g.replaceAll('"', '""')}"`);
       const idxRow = (await nameIndexDb.prepare(
         `SELECT s.source_sha AS sha256, s.source_loaded_at AS loaded_at,
           (SELECT json_group_array(json_array(rowid, anchor_idx)) FROM (${unionSql})) AS pairs
          FROM name_index_status s WHERE s.kind = ?`
-      ).bind(...triParams, kind).all<Record<string, any>>()).results[0];
+      ).bind(...activeExprs, kind).all<Record<string, any>>()).results[0];
       if (idxRow?.sha256 && idxRow.sha256 === snapshot.sha256 && idxRow.loaded_at === snapshot.loaded_at) {
         const pairs = JSON.parse(idxRow.pairs) as [number, number][];
         const anchorCounts = new Map<number, number>();
@@ -175,12 +202,21 @@ export async function possibleNameMatches(db: Database, options: {
 export const NAME_INDEX_MAX_CANDIDATES = 10000;
 export type NameIndexCandidates = {ids: string; sha256: string; loadedAt: string};
 
+export const MAX_TRIGRAM_TERMS = 24;
+
 export function trigramMatch(query: string): string | undefined {
   const key = [...normalizedName(query)];
   if (key.length < 3) return undefined;
-  const grams = new Set<string>();
-  for (let i = 0; i + 3 <= key.length; i++) grams.add(key.slice(i, i + 3).join(""));
-  return [...grams].map(gram => `"${gram.replaceAll('"', '""')}"`).join(" AND ");
+  const grams: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i + 3 <= key.length; i++) {
+    const gram = key.slice(i, i + 3).join("");
+    if (!seen.has(gram)) { seen.add(gram); grams.push(gram); }
+  }
+  const selected = grams.length <= MAX_TRIGRAM_TERMS
+    ? grams
+    : Array.from({length: MAX_TRIGRAM_TERMS}, (_, i) => grams[Math.round(i * (grams.length - 1) / (MAX_TRIGRAM_TERMS - 1))]);
+  return selected.map(gram => `"${gram.replaceAll('"', '""')}"`).join(" AND ");
 }
 
 export async function nameIndexCandidates(indexDb: Database | undefined, kind: "entities" | "exclusions", query: string): Promise<NameIndexCandidates | undefined> {
