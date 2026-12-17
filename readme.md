@@ -2,7 +2,7 @@
 
 [![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![Cloudflare Workers](https://img.shields.io/badge/hosted%20on-Cloudflare%20Workers-007a59?logo=cloudflare&logoColor=white&labelColor=172f2a)](https://github.com/1102tools-dev/federal-contracting-mcps/tree/main/deploy)
 
-**Everything you'd normally pay thousands a year for in a GovCon platform, free, open source, and ready right now at [1102tools.com](https://1102tools.com). No login, no paywall, no tracking.**
+**The core GovCon research tools that normally sit behind a paid subscription, free, open source, and ready right now at [1102tools.com](https://1102tools.com). No login, no paywall, no tracking.**
 
 - **9 free MCP servers** in the Claude and ChatGPT directories (or run locally): SAM.gov, USAspending, GSA CALC+, BLS OEWS, GSA Per Diem, eCFR, Federal Register, Regulations.gov, and Acquisition.gov.
 - **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** 6 years of history, plus 90 days of active attachments (PDF, DOCX, XLSX, ZIP with OCR), closed Sources Sought, sole-source J&As, and daily silent edits.
@@ -16,7 +16,7 @@
 
 | Instead of | You get |
 |---|---|
-| Paying thousands a year for HigherGov, GovWin, or GovTribe | $0. No login, no paywall, no subscription, MIT-licensed |
+| Paid GovCon platform subscriptions for archived notices, alerts, and AI search | $0. No login, no paywall, no subscription, MIT-licensed |
 | Live-only SAM.gov lookups (all an official connector would cover) | 6 years of history, plus 90 days of active attachments (PDF, DOCX, XLSX, ZIP with OCR), closed Sources Sought, sole-source J&As, daily edit history, and daily email alerts |
 | An AI guessing at award amounts, labor rates, and FAR text | Answers pulled straight from official government records, with the source and date |
 | Waiting on IT to install software | Hosted versions in the Claude and ChatGPT directories with no key, or run locally |
