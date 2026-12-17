@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **231 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **121 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **233 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 231 offline Worker tests (~1.8s)
+npm test                       # 233 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Claude Opus 5.5 Adversarial Audit & Attachment Extractor Fixes (`58fb5ff`)
+
+- **Fresh-eyes P0–P3 audit across Waves 7–9, eCFR, Daily Email Alerts, and 90-day Attachments:** Confirmed **0 P0 bugs** across all targets, clean Daily Email Alerts (`alerts.ts`/`ses.ts`/`sns.ts`), clean eCFR `structure.ts`, and sound Wave 9 covering-table row parity. Uncovered and fixed 1 live P1 (Origin attachment extractor), 5 P2s, and 5 P3s:
+- **Wave 9 incremental loader PK seek fix (`scripts/sam_public_incremental.py`):** Added `COLLATE NOCASE` to `legal_business_name` in both covering-table `DELETE`s (`entity_sba_certs` and `entity_naics_sorted`), upgrading monthly delta deletes from full `(code, registration_status)` partition scans to full 5-column primary-key seeks (`test_covering_side_table_deletes_seek_full_primary_key`).
+- **Origin rollup & Worker parity fixes (`scripts/sync_sam_history_local.py`, `deploy/sam-gov/src/tools.ts`, `deploy/sam-gov/src/attachments.ts`):** Aligned Python `NO_RESPONSE_TYPES` and canonical department/sub-tier exact equality predicates with `tools.ts` (enforced by cross-language parser test), fixed `isFullCoverage` in `tools.ts` so blank-NAICS rollups preserve archived no-response counts, updated `buildAttachmentNotes` when all attachments are skipped (`total_files === 0`), aligned literal `%`/`_` agency `ESCAPE` matching across MCP/Explorer/alerts, and stripped `\u0000` NUL bytes in `cleanAttachmentText`.
+- **Origin 90-day attachment extractor hardening (`origin-host:attachment-sync/sync.py`):** Extracted PDF text layers before bounded OCR so partial text is never discarded on timeout, stopped caching transient `parse_timeout`/`worker_error:*` blobs (purging 13 previously stuck solicitation PDF blobs from `state.sqlite`), treated non-2xx/3xx HEAD responses and `MAX_NOTICE_SECONDS` caps as transient, separated permanent 403/404 GET errors from transient retries, stripped `\x00` before gzip, enabled `.xlsm` extraction, fixed `.pptx` skip labels, and added UTF-8 → UTF-16 → cp1252 text fallback decoding.
+- **Verification:** Hosted Worker **233 passed, 0 failed** (`tsc --noEmit` clean), SAM Python loader/sync/incremental suites **68 passed, 32 subtests passed**, and `origin-host:attachment-sync/sync.py` compiled cleanly with 13 stuck `parse_timeout` blobs purged.
 
 ### 2026-12-16 Wave 9 Covering `WITHOUT ROWID` Entity Side Tables (`d62b67e`)
 
