@@ -258,3 +258,56 @@ test("broad searches cap the total at 1,000 but page through every match in the 
     assert.deepEqual(result.entityData.map((e: any) => e.entityRegistration.ueiSAM), all.slice(page * 10, page * 10 + 10));
   }
 });
+
+test("selective entity filters suppress entities_status_name and preserve exact order, paging, and possible matches", async () => {
+  const {db, sqlite, queries} = database();
+  const cases: Record<string, unknown>[] = [
+    {primary_naics: "541512", state_code: "VA"},
+    {primary_naics: "5415", state_code: "VA"},
+    {any_naics: "541512", state_code: "VA"},
+    {sba_business_type_code: "XX"},
+    {state_code: "VA", business_type_code: "QF"},
+  ];
+  for (const args of cases) {
+    queries.length = 0;
+    const res = await searchEntities(db, args);
+    assert.equal(res.totalRecords, 2);
+    assert.deepEqual(
+      res.entityData.map((e: any) => e.entityRegistration.ueiSAM),
+      ["ABCDEFGHIJK1", "ABCDEFGHIJK3"],
+    );
+    const q = queries[0];
+    assert.match(q.sql, /\+e\.registration_status = \?/);
+    const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + q.sql).all(...q.values as any[]) as any[])
+      .map(r => r.detail)
+      .join("\n");
+    assert.doesNotMatch(plan, /entities_status_name/);
+  }
+  // Paging with selective filter returns exact deterministic slices.
+  const p0 = await searchEntities(db, {primary_naics: "541512", state_code: "VA", size: 1, page: 0});
+  const p1 = await searchEntities(db, {primary_naics: "541512", state_code: "VA", size: 1, page: 1});
+  assert.equal(p0.entityData[0].entityRegistration.ueiSAM, "ABCDEFGHIJK1");
+  assert.equal(p1.entityData[0].entityRegistration.ueiSAM, "ABCDEFGHIJK3");
+  // Broad single filters keep e.registration_status unsuppressed so page 0 stays fast,
+  // and business_type_code uses EXISTS so common codes like 2X never materialize 660k-row IN lists.
+  for (const args of [{state_code: "VA"}, {business_type_code: "QF"}, {primary_naics: "54"}]) {
+    queries.length = 0;
+    await searchEntities(db, args);
+    assert.doesNotMatch(queries[0].sql, /\+e\.registration_status = \?/);
+    if ("business_type_code" in args) {
+      assert.match(queries[0].sql, /EXISTS \(SELECT 1 FROM entity_business_types bt/);
+      const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + queries[0].sql).all(...queries[0].values as any[]) as any[])
+        .map(r => r.detail)
+        .join("\n");
+      assert.doesNotMatch(plan, /LIST SUBQUERY/);
+    }
+  }
+  // Zero-match name search combined with selective / EXISTS filters runs possibleNameMatches cleanly
+  // and still enforces correlated business-type and NAICS predicates.
+  const fuzzy = await searchEntities(db, {legal_business_name: "Alpha Systms", primary_naics: "541512", state_code: "VA", business_type_code: "QF", any_naics: "541511"});
+  assert.equal(fuzzy.totalRecords, 0);
+  assert.ok(Array.isArray((fuzzy as any).possibleMatches) && (fuzzy as any).possibleMatches.length >= 1);
+  const fuzzyMismatch = await searchEntities(db, {legal_business_name: "Alpha Systms", state_code: "VA", business_type_code: "2X"});
+  assert.equal(fuzzyMismatch.totalRecords, 0);
+  assert.deepEqual((fuzzyMismatch as any).possibleMatches, []);
+});

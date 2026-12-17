@@ -415,13 +415,15 @@ export async function handleMessage(
       const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb, historyDbOlder, env.ATTACHMENTS_R2);
       let data: unknown;
       try {
-        // One quiet retry for a passing D1 or transient origin failure; never retry
-        // ToolError, deterministic 4xx origin rejections, or 504 query timeouts.
-        data = await run().catch(error => {
+        // One quiet retry (with brief jittered backoff so transient D1 burst
+        // overloads can clear) for a passing D1 or transient origin failure;
+        // never retry ToolError, deterministic 4xx origin rejections, or 504 query timeouts.
+        data = await run().catch(async error => {
           if (error instanceof ToolError) throw error;
           if (error instanceof HistoryOriginError && (error.status === 504 || (error.status !== undefined && error.status >= 400 && error.status < 500))) {
             throw error;
           }
+          await new Promise(resolve => setTimeout(resolve, 250 + Math.floor(Math.random() * 250)));
           return run();
         });
       } catch (error) {

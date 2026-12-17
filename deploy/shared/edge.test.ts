@@ -650,6 +650,40 @@ test("labels how a tool call turned out without keeping the answer", async () =>
   // Anything else is a tool error worth a look.
   assert.deepEqual(callResult(text("Error executing tool search_cfr: 'NoneType' object has no attribute 'get'", true)), {result: "tool_error", upstream: null});
   assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, error: {code: -32603, message: "Internal error"}})), {result: "tool_error", upstream: null});
+  // SAM.gov validation and missing-attachment ToolErrors classify as bad_input / not_found, not tool_error.
+  for (const msg of [
+    "attachment_offset and attachment_max_chars require attachment_index or attachment_filename.",
+    "Pass either attachment_index or attachment_filename, not both.",
+    "Pass notice_id or solicitation_number.",
+    "notice_id must be the 32-character hexadecimal notice ID from SAM.gov.",
+    "posted_from must be on or before posted_to.",
+    "sort must be deadline, newest, or relevance.",
+    "sort=relevance needs keywords.",
+    "keywords has no searchable words.",
+    "include_archived must be true or false.",
+    "agency is longer than 200 characters.",
+    "naics_codes accepts at most 20 values.",
+    'naics_codes: "99" is not a 6-digit NAICS code.',
+    'business_type_code="A6" is an SBA certification code (8(a)). SAM.gov filters SBA certifications through a separate parameter; pass it as sba_business_type_code instead.',
+    "include_sections supports only public entityRegistration, coreData, assertions, or All.",
+    "Name must contain a meaningful name beyond punctuation and company suffixes.",
+    "uei contains a control character. Remove the offending character and retry.",
+  ]) {
+    assert.equal(callResult(text(JSON.stringify({error: msg}), true)).result, "bad_input", msg);
+  }
+  assert.equal(
+    callResult(text(JSON.stringify({error: 'No extracted attachment matches filename "missing.pdf". Check attachments.files for available filenames.'}), true)).result,
+    "not_found",
+  );
+  // Real SAM.gov outages and refresh states remain tool_error.
+  for (const msg of [
+    "SAM.gov data is temporarily unavailable. Try again in a minute.",
+    "SAM.gov public entity data is refreshing. Try again in about 30 minutes; confirm current registration on SAM.gov.",
+    "Attachments are temporarily unavailable. Try again in a minute or open the sam.gov link for official documents.",
+    "SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).",
+  ]) {
+    assert.equal(callResult(text(JSON.stringify({error: msg}), true)).result, "tool_error", msg);
+  }
   // The government site failed or rate limited us.
   assert.deepEqual(callResult(text("The government's Regulations.gov API isn't responding right now (timed out). This is on the government's side.", true)), {result: "upstream_error", upstream: null});
   assert.deepEqual(callResult(text("HTTP 503: Service Unavailable", true)), {result: "upstream_error", upstream: 503});

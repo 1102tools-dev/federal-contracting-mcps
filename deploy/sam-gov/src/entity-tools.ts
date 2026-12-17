@@ -160,16 +160,6 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     }
   }
   const anyNaics = naics(args, "any_naics");
-  if (anyNaics) {
-    if (anyNaics.length >= 6) {
-      where.push("e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code = ?)");
-      params.push(anyNaics);
-    } else {
-      const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
-      where.push("e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code >= ? AND code < ?)");
-      params.push(anyNaics, upper);
-    }
-  }
   const state = text(args, "state_code", 2)?.toUpperCase();
   if (state && !/^[A-Z]{2}$/.test(state)) throw new ToolError(`state_code must be 2-letter USPS (e.g. 'VA', 'CA'). Got ${JSON.stringify(args.state_code)}.`);
   exact("e.state", state);
@@ -177,15 +167,52 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   if (business && Object.hasOwn(SBA, business)) throw new ToolError(`business_type_code=${JSON.stringify(args.business_type_code)} is an SBA certification code (${SBA[business]}). SAM.gov filters SBA certifications through a separate parameter; pass it as sba_business_type_code instead.`);
   if (business && !/^[A-Z0-9]{2}$/.test(business)) throw new ToolError("business_type_code must be a 2-character code from the SAM Functional Data Dictionary (e.g. QF, A2, 8W, NB, A3).");
   if (sba && !Object.hasOwn(SBA, sba)) throw new ToolError(`sba_business_type_code must be one of: ${Object.keys(SBA).join(", ")}.`);
-  for (const [kind, code] of [["business", business], ["sba", sba]]) if (code) {where.push("e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)"); params.push(kind, code);}
   const status = text(args, "registration_status", 1)?.toUpperCase() ?? (uei || cage ? undefined : "A");
   if (status && status !== "A" && status !== "E") throw new ToolError("registration_status must be A (Active) or E (expired, displayed as Inactive).");
-  // Unary '+' suppresses the low-selectivity entities_status_name index when
-  // an exact UEI or CAGE filter is present, so SQLite uses the UEI/CAGE index.
-  if (status) {where.push(uei || cage ? "+e.registration_status = ?" : "e.registration_status = ?"); params.push(status === "A" ? "Active" : "Inactive");}
   const purpose = text(args, "purpose_of_registration", 2)?.toUpperCase();
   if (purpose && !/^Z[1-5]$/.test(purpose)) throw new ToolError("purpose_of_registration must be one of: Z1, Z2, Z3, Z4, Z5.");
   exact("e.purpose_of_registration", purpose);
+  // Unary '+' suppresses the low-selectivity entities_status_name index when a
+  // selective indexed filter is present, so SQLite uses that filter's index
+  // instead of walking ~900k Active rows in alphabetical order. Keep it
+  // unsuppressed for unfiltered discovery and broad single filters (e.g. a
+  // whole state, 2-digit NAICS, or a common business type like 2X).
+  const selectiveFilter = Boolean(
+    uei || cage || sba ||
+    (primaryNaics && (primaryNaics.length >= 4 || state || anyNaics || business || purpose)) ||
+    (anyNaics && (anyNaics.length >= 4 || state || primaryNaics || business || purpose)) ||
+    (state && (business || purpose)),
+  );
+  // Use correlated EXISTS (probing the PK (entity_id, code[, kind])) whenever
+  // entities already has another driver or a broad filter (like 2X, ~660k rows)
+  // would otherwise materialize a huge IN list before reading page 0.
+  const anyNaicsUseExists = Boolean(uei || cage || primaryNaics || state || name || !selectiveFilter);
+  if (anyNaics) {
+    if (anyNaics.length >= 6) {
+      where.push(anyNaicsUseExists
+        ? "EXISTS (SELECT 1 FROM entity_naics en WHERE en.entity_id = e.entity_id AND en.code = ?)"
+        : "e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code = ?)");
+      params.push(anyNaics);
+    } else {
+      const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
+      where.push(anyNaicsUseExists
+        ? "EXISTS (SELECT 1 FROM entity_naics en WHERE en.entity_id = e.entity_id AND en.code >= ? AND en.code < ?)"
+        : "e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code >= ? AND code < ?)");
+      params.push(anyNaics, upper);
+    }
+  }
+  if (business) {
+    where.push("EXISTS (SELECT 1 FROM entity_business_types bt WHERE bt.entity_id = e.entity_id AND bt.kind = ? AND bt.code = ?)");
+    params.push("business", business);
+  }
+  if (sba) {
+    const sbaUseExists = Boolean(uei || cage || name);
+    where.push(sbaUseExists
+      ? "EXISTS (SELECT 1 FROM entity_business_types bt WHERE bt.entity_id = e.entity_id AND bt.kind = ? AND bt.code = ?)"
+      : "e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)");
+    params.push("sba", sba);
+  }
+  if (status) {where.push(selectiveFilter ? "+e.registration_status = ?" : "e.registration_status = ?"); params.push(status === "A" ? "Active" : "Inactive");}
   const requested = args.include_sections ?? ["entityRegistration", "coreData"];
   if (!Array.isArray(requested) || requested.some(s => typeof s !== "string" || !["entityRegistration", "coreData", "assertions", "All"].includes(s))) throw new ToolError("include_sections supports only public entityRegistration, coreData, assertions, or All.");
   const sections = new Set<string>(requested.includes("All") ? ["entityRegistration", "coreData", "assertions"] : requested as string[]);
@@ -203,7 +230,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   const candidates = name ? await nameIndexCandidates(nameIndexDb, "entities", name) : undefined;
   const runQuery = async (indexed: NameIndexCandidates | undefined) => {
     let queryParams = params;
-    let matching = `matches AS NOT MATERIALIZED (SELECT e.* FROM entities e${clause})`;
+    let matching = `matches AS NOT MATERIALIZED (SELECT e.rowid AS matched_rowid, e.* FROM entities e${clause})`;
     if (name) {
       // D1 has no ANALYZE statistics, so a plain rowid IN filter lets SQLite
       // walk every active registration. CROSS JOIN fixes the order: candidates first.
@@ -235,12 +262,17 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     order.push("legal_business_name COLLATE NOCASE", "uei", "entity_id");
     // A name search without an SBA sort orders and counts its matches by the keys
     // the name scan already read, then reads full records for the one page only.
-    // Reading every matching record just to sort or count it took seconds.
+    // Filtered non-name searches without an SBA sort likewise defer full-row
+    // reads until after LIMIT/OFFSET so temp B-tree sorts do not copy record_json.
     const byKeys = name && !sba;
+    const deferredSort = !name && !sba && selectiveFilter;
     const selected = byKeys
       ? `selected AS (SELECT e.*, k.name_rank FROM (SELECT * FROM matched_keys ORDER BY name_rank, key_name COLLATE NOCASE, key_uei, key_id LIMIT ? OFFSET ?) k
           JOIN entities e ON e.rowid = k.matched_rowid ORDER BY ${order.join(", ")})`
-      : `selected AS (SELECT * FROM matches ORDER BY ${order.join(", ")} LIMIT ? OFFSET ?)`;
+      : deferredSort
+        ? `selected AS (SELECT e.* FROM (SELECT matched_rowid FROM matches ORDER BY ${order.join(", ")} LIMIT ? OFFSET ?) k
+            JOIN entities e ON e.rowid = k.matched_rowid ORDER BY ${order.join(", ")})`
+        : `selected AS (SELECT * FROM matches ORDER BY ${order.join(", ")} LIMIT ? OFFSET ?)`;
     const {results} = await db.prepare(`WITH ${matching},
       ${selected}
       SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM ${byKeys ? "matched_keys" : "matches"} LIMIT ${TOTAL_RECORDS_CAP + 1})) AS total_records,
@@ -267,7 +299,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   const possible = name && snapshot.total_records === 0 ? await possibleNameMatches(db, {
     table: "entities", kind: "entities", columns: ["legal_business_name", "dba_name"],
     projection: ["entity_id", "uei", "cage_code", "legal_business_name", "dba_name", "state", "city", "zip_code", "address_line_1"],
-    where: baseWhere.map(w => w.replaceAll("e.", "")), values: baseParams, query: name, snapshot, nameIndexDb,
+    where: baseWhere.map(w => w.replaceAll("e.", "entities.")), values: baseParams, query: name, snapshot, nameIndexDb,
   }) : {};
   return {...(snapshot.total_records === 0 ? {summary: entityNoMatchSummary(snapshot.file_date)} : {}), ...possible, ...totals(snapshot.total_records), entityData: rows.map(row => entity(row, sections, now)), page, size, ...provenance};
 }
