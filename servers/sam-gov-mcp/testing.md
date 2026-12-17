@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **218 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **118 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **227 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **120 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 218 offline Worker tests (~1.8s)
+npm test                       # 227 offline Worker tests (~1.7s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,17 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Wave 7 Speed-First Swarm Optimizations (`9f71d54`)
+
+- **4-agent speed-first audit & cross-pollination:** Benchmarked live production latency across opportunity searches, summaries, notice details, Explorer endpoints, entities/exclusions, 36-hour Analytics Engine logs, and 5×/10× concurrent bursts, uncovering 11 major bottlenecks (including 4 hard 10s timeouts, a 5× concurrent Origin collapse, and 3–27s entity overload triggers).
+- **Origin & covering archive indexes (`deploy/origin/sam-history/server.py`, `deploy/origin/compose.yaml`, `deploy/origin/gateway.conf.template`, `deploy/sam-gov/history-schema.sql`, `scripts/sync_sam_history_local.py`):**
+  1. Enabled `PRAGMA mmap_size` (4 GiB) + raised container limit to 2 GiB RAM; split `server.py` into isolated fast point-lookup vs bounded heavy-scan concurrency lanes so slow archive scans cannot starve `get_opportunity` / `/notice`; enabled nginx `gzip` for `application/json`.
+  2. Upgraded `arch_dept_posted` to cover `sub_tier, office` and `arch_deadline_posted` to cover `sub_tier, office, psc_code, pop_state, office_state` live on `origin-host` + synced `history-schema.sql` and `sync_sam_history_local.py`.
+- **MCP opportunity search, summary & detail fixes (`deploy/sam-gov/src/tools.ts`):** Single-pass `WITH fts_hits AS MATERIALIZED` (`COUNT(_rid)`) eliminating 2–3× archive FTS5 scans (folding `pop_state` hint count into the same pass); forced `opp_solicitation`/`arch_solicitation` index; multi-`notice_types` (2–5 types) `UNION ALL` top-K merge; mirrored `archive_explorer_{agency,sa,nt}_rollups` reuse in `summarizeOpportunities`; 1-hop active `getOpportunity` Origin batching + single-query `getDataStatus`.
+- **Explorer & Worker edge fixes (`deploy/sam-gov/src/explorer-api.ts`, `deploy/sam-gov/src/index.ts`):** Single-pass `WITH fts_hits AS MATERIALIZED` on `/api/explorer/search` and `/api/explorer/changes`; parallelized `handleOverview` when no mirrored rollup applies; stopped retrying HTTP 503 `Origin busy` and D1 `7429` overload errors; added per-isolate in-flight promise coalescing; switched `index.ts` to `withinLocalLimit` before L1 cache + `withinExactLimit` on miss only.
+- **Entity & exclusion fixes — 0 D1 writes (`deploy/sam-gov/src/entity-tools.ts`, `deploy/sam-gov/src/exclusion-tools.ts`, `deploy/sam-gov/src/name-matching.ts`):** Guarded 1-char name searches with a clear `ToolError`; bounded 2-char/broad unindexed name scans and excluded `purpose`/`any_naics` from `hasOtherIndexedFilter`; ran `countCap <= 15000` probes unconditionally on `business_type_code` and all `any_naics` lengths (never suppressing `+e.registration_status` on `state`+`any_naics` `EXISTS`); added deferred-rowid `name+sba` sort + `certificationExitDate` short-circuit; read `extract_status.row_count` directly for unfiltered `search_exclusions({})`.
+- **Verification:** Hosted Worker **227 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Origin archive sync/loader/release-guard suites **120 passed** (including C-authorizer FTS CTE + lane-routing tests), and SAM public Python suites **88 passed, 39 subtests passed**. Live verification on `sam.1102tools.com`: 5× concurrent broad archive FTS burst improved from 5/5 504 timeouts → **5/5 OK (2.08–4.67s, 0 err)** while concurrent `get_opportunity` finished in **319ms** on the fast lane; active `solicitation_number` 1.5–4.4s → **197ms**; `NAVFAC`+deadline 10.1s timeout → **432ms**; `VA` `sub_tier` 10.2s timeout → **548ms**; `DOD` `sub_tier` 10.2s timeout → **1.80s**; multi-`notice_types` 4.2s → **486ms**; FTS `construction`+`pop_state=VA` 4.16s → **380ms**; `solutions`+`Z2` 11.9s → **396ms**; `A3`+`Z2` 6.6s → **338ms**; `A3`+`CA` 2.49s → **165ms**; `GE` 5.13s → **333ms**; `A` 27.3s → **135ms** clean error; unfiltered exclusions 682ms → **104ms**; Explorer `/changes?keywords=services&agency=DOD` 215 KB → **9.5 KB gzip**.
 
 ### 2026-12-16 Wave 6 Full-Feature Archive & Explorer Speed Fixes (`5854d18`, `36554c5`)
 
