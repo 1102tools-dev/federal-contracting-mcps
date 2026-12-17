@@ -513,7 +513,8 @@ def test_build_agency_rollups_matches_agency_predicate_and_stays_under_80kb(tmp_
                 "3" * 32, "DoD Earlier Version", "SOL-D1", "2026-02-01",
                 **{"Department/Ind.Agency": "DEPT OF DEFENSE", "Active": "No", "ArchiveDate": "2026-04-01"},
             ),
-            # Cross-column match: different department, but office contains "DEPT OF DEFENSE" -> agencyPredicate MUST include it!
+            # Cross-column text: office contains "DEPT OF DEFENSE" under GSA. The Worker's live agencyPredicate
+            # answers canonical departments with exact `department = ?`, so the mirrored rollup MUST exclude it.
             base_row(
                 "4" * 32, "GSA For DoD", "SOL-G1", "2026-05-01",
                 **{
@@ -542,15 +543,16 @@ def test_build_agency_rollups_matches_agency_predicate_and_stays_under_80kb(tmp_
         assert long_dept.upper() in rollups
         assert "GENERAL SERVICES ADMINISTRATION" in rollups
 
-        # Exact agencyPredicate parity: DoD matches rows 1, 2 (department) + row 4 (office), excluding row 3 (is_latest=0)
+        # Exact Worker agencyPredicate parity: canonical DoD uses `department = ?` -> rows 1, 2 only
+        # (row 3 is is_latest=0; row 4 is GSA with "DEPT OF DEFENSE" only in its office name).
         dod = rollups["DEPT OF DEFENSE"]
-        assert dod["total"] == 3
+        assert dod["total"] == 2
         assert {r["value"]: r["count"] for r in dod["agency"]} == {
             "DEPT OF DEFENSE": 2,
-            "GENERAL SERVICES ADMINISTRATION": 1,
         }
-        assert {r["value"]: r["count"] for r in dod["naics"]} == {"541512": 2, "541511": 1}
-        assert {r["value"]: r["count"] for r in dod["notice_type"]} == {"Solicitation": 2, "Award Notice": 1}
+        assert {r["value"]: r["count"] for r in dod["naics"]} == {"541512": 1, "541511": 1}
+        assert {r["value"]: r["count"] for r in dod["notice_type"]} == {"Solicitation": 1, "Award Notice": 1}
+        assert rollups["GENERAL SERVICES ADMINISTRATION"]["total"] == 1
 
         # Long department name (>50 UTF-8 bytes) matched cleanly via instr(lower(...))
         assert rollups[long_dept.upper()]["total"] == 1
@@ -1401,3 +1403,54 @@ def test_wave8_indexes_summary_rollups_and_heavy_lane_routing(tmp_path: Path):
 
 
 
+
+
+def _ts_string_set(name: str) -> set[str]:
+    """Parse a `const NAME = new Set<string>([...])` or `const NAME = [...]` string list out of tools.ts."""
+    import re
+    src = (ROOT / "deploy" / "sam-gov" / "src" / "tools.ts").read_text(encoding="utf-8")
+    m = re.search(rf"const {name} = (?:new Set<string>\()?\[(.*?)\]", src, re.S)
+    assert m, f"{name} not found in tools.ts"
+    return set(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1)))
+
+
+def test_python_rollup_constants_match_worker_tools_ts():
+    """Mirrored rollups must use the exact sets the Worker uses for live queries (no silent drift)."""
+    assert set(S.NO_RESPONSE_TYPES) == _ts_string_set("NO_RESPONSE_TYPES")
+    assert set(S.CANONICAL_DEPARTMENTS) == _ts_string_set("CANONICAL_DEPARTMENTS")
+    assert set(S.CANONICAL_SUB_TIERS) == _ts_string_set("CANONICAL_SUB_TIERS")
+
+
+def test_agency_predicate_uses_worker_exact_equality_for_canonical_names():
+    assert S.agency_predicate("DEPT OF DEFENSE") == ("department = ?", ["DEPT OF DEFENSE"])
+    assert S.agency_predicate(" general services administration ") == ("department = ?", ["GENERAL SERVICES ADMINISTRATION"])
+    assert S.agency_predicate("DEPT OF THE NAVY") == ("sub_tier = ?", ["DEPT OF THE NAVY"])
+    sql, params = S.agency_predicate("SOME OTHER AGENCY")
+    assert sql == "(department LIKE ? ESCAPE '\\' OR sub_tier LIKE ? ESCAPE '\\' OR office LIKE ? ESCAPE '\\')"
+    assert params == ["%SOME OTHER AGENCY%"] * 3
+    # % and _ are literal, matching the Worker (no silent stripping)
+    con = sqlite3.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE t (department TEXT, sub_tier TEXT, office TEXT)")
+        con.executemany("INSERT INTO t VALUES (?, ?, ?)", [("A_B OFFICE", "", ""), ("AXB OFFICE", "", ""), ("AB OFFICE", "", "")])
+        sql, params = S.agency_predicate("A_B")
+        assert [r[0] for r in con.execute(f"SELECT department FROM t WHERE {sql}", params)] == ["A_B OFFICE"]
+    finally:
+        con.close()
+
+
+def test_summary_rollup_nr_total_counts_only_worker_no_response_types():
+    con = sqlite3.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE archived_opportunities (is_latest INTEGER, notice_type TEXT, sub_tier TEXT, office TEXT, "
+                    "naics_code TEXT, psc_code TEXT, pop_state TEXT, office_state TEXT)")
+        for nt in ("Award Notice", "Justification", "Justification and Approval (J&A)", "Special Notice",
+                   "Sale of Surplus Property", "Consolidate/(Substantially) Bundle", "Solicitation"):
+            con.execute("INSERT INTO archived_opportunities VALUES (1, ?, 'X', 'Y', '541511', 'D302', 'VA', 'VA')", (nt,))
+        # Direct SQL fallback path (no overview rollup)
+        assert S.build_summary_rollups(con)["nr_total"] == 3
+        # Overview-rollup path
+        overview = {"total": 7, "notice_type": [{"value": r[0], "count": 1} for r in con.execute("SELECT notice_type FROM archived_opportunities")]}
+        assert S.build_summary_rollups(con, overview)["nr_total"] == 3
+    finally:
+        con.close()

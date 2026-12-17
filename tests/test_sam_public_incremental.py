@@ -104,6 +104,27 @@ class Incremental(unittest.TestCase):
         second=dict(make_ent(name='Gamma Corp', state='MD', naics=['541511'], sba=['XX'], exit_date='2032-12-31'), uei='UEI999999999', cage_code='9ZZZ9')
         self.run_load('entities', [second])
         assert_exact_parity()
+
+    def test_covering_side_table_deletes_seek_full_primary_key(self):
+        """Covering DELETEs must seek all 5 PK columns (NOCASE name), never scan a (code, status) partition."""
+        old={f:None for f in loader.ENTITY_FIELDS}
+        old.update(entity_id='e1',uei='UEI123456789',legal_business_name='Alpha LLC',registration_status='Active',state='VA',
+                   naics_codes_json='["541511"]',business_type_codes_json='[]',sba_business_type_codes_json='["A6"]',record_json='{}')
+        new=dict(old,legal_business_name='ALPHA LLC',naics_codes_json='["541512"]',sba_business_type_codes_json='["A9"]')
+        indexes={'entities':[],'entity_naics':[],'entity_business_types':[],'entity_sba_certs':[],'entity_naics_sorted':[]}
+        statements,_=incremental.record_delta('entities',old,new,loader.ENTITY_FIELDS,indexes,'h2')
+        deletes=[s for s in statements if s.startswith(('DELETE FROM entity_sba_certs','DELETE FROM entity_naics_sorted'))]
+        self.assertEqual(sorted(s.split()[2] for s in deletes),['entity_naics_sorted','entity_sba_certs'])
+        db=sqlite3.connect(':memory:')
+        db.executescript('\n'.join(s for s in loader.table_sql('entities') if 'entity_sba_certs' in s or 'entity_naics_sorted' in s))
+        for sql in deletes:
+            plan=' '.join(r[3] for r in db.execute('EXPLAIN QUERY PLAN '+sql))
+            self.assertIn('legal_business_name=? AND uei=? AND entity_id=?',plan,sql)
+        # The NOCASE predicate still removes exactly the stored row on a case-only rename.
+        db.execute("INSERT INTO entity_naics_sorted VALUES ('541511','Active','Alpha LLC','UEI123456789','e1','VA')")
+        db.execute("INSERT INTO entity_naics_sorted VALUES ('541511','Active','Alpha LLC','UEI123456789','e2','VA')")
+        db.execute([s for s in deletes if 'entity_naics_sorted' in s][0])
+        self.assertEqual(db.execute('SELECT entity_id FROM entity_naics_sorted').fetchall(),[('e2',)])
     def test_completed_refresh_replaces_quarantined_company_list(self):
         self.seed('entities',[self.entity()])
         def rows(skipped):

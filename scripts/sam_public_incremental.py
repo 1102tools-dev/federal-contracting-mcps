@@ -222,7 +222,9 @@ def record_delta(kind,old,new,fields,indexes,new_hash):
             if 'entity_sba_certs' in indexes:
                 for t in sorted(before_sba-after_sba, key=lambda x: tuple('' if v is None else v for v in x)):
                     code,rs,_ed,lbn,uv,eid,_st=t
-                    statements.append(f'DELETE FROM entity_sba_certs WHERE code={quote(code)} AND registration_status={quote(rs)} AND legal_business_name={quote(lbn)} AND uei={quote(uv)} AND entity_id={quote(eid)};')
+                    # COLLATE NOCASE matches the PK column collation so SQLite seeks all 5 key columns
+                    # instead of scanning the whole (code, registration_status) partition.
+                    statements.append(f'DELETE FROM entity_sba_certs WHERE code={quote(code)} AND registration_status={quote(rs)} AND legal_business_name={quote(lbn)} COLLATE NOCASE AND uei={quote(uv)} AND entity_id={quote(eid)};')
                     units+=1+2*len(indexes['entity_sba_certs'])
                 for t in sorted(after_sba-before_sba, key=lambda x: tuple('' if v is None else v for v in x)):
                     statements.append(f"INSERT INTO entity_sba_certs VALUES ({','.join(map(quote,t))});")
@@ -230,7 +232,7 @@ def record_delta(kind,old,new,fields,indexes,new_hash):
             if 'entity_naics_sorted' in indexes:
                 for t in sorted(before_ns-after_ns, key=lambda x: tuple('' if v is None else v for v in x)):
                     code,rs,lbn,uv,eid,_st=t
-                    statements.append(f'DELETE FROM entity_naics_sorted WHERE code={quote(code)} AND registration_status={quote(rs)} AND legal_business_name={quote(lbn)} AND uei={quote(uv)} AND entity_id={quote(eid)};')
+                    statements.append(f'DELETE FROM entity_naics_sorted WHERE code={quote(code)} AND registration_status={quote(rs)} AND legal_business_name={quote(lbn)} COLLATE NOCASE AND uei={quote(uv)} AND entity_id={quote(eid)};')
                     units+=1+2*len(indexes['entity_naics_sorted'])
                 for t in sorted(after_ns-before_ns, key=lambda x: tuple('' if v is None else v for v in x)):
                     statements.append(f"INSERT INTO entity_naics_sorted VALUES ({','.join(map(quote,t))});")

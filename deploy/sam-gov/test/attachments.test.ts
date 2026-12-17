@@ -89,6 +89,12 @@ test("cleanAttachmentText normalizes PDF bullet glyphs and collapses blank lines
   assert.equal(out, "• One\n\n• Two\n\n• Three");
 });
 
+test("cleanAttachmentText strips NUL bytes from extracted text", () => {
+  const out = cleanAttachmentText("\u0000Sec\u0000tion C\u0000\r\n\u0000Scope\u0000");
+  assert.equal(out, "Section C\nScope");
+  assert.ok(!out.includes("\u0000"));
+});
+
 test("fetchAttachmentBundle gunzips R2 object and returns null when missing", async () => {
   const bucket = fakeR2({[`notices/${SAMPLE_ID}.json.gz`]: SAMPLE_BUNDLE});
   const hit = await fetchAttachmentBundle(bucket, SAMPLE_ID.toUpperCase());

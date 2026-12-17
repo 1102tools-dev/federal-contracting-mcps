@@ -454,32 +454,19 @@ export function agencyPredicate(
   const clauses: string[] = [];
   const params: unknown[] = [];
   for (const term of terms) {
-    if (opts?.escapeWildcards) {
-      const escaped = term.replace(/[\\%_]/g, c => `\\${c}`);
-      const like = `%${escaped}%`;
-      if (new TextEncoder().encode(like).length <= 50) {
-        for (const c of effectiveCols) {
-          clauses.push(`${c} LIKE ? ESCAPE '\\'`);
-          params.push(like);
-        }
-      } else {
-        const needle = term.toLowerCase();
-        for (const c of effectiveCols) {
-          clauses.push(`instr(lower(${c}), ?) > 0`);
-          params.push(needle);
-        }
-      }
-      continue;
-    }
-    const text = term.replace(/[%_]/g, "");
-    const like = `%${text}%`;
+    // Always match % and _ literally (escaped), so alerts, MCP tools, Explorer search and
+    // Explorer changes give the same rows for the same agency text. opts.escapeWildcards is
+    // kept for call-site compatibility; stripping them silently changed the match.
+    void opts;
+    const escaped = term.replace(/[\\%_]/g, c => `\\${c}`);
+    const like = `%${escaped}%`;
     if (new TextEncoder().encode(like).length <= 50) {
       for (const c of effectiveCols) {
-        clauses.push(`${c} LIKE ?`);
+        clauses.push(`${c} LIKE ? ESCAPE '\\'`);
         params.push(like);
       }
     } else {
-      const needle = text.toLowerCase();
+      const needle = term.toLowerCase();
       for (const c of effectiveCols) {
         clauses.push(`instr(lower(${c}), ?) > 0`);
         params.push(needle);
@@ -1550,6 +1537,16 @@ function buildAttachmentNotes(
   }
   const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
   if (hasExtractedFiles) return [...freshnessNotes];
+  if (att.hasBucket && att.attachments) {
+    // A bundle exists but every file was skipped (login-restricted, oversized, unsupported, ...).
+    const skippedCount = Array.isArray(att.attachments.skipped) ? att.attachments.skipped.length : 0;
+    return [
+      skippedCount > 0
+        ? `This notice's ${skippedCount} attachment${skippedCount === 1 ? " was" : "s were"} found but none could be extracted (see attachments.skipped for each reason, e.g. login-restricted, oversized or unsupported files); open the sam.gov link for official documents.`
+        : "No extracted attachment text is available for this notice; open the sam.gov link for official documents.",
+      ...freshnessNotes,
+    ];
+  }
   if (att.hasBucket && !att.attachments) {
     if (isRecentActive) {
       return [
@@ -2263,7 +2260,9 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     const filteredRows = (truncatedNaicsOk && typeof combinedNaicsNullCount === "number" && combinedNaicsNullCount > 0 && !baseFiltered.some(r => r.value === null))
       ? [...baseFiltered, {value: null, count: combinedNaicsNullCount}]
       : baseFiltered;
-    const isFullCoverage = filteredRows.length === rows.length;
+    // Coverage compares the date-filtered rollup rows only: the appended blank-NAICS bucket
+    // is extra coverage, not a filtered-out month, so it must not zero the archived nr count.
+    const isFullCoverage = baseFiltered.length === rows.length;
     const nrTotal = (sumNoticeTypes.length > 0 || groupBy === "notice_type" || !isFullCoverage)
       ? 0
       : (combined.notice_type ?? []).reduce(

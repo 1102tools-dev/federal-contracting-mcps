@@ -301,15 +301,86 @@ def warm_archive_cache(con: sqlite3.Connection) -> None:
             pass
 
 
+# Mirrors CANONICAL_DEPARTMENTS / CANONICAL_SUB_TIERS in deploy/sam-gov/src/tools.ts
+# (tests/test_sam_history_sync.py asserts the sets stay identical). The Worker answers
+# these with exact `department = ?` / `sub_tier = ?`, so mirrored rollups must too.
+CANONICAL_DEPARTMENTS = frozenset({
+    "DEPT OF DEFENSE",
+    "VETERANS AFFAIRS, DEPARTMENT OF",
+    "INTERIOR, DEPARTMENT OF THE",
+    "HOMELAND SECURITY, DEPARTMENT OF",
+    "AGRICULTURE, DEPARTMENT OF",
+    "HEALTH AND HUMAN SERVICES, DEPARTMENT OF",
+    "JUSTICE, DEPARTMENT OF",
+    "GENERAL SERVICES ADMINISTRATION",
+    "STATE, DEPARTMENT OF",
+    "COMMERCE, DEPARTMENT OF",
+    "ENERGY, DEPARTMENT OF",
+    "NATIONAL AERONAUTICS AND SPACE ADMINISTRATION",
+    "TRANSPORTATION, DEPARTMENT OF",
+    "ENVIRONMENTAL PROTECTION AGENCY",
+    "TREASURY, DEPARTMENT OF THE",
+    "AGENCY FOR INTERNATIONAL DEVELOPMENT",
+    "UNITED STATES GOVERNMENT PUBLISHING OFFICE",
+    "POSTAL SERVICE",
+    "LABOR, DEPARTMENT OF",
+    "SOCIAL SECURITY ADMINISTRATION",
+    "HOUSING AND URBAN DEVELOPMENT, DEPARTMENT OF",
+    "EDUCATION, DEPARTMENT OF",
+    "NUCLEAR REGULATORY COMMISSION",
+    "SECURITIES AND EXCHANGE COMMISSION",
+    "NATIONAL SCIENCE FOUNDATION",
+    "FEDERAL COMMUNICATIONS COMMISSION",
+    "OFFICE OF PERSONNEL MANAGEMENT",
+    "SMALL BUSINESS ADMINISTRATION",
+})
+CANONICAL_SUB_TIERS = frozenset({
+    "DEPT OF THE ARMY",
+    "DEFENSE LOGISTICS AGENCY",
+    "DEPT OF THE NAVY",
+    "DEPT OF THE AIR FORCE",
+    "US COAST GUARD",
+    "FEDERAL PRISON SYSTEM / BUREAU OF PRISONS",
+    "INDIAN HEALTH SERVICE",
+    "NATIONAL INSTITUTES OF HEALTH",
+    "NATIONAL OCEANIC AND ATMOSPHERIC ADMINISTRATION",
+    "US GEOLOGICAL SURVEY",
+    "DEFENSE INFORMATION SYSTEMS AGENCY (DISA)",
+    "NATIONAL INSTITUTE OF STANDARDS AND TECHNOLOGY",
+    "DEFENSE HEALTH AGENCY (DHA)",
+    "CENTERS FOR DISEASE CONTROL AND PREVENTION",
+    "US CUSTOMS AND BORDER PROTECTION",
+    "FOOD AND DRUG ADMINISTRATION",
+    "FEDERAL EMERGENCY MANAGEMENT AGENCY",
+    "FEDERAL BUREAU OF INVESTIGATION",
+    "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY  (DARPA)",
+    "US IMMIGRATION AND CUSTOMS ENFORCEMENT",
+    "INTERNAL REVENUE SERVICE",
+    "TRANSPORTATION SECURITY ADMINISTRATION",
+    "CENTERS FOR MEDICARE AND MEDICAID SERVICES",
+})
+
+
 def agency_predicate(agency: str) -> tuple[str, list[str]]:
-    """Match deploy/sam-gov/src/tools.ts agencyPredicate() 100% identically."""
-    text = agency.replace("%", "").replace("_", "")
+    """Match deploy/sam-gov/src/tools.ts agencyPredicate() (unescaped form) for a full agency name.
+
+    Canonical departments use exact `department = ?` and canonical sub-tiers exact
+    `sub_tier = ?`, exactly as the Worker's live path; anything else is a 3-column LIKE
+    (or instr for patterns over D1's 50-byte LIKE limit).
+    """
+    upper = agency.strip().upper()
+    if upper in CANONICAL_DEPARTMENTS:
+        return "department = ?", [upper]
+    if upper in CANONICAL_SUB_TIERS:
+        return "sub_tier = ?", [upper]
+    # % and _ match literally (ESCAPE '\'), exactly as the Worker's agencyPredicate.
+    text = agency.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     like = f"%{text}%"
     cols = ("department", "sub_tier", "office")
     if len(like.encode("utf-8")) <= 50:
-        sql = "(" + " OR ".join(f"{c} LIKE ?" for c in cols) + ")"
+        sql = "(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in cols) + ")"
         return sql, [like, like, like]
-    needle = text.lower()
+    needle = agency.lower()
     sql = "(" + " OR ".join(f"instr(lower({c}), ?) > 0" for c in cols) + ")"
     return sql, [needle, needle, needle]
 
@@ -421,12 +492,12 @@ SUMMARY_ROLLUP_DIMENSIONS: tuple[tuple[str, str], ...] = (
     ("place_of_performance_state", "pop_state"),
     ("office_state", "office_state"),
 )
+# Must equal NO_RESPONSE_TYPES in deploy/sam-gov/src/tools.ts (asserted by tests):
+# nr_total feeds the Worker's "N of the T matches are award notices or justifications" note.
 NO_RESPONSE_TYPES = frozenset({
     "Award Notice",
     "Justification",
-    "Special Notice",
-    "Sale of Surplus Property",
-    "Consolidate/(Substantially) Bundle",
+    "Justification and Approval (J&A)",
 })
 
 

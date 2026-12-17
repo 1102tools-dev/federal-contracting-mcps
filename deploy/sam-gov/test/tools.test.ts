@@ -6,7 +6,7 @@ import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
 import worker, {failureCategory, handleMessage} from "../src/index.ts";
 import {TURNED_AWAY_HEADER} from "../../shared/edge.ts";
-import {ftsQuery, getDataStatus, getOpportunity, searchOpportunities, summarizeOpportunities, TOOLS, ToolError, HANDLERS} from "../src/tools.ts";
+import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, searchOpportunities, summarizeOpportunities, TOOLS, ToolError, HANDLERS} from "../src/tools.ts";
 
 const NOW = new Date("2026-09-27T12:00:00Z");
 const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -2155,4 +2155,56 @@ test("Wave 8: canonicalSubTier, parentSubTier containment, arch_pop_state/psc/po
   histSql.length = 0;
   await searchOpportunities(act as any, {notice_types: ["Solicitation", "Solicitation"], include_archived: true}, NOW, spyHist as any);
   assert.ok(!histSql.some(s => /UNION ALL/.test(s)), "duplicate identical notice_types must deduplicate to single-type seek");
+});
+
+test("Opus audit: blank-NAICS bucket keeps archived no-response count, all-skipped bundle note, literal %/_ agency matching", async () => {
+  // T1-3: truncated agency+naics rollup with naics_null_count must still fold archived award notices into the note.
+  const act = database(true, [notice(9701, {department: "DEPT OF DEFENSE", naics_code: "541512"})]);
+  const hist = historyDatabase([]);
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?), (?, ?)").run(
+    "archive_history_meta", JSON.stringify({retention_cutoff_posted_date: "2020-10-01"}),
+    "archive_explorer_agency_rollups", JSON.stringify({
+      "DEPT OF DEFENSE": {
+        total: 500,
+        naics_distinct: 42,
+        naics_null_count: 10,
+        notice_type: [{value: "Solicitation", count: 450}, {value: "Award Notice", count: 50}],
+        naics: [{value: "541512", count: 200}, {value: "237990", count: 100}],
+      },
+    }),
+  );
+  const res = await summarizeOpportunities(act as any, {group_by: "naics", agency: "DOD", top: 2, include_archived: true}, NOW, hist as any);
+  assert.equal(res.archived_matches, 500);
+  assert.ok(
+    res.notes.some((n: string) => n.startsWith("50 of the 501 matches are award notices or justifications")),
+    `archived award notices must stay in the no-response note, got: ${JSON.stringify(res.notes)}`,
+  );
+
+  // T2-5: a bundle whose files were all skipped explains the skip instead of "not included".
+  const {gzipSync} = await import("node:zlib");
+  const nid = id(9702);
+  const bundle = {notice_id: nid, extracted_at: "2026-09-26T00:00:00Z", total_links: 2, files: [], skipped: [
+    {filename: "CUI_SOW.pdf", status: "restricted_login_required"},
+    {filename: "Drawings.zip", status: "oversized"},
+  ]};
+  const bucket = {
+    async get(key: string) {
+      if (key !== `notices/${nid}.json.gz`) return null;
+      const gz = gzipSync(Buffer.from(JSON.stringify(bundle), "utf8"));
+      return {body: new ReadableStream<Uint8Array>({start(c) { c.enqueue(new Uint8Array(gz)); c.close(); }})};
+    },
+  };
+  const attDb = database(true, [notice(9702)]);
+  const opp: any = await getOpportunity(attDb as any, {notice_id: nid}, NOW, historyDatabase([]) as any, undefined, bucket as any);
+  assert.equal(opp.attachments.total_files, 0);
+  assert.equal(opp.attachments.skipped.length, 2);
+  assert.ok(opp.notes.some((n: string) => n.includes("2 attachments were found but none could be extracted")), JSON.stringify(opp.notes));
+  assert.ok(!opp.notes.some((n: string) => n.startsWith("Attachments and amendment documents are not included")));
+
+  // T2-12: agency text with % or _ matches literally on every path (Explorer used to strip them).
+  for (const opts of [undefined, {escapeWildcards: true}, {escapeWildcards: false}]) {
+    const p = agencyPredicate("A_B%", ["o.department", "o.sub_tier", "o.office"], opts);
+    assert.equal(p.sql, "(o.department LIKE ? ESCAPE '\\' OR o.sub_tier LIKE ? ESCAPE '\\' OR o.office LIKE ? ESCAPE '\\')");
+    assert.deepEqual(p.params, ["%A\\_B\\%%", "%A\\_B\\%%", "%A\\_B\\%%"]);
+  }
 });

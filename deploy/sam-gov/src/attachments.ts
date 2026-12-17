@@ -175,6 +175,7 @@ function getCleanedFileText(bundle: RawAttachmentBundle, index: number, raw: str
 export function cleanAttachmentText(raw: string | undefined | null): string {
   if (!raw) return "";
   return raw
+    .replace(/\u0000/g, "")
     .replace(/\r\n?/g, "\n")
     .replace(/[\uf0a7\uf0b7\uf076]/g, "•")
     .replace(/[ \t]+\n/g, "\n")
