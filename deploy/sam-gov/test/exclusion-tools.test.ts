@@ -167,3 +167,19 @@ test("SAM-6: search_exclusions caps page at 1000", async () => {
  assert.equal(ok.page, 1000);
  sqlite.close();
 });
+
+test("exclusion program, classification, agency, and country filters use covering sort-order indexes", async () => {
+ const {db, sqlite, plans} = database();
+ for (const [args, idx] of [
+  [{exclusion_program: "Procurement"}, "exclusions_program_name"],
+  [{classification: "Firm"}, "exclusions_class_name"],
+  [{excluding_agency_code: "HHS"}, "exclusions_agency_name"],
+  [{country: "USA"}, "exclusions_country_name"],
+ ] as [Record<string, unknown>, string][]) {
+  plans.length = 0;
+  const res = await searchExclusions(db, args);
+  assert.ok(res.totalRecords >= 1);
+  assert.ok(plans.some(p => p.includes(`USING COVERING INDEX ${idx}`)), `expected covering index ${idx} in plan for ${JSON.stringify(args)}: ${plans.join(" | ")}`);
+ }
+ sqlite.close();
+});

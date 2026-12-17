@@ -50,19 +50,28 @@ def table_sql(kind, suffix=''):
         columns = ', '.join(f'{f} TEXT' + (' PRIMARY KEY NOT NULL' if f == 'entity_id' else '') for f in ENTITY_FIELDS)
         sql = [f'CREATE TABLE entities{suffix} ({columns});',
                f'CREATE TABLE entity_naics{suffix} (entity_id TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY(entity_id,code));',
-               f"CREATE TABLE entity_business_types{suffix} (entity_id TEXT NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('business','sba')), PRIMARY KEY(entity_id,code,kind));"]
-        indexes = [('entities', c) for c in ['uei','cage_code','legal_business_name','state','primary_naics','registration_status','expiration_date']]
-        indexes += [('entity_naics','code'), ('entity_business_types','code,kind')]
-    else:
-        columns = ', '.join(f'{f} TEXT' + (' PRIMARY KEY NOT NULL' if f == 'exclusion_id' else '') for f in EXCLUSION_FIELDS)
-        sql = [f'CREATE TABLE exclusions{suffix} ({columns});']
-        indexes = [('exclusions', c) for c in ['uei','cage_code','name','state','record_status','activation_date']]
-    for i, (table, column) in enumerate(indexes):
-        collation = ' COLLATE NOCASE' if column in ('legal_business_name','name') else ''
-        sql.append(f'CREATE INDEX {kind}_{i}{suffix} ON {table}{suffix} ({column}{collation});')
-    if kind == 'entities':
-        sql.append(f'CREATE INDEX entities_status_name{suffix} ON entities{suffix} (registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);')
-    return sql
+               f"CREATE TABLE entity_business_types{suffix} (entity_id TEXT NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('business','sba')), PRIMARY KEY(entity_id,code,kind));",
+               f'CREATE INDEX entities_0{suffix} ON entities{suffix} (uei);',
+               f'CREATE INDEX entities_1{suffix} ON entities{suffix} (cage_code);',
+               f'CREATE INDEX entities_4{suffix} ON entities{suffix} (primary_naics);',
+               f'CREATE INDEX entities_7{suffix} ON entity_naics{suffix} (code, entity_id);',
+               f'CREATE INDEX entities_8{suffix} ON entity_business_types{suffix} (kind, code, entity_id);',
+               f"CREATE INDEX entities_dba_name{suffix} ON entities{suffix} (dba_name, registration_status, entity_id) WHERE dba_name IS NOT NULL AND dba_name<>'';",
+               f'CREATE INDEX entities_status_name{suffix} ON entities{suffix} (registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);',
+               f'CREATE INDEX entities_state_status_name{suffix} ON entities{suffix} (state, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);',
+               f'CREATE INDEX entities_state_naics{suffix} ON entities{suffix} (state, primary_naics, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);',
+               f'CREATE INDEX entities_purpose_status{suffix} ON entities{suffix} (purpose_of_registration, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);']
+        return sql
+    columns = ', '.join(f'{f} TEXT' + (' PRIMARY KEY NOT NULL' if f == 'exclusion_id' else '') for f in EXCLUSION_FIELDS)
+    return [f'CREATE TABLE exclusions{suffix} ({columns});',
+            f'CREATE INDEX exclusions_0{suffix} ON exclusions{suffix} (uei);',
+            f'CREATE INDEX exclusions_1{suffix} ON exclusions{suffix} (cage_code);',
+            f'CREATE INDEX exclusions_2{suffix} ON exclusions{suffix} (name COLLATE NOCASE, exclusion_id);',
+            f'CREATE INDEX exclusions_3{suffix} ON exclusions{suffix} (state);',
+            f'CREATE INDEX exclusions_program_name{suffix} ON exclusions{suffix} (exclusion_program COLLATE NOCASE, name COLLATE NOCASE, exclusion_id);',
+            f'CREATE INDEX exclusions_class_name{suffix} ON exclusions{suffix} (classification COLLATE NOCASE, name COLLATE NOCASE, exclusion_id);',
+            f'CREATE INDEX exclusions_agency_name{suffix} ON exclusions{suffix} (excluding_agency_code COLLATE NOCASE, name COLLATE NOCASE, exclusion_id);',
+            f'CREATE INDEX exclusions_country_name{suffix} ON exclusions{suffix} (country COLLATE NOCASE, name COLLATE NOCASE, exclusion_id);']
 
 
 STATUS_SQL = '''CREATE TABLE IF NOT EXISTS extract_status (

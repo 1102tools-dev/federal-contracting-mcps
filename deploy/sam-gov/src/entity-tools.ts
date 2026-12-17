@@ -173,21 +173,30 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   if (purpose && !/^Z[1-5]$/.test(purpose)) throw new ToolError("purpose_of_registration must be one of: Z1, Z2, Z3, Z4, Z5.");
   exact("e.purpose_of_registration", purpose);
   // Unary '+' suppresses the low-selectivity entities_status_name index when a
-  // selective indexed filter is present, so SQLite uses that filter's index
-  // instead of walking ~825k Active rows in alphabetical order. Keep it
-  // unsuppressed for unfiltered discovery and high-cardinality single filters
-  // (e.g. CA, 2-digit NAICS 54, or common business type 2X).
-  let selectiveFilter = Boolean(
-    uei || cage || sba ||
-    (primaryNaics && (primaryNaics.length >= 4 || state || anyNaics || business || purpose)) ||
-    (anyNaics && (anyNaics.length >= 4 || state || primaryNaics || business || purpose)) ||
-    (state && (business || purpose)),
+  // selective indexed filter is present without a covering sort-order index
+  // (state-only uses entities_state_status_name, purpose-only uses
+  // entities_purpose_status, and state + exact 6-digit primary_naics uses
+  // entities_state_naics — all include registration_status in exact sort order).
+  const coveredByComposite = Boolean(
+    !uei && !cage && !sba && !anyNaics && !business && !name && (
+      (state && !primaryNaics && !purpose) ||
+      (purpose && !state && !primaryNaics) ||
+      (state && primaryNaics && primaryNaics.length >= 6 && !purpose)
+    ),
   );
-  // For a single potentially-sparse filter (rare business_type_code like A3,
-  // 2-3 digit NAICS like 99, or a small/unknown state like WY/ZZ), run one
-  // tiny index-only count cap so 0-row or small sets never walk 825k Active rows.
+  let selectiveFilter = Boolean(
+    !coveredByComposite && (
+      uei || cage || sba ||
+      (primaryNaics && (primaryNaics.length >= 4 || state || anyNaics || business || purpose)) ||
+      (anyNaics && (anyNaics.length >= 4 || state || primaryNaics || business || purpose)) ||
+      (state && (business || purpose))
+    ),
+  );
+  // For a single potentially-sparse filter (rare business_type_code like A3 or
+  // 2-3 digit NAICS like 99), run one tiny index-only count cap so 0-row or
+  // small sets never walk 825k Active rows.
   let probeSelectiveBusiness = false;
-  if (!selectiveFilter && !name && !purpose) {
+  if (!selectiveFilter && !coveredByComposite && !name && !purpose) {
     const countCap = async (sql: string, bind: unknown[]) => {
       try {
         const row = (await db.prepare(sql).bind(...bind).all<{n: number}>()).results[0];
@@ -209,10 +218,6 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     } else if (anyNaics && anyNaics.length < 4 && !state && !primaryNaics && !business) {
       const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
       if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entity_naics WHERE code >= ? AND code < ? LIMIT 15001)", [anyNaics, upper]) <= 15000) {
-        selectiveFilter = true;
-      }
-    } else if (state && !primaryNaics && !anyNaics && !business) {
-      if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entities WHERE state = ? LIMIT 10001)", [state]) <= 10000) {
         selectiveFilter = true;
       }
     }

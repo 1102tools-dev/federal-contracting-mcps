@@ -259,10 +259,26 @@ test("broad searches cap the total at 1,000 but page through every match in the 
   }
 });
 
-test("selective entity filters suppress entities_status_name and preserve exact order, paging, and possible matches", async () => {
+test("selective entity filters suppress entities_status_name and composite indexes eliminate temp B-trees", async () => {
   const {db, sqlite, queries} = database();
+  // Composite sort-order indexes handle state-only, purpose-only, and state + exact 6-digit primary_naics
+  // with zero temp B-tree and zero entities_status_name scan.
+  for (const [args, expectedIndex] of [
+    [{primary_naics: "541512", state_code: "VA"}, /entities_state_naics/],
+    [{state_code: "VA"}, /entities_state_status_name/],
+    [{purpose_of_registration: "Z3"}, /entities_purpose_status/],
+  ] as [Record<string, unknown>, RegExp][]) {
+    queries.length = 0;
+    await searchEntities(db, args);
+    const q = queries.at(-1)!;
+    const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + q.sql).all(...q.values as any[]) as any[])
+      .map(r => r.detail)
+      .join("\n");
+    assert.match(plan, expectedIndex);
+    assert.doesNotMatch(plan, /entities_status_name/);
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+  }
   const cases: Record<string, unknown>[] = [
-    {primary_naics: "541512", state_code: "VA"},
     {primary_naics: "5415", state_code: "VA"},
     {any_naics: "541512", state_code: "VA"},
     {sba_business_type_code: "XX"},
@@ -290,7 +306,7 @@ test("selective entity filters suppress entities_status_name and preserve exact 
   assert.equal(p1.entityData[0].entityRegistration.ueiSAM, "ABCDEFGHIJK3");
   // Sparse single filters (0-row or small sets) probe cardinality and flip to selectiveFilter
   // so they never walk all 825k Active rows via entities_status_name.
-  for (const args of [{business_type_code: "A3"}, {primary_naics: "99"}, {any_naics: "99"}, {state_code: "ZZ"}]) {
+  for (const args of [{business_type_code: "A3"}, {primary_naics: "99"}, {any_naics: "99"}]) {
     queries.length = 0;
     const empty = await searchEntities(db, args);
     assert.equal(empty.totalRecords, 0);
@@ -314,7 +330,7 @@ test("selective entity filters suppress entities_status_name and preserve exact 
       }),
     }),
   };
-  for (const args of [{state_code: "VA"}, {business_type_code: "QF"}, {primary_naics: "54"}]) {
+  for (const args of [{business_type_code: "QF"}, {primary_naics: "54"}]) {
     queries.length = 0;
     await searchEntities(highCardDb, args);
     const main = queries.at(-1)!;

@@ -4,18 +4,23 @@ CREATE TABLE IF NOT EXISTS entity_naics (entity_id TEXT NOT NULL, code TEXT NOT 
 CREATE TABLE IF NOT EXISTS entity_business_types (entity_id TEXT NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('business','sba')), PRIMARY KEY(entity_id,code,kind));
 CREATE INDEX IF NOT EXISTS entities_0 ON entities (uei);
 CREATE INDEX IF NOT EXISTS entities_1 ON entities (cage_code);
-CREATE INDEX IF NOT EXISTS entities_3 ON entities (state);
 CREATE INDEX IF NOT EXISTS entities_4 ON entities (primary_naics);
-CREATE INDEX IF NOT EXISTS entities_7 ON entity_naics (code);
-CREATE INDEX IF NOT EXISTS entities_8 ON entity_business_types (code,kind);
+CREATE INDEX IF NOT EXISTS entities_7 ON entity_naics (code, entity_id);
+CREATE INDEX IF NOT EXISTS entities_8 ON entity_business_types (kind, code, entity_id);
 CREATE INDEX IF NOT EXISTS entities_dba_name ON entities (dba_name, registration_status, entity_id) WHERE dba_name IS NOT NULL AND dba_name<>'';
 CREATE INDEX IF NOT EXISTS entities_status_name ON entities (registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);
+CREATE INDEX IF NOT EXISTS entities_state_status_name ON entities (state, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);
+CREATE INDEX IF NOT EXISTS entities_state_naics ON entities (state, primary_naics, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);
+CREATE INDEX IF NOT EXISTS entities_purpose_status ON entities (purpose_of_registration, registration_status, legal_business_name COLLATE NOCASE, uei, entity_id);
 CREATE TABLE IF NOT EXISTS exclusions (exclusion_id TEXT PRIMARY KEY NOT NULL, uei TEXT, cage_code TEXT, name TEXT, first_name TEXT, middle_name TEXT, last_name TEXT, suffix TEXT, classification TEXT, exclusion_type TEXT, exclusion_program TEXT, excluding_agency_code TEXT, excluding_agency_name TEXT, record_status TEXT, activation_date TEXT, termination_date TEXT, creation_date TEXT, last_update_date TEXT, address_line_1 TEXT, address_line_2 TEXT, city TEXT, state TEXT, zip_code TEXT, country TEXT, description TEXT, record_json TEXT);
 CREATE INDEX IF NOT EXISTS exclusions_0 ON exclusions (uei);
 CREATE INDEX IF NOT EXISTS exclusions_1 ON exclusions (cage_code);
-CREATE INDEX IF NOT EXISTS exclusions_2 ON exclusions (name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS exclusions_2 ON exclusions (name COLLATE NOCASE, exclusion_id);
 CREATE INDEX IF NOT EXISTS exclusions_3 ON exclusions (state);
-CREATE INDEX IF NOT EXISTS exclusions_4 ON exclusions (record_status);
+CREATE INDEX IF NOT EXISTS exclusions_program_name ON exclusions (exclusion_program COLLATE NOCASE, name COLLATE NOCASE, exclusion_id);
+CREATE INDEX IF NOT EXISTS exclusions_class_name ON exclusions (classification COLLATE NOCASE, name COLLATE NOCASE, exclusion_id);
+CREATE INDEX IF NOT EXISTS exclusions_agency_name ON exclusions (excluding_agency_code COLLATE NOCASE, name COLLATE NOCASE, exclusion_id);
+CREATE INDEX IF NOT EXISTS exclusions_country_name ON exclusions (country COLLATE NOCASE, name COLLATE NOCASE, exclusion_id);
 CREATE TABLE IF NOT EXISTS extract_status (
 kind TEXT PRIMARY KEY, file_name TEXT NOT NULL, file_date TEXT NOT NULL,
 source_url TEXT NOT NULL, loaded_at TEXT NOT NULL, row_count INTEGER NOT NULL,

@@ -69,17 +69,17 @@ class Safety(unittest.TestCase):
                 self.assertEqual(len(statements),1,'D1 index imports must be bounded individually')
                 built.extend(indexes)
             if any(s.startswith('INSERT INTO exclusions_stage') for s in statements):
-                self.assertEqual(len(built),6,'All staging indexes must precede row uploads')
+                self.assertEqual(len(built),8,'All staging indexes must precede row uploads')
                 table = self.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'exclusions_stage_%'")[0]['name']
                 self.assertEqual(self.db.query(f'SELECT COUNT(*) n FROM {table}')[0]['n'],0)
             original(statements)
         with patch.object(loader,'prepare',side_effect=self.prepare), patch.object(self.db,'execute_file',side_effect=bounded_import):
             result = loader.load(self.db,'exclusions',self.path,self.metadata,True)
-        self.assertEqual(len(built),6)
+        self.assertEqual(len(built),8)
         self.assertEqual(result['row_count'],1)
         self.assertEqual(self.db.query('SELECT exclusion_id FROM exclusions'),[{'exclusion_id':'new'}])
         self.assertEqual(self.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%stage%'"),[])
-        self.assertEqual(len(self.db.query("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='exclusions' AND sql IS NOT NULL")),6)
+        self.assertEqual(len(self.db.query("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='exclusions' AND sql IS NOT NULL")),8)
         self.assertEqual(self.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%previous%'"),[])
     def test_leftover_tables_refuse_all_writes_for_either_kind(self):
         for table in ['entities','entity_naics','entity_business_types','exclusions']:
