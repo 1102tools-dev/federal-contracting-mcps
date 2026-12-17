@@ -1,6 +1,6 @@
 # eCFR MCP: Testing
 
-547 regression tests: 429 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 35 hosted Worker unit tests in `deploy/ecfr` and 31 loader tests in `tests/test_ecfr_loader.py`).
+547 regression tests: 429 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 36 hosted Worker unit tests in `deploy/ecfr` and 31 loader tests in `tests/test_ecfr_loader.py`).
 
 ## What is tested
 
@@ -41,6 +41,11 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 - **Not a legal edition.** eCFR is not the official annual CFR. Pending amendment links and editorial notes do not by themselves establish legal effect, and codified text does not establish whether a rule or agency deviation applies to a particular procurement.
 
 ## History
+
+### 2026-12-16 Whole-Title `get_cfr_structure` D1 Speed Fix (`06a562f`)
+
+- **Shallow-depth D1 fast path (`deploy/ecfr/src/structure.ts`):** When `get_cfr_structure` is called for a whole title without `depth` (`target === null && depth === null`), fetches all nodes for small titles (`<= 6,000` nodes) or only the top 4 levels plus a fast node/size summary in the same single D1 batch for large titles (`> 6,000` nodes like Titles 48, 26, and 40). Eliminates the wasted 6,001-row D1 scan and 8–18 MB live `ecfr.gov` fallback on both cold misses and warm cache hits (zero schema changes, zero D1 writes).
+- **Verification:** Added oversized whole-title D1 regression test in `deploy/ecfr/test/worker.test.ts`. Worker `deploy/ecfr` (`npm test` + `tsc --noEmit`): **36 passed, 0 failed**. Deployed `ecfr-mcp` to production and verified live: Title 48 1,321ms live / 228ms hit → **388ms D1 miss / 97ms D1 hit**; Title 26 1,018ms live / 248ms hit → **269ms D1 miss / 77ms D1 hit**; Title 40 1,660ms live → **1,175ms D1 miss / 124ms D1 hit**; Title 2 → **289ms D1 miss / 67ms D1 hit**.
 
 ### 2026-12-16 All-9-MCP Polish Pass (`1.1.17`)
 
