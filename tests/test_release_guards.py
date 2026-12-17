@@ -873,6 +873,8 @@ def test_sam_native_health_alerts_on_stale_or_missing_archive_loaded_at(monkeypa
                     'status': {'loaded_at': '2026-12-15T06:20:18Z', 'history': hist},
                     'totals': {'archived': 1_673_021},
                 }
+            if '/api/explorer/attachments-status' in url:
+                return {'ok': True, 'last_run_at': '2026-12-15T10:00:00Z', 'key_days_left': 73, 'key_expires': '2027-02-28'}
             return {'results': []}
         return request
 
