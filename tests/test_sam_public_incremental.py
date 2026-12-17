@@ -287,4 +287,32 @@ class Incremental(unittest.TestCase):
                 incremental.billing_period()
 
 
+    def test_failed_exclusions_refresh_can_be_superseded_by_newer_daily_file(self):
+        rows=[{'exclusion_id':'SAM0001','name':'Old Name','record_json':{'entityName':'Old Name'}},
+              {'exclusion_id':'SAM0002','name':'Keep Me','record_json':{'entityName':'Keep Me'}}]
+        self.seed('exclusions',rows)
+        # Simulate a failed day-1 refresh that left state='applying' with an expired lease.
+        self.db.db.execute(incremental.RUN_SQL)
+        self.db.db.execute(
+            "INSERT INTO public_refresh_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ('exclusions','applying','deadbeef'*8,'cafebabe'*8,
+             '{"file_date":"2026-12-16","file_name":"day1.zip","source_url":"https://sam.gov/public"}',2,100,10,
+             '2026-12-01T00:00:00+00:00','2026-12-16T01:00:00+00:00','2026-12-16T01:05:00+00:00',
+             'old-owner','2026-12-16T01:10:00+00:00')
+        )
+        self.db.db.commit()
+        # A different ZIP for the same day is still refused.
+        self.metadata=dict(file_name='day1.zip',file_date='2026-12-16',source_url='https://sam.gov/public')
+        with self.assertRaisesRegex(ValueError,'identical source ZIP'):
+            self.run_load('exclusions',[dict(rows[0],name='Wrong'),rows[1]])
+        # Next day's newer file supersedes the stuck run cleanly and lifts the gate.
+        self.metadata=dict(file_name='day2.zip',file_date='2026-12-17',source_url='https://sam.gov/public')
+        res=self.run_load('exclusions',[dict(rows[0],name='Day Two Name'),rows[1]])
+        self.assertEqual(res['row_count'],2)
+        run=self.db.query("SELECT state FROM public_refresh_runs WHERE kind='exclusions'")[0]
+        self.assertEqual(run['state'],'complete')
+        names={r['exclusion_id']:r['name'] for r in self.db.query("SELECT exclusion_id,name FROM exclusions")}
+        self.assertEqual(names,{'SAM0001':'Day Two Name','SAM0002':'Keep Me'})
+
+
 if __name__=='__main__':unittest.main()

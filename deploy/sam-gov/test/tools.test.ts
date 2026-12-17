@@ -792,11 +792,11 @@ test("summarize_opportunities aggregates active + archived counts using covering
   };
 
   const summary: any = await summarizeOpportunities(db, {group_by: "agency", include_archived: true}, NOW, explainHist as any);
-  assert.equal(summary.active_matches, 6);
+  assert.equal(summary.active_matches, 7);
   assert.equal(summary.archived_matches, 2);
-  assert.equal(summary.total_matches, 8);
+  assert.equal(summary.total_matches, 9);
   assert.deepEqual(summary.groups, [
-    {value: "DEPT OF DEFENSE", count: 6},
+    {value: "DEPT OF DEFENSE", count: 7},
     {value: "VETERANS AFFAIRS, DEPARTMENT OF", count: 2},
   ]);
   assert.ok(plans.length >= 1 && plans.every(p => /COVERING INDEX arch_facets/.test(p)), JSON.stringify(plans));
@@ -2207,4 +2207,16 @@ test("Opus audit: blank-NAICS bucket keeps archived no-response count, all-skipp
     assert.equal(p.sql, "(o.department LIKE ? ESCAPE '\\' OR o.sub_tier LIKE ? ESCAPE '\\' OR o.office LIKE ? ESCAPE '\\')");
     assert.deepEqual(p.params, ["%A\\_B\\%%", "%A\\_B\\%%", "%A\\_B\\%%"]);
   }
+
+  // Round 2 P1: include_archived=true must not drop active rows whose archive_date is yesterday
+  // before the next daily file moves them to the Origin archive (00:00-06:16 UTC gap).
+  const rolloverDb = database(true, [
+    notice(9703, {title: "Yesterday Archive Date Notice", archive_date: "2026-09-25", solicitation_number: "VA-ROLL-9703"}),
+  ]);
+  const activeOnly: any = await searchOpportunities(rolloverDb as any, {solicitation_number: "VA-ROLL-9703"}, NOW, historyDatabase([]) as any);
+  assert.equal(activeOnly.total_matches, 0, "active-only search should still hide past-archive-date rows");
+  const withArchived: any = await searchOpportunities(rolloverDb as any, {solicitation_number: "VA-ROLL-9703", include_archived: true}, NOW, historyDatabase([]) as any);
+  assert.equal(withArchived.total_matches, 1, "include_archived=true must include active rows whose archive_date just passed");
+  const sumArchived: any = await summarizeOpportunities(rolloverDb as any, {group_by: "agency", include_archived: true}, NOW, historyDatabase([]) as any);
+  assert.equal(sumArchived.total_matches, 1, "summarize_opportunities(include_archived=true) must include active rows whose archive_date just passed");
 });

@@ -46,6 +46,13 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-16 Claude Opus 5.5 Round 2 & Loader/Sync Audit Fixes
+
+- **Nightly archive-date rollover P1 (`deploy/sam-gov/src/tools.ts`):** Skipped the active-only `archive_date >= today` filter when `include_archived=true` (matching SAM Explorer), eliminating the 00:00–06:16 UTC gap where ~1,909 active notices with yesterday's archive date disappeared from both MCP search and summary before moving to the Origin archive.
+- **Exclusions/entities rollover lockup P1 (`scripts/sam_public_incremental.py`):** Allowed a newer `file_date` ZIP to supersede an older unfinished `applying` refresh (once its lease expires) instead of locking up permanently until manual D1 intervention, backed by atomic row+hash parity and `test_failed_exclusions_refresh_can_be_superseded_by_newer_daily_file`.
+- **Attachment monitoring & 90-day retention P2s (`scripts/check_hosted_health.py`, `origin-host:attachment-sync/sync.py`):** Added `/api/explorer/attachments-status` freshness (`<= 12h`), `ok`, and SAM API key expiration (`< 14 days`) checks to `check_sam_native()`, and added a bounded 90-day R2 + SQLite prune pass to `sync.py`.
+- **Verification:** Hosted Worker **233 passed, 0 failed** (`tsc --noEmit` clean), SAM Python loader/sync/incremental suites **69 passed, 32 subtests passed**, and live `check_sam_native()` passed.
+
 ### 2026-12-16 Claude Opus 5.5 Adversarial Audit & Attachment Extractor Fixes (`58fb5ff`)
 
 - **Fresh-eyes P0–P3 audit across Waves 7–9, eCFR, Daily Email Alerts, and 90-day Attachments:** Confirmed **0 P0 bugs** across all targets, clean Daily Email Alerts (`alerts.ts`/`ses.ts`/`sns.ts`), clean eCFR `structure.ts`, and sound Wave 9 covering-table row parity. Uncovered and fixed 1 live P1 (Origin attachment extractor), 5 P2s, and 5 P3s:

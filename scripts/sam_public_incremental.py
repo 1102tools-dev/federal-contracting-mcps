@@ -352,10 +352,16 @@ def incremental_load(db,kind,path,metadata,allow_small=False,diagnostic_max_writ
     sha=file_sha256(path)
     parser_sha=file_sha256(ROOT/'scripts'/('sam_entity_extract.py' if kind=='entities' else 'sam_exclusion_extract.py'))
     active=db.query(f"SELECT * FROM public_refresh_runs WHERE kind={quote(kind)}") if table_exists(db,'public_refresh_runs') else []
-    if active and active[0]['state']=='applying' and (active[0]['target_sha'],active[0]['parser_sha'])!=(sha,parser_sha):
-        raise ValueError('Incomplete refresh requires the identical source ZIP and parser to resume')
-    if active and active[0]['state']=='applying' and json.loads(active[0]['target_metadata_json'])!=metadata:
-        raise ValueError('Incomplete refresh requires identical source provenance metadata')
+    superseding=False
+    if active and active[0]['state']=='applying':
+        prev_meta=json.loads(active[0]['target_metadata_json'])
+        if metadata.get('file_date') and prev_meta.get('file_date') and metadata['file_date']>prev_meta['file_date']:
+            superseding=True
+        else:
+            if (active[0]['target_sha'],active[0]['parser_sha'])!=(sha,parser_sha):
+                raise ValueError('Incomplete refresh requires the identical source ZIP and parser to resume')
+            if prev_meta!=metadata:
+                raise ValueError('Incomplete refresh requires identical source provenance metadata')
     if active and active[0]['state']=='applying' and active[0].get('owner_expires_at','')>dt.datetime.now(dt.timezone.utc).isoformat():
         raise ValueError('Another refresh owns an unexpired lease; do not resume concurrently')
     with tempfile.TemporaryDirectory(prefix='sam-delta-') as directory:
@@ -442,7 +448,9 @@ def incremental_load(db,kind,path,metadata,allow_small=False,diagnostic_max_writ
             baseline_run=' AND '.join(f'{field}={quote(value)}' for field,value in active[0].items()) if active else ''
             revision=(f"EXISTS (SELECT 1 FROM public_refresh_runs WHERE kind={quote(kind)} AND {baseline_run})" if active else f"NOT EXISTS (SELECT 1 FROM public_refresh_runs WHERE kind={quote(kind)})")
             baseline_assert=f"SELECT CASE WHEN EXISTS (SELECT 1 FROM extract_status WHERE kind={quote(kind)} AND {baseline_source}) AND {revision} THEN 1 ELSE json('refresh baseline revision changed') END;"
-            measured_atomic([baseline_assert]+budget_sql(MIGRATION_ALLOWANCE+10)+[f"DELETE FROM public_refresh_runs WHERE kind={quote(kind)} AND state='complete';",f"INSERT INTO public_refresh_runs VALUES ({quote(kind)},'applying',{quote(sha)},{quote(parser_sha)},{quote(json.dumps(metadata,sort_keys=True))},{base},{planned},{committed},{quote(month)},{quote(started)},{quote(now.isoformat())},{quote(owner)},{quote(expires)}) ON CONFLICT(kind) DO UPDATE SET planned_write_units={planned},updated_at={quote(now.isoformat())},owner_token={quote(owner)},owner_expires_at={quote(expires)} WHERE state='applying' AND target_sha={quote(sha)} AND parser_sha={quote(parser_sha)} AND owner_expires_at<={quote(now.isoformat())};",ownership_assert()],10)
+            claim_where=(f"state='applying' AND target_sha={quote(active[0]['target_sha'])} AND parser_sha={quote(active[0]['parser_sha'])} AND owner_expires_at<={quote(now.isoformat())}" if superseding else f"state='applying' AND target_sha={quote(sha)} AND parser_sha={quote(parser_sha)} AND owner_expires_at<={quote(now.isoformat())}")
+            claim_set=(f"target_sha={quote(sha)},parser_sha={quote(parser_sha)},target_metadata_json={quote(json.dumps(metadata,sort_keys=True))},planned_write_units={planned},updated_at={quote(now.isoformat())},owner_token={quote(owner)},owner_expires_at={quote(expires)}" if superseding else f"planned_write_units={planned},updated_at={quote(now.isoformat())},owner_token={quote(owner)},owner_expires_at={quote(expires)}")
+            measured_atomic([baseline_assert]+budget_sql(MIGRATION_ALLOWANCE+10)+[f"DELETE FROM public_refresh_runs WHERE kind={quote(kind)} AND state='complete';",f"INSERT INTO public_refresh_runs VALUES ({quote(kind)},'applying',{quote(sha)},{quote(parser_sha)},{quote(json.dumps(metadata,sort_keys=True))},{base},{planned},{committed},{quote(month)},{quote(started)},{quote(now.isoformat())},{quote(owner)},{quote(expires)}) ON CONFLICT(kind) DO UPDATE SET {claim_set} WHERE {claim_where};",ownership_assert()],10)
             lease=db.query(f"SELECT state,target_sha,parser_sha FROM public_refresh_runs WHERE kind={quote(kind)}")
             if not lease or (lease[0]['state'],lease[0]['target_sha'],lease[0]['parser_sha'])!=('applying',sha,parser_sha):
                 raise ValueError('Refresh ownership changed; no record mutations attempted')

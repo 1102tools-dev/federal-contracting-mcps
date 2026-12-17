@@ -303,11 +303,18 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
     tot_arch = int((ov.get("totals") or {}).get("archived") or 0)
     if arch_latest < 1_000_000 or tot_arch < 1_000_000:
         raise RuntimeError(f"Explorer overview missing 6-year archive stats (status={arch_latest}, totals={tot_arch})")
+    att = _verify.request(base + "/api/explorer/attachments-status")
+    if not isinstance(att, dict) or not att.get("ok"):
+        raise DataStale(f"SAM attachments sync failed: {att.get('last_error') if isinstance(att, dict) else 'bad payload'}")
+    att_freshness = _check_age_hours("SAM attachments", att.get("last_run_at"), 12, now=now)
+    key_days = att.get("key_days_left")
+    if key_days is not None and int(key_days) < 14:
+        raise DataStale(f"SAM attachments API key expires in {key_days} days ({att.get('key_expires')})")
     # Keep both archive D1 read replicas warm every 30 minutes (marked with X-1102tools-Monitor: 1)
     slot = int(time.time() // 1800)
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_from=2025-01-01&naics_codes=54151{slot % 3 + 1}&limit=1")
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_to=2022-12-31&naics_codes=54151{slot % 3 + 1}&limit=1")
-    return f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm ({arch_freshness}); {freshness}"
+    return f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm ({arch_freshness}); attachments {att_freshness}; {freshness}"
 
 
 def check_usage_freshness(url=USAGE_DATA_URL, now=None):

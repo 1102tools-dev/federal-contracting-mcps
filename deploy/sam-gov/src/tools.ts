@@ -562,7 +562,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     if (lower && upper && lower > upper) throw new ToolError(`${from} must be on or before ${to}.`);
   }
   const today = now.toISOString().slice(0, 10);
-  if (!opts.archivedTable) {
+  if (!opts.archivedTable && !opts.includeArchivedMode) {
     q.where.push("(o.archive_date IS NULL OR o.archive_date >= ?)");
     q.params.push(today);
   }
