@@ -1221,7 +1221,7 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
     prepare: (sql: string) => ({
       bind: (...values: unknown[]) => ({
         all: async () => {
-          if (/FROM archived_opportunities/.test(sql) && !/COUNT\(\*\)/.test(sql)) {
+          if (/FROM archived_opportunities/.test(sql) && !/^SELECT COUNT\(\*\)/.test(sql.trim())) {
             const p = target.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
             agencySearchPlans.push(p);
           }
@@ -1600,4 +1600,103 @@ test("active search_opportunities uses deferred-rowid opp_rid_facets for FTS and
     assert.ok(pageSql, `expected deferred-rowid page query for ${JSON.stringify(args)}`);
     assert.ok(pageSql.includes("INDEXED BY opp_rid_facets"), `expected opp_rid_facets covering index for ${JSON.stringify(args)}`);
   }
+});
+
+test("Wave 6: canonical department archive index, single-pass USACE cand CTE, timeline rollup slice, single-shard skip, and Hop-2 batching", async () => {
+  const act = database(true, [
+    notice(8001, {title: "Active VA EHR modernization", department: "VETERANS AFFAIRS, DEPARTMENT OF", posted_date: "2026-10-01", posted_at: "2026-10-01 10:00:00", solicitation_number: "VA-SOL-8001"}),
+  ]);
+  const hist = historyDatabase([
+    archivedNotice(8101, {title: "Archived VA clinic HVAC", department: "VETERANS AFFAIRS, DEPARTMENT OF", posted_date: "2023-05-10", posted_at: "2023-05-10 10:00:00", naics_code: "238220", psc_code: "J041", solicitation_number: "VA-ARCH-8101"}),
+    archivedNotice(8102, {title: "Archived USACE levee repair", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W072 ENDIST LOUISVILLE", posted_date: "2023-06-12", posted_at: "2023-06-12 10:00:00", naics_code: "237990", notice_type: "Award Notice"}),
+    archivedNotice(8103, {title: "Archived USACE dam study", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "US ARMY ENGINEER DISTRICT MOBILE", posted_date: "2024-02-20", posted_at: "2024-02-20 10:00:00", naics_code: "541330", notice_type: "Solicitation"}),
+  ]);
+  hist.raw.prepare("INSERT OR REPLACE INTO history_status (key, value) VALUES (?, ?), (?, ?), (?, ?)").run(
+    "earliest_posted_date", JSON.stringify("2020-10-01"),
+    "latest_posted_date", JSON.stringify("2026-10-01"),
+    "explorer_overview_rollup", JSON.stringify({
+      total: 3,
+      notice_type: [{value: "Solicitation", count: 2}, {value: "Award Notice", count: 1}],
+      timeline: [
+        {value: "2024-02", count: 1},
+        {value: "2023-06", count: 1},
+        {value: "2023-05", count: 1},
+      ],
+      agency: [{value: "DEPT OF DEFENSE", count: 2}, {value: "VETERANS AFFAIRS, DEPARTMENT OF", count: 1}],
+      set_aside: [],
+      naics: [],
+    }),
+  );
+
+  const histSql: string[] = [];
+  const histPlans: string[] = [];
+  let histBatchCount = 0;
+  const spyHist = {
+    ...hist,
+    prepare(sql: string) {
+      return {
+        bind: (...values: unknown[]) => ({
+          all: async () => {
+            histSql.push(sql);
+            if (/FROM archived_opportunities/.test(sql)) {
+              const plan = hist.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
+              histPlans.push(plan);
+            }
+            return hist.prepare(sql).bind(...values).all();
+          },
+        }),
+      };
+    },
+    async batch(stmts: any[]) {
+      histBatchCount += 1;
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  };
+
+  // 1. Canonical department ("VA") seeks COVERING INDEX arch_dept_posted and skips archiveShardInDateRange on single shard
+  const vaRes = await searchOpportunities(act as any, {agency: "VA", posted_from: "2021-01-01", include_archived: true}, NOW, spyHist as any);
+  assert.equal(vaRes.total_matches, 2);
+  assert.ok(!histSql.some(s => s.includes("earliest_posted_date")), "single-shard archive search must not fire archiveShardInDateRange");
+  assert.ok(histPlans.length >= 2);
+  for (const plan of histPlans) {
+    assert.match(plan, /COVERING INDEX arch_dept_posted/, `expected arch_dept_posted covering seek, got: ${plan}`);
+  }
+
+  // 2. Non-canonical agency ("USACE") runs ONE single-pass WITH cand AS MATERIALIZED scan on arch_facets (not 2 scans)
+  histSql.length = 0;
+  histPlans.length = 0;
+  const usaceRes = await searchOpportunities(act as any, {agency: "USACE", posted_from: "2022-01-01", include_archived: true}, NOW, spyHist as any);
+  assert.equal(usaceRes.total_matches, 2);
+  assert.equal(usaceRes.returned, 2);
+  const archQueries = histSql.filter(s => /FROM archived_opportunities/.test(s));
+  assert.equal(archQueries.length, 1, `expected single-pass cand CTE (1 query), got ${archQueries.length}`);
+  assert.ok(archQueries[0].includes("WITH cand AS MATERIALIZED"));
+  assert.ok(!archQueries[0].includes("o.department LIKE"), "USACE must not scan o.department");
+  assert.match(histPlans[0], /COVERING INDEX arch_facets/);
+
+  // 3. Zero-match single-pass cand CTE returns total_matches=0 and empty notices cleanly
+  histSql.length = 0;
+  const zeroRes = await searchOpportunities(act as any, {agency: "NONEXISTENT_XYZ_AGENCY", include_archived: true}, NOW, spyHist as any);
+  assert.equal(zeroRes.total_matches, 0);
+  assert.equal(zeroRes.returned, 0);
+
+  // 4. Month-aligned posted_month summary slices explorer_overview_rollup.timeline without scanning archived_opportunities
+  histSql.length = 0;
+  const monthSum = await summarizeOpportunities(act as any, {group_by: "posted_month", posted_from: "2023-06-01", posted_to: "2024-12-31", include_archived: true}, NOW, spyHist as any);
+  assert.equal(monthSum.archived_matches, 2);
+  assert.ok(!histSql.some(s => /FROM archived_opportunities/.test(s)), "month-aligned posted_month must use explorer_overview_rollup");
+
+  // 5. get_opportunity skips R2 attachment fetch for archived notices
+  let r2Gets = 0;
+  const fakeR2 = { get: async () => { r2Gets += 1; return null; } };
+  const archDetail = await getOpportunity(act as any, {solicitation_number: "VA-ARCH-8101"}, NOW, spyHist as any, undefined, fakeR2 as any);
+  assert.equal(archDetail.found, true);
+  assert.equal(r2Gets, 0, "archived notice must skip R2 attachment fetch");
+
+  // 6. get_opportunity batches Hop-2 historyDb queries when active notice needs both archived siblings + sol changes
+  histBatchCount = 0;
+  await getOpportunity(act as any, {notice_id: id(8001)}, NOW, spyHist as any);
+  assert.equal(histBatchCount, 2, "expected Hop-1 batch + single Hop-2 batch on historyDb");
 });

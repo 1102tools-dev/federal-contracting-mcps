@@ -680,6 +680,84 @@ def test_ensure_archive_indexes_upgrades_old_definitions_and_passes_authorizer(t
         if hasattr(srv._TLS, "conn"):
             srv._TLS.conn.close()
             delattr(srv._TLS, "conn")
+
+
+def test_wave6_dept_indexes_and_warm_cache(tmp_path: Path, monkeypatch):
+    """Wave 6: arch_dept_posted & chg_dept_detected upgrade cleanly, pass authorizer, and warm_archive_cache succeeds."""
+    csv_dir = tmp_path / "csvs"
+    csv_dir.mkdir()
+    daily = csv_dir / "ContractOpportunitiesFullCSV.csv"
+    daily.write_bytes(make_csv([
+        base_row("d" * 32, "Active Notice", "SOL-ACT-D", "2026-12-10"),
+    ]))
+    write_empty_fy_files(csv_dir, {
+        "FY2024_archived_opportunities.csv": [
+            base_row(
+                "c" * 32, "VA Clinic", "SOL-VA-C", "2024-05-01",
+                **{"Department/Ind.Agency": "VETERANS AFFAIRS, DEPARTMENT OF"},
+                ArchiveDate="2024-06-01", Active="No",
+            ),
+        ],
+    })
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+    S.bootstrap(csv_dir, db_path, snap_path, mirror_d1=False)
+
+    con = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        con.execute("DROP INDEX IF EXISTS arch_dept_posted")
+        con.execute("DROP INDEX IF EXISTS chg_dept_detected")
+        missing = [name for name, _ in S.archive_indexes_need_upgrade(con)]
+        assert "arch_dept_posted" in missing
+        assert "chg_dept_detected" in missing
+        assert S.ensure_archive_indexes(con) is True
+        assert S.archive_indexes_need_upgrade(con) == []
+        S.warm_archive_cache(con)
+
+        plan_arch = " ".join(
+            str(r[-1]) for r in con.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM archived_opportunities o INDEXED BY arch_dept_posted "
+                "WHERE o.is_latest = 1 AND o.department = 'VETERANS AFFAIRS, DEPARTMENT OF' AND o.posted_date >= '2021-01-01'"
+            ).fetchall()
+        )
+        assert "COVERING INDEX arch_dept_posted" in plan_arch
+
+        plan_chg = " ".join(
+            str(r[-1]) for r in con.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM opportunity_changes c INDEXED BY chg_dept_detected "
+                "WHERE c.department = 'VETERANS AFFAIRS, DEPARTMENT OF'"
+            ).fetchall()
+        )
+        assert "COVERING INDEX chg_dept_detected" in plan_chg
+    finally:
+        con.close()
+
+    sys.path.insert(0, str(ROOT / "deploy/origin/sam-history"))
+    import server as srv  # noqa: E402
+
+    monkeypatch.setattr(srv, "DB_PATH", str(db_path))
+    if hasattr(srv._TLS, "conn"):
+        srv._TLS.conn.close()
+        delattr(srv._TLS, "conn")
+    try:
+        out = srv._run_statements_sync([
+            (
+                "SELECT COUNT(*) AS n FROM archived_opportunities o INDEXED BY arch_dept_posted "
+                "WHERE o.is_latest = 1 AND o.department = ?",
+                ["VETERANS AFFAIRS, DEPARTMENT OF"],
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM opportunity_changes c INDEXED BY chg_dept_detected "
+                "WHERE c.department = ?",
+                ["VETERANS AFFAIRS, DEPARTMENT OF"],
+            ),
+        ], is_batch=True)
+        assert out[0]["results"] == [{"n": 1}]
+        assert out[1]["results"] == [{"n": 0}]
+    finally:
+        if hasattr(srv._TLS, "conn"):
+            srv._TLS.conn.close()
+            delattr(srv._TLS, "conn")
         if hasattr(srv._TLS, "inode"):
             delattr(srv._TLS, "inode")
 

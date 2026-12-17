@@ -1,4 +1,4 @@
-import {agencyPredicate, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {agencyPredicate, canonicalDepartment, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
@@ -213,6 +213,9 @@ function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): stri
     return "archived_opportunities o INDEXED BY arch_deadline_posted";
   }
   if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
+  if (canonicalDepartment(f.agency)) {
+    return "archived_opportunities o INDEXED BY arch_dept_posted";
+  }
   const needsFullFacets = Boolean(f.agency || f.psc_codes.length || f.place_of_performance_state);
   if (!needsFullFacets) {
     if (f.office_state) return "archived_opportunities o INDEXED BY arch_state_posted";
@@ -226,6 +229,7 @@ function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): stri
 function sortedRowScanFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): string {
   if (!archivedTable || q.fts || q.solCandidate || q.isNoticeId) return q.from;
   if (f.deadline_from || f.deadline_to) return "archived_opportunities o INDEXED BY arch_deadline_posted";
+  if (canonicalDepartment(f.agency)) return "archived_opportunities o INDEXED BY arch_dept_posted";
   if (f.agency || f.psc_codes.length || f.place_of_performance_state) return q.from;
   if (f.office_state) return "archived_opportunities o INDEXED BY arch_state_posted";
   if (f.naics_codes.length === 1 && f.naics_codes[0].length === 6) return "archived_opportunities o INDEXED BY arch_naics_posted";
@@ -317,7 +321,8 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
       params.push(...realCodes);
     }
   }
-  if (f.agency) {
+  const isCanonAgency = Boolean(canonicalDepartment(f.agency));
+  if (f.agency && isCanonAgency) {
     const ap = agencyPredicate(f.agency);
     where.push(ap.sql);
     params.push(...ap.params);
@@ -345,6 +350,11 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
   if (f.deadline_to) {
     where.push("substr(o.response_deadline, 1, 10) <= ?");
     params.push(f.deadline_to);
+  }
+  if (f.agency && !isCanonAgency) {
+    const ap = agencyPredicate(f.agency);
+    where.push(ap.sql);
+    params.push(...ap.params);
   }
   if (f.open_only) {
     if (archivedTable) {
@@ -911,6 +921,7 @@ async function queryMergedSearch(
     const selectCols = `${selectColsBase}${rankSel}`;
     const useCoveringFacetWindow =
       archivedTable && !q.fts && !q.solCandidate && !q.isNoticeId && !f.deadline_from && !f.deadline_to &&
+      !canonicalDepartment(f.agency) &&
       Boolean(f.agency || f.psc_codes.length || f.place_of_performance_state);
     // Deferred rowid join: evaluates WHERE + ORDER BY (including FTS5 BM25 ranking) inside covering B-tree indexes
     // without touching 5 KB main-table description pages for non-matching or non-top-N rows.
@@ -933,14 +944,23 @@ async function queryMergedSearch(
              SELECT o.rowid AS _rid, COALESCE(o.posted_date, '') AS _pd
              FROM archived_opportunities o INDEXED BY arch_facets${q.whereSql}
            ),
+           totals AS (
+             SELECT COUNT(*) AS _n FROM cand
+           ),
            cutoff AS (
              SELECT _pd FROM cand ORDER BY _pd DESC LIMIT 1 OFFSET ?
+           ),
+           top_rows AS (
+             SELECT ${selectCols}
+             FROM archived_opportunities o
+             JOIN (SELECT _rid FROM cand WHERE _pd >= COALESCE((SELECT _pd FROM cutoff), '')) top ON o.rowid = top._rid
+             ORDER BY ${orderBy}
+             LIMIT ?
            )
-           SELECT ${selectCols}
-           FROM archived_opportunities o
-           JOIN (SELECT _rid FROM cand WHERE _pd >= COALESCE((SELECT _pd FROM cutoff), '')) top ON o.rowid = top._rid
-           ORDER BY ${orderBy}
-           LIMIT ?`
+           SELECT o.*, totals._n AS _cand_total
+           FROM totals
+           LEFT JOIN top_rows o ON 1 = 1
+           ORDER BY ${orderBy}`
         ).bind(...q.params, Math.max(0, fetchLimit - 1), fetchLimit)
       : ftsRidFrom
         ? targetDb.prepare(
@@ -968,6 +988,16 @@ async function queryMergedSearch(
              ORDER BY ${orderBy}
              LIMIT ?`
           ).bind(...q.params, fetchLimit);
+
+    if (useCoveringFacetWindow) {
+      const rowsRes = await rowsStmt.all<Row>();
+      const rawRows = (rowsRes.results ?? []) as Row[];
+      const total = Number(rawRows[0]?._cand_total ?? 0);
+      const cleanRows = rawRows
+        .filter(r => r.notice_id != null)
+        .map(({_cand_total: _t, ...rest}) => ({...rest, _archived: archivedTable}));
+      return {archived: archivedTable, total, rows: cleanRows};
+    }
 
     // Fast pre-computed archive count for unfiltered, Notice Type, and Set-Aside filters (avoids scanning 600K+ rows for COUNT(*)).
     if (archivedTable && archiveRollupSpec(f) !== null) {
@@ -1431,7 +1461,8 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   const where: string[] = [];
   const params: unknown[] = [];
 
-  if (department) {
+  const isCanonDeptChange = Boolean(canonicalDepartment(department));
+  if (department && isCanonDeptChange) {
     const ap = agencyPredicate(department, ["c.department", "c.sub_tier", "c.office"]);
     where.push(ap.sql);
     params.push(...ap.params);
@@ -1462,6 +1493,12 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
     params.push(dateTo);
     hasNonFtsFilters = true;
   }
+  if (department && !isCanonDeptChange) {
+    const ap = agencyPredicate(department, ["c.department", "c.sub_tier", "c.office"]);
+    where.push(ap.sql);
+    params.push(...ap.params);
+    hasNonFtsFilters = true;
+  }
   const isNoticeIdKw = Boolean(keywords) && NOTICE_ID_RE.test(keywords);
   if (keywords) {
     if (isNoticeIdKw) {
@@ -1486,11 +1523,14 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
   const selectCols = `c.id, c.notice_id, c.solicitation_number, c.detected_date, c.detected_at,
                       c.department, c.sub_tier, c.office, c.naics_code,
-                      c.changed_fields, c.old_values, c.new_values, c.description_diff`;
+                      c.changed_fields, c.old_values, c.new_values, c.description_diff,
+                      a.title AS _arch_title, a.notice_type AS _arch_notice_type,
+                      a.posted_date AS _arch_posted_date, a.archived_on AS _arch_archived_on`;
 
   // Deferred-rowid join: evaluate WHERE + ORDER BY strictly inside covering B-tree indexes
-  // (chg_fts_cover for FTS, chg_detected for non-FTS scans) so SQLite never touches 16 KB
-  // description_diff main-table pages for non-top-N rows.
+  // (chg_fts_cover for FTS, chg_dept_detected for canonical departments, chg_detected otherwise)
+  // so SQLite never touches 16 KB description_diff main-table pages for non-top-N rows, and
+  // LEFT JOIN archived_opportunities inline to avoid a second sequential Origin round-trip.
   let countStmt: Statement;
   let rowsStmt: Statement;
   if (useFts) {
@@ -1507,12 +1547,15 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
          LIMIT ? OFFSET ?
        ) top
        JOIN opportunity_changes c ON c.id = top._id
+       LEFT JOIN archived_opportunities a ON a.notice_id = c.notice_id
        ORDER BY top._dd DESC, top._id DESC`
     ).bind(...params, limit, offset);
   } else {
     const nonFtsFrom = isNoticeIdKw
       ? "opportunity_changes c"
-      : "opportunity_changes c INDEXED BY chg_detected";
+      : isCanonDeptChange
+        ? "opportunity_changes c INDEXED BY chg_dept_detected"
+        : "opportunity_changes c INDEXED BY chg_detected";
     countStmt = historyDb.prepare(`SELECT COUNT(*) AS n FROM ${nonFtsFrom}${whereSql}`).bind(...params);
     rowsStmt = historyDb.prepare(
       `SELECT ${selectCols}
@@ -1523,6 +1566,7 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
          LIMIT ? OFFSET ?
        ) top
        JOIN opportunity_changes c ON c.id = top._id
+       LEFT JOIN archived_opportunities a ON a.notice_id = c.notice_id
        ORDER BY top._dd DESC, top._id DESC`
     ).bind(...params, limit, offset);
   }
@@ -1536,16 +1580,24 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
     return {total, returned: 0, offset, max_window: MAX_SEARCH_WINDOW, has_more: false, changes: []};
   }
 
-  // Enrich with title & active/archived status
+  // Enrich with active D1 metadata (archived metadata already joined inline from historyDb).
   const ids = [...new Set(rows.map(r => r.notice_id))];
   const placeholders = ids.map(() => "?").join(", ");
-  const [actMeta, histMeta] = await Promise.all([
-    db.prepare(`SELECT notice_id, title, notice_type, posted_date FROM opportunities WHERE notice_id IN (${placeholders})`).bind(...ids).all<Row>(),
-    historyDb.prepare(`SELECT notice_id, title, notice_type, posted_date, archived_on FROM archived_opportunities WHERE notice_id IN (${placeholders})`).bind(...ids).all<Row>(),
-  ]);
+  const actMeta = await db
+    .prepare(`SELECT notice_id, title, notice_type, posted_date FROM opportunities WHERE notice_id IN (${placeholders})`)
+    .bind(...ids)
+    .all<Row>();
   const metaMap = new Map<string, {title: string; notice_type: string; posted_date: string; archived: boolean; archived_on?: string}>();
-  for (const r of histMeta.results ?? []) {
-    metaMap.set(r.notice_id, {title: r.title, notice_type: r.notice_type, posted_date: r.posted_date, archived: true, archived_on: r.archived_on});
+  for (const r of rows) {
+    if (r._arch_title != null || r._arch_notice_type != null || r._arch_archived_on != null) {
+      metaMap.set(r.notice_id, {
+        title: r._arch_title,
+        notice_type: r._arch_notice_type,
+        posted_date: r._arch_posted_date,
+        archived: true,
+        archived_on: r._arch_archived_on,
+      });
+    }
   }
   for (const r of actMeta.results ?? []) {
     metaMap.set(r.notice_id, {title: r.title, notice_type: r.notice_type, posted_date: r.posted_date, archived: false});

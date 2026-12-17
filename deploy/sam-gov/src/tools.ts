@@ -317,6 +317,37 @@ const AGENCY_ACRONYM_MAP: Record<string, string | readonly string[]> = {
   USACE: ["ENDIST", "US ARMY ENGINEER", "CORPS OF ENGINEERS", "USACE"],
 };
 
+const CANONICAL_DEPARTMENTS = new Set<string>([
+  "DEPT OF DEFENSE",
+  "VETERANS AFFAIRS, DEPARTMENT OF",
+  "INTERIOR, DEPARTMENT OF THE",
+  "HOMELAND SECURITY, DEPARTMENT OF",
+  "AGRICULTURE, DEPARTMENT OF",
+  "HEALTH AND HUMAN SERVICES, DEPARTMENT OF",
+  "JUSTICE, DEPARTMENT OF",
+  "GENERAL SERVICES ADMINISTRATION",
+  "STATE, DEPARTMENT OF",
+  "COMMERCE, DEPARTMENT OF",
+  "ENERGY, DEPARTMENT OF",
+  "NATIONAL AERONAUTICS AND SPACE ADMINISTRATION",
+  "TRANSPORTATION, DEPARTMENT OF",
+  "ENVIRONMENTAL PROTECTION AGENCY",
+  "TREASURY, DEPARTMENT OF THE",
+  "AGENCY FOR INTERNATIONAL DEVELOPMENT",
+  "UNITED STATES GOVERNMENT PUBLISHING OFFICE",
+  "POSTAL SERVICE",
+  "LABOR, DEPARTMENT OF",
+  "SOCIAL SECURITY ADMINISTRATION",
+  "HOUSING AND URBAN DEVELOPMENT, DEPARTMENT OF",
+  "EDUCATION, DEPARTMENT OF",
+  "NUCLEAR REGULATORY COMMISSION",
+  "SECURITIES AND EXCHANGE COMMISSION",
+  "NATIONAL SCIENCE FOUNDATION",
+  "FEDERAL COMMUNICATIONS COMMISSION",
+  "OFFICE OF PERSONNEL MANAGEMENT",
+  "SMALL BUSINESS ADMINISTRATION",
+]);
+
 /** Expands a whole-input federal agency acronym to its canonical SAM.gov term(s). */
 export function expandAgencyTerms(agency: string): string[] {
   const key = agency.trim().toUpperCase();
@@ -327,14 +358,38 @@ export function expandAgencyTerms(agency: string): string[] {
   return [agency];
 }
 
-/** Builds a case-insensitive substring predicate for agency/department columns.
- *  D1 rejects LIKE patterns over 50 UTF-8 bytes, so longer patterns fall back
- *  to instr(lower(...), ?) > 0 while shorter ones keep faster LIKE scans. */
+/** Returns the exact canonical SAM.gov department string if `agency` maps to one of the
+ *  28 top-level departments (allowing an exact B-tree index seek on `department = ?`). */
+export function canonicalDepartment(agency: string | undefined): string | undefined {
+  if (!agency) return undefined;
+  const terms = expandAgencyTerms(agency);
+  if (terms.length !== 1) return undefined;
+  const upper = terms[0].trim().toUpperCase();
+  return CANONICAL_DEPARTMENTS.has(upper) ? upper : undefined;
+}
+
+/** Builds a case-insensitive predicate for agency/department columns.
+ *  Canonical top-level departments use exact `department = ?` so SQLite seeks covering
+ *  department indexes; D1 rejects LIKE patterns over 50 UTF-8 bytes, so longer patterns
+ *  fall back to instr(lower(...), ?) > 0 while shorter ones keep faster LIKE scans. */
 export function agencyPredicate(
   agency: string,
   columns: string[] = ["o.department", "o.sub_tier", "o.office"],
   opts?: {escapeWildcards?: boolean},
 ): {sql: string; params: unknown[]} {
+  const canon = canonicalDepartment(agency);
+  const deptCol = columns.find(c => c === "department" || c.endsWith(".department"));
+  if (canon && deptCol) {
+    return {sql: `${deptCol} = ?`, params: [canon]};
+  }
+  const effectiveCols = agency.trim().toUpperCase() === "USACE"
+    ? (() => {
+        const nonDept = columns.filter(c => c !== "department" && !c.endsWith(".department"));
+        if (!nonDept.length) return columns;
+        // Put office first (100% of archive USACE matches are in office) so OR short-circuits fast.
+        return [...nonDept].sort((a, b) => Number(b.endsWith("office")) - Number(a.endsWith("office")));
+      })()
+    : columns;
   const terms = expandAgencyTerms(agency);
   const clauses: string[] = [];
   const params: unknown[] = [];
@@ -343,13 +398,13 @@ export function agencyPredicate(
       const escaped = term.replace(/[\\%_]/g, c => `\\${c}`);
       const like = `%${escaped}%`;
       if (new TextEncoder().encode(like).length <= 50) {
-        for (const c of columns) {
+        for (const c of effectiveCols) {
           clauses.push(`${c} LIKE ? ESCAPE '\\'`);
           params.push(like);
         }
       } else {
         const needle = term.toLowerCase();
-        for (const c of columns) {
+        for (const c of effectiveCols) {
           clauses.push(`instr(lower(${c}), ?) > 0`);
           params.push(needle);
         }
@@ -359,13 +414,13 @@ export function agencyPredicate(
     const text = term.replace(/[%_]/g, "");
     const like = `%${text}%`;
     if (new TextEncoder().encode(like).length <= 50) {
-      for (const c of columns) {
+      for (const c of effectiveCols) {
         clauses.push(`${c} LIKE ?`);
         params.push(like);
       }
     } else {
       const needle = text.toLowerCase();
-      for (const c of columns) {
+      for (const c of effectiveCols) {
         clauses.push(`instr(lower(${c}), ?) > 0`);
         params.push(needle);
       }
@@ -423,7 +478,8 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     q.params.push(...setAsides);
   }
   const agency = str(args, "agency", 200);
-  if (agency !== undefined) {
+  const isCanonAgency = Boolean(canonicalDepartment(agency));
+  if (agency !== undefined && isCanonAgency) {
     const ap = agencyPredicate(agency, undefined, {escapeWildcards: true});
     q.where.push(ap.sql);
     q.params.push(...ap.params);
@@ -463,6 +519,11 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   if (!bool(args, "include_earlier_versions")) {
     q.where.push("o.is_latest = 1");
   }
+  if (agency !== undefined && !isCanonAgency) {
+    const ap = agencyPredicate(agency, undefined, {escapeWildcards: true});
+    q.where.push(ap.sql);
+    q.params.push(...ap.params);
+  }
   if (!opts.archivedTable && !opts.includeArchivedMode && !bool(args, "include_past_deadlines")) {
     // Award notices and justifications take no responses; a deadline on them
     // (e.g. GSA's placeholder on schedule awards) is not one to filter on.
@@ -495,12 +556,16 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
     return "archived_opportunities o INDEXED BY arch_deadline_posted";
   }
   if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
+  const agency = str(args, "agency", 200);
+  if (canonicalDepartment(agency)) {
+    return "archived_opportunities o INDEXED BY arch_dept_posted";
+  }
   const pscList = parsedList(args, "psc_codes");
   const naicsList = parsedList(args, "naics_codes");
   const setAsideList = parsedList(args, "set_aside_codes");
   const noticeTypeList = parsedList(args, "notice_types");
   const hasFullFilter = forceFullFacets ||
-    str(args, "agency", 200) !== undefined ||
+    agency !== undefined ||
     pscList.length > 0 ||
     str(args, "place_of_performance_state", 2) !== undefined;
   const groupCovered = !groupBy || LEAN_COVERED_GROUPS.has(groupBy) || (groupBy === "office_state" && str(args, "office_state", 2) !== undefined);
@@ -518,11 +583,15 @@ function sortedArchScanFrom(q: Query, args: Args): string {
   if (date(args, "deadline_from") || date(args, "deadline_to")) {
     return "archived_opportunities o INDEXED BY arch_deadline_posted";
   }
+  const agency = str(args, "agency", 200);
+  if (canonicalDepartment(agency)) {
+    return "archived_opportunities o INDEXED BY arch_dept_posted";
+  }
   const pscList = parsedList(args, "psc_codes");
   const naicsList = parsedList(args, "naics_codes");
   const setAsideList = parsedList(args, "set_aside_codes");
   const noticeTypeList = parsedList(args, "notice_types");
-  if (str(args, "agency", 200) !== undefined || pscList.length > 0 || str(args, "place_of_performance_state", 2) !== undefined) {
+  if (agency !== undefined || pscList.length > 0 || str(args, "place_of_performance_state", 2) !== undefined) {
     return q.from;
   }
   if (str(args, "office_state", 2) !== undefined) return "archived_opportunities o INDEXED BY arch_state_posted";
@@ -934,8 +1003,10 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     !bool(args, "include_earlier_versions");
 
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
+  const hasCanonDept = Boolean(canonicalDepartment(str(args, "agency", 200)));
   const useArchCoveringFacetWindow =
     !hq.fts &&
+    !hasCanonDept &&
     str(args, "solicitation_number", 100) === undefined &&
     !bool(args, "include_earlier_versions") &&
     !date(args, "deadline_from") &&
@@ -944,19 +1015,31 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const archRowScanFrom = sortedArchScanFrom(hq, args);
   const buildHistRowsStmt = (hdb: Database): Statement => {
     if (useArchCoveringFacetWindow) {
+      const noRespCol = noRespSelect ? `, CASE WHEN o.notice_type IN (${NO_RESPONSE_SQL_LIST}) THEN 1 ELSE 0 END AS _nr` : "";
+      const noRespAgg = noRespSelect ? ", COALESCE(SUM(_nr), 0) AS _nr_tot" : "";
+      const noRespOut = noRespSelect ? ", totals._nr_tot AS _cand_nr" : "";
       return hdb.prepare(
         `WITH cand AS MATERIALIZED (
-           SELECT o.rowid AS _rid, COALESCE(o.posted_date, '') AS _pd
+           SELECT o.rowid AS _rid, COALESCE(o.posted_date, '') AS _pd${noRespCol}
            FROM archived_opportunities o INDEXED BY arch_facets${histWhere}
+         ),
+         totals AS (
+           SELECT COUNT(*) AS _n${noRespAgg} FROM cand
          ),
          cutoff AS (
            SELECT _pd FROM cand ORDER BY _pd DESC LIMIT 1 OFFSET ?
+         ),
+         top_rows AS (
+           SELECT ${ARCHIVED_SUMMARY_COLUMNS}
+           FROM archived_opportunities o
+           JOIN (SELECT _rid FROM cand WHERE _pd >= COALESCE((SELECT _pd FROM cutoff), '')) top ON o.rowid = top._rid
+           ORDER BY ${histOrder}
+           LIMIT ?
          )
-         SELECT ${ARCHIVED_SUMMARY_COLUMNS}
-         FROM archived_opportunities o
-         JOIN (SELECT _rid FROM cand WHERE _pd >= COALESCE((SELECT _pd FROM cutoff), '')) top ON o.rowid = top._rid
-         ORDER BY ${histOrder}
-         LIMIT ?`
+         SELECT o.*, totals._n AS _cand_total${noRespOut}
+         FROM totals
+         LEFT JOIN top_rows o ON 1 = 1
+         ORDER BY ${histOrder}`
       ).bind(...hq.params, Math.max(0, fetchWindow - 1), fetchWindow);
     }
     if (!hq.fts && str(args, "solicitation_number", 100) === undefined) {
@@ -993,7 +1076,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
       activeOffice?.statement,
     ]),
     ...histDbs.map(async hdb => {
-      if (!await archiveShardInDateRange(hdb, args)) {
+      if (histDbs.length > 1 && !await archiveShardInDateRange(hdb, args)) {
         const metaOnly = await readSnapshot(hdb, now, [], HISTORY_LOAD_SQL);
         return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[{n: 0, nr: 0}], [], [{n: 0}]] as (Row[] | undefined)[]};
       }
@@ -1016,6 +1099,19 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
             }
           } catch { /* fall back to live COUNT(*) */ }
         }
+      }
+      if (useArchCoveringFacetWindow) {
+        const snap = await readSnapshot(hdb, now, [
+          buildHistRowsStmt(hdb),
+          hOff?.statement,
+        ], HISTORY_LOAD_SQL);
+        const rawRows = (snap.results[0] ?? []) as Row[];
+        const totalN = Number(rawRows[0]?._cand_total ?? 0);
+        const totalNr = Number(rawRows[0]?._cand_nr ?? 0);
+        const cleanRows = rawRows
+          .filter(r => r.notice_id != null)
+          .map(({_cand_total: _t, _cand_nr: _nr, ...rest}) => rest);
+        return {asOf: snap.asOf, cutoff: snap.cutoff, results: [[{n: totalN, nr: totalNr}], cleanRows, snap.results[1]] as (Row[] | undefined)[]};
       }
       return readSnapshot(hdb, now, [
         hdb.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(hq, args, true)}${histWhere}`).bind(...hq.params),
@@ -1472,29 +1568,39 @@ export async function getOpportunity(
   };
 
   // Kick off R2 attachment fetch as soon as notice_id is resolved (already in flight when looked up by notice_id),
-  // running in parallel with the secondary cross-DB sibling queries and solicitation-number change lookup.
+  // skipping archived notices which never have active R2 attachment bundles.
   const bundlePromise = earlyBundlePromise
-    ?? (attachmentsR2 ? fetchAttachmentBundle(attachmentsR2, row.notice_id, {throwOnError: true}) : Promise.resolve(null));
+    ?? (!isArchived && attachmentsR2 ? fetchAttachmentBundle(attachmentsR2, row.notice_id, {throwOnError: true}) : Promise.resolve(null));
 
   const canScopeBySol = isRealSolicitationNumber(row.solicitation_number) && row.notice_type !== "Award Notice";
   const scopeAgency = (typeof row.sub_tier === "string" && row.sub_tier.trim())
     ? row.sub_tier
     : (typeof row.department === "string" ? row.department : "");
 
-  const [activeExtraRes, histSibRes, olderSibRes, solChangeRes, bundleSettled] = await Promise.allSettled([
-    (id !== undefined && row.solicitation_number && isArchived && !actRow?.notice_id)
-      ? db.prepare(
-          `SELECT notice_id, notice_type, title, posted_date, posted_at, response_deadline, award_number, awardee, award_amount, is_latest,
+  // Batch Hop-2 historyDb queries (sibling lookup + solicitation-scoped changes) into a single
+  // round-trip when both need to hit historyDb, and omit the redundant notice_id branch already
+  // fetched in Hop 1 when looked up by notice_id.
+  const runHistHop2 = async (): Promise<{sib: {rows: Row[]; total: number}; changes: Row[] | null}> => {
+    if (histSettled.status !== "fulfilled") return {sib: {rows: [], total: 0}, changes: null};
+    const needSibQuery = !histRow?.notice_id && id !== undefined && Boolean(row.solicitation_number);
+    const sibStmt = needSibQuery
+      ? historyDb.prepare(
+          `SELECT notice_id, notice_type, title, posted_date, posted_at, response_deadline, award_number, awardee, award_amount, is_latest, archived_on,
              COUNT(*) OVER () AS _tot
-           FROM opportunities WHERE solicitation_number = ? COLLATE NOCASE AND notice_id != ?
+           FROM archived_opportunities WHERE solicitation_number = ? COLLATE NOCASE AND notice_id != ?
            ORDER BY is_latest DESC, posted_at DESC LIMIT 20`
-        ).bind(row.solicitation_number, row.notice_id).all<Row>()
-      : Promise.resolve(null),
-    histSettled.status === "fulfilled" ? collectArchShard(historyDb, histRow) : Promise.resolve({rows: [] as Row[], total: 0}),
-    olderSettled.status === "fulfilled" ? collectArchShard(historyDbOlder, olderRow) : Promise.resolve({rows: [] as Row[], total: 0}),
-    histSettled.status === "fulfilled"
-      ? (canScopeBySol
+        ).bind(row.solicitation_number, row.notice_id)
+      : undefined;
+    const solChangeStmt = canScopeBySol
+      ? (id !== undefined
           ? historyDb.prepare(
+              `SELECT * FROM opportunity_changes
+               WHERE solicitation_number = ? COLLATE NOCASE
+                 AND COALESCE(NULLIF(sub_tier, ''), department, '') = ?
+                 AND notice_id != ?
+               ORDER BY detected_date DESC, id DESC LIMIT 50`
+            ).bind(row.solicitation_number, scopeAgency, row.notice_id)
+          : historyDb.prepare(
               `SELECT * FROM (
                  SELECT * FROM opportunity_changes WHERE notice_id = ?
                  UNION
@@ -1503,26 +1609,56 @@ export async function getOpportunity(
                    AND COALESCE(NULLIF(sub_tier, ''), department, '') = ?
                )
                ORDER BY detected_date DESC, id DESC LIMIT 50`
-            ).bind(row.notice_id, row.solicitation_number, scopeAgency).all<Row>()
-          : (sol !== undefined
-              ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(row.notice_id).all<Row>()
-              : Promise.resolve(null)))
+            ).bind(row.notice_id, row.solicitation_number, scopeAgency))
+      : (sol !== undefined
+          ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(row.notice_id)
+          : undefined);
+
+    if (sibStmt && solChangeStmt) {
+      const [sibRes, chgRes] = historyDb.batch
+        ? await historyDb.batch([sibStmt, solChangeStmt])
+        : await Promise.all([sibStmt.all<Row>(), solChangeStmt.all<Row>()]);
+      const extra = (sibRes?.results ?? []) as Row[];
+      return {sib: {rows: extra, total: Number(extra[0]?._tot ?? 0)}, changes: (chgRes?.results ?? []) as Row[]};
+    }
+    const [sib, changes] = await Promise.all([
+      sibStmt
+        ? sibStmt.all<Row>().then(({results: extra}) => ({rows: extra, total: Number(extra[0]?._tot ?? 0)}))
+        : collectArchShard(historyDb, histRow),
+      solChangeStmt
+        ? solChangeStmt.all<Row>().then(r => r.results as Row[])
+        : Promise.resolve(null),
+    ]);
+    return {sib, changes};
+  };
+
+  const [activeExtraRes, histHop2Res, olderSibRes, bundleSettled] = await Promise.allSettled([
+    (id !== undefined && row.solicitation_number && isArchived && !actRow?.notice_id)
+      ? db.prepare(
+          `SELECT notice_id, notice_type, title, posted_date, posted_at, response_deadline, award_number, awardee, award_amount, is_latest,
+             COUNT(*) OVER () AS _tot
+           FROM opportunities WHERE solicitation_number = ? COLLATE NOCASE AND notice_id != ?
+           ORDER BY is_latest DESC, posted_at DESC LIMIT 20`
+        ).bind(row.solicitation_number, row.notice_id).all<Row>()
       : Promise.resolve(null),
+    runHistHop2(),
+    olderSettled.status === "fulfilled" ? collectArchShard(historyDbOlder, olderRow) : Promise.resolve({rows: [] as Row[], total: 0}),
     bundlePromise,
   ]);
   const activeExtra = activeExtraRes.status === "fulfilled" ? activeExtraRes.value : null;
-  const histSib = histSibRes.status === "fulfilled" ? histSibRes.value : {rows: [] as Row[], total: 0};
+  const histSib = histHop2Res.status === "fulfilled" ? histHop2Res.value.sib : {rows: [] as Row[], total: 0};
   const olderSib = olderSibRes.status === "fulfilled" ? olderSibRes.value : {rows: [] as Row[], total: 0};
-  if (activeExtraRes.status === "rejected" || histSibRes.status === "rejected" || olderSibRes.status === "rejected" || solChangeRes.status === "rejected") {
+  if (activeExtraRes.status === "rejected" || histHop2Res.status === "rejected" || olderSibRes.status === "rejected") {
     degradedShards += 1;
   }
-  if (solChangeRes.status === "fulfilled" && solChangeRes.value) {
+  const solChangeRows = histHop2Res.status === "fulfilled" ? histHop2Res.value.changes : null;
+  if (solChangeRows) {
     if (changeRows.length === 0) {
-      changeRows = solChangeRes.value.results;
+      changeRows = solChangeRows;
     } else {
       const seenChangeIds = new Set<number>();
       const mergedChanges: Row[] = [];
-      for (const c of [...solChangeRes.value.results, ...changeRows]) {
+      for (const c of [...solChangeRows, ...changeRows]) {
         const cid = Number(c.id);
         if (Number.isFinite(cid) && seenChangeIds.has(cid)) continue;
         if (Number.isFinite(cid)) seenChangeIds.add(cid);
@@ -1700,7 +1836,14 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     posted_month: "timeline",
   };
   const rollupGroupKey = ROLLUP_KEY_FOR_GROUP[groupBy];
-  const unfilteredArchSum =
+  const postedFrom = date(args, "posted_from");
+  const postedTo = date(args, "posted_to");
+  const isMonthEnd = (d: string): boolean => {
+    const [y, m, dd] = d.split("-").map(Number);
+    if (!y || !m || !dd) return false;
+    return dd === new Date(Date.UTC(y, m, 0)).getUTCDate();
+  };
+  const baseArchUnfiltered =
     Boolean(rollupGroupKey) &&
     !hq.fts &&
     parsedList(args, "notice_types").length === 0 &&
@@ -1711,11 +1854,15 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     str(args, "place_of_performance_state", 2) === undefined &&
     str(args, "office_state", 2) === undefined &&
     str(args, "solicitation_number", 100) === undefined &&
-    !date(args, "posted_from") &&
-    !date(args, "posted_to") &&
     !date(args, "deadline_from") &&
     !date(args, "deadline_to") &&
     !bool(args, "include_earlier_versions");
+  const unfilteredArchSum = baseArchUnfiltered && !postedFrom && !postedTo;
+  const monthAlignedTimelineSum =
+    baseArchUnfiltered &&
+    groupBy === "posted_month" &&
+    (!postedFrom || postedFrom.endsWith("-01")) &&
+    (!postedTo || isMonthEnd(postedTo));
 
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
   const actFacetFrom = facetFrom(q, args, false, groupBy);
@@ -1726,12 +1873,12 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
       activeOffice?.statement,
     ]),
     ...histDbs.map(async hdb => {
-      if (!await archiveShardInDateRange(hdb, args)) {
+      if (histDbs.length > 1 && !await archiveShardInDateRange(hdb, args)) {
         const metaOnly = await readSnapshot(hdb, now, [], HISTORY_LOAD_SQL);
         return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[], [{n: 0}]] as (Row[] | undefined)[]};
       }
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
-      if (unfilteredArchSum && rollupGroupKey && groupBy !== "naics" && !hOff) {
+      if ((unfilteredArchSum || monthAlignedTimelineSum) && rollupGroupKey && groupBy !== "naics" && !hOff) {
         const snap = await readSnapshot(hdb, now, [
           hdb.prepare("SELECT value FROM history_status WHERE key = 'explorer_overview_rollup' LIMIT 1").bind(),
         ], HISTORY_LOAD_SQL);
@@ -1743,13 +1890,25 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
             const rowSum = Array.isArray(rows) ? rows.reduce((s, r) => s + Number(r.count ?? 0), 0) : -1;
             const expectedTotal = typeof parsed?.total === "number" ? parsed.total : null;
             if (Array.isArray(rows) && rows.length > 0 && expectedTotal !== null && rowSum === expectedTotal) {
-              const nrTotal = groupBy === "notice_type"
+              const fromYm = postedFrom ? postedFrom.slice(0, 7) : undefined;
+              const toYm = postedTo ? postedTo.slice(0, 7) : undefined;
+              const filteredRows = (fromYm || toYm)
+                ? rows.filter(r => {
+                    const ym = typeof r.value === "string" ? r.value : "";
+                    if (!ym) return false;
+                    if (fromYm && ym < fromYm) return false;
+                    if (toYm && ym > toYm) return false;
+                    return true;
+                  })
+                : rows;
+              const isFullCoverage = filteredRows.length === rows.length;
+              const nrTotal = (groupBy === "notice_type" || !isFullCoverage)
                 ? 0
                 : (parsed.notice_type ?? []).reduce(
                     (s, r) => s + (NO_RESPONSE_TYPES.includes(String(r.value ?? "")) ? Number(r.count ?? 0) : 0),
                     0,
                   );
-              const mapped = rows.map((r, i) => ({
+              const mapped = filteredRows.map((r, i) => ({
                 value: r.value,
                 count: Number(r.count ?? 0),
                 ...(i === 0 && nrTotal > 0 ? {nr: nrTotal} : {}),

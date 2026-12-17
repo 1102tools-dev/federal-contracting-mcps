@@ -63,6 +63,12 @@ ARCH_DEADLINE_INDEX_SQL = (
     "ON archived_opportunities(is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, "
     "notice_id ASC, department, notice_type, set_aside_code, naics_code)"
 )
+ARCH_DEPT_INDEX_NAME = "arch_dept_posted"
+ARCH_DEPT_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS arch_dept_posted "
+    "ON archived_opportunities(is_latest, department, posted_date DESC, posted_at DESC, "
+    "notice_id ASC, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state)"
+)
 ARCH_RID_FACETS_INDEX_NAME = "arch_rid_facets"
 ARCH_RID_FACETS_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS arch_rid_facets "
@@ -73,6 +79,11 @@ CHG_DETECTED_INDEX_NAME = "chg_detected"
 CHG_DETECTED_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS chg_detected "
     "ON opportunity_changes(detected_date DESC, id DESC, naics_code, department, sub_tier, office)"
+)
+CHG_DEPT_INDEX_NAME = "chg_dept_detected"
+CHG_DEPT_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS chg_dept_detected "
+    "ON opportunity_changes(department, detected_date DESC, id DESC, naics_code, sub_tier, office)"
 )
 CHG_FTS_COVER_INDEX_NAME = "chg_fts_cover"
 CHG_FTS_COVER_INDEX_SQL = (
@@ -189,11 +200,13 @@ def archive_indexes_need_upgrade(con: sqlite3.Connection) -> list[tuple[str, str
     specs = (
         (ARCH_DEADLINE_INDEX_NAME, "notice_type", ARCH_DEADLINE_INDEX_SQL),
         (ARCH_RID_FACETS_INDEX_NAME, "response_deadline", ARCH_RID_FACETS_INDEX_SQL),
+        (ARCH_DEPT_INDEX_NAME, "pop_state", ARCH_DEPT_INDEX_SQL),
+        (CHG_DEPT_INDEX_NAME, "office", CHG_DEPT_INDEX_SQL),
     )
     rows = dict(
         con.execute(
-            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)",
-            (ARCH_DEADLINE_INDEX_NAME, ARCH_RID_FACETS_INDEX_NAME),
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name IN (?, ?, ?, ?)",
+            (ARCH_DEADLINE_INDEX_NAME, ARCH_RID_FACETS_INDEX_NAME, ARCH_DEPT_INDEX_NAME, CHG_DEPT_INDEX_NAME),
         ).fetchall()
     )
     to_rebuild: list[tuple[str, str]] = []
@@ -205,7 +218,7 @@ def archive_indexes_need_upgrade(con: sqlite3.Connection) -> list[tuple[str, str
 
 
 def ensure_archive_indexes(con: sqlite3.Connection) -> bool:
-    """Atomically create or upgrade arch_deadline_posted and arch_rid_facets. Returns True if any changed."""
+    """Atomically create or upgrade required archive & changes covering indexes. Returns True if any changed."""
     to_rebuild = archive_indexes_need_upgrade(con)
     if not to_rebuild:
         return False
@@ -224,6 +237,20 @@ def ensure_archive_indexes(con: sqlite3.Connection) -> bool:
             con.execute("ROLLBACK")
         raise
     return True
+
+
+def warm_archive_cache(con: sqlite3.Connection) -> None:
+    """Touch hot covering indexes after daily sync so OS page cache stays warm for live queries."""
+    for sql in (
+        "SELECT count(*) FROM archived_opportunities INDEXED BY arch_rid_facets",
+        "SELECT count(*) FROM archived_opportunities INDEXED BY arch_dept_posted",
+        "SELECT count(*) FROM opportunity_changes INDEXED BY chg_dept_detected",
+        "PRAGMA optimize",
+    ):
+        try:
+            con.execute(sql).fetchall()
+        except sqlite3.OperationalError:
+            pass
 
 
 def agency_predicate(agency: str) -> tuple[str, list[str]]:
@@ -1418,6 +1445,9 @@ def sync_once(
             except Exception:
                 con.execute("ROLLBACK")
                 raise
+
+            # Phase D: Warm hot covering indexes into OS page cache outside any write lock.
+            warm_archive_cache(con)
         finally:
             con.close()
 

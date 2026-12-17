@@ -503,3 +503,80 @@ test("9-MCP Polish: /health 405 sets Allow: GET, search_entities/search_exclusio
   const excRes = await mcp("search_exclusions", {classification: "firm", exclusion_program: "procurement"});
   assert.doesNotMatch(excRes.structuredContent.error ?? "", /classification must be|exclusion_program must be/);
 });
+
+test("Wave 6: Explorer /changes?agency=VA uses chg_dept_detected and inline archived title join (1 historyDb batch, 0 extra round-trips)", async () => {
+  const act = liveDb([notice(701, {department: "VETERANS AFFAIRS, DEPARTMENT OF"})]);
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(historySchema);
+  const archRow = {
+    archived_on: day(-400),
+    source_file: "x.csv",
+    ...notice(702, {
+      title: "Archived VA Hospital Boiler Maintenance",
+      department: "VETERANS AFFAIRS, DEPARTMENT OF",
+      posted_date: "2024-03-15",
+      posted_at: "2024-03-15 09:00:00",
+    }),
+  };
+  const cols = Object.keys(archRow);
+  sqlite.prepare(`INSERT INTO archived_opportunities (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...(Object.values(archRow) as any[]));
+  const st = {
+    file_date: day(0), loaded_at: `${day(0)}T06:21:00Z`, archived_notices: 1, latest_versions: 1,
+    earliest_posted_date: "2021-01-01", latest_posted_date: day(-1), changes_tracked_since: "2021-01-01", logged_changes_count: 1,
+  };
+  for (const [k, v] of Object.entries(st)) sqlite.prepare("INSERT INTO history_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+  sqlite.prepare(
+    "INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(
+    id(702), "VA-BOILER-702", "2024-03-20", "2024-03-20T12:00:00Z",
+    "VETERANS AFFAIRS, DEPARTMENT OF", "VETERANS AFFAIRS, DEPARTMENT OF", "NCO 10", "238220",
+    '["response_deadline"]', '{"response_deadline":"2024-04-01"}', '{"response_deadline":"2024-04-15"}', null,
+  );
+  const hist = d1(sqlite);
+
+  const standaloneSql: string[] = [];
+  let histBatchCalls = 0;
+  const plans: string[] = [];
+  const spyHist = {
+    ...hist,
+    prepare(sql: string) {
+      return {
+        bind: (...values: unknown[]) => ({
+          _sql: sql,
+          all: async () => {
+            standaloneSql.push(sql);
+            if (/FROM opportunity_changes/.test(sql)) {
+              const p = sqlite.prepare("EXPLAIN QUERY PLAN " + sql).all(...(values as any[])).map((r: any) => r.detail).join(" | ");
+              plans.push(p);
+            }
+            return hist.prepare(sql).bind(...values).all();
+          },
+        }),
+      };
+    },
+    async batch(stmts: any[]) {
+      histBatchCalls += 1;
+      const out = [];
+      for (const s of stmts) {
+        const res = await s.all();
+        standaloneSql.pop(); // counted inside batch
+        out.push(res);
+      }
+      return out;
+    },
+  };
+
+  const env = envFor(act, spyHist as any);
+  const res = await get(env, "changes?agency=VA");
+  assert.equal(res.status, 200);
+  const body: any = await res.json();
+  assert.equal(body.total, 1);
+  assert.equal(body.changes[0].title, "Archived VA Hospital Boiler Maintenance");
+  assert.equal(body.changes[0].archived, true);
+  assert.equal(histBatchCalls, 1, "expected 1 batched historyDb call");
+  assert.ok(!standaloneSql.some(s => /FROM archived_opportunities/.test(s)), `expected 0 standalone archived_opportunities title queries, got: ${standaloneSql.join(" | ")}`);
+  assert.ok(plans.length >= 2);
+  for (const p of plans) {
+    assert.match(p, /COVERING INDEX chg_dept_detected/, `expected chg_dept_detected, got: ${p}`);
+  }
+});

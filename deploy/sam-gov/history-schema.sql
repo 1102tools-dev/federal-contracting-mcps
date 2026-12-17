@@ -70,6 +70,7 @@ CREATE INDEX IF NOT EXISTS arch_set_aside_posted ON archived_opportunities(is_la
 CREATE INDEX IF NOT EXISTS arch_type_posted ON archived_opportunities(is_latest, notice_type, posted_date DESC, posted_at DESC, notice_id ASC, department, set_aside_code, naics_code);
 CREATE INDEX IF NOT EXISTS arch_naics_posted ON archived_opportunities(is_latest, naics_code, posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code);
 CREATE INDEX IF NOT EXISTS arch_state_posted ON archived_opportunities(is_latest, office_state, posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code, naics_code);
+CREATE INDEX IF NOT EXISTS arch_dept_posted ON archived_opportunities(is_latest, department, posted_date DESC, posted_at DESC, notice_id ASC, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state);
 CREATE INDEX IF NOT EXISTS arch_deadline_posted ON archived_opportunities(is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code, naics_code);
 CREATE INDEX IF NOT EXISTS arch_rid_facets ON archived_opportunities(rowid, is_latest, posted_date, posted_at, notice_id, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state, department, sub_tier, office, response_deadline);
 
@@ -111,6 +112,7 @@ CREATE TABLE IF NOT EXISTS opportunity_changes (
 CREATE INDEX IF NOT EXISTS chg_notice ON opportunity_changes(notice_id, detected_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS chg_solicitation ON opportunity_changes(solicitation_number COLLATE NOCASE, detected_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS chg_detected ON opportunity_changes(detected_date DESC, id DESC, naics_code, department, sub_tier, office);
+CREATE INDEX IF NOT EXISTS chg_dept_detected ON opportunity_changes(department, detected_date DESC, id DESC, naics_code, sub_tier, office);
 CREATE INDEX IF NOT EXISTS chg_fts_cover ON opportunity_changes(id, detected_date DESC, department, sub_tier, office, naics_code);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS opportunity_changes_fts USING fts5(
