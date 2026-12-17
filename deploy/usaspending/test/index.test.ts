@@ -15,7 +15,7 @@ import {
   budgetRejectedResponse,
   toolBudgetCost,
 } from "../src/rolling-budget.ts";
-import { withEdgeCache, type EdgeAnswerCache } from "../../shared/edge.ts";
+import { TURNED_AWAY_HEADER, withEdgeCache, type EdgeAnswerCache } from "../../shared/edge.ts";
 
 function makeMemorySqlStorage() {
   const db = new DatabaseSync(":memory:");
@@ -217,9 +217,25 @@ test("USA-7: budgetRejectedResponse produces valid JSON-RPC error with Retry-Aft
   assert.equal(res.headers.get("X-1102tools-Budget-Remaining"), "0");
   assert.equal(res.headers.get("Cache-Control"), "no-store");
   assert.equal(res.headers.get(PROVIDER_RETRY_AFTER_HEADER), null);
+  assert.equal(res.headers.get("X-1102tools-Turned-Away"), null);
   const body = await res.json() as { id: number; result: { isError: boolean; content: Array<{ text: string }> } };
   assert.equal(body.id, 42);
   assert.equal(body.result.isError, true);
   assert.ok(body.result.content[0].text.includes("USAspending API is limiting"));
   assert.ok(budgetMessage({ reason: "budget", retryAfter: 120 }).includes("5-minute budget of 500"));
+
+  // Shared 5-minute budget rejection is marked turned-away so it stays out of tool_error / WATCH
+  const budgetRes = budgetRejectedResponse(reqBody, {
+    allowed: false,
+    remaining: 0,
+    retryAfter: 120,
+    reason: "budget",
+  });
+  assert.equal(budgetRes.status, 200);
+  assert.equal(budgetRes.headers.get("Retry-After"), "120");
+  assert.equal(budgetRes.headers.get(TURNED_AWAY_HEADER), "1");
+  const budgetBody = await budgetRes.json() as { id: number; result: { isError: boolean; content: Array<{ text: string }> } };
+  assert.equal(budgetBody.id, 42);
+  assert.equal(budgetBody.result.isError, true);
+  assert.ok(budgetBody.result.content[0].text.includes("5-minute budget of 500"));
 });

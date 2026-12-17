@@ -102,6 +102,14 @@ export default {
             if (reserveRes.ok) {
               const budget = await reserveRes.json() as BudgetReservation;
               if (!budget.allowed) {
+                if (budget.reason === "budget") {
+                  console.log(JSON.stringify({
+                    event: "budget_limited",
+                    service: "usaspending",
+                    tool: calledTool,
+                    retryAfter: budget.retryAfter,
+                  }));
+                }
                 return budgetRejectedResponse(body, budget);
               }
             }

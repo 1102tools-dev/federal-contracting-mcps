@@ -10,6 +10,9 @@ export const USASPENDING_WINDOW_MS = 300_000;
 export const PROVIDER_RETRY_AFTER_HEADER = "X-1102tools-Provider-Retry-After";
 export const BUDGET_RESERVE_PATH = "/__budget/reserve";
 export const BUDGET_COOLDOWN_PATH = "/__budget/cooldown";
+// Mirrors TURNED_AWAY_HEADER in shared/edge.ts; kept local because node --test
+// cannot resolve extensionless imports. index.test.ts asserts the two match.
+const TURNED_AWAY_HEADER = "X-1102tools-Turned-Away";
 
 export interface BudgetReservation {
   allowed: boolean;
@@ -119,6 +122,17 @@ export function budgetRejectedResponse(body: ArrayBuffer | null, budget: BudgetR
       }
     } catch {}
   }
+  const headers: Record<string, string> = {
+    "Retry-After": String(budget.retryAfter),
+    "X-1102tools-Budget-Remaining": String(budget.remaining),
+    "Cache-Control": "no-store",
+  };
+  // Shared-budget throttling is a protective guardrail, not a tool_error:
+  // mark it turned-away like rateLimited() so it stays out of Err 2h / WATCH.
+  // Provider 429 cooldowns stay unmarked so logToolCall records upstream_error.
+  if (budget.reason === "budget") {
+    headers[TURNED_AWAY_HEADER] = "1";
+  }
   return Response.json(
     {
       jsonrpc: "2.0",
@@ -128,12 +142,6 @@ export function budgetRejectedResponse(body: ArrayBuffer | null, budget: BudgetR
         isError: true,
       },
     },
-    {
-      headers: {
-        "Retry-After": String(budget.retryAfter),
-        "X-1102tools-Budget-Remaining": String(budget.remaining),
-        "Cache-Control": "no-store",
-      },
-    },
+    {headers},
   );
 }
