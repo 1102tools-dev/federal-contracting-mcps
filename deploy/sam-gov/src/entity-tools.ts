@@ -188,8 +188,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     !coveredByComposite && (
       uei || cage || sba ||
       (primaryNaics && (primaryNaics.length >= 4 || state || anyNaics)) ||
-      (anyNaics && (anyNaics.length >= 5 || state || primaryNaics)) ||
-      (state && business)
+      (anyNaics && (anyNaics.length >= 5 || state || primaryNaics))
     ),
   );
   // For broad/potentially-sparse filters without a guaranteed small driver

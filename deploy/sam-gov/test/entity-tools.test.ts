@@ -266,6 +266,8 @@ test("selective entity filters suppress entities_status_name and composite index
   for (const [args, expectedIndex] of [
     [{primary_naics: "541512", state_code: "VA"}, /entities_state_naics/],
     [{state_code: "VA"}, /entities_state_status_name/],
+    [{state_code: "VA", business_type_code: "QF"}, /entities_state_status_name/],
+    [{state_code: "VA", purpose_of_registration: "Z1", business_type_code: "QF"}, /entities_state_status_name|entities_purpose_status/],
     [{purpose_of_registration: "Z3"}, /entities_purpose_status/],
   ] as [Record<string, unknown>, RegExp][]) {
     queries.length = 0;
@@ -282,7 +284,6 @@ test("selective entity filters suppress entities_status_name and composite index
     {primary_naics: "5415", state_code: "VA"},
     {any_naics: "541512", state_code: "VA"},
     {sba_business_type_code: "XX"},
-    {state_code: "VA", business_type_code: "QF"},
   ];
   for (const args of cases) {
     queries.length = 0;
