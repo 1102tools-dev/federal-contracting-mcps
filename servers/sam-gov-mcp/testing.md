@@ -46,6 +46,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-16 Wave 5 Extreme-Path Sweep & `state`+`business` Composite Index Polish (`c0a480d`)
+
+- **Live 29-query extreme sweep:** Tested page 1000 pagination (`CA`, `2X`, `54`, `Z2`, `Reciprocal` exclusions), 4-filter entity combos, Inactive-entity combos, remaining SBA codes (`A0`, `XX`, `JT`, retired `A4`), `Z4`/`Z5`, and 6-year archived opportunities. 22/23 entity and exclusion checks finished `<500ms` with 0 errors.
+- **Fix (`deploy/sam-gov/src/entity-tools.ts`):** Removed the leftover `(state && business)` suppression from `selectiveFilter` so `state_code`+`business_type_code`(+`purpose_of_registration`) walks `entities_state_status_name` directly in alphabetical order with 0 temp B-tree.
+- **Verification:** Hosted Worker **216 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Python public loader/incremental/cost/parity/name-index suites **88 passed, 39 subtests passed**. Live verification on `sam.1102tools.com`: `TX`+`Z1`+`QF` 2.65s → 1.38s, `TX`+`QF` 519ms → 233ms, `VA`+`8W` 195ms, `CA`+`2X` 105ms.
+
 ### 2026-12-16 Wave 4 Multi-Filter Entity Speed Fixes (`cb3f967`)
 
 - **Live 38-query deep sweep:** Verified deep pagination (page 50–100), Inactive-entity filters, ampersand/punctuation names (`AT&T`, `B&H`, `L3Harris`, `J.P. Morgan`), and multi-filter exclusion queries all ran `<500ms` (0 queries `>=2s`), and uncovered 3 remaining multi-filter entity bottlenecks.
