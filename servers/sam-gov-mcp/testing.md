@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **211 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **212 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 211 offline Worker tests (~1.2s)
+npm test                       # 212 offline Worker tests (~1.2s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 `search_entities` D1 Index-Scan & Error Classification Fixes (`debe955`)
+
+- **Entity search D1 overload fix (`deploy/sam-gov/src/entity-tools.ts`, `deploy/sam-gov/src/index.ts`):** Suppressed the low-selectivity `entities_status_name` index via `+e.registration_status = ?` on selective filtered searches (`uei`, `cage`, `sba`, selective `primary_naics`/`any_naics`, and multi-filter `state` queries) while keeping it unsuppressed for unfiltered discovery and broad single filters; extended deferred-rowid sorting (`SELECT matched_rowid ... LIMIT ? OFFSET ?` joined back to `entities`) to selective non-name queries so temp B-trees skip `record_json`; switched `business_type_code` and driver-backed `any_naics` filters from `IN` list materialization to correlated `EXISTS` primary-key probes (and updated `possibleNameMatches` table qualification to `entities.` so correlated subqueries stay unambiguous); added a brief jittered retry pause (`250–500 ms`) for transient D1 burst errors.
+- **Telemetry error-label fix (`deploy/shared/edge.ts`):** Expanded `BAD_INPUT` and `NOT_FOUND` patterns so deliberate `get_opportunity` attachment/validation `ToolError`s (e.g., `attachment_max_chars` without selector, bad `notice_id` format, missing attachment filename) classify as `bad_input` / `not_found` instead of `tool_error`, while keeping real outages and refresh states as `tool_error`.
+- **Verification:** Added `EXPLAIN QUERY PLAN` + paging + fuzzy-match regression tests in `deploy/sam-gov/test/entity-tools.test.ts` and label classification tests in `deploy/shared/edge.test.ts`. Hosted Worker **212 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed, 0 failed**, all sibling Worker test suites passed, `tests/test_sam_public_parity.py` **12 passed**, and live verification on `sam.1102tools.com` confirmed 8/8 parallel uncached `search_entities` calls in ~2.05s, `primary_naics=541512` + `state_code=WY` down from ~24.3s to ~269ms, `business_type_code=2X` down from ~7.8s to ~177ms, and `get_opportunity` validation errors logged as `bad_input`.
 
 ### 2026-12-16 6-Year Silent Edits Backfill, Rounds 1–3 Audits, Explorer Polish & MCP Polish (`c30a2a1`, `8521e00`, `3d70591`, `24cfef5`)
 
