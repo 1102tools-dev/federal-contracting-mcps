@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **227 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **120 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **229 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **121 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 227 offline Worker tests (~1.7s)
+npm test                       # 229 offline Worker tests (~1.9s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Wave 8 Zero-Drift Origin Covering Indexes, All-10 Summary Rollups & Slim Explorer Changes (`3ff6d88`)
+
+- **Live parity verification & zero-drift design:** Verified exact `sub_tier = ?` match parity across all 1.67M archived notices and 602K change rows on `origin-host`, identifying 23 acronyms/sub-tiers with 100.00% exact parity (including exact SAM.gov strings for `BOP`, `DISA`, `DHA`, `DARPA`) plus 100.00% parent `sub_tier` containment for `NAVFAC` (`DEPT OF THE NAVY`), `AFMC` (`DEPT OF THE AIR FORCE`), and `USACE` (`DEPT OF THE ARMY`).
+- **6 new Origin covering indexes & cache warm-up (`deploy/sam-gov/history-schema.sql`, `scripts/sync_sam_history_local.py`, `deploy/origin/sam-history/server.py`):** Built `arch_subtier_posted`, `arch_pop_state_posted`, upgraded `arch_state_posted` (appending `pop_state, psc_code`), `arch_psc_posted`, `arch_posted_facets`, and `chg_subtier_detected` live on `origin-host` + `ANALYZE` + `PRAGMA optimize`; added `archived_opportunities_fts_docsize` to `warm_archive_cache()`; added the new index names to `server.py` `_HEAVY_SQL_RE` so fast point lookups stay isolated.
+- **All-10 precomputed summary rollups & `naics_distinct` (`scripts/sync_sam_history_local.py`, `scripts/load_sam_opportunities.py`, `deploy/sam-gov/src/tools.ts`):** Added `explorer_summary_rollups` (mirrored to active D1 `load_status` as `archive_explorer_summary_rollups`, 26 KB) covering the 6 previously unrolled dimensions (`sub_tier`, `office`, `naics`, `psc`, `place_of_performance_state`, `office_state`) and added `naics_distinct`/`naics_null_count` to `archive_explorer_{overview,agency,nt,sa}_rollups`, eliminating Origin queries for all 10 unfiltered breakdowns and filtered `DOD`/`VA`/`SBA`+`naics` summaries.
+- **MCP & Explorer query routing + `/changes` payload slimming (`deploy/sam-gov/src/tools.ts`, `deploy/sam-gov/src/explorer-api.ts`):** Exported `canonicalSubTier()` and `parentSubTierForOfficeAgency()`, routed `place_of_performance_state`, `psc_codes`, date-only ranges, and `include_earlier_versions=true` through the new covering indexes, narrowed `fts_hits` CTE columns, and omitted unused inline `description_diff` on `/api/explorer/changes` by default (keeping `?include_diffs=1` opt-in).
+- **Verification:** Hosted Worker **229 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Origin archive sync/loader/release-guard suites **121 passed**, and SAM public Python suites **88 passed, 39 subtests passed**. Live cold verification on `sam.1102tools.com`: unfiltered `psc` 4.1s → **162ms**, `sub_tier` 3.5s → **186ms**, `office` 4.1s → **209ms**, `pop_state` 3.7s → **176ms**, `office_state` 2.7s → **212ms**; `DOD`+`naics` 3.0s → **165ms**, `VA`+`naics` 4.95s → **156ms**, `SBA`+`naics` 1.56s → **192ms**; `DISA` **109ms**, `FEMA` 6.8s → **117ms**, `IRS` 3.2s → **121ms**, `NIH` 2.4s → **127ms**, `CBP` 8.4s → **196ms**, `USACE` 1.65s → **217ms**, `AFMC` 6.9s → **225ms**, `NAVFAC` 969ms → **375ms**; `psc=D3` **148ms**; `pop_state=VA` 1.18s → **475ms**; Explorer `/changes?agency=USACE` 612ms / 140 KB → **154ms / 3.5 KB gzip**; `/overview?agency=USACE` 2.07s → **413ms**.
 
 ### 2026-12-16 Wave 7 Speed-First Swarm Optimizations (`9f71d54`)
 
