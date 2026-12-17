@@ -56,10 +56,12 @@ services:
     user: "65534:65534"
     volumes:
       - /var/lib/sam-history/db:/data:ro
-    mem_limit: 768m
-    cpus: 1.0
+    environment:
+      SAM_HISTORY_MMAP_BYTES: "4294967296"
+    mem_limit: 2g
+    cpus: 2.0
     cpu_shares: 256
-    pids_limit: 64
+    pids_limit: 96
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
       interval: 30s

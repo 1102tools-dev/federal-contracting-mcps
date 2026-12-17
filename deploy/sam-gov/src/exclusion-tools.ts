@@ -154,9 +154,14 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     const keySource = indexed ? "json_each(?) AS c CROSS JOIN exclusions ON exclusions.rowid = c.value" : "exclusions";
     if (indexed) values.unshift(indexed.ids);
     const matching = name ? `matched_keys AS MATERIALIZED (SELECT exclusions.rowid AS matched_rowid FROM ${keySource} WHERE ${clause}), matches AS NOT MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, exclusions.* FROM exclusions WHERE rowid IN (SELECT matched_rowid FROM matched_keys))` : `matches AS NOT MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, exclusions.* FROM exclusions WHERE ${clause})`;
+    const unfiltered = !name && baseWhere.length === 0;
+    const countsCte = unfiltered
+      ? ""
+      : `, counts AS MATERIALIZED (SELECT COUNT(*) AS total_records, COALESCE(SUM(CASE WHEN record_status = 'Active' COLLATE NOCASE THEN 1 ELSE 0 END), 0) AS active_records FROM matches)`;
+    const totalExpr = unfiltered ? "s.row_count AS total_records" : "(SELECT total_records FROM counts) AS total_records";
+    const activeExpr = unfiltered ? "NULL AS active_records" : "(SELECT active_records FROM counts) AS active_records";
     const result = (await db.prepare(`WITH ${matching},
-      selected AS (SELECT e.* FROM (SELECT matched_rowid FROM matches ORDER BY name COLLATE NOCASE, exclusion_id LIMIT ? OFFSET ?) k JOIN exclusions e ON e.rowid = k.matched_rowid ORDER BY e.name COLLATE NOCASE, e.exclusion_id),
-      counts AS MATERIALIZED (SELECT COUNT(*) AS total_records, COALESCE(SUM(CASE WHEN record_status = 'Active' COLLATE NOCASE THEN 1 ELSE 0 END), 0) AS active_records FROM matches)
+      selected AS (SELECT e.* FROM (SELECT matched_rowid FROM matches ORDER BY name COLLATE NOCASE, exclusion_id LIMIT ? OFFSET ?) k JOIN exclusions e ON e.rowid = k.matched_rowid ORDER BY e.name COLLATE NOCASE, e.exclusion_id)${countsCte}
       SELECT (SELECT json_group_array(json_object('row', json_object(
         'exclusion_id', exclusion_id, 'uei', uei, 'cage_code', cage_code, 'name', name,
         'first_name', first_name, 'middle_name', middle_name, 'last_name', last_name, 'suffix', suffix,
@@ -166,8 +171,8 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
         'creation_date', creation_date, 'last_update_date', last_update_date,
         'address_line_1', address_line_1, 'address_line_2', address_line_2, 'city', city, 'state', state,
         'zip_code', zip_code, 'country', country, 'description', description, 'record_json', record_json))) FROM selected) AS records,
-      (SELECT total_records FROM counts) AS total_records,
-      (SELECT active_records FROM counts) AS active_records,
+      ${totalExpr},
+      ${activeExpr},
       EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='exclusions' AND state='applying') AS refreshing,
       s.* FROM extract_status s WHERE kind = 'exclusions'`).bind(...values, size, page * size).all<Row>()).results[0];
     return result;
@@ -190,7 +195,7 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     totalRecords: result.total_records,
     excludedEntity: JSON.parse(result.records).map((item: {row: Row}) => record(item.row)),
     page, size,
-    activeRecordsInFile: result.active_records,
+    ...(result.active_records !== null && result.active_records !== undefined ? {activeRecordsInFile: result.active_records} : {}),
     source: "SAM.gov public Exclusions/Public V2 extract",
     file_name: result.file_name, file_date: result.file_date, data_as_of: result.file_date,
     loaded_at: result.loaded_at,

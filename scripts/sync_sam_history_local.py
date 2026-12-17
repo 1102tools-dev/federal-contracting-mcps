@@ -61,13 +61,13 @@ ARCH_DEADLINE_INDEX_NAME = "arch_deadline_posted"
 ARCH_DEADLINE_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS arch_deadline_posted "
     "ON archived_opportunities(is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, "
-    "notice_id ASC, department, notice_type, set_aside_code, naics_code)"
+    "notice_id ASC, department, notice_type, set_aside_code, naics_code, sub_tier, office, psc_code, pop_state, office_state)"
 )
 ARCH_DEPT_INDEX_NAME = "arch_dept_posted"
 ARCH_DEPT_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS arch_dept_posted "
     "ON archived_opportunities(is_latest, department, posted_date DESC, posted_at DESC, "
-    "notice_id ASC, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state)"
+    "notice_id ASC, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state, sub_tier, office)"
 )
 ARCH_RID_FACETS_INDEX_NAME = "arch_rid_facets"
 ARCH_RID_FACETS_INDEX_SQL = (
@@ -198,9 +198,9 @@ def ensure_changes_schema(con: sqlite3.Connection, *, rebuild_fts: bool = True) 
 def archive_indexes_need_upgrade(con: sqlite3.Connection) -> list[tuple[str, str]]:
     """Return [(index_name, create_sql), ...] for required archive indexes that are missing or outdated."""
     specs = (
-        (ARCH_DEADLINE_INDEX_NAME, "notice_type", ARCH_DEADLINE_INDEX_SQL),
+        (ARCH_DEADLINE_INDEX_NAME, "sub_tier", ARCH_DEADLINE_INDEX_SQL),
         (ARCH_RID_FACETS_INDEX_NAME, "response_deadline", ARCH_RID_FACETS_INDEX_SQL),
-        (ARCH_DEPT_INDEX_NAME, "pop_state", ARCH_DEPT_INDEX_SQL),
+        (ARCH_DEPT_INDEX_NAME, "sub_tier", ARCH_DEPT_INDEX_SQL),
         (CHG_DEPT_INDEX_NAME, "office", CHG_DEPT_INDEX_SQL),
     )
     rows = dict(
@@ -244,6 +244,7 @@ def warm_archive_cache(con: sqlite3.Connection) -> None:
     for sql in (
         "SELECT count(*) FROM archived_opportunities INDEXED BY arch_rid_facets",
         "SELECT count(*) FROM archived_opportunities INDEXED BY arch_dept_posted",
+        "SELECT count(*) FROM archived_opportunities INDEXED BY arch_deadline_posted",
         "SELECT count(*) FROM opportunity_changes INDEXED BY chg_dept_detected",
         "PRAGMA optimize",
     ):

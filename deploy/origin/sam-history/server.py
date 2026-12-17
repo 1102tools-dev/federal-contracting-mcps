@@ -16,6 +16,7 @@ import asyncio
 import concurrent.futures
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -30,12 +31,14 @@ DB_PATH = os.environ.get("SAM_HISTORY_DB", "/data/sam-history.sqlite")
 RELEASE_SHA = os.environ.get("RELEASE_SHA", "development")
 QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "10.0"))
 MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_MAX_CONCURRENT", "8"))
+FAST_MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_FAST_MAX_CONCURRENT", "8"))
 MAX_BATCH_STMTS = 16
 MAX_PARAMS = 500
 MAX_ROWS_PER_STMT = 50_000
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_REQUEST_BYTES = 128 * 1024
 CACHE_SIZE_KIB = -16384  # 16 MiB per worker thread; OS page cache holds the hot B-tree
+MMAP_SIZE_BYTES = int(os.environ.get("SAM_HISTORY_MMAP_BYTES", str(4 * 1024 * 1024 * 1024)))  # 4 GiB zero-copy reads
 
 ALLOWED_TABLES = frozenset({
     "archived_opportunities",
@@ -63,9 +66,41 @@ BLOCKED_FUNCTIONS = frozenset({
 })
 
 _EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT, thread_name_prefix="sqlite")
+_FAST_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=FAST_MAX_CONCURRENT, thread_name_prefix="sqlite-fast")
 _HEALTH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="health")
 _SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT)
+_FAST_SEMAPHORE = asyncio.Semaphore(FAST_MAX_CONCURRENT)
 _TLS = threading.local()
+
+_HEAVY_SQL_RE = re.compile(
+    r"\b(?:match|group\s+by|like|glob)\b"
+    r"|archived_opportunities_fts|opportunity_changes_fts"
+    r"|\bindexed\s+by\s+(?:arch_facets|arch_rid_facets|arch_dept_posted|arch_deadline_posted"
+    r"|arch_type_posted|arch_naics_posted|arch_set_aside_posted|arch_state_posted"
+    r"|chg_detected|chg_dept_detected|chg_fts_cover)\b",
+    re.IGNORECASE,
+)
+_FAST_SQL_RE = re.compile(
+    r"\b(?:notice_id\s*=\s*\?|solicitation_number\s*=\s*\?|from\s+history_status\b"
+    r"|indexed\s+by\s+arch_latest_posted\b.*\blimit\s+1\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_fast_query(stmts: list[tuple[str, list[Any]]]) -> bool:
+    """True when every statement in the request is a fast point-lookup or metadata query.
+
+    Routes get_opportunity / /api/explorer/notice / /warm / history_status onto a
+    dedicated concurrency lane so heavy FTS5 / LIKE / GROUP BY scans cannot starve them.
+    """
+    if not stmts:
+        return False
+    for sql, _params in stmts:
+        if _HEAVY_SQL_RE.search(sql):
+            return False
+        if not _FAST_SQL_RE.search(sql):
+            return False
+    return True
 
 
 class ClientQueryError(Exception):
@@ -96,6 +131,8 @@ def _get_connection() -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA temp_store = MEMORY")
     conn.execute(f"PRAGMA cache_size = {CACHE_SIZE_KIB}")
+    if MMAP_SIZE_BYTES > 0:
+        conn.execute(f"PRAGMA mmap_size = {MMAP_SIZE_BYTES}")
 
     def authorizer(action: int, arg1: str | None, arg2: str | None, _db: str | None, _trigger: str | None) -> int:
         if action == sqlite3.SQLITE_TRANSACTION:
@@ -274,14 +311,17 @@ async def query(request: Request) -> Response:
     except ClientQueryError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
+    fast = _is_fast_query(stmts)
+    sem = _FAST_SEMAPHORE if fast else _SEMAPHORE
+    executor = _FAST_EXECUTOR if fast else _EXECUTOR
     try:
-        await asyncio.wait_for(_SEMAPHORE.acquire(), timeout=2.0)
+        await asyncio.wait_for(sem.acquire(), timeout=2.0)
     except TimeoutError:
         return JSONResponse({"error": "Origin busy; try again shortly."}, status_code=503)
 
     loop = asyncio.get_running_loop()
     try:
-        outputs = await loop.run_in_executor(_EXECUTOR, _run_statements_sync, stmts, is_batch)
+        outputs = await loop.run_in_executor(executor, _run_statements_sync, stmts, is_batch)
     except ClientQueryError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except QueryTimeoutError:
@@ -291,7 +331,7 @@ async def query(request: Request) -> Response:
     except Exception:
         return JSONResponse({"error": "Internal query error."}, status_code=500)
     finally:
-        _SEMAPHORE.release()
+        sem.release()
 
     body = json.dumps({"batch": outputs} if is_batch else outputs[0], separators=(",", ":")).encode("utf-8")
     if len(body) > MAX_RESPONSE_BYTES:

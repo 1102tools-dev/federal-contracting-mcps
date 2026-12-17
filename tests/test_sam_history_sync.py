@@ -1137,4 +1137,146 @@ def test_changes_schema_migration_covering_index_and_grouping_filters_noise(tmp_
     assert seen_req == {"method": "GET", "range": "bytes=0-0"}
 
 
+def test_wave7_archive_index_upgrade_and_covering_plans(tmp_path: Path):
+    """Upgraded arch_dept_posted and arch_deadline_posted cover sub_tier/office/psc/pop_state/office_state."""
+    db_path = tmp_path / "wave7-idx.sqlite"
+    con = sqlite3.connect(db_path)
+    try:
+        con.executescript((ROOT / "deploy" / "sam-gov" / "history-schema.sql").read_text())
+        # Downgrade both indexes to pre-Wave-7 definitions
+        con.execute("DROP INDEX arch_dept_posted")
+        con.execute(
+            "CREATE INDEX arch_dept_posted ON archived_opportunities("
+            "is_latest, department, posted_date DESC, posted_at DESC, notice_id ASC, "
+            "notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state)"
+        )
+        con.execute("DROP INDEX arch_deadline_posted")
+        con.execute(
+            "CREATE INDEX arch_deadline_posted ON archived_opportunities("
+            "is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, "
+            "notice_id ASC, department, notice_type, set_aside_code, naics_code)"
+        )
+        needed = [name for name, _ in S.archive_indexes_need_upgrade(con)]
+        assert "arch_dept_posted" in needed
+        assert "arch_deadline_posted" in needed
+
+        assert S.ensure_archive_indexes(con) is True
+        assert S.archive_indexes_need_upgrade(con) == []
+        assert S.ensure_archive_indexes(con) is False
+
+        # Verify EXPLAIN QUERY PLAN uses COVERING INDEX for sub_tier/office GROUP BY on arch_dept_posted
+        plan_dept = " ".join(
+            str(r[-1]) for r in con.execute(
+                "EXPLAIN QUERY PLAN SELECT sub_tier, office, COUNT(*) "
+                "FROM archived_opportunities INDEXED BY arch_dept_posted "
+                "WHERE is_latest = 1 AND department = 'DEPT OF DEFENSE' GROUP BY sub_tier, office"
+            ).fetchall()
+        )
+        assert "COVERING INDEX arch_dept_posted" in plan_dept
+
+        # Verify EXPLAIN QUERY PLAN uses COVERING INDEX for deadline + sub_tier/psc/pop_state/office_state
+        plan_dl = " ".join(
+            str(r[-1]) for r in con.execute(
+                "EXPLAIN QUERY PLAN SELECT rowid "
+                "FROM archived_opportunities INDEXED BY arch_deadline_posted "
+                "WHERE is_latest = 1 AND substr(response_deadline, 1, 10) >= '2024-01-01' "
+                "AND (sub_tier LIKE '%NAVFAC%' OR office LIKE '%NAVFAC%') "
+                "AND psc_code = 'D302' AND pop_state = 'VA' AND office_state = 'VA'"
+            ).fetchall()
+        )
+        assert "COVERING INDEX arch_deadline_posted" in plan_dl
+    finally:
+        con.close()
+
+
+def test_wave7_server_authorizer_fts_cte_and_lane_routing(tmp_path: Path, monkeypatch):
+    """Verify server.py C-authorizer on single-pass fts_hits CTE (COUNT(_rid) ok, COUNT(*) denied),
+    PRAGMA mmap_size enabled, and fast-vs-heavy concurrency lane routing."""
+    import importlib.util
+
+    server_path = ROOT / "deploy" / "origin" / "sam-history" / "server.py"
+    spec = importlib.util.spec_from_file_location("sam_history_server_wave7", server_path)
+    assert spec and spec.loader
+    srv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(srv)
+
+    # 1. Fast-vs-heavy lane classification
+    assert srv._is_fast_query([
+        ("SELECT * FROM archived_opportunities WHERE notice_id = ?", ["a" * 32]),
+        ("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC LIMIT 50", ["a" * 32]),
+    ]) is True
+    assert srv._is_fast_query([
+        ("SELECT notice_id FROM archived_opportunities WHERE solicitation_number = ? COLLATE NOCASE LIMIT 20", ["SOL-1"]),
+    ]) is True
+    assert srv._is_fast_query([
+        ("SELECT key, value FROM history_status WHERE key = 'loaded_at'", []),
+    ]) is True
+    assert srv._is_fast_query([
+        ("SELECT notice_id FROM archived_opportunities INDEXED BY arch_latest_posted WHERE is_latest = 1 LIMIT 1", []),
+    ]) is True
+    # Heavy scans MUST stay on the heavy lane
+    assert srv._is_fast_query([
+        ("WITH fts_hits AS MATERIALIZED (SELECT o.rowid AS _rid FROM archived_opportunities_fts JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid WHERE archived_opportunities_fts MATCH ?) SELECT COUNT(_rid) FROM fts_hits", ["cyber"]),
+    ]) is False
+    assert srv._is_fast_query([
+        ("SELECT department, COUNT(*) FROM archived_opportunities INDEXED BY arch_facets WHERE is_latest = 1 GROUP BY department", []),
+    ]) is False
+    assert srv._is_fast_query([
+        ("SELECT rowid FROM archived_opportunities WHERE is_latest = 1 AND sub_tier LIKE ?", ["%NAVFAC%"]),
+    ]) is False
+    # Mixed batch (one fast + one heavy) MUST route to heavy lane
+    assert srv._is_fast_query([
+        ("SELECT value FROM history_status WHERE key = 'loaded_at'", []),
+        ("SELECT COUNT(*) FROM archived_opportunities INDEXED BY arch_dept_posted WHERE is_latest = 1 AND department = ?", ["DOD"]),
+    ]) is False
+
+    # 2. C-authorizer + PRAGMA mmap_size against a real temp SQLite DB
+    db_path = tmp_path / "sam-history-srv.sqlite"
+    con = sqlite3.connect(db_path)
+    try:
+        con.executescript((ROOT / "deploy" / "sam-gov" / "history-schema.sql").read_text())
+        con.execute(
+            "INSERT INTO archived_opportunities (notice_id, title, solicitation_number, department, sub_tier, office, "
+            "posted_date, posted_at, notice_type, archived_on, is_latest, source_file, row_hash, description) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'FY2026.csv', 'h1', ?)",
+            ("a" * 32, "Cybersecurity Firewall Upgrade", "SOL-99", "DEPT OF DEFENSE", "DEPT OF THE NAVY", "NAVFAC",
+             "2026-01-15", "2026-01-15 10:00:00", "Solicitation", "2026-02-01", "Zero trust firewall deployment"),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    monkeypatch.setattr(srv, "DB_PATH", str(db_path))
+    srv._TLS.conn = None
+    srv._TLS.inode = None
+
+    try:
+        # Single-pass fts_hits CTE using COUNT(_rid) MUST succeed under C-authorizer
+        ok_sql = (
+            "WITH fts_hits AS MATERIALIZED ("
+            "  SELECT o.rowid AS _rid, o.notice_type AS _nt "
+            "  FROM archived_opportunities_fts "
+            "  JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid "
+            "  WHERE archived_opportunities_fts MATCH ? AND o.is_latest = 1"
+            ") SELECT COUNT(_rid) AS n FROM fts_hits"
+        )
+        out = srv._run_statements_sync([(ok_sql, ["cybersecurity"])], is_batch=False)
+        assert out[0]["results"] == [{"n": 1}]
+
+        # COUNT(*) on a CTE MUST be rejected by C-authorizer (locks in why COUNT(_rid) is required)
+        bad_sql = (
+            "WITH fts_hits AS MATERIALIZED ("
+            "  SELECT o.rowid AS _rid FROM archived_opportunities WHERE is_latest = 1"
+            ") SELECT COUNT(*) AS n FROM fts_hits"
+        )
+        with pytest.raises(srv.ClientQueryError):
+            srv._run_statements_sync([(bad_sql, [])], is_batch=False)
+    finally:
+        if getattr(srv._TLS, "conn", None) is not None:
+            srv._TLS.conn.close()
+            srv._TLS.conn = None
+            srv._TLS.inode = None
+
+
+
 

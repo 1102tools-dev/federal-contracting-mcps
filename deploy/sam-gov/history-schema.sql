@@ -70,8 +70,8 @@ CREATE INDEX IF NOT EXISTS arch_set_aside_posted ON archived_opportunities(is_la
 CREATE INDEX IF NOT EXISTS arch_type_posted ON archived_opportunities(is_latest, notice_type, posted_date DESC, posted_at DESC, notice_id ASC, department, set_aside_code, naics_code);
 CREATE INDEX IF NOT EXISTS arch_naics_posted ON archived_opportunities(is_latest, naics_code, posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code);
 CREATE INDEX IF NOT EXISTS arch_state_posted ON archived_opportunities(is_latest, office_state, posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code, naics_code);
-CREATE INDEX IF NOT EXISTS arch_dept_posted ON archived_opportunities(is_latest, department, posted_date DESC, posted_at DESC, notice_id ASC, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state);
-CREATE INDEX IF NOT EXISTS arch_deadline_posted ON archived_opportunities(is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code, naics_code);
+CREATE INDEX IF NOT EXISTS arch_dept_posted ON archived_opportunities(is_latest, department, posted_date DESC, posted_at DESC, notice_id ASC, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state, sub_tier, office);
+CREATE INDEX IF NOT EXISTS arch_deadline_posted ON archived_opportunities(is_latest, substr(response_deadline, 1, 10), posted_date DESC, posted_at DESC, notice_id ASC, department, notice_type, set_aside_code, naics_code, sub_tier, office, psc_code, pop_state, office_state);
 CREATE INDEX IF NOT EXISTS arch_rid_facets ON archived_opportunities(rowid, is_latest, posted_date, posted_at, notice_id, notice_type, set_aside_code, naics_code, psc_code, office_state, pop_state, department, sub_tier, office, response_deadline);
 
 -- Keyword search over titles and full descriptions (same tokenizer as active FTS5).

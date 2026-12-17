@@ -4,6 +4,8 @@ import {existsSync, readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
 import worker from "../src/index.ts";
+import {archiveRollupSpec} from "../src/explorer-api.ts";
+import {HistoryOriginError} from "../src/remote-sqlite.ts";
 import {ftsQuery} from "../src/tools.ts";
 
 const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -287,7 +289,8 @@ test("Silent Edits P0 + P1 #4 + P2: /changes uses covering index deferred-rowid 
   assert.equal(kwBody.has_more, true);
   assert.equal(kwBody.changes[0].solicitation_number, "GSA-MAS-2");
   assert.ok(seen.some(sql => /INDEXED BY chg_fts_cover/i.test(sql)), "FTS query must use chg_fts_cover covering index");
-  assert.ok(seen.some(sql => /FROM opportunity_changes_fts WHERE opportunity_changes_fts MATCH \?/i.test(sql)), "unfiltered FTS count uses FTS index directly");
+  assert.ok(seen.some(sql => /WITH fts_hits AS MATERIALIZED/i.test(sql) && /COUNT\(_id\)/i.test(sql)), "FTS /changes uses single-pass fts_hits CTE with COUNT(_id)");
+  assert.ok(!seen.some(sql => /WITH fts_hits/i.test(sql) && /COUNT\(\*\)/i.test(sql)), "FTS /changes CTE must never use COUNT(*) (C-authorizer safe)");
 
   // P1 #4: agency matches sub_tier ("Army") and office ("GSA").
   const armyBody: any = await (await get(env, "changes?agency=Army")).json();
@@ -579,4 +582,336 @@ test("Wave 6: Explorer /changes?agency=VA uses chg_dept_detected and inline arch
   for (const p of plans) {
     assert.match(p, /COVERING INDEX chg_dept_detected/, `expected chg_dept_detected, got: ${p}`);
   }
+});
+
+test("Wave 7: Explorer /search and /changes FTS5 use single-pass materialized fts_hits CTE with COUNT(_rid)/COUNT(_id), never COUNT(*)", async () => {
+  const actSeen: string[] = [];
+  const act = liveDb([
+    notice(801, {title: "Cybersecurity Zero Trust Support", description: "Enterprise cybersecurity engineering"}),
+    notice(802, {title: "Janitorial Services", description: "Building cleaning"}),
+  ], actSeen);
+
+  const archSqlite = new DatabaseSync(":memory:");
+  archSqlite.exec(historySchema);
+  const st = {
+    file_date: day(0), loaded_at: `${day(0)}T06:21:00Z`, archived_notices: 2, latest_versions: 2,
+    earliest_posted_date: "2021-01-01", latest_posted_date: day(-1), changes_tracked_since: "2021-01-01", logged_changes_count: 2,
+  };
+  for (const [k, v] of Object.entries(st)) archSqlite.prepare("INSERT INTO history_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+  for (const [n, title] of [[803, "Archived Cybersecurity Audit"], [804, "Archived Bridge Repair"]] as const) {
+    const r = {
+      archived_on: day(-20), source_file: "FY2025_archived.csv",
+      ...notice(n, {title, posted_date: day(-40), posted_at: `${day(-40)} 10:00:00`}),
+    };
+    const cols = Object.keys(r);
+    archSqlite.prepare(`INSERT INTO archived_opportunities (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...(Object.values(r) as any[]));
+  }
+  archSqlite.prepare(
+    "INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office, naics_code, changed_fields, old_values, new_values, description_diff) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(id(803), "SOL-803", "2026-12-10", "2026-12-10T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "ACC", "541512", '["description"]', "{}", "{}", "+cybersecurity requirement");
+
+  const histSeen: string[] = [];
+  const env = envFor(act, d1(archSqlite, histSeen));
+
+  // 1. /api/explorer/search with keywords runs single-pass fts_hits on both active and archived
+  const srchRes = await get(env, "search?keywords=cybersecurity&scope=both");
+  assert.equal(srchRes.status, 200);
+  const srchBody: any = await srchRes.json();
+  assert.equal(srchBody.total_matches, 2);
+  assert.equal(srchBody.active_matches, 1);
+  assert.equal(srchBody.archived_matches, 1);
+
+  const actFtsSqls = actSeen.filter(s => /opportunities_fts/i.test(s));
+  const histFtsSqls = histSeen.filter(s => /archived_opportunities_fts/i.test(s));
+  assert.equal(actFtsSqls.length, 1, "active FTS search must run in 1 single-pass statement");
+  assert.equal(histFtsSqls.length, 1, "archived FTS search must run in 1 single-pass statement");
+  assert.match(histFtsSqls[0], /WITH fts_hits AS MATERIALIZED/i);
+  assert.match(histFtsSqls[0], /COUNT\(_rid\)/i);
+  assert.doesNotMatch(histFtsSqls[0], /COUNT\(\*\)/i);
+
+  // 0-match edge case on /search
+  const zeroSrch: any = await (await get(env, "search?keywords=nonexistentxyzzy&scope=both")).json();
+  assert.equal(zeroSrch.total_matches, 0);
+  assert.deepEqual(zeroSrch.opportunities, []);
+
+  // 2. /api/explorer/changes with keywords + agency runs single-pass fts_hits (1 query, not 2)
+  histSeen.length = 0;
+  const chgRes = await get(env, "changes?keywords=cybersecurity&agency=DOD");
+  assert.equal(chgRes.status, 200);
+  const chgBody: any = await chgRes.json();
+  assert.equal(chgBody.total, 1);
+  assert.equal(chgBody.changes[0].solicitation_number, "SOL-803");
+  const chgFtsSqls = histSeen.filter(s => /opportunity_changes_fts/i.test(s));
+  assert.equal(chgFtsSqls.length, 1, "filtered FTS /changes must run in 1 single-pass statement");
+  assert.match(chgFtsSqls[0], /WITH fts_hits AS MATERIALIZED/i);
+  assert.match(chgFtsSqls[0], /COUNT\(_id\)/i);
+  assert.doesNotMatch(chgFtsSqls[0], /COUNT\(\*\)/i);
+
+  // offset >= total edge case on /changes
+  const pastOffset: any = await (await get(env, "changes?keywords=cybersecurity&agency=DOD&offset=50")).json();
+  assert.equal(pastOffset.total, 1);
+  assert.deepEqual(pastOffset.changes, []);
+});
+
+test("Wave 7: handleOverview parallelizes historyDb when archiveRollupSpec is null (no D1->Origin waterfall)", async () => {
+  // Verify archiveRollupSpec export
+  assert.notEqual(archiveRollupSpec({scope: "both", notice_types: [], naics_codes: [], psc_codes: [], set_aside_codes: [], open_only: false, closed_only: false}), null);
+  assert.equal(archiveRollupSpec({scope: "both", keywords: "cyber", notice_types: [], naics_codes: [], psc_codes: [], set_aside_codes: [], open_only: false, closed_only: false}), null);
+  assert.equal(archiveRollupSpec({scope: "both", naics_codes: ["5415"], notice_types: [], psc_codes: [], set_aside_codes: [], open_only: false, closed_only: false}), null);
+
+  const actBase = liveDb([notice(810, {naics_code: "541512"})]);
+  const histBase = historyDb([notice(811, {naics_code: "541512", posted_date: day(-40)})]);
+
+  let releaseActiveFacet!: () => void;
+  const activeFacetGate = new Promise<void>(resolve => { releaseActiveFacet = resolve; });
+  let histStartedBeforeActiveResolved = false;
+  let activeFacetResolved = false;
+
+  const slowAct = {
+    ...actBase,
+    prepare(sql: string) {
+      const base = actBase.prepare(sql);
+      return {
+        bind: (...values: unknown[]) => {
+          const stmt = base.bind(...values);
+          return {
+            all: async () => {
+              if (/WITH m AS MATERIALIZED/i.test(sql)) {
+                await activeFacetGate;
+                activeFacetResolved = true;
+              }
+              return stmt.all();
+            },
+          };
+        },
+      };
+    },
+  };
+  const spyHist = {
+    ...histBase,
+    prepare(sql: string) {
+      const base = histBase.prepare(sql);
+      return {
+        bind: (...values: unknown[]) => {
+          const stmt = base.bind(...values);
+          return {
+            all: async () => {
+              if (/archived_opportunities/i.test(sql) && !activeFacetResolved) {
+                histStartedBeforeActiveResolved = true;
+                releaseActiveFacet();
+              }
+              return stmt.all();
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const env = envFor(slowAct as any, spyHist as any);
+  const res = await get(env, "overview?naics_codes=541512");
+  assert.equal(res.status, 200);
+  assert.equal(histStartedBeforeActiveResolved, true, "filtered overview must start historyDb in parallel with active D1");
+  const body: any = await res.json();
+  assert.equal(body.totals.total, 2);
+});
+
+test("Wave 7: neither /mcp nor /api/explorer retries HTTP 503 Origin busy or D1 7429 overload errors", async () => {
+  const mkFailingDb = (errFactory: () => Error) => {
+    let calls = 0;
+    const db = {
+      prepare: (sql: string) => ({
+        bind: () => ({
+          all: async () => {
+            if (/load_status|history_status/i.test(sql)) {
+              return {results: [{loaded_at: `"${day(0)}T06:20:00Z"`, loading_started_at: null, file_date: `"${day(0)}"`}]};
+            }
+            calls += 1;
+            throw errFactory();
+          },
+        }),
+      }),
+      batch: async (stmts: any[]) => {
+        const out = [];
+        for (const s of stmts) out.push(await s.all());
+        return out;
+      },
+    };
+    return {db, getCalls: () => calls};
+  };
+
+  // 1. Explorer /search scope=archived with 503 Origin busy -> 0 retries (1 call)
+  const exp503 = mkFailingDb(() => new HistoryOriginError("history_origin_http", "Origin busy", 503));
+  const exp503Res = await get(envFor(liveDb([notice(820)]), exp503.db as any), "search?scope=archived&naics_codes=541512");
+  assert.equal(exp503Res.status, 503);
+  assert.equal(exp503.getCalls(), 1, "Explorer must not retry HTTP 503 Origin busy");
+
+  // 2. Explorer /search scope=active with D1 7429 overload -> 0 retries (1 call)
+  const exp7429 = mkFailingDb(() => new Error("D1_ERROR: [code: 7429] D1 DB is overloaded"));
+  const exp7429Res = await get(envFor(exp7429.db as any), "search?scope=active&naics_codes=541512");
+  assert.equal(exp7429Res.status, 503);
+  assert.equal(exp7429.getCalls(), 1, "Explorer must not retry D1 7429 overload");
+
+  // 3. MCP /mcp with 503 Origin busy -> 0 retries (1 call)
+  const mcp503 = mkFailingDb(() => new HistoryOriginError("history_origin_http", "Origin busy", 503));
+  const mcp503Res = await worker.fetch(new Request("https://sam.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_opportunities", arguments: {include_archived: true, naics_codes: ["541512"]}}}),
+  }), envFor(liveDb([notice(821)]), mcp503.db as any) as any);
+  assert.equal(mcp503Res.status, 200);
+  const mcp503Body: any = await mcp503Res.json();
+  assert.equal(mcp503Body.result.isError, true);
+  assert.equal(mcp503.getCalls(), 1, "MCP must not retry HTTP 503 Origin busy");
+
+  // 4. MCP /mcp with D1 7429 overload -> 0 retries (1 call)
+  const mcp7429 = mkFailingDb(() => new Error("D1_ERROR: [code: 7429] D1 DB is overloaded"));
+  const mcp7429Res = await worker.fetch(new Request("https://sam.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "search_opportunities", arguments: {naics_codes: ["541512"]}}}),
+  }), envFor(mcp7429.db as any) as any);
+  assert.equal(mcp7429Res.status, 200);
+  assert.equal(mcp7429.getCalls(), 1, "MCP must not retry D1 7429 overload");
+});
+
+test("Wave 7: per-isolate in-flight coalescing shares 1 fetch across concurrent identical misses on /mcp and /api/explorer/search", async () => {
+  const mkCache = () => {
+    const store = new Map<string, {body: string; headers: [string, string][]}>();
+    return {
+      async match(req: Request) {
+        const hit = store.get(req.url);
+        return hit ? new Response(hit.body, {headers: hit.headers}) : undefined;
+      },
+      async put(req: Request, res: Response) {
+        store.set(req.url, {body: await res.text(), headers: [...res.headers.entries()]});
+      },
+    };
+  };
+
+  // 1. Explorer /search coalescing (5 concurrent misses -> 1 DB query)
+  const actBase = liveDb([notice(830, {naics_code: "541512"})]);
+  let expQueryRuns = 0;
+  const slowExpDb = {
+    ...actBase,
+    prepare(sql: string) {
+      const base = actBase.prepare(sql);
+      return {
+        bind: (...values: unknown[]) => {
+          const stmt = base.bind(...values);
+          return {
+            all: async () => {
+              if (/FROM opportunities/i.test(sql) && /SELECT COUNT/i.test(sql)) {
+                expQueryRuns += 1;
+                await new Promise(r => setTimeout(r, 25));
+              }
+              return stmt.all();
+            },
+          };
+        },
+      };
+    },
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  };
+  const expEnv = {...envFor(slowExpDb as any), ANSWER_CACHE: mkCache()};
+  const expResponses = await Promise.all(Array.from({length: 5}, () => get(expEnv, "search?scope=active&naics_codes=541512")));
+  assert.equal(expQueryRuns, 1, "5 concurrent identical Explorer misses must coalesce to 1 DB fetch");
+  for (const r of expResponses) {
+    assert.equal(r.status, 200);
+    const j: any = await r.json();
+    assert.equal(j.total_matches, 1);
+  }
+
+  // 2. MCP /mcp coalescing (5 concurrent misses -> 1 DB query)
+  let mcpQueryRuns = 0;
+  const slowMcpDb = {
+    ...actBase,
+    prepare(sql: string) {
+      const base = actBase.prepare(sql);
+      return {
+        bind: (...values: unknown[]) => {
+          const stmt = base.bind(...values);
+          return {
+            all: async () => {
+              if (/FROM opportunities/i.test(sql) && /SELECT COUNT/i.test(sql)) {
+                mcpQueryRuns += 1;
+                await new Promise(r => setTimeout(r, 25));
+              }
+              return stmt.all();
+            },
+          };
+        },
+      };
+    },
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  };
+  const mcpEnv = {...envFor(slowMcpDb as any), ANSWER_CACHE: mkCache()};
+  const mkMcpReq = () => worker.fetch(new Request("https://sam.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_opportunities", arguments: {naics_codes: ["541512"]}}}),
+  }), mcpEnv as any);
+  const mcpResponses = await Promise.all(Array.from({length: 5}, mkMcpReq));
+  assert.equal(mcpQueryRuns, 1, "5 concurrent identical MCP misses must coalesce to 1 DB fetch");
+  for (const r of mcpResponses) {
+    assert.equal(r.status, 200);
+    const j: any = await r.json();
+    assert.equal(j.result.structuredContent.total_matches, 1);
+  }
+});
+
+test("Wave 7: /mcp skips RATE_COUNTER DO RPC on L1 cache hits and enforces it on cache misses", async () => {
+  const store = new Map<string, {body: string; headers: [string, string][]}>();
+  const cache = {
+    async match(req: Request) {
+      const hit = store.get(req.url);
+      return hit ? new Response(hit.body, {headers: hit.headers}) : undefined;
+    },
+    async put(req: Request, res: Response) {
+      store.set(req.url, {body: await res.text(), headers: [...res.headers.entries()]});
+    },
+  };
+  let doHits = 0;
+  let denyNext = false;
+  const rateCounter = {
+    idFromName: (name: string) => name,
+    get: () => ({
+      fetch: async () => {
+        doHits += 1;
+        return new Response(null, {status: denyNext ? 429 : 200});
+      },
+    }),
+  };
+  const env = {...envFor(liveDb([notice(840, {naics_code: "541512"})])), ANSWER_CACHE: cache, RATE_COUNTER: rateCounter};
+  const call = (naics: string) => worker.fetch(new Request("https://sam.1102tools.com/mcp", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.10"},
+    body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_opportunities", arguments: {naics_codes: [naics]}}}),
+  }), env as any);
+
+  // First call: cache miss -> RATE_COUNTER DO called once
+  const r1 = await call("541512");
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(doHits, 1, "cache miss must call RATE_COUNTER DO once");
+
+  // Second identical call: cache hit -> RATE_COUNTER DO NOT called
+  const r2 = await call("541512");
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(doHits, 1, "cache hit must skip RATE_COUNTER DO");
+
+  // New uncached call when RATE_COUNTER returns 429 -> HTTP 429
+  denyNext = true;
+  const r3 = await call("541511");
+  assert.equal(r3.status, 429);
+  assert.equal(doHits, 2);
 });

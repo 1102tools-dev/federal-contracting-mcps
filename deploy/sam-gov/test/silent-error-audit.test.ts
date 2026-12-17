@@ -251,15 +251,13 @@ test("fix 8: get_data_status propagates historyDb failure and get_opportunity fl
     VALUES (?, 'SOL-SIB', 'Main', 'Solicitation', '2026-12-10', '2026-12-10 10:00:00', 1, 'd', 'h1')`).run(nid);
   const {raw: histRaw, db: histDb} = sqliteDb("history-schema.sql");
   seedHistory(histRaw);
-  let histCalls = 0;
   const flakyOlder: Database = {
     prepare(sql: string) {
       return {
         bind(...params: unknown[]) {
           return {
             async all<T>() {
-              histCalls++;
-              if (histCalls > 1) throw new Error("D1_ERROR: sibling lookup failed");
+              if (/solicitation_number\s*=/i.test(sql)) throw new Error("D1_ERROR: sibling lookup failed");
               return histDb.prepare(sql).bind(...params).all<T>();
             },
           };

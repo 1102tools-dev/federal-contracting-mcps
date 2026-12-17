@@ -183,3 +183,15 @@ test("exclusion program, classification, agency, and country filters use coverin
  }
  sqlite.close();
 });
+
+test("Wave 7: 1-char exclusion name rejects before querying and unfiltered search uses extract_status.row_count without scanning counts CTE", async () => {
+ const {db, sqlite, plans} = database();
+ await assert.rejects(searchExclusions(db, {entity_name: "A"}), /at least 2 characters/);
+ await assert.rejects(searchExclusions(db, {entity_name: "A LLC"}), /at least 2 characters/);
+ plans.length = 0;
+ const unfiltered = await searchExclusions(db, {});
+ assert.equal(unfiltered.totalRecords, 4);
+ assert.equal(unfiltered.activeRecordsInFile, undefined);
+ assert.ok(!plans.some(p => /MATERIALIZE counts/i.test(p)), `unfiltered search should skip counts CTE: ${plans.join(" | ")}`);
+ sqlite.close();
+});

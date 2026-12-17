@@ -41,8 +41,9 @@ function globCharacters(value: string): string {
 export function fastGlobPredicate(column: string, query: string): {sql: string; values: unknown[]} {
   const compact = normalizedName(query);
   if (!compact || nameWords(query).every(w => w === "and")) throw new ToolError("Name must contain a meaningful name beyond punctuation and company suffixes.");
-  const lowered = `lower(replace(coalesce(${column}, ''), '&', 'and'))`;
   const chars = [...compact];
+  if (chars.length < 2) throw new ToolError("Name must contain a meaningful name of at least 2 characters beyond punctuation and company suffixes (or add another filter).");
+  const lowered = `lower(replace(coalesce(${column}, ''), '&', 'and'))`;
   if (chars.length === 2) {
     // For 2-char names (e.g. "GE Corp" -> "ge", "3M Company" -> "3m"), "*g*e*"
     // matches ~500k unrelated names ("Technologies", "Management") and blows D1
@@ -60,6 +61,7 @@ export function fastGlobPredicate(column: string, query: string): {sql: string; 
 export function namePredicate(columns: string[], query: string) {
   const compact = normalizedName(query);
   if (!compact || nameWords(query).every(w => w === "and")) throw new ToolError("Name must contain a meaningful name beyond punctuation and company suffixes.");
+  if ([...compact].length < 2) throw new ToolError("Name must contain a meaningful name of at least 2 characters beyond punctuation and company suffixes (or add another filter).");
   // Cheap subsequence prefilter preserves punctuation/spacing variants. Only
   // survivors pay for the full normalization; no new columns or indexes.
   const values: unknown[] = [];

@@ -263,15 +263,26 @@ test("selective entity filters suppress entities_status_name and composite index
   const {db, sqlite, queries} = database();
   // Composite sort-order indexes handle state-only, purpose-only, and state + exact 6-digit primary_naics
   // with zero temp B-tree and zero entities_status_name scan.
-  for (const [args, expectedIndex] of [
-    [{primary_naics: "541512", state_code: "VA"}, /entities_state_naics/],
-    [{state_code: "VA"}, /entities_state_status_name/],
-    [{state_code: "VA", business_type_code: "QF"}, /entities_state_status_name/],
-    [{state_code: "VA", purpose_of_registration: "Z1", business_type_code: "QF"}, /entities_state_status_name|entities_purpose_status/],
-    [{purpose_of_registration: "Z3"}, /entities_purpose_status/],
-  ] as [Record<string, unknown>, RegExp][]) {
+  const highCardDb = {
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          queries.push({sql, values});
+          if (/SELECT COUNT\(\*\) AS n FROM \(SELECT 1 FROM/.test(sql)) return {results: [{n: 50000}]};
+          return {results: sqlite.prepare(sql).all(...values as any[]) as any[]};
+        },
+      }),
+    }),
+  };
+  for (const [args, expectedIndex, targetDb] of [
+    [{primary_naics: "541512", state_code: "VA"}, /entities_state_naics/, db],
+    [{state_code: "VA"}, /entities_state_status_name/, db],
+    [{state_code: "VA", business_type_code: "QF"}, /entities_state_status_name/, highCardDb],
+    [{state_code: "VA", purpose_of_registration: "Z1", business_type_code: "QF"}, /entities_state_status_name|entities_purpose_status/, highCardDb],
+    [{purpose_of_registration: "Z3"}, /entities_purpose_status/, db],
+  ] as [Record<string, unknown>, RegExp, typeof db][]) {
     queries.length = 0;
-    await searchEntities(db, args);
+    await searchEntities(targetDb, args);
     const q = queries.at(-1)!;
     const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + q.sql).all(...q.values as any[]) as any[])
       .map(r => r.detail)
@@ -293,7 +304,7 @@ test("selective entity filters suppress entities_status_name and composite index
       res.entityData.map((e: any) => e.entityRegistration.ueiSAM),
       ["ABCDEFGHIJK1", "ABCDEFGHIJK3"],
     );
-    const q = queries[0];
+    const q = queries.at(-1)!;
     assert.match(q.sql, /\+e\.registration_status = \?/);
     const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + q.sql).all(...q.values as any[]) as any[])
       .map(r => r.detail)
@@ -320,17 +331,6 @@ test("selective entity filters suppress entities_status_name and composite index
   }
   // High-cardinality single filters (probe > cap) stay on entities_status_name for fast page 0,
   // and business_type_code uses EXISTS so common codes like 2X never materialize 660k-row IN lists.
-  const highCardDb = {
-    prepare: (sql: string) => ({
-      bind: (...values: unknown[]) => ({
-        all: async () => {
-          queries.push({sql, values});
-          if (/SELECT COUNT\(\*\) AS n FROM \(SELECT 1 FROM/.test(sql)) return {results: [{n: 50000}]};
-          return {results: sqlite.prepare(sql).all(...values as any[]) as any[]};
-        },
-      }),
-    }),
-  };
   for (const args of [{business_type_code: "QF"}, {primary_naics: "54"}]) {
     queries.length = 0;
     await searchEntities(highCardDb, args);
@@ -451,4 +451,70 @@ test("Wave 4: SBA+any_naics probes any_naics via EXISTS, broad NAICS+business st
   queries.length = 0;
   await searchEntities(db, {legal_business_name: "Alpha", purpose_of_registration: "Z1"});
   assert.doesNotMatch(queries[0].sql, /INDEXED BY entities_dba_name/);
+});
+
+test("Wave 7: 1-char name guard, bounded broad name scan, rare business+state/purpose probe, 6-digit any_naics probe, and name+SBA deferred sort", async () => {
+  const {db, sqlite, queries} = database();
+  // 1. 1-char name queries reject before querying D1.
+  for (const bad of ["A", "A LLC", "Z."]) {
+    queries.length = 0;
+    await assert.rejects(searchEntities(db, {legal_business_name: bad}), /at least 2 characters/);
+    assert.equal(queries.length, 0);
+  }
+  // 2. Broad/2-char unindexed name queries (including with purpose="Z2") bound name_raw via LIMIT and avoid full 900k scan.
+  queries.length = 0;
+  await searchEntities(db, {legal_business_name: "Alpha", purpose_of_registration: "Z2"});
+  assert.match(queries[0].sql, /LIMIT 1001/);
+  // 3. Rare business_type_code (A3) combined with state or purpose probes entity_business_types and drives via IN.
+  for (const args of [{business_type_code: "A3", purpose_of_registration: "Z2"}, {business_type_code: "A3", state_code: "CA"}]) {
+    queries.length = 0;
+    const res = await searchEntities(db, args);
+    assert.equal(res.totalRecords, 0);
+    const main = queries.at(-1)!;
+    assert.match(main.sql, /e\.entity_id IN \(SELECT entity_id FROM entity_business_types WHERE kind = \? AND code = \?\)/);
+    assert.match(main.sql, /\+e\.registration_status = \?/);
+  }
+  // 4. High-cardinality 6-digit any_naics (alone or with state_code) uses EXISTS + covering sort-order index without +e.registration_status.
+  const highCardDb = {
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          queries.push({sql, values});
+          if (/SELECT COUNT\(\*\) AS n FROM \(SELECT 1 FROM/.test(sql)) return {results: [{n: 50000}]};
+          return {results: sqlite.prepare(sql).all(...values as any[]) as any[]};
+        },
+      }),
+    }),
+  };
+  for (const [args, idx] of [
+    [{any_naics: "541511"}, /entities_status_name/],
+    [{any_naics: "541511", state_code: "VA"}, /entities_state_status_name/],
+  ] as [Record<string, unknown>, RegExp][]) {
+    queries.length = 0;
+    await searchEntities(highCardDb, args);
+    const main = queries.at(-1)!;
+    assert.match(main.sql, /EXISTS \(SELECT 1 FROM entity_naics en/);
+    assert.doesNotMatch(main.sql, /\+e\.registration_status = \?/);
+    const plan = (sqlite.prepare("EXPLAIN QUERY PLAN " + main.sql).all(...main.values as any[]) as any[])
+      .map(r => r.detail).join("\n");
+    assert.match(plan, idx);
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+  }
+  // 5. name + sba uses deferred-rowid sort (record_json not copied into temp B-tree) and skips json_each when certificationExitDate is absent.
+  sqlite.prepare("INSERT INTO entity_business_types VALUES (?,?,?)").run("ABCDEFGHIJK1-record", "A6", "sba");
+  sqlite.prepare("INSERT INTO entity_business_types VALUES (?,?,?)").run("ABCDEFGHIJK3-record", "A6", "sba");
+  sqlite.prepare("UPDATE entities SET record_json=? WHERE uei=?").run(
+    JSON.stringify({entityRegistration: {ueiSAM: "ABCDEFGHIJK1", legalBusinessName: "Alpha Systems LLC"}, coreData: {businessTypes: {sbaBusinessTypeList: [{sbaBusinessTypeCode: "A6", certificationExitDate: "2020-01-01"}]}}}),
+    "ABCDEFGHIJK1",
+  );
+  sqlite.prepare("UPDATE entities SET record_json=? WHERE uei=?").run(
+    JSON.stringify({entityRegistration: {ueiSAM: "ABCDEFGHIJK3", legalBusinessName: "Alpha_100% Incorporated"}, coreData: {businessTypes: {sbaBusinessTypeList: [{sbaBusinessTypeCode: "A6", certificationExitDate: "2035-01-01"}]}}}),
+    "ABCDEFGHIJK3",
+  );
+  queries.length = 0;
+  const sbaNamed = await searchEntities(db, {legal_business_name: "Alpha", sba_business_type_code: "A6"}, new Date("2026-12-16T00:00:00Z"));
+  assert.deepEqual(sbaNamed.entityData.map((e: any) => e.entityRegistration.ueiSAM), ["ABCDEFGHIJK3", "ABCDEFGHIJK1"]);
+  assert.match(queries[0].sql, /JOIN entities e ON e\.rowid = k\.matched_rowid/);
+  assert.match(queries[0].sql, /instr\(record_json, 'certificationExitDate'\) = 0/);
+  assert.match(queries[0].sql, /FROM matched_keys LIMIT 1001/);
 });

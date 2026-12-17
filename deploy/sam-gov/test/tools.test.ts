@@ -1494,7 +1494,7 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   const chgBody: any = await chgKw.json();
   assert.equal(chgBody.total, 1);
   assert.equal(chgBody.changes[0].solicitation_number, "SOL-EDIT-99");
-  assert.ok(chgPlans.length >= 2, "Silent Edits keyword search ran via opportunity_changes_fts");
+  assert.ok(chgPlans.length >= 1, "Silent Edits keyword search ran via opportunity_changes_fts");
   for (const p of chgPlans) {
     assert.match(p, /opportunity_changes_fts/, `Expected FTS5 plan on Silent Edits, got: ${p}`);
   }
@@ -1527,7 +1527,9 @@ test("archived keyword search folds no-response counts and skips bm25 when not s
   assert.equal(res.total_matches, 4);
   assert.ok(res.notes.some(n => /2 of the 4 matches are award notices or justifications/.test(n)), "folded award/justification note preserved");
   const ftsQueries = histSql.filter(s => s.includes("archived_opportunities_fts"));
-  assert.equal(ftsQueries.length, 2, "only 1 count scan + 1 row scan on history shard (no separate noResponseQuery)");
+  assert.equal(ftsQueries.length, 1, "single-pass fts_hits CTE runs FTS5 once on history shard (count + noResponse + rows)");
+  assert.ok(ftsQueries[0].includes("WITH fts_hits AS MATERIALIZED"));
+  assert.ok(!/COUNT\s*\(\s*\*\s*\)/i.test(ftsQueries[0]), "CTE query must never use COUNT(*) (breaks server.py C authorizer)");
   assert.ok(ftsQueries.every(s => !s.includes("bm25(")), "sort=newest must not compute bm25() on archived FTS rows");
 
   histSql.length = 0;
@@ -1695,8 +1697,271 @@ test("Wave 6: canonical department archive index, single-pass USACE cand CTE, ti
   assert.equal(archDetail.found, true);
   assert.equal(r2Gets, 0, "archived notice must skip R2 attachment fetch");
 
-  // 6. get_opportunity batches Hop-2 historyDb queries when active notice needs both archived siblings + sol changes
+  // 6. get_opportunity checks fast local D1 first for notice_id so active notices hit historyDb in 1 single batch (not 2)
   histBatchCount = 0;
   await getOpportunity(act as any, {notice_id: id(8001)}, NOW, spyHist as any);
-  assert.equal(histBatchCount, 2, "expected Hop-1 batch + single Hop-2 batch on historyDb");
+  assert.equal(histBatchCount, 1, "expected single batched historyDb round-trip for active notice_id");
+});
+
+test("Wave 7: single-pass archive FTS5 CTE, folded pop_state hint, forced solicitation index, multi-type UNION ALL, sub_tier facet guard, mirrored summary rollups, and single-query getDataStatus", async () => {
+  const act = database(true, [
+    notice(9001, {
+      title: "Active Cybersecurity Platform",
+      department: "VETERANS AFFAIRS, DEPARTMENT OF",
+      sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF",
+      office: "TECHNOLOGY ACQUISITION CENTER",
+      posted_date: "2026-10-01",
+      posted_at: "2026-10-01 10:00:00",
+      solicitation_number: "VA-W7-9001",
+      notice_type: "Solicitation",
+      set_aside_code: "SBA",
+      pop_state: "VA",
+      office_state: "VA",
+    }),
+  ]);
+  const hist = historyDatabase([
+    archivedNotice(9101, {
+      title: "Archived Cybersecurity Monitoring",
+      department: "VETERANS AFFAIRS, DEPARTMENT OF",
+      sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF",
+      office: "NAC HINES",
+      posted_date: "2024-05-10",
+      posted_at: "2024-05-10 10:00:00",
+      solicitation_number: "VA-W7-9001",
+      notice_type: "Solicitation",
+      set_aside_code: "SBA",
+      pop_state: "VA",
+      office_state: "VA",
+    }),
+    archivedNotice(9102, {
+      title: "Archived Cybersecurity Assessment",
+      department: "VETERANS AFFAIRS, DEPARTMENT OF",
+      sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF",
+      office: "TAC AUSTIN",
+      posted_date: "2024-06-15",
+      posted_at: "2024-06-15 10:00:00",
+      solicitation_number: "VA-W7-9102",
+      notice_type: "Combined Synopsis/Solicitation",
+      set_aside_code: "SDVOSBC",
+      pop_state: null,
+      office_state: "VA",
+    }),
+    archivedNotice(9103, {
+      title: "Archived Cybersecurity Award",
+      department: "DEPT OF DEFENSE",
+      sub_tier: "DEPT OF THE ARMY",
+      office: "ACC-APG",
+      posted_date: "2024-07-01",
+      posted_at: "2024-07-01 10:00:00",
+      solicitation_number: "DOD-W7-9103",
+      notice_type: "Award Notice",
+      set_aside_code: "SBA",
+      pop_state: "MD",
+      office_state: "MD",
+    }),
+  ]);
+  // Add an in-place change on the archived sibling sharing VA-W7-9001
+  hist.raw.prepare(
+    `INSERT INTO opportunity_changes (notice_id, solicitation_number, detected_date, detected_at, department, sub_tier, office, naics_code, changed_fields, old_values, new_values)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id(9101), "VA-W7-9001", "2024-05-12", "2024-05-12T12:00:00Z",
+    "VETERANS AFFAIRS, DEPARTMENT OF", "VETERANS AFFAIRS, DEPARTMENT OF", "NAC HINES", "541512",
+    JSON.stringify(["response_deadline"]), JSON.stringify({response_deadline: "2024-05-20"}), JSON.stringify({response_deadline: "2024-05-25"}),
+  );
+
+  // Populate mirrored archive rollups + archive_history_meta in active D1 load_status
+  act.raw.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?), (?, ?), (?, ?), (?, ?)").run(
+    "archive_history_meta", JSON.stringify({
+      retention_window: "6 years rolling",
+      retention_cutoff_posted_date: "2020-10-01",
+      archived_notices: 3,
+      archived_latest_versions: 3,
+      earliest_posted_date: "2024-05-10",
+      latest_posted_date: "2024-07-01",
+      loaded_at: "2026-10-10T06:00:00Z",
+      in_place_changes_tracked_since: "2024-05-12",
+      logged_changes_count: 1,
+    }),
+    "archive_explorer_agency_rollups", JSON.stringify({
+      "VETERANS AFFAIRS, DEPARTMENT OF": {
+        total: 2,
+        notice_type: [{value: "Solicitation", count: 1}, {value: "Combined Synopsis/Solicitation", count: 1}],
+        set_aside: [{value: "SBA", count: 1}, {value: "SDVOSBC", count: 1}],
+        agency: [{value: "VETERANS AFFAIRS, DEPARTMENT OF", count: 2}],
+        timeline: [{value: "2024-06", count: 1}, {value: "2024-05", count: 1}],
+        naics: [{value: "541512", count: 2}],
+      },
+    }),
+    "archive_explorer_sa_rollups", JSON.stringify({
+      SBA: {
+        total: 2,
+        notice_type: [{value: "Solicitation", count: 1}, {value: "Award Notice", count: 1}],
+        set_aside: [{value: "SBA", count: 2}],
+        agency: [{value: "VETERANS AFFAIRS, DEPARTMENT OF", count: 1}, {value: "DEPT OF DEFENSE", count: 1}],
+        timeline: [{value: "2024-07", count: 1}, {value: "2024-05", count: 1}],
+        naics: [{value: "541512", count: 2}],
+      },
+    }),
+    "archive_explorer_nt_rollups", JSON.stringify({
+      Solicitation: {
+        total: 1,
+        notice_type: [{value: "Solicitation", count: 1}],
+        set_aside: [{value: "SBA", count: 1}],
+        agency: [{value: "VETERANS AFFAIRS, DEPARTMENT OF", count: 1}],
+        timeline: [{value: "2024-05", count: 1}],
+        naics: [{value: "541512", count: 1}],
+      },
+    }),
+  );
+
+  const actSql: string[] = [];
+  const actPlans: string[] = [];
+  const spyAct = {
+    ...act,
+    prepare(sql: string) {
+      return {
+        bind: (...values: unknown[]) => ({
+          all: async () => {
+            actSql.push(sql);
+            if (/FROM opportunities/.test(sql)) {
+              const plan = act.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
+              actPlans.push(plan);
+            }
+            return act.prepare(sql).bind(...values).all();
+          },
+        }),
+      };
+    },
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  };
+
+  const histSql: string[] = [];
+  const histPlans: string[] = [];
+  let histBatchCount = 0;
+  const spyHist = {
+    ...hist,
+    prepare(sql: string) {
+      return {
+        bind: (...values: unknown[]) => ({
+          all: async () => {
+            histSql.push(sql);
+            if (/archived_opportunities/.test(sql)) {
+              const plan = hist.raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values).map((r: any) => r.detail).join(" | ");
+              histPlans.push(plan);
+            }
+            return hist.prepare(sql).bind(...values).all();
+          },
+        }),
+      };
+    },
+    async batch(stmts: any[]) {
+      histBatchCount += 1;
+      const out = [];
+      for (const s of stmts) out.push(await s.all());
+      return out;
+    },
+  };
+
+  // 1. Single-pass archive FTS5 CTE with relevance sort + zero-match + no COUNT(*) on CTE
+  const ftsRes = await searchOpportunities(spyAct as any, {keywords: "cybersecurity", include_archived: true}, NOW, spyHist as any);
+  assert.equal(ftsRes.total_matches, 4);
+  assert.equal(ftsRes.returned, 4);
+  const ftsQueries = histSql.filter(s => s.includes("archived_opportunities_fts"));
+  assert.equal(ftsQueries.length, 1, "archive FTS5 search must run in ONE single-pass CTE");
+  assert.ok(ftsQueries[0].includes("WITH fts_hits AS MATERIALIZED"));
+  assert.ok(ftsQueries[0].includes("COUNT(_rid)"), "CTE must use COUNT(_rid), never COUNT(*)");
+  assert.ok(!/COUNT\s*\(\s*\*\s*\)/i.test(ftsQueries[0]), "CTE must not contain COUNT(*)");
+
+  // Zero-match single-pass FTS5 returns 0 cleanly
+  histSql.length = 0;
+  const ftsZero = await searchOpportunities(spyAct as any, {keywords: "nonexistentxyztoken", include_archived: true}, NOW, spyHist as any);
+  assert.equal(ftsZero.total_matches, 0);
+  assert.equal(ftsZero.returned, 0);
+  assert.equal(histSql.filter(s => s.includes("archived_opportunities_fts")).length, 1);
+
+  // 2. Folded place_of_performance_state + keywords runs FTS5 ONCE (not 3x) and preserves office_state hint
+  histSql.length = 0;
+  const popFts = await searchOpportunities(spyAct as any, {keywords: "cybersecurity", place_of_performance_state: "VA", include_archived: true}, NOW, spyHist as any);
+  assert.equal(popFts.total_matches, 2); // 9001 (active) + 9101 (archived)
+  assert.ok(popFts.notes.some(n => n.includes("1 more matching notices leave the place of performance blank but have a contracting office in VA")), `expected folded office_state hint, got: ${JSON.stringify(popFts.notes)}`);
+  const popFtsQueries = histSql.filter(s => s.includes("archived_opportunities_fts"));
+  assert.equal(popFtsQueries.length, 1, "pop_state + keywords must fold officeStateQuery into the single FTS5 CTE");
+  assert.ok(!/COUNT\s*\(\s*\*\s*\)/i.test(popFtsQueries[0]));
+
+  // 3. Forced INDEXED BY opp_solicitation (active) and arch_solicitation (archived)
+  actPlans.length = 0;
+  histPlans.length = 0;
+  const solAct = await searchOpportunities(spyAct as any, {solicitation_number: "VA-W7-9001"}, NOW);
+  assert.equal(solAct.total_matches, 1);
+  assert.ok(actPlans.length >= 2);
+  for (const plan of actPlans) {
+    assert.match(plan, /INDEX opp_solicitation/, `expected opp_solicitation seek, got: ${plan}`);
+  }
+  const solArch = await searchOpportunities(spyAct as any, {solicitation_number: "VA-W7-9001", include_archived: true}, NOW, spyHist as any);
+  assert.equal(solArch.total_matches, 2);
+  assert.ok(histPlans.length >= 2);
+  for (const plan of histPlans) {
+    assert.match(plan, /INDEX arch_solicitation/, `expected arch_solicitation seek, got: ${plan}`);
+  }
+
+  // 4. Multi-value notice_types (2-5 types) on archive uses UNION ALL over INDEXED BY arch_type_posted
+  histSql.length = 0;
+  histPlans.length = 0;
+  const multiType = await searchOpportunities(spyAct as any, {
+    notice_types: ["Solicitation", "Combined Synopsis/Solicitation"],
+    include_archived: true,
+  }, NOW, spyHist as any);
+  assert.equal(multiType.total_matches, 3); // 9001 + 9101 + 9102
+  const unionStmt = histSql.find(s => s.includes("UNION ALL"));
+  assert.ok(unionStmt, "multi-value notice_types on archive must use UNION ALL over arch_type_posted");
+  assert.ok(unionStmt!.includes("INDEXED BY arch_type_posted"));
+  assert.ok(histPlans.some(p => /COVERING INDEX arch_type_posted/.test(p)), `expected COVERING INDEX arch_type_posted in UNION ALL plan, got: ${histPlans.join(" ;; ")}`);
+
+  // 5. facetFrom guards canonical department + group_by="sub_tier"/"office" to use covering arch_facets
+  histSql.length = 0;
+  histPlans.length = 0;
+  const subTierSum = await summarizeOpportunities(spyAct as any, {group_by: "sub_tier", agency: "VA", include_archived: true}, NOW, spyHist as any);
+  assert.equal(subTierSum.archived_matches, 2);
+  assert.ok(histSql.some(s => s.includes("INDEXED BY arch_facets")), "group_by=sub_tier must not force arch_dept_posted");
+  assert.match(histPlans[0], /COVERING INDEX arch_facets/);
+
+  // 6. summarizeOpportunities uses active D1 mirrored archive_explorer_agency/sa/nt_rollups with 0 historyDb queries
+  histSql.length = 0;
+  histBatchCount = 0;
+  const vaBySa = await summarizeOpportunities(spyAct as any, {group_by: "set_aside", agency: "VA", include_archived: true}, NOW, spyHist as any);
+  assert.equal(vaBySa.archived_matches, 2);
+  assert.equal(histSql.length, 0, "mirrored archive_explorer_agency_rollups must skip historyDb completely");
+  assert.equal(histBatchCount, 0);
+
+  const sbaByAgency = await summarizeOpportunities(spyAct as any, {group_by: "agency", set_aside_codes: ["SBA"], include_archived: true}, NOW, spyHist as any);
+  assert.equal(sbaByAgency.archived_matches, 2);
+  assert.ok(sbaByAgency.notes.some(n => n.includes("1 of the 3 matches is an award notice or justification")));
+  assert.equal(histSql.length, 0, "mirrored archive_explorer_sa_rollups must skip historyDb completely");
+
+  const solByMonth = await summarizeOpportunities(spyAct as any, {group_by: "posted_month", notice_types: ["Solicitation"], posted_from: "2024-05-01", posted_to: "2024-05-31", include_archived: true}, NOW, spyHist as any);
+  assert.equal(solByMonth.archived_matches, 1);
+  assert.equal(histSql.length, 0, "mirrored archive_explorer_nt_rollups with month-aligned slice must skip historyDb completely");
+
+  // 7. getOpportunity(notice_id) on active notice hits historyDb in 1 batch and returns archived sibling + sol changes
+  histBatchCount = 0;
+  histSql.length = 0;
+  const detail = await getOpportunity(spyAct as any, {notice_id: id(9001)}, NOW, spyHist as any);
+  assert.equal(detail.found, true);
+  assert.equal(histBatchCount, 1, "active notice_id lookup must make only 1 batched round-trip to historyDb");
+  assert.equal((detail as any).related_notices.length, 1);
+  assert.equal((detail as any).related_notices[0].notice_id, id(9101));
+  assert.equal((detail as any).revision_history.length, 1);
+
+  // 8. getDataStatus reuses s.archive_history_meta from status(db) without a second load_status query
+  actSql.length = 0;
+  histSql.length = 0;
+  const ds = await getDataStatus(spyAct as any, {}, NOW, spyHist as any);
+  assert.equal((ds as any).history.archived_notices, 3);
+  assert.equal(actSql.filter(s => s.includes("load_status")).length, 1, "getDataStatus must read load_status only once");
+  assert.equal(histSql.length, 0, "getDataStatus must not hit historyDb when archive_history_meta is mirrored");
 });

@@ -161,6 +161,11 @@ server {
     server_tokens off;
     client_max_body_size 128k;
     proxy_read_timeout 20s;
+    gzip on;
+    gzip_types application/json;
+    gzip_min_length 1024;
+    gzip_comp_level 4;
+    gzip_proxied any;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }

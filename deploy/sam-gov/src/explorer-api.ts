@@ -127,7 +127,7 @@ const SET_ASIDE_WITH_UNSPEC = [...SET_ASIDE_CODES, "(Unspecified)"];
 const SOL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9/_.-]{2,63}$/;
 const MAX_SEARCH_WINDOW = 3000;
 
-interface FilterInput {
+export interface FilterInput {
   scope: "both" | "active" | "archived";
   keywords?: string;
   notice_types: string[];
@@ -414,7 +414,7 @@ function isUnfiltered(f: FilterInput): boolean {
     !f.posted_from && !f.posted_to && !f.deadline_from && !f.deadline_to && !f.open_only && !f.closed_only;
 }
 
-interface RollupShape {
+export interface RollupShape {
   total: number;
   timeline: {value: string | null; count: number}[];
   agency: {value: string | null; count: number}[];
@@ -452,7 +452,7 @@ function setRollupMemCache(key: string, value: unknown, ttlMs = 60_000): void {
 const ARCHIVE_DEGRADED_REASON = "6-year historical archive is temporarily unavailable. Showing live SAM.gov notices only.";
 const ARCHIVE_ONLY_UNAVAILABLE_ERROR = "SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still available.";
 
-function archiveRollupSpec(f: FilterInput): {statusKey: string; codes: string[] | null; partialMap?: boolean} | null {
+export function archiveRollupSpec(f: FilterInput): {statusKey: string; codes: string[] | null; partialMap?: boolean} | null {
   if (
     f.keywords || f.naics_codes.length || f.psc_codes.length ||
     f.office_state || f.place_of_performance_state || f.posted_from || f.posted_to ||
@@ -791,7 +791,19 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
   };
 
   let archiveDegraded = false;
-  const [heroStatus, actRollup, mirroredCombinedArchive] = await Promise.all([
+  const canUseMirroredArchive = wantArchived && archiveRollupSpec(f) !== null;
+  const runHistDirect = async (): Promise<(RollupShape | null)[]> => {
+    try {
+      return await Promise.all(historyDbs.map((hdb, idx) => runFacetBatch(hdb, true, idx)));
+    } catch (err) {
+      if (f.scope === "both" && err instanceof HistoryOriginError) {
+        archiveDegraded = true;
+        return [];
+      }
+      throw err;
+    }
+  };
+  const [heroStatus, actRollup, mirroredCombinedArchive, directHistRollups] = await Promise.all([
     f.scope !== "archived"
       ? statusPromise.catch(err => {
           if (err instanceof HistoryOriginError) {
@@ -802,25 +814,21 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
         })
       : statusPromise,
     wantActive ? runFacetBatch(db, false, -1) : Promise.resolve(null),
-    wantArchived
+    canUseMirroredArchive
       ? readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null)
+      : Promise.resolve(null),
+    wantArchived && !canUseMirroredArchive
+      ? runHistDirect()
       : Promise.resolve(null),
   ]);
   let histRollups: (RollupShape | null)[] = [];
   if (wantArchived) {
     if (mirroredCombinedArchive) {
       histRollups = [mirroredCombinedArchive];
+    } else if (directHistRollups !== null) {
+      histRollups = directHistRollups;
     } else {
-      try {
-        histRollups = await Promise.all(historyDbs.map((hdb, idx) => runFacetBatch(hdb, true, idx)));
-      } catch (err) {
-        if (f.scope === "both" && err instanceof HistoryOriginError) {
-          archiveDegraded = true;
-          histRollups = [];
-        } else {
-          throw err;
-        }
-      }
+      histRollups = await runHistDirect();
     }
   }
 
@@ -964,16 +972,29 @@ async function queryMergedSearch(
         ).bind(...q.params, Math.max(0, fetchLimit - 1), fetchLimit)
       : ftsRidFrom
         ? targetDb.prepare(
-            `SELECT ${selectColsBase}, top._rank
-             FROM (
+            `WITH fts_hits AS MATERIALIZED (
                SELECT o.rowid AS _rid, ${relExpr} AS _rank,
                       o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid${sort === "deadline" && !archivedTable ? `, ${actionableExpr} AS _act, o.response_deadline_utc AS _dl` : ""}
                FROM ${ftsRidFrom}${q.whereSql}
+             ),
+             totals AS (
+               SELECT COUNT(_rid) AS _n FROM fts_hits
+             ),
+             top_ids AS (
+               SELECT _rid, _rank, _pd, _pa, _nid${sort === "deadline" && !archivedTable ? ", _act, _dl" : ""}
+               FROM fts_hits
                ORDER BY ${ftsInnerOrder}
                LIMIT ?
-             ) top
-             JOIN ${baseTable} o ON o.rowid = top._rid
-             ORDER BY ${ftsOuterOrder}`
+             ),
+             top_rows AS (
+               SELECT ${selectColsBase}, top._rank, top._pd, top._pa, top._nid${sort === "deadline" && !archivedTable ? ", top._act, top._dl" : ""}
+               FROM top_ids top
+               JOIN ${baseTable} o ON o.rowid = top._rid
+             )
+             SELECT o.*, totals._n AS _cand_total
+             FROM totals
+             LEFT JOIN top_rows o ON 1 = 1
+             ORDER BY ${ftsOuterOrder.replace(/\btop\./g, "o.")}`
           ).bind(...q.params, fetchLimit)
       : (!q.fts && !q.solCandidate)
         ? targetDb.prepare(
@@ -989,13 +1010,13 @@ async function queryMergedSearch(
              LIMIT ?`
           ).bind(...q.params, fetchLimit);
 
-    if (useCoveringFacetWindow) {
+    if (useCoveringFacetWindow || ftsRidFrom) {
       const rowsRes = await rowsStmt.all<Row>();
       const rawRows = (rowsRes.results ?? []) as Row[];
       const total = Number(rawRows[0]?._cand_total ?? 0);
       const cleanRows = rawRows
         .filter(r => r.notice_id != null)
-        .map(({_cand_total: _t, ...rest}) => ({...rest, _archived: archivedTable}));
+        .map(({_cand_total: _t, _pd: _p, _pa: _a, _nid: _n, _act: _ac, _dl: _d, ...rest}) => ({...rest, _archived: archivedTable}));
       return {archived: archivedTable, total, rows: cleanRows};
     }
 
@@ -1456,8 +1477,6 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
 
   let useFts = false;
   let emptyMatch = false;
-  let hasNonFtsFilters = false;
-  let ftsMatch: string | undefined;
   const where: string[] = [];
   const params: unknown[] = [];
 
@@ -1466,7 +1485,6 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
     const ap = agencyPredicate(department, ["c.department", "c.sub_tier", "c.office"]);
     where.push(ap.sql);
     params.push(...ap.params);
-    hasNonFtsFilters = true;
   }
   if (naicsList.length) {
     const clauses: string[] = [];
@@ -1481,32 +1499,27 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
       }
     }
     where.push(`(${clauses.join(" OR ")})`);
-    hasNonFtsFilters = true;
   }
   if (dateFrom) {
     where.push("c.detected_date >= ?");
     params.push(dateFrom);
-    hasNonFtsFilters = true;
   }
   if (dateTo) {
     where.push("c.detected_date <= ?");
     params.push(dateTo);
-    hasNonFtsFilters = true;
   }
   if (department && !isCanonDeptChange) {
     const ap = agencyPredicate(department, ["c.department", "c.sub_tier", "c.office"]);
     where.push(ap.sql);
     params.push(...ap.params);
-    hasNonFtsFilters = true;
   }
   const isNoticeIdKw = Boolean(keywords) && NOTICE_ID_RE.test(keywords);
   if (keywords) {
     if (isNoticeIdKw) {
       where.push("c.notice_id = ?");
       params.push(keywords.toLowerCase());
-      hasNonFtsFilters = true;
     } else {
-      ftsMatch = ftsQuery(keywords, EXPLORER_FTS);
+      const ftsMatch = ftsQuery(keywords, EXPLORER_FTS);
       if (ftsMatch) {
         where.push("opportunity_changes_fts MATCH ?");
         params.push(ftsMatch);
@@ -1531,33 +1544,50 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
   // (chg_fts_cover for FTS, chg_dept_detected for canonical departments, chg_detected otherwise)
   // so SQLite never touches 16 KB description_diff main-table pages for non-top-N rows, and
   // LEFT JOIN archived_opportunities inline to avoid a second sequential Origin round-trip.
-  let countStmt: Statement;
-  let rowsStmt: Statement;
+  // For FTS queries, materialize fts_hits once (COUNT(_id), never COUNT(*)) to avoid running FTS5 twice.
+  let total: number;
+  let rows: Row[];
   if (useFts) {
     const ftsCoverFrom = "opportunity_changes_fts JOIN opportunity_changes c INDEXED BY chg_fts_cover ON c.id = opportunity_changes_fts.rowid";
-    countStmt = hasNonFtsFilters
-      ? historyDb.prepare(`SELECT COUNT(*) AS n FROM ${ftsCoverFrom}${whereSql}`).bind(...params)
-      : historyDb.prepare("SELECT COUNT(*) AS n FROM opportunity_changes_fts WHERE opportunity_changes_fts MATCH ?").bind(ftsMatch!);
-    rowsStmt = historyDb.prepare(
-      `SELECT ${selectCols}
-       FROM (
+    const ftsSingleStmt = historyDb.prepare(
+      `WITH fts_hits AS MATERIALIZED (
          SELECT c.id AS _id, c.detected_date AS _dd
          FROM ${ftsCoverFrom}${whereSql}
-         ORDER BY c.detected_date DESC, c.id DESC
+       ),
+       totals AS (
+         SELECT COUNT(_id) AS _n FROM fts_hits
+       ),
+       top_ids AS (
+         SELECT _id, _dd
+         FROM fts_hits
+         ORDER BY _dd DESC, _id DESC
          LIMIT ? OFFSET ?
-       ) top
-       JOIN opportunity_changes c ON c.id = top._id
-       LEFT JOIN archived_opportunities a ON a.notice_id = c.notice_id
-       ORDER BY top._dd DESC, top._id DESC`
+       ),
+       top_rows AS (
+         SELECT ${selectCols}, top._dd AS _sort_dd, top._id AS _sort_id
+         FROM top_ids top
+         JOIN opportunity_changes c ON c.id = top._id
+         LEFT JOIN archived_opportunities a ON a.notice_id = c.notice_id
+       )
+       SELECT o.*, totals._n AS _cand_total
+       FROM totals
+       LEFT JOIN top_rows o ON 1 = 1
+       ORDER BY o._sort_dd DESC, o._sort_id DESC`
     ).bind(...params, limit, offset);
+    const rowsRes = await ftsSingleStmt.all<Row>();
+    const rawRows = (rowsRes.results ?? []) as Row[];
+    total = Number(rawRows[0]?._cand_total ?? 0);
+    rows = rawRows
+      .filter(r => r.id != null)
+      .map(({_cand_total: _t, _sort_dd: _sd, _sort_id: _si, ...rest}) => rest);
   } else {
     const nonFtsFrom = isNoticeIdKw
       ? "opportunity_changes c"
       : isCanonDeptChange
         ? "opportunity_changes c INDEXED BY chg_dept_detected"
         : "opportunity_changes c INDEXED BY chg_detected";
-    countStmt = historyDb.prepare(`SELECT COUNT(*) AS n FROM ${nonFtsFrom}${whereSql}`).bind(...params);
-    rowsStmt = historyDb.prepare(
+    const countStmt = historyDb.prepare(`SELECT COUNT(*) AS n FROM ${nonFtsFrom}${whereSql}`).bind(...params);
+    const rowsStmt = historyDb.prepare(
       `SELECT ${selectCols}
        FROM (
          SELECT c.id AS _id, c.detected_date AS _dd
@@ -1569,12 +1599,10 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
        LEFT JOIN archived_opportunities a ON a.notice_id = c.notice_id
        ORDER BY top._dd DESC, top._id DESC`
     ).bind(...params, limit, offset);
+    const [countRes, rowsRes] = await runBatch(historyDb, [countStmt, rowsStmt]);
+    total = Number((countRes.results?.[0] as Row | undefined)?.n ?? 0);
+    rows = (rowsRes.results ?? []) as Row[];
   }
-
-  const [countRes, rowsRes] = await runBatch(historyDb, [countStmt, rowsStmt]);
-
-  const total = Number((countRes.results?.[0] as Row | undefined)?.n ?? 0);
-  const rows = (rowsRes.results ?? []) as Row[];
   const effectiveMax = Math.min(total, MAX_SEARCH_WINDOW);
   if (!rows.length) {
     return {total, returned: 0, offset, max_window: MAX_SEARCH_WINDOW, has_more: false, changes: []};
@@ -1856,6 +1884,8 @@ function renderExplorerCardSvg(ov: Awaited<ReturnType<typeof handleOverview>>): 
   <text x="544" y="329.5" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600" fill="#0c5e47">1102tools.com/sam-explorer ↗</text>
 </svg>`;
 }
+
+const inFlightExplorerRequests = new Map<string, Promise<unknown>>();
 
 export async function handleExplorerApi(
   request: Request,
@@ -2297,19 +2327,43 @@ export async function handleExplorerApi(
     return handleChanges(db, historyDbs[0], url.searchParams);
   };
 
-  let data: unknown;
-  try {
-    // At most one retry on transient D1 failure/overload (avoiding multi-layer retry amplification).
-    data = await runEndpoint().catch(async err => {
+  const executeWithRetry = (): Promise<unknown> =>
+    // At most one retry on transient D1/origin network errors; never retry ToolError,
+    // deterministic 4xx, 503 Origin busy, 504 timeouts, or D1 overload (7429) bursts.
+    runEndpoint().catch(async err => {
       if (err instanceof ToolError) throw err;
-      if (err instanceof HistoryOriginError && (err.status === 504 || (err.status !== undefined && err.status >= 400 && err.status < 500))) {
+      if (err instanceof HistoryOriginError && (err.status === 504 || err.status === 503 || (err.status !== undefined && err.status >= 400 && err.status < 500))) {
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      const overloaded = /7429|overloaded|10 second/i.test(msg) || (err instanceof HistoryOriginError && err.status === 503);
-      await new Promise(resolve => setTimeout(resolve, overloaded ? 750 : 200));
+      if (/7429|overloaded|10 second/i.test(msg)) throw err;
+      await new Promise(resolve => setTimeout(resolve, 200));
       return runEndpoint();
     });
+
+  const coalescedKey = cache && cacheKey ? cacheKey.url : undefined;
+  let isLeader = true;
+  let data: unknown;
+  try {
+    if (coalescedKey) {
+      const existing = inFlightExplorerRequests.get(coalescedKey);
+      if (existing) {
+        isLeader = false;
+        data = await existing;
+      } else {
+        const p = executeWithRetry();
+        inFlightExplorerRequests.set(coalescedKey, p);
+        try {
+          data = await p;
+        } finally {
+          if (inFlightExplorerRequests.get(coalescedKey) === p) {
+            inFlightExplorerRequests.delete(coalescedKey);
+          }
+        }
+      }
+    } else {
+      data = await executeWithRetry();
+    }
   } catch (err) {
     if (err instanceof ToolError) {
       recordExplorerMetric(metrics, endpoint, url.searchParams, "", 400, Date.now() - started);
@@ -2357,7 +2411,7 @@ export async function handleExplorerApi(
     (exportPayload && exportPayload.archiveDegraded) ||
     (data && typeof data === "object" && !Array.isArray(data) && (data as {archive_degraded?: unknown}).archive_degraded === true),
   );
-  const canCache = !isDegradedNotice && !isArchiveDegraded && !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
+  const canCache = isLeader && !isDegradedNotice && !isArchiveDegraded && !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
   if (cache && cacheKey && canCache) {
     const putPromise = cache.put(cacheKey, new Response(body, {
       headers: {

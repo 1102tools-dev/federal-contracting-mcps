@@ -1,7 +1,7 @@
 import {publicDocs} from "./public-docs.ts";
 import {explorerCorsHeaders, handleExplorerApi} from "./explorer-api.ts";
 import {handleAlertsApi, runNightlyAlerts, withAlertCors} from "./alerts.ts";
-import {rateLimited, withToolCallLog, withinLimit, type ToolCallRecord} from "../../shared/edge.ts";
+import {rateLimited, withToolCallLog, withinExactLimit, withinLimit, withinLocalLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
@@ -242,6 +242,7 @@ export interface CallTrace {
   archiveYield?: ArchiveYield;
   edits?: boolean;
   params?: string[];
+  rateLimited?: boolean;
 }
 
 // Per-tool allowlist of schema parameter names so telemetry can never log
@@ -339,11 +340,14 @@ export function recordMetrics(record: ToolCallRecord, env: Env): void {
   });
 }
 
+const inFlightToolCalls = new Map<string, Promise<unknown>>();
+
 export async function handleMessage(
   message: Message,
   env: Env,
   trace: CallTrace = {},
   waitUntil?: (promise: Promise<unknown>) => void,
+  onCacheMiss?: () => Promise<boolean>,
 ): Promise<object | null> {
   const {id, method, params} = message;
   if (message.jsonrpc !== "2.0" || typeof method !== "string") return rpcError(id, -32600, "Invalid JSON-RPC request.");
@@ -410,22 +414,49 @@ export async function handleMessage(
         }
         trace.cache = "miss";
       }
+      if (onCacheMiss && !await onCacheMiss()) {
+        trace.rateLimited = true;
+        return null;
+      }
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
       const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb, historyDbOlder, env.ATTACHMENTS_R2);
-      let data: unknown;
-      try {
-        // One quiet retry (with brief jittered backoff so transient D1 burst
-        // overloads can clear) for a passing D1 or transient origin failure;
-        // never retry ToolError, deterministic 4xx origin rejections, or 504 query timeouts.
-        data = await run().catch(async error => {
+      const executeWithRetry = (): Promise<unknown> =>
+        // One quiet retry for a transient D1 or origin network hiccup; never retry
+        // ToolError, deterministic 4xx, 503 Origin busy, 504 timeouts, or D1 overload (7429).
+        run().catch(async error => {
           if (error instanceof ToolError) throw error;
-          if (error instanceof HistoryOriginError && (error.status === 504 || (error.status !== undefined && error.status >= 400 && error.status < 500))) {
+          if (error instanceof HistoryOriginError && (error.status === 504 || error.status === 503 || (error.status !== undefined && error.status >= 400 && error.status < 500))) {
             throw error;
           }
+          const msg = error instanceof Error ? error.message : String(error);
+          if (/7429|overloaded|10 second/i.test(msg)) throw error;
           await new Promise(resolve => setTimeout(resolve, 250 + Math.floor(Math.random() * 250)));
           return run();
         });
+      const coalescedKey = cache && key ? key.url : undefined;
+      let isLeader = true;
+      let data: unknown;
+      try {
+        if (coalescedKey) {
+          const existing = inFlightToolCalls.get(coalescedKey);
+          if (existing) {
+            isLeader = false;
+            data = await existing;
+          } else {
+            const p = executeWithRetry();
+            inFlightToolCalls.set(coalescedKey, p);
+            try {
+              data = await p;
+            } finally {
+              if (inFlightToolCalls.get(coalescedKey) === p) {
+                inFlightToolCalls.delete(coalescedKey);
+              }
+            }
+          }
+        } else {
+          data = await executeWithRetry();
+        }
       } catch (error) {
         if (error instanceof ToolError) return toolError(error.message);
         // A category only: messages can echo request text.
@@ -443,7 +474,7 @@ export async function handleMessage(
             (data as {notes: unknown[]}).notes.some(n => typeof n === "string" && /temporarily unavailable/i.test(n)))
         ),
       );
-      if (cache && key && !isDegradedResult) {
+      if (isLeader && cache && key && !isDegradedResult) {
         const body = JSON.stringify(data);
         const putPromise = cache.put(key, new Response(body, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`}})).catch(() => {});
         if (waitUntil) waitUntil(putPromise);
@@ -504,7 +535,7 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   }
   const origin = request.headers.get("Origin");
   if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-  if (!await withinLimit(request, env, 120)) return rateLimited(request, "SAM.gov", 120);
+  if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "SAM.gov", 120);
   if (url.pathname === "/health") {
     if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
     const {backend: historyBackend} = resolveHistoryDbs(env);
@@ -536,7 +567,12 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     return json(rpcError(null, -32600, "Send one JSON-RPC message per request."), 400);
   }
   const trace: CallTrace = {};
-  const response = await handleMessage(message as Message, env, trace, waitUntil);
+  const bodyBuf = env.RATE_COUNTER ? new TextEncoder().encode(body).buffer : null;
+  const onCacheMiss = env.RATE_COUNTER
+    ? () => withinExactLimit(request, bodyBuf, env, 120, waitUntil)
+    : undefined;
+  const response = await handleMessage(message as Message, env, trace, waitUntil, onCacheMiss);
+  if (trace.rateLimited) return rateLimited(request, "SAM.gov", 120);
   if (!response) return new Response(null, {status: 202});
   const out = json(response);
   if (trace.cache) out.headers.set("X-1102tools-Cache", trace.cache);

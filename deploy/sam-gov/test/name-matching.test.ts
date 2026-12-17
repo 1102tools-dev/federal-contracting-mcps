@@ -164,3 +164,13 @@ test("a name search that spans a refresh asks the caller to come back later", as
   await assert.rejects(possibleNameMatches(db, {...options, snapshot: {sha256: "fixture", loaded_at: "2026-10-11T12:00:00Z"}}), {message});
   sqlite.close();
 });
+
+test("single-character names fail closed before scanning", async () => {
+  const {db, queries, sqlite} = fixture();
+  for (const bad of ["A", "A LLC", "7"]) {
+    await assert.rejects(searchEntities(db, {legal_business_name: bad}), /at least 2 characters/);
+    await assert.rejects(searchExclusions(db, {entity_name: bad}), /at least 2 characters/);
+  }
+  assert.equal(queries.length, 0);
+  sqlite.close();
+});

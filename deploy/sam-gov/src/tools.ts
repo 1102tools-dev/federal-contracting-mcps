@@ -550,14 +550,18 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
     const idx = archivedTable ? "arch_rid_facets" : "opp_rid_facets";
     return `${ftsTable} JOIN ${table} o INDEXED BY ${idx} ON o.rowid = ${ftsTable}.rowid`;
   }
-  if (str(args, "solicitation_number", 100) !== undefined) return q.from;
+  if (str(args, "solicitation_number", 100) !== undefined) {
+    return archivedTable
+      ? "archived_opportunities o INDEXED BY arch_solicitation"
+      : "opportunities o INDEXED BY opp_solicitation";
+  }
   if (bool(args, "include_earlier_versions")) return q.from;
   if (archivedTable && (date(args, "deadline_from") || date(args, "deadline_to"))) {
     return "archived_opportunities o INDEXED BY arch_deadline_posted";
   }
   if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
   const agency = str(args, "agency", 200);
-  if (canonicalDepartment(agency)) {
+  if (canonicalDepartment(agency) && groupBy !== "sub_tier" && groupBy !== "office") {
     return "archived_opportunities o INDEXED BY arch_dept_posted";
   }
   const pscList = parsedList(args, "psc_codes");
@@ -579,7 +583,10 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
 }
 
 function sortedArchScanFrom(q: Query, args: Args): string {
-  if (q.fts || str(args, "solicitation_number", 100) !== undefined || bool(args, "include_earlier_versions")) return q.from;
+  if (q.fts || bool(args, "include_earlier_versions")) return q.from;
+  if (str(args, "solicitation_number", 100) !== undefined) {
+    return "archived_opportunities o INDEXED BY arch_solicitation";
+  }
   if (date(args, "deadline_from") || date(args, "deadline_to")) {
     return "archived_opportunities o INDEXED BY arch_deadline_posted";
   }
@@ -732,7 +739,7 @@ function summary(row: Row, isArchived = false) {
 const LARGE_ROLLUP_STATUS_KEYS = [
   "explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups", "explorer_agency_rollups",
   "archive_explorer_overview_rollup", "archive_explorer_nt_rollups", "archive_explorer_sa_rollups", "archive_explorer_agency_rollups",
-  "archive_latest_50_rows", "archive_history_meta", "archive_loaded_stamp", "archive_loading_started_at",
+  "archive_latest_50_rows", "archive_loaded_stamp", "archive_loading_started_at",
 ].map(k => `'${k}'`).join(", ");
 
 async function status(db: Database, table = "load_status"): Promise<Row> {
@@ -871,7 +878,8 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     const tailParams = rowOffset !== undefined ? [rowLimit, rowOffset] : [rowLimit];
     if (!canDeferActive) {
       const scoreSel = includeScore && q.fts && sort === "relevance" ? `, ${relevanceScoreSql("opportunities_fts", false)} AS _score` : "";
-      return db.prepare(`SELECT ${SUMMARY_COLUMNS}${scoreSel} FROM ${q.from}${where} ORDER BY ${order} ${limitClause}`).bind(...q.params, ...tailParams);
+      const solFrom = !q.fts ? "opportunities o INDEXED BY opp_solicitation" : q.from;
+      return db.prepare(`SELECT ${SUMMARY_COLUMNS}${scoreSel} FROM ${solFrom}${where} ORDER BY ${order} ${limitClause}`).bind(...q.params, ...tailParams);
     }
     const innerFrom = q.fts
       ? "opportunities_fts JOIN opportunities o INDEXED BY opp_rid_facets ON o.rowid = opportunities_fts.rowid"
@@ -1012,6 +1020,21 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     !date(args, "deadline_from") &&
     !date(args, "deadline_to") &&
     (str(args, "agency", 200) !== undefined || parsedList(args, "psc_codes").length > 0 || str(args, "place_of_performance_state", 2) !== undefined);
+  const archNoticeTypes = list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES);
+  const useArchMultiTypeUnion =
+    !hq.fts &&
+    !hasCanonDept &&
+    !useArchCoveringFacetWindow &&
+    str(args, "solicitation_number", 100) === undefined &&
+    !bool(args, "include_earlier_versions") &&
+    !date(args, "deadline_from") &&
+    !date(args, "deadline_to") &&
+    str(args, "office_state", 2) === undefined &&
+    archNoticeTypes.length >= 2 &&
+    archNoticeTypes.length <= 5;
+  const popStateForFts = hq.fts && str(args, "office_state", 2) === undefined
+    ? str(args, "place_of_performance_state", 2)?.toUpperCase()
+    : undefined;
   const archRowScanFrom = sortedArchScanFrom(hq, args);
   const buildHistRowsStmt = (hdb: Database): Statement => {
     if (useArchCoveringFacetWindow) {
@@ -1042,7 +1065,110 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
          ORDER BY ${histOrder}`
       ).bind(...hq.params, Math.max(0, fetchWindow - 1), fetchWindow);
     }
-    if (!hq.fts && str(args, "solicitation_number", 100) === undefined) {
+    if (hq.fts) {
+      const noRespCol = noRespSelect ? `, CASE WHEN o.notice_type IN (${NO_RESPONSE_SQL_LIST}) THEN 1 ELSE 0 END AS _nr` : "";
+      const outerScore = wantRelevanceScore ? ", top._score" : "";
+      const innerOrder = wantRelevanceScore ? "_score ASC, _pd DESC, _nid ASC" : "_pa DESC, _nid ASC";
+      const finalOrder = wantRelevanceScore ? "o._score ASC, o.posted_date DESC, o.notice_id ASC" : "o.posted_at DESC, o.notice_id ASC";
+      if (popStateForFts) {
+        // Fold place_of_performance_state + office_state hint count into ONE single-pass FTS5 CTE
+        // so FTS5 runs once instead of 3x (count + rows + officeStateQuery).
+        const hqFolded = buildQuery({...args, place_of_performance_state: undefined}, now, {archivedTable: true, includeArchivedMode: true});
+        hqFolded.where.push("(o.pop_state = ? OR (o.pop_state IS NULL AND o.office_state = ?))");
+        hqFolded.params.push(popStateForFts, popStateForFts);
+        const scoreExpr = wantRelevanceScore
+          ? `, CASE WHEN o.pop_state = ? THEN ${relevanceScoreSql("archived_opportunities_fts", true)} ELSE 0 END AS _score`
+          : "";
+        const scoreParams = wantRelevanceScore ? [popStateForFts] : [];
+        const noRespAgg = noRespSelect ? ", COALESCE(SUM(CASE WHEN _pop = ? THEN _nr ELSE 0 END), 0) AS _nr_tot" : "";
+        const noRespOut = noRespSelect ? ", totals._nr_tot AS _cand_nr" : "";
+        const nrParams = noRespSelect ? [popStateForFts] : [];
+        return hdb.prepare(
+          `WITH fts_hits AS MATERIALIZED (
+             SELECT o.rowid AS _rid${scoreExpr}, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid,
+                    o.pop_state AS _pop, o.office_state AS _off${noRespCol}
+             FROM archived_opportunities_fts
+             JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid${whereSql(hqFolded)}
+           ),
+           totals AS (
+             SELECT COALESCE(SUM(CASE WHEN _pop = ? THEN 1 ELSE 0 END), 0) AS _n${noRespAgg},
+                    COALESCE(SUM(CASE WHEN _pop IS NULL AND _off = ? THEN 1 ELSE 0 END), 0) AS _off_n
+             FROM fts_hits
+           ),
+           top_rows AS (
+             SELECT ${ARCHIVED_SUMMARY_COLUMNS}${outerScore}
+             FROM (
+               SELECT _rid${wantRelevanceScore ? ", _score" : ""}, _pd, _pa, _nid
+               FROM fts_hits
+               WHERE _pop = ?
+               ORDER BY ${innerOrder}
+               LIMIT ?
+             ) top
+             JOIN archived_opportunities o ON o.rowid = top._rid
+           )
+           SELECT o.*, totals._n AS _cand_total${noRespOut}, totals._off_n AS _cand_off
+           FROM totals
+           LEFT JOIN top_rows o ON 1 = 1
+           ORDER BY ${finalOrder}`
+        ).bind(...scoreParams, ...hqFolded.params, popStateForFts, ...nrParams, popStateForFts, popStateForFts, fetchWindow);
+      }
+      const innerScore = wantRelevanceScore ? `, ${relevanceScoreSql("archived_opportunities_fts", true)} AS _score` : "";
+      const noRespAgg = noRespSelect ? ", COALESCE(SUM(_nr), 0) AS _nr_tot" : "";
+      const noRespOut = noRespSelect ? ", totals._nr_tot AS _cand_nr" : "";
+      return hdb.prepare(
+        `WITH fts_hits AS MATERIALIZED (
+           SELECT o.rowid AS _rid${innerScore}, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid${noRespCol}
+           FROM archived_opportunities_fts
+           JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid${histWhere}
+         ),
+         totals AS (
+           SELECT COUNT(_rid) AS _n${noRespAgg} FROM fts_hits
+         ),
+         top_rows AS (
+           SELECT ${ARCHIVED_SUMMARY_COLUMNS}${outerScore}
+           FROM (
+             SELECT _rid${wantRelevanceScore ? ", _score" : ""}, _pd, _pa, _nid
+             FROM fts_hits
+             ORDER BY ${innerOrder}
+             LIMIT ?
+           ) top
+           JOIN archived_opportunities o ON o.rowid = top._rid
+         )
+         SELECT o.*, totals._n AS _cand_total${noRespOut}
+         FROM totals
+         LEFT JOIN top_rows o ON 1 = 1
+         ORDER BY ${finalOrder}`
+      ).bind(...hq.params, fetchWindow);
+    }
+    if (useArchMultiTypeUnion) {
+      const branches: string[] = [];
+      const branchParams: unknown[] = [];
+      for (const nt of archNoticeTypes) {
+        const hqNt = buildQuery({...args, notice_types: [nt]}, now, {archivedTable: true, includeArchivedMode: true});
+        branches.push(
+          `SELECT _rid, _pd, _pa, _nid FROM (
+             SELECT o.rowid AS _rid, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid
+             FROM archived_opportunities o INDEXED BY arch_type_posted${whereSql(hqNt)}
+             ORDER BY o.posted_date DESC, o.posted_at DESC, o.notice_id ASC
+             LIMIT ?
+           )`
+        );
+        branchParams.push(...hqNt.params, fetchWindow);
+      }
+      return hdb.prepare(
+        `SELECT ${ARCHIVED_SUMMARY_COLUMNS}
+         FROM (
+           SELECT _rid FROM (
+             ${branches.join(" UNION ALL ")}
+           )
+           ORDER BY _pd DESC, _pa DESC, _nid ASC
+           LIMIT ?
+         ) top
+         JOIN archived_opportunities o ON o.rowid = top._rid
+         ORDER BY ${histOrder}`
+      ).bind(...branchParams, fetchWindow);
+    }
+    if (str(args, "solicitation_number", 100) === undefined) {
       return hdb.prepare(
         `SELECT ${ARCHIVED_SUMMARY_COLUMNS}
          FROM (SELECT o.rowid AS _rid FROM ${archRowScanFrom}${histWhere} ORDER BY ${histOrder} LIMIT ?) top
@@ -1050,24 +1176,9 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
          ORDER BY ${histOrder}`
       ).bind(...hq.params, fetchWindow);
     }
-    if (hq.fts) {
-      const innerScore = wantRelevanceScore ? `, ${relevanceScoreSql("archived_opportunities_fts", true)} AS _score` : "";
-      const outerScore = wantRelevanceScore ? ", top._score" : "";
-      const innerOrder = wantRelevanceScore ? "_score ASC, _pd DESC, _nid ASC" : "_pa DESC, _nid ASC";
-      const outerOrder = wantRelevanceScore ? "top._score ASC, top._pd DESC, top._nid ASC" : "top._pa DESC, top._nid ASC";
-      return hdb.prepare(
-        `SELECT ${ARCHIVED_SUMMARY_COLUMNS}${outerScore}
-         FROM (
-           SELECT o.rowid AS _rid${innerScore}, o.posted_date AS _pd, o.posted_at AS _pa, o.notice_id AS _nid
-           FROM archived_opportunities_fts JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid${histWhere}
-           ORDER BY ${innerOrder}
-           LIMIT ?
-         ) top
-         JOIN archived_opportunities o ON o.rowid = top._rid
-         ORDER BY ${outerOrder}`
-      ).bind(...hq.params, fetchWindow);
-    }
-    return hdb.prepare(`SELECT ${ARCHIVED_SUMMARY_COLUMNS}${histScore} FROM ${hq.from}${histWhere} ORDER BY ${histOrder} LIMIT ?`).bind(...hq.params, fetchWindow);
+    return hdb.prepare(
+      `SELECT ${ARCHIVED_SUMMARY_COLUMNS}${histScore} FROM archived_opportunities o INDEXED BY arch_solicitation${histWhere} ORDER BY ${histOrder} LIMIT ?`
+    ).bind(...hq.params, fetchWindow);
   };
   const [actSnap, ...histSnaps] = await Promise.all([
     readSnapshot(db, now, [
@@ -1100,18 +1211,19 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
           } catch { /* fall back to live COUNT(*) */ }
         }
       }
-      if (useArchCoveringFacetWindow) {
+      if (useArchCoveringFacetWindow || hq.fts) {
         const snap = await readSnapshot(hdb, now, [
           buildHistRowsStmt(hdb),
-          hOff?.statement,
+          popStateForFts ? undefined : hOff?.statement,
         ], HISTORY_LOAD_SQL);
         const rawRows = (snap.results[0] ?? []) as Row[];
         const totalN = Number(rawRows[0]?._cand_total ?? 0);
         const totalNr = Number(rawRows[0]?._cand_nr ?? 0);
+        const foldedOff = popStateForFts ? [{n: Number(rawRows[0]?._cand_off ?? 0)}] : snap.results[1];
         const cleanRows = rawRows
           .filter(r => r.notice_id != null)
-          .map(({_cand_total: _t, _cand_nr: _nr, ...rest}) => rest);
-        return {asOf: snap.asOf, cutoff: snap.cutoff, results: [[{n: totalN, nr: totalNr}], cleanRows, snap.results[1]] as (Row[] | undefined)[]};
+          .map(({_cand_total: _t, _cand_nr: _nr, _cand_off: _o, ...rest}) => rest);
+        return {asOf: snap.asOf, cutoff: snap.cutoff, results: [[{n: totalN, nr: totalNr}], cleanRows, foldedOff] as (Row[] | undefined)[]};
       }
       return readSnapshot(hdb, now, [
         hdb.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(hq, args, true)}${histWhere}`).bind(...hq.params),
@@ -1469,27 +1581,58 @@ export async function getOpportunity(
     };
   }
 
-  // Parallel lookup across active DB, Years 1-3 HISTORY_DB, and optional Years 4-6 HISTORY_DB_OLDER
+  // For notice_id lookups, check fast local active D1 first (~15ms): active and archived are
+  // disjoint, so an active hit skips the wasted archived_opportunities notice_id lookup and
+  // collapses all historyDb work (archived siblings + notice/solicitation changes) into ONE
+  // single Origin round-trip instead of 2 sequential WAN hops.
   const changeStmt = id !== undefined
     ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(id.toLowerCase())
     : undefined;
 
-  const [activeSettled, histSettled, olderSettled] = await Promise.allSettled([
-    db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>(),
-    changeStmt
-      ? (historyDb.batch
-          ? historyDb.batch([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams), changeStmt])
-          : Promise.all([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>(), changeStmt.all<Row>()]))
-      : historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>().then(r => [r, {results: [] as Row[]}]),
-    historyDbOlder
-      ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>()
-      : Promise.resolve(null),
-  ]);
-  if (activeSettled.status === "rejected") {
-    earlyBundlePromise?.catch(() => {});
-    throw activeSettled.reason;
+  let activeRes: {results: Row[]};
+  let histSettled: PromiseSettledResult<[{results: Row[]}, {results: Row[]}]>;
+  let olderSettled: PromiseSettledResult<{results: Row[]} | null>;
+  let skipHistHop1 = false;
+
+  if (id !== undefined) {
+    try {
+      activeRes = await db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>();
+    } catch (err) {
+      earlyBundlePromise?.catch(() => {});
+      throw err;
+    }
+    if (activeRes.results[0]?.notice_id) {
+      skipHistHop1 = true;
+      histSettled = {status: "fulfilled", value: [{results: []}, {results: []}]};
+      olderSettled = {status: "fulfilled", value: null};
+    } else {
+      [histSettled, olderSettled] = await Promise.allSettled([
+        changeStmt
+          ? (historyDb.batch
+              ? historyDb.batch([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams), changeStmt]) as Promise<[{results: Row[]}, {results: Row[]}]>
+              : Promise.all([historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>(), changeStmt.all<Row>()]))
+          : historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>().then(r => [r, {results: [] as Row[]}] as [{results: Row[]}, {results: Row[]}]),
+        historyDbOlder
+          ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>()
+          : Promise.resolve(null),
+      ]);
+    }
+  } else {
+    const [activeSettled, hs, os] = await Promise.allSettled([
+      db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>(),
+      historyDb.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>().then(r => [r, {results: [] as Row[]}] as [{results: Row[]}, {results: Row[]}]),
+      historyDbOlder
+        ? historyDbOlder.prepare(oneNoticeCte("archived_opportunities", "history_status", histHit)).bind(...hitParams).all<Row>()
+        : Promise.resolve(null),
+    ]);
+    if (activeSettled.status === "rejected") {
+      earlyBundlePromise?.catch(() => {});
+      throw activeSettled.reason;
+    }
+    activeRes = activeSettled.value;
+    histSettled = hs;
+    olderSettled = os;
   }
-  const activeRes = activeSettled.value;
   const histBatch = histSettled.status === "fulfilled" ? histSettled.value : null;
   const olderRes = olderSettled.status === "fulfilled" ? olderSettled.value : null;
   let degradedShards = (histSettled.status === "rejected" ? 1 : 0) + (olderSettled.status === "rejected" ? 1 : 0);
@@ -1592,7 +1735,7 @@ export async function getOpportunity(
         ).bind(row.solicitation_number, row.notice_id)
       : undefined;
     const solChangeStmt = canScopeBySol
-      ? (id !== undefined
+      ? (id !== undefined && !skipHistHop1
           ? historyDb.prepare(
               `SELECT * FROM opportunity_changes
                WHERE solicitation_number = ? COLLATE NOCASE
@@ -1610,7 +1753,7 @@ export async function getOpportunity(
                )
                ORDER BY detected_date DESC, id DESC LIMIT 50`
             ).bind(row.notice_id, row.solicitation_number, scopeAgency))
-      : (sol !== undefined
+      : (sol !== undefined || skipHistHop1
           ? historyDb.prepare("SELECT * FROM opportunity_changes WHERE notice_id = ? ORDER BY detected_date DESC, id DESC LIMIT 50").bind(row.notice_id)
           : undefined);
 
@@ -1843,79 +1986,131 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     if (!y || !m || !dd) return false;
     return dd === new Date(Date.UTC(y, m, 0)).getUTCDate();
   };
-  const baseArchUnfiltered =
+  const sumNoticeTypes = list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES);
+  const sumSetAsides = list(args, "set_aside_codes", /./, "a SAM.gov set-aside code", SET_ASIDE_CODES);
+  const sumAgency = str(args, "agency", 200);
+  const dateOkForRollup = (!postedFrom && !postedTo) || (
+    groupBy === "posted_month" &&
+    (!postedFrom || postedFrom.endsWith("-01")) &&
+    (!postedTo || isMonthEnd(postedTo))
+  );
+  const baseRollupEligible =
     Boolean(rollupGroupKey) &&
+    dateOkForRollup &&
     !hq.fts &&
-    parsedList(args, "notice_types").length === 0 &&
     parsedList(args, "naics_codes").length === 0 &&
     parsedList(args, "psc_codes").length === 0 &&
-    parsedList(args, "set_aside_codes").length === 0 &&
-    str(args, "agency", 200) === undefined &&
     str(args, "place_of_performance_state", 2) === undefined &&
     str(args, "office_state", 2) === undefined &&
     str(args, "solicitation_number", 100) === undefined &&
     !date(args, "deadline_from") &&
     !date(args, "deadline_to") &&
     !bool(args, "include_earlier_versions");
-  const unfilteredArchSum = baseArchUnfiltered && !postedFrom && !postedTo;
-  const monthAlignedTimelineSum =
-    baseArchUnfiltered &&
-    groupBy === "posted_month" &&
-    (!postedFrom || postedFrom.endsWith("-01")) &&
-    (!postedTo || isMonthEnd(postedTo));
+
+  type SummaryRollupSpec = {statusKey: string; codes: string[] | null; partialMap?: boolean};
+  const rollupSpec: SummaryRollupSpec | null = (() => {
+    if (!baseRollupEligible) return null;
+    if (sumAgency !== undefined) {
+      if (sumNoticeTypes.length || sumSetAsides.length) return null;
+      const canon = canonicalDepartment(sumAgency);
+      if (!canon) return null;
+      return {statusKey: "explorer_agency_rollups", codes: [canon], partialMap: true};
+    }
+    if (!sumNoticeTypes.length && !sumSetAsides.length) {
+      return {statusKey: "explorer_overview_rollup", codes: null};
+    }
+    if (sumNoticeTypes.length > 0 && !sumSetAsides.length) {
+      return {statusKey: "explorer_nt_rollups", codes: sumNoticeTypes};
+    }
+    if (sumSetAsides.length > 0 && !sumNoticeTypes.length) {
+      return {statusKey: "explorer_sa_rollups", codes: sumSetAsides};
+    }
+    return null;
+  })();
+
+  type RollupBucket = {value: string | null; count: number};
+  type RollupObj = {total?: number; notice_type?: RollupBucket[]; [k: string]: unknown};
+  const extractSummaryRollup = (rawRollup: unknown): Row[] | null => {
+    if (typeof rawRollup !== "string" || !rollupSpec || !rollupGroupKey) return null;
+    let parsed: unknown;
+    try { parsed = JSON.parse(rawRollup); } catch { return null; }
+    if (!parsed || typeof parsed !== "object") return null;
+
+    let combined: RollupObj;
+    if (rollupSpec.codes === null) {
+      combined = parsed as RollupObj;
+    } else {
+      const map = parsed as Record<string, RollupObj>;
+      if (rollupSpec.partialMap && rollupSpec.codes.some(c => !Object.hasOwn(map, c) || !map[c])) {
+        return null;
+      }
+      const slices = rollupSpec.codes.map(c => map[c]).filter((x): x is RollupObj => Boolean(x && typeof x === "object"));
+      const sumBucket = (key: string): RollupBucket[] => {
+        const m = new Map<string | null, number>();
+        for (const s of slices) {
+          const arr = s[key];
+          if (!Array.isArray(arr)) continue;
+          for (const r of arr as RollupBucket[]) {
+            const k = r.value ?? null;
+            m.set(k, (m.get(k) ?? 0) + Number(r.count ?? 0));
+          }
+        }
+        return [...m.entries()].map(([value, count]) => ({value, count}));
+      };
+      combined = {
+        total: slices.reduce((sum, s) => sum + Number(s.total ?? 0), 0),
+        notice_type: sumBucket("notice_type"),
+        [rollupGroupKey]: sumBucket(rollupGroupKey),
+      };
+    }
+    const rows = combined[rollupGroupKey] as RollupBucket[] | undefined;
+    const expectedTotal = typeof combined.total === "number" ? combined.total : null;
+    const rowSum = Array.isArray(rows) ? rows.reduce((s, r) => s + Number(r.count ?? 0), 0) : -1;
+    if (!Array.isArray(rows) || expectedTotal === null || rowSum !== expectedTotal) return null;
+    const fromYm = postedFrom ? postedFrom.slice(0, 7) : undefined;
+    const toYm = postedTo ? postedTo.slice(0, 7) : undefined;
+    const filteredRows = (fromYm || toYm)
+      ? rows.filter(r => {
+          const ym = typeof r.value === "string" ? r.value : "";
+          if (!ym) return false;
+          if (fromYm && ym < fromYm) return false;
+          if (toYm && ym > toYm) return false;
+          return true;
+        })
+      : rows;
+    const isFullCoverage = filteredRows.length === rows.length;
+    const nrTotal = (sumNoticeTypes.length > 0 || groupBy === "notice_type" || !isFullCoverage)
+      ? 0
+      : (combined.notice_type ?? []).reduce(
+          (s, r) => s + (NO_RESPONSE_TYPES.includes(String(r.value ?? "")) ? Number(r.count ?? 0) : 0),
+          0,
+        );
+    return filteredRows.map((r, i) => ({
+      value: r.value,
+      count: Number(r.count ?? 0),
+      ...(i === 0 && nrTotal > 0 ? {nr: nrTotal} : {}),
+    }));
+  };
 
   const histDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
   const actFacetFrom = facetFrom(q, args, false, groupBy);
   const histFacetFrom = facetFrom(hq, args, true, groupBy);
-  const [actSnap, ...histSnaps] = await Promise.all([
-    readSnapshot(db, now, [
-      db.prepare(`SELECT ${column} AS value, COUNT(*) AS count${noRespSelect} FROM ${actFacetFrom}${activeWhere} GROUP BY value`).bind(...q.params),
-      activeOffice?.statement,
-    ]),
-    ...histDbs.map(async hdb => {
+  const tryActiveMirror = Boolean(rollupSpec && !activeOffice);
+
+  const runHistSnaps = () => Promise.all(
+    histDbs.map(async hdb => {
       if (histDbs.length > 1 && !await archiveShardInDateRange(hdb, args)) {
         const metaOnly = await readSnapshot(hdb, now, [], HISTORY_LOAD_SQL);
         return {asOf: metaOnly.asOf, cutoff: metaOnly.cutoff, results: [[], [{n: 0}]] as (Row[] | undefined)[]};
       }
       const hOff = officeStateQuery(hdb, args, now, {archivedTable: true, includeArchivedMode: true});
-      if ((unfilteredArchSum || monthAlignedTimelineSum) && rollupGroupKey && groupBy !== "naics" && !hOff) {
+      if (rollupSpec && !hOff) {
         const snap = await readSnapshot(hdb, now, [
-          hdb.prepare("SELECT value FROM history_status WHERE key = 'explorer_overview_rollup' LIMIT 1").bind(),
+          hdb.prepare("SELECT value FROM history_status WHERE key = ? LIMIT 1").bind(rollupSpec.statusKey),
         ], HISTORY_LOAD_SQL);
-        const rawRollup = snap.results[0]?.[0]?.value;
-        if (typeof rawRollup === "string") {
-          try {
-            const parsed = JSON.parse(rawRollup) as {total?: number; notice_type?: {value: string | null; count: number}[]; [k: string]: unknown};
-            const rows = parsed?.[rollupGroupKey] as {value: string | null; count: number}[] | undefined;
-            const rowSum = Array.isArray(rows) ? rows.reduce((s, r) => s + Number(r.count ?? 0), 0) : -1;
-            const expectedTotal = typeof parsed?.total === "number" ? parsed.total : null;
-            if (Array.isArray(rows) && rows.length > 0 && expectedTotal !== null && rowSum === expectedTotal) {
-              const fromYm = postedFrom ? postedFrom.slice(0, 7) : undefined;
-              const toYm = postedTo ? postedTo.slice(0, 7) : undefined;
-              const filteredRows = (fromYm || toYm)
-                ? rows.filter(r => {
-                    const ym = typeof r.value === "string" ? r.value : "";
-                    if (!ym) return false;
-                    if (fromYm && ym < fromYm) return false;
-                    if (toYm && ym > toYm) return false;
-                    return true;
-                  })
-                : rows;
-              const isFullCoverage = filteredRows.length === rows.length;
-              const nrTotal = (groupBy === "notice_type" || !isFullCoverage)
-                ? 0
-                : (parsed.notice_type ?? []).reduce(
-                    (s, r) => s + (NO_RESPONSE_TYPES.includes(String(r.value ?? "")) ? Number(r.count ?? 0) : 0),
-                    0,
-                  );
-              const mapped = filteredRows.map((r, i) => ({
-                value: r.value,
-                count: Number(r.count ?? 0),
-                ...(i === 0 && nrTotal > 0 ? {nr: nrTotal} : {}),
-              }));
-              return {asOf: snap.asOf, cutoff: snap.cutoff, results: [mapped, undefined] as (Row[] | undefined)[]};
-            }
-          } catch { /* fall back to live GROUP BY */ }
+        const mapped = extractSummaryRollup(snap.results[0]?.[0]?.value);
+        if (mapped !== null) {
+          return {asOf: snap.asOf, cutoff: snap.cutoff, results: [mapped, undefined] as (Row[] | undefined)[]};
         }
       }
       return readSnapshot(hdb, now, [
@@ -1923,7 +2118,39 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
         hOff?.statement,
       ], HISTORY_LOAD_SQL);
     }),
-  ]);
+  );
+
+  let actSnap: {asOf: string | null; cutoff?: string | null; results: (Row[] | undefined)[]};
+  let histSnaps: {asOf: string | null; cutoff?: string | null; results: (Row[] | undefined)[]}[];
+  if (tryActiveMirror && rollupSpec) {
+    // Fast path: check active D1 mirrored archive rollups in the same batch as the active
+    // summary (~15ms), avoiding Origin round-trips altogether when the mirror hits.
+    actSnap = await readSnapshot(db, now, [
+      db.prepare(`SELECT ${column} AS value, COUNT(*) AS count${noRespSelect} FROM ${actFacetFrom}${activeWhere} GROUP BY value`).bind(...q.params),
+      activeOffice?.statement,
+      db.prepare("SELECT value FROM load_status WHERE key = ? LIMIT 1").bind(`archive_${rollupSpec.statusKey}`),
+      db.prepare("SELECT value FROM load_status WHERE key = 'archive_history_meta' LIMIT 1").bind(),
+    ]);
+    const mirroredRows = extractSummaryRollup(actSnap.results[2]?.[0]?.value);
+    if (mirroredRows !== null) {
+      let mirrorCutoff: string | null = null;
+      const rawMeta = actSnap.results[3]?.[0]?.value;
+      if (typeof rawMeta === "string") {
+        try { mirrorCutoff = (JSON.parse(rawMeta) as Row)?.retention_cutoff_posted_date ?? null; } catch { /* ignore */ }
+      }
+      histSnaps = [{asOf: actSnap.asOf, cutoff: mirrorCutoff, results: [mirroredRows, undefined]}];
+    } else {
+      histSnaps = await runHistSnaps();
+    }
+  } else {
+    [actSnap, histSnaps] = await Promise.all([
+      readSnapshot(db, now, [
+        db.prepare(`SELECT ${column} AS value, COUNT(*) AS count${noRespSelect} FROM ${actFacetFrom}${activeWhere} GROUP BY value`).bind(...q.params),
+        activeOffice?.statement,
+      ]),
+      runHistSnaps(),
+    ]);
+  }
   const earliestCutoff = histSnaps.map(s => s.cutoff).filter((c): c is string => Boolean(c)).sort()[0];
 
   const counts = new Map<string | null, number>();
@@ -1980,15 +2207,10 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
   unknownKeys(_args, []);
   const s = await status(db);
   // Fast path: if active DB mirrors the combined 6-year archive metadata (written nightly by load_sam_opportunities.py),
-  // use it directly without waking cold 6 GB archive replicas; otherwise read history_status directly (and never swallow D1 errors).
-  let mirroredHistory: Row | null = null;
-  if (historyDb) {
-    const fastMetaRes = await db.prepare("SELECT value FROM load_status WHERE key = 'archive_history_meta' LIMIT 1")
-      .bind().all<{value: string}>().catch(() => ({results: [] as {value: string}[]}));
-    if (fastMetaRes.results?.[0]?.value) {
-      try { mirroredHistory = JSON.parse(fastMetaRes.results[0].value); } catch { mirroredHistory = null; }
-    }
-  }
+  // reuse s.archive_history_meta already read by status(db) without an extra D1 query or waking cold archive replicas.
+  const mirroredHistory: Row | null = (historyDb && s.archive_history_meta && typeof s.archive_history_meta === "object")
+    ? (s.archive_history_meta as Row)
+    : null;
   const [hsSettled, hsoSettled] = mirroredHistory
     ? [{status: "fulfilled" as const, value: {} as Row}, {status: "fulfilled" as const, value: {} as Row}]
     : await Promise.allSettled([
