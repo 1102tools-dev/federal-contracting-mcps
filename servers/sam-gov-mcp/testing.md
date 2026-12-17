@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **213 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **214 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 213 offline Worker tests (~1.8s)
+npm test                       # 214 offline Worker tests (~1.7s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Wave 2 Composite Entity & Exclusion Indexes (`aa3f2d2`)
+
+- **Live D1 index upgrades (`sam-gov-entities`, `deploy/sam-gov/entity-schema.sql`, `scripts/load_sam_public.py`):** Built 3 composite sort-order indexes on `entities` (`entities_state_status_name`, `entities_state_naics`, `entities_purpose_status`, dropping replaced single-column `entities_3_stage_*`) and 5 covering sort-order indexes on `exclusions` (`exclusions_2` with `exclusion_id`, `exclusions_program_name`, `exclusions_class_name`, `exclusions_agency_name`, `exclusions_country_name`, dropping obsolete `exclusions_2_stage_*` and unused `exclusions_4_stage_*`). Total live DDL cost was ~3.55M rows written, keeping monthly usage under the 50M included D1 allowance. Synced `load_sam_public.py:table_sql()` 1:1 with `entity-schema.sql` (including `entities_dba_name` and covering `entities_7 (code, entity_id)` / `entities_8 (kind, code, entity_id)` for fresh builds; live rebuild of the 5.77M-row helper tables deferred until the Jan 7 monthly allowance reset).
+- **Entity query simplification (`deploy/sam-gov/src/entity-tools.ts`):** Enabled direct composite sort-order index use (no `+e.registration_status`, no temp B-tree, no cardinality probe) for `state_code`-only, `purpose_of_registration`-only, and `state_code` + exact 6-digit `primary_naics` queries.
+- **Verification:** Hosted Worker **214 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Python public loader/incremental/cost/parity/name-index suites **88 passed, 39 subtests passed**. Live verification on `sam.1102tools.com`: 8-call cold parallel big-state + NAICS burst finished **8/8 in 105ms total** (83–94ms each), `purpose_of_registration=Z3` dropped from 14.6s → 272ms, `primary_naics=5415` + `state_code=VA` dropped from 2.7s → 171ms, and all exclusion filter checks (`Procurement`, `Vessel`, `DLA`, `HHS`, `USA`, `WY`) ran in 87–284ms.
 
 ### 2026-12-16 Wave 1 Entity, Exclusion & Name-Index Audit Fixes (`b92fc03`)
 
