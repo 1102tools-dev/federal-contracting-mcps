@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **215 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **216 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 215 offline Worker tests (~1.9s)
+npm test                       # 216 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Wave 4 Multi-Filter Entity Speed Fixes (`cb3f967`)
+
+- **Live 38-query deep sweep:** Verified deep pagination (page 50–100), Inactive-entity filters, ampersand/punctuation names (`AT&T`, `B&H`, `L3Harris`, `J.P. Morgan`), and multi-filter exclusion queries all ran `<500ms` (0 queries `>=2s`), and uncovered 3 remaining multi-filter entity bottlenecks.
+- **Fixes (`deploy/sam-gov/src/entity-tools.ts`):** Added `sba` to `anyNaicsUseExists` so `any_naics`+`sba` drives from the small SBA index and probes `entity_naics` via `EXISTS`; extended the 15k cardinality probe to broad 2–3 digit `primary_naics` and 2–4 digit `any_naics` paired with `business_type_code` or `purpose_of_registration`; added `purpose` to `hasOtherIndexedFilter` so `name`+`purpose` uses `entities_purpose_status` in a single pass.
+- **Verification:** Hosted Worker **216 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Python public loader/incremental/cost/parity/name-index suites **88 passed, 39 subtests passed**. Live verification on `sam.1102tools.com`: `any_naics=5415`+`2X` overload → 505ms, `primary_naics=541`+`QF` 1.76s → 639ms, `any_naics=5415`+`A9` 1.82s → 653ms, `any_naics=541512`+`A6` 690ms → 295ms, `solutions`+`Z3` → 327ms.
 
 ### 2026-12-16 Wave 3 Live Speed-Sweep & Overload-Cascade Fixes (`a5e314d`)
 
