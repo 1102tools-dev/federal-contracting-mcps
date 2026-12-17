@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **212 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **213 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **117 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 212 offline Worker tests (~1.2s)
+npm test                       # 213 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-16 Wave 1 Entity, Exclusion & Name-Index Audit Fixes (`b92fc03`)
+
+- **Entity search query fixes (`deploy/sam-gov/src/entity-tools.ts`):** Added a fast index-only cardinality probe for single sparse filters (`business_type_code`, 2–3 digit `primary_naics`/`any_naics`, and `state_code`) so 0-row/small sets flip to `selectiveFilter = true` instead of walking all 825k Active rows twice; replaced dual-pass name queries with a single `cand` CTE that binds `indexed.ids` once, evaluates `compactSQL()` once per GLOB survivor, and removes the forced nationwide `INDEXED BY entities_dba_name` scan whenever another indexed filter is present; switched `sba_business_type_code` sorting to a single `json_each` pass + deferred-rowid join so `record_json` is never copied into temp B-trees.
+- **Name-matching & typo suggestions (`deploy/sam-gov/src/name-matching.ts`):** Replaced single 3-char FTS5 anchors in `possibleNameMatches` with up to 4 selective multi-trigram anchors (full first word, 5-char prefix/suffix windows, and second word — staying within D1's 5-term compound SELECT cap) and capped `trigramMatch` at 24 evenly spaced terms for 100+ char queries.
+- **Exclusion search (`deploy/sam-gov/src/exclusion-tools.ts`):** Enabled binary `exclusions_3 (state)` index seeks for any 2-letter ASCII `state_province` with or without `country="USA"`, combined `total_records` and `active_records` into a single `counts AS MATERIALIZED` pass, and added deferred-rowid sorting.
+- **Name-index sync reliability (`scripts/sync_sam_name_index.py`, `.github/workflows/sam-public-load.yml`):** Isolated `entities` and `exclusions` syncs so an `entities` failure still syncs `exclusions` before exiting non-zero, and added a GitHub Actions warning whenever a sync is deferred by the monthly write-budget ceiling.
+- **Verification:** Hosted Worker **213 passed, 0 failed** (`tsc --noEmit` + `tools-contract.json` clean), shared `edge.test.ts` **43 passed**, Python public/loader/name-index suites **90 passed, 32 subtests passed**. Live verification on `sam.1102tools.com`: `business_type_code=A3` 13.9s → 315ms, `primary_naics=99` 8.5s → 148ms, `any_naics=99` HTTP 429 overload → 194ms, `state_code=ZZ` 3.84s → 163ms, `state_code=WY` page 20 → 116ms, `sba_business_type_code=A9` 1.92s → 976ms, `exclusions(state_province=WY)` → 80ms, and 5/5 major contractor 1-char typos (`Palantr Technologies`, `Carahsoft Technlogy`, `ManTech Internatonal`, `Lockheed Martn`, `Booz Alen Hamilton`) resolved as #1 suggestion in 246–451ms with `possibleMatchDegraded: null`.
 
 ### 2026-12-16 `search_entities` D1 Index-Scan & Error Classification Fixes (`debe955`)
 
