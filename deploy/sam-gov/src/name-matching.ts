@@ -38,16 +38,35 @@ export function compactSQL(column: string, query: string): string {
 function globCharacters(value: string): string {
   return [...value].map(c => c.charCodeAt(0) > 127 && c.toUpperCase() !== c ? `[${c}${c.toUpperCase()}]` : c).join("*");
 }
+export function fastGlobPredicate(column: string, query: string): {sql: string; values: unknown[]} {
+  const compact = normalizedName(query);
+  if (!compact || nameWords(query).every(w => w === "and")) throw new ToolError("Name must contain a meaningful name beyond punctuation and company suffixes.");
+  const lowered = `lower(replace(coalesce(${column}, ''), '&', 'and'))`;
+  const chars = [...compact];
+  if (chars.length === 2) {
+    // For 2-char names (e.g. "GE Corp" -> "ge", "3M Company" -> "3m"), "*g*e*"
+    // matches ~500k unrelated names ("Technologies", "Management") and blows D1
+    // CPU. Restrict to adjacent chars or 1-2 non-alphanumeric separators.
+    const a = globCharacters(chars[0]), b = globCharacters(chars[1]);
+    return {
+      sql: `(${lowered} GLOB ? OR ${lowered} GLOB ? OR ${lowered} GLOB ?)`,
+      values: [`*${a}${b}*`, `*${a}[^a-z0-9]${b}*`, `*${a}[^a-z0-9][^a-z0-9]${b}*`],
+    };
+  }
+  const pattern = "*" + globCharacters(chars.slice(0, 8).join("")) + "*";
+  return {sql: `${lowered} GLOB ?`, values: [pattern]};
+}
+
 export function namePredicate(columns: string[], query: string) {
   const compact = normalizedName(query);
   if (!compact || nameWords(query).every(w => w === "and")) throw new ToolError("Name must contain a meaningful name beyond punctuation and company suffixes.");
   // Cheap subsequence prefilter preserves punctuation/spacing variants. Only
   // survivors pay for the full normalization; no new columns or indexes.
-  const pattern = "*" + globCharacters([...compact].slice(0, 8).join("")) + "*";
   const values: unknown[] = [];
   const sql = columns.map(column => {
-    values.push(pattern, compact);
-    return `(lower(replace(coalesce(${column}, ''), '&', 'and')) GLOB ? AND instr(${compactSQL(column, query)}, ?) > 0)`;
+    const pre = fastGlobPredicate(column, query);
+    values.push(...pre.values, compact);
+    return `(${pre.sql} AND instr(${compactSQL(column, query)}, ?) > 0)`;
   }).join(" OR ");
   return {sql: `(${sql})`, values};
 }

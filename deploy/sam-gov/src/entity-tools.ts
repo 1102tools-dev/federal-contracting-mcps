@@ -1,5 +1,5 @@
 import {dataFreshness, entityNoMatchSummary} from "./data-freshness.ts";
-import {compactSQL, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
+import {compactSQL, fastGlobPredicate, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
 import type {Database} from "./public-types.ts";
 import {ToolError} from "./public-types.ts";
 import {BUSINESS, SBA, COMMON_BUSINESS_CODES} from "./entity-business-codes.ts";
@@ -175,11 +175,11 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   // Unary '+' suppresses the low-selectivity entities_status_name index when a
   // selective indexed filter is present without a covering sort-order index
   // (state-only uses entities_state_status_name, purpose-only uses
-  // entities_purpose_status, and state + exact 6-digit primary_naics uses
-  // entities_state_naics — all include registration_status in exact sort order).
+  // entities_purpose_status, state + purpose uses either covering index in sort
+  // order, and state + exact 6-digit primary_naics uses entities_state_naics).
   const coveredByComposite = Boolean(
     !uei && !cage && !sba && !anyNaics && !business && !name && (
-      (state && !primaryNaics && !purpose) ||
+      (state && !primaryNaics) ||
       (purpose && !state && !primaryNaics) ||
       (state && primaryNaics && primaryNaics.length >= 6 && !purpose)
     ),
@@ -188,13 +188,14 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     !coveredByComposite && (
       uei || cage || sba ||
       (primaryNaics && (primaryNaics.length >= 4 || state || anyNaics || business || purpose)) ||
-      (anyNaics && (anyNaics.length >= 4 || state || primaryNaics || business || purpose)) ||
-      (state && (business || purpose))
+      (anyNaics && (anyNaics.length >= 5 || state || primaryNaics || business || purpose)) ||
+      (state && business)
     ),
   );
-  // For a single potentially-sparse filter (rare business_type_code like A3 or
-  // 2-3 digit NAICS like 99), run one tiny index-only count cap so 0-row or
-  // small sets never walk 825k Active rows.
+  // For a single potentially-sparse filter (rare business_type_code like A3,
+  // 2-3 digit primary_naics like 99, or 2-4 digit any_naics like 99 or 5415),
+  // run one tiny index-only count cap so 0-row/small sets use the filter index
+  // while huge prefixes (like 5415) stay on EXISTS + entities_status_name.
   let probeSelectiveBusiness = false;
   if (!selectiveFilter && !coveredByComposite && !name && !purpose) {
     const countCap = async (sql: string, bind: unknown[]) => {
@@ -215,53 +216,54 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
       if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entities WHERE primary_naics >= ? AND primary_naics < ? LIMIT 15001)", [primaryNaics, upper]) <= 15000) {
         selectiveFilter = true;
       }
-    } else if (anyNaics && anyNaics.length < 4 && !state && !primaryNaics && !business) {
+    } else if (anyNaics && anyNaics.length < 5 && !state && !primaryNaics && !business) {
       const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
       if (await countCap("SELECT COUNT(*) AS n FROM (SELECT 1 FROM entity_naics WHERE code >= ? AND code < ? LIMIT 15001)", [anyNaics, upper]) <= 15000) {
         selectiveFilter = true;
       }
     }
   }
-  // Use correlated EXISTS (probing the PK (entity_id, code[, kind])) whenever
-  // entities already has another driver or a broad filter (like 2X, ~660k rows)
-  // would otherwise materialize a huge IN list before reading page 0.
-  const anyNaicsUseExists = Boolean(uei || cage || primaryNaics || state || name || !selectiveFilter);
-  if (anyNaics) {
-    if (anyNaics.length >= 6) {
-      where.push(anyNaicsUseExists
-        ? "EXISTS (SELECT 1 FROM entity_naics en WHERE en.entity_id = e.entity_id AND en.code = ?)"
-        : "e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code = ?)");
-      params.push(anyNaics);
-    } else {
-      const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
-      where.push(anyNaicsUseExists
-        ? "EXISTS (SELECT 1 FROM entity_naics en WHERE en.entity_id = e.entity_id AND en.code >= ? AND en.code < ?)"
-        : "e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code >= ? AND code < ?)");
-      params.push(anyNaics, upper);
+  // Build dynamic WHERE clauses per run so any_naics and sba only switch to
+  // correlated EXISTS for name searches when the trigram name index actually
+  // supplied candidates (when name falls back to unindexed, sba/any_naics must
+  // stay IN so SQLite drives from the small SBA/NAICS index instead of scanning
+  // all 900k entities).
+  const buildFilters = (hasIndexedName: boolean) => {
+    const w = [...where], p = [...params];
+    const anyNaicsUseExists = Boolean(uei || cage || primaryNaics || state || hasIndexedName || !selectiveFilter);
+    if (anyNaics) {
+      if (anyNaics.length >= 6) {
+        w.push(anyNaicsUseExists
+          ? "EXISTS (SELECT 1 FROM entity_naics en WHERE en.entity_id = e.entity_id AND en.code = ?)"
+          : "e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code = ?)");
+        p.push(anyNaics);
+      } else {
+        const upper = anyNaics.slice(0, -1) + String.fromCharCode(anyNaics.charCodeAt(anyNaics.length - 1) + 1);
+        w.push(anyNaicsUseExists
+          ? "EXISTS (SELECT 1 FROM entity_naics en WHERE en.entity_id = e.entity_id AND en.code >= ? AND en.code < ?)"
+          : "e.entity_id IN (SELECT entity_id FROM entity_naics WHERE code >= ? AND code < ?)");
+        p.push(anyNaics, upper);
+      }
     }
-  }
-  if (business) {
-    where.push(probeSelectiveBusiness
-      ? "e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)"
-      : "EXISTS (SELECT 1 FROM entity_business_types bt WHERE bt.entity_id = e.entity_id AND bt.kind = ? AND bt.code = ?)");
-    params.push("business", business);
-  }
-  if (sba) {
-    const sbaUseExists = Boolean(uei || cage || name);
-    where.push(sbaUseExists
-      ? "EXISTS (SELECT 1 FROM entity_business_types bt WHERE bt.entity_id = e.entity_id AND bt.kind = ? AND bt.code = ?)"
-      : "e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)");
-    params.push("sba", sba);
-  }
-  if (status) {where.push(selectiveFilter ? "+e.registration_status = ?" : "e.registration_status = ?"); params.push(status === "A" ? "Active" : "Inactive");}
+    if (business) {
+      w.push(probeSelectiveBusiness
+        ? "e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)"
+        : "EXISTS (SELECT 1 FROM entity_business_types bt WHERE bt.entity_id = e.entity_id AND bt.kind = ? AND bt.code = ?)");
+      p.push("business", business);
+    }
+    if (sba) {
+      const sbaUseExists = Boolean(uei || cage || hasIndexedName);
+      w.push(sbaUseExists
+        ? "EXISTS (SELECT 1 FROM entity_business_types bt WHERE bt.entity_id = e.entity_id AND bt.kind = ? AND bt.code = ?)"
+        : "e.entity_id IN (SELECT entity_id FROM entity_business_types WHERE kind = ? AND code = ?)");
+      p.push("sba", sba);
+    }
+    if (status) {w.push(selectiveFilter ? "+e.registration_status = ?" : "e.registration_status = ?"); p.push(status === "A" ? "Active" : "Inactive");}
+    return {w, p};
+  };
   const requested = args.include_sections ?? ["entityRegistration", "coreData"];
   if (!Array.isArray(requested) || requested.some(s => typeof s !== "string" || !["entityRegistration", "coreData", "assertions", "All"].includes(s))) throw new ToolError("include_sections supports only public entityRegistration, coreData, assertions, or All.");
   const sections = new Set<string>(requested.includes("All") ? ["entityRegistration", "coreData", "assertions"] : requested as string[]);
-  // One SQL statement gives rows, total and provenance the same snapshot during swaps.
-  const baseWhere = [...where];
-  const baseParams = [...params];
-  if (nameFilter) {where.push(nameFilter.sql); params.push(...nameFilter.values);}
-  const clause = " WHERE " + [...where, "NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying')"].join(" AND ");
   const columns = ["entity_id", "uei", "cage_code", "legal_business_name", "dba_name", "registration_status",
     "purpose_of_registration", "registration_date", "activation_date", "expiration_date", "last_update_date",
     "uei_status", "exclusion_status_flag", "public_display_flag", "address_line_1", "address_line_2",
@@ -270,15 +272,28 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   const projection = columns.map(column => `'${column}', ${column}`).join(", ");
   const candidates = name ? await nameIndexCandidates(nameIndexDb, "entities", name) : undefined;
   const runQuery = async (indexed: NameIndexCandidates | undefined) => {
-    let queryParams = params;
+    const {w: baseWhere, p: baseParams} = buildFilters(Boolean(indexed));
+    const fullWhere = nameFilter ? [...baseWhere, nameFilter.sql] : baseWhere;
+    const fullParams = nameFilter ? [...baseParams, ...nameFilter.values] : baseParams;
+    const clause = " WHERE " + [...fullWhere, "NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying')"].join(" AND ");
+    let queryParams = fullParams;
     let matching = `matches AS NOT MATERIALIZED (SELECT e.rowid AS matched_rowid, e.* FROM entities e${clause})`;
     if (name) {
       // D1 has no ANALYZE statistics, so a plain rowid IN filter lets SQLite
       // walk every active registration. CROSS JOIN fixes the order: candidates first.
       const stable = "NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying')";
       const compact = normalizedName(name);
-      const legalPred = namePredicate(["e.legal_business_name"], name);
-      const globPattern = legalPred.values[0];
+      const legalPre = fastGlobPredicate("e.legal_business_name", name);
+      const dbaPre = fastGlobPredicate("e.dba_name", name);
+      // Fast-path: when a pure ASCII alphanumeric query already appears verbatim
+      // in lower(col) and the column is >35 chars longer than compact, it is
+      // guaranteed a non-exact partial match — skipping the 7-stage compactSQL().
+      const canFastPartial = /^[a-z0-9]+$/.test(compact);
+      const fastLen = compact.length + 35;
+      const normExpr = (col: string) => canFastPartial
+        ? `CASE WHEN instr(lower(${col}), ?) > 0 AND length(${col}) > ${fastLen} THEN '_' || ? ELSE ${compactSQL(col, name)} END`
+        : compactSQL(col, name);
+      const normParams = canFastPartial ? [compact, compact] : [];
       const hasOtherIndexedFilter = Boolean(uei || cage || state || primaryNaics || anyNaics || sba);
       if (indexed || hasOtherIndexedFilter) {
         // Single pass over either trigram candidates or the selective filter's
@@ -289,8 +304,8 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
         const baseClause = [...baseWhere, stable].join(" AND ");
         matching = `cand AS (
           SELECT e.rowid AS matched_rowid, ${KEY_COLUMNS},
-            CASE WHEN lower(replace(coalesce(e.legal_business_name, ''), '&', 'and')) GLOB ? THEN ${compactSQL("e.legal_business_name", name)} ELSE '' END AS legal_norm,
-            CASE WHEN e.dba_name IS NOT NULL AND e.dba_name <> '' AND lower(replace(coalesce(e.dba_name, ''), '&', 'and')) GLOB ? THEN ${compactSQL("e.dba_name", name)} ELSE '' END AS dba_norm
+            CASE WHEN ${legalPre.sql} THEN ${normExpr("e.legal_business_name")} ELSE '' END AS legal_norm,
+            CASE WHEN e.dba_name IS NOT NULL AND e.dba_name <> '' AND ${dbaPre.sql} THEN ${normExpr("e.dba_name")} ELSE '' END AS dba_norm
           FROM ${source} WHERE ${baseClause}),
           matched_keys AS MATERIALIZED (
             SELECT matched_rowid,
@@ -302,17 +317,17 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
             FROM cand
             WHERE instr(legal_norm, ?) > 0 OR instr(dba_norm, ?) > 0),
           matches AS NOT MATERIALIZED (SELECT e.*, k.name_rank FROM entities e JOIN matched_keys k ON e.rowid=k.matched_rowid)`;
-        queryParams = [globPattern, globPattern, ...narrowedParams, ...baseParams, compact, compact, compact, compact, compact, compact];
+        queryParams = [...legalPre.values, ...normParams, ...dbaPre.values, ...normParams, ...narrowedParams, ...baseParams, compact, compact, compact, compact, compact, compact];
       } else {
         // Unindexed broad name search with no other indexed filter: scan legal
-        // names and partial entities_dba_name once each, computing compactSQL()
-        // once per GLOB survivor instead of twice.
-        const legalClause = [...baseWhere, "lower(replace(coalesce(e.legal_business_name, ''), '&', 'and')) GLOB ?", stable].join(" AND ");
-        const dbaClause = [...baseWhere, "e.dba_name IS NOT NULL", "e.dba_name <> ''", "lower(replace(coalesce(e.dba_name, ''), '&', 'and')) GLOB ?", stable].join(" AND ");
+        // names and partial entities_dba_name once each, skipping compactSQL()
+        // on obvious long partial matches.
+        const legalClause = [...baseWhere, legalPre.sql, stable].join(" AND ");
+        const dbaClause = [...baseWhere, "e.dba_name IS NOT NULL", "e.dba_name <> ''", dbaPre.sql, stable].join(" AND ");
         matching = `name_raw AS (
-          SELECT e.rowid AS matched_rowid, 0 AS is_dba, ${compactSQL("e.legal_business_name", name)} AS norm, ${KEY_COLUMNS} FROM entities e WHERE ${legalClause}
+          SELECT e.rowid AS matched_rowid, 0 AS is_dba, ${normExpr("e.legal_business_name")} AS norm, ${KEY_COLUMNS} FROM entities e WHERE ${legalClause}
           UNION ALL
-          SELECT e.rowid AS matched_rowid, 1 AS is_dba, ${compactSQL("e.dba_name", name)} AS norm, ${KEY_COLUMNS} FROM entities e INDEXED BY entities_dba_name WHERE ${dbaClause}),
+          SELECT e.rowid AS matched_rowid, 1 AS is_dba, ${normExpr("e.dba_name")} AS norm, ${KEY_COLUMNS} FROM entities e INDEXED BY entities_dba_name WHERE ${dbaClause}),
           name_keys AS (
             SELECT matched_rowid,
               CASE WHEN is_dba = 0 THEN (CASE WHEN norm = ? THEN 0 ELSE 3 END) ELSE (CASE WHEN norm = ? THEN 1 ELSE 2 END) END AS name_rank,
@@ -320,7 +335,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
             FROM name_raw WHERE instr(norm, ?) > 0),
           matched_keys AS MATERIALIZED (SELECT matched_rowid, min(name_rank) AS name_rank, key_name, key_uei, key_id FROM name_keys GROUP BY matched_rowid),
           matches AS NOT MATERIALIZED (SELECT e.*, k.name_rank FROM entities e JOIN matched_keys k ON e.rowid=k.matched_rowid)`;
-        queryParams = [...baseParams, globPattern, ...baseParams, globPattern, compact, compact, compact];
+        queryParams = [...normParams, ...baseParams, ...legalPre.values, ...normParams, ...baseParams, ...dbaPre.values, compact, compact, compact];
       }
     }
     const order: string[] = [];
@@ -382,7 +397,7 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   const possible = name && snapshot.total_records === 0 ? await possibleNameMatches(db, {
     table: "entities", kind: "entities", columns: ["legal_business_name", "dba_name"],
     projection: ["entity_id", "uei", "cage_code", "legal_business_name", "dba_name", "state", "city", "zip_code", "address_line_1"],
-    where: baseWhere.map(w => w.replaceAll("e.", "entities.")), values: baseParams, query: name, snapshot, nameIndexDb,
+    where: buildFilters(true).w.map(w => w.replaceAll("e.", "entities.")), values: buildFilters(true).p, query: name, snapshot, nameIndexDb,
   }) : {};
   return {...(snapshot.total_records === 0 ? {summary: entityNoMatchSummary(snapshot.file_date)} : {}), ...possible, ...totals(snapshot.total_records), entityData: rows.map(row => entity(row, sections, now)), page, size, ...provenance};
 }

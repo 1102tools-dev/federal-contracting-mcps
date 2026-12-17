@@ -372,3 +372,48 @@ test("selective entity filters suppress entities_status_name and composite index
   assert.equal(fuzzyMismatch.totalRecords, 0);
   assert.deepEqual((fuzzyMismatch as any).possibleMatches, []);
 });
+
+test("Wave 3: unindexed name+SBA drives from SBA index, 2-char names tighten GLOB, broad 4-digit any_naics avoids IN, and state+purpose avoids temp B-tree", async () => {
+  const {db, sqlite, queries} = database();
+  // 1. Unindexed name + SBA uses IN (drives from entity_business_types), not EXISTS + full entities scan.
+  queries.length = 0;
+  const sbaName = await searchEntities(db, {legal_business_name: "Alpha", sba_business_type_code: "XX"});
+  assert.equal(sbaName.totalRecords, 2);
+  assert.match(queries[0].sql, /e\.entity_id IN \(SELECT entity_id FROM entity_business_types WHERE kind = \? AND code = \?\)/);
+  const sbaPlan = (sqlite.prepare("EXPLAIN QUERY PLAN " + queries[0].sql).all(...queries[0].values as any[]) as any[])
+    .map(r => r.detail).join("\n");
+  assert.doesNotMatch(sbaPlan, /SCAN e\b/);
+  // 2. 2-char name ("GE Corp" -> "ge") uses tight GLOB (never "*g*e*") and still matches "GE", "G.E.", "G. E." without false positives on "Technologies".
+  sqlite.prepare("INSERT INTO entities (entity_id,uei,legal_business_name,registration_status,state,naics_codes_json,business_type_codes_json,sba_business_type_codes_json) VALUES (?,?,?,?,?,'[]','[]','[]')")
+    .run("ge-1", "GE0000000001", "G.E. Power Systems Inc", "Active", "VA");
+  sqlite.prepare("INSERT INTO entities (entity_id,uei,legal_business_name,registration_status,state,naics_codes_json,business_type_codes_json,sba_business_type_codes_json) VALUES (?,?,?,?,?,'[]','[]','[]')")
+    .run("ge-2", "GE0000000002", "Global Technologies Solutions LLC", "Active", "VA");
+  queries.length = 0;
+  const geRes = await searchEntities(db, {legal_business_name: "GE Corp"});
+  assert.deepEqual(geRes.entityData.map((e: any) => e.entityRegistration.ueiSAM), ["GE0000000001"]);
+  assert.ok(!queries[0].values.includes("*g*e*"), "2-char GLOB must not use broad *g*e*");
+  // 3. High-cardinality 4-digit any_naics (probe > 15000) stays on EXISTS + entities_status_name instead of 200k-row IN list.
+  const highCardDb = {
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => ({
+        all: async () => {
+          queries.push({sql, values});
+          if (/SELECT COUNT\(\*\) AS n FROM \(SELECT 1 FROM/.test(sql)) return {results: [{n: 50000}]};
+          return {results: sqlite.prepare(sql).all(...values as any[]) as any[]};
+        },
+      }),
+    }),
+  };
+  queries.length = 0;
+  await searchEntities(highCardDb, {any_naics: "5415"});
+  const anyMain = queries.at(-1)!;
+  assert.match(anyMain.sql, /EXISTS \(SELECT 1 FROM entity_naics en/);
+  assert.doesNotMatch(anyMain.sql, /\+e\.registration_status = \?/);
+  // 4. state_code + purpose_of_registration uses covering composite index without temp B-tree.
+  queries.length = 0;
+  await searchEntities(db, {state_code: "VA", purpose_of_registration: "Z1"});
+  const spPlan = (sqlite.prepare("EXPLAIN QUERY PLAN " + queries[0].sql).all(...queries[0].values as any[]) as any[])
+    .map(r => r.detail).join("\n");
+  assert.match(spPlan, /entities_state_status_name|entities_purpose_status/);
+  assert.doesNotMatch(spPlan, /TEMP B-TREE/);
+});
