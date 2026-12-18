@@ -9,11 +9,23 @@ SQLite engine layer:
      WITH RECURSIVE, sqlite_master, and client-supplied transactions)
   3. 10-second set_progress_handler() interrupt deadline per request
   4. Bounded batch size, row count, response size, and concurrency semaphore
+
+Speed:
+  - Answer cache: identical requests against the same data version (file inode
+    plus SQLite's header change counter, bumped by every committed write) are
+    answered from memory. A sync commit changes the version, so stale answers
+    are never served.
+  - Index warmer: a background thread re-reads the B-trees every keyword search
+    walks (the narrow rowid facet index and the FTS doc-size table) at start and
+    every SAM_HISTORY_WARM_SECONDS, so other work on the host cannot push them
+    out of the page cache and turn a 0.5 s search into a 5-10 s disk read.
 """
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -39,6 +51,18 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_REQUEST_BYTES = 128 * 1024
 CACHE_SIZE_KIB = -16384  # 16 MiB per worker thread; OS page cache holds the hot B-tree
 MMAP_SIZE_BYTES = int(os.environ.get("SAM_HISTORY_MMAP_BYTES", str(4 * 1024 * 1024 * 1024)))  # 4 GiB zero-copy reads
+
+ANSWER_CACHE_ENTRIES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_ENTRIES", "2048"))
+ANSWER_CACHE_BYTES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_BYTES", str(96 * 1024 * 1024)))
+ANSWER_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+WARM_SECONDS = float(os.environ.get("SAM_HISTORY_WARM_SECONDS", "300"))
+# B-trees every archived keyword search reads end to end; small enough to keep resident.
+WARM_OBJECTS = tuple(
+    n.strip() for n in os.environ.get(
+        "SAM_HISTORY_WARM_OBJECTS",
+        "archived_opportunities_fts_idx,archived_opportunities_fts_docsize,arch_rid_facets",
+    ).split(",") if n.strip()
+)
 
 ALLOWED_TABLES = frozenset({
     "archived_opportunities",
@@ -160,6 +184,107 @@ def _get_connection() -> sqlite3.Connection:
     return conn
 
 
+def _data_version() -> tuple[int, bytes]:
+    """(inode, header change counter). The counter (bytes 24-27) changes on every commit."""
+    fd = os.open(DB_PATH, os.O_RDONLY)
+    try:
+        return os.fstat(fd).st_ino, os.pread(fd, 4, 24)
+    finally:
+        os.close(fd)
+
+
+class _AnswerCache:
+    """Byte-bounded LRU of response bodies keyed on (data version, request).
+
+    Used only from the event loop thread, so it needs no lock."""
+
+    def __init__(self, max_entries: int, max_bytes: int) -> None:
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self._d: collections.OrderedDict[Any, bytes] = collections.OrderedDict()
+        self._bytes = 0
+        self._version: Any = None
+        self.hits = 0
+        self.misses = 0
+
+    def _check_version(self, version: Any) -> None:
+        if version != self._version:
+            self._d.clear()
+            self._bytes = 0
+            self._version = version
+
+    def get(self, version: Any, key: str) -> bytes | None:
+        self._check_version(version)
+        body = self._d.get(key)
+        if body is None:
+            self.misses += 1
+            return None
+        self._d.move_to_end(key)
+        self.hits += 1
+        return body
+
+    def put(self, version: Any, key: str, body: bytes) -> None:
+        if self.max_entries <= 0 or len(body) > min(ANSWER_CACHE_MAX_ENTRY_BYTES, self.max_bytes):
+            return
+        self._check_version(version)
+        old = self._d.pop(key, None)
+        if old is not None:
+            self._bytes -= len(old)
+        self._d[key] = body
+        self._bytes += len(body)
+        while self._d and (len(self._d) > self.max_entries or self._bytes > self.max_bytes):
+            _k, ev = self._d.popitem(last=False)
+            self._bytes -= len(ev)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+
+_ANSWERS = _AnswerCache(ANSWER_CACHE_ENTRIES, ANSWER_CACHE_BYTES)
+_WARM_STATE: dict[str, Any] = {"runs": 0, "last_seconds": None, "last_error": None}
+
+
+def _warm_once() -> float:
+    """Reads every page of WARM_OBJECTS once (COUNT walks each B-tree's pages)."""
+    started = time.monotonic()
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, isolation_level=None)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        if MMAP_SIZE_BYTES > 0:
+            conn.execute(f"PRAGMA mmap_size = {MMAP_SIZE_BYTES}")
+        known = dict(conn.execute(
+            "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index')"
+        ).fetchall())
+        for name in WARM_OBJECTS:
+            kind = known.get(name)
+            if kind is None or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+                continue
+            if kind == "index":
+                table = conn.execute("SELECT tbl_name FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0]
+                conn.execute(f"SELECT COUNT(*) FROM {table} INDEXED BY {name}").fetchone()
+            else:
+                conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()
+    finally:
+        conn.close()
+    return time.monotonic() - started
+
+
+def _warm_loop() -> None:
+    while True:
+        try:
+            _WARM_STATE["last_seconds"] = round(_warm_once(), 2)
+            _WARM_STATE["last_error"] = None
+            _WARM_STATE["runs"] += 1
+        except Exception as exc:  # keep warming; the next pass retries
+            _WARM_STATE["last_error"] = type(exc).__name__
+        time.sleep(max(WARM_SECONDS, 30.0))
+
+
+def start_warmer() -> None:
+    if WARM_SECONDS > 0 and WARM_OBJECTS:
+        threading.Thread(target=_warm_loop, name="warmer", daemon=True).start()
+
+
 def _validate_statement(item: Any) -> tuple[str, list[Any]]:
     if not isinstance(item, dict):
         raise ClientQueryError("Each statement must be a JSON object.")
@@ -274,6 +399,8 @@ def _health_sync() -> dict[str, Any]:
         "loaded_at": meta.get("loaded_at"),
         "archived_notices": meta.get("archived_notices"),
         "latest_versions": meta.get("latest_versions"),
+        "answer_cache": {"entries": len(_ANSWERS), "hits": _ANSWERS.hits, "misses": _ANSWERS.misses},
+        "warmer": dict(_WARM_STATE),
     }
 
 
@@ -312,6 +439,17 @@ async def query(request: Request) -> Response:
     except ClientQueryError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
+    cache_key = json.dumps([is_batch, stmts], separators=(",", ":"))
+    try:
+        version: Any = _data_version()
+    except OSError:
+        version = None
+    if version is not None:
+        cached = _ANSWERS.get(version, cache_key)
+        if cached is not None:
+            return Response(content=cached, status_code=200, media_type="application/json",
+                            headers={"X-Answer-Cache": "hit"})
+
     fast = _is_fast_query(stmts)
     sem = _FAST_SEMAPHORE if fast else _SEMAPHORE
     executor = _FAST_EXECUTOR if fast else _EXECUTOR
@@ -337,7 +475,21 @@ async def query(request: Request) -> Response:
     body = json.dumps({"batch": outputs} if is_batch else outputs[0], separators=(",", ":")).encode("utf-8")
     if len(body) > MAX_RESPONSE_BYTES:
         return JSONResponse({"error": "Query response exceeds size limit."}, status_code=413)
-    return Response(content=body, status_code=200, media_type="application/json")
+    if version is not None:
+        try:
+            # Store only when no commit landed while the query ran.
+            if _data_version() == version:
+                _ANSWERS.put(version, cache_key, body)
+        except OSError:
+            pass
+    return Response(content=body, status_code=200, media_type="application/json",
+                    headers={"X-Answer-Cache": "miss"})
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: Starlette):
+    start_warmer()
+    yield
 
 
 app = Starlette(
@@ -345,4 +497,5 @@ app = Starlette(
         Route("/health", health, methods=["GET"]),
         Route("/query", query, methods=["POST"]),
     ],
+    lifespan=lifespan,
 )

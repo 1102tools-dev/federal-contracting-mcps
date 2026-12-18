@@ -1454,3 +1454,89 @@ def test_summary_rollup_nr_total_counts_only_worker_no_response_types():
         assert S.build_summary_rollups(con, overview)["nr_total"] == 3
     finally:
         con.close()
+
+
+def test_server_answer_cache_and_warmer(tmp_path: Path):
+    """Identical requests are answered from memory until a commit changes the data version;
+    the warmer walks the keyword-search B-trees without error."""
+    import importlib.util
+
+    TestClient = pytest.importorskip("starlette.testclient").TestClient
+
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db_path = tmp_path / "sam-history.sqlite"
+    snap_path = tmp_path / "active-snapshot.sqlite"
+    (csv_dir / "ContractOpportunitiesFullCSV.csv").write_bytes(make_csv([
+        base_row("a" * 32, "Active Notice", "SOL-1", "2026-12-10"),
+    ]))
+    write_empty_fy_files(csv_dir, {
+        "FY2026_archived_opportunities.csv": [
+            base_row("b" * 32, "Software Archive", "SOL-2", "2026-01-15", ArchiveDate="2026-03-01", Active="No"),
+        ],
+    })
+    S.bootstrap(csv_dir, db_path, snap_path)
+
+    server_path = ROOT / "deploy" / "origin" / "sam-history" / "server.py"
+    spec = importlib.util.spec_from_file_location("sam_history_server_cache", server_path)
+    assert spec and spec.loader
+    srv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(srv)
+    srv.DB_PATH = str(db_path)
+    srv.WARM_SECONDS = 0  # no background thread in tests
+
+    assert srv._warm_once() >= 0
+
+    body = {"sql": (
+        "SELECT o.notice_id FROM archived_opportunities_fts "
+        "JOIN archived_opportunities o INDEXED BY arch_rid_facets ON o.rowid = archived_opportunities_fts.rowid "
+        "WHERE archived_opportunities_fts MATCH ? AND o.is_latest = 1"
+    ), "params": ['"software"']}
+    with TestClient(srv.app) as client:
+        r1 = client.post("/query", json=body)
+        r2 = client.post("/query", json=body)
+        assert r1.status_code == r2.status_code == 200
+        assert r1.headers["x-answer-cache"] == "miss"
+        assert r2.headers["x-answer-cache"] == "hit"
+        assert r1.json() == r2.json() and r1.json()["results"][0]["notice_id"] == "b" * 32
+        # Different params are a different answer.
+        r3 = client.post("/query", json={**body, "params": ['"nothing"']})
+        assert r3.headers["x-answer-cache"] == "miss" and r3.json()["results"] == []
+        # Errors are never cached.
+        bad = {"sql": "DELETE FROM archived_opportunities"}
+        assert client.post("/query", json=bad).status_code == 400
+        assert client.post("/query", json=bad).status_code == 400
+
+        # A commit to the file (as the sync does in place) changes the version and drops old answers.
+        before = srv._data_version()
+        con = sqlite3.connect(db_path)
+        con.execute("UPDATE archived_opportunities SET is_latest = 0")
+        con.commit()
+        con.close()
+        assert srv._data_version() != before
+        r4 = client.post("/query", json=body)
+        assert r4.headers["x-answer-cache"] == "miss"
+        assert r4.json()["results"] == []
+
+        health = client.get("/health").json()
+        assert health["answer_cache"]["hits"] >= 1
+
+
+def test_server_answer_cache_is_byte_bounded():
+    import importlib.util
+
+    server_path = ROOT / "deploy" / "origin" / "sam-history" / "server.py"
+    spec = importlib.util.spec_from_file_location("sam_history_server_lru", server_path)
+    assert spec and spec.loader
+    srv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(srv)
+    cache = srv._AnswerCache(max_entries=3, max_bytes=10)
+    v = (1, b"\x00\x00\x00\x01")
+    cache.put(v, "a", b"1234")
+    cache.put(v, "b", b"1234")
+    cache.put(v, "c", b"1234")  # 12 bytes > 10: evicts "a"
+    assert cache.get(v, "a") is None and cache.get(v, "c") == b"1234"
+    cache.put(v, "big", b"x" * 11)  # larger than the whole budget: not stored
+    assert cache.get(v, "big") is None
+    assert cache.get((1, b"\x00\x00\x00\x02"), "c") is None  # new version clears
+    assert len(cache) == 0
