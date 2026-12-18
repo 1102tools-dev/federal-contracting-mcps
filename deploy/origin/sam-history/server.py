@@ -19,6 +19,12 @@ Speed:
     walks (the narrow rowid facet index and the FTS doc-size table) at start and
     every SAM_HISTORY_WARM_SECONDS, so other work on the host cannot push them
     out of the page cache and turn a 0.5 s search into a 5-10 s disk read.
+  - Index pinner: a second thread finds the exact pages of those B-trees (dbstat),
+    maps the file read-only and mlock()s them, so the kernel can never evict them.
+    It re-checks every SAM_HISTORY_PIN_SECONDS and soon after a sync commit, pins
+    new pages and unpins pages that left those B-trees. Capped at
+    SAM_HISTORY_PIN_MAX_BYTES. If locking is refused it reports pin_error on
+    /health and the warmer keeps working. SAM_HISTORY_PIN_SECONDS=0 turns it off.
 """
 from __future__ import annotations
 
@@ -26,10 +32,14 @@ import asyncio
 import collections
 import concurrent.futures
 import contextlib
+import ctypes
+import errno
 import json
+import mmap
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
@@ -63,6 +73,14 @@ WARM_OBJECTS = tuple(
         "archived_opportunities_fts_idx,archived_opportunities_fts_docsize,arch_rid_facets",
     ).split(",") if n.strip()
 )
+
+PIN_SECONDS = float(os.environ.get("SAM_HISTORY_PIN_SECONDS", "300"))
+PIN_MAX_BYTES = int(os.environ.get("SAM_HISTORY_PIN_MAX_BYTES", str(1024 * 1024 * 1024)))
+# Pinned in this order, so the small B-trees are always inside the cap.
+PIN_OBJECTS = tuple(
+    n.strip() for n in os.environ.get("SAM_HISTORY_PIN_OBJECTS", ",".join(WARM_OBJECTS)).split(",") if n.strip()
+)
+PIN_CHECK_SECONDS = 30.0  # how often the pinner looks for a committed sync
 
 ALLOWED_TABLES = frozenset({
     "archived_opportunities",
@@ -288,6 +306,214 @@ def start_warmer() -> None:
         threading.Thread(target=_warm_loop, name="warmer", daemon=True).start()
 
 
+# ---------------------------------------------------------------------------
+# Index pinner
+
+
+def _coalesce_pages(pages: Any) -> list[tuple[int, int]]:
+    """Sorted unique page numbers -> [(first_page, page_count)] contiguous runs."""
+    runs: list[tuple[int, int]] = []
+    for pg in sorted(set(pages)):
+        if runs and runs[-1][0] + runs[-1][1] == pg:
+            runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+        else:
+            runs.append((pg, 1))
+    return runs
+
+
+def _byte_ranges(runs: list[tuple[int, int]], page_size: int, file_size: int,
+                 os_page: int = mmap.PAGESIZE) -> list[tuple[int, int]]:
+    """Page runs -> [(offset, length)] aligned to OS pages, clipped to the file, merged."""
+    out: list[tuple[int, int]] = []
+    for first, count in runs:
+        start = (first - 1) * page_size
+        end = min(start + count * page_size, file_size)
+        start -= start % os_page
+        end = min(-(-end // os_page) * os_page, -(-file_size // os_page) * os_page)
+        if end <= start:
+            continue
+        if out and out[-1][0] + out[-1][1] >= start:
+            prev_start = out[-1][0]
+            out[-1] = (prev_start, max(out[-1][0] + out[-1][1], end) - prev_start)
+        else:
+            out.append((start, end - start))
+    return out
+
+
+def _discover_pages(path: str, objects: tuple[str, ...], max_bytes: int) -> dict[str, Any]:
+    """Exact page numbers of `objects` (in order, capped at max_bytes) from SQLite's dbstat."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        conn.execute("BEGIN")  # one consistent snapshot across all objects
+        try:
+            ordered: list[int] = []
+            seen: set[int] = set()
+            for name in objects:
+                for (pg,) in conn.execute("SELECT pageno FROM dbstat WHERE name = ?", (name,)):
+                    if pg not in seen:
+                        seen.add(pg)
+                        ordered.append(pg)
+        finally:
+            conn.execute("COMMIT")
+    finally:
+        conn.close()
+    limit = max(max_bytes, 0) // page_size
+    return {
+        "page_size": page_size,
+        "pages": ordered[:limit],
+        "wanted_bytes": len(ordered) * page_size,
+        "capped": len(ordered) > limit,
+    }
+
+
+class _Libc:
+    """mmap/mlock through libc; returns errno (0 on success) so callers never raise."""
+
+    def __init__(self) -> None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        self._mmap = libc.mmap
+        self._mmap.restype = ctypes.c_void_p
+        self._mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        self._munmap = libc.munmap
+        self._mlock = libc.mlock
+        self._munlock = libc.munlock
+        for fn in (self._munmap, self._mlock, self._munlock):
+            fn.restype = ctypes.c_int
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+
+    def map(self, fd: int, length: int) -> int:
+        addr = self._mmap(None, length, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+        if addr is None or addr == ctypes.c_void_p(-1).value:
+            raise OSError(ctypes.get_errno(), "mmap failed")
+        return addr
+
+    def _call(self, fn: Any, addr: int, length: int) -> int:
+        return 0 if fn(addr, length) == 0 else (ctypes.get_errno() or errno.EINVAL)
+
+    def unmap(self, addr: int, length: int) -> int:
+        return self._call(self._munmap, addr, length)
+
+    def lock(self, addr: int, length: int) -> int:
+        return self._call(self._mlock, addr, length)
+
+    def unlock(self, addr: int, length: int) -> int:
+        return self._call(self._munlock, addr, length)
+
+
+_PIN_STATE: dict[str, Any] = {
+    "pinned_bytes": 0, "pinned_ranges": 0, "wanted_bytes": 0, "capped": False,
+    "last_pin_seconds": None, "last_pin_at": None, "pin_error": None, "runs": 0,
+}
+
+
+class _Pinner:
+    def __init__(self, path: str, objects: tuple[str, ...], max_bytes: int, libc: Any = None) -> None:
+        self.path = path
+        self.objects = objects
+        self.max_bytes = max_bytes
+        self._libc = libc
+        self._map: tuple[int, int, int] | None = None  # (addr, length, inode)
+        self._locked: set[tuple[int, int]] = set()
+        self._logged: set[str] = set()
+
+    def _log_once(self, msg: str) -> None:
+        if msg not in self._logged:
+            self._logged.add(msg)
+            print(f"sam-history pinner: {msg}", file=sys.stderr, flush=True)
+
+    def version(self) -> tuple[int, int, bytes]:
+        fd = os.open(self.path, os.O_RDONLY)
+        try:
+            st = os.fstat(fd)
+            return st.st_ino, st.st_size, os.pread(fd, 4, 24)
+        finally:
+            os.close(fd)
+
+    def _lock_all(self, addr: int, ranges: list[tuple[int, int]]) -> tuple[set[tuple[int, int]], int]:
+        done: set[tuple[int, int]] = set()
+        for off, length in ranges:
+            err = self._libc.lock(addr + off, length)
+            if err:
+                return done, err
+            done.add((off, length))
+        return done, 0
+
+    def sync(self) -> dict[str, Any]:
+        """Bring the locked set in line with the B-trees' current pages. Never raises on lock refusal."""
+        started = time.monotonic()
+        if self._libc is None:
+            self._libc = _Libc()
+        found = _discover_pages(self.path, self.objects, self.max_bytes)
+        fd = os.open(self.path, os.O_RDONLY)
+        try:
+            st = os.fstat(fd)
+            ranges = _byte_ranges(_coalesce_pages(found["pages"]), found["page_size"], st.st_size)
+            wanted = set(ranges)
+            err = 0
+            if self._map is None or self._map[1] != st.st_size or self._map[2] != st.st_ino:
+                # File grew, shrank or was replaced: lock on a fresh mapping, then drop the old one
+                # (munmap releases its locks), so pinned pages never go unlocked in between.
+                old = self._map
+                addr = self._libc.map(fd, st.st_size) if st.st_size else 0
+                self._map = (addr, st.st_size, st.st_ino)
+                self._locked, err = self._lock_all(addr, ranges) if addr else (set(), 0)
+                if old is not None:
+                    self._libc.unmap(old[0], old[1])
+            else:
+                addr = self._map[0]
+                for off, length in sorted(self._locked - wanted):
+                    self._libc.unlock(addr + off, length)
+                self._locked &= wanted
+                added, err = self._lock_all(addr, sorted(wanted - self._locked))
+                self._locked |= added
+        finally:
+            os.close(fd)
+        error = None
+        if err:
+            error = f"{errno.errorcode.get(err, err)}: mlock refused ({os.strerror(err)}); warmer still running"
+            self._log_once(error)
+        elif found["capped"]:
+            self._log_once(f"pin set {found['wanted_bytes']} bytes exceeds cap {self.max_bytes}; pinned the cap")
+        return {
+            "pinned_bytes": sum(length for _, length in self._locked),
+            "pinned_ranges": len(self._locked),
+            "wanted_bytes": found["wanted_bytes"],
+            "capped": found["capped"],
+            "last_pin_seconds": round(time.monotonic() - started, 2),
+            "pin_error": error,
+        }
+
+
+def _pin_loop(pinner: _Pinner) -> None:
+    last_version: Any = None
+    last_sync = 0.0
+    while True:
+        try:
+            version = pinner.version()
+            if version != last_version or time.monotonic() - last_sync >= max(PIN_SECONDS, 30.0):
+                result = pinner.sync()
+                _PIN_STATE.update(result)
+                _PIN_STATE["last_pin_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                _PIN_STATE["runs"] += 1
+                last_version, last_sync = version, time.monotonic()
+        except Exception as exc:  # never take the server down; try again next round
+            _PIN_STATE["pin_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            pinner._log_once(_PIN_STATE["pin_error"])
+            last_sync = time.monotonic()
+        time.sleep(PIN_CHECK_SECONDS)
+
+
+def start_pinner() -> None:
+    if PIN_SECONDS > 0 and PIN_OBJECTS and PIN_MAX_BYTES > 0:
+        pinner = _Pinner(DB_PATH, PIN_OBJECTS, PIN_MAX_BYTES)
+        threading.Thread(target=_pin_loop, args=(pinner,), name="pinner", daemon=True).start()
+    else:
+        _PIN_STATE["pin_error"] = "disabled"
+
+
 def _validate_statement(item: Any) -> tuple[str, list[Any]]:
     if not isinstance(item, dict):
         raise ClientQueryError("Each statement must be a JSON object.")
@@ -404,6 +630,11 @@ def _health_sync() -> dict[str, Any]:
         "latest_versions": meta.get("latest_versions"),
         "answer_cache": {"entries": len(_ANSWERS), "hits": _ANSWERS.hits, "misses": _ANSWERS.misses},
         "warmer": dict(_WARM_STATE),
+        "pinned_bytes": _PIN_STATE["pinned_bytes"],
+        "pinned_ranges": _PIN_STATE["pinned_ranges"],
+        "last_pin_seconds": _PIN_STATE["last_pin_seconds"],
+        "pin_error": _PIN_STATE["pin_error"],
+        "pinner": dict(_PIN_STATE),
     }
 
 
@@ -492,6 +723,7 @@ async def query(request: Request) -> Response:
 @contextlib.asynccontextmanager
 async def lifespan(_app: Starlette):
     start_warmer()
+    start_pinner()
     yield
 
 

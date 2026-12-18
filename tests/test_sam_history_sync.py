@@ -1540,3 +1540,145 @@ def test_server_answer_cache_is_byte_bounded():
     assert cache.get(v, "big") is None
     assert cache.get((1, b"\x00\x00\x00\x02"), "c") is None  # new version clears
     assert len(cache) == 0
+
+
+def _pin_fixture(tmp_path: Path) -> Path:
+    db_path = tmp_path / "pin.sqlite"
+    con = sqlite3.connect(db_path)
+    con.execute("PRAGMA page_size = 4096")
+    con.execute("CREATE TABLE filler (x)")
+    con.execute("CREATE TABLE t (rid INTEGER PRIMARY KEY, a TEXT, b TEXT)")
+    con.execute("CREATE INDEX t_ab ON t (a, b)")
+    for i in range(3000):
+        con.execute("INSERT INTO t (a, b) VALUES (?, ?)", (f"a{i:05d}" * 4, f"b{i}"))
+        con.execute("INSERT INTO filler VALUES (?)", ("z" * 200,))
+    con.commit()
+    con.close()
+    return db_path
+
+
+def _import_sam_history_server():
+    sys.path.insert(0, str(ROOT / "deploy/origin/sam-history"))
+    import server as srv  # noqa: E402
+    return srv
+
+
+class _FakeLibc:
+    def __init__(self, fail_with: int = 0, fail_after: int = 0) -> None:
+        self.fail_with, self.fail_after = fail_with, fail_after
+        self.locked: set[tuple[int, int]] = set()
+        self.maps: list[tuple[int, int]] = []
+        self.unmapped: list[int] = []
+        self.calls = 0
+
+    def map(self, fd: int, length: int) -> int:
+        addr = 0x10000000 * (len(self.maps) + 1)
+        self.maps.append((addr, length))
+        return addr
+
+    def unmap(self, addr: int, length: int) -> int:
+        self.unmapped.append(addr)
+        self.locked = {r for r in self.locked if not (addr <= r[0] < addr + length)}
+        return 0
+
+    def lock(self, addr: int, length: int) -> int:
+        self.calls += 1
+        if self.fail_with and self.calls > self.fail_after:
+            return self.fail_with
+        self.locked.add((addr, length))
+        return 0
+
+    def unlock(self, addr: int, length: int) -> int:
+        self.locked.discard((addr, length))
+        return 0
+
+
+def test_pinner_coalesces_page_runs_and_aligns_byte_ranges():
+    srv = _import_sam_history_server()
+    assert srv._coalesce_pages([7, 3, 4, 5, 9, 10, 4]) == [(3, 3), (7, 1), (9, 2)]
+    assert srv._coalesce_pages([]) == []
+    # 4 KiB SQLite pages on 4 KiB OS pages: exact, adjacent runs merge, clipped to the file.
+    assert srv._byte_ranges([(3, 3), (7, 1), (8, 2)], 4096, 40 * 4096, 4096) == [(8192, 12288), (24576, 12288)]
+    assert srv._byte_ranges([(10, 5)], 4096, 12 * 4096, 4096) == [(36864, 12288)]
+    # 1 KiB SQLite pages widen to whole OS pages, and runs that share an OS page merge.
+    assert srv._byte_ranges([(2, 1), (4, 1), (9, 1)], 1024, 100 * 1024, 4096) == [(0, 4096), (8192, 4096)]
+
+
+def test_pinner_discovers_exact_btree_pages(tmp_path: Path):
+    srv = _import_sam_history_server()
+    db_path = _pin_fixture(tmp_path)
+    con = sqlite3.connect(db_path)
+    expect = {r[0] for r in con.execute("SELECT pageno FROM dbstat WHERE name = 't_ab'")}
+    filler = {r[0] for r in con.execute("SELECT pageno FROM dbstat WHERE name = 'filler'")}
+    con.close()
+    assert len(expect) > 5
+    found = srv._discover_pages(str(db_path), ("t_ab",), 1 << 30)
+    assert set(found["pages"]) == expect and not (set(found["pages"]) & filler)
+    assert found["page_size"] == 4096 and found["wanted_bytes"] == len(expect) * 4096 and not found["capped"]
+    # Cap keeps objects in order: the first object's pages come first.
+    capped = srv._discover_pages(str(db_path), ("t_ab", "t"), 3 * 4096)
+    assert capped["capped"] and len(capped["pages"]) == 3 and set(capped["pages"]) <= expect
+
+
+def test_pinner_locks_new_pages_and_unlocks_dropped_ones(tmp_path: Path):
+    srv = _import_sam_history_server()
+    db_path = _pin_fixture(tmp_path)
+    libc = _FakeLibc()
+    pinner = srv._Pinner(str(db_path), ("t_ab",), 1 << 30, libc=libc)
+    first = pinner.sync()
+    # Equal on 4 KiB OS pages (the origin server); larger OS pages round each range up.
+    assert first["pin_error"] is None and first["pinned_bytes"] >= first["wanted_bytes"] > 0
+    assert first["pinned_ranges"] == len(libc.locked) >= 1
+    assert len(libc.maps) == 1
+
+    # Same file size: an in-place change re-diffs on the existing mapping.
+    pinner.objects = ("t",)
+    second = pinner.sync()
+    addr = libc.maps[0][0]
+    t_ranges = {(addr + o, n) for o, n in pinner._locked}
+    assert libc.locked == t_ranges and len(libc.maps) == 1
+    assert second["pinned_bytes"] == sum(n for _, n in t_ranges)
+
+    # File grows: a new mapping is locked before the old one is dropped.
+    con = sqlite3.connect(db_path)
+    for i in range(2000):
+        con.execute("INSERT INTO t (a, b) VALUES (?, ?)", (f"new{i:05d}" * 4, "x"))
+    con.commit()
+    con.close()
+    third = pinner.sync()
+    assert len(libc.maps) == 2 and libc.unmapped == [addr]
+    assert third["pin_error"] is None and third["pinned_bytes"] >= third["wanted_bytes"] > 0
+    assert libc.locked == {(libc.maps[1][0] + o, n) for o, n in pinner._locked}
+
+
+def test_pinner_reports_eperm_without_raising_and_health_exposes_fields(tmp_path: Path, monkeypatch):
+    srv = _import_sam_history_server()
+    db_path = _pin_fixture(tmp_path)
+    pinner = srv._Pinner(str(db_path), ("t_ab",), 1 << 30, libc=_FakeLibc(fail_with=1, fail_after=0))  # EPERM
+    out = pinner.sync()
+    assert out["pinned_bytes"] == 0 and out["pin_error"].startswith("EPERM")
+    assert pinner.sync()["pin_error"].startswith("EPERM")  # still no exception on the next round
+
+    sam_db = tmp_path / "sam-history.sqlite"
+    con = sqlite3.connect(sam_db)
+    con.execute("CREATE TABLE history_status (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO history_status VALUES ('loaded_at', '\"2026-12-18T00:00:00Z\"')")
+    con.commit()
+    con.close()
+    monkeypatch.setattr(srv, "DB_PATH", str(sam_db))
+    if hasattr(srv._TLS, "conn"):
+        srv._TLS.conn.close()
+        delattr(srv._TLS, "conn")
+    monkeypatch.setitem(srv._PIN_STATE, "pin_error", out["pin_error"])
+    monkeypatch.setitem(srv._PIN_STATE, "pinned_bytes", 0)
+    try:
+        info = srv._health_sync()
+    finally:
+        if hasattr(srv._TLS, "conn"):
+            srv._TLS.conn.close()
+            delattr(srv._TLS, "conn")
+        if hasattr(srv._TLS, "inode"):
+            delattr(srv._TLS, "inode")
+    for key in ("pinned_bytes", "pinned_ranges", "last_pin_seconds", "pin_error"):
+        assert key in info
+    assert info["pin_error"].startswith("EPERM") and info["status"] == "ok"

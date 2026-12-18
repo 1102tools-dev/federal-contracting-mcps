@@ -170,10 +170,20 @@ services:
     read_only: true
     tmpfs: [/tmp:size=64m]
     user: "65534:65534"
+    # IPC_LOCK and a memlock limit let the server mlock() the keyword-search index pages
+    # (~0.5 GB, capped by SAM_HISTORY_PIN_MAX_BYTES at 1 GiB) so they are never evicted. The
+    # limit is the cap plus margin and sits well inside mem_limit. SAM_HISTORY_PIN_SECONDS=0
+    # turns pinning off.
+    cap_add: [IPC_LOCK]
+    ulimits:
+      memlock:
+        soft: 1610612736
+        hard: 1610612736
     volumes:
       - /var/lib/sam-history/db:/data:ro
     environment:
       SAM_HISTORY_MMAP_BYTES: "4294967296"
+      SAM_HISTORY_PIN_MAX_BYTES: "1073741824"
     mem_limit: 2g
     cpus: 2.0
     cpu_shares: 256
