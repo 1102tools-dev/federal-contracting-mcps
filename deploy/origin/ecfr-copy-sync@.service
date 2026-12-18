@@ -23,4 +23,7 @@ UMask=0022
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/ecfr-copy %h/.cache/uv %h/.local/share/uv
+# uv's cache and its Python live with the copy, so nothing else needs writing.
+Environment=UV_CACHE_DIR=/var/lib/ecfr-copy/uv-cache
+Environment=UV_PYTHON_INSTALL_DIR=/var/lib/ecfr-copy/uv-python
+ReadWritePaths=/var/lib/ecfr-copy
