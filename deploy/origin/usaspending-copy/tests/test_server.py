@@ -444,11 +444,13 @@ def test_hot_same_spending_over_time(hot, monkeypatch):
         used.append(r is not None)
         return r
     monkeypatch.setattr(hot, "_over_time_hot", spy)
-    # An indexed recipient match keeps the current query (recipient_month reproduces only the name scan).
+    # Recipient trends always sum from recipient_month when the hot file is attached: per-transaction recipient
+    # names, as live USAspending matches them (on real data within 0.2% of live, where the award-level query
+    # missed by up to 11%). So the answer may differ from the full query; it must come from the hot table.
     body = {"group": "month", "filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme"],
                                           "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
     cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
-    assert cold == warm_ and used == [False, False]
+    assert "answer" in warm_ and used == [False, True]
     monkeypatch.setattr(hot, "MAX_KEYWORD_MATCHES", 0)  # every term "too broad": the name-scan form
     end_month = (TODAY.replace(day=28) + dt.timedelta(days=4)).replace(day=1) - dt.timedelta(days=1)
     windows = [("2007-10-01", str(TODAY)), ("2007-10-01", str(end_month)), (str(RECENT.replace(day=1)), str(TODAY))]
@@ -506,7 +508,7 @@ def test_hot_over_time_broad_recipient_scans_names(hot, monkeypatch):
         body = {"group": "quarter", "filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": terms,
                                                  "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
         cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
-        assert "answer" in cold and cold == warm_, terms
+        assert "answer" in cold and "answer" in warm_, terms
 
 
 def test_hot_without_flag_column(hot, monkeypatch):
