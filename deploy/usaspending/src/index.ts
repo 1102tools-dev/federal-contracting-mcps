@@ -23,7 +23,7 @@ export class USASpending extends Container {
     const pathname = new URL(request.url).pathname;
     if (request.method === "POST" && pathname === BUDGET_RESERVE_PATH) {
       const parsed = await request.json().catch(() => ({})) as {count?: unknown};
-      const count = typeof parsed.count === "number" && Number.isSafeInteger(parsed.count) && parsed.count >= 1
+      const count = typeof parsed.count === "number" && Number.isSafeInteger(parsed.count) && parsed.count >= 0
         ? parsed.count
         : 1;
       return Response.json(this.rollingBudget.reserve(Date.now(), count));
@@ -93,30 +93,36 @@ export default {
             return rateLimited(request, "USAspending", 20, waitUntil, body);
           }
           const calledTool = url.pathname === "/mcp" && request.method === "POST" ? toolName(body) : null;
-          if (calledTool !== null) {
+          // The shared budget. count 0 checks only a government cooldown and counts nothing.
+          const gate = async (count: number): Promise<Response | null> => {
+            if (calledTool === null) return null;
             const reserveRes = await backend.fetch(`http://container.internal${BUDGET_RESERVE_PATH}`, {
               method: "POST",
               headers: {"Content-Type": "application/json"},
-              body: JSON.stringify({count: toolBudgetCost(calledTool)}),
+              body: JSON.stringify({count}),
             });
-            if (reserveRes.ok) {
-              const budget = await reserveRes.json() as BudgetReservation;
-              if (!budget.allowed) {
-                if (budget.reason === "budget") {
-                  logTurnedAway("USAspending", "shared", body, request.headers.get("User-Agent"));
-                  console.log(JSON.stringify({
-                    event: "budget_limited",
-                    service: "usaspending",
-                    tool: calledTool,
-                    retryAfter: budget.retryAfter,
-                  }));
-                }
-                return budgetRejectedResponse(body, budget);
-              }
+            if (!reserveRes.ok) return null;
+            const budget = await reserveRes.json() as BudgetReservation;
+            if (budget.allowed) return null;
+            if (budget.reason === "budget") {
+              logTurnedAway("USAspending", "shared", body, request.headers.get("User-Agent"));
+              console.log(JSON.stringify({
+                event: "budget_limited",
+                service: "usaspending",
+                tool: calledTool,
+                retryAfter: budget.retryAfter,
+              }));
             }
-          }
+            return budgetRejectedResponse(body, budget);
+          };
+          // The Origin paces its own USAspending requests (500 per 5 minutes) and
+          // counts only the ones its cache cannot answer, queueing a short burst
+          // instead of refusing it. So the Origin path checks only a government
+          // cooldown here; the counted budget applies when the container answers.
+          const cooling = await gate(0);
+          if (cooling) return cooling;
           const upstream = await originFirst(env, url.pathname, {method: request.method, headers, body},
-            () => fetchWithRetry(() => backend.fetch(forwarded())));
+            async () => await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry(() => backend.fetch(forwarded())));
           const retryAfter = upstream.headers.get(PROVIDER_RETRY_AFTER_HEADER);
           if (retryAfter !== null) {
             const seconds = Number(retryAfter);

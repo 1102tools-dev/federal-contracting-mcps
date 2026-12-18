@@ -204,6 +204,24 @@ test("USA-7: RollingBudget enforces 500/5-min window and provider Retry-After co
   assert.equal(afterCooldown.allowed, true);
 });
 
+test("USA-8: a count of 0 checks only the cooldown and records nothing (Origin path)", () => {
+  const budget = new RollingBudget(makeMemorySqlStorage());
+  const t0 = 1_700_000_000_000;
+  assert.equal(budget.reserve(t0, 500).remaining, 0);
+  // A full budget does not stop the Origin path, and the check uses no slot.
+  const full = budget.reserve(t0 + 1000, 0);
+  assert.equal(full.allowed, true);
+  assert.equal(budget.reserve(t0 + 2000, 1).reason, "budget");
+  // A government cooldown still answers at once, before any server work.
+  budget.observeCooldown(20, t0 + 3000);
+  const cooling = budget.reserve(t0 + 4000, 0);
+  assert.equal(cooling.allowed, false);
+  assert.equal(cooling.reason, "provider");
+  // After the window, count-0 checks left nothing behind.
+  assert.equal(budget.reserve(t0 + USASPENDING_WINDOW_MS + 30_000, 1).remaining, USASPENDING_MAX_REQUESTS - 1);
+  assert.throws(() => budget.reserve(t0, -1));
+});
+
 test("USA-7: budgetRejectedResponse produces valid JSON-RPC error with Retry-After and no-store", async () => {
   const reqBody = new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "tools/call" })).buffer;
   const res = budgetRejectedResponse(reqBody, {
