@@ -14,10 +14,9 @@ const WORKFLOWS: Record<string, DispatchSpec> = {
   // Exclusions post ~04:40 Central; both UTC crons fire and only 05:10 America/Chicago dispatches.
   "10 10 * * *": {workflow: "sam-public-load.yml", chicagoHour: 5},
   "10 11 * * *": {workflow: "sam-public-load.yml", chicagoHour: 5},
-  "40 9 * * *": {workflow: "acquisition-gov-load.yml"},
-  "23 * * * *": {workflow: "ecfr-load.yml", inputs: {command: "refresh"}},
-  "50 9 * * *": {workflow: "ecfr-load.yml", inputs: {command: "verify"}},
   "7,37 * * * *": {workflow: "hosted-health.yml"},
+  // Acquisition.gov, eCFR, BLS OEWS and GSA Per Diem copies are refreshed on the
+  // origin server itself (deploy/origin/*copy-sync*), not dispatched here.
 };
 
 export function chicagoHour(now: Date = new Date()): number {

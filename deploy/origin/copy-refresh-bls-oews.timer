@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the origin server's bls-oews copy hourly (a no-op until new bundled files land on main)
+
+[Timer]
+OnCalendar=*-*-* *:43:00 UTC
+Persistent=true
+RandomizedDelaySec=60s
+Unit=copy-sync@bls-oews.service
+
+[Install]
+WantedBy=timers.target

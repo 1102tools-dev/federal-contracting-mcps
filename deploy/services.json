@@ -41,19 +41,17 @@
     "package": "acquisition-gov-mcp",
     "module": "acquisition_gov_mcp",
     "worker": "acquisition-gov-mcp",
-    "application": "acquisition-gov-mcp-public",
     "endpoint": "https://acquisition-gov.1102tools.com/mcp",
     "tools": 5,
-    "application_id": "a03e7823-29ff-4e0c-82ef-1f83bed25b55"
+    "origin": "https://acquisition-gov-origin.1102tools.com"
   },
   "gsa-perdiem": {
     "package": "gsa-perdiem-mcp",
     "module": "gsa_perdiem_mcp",
     "worker": "gsa-perdiem-mcp",
-    "application": "gsa-perdiem-mcp-public",
     "endpoint": "https://gsa-perdiem.1102tools.com/mcp",
     "tools": 7,
-    "application_id": "a03d923b-13a4-4002-8a6b-512618f77913"
+    "origin": "https://gsa-perdiem-origin.1102tools.com"
   },
   "regulations-gov": {
     "package": "regulations-gov-mcp",
@@ -69,9 +67,8 @@
     "package": "bls-oews-mcp",
     "module": "bls_oews_mcp",
     "worker": "bls-oews-mcp",
-    "application": "bls-oews-mcp-public",
     "endpoint": "https://bls-oews.1102tools.com/mcp",
     "tools": 8,
-    "application_id": "a032779f-43ea-45f4-abd5-449099e866b9"
+    "origin": "https://bls-oews-origin.1102tools.com"
   }
 }

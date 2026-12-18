@@ -113,7 +113,10 @@
             "period": 60
           }
         }
-      ]
+      ],
+      "vars": {
+        "ORIGIN_URL": "https://bls-oews-origin.1102tools.com"
+      }
     }
   }
 }
