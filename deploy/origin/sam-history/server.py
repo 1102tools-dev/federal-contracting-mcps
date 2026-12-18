@@ -261,7 +261,10 @@ def _warm_once() -> float:
                 continue
             if kind == "index":
                 table = conn.execute("SELECT tbl_name FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0]
-                conn.execute(f"SELECT COUNT(*) FROM {table} INDEXED BY {name}").fetchone()
+                cols = [r[2] for r in conn.execute(f"PRAGMA index_info({name})") if r[2]]
+                # COUNT(*) ignores INDEXED BY and counts the smallest index instead; counting the
+                # index's last column forces a covering scan of this index's own pages.
+                conn.execute(f'SELECT COUNT("{cols[-1]}") FROM {table} INDEXED BY {name}').fetchone()
             else:
                 conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()
     finally:
