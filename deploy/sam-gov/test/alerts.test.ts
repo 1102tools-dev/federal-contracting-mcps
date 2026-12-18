@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
-import {AGENCY_LIST_MESSAGE, budgetKey, confirmationDescription, easternDay, handleAlertsApi, ipDayKey, normalizeAlertFilters, parseFileDate, runNightlyAlerts, signToken} from "../src/alerts.ts";
+import {budgetKey, confirmationDescription, easternDay, handleAlertsApi, ipDayKey, normalizeAlertFilters, parseFileDate, runNightlyAlerts, signToken} from "../src/alerts.ts";
 import {clearSnsCertCache, snsStringToSign, type SnsMessage} from "../src/sns.ts";
 import {RateCounter} from "../../shared/rate-counter.ts";
 import {createHash, createSign, generateKeyPairSync} from "node:crypto";
@@ -1472,7 +1472,7 @@ test("8: office state must be a US state, DC, territory or military code", async
     assert.equal(normalizeAlertFilters({officeState: ok}).filters.office_state, ok.toUpperCase());
   }
   for (const bad of ["ZZ", "XX", "UK", "V1"]) {
-    assert.throws(() => normalizeAlertFilters({officeState: bad}), /^Error: Office state must be a 2-letter US state or territory code \(e\.g\. VA\)\.$/);
+    assert.throws(() => normalizeAlertFilters({officeState: bad}), /^Error: Office state must be 2-letter US state or territory codes, separated by commas \(e\.g\. VA, TX\)\.$/);
   }
 });
 
@@ -1760,30 +1760,45 @@ test("EXP-5: nightly alerts use EXPLORER_FTS options so compound-code searches l
   assert.match(w.sent[0].text, /F-35A sustainment/);
 });
 
-test("an agency list typed with commas is refused, but real agency names with commas still save", async () => {
+test("a comma list of agencies matches any of them; real names with commas stay one agency", async () => {
   const w = world([
-    notice(1),
-    notice(2, {department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "256-NETWORK CONTRACT OFFICE 16"}),
-    notice(3, {department: "DEPT OF DEFENSE", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA AVIATION AT OGDEN, UT"}),
+    notice(1, {title: "Army buy"}),
+    notice(2, {title: "Navy buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLC NORFOLK"}),
+    notice(3, {title: "Air Force buy", sub_tier: "DEPT OF THE AIR FORCE", office: "FA8732 AFLCMC"}),
+    notice(4, {title: "Ogden buy", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA AVIATION AT OGDEN, UT"}),
+    notice(5, {title: "Utility bait", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "UTILITY OFFICE"}),
   ]);
-  // "Army, Navy" is matched as one phrase and finds nothing: it would never send.
-  for (const agency of ["Army, Navy", "ARMY,NAVY", "Army, Veterans Affairs"]) {
-    const res = await subscribe(w, "a@example.com", {agency});
-    assert.equal(res.status, 400, agency);
-    assert.equal(((await res.json()) as {error: string}).error, AGENCY_LIST_MESSAGE);
-  }
-  assert.equal(w.sent.length, 0);
-  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions")[0].n, 0);
-
-  // Names SAM.gov writes with a comma, and one agency with no comma, still save.
-  for (const agency of ["VETERANS AFFAIRS, DEPARTMENT OF", "DLA AVIATION AT OGDEN, UT", "Army"]) {
-    assert.equal((await subscribe(w, `${agency.length}x@example.com`, {agency})).status, 200, agency);
-  }
-  // NAICS lists are unchanged.
-  assert.equal((await subscribe(w, "n@example.com", {naics: "541512,541519"})).status, 200);
+  assert.equal((await subscribe(w, "list@example.com", {agency: "Army, Navy"})).status, 200);
+  w.addActive("a@example.com", {agency: "Army, Navy"});
+  w.addActive("b@example.com", {agency: "DLA AVIATION AT OGDEN, UT"});
+  await runNightlyAlerts(w.env, w.deps);
+  const to = (email: string) => w.sent.find(m => m.to === email)!;
+  assert.match(to("a@example.com").html, /Army buy/);
+  assert.match(to("a@example.com").html, /Navy buy/);
+  assert.doesNotMatch(to("a@example.com").html, /Air Force buy/);
+  // The whole text is a real office name, so it is not split into "DLA AVIATION AT OGDEN" or "UT".
+  assert.match(to("b@example.com").html, /Ogden buy/);
+  assert.doesNotMatch(to("b@example.com").html, /Utility bait/);
+  // More than ten comma parts is refused.
+  assert.equal((await subscribe(w, "many@example.com", {agency: "a1,b2,c3,d4,e5,f6,g7,h8,i9,j10,k11"})).status, 400);
 });
 
-test("a failed agency lookup never blocks a sign-up", async () => {
+test("a comma list of office states matches any of them and is stored sorted", async () => {
+  const w = world([
+    notice(1, {title: "Maryland buy", office_state: "MD"}),
+    notice(2, {title: "Texas buy", office_state: "TX"}),
+    notice(3, {title: "Ohio buy", office_state: "OH"}),
+  ]);
+  assert.equal(normalizeAlertFilters({officeState: "tx, md, TX"}).filters.office_state, "MD,TX");
+  assert.throws(() => normalizeAlertFilters({officeState: "VA, ZZ"}), /separated by commas/);
+  w.addActive("a@example.com", {officeState: "TX, MD"});
+  await runNightlyAlerts(w.env, w.deps);
+  assert.match(w.sent[0].html, /Maryland buy/);
+  assert.match(w.sent[0].html, /Texas buy/);
+  assert.doesNotMatch(w.sent[0].html, /Ohio buy/);
+});
+
+test("a failed agency lookup keeps the agency text whole", async () => {
   const w = world([notice(1)], {opp: {failQuery: sql => sql.includes("SELECT 1 AS hit")}});
   assert.equal((await subscribe(w, "a@example.com", {agency: "Army, Navy"})).status, 200);
 });

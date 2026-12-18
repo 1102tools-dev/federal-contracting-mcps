@@ -420,6 +420,57 @@ export function parentSubTierForOfficeAgency(agency: string | undefined): string
   return OFFICE_AGENCY_PARENT_SUB_TIER[agency.trim().toUpperCase()];
 }
 
+/** Most agencies one comma list may name in the Explorer and in alerts. */
+export const MAX_AGENCY_LIST = 5;
+
+/** The comma-separated parts of agency text, trimmed, blanks and repeats dropped. */
+export function splitAgencyList(agency: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of agency.split(",")) {
+    const part = raw.trim();
+    const key = part.toUpperCase();
+    if (part && !seen.has(key)) {
+      seen.add(key);
+      out.push(part);
+    }
+  }
+  return out;
+}
+
+/** The agencies agency text names. A comma separates agencies ("Army, Navy" is Army or
+ *  Navy), except when the whole text is itself a name SAM.gov uses: "VETERANS AFFAIRS,
+ *  DEPARTMENT OF" and "DLA AVIATION AT OGDEN, UT" stay one agency. That is checked
+ *  against current notices; if the check fails the text is kept whole, as before lists. */
+export async function resolveAgencyTerms(db: Database, agency: string | undefined): Promise<string[]> {
+  const text = agency?.trim();
+  if (!text) return [];
+  if (!text.includes(",")) return [text];
+  const parts = splitAgencyList(text);
+  if (parts.length < 2) return parts.length ? parts : [text];
+  try {
+    const whole = agencyPredicate(text, ["o.department", "o.sub_tier", "o.office"]);
+    const res = await db.prepare(`SELECT 1 AS hit FROM opportunities o WHERE o.is_latest = 1 AND ${whole.sql} LIMIT 1`)
+      .bind(...whole.params).all<{hit: number}>();
+    if (res.results.length) return [text];
+  } catch {
+    return [text];
+  }
+  if (parts.length > MAX_AGENCY_LIST) throw new ToolError(`List at most ${MAX_AGENCY_LIST} agencies, separated by commas.`);
+  return parts;
+}
+
+/** agencyPredicate for one agency, or any of several (OR). */
+export function agencyListPredicate(
+  terms: string[],
+  columns: string[] = ["o.department", "o.sub_tier", "o.office"],
+  opts?: {escapeWildcards?: boolean},
+): {sql: string; params: unknown[]} {
+  if (terms.length === 1) return agencyPredicate(terms[0], columns, opts);
+  const parts = terms.map(term => agencyPredicate(term, columns, opts));
+  return {sql: `(${parts.map(p => `(${p.sql})`).join(" OR ")})`, params: parts.flatMap(p => p.params)};
+}
+
 /** Builds a case-insensitive predicate for agency/department columns.
  *  Canonical departments use `department = ?`, canonical sub-tiers use `sub_tier = ?`,
  *  and contained office-level agencies (NAVFAC, AFMC, USACE) add `sub_tier = ? AND (office LIKE ...)`
