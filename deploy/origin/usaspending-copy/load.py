@@ -1,0 +1,364 @@
+"""Build the USAspending contracts copy from USAspending's bulk contract files.
+
+    python load.py base --raw DIR --out DIR [--fy 2023 ...]
+
+Reads every FY*_All_Contracts_Full_*.zip in --raw (USAspending's own monthly full files, listed by
+/api/v2/bulk_download/list_monthly_files/), and writes a new base folder:
+
+    copy.duckdb   tx (every transaction, all bulk columns, ordered by action_date)
+                  awards (one row per award: its latest transaction's fields plus totals)
+    fts.sqlite    keyword index over the award fields USAspending's keyword search reads
+
+Nothing is changed in place: the base is written to a new folder and only becomes live when the
+manifest names it, so readers are never blocked. All bulk columns are kept, so a field the answers
+need later never forces a reload.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+import zipfile
+
+import duckdb
+
+# Bulk columns read as typed values; everything else stays text exactly as published.
+DATE_COLS = [
+    "action_date", "period_of_performance_start_date", "period_of_performance_current_end_date",
+    "period_of_performance_potential_end_date", "ordering_period_end_date", "solicitation_date",
+    "initial_report_date",
+]
+TIMESTAMP_COLS = ["last_modified_date"]
+MONEY_COLS = [
+    "federal_action_obligation", "total_dollars_obligated", "total_outlayed_amount_for_overall_award",
+    "base_and_exercised_options_value", "current_total_value_of_award", "base_and_all_options_value",
+    "potential_total_value_of_award",
+    "outlayed_amount_from_COVID-19_supplementals_for_overall_award",
+    "obligated_amount_from_COVID-19_supplementals_for_overall_award",
+    "outlayed_amount_from_IIJA_supplemental_for_overall_award",
+    "obligated_amount_from_IIJA_supplemental_for_overall_award",
+    "highly_compensated_officer_1_amount", "highly_compensated_officer_2_amount",
+    "highly_compensated_officer_3_amount", "highly_compensated_officer_4_amount",
+    "highly_compensated_officer_5_amount",
+]
+INT_COLS = ["action_date_fiscal_year", "number_of_offers_received", "number_of_actions"]
+
+FULL_RE = re.compile(r"^FY(\d{4})_All_Contracts_Full_(\d{8})\.zip$")
+
+
+def log(msg: str) -> None:
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def typed_select(columns: list[str]) -> str:
+    out = []
+    for c in columns:
+        q = f'"{c}"'
+        if c in DATE_COLS:
+            out.append(f"TRY_CAST(NULLIF({q}, '') AS DATE) AS {q}")
+        elif c in TIMESTAMP_COLS:
+            out.append(f"TRY_CAST(NULLIF({q}, '') AS TIMESTAMP) AS {q}")
+        elif c in MONEY_COLS:
+            out.append(f"TRY_CAST(NULLIF({q}, '') AS DECIMAL(18,2)) AS {q}")
+        elif c in INT_COLS:
+            out.append(f"TRY_CAST(NULLIF({q}, '') AS INTEGER) AS {q}")
+        else:
+            out.append(f"NULLIF({q}, '') AS {q}")
+    return ", ".join(out)
+
+
+def full_files(raw: str, years: list[int] | None) -> list[tuple[int, str, str]]:
+    found = []
+    for path in sorted(glob.glob(os.path.join(raw, "FY*_All_Contracts_Full_*.zip"))):
+        m = FULL_RE.match(os.path.basename(path))
+        if m and (not years or int(m.group(1)) in years):
+            found.append((int(m.group(1)), m.group(2), path))
+    return found
+
+
+def load_zip(con, path: str, tmp: str, first: bool) -> int:
+    """Stream one zip's CSV parts to scratch, load them, then delete the scratch copies."""
+    with zipfile.ZipFile(path) as z:
+        parts = [i.filename for i in z.infolist() if i.filename.endswith(".csv")]
+        loaded = 0
+        for name in parts:
+            dest = os.path.join(tmp, os.path.basename(name))
+            with z.open(name) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst, 16 * 1024 * 1024)
+            # Single-threaded on purpose: descriptions contain quoted line breaks that the parallel
+            # reader refuses, and skipping rows (ignore_errors) would silently drop transactions.
+            src_sql = (f"read_csv('{dest}', header=true, all_varchar=true, quote='\"', escape='\"', "
+                       f"strict_mode=false, parallel=false)")
+            cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src_sql}").fetchall()]
+            sel = typed_select(cols)
+            if first and loaded == 0:
+                con.execute(f"CREATE TABLE tx_load AS SELECT {sel} FROM {src_sql}")
+            else:
+                con.execute(f"INSERT INTO tx_load BY NAME SELECT {sel} FROM {src_sql}")
+            loaded += 1
+            os.remove(dest)
+        return loaded
+
+
+# The award row is the latest transaction's copy of every column (USAspending's "latest transaction"),
+# with award-wide values taken from it; the earliest action gives the award's first signing.
+AWARDS_SQL = """
+CREATE TABLE awards AS
+WITH ranked AS (
+  SELECT *, row_number() OVER (PARTITION BY contract_award_unique_key
+                               ORDER BY action_date DESC, last_modified_date DESC, contract_transaction_unique_key DESC) AS rn,
+         min(action_date) OVER (PARTITION BY contract_award_unique_key) AS award_first_action_date,
+         count(*) OVER (PARTITION BY contract_award_unique_key) AS award_transaction_count,
+         sum(federal_action_obligation) OVER (PARTITION BY contract_award_unique_key) AS award_sum_obligation
+  FROM tx
+)
+SELECT * EXCLUDE (rn) FROM ranked WHERE rn = 1
+"""
+
+
+def build_fts(con, path: str) -> None:
+    """Keyword index over the same award fields USAspending's keyword search reads.
+
+    One row per award (rowid = awards.award_rowid). detail=full so phrase searches work, which is how
+    USAspending matches a keyword (a phrase whose last word may be partial).
+    """
+    if os.path.exists(path):
+        os.remove(path)
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=OFF")
+    db.execute("PRAGMA synchronous=OFF")
+    db.execute("""CREATE VIRTUAL TABLE award_text USING fts5(
+        recipient_name, naics_description, psc_description, psc_code, description, tx_descriptions,
+        recipient_ids, tokenize='unicode61 remove_diacritics 2', detail=full)""")
+    q = con.execute("""
+        SELECT a.award_rowid, a.recipient_name, a.naics_description, a.product_or_service_code_description,
+               a.product_or_service_code, a.prime_award_base_transaction_description,
+               d.descs,
+               concat_ws(' ', a.recipient_uei, a.recipient_duns, a.recipient_parent_uei, a.recipient_parent_duns)
+        FROM awards a LEFT JOIN (
+          SELECT contract_award_unique_key, string_agg(DISTINCT transaction_description, ' ¶ ') AS descs
+          FROM tx GROUP BY 1) d USING (contract_award_unique_key)
+    """)
+    n = 0
+    while True:
+        rows = q.fetchmany(50_000)
+        if not rows:
+            break
+        db.executemany("INSERT INTO award_text(rowid, recipient_name, naics_description, psc_description, psc_code, "
+                       "description, tx_descriptions, recipient_ids) VALUES (?,?,?,?,?,?,?,?)", rows)
+        n += len(rows)
+    db.commit()
+    db.execute("INSERT INTO award_text(award_text) VALUES('optimize')")
+    db.commit()
+    db.close()
+    log(f"fts: {n:,} awards indexed, {os.path.getsize(path) / 1e9:.2f} GB")
+
+
+def base(args) -> None:
+    files = full_files(args.raw, args.fy)
+    if not files:
+        sys.exit(f"no FY*_All_Contracts_Full_*.zip in {args.raw}")
+    os.makedirs(args.out, exist_ok=True)
+    db_path = os.path.join(args.out, "copy.duckdb")
+    if os.path.exists(db_path):
+        sys.exit(f"{db_path} exists; bases are never rebuilt in place")
+    con = duckdb.connect(db_path)
+    con.execute(f"SET memory_limit='{args.memory}'")
+    con.execute(f"SET threads={args.threads}")
+    con.execute("SET preserve_insertion_order=false")
+    tmp = tempfile.mkdtemp(prefix="usaspending-csv-", dir=args.scratch or args.out)
+    t0 = time.time()
+    try:
+        for i, (fy, stamp, path) in enumerate(files):
+            t = time.time()
+            parts = load_zip(con, path, tmp, first=(i == 0))
+            log(f"FY{fy} ({stamp}): {parts} parts loaded in {time.time() - t:.0f}s")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    log("ordering transactions by action date")
+    con.execute("CREATE TABLE tx AS SELECT * FROM tx_load ORDER BY action_date, contract_award_unique_key")
+    con.execute("DROP TABLE tx_load")
+    log("building awards")
+    con.execute(AWARDS_SQL)
+    con.execute("ALTER TABLE awards ADD COLUMN award_rowid BIGINT")
+    con.execute("CREATE SEQUENCE award_seq START 1")
+    con.execute("UPDATE awards SET award_rowid = nextval('award_seq')")
+    log("indexes")
+    for name, table, col in (("tx_award", "tx", "contract_award_unique_key"), ("tx_piid", "tx", "award_id_piid"),
+                             ("aw_key", "awards", "contract_award_unique_key"), ("aw_piid", "awards", "award_id_piid"),
+                             ("aw_rowid", "awards", "award_rowid"), ("aw_parent", "awards", "parent_award_id_piid"),
+                             ("aw_uei", "awards", "recipient_uei")):
+        con.execute(f"CREATE INDEX {name} ON {table}({col})")
+    stats = con.execute("""SELECT count(*), count(DISTINCT contract_award_unique_key),
+                                  min(action_date), max(action_date), sum(federal_action_obligation) FROM tx""").fetchone()
+    by_fy = con.execute("SELECT action_date_fiscal_year, count(*), sum(federal_action_obligation) FROM tx GROUP BY 1 ORDER BY 1").fetchall()
+    con.execute("CHECKPOINT")
+    build_fts(con, os.path.join(args.out, "fts.sqlite"))
+    con.close()
+    info = {
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source_files": [os.path.basename(p) for _fy, _s, p in files],
+        "transactions": stats[0], "awards": stats[1], "first_action": str(stats[2]), "last_action": str(stats[3]),
+        "obligations": float(stats[4] or 0),
+        "by_fiscal_year": {str(fy): {"transactions": n, "obligations": float(s or 0)} for fy, n, s in by_fy},
+        "duckdb_bytes": os.path.getsize(db_path),
+        "seconds": round(time.time() - t0),
+    }
+    with open(os.path.join(args.out, "base.json"), "w") as f:
+        json.dump(info, f, indent=1)
+    log(f"base done: {stats[0]:,} transactions, {stats[1]:,} awards, {info['duckdb_bytes'] / 1e9:.2f} GB, {info['seconds']}s")
+
+
+def stage(args) -> None:
+    """Load one bulk zip into its own DuckDB file, so many years can be prepared in parallel."""
+    name = os.path.basename(args.zip)
+    out = os.path.join(args.out, re.sub(r"\.zip$", ".duckdb", name))
+    if os.path.exists(out):
+        log(f"{name}: already staged")
+        return
+    os.makedirs(args.out, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix="stage-", dir=args.scratch or args.out)
+    if os.path.exists(out + ".tmp"):
+        os.remove(out + ".tmp")
+    con = duckdb.connect(out + ".tmp")
+    con.execute(f"SET memory_limit='{args.memory}'")
+    con.execute(f"SET threads={args.threads}")
+    con.execute("SET preserve_insertion_order=false")
+    con.execute(f"SET temp_directory='{tmp}'")
+    t = time.time()
+    try:
+        parts = load_zip(con, args.zip, tmp, first=True)
+        n = con.execute("SELECT count(*) FROM tx_load").fetchone()[0]
+        con.execute("CHECKPOINT")
+        con.close()
+        os.replace(out + ".tmp", out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    log(f"{name}: {parts} parts, {n:,} rows staged in {time.time() - t:.0f}s")
+
+
+def base_from_staged(args) -> None:
+    """Build a base from staged per-year DuckDB files (every year at once, all cores)."""
+    files = sorted(glob.glob(os.path.join(args.staged, "*.duckdb")))
+    if not files:
+        sys.exit(f"no staged .duckdb files in {args.staged}")
+    os.makedirs(args.out, exist_ok=True)
+    db_path = os.path.join(args.out, "copy.duckdb")
+    if os.path.exists(db_path):
+        sys.exit(f"{db_path} exists; bases are never rebuilt in place")
+    con = duckdb.connect(db_path)
+    con.execute(f"SET memory_limit='{args.memory}'")
+    con.execute(f"SET threads={args.threads}")
+    con.execute("SET preserve_insertion_order=false")
+    if args.scratch:
+        con.execute(f"SET temp_directory='{args.scratch}'")
+    t0 = time.time()
+    # Load one file at a time in date order, each sorted on its own: a global sort of every wide
+    # row does not fit in memory, and per-file order is enough for date-range skipping.
+    order = []
+    for f in files:
+        c = duckdb.connect(f, read_only=True)
+        order.append((str(c.execute("SELECT min(action_date) FROM tx_load").fetchone()[0]), f))
+        c.close()
+    order.sort()
+    log(f"loading {len(order)} staged files")
+    for i, (_first, f) in enumerate(order):
+        con.execute(f"ATTACH '{f}' AS y (READ_ONLY)")
+        sel = "SELECT * FROM y.tx_load ORDER BY action_date, contract_award_unique_key"
+        if i == 0:
+            con.execute(f"CREATE TABLE tx AS {sel}")
+        else:
+            con.execute(f"INSERT INTO tx BY NAME {sel}")
+        con.execute("DETACH y")
+        log(f"  {os.path.basename(f)}")
+    # The same transaction can sit in two files (a year file and a quarter file, or a corrected
+    # row); keep the most recently modified copy. Found with narrow columns, deleted by rowid.
+    dup = con.execute("SELECT count(*) - count(DISTINCT contract_transaction_unique_key) FROM tx").fetchone()[0]
+    if dup:
+        log(f"removing {dup:,} repeated transactions")
+        con.execute("""DELETE FROM tx WHERE rowid IN (
+            SELECT rid FROM (
+              SELECT rowid AS rid, row_number() OVER (PARTITION BY contract_transaction_unique_key
+                                                      ORDER BY last_modified_date DESC, rowid DESC) AS rn
+              FROM tx WHERE contract_transaction_unique_key IN (
+                SELECT contract_transaction_unique_key FROM tx GROUP BY 1 HAVING count(*) > 1))
+            WHERE rn > 1)""")
+    log("building awards")
+    con.execute("""CREATE TEMP TABLE pick AS
+        SELECT arg_max(rowid, (action_date, last_modified_date, contract_transaction_unique_key)) AS rid,
+               min(action_date) AS award_first_action_date, count(*) AS award_transaction_count,
+               sum(federal_action_obligation) AS award_sum_obligation
+        FROM tx GROUP BY contract_award_unique_key""")
+    con.execute("""CREATE TABLE awards AS
+        SELECT t.*, p.award_first_action_date, p.award_transaction_count, p.award_sum_obligation
+        FROM tx t JOIN pick p ON t.rowid = p.rid""")
+    con.execute("DROP TABLE pick")
+    con.execute("ALTER TABLE awards ADD COLUMN award_rowid BIGINT")
+    con.execute("CREATE SEQUENCE award_seq START 1")
+    con.execute("UPDATE awards SET award_rowid = nextval('award_seq')")
+    log("indexes")
+    for name, table, col in (("tx_award", "tx", "contract_award_unique_key"), ("tx_piid", "tx", "award_id_piid"),
+                             ("aw_key", "awards", "contract_award_unique_key"), ("aw_piid", "awards", "award_id_piid"),
+                             ("aw_rowid", "awards", "award_rowid"), ("aw_parent", "awards", "parent_award_id_piid"),
+                             ("aw_uei", "awards", "recipient_uei")):
+        con.execute(f"CREATE INDEX {name} ON {table}({col})")
+    stats = con.execute("""SELECT count(*), count(DISTINCT contract_award_unique_key),
+                                  min(action_date), max(action_date), sum(federal_action_obligation) FROM tx""").fetchone()
+    by_fy = con.execute("SELECT action_date_fiscal_year, count(*), sum(federal_action_obligation) FROM tx GROUP BY 1 ORDER BY 1").fetchall()
+    con.execute("CHECKPOINT")
+    build_fts(con, os.path.join(args.out, "fts.sqlite"))
+    con.close()
+    info = {
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source_files": [os.path.basename(f) for f in files],
+        "transactions": stats[0], "awards": stats[1], "first_action": str(stats[2]), "last_action": str(stats[3]),
+        "obligations": float(stats[4] or 0),
+        "by_fiscal_year": {str(fy): {"transactions": n, "obligations": float(s or 0)} for fy, n, s in by_fy},
+        "duckdb_bytes": os.path.getsize(db_path),
+        "seconds": round(time.time() - t0),
+    }
+    with open(os.path.join(args.out, "base.json"), "w") as f:
+        json.dump(info, f, indent=1)
+    log(f"base done: {stats[0]:,} transactions, {stats[1]:,} awards, {info['duckdb_bytes'] / 1e9:.2f} GB, {info['seconds']}s")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("stage", help="load one bulk zip into its own DuckDB file")
+    s.add_argument("--zip", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--scratch")
+    s.add_argument("--memory", default="3GB")
+    s.add_argument("--threads", type=int, default=2)
+    bp = sub.add_parser("base-staged", help="build a base from staged per-year DuckDB files")
+    bp.add_argument("--staged", required=True)
+    bp.add_argument("--out", required=True)
+    bp.add_argument("--scratch")
+    bp.add_argument("--memory", default="20GB")
+    bp.add_argument("--threads", type=int, default=10)
+    b = sub.add_parser("base", help="build a new base from the full yearly files")
+    b.add_argument("--raw", required=True)
+    b.add_argument("--out", required=True)
+    b.add_argument("--fy", type=int, nargs="*")
+    b.add_argument("--scratch", help="where CSVs are unpacked one part at a time (default: --out)")
+    b.add_argument("--memory", default="4GB")
+    b.add_argument("--threads", type=int, default=3)
+    args = p.parse_args()
+    if args.cmd == "base":
+        base(args)
+    elif args.cmd == "stage":
+        stage(args)
+    elif args.cmd == "base-staged":
+        base_from_staged(args)
+
+
+if __name__ == "__main__":
+    main()

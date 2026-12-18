@@ -29,15 +29,22 @@ def create_app():
 class AdmissionControl(AdmissionQueue):
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and scope["path"] == "/health":
-            return await JSONResponse({
+            health = {
                 "status": "ok", "tools": len(await mcp.list_tools()),
                 "release_sha": os.environ.get("RELEASE_SHA", "development"),
                 "admission": self.admission_limits,
                 "cache": server._cache.stats(),
-            })(scope, receive, send)
+            }
+            copy = server.copy_stats()
+            if copy is not None:  # the origin's local contracts copy, when configured
+                health["copy"] = copy
+            return await JSONResponse(health)(scope, receive, send)
         release = os.environ.get("RELEASE_SHA", "").strip()
         retry_after_holder: list[int] = []
         retry_token = server._provider_retry_after.set(retry_after_holder)
+        # "copy" or "live" per upstream question; recorded only when the copy is configured.
+        answer_sources: list[str] = []
+        answer_token = server._answer_sources.set(answer_sources)
         if scope["type"] == "http":
             release_header = (
                 (b"x-1102tools-release", release.encode("latin-1")) if release else None
@@ -59,6 +66,12 @@ class AdmissionControl(AdmissionQueue):
                             b"x-1102tools-provider-retry-after",
                             str(max(retry_after_holder)).encode("latin-1"),
                         ))
+                    if answer_sources and not any(
+                        k.lower() == b"x-1102tools-answer" for k, _ in headers
+                    ):
+                        # copy only when every upstream question was answered by the copy
+                        answer = "copy" if all(a == "copy" for a in answer_sources) else "live"
+                        headers.append((b"x-1102tools-answer", answer.encode("latin-1")))
                     message = {**message, "headers": headers}
                 await original_send(message)
 
@@ -70,6 +83,7 @@ class AdmissionControl(AdmissionQueue):
         finally:
             reset_monitor_call(token)
             server._provider_retry_after.reset(retry_token)
+            server._answer_sources.reset(answer_token)
 
 
 def main():

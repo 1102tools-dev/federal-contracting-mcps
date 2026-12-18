@@ -6,6 +6,7 @@ import {
   PROVIDER_RETRY_AFTER_HEADER,
   RollingBudget,
   budgetRejectedResponse,
+  isCopyTool,
   toolBudgetCost,
   type BudgetReservation,
 } from "./rolling-budget";
@@ -119,8 +120,13 @@ export default {
           // counts only the ones its cache cannot answer, queueing a short burst
           // instead of refusing it. So the Origin path checks only a government
           // cooldown here; the counted budget applies when the container answers.
-          const cooling = await gate(0);
-          if (cooling) return cooling;
+          // Tools in COPY_TOOLS skip even that on the Origin path: the Origin may
+          // answer them from its local contracts copy, and its own pacer still
+          // guards the calls the copy passes through. The container path keeps it.
+          if (!isCopyTool((env as {COPY_TOOLS?: string}).COPY_TOOLS, calledTool)) {
+            const cooling = await gate(0);
+            if (cooling) return cooling;
+          }
           const upstream = await originFirst(env, url.pathname, {method: request.method, headers, body},
             async () => await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry(() => backend.fetch(forwarded())));
           const retryAfter = upstream.headers.get(PROVIDER_RETRY_AFTER_HEADER);

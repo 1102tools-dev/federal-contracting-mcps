@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Snapshot USAspending reference data that the bulk award CSVs do not carry.
+
+The local copy of USAspending contract data has to answer exactly like the
+public API. The bulk files hold agency codes and names but not the numeric
+agency ids, the NAICS descriptions or the PSC tree that the API shows, so this
+script copies them from https://api.usaspending.gov.
+
+    python -I ref_snapshot.py --out DIR
+
+Writes, in DIR:
+  toptier_agencies.json  toptier agencies (agency_id, toptier_code, ...)
+  agencies.json          every awarding/funding agency row with its numeric id,
+                         plus lookup maps by subtier name and subtier code
+  naics.json             the NAICS tree (2, 4 and 6 digit) with descriptions
+  psc.json               the PSC tree with ancestors and descriptions
+  snapshot.json          when it ran, counts, checks and gaps
+
+Rules it keeps: standard library only, at most one request per second,
+User-Agent "1102tools-ref/1.0", three tries ten seconds apart on 5xx and
+timeouts, and a stop with a clear message on 403 (the API's rate limit or
+block) instead of retrying. Every response is cached in DIR/_cache, so a run
+that stopped picks up where it left off without asking again.
+"""
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE = "https://api.usaspending.gov"
+USER_AGENT = "1102tools-ref/1.0"
+MIN_INTERVAL = 2.0  # this address is shared with production; stay slow
+TRIES = 3
+RETRY_WAIT = 10
+TIMEOUT = 60
+
+# Facts known from award pages; the run checks them.
+KNOWN_IDS = [
+    ("Department of the Army", "097", False, 1188),
+    ("Federal Acquisition Service", "047", False, 633),
+    ("Department of Defense", "097", True, 1173),
+    ("Department of Veterans Affairs", "036", True, 561),
+    ("General Services Administration", "047", True, 614),
+]
+DEFAULT_AWARD_IDS = ["CONT_AWD_W912DY23C0003_9700_-NONE-_-NONE-"]
+
+
+class Blocked(Exception):
+    """The API answered 403: rate limited or blocked. Stop, do not retry."""
+
+
+class Http:
+    def __init__(self, cache_dir, max_requests=None):
+        self.cache_dir = cache_dir
+        os.makedirs(cache_dir, exist_ok=True)
+        self.last = 0.0
+        self.requests = 0
+        self.cache_hits = 0
+        self.max_requests = max_requests
+        self.errors = []  # (method, path, status, message) for non-fatal 4xx
+
+    def _key(self, method, path, body):
+        raw = method + " " + path + " " + (json.dumps(body, sort_keys=True) if body is not None else "")
+        return os.path.join(self.cache_dir, hashlib.sha1(raw.encode()).hexdigest() + ".json")
+
+    def get(self, path):
+        return self.call("GET", path, None)
+
+    def post(self, path, body):
+        return self.call("POST", path, body)
+
+    def call(self, method, path, body):
+        """Return parsed JSON, or None on a non-403 4xx (recorded in errors)."""
+        key = self._key(method, path, body)
+        if os.path.exists(key):
+            self.cache_hits += 1
+            with open(key) as f:
+                cached = json.load(f)
+            if cached.get("status") != 200:
+                self.errors.append((method, path, cached.get("status"), "cached error"))
+                return None
+            return cached["data"]
+        if self.max_requests is not None and self.requests >= self.max_requests:
+            raise Blocked("request cap of %d reached (--max-requests); rerun to continue" % self.max_requests)
+
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        last_err = None
+        for attempt in range(1, TRIES + 1):
+            wait = self.last + MIN_INTERVAL - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self.last = time.monotonic()
+            self.requests += 1
+            req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self._store(key, 200, payload)
+                return payload
+            except urllib.error.HTTPError as e:
+                if e.code == 403:
+                    raise Blocked(
+                        "HTTP 403 from %s %s: USAspending (Akamai) is refusing this client, "
+                        "usually a rate limit. Stopped without retrying. Wait, then rerun with "
+                        "the same --out; finished requests are cached." % (method, path))
+                if e.code == 429:
+                    raise Blocked("HTTP 429 from %s %s: rate limited. Stopped; rerun later." % (method, path))
+                if 500 <= e.code < 600:
+                    last_err = "HTTP %d" % e.code
+                else:
+                    msg = e.read()[:300].decode("utf-8", "replace")
+                    self._store(key, e.code, None)
+                    self.errors.append((method, path, e.code, msg))
+                    return None
+            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+                last_err = repr(e)
+            except ValueError as e:  # not JSON
+                last_err = "bad JSON: %r" % e
+            if attempt < TRIES:
+                print("  retry %d/%d in %ds after %s: %s %s" % (attempt, TRIES - 1, RETRY_WAIT, last_err, method, path),
+                      file=sys.stderr)
+                time.sleep(RETRY_WAIT)
+        raise RuntimeError("gave up after %d tries on %s %s: %s" % (TRIES, method, path, last_err))
+
+    def _store(self, key, status, payload):
+        tmp = key + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"status": status, "data": payload}, f)
+        os.replace(tmp, key)
+
+
+def write_json(out, name, obj):
+    path = os.path.join(out, name)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=False)
+    os.replace(tmp, path)
+    return path
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Toptier agencies
+
+def snap_toptier(http):
+    data = http.get("/api/v2/references/toptier_agencies/?sort=agency_name&order=asc")
+    rows = []
+    for r in (data or {}).get("results", []):
+        rows.append({k: r.get(k) for k in ("agency_id", "toptier_code", "abbreviation", "agency_name", "agency_slug")})
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Agencies (numeric ids used in award detail and IDV children)
+
+def _norm_agency_row(r):
+    top = r.get("toptier_agency") or {}
+    sub = r.get("subtier_agency") or {}
+    return {
+        "id": r.get("id"),
+        "toptier_flag": r.get("toptier_flag"),
+        "toptier_code": top.get("toptier_code") or top.get("code"),
+        "toptier_abbreviation": top.get("abbreviation"),
+        "toptier_name": top.get("name"),
+        "subtier_name": sub.get("name"),
+        "subtier_abbreviation": sub.get("abbreviation"),
+        "subtier_code": sub.get("subtier_code") or sub.get("code"),
+    }
+
+
+def _autocomplete(http, kind, text, rows, seen_as):
+    data = http.post("/api/v2/autocomplete/%s_agency/" % kind, {"search_text": text, "limit": 500})
+    n = 0
+    for r in (data or {}).get("results", []) or []:
+        row = _norm_agency_row(r)
+        if row["id"] is None:
+            continue
+        cur = rows.get(row["id"])
+        if cur is None:
+            rows[row["id"]] = row
+        else:
+            for k, v in row.items():
+                if cur.get(k) in (None, "") and v not in (None, ""):
+                    cur[k] = v
+        seen_as.setdefault(row["id"], set()).add(kind)
+        n += 1
+    return n
+
+
+def _subtier_names_from_list_agencies(http, toptier_agency_id):
+    data = http.post("/api/v2/bulk_download/list_agencies/", {"type": "award_agencies", "agency": toptier_agency_id})
+    out = []  # (name, code_or_None)
+    for s in (data or {}).get("sub_agencies", []) or []:
+        name = s.get("subtier_agency_name") or s.get("name")
+        code = s.get("subtier_agency_code") or s.get("subtier_code") or s.get("code")
+        if name:
+            out.append((name, code))
+    return out
+
+
+def _subtier_names_from_sub_agency(http, toptier_code, fy):
+    names = []
+    page = 1
+    while True:
+        data = http.get("/api/v2/agency/%s/sub_agency/?fiscal_year=%d&limit=100&page=%d" % (toptier_code, fy, page))
+        if not data:
+            break
+        for s in data.get("results", []) or []:
+            if s.get("name"):
+                names.append((s["name"], s.get("code")))
+        meta = data.get("page_metadata") or {}
+        if not meta.get("hasNext"):
+            break
+        page += 1
+    return names
+
+
+def _walk_subtier_codes(obj, found):
+    """Collect (subtier name -> code) from any 'subtier_agency' dicts in obj."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("subtier_agency", "subtier_agencies"):
+                items = v if isinstance(v, list) else [v]
+                for s in items:
+                    if isinstance(s, dict) and s.get("name") and (s.get("code") or s.get("subtier_code")):
+                        found.setdefault(s["name"], set()).add(s.get("code") or s.get("subtier_code"))
+            _walk_subtier_codes(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_subtier_codes(v, found)
+
+
+def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
+    rows, seen_as = {}, {}
+    names_tried = set()
+
+    def query(text):
+        key = text.strip().lower()
+        if not key or key in names_tried:
+            return
+        names_tried.add(key)
+        _autocomplete(http, "awarding", text, rows, seen_as)
+        _autocomplete(http, "funding", text, rows, seen_as)
+
+    log("agencies: autocomplete by %d toptier names" % len(toptier))
+    for t in toptier:
+        query(t["agency_name"])
+
+    log("agencies: subtier names from bulk_download/list_agencies")
+    subtier_names = {}  # name -> set(codes)
+    code_sources = {}
+    for t in toptier:
+        if t.get("agency_id") is None:
+            continue
+        got = _subtier_names_from_list_agencies(http, t["agency_id"])
+        if not got and t.get("toptier_code"):
+            for fy in fiscal_years:
+                got += _subtier_names_from_sub_agency(http, t["toptier_code"], fy)
+        for name, code in got:
+            subtier_names.setdefault(name, set())
+            if code:
+                subtier_names[name].add(str(code))
+                code_sources.setdefault(name, set()).add("list_agencies/sub_agency")
+
+    known_sub = {(r["subtier_name"] or "").lower() for r in rows.values()}
+    missing = sorted(n for n in subtier_names if n.lower() not in known_sub)
+    log("agencies: %d subtier names, %d not yet matched; querying those" % (len(subtier_names), len(missing)))
+    for n in missing:
+        query(n)
+
+    # Subtier codes. The autocomplete rows have no code; the office autocomplete does.
+    log("agencies: subtier codes from autocomplete/awarding_agency_office")
+    code_by_name = {n: set(c) for n, c in subtier_names.items() if c}
+    office_ok = False
+    for t in toptier:
+        data = http.post("/api/v2/autocomplete/awarding_agency_office/", {"search_text": t["agency_name"], "limit": 500})
+        if data is None:
+            continue
+        office_ok = True
+        found = {}
+        _walk_subtier_codes(data, found)
+        for n, codes in found.items():
+            code_by_name.setdefault(n, set()).update(str(c) for c in codes)
+            code_sources.setdefault(n, set()).add("awarding_agency_office")
+    if not office_ok:
+        gaps.append("autocomplete/awarding_agency_office gave no answers; subtier codes rely on other sources")
+
+    log("agencies: %d award detail lookups to confirm code<->id" % len(award_ids))
+    award_checks = []
+    for aid in award_ids:
+        data = http.get("/api/v2/awards/%s/" % urllib.parse.quote(aid, safe=""))
+        if not data:
+            award_checks.append({"generated_award_id": aid, "error": "no answer"})
+            continue
+        chk = {"generated_award_id": aid}
+        for role in ("awarding_agency", "funding_agency"):
+            a = data.get(role) or {}
+            sub = a.get("subtier_agency") or {}
+            top = a.get("toptier_agency") or {}
+            chk[role] = {"id": a.get("id"), "toptier_code": top.get("code"), "toptier_name": top.get("name"),
+                         "subtier_code": sub.get("code"), "subtier_name": sub.get("name")}
+            if sub.get("name") and sub.get("code"):
+                code_by_name.setdefault(sub["name"], set()).add(str(sub["code"]))
+                code_sources.setdefault(sub["name"], set()).add("award detail")
+        award_checks.append(chk)
+
+    # Attach codes to rows by subtier name (only where one code is known).
+    ambiguous_codes = {}
+    for r in rows.values():
+        if r.get("subtier_code"):
+            continue
+        codes = code_by_name.get(r["subtier_name"] or "")
+        if codes and len(codes) == 1:
+            r["subtier_code"] = next(iter(codes))
+        elif codes:
+            ambiguous_codes[r["subtier_name"]] = sorted(codes)
+
+    out_rows = []
+    for aid in sorted(rows):
+        r = dict(rows[aid])
+        r["seen_as"] = sorted(seen_as.get(aid, ()))
+        out_rows.append(r)
+
+    by_name, by_code = {}, {}
+    for r in out_rows:
+        if r["subtier_name"]:
+            by_name.setdefault(r["subtier_name"], []).append(r["id"])
+        if r["subtier_code"]:
+            by_code.setdefault(r["subtier_code"], []).append(r["id"])
+    dup_names = {n: ids for n, ids in by_name.items() if len(ids) > 1}
+    dup_codes = {c: ids for c, ids in by_code.items() if len(ids) > 1}
+
+    without_code = [r["id"] for r in out_rows if not r["subtier_code"]]
+    unmatched = sorted(n for n in subtier_names if n not in by_name)
+    if without_code:
+        gaps.append("%d of %d agency rows have no subtier code; match bulk rows to ids by subtier name"
+                    % (len(without_code), len(out_rows)))
+    if unmatched:
+        gaps.append("%d subtier names from list_agencies/sub_agency have no autocomplete id: %s"
+                    % (len(unmatched), "; ".join(unmatched[:40]) + (" ..." if len(unmatched) > 40 else "")))
+    if dup_names:
+        gaps.append("%d subtier names map to more than one id (see agencies.json duplicate_names)" % len(dup_names))
+    if ambiguous_codes:
+        gaps.append("%d subtier names have several candidate codes (see ambiguous_codes)" % len(ambiguous_codes))
+
+    return {
+        "rows": out_rows,
+        "id_by_subtier_name": {n: ids[0] if len(ids) == 1 else ids for n, ids in sorted(by_name.items())},
+        "id_by_subtier_code": {c: ids[0] if len(ids) == 1 else ids for c, ids in sorted(by_code.items())},
+        "subtier_code_by_name": {n: sorted(c) for n, c in sorted(code_by_name.items())},
+        "subtier_code_sources": {n: sorted(s) for n, s in sorted(code_sources.items())},
+        "duplicate_names": dup_names,
+        "duplicate_codes": dup_codes,
+        "ambiguous_codes": ambiguous_codes,
+        "unmatched_subtier_names": unmatched,
+        "award_checks": award_checks,
+    }
+
+
+def verify_agencies(agencies):
+    results = []
+    for name, top_code, is_top, want in KNOWN_IDS:
+        hits = [r for r in agencies["rows"] if r["id"] == want]
+        r = hits[0] if hits else None
+        ok = bool(r) and (r["subtier_name"] == name) and (r["toptier_code"] == top_code) \
+            and (bool(r["toptier_flag"]) == is_top)
+        results.append({"fact": "%s -> id %d (toptier %s%s)" % (name, want, top_code, ", toptier row" if is_top else ""),
+                        "ok": ok, "found": r})
+    for chk in agencies["award_checks"]:
+        a = chk.get("awarding_agency") or {}
+        if chk["generated_award_id"] == DEFAULT_AWARD_IDS[0]:
+            ok = a.get("id") == 1188 and str(a.get("subtier_code")) == "2100"
+            results.append({"fact": "award %s: awarding id 1188, subtier code 2100" % chk["generated_award_id"],
+                            "ok": ok, "found": a})
+    return results
+
+
+# --------------------------------------------------------------------------
+# NAICS
+
+def snap_naics(http, gaps):
+    out = {}
+
+    def add(node, parent):
+        code = str(node.get("naics"))
+        out[code] = {
+            "code": code,
+            "description": node.get("naics_description"),
+            "year_retired": node.get("year_retired"),
+            "parent": parent,
+            "count": node.get("count"),
+        }
+
+    top = http.get("/api/v2/references/naics/")
+    level2 = (top or {}).get("results", []) or []
+    for n in level2:
+        add(n, None)
+    log("naics: %d top-level codes" % len(level2))
+
+    def expand(code):
+        data = http.get("/api/v2/references/naics/%s/" % urllib.parse.quote(code))
+        if data is None:
+            gaps.append("naics %s: no answer" % code)
+            return []
+        res = data.get("results", []) or []
+        node = res[0] if res else {}
+        if node and str(node.get("naics")) == code:
+            # refresh description/year_retired from the detail answer
+            out[code].update({"description": node.get("naics_description") or out[code]["description"],
+                              "year_retired": node.get("year_retired", out[code]["year_retired"])})
+        kids = node.get("children") or []
+        for k in kids:
+            add(k, code)
+        return [str(k.get("naics")) for k in kids]
+
+    for n in level2:
+        code = str(n.get("naics"))
+        for c4 in expand(code):
+            if len(c4) < 6 and (out[c4].get("count") or 0) > 0:
+                expand(c4)
+
+    rows = sorted(out.values(), key=lambda r: r["code"])
+    for r in rows:
+        r["level"] = len(r["code"]) if r["code"].isdigit() else None
+    return rows
+
+
+# --------------------------------------------------------------------------
+# PSC
+
+def snap_psc(http, gaps):
+    out = {}
+
+    def path_for(ancestors, ident):
+        parts = list(ancestors) + [ident]
+        return "/api/v2/references/filter_tree/psc/" + "".join(urllib.parse.quote(str(p), safe="") + "/" for p in parts)
+
+    def visit(node, ancestors):
+        ident = str(node.get("id"))
+        anc = node.get("ancestors")
+        anc = list(anc) if isinstance(anc, list) else list(ancestors)
+        children = node.get("children")
+        count = node.get("count") or 0
+        if children is None and count > 0:
+            data = http.get(path_for(anc, ident) + "?depth=-1")
+            if data is None:
+                gaps.append("psc %s: no answer" % "/".join(anc + [ident]))
+                children = []
+            else:
+                res = data.get("results")
+                # The answer lists this node's children (or the node itself with children).
+                if isinstance(res, list) and len(res) == 1 and str(res[0].get("id")) == ident and res[0].get("children") is not None:
+                    children = res[0]["children"]
+                else:
+                    children = res or []
+        out_key = ident if ident not in out else "/".join(anc + [ident])
+        out[out_key] = {
+            "code": ident,
+            "description": node.get("description"),
+            "ancestors": anc,
+            "level": len(anc),
+            "is_leaf": not children,
+            "count": count,
+        }
+        for c in children or []:
+            visit(c, anc + [ident])
+
+    top = http.get("/api/v2/references/filter_tree/psc/")
+    groups = (top or {}).get("results", []) or []
+    log("psc: %d top-level groups" % len(groups))
+    for g in groups:
+        visit(g, [])
+        log("psc: %s done, %d codes so far" % (g.get("id"), len(out)))
+    rows = sorted(out.values(), key=lambda r: (r["ancestors"], r["code"]))
+    return rows
+
+
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--out", required=True, help="output directory")
+    ap.add_argument("--fiscal-years", default=None,
+                    help="comma list for agency/{code}/sub_agency fallback (default: last three FYs)")
+    ap.add_argument("--award-ids", default=",".join(DEFAULT_AWARD_IDS),
+                    help="generated award ids to read for subtier code checks (comma list)")
+    ap.add_argument("--only", default="toptier,agencies,naics,psc",
+                    help="parts to run (comma list of toptier,agencies,naics,psc)")
+    ap.add_argument("--max-requests", type=int, default=None, help="stop after this many network requests")
+    args = ap.parse_args(argv)
+
+    out = os.path.abspath(args.out)
+    os.makedirs(out, exist_ok=True)
+    http = Http(os.path.join(out, "_cache"), args.max_requests)
+    today = dt.date.today()
+    cur_fy = today.year + (1 if today.month >= 10 else 0)
+    fys = [int(x) for x in args.fiscal_years.split(",")] if args.fiscal_years else [cur_fy, cur_fy - 1, cur_fy - 2]
+    award_ids = [x.strip() for x in args.award_ids.split(",") if x.strip()]
+    parts = {p.strip() for p in args.only.split(",")}
+
+    started = dt.datetime.now(dt.timezone.utc)
+    gaps, counts, checks, files = [], {}, [], {}
+    status = "complete"
+    try:
+        toptier = None
+        if parts & {"toptier", "agencies"}:
+            log("toptier agencies")
+            toptier = snap_toptier(http)
+            files["toptier_agencies"] = write_json(out, "toptier_agencies.json", toptier)
+            counts["toptier_agencies"] = len(toptier)
+        if "agencies" in parts:
+            agencies = snap_agencies(http, toptier, fys, award_ids, gaps)
+            files["agencies"] = write_json(out, "agencies.json", agencies)
+            counts["agencies"] = len(agencies["rows"])
+            counts["agencies_with_subtier_code"] = sum(1 for r in agencies["rows"] if r["subtier_code"])
+            checks = verify_agencies(agencies)
+            for c in checks:
+                log("check %s: %s" % ("OK  " if c["ok"] else "FAIL", c["fact"]))
+        if "naics" in parts:
+            log("naics")
+            naics = snap_naics(http, gaps)
+            files["naics"] = write_json(out, "naics.json", naics)
+            counts["naics"] = len(naics)
+            for lvl in (2, 4, 6):
+                counts["naics_level_%d" % lvl] = sum(1 for r in naics if r["level"] == lvl)
+            counts["naics_retired"] = sum(1 for r in naics if r["year_retired"])
+        if "psc" in parts:
+            log("psc")
+            psc = snap_psc(http, gaps)
+            files["psc"] = write_json(out, "psc.json", psc)
+            counts["psc_nodes"] = len(psc)
+            counts["psc_leaves"] = sum(1 for r in psc if r["is_leaf"])
+    except Blocked as e:
+        status = "stopped: " + str(e)
+        print("STOPPED: " + str(e), file=sys.stderr)
+    except RuntimeError as e:
+        status = "failed: " + str(e)
+        print("FAILED: " + str(e), file=sys.stderr)
+
+    if http.errors:
+        gaps.append("%d requests answered with a 4xx other than 403: %s" % (
+            len(http.errors), "; ".join("%s %s -> %s" % (m, p, s) for m, p, s, _ in http.errors[:20])))
+    snap = {
+        "taken_at": started.isoformat(timespec="seconds"),
+        "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "source": BASE,
+        "status": status,
+        "requests_made": http.requests,
+        "cache_hits": http.cache_hits,
+        "counts": counts,
+        "known_fact_checks": checks,
+        "gaps": gaps,
+        "files": {k: os.path.basename(v) for k, v in files.items()},
+    }
+    write_json(out, "snapshot.json", snap)
+    log("%s; %d requests, %d cache hits" % (status, http.requests, http.cache_hits))
+    return 0 if status == "complete" else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

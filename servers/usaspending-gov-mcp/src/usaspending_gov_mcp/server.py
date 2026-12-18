@@ -13,8 +13,10 @@ defaults matching common federal acquisition workflows.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json as _json
 import os
+import random
 import re
 import time
 from contextvars import ContextVar
@@ -316,7 +318,7 @@ async def _data_version() -> str | None:
     return value
 
 
-async def _cached(method: str, path: str, parse, *, params=None, body=None):
+async def _live(method: str, path: str, parse, *, params=None, body=None):
     """Send through the hosted cache, with actionable error translation."""
     version = None if path == _LAST_UPDATED else await _data_version()
     key = cache_key(method, path, params, body)
@@ -342,6 +344,235 @@ async def _cached(method: str, path: str, parse, *, params=None, body=None):
         if isinstance(e, ToolError):
             raise
         raise ToolError(str(e)) from e
+
+
+# ---------------------------------------------------------------------------
+# Local contracts copy (hosted origin only)
+# ---------------------------------------------------------------------------
+#
+# On the origin server a separate service holds a copy of USAspending's contract
+# records and can answer some upstream requests itself. It is used only when
+# USASPENDING_COPY_URL is set and the running tool is listed in
+# USASPENDING_COPY_TOOLS; otherwise every call takes the live path unchanged
+# (local installs, the PyPI package and the backup container never set it).
+# Anything the copy will not or cannot answer (a "pass", an error, a timeout,
+# a malformed reply) takes the live path exactly as before.
+
+COPY_URL_ENV = "USASPENDING_COPY_URL"
+COPY_TOOLS_ENV = "USASPENDING_COPY_TOOLS"
+COPY_MODE_ENV = "USASPENDING_COPY_MODE"
+COPY_SHADOW_RATE_ENV = "USASPENDING_COPY_SHADOW_RATE"
+_COPY_TIMEOUT = 3.0  # seconds, the whole copy request
+# The copy has no USAspending internal numeric ids; shadow checks skip them.
+_COPY_IGNORED_IDS = frozenset({"internal_id", "id", "award_id"})
+_MONEY_TOLERANCE = 0.005
+
+# Name of the tool the current call is running, set by _with_running_tool.
+_running_tool: ContextVar[str | None] = ContextVar("usaspending_running_tool", default=None)
+# Per hosted request: "copy" or "live" for each upstream question; see http.py.
+_answer_sources: ContextVar[list[str] | None] = ContextVar("usaspending_answer_sources", default=None)
+_copy_client: httpx.AsyncClient | None = None
+# Aggregate counters only, per tool: never arguments, addresses or user ids.
+_copy_stats: dict[str, dict[str, Any]] = {}
+_copy_background: set[asyncio.Task] = set()
+_COPY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _copy_url() -> str | None:
+    url = os.environ.get(COPY_URL_ENV, "").strip()
+    return url.rstrip("/") or None
+
+
+def _copy_mode() -> tuple[str, str] | None:
+    """(copy URL, "on" | "shadow") when the running tool may use the copy."""
+    url = _copy_url()
+    tool = _running_tool.get()
+    if url is None or tool is None:
+        return None
+    tools = {t.strip() for t in os.environ.get(COPY_TOOLS_ENV, "").split(",") if t.strip()}
+    if tool not in tools:
+        return None
+    mode = os.environ.get(COPY_MODE_ENV, "").strip().lower() or "on"
+    return (url, mode) if mode in ("on", "shadow") else None
+
+
+def _shadow_rate() -> float:
+    try:
+        rate = float(os.environ.get(COPY_SHADOW_RATE_ENV, "1.0"))
+    except ValueError:
+        return 1.0
+    return min(1.0, max(0.0, rate)) if math.isfinite(rate) else 1.0
+
+
+def _copy_stat(tool: str) -> dict[str, Any]:
+    return _copy_stats.setdefault(tool, {
+        "answered": 0, "passed": 0, "matched": 0, "mismatched": 0, "mismatch_fields": {},
+    })
+
+
+def copy_stats() -> dict[str, Any] | None:
+    """Copy counters for the origin's /health, or None when the copy is not configured."""
+    if _copy_url() is None:
+        return None
+    tools = [t.strip() for t in os.environ.get(COPY_TOOLS_ENV, "").split(",") if t.strip()]
+    mode = os.environ.get(COPY_MODE_ENV, "").strip().lower() or "on"
+    return {
+        "mode": mode if tools else "off",
+        "tools": len(tools),
+        "counts": {
+            tool: {**counts, "mismatch_fields": dict(counts["mismatch_fields"])}
+            for tool, counts in sorted(_copy_stats.items())
+        },
+    }
+
+
+def _record_source(source: str) -> None:
+    holder = _answer_sources.get()
+    if holder is not None and _copy_url() is not None:
+        holder.append(source)
+
+
+async def _ask_copy(
+    url: str, method: str, path: str, params: dict[str, Any] | None, body: Any,
+) -> tuple[bytes, str] | None:
+    """The copy's answer as (JSON bytes, data date), or None to take the live path."""
+    global _copy_client
+    if _copy_client is None:
+        _copy_client = httpx.AsyncClient(timeout=_COPY_TIMEOUT)
+    try:
+        r = await asyncio.wait_for(
+            _copy_client.post(f"{url}/answer", json={
+                "method": method, "path": path, "params": params, "body": body,
+            }),
+            _COPY_TIMEOUT,
+        )
+        if r.status_code != 200:
+            return None
+        reply = r.json()
+        if not isinstance(reply, dict) or "answer" not in reply:
+            return None
+        data_date = reply.get("data_date")
+        if not isinstance(data_date, str) or not _COPY_DATE_RE.match(data_date):
+            return None
+        return _json.dumps(reply["answer"], separators=(",", ":")).encode("utf-8"), data_date
+    except Exception:  # timeout, connection error, bad JSON: the live path answers
+        return None
+
+
+_MISSING = object()
+
+
+def _numeric(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _same(live: Any, copy: Any) -> bool:
+    if _numeric(live) and _numeric(copy):
+        return abs(live - copy) <= _MONEY_TOLERANCE
+    if isinstance(live, dict) and isinstance(copy, dict):
+        return not _differing_keys(live, copy)
+    if isinstance(live, list) and isinstance(copy, list):
+        return len(live) == len(copy) and all(_same(a, b) for a, b in zip(live, copy))
+    return type(live) is type(copy) and live == copy
+
+
+def _differing_keys(live: dict[str, Any], copy: dict[str, Any]) -> list[str]:
+    differing = []
+    for key in sorted(set(live) | set(copy)):
+        a, b = live.get(key, _MISSING), copy.get(key, _MISSING)
+        if key in _COPY_IGNORED_IDS and (_numeric(a) or _numeric(b)):
+            continue
+        if a is _MISSING or b is _MISSING or not _same(a, b):
+            differing.append(key)
+    return differing
+
+
+def _differing_fields(live: Any, copy: Any) -> list[str]:
+    """Top-level field names where the copy differs from the live answer."""
+    if isinstance(live, dict) and isinstance(copy, dict):
+        return _differing_keys(live, copy)
+    return [] if _same(live, copy) else ["(answer)"]
+
+
+async def _shadow_compare(tool: str, copy_task: asyncio.Task, live_content: bytes | None) -> None:
+    found = await copy_task
+    stat = _copy_stat(tool)
+    if found is None:
+        stat["passed"] += 1
+        return
+    stat["answered"] += 1
+    if live_content is None:
+        return
+    try:
+        fields = _differing_fields(_json.loads(live_content), _json.loads(found[0]))
+    except ValueError:
+        return
+    if fields:
+        stat["mismatched"] += 1
+        for field in fields:
+            stat["mismatch_fields"][field] = stat["mismatch_fields"].get(field, 0) + 1
+    else:
+        stat["matched"] += 1
+
+
+def _in_background(coro) -> None:
+    task = asyncio.create_task(coro)
+    _copy_background.add(task)
+    task.add_done_callback(_copy_background.discard)
+
+
+async def _cached(method: str, path: str, parse, *, params=None, body=None):
+    """Answer from the local copy when enabled for this tool, else the live path."""
+    copy = _copy_mode()
+    if copy is None:
+        result = await _live(method, path, parse, params=params, body=body)
+        _record_source("live")
+        return result
+    url, mode = copy
+    tool = _running_tool.get() or ""
+    if mode == "shadow":
+        if random.random() >= _shadow_rate():
+            result = await _live(method, path, parse, params=params, body=body)
+            _record_source("live")
+            return result
+        # Ask the copy alongside the live call; the user always gets the live answer.
+        copy_task = asyncio.create_task(_ask_copy(url, method, path, params, body))
+        seen: list[bytes] = []
+
+        def capture(content: bytes):
+            seen.append(content)
+            return parse(content)
+
+        try:
+            result = await _live(method, path, capture, params=params, body=body)
+        except BaseException:
+            _in_background(_shadow_compare(tool, copy_task, None))
+            raise
+        _in_background(_shadow_compare(tool, copy_task, seen[-1] if seen else None))
+        _record_source("live")
+        return result
+
+    found = await _ask_copy(url, method, path, params, body)
+    if found is not None:
+        content, data_date = found
+        try:
+            parse(content)
+        except Exception:  # an answer the tool cannot read is a pass
+            found = None
+    if found is None:
+        _copy_stat(tool)["passed"] += 1
+        result = await _live(method, path, parse, params=params, body=body)
+        _record_source("live")
+        return result
+    # The copy answered: no pacer, no shared budget, no upstream version read.
+    _copy_stat(tool)["answered"] += 1
+    _record_source("copy")
+    key = f"{data_date}|{cache_key(method, path, params, body)}"
+
+    async def copied() -> bytes:
+        return content
+
+    return await _cache.get_or_fetch(key, _cache_seconds(path, versioned=True), copied, parse)
 
 
 async def _post(path: str, json: dict[str, Any]) -> dict[str, Any]:
@@ -3363,8 +3594,31 @@ def _forbid_extra_params_on_all_tools() -> None:
         am.model_rebuild(force=True)
 
 
+def _with_running_tool(name: str, fn):
+    """Wrap a tool function so _cached knows which tool is running."""
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        token = _running_tool.set(name)
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _running_tool.reset(token)
+    return run
+
+
+def _track_running_tool_on_all_tools() -> None:
+    """Record the running tool's name for every registered tool (see _copy_mode).
+
+    Only the registered entry point is wrapped, so a tool body that calls
+    another tool's function still counts as the tool the client called.
+    """
+    for tool in mcp._tool_manager.list_tools():
+        tool.fn = _with_running_tool(tool.name, tool.fn)
+
+
 _apply_tool_profile()
 _forbid_extra_params_on_all_tools()
+_track_running_tool_on_all_tools()
 
 
 # ---------------------------------------------------------------------------

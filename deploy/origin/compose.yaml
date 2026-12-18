@@ -32,6 +32,14 @@ services:
   usaspending:
     <<: *server
     image: mcp-origin/usaspending:live
+    # The local contracts copy ships switched off (no tools listed). The optional
+    # file on the origin server overrides the defaults; later files win.
+    env_file:
+      - path: ./usaspending.env
+      - path: /etc/mcp-origin/usaspending.env
+        required: false
+    # mcp for the internet; copy reaches only the contracts copy.
+    networks: [mcp, copy]
   federal-register:
     <<: *server
     image: mcp-origin/federal-register:live
@@ -70,6 +78,35 @@ services:
       start_period: 10s
     logging: *logging
 
+  # Answers some USAspending requests from a local copy of its contract records;
+  # anything it cannot answer passes through to the live API. Internal network only.
+  # Started only with the "copy" profile (COMPOSE_PROFILES=copy), so the stack
+  # still comes up before the image and the data exist.
+  usaspending-copy:
+    image: mcp-origin/usaspending-copy:live
+    build: ./usaspending-copy
+    profiles: [copy]
+    restart: unless-stopped
+    networks: [copy]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    user: "65534:65534"
+    volumes:
+      - /var/lib/usaspending-copy:/data:ro
+    mem_limit: 6g
+    cpus: 3.0
+    cpu_shares: 256
+    pids_limit: 96
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+
   gateway:
     image: nginx:1.29.1-alpine
     restart: unless-stopped
@@ -97,3 +134,6 @@ networks:
   mcp:
     ipam:
       config: [{subnet: 172.31.250.0/24}]
+  # No route out: only the USAspending server and its contracts copy are on it.
+  copy:
+    internal: true

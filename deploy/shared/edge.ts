@@ -601,6 +601,8 @@ export interface ToolCallRecord {
   archive_yield?: string;
   edits?: boolean;
   params?: string[];
+  /** Which path answered on the Origin: its local copy or the live government API. */
+  answer?: "copy" | "live";
   status: number;
   result: CallResult["result"];
   upstream: number | null;
@@ -826,6 +828,8 @@ export async function logToolCall(
   const edits = response.headers.get("X-1102tools-Edits") === "1";
   const rawParams = response.headers.get("X-1102tools-Params");
   const params = rawParams ? rawParams.split(",").filter(Boolean) : [];
+  const rawAnswer = response.headers.get("X-1102tools-Answer");
+  const answerPath = rawAnswer === "copy" || rawAnswer === "live" ? rawAnswer : null;
   const record: ToolCallRecord = {
     event: "tool_call", service, tool, client, ...(client === "other" ? {program: programName(userAgent)} : {}),
     backend: response.headers.get("X-1102tools-Backend"), cache: response.headers.get("X-1102tools-Cache"),
@@ -833,6 +837,7 @@ export async function logToolCall(
     ...(archiveYield ? {archive_yield: archiveYield} : {}),
     ...(edits ? {edits: true} : {}),
     ...(params.length ? {params} : {}),
+    ...(answerPath ? {answer: answerPath} : {}),
     status: response.status, result: outcome.result, upstream: outcome.upstream,
     ms: Date.now() - started, meta: metaKeys(body),
   };

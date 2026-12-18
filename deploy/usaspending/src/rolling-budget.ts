@@ -22,6 +22,14 @@ export interface BudgetReservation {
   reason: "allowed" | "budget" | "provider";
 }
 
+/** True when the Worker var COPY_TOOLS (a comma list; empty by default) names this tool.
+ * The Origin may answer these tools from its local contracts copy, which needs no
+ * government call, so a government cooldown is not checked before the Origin path. */
+export function isCopyTool(copyTools: unknown, tool: string | null): boolean {
+  if (tool === null || typeof copyTools !== "string") return false;
+  return copyTools.split(",").some((name) => name.trim() === tool);
+}
+
 /** Most tools make 1 upstream request; get_federal_account_program_activities can make up to 5. */
 export function toolBudgetCost(toolName: unknown): number {
   return toolName === "get_federal_account_program_activities" ? 5 : 1;

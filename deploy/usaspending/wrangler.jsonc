@@ -123,7 +123,8 @@
         }
       ],
       "vars": {
-        "ORIGIN_URL": "https://usaspending-origin.1102tools.com"
+        "ORIGIN_URL": "https://usaspending-origin.1102tools.com",
+        "COPY_TOOLS": "search_awards,lookup_piid,get_transactions,spending_by_transaction,get_idv_children,get_idv_activity,get_award_count,awards_last_updated"
       }
     }
   }
