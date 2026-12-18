@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
-import {budgetKey, confirmationDescription, easternDay, handleAlertsApi, ipDayKey, normalizeAlertFilters, parseFileDate, runNightlyAlerts, signToken} from "../src/alerts.ts";
+import {AGENCY_LIST_MESSAGE, budgetKey, confirmationDescription, easternDay, handleAlertsApi, ipDayKey, normalizeAlertFilters, parseFileDate, runNightlyAlerts, signToken} from "../src/alerts.ts";
 import {clearSnsCertCache, snsStringToSign, type SnsMessage} from "../src/sns.ts";
 import {RateCounter} from "../../shared/rate-counter.ts";
 import {createHash, createSign, generateKeyPairSync} from "node:crypto";
@@ -1758,4 +1758,32 @@ test("EXP-5: nightly alerts use EXPLORER_FTS options so compound-code searches l
   assert.equal(out.alertsMatched, 1);
   assert.equal(w.sent.length, 1);
   assert.match(w.sent[0].text, /F-35A sustainment/);
+});
+
+test("an agency list typed with commas is refused, but real agency names with commas still save", async () => {
+  const w = world([
+    notice(1),
+    notice(2, {department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "256-NETWORK CONTRACT OFFICE 16"}),
+    notice(3, {department: "DEPT OF DEFENSE", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA AVIATION AT OGDEN, UT"}),
+  ]);
+  // "Army, Navy" is matched as one phrase and finds nothing: it would never send.
+  for (const agency of ["Army, Navy", "ARMY,NAVY", "Army, Veterans Affairs"]) {
+    const res = await subscribe(w, "a@example.com", {agency});
+    assert.equal(res.status, 400, agency);
+    assert.equal(((await res.json()) as {error: string}).error, AGENCY_LIST_MESSAGE);
+  }
+  assert.equal(w.sent.length, 0);
+  assert.equal(w.rowsOf("SELECT COUNT(*) AS n FROM alert_subscriptions")[0].n, 0);
+
+  // Names SAM.gov writes with a comma, and one agency with no comma, still save.
+  for (const agency of ["VETERANS AFFAIRS, DEPARTMENT OF", "DLA AVIATION AT OGDEN, UT", "Army"]) {
+    assert.equal((await subscribe(w, `${agency.length}x@example.com`, {agency})).status, 200, agency);
+  }
+  // NAICS lists are unchanged.
+  assert.equal((await subscribe(w, "n@example.com", {naics: "541512,541519"})).status, 200);
+});
+
+test("a failed agency lookup never blocks a sign-up", async () => {
+  const w = world([notice(1)], {opp: {failQuery: sql => sql.includes("SELECT 1 AS hit")}});
+  assert.equal((await subscribe(w, "a@example.com", {agency: "Army, Navy"})).status, 200);
 });
