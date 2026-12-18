@@ -234,7 +234,7 @@ wheels = [
 
 [[package]]
 name = "federal-register-mcp"
-version = "1.0.25"
+version = "1.0.26"
 source = { editable = "." }
 dependencies = [
     { name = "filelock" },
