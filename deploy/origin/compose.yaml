@@ -66,6 +66,80 @@ services:
       retries: 3
       start_period: 10s
     logging: *logging
+  gsa-perdiem:
+    image: mcp-origin/gsa-perdiem:live
+    restart: unless-stopped
+    networks: [mcp]
+    dns: [1.1.1.1, 9.9.9.9]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=16m]
+    # The GSA Per Diem API key (PERDIEM_API_KEY) lives only on this server.
+    env_file: /etc/mcp-origin/gsa-perdiem.env
+    volumes:
+      - /var/lib/gsa-perdiem-copy/db:/data:ro
+    environment:
+      ANSWER_CACHE_MB: "64"
+    mem_limit: 384m
+    cpus: 0.5
+    cpu_shares: 256
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/', {signal: AbortSignal.timeout(3000)}).then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+  bls-oews:
+    image: mcp-origin/bls-oews:live
+    restart: unless-stopped
+    networks: [mcp]
+    dns: [1.1.1.1, 9.9.9.9]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=16m]
+    volumes:
+      - /var/lib/bls-oews-copy/db:/data:ro
+    environment:
+      ANSWER_CACHE_MB: "64"
+    mem_limit: 384m
+    cpus: 0.5
+    cpu_shares: 256
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/', {signal: AbortSignal.timeout(3000)}).then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+  acquisition-gov:
+    image: mcp-origin/acquisition-gov:live
+    restart: unless-stopped
+    networks: [mcp]
+    dns: [1.1.1.1, 9.9.9.9]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=16m]
+    volumes:
+      - /var/lib/acquisition-gov-copy/db:/data:ro
+    environment:
+      ANSWER_CACHE_MB: "64"
+    mem_limit: 384m
+    cpus: 0.5
+    cpu_shares: 256
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/', {signal: AbortSignal.timeout(3000)}).then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
   federal-register:
     <<: *server
     image: mcp-origin/federal-register:live
@@ -189,7 +263,7 @@ services:
       retries: 3
       start_period: 10s
     logging: *logging
-    depends_on: [usaspending, ecfr, federal-register, gsa-calc, regulations-gov, sam-history]
+    depends_on: [usaspending, ecfr, gsa-perdiem, bls-oews, acquisition-gov, federal-register, gsa-calc, regulations-gov, sam-history]
 
 networks:
   mcp:

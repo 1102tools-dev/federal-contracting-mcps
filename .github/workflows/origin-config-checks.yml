@@ -35,6 +35,7 @@ jobs:
           # The real env file holds the origin secret and lives only on origin-host.
           sudo mkdir -p /etc/mcp-origin
           echo 'ORIGIN_SECRET=ci-placeholder' | sudo tee /etc/mcp-origin/origin.env >/dev/null
+          echo 'PERDIEM_API_KEY=ci-placeholder' | sudo tee /etc/mcp-origin/gsa-perdiem.env >/dev/null
           docker compose -f compose.yaml config -q
       - name: Gateway (nginx -t on the image compose runs)
         run: |

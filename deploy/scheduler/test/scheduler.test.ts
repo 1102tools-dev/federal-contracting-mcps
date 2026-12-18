@@ -12,9 +12,6 @@ const cases: {cron: string; workflow: string; body: string; now: Date}[] = [
   {cron: "15 */4 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CDT_1010},
   {cron: "10 10 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CDT_1010},
   {cron: "10 11 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CST_1110},
-  {cron: "40 9 * * *", workflow: "acquisition-gov-load.yml", body: '{"ref":"main"}', now: CDT_1010},
-  {cron: "23 * * * *", workflow: "ecfr-load.yml", body: '{"ref":"main","inputs":{"command":"refresh"}}', now: CDT_1010},
-  {cron: "50 9 * * *", workflow: "ecfr-load.yml", body: '{"ref":"main","inputs":{"command":"verify"}}', now: CDT_1010},
   {cron: "7,37 * * * *", workflow: "hosted-health.yml", body: '{"ref":"main"}', now: CDT_1010},
 ];
 const token = "test-only-secret-never-log";
@@ -93,26 +90,26 @@ for (const response of [() => new Response(token, {status: 401}), () => new Resp
 test("failed POST logs HTTP status, throws, and never leaks response body", async () => {
   const logs: unknown[] = [];
   await assert.rejects(
-    dispatchLoads("40 9 * * *", token, (async (_url, init) =>
+    dispatchLoads("15 */2 * * *", token, (async (_url, init) =>
       init?.method === "POST" ? new Response(token, {status: 500}) : empty()) as typeof fetch, entry => logs.push(entry)),
     err => err instanceof Error && err.message.includes("HTTP 500") && !err.message.includes(token),
   );
-  assert.deepEqual(logs.at(-1), {workflow: "acquisition-gov-load.yml", status: 500});
+  assert.deepEqual(logs.at(-1), {workflow: "sam-opportunities-load.yml", status: 500});
   assert.ok(!JSON.stringify(logs).includes(token));
 });
 
 test("transport failure redacts exception text and throws", async () => {
   const logs: unknown[] = [];
   await assert.rejects(
-    dispatchLoads("40 9 * * *", token, (async () => {throw new Error(token);}) as typeof fetch, entry => logs.push(entry)),
+    dispatchLoads("15 */2 * * *", token, (async () => {throw new Error(token);}) as typeof fetch, entry => logs.push(entry)),
     err => err instanceof Error && !err.message.includes(token),
   );
-  assert.deepEqual(logs, [{workflow: "acquisition-gov-load.yml", status: 0}]);
+  assert.deepEqual(logs, [{workflow: "sam-opportunities-load.yml", status: 0}]);
 });
 
 test("missing secret never makes a request and throws", async () => {
   await assert.rejects(
-    dispatchLoads("40 9 * * *", undefined, (async () => {assert.fail("request");}) as typeof fetch, () => {}),
+    dispatchLoads("15 */2 * * *", undefined, (async () => {assert.fail("request");}) as typeof fetch, () => {}),
     /missing GITHUB_DISPATCH_TOKEN/,
   );
 });

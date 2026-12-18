@@ -908,3 +908,69 @@ test("Polish: HEAD publicDocs and Allow: GET on /health 405", async () => {
   assert.equal(health405.status, 405);
   assert.equal(health405.headers.get("Allow"), "GET");
 });
+
+// ---------- origin server first, pure pass-through to the GSA API when it is down ----------
+
+const untouchable = {
+  withSession() { return untouchable; },
+  prepare() { throw new Error("D1 must not be read"); },
+  async batch() { throw new Error("D1 must not be read"); },
+};
+let originN = 0;
+const originEnv = () => ({DB: untouchable, REQUEST_LIMITER: {limit: async () => ({success: true})}, PERDIEM_API_KEY: KEY,
+  RELEASE_SHA: "abc123", ORIGIN_URL: `https://gsa-perdiem-origin-${++originN}.test`, ORIGIN_SECRET: "s3cret"}) as any;
+const zipCall = (zip: string) => post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "lookup_zip_perdiem", arguments: {zip_code: zip, fiscal_year: 2027}}});
+
+test("with the origin server up, every MCP POST is answered there", async () => {
+  const realFetch = globalThis.fetch;
+  const seen: string[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    seen.push(`${url} ${new Headers(init.headers).get("X-Origin-Auth")}`);
+    return new Response('{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}}',
+      {headers: {"Content-Type": "application/json", "X-1102tools-Release": "abc123"}});
+  }) as typeof fetch;
+  try {
+    const gsaSeen: Seen[] = [];
+    const res = await serve(zipCall("22201"), originEnv(), {now: () => TODAY, fetch: gsa({}, gsaSeen), upstream: {interval: 0}});
+    assert.equal(res.headers.get("X-1102tools-Backend"), "origin");
+    assert.equal(gsaSeen.length, 0);
+    assert.deepEqual(seen.map(s => s.split(" ")[1]), ["s3cret"]);
+    assert.ok(seen[0].endsWith("/mcp s3cret"));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("with the origin server down, the Worker passes every lookup to the GSA API and never reads D1", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { throw new TypeError("fetch failed"); }) as typeof fetch;
+  try {
+    const gsaSeen: Seen[] = [];
+    const zipRates = {body: [{rate: [rate("Arlington", "Arlington", 79, 276)], state: "VA", year: 2027}]};
+    const runtime: Runtime = {now: () => TODAY, cache: null, fetch: gsa({"zip/22201/year/2027": zipRates}, gsaSeen), upstream: {interval: 0}};
+    const env = originEnv();
+    const res = await serve(zipCall("22201"), env, runtime);
+    assert.equal(res.headers.get("X-1102tools-Backend"), "container");
+    const body = JSON.parse(await res.text());
+    assert.equal(body.result.isError, false, body.result.content?.[0]?.text);
+    assert.deepEqual(gsaSeen.map(s => s.url.slice(BASE_URL.length + 1)), ["zip/22201/year/2027"]);
+    const status = JSON.parse(await (await serve(post({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_data_status", arguments: {}}}), env, runtime)).text());
+    assert.deepEqual(status.result.structuredContent.bundled_fiscal_years, []);
+    const health = await serve(new Request("https://gsa-perdiem.1102tools.com/health"), env, runtime);
+    assert.equal(JSON.parse(await health.text()).mode, "pass_through");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("the origin server's own code answers bundled years from its SQLite copy", async () => {
+  const {sqliteD1, MemoryCache: OriginCache} = await import("../../shared/origin-node.ts");
+  const sqlite = new DatabaseSync(DB_FILE, {readOnly: true});
+  const gsaSeen: Seen[] = [];
+  const env = {DB: sqliteD1(() => sqlite), REQUEST_LIMITER: {limit: async () => ({success: true})}, PERDIEM_API_KEY: KEY, RELEASE_SHA: "abc123"} as any;
+  const res = await serve(zipCall("22201"), env, {now: () => TODAY, cache: new OriginCache(1 << 20) as any, fetch: gsa({}, gsaSeen), upstream: {db: undefined, interval: 0}});
+  assert.equal(res.headers.get("X-1102tools-Backend"), "d1");
+  const body = JSON.parse(await res.text());
+  assert.equal(body.result.isError, false);
+  assert.equal(gsaSeen.length, 0, "a bundled year never calls the GSA API");
+});

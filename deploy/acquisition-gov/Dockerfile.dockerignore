@@ -1,0 +1,9 @@
+**
+!servers/acquisition-gov-mcp/server.json
+!deploy/shared/
+!deploy/shared/*.ts
+deploy/shared/*.test.ts
+!deploy/acquisition-gov/package.json
+!deploy/acquisition-gov/tools-contract.json
+!deploy/acquisition-gov/src/
+!deploy/acquisition-gov/src/**

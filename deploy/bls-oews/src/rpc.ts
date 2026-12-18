@@ -19,6 +19,10 @@ export interface Env {
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
   RATE_COUNTER?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
   RELEASE_SHA?: string;
+  // Production: the origin server answers (shared/origin-front.ts).
+  ORIGIN_URL?: string;
+  ORIGIN_SECRET?: string;
+  MONITOR_SECRET?: string;
 }
 
 // A JSON object (parseJson turns floats into PyFloat objects, which are not).

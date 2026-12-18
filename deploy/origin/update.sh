@@ -3,7 +3,7 @@
 # and keeps Origin config files synced from origin/main.
 # The Origin runs the same commit as the Cloudflare container: the newest `v*`
 # or `<slug>/v*` tag, which is what publish-pypi.yml releases. Usage:
-#   update.sh [slug ...]       (default: all five)
+#   update.sh [slug ...]       (default: all eight)
 set -euo pipefail
 ROOT=${MCP_ORIGIN_ROOT:-/opt/mcp-origin}
 REPO=$ROOT/repo
@@ -11,7 +11,7 @@ STAMP_DIR=$ROOT/.applied-config
 ORIGIN_ENV_FILE=${MCP_ORIGIN_ENV_FILE:-/etc/mcp-origin/origin.env}
 HEALTH_URL=${MCP_ORIGIN_HEALTH_URL:-http://127.0.0.1:8790/health}
 LABEL=org.1102tools.release-sha
-slugs=(usaspending ecfr federal-register gsa-calc regulations-gov)
+slugs=(usaspending ecfr gsa-perdiem bls-oews acquisition-gov federal-register gsa-calc regulations-gov)
 if (($#)); then
   slugs=()
   for arg in "$@"; do
@@ -98,7 +98,8 @@ if [[ -n $new_main ]]; then
     "scripts/sync_sam_history_local.py:sync_sam_history_local.py" \
     "scripts/load_sam_opportunities.py:load_sam_opportunities.py" \
     "deploy/sam-gov/history-schema.sql:history-schema.sql" \
-    "deploy/origin/ecfr-copy-sync.sh:ecfr-copy-sync.sh"; do
+    "deploy/origin/ecfr-copy-sync.sh:ecfr-copy-sync.sh" \
+    "deploy/origin/copy-sync.sh:copy-sync.sh"; do
     repo_path=${pair%%:*}
     dest_name=${pair#*:}
     if git -C "$REPO" cat-file -e "$new_main:$repo_path" 2>/dev/null; then

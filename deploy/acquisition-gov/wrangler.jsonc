@@ -113,7 +113,10 @@
             "period": 60
           }
         }
-      ]
+      ],
+      "vars": {
+        "ORIGIN_URL": "https://acquisition-gov-origin.1102tools.com"
+      }
     }
   }
 }

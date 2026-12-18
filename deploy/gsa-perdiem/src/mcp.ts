@@ -1,4 +1,4 @@
-import {MAX_BODY_BYTES, explainCapacity, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
+import {MAX_BODY_BYTES, explainCapacity, listenAtEdge, originFirst, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
 import {handleModern, isCacheableModernToolCall, wellFormed} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {Snapshot, type Database} from "./data.ts";
@@ -30,6 +30,11 @@ export interface WorkerEnv {
   RATE_COUNTER?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
   PERDIEM_API_KEY?: string;
   RELEASE_SHA?: string;
+  // Production: the origin server answers first; when it is down this Worker
+  // is a pure pass-through to the GSA Per Diem API (no D1).
+  ORIGIN_URL?: string;
+  ORIGIN_SECRET?: string;
+  MONITOR_SECRET?: string;
 }
 
 /** Per-request dependencies; tests replace the clock, cache, and upstream fetch. */
@@ -50,13 +55,20 @@ const json = (body: unknown, status = 200) =>
 const rpcError = (id: unknown, code: number, message: string, data?: unknown) =>
   ({jsonrpc: "2.0", id: id ?? null, error: data === undefined ? {code, message} : {code, message, data}});
 
-function context(env: WorkerEnv, runtime: Runtime): Context {
+/** The pass-through's view of the data: nothing copied, so every year goes to the GSA API. */
+export const NO_COPY = {
+  async year() { return null; },
+  async yearWithZip(): Promise<[null, never[]]> { return [null, []]; },
+  async manifest() { return {fiscal_years: {}}; },
+} as unknown as Snapshot;
+
+function context(env: WorkerEnv, runtime: Runtime, passThrough = false): Context {
   const cache = runtime.cache !== undefined ? runtime.cache : (globalThis as any).caches?.default ?? null;
-  const db = readSession(env.DB);
   return {
-    snapshot: new Snapshot(db),
-    // Upstream writes/reads shared budget & cooldown against primary DB (not a read replica).
-    upstream: new Upstream({db: env.DB, key: env.PERDIEM_API_KEY, cache, fetch: runtime.fetch, waitUntil: runtime.waitUntil, ...runtime.upstream}),
+    snapshot: passThrough ? NO_COPY : new Snapshot(readSession(env.DB)),
+    // Upstream writes/reads shared budget & cooldown against primary DB (not a read
+    // replica); the pass-through has none and paces in memory.
+    upstream: new Upstream({db: passThrough ? undefined : env.DB, key: env.PERDIEM_API_KEY, cache, fetch: runtime.fetch, waitUntil: runtime.waitUntil, ...runtime.upstream}),
     today: runtime.now ? runtime.now() : new Date(),
   };
 }
@@ -73,7 +85,7 @@ const INVALID_MESSAGE = "Validation error: expected one JSON-RPC 2.0 request or 
 const isEnvelope = (message: Message) => message.jsonrpc === "2.0" && typeof message.method === "string";
 
 /** One JSON-RPC message; null for notifications. Throws DeadlineExceeded. */
-export async function handleMessage(message: Message, env: WorkerEnv, runtime: Runtime = {}): Promise<object | null> {
+export async function handleMessage(message: Message, env: WorkerEnv, runtime: Runtime = {}, passThrough = false): Promise<object | null> {
   const {id, method, params} = message;
   if (!isEnvelope(message)) return rpcError(null, -32602, INVALID_MESSAGE);
   // The SDK reads a message whose id is not a string or integer (absent,
@@ -112,7 +124,7 @@ export async function handleMessage(message: Message, env: WorkerEnv, runtime: R
       if (typeof name !== "string" || typeof args !== "object" || Array.isArray(args)) {
         return rpcError(id, -32602, "Invalid request parameters", "");
       }
-      const result = await withDeadline(callTool(context(env, runtime), name, args), runtime.deadlineMs ?? REQUEST_DEADLINE_MS);
+      const result = await withDeadline(callTool(context(env, runtime, passThrough), name, args), runtime.deadlineMs ?? REQUEST_DEADLINE_MS);
       return {jsonrpc: "2.0", id, result};
     }
     default:
@@ -152,6 +164,11 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
     if (!env.PERDIEM_API_KEY?.trim()) {
       return json({status: "error", reason: "missing_api_key"}, 503);
     }
+    if (viaOrigin(env)) {
+      // The origin server's own health, or the pass-through's when it is down.
+      return await originFirst(env, "/health", {method: "GET", headers: forwardHeaders(request), body: null},
+        async () => json({status: "ok", mode: "pass_through", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}));
+    }
     try {
       const {results} = await readSession(env.DB)
         .prepare("SELECT release FROM release WHERE id = 1")
@@ -175,14 +192,15 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   if (!await withinLocalLimit(request, env, waitUntil, raw)) return rateLimited(request, "GSA Per Diem", 120, waitUntil, raw);
   const version = request.headers.get("MCP-Protocol-Version");
   const isModern = version !== null && !PROTOCOL_VERSIONS.includes(version);
-  const answerD1 = async (): Promise<Response> => {
-    if (!await withinExactLimit(request, raw, env, 120, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil, raw);
+  const answerD1 = async (passThrough = false): Promise<Response> => {
+    if (!passThrough && !await withinExactLimit(request, raw, env, 120, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil, raw);
+    const backend = passThrough ? "pass_through" : "d1";
     if (isModern) {
       let modernRes: Response;
       let noEdgeCache = false;
       try {
         modernRes = await handleModern(request, raw, async (name, args) => {
-          const res = await withDeadline(callTool(context(env, rt), name, args), rt.deadlineMs ?? REQUEST_DEADLINE_MS);
+          const res = await withDeadline(callTool(context(env, rt, passThrough), name, args), rt.deadlineMs ?? REQUEST_DEADLINE_MS);
           if (hasCompareLocationErrors(res)) noEdgeCache = true;
           return {...res};
         });
@@ -191,7 +209,7 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
         return explainCapacity(new Response(null, {status: 504}), raw, "GSA Per Diem");
       }
       const tagged = new Response(modernRes.body, modernRes);
-      tagged.headers.set("X-1102tools-Backend", "d1");
+      tagged.headers.set("X-1102tools-Backend", backend);
       if (noEdgeCache) tagged.headers.set("X-1102tools-No-Edge-Cache", "1");
       return tagged;
     }
@@ -212,7 +230,7 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
     }
     let response: object | null;
     try {
-      response = await handleMessage(withExactArguments(body, message as Message), env, rt);
+      response = await handleMessage(withExactArguments(body, message as Message), env, rt, passThrough);
     } catch (error) {
       if (!(error instanceof DeadlineExceeded)) throw error;
       // The busy answer: a readable tool error for a tools/call, else a JSON-RPC error (504).
@@ -220,12 +238,24 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
     }
     // dumps keeps Python's float text and dict key order in structuredContent.
     if (!response) return new Response(null, {status: 202});
-    const headers: Record<string, string> = {"Content-Type": "application/json", "X-1102tools-Backend": "d1"};
+    const headers: Record<string, string> = {"Content-Type": "application/json", "X-1102tools-Backend": backend};
     if (hasCompareLocationErrors((response as {result?: unknown}).result)) {
       headers["X-1102tools-No-Edge-Cache"] = "1";
     }
     return new Response(dumps(response, null), {headers});
   };
+  if (viaOrigin(env)) {
+    // Origin server first; a pure pass-through to the GSA API when it is down.
+    const throughOrigin = async (): Promise<Response> => {
+      if (!await withinExactLimit(request, raw, env, 120, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil, raw);
+      return originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body: raw}, () => answerD1(true));
+    };
+    if (isModern && !isCacheableModernToolCall(request, raw)) return throughOrigin();
+    return withEdgeCache(raw, {
+      service: "gsa-perdiem", ttl: 3600, release: `${env.RELEASE_SHA || SERVER_VERSION}:origin`,
+      variant: cacheVariant(raw, isModern, rt), request, cache: rt.edgeCache ?? undefined, waitUntil,
+    }, throughOrigin);
+  }
   if (rt.cache && !rt.edgeCache) return answerD1();
   if (isModern && !isCacheableModernToolCall(request, raw)) return answerD1();
   let d1Release: string | null = null;
@@ -240,6 +270,23 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
     // If D1 is unreachable, skip edge cache and let answerD1 handle retry/error reporting.
   }
   if (d1Release === null) return answerD1();
+  return withEdgeCache(
+    raw,
+    {
+      service: "gsa-perdiem",
+      ttl: 3600,
+      release: `${env.RELEASE_SHA || SERVER_VERSION}:${d1Release}`,
+      variant: cacheVariant(raw, isModern, rt),
+      request,
+      cache: rt.edgeCache ?? undefined,
+      waitUntil,
+    },
+    answerD1,
+  );
+}
+
+/** Calls without a fiscal year resolve to today's: their cache entries are per day and year. */
+function cacheVariant(raw: ArrayBuffer, isModern: boolean, rt: Runtime): string {
   const today = rt.now ? rt.now() : new Date();
   const utcDate = today.toISOString().slice(0, 10);
   const resolvedFy = today.getUTCMonth() + 1 >= 10 ? today.getUTCFullYear() + 1 : today.getUTCFullYear();
@@ -256,18 +303,14 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
     // Non-JSON bodies bypass edge cache inside withEdgeCache.
   }
   const baseVariant = isModern ? "modern" : "legacy";
-  const variant = omitsFiscalYear ? `${baseVariant}:${utcDate}:fy${resolvedFy}` : baseVariant;
-  return withEdgeCache(
-    raw,
-    {
-      service: "gsa-perdiem",
-      ttl: 3600,
-      release: `${env.RELEASE_SHA || SERVER_VERSION}:${d1Release}`,
-      variant,
-      request,
-      cache: rt.edgeCache ?? undefined,
-      waitUntil,
-    },
-    answerD1,
-  );
+  return omitsFiscalYear ? `${baseVariant}:${utcDate}:fy${resolvedFy}` : baseVariant;
+}
+
+const viaOrigin = (env: WorkerEnv) => Boolean(env.ORIGIN_URL && env.ORIGIN_SECRET);
+
+function forwardHeaders(request: Request): Headers {
+  const headers = new Headers(request.headers);
+  headers.set("Host", "container.internal");
+  for (const name of ["Origin", "Cookie", "Authorization", "Content-Length"]) headers.delete(name);
+  return headers;
 }

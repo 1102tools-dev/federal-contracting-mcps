@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the origin server's acquisition-gov copy daily from the live site
+
+[Timer]
+OnCalendar=*-*-* 09:40:00 UTC
+Persistent=true
+RandomizedDelaySec=60s
+Unit=copy-sync@acquisition-gov.service
+
+[Install]
+WantedBy=timers.target

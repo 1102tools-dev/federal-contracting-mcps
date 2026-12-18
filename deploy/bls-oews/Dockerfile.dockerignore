@@ -1,0 +1,9 @@
+**
+!servers/bls-oews-mcp/server.json
+!deploy/shared/
+!deploy/shared/*.ts
+deploy/shared/*.test.ts
+!deploy/bls-oews/package.json
+!deploy/bls-oews/tools-contract.json
+!deploy/bls-oews/src/
+!deploy/bls-oews/src/**

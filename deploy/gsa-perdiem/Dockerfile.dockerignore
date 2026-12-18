@@ -1,0 +1,9 @@
+**
+!servers/gsa-perdiem-mcp/server.json
+!deploy/shared/
+!deploy/shared/*.ts
+deploy/shared/*.test.ts
+!deploy/gsa-perdiem/package.json
+!deploy/gsa-perdiem/tools-contract.json
+!deploy/gsa-perdiem/src/
+!deploy/gsa-perdiem/src/**
