@@ -22,6 +22,11 @@ proxy_set_header CF-Visitor "";
 proxy_set_header CF-Worker "";
 proxy_set_header X-Regulations-Key "";
 resolver 127.0.0.11 valid=10s;
+# Fail fast when a server's container is down, so the Worker falls back at
+# once instead of waiting out nginx's defaults (60s connect, 30s resolve) on
+# an address that no longer answers. The servers are on this host's network.
+resolver_timeout 2s;
+proxy_connect_timeout 1s;
 
 # Static upstreams with keepalive pooling to uvicorn + dynamic DNS re-resolve
 # (supported in nginx >= 1.27.3) so container recreates never leave stale IPs.
