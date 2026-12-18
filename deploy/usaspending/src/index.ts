@@ -8,6 +8,7 @@ import {
   budgetRejectedResponse,
   isCopyTool,
   toolBudgetCost,
+  waitInLine,
   type BudgetReservation,
 } from "./rolling-budget";
 import { Container, getContainer } from "@cloudflare/containers";
@@ -104,7 +105,11 @@ export default {
             });
             if (!reserveRes.ok) return null;
             const budget = await reserveRes.json() as BudgetReservation;
-            if (budget.allowed) return null;
+            // Room opens within MAX_QUEUE_WAIT_MS: wait in line for it instead of refusing.
+            if (budget.allowed) {
+              await waitInLine("usaspending", budget);
+              return null;
+            }
             if (budget.reason === "budget") {
               logTurnedAway("USAspending", "shared", body, request.headers.get("User-Agent"));
               console.log(JSON.stringify({

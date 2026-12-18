@@ -32,7 +32,7 @@ def test_host_origin_and_size_guards():
         assert client.post('/mcp', headers={**HEADERS, 'host':'evil.invalid'}, json=body).status_code == 421
         assert client.post('/mcp', headers={**HEADERS, 'origin':'https://evil.invalid'}, json=body).status_code == 403
         assert client.post('/mcp', headers=HEADERS, content='x'*65537).status_code == 413
-        assert client.get('/health').json()['admission'] == {'processing':16,'waiting':32,'total':48,'deadline_seconds':55}
+        assert client.get('/health').json()['admission'] == {'processing':16,'waiting':200,'total':216,'deadline_seconds':55}
         assert client.get('/health').json()['tools'] == 8
 
 

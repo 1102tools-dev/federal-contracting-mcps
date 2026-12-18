@@ -1091,25 +1091,42 @@ export interface CounterNamespace {
   get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>};
 }
 
+/** How long a tool call over its per-person or per-address limit waits in line
+ * for its turn before it is turned away. A burst becomes a short wait; only a
+ * caller who keeps going well past the limit is refused. */
+export const LINE_WAIT_MS = 30_000;
+/** Same name as WAIT_HEADER in rate-counter.ts: how long the counter says to hold the call. */
+const WAIT_HEADER = "X-Wait-Ms";
+
 /** Counts one hit for `key` (a SHA-256 hex hash) in the current minute.
  * True while within `limit`, false past it, null when the counter can't be
- * reached, so each caller picks its own fallback. */
-export async function exactCount(counter: CounterNamespace, key: string, limit: number): Promise<boolean | null> {
+ * reached, so each caller picks its own fallback. With `maxWaitMs`, a call
+ * over the limit waits in line (up to that long) for its turn and then
+ * returns true; only a longer wait returns false. */
+export async function exactCount(counter: CounterNamespace, key: string, limit: number, maxWaitMs = 0): Promise<boolean | null> {
+  let wait = 0;
   try {
     const shard = parseInt(key.slice(-6), 16) % COUNTER_SHARDS;
     const stub = counter.get(counter.idFromName(`minute-${shard}`));
-    const response = await stub.fetch("https://rate-counter/hit", {method: "POST", body: JSON.stringify({key, limit})});
+    const response = await stub.fetch("https://rate-counter/hit", {method: "POST",
+      body: JSON.stringify(maxWaitMs > 0 ? {key, limit, wait: maxWaitMs} : {key, limit})});
     if (response.status === 429) return false;
     if (response.status >= 400) throw new Error(`rate counter ${response.status}`);
-    return true;
+    wait = Math.min(maxWaitMs, Number(response.headers.get(WAIT_HEADER)) || 0);
   } catch {
     console.log(JSON.stringify({event: "rate_counter_unavailable"}));
     return null;
   }
+  if (wait > 0) {
+    // Counts only: how long, never who.
+    console.log(JSON.stringify({event: "waited_in_line", wall: "person", ms: wait}));
+    await sleep(wait);
+  }
+  return true;
 }
 
 async function exactHit(counter: CounterNamespace, key: string, limit: number): Promise<boolean> {
-  return (await exactCount(counter, key, limit)) ?? true;
+  return (await exactCount(counter, key, limit, LINE_WAIT_MS)) ?? true;
 }
 
 /** Per-colo rate limit (free REQUEST_LIMITER / AI_LIMITER, plus per-ChatGPT-user).

@@ -41,30 +41,33 @@ async def reply(send):
     await send({'type':'http.response.body','body':b'ok'})
 
 @pytest.mark.asyncio
-async def test_48_accepted_49th_rejected_fifo_and_reuse(admission):
+async def test_216_accepted_217th_rejected_fifo_and_reuse(admission):
+    assert (admission.processing_limit, admission.waiting_limit, admission.request_timeout) == (16, 200, 55)
+    run, wait = admission.processing_limit, admission.waiting_limit
+    total = run + wait
     entered = []
-    gates = [asyncio.Event() for _ in range(49)]
+    gates = [asyncio.Event() for _ in range(total+1)]
     async def backend(scope, receive, send):
         n = scope['number']; entered.append(n)
         assert (await receive())['body'] == b'{}'
         await gates[n].wait()
         await reply(send)
     guard = admission(backend)
-    requests = [Request(guard,n) for n in range(48)]
-    await until(lambda: len(entered)==16 and guard.waiting==32)
-    overflow = Request(guard,48)
+    requests = [Request(guard,n) for n in range(total)]
+    await until(lambda: len(entered)==run and guard.waiting==wait)
+    overflow = Request(guard,total)
     await overflow.task
-    assert overflow.status==429 and guard.active==16 and guard.waiting==32
+    assert overflow.status==429 and guard.active==run and guard.waiting==wait
     assert dict(overflow.messages[0]['headers'])[b'retry-after']==b'5'
-    for n in range(32):
+    for n in range(wait):
         gates[n].set()
-        await until(lambda: len(entered)==17+n)
-        assert entered[-1]==16+n
+        await until(lambda: len(entered)==run+1+n)
+        assert entered[-1]==run+n
     for gate in gates: gate.set()
     await asyncio.gather(*(r.task for r in requests))
     assert all(r.status==200 for r in requests)
     assert guard.active==guard.waiting==0
-    again = Request(guard,48); await again.task
+    again = Request(guard,total); await again.task
     assert again.status==200 and guard.active==0
 
 @pytest.mark.asyncio
@@ -148,7 +151,36 @@ async def test_lifespan_passes_through(admission):
 
 
 def test_all_hosted_packages_use_canonical_queue():
-    # shared copy + usaspending, ecfr, federal-register, gsa-calc, gsa-perdiem, regulations-gov
-    assert len(PATHS)==8
+    # shared copy + acquisition-gov, bls-oews, usaspending, ecfr, federal-register,
+    # gsa-calc, gsa-perdiem, regulations-gov
+    assert len(PATHS)==9
     for path in PATHS[1:]:
         assert path.read_bytes()==PATHS[0].read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_line_stats_count_waits_refusals_and_longest_wait(admission):
+    class Small(admission):
+        processing_limit = 1
+        waiting_limit = 1
+    gate = asyncio.Event()
+    async def backend(scope, receive, send):
+        await receive()
+        if scope['number'] == 0:
+            await gate.wait()
+        await reply(send)
+    guard = Small(backend)
+    assert guard.line_stats == {'running': 0, 'waiting': 0, 'slots': 1, 'room': 1, 'waited_total': 0,
+                                'refused_total': 0, 'peak_waiting_10m': 0, 'longest_wait_ms_10m': 0}
+    first, second = Request(guard, 0), Request(guard, 1)
+    await until(lambda: guard.active == 1 and guard.waiting == 1)
+    third = Request(guard, 2)
+    await third.task
+    stats = guard.line_stats
+    assert (stats['running'], stats['waiting'], stats['waited_total'], stats['refused_total'], stats['peak_waiting_10m']) == (1, 1, 1, 1, 1)
+    await asyncio.sleep(0.05)
+    gate.set()
+    await asyncio.gather(first.task, second.task)
+    stats = guard.line_stats
+    assert (stats['running'], stats['waiting']) == (0, 0)
+    assert stats['longest_wait_ms_10m'] >= 40

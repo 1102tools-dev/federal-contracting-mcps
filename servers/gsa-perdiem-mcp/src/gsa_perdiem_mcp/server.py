@@ -36,6 +36,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__, _geo, snapshot
+from ._throughput import GsaPerDiemPacer
 from ._pacing import (
     FederalApiPacer,
     government_limited_message,
@@ -436,11 +437,8 @@ def _get_client() -> httpx.AsyncClient:
 
 
 def _pacer(api_key: str) -> FederalApiPacer:
-    return FederalApiPacer(
-        bucket="api.data.gov",
-        default_interval=REGISTERED_KEY_INTERVAL,
-        credential=api_key,
-    )
+    # Up to four GSA Per Diem calls in flight; starts stay 0.6 seconds apart.
+    return GsaPerDiemPacer(credential=api_key)
 
 
 # api.data.gov limits a registered key per rolling hour (1,000 by default), not per

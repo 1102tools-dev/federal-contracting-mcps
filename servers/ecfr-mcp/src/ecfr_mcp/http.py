@@ -33,6 +33,7 @@ class AdmissionControl(AdmissionQueue):
                 "status": "ok", "tools": len(await mcp.list_tools()),
                 "release_sha": os.environ.get("RELEASE_SHA", "development"),
                 "admission": self.admission_limits,
+                "line": self.line_stats,
                 "cache": server._cache_stats(),
             })(scope, receive, send)
         # 1102tools' own health checks are counted apart from real users.

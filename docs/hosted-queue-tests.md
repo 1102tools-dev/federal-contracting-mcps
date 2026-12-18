@@ -1,5 +1,7 @@
 # Hosted HTTP queue verification
 
+> Historical release record. The waiting line was later raised to 200 FIFO waiting slots (16 processing, 216 accepted per service, same 55-second deadline). `tests/test_hosted_admission.py` now checks 216 accepted and request 217 rejected. See [current pacing and queue limits](pacing.md).
+
 Release v1.0.26, September 13, 2026. Applies to USAspending, GSA CALC+, eCFR and Federal Register. Acquisition.gov retains its previous admission settings.
 
 Each hosted backend changes from **4 processing / 0 waiting** to **16 processing / 32 FIFO waiting**, with **48 accepted HTTP requests total per service**. The **55-second total deadline includes upload, waiting and processing**. The Worker entrance limit stays at 120 HTTP requests per minute per incoming IP and location. Provider pacing, upstream concurrency, budgets and CALC+'s persistent hourly admission counter are unchanged.

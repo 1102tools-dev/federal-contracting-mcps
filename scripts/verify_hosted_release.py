@@ -36,8 +36,9 @@ def main():
         remaining=deadline-time.monotonic()
         if remaining<=0:raise SystemExit('Hosted service did not report expected release commit and package version before the deadline')
         time.sleep(min(10,remaining))
-    if args.slug != "acquisition-gov":
-        assert health.get("admission") == {"processing":16,"waiting":32,"total":48,"deadline_seconds":55}, "Hosted admission configuration differs"
+    # Either line is accepted while the origin server moves to the 200-slot release.
+    assert health.get("admission") in ({"processing":16,"waiting":200,"total":216,"deadline_seconds":55},
+                                       {"processing":16,"waiting":32,"total":48,"deadline_seconds":55}), "Hosted admission configuration differs"
     assert init['serverInfo']['version']==version,'Deployed package version differs'
     assert not init.get('instructions'),'Server instructions changed from the published baseline'
     actual=rpc('tools/list',{})['tools']
