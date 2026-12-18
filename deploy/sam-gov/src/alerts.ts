@@ -1,4 +1,4 @@
-import {agencyPredicate, ftsQuery, loadingMarkerFresh, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
+import {agencyListPredicate, ftsQuery, MAX_AGENCY_LIST, resolveAgencyTerms, splitAgencyList, loadingMarkerFresh, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
 import {EXPLORER_FTS, explorerCorsHeaders, openOnlyClause} from "./explorer-api.ts";
 import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, sesThrottled, type SesCredentials, type SesSender} from "./ses.ts";
 import type {Statement} from "./public-types.ts";
@@ -542,7 +542,13 @@ export function normalizeAlertFilters(raw: unknown, options: {lenient?: boolean}
   }
 
   const agency = cleanText(textField(input, ["agency"], lenient), "Agency filter", 120, lenient);
-  if (agency) filters.agency = agency;
+  if (agency) {
+    // "Army, Navy" is either agency; real names with commas are worked out when matching.
+    if (!lenient && splitAgencyList(agency).length > MAX_AGENCY_LIST * 2) {
+      throw new Error(`List at most ${MAX_AGENCY_LIST} agencies, separated by commas.`);
+    }
+    filters.agency = agency;
+  }
 
   const naics = [...new Set(listField(input, ["naics", "naics_codes"], lenient))];
   if (naics.length) {
@@ -578,14 +584,15 @@ export function normalizeAlertFilters(raw: unknown, options: {lenient?: boolean}
     if (out.length) filters.set_aside_codes = out;
   }
 
-  const state = textField(input, ["officeState", "office_state"], lenient).trim();
-  if (state) {
-    const code = state.toUpperCase();
-    if (!STATE_CODES.has(code)) {
-      if (!lenient) throw new Error("Office state must be a 2-letter US state or territory code (e.g. VA).");
-    } else {
-      filters.office_state = code;
-    }
+  // One state or a comma list ("VA, TX"), any of them. Stored sorted, so the same states are one filter.
+  const stateRaw = textField(input, ["officeState", "office_state"], lenient).trim();
+  if (stateRaw) {
+    const codes = [...new Set(stateRaw.split(",").map(c => c.trim().toUpperCase()).filter(Boolean))];
+    const bad = codes.filter(c => !STATE_CODES.has(c));
+    if (!lenient && bad.length) throw new Error("Office state must be 2-letter US state or territory codes, separated by commas (e.g. VA, TX).");
+    if (!lenient && codes.length > 10) throw new Error("At most 10 office states per alert.");
+    const good = codes.filter(c => STATE_CODES.has(c)).sort().slice(0, 10);
+    if (good.length) filters.office_state = good.join(",");
   }
 
   const openRaw = input.open_only ?? input.openOnly;
@@ -609,7 +616,7 @@ export function normalizeAlertFilters(raw: unknown, options: {lenient?: boolean}
   if (filters.naics_codes?.length) parts.push(`NAICS ${filters.naics_codes.join(", ")}`);
   if (filters.set_aside_codes?.length) parts.push(filters.set_aside_codes.join(", "));
   if (filters.agency) parts.push(filters.agency);
-  if (filters.office_state) parts.push(`Office ${filters.office_state}`);
+  if (filters.office_state) parts.push(`Office ${filters.office_state.split(",").join(", ")}`);
   if (filters.keywords) parts.push(`"${filters.keywords}"`);
 
   // "Open only" narrows another filter; alone it would be every open notice.
@@ -648,7 +655,7 @@ export function confirmationDescription(f: AlertFilters): string {
   if (f.set_aside_codes?.length) {
     parts.push(f.set_aside_codes.map(c => c === "(Unspecified)" ? "No set-aside" : (SET_ASIDE_NAMES[c] ?? c)).join(", "));
   }
-  if (f.office_state) parts.push(`office in ${f.office_state}`);
+  if (f.office_state) parts.push(`office in ${f.office_state.split(",").join(" or ")}`);
   if (f.keywords) {
     const words = f.keywords.split(/\s+/).filter(Boolean).length;
     parts.push(`${words} keyword${words === 1 ? "" : "s"}`);
@@ -912,25 +919,6 @@ export function buildDigestEmail(
   return {subject, html, text: textLines.join("\n")};
 }
 
-export const AGENCY_LIST_MESSAGE =
-  "The agency box takes one agency per alert. Set a separate alert for each one. They all arrive together in one daily email.";
-
-/** True when the agency text has a comma and matches no current notice, as with
- *  "Army, Navy": the box matches its text as one phrase, so a list would save an
- *  alert that never sends. Real names carry commas too ("VETERANS AFFAIRS,
- *  DEPARTMENT OF", "DLA AVIATION AT OGDEN, UT"), so a comma alone is not refused.
- *  A failed lookup never blocks a sign-up. */
-async function looksLikeAgencyList(db: Database, agency: string): Promise<boolean> {
-  if (!agency.includes(",")) return false;
-  try {
-    const ap = agencyPredicate(agency, ["o.department", "o.sub_tier", "o.office"], {escapeWildcards: true});
-    const res = await db.prepare(`SELECT 1 AS hit FROM opportunities o WHERE o.is_latest = 1 AND ${ap.sql} LIMIT 1`).bind(...ap.params).all<{hit: number}>();
-    return res.results.length === 0;
-  } catch {
-    return false;
-  }
-}
-
 /** Latest-version notices posted on or after sinceDate that match the saved
  *  filters, newest first, at most MATCH_FETCH_LIMIT. */
 async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: string, now: Date): Promise<MatchedNotice[]> {
@@ -996,13 +984,14 @@ async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: strin
   if (f.agency) {
     // % and _ are matched literally, so "%" can never become "match everything",
     // and patterns over D1's 50-byte LIKE cap fall back to instr(lower(...)).
-    const ap = agencyPredicate(f.agency, ["o.department", "o.sub_tier", "o.office"], {escapeWildcards: true});
+    const ap = agencyListPredicate(await resolveAgencyTerms(db, f.agency), ["o.department", "o.sub_tier", "o.office"], {escapeWildcards: true});
     where.push(ap.sql);
     params.push(...ap.params);
   }
   if (f.office_state) {
-    where.push("o.office_state = ?");
-    params.push(f.office_state);
+    const states = f.office_state.split(",");
+    where.push(states.length === 1 ? "o.office_state = ?" : `o.office_state IN (${marks(states.length)})`);
+    params.push(...states);
   }
   if (f.open_only) {
     const open = openOnlyClause(f.notice_types ?? [], now);
@@ -1320,9 +1309,6 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
       ({filters, summary} = normalizeAlertFilters(input.filters ?? {}));
     } catch (err) {
       return jsonResp({error: err instanceof Error ? err.message : "Invalid filters."}, request, 400);
-    }
-    if (filters.agency && await looksLikeAgencyList(env.DB, filters.agency)) {
-      return jsonResp({error: AGENCY_LIST_MESSAGE}, request, 400);
     }
 
     if (env.TURNSTILE_SECRET_KEY) {

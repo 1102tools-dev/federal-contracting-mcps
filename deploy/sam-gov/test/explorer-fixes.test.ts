@@ -1023,3 +1023,24 @@ test("Explorer skips DO rate-limit RPC on cache hit and skips edge cache when st
   assert.equal(second.headers.get("X-1102tools-Cache"), "hit");
   assert.equal(missRateCalls, 2, "warm Explorer cache hit must skip onCacheMiss DO RPC");
 });
+
+test("Explorer search: comma lists of agencies and office states match any of them", async () => {
+  const db = liveDb([
+    notice(1001, {title: "Army buy", office_state: "MD"}),
+    notice(1002, {title: "Navy buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLC NORFOLK", office_state: "VA"}),
+    notice(1003, {title: "Air Force buy", sub_tier: "DEPT OF THE AIR FORCE", office: "FA8732 AFLCMC", office_state: "TX"}),
+    notice(1004, {title: "Ogden buy", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA AVIATION AT OGDEN, UT", office_state: "UT"}),
+    notice(1005, {title: "Utility bait", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "UTILITY OFFICE", office_state: "OH"}),
+  ]);
+  const titles = async (qs: string) => {
+    const url = new URL(`https://sam.1102tools.com/api/explorer/search?scope=active&${qs}`);
+    const res = await handleExplorerApi(new Request(url.toString()), url, db, [], null, "v1");
+    assert.equal(res.status, 200, qs);
+    const body = await res.json() as {opportunities: {title: string}[]};
+    return body.opportunities.map(o => o.title).sort();
+  };
+  assert.deepEqual(await titles("agency=" + encodeURIComponent("Army, Navy")), ["Army buy", "Navy buy"]);
+  assert.deepEqual(await titles("agency=" + encodeURIComponent("DLA AVIATION AT OGDEN, UT")), ["Ogden buy"]);
+  assert.deepEqual(await titles("office_state=" + encodeURIComponent("tx, va")), ["Air Force buy", "Navy buy"]);
+  assert.deepEqual(await titles("agency=Army&office_state=MD,VA"), ["Army buy"]);
+});

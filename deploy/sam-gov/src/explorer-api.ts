@@ -1,4 +1,4 @@
-import {agencyPredicate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, parentSubTierForOfficeAgency, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {agencyListPredicate, agencyPredicate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
@@ -112,6 +112,20 @@ function parseStateParam(raw: string | null, fieldName: string): string | undefi
   return val.toUpperCase();
 }
 
+/** One state code or a comma list ("VA, TX"): any of them matches. Returned as sorted
+ *  codes joined by commas, so the same states always give the same filter. */
+function parseStateListParam(raw: string | null, fieldName: string): string | undefined {
+  const val = raw?.trim();
+  if (!val) return undefined;
+  const codes = [...new Set(val.split(",").map(c => c.trim()).filter(Boolean))];
+  if (!codes.length) return undefined;
+  if (codes.length > 10) throw new ToolError(`${fieldName} takes at most 10 state codes.`);
+  for (const c of codes) {
+    if (!STATE_RE.test(c)) throw new ToolError(`${fieldName} must be 2-letter state codes, separated by commas.`);
+  }
+  return codes.map(c => c.toUpperCase()).sort().join(",");
+}
+
 function parseIntParam(raw: string | null, fieldName: string, fallback: number, min: number, max: number): number {
   const val = raw?.trim();
   if (val === undefined || val === "") return fallback;
@@ -135,6 +149,9 @@ export interface FilterInput {
   psc_codes: string[];
   set_aside_codes: string[];
   agency?: string;
+  /** The agencies `agency` names (see resolveAgencyTerms); set by resolveFilterAgency. */
+  agency_terms?: string[];
+  /** One state code, or several joined by commas (any of them). */
   office_state?: string;
   place_of_performance_state?: string;
   posted_from?: string;
@@ -176,7 +193,7 @@ function parseFilters(sp: URLSearchParams): FilterInput {
     psc_codes: parseList(sp.get("psc_codes"), "psc_codes", undefined, /^[A-Z0-9]{1,4}$/i, "a PSC code or prefix of up to 4 characters"),
     set_aside_codes: parseList(sp.get("set_aside_codes"), "set_aside_codes", SET_ASIDE_WITH_UNSPEC, undefined, "SAM.gov set-aside code"),
     agency,
-    office_state: parseStateParam(sp.get("office_state"), "office_state"),
+    office_state: parseStateListParam(sp.get("office_state"), "office_state"),
     place_of_performance_state: parseStateParam(sp.get("place_of_performance_state"), "place_of_performance_state"),
     posted_from,
     posted_to,
@@ -195,6 +212,12 @@ interface SqlParts {
   solCandidate?: string;
   isNoticeId?: boolean;
   emptyMatch?: boolean;
+}
+
+/** Fills in agency_terms, so "Army, Navy" searches both agencies. */
+async function resolveFilterAgency(db: Database, f: FilterInput): Promise<FilterInput> {
+  f.agency_terms = await resolveAgencyTerms(db, f.agency);
+  return f;
 }
 
 function ridFacetFromSql(q: SqlParts, _f: FilterInput, archivedTable: boolean): string | null {
@@ -340,8 +363,9 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     params.push(f.place_of_performance_state);
   }
   if (f.office_state) {
-    where.push("o.office_state = ?");
-    params.push(f.office_state);
+    const states = f.office_state.split(",");
+    where.push(states.length === 1 ? "o.office_state = ?" : `o.office_state IN (${states.map(() => "?").join(", ")})`);
+    params.push(...states);
   }
   if (f.posted_from) {
     where.push("o.posted_date >= ?");
@@ -360,7 +384,7 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     params.push(f.deadline_to);
   }
   if (f.agency && !isIndexedAgency) {
-    const ap = agencyPredicate(f.agency);
+    const ap = agencyListPredicate(f.agency_terms ?? [f.agency]);
     where.push(ap.sql);
     params.push(...ap.params);
   }
@@ -470,6 +494,7 @@ export function archiveRollupSpec(f: FilterInput): {statusKey: string; codes: st
   }
   if (f.agency) {
     if (f.notice_types.length || f.set_aside_codes.length) return null;
+    if ((f.agency_terms?.length ?? 1) > 1) return null;
     const terms = expandAgencyTerms(f.agency);
     if (terms.length !== 1) return null;
     return {statusKey: "explorer_agency_rollups", codes: [terms[0].trim().toUpperCase()], partialMap: true};
@@ -696,7 +721,7 @@ async function getGlobalHeroStatus(
 
 /** Handles GET /api/explorer/overview — dual Present vs Historical summary + 72-month timeline + facets. */
 async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null) {
-  const f = parseFilters(sp);
+  const f = await resolveFilterAgency(db, parseFilters(sp));
   const wantActive = f.scope === "both" || f.scope === "active";
   const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
   const unfiltered = isUnfiltered(f);
@@ -1197,7 +1222,7 @@ async function queryMergedSearch(
  * Uses the exact same buildSql() predicate as handleOverview across all scopes so summary/chart totals and
  * search result counts always match 100%. */
 async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null) {
-  const f = parseFilters(sp);
+  const f = await resolveFilterAgency(db, parseFilters(sp));
   const sort = resolveExplorerSort(sp, f);
   const limit = parseIntParam(sp.get("limit"), "limit", 25, 1, 50);
   const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
@@ -1331,7 +1356,7 @@ function formatMdCurrency(val: unknown): string {
 
 /** Handles GET /api/explorer/export.csv — RFC 4180 UTF-8 (with BOM) CSV export of up to 3,000 matching notices. */
 async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null): Promise<CsvExportPayload> {
-  const f = parseFilters(sp);
+  const f = await resolveFilterAgency(db, parseFilters(sp));
   const sort = resolveExplorerSort(sp, f);
   const limit = parseIntParam(sp.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
   const {total, merged, archiveDegraded} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
@@ -1381,7 +1406,7 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
 
 /** Handles GET /api/explorer/export.md — LLM- and notebook-ready Markdown export of up to 3,000 matching notices. */
 async function handleExportMd(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null): Promise<MdExportPayload> {
-  const f = parseFilters(sp);
+  const f = await resolveFilterAgency(db, parseFilters(sp));
   const sort = resolveExplorerSort(sp, f);
   const limit = parseIntParam(sp.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
   const {total, merged, archiveDegraded} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
@@ -1519,7 +1544,7 @@ async function handleChanges(db: Database, historyDb: Database | undefined, sp: 
     params.push(dateTo);
   }
   if (department && !isCanonDeptChange && !isCanonSubTierChange) {
-    const ap = agencyPredicate(department, ["c.department", "c.sub_tier", "c.office"]);
+    const ap = agencyListPredicate(await resolveAgencyTerms(db, department), ["c.department", "c.sub_tier", "c.office"]);
     where.push(ap.sql);
     params.push(...ap.params);
   }
