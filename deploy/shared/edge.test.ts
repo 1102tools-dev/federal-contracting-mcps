@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, RateCounter} from "./rate-counter.ts";
-import {callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders} from "./edge.ts";
+import {WALL_HEADER, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -442,9 +442,45 @@ test("the D1 wrapper logs answered tools/call requests only", async () => {
   } finally {
     console.log = original;
   }
-  assert.equal(lines.length, 1);
+  // The limit answer is logged once, as turned_away, never as a tool_call.
+  assert.equal(lines.length, 2);
   assert.deepEqual({...JSON.parse(lines[0]), ms: 0}, {event: "tool_call", service: "sam-gov", tool: "search_opportunities", client: "chatgpt", backend: null, cache: "hit", status: 200, result: "unknown", upstream: null, ms: 0, meta: []});
-  assert.ok(!lines[0].includes("secret"));
+  assert.deepEqual(JSON.parse(lines[1]), {event: "turned_away", service: "sam-gov", wall: "person", tool: "search_opportunities", client: "other"});
+  assert.ok(!lines.join("").includes("secret"));
+});
+
+test("each refusal names the limit that caused it, with no address or arguments", async () => {
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => { lines.push(line); };
+  const call = (ip: string) => new Request("https://x.1102tools.com/mcp", {method: "POST",
+    headers: {"CF-Connecting-IP": ip, "User-Agent": "Claude-User", "Content-Type": "application/json"},
+    body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_awards", arguments: {keywords: "secret words"}}})});
+  const body = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "search_awards"}})).buffer as ArrayBuffer;
+  try {
+    const person = await rateLimited(call("8.8.8.8"), "USAspending", 20);
+    assert.equal(person.headers.get(WALL_HEADER), "person");
+    const platform = await rateLimited(call("160.79.106.12"), "USAspending", 20);
+    assert.equal(platform.headers.get(WALL_HEADER), "platform");
+    logTurnedAway("USAspending", "shared", body, "openai-mcp/1.0.0");
+    const busy = explainCapacity(new Response("{}", {status: 504}), body, "USAspending");
+    assert.equal(busy.headers.get(WALL_HEADER), "busy");
+    assert.equal(explainUnavailable(body, "USAspending").headers.get(WALL_HEADER), "down");
+    await logToolCall("usaspending", body, busy, Date.now(), "Claude-User");
+  } finally {
+    console.log = original;
+  }
+  const events = lines.map(line => JSON.parse(line));
+  assert.deepEqual(events.slice(0, 3), [
+    {event: "turned_away", service: "usaspending", wall: "person", tool: "search_awards", client: "claude"},
+    {event: "turned_away", service: "usaspending", wall: "platform", tool: "search_awards", client: "claude"},
+    {event: "turned_away", service: "usaspending", wall: "shared", tool: "search_awards", client: "chatgpt"},
+  ]);
+  assert.equal(events[3].event, "tool_call");
+  assert.equal(events[3].result, "tool_error");
+  assert.equal(events[3].wall, "busy");
+  const all = lines.join("");
+  assert.ok(!all.includes("secret") && !all.includes("8.8.8.8") && !all.includes("160.79"));
 });
 
 test("an address over its limit gets a message the AI can relay", async () => {

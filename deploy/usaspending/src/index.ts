@@ -10,7 +10,7 @@ import {
   type BudgetReservation,
 } from "./rolling-budget";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, toolName, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, WALL_HEADER, logTurnedAway, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, toolName, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 export { DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL };
 
@@ -103,6 +103,7 @@ export default {
               const budget = await reserveRes.json() as BudgetReservation;
               if (!budget.allowed) {
                 if (budget.reason === "budget") {
+                  logTurnedAway("USAspending", "shared", body, request.headers.get("User-Agent"));
                   console.log(JSON.stringify({
                     event: "budget_limited",
                     service: "usaspending",
@@ -130,6 +131,7 @@ export default {
             }
             const cleanHeaders = new Headers(upstream.headers);
             cleanHeaders.delete(PROVIDER_RETRY_AFTER_HEADER);
+            cleanHeaders.set(WALL_HEADER, "source");
             return new Response(upstream.body, {status: upstream.status, statusText: upstream.statusText, headers: cleanHeaders});
           }
           return upstream;
