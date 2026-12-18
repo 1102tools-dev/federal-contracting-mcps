@@ -789,6 +789,29 @@ test("logToolCall records X-1102tools-Scope, Archive-Yield, Edits, Params, and c
   assert.ok(!lines[0].includes("2021-01-01"));
 });
 
+test("logToolCall records the X-1102tools-Answer path as an aggregate field only", async () => {
+  const call = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_awards", arguments: {keywords: ["secret-term"]}}})).buffer as ArrayBuffer;
+  const body = JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "{}"}]}});
+  const record = async (answer: string | null) => {
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (line: string) => { lines.push(line); };
+    try {
+      const headers: Record<string, string> = {"Content-Type": "application/json"};
+      if (answer !== null) headers["X-1102tools-Answer"] = answer;
+      await logToolCall("usaspending", call, new Response(body, {status: 200, headers}), Date.now(), "Claude-User");
+    } finally {
+      console.log = original;
+    }
+    assert.ok(!lines[0].includes("secret-term"));
+    return JSON.parse(lines[0]);
+  };
+  assert.equal((await record("copy")).answer, "copy");
+  assert.equal((await record("live")).answer, "live");
+  assert.equal("answer" in (await record(null)), false);
+  assert.equal("answer" in (await record("something-else")), false);
+});
+
 test("withEdgeCache caches successful JSON and SSE tool calls, rewrites id, and never caches errors", async () => {
   const store = new Map<string, {body: string; control: string}>();
   const cache = {

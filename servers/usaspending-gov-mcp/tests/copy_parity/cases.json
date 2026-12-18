@@ -1,0 +1,8084 @@
+{
+ "built": "2026-12-18",
+ "copy_through": "2023-09-30",
+ "note": "Request bodies mirror the usaspending-gov-mcp tools. Rebuild with build_cases.py.",
+ "cases": [
+  {
+   "id": "sba_piid_contract_GSQ0015AJ0047",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "GSQ0015AJ0047"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "End Date",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "lookup_piid exact pass, contracts"
+  },
+  {
+   "id": "sba_piid_contract_70Z02319FADW01000",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "70Z02319FADW01000"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "End Date",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "lookup_piid exact pass, contracts"
+  },
+  {
+   "id": "sba_piid_contract_N0002417C2100",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "N0002417C2100"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "End Date",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "lookup_piid exact pass, contracts"
+  },
+  {
+   "id": "sba_piid_contract_89233018CNR000004",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "89233018CNR000004"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "End Date",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "lookup_piid exact pass, contracts"
+  },
+  {
+   "id": "sba_piid_idv_GS09Q11DLD7008",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "GS09Q11DLD7008"
+     ],
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "Last Date to Order",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "lookup_piid exact pass, IDVs"
+  },
+  {
+   "id": "sba_piid_idv_FA852612D0001",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "FA852612D0001"
+     ],
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "Last Date to Order",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "lookup_piid exact pass, IDVs"
+  },
+  {
+   "id": "sba_piid_idv_W91QUZ06D0010",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "W91QUZ06D0010"
+     ],
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "Last Date to Order",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "lookup_piid exact pass, IDVs"
+  },
+  {
+   "id": "sba_piid_0001_contract",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "0001"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "End Date",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "note": "repeated PIID: many orders share 0001"
+  },
+  {
+   "id": "sba_piid_0001_contract_l100",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 100,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "0001"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "End Date",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "sba_piid_oasis_idv",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "GS00Q14OADU108"
+     ],
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "Last Date to Order",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "note": "IDV PIID, modified after FY2023"
+  },
+  {
+   "id": "sba_piid_none_contract",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_ids": [
+      "ZZ9NOSUCHPIID0"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "End Date",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "note": "non-existent PIID: empty results"
+  },
+  {
+   "id": "sba_piid_fuzzy_kw_N0002410C",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "keywords": [
+      "N0002410C"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Description",
+     "Award Amount",
+     "Start Date",
+     "End Date",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "generated_internal_id"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "note": "lookup_piid fuzzy fallback (keywords)"
+  },
+  {
+   "id": "sba_kw_cybersecurity_fy2015",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "keywords": [
+      "cybersecurity"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_kw_phrase_fy2012",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "keywords": [
+      "janitorial services"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_kw_two_words_fy2019",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "keywords": [
+      "helicopter",
+      "maintenance"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "action_date"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_kw_N00024_fy2010",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "keywords": [
+      "N00024"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_kw_W91CRB_fy2015_p2",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 2,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "keywords": [
+      "W91CRB"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_kw_FA8650_fy2012_asc",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "asc",
+    "filters": {
+     "keywords": [
+      "FA8650"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30",
+       "date_type": "date_signed"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_kw_idv_software_fy2012",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "keywords": [
+      "software"
+     ],
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Award Amount",
+     "Start Date",
+     "Last Date to Order",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_recip_lockheed_fy2012",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "recipient_search_text": [
+      "LOCKHEED MARTIN CORPORATION"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_recip_booz_fy2015_new",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 100,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "recipient_search_text": [
+      "BOOZ ALLEN HAMILTON INC"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_recip_uei_ZFN2JJXBLZT3",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "recipient_search_text": [
+      "ZFN2JJXBLZT3"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_agency_dod_navy_fy2010",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "subtier",
+       "name": "Department of the Navy",
+       "toptier_name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_agency_dod_army_fy2015_start",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Start Date",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "subtier",
+       "name": "Department of the Army",
+       "toptier_name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Start Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_agency_va_fy2012_l5",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 5,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_agency_gsa_idv_fy2015",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30",
+       "date_type": "date_signed"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Award Amount",
+     "Start Date",
+     "Last Date to Order",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_agency_hhs_fy2019_p2",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 2,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "action_date"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_agency_mismatch_va_navy",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "subtier",
+       "name": "Department of the Navy",
+       "toptier_name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "note": "mismatched pair: zero results"
+  },
+  {
+   "id": "sba_funding_dod_fy2015",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "funding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ],
+     "award_amounts": [
+      {
+       "lower_bound": 10000000.0
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_naics_541512_fy2015",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "naics_codes": [
+      "541512"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_psc_R425_fy2012_asc",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "asc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "psc_codes": [
+      "R425"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ],
+     "award_amounts": [
+      {
+       "lower_bound": 1000000.0
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_setaside_8A_fy2019",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_setaside_sdvosb_va_fy2012",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "set_aside_type_codes": [
+      "SDVOSBC"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_pricing_T&M_fy2015",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 100,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "contract_pricing_type_codes": [
+      "Y"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_extent_sole_fy2010",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "extent_competed_type_codes": [
+      "C"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_pop_MD_fy2012",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ],
+     "place_of_performance_locations": [
+      {
+       "country": "USA",
+       "state": "MD"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_amount_band_fy2019_asc",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "asc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ],
+     "award_amounts": [
+      {
+       "lower_bound": 1000000.0,
+       "upper_bound": 2000000.0
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_fy2023_dates",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Start Date",
+    "order": "asc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "subtier",
+       "name": "Department of the Air Force",
+       "toptier_name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2022-10-01",
+       "end_date": "2023-09-30",
+       "date_type": "date_signed"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Start Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_multi_year_window",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 100,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_idv_dod_fy2009_new",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Start Date",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2008-10-01",
+       "end_date": "2009-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Award Amount",
+     "Start Date",
+     "Last Date to Order",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Start Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sba_needs_recent_fy2025",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2024-10-01",
+       "end_date": "2025-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "note": "FY2025 window"
+  },
+  {
+   "id": "sba_grants_pass",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "02",
+      "03",
+      "04",
+      "05",
+      "F001",
+      "F002"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Award Amount",
+     "Total Outlays",
+     "Award Type",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Start Date",
+     "End Date",
+     "CFDA Number",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "pass",
+   "needs_recent": false,
+   "note": "grant award types"
+  },
+  {
+   "id": "sba_grants_program_pass",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "02",
+      "03",
+      "04",
+      "05",
+      "F001",
+      "F002"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ],
+     "program_numbers": [
+      "93.778"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Award Amount",
+     "Total Outlays",
+     "Award Type",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Start Date",
+     "End Date",
+     "CFDA Number",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "pass",
+   "needs_recent": false,
+   "note": "program_numbers"
+  },
+  {
+   "id": "sba_defc_pass",
+   "endpoint": "search/spending_by_award/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award/",
+   "params": null,
+   "body": {
+    "subawards": false,
+    "limit": 25,
+    "page": 1,
+    "sort": "Award Amount",
+    "order": "desc",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2020-10-01",
+       "end_date": "2021-09-30"
+      }
+     ],
+     "def_codes": [
+      "L",
+      "M",
+      "N"
+     ]
+    },
+    "fields": [
+     "Award ID",
+     "Recipient Name",
+     "Recipient UEI",
+     "Description",
+     "Awarding Agency",
+     "Awarding Sub Agency",
+     "Funding Agency",
+     "Award Amount",
+     "Total Outlays",
+     "Contract Award Type",
+     "Start Date",
+     "End Date",
+     "NAICS",
+     "PSC",
+     "generated_internal_id",
+     "Last Modified Date"
+    ]
+   },
+   "sort_field": "Award Amount",
+   "expect": "pass",
+   "needs_recent": false,
+   "note": "def_codes"
+  },
+  {
+   "id": "cnt_piid_GSQ0015AJ0047",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "GSQ0015AJ0047"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "lookup_piid count call"
+  },
+  {
+   "id": "cnt_piid_70Z02319FADW01000",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "70Z02319FADW01000"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "lookup_piid count call"
+  },
+  {
+   "id": "cnt_piid_N0002417C2100",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "N0002417C2100"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "lookup_piid count call"
+  },
+  {
+   "id": "cnt_piid_89233018CNR000004",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "89233018CNR000004"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "lookup_piid count call"
+  },
+  {
+   "id": "cnt_piid_GS09Q11DLD7008",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "GS09Q11DLD7008"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "lookup_piid count call"
+  },
+  {
+   "id": "cnt_piid_FA852612D0001",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "FA852612D0001"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "lookup_piid count call"
+  },
+  {
+   "id": "cnt_piid_0001",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "0001"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "cnt_piid_oasis",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "GS00Q14OADU108"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "cnt_piid_none",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_ids": [
+      "ZZ9NOSUCHPIID0"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_pricing_J_fy2010",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "contract_pricing_type_codes": [
+      "J"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_pricing_Y_dod_fy2015",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "contract_pricing_type_codes": [
+      "Y"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_pricing_U_fy2019_new",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "contract_pricing_type_codes": [
+      "U"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_setaside_8A_fy2012",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_setaside_SBA_va_fy2015",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "set_aside_type_codes": [
+      "SBA"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30",
+       "date_type": "action_date"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_setaside_WOSB_fy2019",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "set_aside_type_codes": [
+      "WOSB"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "date_signed"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_extent_A_fy2012",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "extent_competed_type_codes": [
+      "A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_extent_C_navy_fy2010",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "subtier",
+       "name": "Department of the Navy",
+       "toptier_name": "Department of Defense"
+      }
+     ],
+     "extent_competed_type_codes": [
+      "C"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_psc_D302_fy2015",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "psc_codes": [
+      "D302"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_psc_R4_gsa_fy2012",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "psc_codes": [
+      "R408"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_naics_541330_fy2019",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "naics_codes": [
+      "541330"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_naics_336411_dod_fy2010",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "naics_codes": [
+      "336411"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_pricing_amount_fy2015",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "contract_pricing_type_codes": [
+      "J"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ],
+     "award_amounts": [
+      {
+       "lower_bound": 1000000.0,
+       "upper_bound": 10000000.0
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_extent_pop_TX_fy2012",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "extent_competed_type_codes": [
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ],
+     "place_of_performance_locations": [
+      {
+       "country": "USA",
+       "state": "TX"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_pricing_fy2023",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "contract_pricing_type_codes": [
+      "J",
+      "K"
+     ],
+     "time_period": [
+      {
+       "start_date": "2022-10-01",
+       "end_date": "2023-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_setaside_hubzone_fy2010_2015",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "set_aside_type_codes": [
+      "HZC"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_psc_naics_combo_fy2019",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "naics_codes": [
+      "541611"
+     ],
+     "psc_codes": [
+      "R499"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_pricing_kw_fy2015",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "engineering"
+     ],
+     "contract_pricing_type_codes": [
+      "Y"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_extent_fy2025",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "extent_competed_type_codes": [
+      "A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2024-10-01",
+       "end_date": "2025-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "cnt_kw_only_pass",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "broadband"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "pass",
+   "needs_recent": false,
+   "note": "keywords alone also counts grants/loans"
+  },
+  {
+   "id": "cnt_program_pass",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ],
+     "program_numbers": [
+      "93.778"
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "cnt_agency_only_pass",
+   "endpoint": "search/spending_by_award_count/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_award_count/",
+   "params": null,
+   "body": {
+    "filters": {
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "pass",
+   "needs_recent": false,
+   "note": "agency alone also counts assistance"
+  },
+  {
+   "id": "tx_CONT_AWD_GSQ0015AJ0047_4732_GS00Q14OADU108_4732_asc_p2",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_GSQ0015AJ0047_4732_GS00Q14OADU108_4732",
+    "limit": 5,
+    "page": 2,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_0001_9700_W52P1J05D0003_9700_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_0001_9700_W52P1J05D0003_9700",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_0001_9700_FA852612D0001_9700_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_0001_9700_FA852612D0001_9700",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_70Z02319FADW01000_7008_GS00Q14OADU108_4732_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_70Z02319FADW01000_7008_GS00Q14OADU108_4732",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_N0002417C2100_9700_-NONE-_-NONE-_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_N0002417C2100_9700_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233018CNR000004_8900_-NONE-_-NONE-_desc_p2",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233018CNR000004_8900_-NONE-_-NONE-",
+    "limit": 5,
+    "page": 2,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89243318CFE000003_8900_-NONE-_-NONE-_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89243318CFE000003_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89243218CNE000001_8900_-NONE-_-NONE-_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89243218CNE000001_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233119CNA000063_8900_-NONE-_-NONE-_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233119CNA000063_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233120CNA000134_8900_-NONE-_-NONE-_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233120CNA000134_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233122CNA000255_8900_-NONE-_-NONE-_asc_p2",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233122CNA000255_8900_-NONE-_-NONE-",
+    "limit": 5,
+    "page": 2,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233122CNA000267_8900_-NONE-_-NONE-_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233122CNA000267_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233123CNA000311_8900_-NONE-_-NONE-_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233123CNA000311_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89303321CEM000080_8900_-NONE-_-NONE-_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89303321CEM000080_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89243322CFE000071_8900_-NONE-_-NONE-_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89243322CFE000071_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89243322PFE000564_8900_-NONE-_-NONE-_desc_p2",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89243322PFE000564_8900_-NONE-_-NONE-",
+    "limit": 5,
+    "page": 2,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233121FNA400401_8900_89233121DNA000037_8900_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233121FNA400401_8900_89233121DNA000037_8900",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_47QFCA22F0047_4732_GS00Q14OADU108_4732_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_47QFCA22F0047_4732_GS00Q14OADU108_4732",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_W912DY23C0003_9700_-NONE-_-NONE-_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_W912DY23C0003_9700_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233124CNA000365_8900_-NONE-_-NONE-_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233124CNA000365_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89243024CSC000002_8900_-NONE-_-NONE-_asc_p2",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89243024CSC000002_8900_-NONE-_-NONE-",
+    "limit": 5,
+    "page": 2,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89243324PFE000820_8900_-NONE-_-NONE-_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89243324PFE000820_8900_-NONE-_-NONE-",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_89233124FNA400637_8900_89233121DNA000037_8900_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_89233124FNA400637_8900_89233121DNA000037_8900",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_AWD_N0002424C0085_9700_N0002421D0001_9700_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_AWD_N0002424C0085_9700_N0002421D0001_9700",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_IDV_GS09Q11DLD7008_4732_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS09Q11DLD7008_4732",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_IDV_FA852612D0001_9700_desc_p2",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_FA852612D0001_9700",
+    "limit": 5,
+    "page": 2,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_IDV_W91QUZ06D0010_9700_asc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91QUZ06D0010_9700",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_CONT_IDV_W52P1J05D0003_9700_desc_p1",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W52P1J05D0003_9700",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "desc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "tx_oasis_idv",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU108_4732",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "tx_numeric_id_pass",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "188781950",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "pass",
+   "needs_recent": false,
+   "note": "numeric award id"
+  },
+  {
+   "id": "tx_asst_pass",
+   "endpoint": "transactions/",
+   "method": "POST",
+   "path": "/api/v2/transactions/",
+   "params": null,
+   "body": {
+    "award_id": "ASST_NON_FL-2021-064_069",
+    "limit": 100,
+    "page": 1,
+    "sort": "action_date",
+    "order": "asc"
+   },
+   "sort_field": "action_date",
+   "expect": "pass",
+   "needs_recent": false,
+   "note": "ASST_ id"
+  },
+  {
+   "id": "ia_oasis_child_awards",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU108_4732",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "ia_oasis_child_idvs",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU108_4732",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "ia_oasis_grandchild_awards",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU108_4732",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "ia_oasis_child_awards_p2_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU108_4732",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 2,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "ia_CONT_IDV_GS09Q11DLD7008_4732_child_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS09Q11DLD7008_4732",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_GS09Q11DLD7008_4732_child_idvs_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS09Q11DLD7008_4732",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_GS09Q11DLD7008_4732_grandchild_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS09Q11DLD7008_4732",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_FA852612D0001_9700_child_awards_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_FA852612D0001_9700",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_FA852612D0001_9700_child_idvs_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_FA852612D0001_9700",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_FA852612D0001_9700_grandchild_awards_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_FA852612D0001_9700",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W91QUZ06D0010_9700_child_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91QUZ06D0010_9700",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W91QUZ06D0010_9700_child_idvs_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91QUZ06D0010_9700",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W91QUZ06D0010_9700_grandchild_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91QUZ06D0010_9700",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W52P1J05D0003_9700_child_awards_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W52P1J05D0003_9700",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W52P1J05D0003_9700_child_idvs_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W52P1J05D0003_9700",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W52P1J05D0003_9700_grandchild_awards_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W52P1J05D0003_9700",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_GS00Q14OADU131_4732_child_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU131_4732",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_GS00Q14OADU131_4732_child_idvs_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU131_4732",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_GS00Q14OADU131_4732_grandchild_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU131_4732",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_N0001920D0001_9700_child_awards_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0001920D0001_9700",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_N0001920D0001_9700_child_idvs_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0001920D0001_9700",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_N0001920D0001_9700_grandchild_awards_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0001920D0001_9700",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W91YTZ23A0001_9700_child_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91YTZ23A0001_9700",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W91YTZ23A0001_9700_child_idvs_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91YTZ23A0001_9700",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_W91YTZ23A0001_9700_grandchild_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91YTZ23A0001_9700",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_N0002421D0001_9700_child_awards_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0002421D0001_9700",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_N0002421D0001_9700_child_idvs_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0002421D0001_9700",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_N0002421D0001_9700_grandchild_awards_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0002421D0001_9700",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_89233121DNA000037_8900_child_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233121DNA000037_8900",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_89233121DNA000037_8900_child_idvs_asc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233121DNA000037_8900",
+    "type": "child_idvs",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "asc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_CONT_IDV_89233121DNA000037_8900_grandchild_awards_desc",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233121DNA000037_8900",
+    "type": "grandchild_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true,
+   "note": "children may be modified after FY2023 even when the IDV is not"
+  },
+  {
+   "id": "ia_numeric_pass",
+   "endpoint": "idvs/awards/",
+   "method": "POST",
+   "path": "/api/v2/idvs/awards/",
+   "params": null,
+   "body": {
+    "award_id": "188781950",
+    "type": "child_awards",
+    "limit": 50,
+    "page": 1,
+    "sort": "period_of_performance_start_date",
+    "order": "desc"
+   },
+   "sort_field": "period_of_performance_start_date",
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "act_oasis",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU108_4732",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "act_oasis_p2_hide",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU108_4732",
+    "hide_edge_cases": true,
+    "limit": 25,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "act_CONT_IDV_GS09Q11DLD7008_4732_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS09Q11DLD7008_4732",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_GS09Q11DLD7008_4732_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS09Q11DLD7008_4732",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_GS09Q11DLD7008_4732_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS09Q11DLD7008_4732",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_FA852612D0001_9700_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_FA852612D0001_9700",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_FA852612D0001_9700_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_FA852612D0001_9700",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_FA852612D0001_9700_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_FA852612D0001_9700",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W91QUZ06D0010_9700_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91QUZ06D0010_9700",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W91QUZ06D0010_9700_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91QUZ06D0010_9700",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W91QUZ06D0010_9700_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91QUZ06D0010_9700",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W52P1J05D0003_9700_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W52P1J05D0003_9700",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W52P1J05D0003_9700_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W52P1J05D0003_9700",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W52P1J05D0003_9700_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W52P1J05D0003_9700",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": false,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_GS00Q14OADU131_4732_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU131_4732",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_GS00Q14OADU131_4732_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU131_4732",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_GS00Q14OADU131_4732_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_GS00Q14OADU131_4732",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_N0001920D0001_9700_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0001920D0001_9700",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_N0001920D0001_9700_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0001920D0001_9700",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_N0001920D0001_9700_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0001920D0001_9700",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W91YTZ23A0001_9700_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91YTZ23A0001_9700",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W91YTZ23A0001_9700_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91YTZ23A0001_9700",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_W91YTZ23A0001_9700_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_W91YTZ23A0001_9700",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_N0002421D0001_9700_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0002421D0001_9700",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_N0002421D0001_9700_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0002421D0001_9700",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_N0002421D0001_9700_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_N0002421D0001_9700",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_89233121DNA000037_8900_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233121DNA000037_8900",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_89233121DNA000037_8900_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233121DNA000037_8900",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_89233121DNA000037_8900_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233121DNA000037_8900",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_89233125DNA000062_8900_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233125DNA000062_8900",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_89233125DNA000062_8900_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233125DNA000062_8900",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_89233125DNA000062_8900_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_89233125DNA000062_8900",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_47QRCA25DSF32_4732_all_l25_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_47QRCA25DSF32_4732",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_47QRCA25DSF32_4732_hide_l100_p1",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_47QRCA25DSF32_4732",
+    "hide_edge_cases": true,
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_CONT_IDV_47QRCA25DSF32_4732_all_l5_p2",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "CONT_IDV_47QRCA25DSF32_4732",
+    "hide_edge_cases": false,
+    "limit": 5,
+    "page": 2
+   },
+   "sort_field": "obligated_amount",
+   "expect": "answer",
+   "needs_recent": true,
+   "recency_unverified": true
+  },
+  {
+   "id": "act_numeric_pass",
+   "endpoint": "idvs/activity/",
+   "method": "POST",
+   "path": "/api/v2/idvs/activity/",
+   "params": null,
+   "body": {
+    "award_id": "188781950",
+    "hide_edge_cases": false,
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "obligated_amount",
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_uei_ZFN2JJXBLZT3_fy2010_2015",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "recipient_search_text": [
+      "ZFN2JJXBLZT3"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_dod_fy2010",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_dod_fy2010_asc",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "asc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_va_fy2012_amount",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Transaction Amount",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Transaction Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_va_fy2012_amount_asc",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Transaction Amount",
+    "order": "asc",
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "Transaction Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_gsa_fy2015_p2",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 2
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_hhs_fy2019_l5",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 5,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_kw_N00024_fy2012",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "N00024"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_kw_cyber_fy2015",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "cybersecurity"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Transaction Amount",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Transaction Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_naics_541512_fy2019",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "naics_codes": [
+      "541512"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_psc_D302_fy2012",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "psc_codes": [
+      "D302"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_setaside_8A_fy2015",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_amount_band_fy2012",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ],
+     "award_amounts": [
+      {
+       "lower_bound": 1000000.0,
+       "upper_bound": 5000000.0
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_funding_dod_fy2015",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "funding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_idvs_gsa_fy2012",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_idvs_dod_fy2009_amount",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2008-10-01",
+       "end_date": "2009-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Transaction Amount",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Transaction Amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_fy2023",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2022-10-01",
+       "end_date": "2023-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_mod_sort_fy2015",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Mod",
+    "order": "asc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Mod",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_award_id_sort_fy2012",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "FA8650"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Award ID",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Award ID",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_recip_sort_fy2010",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Recipient Name",
+    "order": "asc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Recipient Name",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_month_window",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2016-03-01",
+       "end_date": "2016-03-31"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_window_fy2025",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2024-10-01",
+       "end_date": "2025-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "sbt_grants_pass",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "02",
+      "03",
+      "04",
+      "05",
+      "F001",
+      "F002"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_program_pass",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "02",
+      "03",
+      "04",
+      "05",
+      "F001",
+      "F002"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ],
+     "program_numbers": [
+      "10.551"
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "sbt_defc_pass",
+   "endpoint": "search/spending_by_transaction/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_transaction/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2020-10-01",
+       "end_date": "2021-09-30"
+      }
+     ],
+     "def_codes": [
+      "L",
+      "M",
+      "N"
+     ]
+    },
+    "fields": [
+     "Action Date",
+     "Mod",
+     "Award ID",
+     "Action Type",
+     "Awarding Agency",
+     "Recipient Name",
+     "Transaction Amount",
+     "Transaction Description",
+     "internal_id",
+     "generated_internal_id"
+    ],
+    "sort": "Action Date",
+    "order": "desc",
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "Action Date",
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_dod_fy2008_2023_fiscal_year",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2007-10-01",
+       "end_date": "2023-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_va_fy2012_fiscal_year",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_navy_fy2015_fiscal_year",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "subtier",
+       "name": "Department of the Navy",
+       "toptier_name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_kw_cyber_fy2019_fiscal_year",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "keywords": [
+      "cybersecurity"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_naics_541512_fiscal_year",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "naics_codes": [
+      "541512"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_pricing_Y_fiscal_year",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "contract_pricing_type_codes": [
+      "Y"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_idvs_gsa_fiscal_year",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_dod_fy2008_2023_quarter",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2007-10-01",
+       "end_date": "2023-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_va_fy2012_quarter",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_navy_fy2015_quarter",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "subtier",
+       "name": "Department of the Navy",
+       "toptier_name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_kw_cyber_fy2019_quarter",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "keywords": [
+      "cybersecurity"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_naics_541512_quarter",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "naics_codes": [
+      "541512"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_pricing_Y_quarter",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "contract_pricing_type_codes": [
+      "Y"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_idvs_gsa_quarter",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_dod_fy2008_2023_month",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "month",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2007-10-01",
+       "end_date": "2023-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_va_fy2012_month",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "month",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_navy_fy2015_month",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "month",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "subtier",
+       "name": "Department of the Navy",
+       "toptier_name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_kw_cyber_fy2019_month",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "month",
+    "filters": {
+     "keywords": [
+      "cybersecurity"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_naics_541512_month",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "month",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "naics_codes": [
+      "541512"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_pricing_Y_month",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "month",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "contract_pricing_type_codes": [
+      "Y"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_idvs_gsa_month",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "month",
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_psc_D302_new",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "psc_codes": [
+      "D302"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_hhs_date_signed",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "date_signed"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_extent_C_action",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "month",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "extent_competed_type_codes": [
+      "C"
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30",
+       "date_type": "action_date"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_recip_lockheed",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "recipient_search_text": [
+      "LOCKHEED MARTIN CORPORATION"
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2023-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_funding_dod",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "quarter",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "funding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_fy2024_2025",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2023-10-01",
+       "end_date": "2025-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": true
+  },
+  {
+   "id": "sot_grants_pass",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "award_type_codes": [
+      "02",
+      "03",
+      "04",
+      "05",
+      "F001",
+      "F002"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "sot_no_type_pass",
+   "endpoint": "search/spending_over_time/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_over_time/",
+   "params": null,
+   "body": {
+    "group": "fiscal_year",
+    "filters": {
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    }
+   },
+   "sort_field": null,
+   "expect": "pass",
+   "needs_recent": false,
+   "note": "no award_type: includes assistance"
+  },
+  {
+   "id": "sbc_naics_dod_fy2010",
+   "endpoint": "search/spending_by_category/naics/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/naics/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_naics_va_fy2012_l25",
+   "endpoint": "search/spending_by_category/naics/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/naics/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_naics_kw_fy2015_p2",
+   "endpoint": "search/spending_by_category/naics/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/naics/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "software"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 2
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_naics_setaside_fy2019",
+   "endpoint": "search/spending_by_category/naics/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/naics/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_naics_idvs_gsa_fy2012",
+   "endpoint": "search/spending_by_category/naics/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/naics/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_psc_dod_fy2010",
+   "endpoint": "search/spending_by_category/psc/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/psc/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_psc_va_fy2012_l25",
+   "endpoint": "search/spending_by_category/psc/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/psc/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_psc_kw_fy2015_p2",
+   "endpoint": "search/spending_by_category/psc/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/psc/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "software"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 2
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_psc_setaside_fy2019",
+   "endpoint": "search/spending_by_category/psc/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/psc/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_psc_idvs_gsa_fy2012",
+   "endpoint": "search/spending_by_category/psc/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/psc/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_recipient_dod_fy2010",
+   "endpoint": "search/spending_by_category/recipient/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/recipient/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_recipient_va_fy2012_l25",
+   "endpoint": "search/spending_by_category/recipient/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/recipient/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_recipient_kw_fy2015_p2",
+   "endpoint": "search/spending_by_category/recipient/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/recipient/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "software"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 2
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_recipient_setaside_fy2019",
+   "endpoint": "search/spending_by_category/recipient/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/recipient/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_recipient_idvs_gsa_fy2012",
+   "endpoint": "search/spending_by_category/recipient/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/recipient/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_agency_dod_fy2010",
+   "endpoint": "search/spending_by_category/awarding_agency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_agency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_agency_va_fy2012_l25",
+   "endpoint": "search/spending_by_category/awarding_agency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_agency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_agency_kw_fy2015_p2",
+   "endpoint": "search/spending_by_category/awarding_agency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_agency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "software"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 2
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_agency_setaside_fy2019",
+   "endpoint": "search/spending_by_category/awarding_agency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_agency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_agency_idvs_gsa_fy2012",
+   "endpoint": "search/spending_by_category/awarding_agency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_agency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_subagency_dod_fy2010",
+   "endpoint": "search/spending_by_category/awarding_subagency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_subagency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_subagency_va_fy2012_l25",
+   "endpoint": "search/spending_by_category/awarding_subagency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_subagency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_subagency_kw_fy2015_p2",
+   "endpoint": "search/spending_by_category/awarding_subagency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_subagency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "software"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 2
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_subagency_setaside_fy2019",
+   "endpoint": "search/spending_by_category/awarding_subagency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_subagency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_awarding_subagency_idvs_gsa_fy2012",
+   "endpoint": "search/spending_by_category/awarding_subagency/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/awarding_subagency/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_state_territory_dod_fy2010",
+   "endpoint": "search/spending_by_category/state_territory/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/state_territory/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Defense"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2009-10-01",
+       "end_date": "2010-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_state_territory_va_fy2012_l25",
+   "endpoint": "search/spending_by_category/state_territory/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/state_territory/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Veterans Affairs"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 25,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_state_territory_kw_fy2015_p2",
+   "endpoint": "search/spending_by_category/state_territory/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/state_territory/",
+   "params": null,
+   "body": {
+    "filters": {
+     "keywords": [
+      "software"
+     ],
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "time_period": [
+      {
+       "start_date": "2014-10-01",
+       "end_date": "2015-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 2
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_state_territory_setaside_fy2019",
+   "endpoint": "search/spending_by_category/state_territory/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/state_territory/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "A",
+      "B",
+      "C",
+      "D"
+     ],
+     "set_aside_type_codes": [
+      "8A"
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30",
+       "date_type": "new_awards_only"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_state_territory_idvs_gsa_fy2012",
+   "endpoint": "search/spending_by_category/state_territory/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/state_territory/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "IDV_A",
+      "IDV_B",
+      "IDV_B_A",
+      "IDV_B_B",
+      "IDV_B_C",
+      "IDV_C",
+      "IDV_D",
+      "IDV_E"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "General Services Administration"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2011-10-01",
+       "end_date": "2012-09-30"
+      }
+     ]
+    },
+    "limit": 100,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "answer",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_cfda_grants_pass",
+   "endpoint": "search/spending_by_category/cfda/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/cfda/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "02",
+      "03",
+      "04",
+      "05",
+      "F001",
+      "F002"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "sbc_recipient_grants_pass",
+   "endpoint": "search/spending_by_category/recipient/",
+   "method": "POST",
+   "path": "/api/v2/search/spending_by_category/recipient/",
+   "params": null,
+   "body": {
+    "filters": {
+     "award_type_codes": [
+      "02",
+      "03",
+      "04",
+      "05",
+      "F001",
+      "F002"
+     ],
+     "agencies": [
+      {
+       "type": "awarding",
+       "tier": "toptier",
+       "name": "Department of Health and Human Services"
+      }
+     ],
+     "time_period": [
+      {
+       "start_date": "2018-10-01",
+       "end_date": "2019-09-30"
+      }
+     ]
+    },
+    "limit": 10,
+    "page": 1
+   },
+   "sort_field": "amount",
+   "expect": "pass",
+   "needs_recent": false
+  },
+  {
+   "id": "last_updated",
+   "endpoint": "awards/last_updated/",
+   "method": "GET",
+   "path": "/api/v2/awards/last_updated/",
+   "params": null,
+   "body": null,
+   "sort_field": null,
+   "expect": "answer",
+   "needs_recent": true,
+   "note": "matches only when the copy is as fresh as live"
+  }
+ ]
+}

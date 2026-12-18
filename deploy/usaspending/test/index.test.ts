@@ -13,6 +13,7 @@ import {
   USASPENDING_WINDOW_MS,
   budgetMessage,
   budgetRejectedResponse,
+  isCopyTool,
   toolBudgetCost,
 } from "../src/rolling-budget.ts";
 import { TURNED_AWAY_HEADER, withEdgeCache, type EdgeAnswerCache } from "../../shared/edge.ts";
@@ -256,4 +257,18 @@ test("USA-7: budgetRejectedResponse produces valid JSON-RPC error with Retry-Aft
   assert.equal(budgetBody.id, 42);
   assert.equal(budgetBody.result.isError, true);
   assert.ok(budgetBody.result.content[0].text.includes("5-minute budget of 500"));
+});
+
+test("COPY_TOOLS: listed tools skip the cooldown check on the Origin path only", () => {
+  assert.equal(isCopyTool(undefined, "search_awards"), false);
+  assert.equal(isCopyTool("", "search_awards"), false);
+  assert.equal(isCopyTool("search_awards, get_award_count", "search_awards"), true);
+  assert.equal(isCopyTool("search_awards, get_award_count", "get_award_count"), true);
+  assert.equal(isCopyTool("search_awards", "search_award"), false);
+  assert.equal(isCopyTool("search_awards", null), false);
+  const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
+  // The Origin-path cooldown check is skipped for copy tools ...
+  assert.match(indexSource, /if \(!isCopyTool\(\(env as \{COPY_TOOLS\?: string\}\)\.COPY_TOOLS, calledTool\)\) \{\s*const cooling = await gate\(0\);/);
+  // ... while the container fallback still reserves the counted budget (which checks the cooldown).
+  assert.ok(indexSource.includes("await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry"));
 });

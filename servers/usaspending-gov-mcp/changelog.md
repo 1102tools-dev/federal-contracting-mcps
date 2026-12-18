@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.34
+
+The hosted server can answer some calls from a local copy of USAspending's contract records, falling back to the live API whenever the copy cannot answer exactly. It ships switched off: no tool uses the copy until the origin server lists it. The local install and PyPI package are unchanged, and tool names, inputs and answers are unchanged.
+
 ## 1.0.32
 
 Polish release. Strips leading/trailing whitespace in `_validate_date()` and aligns hosted Worker `HEAD` docs, `Allow: GET` on `/health` 405, `withinLocalLimit` ordering with JSON-RPC `id`, `sanitizeForwardHeaders`, and `logToolCall` on unavailable fallbacks.
