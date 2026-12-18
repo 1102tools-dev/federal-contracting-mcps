@@ -269,9 +269,11 @@ def reindex(db: sqlite3.Connection, doc_id: int, rec: dict, body: str | None) ->
 
 
 def set_body(db: sqlite3.Connection, number: str, text: str) -> bool:
-    row = db.execute("SELECT id, json FROM docs WHERE number=?", (number,)).fetchone()
+    row = db.execute("SELECT id, json, has_text FROM docs WHERE number=?", (number,)).fetchone()
     if row is None:
         return False
+    if row[2] == 1:
+        return True  # already indexed; an issue's text does not change
     text = re.sub(r"[ \t\r\f\v]+", " ", text).strip()
     db.execute("INSERT OR REPLACE INTO bodies VALUES(?,?)", (row[0], zlib.compress(text.encode(), 6)))
     db.execute("UPDATE docs SET has_text=1 WHERE id=?", (row[0],))
