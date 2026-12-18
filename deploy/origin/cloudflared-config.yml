@@ -15,4 +15,10 @@ ingress:
     service: http://127.0.0.1:8790
   - hostname: sam-history-origin.1102tools.com
     service: http://127.0.0.1:8790
+  - hostname: gsa-perdiem-origin.1102tools.com
+    service: http://127.0.0.1:8790
+  - hostname: bls-oews-origin.1102tools.com
+    service: http://127.0.0.1:8790
+  - hostname: acquisition-gov-origin.1102tools.com
+    service: http://127.0.0.1:8790
   - service: http_status:404
