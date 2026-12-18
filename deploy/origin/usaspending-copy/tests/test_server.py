@@ -527,3 +527,9 @@ def test_hot_without_flag_column(hot, monkeypatch):
                                                      "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
         cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
         assert cold == warm_ and used == want, codes
+
+
+def test_over_time_without_window_answers(srv):
+    """The tool sends no time_period when the caller gives none: answer all history instead of passing."""
+    body = {"group": "fiscal_year", "filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme"]}}
+    assert "answer" in ask(srv, "POST", "/api/v2/search/spending_over_time/", body)

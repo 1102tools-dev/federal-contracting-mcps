@@ -1074,9 +1074,13 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
     if filters.get("keywords"):
         raise Pass("over_time_keywords")
     periods = filters.pop("time_period", None) or []
-    if len(periods) != 1 or periods[0].get("date_type") not in (None, "action_date") \
-            or not periods[0].get("start_date") or not periods[0].get("end_date"):
+    # No window, or an open end, means all of USAspending's searchable history (FY2008 on) through today.
+    if not periods:
+        periods = [{}]
+    if len(periods) != 1 or periods[0].get("date_type") not in (None, "action_date"):
         raise Pass("over_time_period")
+    periods = [{**periods[0], "start_date": periods[0].get("start_date") or "2007-10-01",
+                "end_date": periods[0].get("end_date") or __import__("datetime").date.today().isoformat()}]
     start, end = periods[0]["start_date"], periods[0]["end_date"]
     _check_window({"time_period": [{"start_date": start, "end_date": end}]})
     codes = filters.get("award_type_codes")
