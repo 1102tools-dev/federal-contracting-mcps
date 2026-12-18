@@ -555,26 +555,25 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
     return where, args, rowids, []
 
 
-def _from_where(db: Any, filters: dict[str, Any], fts: sqlite3.Connection) -> tuple[str, list[Any]]:
+def _from_where(db: Any, filters: dict[str, Any], fts: sqlite3.Connection,
+                need: set[str] | frozenset[str] = frozenset()) -> tuple[str, list[Any]]:
+    """FROM + WHERE over awards (alias a). `need` names the other columns of a the caller reads (its sort)."""
     where, args, rowids, kw = _where(filters, fts)
     source = "awards"
     if rowids is not None:
-        # Contract numbers are not in the keyword index: a keyword that looks like one also matches it exactly,
-        # through the PIID index. Prefix matches on contract numbers are not copied.
-        for w in filters.get("keywords") or []:
-            w = str(w).strip().upper()
-            if re.fullmatch(r"[0-9A-Z-]{6,}", w) and re.search(r"[0-9]", w):
-                rowids |= {r[0] for r in db.execute(
-                    "SELECT award_rowid FROM awards WHERE award_id_piid = ?", [w]).fetchall()}
+        rowids |= _piid_like_rowids(db, filters.get("keywords") or [])
         db.execute("CREATE OR REPLACE TEMP TABLE kw_ids AS SELECT unnest(?::BIGINT[]) AS award_rowid",
                    [sorted(rowids)])
         source = "(SELECT * FROM awards SEMI JOIN kw_ids USING (award_rowid))"
     ids = filters.get("award_ids")
     if ids and rowids is None:
         # Pull only these contract numbers through the index; any other filter on the full table scans it.
-        db.execute("CREATE OR REPLACE TEMP TABLE piid_rows AS SELECT * FROM awards WHERE FALSE")
+        # Only the columns the filters, sort and paging read: a cold read of all ~300 columns is slow.
+        cols = sorted(_where_columns(where) | set(need) | {"award_rowid", "contract_award_unique_key", "award_id_piid"})
+        col_sql = ", ".join(f'"{c}"' for c in cols)
+        db.execute(f"CREATE OR REPLACE TEMP TABLE piid_rows AS SELECT {col_sql} FROM awards WHERE FALSE")
         for v in dict.fromkeys(str(x).upper() for x in ids):
-            db.execute("INSERT INTO piid_rows SELECT * FROM awards WHERE award_id_piid = ?", [v])
+            db.execute(f"INSERT INTO piid_rows SELECT {col_sql} FROM awards WHERE award_id_piid = ?", [v])
         source = "piid_rows"
     sql = f" FROM {source} a WHERE " + " AND ".join(where or ["TRUE"])
     return sql, args
@@ -642,8 +641,8 @@ def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
     limit = int(body.get("limit") or 10)
     page = int(body.get("page") or 1)
     db, fts = _connections()
-    frm, args = _from_where(db, filters, fts)
     col = AWARD_FIELDS[sort][0]
+    frm, args = _from_where(db, filters, fts, {col})
     need = {"naics_code", "naics_description", "product_or_service_code", "product_or_service_code_description",
             "awarding_agency_name", "contract_award_unique_key", col}
     need |= {AWARD_FIELDS[f][0] for f in fields if f in AWARD_FIELDS}
@@ -1011,12 +1010,48 @@ TX_FIELDS = {
 }
 
 
+MAX_TX_KEYWORD_AWARDS = int(os.environ.get("USASPENDING_COPY_MAX_TX_KEYWORD_AWARDS", "50000"))
+_A_COL = re.compile(r'\ba\."?([a-z_0-9]+)"?')
+
+
+def _where_columns(where: list[str]) -> set[str]:
+    """Columns of alias a that these WHERE parts read."""
+    return {m for w in where for m in _A_COL.findall(w)}
+
+
+def _piid_like_rowids(db: Any, words: list[Any]) -> set[int]:
+    """Contract numbers are not in the keyword index: a keyword that looks like one also matches it exactly,
+    through the PIID index. Prefix matches on contract numbers are not copied."""
+    out: set[int] = set()
+    for w in words:
+        w = str(w).strip().upper()
+        if re.fullmatch(r"[0-9A-Z-]{6,}", w) and re.search(r"[0-9]", w):
+            out |= {r[0] for r in db.execute("SELECT award_rowid FROM awards WHERE award_id_piid = ?", [w]).fetchall()}
+    return out
+
+
+def _tx_keyword_keys(db: Any, fts: sqlite3.Connection, words: Any) -> int:
+    """Keywords -> the awards the keyword index matches -> TEMP TABLE txkw_keys of their award keys.
+    Returns how many awards matched. Transactions are then read for those awards only."""
+    if not isinstance(words, list):
+        raise Pass("keywords_shape")
+    try:
+        rowids = _keyword_rowids(fts, words)
+    except Pass as p:
+        raise Pass("tx_keywords_too_broad") if str(p) == "keyword_too_broad" else p
+    rowids |= _piid_like_rowids(db, words)
+    if len(rowids) > MAX_TX_KEYWORD_AWARDS:
+        raise Pass("tx_keywords_too_broad")
+    db.execute("CREATE OR REPLACE TEMP TABLE txkw_keys AS SELECT contract_award_unique_key FROM awards "
+               "WHERE award_rowid IN (SELECT unnest(?::BIGINT[]))", [sorted(rowids)])
+    return len(rowids)
+
+
 def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     if set(body) - {"filters", "fields", "sort", "order", "limit", "page"}:
         raise Pass("body_keys")
     filters = dict(body.get("filters") or {})
-    if filters.get("keywords"):
-        raise Pass("tx_keywords")  # transaction keyword rules differ; not copied yet
+    words = filters.pop("keywords", None)
     _check_window(filters)
     fields = body.get("fields") or []
     for f in fields:
@@ -1027,6 +1062,8 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("sort_" + sort)
     # Transactions are filtered on their own action date and fields, so swap the award table for tx.
     periods = filters.pop("time_period", None) or []
+    # award_amounts on transactions bound the transaction amount upstream.
+    amounts = filters.pop("award_amounts", None) or []
     db, fts = _connections()
     where, args, _rowids, _kw = _where(filters, fts, "tx")
     for p in periods:
@@ -1034,16 +1071,28 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
             raise Pass("tx_period")
         where.append("a.action_date BETWEEN ? AND ?")
         args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
-    if any("total_dollars_obligated" in w for w in where):
-        raise Pass("tx_amounts")  # award_amounts on transactions bound the transaction amount upstream
+    for b in amounts:
+        if len(amounts) > 1:
+            raise Pass("many_amounts")
+        if b.get("lower_bound") is not None:
+            where.append("a.federal_action_obligation >= ?")
+            args.append(b["lower_bound"])
+        if b.get("upper_bound") is not None:
+            where.append("a.federal_action_obligation <= ?")
+            args.append(b["upper_bound"])
     order = "ASC" if body.get("order") == "asc" else "DESC"
     limit = int(body.get("limit") or 10)
     page = int(body.get("page") or 1)
     col = TX_FIELDS[sort][0]
-    rows = db.execute("SELECT a.* FROM tx a WHERE " + " AND ".join(where) +
-                      f" ORDER BY a.\"{col}\" {order} NULLS LAST, a.contract_transaction_unique_key {order} LIMIT ? OFFSET ?",
-                      [*args, limit + 1, (page - 1) * limit]).fetchall()
-    names = [d[0] for d in db.description]
+    order_by = f"a.\"{col}\" {order} NULLS LAST, a.contract_transaction_unique_key {order}"
+    show = sorted({TX_FIELDS[f][0] for f in fields if f in TX_FIELDS} | {col, "contract_transaction_unique_key"})
+    show_sql = ", ".join(f'a."{c}"' for c in show)
+    if words:
+        rows = _tx_keyword_rows(db, fts, words, where, args, col, order_by, show, limit + 1, (page - 1) * limit)
+    else:
+        rows = db.execute(f"SELECT {show_sql} FROM tx a WHERE " + " AND ".join(where or ["TRUE"]) +
+                          f" ORDER BY {order_by} LIMIT ? OFFSET ?", [*args, limit + 1, (page - 1) * limit]).fetchall()
+    names = show
     has_next = len(rows) > limit
     out = []
     for r in rows[:limit]:
@@ -1063,6 +1112,32 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
                           "previous": page - 1 if page > 1 else None, "hasNext": has_next, "hasPrevious": page > 1},
         "messages": [SEARCH_MESSAGE],
     }
+
+
+def _tx_keyword_rows(db: Any, fts: sqlite3.Connection, words: Any, where: list[str], args: list[Any], col: str,
+                     order_by: str, show: list[str], limit: int, offset: int) -> list[tuple]:
+    """Transactions of the keyword-matched awards. With the hot file, filter, sort and page on hot.tx_by_award
+    (one award's rows sit together) when it holds every column the filters and sort read, then read the shown
+    columns for just the page's transactions from tx by their award key (indexed)."""
+    if not _tx_keyword_keys(db, fts, words):
+        return []
+    where = [*where, "a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)"]
+    w = " AND ".join(where)
+    show_sql = ", ".join(f'a."{c}"' for c in show)
+    need = _where_columns(where) | {col, "contract_transaction_unique_key", "contract_award_unique_key"}
+    if not (_hot("tx_by_award") and need <= _hot_columns(db, "tx_by_award")):
+        return db.execute(f"SELECT {show_sql} FROM tx a WHERE {w} ORDER BY {order_by} LIMIT ? OFFSET ?",
+                          [*args, limit, offset]).fetchall()
+    page = db.execute(f"SELECT a.contract_award_unique_key, a.contract_transaction_unique_key FROM hot.tx_by_award a "
+                      f"WHERE {w} ORDER BY {order_by} LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
+    if not page:
+        return []
+    got = db.execute(f"SELECT {show_sql} FROM tx a WHERE a.contract_award_unique_key IN "
+                     f"(SELECT unnest(?::VARCHAR[])) AND a.contract_transaction_unique_key IN (SELECT unnest(?::VARCHAR[]))",
+                     [sorted({k for k, _ in page}), [t for _, t in page]]).fetchall()
+    ki = show.index("contract_transaction_unique_key")
+    by_tx = {r[ki]: r for r in got}
+    return [by_tx[t] for _, t in page if t in by_tx]
 
 
 OVER_TIME_MESSAGES = ['For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01.  For data going back to 2000-10-01, use either the Custom Award Download feature on the website or one of our download or bulk_download API endpoints as listed on https://api.usaspending.gov/docs/endpoints. ', "The 'subawards' field will be deprecated in the future. Set 'spending_level' to 'subawards' instead. See documentation for more information.", "You may see additional month, quarter and year results when searching for Awards or Subawards. This is due to Awards or Subawards overlapping with the time period specified but having an 'action date' outside of that time period."]
@@ -1249,14 +1324,26 @@ def _over_time_results(sums: dict[tuple[int, int], dict[str, float]], start: str
 CATEGORY_MESSAGES = ['For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01.  For data going back to 2000-10-01, use either the Custom Award Download feature on the website or one of our download or bulk_download API endpoints as listed on https://api.usaspending.gov/docs/endpoints. ', "'subawards' will be deprecated in the future. Set ‘spending_level’ to ‘subawards’ instead. See documentation for more information. "]
 
 
+# Categories the copy answers: (group-by column, name column) for the code-and-name ones, None for the rest.
+# state_territory and country group on the place of performance.
+CATEGORY_KEYS: dict[str, tuple[str, str] | None] = {
+    "psc": ("product_or_service_code", "product_or_service_code_description"),
+    "naics": ("naics_code", "naics_description"),
+    "state_territory": ("primary_place_of_performance_state_code", "primary_place_of_performance_state_name"),
+    "country": ("primary_place_of_performance_country_code", "primary_place_of_performance_country_name"),
+    "awarding_subagency": ("awarding_sub_agency_name", "awarding_sub_agency_name"),
+    "funding_subagency": ("funding_sub_agency_name", "funding_sub_agency_name"),
+    "recipient": None, "awarding_agency": None, "funding_agency": None,
+}
+
+
 def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
     if set(body) - {"filters", "limit", "page"}:
         raise Pass("body_keys")
-    if category not in ("psc", "recipient", "awarding_agency", "funding_agency"):
+    if category not in CATEGORY_KEYS:
         raise Pass("category_" + category)
     filters = dict(body.get("filters") or {})
-    if filters.get("keywords"):
-        raise Pass("category_keywords")
+    words = filters.pop("keywords", None)
     periods = filters.pop("time_period", None) or []
     if len(periods) > 1 or (periods and periods[0].get("date_type") not in (None, "action_date")):
         raise Pass("category_period")
@@ -1272,9 +1359,15 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
     for p in periods:
         where.append("a.action_date BETWEEN ? AND ?")
         args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
+    if words:
+        # Transactions of the awards the keyword index matches (as spending_by_transaction does).
+        if not _tx_keyword_keys(db, fts, words):
+            where.append("FALSE")
+        where.append("a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)")
     w = " AND ".join(where or ["TRUE"])
-    if category == "psc":
-        key, extra = "a.product_or_service_code", "arg_max(a.product_or_service_code_description, a.action_date)"
+    if CATEGORY_KEYS[category]:
+        code, desc = CATEGORY_KEYS[category]
+        key, extra = f"a.{code}", f"arg_max(a.{desc}, a.action_date)"
     elif category == "recipient":
         key = "coalesce(a.recipient_uei, a.recipient_duns, a.recipient_name)"
         extra = ("arg_max(a.recipient_name, a.action_date), arg_max(a.recipient_uei, a.action_date), "
@@ -1289,7 +1382,9 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
     out = []
     for r in rows[:limit]:
         amt = _money(r[1])
-        if category == "psc":
+        if category in ("awarding_subagency", "funding_subagency"):
+            out.append({"id": None, "code": None, "name": r[0], "amount": amt, "total_outlays": None})
+        elif CATEGORY_KEYS[category]:
             out.append({"id": None, "code": r[0], "name": r[2], "amount": amt, "total_outlays": None})
         elif category == "recipient":
             name, uei, duns, has_parent = r[2], r[3], r[4], r[5]
@@ -1698,6 +1793,8 @@ def _idv_amounts_out(award_id: str, n_child_idvs: int, child: tuple, grand: tupl
 
 _WARM_LOCK = threading.Lock()
 _WARM: dict[str, Any] = {"key": None, "state": "idle", "seconds": None, "error": None, "data": {}}
+WARM_NAMES = ("psc", "naics", "agencies", "recipients")  # cheapest first; each is served as soon as it is built
+HOT_WARM_TABLES = {"recipients": "recipient_12m", "psc": "ref_psc", "naics": "ref_naics", "agencies": "ref_agency"}
 
 
 def _warm_key() -> tuple[str, str] | None:
@@ -1712,38 +1809,94 @@ def _warm_start() -> None:
     with _WARM_LOCK:
         if _WARM["key"] == key and _WARM["state"] in ("building", "ready"):
             return
+        if _WARM["key"] != key:
+            _WARM["data"] = {}
         _WARM.update(key=key, state="building", error=None)
     threading.Thread(target=_warm_build, args=(key,), name="copy-warm", daemon=True).start()
 
 
-def _warm_get(name: str) -> Any:
+def _warm_put(key: tuple[str, str], name: str, value: Any) -> None:
+    with _WARM_LOCK:
+        if _WARM["key"] != key:
+            _WARM.update(key=key, state="idle", data={}, error=None)
+        _WARM["data"][name] = value
+
+
+def _warm_get(name: str, fallback: Any = None) -> Any:
+    """A warm list: from memory once built; else from the hot file's precomputed table (then kept in memory);
+    else `fallback(db)` (a cheap query for just this request) while the background build runs; else Pass."""
     SNAP.refresh()
     key = _warm_key()
     with _WARM_LOCK:
-        if _WARM["key"] == key and _WARM["state"] == "ready":
+        if key is not None and _WARM["key"] == key and name in _WARM["data"]:
             return _WARM["data"][name]
-    _warm_start()
+    if key is not None:
+        db, _ = _connections()
+        got = _warm_from_hot(db, name, key)
+        if got is not None:
+            _warm_put(key, name, got)
+            _warm_start()
+            return got
+        _warm_start()
+        if fallback is not None:
+            return fallback(db)
     raise Pass("warming")
+
+
+def _warm_from_hot(db: Any, name: str, key: tuple[str, str]) -> Any:
+    """The list from the hot file (build_hot.py), or None when the file or its table is not there."""
+    table = HOT_WARM_TABLES[name]
+    if not _hot(table):
+        return None
+    if name == "recipients":
+        import datetime as _dt
+        if "recipient_12m_end" not in _hot_columns(db, "meta"):
+            return None
+        end = db.execute("SELECT recipient_12m_end FROM hot.meta LIMIT 1").fetchone()[0]
+        try:
+            if end is None or abs((_dt.date.fromisoformat(key[1]) - end).days) > MAX_AGE_DAYS:
+                return None  # a window for another data date
+        except ValueError:
+            return None
+        return _recipient_finish(db.execute("SELECT recipient_uei, recipient_duns, recipient_name, recipient_parent_uei, "
+                                            "recipient_parent_duns, recipient_parent_name, amount "
+                                            "FROM hot.recipient_12m").fetchall())
+    if name == "agencies":
+        return _agency_finish(db.execute("SELECT kind, toptier_code, toptier_name, subtier_name "
+                                         "FROM hot.ref_agency").fetchall())
+    return [tuple(r) for r in db.execute(f"SELECT code, description FROM hot.{table} ORDER BY code").fetchall()]
+
+
+def _recipient_window(data_date: str) -> tuple[Any, Any]:
+    """(start, end): the trailing 12 months ending on the data date; action_date > start AND <= end."""
+    import datetime as _dt
+    end = _dt.date.fromisoformat(data_date)
+    start = end.replace(year=end.year - 1) if not (end.month == 2 and end.day == 29) else end - _dt.timedelta(days=365)
+    return start, end
+
+
+# Per recipient (UEI, else DUNS, else name): latest identifiers and names, and the window's obligations.
+# build_hot.py stores this same query's rows as hot.recipient_12m.
+RECIPIENT_12M_SQL = """
+    SELECT arg_max(recipient_uei, action_date), arg_max(recipient_duns, action_date),
+           arg_max(recipient_name, action_date), arg_max(recipient_parent_uei, action_date),
+           arg_max(recipient_parent_duns, action_date), arg_max(recipient_parent_name, action_date),
+           sum(federal_action_obligation)
+    FROM tx WHERE action_date > ? AND action_date <= ?
+    GROUP BY coalesce('uei-' || recipient_uei, 'duns-' || recipient_duns, 'name-' || recipient_name)"""
 
 
 def _recipient_rows(db: Any, data_date: str) -> list[tuple]:
     """(id, duns, uei, name, level, amount, NAME, UEI, DUNS) sorted by amount desc; last 12 months of contracts."""
-    import datetime as _dt
-    end = _dt.date.fromisoformat(data_date)
-    start = end.replace(year=end.year - 1) if not (end.month == 2 and end.day == 29) else end - _dt.timedelta(days=365)
-    rows = db.execute("""
-        SELECT arg_max(recipient_uei, action_date), arg_max(recipient_duns, action_date),
-               arg_max(recipient_name, action_date), arg_max(recipient_parent_uei, action_date),
-               arg_max(recipient_parent_duns, action_date), arg_max(recipient_parent_name, action_date),
-               sum(federal_action_obligation)
-        FROM tx WHERE action_date > ? AND action_date <= ?
-        GROUP BY coalesce('uei-' || recipient_uei, 'duns-' || recipient_duns, 'name-' || recipient_name)""",
-                      [start, end]).fetchall()
+    return _recipient_finish(db.execute(RECIPIENT_12M_SQL, list(_recipient_window(data_date))).fetchall())
+
+
+def _recipient_finish(rows: list[tuple]) -> list[tuple]:
     out: list[tuple] = []
     parents: dict[str, list] = {}
     from decimal import Decimal
     for uei, duns, name, puei, pduns, pname, amt in rows:
-        amt = amt or Decimal(0)
+        amt = Decimal(0) if amt is None else Decimal(str(amt))
         has_parent = bool(puei or pduns)
         rid = _recipient_hash(uei, duns, has_parent, name)
         out.append((rid, duns, uei, name, "C" if has_parent else "R", amt))
@@ -1766,22 +1919,60 @@ def _code_rows(db: Any, code: str, desc: str) -> list[tuple[str, str]]:
                              f"GROUP BY 1").fetchall())
 
 
-def _agency_rows(db: Any) -> list[dict[str, Any]]:
-    """Agency + sub-agency pairs seen in the copy, shaped like ref_snapshot's agencies.json rows."""
-    by_key: dict[tuple, dict[str, Any]] = {}
+def _code_rows_matching(db: Any, code: str, desc: str, up: str, code_exact: bool) -> list[tuple[str, str]]:
+    """The code list for one autocomplete, before the full list is built: only codes whose code or description
+    holds the text (one pass over two columns, no full list)."""
+    match = f"upper({code}) = ?" if code_exact else f"contains(upper({code}), ?)"
+    return sorted(db.execute(f"SELECT {code}, arg_max({desc}, action_date) FROM awards WHERE {code} IS NOT NULL "
+                             f"AND ({match} OR contains(upper({desc}), ?)) GROUP BY 1", [up, up]).fetchall())
+
+
+AGENCY_PAIRS_SQL = ("SELECT '{k}' AS kind, {k}_agency_code AS toptier_code, {k}_agency_name AS toptier_name, "
+                    "{k}_sub_agency_name AS subtier_name FROM awards WHERE {k}_sub_agency_name IS NOT NULL{extra} "
+                    "GROUP BY ALL")
+
+
+def _agency_rows(db: Any, up: str | None = None) -> list[dict[str, Any]]:
+    """Agency + sub-agency pairs seen in the copy, shaped like ref_snapshot's agencies.json rows. With `up`,
+    only sub-agencies whose name holds it, or top tiers whose abbreviation does."""
+    raw: list[tuple] = []
     for kind in ("awarding", "funding"):
-        for top_code, top, sub in db.execute(
-                f"SELECT {kind}_agency_code, {kind}_agency_name, {kind}_sub_agency_name FROM awards "
-                f"WHERE {kind}_sub_agency_name IS NOT NULL GROUP BY ALL").fetchall():
-            ref = SNAP.toptier.get(top or "") or {}
-            is_top = bool(top) and sub == top
-            row = by_key.setdefault((top, sub), {
-                "id": ref.get("agency_id") if is_top else None, "toptier_flag": is_top,
-                "toptier_code": ref.get("toptier_code") or top_code, "toptier_abbreviation": ref.get("abbreviation"),
-                "toptier_name": top, "subtier_name": sub,
-                "subtier_abbreviation": ref.get("abbreviation") if is_top else None, "seen_as": []})
+        extra, args = "", []
+        if up is not None:
+            tops = [n for n, r in SNAP.toptier.items() if up in str(r.get("abbreviation") or "").upper()]
+            extra = f" AND (contains(upper({kind}_sub_agency_name), ?)"
+            args.append(up)
+            if tops:
+                extra += f" OR {kind}_sub_agency_name IN (" + ",".join("?" * len(tops)) + ")"
+                args += tops
+            extra += ")"
+        raw += db.execute(AGENCY_PAIRS_SQL.format(k=kind, extra=extra), args).fetchall()
+    return _agency_finish(raw)
+
+
+def _agency_finish(raw: list[tuple]) -> list[dict[str, Any]]:
+    by_key: dict[tuple, dict[str, Any]] = {}
+    for kind, top_code, top, sub in raw:
+        ref = SNAP.toptier.get(top or "") or {}
+        is_top = bool(top) and sub == top
+        row = by_key.setdefault((top, sub), {
+            "id": ref.get("agency_id") if is_top else None, "toptier_flag": is_top,
+            "toptier_code": ref.get("toptier_code") or top_code, "toptier_abbreviation": ref.get("abbreviation"),
+            "toptier_name": top, "subtier_name": sub,
+            "subtier_abbreviation": ref.get("abbreviation") if is_top else None, "seen_as": []})
+        if kind not in row["seen_as"]:
             row["seen_as"].append(kind)
     return list(by_key.values())
+
+
+def _warm_compute(db: Any, name: str, key: tuple[str, str]) -> Any:
+    if name == "recipients":
+        return _recipient_rows(db, key[1])
+    if name == "psc":
+        return _code_rows(db, "product_or_service_code", "product_or_service_code_description")
+    if name == "naics":
+        return _code_rows(db, "naics_code", "naics_description")
+    return _agency_rows(db)
 
 
 def _warm_build(key: tuple[str, str]) -> None:
@@ -1795,10 +1986,14 @@ def _warm_build(key: tuple[str, str]) -> None:
                     "SELECT count(*) FROM awards WHERE award_id_piid = 'x'",
                     "SELECT count(*) FROM awards WHERE award_rowid = -1"):
             db.execute(sql).fetchall()
-        data = {"recipients": _recipient_rows(db, key[1]),
-                "psc": _code_rows(db, "product_or_service_code", "product_or_service_code_description"),
-                "naics": _code_rows(db, "naics_code", "naics_description"),
-                "agencies": _agency_rows(db)}
+        for name in WARM_NAMES:
+            with _WARM_LOCK:
+                if _WARM["key"] != key:
+                    return
+                if name in _WARM["data"]:
+                    continue
+            got = _warm_from_hot(db, name, key)
+            _warm_put(key, name, got if got is not None else _warm_compute(db, name, key))
     except Exception as e:  # noqa: BLE001 - reported on /health; requests keep passing
         with _WARM_LOCK:
             if _WARM["key"] == key:
@@ -1806,7 +2001,7 @@ def _warm_build(key: tuple[str, str]) -> None:
         return
     with _WARM_LOCK:
         if _WARM["key"] == key:
-            _WARM.update(state="ready", data=data, seconds=round(time.monotonic() - t, 1))
+            _WARM.update(state="ready", seconds=round(time.monotonic() - t, 1))
 
 
 # ---------------------------------------------------------------------------
@@ -1911,7 +2106,8 @@ def autocomplete_psc(body: dict[str, Any]) -> dict[str, Any]:
         rows = sorted({(r["code"], r.get("description")) for r in ref
                        if r.get("level", 1) >= 1 and r.get("code") and r.get("description")})
     else:
-        rows = _warm_get("psc")
+        rows = _warm_get("psc", lambda db: _code_rows_matching(
+            db, "product_or_service_code", "product_or_service_code_description", up, True))
     out = [{"product_or_service_code": c, "psc_description": d} for c, d in rows
            if c.upper() == up or up in (d or "").upper()]
     return {"results": out[:limit]}
@@ -1926,7 +2122,8 @@ def autocomplete_naics(body: dict[str, Any]) -> dict[str, Any]:
         rows = [(str(r["code"]), r.get("description"), r.get("year_retired")) for r in ref
                 if len(str(r.get("code") or "")) == 6]
     else:
-        rows = [(c, d, None) for c, d in _warm_get("naics") if len(c) == 6]
+        rows = [(c, d, None) for c, d in _warm_get("naics", lambda db: _code_rows_matching(
+            db, "naics_code", "naics_description", up, False)) if len(c) == 6]
     out = [r for r in rows if up in r[0] or up in (r[1] or "").upper()]
     out.sort(key=lambda r: (r[2] is not None, r[0]))
     return {"results": [{"naics": c, "naics_description": d, "year_retired": y} for c, d, y in out[:limit]]}
@@ -1936,7 +2133,7 @@ def _autocomplete_agency(body: dict[str, Any], kind: str) -> dict[str, Any]:
     """Sub-agency name or abbreviation containing the text; top-tier rows first, then by agency names."""
     text, limit = _ac_args(body)
     up = text.upper()
-    rows = SNAP.ref.get("agencies") or _warm_get("agencies")
+    rows = SNAP.ref.get("agencies") or _warm_get("agencies", lambda db: _agency_rows(db, up))
     hits = [r for r in rows if (not r.get("seen_as") or kind in r["seen_as"])
             and (up in (r.get("subtier_name") or "").upper() or up in (r.get("subtier_abbreviation") or "").upper())]
     hits.sort(key=lambda r: (not r.get("toptier_flag"), r.get("toptier_name") or "", r.get("subtier_name") or ""))
@@ -2149,7 +2346,8 @@ def _run_tracked(holder: dict[str, Any], *args: Any) -> dict[str, Any]:
 def _warm_status() -> dict[str, Any]:
     with _WARM_LOCK:
         return {"state": _WARM["state"], "seconds": _WARM["seconds"], "error": _WARM["error"],
-                "recipients": len(_WARM["data"].get("recipients") or ()) if _WARM["state"] == "ready" else None}
+                "recipients": len(_WARM["data"].get("recipients") or ()) if "recipients" in _WARM["data"] else None,
+                "lists": sorted(_WARM["data"])}
 
 
 async def health(_request: Request) -> JSONResponse:

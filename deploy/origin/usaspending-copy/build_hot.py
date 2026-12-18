@@ -9,15 +9,24 @@ Reads <src>/<base>/copy.duckdb read-only and writes <out>/<base>/hot.duckdb (bui
   recipient_month  obligation sums and transaction counts by recipient, agency, award type code,
                    award/IDV flag and fiscal year / fiscal month, for recipient-filtered spending_over_time and
                    spending_by_category(recipient)
-  meta             base name, build time, source and built row counts
+  recipient_12m    per recipient (UEI, else DUNS, else name): latest ids and names and the obligation sum over
+                   the 12 months ending on the data date (meta.recipient_12m_end), for recipient/ and the
+                   recipient autocomplete without the in-memory rollup at start
+  ref_psc          distinct PSC codes with their latest description   (PSC autocomplete)
+  ref_naics        distinct NAICS codes with their latest description (NAICS autocomplete)
+  ref_agency       awarding / funding agency + sub-agency pairs       (agency autocompletes)
+  meta             base name, build time, source and built row counts, recipient_12m_end
 
-Usage: python build_hot.py --src DIR --out DIR --base NAME [--threads 2] [--memory 3GB] [--no-index]
+Usage: python build_hot.py --src DIR --out DIR --base NAME [--data-date YYYY-MM-DD] [--threads 2] [--memory 3GB]
+                           [--no-index]
+--data-date defaults to the manifest's data_date when <src>/manifest.json names this base, else today.
 Run it at low priority beside production, e.g. nice -n 15 ionice -c3.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import os
 import shutil
 import sys
@@ -54,6 +63,43 @@ ORDER BY recipient_name, fiscal_year, fiscal_month
 """
 
 
+# Same queries as server.py (RECIPIENT_12M_SQL, _code_rows, AGENCY_PAIRS_SQL), over the attached source.
+RECIPIENT_12M = """
+SELECT arg_max(recipient_uei, action_date) AS recipient_uei, arg_max(recipient_duns, action_date) AS recipient_duns,
+       arg_max(recipient_name, action_date) AS recipient_name,
+       arg_max(recipient_parent_uei, action_date) AS recipient_parent_uei,
+       arg_max(recipient_parent_duns, action_date) AS recipient_parent_duns,
+       arg_max(recipient_parent_name, action_date) AS recipient_parent_name,
+       sum(federal_action_obligation) AS amount
+FROM src.tx WHERE action_date > ? AND action_date <= ?
+GROUP BY coalesce('uei-' || recipient_uei, 'duns-' || recipient_duns, 'name-' || recipient_name)
+"""
+REF_CODES = ("SELECT {code} AS code, arg_max({desc}, action_date) AS description FROM src.awards "
+             "WHERE {code} IS NOT NULL GROUP BY 1 ORDER BY 1")
+REF_AGENCY = " UNION ALL ".join(
+    f"SELECT '{k}' AS kind, {k}_agency_code AS toptier_code, {k}_agency_name AS toptier_name, "
+    f"{k}_sub_agency_name AS subtier_name FROM src.awards WHERE {k}_sub_agency_name IS NOT NULL GROUP BY ALL"
+    for k in ("awarding", "funding"))
+
+
+def data_date(src_dir: str, base: str, given: str | None) -> dt.date:
+    if given:
+        return dt.date.fromisoformat(given)
+    try:
+        with open(os.path.join(src_dir, "manifest.json")) as f:
+            m = json.load(f)
+        if m.get("base") == base and m.get("data_date"):
+            return dt.date.fromisoformat(str(m["data_date"]))
+    except (OSError, ValueError):
+        pass
+    return dt.date.today()
+
+
+def window(end: dt.date) -> tuple[dt.date, dt.date]:
+    start = end.replace(year=end.year - 1) if not (end.month == 2 and end.day == 29) else end - dt.timedelta(days=365)
+    return start, end
+
+
 def log(msg: str) -> None:
     print(f"[{dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
 
@@ -71,6 +117,7 @@ def main() -> int:
     ap.add_argument("--src", required=True, help="directory holding <base>/copy.duckdb")
     ap.add_argument("--out", required=True, help="directory to write <base>/hot.duckdb under")
     ap.add_argument("--base", required=True, help="base directory name, e.g. base-final")
+    ap.add_argument("--data-date", help="end of the 12-month recipient window (default: see above)")
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--memory", default="3GB")
     ap.add_argument("--no-index", action="store_true", help="skip ART indexes (sorted data still prunes by zone maps)")
@@ -108,6 +155,17 @@ def main() -> int:
     con.execute("CHECKPOINT")
     timings["recipient_month"] = step(con, "recipient_month", "CREATE TABLE recipient_month AS " + RECIPIENT_MONTH)
     con.execute("CHECKPOINT")
+    end = data_date(a.src, a.base, a.data_date)
+    t = time.time()
+    con.execute("CREATE TABLE recipient_12m AS " + RECIPIENT_12M, list(window(end)))
+    timings["recipient_12m"] = time.time() - t
+    log(f"recipient_12m (to {end}): {timings['recipient_12m']:.1f}s")
+    timings["ref_psc"] = step(con, "ref_psc", "CREATE TABLE ref_psc AS " + REF_CODES.format(
+        code="product_or_service_code", desc="product_or_service_code_description"))
+    timings["ref_naics"] = step(con, "ref_naics", "CREATE TABLE ref_naics AS " + REF_CODES.format(
+        code="naics_code", desc="naics_description"))
+    timings["ref_agency"] = step(con, "ref_agency", "CREATE TABLE ref_agency AS " + REF_AGENCY)
+    con.execute("CHECKPOINT")
 
     indexes = []
     if not a.no_index:
@@ -129,9 +187,10 @@ def main() -> int:
     con.execute("DETACH src")
     con.execute("CREATE TABLE meta AS SELECT ?::VARCHAR AS base, ?::TIMESTAMP AS built_at, ?::BIGINT AS src_tx_rows, "
                 "?::BIGINT AS src_awards_with_parent, ?::BIGINT AS tx_by_award_rows, ?::BIGINT AS idv_kids_rows, "
-                "?::BIGINT AS recipient_month_rows, ?::VARCHAR AS indexes, ?::DOUBLE AS build_seconds",
+                "?::BIGINT AS recipient_month_rows, ?::VARCHAR AS indexes, ?::DOUBLE AS build_seconds, "
+                "?::DATE AS recipient_12m_end",
                 [a.base, dt.datetime.now(dt.timezone.utc).replace(tzinfo=None), src_tx, src_kids, got_tx, got_kids,
-                 got_rm, ",".join(indexes), time.time() - started])
+                 got_rm, ",".join(indexes), time.time() - started, end])
     con.execute("CHECKPOINT")
     con.close()
     shutil.rmtree(spill, ignore_errors=True)

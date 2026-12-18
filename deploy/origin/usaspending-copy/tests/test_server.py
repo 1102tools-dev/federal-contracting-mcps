@@ -80,13 +80,17 @@ def _rows():
             recipient_parent_uei="UEIPARENT001", recipient_parent_name="ACME HOLDINGS",
             total_dollars_obligated=150, current_total_value_of_award=200, potential_total_value_of_award=300,
             product_or_service_code="R499", product_or_service_code_description="SUPPORT- PROFESSIONAL: OTHER",
-            naics_code="541512", naics_description="Computer Systems Design Services"),
+            naics_code="541512", naics_description="Computer Systems Design Services",
+            primary_place_of_performance_state_code="VA", primary_place_of_performance_state_name="VIRGINIA",
+            primary_place_of_performance_country_code="USA", primary_place_of_performance_country_name="UNITED STATES"),
         _tx("CONT_AWD_TO2_4732_GS00Q14_4732", "T-TO2-0", str(RECENT), 25, award_id_piid="TO2",
             award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER", parent_award_id_piid="GS00Q14",
             parent_award_agency_id="4732", recipient_name="BETA LLC", recipient_uei="UEIBETA00001",
             total_dollars_obligated=25, current_total_value_of_award=40, potential_total_value_of_award=60,
             product_or_service_code="D302", product_or_service_code_description="IT AND TELECOM- SYSTEMS DEVELOPMENT",
-            naics_code="541511", naics_description="Custom Computer Programming Services"),
+            naics_code="541511", naics_description="Custom Computer Programming Services",
+            primary_place_of_performance_state_code="MD", primary_place_of_performance_state_name="MARYLAND",
+            primary_place_of_performance_country_code="USA", primary_place_of_performance_country_name="UNITED STATES"),
         _tx("CONT_IDV_BPA1_4732", "T-BPA-0", "2020-01-01", 0, award_id_piid="BPA1", award_or_idv_flag="IDV",
             idv_type_code="E", idv_type="BPA", parent_award_id_piid="GS00Q14", parent_award_agency_id="4732",
             recipient_name="BETA LLC", recipient_uei="UEIBETA00001"),
@@ -568,3 +572,178 @@ def test_over_time_without_window_answers(srv):
     """The tool sends no time_period when the caller gives none: answer all history instead of passing."""
     body = {"group": "fiscal_year", "filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme"]}}
     assert "answer" in ask(srv, "POST", "/api/v2/search/spending_over_time/", body)
+
+
+# ---------------------------------------------------------------------------
+# More answered locally: transaction keywords and amounts, warm lists without waiting, narrow PIID rows,
+# more categories.
+# ---------------------------------------------------------------------------
+
+TX_BODY = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "keywords": ["acme"]},
+           "fields": ["Award ID", "Recipient Name", "Transaction Amount", "Action Date", "Mod",
+                      "generated_internal_id", "internal_id"],
+           "sort": "Transaction Amount", "order": "desc", "limit": 10, "page": 1}
+
+
+def test_transaction_keywords(srv, monkeypatch):
+    a = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)["answer"]
+    assert [(r["Award ID"], r["Transaction Amount"], r["Mod"]) for r in a["results"]] == [
+        ("TO1", 100.0, "0"), ("TO1", 50.0, "P00001")]  # the IDV is not a contract award type
+    assert a["results"][0]["internal_id"] is None and a["page_metadata"]["hasNext"] is False
+    assert a["results"][0]["generated_internal_id"] == "CONT_AWD_TO1_4732_GS00Q14_4732"
+    page = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", {**TX_BODY, "limit": 1, "page": 2,
+                                                                       "sort": "Action Date", "order": "asc"})["answer"]
+    assert [r["Mod"] for r in page["results"]] == ["P00001"] and page["page_metadata"]["hasPrevious"] is True
+    none = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
+               {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": ["zzzunmatched"]}})["answer"]
+    assert none["results"] == []
+    srv._CACHE.clear()
+    monkeypatch.setattr(srv, "MAX_TX_KEYWORD_AWARDS", 0)
+    assert ask(srv, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY) == {"pass": "tx_keywords_too_broad"}
+
+
+def test_transaction_keywords_same_with_hot(hot, monkeypatch):
+    for body in (TX_BODY, {**TX_BODY, "sort": "Action Date", "order": "asc", "limit": 1},
+                 {**TX_BODY, "filters": {**TX_BODY["filters"], "award_type_codes": ["*ALL*"], "keywords": ["beta"]}},
+                 {**TX_BODY, "filters": {**TX_BODY["filters"], "agencies": [
+                     {"type": "awarding", "tier": "toptier", "name": "General Services Administration"}]}}):
+        cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_by_transaction/", body)
+        assert "answer" in cold and cold == warm_, body
+    assert ask(hot, "POST", "/api/v2/search/spending_by_transaction/",
+               {**TX_BODY, "filters": {**TX_BODY["filters"], "award_type_codes": ["*ALL*"], "keywords": ["beta"]}}
+               )["answer"]["results"][0]["Award ID"] == "TO2"
+
+
+def test_transaction_amounts_bound_the_transaction(srv):
+    body = {**TX_BODY, "filters": {"award_type_codes": ["A", "B", "C", "D"], "award_amounts": [{"lower_bound": 40}],
+                                   "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
+    a = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", body)["answer"]
+    assert [r["Transaction Amount"] for r in a["results"]] == [999.0, 50.0]  # TO1's 2003 action is outside the window
+    body["filters"]["award_amounts"] = [{"lower_bound": 20, "upper_bound": 60}]
+    a = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", body)["answer"]
+    assert [r["Transaction Amount"] for r in a["results"]] == [50.0, 25.0]
+
+
+def _cold_warm(srv):
+    srv._WARM.update(key=None, state="idle", data={}, error=None)
+    srv._CACHE.clear()
+
+
+def test_autocompletes_answer_before_warm(srv, monkeypatch):
+    warm(srv)
+    calls = [("/api/v2/autocomplete/psc/", {"search_text": "professional"}),
+             ("/api/v2/autocomplete/psc/", {"search_text": "d302"}),
+             ("/api/v2/autocomplete/naics/", {"search_text": "5415"}),
+             ("/api/v2/autocomplete/naics/", {"search_text": "programming"}),
+             ("/api/v2/autocomplete/awarding_agency/", {"search_text": "army"}),
+             ("/api/v2/autocomplete/funding_agency/", {"search_text": "veterans"}),
+             ("/api/v2/autocomplete/funding_agency/", {"search_text": "va"}),
+             ("/api/v2/autocomplete/awarding_agency/", {"search_text": "gsa"})]
+    srv._CACHE.clear()
+    want = [ask(srv, "POST", path, body) for path, body in calls]
+    monkeypatch.setattr(srv, "_warm_start", lambda: None)  # the background build never finishes
+    _cold_warm(srv)
+    got = [ask(srv, "POST", path, body) for path, body in calls]
+    assert got == want and all("answer" in g for g in got)
+    assert ask(srv, "POST", "/api/v2/recipient/", {"award_type": "contracts"}) == {"pass": "warming"}
+
+
+def test_warm_lists_from_hot_without_waiting(hot, monkeypatch):
+    warm(hot)
+    calls = [("/api/v2/recipient/", {"award_type": "contracts", "limit": 10}),
+             ("/api/v2/recipient/", {"award_type": "contracts", "keyword": "acme"}),
+             ("/api/v2/autocomplete/recipient/", {"search_text": "acme"}),
+             ("/api/v2/autocomplete/psc/", {"search_text": "professional"}),
+             ("/api/v2/autocomplete/naics/", {"search_text": "5415"}),
+             ("/api/v2/autocomplete/awarding_agency/", {"search_text": "army"}),
+             ("/api/v2/autocomplete/funding_agency/", {"search_text": "veterans"})]
+    hot._CACHE.clear()
+    want = [ask(hot, "POST", path, body) for path, body in calls]
+    used = []
+    real = hot._warm_from_hot
+    monkeypatch.setattr(hot, "_warm_from_hot", lambda db, name, key: used.append(name) or real(db, name, key))
+    monkeypatch.setattr(hot, "_warm_start", lambda: None)
+    monkeypatch.setattr(hot, "_warm_compute", lambda *a: pytest.fail("built in memory"))
+    _cold_warm(hot)
+    got = [ask(hot, "POST", path, body) for path, body in calls]
+    assert got == want and all("answer" in g for g in got)
+    assert {"recipients", "psc", "naics", "agencies"} <= set(used)
+    # A recipient window for another data date is not used.
+    _cold_warm(hot)
+    hot.SNAP.manifest["data_date"] = str(TODAY + dt.timedelta(days=30))
+    try:
+        assert hot._warm_from_hot(hot._TLS.db, "recipients", hot._warm_key()) is None
+    finally:
+        hot.SNAP.manifest["data_date"] = str(TODAY)
+        _cold_warm(hot)
+
+
+def test_piid_rows_narrow_same_answers(srv, monkeypatch):
+    srv._connections()
+    every = {r[0] for r in srv._TLS.db.execute("SELECT column_name FROM duckdb_columns() WHERE table_name = 'awards'"
+                                               " AND database_name = current_database()").fetchall()}
+    period = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+    bodies = []
+    for fields, sort in ((["Award ID", "Recipient Name", "Award Amount"], "Award Amount"),
+                         (["Award ID", "Description", "Start Date", "End Date", "NAICS", "PSC"], "Start Date"),
+                         (["Award ID", "Awarding Agency", "Awarding Sub Agency", "generated_internal_id",
+                           "Last Modified Date"], "Last Modified Date"),
+                         (["Award ID", "Last Date to Order", "Contract Award Type"], "Recipient Name")):
+        for extra in ({}, {"naics_codes": ["5415"]}, {"agencies": [{"type": "awarding", "tier": "subtier",
+                                                                      "name": "Federal Acquisition Service"}]},
+                      {"award_amounts": [{"lower_bound": 20}], "set_aside_type_codes": []}):
+            bodies.append({"filters": {"award_type_codes": ["A", "B", "C", "D"], "award_ids": ["to1", "TO2", "TO9"],
+                                       "time_period": period, **extra},
+                           "fields": fields, "sort": sort, "order": "asc", "limit": 2, "page": 1})
+    count_body = {"filters": {"award_ids": ["TO1", "GS00Q14"], "naics_codes": ["5415"]}}
+    srv._CACHE.clear()
+    narrow = [ask(srv, "POST", "/api/v2/search/spending_by_award/", b) for b in bodies]
+    narrow.append(ask(srv, "POST", "/api/v2/search/spending_by_award_count/", count_body))
+    cols = {r[0] for r in srv._TLS.db.execute("SELECT column_name FROM duckdb_columns() WHERE table_name = 'piid_rows'").fetchall()}
+    assert len(cols) < 12 < len(every)
+    monkeypatch.setattr(srv, "_where_columns", lambda where: set(every))  # the old copy of every column
+    srv._CACHE.clear()
+    wide = [ask(srv, "POST", "/api/v2/search/spending_by_award/", b) for b in bodies]
+    wide.append(ask(srv, "POST", "/api/v2/search/spending_by_award_count/", count_body))
+    assert narrow == wide and all("answer" in a for a in narrow)
+    assert any(a["answer"]["results"] for a in narrow[:-1])
+
+
+def test_more_categories(srv):
+    period = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "time_period": period}, "limit": 10}
+
+    def cat(name, b=body):
+        return ask(srv, "POST", f"/api/v2/search/spending_by_category/{name}/", b)["answer"]
+
+    st = cat("state_territory")
+    assert [(r["code"], r["name"], r["amount"]) for r in st["results"]] == [("VA", "VIRGINIA", 50.0), ("MD", "MARYLAND", 25.0)]
+    assert set(st["results"][0]) == {"id", "code", "name", "amount", "total_outlays"} and st["category"] == "state_territory"
+    assert [(r["code"], r["amount"]) for r in cat("country")["results"]] == [("USA", 75.0)]
+    assert [(r["code"], r["name"]) for r in cat("naics")["results"]] == [
+        ("541512", "Computer Systems Design Services"), ("541511", "Custom Computer Programming Services")]
+    sub = cat("awarding_subagency")["results"]
+    assert [(r["name"], r["amount"]) for r in sub] == [("Department of the Army", 999.0), ("Federal Acquisition Service", 85.0)]
+    assert [r["name"] for r in cat("funding_subagency")["results"]] == ["Department of Veterans Affairs"]
+    kw = cat("naics", {**body, "filters": {**body["filters"], "keywords": ["beta"]}})
+    assert [r["code"] for r in kw["results"]] == ["541511"]
+    assert ask(srv, "POST", "/api/v2/search/spending_by_category/cfda/", body) == {"pass": "category_cfda"}
+
+
+def test_transaction_keywords_page_from_hot(hot, monkeypatch):
+    sqls = []
+    real = hot._tx_keyword_rows
+
+    def spy(db, *a):
+        class Spy:
+            def execute(self, sql, args=None):
+                sqls.append(sql)
+                return db.execute(sql, args) if args is not None else db.execute(sql)
+
+            def __getattr__(self, n):
+                return getattr(db, n)
+        return real(Spy(), *a)
+    monkeypatch.setattr(hot, "_tx_keyword_rows", spy)
+    hot._CACHE.clear()
+    assert ask(hot, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)["answer"]["results"]
+    assert any("FROM hot.tx_by_award" in s for s in sqls)
