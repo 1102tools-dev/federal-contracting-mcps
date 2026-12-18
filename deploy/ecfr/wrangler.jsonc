@@ -36,13 +36,6 @@
       ]
     }
   ],
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "ecfr",
-      "database_id": "52271b16-3137-4dc4-9068-0a311ed09ec8"
-    }
-  ],
   "ratelimits": [
     {
       "name": "REQUEST_LIMITER",
@@ -89,13 +82,6 @@
           }
         ]
       },
-      "d1_databases": [
-        {
-          "binding": "DB",
-          "database_name": "ecfr",
-          "database_id": "52271b16-3137-4dc4-9068-0a311ed09ec8"
-        }
-      ],
       "ratelimits": [
         {
           "name": "REQUEST_LIMITER",
