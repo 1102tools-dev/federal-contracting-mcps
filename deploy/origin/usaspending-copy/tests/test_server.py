@@ -351,3 +351,11 @@ def test_two_phase_keyword_search_and_grandchildren(srv):
     assert [r["Award ID"] for r in p2["results"]] == ["CALL1"] and p2["page_metadata"]["hasNext"] is False
     g = ask(srv, "POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732", "type": "grandchild_awards"})
     assert [r["piid"] for r in g["answer"]["results"]] == ["CALL1"]
+
+
+def test_keyword_match_skips_slow_phrase_prefix():
+    from server import _keyword_match
+    assert _keyword_match(["drone"]) == '"drone"*'
+    assert _keyword_match(["software", "license"]) == '"software license" OR "software licenses"'
+    assert _keyword_match(["medical", "supplies"]) == '"medical supplies"'
+    assert _keyword_match(["part", "123"]) == '"part 123"'

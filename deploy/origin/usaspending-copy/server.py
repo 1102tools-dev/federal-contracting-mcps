@@ -237,13 +237,25 @@ def _keyword_rowids(fts: sqlite3.Connection, words: list[str]) -> set[int]:
         tokens = re.findall(r"[0-9A-Za-z]+", w)
         if not tokens:
             raise Pass("keyword_no_tokens")
-        phrase = '"' + " ".join(tokens) + '"*'
         rows = fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
-                           (phrase, MAX_KEYWORD_MATCHES + 1)).fetchall()
+                           (_keyword_match(tokens), MAX_KEYWORD_MATCHES + 1)).fetchall()
         if len(rows) > MAX_KEYWORD_MATCHES:
             raise Pass("keyword_too_broad")
         ids.update(r[0] for r in rows)
     return ids
+
+
+def _keyword_match(tokens: list[str]) -> str:
+    """FTS5 query for one keyword. A single word keeps its prefix match (cheap). A multi-word
+    phrase is matched exactly, plus the plural of its last word: a prefix on the last word of a
+    phrase makes FTS5 walk every term with that prefix and check positions, 15-30x slower."""
+    if len(tokens) == 1:
+        return '"' + tokens[0] + '"*'
+    phrase = '"' + " ".join(tokens) + '"'
+    last = tokens[-1]
+    if last[-1:].lower() != "s" and last.isalpha():
+        phrase += ' OR "' + " ".join(tokens[:-1] + [last + "s"]) + '"'
+    return phrase
 
 
 def _recipient_rowids(fts: sqlite3.Connection, terms: list[str]) -> set[int] | None:
