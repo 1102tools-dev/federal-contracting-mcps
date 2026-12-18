@@ -912,6 +912,25 @@ export function buildDigestEmail(
   return {subject, html, text: textLines.join("\n")};
 }
 
+export const AGENCY_LIST_MESSAGE =
+  "The agency box takes one agency per alert. Set a separate alert for each one. They all arrive together in one daily email.";
+
+/** True when the agency text has a comma and matches no current notice, as with
+ *  "Army, Navy": the box matches its text as one phrase, so a list would save an
+ *  alert that never sends. Real names carry commas too ("VETERANS AFFAIRS,
+ *  DEPARTMENT OF", "DLA AVIATION AT OGDEN, UT"), so a comma alone is not refused.
+ *  A failed lookup never blocks a sign-up. */
+async function looksLikeAgencyList(db: Database, agency: string): Promise<boolean> {
+  if (!agency.includes(",")) return false;
+  try {
+    const ap = agencyPredicate(agency, ["o.department", "o.sub_tier", "o.office"], {escapeWildcards: true});
+    const res = await db.prepare(`SELECT 1 AS hit FROM opportunities o WHERE o.is_latest = 1 AND ${ap.sql} LIMIT 1`).bind(...ap.params).all<{hit: number}>();
+    return res.results.length === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Latest-version notices posted on or after sinceDate that match the saved
  *  filters, newest first, at most MATCH_FETCH_LIMIT. */
 async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: string, now: Date): Promise<MatchedNotice[]> {
@@ -1301,6 +1320,9 @@ export async function handleAlertsApi(request: Request, url: URL, env: AlertsEnv
       ({filters, summary} = normalizeAlertFilters(input.filters ?? {}));
     } catch (err) {
       return jsonResp({error: err instanceof Error ? err.message : "Invalid filters."}, request, 400);
+    }
+    if (filters.agency && await looksLikeAgencyList(env.DB, filters.agency)) {
+      return jsonResp({error: AGENCY_LIST_MESSAGE}, request, 400);
     }
 
     if (env.TURNSTILE_SECRET_KEY) {
