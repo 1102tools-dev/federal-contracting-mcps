@@ -217,34 +217,38 @@ def base(args) -> None:
 
 
 def stage(args) -> None:
-    """Convert one bulk zip to typed Parquet, so many years can be prepared in parallel."""
+    """Load one bulk zip into its own DuckDB file, so many years can be prepared in parallel."""
     name = os.path.basename(args.zip)
-    out = os.path.join(args.out, re.sub(r"\.zip$", ".parquet", name))
+    out = os.path.join(args.out, re.sub(r"\.zip$", ".duckdb", name))
     if os.path.exists(out):
         log(f"{name}: already staged")
         return
     os.makedirs(args.out, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="stage-", dir=args.scratch or args.out)
-    con = duckdb.connect()
+    if os.path.exists(out + ".tmp"):
+        os.remove(out + ".tmp")
+    con = duckdb.connect(out + ".tmp")
     con.execute(f"SET memory_limit='{args.memory}'")
     con.execute(f"SET threads={args.threads}")
     con.execute("SET preserve_insertion_order=false")
+    con.execute(f"SET temp_directory='{tmp}'")
     t = time.time()
     try:
         parts = load_zip(con, args.zip, tmp, first=True)
-        con.execute(f"COPY tx_load TO '{out}.tmp' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 200000)")
-        os.replace(f"{out}.tmp", out)
+        n = con.execute("SELECT count(*) FROM tx_load").fetchone()[0]
+        con.execute("CHECKPOINT")
+        con.close()
+        os.replace(out + ".tmp", out)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    n = con.execute("SELECT count(*) FROM tx_load").fetchone()[0]
     log(f"{name}: {parts} parts, {n:,} rows staged in {time.time() - t:.0f}s")
 
 
-def base_from_parquet(args) -> None:
-    """Build a base from staged Parquet files (every year at once, all cores)."""
-    files = sorted(glob.glob(os.path.join(args.staged, "*.parquet")))
+def base_from_staged(args) -> None:
+    """Build a base from staged per-year DuckDB files (every year at once, all cores)."""
+    files = sorted(glob.glob(os.path.join(args.staged, "*.duckdb")))
     if not files:
-        sys.exit(f"no parquet files in {args.staged}")
+        sys.exit(f"no staged .duckdb files in {args.staged}")
     os.makedirs(args.out, exist_ok=True)
     db_path = os.path.join(args.out, "copy.duckdb")
     if os.path.exists(db_path):
@@ -256,10 +260,15 @@ def base_from_parquet(args) -> None:
     if args.scratch:
         con.execute(f"SET temp_directory='{args.scratch}'")
     t0 = time.time()
-    flist = ", ".join(f"'{f}'" for f in files)
     log(f"loading {len(files)} staged files")
-    con.execute(f"CREATE TABLE tx AS SELECT * FROM read_parquet([{flist}], union_by_name=true) "
+    parts = []
+    for i, f in enumerate(files):
+        con.execute(f"ATTACH '{f}' AS y{i} (READ_ONLY)")
+        parts.append(f"SELECT * FROM y{i}.tx_load")
+    con.execute("CREATE TABLE tx AS SELECT * FROM (" + " UNION ALL BY NAME ".join(parts) + ") "
                 "ORDER BY action_date, contract_award_unique_key")
+    for i in range(len(files)):
+        con.execute(f"DETACH y{i}")
     # The same transaction can sit in two yearly files if it moved fiscal years; keep one copy.
     dup = con.execute("SELECT count(*) - count(DISTINCT contract_transaction_unique_key) FROM tx").fetchone()[0]
     if dup:
@@ -303,13 +312,13 @@ def base_from_parquet(args) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("stage", help="convert one bulk zip to Parquet")
+    s = sub.add_parser("stage", help="load one bulk zip into its own DuckDB file")
     s.add_argument("--zip", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--scratch")
     s.add_argument("--memory", default="3GB")
     s.add_argument("--threads", type=int, default=2)
-    bp = sub.add_parser("base-parquet", help="build a base from staged Parquet files")
+    bp = sub.add_parser("base-staged", help="build a base from staged per-year DuckDB files")
     bp.add_argument("--staged", required=True)
     bp.add_argument("--out", required=True)
     bp.add_argument("--scratch")
@@ -327,8 +336,8 @@ def main() -> None:
         base(args)
     elif args.cmd == "stage":
         stage(args)
-    elif args.cmd == "base-parquet":
-        base_from_parquet(args)
+    elif args.cmd == "base-staged":
+        base_from_staged(args)
 
 
 if __name__ == "__main__":

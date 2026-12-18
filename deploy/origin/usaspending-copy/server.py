@@ -434,8 +434,12 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("body_keys")
     if "award_type_codes" in filters:
         raise Pass("count_with_type")  # the tools count across all groups
-    if not filters.get("award_ids") or set(filters) - {"award_ids"}:
-        raise Pass("count_needs_award_ids")  # grants/loans counts are only safe for PIID lookups
+    # Assistance counts are known to be zero only when a filter exists solely on contracts:
+    # a PIID lookup, or a NAICS / PSC / set-aside / competition / pricing filter.
+    contract_only = {"award_ids", "naics_codes", "psc_codes", "set_aside_type_codes",
+                     "extent_competed_type_codes", "contract_pricing_type_codes"}
+    if not contract_only & set(k for k, v in filters.items() if v):
+        raise Pass("count_includes_assistance")
     _check_window(filters)
     db, fts = _connections()
     counts = {}
@@ -576,6 +580,147 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _recipient_hash(uei: str | None, duns: str | None, has_parent: bool) -> str | None:
+    import hashlib
+    import uuid
+    if uei:
+        key = "uei-" + uei
+    elif duns:
+        key = "duns-" + duns
+    else:
+        return None
+    return str(uuid.UUID(hashlib.md5(key.upper().encode()).hexdigest())) + ("-C" if has_parent else "-R")
+
+
+def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
+    award_id = body.get("award_id")
+    m = _IDV_KEY.match(award_id) if isinstance(award_id, str) else None
+    if not m:
+        raise Pass("idv_id_form")
+    if not (SNAP.manifest or {}).get("complete"):
+        raise Pass("needs_all_years")
+    if set(body) - {"award_id", "hide_edge_cases", "limit", "page"}:
+        raise Pass("body_keys")
+    limit = int(body.get("limit") or 10)
+    page = int(body.get("page") or 1)
+    piid, agency = m.group(1), m.group(2)
+    db, _ = _connections()
+    if not db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]:
+        raise Pass("idv_not_in_copy")
+    edge = ("AND a.total_dollars_obligated IS NOT NULL AND a.base_and_all_options_value IS NOT NULL "
+            "AND a.period_of_performance_potential_end_date IS NOT NULL") if body.get("hide_edge_cases") else ""
+    base = f"""
+      WITH kids AS (
+        SELECT a.*, FALSE AS grandchild, ? AS parent_key FROM awards a
+        WHERE a.parent_award_id_piid = ? AND a.parent_award_agency_id = ? AND a.award_or_idv_flag = 'AWARD' {edge}
+        UNION ALL
+        SELECT a.*, TRUE AS grandchild, p.contract_award_unique_key AS parent_key FROM awards a
+        JOIN awards p ON a.parent_award_id_piid = p.award_id_piid AND a.parent_award_agency_id = p.awarding_sub_agency_code
+        WHERE p.parent_award_id_piid = ? AND p.parent_award_agency_id = ? AND p.award_or_idv_flag = 'IDV'
+          AND a.award_or_idv_flag = 'AWARD' {edge}
+      )"""
+    args = [award_id, piid, agency, piid, agency]
+    total = db.execute(base + " SELECT count(*) FROM kids", args).fetchone()[0]
+    rows = db.execute(base + " SELECT * FROM kids ORDER BY total_dollars_obligated DESC NULLS LAST, "
+                      "contract_award_unique_key DESC LIMIT ? OFFSET ?", [*args, limit, (page - 1) * limit]).fetchall()
+    names = [d[0] for d in db.description]
+    out = []
+    for r in rows:
+        a = dict(zip(names, r))
+        parent_key = a["parent_key"]
+        pm = _IDV_KEY.match(parent_key or "")
+        out.append({
+            "award_id": None,
+            "awarding_agency": a["awarding_agency_name"],
+            "awarding_agency_id": None,
+            "generated_unique_award_id": a["contract_award_unique_key"],
+            "period_of_performance_potential_end_date": (str(a["period_of_performance_potential_end_date"])[:10] + " 00:00:00")
+            if a["period_of_performance_potential_end_date"] is not None else None,
+            "parent_award_id": None,
+            "parent_generated_unique_award_id": parent_key,
+            "parent_award_piid": pm.group(1) if pm else a["parent_award_id_piid"],
+            "obligated_amount": _money(a["total_dollars_obligated"]),
+            "awarded_amount": _money(a["base_and_all_options_value"]),
+            "period_of_performance_start_date": _day(a["period_of_performance_start_date"]),
+            "piid": a["award_id_piid"],
+            "recipient_name": a["recipient_name"],
+            "recipient_id": _recipient_hash(a["recipient_uei"], a["recipient_duns"],
+                                            bool(a["recipient_parent_uei"] or a["recipient_parent_duns"])),
+            "grandchild": bool(a["grandchild"]),
+            "awarding_agency_slug": _slug(a["awarding_agency_name"]),
+        })
+    has_next = page * limit < total
+    return {
+        "results": out,
+        "page_metadata": {"page": page, "total": total, "limit": limit, "next": page + 1 if has_next else None,
+                          "previous": page - 1 if page > 1 else None, "hasNext": has_next, "hasPrevious": page > 1},
+    }
+
+
+TX_FIELDS = {
+    "Action Date": ("action_date", _day), "Mod": ("modification_number", None), "Award ID": ("award_id_piid", None),
+    "Action Type": ("action_type_code", None), "Awarding Agency": ("awarding_agency_name", None),
+    "Awarding Sub Agency": ("awarding_sub_agency_name", None), "Recipient Name": ("recipient_name", None),
+    "Transaction Amount": ("federal_action_obligation", _money),
+    "Transaction Description": ("transaction_description", None),
+    "generated_internal_id": ("contract_award_unique_key", None),
+}
+
+
+def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
+    if set(body) - {"filters", "fields", "sort", "order", "limit", "page"}:
+        raise Pass("body_keys")
+    filters = dict(body.get("filters") or {})
+    if filters.get("keywords"):
+        raise Pass("tx_keywords")  # transaction keyword rules differ; not copied yet
+    _check_window(filters)
+    fields = body.get("fields") or []
+    for f in fields:
+        if f not in TX_FIELDS and f != "internal_id":
+            raise Pass("field_" + f)
+    sort = body.get("sort") or "Transaction Amount"
+    if sort not in TX_FIELDS:
+        raise Pass("sort_" + sort)
+    # Transactions are filtered on their own action date and fields, so swap the award table for tx.
+    periods = filters.pop("time_period", None) or []
+    db, fts = _connections()
+    where, args, _rowids, _kw = _where(filters, fts)
+    for p in periods:
+        if len(periods) > 1 or p.get("date_type") not in (None, "action_date"):
+            raise Pass("tx_period")
+        where.append("a.action_date BETWEEN ? AND ?")
+        args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
+    if any("total_dollars_obligated" in w for w in where):
+        raise Pass("tx_amounts")  # award_amounts on transactions bound the transaction amount upstream
+    order = "ASC" if body.get("order") == "asc" else "DESC"
+    limit = int(body.get("limit") or 10)
+    page = int(body.get("page") or 1)
+    col = TX_FIELDS[sort][0]
+    rows = db.execute("SELECT a.* FROM tx a WHERE " + " AND ".join(where) +
+                      f" ORDER BY a.\"{col}\" {order} NULLS LAST, a.contract_transaction_unique_key {order} LIMIT ? OFFSET ?",
+                      [*args, limit + 1, (page - 1) * limit]).fetchall()
+    names = [d[0] for d in db.description]
+    has_next = len(rows) > limit
+    out = []
+    for r in rows[:limit]:
+        t = dict(zip(names, r))
+        row: dict[str, Any] = {}
+        for f in fields:
+            if f == "internal_id":
+                row[f] = None
+            else:
+                c, conv = TX_FIELDS[f]
+                row[f] = conv(t[c]) if conv else t[c]
+        out.append(row)
+    return {
+        "limit": limit,
+        "results": out,
+        "page_metadata": {"page": page, "next": page + 1 if has_next else None,
+                          "previous": page - 1 if page > 1 else None, "hasNext": has_next, "hasPrevious": page > 1},
+        "messages": [SEARCH_MESSAGE],
+    }
+
+
 def last_updated(_params: dict[str, Any] | None) -> dict[str, Any]:
     m = SNAP.manifest or {}
     if not m.get("last_updated"):
@@ -588,6 +733,8 @@ ROUTES = {
     ("POST", "/api/v2/search/spending_by_award_count/"): spending_by_award_count,
     ("POST", "/api/v2/transactions/"): transactions,
     ("POST", "/api/v2/idvs/awards/"): idv_awards,
+    ("POST", "/api/v2/idvs/activity/"): idv_activity,
+    ("POST", "/api/v2/search/spending_by_transaction/"): spending_by_transaction,
     ("GET", "/api/v2/awards/last_updated/"): last_updated,
 }
 
