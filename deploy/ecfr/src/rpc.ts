@@ -51,6 +51,13 @@ export interface Env {
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
   RATE_COUNTER?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
   RELEASE_SHA?: string;
+  // Production: the origin server answers first (src/worker.ts); the Worker is
+  // then only a pass-through to ecfr.gov when the origin server is down.
+  ORIGIN_URL?: string;
+  ORIGIN_SECRET?: string;
+  MONITOR_SECRET?: string;
+  // Set on the Worker's failover path: every tool goes to ecfr.gov, never D1.
+  PASS_THROUGH?: boolean;
   ANSWER_CACHE?: AnswerCache; // tests only; deployed Workers use caches.default
   LIVE_FETCH?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>; // tests only
 }
@@ -96,14 +103,14 @@ const result = (text: string, data: Py) => ({content: [{text, type: "text"}], is
  * Forward when the Python server must answer: a live tool, a question the
  * copy can't answer exactly, or any failure reading it. */
 export async function callTool(name: string, args: Record<string, unknown>, env: Env, trace: Trace = {}): Promise<{[key: string]: Py}> {
-  if (LIVE_TOOLS.has(name)) {
+  if (LIVE_TOOLS.has(name) || (env.PASS_THROUGH && Object.hasOwn(HANDLERS, name))) {
     try {
       validateArgs(name, args);
     } catch (error) {
       if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);
       throw error;
     }
-    throw new Forward("live");
+    throw new Forward(LIVE_TOOLS.has(name) ? "live" : "pass_through");
   }
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return textResult(`Unknown tool: ${name}`, true);

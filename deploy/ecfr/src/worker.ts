@@ -1,11 +1,11 @@
-import {MAX_BODY_BYTES, listenAtEdge, originLimited, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit, withinOriginLimit} from "../../shared/edge.ts";
+import {MAX_BODY_BYTES, listenAtEdge, originFirst, originLimited, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit, withinOriginLimit} from "../../shared/edge.ts";
 import {Forward} from "./args.ts";
 import {makeLiveBackend} from "./live.ts";
 import {handleModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
 import {RateLimited, SERVER_INFO, accepts, callTool, isObject, validId, type Env, type Trace} from "./rpc.ts";
-import {TOOLS} from "./tools.ts";
+import {LIVE_TOOLS, TOOLS} from "./tools.ts";
 
 // Edge L1 TTLs (seconds) for live eCFR API tools and historical/raw_xml fallbacks
 // (current text is served from D1 without reaching ecfr.gov).
@@ -19,16 +19,19 @@ const ECFR_CACHE_TTL: Record<string, number> = {
   list_agencies: 21600,
   get_latest_date: 900,
 };
+// With the origin server in front, every tool's answer passes the edge cache;
+// current text changes at most daily, so an hour is the default.
+const ORIGIN_CACHE_TTL: Record<string, number> = {...ECFR_CACHE_TTL, find_far_definition: 3600};
 
 export {callTool, type Env};
 
-// Stateless MCP over streamable HTTP with JSON responses. The protocol and
-// eight of the thirteen tools are answered here from the copy of the eCFR in
-// D1, matching the Python server (ecfr-mcp) in both protocol eras:
-// initialize-handshake versions here, 2026-07-28 in modern.ts. A tool call the
-// copy can't answer exactly (Forward) goes, as sent, to the Python server.
+// Stateless MCP over streamable HTTP with JSON responses, matching the Python
+// server (ecfr-mcp) in both protocol eras: initialize-handshake versions here,
+// 2026-07-28 in modern.ts. Eight of the thirteen tools are answered from a copy
+// of the eCFR (D1 here, SQLite on the origin server: src/origin.ts). A tool call
+// the copy can't answer exactly (Forward) goes, as sent, to the backend.
 
-/** Sends a request, as received, to the Python server (src/index.ts: the Origin, then the container). */
+/** Answers a forwarded tool call from eCFR's live API (src/live.ts). */
 export type Backend = (request: Request, body: ArrayBuffer | null, env: Env) => Promise<Response>;
 
 const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -136,6 +139,11 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
       if (url.pathname === "/health") {
         if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
         if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil);
+        if (viaOrigin(env)) {
+          // The origin server's own health, or the pass-through's when it is down.
+          return await originFirst(env, "/health", {method: "GET", headers: forwardHeaders(request), body: null},
+            async () => local(json({status: "ok", mode: "pass_through", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}), {}));
+        }
         try {
           const {results} = await env.DB.prepare("SELECT value FROM meta WHERE key = 'version'").all<{value: string}>();
           if (!results[0]?.value) {
@@ -155,6 +163,7 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
       const listen = listenAtEdge(request.headers, body);
       if (listen) return listen;
       if (!await withinLocalLimit(request, env, waitUntil, body)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
+      if (viaOrigin(env)) return await throughOrigin(request, body, env, backend, waitUntil);
       let countedExact = false;
       const trace: Trace = {
         waitUntil,
@@ -187,6 +196,57 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
       }
     },
   };
+}
+
+/** Production: the origin server (deploy/origin, the same code over a local
+ * copy) answers every MCP POST. When it is down, unhealthy or on another
+ * release, the Worker answers as a pure pass-through: the protocol here, and
+ * every tool call straight to ecfr.gov (src/live.ts), never D1. */
+const viaOrigin = (env: Env) => Boolean(env.ORIGIN_URL && env.ORIGIN_SECRET);
+
+function forwardHeaders(request: Request): Headers {
+  const headers = new Headers(request.headers);
+  headers.set("Host", "container.internal");
+  for (const name of ["Origin", "Cookie", "Authorization", "Content-Length"]) headers.delete(name);
+  return headers;
+}
+
+function toolName(body: ArrayBuffer): string | null {
+  try {
+    const message = JSON.parse(new TextDecoder().decode(body));
+    return isObject(message) && message.method === "tools/call" && isObject(message.params) && typeof message.params.name === "string"
+      ? message.params.name : null;
+  } catch {
+    return null;
+  }
+}
+
+async function throughOrigin(request: Request, body: ArrayBuffer, env: Env, backend: Backend, waitUntil?: (p: Promise<unknown>) => void): Promise<Response> {
+  const version = request.headers.get("MCP-Protocol-Version");
+  const modern = version !== null && !HANDSHAKE_VERSIONS.includes(version);
+  const tool = toolName(body);
+  return await withEdgeCache(
+    body,
+    {service: "ecfr", ttl: ORIGIN_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, variant: modern ? "modern" : "legacy", waitUntil},
+    async () => {
+      if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
+      // Calls that read eCFR live count toward the live limit wherever they run.
+      const live = tool !== null && LIVE_TOOLS.has(tool);
+      if (live && !await withinOriginLimit(request, body, env, LIVE_PER_MINUTE, waitUntil)) {
+        return originLimited(request, body, "eCFR", LIVE_PER_MINUTE, LIVE_CALLS);
+      }
+      return await originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body}, async () => {
+        const passEnv = {...env, PASS_THROUGH: true};
+        try {
+          return local(await answer(request, body, passEnv, {waitUntil}), {});
+        } catch (error) {
+          if (!(error instanceof Forward)) throw error;
+          // The same per-address limits as with the origin server up.
+          return await backend(request, body, passEnv);
+        }
+      });
+    },
+  );
 }
 
 /** One MCP POST answered here; a tool call the copy can't answer throws Forward. */

@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify the origin server's eCFR copy daily (weekly title rotation)
+
+[Timer]
+OnCalendar=*-*-* 09:50:00 UTC
+Persistent=true
+RandomizedDelaySec=60s
+Unit=ecfr-copy-sync@verify.service
+
+[Install]
+WantedBy=timers.target

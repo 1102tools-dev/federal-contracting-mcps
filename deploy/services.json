@@ -14,7 +14,8 @@
     "module": "ecfr_mcp",
     "worker": "ecfr-mcp",
     "endpoint": "https://ecfr.1102tools.com/mcp",
-    "tools": 13
+    "tools": 13,
+    "origin": "https://ecfr-origin.1102tools.com"
   },
   "gsa-calc": {
     "package": "gsa-calc-mcp",
