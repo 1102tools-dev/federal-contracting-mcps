@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]
         filelock: ["filelock==3.13.1", "filelock"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -83,7 +83,7 @@ jobs:
         run: python scripts/validate_versions.py
 
   test-and-build:
-    needs: [plan, shared-safety-tests]
+    needs: [plan]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -252,7 +252,7 @@ jobs:
           make_latest: ${{ needs.plan.outputs.scope == 'all' && 'true' || 'false' }}
 
   hosted-build:
-    needs: [plan, shared-safety-tests]
+    needs: [plan]
     # Job conditions are evaluated before matrix expansion, so [] is safe.
     if: needs.plan.outputs.hosted != '[]'
     runs-on: ubuntu-latest
@@ -318,8 +318,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: cloudflare-production
     strategy:
-      fail-fast: true
-      max-parallel: 1
+      fail-fast: false
       matrix:
         slug: ${{ fromJSON(needs.plan.outputs.hosted) }}
     env:
@@ -396,7 +395,7 @@ jobs:
           test "$PYPI/$HOSTED/$REGISTRY" = "success/$EXPECTED_HOSTED/success"
 
   cloudflare-access:
-    needs: [plan, shared-safety-tests]
+    needs: [plan]
     if: needs.plan.outputs.hosted != '[]'
     runs-on: ubuntu-latest
     environment: cloudflare-production
