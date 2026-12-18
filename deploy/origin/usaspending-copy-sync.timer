@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly refresh of the USAspending contracts copy (after USAspending's overnight load)
+
+[Timer]
+OnCalendar=*-*-* 11:30:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=usaspending-copy-sync.service
+
+[Install]
+WantedBy=timers.target

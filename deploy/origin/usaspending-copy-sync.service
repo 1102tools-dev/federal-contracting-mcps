@@ -1,0 +1,21 @@
+[Unit]
+Description=Refresh the USAspending contracts copy from USAspending's changed-records export
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+ConditionPathExists=/var/lib/usaspending-copy/manifest.json
+
+[Service]
+Type=oneshot
+# The account must own /var/lib/usaspending-copy and be allowed to run docker.
+User=mcp-origin
+WorkingDirectory=/opt/mcp-origin/usaspending-copy
+ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=usaspending-copy-sync
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
