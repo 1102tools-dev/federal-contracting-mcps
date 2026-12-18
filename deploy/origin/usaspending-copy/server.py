@@ -4,7 +4,9 @@ POST /answer {"method", "path", "params", "body"} returns either
     {"answer": <the JSON USAspending would return>, "data_date": "YYYY-MM-DD"}
 or  {"pass": "<reason>"} when the copy cannot answer exactly (the caller then asks USAspending).
 
-GET /health returns {"ok", "data_date", "disabled", "release_sha"}.
+GET /health returns {"ok", "data_date", "disabled", "release_sha", ..., "warm", "stats"}.
+GET /stats returns the counters alone: per endpoint pattern, how many calls were answered, passed (by
+reason), timed out or failed, and a latency histogram. Counts only; no arguments or values are kept.
 
 Data (mounted read-only at USASPENDING_COPY_DIR):
     manifest.json          {"base": "<folder>", "data_date", "last_updated", "coverage_start", "coverage_end"}
@@ -13,19 +15,21 @@ Data (mounted read-only at USASPENDING_COPY_DIR):
     ref/toptier_agencies.json
     DISABLED               if present, every request passes through
 
-Rule: when in doubt, pass. A wrong answer is worse than a slower one.
+Rule: FPDS (the bulk contract files) is the source of truth. Answer from the copy wherever it can
+give USAspending's response shape; internal numeric ids are null. Speed beats exact parity.
 """
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
 import sqlite3
 import threading
 import time
-from datetime import date
 from typing import Any
 
 import duckdb
@@ -35,12 +39,16 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 DATA_DIR = os.environ.get("USASPENDING_COPY_DIR", "/data")
+HOT_DIR = os.environ.get("USASPENDING_COPY_HOT_DIR", "/hot")
 RELEASE_SHA = os.environ.get("RELEASE_SHA", "development")
-QUERY_SECONDS = float(os.environ.get("USASPENDING_COPY_QUERY_SECONDS", "3"))
+QUERY_SECONDS = float(os.environ.get("USASPENDING_COPY_QUERY_SECONDS", "6"))
 THREADS = int(os.environ.get("USASPENDING_COPY_THREADS", "3"))
 MEMORY = os.environ.get("USASPENDING_COPY_MEMORY", "4GB")
 WORKERS = int(os.environ.get("USASPENDING_COPY_WORKERS", "6"))
-MAX_KEYWORD_MATCHES = 400_000
+MAX_KEYWORD_MATCHES = 1_500_000
+FTS_MMAP_BYTES = int(os.environ.get("USASPENDING_COPY_FTS_MMAP_BYTES", str(8 * 1024 ** 3)))
+FTS_CACHE_KIB = -abs(int(os.environ.get("USASPENDING_COPY_FTS_CACHE_KIB", "262144")))  # negative = KiB
+WARM_AT_START = os.environ.get("USASPENDING_COPY_WARM", "1") != "0"
 
 SEARCH_MESSAGE = (
     "For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01.  "
@@ -68,6 +76,7 @@ class Snapshot:
         self.manifest: dict[str, Any] | None = None
         self.mtime = None
         self.toptier: dict[str, dict[str, Any]] = {}
+        self.ref: dict[str, list[dict[str, Any]]] = {}
 
     def refresh(self) -> None:
         path = os.path.join(DATA_DIR, "manifest.json")
@@ -91,12 +100,36 @@ class Snapshot:
             self.toptier = {r["agency_name"]: r for r in rows}
         except (OSError, ValueError, KeyError):
             self.toptier = {}
+        # Optional reference snapshots (ref_snapshot.py). Without them, autocompletes use the copy's own
+        # distinct values (no numeric ids or retired years).
+        self.ref = {}
+        for name in ("psc", "naics", "agencies"):
+            try:
+                with open(os.path.join(DATA_DIR, "ref", name + ".json")) as f:
+                    data = json.load(f)
+                self.ref[name] = data.get("rows", data) if isinstance(data, dict) else data
+            except (OSError, ValueError):
+                pass
 
     def disabled(self) -> bool:
         return os.path.exists(os.path.join(DATA_DIR, "DISABLED"))
 
 
 SNAP = Snapshot()
+
+
+def _fts_path(base_name: str) -> tuple[str, str]:
+    """The keyword index to open: a copy on the fast internal disk when it is complete (same size, not
+    older than the data copy), else the data copy. Returns (path, "hot" | "data")."""
+    data = os.path.join(DATA_DIR, base_name, "fts.sqlite")
+    hot = os.path.join(HOT_DIR, base_name, "fts.sqlite")
+    try:
+        h, d = os.stat(hot), os.stat(data)
+        if h.st_size == d.st_size and h.st_mtime >= d.st_mtime:
+            return hot, "hot"
+    except OSError:
+        pass
+    return data, "data"
 
 
 def _connections() -> tuple[Any, sqlite3.Connection]:
@@ -112,9 +145,16 @@ def _connections() -> tuple[Any, sqlite3.Connection]:
                 pass
         db = duckdb.connect(os.path.join(base, "copy.duckdb"), read_only=True,
                             config={"threads": THREADS, "memory_limit": MEMORY})
-        fts = sqlite3.connect(f"file:{os.path.join(base, 'fts.sqlite')}?mode=ro", uri=True, check_same_thread=False)
+        fts_path, _kind = _fts_path(m["base"])
+        fts = sqlite3.connect(f"file:{fts_path}?mode=ro", uri=True, check_same_thread=False)
         fts.execute("PRAGMA query_only = ON")
+        # Read-only safe: map the index into memory and keep a larger page cache per connection.
+        fts.execute(f"PRAGMA mmap_size = {FTS_MMAP_BYTES}")
+        fts.execute(f"PRAGMA cache_size = {FTS_CACHE_KIB}")
         _TLS.db, _TLS.fts, _TLS.base = db, fts, base
+    holder = getattr(_TLS, "holder", None)
+    if holder is not None:
+        holder["db"], holder["fts"] = _TLS.db, _TLS.fts
     return _TLS.db, _TLS.fts
 
 
@@ -206,14 +246,38 @@ def _keyword_rowids(fts: sqlite3.Connection, words: list[str]) -> set[int]:
     return ids
 
 
-def _where(filters: dict[str, Any], fts: sqlite3.Connection) -> tuple[list[str], list[Any], set[int] | None, list[str]]:
+def _recipient_rowids(fts: sqlite3.Connection, terms: list[str]) -> set[int] | None:
+    """Awards whose recipient name or UEI/DUNS (own or parent's) match, through the keyword index's
+    recipient columns. A quoted term is an exact phrase; otherwise the last word may be partial.
+    None when a term matches too many awards to list (the caller then scans instead)."""
+    ids: set[int] = set()
+    for t in terms:
+        t = str(t)
+        exact = len(t) > 1 and t.startswith('"') and t.endswith('"')
+        tokens = re.findall(r"[0-9A-Za-z]+", t)
+        if not tokens:
+            raise Pass("recipient_no_tokens")
+        phrase = '{recipient_name recipient_ids} : "' + " ".join(tokens) + '"' + ("" if exact else "*")
+        rows = fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
+                           (phrase, MAX_KEYWORD_MATCHES + 1)).fetchall()
+        if len(rows) > MAX_KEYWORD_MATCHES:
+            return None
+        ids.update(r[0] for r in rows)
+    return ids
+
+
+def _where(filters: dict[str, Any], fts: sqlite3.Connection,
+           table: str = "awards") -> tuple[list[str], list[Any], set[int] | None, list[str]]:
+    """WHERE parts over `table` (awards, or tx for transaction-level answers), aliased a."""
     unknown = set(filters) - SUPPORTED_FILTERS
     if unknown:
         raise Pass("filter_" + sorted(unknown)[0])
     where: list[str] = []
     args: list[Any] = []
-    group = _group(filters.get("award_type_codes"))
-    if group == "idvs":
+    group = "all" if filters.get("award_type_codes") == ["*ALL*"] else _group(filters.get("award_type_codes"))
+    if group == "all":
+        pass
+    elif group == "idvs":
         where.append("a.award_or_idv_flag = 'IDV'")
     elif group == "contracts":
         where.append("a.award_or_idv_flag = 'AWARD'")
@@ -239,23 +303,40 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection) -> tuple[list[str],
 
     terms = filters.get("recipient_search_text")
     if terms:
-        ors = []
-        for t in terms:
-            if t.startswith('"') and t.endswith('"'):
-                raise Pass("recipient_exact")
-            up = t.upper()
-            ors.append("(upper(a.recipient_name) LIKE ? OR upper(a.recipient_parent_name) LIKE ? "
-                       "OR a.recipient_uei LIKE ? OR a.recipient_duns LIKE ? "
-                       "OR a.recipient_parent_uei LIKE ? OR a.recipient_parent_duns LIKE ?)")
-            args += [f"%{up}%", f"%{up}%", f"{up}%", f"{up}%", f"{up}%", f"{up}%"]
-        where.append("(" + " OR ".join(ors) + ")")
+        if not isinstance(terms, list):
+            raise Pass("recipient_shape")
+        found = _recipient_rowids(fts, terms)
+        if found is not None:
+            # Indexed match on the award ids; transactions join through their award.
+            _TLS.db.execute("CREATE OR REPLACE TEMP TABLE rcp_ids AS SELECT unnest(?::BIGINT[]) AS award_rowid",
+                            [sorted(found)])
+            if table == "tx":
+                where.append("a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM awards "
+                             "WHERE award_rowid IN (SELECT award_rowid FROM rcp_ids))")
+            else:
+                where.append("a.award_rowid IN (SELECT award_rowid FROM rcp_ids)")
+        else:
+            ors = []
+            for t in terms:
+                up = str(t).strip('"').upper()
+                if up.isascii():
+                    part = ["a.recipient_name ILIKE ?", "a.recipient_parent_name ILIKE ?"]
+                else:
+                    part = ["upper(a.recipient_name) LIKE ?", "upper(a.recipient_parent_name) LIKE ?"]
+                args += [f"%{up}%", f"%{up}%"]
+                if not re.search(r"[^0-9A-Z-]", up):  # UEI / DUNS values hold only 0-9, A-Z and '-'
+                    part += ["a.recipient_uei LIKE ?", "a.recipient_duns LIKE ?", "a.recipient_parent_uei LIKE ?",
+                             "a.recipient_parent_duns LIKE ?"]
+                    args += [f"{up}%"] * 4
+                ors.append("(" + " OR ".join(part) + ")")
+            where.append("(" + " OR ".join(ors) + ")")
 
     ids = filters.get("award_ids")
     if ids:
         for v in ids:
             if v.startswith('"'):
                 raise Pass("award_id_quoted")
-        where.append("upper(a.award_id_piid) IN (" + ",".join("?" * len(ids)) + ")")
+        where.append("a.award_id_piid IN (" + ",".join("?" * len(ids)) + ")")  # stored uppercase; keeps the index
         args += [v.upper() for v in ids]
 
     for key, col in (("set_aside_type_codes", "type_of_set_aside_code"),
@@ -292,7 +373,9 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection) -> tuple[list[str],
             where.append("a.action_date BETWEEN ? AND ?")
             args += [start, end]
         elif dt in ("date_signed", "new_awards_only"):
-            raise Pass("date_type_" + dt)  # upstream counts differ (tested 2026-12-18); not copied yet
+            # The award's first action (its signing) falls in the window. Counts can differ slightly from live.
+            where.append("a.award_first_action_date BETWEEN ? AND ?")
+            args += [start, end]
         elif dt == "last_modified_date":
             where.append("CAST(a.last_modified_date AS DATE) BETWEEN ? AND ?")
             args += [start, end]
@@ -331,14 +414,26 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection) -> tuple[list[str],
 
 def _from_where(db: Any, filters: dict[str, Any], fts: sqlite3.Connection) -> tuple[str, list[Any]]:
     where, args, rowids, kw = _where(filters, fts)
+    source = "awards"
     if rowids is not None:
-        db.execute("CREATE OR REPLACE TEMP TABLE kw_ids (award_rowid BIGINT)")
-        if rowids:
-            db.executemany("INSERT INTO kw_ids VALUES (?)", [(r,) for r in rowids])
-        piid_or = kw[0]
-        where.append(f"(a.award_rowid IN (SELECT award_rowid FROM kw_ids) OR {piid_or})")
-        args += kw[1:]
-    sql = " FROM awards a WHERE " + " AND ".join(where or ["TRUE"])
+        # Contract numbers are not in the keyword index: a keyword that looks like one also matches it exactly,
+        # through the PIID index. Prefix matches on contract numbers are not copied.
+        for w in filters.get("keywords") or []:
+            w = str(w).strip().upper()
+            if re.fullmatch(r"[0-9A-Z-]{6,}", w) and re.search(r"[0-9]", w):
+                rowids |= {r[0] for r in db.execute(
+                    "SELECT award_rowid FROM awards WHERE award_id_piid = ?", [w]).fetchall()}
+        db.execute("CREATE OR REPLACE TEMP TABLE kw_ids AS SELECT unnest(?::BIGINT[]) AS award_rowid",
+                   [sorted(rowids)])
+        source = "(SELECT * FROM awards SEMI JOIN kw_ids USING (award_rowid))"
+    ids = filters.get("award_ids")
+    if ids and rowids is None:
+        # Pull only these contract numbers through the index; any other filter on the full table scans it.
+        db.execute("CREATE OR REPLACE TEMP TABLE piid_rows AS SELECT * FROM awards WHERE FALSE")
+        for v in dict.fromkeys(str(x).upper() for x in ids):
+            db.execute("INSERT INTO piid_rows SELECT * FROM awards WHERE award_id_piid = ?", [v])
+        source = "piid_rows"
+    sql = f" FROM {source} a WHERE " + " AND ".join(where or ["TRUE"])
     return sql, args
 
 
@@ -358,7 +453,8 @@ AWARD_FIELDS = {
     "Award Amount": ("total_dollars_obligated", _money),
     "Total Outlays": ("total_outlayed_amount_for_overall_award", _money),
     "Contract Award Type": ("award_type", None),
-    "Start Date": ("period_of_performance_start_date", _day),
+    "Award Type": ("award_type", None),
+    "Start Date": ("award_base_start_date", _day),
     "End Date": ("period_of_performance_current_end_date", _day),
     "Last Date to Order": ("ordering_period_end_date", _day),
     "generated_internal_id": ("contract_award_unique_key", None),
@@ -367,6 +463,22 @@ AWARD_FIELDS = {
 SORTABLE = {"Award ID", "Recipient Name", "Award Amount", "Start Date", "End Date", "Last Date to Order",
             "Awarding Agency", "Awarding Sub Agency", "Funding Agency", "Description", "Contract Award Type",
             "Last Modified Date", "Total Outlays"}
+
+
+def _two_phase(db: Any, cols: str, frm: str, args: list[Any], order_by: str, limit: int,
+               offset: int) -> tuple[list[tuple], list[str]]:
+    """Filter, sort and page on award ids alone, then read the display columns for just those rows
+    (sorting wide rows made keyword searches take tens of seconds). Rows come back in the page's order."""
+    ids = [r[0] for r in db.execute("SELECT a.award_rowid" + frm + f" ORDER BY {order_by} LIMIT ? OFFSET ?",
+                                    [*args, limit, offset]).fetchall()]
+    if not ids:
+        db.execute(f"SELECT award_rowid, {cols} FROM awards WHERE FALSE")
+        return [], [d[0] for d in db.description][1:]
+    got = db.execute(f"SELECT award_rowid, {cols} FROM awards WHERE award_rowid IN ({','.join('?' * len(ids))})",
+                     ids).fetchall()
+    names = [d[0] for d in db.description][1:]
+    by_id = {r[0]: r[1:] for r in got}
+    return [by_id[i] for i in ids if i in by_id], names
 
 
 def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
@@ -389,10 +501,12 @@ def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
     db, fts = _connections()
     frm, args = _from_where(db, filters, fts)
     col = AWARD_FIELDS[sort][0]
-    rows = db.execute(
-        "SELECT a.*" + frm + f" ORDER BY a.\"{col}\" {order} NULLS LAST, a.contract_award_unique_key {order} "
-        "LIMIT ? OFFSET ?", [*args, limit + 1, (page - 1) * limit]).fetchall()
-    names = [d[0] for d in db.description]
+    need = {"naics_code", "naics_description", "product_or_service_code", "product_or_service_code_description",
+            "awarding_agency_name", "contract_award_unique_key", col}
+    need |= {AWARD_FIELDS[f][0] for f in fields if f in AWARD_FIELDS}
+    cols = ", ".join(f'"{c}"' for c in sorted(need))
+    rows, names = _two_phase(db, cols, frm, args, f"a.\"{col}\" {order} NULLS LAST, a.contract_award_unique_key {order}",
+                             limit + 1, (page - 1) * limit)
     has_next = len(rows) > limit
     rows = rows[:limit]
     results = []
@@ -427,22 +541,34 @@ def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+CONTRACTS_ONLY_NOTE = ("Answered from a copy of USAspending's contract data: contracts and IDVs only. Grants, loans, "
+                       "direct payments and other assistance are not included (shown as 0).")
+
+
 def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
     filters = dict(body.get("filters") or {})
     if set(body) - {"filters", "subawards", "spending_level"} or body.get("subawards"):
         raise Pass("body_keys")
     if "award_type_codes" in filters:
         raise Pass("count_with_type")  # the tools count across all groups
-    # Assistance counts are known to be zero only when a filter exists solely on contracts:
-    # a PIID lookup, or a NAICS / PSC / set-aside / competition / pricing filter.
+    # Assistance counts are known to be zero only when a filter exists solely on contracts (a PIID lookup,
+    # or a NAICS / PSC / set-aside / competition / pricing filter). Otherwise the copy still answers, for
+    # contracts and IDVs only, and says so in messages.
     contract_only = {"award_ids", "naics_codes", "psc_codes", "set_aside_type_codes",
                      "extent_competed_type_codes", "contract_pricing_type_codes"}
-    if not contract_only & set(k for k, v in filters.items() if v):
-        raise Pass("count_includes_assistance")
+    note = not contract_only & set(k for k, v in filters.items() if v)
     _check_window(filters)
     db, fts = _connections()
     counts = {}
-    for group, codes in (("contracts", CONTRACT_CODES), ("idvs", IDV_CODES)):
+    ids = filters.get("award_ids")
+    if set(k for k, v in filters.items() if v) == {"award_ids"} and all(isinstance(v, str) and not v.startswith('"') for v in ids):
+        # Contract-number lookup: one indexed equality per id (an IN list with a type filter skips the index).
+        counts = {"contracts": 0, "idvs": 0}
+        for v in dict.fromkeys(x.upper() for x in ids):
+            for flag, n in db.execute("SELECT award_or_idv_flag, count(*) FROM awards WHERE award_id_piid = ? "
+                                      "GROUP BY 1", [v]).fetchall():
+                counts["idvs" if flag == "IDV" else "contracts"] += n
+    for group, codes in (() if counts else (("contracts", CONTRACT_CODES), ("idvs", IDV_CODES))):
         frm, args = _from_where(db, {**filters, "award_type_codes": codes}, fts)
         counts[group] = db.execute("SELECT count(*)" + frm, args).fetchone()[0]
     # A PIID-shaped id never names a grant, loan or other assistance award (those use FAIN/URI).
@@ -450,8 +576,30 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
         "results": {"contracts": counts["contracts"], "direct_payments": 0, "grants": 0, "idvs": counts["idvs"],
                     "loans": 0, "other": 0},
         "spending_level": "awards",
-        "messages": [SEARCH_MESSAGE],
+        "messages": [SEARCH_MESSAGE] + ([CONTRACTS_ONLY_NOTE] if note else []),
     }
+
+
+_IDC_BY_TEXT = {"INDEFINITE DELIVERY / REQUIREMENTS": "A", "INDEFINITE DELIVERY / INDEFINITE QUANTITY": "B",
+                "INDEFINITE DELIVERY / DEFINITE QUANTITY": "C"}
+
+
+# Only the columns an answer uses: a cold read of all ~300 columns takes seconds on the origin server's disk.
+TX_COLS = ("contract_transaction_unique_key, award_or_idv_flag, award_type_code, award_type, idv_type_code, idv_type, type_of_idc_code, type_of_idc, action_date, action_type_code, action_type, modification_number, transaction_description, federal_action_obligation")
+CHILD_COLS = ("contract_award_unique_key, award_id_piid, parent_award_agency_id, award_or_idv_flag, award_has_base, "
+              "award_type, idv_type, prime_award_base_transaction_description, funding_agency_name, "
+              "awarding_agency_name, ordering_period_end_date, total_dollars_obligated, "
+              "period_of_performance_current_end_date, award_base_start_date")
+
+
+def _idc_type(t: dict[str, Any]) -> tuple[str, str]:
+    """Live labels an IDC transaction by its IDC kind (IDV_B_A/B/C and its long name). Other IDV kinds'
+    live wording isn't confirmed, so those pass to live rather than guess."""
+    text = (t.get("type_of_idc") or "").strip().upper()
+    code = t.get("type_of_idc_code") or _IDC_BY_TEXT.get(text)
+    if t.get("idv_type_code") != "B" or code not in ("A", "B", "C") or text not in _IDC_BY_TEXT:
+        raise Pass("idv_type_label")
+    return "IDV_B_" + code, text
 
 
 def transactions(body: dict[str, Any]) -> dict[str, Any]:
@@ -467,18 +615,18 @@ def transactions(body: dict[str, Any]) -> dict[str, Any]:
     limit = int(body.get("limit") or 10)
     page = int(body.get("page") or 1)
     db, _ = _connections()
-    found = db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]
-    if not found:
+    # Awards older than the copy (history before FY2008) answer with the transactions the copy holds.
+    # Fetch by the indexed key alone and sort here: ORDER BY ... LIMIT makes DuckDB scan every transaction.
+    every = db.execute("SELECT " + TX_COLS + " FROM tx WHERE contract_award_unique_key = ?", [award_id]).fetchall()
+    if not every:
         raise Pass("award_not_in_copy")
-    first = db.execute("SELECT min(action_date) FROM tx WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]
-    cov = (SNAP.manifest or {}).get("coverage_start")
-    if cov and first is not None and str(first) <= cov:
-        raise Pass("award_older_than_copy")
-    rows = db.execute(
-        f"SELECT * FROM tx WHERE contract_award_unique_key = ? ORDER BY \"{sort_cols[sort]}\" {order}, "
-        f"modification_number {order}, contract_transaction_unique_key {order} LIMIT ? OFFSET ?",
-        [award_id, limit + 1, (page - 1) * limit]).fetchall()
     names = [d[0] for d in db.description]
+    ci, mi, ki = names.index(sort_cols[sort]), names.index("modification_number"), names.index("contract_transaction_unique_key")
+    present = [r for r in every if r[ci] is not None]
+    present.sort(key=lambda r: (r[ci], r[mi] or "", r[ki]), reverse=(order == "DESC"))
+    ordered = present + sorted((r for r in every if r[ci] is None), key=lambda r: (r[mi] or "", r[ki]),
+                               reverse=(order == "DESC"))
+    rows = ordered[(page - 1) * limit:(page - 1) * limit + limit + 1]
     has_next = len(rows) > limit
     out = []
     for r in rows[:limit]:
@@ -486,8 +634,8 @@ def transactions(body: dict[str, Any]) -> dict[str, Any]:
         is_idv = t["award_or_idv_flag"] == "IDV"
         out.append({
             "id": "CONT_TX_" + t["contract_transaction_unique_key"],
-            "type": ("IDV_" + t["idv_type_code"]) if is_idv and t["idv_type_code"] else t["award_type_code"],
-            "type_description": t["idv_type"] if is_idv else t["award_type"],
+            "type": _idc_type(t)[0] if is_idv else t["award_type_code"],
+            "type_description": _idc_type(t)[1] if is_idv else t["award_type"],
             "action_date": _day(t["action_date"]),
             "action_type": t["action_type_code"],
             "action_type_description": t["action_type"],
@@ -508,7 +656,7 @@ def transactions(body: dict[str, Any]) -> dict[str, Any]:
 _IDV_KEY = re.compile(r"^CONT_IDV_(.+)_([0-9A-Z]{4})$")
 CHILD_SORTS = {"period_of_performance_start_date", "period_of_performance_current_end_date", "last_date_to_order",
                "obligated_amount", "piid", "description", "award_type", "funding_agency"}
-CHILD_SORT_COLS = {"period_of_performance_start_date": "period_of_performance_start_date",
+CHILD_SORT_COLS = {"period_of_performance_start_date": "award_base_start_date",
                    "period_of_performance_current_end_date": "period_of_performance_current_end_date",
                    "last_date_to_order": "ordering_period_end_date", "obligated_amount": "total_dollars_obligated",
                    "piid": "award_id_piid", "description": "prime_award_base_transaction_description",
@@ -545,10 +693,21 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     else:
         raise Pass("child_type")
     col = CHILD_SORT_COLS[sort]
-    rows = db.execute(f"SELECT a.* FROM awards a WHERE {cond} ORDER BY a.\"{col}\" {order} NULLS LAST, "
-                      f"a.contract_award_unique_key {order} LIMIT ? OFFSET ?",
-                      [*args, limit + 1, (page - 1) * limit]).fetchall()
-    names = [d[0] for d in db.description]
+    if kind in ("child_awards", "child_idvs"):
+        # Indexed fetch on the parent PIID alone, then filter and sort here (ORDER BY ... LIMIT scans the table).
+        every = db.execute("SELECT " + CHILD_COLS + " FROM awards WHERE parent_award_id_piid = ?", [piid]).fetchall()
+        names = [d[0] for d in db.description]
+        ai, fi, ci, ki = (names.index(n) for n in ("parent_award_agency_id", "award_or_idv_flag", col,
+                                                   "contract_award_unique_key"))
+        want = "AWARD" if kind == "child_awards" else "IDV"
+        mine = [r for r in every if r[ai] == agency and r[fi] == want]
+        present = sorted((r for r in mine if r[ci] is not None), key=lambda r: (r[ci], r[ki]), reverse=(order == "DESC"))
+        nulls = sorted((r for r in mine if r[ci] is None), key=lambda r: r[ki], reverse=(order == "DESC"))
+        rows = (present + nulls)[(page - 1) * limit:(page - 1) * limit + limit + 1]
+    else:
+        rows, names = _two_phase(db, CHILD_COLS, f" FROM awards a WHERE {cond}", args,
+                                 f"a.\"{col}\" {order} NULLS LAST, a.contract_award_unique_key {order}",
+                                 limit + 1, (page - 1) * limit)
     has_next = len(rows) > limit
     out = []
     for r in rows[:limit]:
@@ -566,7 +725,7 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
             "last_date_to_order": _day(a["ordering_period_end_date"]),
             "obligated_amount": _money(a["total_dollars_obligated"]),
             "period_of_performance_current_end_date": _day(a["period_of_performance_current_end_date"]),
-            "period_of_performance_start_date": _day(a["period_of_performance_start_date"]),
+            "period_of_performance_start_date": _day(a["award_base_start_date"]),
             "piid": a["award_id_piid"],
             "funding_agency_slug": _slug(a["funding_agency_name"]),
             "awarding_agency_slug": _slug(a["awarding_agency_name"]),
@@ -579,16 +738,35 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _recipient_hash(uei: str | None, duns: str | None, has_parent: bool) -> str | None:
+def _recipient_hash(uei: str | None, duns: str | None, has_parent: bool, name: str | None = None) -> str | None:
     import hashlib
     import uuid
     if uei:
         key = "uei-" + uei
     elif duns:
         key = "duns-" + duns
+    elif name:
+        key = "name-" + name
     else:
         return None
     return str(uuid.UUID(hashlib.md5(key.upper().encode()).hexdigest())) + ("-C" if has_parent else "-R")
+
+
+ACT_KEY_COLS = ("contract_award_unique_key, award_id_piid, parent_award_id_piid, parent_award_agency_id, award_or_idv_flag, "
+                "awarding_sub_agency_code, total_dollars_obligated")
+ACT_EDGE_COLS = ", potential_total_value_of_award, period_of_performance_potential_end_date"
+ACT_PAGE_COLS = ("contract_award_unique_key, award_has_base, awarding_agency_name, potential_total_value_of_award, "
+                 "period_of_performance_potential_end_date, award_base_start_date, recipient_name, recipient_uei, "
+                 "recipient_duns, recipient_parent_uei, recipient_parent_duns")
+
+MAX_ACTIVITY_CHILDREN = 50_000
+
+
+
+def _rows(db: Any, sql: str, args: list[Any]) -> list[dict[str, Any]]:
+    rows = db.execute(sql, args).fetchall()
+    names = [d[0] for d in db.description]
+    return [dict(zip(names, r)) for r in rows]
 
 
 def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
@@ -606,26 +784,41 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
     db, _ = _connections()
     if not db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]:
         raise Pass("idv_not_in_copy")
-    edge = ("AND a.total_dollars_obligated IS NOT NULL AND a.base_and_all_options_value IS NOT NULL "
-            "AND a.period_of_performance_potential_end_date IS NOT NULL") if body.get("hide_edge_cases") else ""
-    base = f"""
-      WITH kids AS (
-        SELECT a.*, FALSE AS grandchild, ? AS parent_key FROM awards a
-        WHERE a.parent_award_id_piid = ? AND a.parent_award_agency_id = ? AND a.award_or_idv_flag = 'AWARD' {edge}
-        UNION ALL
-        SELECT a.*, TRUE AS grandchild, p.contract_award_unique_key AS parent_key FROM awards a
-        JOIN awards p ON a.parent_award_id_piid = p.award_id_piid AND a.parent_award_agency_id = p.awarding_sub_agency_code
-        WHERE p.parent_award_id_piid = ? AND p.parent_award_agency_id = ? AND p.award_or_idv_flag = 'IDV'
-          AND a.award_or_idv_flag = 'AWARD' {edge}
-      )"""
-    args = [award_id, piid, agency, piid, agency]
-    total = db.execute(base + " SELECT count(*) FROM kids", args).fetchone()[0]
-    rows = db.execute(base + " SELECT * FROM kids ORDER BY total_dollars_obligated DESC NULLS LAST, "
-                      "contract_award_unique_key DESC LIMIT ? OFFSET ?", [*args, limit, (page - 1) * limit]).fetchall()
-    names = [d[0] for d in db.description]
+    hide = bool(body.get("hide_edge_cases"))
+    cols = ACT_KEY_COLS + (ACT_EDGE_COLS if hide else "")
+    def keep(a):
+        return a["award_or_idv_flag"] == "AWARD" and (not hide or (
+            a["total_dollars_obligated"] is not None and a["potential_total_value_of_award"] is not None
+            and a["period_of_performance_potential_end_date"] is not None))
+    # Parent-PIID equality / IN list alone uses the index; any second condition makes DuckDB scan all 77M awards.
+    # Fetch only the columns that filter and sort, then the display columns for the one page.
+    level1 = [a for a in _rows(db, f"SELECT {cols} FROM awards WHERE parent_award_id_piid = ?", [piid])
+              if a["parent_award_agency_id"] == agency]
+    if len(level1) > MAX_ACTIVITY_CHILDREN:
+        raise Pass("idv_too_many_children")
+    kids = [(a, False, award_id) for a in level1 if keep(a)]
+    parents = [p for p in level1 if p["award_or_idv_flag"] == "IDV" and p["award_id_piid"] is not None
+               and p["awarding_sub_agency_code"] is not None]
+    if parents:
+        piids = list(dict.fromkeys(p["award_id_piid"] for p in parents))
+        by_parent = {}
+        for a in _rows(db, f"SELECT {cols} FROM awards WHERE parent_award_id_piid IN ({','.join('?' * len(piids))})", piids):
+            by_parent.setdefault(a["parent_award_id_piid"], []).append(a)
+        for p in parents:
+            kids += [(a, True, p["contract_award_unique_key"]) for a in by_parent.get(p["award_id_piid"], [])
+                     if a["parent_award_agency_id"] == p["awarding_sub_agency_code"] and keep(a)]
+    total = len(kids)
+    present = sorted((k for k in kids if k[0]["total_dollars_obligated"] is not None),
+                     key=lambda k: (k[0]["total_dollars_obligated"], k[0]["contract_award_unique_key"]), reverse=True)
+    nulls = sorted((k for k in kids if k[0]["total_dollars_obligated"] is None),
+                   key=lambda k: k[0]["contract_award_unique_key"], reverse=True)
+    picked = (present + nulls)[(page - 1) * limit:(page - 1) * limit + limit]
+    keys = list(dict.fromkeys(k[0]["contract_award_unique_key"] for k in picked))
+    extra = {r["contract_award_unique_key"]: r for r in _rows(
+        db, f"SELECT {ACT_PAGE_COLS} FROM awards WHERE contract_award_unique_key IN ({','.join('?' * len(keys))})", keys)} if keys else {}
+    rows = [{**a, **extra[a["contract_award_unique_key"]], "grandchild": g, "parent_key": pk} for a, g, pk in picked]
     out = []
-    for r in rows:
-        a = dict(zip(names, r))
+    for a in rows:
         parent_key = a["parent_key"]
         pm = _IDV_KEY.match(parent_key or "")
         out.append({
@@ -639,8 +832,8 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             "parent_generated_unique_award_id": parent_key,
             "parent_award_piid": pm.group(1) if pm else a["parent_award_id_piid"],
             "obligated_amount": _money(a["total_dollars_obligated"]),
-            "awarded_amount": _money(a["base_and_all_options_value"]),
-            "period_of_performance_start_date": _day(a["period_of_performance_start_date"]),
+            "awarded_amount": _money(a["potential_total_value_of_award"]),
+            "period_of_performance_start_date": _day(a["award_base_start_date"]),
             "piid": a["award_id_piid"],
             "recipient_name": a["recipient_name"],
             "recipient_id": _recipient_hash(a["recipient_uei"], a["recipient_duns"],
@@ -683,7 +876,7 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     # Transactions are filtered on their own action date and fields, so swap the award table for tx.
     periods = filters.pop("time_period", None) or []
     db, fts = _connections()
-    where, args, _rowids, _kw = _where(filters, fts)
+    where, args, _rowids, _kw = _where(filters, fts, "tx")
     for p in periods:
         if len(periods) > 1 or p.get("date_type") not in (None, "action_date"):
             raise Pass("tx_period")
@@ -720,11 +913,756 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+OVER_TIME_MESSAGES = ['For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01.  For data going back to 2000-10-01, use either the Custom Award Download feature on the website or one of our download or bulk_download API endpoints as listed on https://api.usaspending.gov/docs/endpoints. ', "The 'subawards' field will be deprecated in the future. Set 'spending_level' to 'subawards' instead. See documentation for more information.", "You may see additional month, quarter and year results when searching for Awards or Subawards. This is due to Awards or Subawards overlapping with the time period specified but having an 'action date' outside of that time period."]
+CONTRACT_ONLY_FILTERS = ("naics_codes", "psc_codes", "set_aside_type_codes", "extent_competed_type_codes",
+                         "contract_pricing_type_codes")
+
+
+def _fy_periods(start: str, end: str, group: str) -> list[tuple[int, int]]:
+    """Every (fiscal_year, part) from start to end; part is the quarter or fiscal month (October = 1)."""
+    import datetime as _dt
+    s, e = _dt.date.fromisoformat(start), _dt.date.fromisoformat(end)
+    out: list[tuple[int, int]] = []
+    y, m = s.year, s.month
+    while (y, m) <= (e.year, e.month):
+        fy = y + 1 if m >= 10 else y
+        fm = (m - 10) % 12 + 1
+        key = (fy, 0) if group == "fiscal_year" else (fy, (fm - 1) // 3 + 1) if group == "quarter" else (fy, fm)
+        if not out or out[-1] != key:
+            out.append(key)
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
+    if set(body) - {"group", "filters"}:
+        raise Pass("body_keys")
+    group = body.get("group")
+    if group not in ("fiscal_year", "quarter", "month"):
+        raise Pass("group")
+    filters = dict(body.get("filters") or {})
+    if filters.get("keywords"):
+        raise Pass("over_time_keywords")
+    periods = filters.pop("time_period", None) or []
+    if len(periods) != 1 or periods[0].get("date_type") not in (None, "action_date") \
+            or not periods[0].get("start_date") or not periods[0].get("end_date"):
+        raise Pass("over_time_period")
+    start, end = periods[0]["start_date"], periods[0]["end_date"]
+    _check_window({"time_period": [{"start_date": start, "end_date": end}]})
+    codes = filters.get("award_type_codes")
+    note = not codes and not any(filters.get(k) for k in CONTRACT_ONLY_FILTERS)  # answered contracts-only
+    if codes:
+        copied = set(CONTRACT_CODES) | set(IDV_CODES)
+        if not set(codes) & copied:
+            raise Pass("award_type_not_copied")
+        note = note or bool(set(codes) - copied)
+    db, fts = _connections()
+    parts = {"Contract_Obligations": CONTRACT_CODES, "Idv_Obligations": IDV_CODES}
+    # Both groups in one scan: _where puts the award-type condition first; the rest is the same for both.
+    type_sql: dict[str, str] = {}
+    type_args: dict[str, list[Any]] = {}
+    common: list[str] = []
+    common_args: list[Any] = []
+    for key, group_codes in parts.items():
+        use = [c for c in (codes or group_codes) if c in group_codes]
+        if not use:
+            continue
+        where, args, _r, _k = _where({**filters, "award_type_codes": use}, fts, "tx")
+        targs = args[:len(use)] if where[0].startswith("a.award_type_code IN") else []
+        type_sql[key], type_args[key] = where[0], targs
+        common, common_args = where[1:], args[len(targs):]
+    keys = list(type_sql)
+    fy = "(year(a.action_date) + CASE WHEN month(a.action_date) >= 10 THEN 1 ELSE 0 END)"
+    fm = "((month(a.action_date) + 2) % 12 + 1)"
+    part = "0" if group == "fiscal_year" else f"(({fm} - 1) // 3 + 1)" if group == "quarter" else fm
+    sums_sql = ", ".join(f"sum(a.federal_action_obligation) FILTER (WHERE {type_sql[k]})" for k in keys)
+    any_type = "(" + " OR ".join(type_sql[k] for k in keys) + ")"
+    targs = [x for k in keys for x in type_args[k]]
+    sql = (f"SELECT {fy}, {part}, {sums_sql} FROM tx a WHERE {any_type} AND "
+           + " AND ".join([*common, "a.action_date BETWEEN ? AND ?"]) + " GROUP BY 1, 2")
+    sums: dict[tuple[int, int], dict[str, float]] = {}
+    for row in db.execute(sql, [*targs, *targs, *common_args, start, end]).fetchall():
+        for k, total in zip(keys, row[2:]):
+            if total is not None:
+                sums.setdefault((int(row[0]), int(row[1])), {})[k] = float(total)
+    results = []
+    for y, q in _fy_periods(start, end, group):
+        got = sums.get((y, q), {})
+        c, i = round(got.get("Contract_Obligations", 0), 2), round(got.get("Idv_Obligations", 0), 2)
+        tp: dict[str, str] = {"fiscal_year": str(y)}
+        if group == "quarter":
+            tp["quarter"] = str(q)
+        elif group == "month":
+            tp["month"] = str(q)
+        results.append({
+            "aggregated_amount": round(c + i, 2), "time_period": tp,
+            "Contract_Obligations": c, "Direct_Obligations": 0, "Grant_Obligations": 0, "Idv_Obligations": i,
+            "Loan_Obligations": 0, "Other_Obligations": 0, "total_outlays": None, "Contract_Outlays": None,
+            "Direct_Outlays": None, "Grant_Outlays": None, "Idv_Outlays": None, "Loan_Outlays": None,
+            "Other_Outlays": None,
+        })
+    return {"group": group, "results": results, "spending_level": "transactions",
+            "messages": list(OVER_TIME_MESSAGES) + ([CONTRACTS_ONLY_NOTE] if note else [])}
+
+
+CATEGORY_MESSAGES = ['For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01.  For data going back to 2000-10-01, use either the Custom Award Download feature on the website or one of our download or bulk_download API endpoints as listed on https://api.usaspending.gov/docs/endpoints. ', "'subawards' will be deprecated in the future. Set ‘spending_level’ to ‘subawards’ instead. See documentation for more information. "]
+
+
+def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
+    if set(body) - {"filters", "limit", "page"}:
+        raise Pass("body_keys")
+    if category not in ("psc", "recipient", "awarding_agency", "funding_agency"):
+        raise Pass("category_" + category)
+    filters = dict(body.get("filters") or {})
+    if filters.get("keywords"):
+        raise Pass("category_keywords")
+    periods = filters.pop("time_period", None) or []
+    if len(periods) > 1 or (periods and periods[0].get("date_type") not in (None, "action_date")):
+        raise Pass("category_period")
+    _check_window({"time_period": periods} if periods else {})
+    codes = filters.get("award_type_codes")
+    note = not codes and not any(filters.get(k) for k in CONTRACT_ONLY_FILTERS)  # answered contracts-only
+    if not codes:
+        filters["award_type_codes"] = ["*ALL*"]
+    limit = int(body.get("limit") or 10)
+    page = int(body.get("page") or 1)
+    db, fts = _connections()
+    where, args, _r, _k = _where(filters, fts, "tx")
+    for p in periods:
+        where.append("a.action_date BETWEEN ? AND ?")
+        args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
+    w = " AND ".join(where or ["TRUE"])
+    if category == "psc":
+        key, extra = "a.product_or_service_code", "arg_max(a.product_or_service_code_description, a.action_date)"
+    elif category == "recipient":
+        key = "coalesce(a.recipient_uei, a.recipient_duns, a.recipient_name)"
+        extra = ("arg_max(a.recipient_name, a.action_date), arg_max(a.recipient_uei, a.action_date), "
+                 "arg_max(a.recipient_duns, a.action_date), bool_or(a.recipient_parent_uei IS NOT NULL OR a.recipient_parent_duns IS NOT NULL)")
+    else:
+        col = "awarding_agency_name" if category == "awarding_agency" else "funding_agency_name"
+        key, extra = f"a.{col}", f"min(a.{col})"
+    rows = db.execute(f"SELECT {key} AS k, sum(a.federal_action_obligation) AS amt, {extra} FROM tx a WHERE {w} "
+                      f"GROUP BY 1 HAVING k IS NOT NULL ORDER BY amt DESC, k LIMIT ? OFFSET ?",
+                      [*args, limit + 1, (page - 1) * limit]).fetchall()
+    has_next = len(rows) > limit
+    out = []
+    for r in rows[:limit]:
+        amt = _money(r[1])
+        if category == "psc":
+            out.append({"id": None, "code": r[0], "name": r[2], "amount": amt, "total_outlays": None})
+        elif category == "recipient":
+            name, uei, duns, has_parent = r[2], r[3], r[4], r[5]
+            out.append({"amount": amt, "recipient_id": _recipient_hash(uei, duns, bool(has_parent)), "name": name,
+                        "code": duns, "uei": uei, "total_outlays": None})
+        else:
+            ref = SNAP.toptier.get(r[0] or "") or {}
+            out.append({"id": ref.get("agency_id"), "code": ref.get("abbreviation"), "name": r[0],
+                        "agency_slug": ref.get("agency_slug"), "amount": amt, "total_outlays": None})
+    return {
+        "category": category, "spending_level": "transactions", "limit": limit,
+        "page_metadata": {"page": page, "next": page + 1 if has_next else None, "previous": page - 1 if page > 1 else None,
+                          "hasNext": has_next, "hasPrevious": page > 1},
+        "results": out, "messages": list(CATEGORY_MESSAGES) + ([CONTRACTS_ONLY_NOTE] if note else []),
+    }
+
+
 def last_updated(_params: dict[str, Any] | None) -> dict[str, Any]:
     m = SNAP.manifest or {}
     if not m.get("last_updated"):
         raise Pass("no_date")
     return {"last_updated": m["last_updated"]}
+
+
+# ---------------------------------------------------------------------------
+# awards/{generated id}: award detail from the award's latest transaction (FPDS values)
+# ---------------------------------------------------------------------------
+
+_TRUE = ("t", "true", "y", "yes", "1")
+_BIZ = [("nonprofit_organization", "Nonprofit Organization"), ("woman_owned_business", "Woman Owned Business"),
+        ("women_owned_small_business", "Women Owned Small Business"), ("veteran_owned_business", "Veteran Owned Business"),
+        ("service_disabled_veteran_owned_business", "Service Disabled Veteran Owned Business"),
+        ("minority_owned_business", "Minority Owned Business"), ("c8a_program_participant", "8a Program Participant"),
+        ("historically_underutilized_business_zone_hubzone_firm", "HUBZone Firm"),
+        ("small_disadvantaged_business", "Small Disadvantaged Business"),
+        ("foreign_owned", "Foreign Owned"), ("educational_institution", "Educational Institution"),
+        ("us_government_entity", "Government")]
+
+
+def _flag(v: Any) -> bool:
+    return str(v or "").strip().lower() in _TRUE
+
+
+def _biz_categories(a: dict[str, Any]) -> list[str]:
+    out = {label for col, label in _BIZ if _flag(a.get(col))}
+    size = (a.get("contracting_officers_determination_of_business_size") or "").upper()
+    out.add("Small Business" if size.startswith("SMALL") else "Not Designated a Small Business")
+    if _flag(a.get("for_profit_organization")) or _flag(a.get("nonprofit_organization")):
+        out.add("Category Business")
+    if (a.get("domestic_or_foreign_entity_code") or "") == "A":
+        out.add("U.S.-Owned Business")
+    return sorted(out)
+
+
+def _loc(a: dict[str, Any], pre: str, place: bool) -> dict[str, Any]:
+    if place:
+        cc, cn, city = a["primary_place_of_performance_country_code"], a["primary_place_of_performance_country_name"], a["primary_place_of_performance_city_name"]
+        fips, county = a["prime_award_transaction_place_of_performance_county_fips_code"], a["primary_place_of_performance_county_name"]
+        st, stn, zipc = a["primary_place_of_performance_state_code"], a["primary_place_of_performance_state_name"], a["primary_place_of_performance_zip_4"]
+        cd = a["prime_award_transaction_place_of_performance_cd_current"]
+    else:
+        cc, cn, city = a["recipient_country_code"], a["recipient_country_name"], a["recipient_city_name"]
+        fips, county = a["prime_award_transaction_recipient_county_fips_code"], a["recipient_county_name"]
+        st, stn, zipc = a["recipient_state_code"], a["recipient_state_name"], a["recipient_zip_4_code"]
+        cd = a["prime_award_transaction_recipient_cd_current"]
+    zipc = (zipc or "").strip()
+    loc = {"location_country_code": cc, "country_name": cn, "state_code": st, "state_name": stn, "city_name": city,
+           "county_code": fips[-3:] if fips else None, "county_name": county,
+           "address_line1": None if place else a["recipient_address_line_1"],
+           "address_line2": None if place else a["recipient_address_line_2"], "address_line3": None,
+           "congressional_code": cd.split("-")[-1] if cd else None,
+           "zip4": zipc[5:9] or None if len(zipc) > 5 else None, "zip5": zipc[:5] or None,
+           "foreign_postal_code": None, "foreign_province": None}
+    if place:
+        order = ["location_country_code", "country_name", "county_code", "county_name", "city_name", "state_code",
+                 "state_name", "congressional_code", "zip4", "zip5", "address_line1", "address_line2", "address_line3",
+                 "foreign_province", "foreign_postal_code"]
+    else:
+        order = ["location_country_code", "country_name", "state_code", "state_name", "city_name", "county_code",
+                 "county_name", "address_line1", "address_line2", "address_line3", "congressional_code", "zip4", "zip5",
+                 "foreign_postal_code", "foreign_province"]
+    return {k: loc[k] for k in order}
+
+
+def _agency(name: str | None, sub_code: str | None, sub_name: str | None, office: str | None) -> dict[str, Any] | None:
+    if not name:
+        return None
+    row = SNAP.toptier.get(name) or {}
+    return {"id": row.get("agency_id"), "has_agency_page": bool(row),
+            "toptier_agency": {"name": name, "code": row.get("toptier_code"), "abbreviation": row.get("abbreviation"),
+                               "slug": row.get("agency_slug")},
+            "subtier_agency": {"name": sub_name, "code": sub_code,
+                               "abbreviation": row.get("abbreviation") if sub_name == name else None},
+            "office_agency_name": office}
+
+
+def _defc(a: dict[str, Any], amount: Any) -> list[dict[str, Any]]:
+    codes = [c.split(":")[0].strip() for c in (a.get("disaster_emergency_fund_codes_for_overall_award") or "").split(";") if c.strip()]
+    if len(codes) != 1 or amount is None:
+        return []
+    return [{"code": codes[0], "amount": _money(amount)}]
+
+
+# Every column award_detail reads (plus the business-category flags and officers): a cold read of all
+# ~300 columns costs seconds on a slow disk.
+AWARD_DETAIL_COLS = tuple(dict.fromkeys((
+    "award_base_start_date", "award_first_action_date", "award_id_piid", "award_or_idv_flag", "award_type",
+    "award_type_code", "awarding_agency_name", "awarding_office_name", "awarding_sub_agency_code",
+    "awarding_sub_agency_name", "clinger_cohen_act_planning", "clinger_cohen_act_planning_code",
+    "commercial_item_acquisition_procedures", "commercial_item_acquisition_procedures_code",
+    "consolidated_contract", "consolidated_contract_code", "construction_wage_rate_requirements",
+    "construction_wage_rate_requirements_code", "contracting_officers_determination_of_business_size",
+    "cost_or_pricing_data", "cost_or_pricing_data_code", "current_total_value_of_award",
+    "disaster_emergency_fund_codes_for_overall_award", "dod_acquisition_program_code",
+    "dod_acquisition_program_description", "dod_claimant_program_code", "dod_claimant_program_description",
+    "domestic_or_foreign_entity", "domestic_or_foreign_entity_code", "evaluated_preference",
+    "evaluated_preference_code", "extent_competed", "extent_competed_code", "fair_opportunity_limited_sources",
+    "fair_opportunity_limited_sources_code", "fed_biz_opps", "fed_biz_opps_code", "for_profit_organization",
+    "foreign_funding", "foreign_funding_description", "funding_agency_name", "funding_office_name",
+    "funding_sub_agency_code", "funding_sub_agency_name", "idv_type", "idv_type_code",
+    "information_technology_commercial_item_category", "information_technology_commercial_item_category_code",
+    "interagency_contracting_authority", "interagency_contracting_authority_code", "labor_standards",
+    "labor_standards_code", "last_modified_date", "major_program", "materials_supplies_articles_equipment",
+    "materials_supplies_articles_equipment_code", "multi_year_contract", "multi_year_contract_code",
+    "multiple_or_single_award_idv", "naics_code", "naics_description", "national_interest_action",
+    "national_interest_action_code", "nonprofit_organization", "number_of_offers_received",
+    "ordering_period_end_date", "other_than_full_and_open_competition",
+    "other_than_full_and_open_competition_code", "parent_award_agency_id", "parent_award_agency_name",
+    "parent_award_id_piid", "parent_award_single_or_multiple", "parent_award_type",
+    "period_of_performance_current_end_date", "period_of_performance_potential_end_date",
+    "potential_total_value_of_award", "price_evaluation_adjustment_preference_percent_difference",
+    "primary_place_of_performance_city_name", "primary_place_of_performance_country_code",
+    "primary_place_of_performance_country_name", "primary_place_of_performance_county_name",
+    "primary_place_of_performance_state_code", "primary_place_of_performance_state_name",
+    "primary_place_of_performance_zip_4", "prime_award_base_transaction_description",
+    "prime_award_transaction_place_of_performance_cd_current",
+    "prime_award_transaction_place_of_performance_county_fips_code",
+    "prime_award_transaction_recipient_cd_current", "prime_award_transaction_recipient_county_fips_code",
+    "product_or_service_code", "product_or_service_code_description", "program_acronym",
+    "purchase_card_as_payment_method", "purchase_card_as_payment_method_code", "recipient_address_line_1",
+    "recipient_address_line_2", "recipient_city_name", "recipient_country_code", "recipient_country_name",
+    "recipient_county_name", "recipient_duns", "recipient_name", "recipient_parent_duns",
+    "recipient_parent_name", "recipient_parent_uei", "recipient_state_code", "recipient_state_name",
+    "recipient_uei", "recipient_zip_4_code", "sea_transportation", "sea_transportation_code",
+    "simplified_procedures_for_certain_commercial_items",
+    "simplified_procedures_for_certain_commercial_items_code",
+    "small_business_competitiveness_demonstration_program", "solicitation_identifier",
+    "solicitation_procedures", "solicitation_procedures_code", "subcontracting_plan",
+    "subcontracting_plan_code", "total_dollars_obligated", "total_outlayed_amount_for_overall_award",
+    "type_of_contract_pricing", "type_of_contract_pricing_code", "type_of_idc", "type_of_idc_code",
+    "type_of_set_aside", "type_of_set_aside_code",
+    *(col for col, _label in _BIZ),
+    *(f"highly_compensated_officer_{i}_{k}" for i in range(1, 6) for k in ("name", "amount")),
+)))
+
+
+def award_detail(award_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"CONT_(AWD|IDV)_.+", award_id or ""):
+        raise Pass("award_id_form")
+    db, _ = _connections()
+    found = db.execute("SELECT " + ", ".join(f'"{c}"' for c in AWARD_DETAIL_COLS)
+                       + " FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchall()
+    if not found:
+        raise Pass("award_not_in_copy")
+    a = dict(zip([d[0] for d in db.description], found[0]))
+    is_idv = a["award_or_idv_flag"] == "IDV"
+    if is_idv:
+        try:
+            typ, typ_desc = _idc_type(a)
+        except Pass:
+            typ, typ_desc = "IDV_" + (a["idv_type_code"] or ""), a["idv_type"]
+    else:
+        typ, typ_desc = a["award_type_code"], a["award_type"]
+    parent = None
+    if a["parent_award_id_piid"]:
+        pkey = f"CONT_IDV_{a['parent_award_id_piid']}_{a['parent_award_agency_id']}"
+        prow = db.execute("SELECT awarding_agency_name, type_of_idc, idv_type, multiple_or_single_award_idv "
+                          "FROM awards WHERE contract_award_unique_key = ?", [pkey]).fetchone()
+        top = prow[0] if prow else None
+        trow = SNAP.toptier.get(top or "") or {}
+        parent = {"agency_id": trow.get("agency_id"), "agency_name": top, "agency_slug": trow.get("agency_slug"),
+                  "sub_agency_id": a["parent_award_agency_id"], "sub_agency_name": a["parent_award_agency_name"],
+                  "award_id": None, "generated_unique_award_id": pkey,
+                  "idv_type_description": prow[2] if prow else a["parent_award_type"],
+                  "multiple_or_single_aw_desc": prow[3] if prow else a["parent_award_single_or_multiple"],
+                  "piid": a["parent_award_id_piid"], "type_of_idc_description": prow[1] if prow else None}
+    g = a.get
+    ltcd = {
+        "idv_type_description": g("idv_type") if is_idv else None, "type_of_idc_description": g("type_of_idc") if is_idv else None,
+        "referenced_idv_agency_iden": g("parent_award_agency_id"), "referenced_idv_agency_desc": g("parent_award_agency_name"),
+        "solicitation_identifier": g("solicitation_identifier"), "solicitation_procedures": g("solicitation_procedures_code"),
+        "number_of_offers_received": None if g("number_of_offers_received") is None else str(g("number_of_offers_received")),
+        "extent_competed": g("extent_competed_code"), "type_set_aside": g("type_of_set_aside_code"),
+        "type_set_aside_description": g("type_of_set_aside"), "evaluated_preference": g("evaluated_preference_code"),
+        "fed_biz_opps": g("fed_biz_opps_code"), "fed_biz_opps_description": g("fed_biz_opps"),
+        "small_business_competitive": _flag(g("small_business_competitiveness_demonstration_program")),
+        "product_or_service_code": g("product_or_service_code"), "naics": g("naics_code"), "naics_description": g("naics_description"),
+        "sea_transportation": g("sea_transportation_code"), "clinger_cohen_act_planning": g("clinger_cohen_act_planning_code"),
+        "labor_standards": g("labor_standards_code"), "cost_or_pricing_data": g("cost_or_pricing_data_code"),
+        "domestic_or_foreign_entity": g("domestic_or_foreign_entity_code"), "foreign_funding": g("foreign_funding"),
+        "major_program": g("major_program"), "program_acronym": g("program_acronym"),
+        "subcontracting_plan": g("subcontracting_plan_code"), "multi_year_contract": g("multi_year_contract_code"),
+        "consolidated_contract": g("consolidated_contract_code"), "type_of_contract_pricing": g("type_of_contract_pricing_code"),
+        "national_interest_action": g("national_interest_action_code"),
+        "multiple_or_single_award_description": g("multiple_or_single_award_idv"),
+        "solicitation_procedures_description": g("solicitation_procedures"), "extent_competed_description": g("extent_competed"),
+        "other_than_full_and_open": g("other_than_full_and_open_competition_code"),
+        "other_than_full_and_open_description": g("other_than_full_and_open_competition"),
+        "commercial_item_acquisition": g("commercial_item_acquisition_procedures_code"),
+        "commercial_item_acquisition_description": g("commercial_item_acquisition_procedures"),
+        "commercial_item_test_program": g("simplified_procedures_for_certain_commercial_items_code"),
+        "commercial_item_test_program_description": g("simplified_procedures_for_certain_commercial_items"),
+        "evaluated_preference_description": g("evaluated_preference"),
+        "fair_opportunity_limited": g("fair_opportunity_limited_sources_code"),
+        "fair_opportunity_limited_description": g("fair_opportunity_limited_sources"),
+        "product_or_service_description": g("product_or_service_code_description"),
+        "dod_claimant_program": g("dod_claimant_program_code"), "dod_claimant_program_description": g("dod_claimant_program_description"),
+        "dod_acquisition_program": g("dod_acquisition_program_code"),
+        "dod_acquisition_program_description": g("dod_acquisition_program_description"),
+        "information_technology_commercial_item_category": g("information_technology_commercial_item_category_code"),
+        "information_technology_commercial_item_category_description": g("information_technology_commercial_item_category"),
+        "sea_transportation_description": g("sea_transportation"),
+        "clinger_cohen_act_planning_description": g("clinger_cohen_act_planning"),
+        "construction_wage_rate": g("construction_wage_rate_requirements_code"),
+        "construction_wage_rate_description": g("construction_wage_rate_requirements"),
+        "labor_standards_description": g("labor_standards"),
+        "materials_supplies": g("materials_supplies_articles_equipment_code"),
+        "materials_supplies_description": g("materials_supplies_articles_equipment"),
+        "cost_or_pricing_data_description": g("cost_or_pricing_data"),
+        "domestic_or_foreign_entity_description": g("domestic_or_foreign_entity"),
+        "foreign_funding_description": g("foreign_funding_description"),
+        "interagency_contracting_authority": g("interagency_contracting_authority_code"),
+        "interagency_contracting_authority_description": g("interagency_contracting_authority"),
+        "price_evaluation_adjustment": g("price_evaluation_adjustment_preference_percent_difference"),
+        "subcontracting_plan_description": g("subcontracting_plan"), "multi_year_contract_description": g("multi_year_contract"),
+        "purchase_card_as_payment_method": g("purchase_card_as_payment_method_code"),
+        "purchase_card_as_payment_method_description": g("purchase_card_as_payment_method"),
+        "consolidated_contract_description": g("consolidated_contract"),
+        "type_of_contract_pricing_description": g("type_of_contract_pricing"),
+        "national_interest_action_description": g("national_interest_action"),
+    }
+    has_parent = bool(a["recipient_parent_uei"] or a["recipient_parent_duns"])
+    rhash = _recipient_hash(a["recipient_uei"], a["recipient_duns"], has_parent)
+    phash = _recipient_hash(a["recipient_parent_uei"], a["recipient_parent_duns"], True)
+    phash = phash[:-2] + "-P" if phash and has_parent else None
+    psc, naics = a["product_or_service_code"] or "", a["naics_code"] or ""
+    pot = a["period_of_performance_potential_end_date"]
+    outlay = a["total_outlayed_amount_for_overall_award"]
+    return {
+        "id": None, "generated_unique_award_id": award_id, "piid": a["award_id_piid"],
+        "category": "idv" if is_idv else "contract", "type": typ, "type_description": typ_desc,
+        "description": a["prime_award_base_transaction_description"],
+        "total_obligation": _money(a["total_dollars_obligated"]), "subaward_count": None, "total_subaward_amount": None,
+        "date_signed": _day(a["award_first_action_date"]),
+        "base_exercised_options": None if is_idv else _money(a["current_total_value_of_award"]),
+        "base_and_all_options": _money(a["potential_total_value_of_award"]),
+        "total_account_outlay": _money(outlay), "total_account_obligation": _money(a["total_dollars_obligated"]),
+        "account_outlays_by_defc": _defc(a, outlay), "account_obligations_by_defc": _defc(a, a["total_dollars_obligated"]),
+        "parent_award": parent, "latest_transaction_contract_data": ltcd,
+        "funding_agency": _agency(a["funding_agency_name"], a["funding_sub_agency_code"], a["funding_sub_agency_name"], a["funding_office_name"]),
+        "awarding_agency": _agency(a["awarding_agency_name"], a["awarding_sub_agency_code"], a["awarding_sub_agency_name"], a["awarding_office_name"]),
+        "period_of_performance": {"start_date": _day(a["award_base_start_date"]),
+                                  "end_date": _day(a["ordering_period_end_date"] if is_idv else a["period_of_performance_current_end_date"]),
+                                  "last_modified_date": _day(a["last_modified_date"]),
+                                  "potential_end_date": (_day(pot) + " 00:00:00") if pot else None},
+        "recipient": {"recipient_hash": rhash, "recipient_name": a["recipient_name"], "recipient_uei": a["recipient_uei"],
+                      "recipient_unique_id": a["recipient_duns"], "parent_recipient_hash": phash,
+                      "parent_recipient_name": a["recipient_parent_name"], "parent_recipient_uei": a["recipient_parent_uei"],
+                      "parent_recipient_unique_id": a["recipient_parent_duns"],
+                      "business_categories": _biz_categories(a), "location": _loc(a, "recipient", False)},
+        "executive_details": {"officers": [{"name": a[f"highly_compensated_officer_{i}_name"],
+                                            "amount": _money(a[f"highly_compensated_officer_{i}_amount"])} for i in range(1, 6)]},
+        "place_of_performance": _loc(a, "pop", True),
+        "psc_hierarchy": {"toptier_code": {"code": psc[:1], "description": None} if psc else {},
+                          "midtier_code": {"code": psc[:2], "description": None} if psc else {},
+                          "subtier_code": {},
+                          "base_code": {"code": psc, "description": a["product_or_service_code_description"]} if psc else {}},
+        "naics_hierarchy": {"toptier_code": {"code": naics[:2], "description": None} if naics else {},
+                            "midtier_code": {"code": naics[:4], "description": None} if naics else {},
+                            "base_code": {"code": naics, "description": a["naics_description"]} if naics else {}},
+        "total_outlay": _money(outlay),
+    }
+
+
+# ---------------------------------------------------------------------------
+# idvs/amounts/{generated id}: child and grandchild totals from the awards table (FPDS values)
+# ---------------------------------------------------------------------------
+
+AMOUNT_COLS = ("award_id_piid, awarding_sub_agency_code, parent_award_agency_id, award_or_idv_flag, "
+               "total_dollars_obligated, current_total_value_of_award, potential_total_value_of_award")
+MAX_CHILD_IDVS = 5000
+
+
+def _children(db: Any, piid: str, agency: str) -> list[tuple]:
+    """An IDV's direct children: an indexed fetch on the parent PIID, then the agency check here."""
+    rows = db.execute("SELECT " + AMOUNT_COLS + " FROM awards WHERE parent_award_id_piid = ?", [piid]).fetchall()
+    return [r for r in rows if r[2] == agency]
+
+
+def _sums(rows: list[tuple]) -> tuple[int, float, float, float]:
+    from decimal import Decimal
+    zero = Decimal(0)
+    return (len(rows), float(sum((r[4] or zero for r in rows), zero)), float(sum((r[5] or zero for r in rows), zero)),
+            float(sum((r[6] or zero for r in rows), zero)))
+
+
+def idv_amounts(award_id: str) -> dict[str, Any]:
+    m = _IDV_KEY.match(award_id) if isinstance(award_id, str) else None
+    if not m:
+        raise Pass("idv_id_form")
+    if not (SNAP.manifest or {}).get("complete"):
+        raise Pass("needs_all_years")
+    piid, agency = m.group(1), m.group(2)
+    db, _ = _connections()
+    if not db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]:
+        raise Pass("idv_not_in_copy")
+    kids = _children(db, piid, agency)
+    child_idvs = [r for r in kids if r[3] == "IDV"]
+    child_awards = [r for r in kids if r[3] == "AWARD"]
+    # Grandchildren: every award under a child IDV, at any depth (USAspending's rollup less the direct children).
+    grand: list[tuple] = []
+    seen = {(piid, agency)}
+    queue = [(r[0], r[1]) for r in child_idvs]
+    while queue:
+        key = queue.pop()
+        if key in seen or key[0] is None:
+            continue
+        seen.add(key)
+        if len(seen) > MAX_CHILD_IDVS:
+            raise Pass("idv_too_many_children")
+        for r in _children(db, *key):
+            if r[3] == "IDV":
+                queue.append((r[0], r[1]))
+            else:
+                grand.append(r)
+    cn, cobl, ccur, cpot = _sums(child_awards)
+    gn, gobl, gcur, gpot = _sums(grand)
+    # File C (account) obligations and outlays are not in the contract files: null.
+    return {
+        "award_id": None, "generated_unique_award_id": award_id,
+        "child_idv_count": len(child_idvs), "child_award_count": cn,
+        "child_award_total_obligation": round(cobl, 2), "child_award_total_outlay": None,
+        "child_award_base_and_all_options_value": round(cpot, 2),
+        "child_award_base_exercised_options_val": round(ccur, 2),
+        "child_total_account_outlay": None, "child_total_account_obligation": None,
+        "child_account_outlays_by_defc": [], "child_account_obligations_by_defc": [],
+        "grandchild_award_count": gn, "grandchild_award_total_obligation": round(gobl, 2),
+        "grandchild_award_total_outlay": None,
+        "grandchild_award_base_and_all_options_value": round(gpot, 2),
+        "grandchild_award_base_exercised_options_val": round(gcur, 2),
+        "grandchild_total_account_outlay": None, "grandchild_total_account_obligation": None,
+        "grandchild_account_outlays_by_defc": [], "grandchild_account_obligations_by_defc": [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Warm lists: built once per copy (and data date) in the background, then answered from memory.
+#   recipients  trailing-12-month contract obligations per recipient (P / C / R rows, like /recipient/)
+#   psc, naics  distinct codes with their latest description
+#   agencies    distinct awarding / funding agency + sub-agency pairs
+# A precomputed table in copy.duckdb (built by load.py) would make the first build unnecessary.
+# ---------------------------------------------------------------------------
+
+_WARM_LOCK = threading.Lock()
+_WARM: dict[str, Any] = {"key": None, "state": "idle", "seconds": None, "error": None, "data": {}}
+
+
+def _warm_key() -> tuple[str, str] | None:
+    m = SNAP.manifest
+    return (m["base"], str(m.get("data_date"))) if m else None
+
+
+def _warm_start() -> None:
+    key = _warm_key()
+    if key is None:
+        return
+    with _WARM_LOCK:
+        if _WARM["key"] == key and _WARM["state"] in ("building", "ready"):
+            return
+        _WARM.update(key=key, state="building", error=None)
+    threading.Thread(target=_warm_build, args=(key,), name="copy-warm", daemon=True).start()
+
+
+def _warm_get(name: str) -> Any:
+    SNAP.refresh()
+    key = _warm_key()
+    with _WARM_LOCK:
+        if _WARM["key"] == key and _WARM["state"] == "ready":
+            return _WARM["data"][name]
+    _warm_start()
+    raise Pass("warming")
+
+
+def _recipient_rows(db: Any, data_date: str) -> list[tuple]:
+    """(id, duns, uei, name, level, amount, NAME, UEI, DUNS) sorted by amount desc; last 12 months of contracts."""
+    import datetime as _dt
+    end = _dt.date.fromisoformat(data_date)
+    start = end.replace(year=end.year - 1) if not (end.month == 2 and end.day == 29) else end - _dt.timedelta(days=365)
+    rows = db.execute("""
+        SELECT arg_max(recipient_uei, action_date), arg_max(recipient_duns, action_date),
+               arg_max(recipient_name, action_date), arg_max(recipient_parent_uei, action_date),
+               arg_max(recipient_parent_duns, action_date), arg_max(recipient_parent_name, action_date),
+               sum(federal_action_obligation)
+        FROM tx WHERE action_date > ? AND action_date <= ?
+        GROUP BY coalesce('uei-' || recipient_uei, 'duns-' || recipient_duns, 'name-' || recipient_name)""",
+                      [start, end]).fetchall()
+    out: list[tuple] = []
+    parents: dict[str, list] = {}
+    from decimal import Decimal
+    for uei, duns, name, puei, pduns, pname, amt in rows:
+        amt = amt or Decimal(0)
+        has_parent = bool(puei or pduns)
+        rid = _recipient_hash(uei, duns, has_parent, name)
+        out.append((rid, duns, uei, name, "C" if has_parent else "R", amt))
+        if has_parent:
+            p = parents.setdefault("uei-" + puei if puei else "duns-" + pduns, [puei, pduns, pname, Decimal(0)])
+            p[3] += amt
+            if not p[2] and pname:
+                p[2] = pname
+    for puei, pduns, pname, amt in parents.values():
+        h = _recipient_hash(puei, pduns, True)
+        out.append((h[:-2] + "-P" if h else None, pduns, puei, pname, "P", amt))
+    out = [(rid, duns, uei, name, lvl, round(float(amt), 2), (name or "").upper(), uei or "", duns or "")
+           for rid, duns, uei, name, lvl, amt in out]
+    out.sort(key=lambda r: (-r[5], r[3] or ""))
+    return out
+
+
+def _code_rows(db: Any, code: str, desc: str) -> list[tuple[str, str]]:
+    return sorted(db.execute(f"SELECT {code}, arg_max({desc}, action_date) FROM awards WHERE {code} IS NOT NULL "
+                             f"GROUP BY 1").fetchall())
+
+
+def _agency_rows(db: Any) -> list[dict[str, Any]]:
+    """Agency + sub-agency pairs seen in the copy, shaped like ref_snapshot's agencies.json rows."""
+    by_key: dict[tuple, dict[str, Any]] = {}
+    for kind in ("awarding", "funding"):
+        for top_code, top, sub in db.execute(
+                f"SELECT {kind}_agency_code, {kind}_agency_name, {kind}_sub_agency_name FROM awards "
+                f"WHERE {kind}_sub_agency_name IS NOT NULL GROUP BY ALL").fetchall():
+            ref = SNAP.toptier.get(top or "") or {}
+            is_top = bool(top) and sub == top
+            row = by_key.setdefault((top, sub), {
+                "id": ref.get("agency_id") if is_top else None, "toptier_flag": is_top,
+                "toptier_code": ref.get("toptier_code") or top_code, "toptier_abbreviation": ref.get("abbreviation"),
+                "toptier_name": top, "subtier_name": sub,
+                "subtier_abbreviation": ref.get("abbreviation") if is_top else None, "seen_as": []})
+            row["seen_as"].append(kind)
+    return list(by_key.values())
+
+
+def _warm_build(key: tuple[str, str]) -> None:
+    t = time.monotonic()
+    try:
+        db, _ = _connections()
+        # One indexed lookup per index, so the first real calls find them loaded.
+        for sql in ("SELECT count(*) FROM tx WHERE contract_award_unique_key = 'x'",
+                    "SELECT count(*) FROM awards WHERE contract_award_unique_key = 'x'",
+                    "SELECT count(*) FROM awards WHERE parent_award_id_piid = 'x'",
+                    "SELECT count(*) FROM awards WHERE award_id_piid = 'x'",
+                    "SELECT count(*) FROM awards WHERE award_rowid = -1"):
+            db.execute(sql).fetchall()
+        data = {"recipients": _recipient_rows(db, key[1]),
+                "psc": _code_rows(db, "product_or_service_code", "product_or_service_code_description"),
+                "naics": _code_rows(db, "naics_code", "naics_description"),
+                "agencies": _agency_rows(db)}
+    except Exception as e:  # noqa: BLE001 - reported on /health; requests keep passing
+        with _WARM_LOCK:
+            if _WARM["key"] == key:
+                _WARM.update(state="failed", error=type(e).__name__)
+        return
+    with _WARM_LOCK:
+        if _WARM["key"] == key:
+            _WARM.update(state="ready", data=data, seconds=round(time.monotonic() - t, 1))
+
+
+# ---------------------------------------------------------------------------
+# recipient/ (search_recipients) and autocompletes
+# ---------------------------------------------------------------------------
+
+def _page_meta(page: int, limit: int, total: int) -> dict[str, Any]:
+    has_next = page * limit < total
+    return {"page": page, "total": total, "limit": limit, "next": page + 1 if has_next else None,
+            "previous": page - 1 if page > 1 else None, "hasNext": has_next, "hasPrevious": page > 1}
+
+
+def search_recipients(body: dict[str, Any]) -> dict[str, Any]:
+    if set(body) - {"keyword", "award_type", "sort", "order", "limit", "page"}:
+        raise Pass("body_keys")
+    if (body.get("award_type") or "all") != "contracts":
+        raise Pass("recipient_award_type")
+    sort = body.get("sort") or "amount"
+    if sort not in ("amount", "name", "duns", "uei"):
+        raise Pass("recipient_sort")
+    desc = body.get("order", "desc") != "asc"
+    limit = int(body.get("limit") or 50)
+    page = int(body.get("page") or 1)
+    rows = _warm_get("recipients")
+    kw = str(body.get("keyword") or "").strip().upper()
+    if kw:
+        rows = [r for r in rows if kw in r[6] or r[7] == kw or r[8] == kw]
+    if sort == "amount":
+        if not desc:
+            rows = rows[::-1]
+    else:
+        i = {"name": 3, "duns": 1, "uei": 2}[sort]
+        present = sorted((r for r in rows if r[i]), key=lambda r: r[i], reverse=desc)
+        rows = present + [r for r in rows if not r[i]]
+    part = rows[(page - 1) * limit:page * limit]
+    return {"page_metadata": _page_meta(page, limit, len(rows)),
+            "results": [{"id": r[0], "duns": r[1], "uei": r[2], "name": r[3], "recipient_level": r[4],
+                         "amount": r[5]} for r in part]}
+
+
+RECIPIENT_AC_MESSAGES = ["The response value of 'recipient_level' is deprecated to avoid to confusion when returning "
+                         "only a single Recipient in the response. The request value of 'recipient_levels' will "
+                         "continue to limit the response."]
+AGENCY_AC_MESSAGES = ["This endpoint is DEPRECATED. Please refer to the api contracts."]
+
+
+def _ac_args(body: dict[str, Any]) -> tuple[str, int]:
+    if set(body) - {"search_text", "limit"}:
+        raise Pass("body_keys")
+    text = str(body.get("search_text") or "").strip()
+    if not text:
+        raise Pass("search_text")
+    return text, max(1, min(int(body.get("limit") or 10), 500))
+
+
+def autocomplete_recipient(body: dict[str, Any]) -> dict[str, Any]:
+    """Recipient names: recent contractors (by 12-month amount, names starting with the text first), then
+    any other name in the keyword index (most awards first)."""
+    text, limit = _ac_args(body)
+    up = text.upper()
+    names: list[str] = []
+    try:
+        recent = [r for r in _warm_get("recipients") if r[4] != "P" and up in r[6]]
+    except Pass:
+        recent = []
+    recent.sort(key=lambda r: not r[6].startswith(up))
+    for r in recent:
+        if r[3] and r[3] not in names:
+            names.append(r[3])
+        if len(names) >= limit:
+            break
+    if len(names) < limit:
+        tokens = re.findall(r"[0-9A-Za-z]+", text)
+        if tokens:
+            db, fts = _connections()
+            phrase = 'recipient_name : "' + " ".join(tokens) + '"*'
+            # Award ids only (reading the index's stored text is slow), an even sample of them, then the
+            # names from the awards table: a name's share of the sample ranks it.
+            ids = [r[0] for r in fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT 20000",
+                                             (phrase,))]
+            sample = ids[::max(1, len(ids) // 1000)][:1000]
+            counts: dict[str, int] = dict(db.execute(
+                "SELECT recipient_name, count(*) FROM awards WHERE award_rowid IN (SELECT unnest(?::BIGINT[])) "
+                "AND recipient_name IS NOT NULL GROUP BY 1", [sample]).fetchall()) if sample else {}
+            for n in sorted(counts, key=lambda n: (not n.upper().startswith(up), -counts[n], n)):
+                if n not in names:
+                    names.append(n)
+                if len(names) >= limit:
+                    break
+    names = names[:limit]
+    return {"count": len(names),
+            "results": [{"recipient_name": n, "recipient_level": None, "uei": None, "duns": None} for n in names],
+            "messages": list(RECIPIENT_AC_MESSAGES)}
+
+
+def autocomplete_psc(body: dict[str, Any]) -> dict[str, Any]:
+    """Live matches the exact code, or the text anywhere in the description; ordered by code."""
+    text, limit = _ac_args(body)
+    up = text.upper()
+    ref = SNAP.ref.get("psc")
+    if ref:
+        rows = sorted({(r["code"], r.get("description")) for r in ref
+                       if r.get("level", 1) >= 1 and r.get("code") and r.get("description")})
+    else:
+        rows = _warm_get("psc")
+    out = [{"product_or_service_code": c, "psc_description": d} for c, d in rows
+           if c.upper() == up or up in (d or "").upper()]
+    return {"results": out[:limit]}
+
+
+def autocomplete_naics(body: dict[str, Any]) -> dict[str, Any]:
+    """Six-digit codes containing the text, or descriptions containing it. Current codes first."""
+    text, limit = _ac_args(body)
+    up = text.upper()
+    ref = SNAP.ref.get("naics")
+    if ref:
+        rows = [(str(r["code"]), r.get("description"), r.get("year_retired")) for r in ref
+                if len(str(r.get("code") or "")) == 6]
+    else:
+        rows = [(c, d, None) for c, d in _warm_get("naics") if len(c) == 6]
+    out = [r for r in rows if up in r[0] or up in (r[1] or "").upper()]
+    out.sort(key=lambda r: (r[2] is not None, r[0]))
+    return {"results": [{"naics": c, "naics_description": d, "year_retired": y} for c, d, y in out[:limit]]}
+
+
+def _autocomplete_agency(body: dict[str, Any], kind: str) -> dict[str, Any]:
+    """Sub-agency name or abbreviation containing the text; top-tier rows first, then by agency names."""
+    text, limit = _ac_args(body)
+    up = text.upper()
+    rows = SNAP.ref.get("agencies") or _warm_get("agencies")
+    hits = [r for r in rows if (not r.get("seen_as") or kind in r["seen_as"])
+            and (up in (r.get("subtier_name") or "").upper() or up in (r.get("subtier_abbreviation") or "").upper())]
+    hits.sort(key=lambda r: (not r.get("toptier_flag"), r.get("toptier_name") or "", r.get("subtier_name") or ""))
+    return {"results": [{"id": r.get("id"), "toptier_flag": bool(r.get("toptier_flag")),
+                         "toptier_agency": {"toptier_code": r.get("toptier_code"),
+                                            "abbreviation": r.get("toptier_abbreviation"),
+                                            "name": r.get("toptier_name")},
+                         "subtier_agency": {"abbreviation": r.get("subtier_abbreviation"),
+                                            "name": r.get("subtier_name")}} for r in hits[:limit]],
+            "messages": list(AGENCY_AC_MESSAGES)}
 
 
 ROUTES = {
@@ -734,8 +1672,56 @@ ROUTES = {
     ("POST", "/api/v2/idvs/awards/"): idv_awards,
     ("POST", "/api/v2/idvs/activity/"): idv_activity,
     ("POST", "/api/v2/search/spending_by_transaction/"): spending_by_transaction,
+    ("POST", "/api/v2/search/spending_over_time/"): spending_over_time,
     ("GET", "/api/v2/awards/last_updated/"): last_updated,
+    ("POST", "/api/v2/recipient/"): search_recipients,
+    ("POST", "/api/v2/autocomplete/recipient/"): autocomplete_recipient,
+    ("POST", "/api/v2/autocomplete/psc/"): autocomplete_psc,
+    ("POST", "/api/v2/autocomplete/naics/"): autocomplete_naics,
+    ("POST", "/api/v2/autocomplete/awarding_agency/"): lambda b: _autocomplete_agency(b, "awarding"),
+    ("POST", "/api/v2/autocomplete/funding_agency/"): lambda b: _autocomplete_agency(b, "funding"),
 }
+# Paths that carry an id: (method or None for any, regex, handler taking the id, stats pattern).
+ID_ROUTES = (
+    ("POST", re.compile(r"/api/v2/search/spending_by_category/([a-z_]+)/"),
+     lambda cat: (lambda b: spending_by_category(b, cat)), "/api/v2/search/spending_by_category/{category}/"),
+    ("GET", re.compile(r"/api/v2/awards/(CONT_(?:AWD|IDV)_[^/]+)/"),
+     lambda aid: (lambda _p: award_detail(aid)), "/api/v2/awards/{id}/"),
+    (None, re.compile(r"/api/v2/idvs/amounts/([^/]+)/"),
+     lambda aid: (lambda _p: idv_amounts(aid)), "/api/v2/idvs/amounts/{id}/"),
+)
+CATEGORIES = {"awarding_agency", "awarding_subagency", "funding_agency", "funding_subagency", "recipient",
+              "recipient_duns", "cfda", "psc", "naics", "country", "county", "district", "state_territory",
+              "federal_account", "defc"}
+
+
+MAX_AGE_DAYS = int(os.environ.get("USASPENDING_COPY_MAX_AGE_DAYS", "3"))
+
+
+def _stale(m: dict[str, Any]) -> bool:
+    """True when the copy's data date is more than MAX_AGE_DAYS old (or unreadable)."""
+    import datetime as _dt
+    try:
+        age = (_dt.date.today() - _dt.date.fromisoformat(str(m.get("data_date")))).days
+    except ValueError:
+        return True
+    return age > MAX_AGE_DAYS
+
+
+def _route(method: str, path: Any) -> Any:
+    fn = ROUTES.get((method, path))
+    if fn is None and isinstance(path, str):
+        for want, rx, make, _pattern in ID_ROUTES:
+            m = rx.fullmatch(path)
+            if m and want in (None, method):
+                return make(m.group(1))
+    return fn
+
+
+# Answers kept in memory, keyed on the copy, data date and the exact request (passes are never kept).
+CACHE_ENTRIES = int(os.environ.get("USASPENDING_COPY_CACHE_ENTRIES", "512"))
+_CACHE: collections.OrderedDict[tuple, dict[str, Any]] = collections.OrderedDict()
+_CACHE_LOCK = threading.Lock()
 
 
 def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, Any]:
@@ -744,33 +1730,142 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
         return {"pass": "disabled"}
     if SNAP.manifest is None:
         return {"pass": "no_manifest"}
-    fn = ROUTES.get((method, path))
+    if _stale(SNAP.manifest):
+        return {"pass": "stale"}
+    fn = _route(method, path)
     if fn is None:
         return {"pass": "endpoint"}
+    arg = body if method == "POST" else params
     try:
-        answer = fn(body if method == "POST" else params)
+        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), method, path,
+               json.dumps(arg, sort_keys=True, default=str))
+    except (TypeError, ValueError):
+        key = None
+    if key is not None:
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+            if hit is not None:
+                _CACHE.move_to_end(key)
+                return hit
+    try:
+        answer = fn(arg)
     except Pass as p:
         return {"pass": str(p)}
     except (duckdb.Error, sqlite3.Error, ValueError, TypeError, KeyError) as e:
         return {"pass": "error_" + type(e).__name__}
-    return {"answer": answer, "data_date": SNAP.manifest.get("data_date")}
+    result = {"answer": answer, "data_date": SNAP.manifest.get("data_date")}
+    if key is not None:
+        with _CACHE_LOCK:
+            if _CACHE and next(iter(_CACHE))[:2] != key[:2]:
+                _CACHE.clear()  # a new copy (or data date): older answers are retired
+            _CACHE[key] = result
+            while len(_CACHE) > CACHE_ENTRIES:
+                _CACHE.popitem(last=False)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Counters: per endpoint pattern, outcomes and a latency histogram. Counts only.
+# ---------------------------------------------------------------------------
+
+LATENCY_BUCKETS = ((0.25, "<0.25"), (0.5, "<0.5"), (1.0, "<1"), (2.0, "<2"), (4.0, "<4"), (8.0, "<8"))
+_STATS: dict[str, dict[str, dict[str, int]]] = {}
+_STATS_SINCE = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+_MAX_REASONS = 200  # per path, so an odd input can never grow the table without bound
+
+
+def _path_pattern(method: str, path: Any) -> str:
+    if not isinstance(path, str):
+        return "other"
+    if (method, path) in ROUTES:
+        return path
+    for _want, rx, _make, pattern in ID_ROUTES:
+        m = rx.fullmatch(path)
+        if m:
+            if "{category}" in pattern and m.group(1) in CATEGORIES:
+                return pattern.replace("{category}", m.group(1))
+            return pattern
+    return "other"
+
+
+def _outcome(result: dict[str, Any]) -> str:
+    if "answer" in result:
+        return "answered"
+    reason = str(result.get("pass", "unknown"))
+    if reason.startswith("error_"):
+        return "error"
+    # Reasons that embed a caller's field, sort or filter name keep only their kind.
+    m = re.match(r"(field|sort|filter|category)_", reason)
+    return m.group(1) + "_*" if m else reason[:60]
+
+
+def _record(pattern: str, outcome: str, seconds: float) -> None:
+    entry = _STATS.setdefault(pattern, {"outcomes": {}, "latency": {}})
+    outcomes = entry["outcomes"]
+    if outcome not in outcomes and len(outcomes) >= _MAX_REASONS:
+        outcome = "other"
+    outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    label = next((name for limit, name in LATENCY_BUCKETS if seconds < limit), ">=8")
+    entry["latency"][label] = entry["latency"].get(label, 0) + 1
+
+
+def stats_snapshot() -> dict[str, Any]:
+    paths = {}
+    for pattern, entry in sorted(_STATS.items()):
+        lat = {name: entry["latency"].get(name, 0) for _limit, name in LATENCY_BUCKETS}
+        lat[">=8"] = entry["latency"].get(">=8", 0)
+        paths[pattern] = {"calls": sum(entry["outcomes"].values()),
+                          "outcomes": dict(sorted(entry["outcomes"].items(), key=lambda kv: -kv[1])),
+                          "latency_seconds": lat}
+    return {"since": _STATS_SINCE, "query_seconds": QUERY_SECONDS, "paths": paths}
 
 
 async def answer(request: Request) -> JSONResponse:
+    t0 = time.monotonic()
     try:
         req = await request.json()
     except ValueError:
-        return JSONResponse({"pass": "bad_json"})
+        req = None
     if not isinstance(req, dict):
+        _record("other", "bad_json", time.monotonic() - t0)
         return JSONResponse({"pass": "bad_json"})
+    method, path = str(req.get("method", "")).upper(), req.get("path")
     loop = asyncio.get_running_loop()
-    fut = loop.run_in_executor(_EXECUTOR, _answer_sync, str(req.get("method", "")).upper(), req.get("path"),
-                               req.get("params"), req.get("body") or {})
+    holder: dict[str, Any] = {}
+    fut = loop.run_in_executor(_EXECUTOR, _run_tracked, holder, method, path, req.get("params"), req.get("body") or {})
     try:
-        result = await asyncio.wait_for(fut, QUERY_SECONDS)
+        result = await asyncio.wait_for(asyncio.shield(fut), QUERY_SECONDS)
     except asyncio.TimeoutError:
-        return JSONResponse({"pass": "timeout"})
+        # Stop the query, or it keeps a worker and the CPU busy after the call has already gone live.
+        holder["cancelled"] = True
+        for conn in (holder.get("db"), holder.get("fts")):
+            try:
+                conn and conn.interrupt()
+            except Exception:
+                pass
+        result = {"pass": "timeout"}
+    except Exception as e:  # noqa: BLE001 - any failure is a pass; the caller asks USAspending
+        result = {"pass": "error_" + type(e).__name__}
+    _record(_path_pattern(method, path), _outcome(result), time.monotonic() - t0)
     return JSONResponse(result)
+
+
+def _run_tracked(holder: dict[str, Any], *args: Any) -> dict[str, Any]:
+    _TLS.holder = holder
+    try:
+        return _answer_sync(*args)
+    except Exception:
+        if holder.get("cancelled"):
+            return {"pass": "timeout"}
+        raise
+    finally:
+        _TLS.holder = None
+
+
+def _warm_status() -> dict[str, Any]:
+    with _WARM_LOCK:
+        return {"state": _WARM["state"], "seconds": _WARM["seconds"], "error": _WARM["error"],
+                "recipients": len(_WARM["data"].get("recipients") or ()) if _WARM["state"] == "ready" else None}
 
 
 async def health(_request: Request) -> JSONResponse:
@@ -779,7 +1874,22 @@ async def health(_request: Request) -> JSONResponse:
     return JSONResponse({"ok": SNAP.manifest is not None, "data_date": m.get("data_date"),
                          "disabled": SNAP.disabled(), "release_sha": RELEASE_SHA,
                          "coverage_start": m.get("coverage_start"), "coverage_end": m.get("coverage_end"),
-                         "complete": bool(m.get("complete"))})
+                         "complete": bool(m.get("complete")),
+                         "fts_path": _fts_path(m["base"])[1] if m.get("base") else None, "warm": _warm_status(), "stats": stats_snapshot()})
 
 
-app = Starlette(routes=[Route("/answer", answer, methods=["POST"]), Route("/health", health, methods=["GET"])])
+async def stats(_request: Request) -> JSONResponse:
+    return JSONResponse(stats_snapshot())
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: Starlette):
+    if WARM_AT_START:
+        SNAP.refresh()
+        if SNAP.manifest is not None and not SNAP.disabled():
+            _warm_start()
+    yield
+
+
+app = Starlette(routes=[Route("/answer", answer, methods=["POST"]), Route("/health", health, methods=["GET"]),
+                        Route("/stats", stats, methods=["GET"])], lifespan=lifespan)

@@ -122,6 +122,29 @@ WITH ranked AS (
 SELECT * EXCLUDE (rn) FROM ranked WHERE rn = 1
 """
 
+FTS_INSERT = ("INSERT INTO award_text(rowid, recipient_name, naics_description, psc_description, psc_code, "
+              "description, tx_descriptions, recipient_ids) VALUES (?,?,?,?,?,?,?,?)")
+FTS_ROWS_SQL = """
+    SELECT a.award_rowid, a.recipient_name, a.naics_description, a.product_or_service_code_description,
+           a.product_or_service_code, a.prime_award_base_transaction_description,
+           d.descs,
+           concat_ws(' ', a.recipient_uei, a.recipient_duns, a.recipient_parent_uei, a.recipient_parent_duns)
+    FROM awards a LEFT JOIN (
+      SELECT contract_award_unique_key, string_agg(DISTINCT transaction_description, ' ¶ ') AS descs
+      FROM tx {tx_filter} GROUP BY 1) d USING (contract_award_unique_key)
+    {award_filter}
+"""
+PICK_SQL = """
+    SELECT arg_max(rowid, (action_date, last_modified_date, contract_transaction_unique_key)) AS rid,
+           min(action_date) AS award_first_action_date, count(*) AS award_transaction_count,
+           sum(federal_action_obligation) AS award_sum_obligation,
+           arg_min(period_of_performance_start_date, (action_date, contract_transaction_unique_key))
+               AS award_base_start_date,
+           arg_min(modification_number, (action_date, contract_transaction_unique_key)) = '0'
+               AS award_has_base
+    FROM tx {where} GROUP BY contract_award_unique_key
+"""
+
 
 def build_fts(con, path: str) -> None:
     """Keyword index over the same award fields USAspending's keyword search reads.
@@ -137,22 +160,13 @@ def build_fts(con, path: str) -> None:
     db.execute("""CREATE VIRTUAL TABLE award_text USING fts5(
         recipient_name, naics_description, psc_description, psc_code, description, tx_descriptions,
         recipient_ids, tokenize='unicode61 remove_diacritics 2', detail=full)""")
-    q = con.execute("""
-        SELECT a.award_rowid, a.recipient_name, a.naics_description, a.product_or_service_code_description,
-               a.product_or_service_code, a.prime_award_base_transaction_description,
-               d.descs,
-               concat_ws(' ', a.recipient_uei, a.recipient_duns, a.recipient_parent_uei, a.recipient_parent_duns)
-        FROM awards a LEFT JOIN (
-          SELECT contract_award_unique_key, string_agg(DISTINCT transaction_description, ' ¶ ') AS descs
-          FROM tx GROUP BY 1) d USING (contract_award_unique_key)
-    """)
+    q = con.execute(FTS_ROWS_SQL.format(award_filter="", tx_filter=""))
     n = 0
     while True:
         rows = q.fetchmany(50_000)
         if not rows:
             break
-        db.executemany("INSERT INTO award_text(rowid, recipient_name, naics_description, psc_description, psc_code, "
-                       "description, tx_descriptions, recipient_ids) VALUES (?,?,?,?,?,?,?,?)", rows)
+        db.executemany(FTS_INSERT, rows)
         n += len(rows)
     db.commit()
     db.execute("INSERT INTO award_text(award_text) VALUES('optimize')")
@@ -294,10 +308,15 @@ def base_from_staged(args) -> None:
     con.execute("""CREATE TEMP TABLE pick AS
         SELECT arg_max(rowid, (action_date, last_modified_date, contract_transaction_unique_key)) AS rid,
                min(action_date) AS award_first_action_date, count(*) AS award_transaction_count,
+               arg_min(period_of_performance_start_date, (action_date, contract_transaction_unique_key))
+                   AS award_base_start_date,
+               arg_min(modification_number, (action_date, contract_transaction_unique_key)) = '0'
+                   AS award_has_base,
                sum(federal_action_obligation) AS award_sum_obligation
         FROM tx GROUP BY contract_award_unique_key""")
     con.execute("""CREATE TABLE awards AS
-        SELECT t.*, p.award_first_action_date, p.award_transaction_count, p.award_sum_obligation
+        SELECT t.*, p.award_first_action_date, p.award_transaction_count, p.award_sum_obligation,
+               p.award_base_start_date, p.award_has_base
         FROM tx t JOIN pick p ON t.rowid = p.rid""")
     con.execute("DROP TABLE pick")
     con.execute("ALTER TABLE awards ADD COLUMN award_rowid BIGINT")
@@ -329,6 +348,109 @@ def base_from_staged(args) -> None:
     log(f"base done: {stats[0]:,} transactions, {stats[1]:,} awards, {info['duckdb_bytes'] / 1e9:.2f} GB, {info['seconds']}s")
 
 
+def apply_changes(args) -> None:
+    """Make a new base from a live base plus change files (daily changed-record exports, or the
+    monthly delta file with its delete flag). The live base is copied, never touched."""
+    if os.path.exists(args.out):
+        sys.exit(f"{args.out} exists; bases are never changed in place")
+    t0 = time.time()
+    tmp_out = args.out + ".tmp"
+    shutil.rmtree(tmp_out, ignore_errors=True)
+    shutil.copytree(args.base, tmp_out)
+    con = duckdb.connect(os.path.join(tmp_out, "copy.duckdb"))
+    con.execute(f"SET memory_limit='{args.memory}'")
+    con.execute(f"SET threads={args.threads}")
+    scratch = tempfile.mkdtemp(prefix="apply-", dir=args.scratch or tmp_out)
+    con.execute(f"SET temp_directory='{scratch}'")
+    tx_cols = [r[0] for r in con.execute("DESCRIBE tx").fetchall()]
+    n_files = 0
+    for z in args.zip:
+        with zipfile.ZipFile(z) as zf:
+            for name in [i.filename for i in zf.infolist() if i.filename.endswith(".csv")]:
+                dest = os.path.join(scratch, os.path.basename(name))
+                with zf.open(name) as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 16 * 1024 * 1024)
+                src_sql = (f"read_csv('{dest}', header=true, all_varchar=true, quote='\"', escape='\"', "
+                           f"strict_mode=false, parallel=false)")
+                cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src_sql}").fetchall()]
+                missing = [c for c in tx_cols if c not in cols]
+                if missing:
+                    sys.exit(f"{name}: missing columns {missing[:5]}")
+                delete_col = "correction_delete_ind" if "correction_delete_ind" in cols else None
+                sel = typed_select([c for c in cols if c in tx_cols])
+                flag = f", upper(trim({delete_col})) = 'D' AS is_delete" if delete_col else ", FALSE AS is_delete"
+                verb = "CREATE TEMP TABLE chg AS" if n_files == 0 else "INSERT INTO chg BY NAME"
+                con.execute(f"{verb} SELECT {sel}{flag} FROM {src_sql}")
+                os.remove(dest)
+                n_files += 1
+    if n_files == 0:
+        sys.exit("no change files")
+    # Keep one row per transaction: the most recently modified.
+    con.execute("""CREATE TEMP TABLE chg1 AS SELECT * EXCLUDE (rn) FROM (
+        SELECT *, row_number() OVER (PARTITION BY contract_transaction_unique_key
+                                     ORDER BY last_modified_date DESC NULLS LAST, is_delete) AS rn FROM chg) WHERE rn = 1""")
+    con.execute("DROP TABLE chg")
+    n_chg, n_del = con.execute("SELECT count(*), count(*) FILTER (WHERE is_delete) FROM chg1").fetchone()
+    log(f"{n_chg:,} changed transactions ({n_del:,} deletions)")
+    con.execute("CREATE TEMP TABLE touched AS SELECT DISTINCT contract_award_unique_key FROM chg1 "
+                "WHERE contract_award_unique_key IS NOT NULL")
+    # Deletions may carry only the transaction key; their award comes from the base.
+    con.execute("""INSERT INTO touched SELECT DISTINCT t.contract_award_unique_key FROM tx t
+                   JOIN chg1 c USING (contract_transaction_unique_key)
+                   WHERE t.contract_award_unique_key NOT IN (SELECT contract_award_unique_key FROM touched)""")
+    con.execute("BEGIN")
+    con.execute("DELETE FROM tx WHERE contract_transaction_unique_key IN (SELECT contract_transaction_unique_key FROM chg1)")
+    con.execute("INSERT INTO tx BY NAME SELECT * EXCLUDE (is_delete) FROM chg1 WHERE NOT is_delete")
+    con.execute("CREATE TEMP TABLE old_ids AS SELECT contract_award_unique_key, award_rowid FROM awards "
+                "WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)")
+    con.execute("DELETE FROM awards WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)")
+    con.execute("CREATE TEMP TABLE pick AS " + PICK_SQL.format(
+        where="WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)"))
+    con.execute("""INSERT INTO awards BY NAME
+        SELECT t.*, p.award_first_action_date, p.award_transaction_count, p.award_sum_obligation,
+               p.award_base_start_date, p.award_has_base,
+               coalesce(o.award_rowid, nextval('award_seq')) AS award_rowid
+        FROM tx t JOIN pick p ON t.rowid = p.rid
+        LEFT JOIN old_ids o USING (contract_award_unique_key)""")
+    con.execute("COMMIT")
+    con.execute("CHECKPOINT")
+    # Keyword index: drop every touched award's entry (gone awards included), then re-add the survivors.
+    db = sqlite3.connect(os.path.join(tmp_out, "fts.sqlite"))
+    db.execute("PRAGMA journal_mode=OFF")
+    gone = [r[0] for r in con.execute("SELECT award_rowid FROM old_ids").fetchall()]
+    for i in range(0, len(gone), 10_000):
+        part = gone[i:i + 10_000]
+        db.execute(f"DELETE FROM award_text WHERE rowid IN ({','.join('?' * len(part))})", part)
+    q = con.execute(FTS_ROWS_SQL.format(
+        award_filter="WHERE a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)",
+        tx_filter="WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)"))
+    n = 0
+    while True:
+        rows = q.fetchmany(50_000)
+        if not rows:
+            break
+        db.executemany(FTS_INSERT, rows)
+        n += len(rows)
+    db.commit()
+    db.close()
+    stats = con.execute("SELECT count(*), max(cast(last_modified_date AS DATE)) FROM tx").fetchone()
+    n_awards = con.execute("SELECT count(*) FROM awards").fetchone()[0]
+    con.close()
+    shutil.rmtree(scratch, ignore_errors=True)
+    info_path = os.path.join(tmp_out, "base.json")
+    info = json.load(open(info_path)) if os.path.exists(info_path) else {}
+    info.setdefault("changes", []).append({
+        "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "files": [os.path.basename(z) for z in args.zip], "changed": n_chg, "deleted": n_del,
+        "awards_touched": len(gone) or n,
+    })
+    info.update({"transactions": stats[0], "awards": n_awards, "last_modified": str(stats[1])})
+    with open(info_path, "w") as f:
+        json.dump(info, f, indent=1)
+    os.replace(tmp_out, args.out)
+    log(f"applied: {n_chg:,} changes, {n:,} awards reindexed, {time.time() - t0:.0f}s -> {args.out}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -351,6 +473,13 @@ def main() -> None:
     b.add_argument("--scratch", help="where CSVs are unpacked one part at a time (default: --out)")
     b.add_argument("--memory", default="4GB")
     b.add_argument("--threads", type=int, default=3)
+    ap = sub.add_parser("apply", help="new base = live base + change files (never edits the live base)")
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--zip", required=True, nargs="+")
+    ap.add_argument("--scratch")
+    ap.add_argument("--memory", default="3GB")
+    ap.add_argument("--threads", type=int, default=2)
     args = p.parse_args()
     if args.cmd == "base":
         base(args)
@@ -358,6 +487,8 @@ def main() -> None:
         stage(args)
     elif args.cmd == "base-staged":
         base_from_staged(args)
+    elif args.cmd == "apply":
+        apply_changes(args)
 
 
 if __name__ == "__main__":

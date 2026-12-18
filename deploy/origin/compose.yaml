@@ -203,6 +203,9 @@ services:
     user: "65534:65534"
     volumes:
       - /var/lib/usaspending-copy:/data:ro
+      # Hot copy of the keyword index on the server's internal disk; the service
+      # falls back to /data when it is missing or older than the base it serves.
+      - /var/lib/usaspending-copy-hot:/hot:ro
     mem_limit: 6g
     cpus: 3.0
     cpu_shares: 256
