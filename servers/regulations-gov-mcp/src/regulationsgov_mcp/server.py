@@ -37,6 +37,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
+from ._throughput import RegulationsGovPacer
 from ._pacing import (
     FederalApiPacer,
     government_limited_message,
@@ -482,11 +483,8 @@ def _get_client() -> httpx.AsyncClient:
 
 
 def _pacer(api_key: str) -> FederalApiPacer:
-    return FederalApiPacer(
-        bucket="api.data.gov",
-        default_interval=REGISTERED_KEY_INTERVAL,
-        credential=api_key,
-    )
+    # Up to four Regulations.gov calls in flight; starts stay 0.6 seconds apart.
+    return RegulationsGovPacer(credential=api_key)
 
 
 # api.data.gov limits a registered key per rolling hour (1,000 by default), not per

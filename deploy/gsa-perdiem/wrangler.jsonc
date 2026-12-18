@@ -41,7 +41,7 @@
       "name": "REQUEST_LIMITER",
       "namespace_id": "110264",
       "simple": {
-        "limit": 120,
+        "limit": 240,
         "period": 60
       }
     },
@@ -49,7 +49,7 @@
       "name": "AI_LIMITER",
       "namespace_id": "110277",
       "simple": {
-        "limit": 600,
+        "limit": 1200,
         "period": 60
       }
     }
@@ -87,7 +87,7 @@
           "name": "REQUEST_LIMITER",
           "namespace_id": "110264",
           "simple": {
-            "limit": 120,
+            "limit": 240,
             "period": 60
           }
         },
@@ -95,7 +95,7 @@
           "name": "AI_LIMITER",
           "namespace_id": "110277",
           "simple": {
-            "limit": 600,
+            "limit": 1200,
             "period": 60
           }
         }

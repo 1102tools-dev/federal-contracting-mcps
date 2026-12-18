@@ -294,7 +294,8 @@ def test_acquisition_release_gate_requires_real_html_and_pdf(monkeypatch, failur
     calls = []
     def request(url, payload=None, *, timeout_seconds=65):
         if payload is None:
-            return {'release_sha': 'a' * 40}
+            return {'release_sha': 'a' * 40,
+                    'admission': {'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}}
         method = payload['method']
         if method == 'initialize':
             import tomllib
@@ -333,7 +334,7 @@ def test_perdiem_release_gate_requires_keyless_contract_and_live_city(monkeypatc
     def request(url, payload=None, *, timeout_seconds=65):
         if payload is None:
             return {'release_sha': 'a' * 40,
-                    'admission': {'processing': 16, 'waiting': 32, 'total': 48, 'deadline_seconds': 55}}
+                    'admission': {'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}}
         method = payload['method']
         if method == 'initialize':
             import tomllib
@@ -378,7 +379,7 @@ def test_regulations_release_gate_requires_publisher_key_and_compact_results(mon
     def request(url, payload=None, *, timeout_seconds=65):
         if payload is None:
             return {'release_sha': 'a' * 40,
-                    'admission': {'processing': 16, 'waiting': 32, 'total': 48, 'deadline_seconds': 55}}
+                    'admission': {'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}}
         method = payload['method']
         if method == 'initialize':
             import tomllib
@@ -518,7 +519,7 @@ def test_bls_release_gate_requires_bundled_source(monkeypatch, failure):
     def request(url, payload=None, *, timeout_seconds=65):
         if payload is None:
             return {'release_sha': 'a' * 40,
-                    'admission': {'processing': 16, 'waiting': 32, 'total': 48, 'deadline_seconds': 55}}
+                    'admission': {'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}}
         method = payload['method']
         if method == 'initialize':
             import tomllib
@@ -646,7 +647,7 @@ def setup_service(tmp_path, monkeypatch, versions, *, instructions=None):
     def request(url, payload=None, **kwargs):
         state["timeouts"].append(kwargs.get("timeout_seconds", 65))
         if url.endswith("/health"):
-            return {"release_sha": "new-sha", "admission": {"processing": 16, "waiting": 32, "total": 48, "deadline_seconds": 55}}
+            return {"release_sha": "new-sha", "admission": {"processing": 16, "waiting": 200, "total": 216, "deadline_seconds": 55}}
         if payload["method"] == "initialize":
             i = state["initializations"]
             state["initializations"] += 1
@@ -889,3 +890,45 @@ def test_sam_native_health_alerts_on_stale_or_missing_archive_loaded_at(monkeypa
     monkeypatch.setattr(hc._verify, 'request', make_stub(None))
     with pytest.raises(hc.DataStale, match='SAM 6-year archive missing freshness timestamp'):
         hc.check_sam_native('https://sam.example', now=now)
+
+
+@pytest.mark.parametrize('admission,ok', [
+    ({'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}, True),
+    ({'processing': 16, 'waiting': 32, 'total': 48, 'deadline_seconds': 55}, True),
+    ({'processing': 4, 'waiting': 0, 'total': 4, 'deadline_seconds': 55}, False),
+    (None, False),
+])
+def test_release_gate_accepts_old_or_new_admission_line_during_rollout(monkeypatch, admission, ok):
+    spec = importlib.util.spec_from_file_location('hosted_verify', ROOT / 'scripts/verify_hosted_release.py')
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    def request(url, payload=None, *, timeout_seconds=65):
+        if payload is None:
+            health = {'release_sha': 'a' * 40}
+            if admission is not None:
+                health['admission'] = admission
+            return health
+        method = payload['method']
+        if method == 'initialize':
+            import tomllib
+            version = tomllib.loads((ROOT / 'servers/acquisition-gov-mcp/pyproject.toml').read_text())['project']['version']
+            return {'result': {'serverInfo': {'version': version}}}
+        if method == 'tools/list':
+            return {'result': {'tools': json.loads((ROOT / 'deploy/acquisition-gov/tools-contract.json').read_text())}}
+        name = payload['params']['name']
+        if name == 'get_rfo_part':
+            data = {'content': 'Part 52', 'total_characters': 1905514}
+        elif name == 'list_rfo_agency_deviations':
+            data = {'results': [{'source_id': 'test-official-nsf-document'}]}
+        elif name == 'get_rfo_agency_deviation':
+            data = {'text_extraction_status': 'complete', 'page_numbered_text': 'actual PDF text'}
+        else:
+            data = {'count': 1}
+        return {'result': {'structuredContent': data}}
+    monkeypatch.setattr(verifier, 'request', request)
+    monkeypatch.setattr('sys.argv', ['verify', 'acquisition-gov', '--sha', 'a' * 40])
+    if ok:
+        verifier.main()
+    else:
+        with pytest.raises(AssertionError, match='admission'):
+            verifier.main()

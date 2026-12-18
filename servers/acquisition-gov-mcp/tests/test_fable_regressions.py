@@ -79,7 +79,7 @@ def test_real_http_timeout_cancels_underlying_tool(monkeypatch):
  with TestClient(app) as client:
   response=client.post('/mcp',headers={'Host':'localhost:8080','Accept':'application/json, text/event-stream'},json={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'get_rfo_part','arguments':{'part':10}}})
   assert response.status_code==504 and started.is_set()
-  assert response.json()=={'error':"The hosted Acquisition.gov server is busy right now. Wait 60 seconds, then try again. For no shared limit, install it locally: https://1102tools.com/#local-or-hosted"}
+  assert response.json()=={'error':'Request deadline exceeded while waiting or processing; retry later.'}
   assert stopped.wait(.2), 'HTTP slot released but underlying MCP tool remains active'
   assert app.active==0
 
@@ -96,6 +96,8 @@ async def test_real_http_four_timeouts_cancel_all_work_and_recover(monkeypatch):
   finally:inflight-=1;finished+=1
  monkeypatch.setattr(s,'_fetch_bytes',fetch)
  app=create_app();app.request_timeout=.3
+ # Shrink the line so four running calls fill it and the fifth is refused.
+ app.processing_limit=4;app.waiting_limit=0
  body={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'get_rfo_part','arguments':{'part':10}}}
  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://localhost:8080',headers={'Accept':'application/json, text/event-stream'}) as client:
   tasks=[asyncio.create_task(client.post('/mcp',json=body)) for _ in range(4)]

@@ -17,7 +17,7 @@ const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05
 export const REQUEST_DEADLINE_MS = 55_000;
 // scripts/verify_hosted_release.py checks /health for the container's
 // admission limits; a Worker has no queue, so the values are fixed.
-const ADMISSION = {processing: 16, waiting: 32, total: 48, deadline_seconds: 55};
+const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 55};
 
 type ReplicatedDatabase = Database & {withSession?(constraint: "first-unconstrained"): Database};
 const readSession = (db: ReplicatedDatabase): Database => db.withSession?.("first-unconstrained") ?? db;

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from contextlib import suppress
 
@@ -16,7 +17,7 @@ class AdmissionQueue:
     """
 
     processing_limit = 16
-    waiting_limit = 32
+    waiting_limit = 200
     request_timeout = 55
     body_limit = 65536
 
@@ -24,6 +25,30 @@ class AdmissionQueue:
         self.app = app
         self.active = 0
         self._waiting = deque()
+        # Counts only, for the Capacity tab's "Waited in line" table (/health "line").
+        self.waited_total = 0
+        self.refused_total = 0
+        self._queued_at = {}
+        self._recent = deque()  # [minute, busiest waiting, longest wait ms], last 10 minutes
+
+    def _note(self, waiting=0, wait_ms=0):
+        minute = int(time.monotonic() // 60)
+        if not self._recent or self._recent[-1][0] != minute:
+            self._recent.append([minute, 0, 0])
+        while self._recent[0][0] <= minute - 10:
+            self._recent.popleft()
+        self._recent[-1][1] = max(self._recent[-1][1], waiting)
+        self._recent[-1][2] = max(self._recent[-1][2], wait_ms)
+
+    @property
+    def line_stats(self):
+        """How the line looks now and over the last 10 minutes; counts since start."""
+        self._note()
+        return {"running": self.active, "waiting": len(self._waiting),
+                "slots": self.processing_limit, "room": self.waiting_limit,
+                "waited_total": self.waited_total, "refused_total": self.refused_total,
+                "peak_waiting_10m": max(r[1] for r in self._recent),
+                "longest_wait_ms_10m": max(r[2] for r in self._recent)}
 
     @property
     def waiting(self):
@@ -42,11 +67,16 @@ class AdmissionQueue:
             ticket.set_result(None)
         elif len(self._waiting) < self.waiting_limit:
             self._waiting.append(ticket)
+            self.waited_total += 1
+            self._queued_at[ticket] = time.monotonic()
+            self._note(waiting=len(self._waiting))
         else:
+            self.refused_total += 1
             return None
         return ticket
 
     def _release(self, ticket):
+        self._queued_at.pop(ticket, None)
         if ticket in self._waiting:
             self._waiting.remove(ticket)
         else:
@@ -54,6 +84,9 @@ class AdmissionQueue:
             self.active -= 1
         while self._waiting and self.active < self.processing_limit:
             next_ticket = self._waiting.popleft()
+            queued_at = self._queued_at.pop(next_ticket, None)
+            if queued_at is not None:
+                self._note(wait_ms=round(1000 * (time.monotonic() - queued_at)))
             self.active += 1
             next_ticket.set_result(None)
 

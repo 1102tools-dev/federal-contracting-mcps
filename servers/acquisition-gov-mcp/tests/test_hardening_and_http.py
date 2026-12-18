@@ -145,16 +145,21 @@ def test_host_origin_and_size_guards():
         assert client.post('/mcp', headers={**HEADERS, 'host':'evil.invalid'}, json=body).status_code == 421
         assert client.post('/mcp', headers={**HEADERS, 'origin':'https://evil.invalid'}, json=body).status_code == 403
         assert client.post('/mcp', headers=HEADERS, content='x'*65537).status_code == 413
-        assert client.get('/health').json()['tools'] == 5
+        health = client.get('/health').json()
+        assert health['tools'] == 5
+        assert health['admission'] == {'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}
 
 @pytest.mark.asyncio
-async def test_admission_limit_does_not_queue_unbounded_work():
+async def test_admission_line_is_bounded():
     import asyncio
     from acquisition_gov_mcp.http import AdmissionControl
+    assert (AdmissionControl.processing_limit, AdmissionControl.waiting_limit, AdmissionControl.request_timeout) == (16, 200, 55)
     release = asyncio.Event()
     async def backend(scope, receive, send):
         await release.wait()
     guard = AdmissionControl(backend)
+    # Small line: 4 running, 1 waiting, the next call is refused.
+    guard.processing_limit, guard.waiting_limit = 4, 1
     messages = []
     async def send(message):
         messages.append(message)
@@ -168,12 +173,14 @@ async def test_admission_limit_does_not_queue_unbounded_work():
             await asyncio.Event().wait()  # connected client, no further input
         return receive
     scope = {"type":"http", "path":"/mcp", "method":"POST"}
-    running = [asyncio.create_task(guard(scope, receiver(), send)) for _ in range(4)]
+    running = [asyncio.create_task(guard(scope, receiver(), send)) for _ in range(5)]
     await asyncio.sleep(0)
     try:
+        assert guard.active == 4 and guard.waiting == 1
         await guard(scope, receiver(), send)
         assert messages[0]['status'] == 429
-        assert guard.active == 4
+        assert dict(messages[0]['headers'])[b'retry-after'] == b'5'
+        assert guard.active == 4 and guard.waiting == 1
     finally:
         release.set()
         await asyncio.gather(*running)

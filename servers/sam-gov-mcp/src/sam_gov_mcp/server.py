@@ -32,6 +32,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
+from ._throughput import SamGovPacer
 from ._pacing import (
     FederalApiPacer,
     government_limited_message,
@@ -576,11 +577,8 @@ def _get_client() -> httpx.AsyncClient:
 
 
 def _pacer(api_key: str) -> FederalApiPacer:
-    return FederalApiPacer(
-        bucket="api.sam.gov",
-        default_interval=3.0,
-        credential=api_key,
-    )
+    # Up to three SAM.gov calls in flight; starts stay 3 seconds apart.
+    return SamGovPacer(credential=api_key)
 
 
 def _format_error(

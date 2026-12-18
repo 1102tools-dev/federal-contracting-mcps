@@ -1,8 +1,8 @@
 // Run: node --test deploy/shared/edge.test.ts
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {MinuteCounter, RateCounter} from "./rate-counter.ts";
-import {WALL_HEADER, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders} from "./edge.ts";
+import {MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
+import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -1302,4 +1302,53 @@ test("SHR-7: originFirst fails closed on /mcp when RELEASE_SHA is set and X-1102
   } finally {
     matchingMock.restore();
   }
+});
+
+test("over the limit, a call waits in line for its turn instead of being refused", () => {
+  const line = new PacedCounter();
+  const t0 = 1_000_000;
+  // The first 20 run at once.
+  for (let i = 0; i < 20; i++) assert.equal(line.take("k", 20, 30_000, t0), 0);
+  // Then one every 3 seconds, up to a 30-second wait.
+  for (let i = 1; i <= 10; i++) assert.equal(line.take("k", 20, 30_000, t0), i * 3_000);
+  // A turn more than 30 seconds out is refused, and a refusal takes no turn.
+  assert.equal(line.take("k", 20, 30_000, t0), -1);
+  assert.equal(line.take("k", 20, 30_000, t0), -1);
+  // Turns free up as time passes; other keys have their own line.
+  assert.equal(line.take("k", 20, 30_000, t0 + 3_000), 30_000);
+  assert.equal(line.take("other", 20, 30_000, t0), 0);
+  // After a quiet minute the full burst is available again.
+  for (let i = 0; i < 20; i++) assert.equal(line.take("k", 20, 30_000, t0 + 200_000), 0);
+});
+
+test("the RateCounter object hands out a wait when asked, and refuses only past it", async () => {
+  const counter = new RateCounter();
+  const hit = () => counter.fetch(new Request("https://rate-counter/hit", {method: "POST", body: JSON.stringify({key: "w", limit: 60, wait: 2_000})}));
+  for (let i = 0; i < 60; i++) assert.equal((await hit()).headers.get(WAIT_HEADER), null);
+  const first = await hit();
+  assert.equal(first.status, 204);
+  assert.ok(Number(first.headers.get(WAIT_HEADER)) > 0);
+  await hit();
+  assert.equal((await hit()).status, 429, "a turn more than 2 seconds out is refused");
+});
+
+test("exactCount holds the call for the wait the counter gives, then lets it run", async () => {
+  const ns: CounterNamespace = {
+    idFromName: (name: string) => name,
+    get: () => ({fetch: async (_url: string, init?: RequestInit) => {
+      assert.equal(JSON.parse(String(init?.body)).wait, 5_000);
+      return new Response(null, {status: 204, headers: {[WAIT_HEADER]: "40"}});
+    }}),
+  };
+  const original = console.log;
+  const logged: string[] = [];
+  console.log = (line: string) => { logged.push(line); };
+  try {
+    const started = Date.now();
+    assert.equal(await exactCount(ns, "a".repeat(64), 20, 5_000), true);
+    assert.ok(Date.now() - started >= 35);
+  } finally {
+    console.log = original;
+  }
+  assert.deepEqual(JSON.parse(logged[0]), {event: "waited_in_line", wall: "person", ms: 40});
 });

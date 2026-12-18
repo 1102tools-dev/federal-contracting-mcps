@@ -338,7 +338,7 @@ test("a D1 hiccup is retried once quietly; a missing release is not retried", as
 
 test("HTTP edge: health, docs, origin, rate limit, methods, body limits, message kinds", async () => {
   const health = await worker.fetch(new Request("https://bls-oews.1102tools.com/health"), env());
-  assert.deepEqual(await health.json(), {status: "ok", tools: 8, release_sha: "abc123", admission: {processing: 16, waiting: 32, total: 48, deadline_seconds: 55}});
+  assert.deepEqual(await health.json(), {status: "ok", tools: 8, release_sha: "abc123", admission: {processing: 16, waiting: 200, total: 216, deadline_seconds: 55}});
   const unset = await worker.fetch(new Request("https://bls-oews.1102tools.com/health"), {...env(), RELEASE_SHA: undefined});
   assert.equal((await unset.json() as any).release_sha, "development");
   assert.equal((await worker.fetch(new Request("https://bls-oews.1102tools.com/privacy"), env())).status, 200);

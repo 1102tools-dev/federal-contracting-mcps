@@ -27,6 +27,7 @@ from ._html import (
 )
 from ._pdf import _normalize_date, _labeled_date, _extract_document_fields, _read_pdf
 from . import __version__
+from ._throughput import AcquisitionGovPacer
 from ._pacing import (
     FederalApiPacer,
     government_limited_message,
@@ -130,7 +131,8 @@ def _unavailable(reason: str) -> GovernmentApiError:
     return GovernmentApiError(government_unavailable_message(_SERVICE, reason))
 
 
-_pacer = FederalApiPacer(bucket="www.acquisition.gov", default_interval=3.0, sleep=_bounded_pacing_sleep)
+# Up to three Acquisition.gov calls in flight; starts stay 3 seconds apart.
+_pacer = AcquisitionGovPacer(sleep=_bounded_pacing_sleep)
 _PART_RE = re.compile(r"(?:FAR\s*)?Part\s*[-:]?\s*(\d{1,2})", re.I)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PAGE_MISSING_RE = re.compile(r"Acquisition\.gov returned HTTP (?:404|410)\b")

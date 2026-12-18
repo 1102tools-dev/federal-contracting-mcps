@@ -1,4 +1,4 @@
-import { HourlyBudget, budgetMessage, readBoundedBody, BodyTimeoutError, toolBudgetCost } from "./hourly-budget";
+import { HourlyBudget, budgetMessage, readBoundedBody, BodyTimeoutError, toolBudgetCost, waitInLine, type BudgetResult } from "./hourly-budget";
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
 import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, WALL_HEADER, fetchWithRetry, isContainerFailure, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
@@ -89,6 +89,7 @@ export class GSACalc extends Container {
         }
         remaining = budget.remaining;
         if (budgetKey) this.rememberReservation(budgetKey, remaining);
+        await waitInLine("gsa-calc", budget);
       }
     }
     const forwardHeaders = new Headers(request.headers);
@@ -174,7 +175,7 @@ export default {
               headers: {"Content-Type": "application/json"},
               body: JSON.stringify({toolName: toolCall.name, budgetKey}),
             }));
-            const budget = await reserveRes.json() as {allowed: boolean; remaining: number; retryAfter: number; reason: string};
+            const budget = await reserveRes.json() as BudgetResult;
             if (!budget.allowed) {
               return Response.json(
                 {jsonrpc: "2.0", id: toolCall.id, result: {
@@ -189,6 +190,8 @@ export default {
               );
             }
             budgetRemaining = budget.remaining;
+            // Room opens within MAX_QUEUE_WAIT_MS: wait in line for it instead of refusing.
+            await waitInLine("gsa-calc", budget);
           }
           const backendResponse = await originFirst(env, url.pathname, {method: request.method, headers, body},
             () => fetchWithRetry(() => backend.fetch(forwarded())));

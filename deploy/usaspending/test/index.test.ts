@@ -11,10 +11,12 @@ import {
   RollingBudget,
   USASPENDING_MAX_REQUESTS,
   USASPENDING_WINDOW_MS,
+  MAX_QUEUE_WAIT_MS,
   budgetMessage,
   budgetRejectedResponse,
   isCopyTool,
   toolBudgetCost,
+  waitInLine,
 } from "../src/rolling-budget.ts";
 import { TURNED_AWAY_HEADER, withEdgeCache, type EdgeAnswerCache } from "../../shared/edge.ts";
 
@@ -192,17 +194,55 @@ test("USA-7: RollingBudget enforces 500/5-min window and provider Retry-After co
   assert.equal(afterWindow.allowed, true);
   assert.equal(afterWindow.remaining, USASPENDING_MAX_REQUESTS - 2);
 
-  // Provider cooldown blocks immediately and monotonically extends
-  budget.observeCooldown(30, t0 + USASPENDING_WINDOW_MS + 1000);
+  // A long provider cooldown refuses and monotonically extends
+  budget.observeCooldown(60, t0 + USASPENDING_WINDOW_MS + 1000);
   budget.observeCooldown(10, t0 + USASPENDING_WINDOW_MS + 1000); // shorter must not shrink cooldown
   const duringCooldown = budget.reserve(t0 + USASPENDING_WINDOW_MS + 15_000, 1);
   assert.equal(duringCooldown.allowed, false);
   assert.equal(duringCooldown.reason, "provider");
-  assert.equal(duringCooldown.retryAfter, 16);
+  assert.equal(duringCooldown.retryAfter, 46);
 
-  // After cooldown expires, requests resume
-  const afterCooldown = budget.reserve(t0 + USASPENDING_WINDOW_MS + 32_000, 1);
+  // Within 30 s of the cooldown's end, the call waits in line instead
+  const nearEnd = budget.reserve(t0 + USASPENDING_WINDOW_MS + 41_000, 1);
+  assert.equal(nearEnd.allowed, true);
+  assert.equal(nearEnd.waitMs, 20_000);
+  assert.equal(nearEnd.wall, "source");
+
+  // After cooldown expires, requests resume at once
+  const afterCooldown = budget.reserve(t0 + USASPENDING_WINDOW_MS + 62_000, 1);
   assert.equal(afterCooldown.allowed, true);
+  assert.equal(afterCooldown.waitMs, 0);
+});
+
+test("Wait in line: a full budget queues callers in order when room opens within 30 s, refuses when it does not", () => {
+  assert.equal(MAX_QUEUE_WAIT_MS, 30_000);
+  const budget = new RollingBudget(makeMemorySqlStorage());
+  const t0 = 1_700_000_000_000;
+  // 498 calls at t0, then 1 each at t0+10s and t0+20s: the budget is full.
+  assert.equal(budget.reserve(t0, 498).allowed, true);
+  assert.equal(budget.reserve(t0 + 10_000, 1).allowed, true);
+  assert.equal(budget.reserve(t0 + 20_000, 1).remaining, 0);
+  // At t0+5m-20s, the t0 calls age out 20 s from now: wait 20 s.
+  const now = t0 + USASPENDING_WINDOW_MS - 20_000;
+  const first = budget.reserve(now, 1);
+  assert.deepEqual([first.allowed, first.waitMs, first.wall, first.reason], [true, 20_000, "shared", "allowed"]);
+  // A second caller at the same moment queues behind the first, never ahead of it.
+  const second = budget.reserve(now, 1);
+  assert.equal(second.allowed, true);
+  assert.ok((second.waitMs ?? 0) >= 20_000);
+  // 496 more fill the rest of the 498 freed slots; the next needs the t0+10s call to age out (30 s).
+  assert.equal(budget.reserve(now, 496).allowed, true);
+  const atLimit = budget.reserve(now, 1);
+  assert.equal(atLimit.allowed, true);
+  assert.equal(atLimit.waitMs, 30_000);
+  // The next one would wait 40 s: refused, as before, with the usual message.
+  const refused = budget.reserve(now, 1);
+  assert.equal(refused.allowed, false);
+  assert.equal(refused.reason, "budget");
+  assert.equal(refused.retryAfter, 40);
+  assert.ok(budgetMessage(refused).includes("5-minute budget of 500"));
+  // Once the line has cleared, a call goes at once.
+  assert.equal(budget.reserve(now + 40_000, 1).waitMs, 0);
 });
 
 test("USA-8: a count of 0 checks only the cooldown and records nothing (Origin path)", () => {
@@ -213,13 +253,19 @@ test("USA-8: a count of 0 checks only the cooldown and records nothing (Origin p
   const full = budget.reserve(t0 + 1000, 0);
   assert.equal(full.allowed, true);
   assert.equal(budget.reserve(t0 + 2000, 1).reason, "budget");
-  // A government cooldown still answers at once, before any server work.
+  // A short government cooldown waits in line; a long one still answers at once.
   budget.observeCooldown(20, t0 + 3000);
   const cooling = budget.reserve(t0 + 4000, 0);
-  assert.equal(cooling.allowed, false);
-  assert.equal(cooling.reason, "provider");
+  assert.equal(cooling.allowed, true);
+  assert.equal(cooling.waitMs, 19_000);
+  assert.equal(cooling.wall, "source");
+  budget.observeCooldown(120, t0 + 5000);
+  const longCooling = budget.reserve(t0 + 6000, 0);
+  assert.equal(longCooling.allowed, false);
+  assert.equal(longCooling.reason, "provider");
+  assert.equal(longCooling.retryAfter, 119);
   // After the window, count-0 checks left nothing behind.
-  assert.equal(budget.reserve(t0 + USASPENDING_WINDOW_MS + 30_000, 1).remaining, USASPENDING_MAX_REQUESTS - 1);
+  assert.equal(budget.reserve(t0 + USASPENDING_WINDOW_MS + 130_000, 1).remaining, USASPENDING_MAX_REQUESTS - 1);
   assert.throws(() => budget.reserve(t0, -1));
 });
 
@@ -271,4 +317,21 @@ test("COPY_TOOLS: listed tools skip the cooldown check on the Origin path only",
   assert.match(indexSource, /if \(!isCopyTool\(\(env as \{COPY_TOOLS\?: string\}\)\.COPY_TOOLS, calledTool\)\) \{\s*const cooling = await gate\(0\);/);
   // ... while the container fallback still reserves the counted budget (which checks the cooldown).
   assert.ok(indexSource.includes("await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry"));
+});
+
+test("waitInLine holds the call and logs counts only; the gate waits before forwarding", async () => {
+  const logged: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => { logged.push(line); };
+  try {
+    const started = Date.now();
+    await waitInLine("usaspending", { waitMs: 50, wall: "shared" });
+    assert.ok(Date.now() - started >= 45);
+    await waitInLine("usaspending", { waitMs: 0 });
+  } finally {
+    console.log = original;
+  }
+  assert.deepEqual(logged.map((l) => JSON.parse(l)), [{ event: "waited_in_line", service: "usaspending", wall: "shared", ms: 50 }]);
+  const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
+  assert.ok(indexSource.includes('await waitInLine("usaspending", budget);'));
 });

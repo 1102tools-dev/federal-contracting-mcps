@@ -37,7 +37,7 @@ The default upstream pacing above is the same code in both installation methods.
 | --- | --- | --- |
 | Upstream budget and concurrency | Shared by processes using the same pacing directory and pacing identity; independent installations do not share that local counter | Shared by all users of that particular hosted MCP, regardless of their incoming IP addresses |
 | Cloudflare entrance limit | Does not apply to a local process calling the data source directly | 600 HTTP requests per 60 seconds for Claude and ChatGPT addresses (Anthropic's and OpenAI's published outbound ranges) for every other address 20 (USAspending, eCFR, Federal Register) or 10 (GSA CALC+, Regulations.gov), per incoming IP seen by Cloudflare, per Cloudflare location, per MCP service. Over the limit, a tool call returns a readable error with the local-install link |
-| Hosted backend admission | Does not apply to stdio | 16 processing slots plus 32 FIFO waiting slots: 48 accepted HTTP requests across this service's users |
+| Hosted backend admission | Does not apply to stdio | 16 processing slots plus 200 FIFO waiting slots: 216 accepted HTTP requests across this service's users |
 | Hosted total request deadline | Does not apply to stdio; the package/client's own timeouts still apply | 55 seconds including upload, queue wait and processing; startup/network time may add latency |
 | Hosted request-body limit | Does not apply to stdio | 65,536 bytes (64 KiB) |
 
@@ -67,7 +67,7 @@ For hosted USAspending, eCFR and Federal Register, the upstream pacing history i
 CALC+ additionally reserves each hosted tool request in persistent Durable Object SQLite storage. Its 500-tool-request/hour admission counter and observed provider cooldown survive container restarts. All eight current CALC+ tools make at most one upstream request. Failed or invalid hosted tool requests consume an admission; protocol-only requests do not. The response header `X-1102tools-Hourly-Remaining` reports that hosted admission balance, not an agency allowance.
 
 - **Cloudflare entrance limit:** HTTP 429, with `Retry-After: 60`.
-- **All 16 processing and 32 waiting slots occupied:** HTTP 429, with `Retry-After: 5`.
+- **All 16 processing and 200 waiting slots occupied:** HTTP 429, with `Retry-After: 5`.
 - **Total 55-second backend deadline exceeded:** HTTP 504 if the response has not started.
 - **CALC+ hourly budget exhausted or a long provider cooldown:** an MCP tool error with a retry interval; the HTTP status can still be 200. Clients must check MCP `isError` as well as HTTP status.
 - **Provider throttling:** observed `Retry-After` extends the relevant shared cooldown. The MCP does not automatically retry the failed upstream call.
@@ -89,7 +89,7 @@ Pacing identities incorporate the API bucket and credential where applicable. GS
 
 ### Acquisition.gov hosted limits
 
-The Acquisition.gov hosted endpoint answers from a daily copy of Acquisition.gov stored in Cloudflare D1, so hosted requests make no upstream call and share no upstream gate. Its entrance limit is **600 HTTP requests per 60 seconds** for Claude and ChatGPT addresses and **120** for every other address (it has no shared upstream budget to protect), per incoming IP and Cloudflare location. The local package still calls Acquisition.gov one request at a time, with a three-second completion delay.
+The Acquisition.gov hosted endpoint answers from a daily copy of Acquisition.gov stored in Cloudflare D1, so hosted requests make no upstream call and share no upstream gate. Its entrance limit is **600 HTTP requests per 60 seconds** for Claude and ChatGPT addresses and **120** for every other address (it has no shared upstream budget to protect), per incoming IP and Cloudflare location. The local package still calls Acquisition.gov one request at a time, with a three-second completion delay. Its hosted HTTP backend uses the same admission line as the other services: 16 processing slots plus 200 FIFO waiting slots, with the same 55-second deadline.
 
 ## Configuration and evidence
 

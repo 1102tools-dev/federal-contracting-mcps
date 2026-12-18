@@ -1,5 +1,5 @@
 import { publicDocs } from "./public-docs";
-import { HourlyBudget, budgetMessage, toolBudgetCost, type BudgetResult } from "./hourly-budget";
+import { HourlyBudget, budgetMessage, toolBudgetCost, waitInLine, type BudgetResult } from "./hourly-budget";
 import { Container, getContainer } from "@cloudflare/containers";
 import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, WALL_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, toolName, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
@@ -151,6 +151,8 @@ export default {
                     },
                   );
                 }
+                // Room opens within MAX_QUEUE_WAIT_MS: wait in line for it instead of refusing.
+                await waitInLine("regulations-gov", budget);
               }
             } catch {
               // Fail open on DO hiccup so a budget-counter error never blocks tool calls.

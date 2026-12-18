@@ -21,7 +21,7 @@ const CAPABILITIES = {
 };
 // scripts/verify_hosted_release.py checks /health for the container's
 // admission limits; a Worker has no queue, so the values are fixed.
-const ADMISSION = {processing: 16, waiting: 32, total: 48, deadline_seconds: 55};
+const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 55};
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any; result?: unknown; error?: unknown};
 

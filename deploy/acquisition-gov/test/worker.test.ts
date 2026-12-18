@@ -216,7 +216,7 @@ test("a D1 hiccup is retried once quietly; an empty snapshot is not retried", as
 test("HTTP edge: health, docs, origin, rate limit, methods, body limits, message kinds", async () => {
   const url = "https://acquisition-gov.1102tools.com";
   const health = await worker.fetch(new Request(`${url}/health`), env());
-  assert.deepEqual(await health.json(), {status: "ok", tools: 5, release_sha: "abc123", admission: {processing: 16, waiting: 32, total: 48, deadline_seconds: 55}});
+  assert.deepEqual(await health.json(), {status: "ok", tools: 5, release_sha: "abc123", admission: {processing: 16, waiting: 200, total: 216, deadline_seconds: 55}});
   const unset = await worker.fetch(new Request(`${url}/health`), {...env(), RELEASE_SHA: undefined});
   assert.equal((await unset.json() as any).release_sha, "development");
   assert.equal((await worker.fetch(new Request(`${url}/`), env())).status, 200);

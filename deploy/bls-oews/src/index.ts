@@ -11,7 +11,7 @@ import worker, {type Env} from "./worker.ts";
 // wrangler dev) it answers from the DB binding (src/worker.ts).
 const front = originFront<Env>(
   {service: "bls-oews", label: "BLS OEWS", perMinute: 120, defaultTtl: 3600, tools: TOOLS.length,
-    admission: {processing: 16, waiting: 32, total: 48, deadline_seconds: 55}, backup: false},
+    admission: {processing: 16, waiting: 200, total: 216, deadline_seconds: 55}, backup: false},
   worker.fetch,
   env => passThroughEnv(env),
 );

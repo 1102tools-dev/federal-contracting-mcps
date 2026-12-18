@@ -10,6 +10,8 @@ export const USASPENDING_WINDOW_MS = 300_000;
 export const PROVIDER_RETRY_AFTER_HEADER = "X-1102tools-Provider-Retry-After";
 export const BUDGET_RESERVE_PATH = "/__budget/reserve";
 export const BUDGET_COOLDOWN_PATH = "/__budget/cooldown";
+/** Longest a call waits in line for room before it is refused instead. */
+export const MAX_QUEUE_WAIT_MS = 30_000;
 // Mirrors TURNED_AWAY_HEADER in shared/edge.ts; kept local because node --test
 // cannot resolve extensionless imports. index.test.ts asserts the two match.
 const TURNED_AWAY_HEADER = "X-1102tools-Turned-Away";
@@ -20,6 +22,10 @@ export interface BudgetReservation {
   remaining: number;
   retryAfter: number;
   reason: "allowed" | "budget" | "provider";
+  /** How long an allowed call must wait in line before it goes (0 = at once). */
+  waitMs?: number;
+  /** When it waits: "shared" for the shared budget, "source" for a government cooldown. */
+  wall?: "shared" | "source";
 }
 
 /** True when the Worker var COPY_TOOLS (a comma list; empty by default) names this tool.
@@ -60,6 +66,14 @@ export class RollingBudget {
     );
   }
 
+  /** Take a place in line for `count` government calls.
+   *
+   * When room is open now, the call goes at once (waitMs 0). When the budget is
+   * full or a government cooldown is running, the call is booked at the moment
+   * room opens, recorded at that future time so later callers queue behind it
+   * in order, and told how long to wait (waitMs). Only when room will not open
+   * within MAX_QUEUE_WAIT_MS is the call refused, with the same retryAfter as before.
+   */
   reserve(now = Date.now(), count = 1): BudgetReservation {
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid budget clock");
     // count 0 checks the provider cooldown only and records nothing.
@@ -69,44 +83,73 @@ export class RollingBudget {
     return this.storage.transactionSync(() => {
       const sql = this.storage.sql;
       sql.exec("DELETE FROM usaspending_5m_attempts_v1 WHERE started_ms <= ?", now - USASPENDING_WINDOW_MS);
-      const row = sql.exec<{count: number; oldest: number | null}>(
-        "SELECT COUNT(*) AS count, MIN(started_ms) AS oldest FROM usaspending_5m_attempts_v1",
+      const row = sql.exec<{count: number; latest: number | null}>(
+        "SELECT COUNT(*) AS count, MAX(started_ms) AS latest FROM usaspending_5m_attempts_v1",
       ).one();
       const cooldown = sql.exec<{until_ms: number}>(
         "SELECT COALESCE(MAX(until_ms), 0) AS until_ms FROM usaspending_provider_cooldown_v1",
       ).one().until_ms;
-      if (cooldown > now) {
+      const remaining = Math.max(0, USASPENDING_MAX_REQUESTS - row.count);
+      if (cooldown - now > MAX_QUEUE_WAIT_MS) {
         return {
           allowed: false,
-          remaining: Math.max(0, USASPENDING_MAX_REQUESTS - row.count),
+          remaining,
           retryAfter: Math.max(1, Math.ceil((cooldown - now) / 1000)),
           reason: "provider" as const,
+          waitMs: 0,
         };
       }
-      if (count > 0 && row.count + count > USASPENDING_MAX_REQUESTS) {
-        const need = row.count + count - USASPENDING_MAX_REQUESTS;
+      if (count === 0) {
+        const waitMs = Math.max(0, cooldown - now);
+        return {allowed: true, remaining, retryAfter: 0, reason: "allowed" as const, waitMs, ...(waitMs > 0 ? {wall: "source" as const} : {})};
+      }
+      // Join the back of the line: never before a call already booked, nor before the cooldown ends.
+      const at = Math.max(now, cooldown, row.latest ?? 0);
+      const inWindow = sql.exec<{count: number}>(
+        "SELECT COUNT(*) AS count FROM usaspending_5m_attempts_v1 WHERE started_ms > ?",
+        at - USASPENDING_WINDOW_MS,
+      ).one().count;
+      let slotAt = at;
+      if (inWindow + count > USASPENDING_MAX_REQUESTS) {
+        const need = inWindow + count - USASPENDING_MAX_REQUESTS;
         const nth = sql.exec<{started_ms: number}>(
-          "SELECT started_ms FROM usaspending_5m_attempts_v1 ORDER BY started_ms ASC LIMIT 1 OFFSET ?",
+          "SELECT started_ms FROM usaspending_5m_attempts_v1 WHERE started_ms > ? ORDER BY started_ms ASC LIMIT 1 OFFSET ?",
+          at - USASPENDING_WINDOW_MS,
           need - 1,
         ).one();
+        slotAt = nth.started_ms + USASPENDING_WINDOW_MS;
+      }
+      if (slotAt - now > MAX_QUEUE_WAIT_MS) {
         return {
           allowed: false,
-          remaining: Math.max(0, USASPENDING_MAX_REQUESTS - row.count),
-          retryAfter: Math.max(1, Math.ceil((nth.started_ms + USASPENDING_WINDOW_MS - now) / 1000)),
+          remaining,
+          retryAfter: Math.max(1, Math.ceil((slotAt - now) / 1000)),
           reason: "budget" as const,
+          waitMs: 0,
         };
       }
       for (let i = 0; i < count; i++) {
-        sql.exec("INSERT INTO usaspending_5m_attempts_v1 (started_ms) VALUES (?)", now);
+        sql.exec("INSERT INTO usaspending_5m_attempts_v1 (started_ms) VALUES (?)", slotAt);
       }
+      const waitMs = slotAt - now;
       return {
         allowed: true,
-        remaining: USASPENDING_MAX_REQUESTS - row.count - count,
+        remaining: Math.max(0, USASPENDING_MAX_REQUESTS - row.count - count),
         retryAfter: 0,
         reason: "allowed" as const,
+        waitMs,
+        ...(waitMs > 0 ? {wall: slotAt === cooldown ? "source" as const : "shared" as const} : {}),
       };
     });
   }
+}
+
+/** Hold a call in line for `ms` before it goes on. Logs counts only, never who called. */
+export async function waitInLine(service: string, budget: {waitMs?: number; wall?: "shared" | "source"}): Promise<void> {
+  const ms = budget.waitMs ?? 0;
+  if (!(ms > 0)) return;
+  console.log(JSON.stringify({event: "waited_in_line", service, wall: budget.wall ?? "shared", ms}));
+  await new Promise((resolve) => setTimeout(resolve, Math.min(ms, MAX_QUEUE_WAIT_MS)));
 }
 
 export function budgetMessage(budget: {reason: string; retryAfter: number}): string {
