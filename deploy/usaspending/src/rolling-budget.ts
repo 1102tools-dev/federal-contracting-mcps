@@ -13,6 +13,7 @@ export const BUDGET_COOLDOWN_PATH = "/__budget/cooldown";
 // Mirrors TURNED_AWAY_HEADER in shared/edge.ts; kept local because node --test
 // cannot resolve extensionless imports. index.test.ts asserts the two match.
 const TURNED_AWAY_HEADER = "X-1102tools-Turned-Away";
+const WALL_HEADER = "X-1102tools-Wall";
 
 export interface BudgetReservation {
   allowed: boolean;
@@ -133,6 +134,8 @@ export function budgetRejectedResponse(body: ArrayBuffer | null, budget: BudgetR
   if (budget.reason === "budget") {
     headers[TURNED_AWAY_HEADER] = "1";
   }
+  // Which limit answered, for the Capacity dashboard (mirrors WALL_HEADER in shared/edge.ts).
+  headers[WALL_HEADER] = budget.reason === "budget" ? "shared" : "source";
   return Response.json(
     {
       jsonrpc: "2.0",

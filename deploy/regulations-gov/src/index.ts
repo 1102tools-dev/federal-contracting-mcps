@@ -1,7 +1,7 @@
 import { publicDocs } from "./public-docs";
 import { HourlyBudget, budgetMessage, toolBudgetCost, type BudgetResult } from "./hourly-budget";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, toolName, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, WALL_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, toolName, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 
 const PROVIDER_RETRY_AFTER_HEADER = "X-1102tools-Provider-Retry-After";
@@ -146,6 +146,7 @@ export default {
                         "Retry-After": String(budget.retryAfter),
                         "X-1102tools-Hourly-Remaining": String(budget.remaining),
                         "Cache-Control": "no-store",
+                        [WALL_HEADER]: budget.reason === "provider" ? "source" : "shared",
                       },
                     },
                   );
@@ -173,6 +174,7 @@ export default {
           if (remaining === undefined && retryAfterRaw === null) return upstreamResponse;
           const cleanHeaders = new Headers(upstreamResponse.headers);
           cleanHeaders.delete(PROVIDER_RETRY_AFTER_HEADER);
+          if (retryAfterRaw !== null) cleanHeaders.set(WALL_HEADER, "source");
           if (remaining !== undefined) cleanHeaders.set("X-1102tools-Hourly-Remaining", String(remaining));
           return new Response(upstreamResponse.body, {
             status: upstreamResponse.status,

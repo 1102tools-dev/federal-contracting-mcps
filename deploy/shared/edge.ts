@@ -606,6 +606,36 @@ export interface ToolCallRecord {
   upstream: number | null;
   ms: number;
   meta: string[];
+  wall?: Wall;
+}
+
+/** Which limit turned a call away, for the Capacity dashboard:
+ * person   - a per-person or per-connection limit (a ChatGPT user, or one address)
+ * platform - the limit on one Anthropic or OpenAI address, shared by its users
+ * shared   - a budget all users share for one government source (USAspending 500 / 5 min, GSA CALC+ 500 / hr)
+ * source   - the government source itself pushed back (its 429 / Retry-After)
+ * busy     - the server's queue was full or timed out
+ * down     - the server could not be reached */
+export type Wall = "person" | "platform" | "shared" | "source" | "busy" | "down";
+/** Set on an answer that a limit produced, so logToolCall can record which limit. */
+export const WALL_HEADER = "X-1102tools-Wall";
+const SERVICE_SLUGS: Record<string, string> = {
+  "SAM.gov": "sam-gov", "USAspending": "usaspending", "Federal Register": "federal-register",
+  "Regulations.gov": "regulations-gov", "GSA CALC+": "gsa-calc", "GSA Per Diem": "gsa-perdiem",
+  "eCFR": "ecfr", "BLS OEWS": "bls-oews", "Acquisition.gov": "acquisition-gov",
+};
+
+/** Logs a call that a limit answered before any server work, which logToolCall never sees.
+ * Counts only: no address, user id or arguments are logged. */
+export function logTurnedAway(service: string, wall: Wall, body: ArrayBuffer | null, userAgent: string | null): void {
+  try {
+    console.log(JSON.stringify({
+      event: "turned_away", service: SERVICE_SLUGS[service] ?? service, wall,
+      tool: toolName(body), client: clientApp(userAgent),
+    }));
+  } catch {
+    // Logging must never change the answer.
+  }
 }
 
 export interface EdgeAnswerCache {
@@ -806,6 +836,8 @@ export async function logToolCall(
     status: response.status, result: outcome.result, upstream: outcome.upstream,
     ms: Date.now() - started, meta: metaKeys(body),
   };
+  const wall = response.headers.get(WALL_HEADER);
+  if (wall) record.wall = wall as Wall;
   console.log(JSON.stringify(record));
   if (onRecord) {
     try {
@@ -1217,7 +1249,8 @@ export async function withinOriginLimit(
 export function originLimited(request: Request, body: ArrayBuffer | null, service: string, perMinute: number, what: string): Response {
   const who = USER_LIMITED.has(request) ? "per person" : "from your connection";
   const message = `You've reached the hosted ${service} limit of ${perMinute} calls per minute ${who} for ${what}. ${WAIT} ${LOCAL_INSTALL}`;
-  return explain(rpcOf(body ? new TextDecoder().decode(body) : null), message, 429, {[TURNED_AWAY_HEADER]: "1"});
+  logTurnedAway(service, "person", body, request.headers.get("User-Agent"));
+  return explain(rpcOf(body ? new TextDecoder().decode(body) : null), message, 429, {[TURNED_AWAY_HEADER]: "1", [WALL_HEADER]: "person"});
 }
 
 /** The answer for a request over its address's per-minute limit. */
@@ -1231,9 +1264,10 @@ export async function rateLimited(
   const key = request.headers.get("CF-Connecting-IP") || "unknown";
   // ChatGPT users are counted one by one; other addresses are one connection;
   // an AI platform's address carries many people, so it just reads as busy.
+  const wall: Wall = USER_LIMITED.has(request) ? "person" : await isAiPlatformLive(key, waitUntil) ? "platform" : "person";
   const message = USER_LIMITED.has(request)
     ? `You've reached the hosted ${service} limit of ${perMinute} calls per minute per person. ${WAIT} ${LOCAL_INSTALL}`
-    : await isAiPlatformLive(key, waitUntil)
+    : wall === "platform"
     ? busyMessage(service)
     : `You've reached the hosted ${service} limit of ${perMinute} calls per minute from your connection. ${WAIT} ${LOCAL_INSTALL}`;
   // Only small bodies are read; when the caller already read the body, reuse it.
@@ -1255,7 +1289,8 @@ export async function rateLimited(
       }
     }
   }
-  return explain(rpcOf(text), message, 429, {[TURNED_AWAY_HEADER]: "1"});
+  logTurnedAway(service, wall, text === null ? null : new TextEncoder().encode(text).buffer as ArrayBuffer, request.headers.get("User-Agent"));
+  return explain(rpcOf(text), message, 429, {[TURNED_AWAY_HEADER]: "1", [WALL_HEADER]: wall});
 }
 
 const busyMessage = (service: string) => `The hosted ${service} server is busy right now. ${WAIT} ${LOCAL_INSTALL}`;
@@ -1263,7 +1298,7 @@ const busyMessage = (service: string) => `The hosted ${service} server is busy r
 /** The readable answer when the hosted server itself is down, after its retry. */
 export function explainUnavailable(body: ArrayBuffer | null, service: string): Response {
   const text = body ? new TextDecoder().decode(body) : null;
-  return explain(rpcOf(text), `The hosted ${service} server is temporarily unavailable. ${WAIT} ${LOCAL_INSTALL}`, 503);
+  return explain(rpcOf(text), `The hosted ${service} server is temporarily unavailable. ${WAIT} ${LOCAL_INSTALL}`, 503, {[WALL_HEADER]: "down"});
 }
 
 /** A backend's "busy" (429), queue deadline (504) or container failure (plain-text
@@ -1276,5 +1311,5 @@ export function explainCapacity(response: Response, body: ArrayBuffer | null, se
   if (response.status !== 429 && response.status !== 504) return response;
   response.body?.cancel();
   const text = body ? new TextDecoder().decode(body) : null;
-  return explain(rpcOf(text), busyMessage(service), response.status);
+  return explain(rpcOf(text), busyMessage(service), response.status, {[WALL_HEADER]: "busy"});
 }

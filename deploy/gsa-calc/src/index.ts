@@ -1,7 +1,7 @@
 import { HourlyBudget, budgetMessage, readBoundedBody, BodyTimeoutError, toolBudgetCost } from "./hourly-budget";
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, fetchWithRetry, isContainerFailure, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, WALL_HEADER, fetchWithRetry, isContainerFailure, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 
 const BUDGET_KEY_HEADER = "X-1102tools-Budget-Key";
@@ -85,7 +85,7 @@ export class GSACalc extends Container {
         if (!budget.allowed) {
           return Response.json({jsonrpc: "2.0", id: body.id ?? null, result: {
             content: [{type: "text", text: budgetMessage(budget)}], isError: true,
-          }}, {headers: {"Retry-After": String(budget.retryAfter), "X-1102tools-Hourly-Remaining": String(budget.remaining), "Cache-Control": "no-store"}});
+          }}, {headers: {"Retry-After": String(budget.retryAfter), "X-1102tools-Hourly-Remaining": String(budget.remaining), "Cache-Control": "no-store", [WALL_HEADER]: budget.reason === "provider" ? "source" : "shared"}});
         }
         remaining = budget.remaining;
         if (budgetKey) this.rememberReservation(budgetKey, remaining);
@@ -184,6 +184,7 @@ export default {
                   "Retry-After": String(budget.retryAfter),
                   "X-1102tools-Hourly-Remaining": String(budget.remaining),
                   "Cache-Control": "no-store",
+                  [WALL_HEADER]: budget.reason === "provider" ? "source" : "shared",
                 }},
               );
             }
@@ -205,6 +206,7 @@ export default {
           if (retryAfter !== null || (budgetRemaining !== undefined && !backendResponse.headers.has("X-1102tools-Hourly-Remaining"))) {
             const outHeaders = new Headers(backendResponse.headers);
             outHeaders.delete(PROVIDER_RETRY_AFTER_HEADER);
+            if (retryAfter !== null) outHeaders.set(WALL_HEADER, "source");
             if (budgetRemaining !== undefined && !outHeaders.has("X-1102tools-Hourly-Remaining")) {
               outHeaders.set("X-1102tools-Hourly-Remaining", String(budgetRemaining));
             }
