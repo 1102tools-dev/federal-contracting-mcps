@@ -44,7 +44,7 @@ def main():
     actual=rpc('tools/list',{})['tools']
     expected=json.loads((ROOT/'deploy'/args.slug/'tools-contract.json').read_text())
     assert sorted(actual,key=lambda t:t['name'])==sorted(expected,key=lambda t:t['name']),'Published tool definitions differ'
-    def tool(name, arguments):
+    def tool_once(name, arguments):
         result=rpc('tools/call',{'name':name,'arguments':arguments})
         data=result.get('structuredContent')
         if data is None and result.get('content'):
@@ -52,6 +52,17 @@ def main():
             except (ValueError,KeyError):pass
         assert not (isinstance(data,dict) and data.get('error')),'Upstream error in tool result'
         return data
+    def tool(name, arguments, check=None):
+        # One retry after a pause: a single government-site hiccup during the
+        # check should not fail a release that is otherwise healthy.
+        for attempt in (1,2):
+            try:
+                data=tool_once(name,arguments)
+                if check:check(data)
+                return data
+            except (AssertionError,RuntimeError,KeyError,TypeError):
+                if attempt==2:raise
+                time.sleep(15)
     # Operator-keyed services must run on the publisher key, never a DEMO_KEY
     # fallback. This check is local to the server, so it also runs pre-deploy.
     key_mode={'gsa-perdiem':('get_data_status','live_lookup_access'),'regulations-gov':('get_access_status','status')}
@@ -84,10 +95,12 @@ def main():
             # Most city lookups resolve from bundled Census and county data; a
             # city whose counties sit in different rate areas still asks GSA,
             # so exercise one to prove the hosted publisher key works.
-            local=tool('lookup_city_perdiem',{'city':'Arlington','state':'VA'})
-            assert local.get('status')=='resolved','Hosted city lookup did not resolve'
-            city=tool('lookup_city_perdiem',{'city':'Fort Worth','state':'TX'})
-            assert city['source']['kind']=='gsa_per_diem_api','Hosted GSA city lookup did not reach the GSA API'
+            def resolved(d):
+                assert d.get('status')=='resolved','Hosted city lookup did not resolve'
+            local=tool('lookup_city_perdiem',{'city':'Arlington','state':'VA'},resolved)
+            def via_gsa(d):
+                assert d['source']['kind']=='gsa_per_diem_api','Hosted GSA city lookup did not reach the GSA API'
+            city=tool('lookup_city_perdiem',{'city':'Fort Worth','state':'TX'},via_gsa)
             assert 'DEMO_KEY' not in json.dumps(city),'Hosted result mentions DEMO_KEY'
         if args.slug == 'regulations-gov':
             docs=tool('search_documents',{'agency_id':'FAR','page_size':5})
