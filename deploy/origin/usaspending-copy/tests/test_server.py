@@ -359,3 +359,169 @@ def test_keyword_match_skips_slow_phrase_prefix():
     assert _keyword_match(["software", "license"]) == '"software license" OR "software licenses"'
     assert _keyword_match(["medical", "supplies"]) == '"medical supplies"'
     assert _keyword_match(["part", "123"]) == '"part 123"'
+
+
+# ---------------------------------------------------------------------------
+# Hot side file (build_hot.py): same answers with and without it.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def hot(srv, tmp_path, monkeypatch):
+    import build_hot
+    out = tmp_path / "hot"
+    monkeypatch.setattr(sys, "argv", ["build_hot.py", "--src", os.environ["USASPENDING_COPY_DIR"], "--out", str(out),
+                                      "--base", "base-test", "--threads", "1", "--memory", "256MB"])
+    assert build_hot.main() == 0
+    monkeypatch.setattr(srv, "HOT_DIR", str(out))
+    srv._hot_reset()
+    srv._CACHE.clear()
+    yield srv
+    srv._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+    srv._hot_reset()
+    srv._CACHE.clear()
+
+
+def _both(srv, monkeypatch, method, path, body=None):
+    """(answer without the hot file, answer with it)."""
+    got = []
+    for use in (False, True):
+        monkeypatch.setattr(srv, "USE_HOT", use)
+        srv._hot_reset()
+        srv._CACHE.clear()
+        got.append(ask(srv, method, path, body))
+        assert srv._hot("tx_by_award") is use
+    return got
+
+
+def test_hot_attaches_and_reports(hot):
+    from starlette.testclient import TestClient
+    ask(hot, "GET", "/api/v2/idvs/amounts/CONT_IDV_GS00Q14_4732/")
+    h = TestClient(hot.app).get("/health").json()
+    assert h["hot_db"] is True
+    assert {"tx_by_award", "idv_kids", "recipient_month", "meta"} <= set(h["hot_tables"])
+
+
+def test_hot_ignored_for_another_base(hot):
+    hot._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+    con = duckdb.connect(hot._hot_path("base-test"))
+    con.execute("UPDATE meta SET base = 'base-older'")
+    con.close()
+    hot._hot_reset()
+    ask(hot, "GET", "/api/v2/idvs/amounts/CONT_IDV_GS00Q14_4732/")
+    assert hot._hot("tx_by_award") is False and hot._HOT["error"] == "meta_base_mismatch"
+
+
+def test_hot_same_transactions_and_idv_answers(hot, monkeypatch):
+    calls = [
+        ("POST", "/api/v2/transactions/", {"award_id": "CONT_AWD_TO1_4732_GS00Q14_4732", "limit": 10}),
+        ("POST", "/api/v2/transactions/", {"award_id": "CONT_AWD_TO1_4732_GS00Q14_4732", "sort": "federal_action_obligation",
+                                           "order": "desc", "limit": 1, "page": 2}),
+        ("POST", "/api/v2/transactions/", {"award_id": "CONT_IDV_GS00Q14_4732"}),
+        ("POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732", "type": "child_awards"}),
+        ("POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732", "type": "child_idvs"}),
+        ("POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732", "type": "grandchild_awards"}),
+        ("POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732", "type": "child_awards",
+                                          "sort": "obligated_amount", "order": "asc"}),
+        ("POST", "/api/v2/idvs/activity/", {"award_id": "CONT_IDV_GS00Q14_4732", "limit": 10}),
+        ("POST", "/api/v2/idvs/activity/", {"award_id": "CONT_IDV_GS00Q14_4732", "limit": 2, "page": 2,
+                                            "hide_edge_cases": True}),
+        ("GET", "/api/v2/idvs/amounts/CONT_IDV_GS00Q14_4732/", None),
+    ]
+    for method, path, body in calls:
+        cold, warm_ = _both(hot, monkeypatch, method, path, body)
+        assert "answer" in cold, (path, body, cold)
+        assert cold == warm_, (path, body)
+    assert hot._kids_source(hot._TLS.db, hot.CHILD_COLS) == "hot.idv_kids"
+    assert hot._kids_source(hot._TLS.db, hot.AMOUNT_COLS) == "hot.idv_kids"
+
+
+def test_hot_same_spending_over_time(hot, monkeypatch):
+    used = []
+    real = hot._over_time_hot
+
+    def spy(*a):
+        r = real(*a)
+        used.append(r is not None)
+        return r
+    monkeypatch.setattr(hot, "_over_time_hot", spy)
+    # An indexed recipient match keeps the current query (recipient_month reproduces only the name scan).
+    body = {"group": "month", "filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme"],
+                                          "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
+    cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
+    assert cold == warm_ and used == [False, False]
+    monkeypatch.setattr(hot, "MAX_KEYWORD_MATCHES", 0)  # every term "too broad": the name-scan form
+    end_month = (TODAY.replace(day=28) + dt.timedelta(days=4)).replace(day=1) - dt.timedelta(days=1)
+    windows = [("2007-10-01", str(TODAY)), ("2007-10-01", str(end_month)), (str(RECENT.replace(day=1)), str(TODAY))]
+    filters = [
+        {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme"]},
+        {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["beta"]},
+        {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ['"acme corp"']},
+        {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["UEIPARENT001"]},
+        {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme", "gam"]},
+        {"award_type_codes": ["C"], "recipient_search_text": ["beta"]},
+        {"award_type_codes": ["A"], "recipient_search_text": ["beta"]},
+        {"award_type_codes": hot.IDV_CODES, "recipient_search_text": ["beta"]},
+        {"award_type_codes": ["A", "B", "C", "D"]},
+        {"recipient_search_text": ["acme"]},
+    ]
+    n = 0
+    for start, end in windows:
+        for f in filters:
+            for group in ("fiscal_year", "quarter", "month"):
+                body = {"group": group, "filters": {**f, "time_period": [{"start_date": start, "end_date": end}]}}
+                used.clear()
+                cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
+                assert "answer" in cold, (body, cold)
+                assert cold == warm_, body
+                assert used == [False, True], body
+                n += 1
+    assert n == 90
+    # A non-zero total really comes from the hot table.
+    body = {"group": "fiscal_year", "filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme"],
+                                                 "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
+    total = sum(r["aggregated_amount"] for r in ask(hot, "POST", "/api/v2/search/spending_over_time/", body)["answer"]["results"])
+    assert total == 50.0
+
+
+def test_hot_over_time_falls_back(hot, monkeypatch):
+    used = []
+    real = hot._over_time_hot
+    monkeypatch.setattr(hot, "_over_time_hot", lambda *a: used.append(real(*a)) or used[-1])
+    base = {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme"]}
+    # Start mid-month; end before later activity in its month; another filter.
+    monkeypatch.setattr(hot, "MAX_KEYWORD_MATCHES", 0)
+    for f, (s, e) in ((base, ("2007-10-02", str(TODAY))),
+                      (base, (str(RECENT.replace(day=1)), str(RECENT - dt.timedelta(days=1))) if RECENT.day > 1 else
+                       ("2007-10-01", "2007-10-31")),
+                      ({**base, "naics_codes": ["5415"]}, ("2007-10-01", str(TODAY)))):
+        used.clear()
+        body = {"group": "month", "filters": {**f, "time_period": [{"start_date": s, "end_date": e}]}}
+        cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
+        assert cold == warm_ and used[-1] is None, body
+
+
+def test_hot_over_time_broad_recipient_scans_names(hot, monkeypatch):
+    monkeypatch.setattr(hot, "MAX_KEYWORD_MATCHES", 0)  # every term "too broad": the name scan (parent names too)
+    for terms in (["acme holdings"], ["UEIACME"], ["beta"]):
+        body = {"group": "quarter", "filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": terms,
+                                                 "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
+        cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
+        assert "answer" in cold and cold == warm_, terms
+
+
+def test_hot_without_flag_column(hot, monkeypatch):
+    """A hot file built before recipient_month carried award_or_idv_flag: contracts still answer, IDVs fall back."""
+    hot._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+    con = duckdb.connect(hot._hot_path("base-test"))
+    con.execute("ALTER TABLE recipient_month DROP COLUMN award_or_idv_flag")
+    con.close()
+    monkeypatch.setattr(hot, "MAX_KEYWORD_MATCHES", 0)
+    used = []
+    real = hot._over_time_hot
+    monkeypatch.setattr(hot, "_over_time_hot", lambda *a: used.append(real(*a) is not None) or real(*a))
+    for codes, want in ((["A", "B", "C", "D"], [False, True]), (hot.IDV_CODES, [False, False])):
+        used.clear()
+        body = {"group": "fiscal_year", "filters": {"award_type_codes": codes, "recipient_search_text": ["beta"],
+                                                     "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
+        cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
+        assert cold == warm_ and used == want, codes

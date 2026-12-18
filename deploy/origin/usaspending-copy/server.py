@@ -49,6 +49,9 @@ MAX_KEYWORD_MATCHES = 1_500_000
 FTS_MMAP_BYTES = int(os.environ.get("USASPENDING_COPY_FTS_MMAP_BYTES", str(8 * 1024 ** 3)))
 FTS_CACHE_KIB = -abs(int(os.environ.get("USASPENDING_COPY_FTS_CACHE_KIB", "262144")))  # negative = KiB
 WARM_AT_START = os.environ.get("USASPENDING_COPY_WARM", "1") != "0"
+USE_HOT = os.environ.get("USASPENDING_COPY_USE_HOT", "1") != "0"
+HOT_TEMP_DIR = os.environ.get("USASPENDING_COPY_TEMP_DIR", "/tmp")  # attaching needs a writable temp directory
+HOT_RECHECK_SECONDS = 30.0
 
 SEARCH_MESSAGE = (
     "For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01.  "
@@ -152,10 +155,93 @@ def _connections() -> tuple[Any, sqlite3.Connection]:
         fts.execute(f"PRAGMA mmap_size = {FTS_MMAP_BYTES}")
         fts.execute(f"PRAGMA cache_size = {FTS_CACHE_KIB}")
         _TLS.db, _TLS.fts, _TLS.base = db, fts, base
+        _TLS.hot, _TLS.hot_checked = False, None
+    _hot_check(_TLS.db, m["base"])
     holder = getattr(_TLS, "holder", None)
     if holder is not None:
         holder["db"], holder["fts"] = _TLS.db, _TLS.fts
     return _TLS.db, _TLS.fts
+
+
+# Hot side file (build_hot.py): <HOT_DIR>/<base>/hot.duckdb, attached READ_ONLY as `hot` when its meta.base
+# matches the live base. Every reader falls back to copy.duckdb when it is not attached.
+_HOT_LOCK = threading.Lock()
+_HOT: dict[str, Any] = {"base": None, "attached": False, "tables": [], "error": None, "gen": 0}
+
+
+def _hot_path(base_name: str) -> str:
+    return os.path.join(HOT_DIR, base_name, "hot.duckdb")
+
+
+def _hot_reset() -> None:
+    """Make every connection look for the hot file again on its next query."""
+    with _HOT_LOCK:
+        _HOT["gen"] += 1
+
+
+def _hot_check(db: Any, base_name: str) -> None:
+    """Attach (or detach) the hot file on this connection. Re-checked every HOT_RECHECK_SECONDS while absent,
+    and whenever _hot_reset() is called; once attached it stays for the life of the connection (one base)."""
+    gen = _HOT["gen"]
+    checked = getattr(_TLS, "hot_checked", None)
+    if checked is not None and checked[0] == gen and (
+            getattr(_TLS, "hot", False) or time.monotonic() - checked[1] < HOT_RECHECK_SECONDS):
+        return
+    _TLS.hot_checked = (gen, time.monotonic())
+    ok, tables, err = False, [], None
+    path = _hot_path(base_name)
+    try:
+        attached = bool(db.execute("SELECT count(*) FROM duckdb_databases() WHERE database_name = 'hot'").fetchone()[0])
+        if USE_HOT and os.path.exists(path):
+            if attached:
+                cur = db.execute("SELECT path FROM duckdb_databases() WHERE database_name = 'hot'").fetchone()[0]
+                if os.path.abspath(cur or "") != os.path.abspath(path):
+                    db.execute("DETACH hot")
+                    attached = False
+            if not attached:
+                db.execute("SET temp_directory = '" + HOT_TEMP_DIR.replace("'", "''") + "'")
+                db.execute("ATTACH IF NOT EXISTS '" + path.replace("'", "''") + "' AS hot (READ_ONLY)")
+            meta = db.execute("SELECT base FROM hot.meta LIMIT 1").fetchone()
+            if meta and meta[0] == base_name:
+                ok = True
+                tables = sorted(r[0] for r in db.execute(
+                    "SELECT table_name FROM duckdb_tables() WHERE database_name = 'hot'").fetchall())
+            else:
+                err = "meta_base_mismatch"
+                db.execute("DETACH hot")
+        elif attached:
+            db.execute("DETACH hot")
+    except duckdb.Error as e:
+        err = type(e).__name__
+        try:
+            db.execute("DETACH DATABASE IF EXISTS hot")
+        except duckdb.Error:
+            pass
+    _TLS.hot = ok
+    _TLS.hot_tables = set(tables)
+    _TLS.hot_cols = {}
+    with _HOT_LOCK:
+        _HOT.update(base=base_name, attached=ok, tables=tables, error=err)
+
+
+def _hot(table: str) -> bool:
+    """True when this thread's connection has the hot file attached with `table` in it."""
+    return bool(USE_HOT and getattr(_TLS, "hot", False) and table in getattr(_TLS, "hot_tables", ()))
+
+
+def _hot_columns(db: Any, table: str) -> set[str]:
+    cache = _TLS.hot_cols
+    if table not in cache:
+        cache[table] = {r[0] for r in db.execute(
+            "SELECT column_name FROM duckdb_columns() WHERE database_name = 'hot' AND table_name = ?", [table]).fetchall()}
+    return cache[table]
+
+
+def _kids_source(db: Any, cols: str) -> str:
+    """Where to read an IDV's children with these columns: the hot copy sorted by parent PIID when it holds them all."""
+    if _hot("idv_kids") and {c.strip() for c in cols.split(",")} <= _hot_columns(db, "idv_kids"):
+        return "hot.idv_kids"
+    return "awards"
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +364,40 @@ def _recipient_rowids(fts: sqlite3.Connection, terms: list[str]) -> set[int] | N
     return ids
 
 
+def _recipient_like(terms: list[Any], a: str = "a.") -> tuple[str, list[Any]]:
+    """The scan form of the recipient match (used when a term matches too many awards to list)."""
+    ors, args = [], []
+    for t in terms:
+        up = str(t).strip('"').upper()
+        if up.isascii():
+            part = [f"{a}recipient_name ILIKE ?", f"{a}recipient_parent_name ILIKE ?"]
+        else:
+            part = [f"upper({a}recipient_name) LIKE ?", f"upper({a}recipient_parent_name) LIKE ?"]
+        args += [f"%{up}%", f"%{up}%"]
+        if not re.search(r"[^0-9A-Z-]", up):  # UEI / DUNS values hold only 0-9, A-Z and '-'
+            part += [f"{a}recipient_uei LIKE ?", f"{a}recipient_duns LIKE ?", f"{a}recipient_parent_uei LIKE ?",
+                     f"{a}recipient_parent_duns LIKE ?"]
+            args += [f"{up}%"] * 4
+        ors.append("(" + " OR ".join(part) + ")")
+    return "(" + " OR ".join(ors) + ")", args
+
+
+def _recipient_too_broad(fts: sqlite3.Connection, terms: list[Any]) -> bool:
+    """Whether _recipient_rowids would give up (None) on these terms, counting matches without listing them."""
+    for t in terms:
+        t = str(t)
+        exact = len(t) > 1 and t.startswith('"') and t.endswith('"')
+        tokens = re.findall(r"[0-9A-Za-z]+", t)
+        if not tokens:
+            raise Pass("recipient_no_tokens")
+        phrase = '{recipient_name recipient_ids} : "' + " ".join(tokens) + '"' + ("" if exact else "*")
+        n = fts.execute("SELECT count(*) FROM (SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?)",
+                        (phrase, MAX_KEYWORD_MATCHES + 1)).fetchone()[0]
+        if n > MAX_KEYWORD_MATCHES:
+            return True
+    return False
+
+
 def _where(filters: dict[str, Any], fts: sqlite3.Connection,
            table: str = "awards") -> tuple[list[str], list[Any], set[int] | None, list[str]]:
     """WHERE parts over `table` (awards, or tx for transaction-level answers), aliased a."""
@@ -328,20 +448,9 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
             else:
                 where.append("a.award_rowid IN (SELECT award_rowid FROM rcp_ids)")
         else:
-            ors = []
-            for t in terms:
-                up = str(t).strip('"').upper()
-                if up.isascii():
-                    part = ["a.recipient_name ILIKE ?", "a.recipient_parent_name ILIKE ?"]
-                else:
-                    part = ["upper(a.recipient_name) LIKE ?", "upper(a.recipient_parent_name) LIKE ?"]
-                args += [f"%{up}%", f"%{up}%"]
-                if not re.search(r"[^0-9A-Z-]", up):  # UEI / DUNS values hold only 0-9, A-Z and '-'
-                    part += ["a.recipient_uei LIKE ?", "a.recipient_duns LIKE ?", "a.recipient_parent_uei LIKE ?",
-                             "a.recipient_parent_duns LIKE ?"]
-                    args += [f"{up}%"] * 4
-                ors.append("(" + " OR ".join(part) + ")")
-            where.append("(" + " OR ".join(ors) + ")")
+            sql, more = _recipient_like(terms)
+            where.append(sql)
+            args += more
 
     ids = filters.get("award_ids")
     if ids:
@@ -629,7 +738,8 @@ def transactions(body: dict[str, Any]) -> dict[str, Any]:
     db, _ = _connections()
     # Awards older than the copy (history before FY2008) answer with the transactions the copy holds.
     # Fetch by the indexed key alone and sort here: ORDER BY ... LIMIT makes DuckDB scan every transaction.
-    every = db.execute("SELECT " + TX_COLS + " FROM tx WHERE contract_award_unique_key = ?", [award_id]).fetchall()
+    src = "hot.tx_by_award" if _hot("tx_by_award") else "tx"  # hot: one award's rows sit together
+    every = db.execute("SELECT " + TX_COLS + f" FROM {src} WHERE contract_award_unique_key = ?", [award_id]).fetchall()
     if not every:
         raise Pass("award_not_in_copy")
     names = [d[0] for d in db.description]
@@ -705,9 +815,16 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     else:
         raise Pass("child_type")
     col = CHILD_SORT_COLS[sort]
-    if kind in ("child_awards", "child_idvs"):
+    if kind in ("child_awards", "child_idvs") and _kids_source(db, CHILD_COLS) == "hot.idv_kids":
+        # Sorted by parent PIID: the filter, sort and page run in SQL (an IDV can have 700k+ children).
+        rows = db.execute(f"SELECT {CHILD_COLS} FROM hot.idv_kids a WHERE {cond} ORDER BY a.\"{col}\" {order} "
+                          f"NULLS LAST, a.contract_award_unique_key {order} LIMIT ? OFFSET ?",
+                          [*args, limit + 1, (page - 1) * limit]).fetchall()
+        names = [d[0] for d in db.description]
+    elif kind in ("child_awards", "child_idvs"):
         # Indexed fetch on the parent PIID alone, then filter and sort here (ORDER BY ... LIMIT scans the table).
-        every = db.execute("SELECT " + CHILD_COLS + " FROM awards WHERE parent_award_id_piid = ?", [piid]).fetchall()
+        every = db.execute("SELECT " + CHILD_COLS + f" FROM {_kids_source(db, CHILD_COLS)} WHERE parent_award_id_piid = ?",
+                           [piid]).fetchall()
         names = [d[0] for d in db.description]
         ai, fi, ci, ki = (names.index(n) for n in ("parent_award_agency_id", "award_or_idv_flag", col,
                                                    "contract_award_unique_key"))
@@ -804,7 +921,8 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             and a["period_of_performance_potential_end_date"] is not None))
     # Parent-PIID equality / IN list alone uses the index; any second condition makes DuckDB scan all 77M awards.
     # Fetch only the columns that filter and sort, then the display columns for the one page.
-    level1 = [a for a in _rows(db, f"SELECT {cols} FROM awards WHERE parent_award_id_piid = ?", [piid])
+    kids_src = _kids_source(db, cols)
+    level1 = [a for a in _rows(db, f"SELECT {cols} FROM {kids_src} WHERE parent_award_id_piid = ?", [piid])
               if a["parent_award_agency_id"] == agency]
     if len(level1) > MAX_ACTIVITY_CHILDREN:
         raise Pass("idv_too_many_children")
@@ -814,7 +932,7 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
     if parents:
         piids = list(dict.fromkeys(p["award_id_piid"] for p in parents))
         by_parent = {}
-        for a in _rows(db, f"SELECT {cols} FROM awards WHERE parent_award_id_piid IN ({','.join('?' * len(piids))})", piids):
+        for a in _rows(db, f"SELECT {cols} FROM {kids_src} WHERE parent_award_id_piid IN ({','.join('?' * len(piids))})", piids):
             by_parent.setdefault(a["parent_award_id_piid"], []).append(a)
         for p in parents:
             kids += [(a, True, p["contract_award_unique_key"]) for a in by_parent.get(p["award_id_piid"], [])
@@ -970,6 +1088,14 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
         note = note or bool(set(codes) - copied)
     db, fts = _connections()
     parts = {"Contract_Obligations": CONTRACT_CODES, "Idv_Obligations": IDV_CODES}
+    sums = _over_time_hot(db, fts, filters, codes, start, end, group, parts)
+    if sums is None:
+        sums = _over_time_scan(db, fts, filters, codes, start, end, group, parts)
+    return _over_time_results(sums, start, end, group, note)
+
+
+def _over_time_scan(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], codes: list[str] | None,
+                    start: str, end: str, group: str, parts: dict[str, list[str]]) -> dict[tuple[int, int], dict[str, float]]:
     # Both groups in one scan: _where puts the award-type condition first; the rest is the same for both.
     type_sql: dict[str, str] = {}
     type_args: dict[str, list[Any]] = {}
@@ -997,6 +1123,84 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
         for k, total in zip(keys, row[2:]):
             if total is not None:
                 sums.setdefault((int(row[0]), int(row[1])), {})[k] = float(total)
+    return sums
+
+
+def _over_time_hot(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], codes: list[str] | None,
+                   start: str, end: str, group: str, parts: dict[str, list[str]]) -> dict[tuple[int, int], dict[str, float]] | None:
+    """Sums from hot.recipient_month (one row per recipient, agency, award type and fiscal month) when the only
+    filters are award types and recipient text (name-scan form, or none) and the window covers whole fiscal months (the last month may be
+    partial when nothing in it falls after the end date). None: answer with the transaction scan."""
+    import datetime as _dt
+    if not _hot("recipient_month") or set(k for k, v in filters.items() if v) - {"award_type_codes", "recipient_search_text"}:
+        return None
+    s_day, e_day = _dt.date.fromisoformat(start), _dt.date.fromisoformat(end)
+    if s_day.day != 1 or s_day > e_day:
+        return None
+    cols = _hot_columns(db, "recipient_month")
+    has_flag = "award_or_idv_flag" in cols
+    conds: dict[str, tuple[str, list[Any]]] = {}
+    for key, group_codes in parts.items():
+        use = [c for c in (codes or group_codes) if c in group_codes]
+        if not use:
+            continue
+        if set(use) == set(CONTRACT_CODES):
+            conds[key] = ("award_or_idv_flag = 'AWARD'", []) if has_flag else \
+                ("award_type_code IN ('A','B','C','D')", [])
+        elif set(use) == set(IDV_CODES):
+            if not has_flag:
+                return None
+            conds[key] = ("award_or_idv_flag = 'IDV'", [])
+        elif set(use) <= set(CONTRACT_CODES):
+            conds[key] = ("award_type_code IN (" + ",".join("?" * len(use)) + ")", list(use))
+        else:
+            return None  # an IDV subset: _group passes it
+    if not conds:
+        return None
+    terms = filters.get("recipient_search_text")
+    rcp_sql, rcp_args = "TRUE", []
+    if terms:
+        if not isinstance(terms, list):
+            raise Pass("recipient_shape")
+        # recipient_month holds each transaction's own recipient columns: it reproduces the name-scan match only.
+        # When the keyword index lists the matching awards, the current query is already indexed: use it.
+        if not _recipient_too_broad(fts, terms):
+            return None
+        rcp_sql, rcp_args = _recipient_like(terms, "")
+
+    def fym(d: Any) -> tuple[int, int]:
+        return (d.year + 1 if d.month >= 10 else d.year, (d.month - 10) % 12 + 1)
+    (fy0, fm0), (fy1, fm1) = fym(s_day), fym(e_day)
+    keys = list(conds)
+    sums_sql = ", ".join(f"sum(r.obligation) FILTER (WHERE {conds[k][0]})" for k in keys)
+    any_type = "(" + " OR ".join(conds[k][0] for k in keys) + ")"
+    targs = [x for k in keys for x in conds[k][1]]
+    rcols = "recipient_name, recipient_uei, recipient_duns, recipient_parent_name, recipient_parent_uei, recipient_parent_duns"
+    on = " AND ".join(f"r.{c.strip()} IS NOT DISTINCT FROM m.{c.strip()}" for c in rcols.split(","))
+    win = "(fiscal_year::INTEGER * 100 + fiscal_month) BETWEEN ? AND ?"
+    wargs = [fy0 * 100 + fm0, fy1 * 100 + fm1]
+    # Match the (few) distinct recipients first, then sum only their rows.
+    sql = (f"WITH m AS (SELECT * FROM (SELECT DISTINCT {rcols} FROM hot.recipient_month WHERE {win}) WHERE {rcp_sql}) "
+           f"SELECT r.fiscal_year, r.fiscal_month, max(r.last_action_date), {sums_sql} "
+           f"FROM hot.recipient_month r SEMI JOIN m ON {on} WHERE {any_type} AND {win.replace('fiscal_', 'r.fiscal_')} "
+           f"GROUP BY 1, 2")
+    rows = db.execute(sql, [*wargs, *rcp_args, *targs, *targs, *wargs]).fetchall()
+    from decimal import Decimal
+    exact: dict[tuple[int, int], dict[str, Decimal]] = {}
+    for row in rows:
+        y, fm, last = int(row[0]), int(row[1]), row[2]
+        if (y, fm) == (fy1, fm1) and last is not None and str(last)[:10] > end:
+            return None  # the window ends inside a month that has later activity
+        part = 0 if group == "fiscal_year" else (fm - 1) // 3 + 1 if group == "quarter" else fm
+        for k, total in zip(keys, row[3:]):
+            if total is not None:
+                d = exact.setdefault((y, part), {})
+                d[k] = d.get(k, Decimal(0)) + Decimal(str(total))
+    return {p: {k: float(v) for k, v in d.items()} for p, d in exact.items()}
+
+
+def _over_time_results(sums: dict[tuple[int, int], dict[str, float]], start: str, end: str, group: str,
+                       note: bool) -> dict[str, Any]:
     results = []
     for y, q in _fy_periods(start, end, group):
         got = sums.get((y, q), {})
@@ -1356,7 +1560,8 @@ MAX_CHILD_IDVS = 5000
 
 def _children(db: Any, piid: str, agency: str) -> list[tuple]:
     """An IDV's direct children: an indexed fetch on the parent PIID, then the agency check here."""
-    rows = db.execute("SELECT " + AMOUNT_COLS + " FROM awards WHERE parent_award_id_piid = ?", [piid]).fetchall()
+    rows = db.execute("SELECT " + AMOUNT_COLS + f" FROM {_kids_source(db, AMOUNT_COLS)} WHERE parent_award_id_piid = ?",
+                      [piid]).fetchall()
     return [r for r in rows if r[2] == agency]
 
 
@@ -1377,6 +1582,8 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
     db, _ = _connections()
     if not db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]:
         raise Pass("idv_not_in_copy")
+    if _kids_source(db, AMOUNT_COLS) == "hot.idv_kids":
+        return _idv_amounts_out(award_id, *_idv_amounts_hot(db, piid, agency))
     kids = _children(db, piid, agency)
     child_idvs = [r for r in kids if r[3] == "IDV"]
     child_awards = [r for r in kids if r[3] == "AWARD"]
@@ -1396,12 +1603,52 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
                 queue.append((r[0], r[1]))
             else:
                 grand.append(r)
-    cn, cobl, ccur, cpot = _sums(child_awards)
-    gn, gobl, gcur, gpot = _sums(grand)
+    return _idv_amounts_out(award_id, len(child_idvs), _sums(child_awards), _sums(grand))
+
+
+_SUM_SQL = ("count(*), coalesce(sum(total_dollars_obligated), 0), coalesce(sum(current_total_value_of_award), 0), "
+            "coalesce(sum(potential_total_value_of_award), 0)")
+
+
+def _idv_amounts_hot(db: Any, piid: str, agency: str) -> tuple[int, tuple, tuple]:
+    """The same rollup with the sums in SQL on hot.idv_kids (only child IDV keys come back to Python)."""
+    from decimal import Decimal
+
+    def level(p: str, ag: str) -> tuple[list[tuple[str, str]], list[Any]]:
+        idvs = db.execute("SELECT award_id_piid, awarding_sub_agency_code FROM hot.idv_kids WHERE "
+                          "parent_award_id_piid = ? AND parent_award_agency_id = ? AND award_or_idv_flag = 'IDV'",
+                          [p, ag]).fetchall()
+        row = db.execute(f"SELECT {_SUM_SQL} FROM hot.idv_kids WHERE parent_award_id_piid = ? AND "
+                         "parent_award_agency_id = ? AND award_or_idv_flag = 'AWARD'", [p, ag]).fetchone()
+        return [tuple(r) for r in idvs], [row[0], *(Decimal(str(v)) for v in row[1:])]
+
+    def out(t: list[Any]) -> tuple:
+        return (t[0], float(t[1]), float(t[2]), float(t[3]))
+
+    child_idvs, child = level(piid, agency)
+    seen = {(piid, agency)}
+    acc: list[Any] = [0, Decimal(0), Decimal(0), Decimal(0)]
+    queue = list(child_idvs)
+    while queue:
+        key = queue.pop()
+        if key in seen or key[0] is None:
+            continue
+        seen.add(key)
+        if len(seen) > MAX_CHILD_IDVS:
+            raise Pass("idv_too_many_children")
+        more, sums = level(*key)
+        queue += more
+        acc = [x + y for x, y in zip(acc, sums)]
+    return len(child_idvs), out(child), out(acc)
+
+
+def _idv_amounts_out(award_id: str, n_child_idvs: int, child: tuple, grand: tuple) -> dict[str, Any]:
+    cn, cobl, ccur, cpot = child
+    gn, gobl, gcur, gpot = grand
     # File C (account) obligations and outlays are not in the contract files: null.
     return {
         "award_id": None, "generated_unique_award_id": award_id,
-        "child_idv_count": len(child_idvs), "child_award_count": cn,
+        "child_idv_count": n_child_idvs, "child_award_count": cn,
         "child_award_total_obligation": round(cobl, 2), "child_award_total_outlay": None,
         "child_award_base_and_all_options_value": round(cpot, 2),
         "child_award_base_exercised_options_val": round(ccur, 2),
@@ -1887,7 +2134,10 @@ async def health(_request: Request) -> JSONResponse:
                          "disabled": SNAP.disabled(), "release_sha": RELEASE_SHA,
                          "coverage_start": m.get("coverage_start"), "coverage_end": m.get("coverage_end"),
                          "complete": bool(m.get("complete")),
-                         "fts_path": _fts_path(m["base"])[1] if m.get("base") else None, "warm": _warm_status(), "stats": stats_snapshot()})
+                         "fts_path": _fts_path(m["base"])[1] if m.get("base") else None,
+                         "hot_db": bool(_HOT["attached"] and _HOT["base"] == m.get("base")),
+                         "hot_tables": list(_HOT["tables"]) if _HOT["base"] == m.get("base") else [],
+                         "hot_error": _HOT["error"], "warm": _warm_status(), "stats": stats_snapshot()})
 
 
 async def stats(_request: Request) -> JSONResponse:
