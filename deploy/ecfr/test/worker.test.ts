@@ -561,15 +561,16 @@ test("D1 validation catches cited-title mismatches and Title 48 chapter conflict
   assert.match(await errorText("get_cfr_content", {title_number: 48, chapter: "1", part: "252", subpart: "A"}), /252 is in Title 48 chapter 2/);
 });
 
-test("/privacy reflects pure Cloudflare Worker + D1 architecture in 1102tools voice", async () => {
+test("/privacy describes the 1102tools server with Cloudflare as the pass-through, in 1102tools voice", async () => {
   const {worker} = recordingWorker();
   const res = await worker.fetch(new Request("https://ecfr.1102tools.com/privacy"), env());
   assert.equal(res.status, 200);
   const text = await res.text();
-  assert.ok(!/encrypted tunnel|Origin|container|backup keeps its own cache/i.test(text));
+  assert.ok(!/D1|container|Cloudflare database|Origin\b/.test(text));
   assert.ok(!/\b(we|our|us)\b/i.test(text));
   assert.ok(!/plain\s+english/i.test(text));
-  assert.match(text, /Cloudflare Workers/i);
+  assert.match(text, /encrypted tunnel to a server 1102tools runs/);
+  assert.match(text, /If the 1102tools server is down, Cloudflare answers instead/);
 });
 
 test("ECFR-3, ECFR-5, ECFR-8: writing- version skips edge cache, punctuation term rejected, and /health checks D1 meta.version", async () => {
@@ -669,4 +670,97 @@ test("whole-title get_cfr_structure (>MAX_ROWS nodes) answers from D1 in 1 batch
   const body = JSON.parse(await res.text());
   const parsed = JSON.parse(body.result.content[0].text);
   assert.match(parsed.note, /8,300,000 characters/);
+});
+
+// ---------- origin server first, pure pass-through when it is down ----------
+
+const untouchable = {
+  withSession() { return untouchable; },
+  prepare() { throw new Error("D1 must not be read"); },
+  async batch() { throw new Error("D1 must not be read"); },
+};
+let originCounter = 0;
+const originEnv = (extra: Record<string, unknown> = {}) =>
+  env(true, untouchable, {ORIGIN_URL: `https://ecfr-origin-${++originCounter}.test`, ORIGIN_SECRET: "s3cret", ...extra});
+
+test("with the origin server up, every MCP POST is answered there", async () => {
+  const seen: {url: string; headers: Headers}[] = [];
+  const fetchMock = mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    seen.push({url, headers: new Headers(init.headers)});
+    return new Response('{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}}',
+      {headers: {"Content-Type": "application/json", "X-1102tools-Release": "abc123"}});
+  });
+  try {
+    const {worker, sent} = recordingWorker();
+    for (const body of [toolCall("get_cfr_content", {section: "15.305"}), toolCall("search_cfr", {query: "novation"}),
+      {jsonrpc: "2.0", id: 1, method: "tools/list"}]) {
+      const res = await worker.fetch(post(body), originEnv());
+      assert.equal(res.headers.get("X-1102tools-Backend"), "origin");
+    }
+    assert.equal(sent.length, 0, "nothing goes to ecfr.gov from the Worker");
+    assert.equal(seen.length, 3);
+    assert.ok(seen.every(s => s.url.endsWith("/mcp") && s.headers.get("X-Origin-Auth") === "s3cret"));
+  } finally {
+    fetchMock.mock.restore();
+  }
+});
+
+test("with the origin server down or on another release, the Worker is a pure pass-through", async () => {
+  for (const failure of ["down", "release"] as const) {
+    const fetchMock = mock.method(globalThis, "fetch", async () => {
+      if (failure === "down") throw new TypeError("fetch failed");
+      return new Response("{}", {headers: {"Content-Type": "application/json", "X-1102tools-Release": "other"}});
+    });
+    try {
+      const {worker, sent} = recordingWorker();
+      const e = originEnv();
+      // Current text, which the copy answered before, goes to ecfr.gov too: D1 is never read.
+      const content = await worker.fetch(post(toolCall("get_cfr_content", {section: "15.305"})), e);
+      assert.equal(content.headers.get("X-1102tools-Backend"), "container");
+      const live = await worker.fetch(post(toolCall("search_cfr", {query: "novation"})), e);
+      assert.equal(live.status, 200);
+      assert.deepEqual(sent.map(s => JSON.parse(s.body).params.name), ["get_cfr_content", "search_cfr"]);
+      // The protocol is answered in the Worker.
+      const list = await worker.fetch(post({jsonrpc: "2.0", id: 1, method: "tools/list"}), e);
+      assert.equal(JSON.parse(await list.text()).result.tools.length, 13);
+      // Bad arguments are still refused here, without a call to ecfr.gov.
+      const bad = await worker.fetch(post(toolCall("get_cfr_content", {title_number: "x"})), e);
+      assert.equal(JSON.parse(await bad.text()).result.isError, true);
+      assert.equal(sent.length, 2);
+      const health = await worker.fetch(new Request("https://ecfr.1102tools.com/health"), e);
+      const status = JSON.parse(await health.text());
+      assert.equal(status.status, "ok");
+      assert.equal(status.mode, "pass_through");
+      assert.equal(health.headers.get("X-1102tools-Backend"), "container");
+    } finally {
+      fetchMock.mock.restore();
+    }
+  }
+});
+
+test("the origin server's own code answers current text from its SQLite copy", async () => {
+  const {sqliteD1, MemoryCache} = await import("../src/origin.ts");
+  const sqlite = new DatabaseSync(FIXTURE, {readOnly: true});
+  const cache = new MemoryCache(1 << 20);
+  const {worker, sent} = recordingWorker();
+  const e = env(true, sqliteD1(() => sqlite), {ANSWER_CACHE: cache});
+  for (let i = 0; i < 2; i++) {
+    const res = await worker.fetch(post(toolCall("get_cfr_content", {section: "15.305"})), e);
+    assert.equal(res.headers.get("X-1102tools-Backend"), "d1");
+    assert.equal(res.headers.get("X-1102tools-Cache"), i ? "hit" : "miss");
+    const direct = await callTool("get_cfr_content", {section: "15.305"}, env()) as any;
+    assert.equal(JSON.parse(await res.text()).result.content[0].text, direct.content[0].text);
+  }
+  await worker.fetch(post(toolCall("search_cfr", {query: "novation"})), e);
+  assert.equal(sent.length, 1, "live tools go from the origin server to ecfr.gov");
+});
+
+test("the origin server's answer cache stays within its size", async () => {
+  const {MemoryCache} = await import("../src/origin.ts");
+  const cache = new MemoryCache(8000);
+  for (let i = 0; i < 20; i++) await cache.put(new Request(`https://k/${i}`), new Response("x".repeat(400)));
+  assert.equal(await cache.match(new Request("https://k/0")), undefined);
+  assert.equal(await (await cache.match(new Request("https://k/19")))!.text(), "x".repeat(400));
+  await cache.put(new Request("https://k/big"), new Response("x".repeat(5000)));
+  assert.equal(await cache.match(new Request("https://k/big")), undefined, "one answer may not take over the cache");
 });

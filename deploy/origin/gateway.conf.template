@@ -31,6 +31,12 @@ upstream mcp_usaspending {
     keepalive 16;
 }
 
+upstream mcp_ecfr {
+    zone mcp_ecfr 64k;
+    server ecfr:8080 resolve;
+    keepalive 16;
+}
+
 upstream mcp_federal_register {
     zone mcp_federal_register 64k;
     server federal-register:8080 resolve;
@@ -76,6 +82,26 @@ server {
 
     location = /mcp {
         proxy_pass http://mcp_usaspending;
+    }
+
+    location / { return 404; }
+}
+
+server {
+    listen 8080;
+    server_name ecfr-origin.1102tools.com;
+    server_tokens off;
+
+    if ($http_x_origin_auth = "") { return 403; }
+    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
+
+    location = /health {
+        limit_except GET { deny all; }
+        proxy_pass http://mcp_ecfr;
+    }
+
+    location = /mcp {
+        proxy_pass http://mcp_ecfr;
     }
 
     location / { return 404; }

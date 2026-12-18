@@ -1,0 +1,9 @@
+**
+!servers/ecfr-mcp/server.json
+!deploy/shared/
+!deploy/shared/*.ts
+deploy/shared/*.test.ts
+!deploy/ecfr/package.json
+!deploy/ecfr/tools-contract.json
+!deploy/ecfr/src/
+!deploy/ecfr/src/**

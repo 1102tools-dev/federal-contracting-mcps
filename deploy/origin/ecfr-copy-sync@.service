@@ -1,0 +1,26 @@
+[Unit]
+Description=Update the origin server's eCFR copy (%i)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/ecfr-copy/db/ecfr.sqlite
+
+[Service]
+Type=oneshot
+User=origin
+Group=origin
+ExecStart=/bin/bash /opt/mcp-origin/sync/ecfr-copy-sync.sh %i
+# A run killed mid-commit leaves a hot journal the read-only server can't roll
+# back; roll it back here so the server reads the copy again.
+ExecStopPost=/usr/bin/python3 -c "import os, sqlite3; p='/var/lib/ecfr-copy/db/ecfr.sqlite'; os.path.exists(p+'-journal') and sqlite3.connect(p, timeout=30).execute('SELECT 1').fetchone()"
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ecfr-copy-sync
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ecfr-copy %h/.cache/uv %h/.local/share/uv

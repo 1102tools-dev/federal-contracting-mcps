@@ -1,4 +1,4 @@
-# Four live-API MCP servers on origin-host, behind the Workers. Images are built
+# Five MCP servers on origin-host, behind the Workers. Images are built
 # by update.sh from each server's release tag; nothing here builds or pulls code.
 name: mcp-origin
 
@@ -40,6 +40,32 @@ services:
         required: false
     # mcp for the internet; copy reaches only the contracts copy.
     networks: [mcp, copy]
+  # The Worker's own code over a local copy of the eCFR, kept fresh by
+  # ecfr-copy-sync.timer; what the copy can't answer goes to ecfr.gov.
+  ecfr:
+    image: mcp-origin/ecfr:live
+    restart: unless-stopped
+    networks: [mcp]
+    dns: [1.1.1.1, 9.9.9.9]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=16m]
+    volumes:
+      - /var/lib/ecfr-copy/db:/data:ro
+    environment:
+      ECFR_ANSWER_CACHE_MB: "256"
+    mem_limit: 1g
+    cpus: 1.0
+    cpu_shares: 256
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/', {signal: AbortSignal.timeout(3000)}).then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
   federal-register:
     <<: *server
     image: mcp-origin/federal-register:live
@@ -128,7 +154,7 @@ services:
       retries: 3
       start_period: 10s
     logging: *logging
-    depends_on: [usaspending, federal-register, gsa-calc, regulations-gov, sam-history]
+    depends_on: [usaspending, ecfr, federal-register, gsa-calc, regulations-gov, sam-history]
 
 networks:
   mcp:

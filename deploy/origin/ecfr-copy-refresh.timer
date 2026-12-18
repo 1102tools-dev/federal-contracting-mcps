@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the origin server's eCFR copy hourly (change-only)
+
+[Timer]
+OnCalendar=*-*-* *:23:00 UTC
+Persistent=true
+RandomizedDelaySec=60s
+Unit=ecfr-copy-sync@refresh.service
+
+[Install]
+WantedBy=timers.target
