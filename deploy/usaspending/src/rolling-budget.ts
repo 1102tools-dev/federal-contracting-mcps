@@ -54,7 +54,8 @@ export class RollingBudget {
 
   reserve(now = Date.now(), count = 1): BudgetReservation {
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid budget clock");
-    if (!Number.isSafeInteger(count) || count < 1 || count > USASPENDING_MAX_REQUESTS) {
+    // count 0 checks the provider cooldown only and records nothing.
+    if (!Number.isSafeInteger(count) || count < 0 || count > USASPENDING_MAX_REQUESTS) {
       throw new Error("Invalid budget count");
     }
     return this.storage.transactionSync(() => {
@@ -74,7 +75,7 @@ export class RollingBudget {
           reason: "provider" as const,
         };
       }
-      if (row.count + count > USASPENDING_MAX_REQUESTS) {
+      if (count > 0 && row.count + count > USASPENDING_MAX_REQUESTS) {
         const need = row.count + count - USASPENDING_MAX_REQUESTS;
         const nth = sql.exec<{started_ms: number}>(
           "SELECT started_ms FROM usaspending_5m_attempts_v1 ORDER BY started_ms ASC LIMIT 1 OFFSET ?",
