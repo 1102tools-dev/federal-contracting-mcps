@@ -12,6 +12,7 @@ Data (mounted read-only at USASPENDING_COPY_DIR):
     manifest.json          {"base": "<folder>", "data_date", "last_updated", "coverage_start", "coverage_end"}
     <base>/copy.duckdb     tx, awards (see load.py)
     <base>/fts.sqlite      award_text keyword index, rowid = awards.award_rowid
+                           (a slim contentless copy at <hot>/<base>/fts-slim.sqlite is preferred, see _fts_path)
     ref/toptier_agencies.json
     DISABLED               if present, every request passes through
 
@@ -121,9 +122,30 @@ class Snapshot:
 SNAP = Snapshot()
 
 
+def _slim_matches(path: str, base_name: str) -> bool:
+    """True when <HOT_DIR>/<base>/fts-slim.sqlite was built for this base: its slim_meta names the base
+    and holds as many rows as the base has awards (base.json). The slim index is contentless
+    (content='', columnsize=0) and merged to one segment; queries only read rowids, so it answers the same."""
+    try:
+        with open(os.path.join(DATA_DIR, base_name, "base.json")) as f:
+            awards = json.load(f).get("awards")
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT base, src_rows FROM slim_meta").fetchone()
+        finally:
+            con.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    return bool(row) and row[0] == base_name and awards is not None and row[1] == awards
+
+
 def _fts_path(base_name: str) -> tuple[str, str]:
-    """The keyword index to open: a copy on the fast internal disk when it is complete (same size, not
-    older than the data copy), else the data copy. Returns (path, "hot" | "data")."""
+    """The keyword index to open: the slim copy on the fast internal disk when it matches this base,
+    else a full copy there when it is complete (same size, not older than the data copy), else the
+    data copy. Returns (path, "slim" | "hot" | "data")."""
+    slim = os.path.join(HOT_DIR, base_name, "fts-slim.sqlite")
+    if os.path.exists(slim) and _slim_matches(slim, base_name):
+        return slim, "slim"
     data = os.path.join(DATA_DIR, base_name, "fts.sqlite")
     hot = os.path.join(HOT_DIR, base_name, "fts.sqlite")
     try:

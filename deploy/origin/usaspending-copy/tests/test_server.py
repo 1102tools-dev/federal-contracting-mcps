@@ -340,6 +340,41 @@ def test_fts_prefers_complete_hot_copy(srv, tmp_path, monkeypatch):
     assert TestClient(srv.app).get("/health").json()["fts_path"] == "hot"
 
 
+def test_fts_prefers_matching_slim_copy(srv, tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "HOT_DIR", str(tmp_path))
+    base_json = os.path.join(srv.DATA_DIR, "base-test", "base.json")
+    saved = open(base_json).read() if os.path.exists(base_json) else None
+    src = sqlite3.connect(os.path.join(srv.DATA_DIR, "base-test", "fts.sqlite"))
+    rows = src.execute("SELECT rowid, recipient_name, recipient_ids FROM award_text").fetchall()
+    src.close()
+    slim = tmp_path / "base-test" / "fts-slim.sqlite"
+    slim.parent.mkdir()
+    db = sqlite3.connect(str(slim))
+    db.execute("""CREATE VIRTUAL TABLE award_text USING fts5(recipient_name, naics_description, psc_description,
+                  psc_code, description, tx_descriptions, recipient_ids, detail=full, content='', columnsize=0)""")
+    db.executemany("INSERT INTO award_text(rowid, recipient_name, recipient_ids) VALUES (?,?,?)", rows)
+    db.execute("CREATE TABLE slim_meta(base TEXT, src_rows INTEGER, built_at TEXT)")
+    db.execute("INSERT INTO slim_meta VALUES ('base-test', ?, 'now')", (len(rows),))
+    db.commit()
+    db.close()
+    try:
+        with open(base_json, "w") as f:
+            json.dump({"awards": len(rows) + 1}, f)
+        assert srv._fts_path("base-test")[1] == "data"  # row count differs: built for another state
+        with open(base_json, "w") as f:
+            json.dump({"awards": len(rows)}, f)
+        assert srv._fts_path("base-test") == (str(slim), "slim")
+        assert srv._fts_path("base-other")[1] == "data"  # other base
+        fts = sqlite3.connect(f"file:{slim}?mode=ro", uri=True)
+        assert srv._recipient_rowids(fts, [rows[0][1]]) == srv._recipient_rowids(
+            sqlite3.connect(os.path.join(srv.DATA_DIR, "base-test", "fts.sqlite")), [rows[0][1]])
+    finally:
+        if saved is None:
+            os.remove(base_json)
+        else:
+            open(base_json, "w").write(saved)
+
+
 def test_two_phase_keyword_search_and_grandchildren(srv):
     body = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "keywords": ["beta"],
                         "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]},
