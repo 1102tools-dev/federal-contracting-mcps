@@ -43,6 +43,14 @@ services:
   federal-register:
     <<: *server
     image: mcp-origin/federal-register:live
+    # The local Federal Register copy ships switched off (no tools listed). The
+    # optional file on the origin server overrides the defaults; later files win.
+    env_file:
+      - path: ./federal-register.env
+      - path: /etc/mcp-origin/federal-register.env
+        required: false
+    # mcp for the internet; frcopy reaches only the Federal Register copy.
+    networks: [mcp, frcopy]
   gsa-calc:
     <<: *server
     image: mcp-origin/gsa-calc:live
@@ -107,6 +115,33 @@ services:
       start_period: 30s
     logging: *logging
 
+  # Read-only query service over the origin server's own Federal Register copy
+  # (built and refreshed on the host by federal-register-copy/load.py).
+  federal-register-copy:
+    image: mcp-origin/federal-register-copy:live
+    build: ./federal-register-copy
+    profiles: [copy]
+    restart: unless-stopped
+    networks: [frcopy]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    user: "65534:65534"
+    volumes:
+      - /var/lib/federal-register-copy:/data:ro
+    mem_limit: 2g
+    cpus: 1.5
+    cpu_shares: 256
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *logging
+
   gateway:
     image: nginx:1.29.1-alpine
     restart: unless-stopped
@@ -136,4 +171,7 @@ networks:
       config: [{subnet: 172.31.250.0/24}]
   # No route out: only the USAspending server and its contracts copy are on it.
   copy:
+    internal: true
+  # No route out: only the Federal Register server and its copy are on it.
+  frcopy:
     internal: true

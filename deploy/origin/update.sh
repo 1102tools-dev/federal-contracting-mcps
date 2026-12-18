@@ -35,8 +35,8 @@ new_main=$(git -C "$REPO" rev-parse origin/main 2>/dev/null || true)
 config_changed=0
 gateway_changed=0
 regs_key_changed=0
-# usaspending.env before compose.yaml, which requires it.
-config_files=(gateway.conf.template usaspending.env compose.yaml regulations_key.py)
+# The .env files before compose.yaml, which requires them.
+config_files=(gateway.conf.template usaspending.env federal-register.env compose.yaml regulations_key.py)
 if [[ -n $new_main ]]; then
   for f in "${config_files[@]}"; do
     if git -C "$REPO" cat-file -e "$new_main:deploy/origin/$f" 2>/dev/null; then

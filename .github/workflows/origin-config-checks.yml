@@ -43,7 +43,7 @@ jobs:
             -v "$PWD/gateway.conf.template:/etc/nginx/templates/default.conf.template:ro" \
             "$image" sh -c '/docker-entrypoint.sh nginx -t'
       - name: Regulations.gov key shim and SAM history server
-        run: python3 -m py_compile regulations_key.py sam-history/server.py
+        run: python3 -m py_compile regulations_key.py sam-history/server.py federal-register-copy/load.py federal-register-copy/server.py federal-register-copy/parity.py
       - name: Tunnel config
         run: |
           python3 -m pip install -q pyyaml

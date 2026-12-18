@@ -12,10 +12,14 @@ changing, what has changed, and what comment periods are open.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
+import os
+import random
 import re
 import time
 import urllib.parse
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -412,7 +416,199 @@ def _cache_seconds(url: str, versioned: bool = False) -> float:
     return HOUR  # searches, open comment periods, FAR case history, facet counts
 
 
+# ---------------------------------------------------------------------------
+# Local Federal Register copy (hosted origin only)
+# ---------------------------------------------------------------------------
+#
+# On the origin server a separate service holds a copy of the Federal Register
+# (every document record since 1994 and their full text) and answers most API
+# questions itself. It is used only when FEDERAL_REGISTER_COPY_URL is set and
+# the running tool is listed in FEDERAL_REGISTER_COPY_TOOLS ("*" = all tools);
+# local installs, the PyPI package and the backup container never set it.
+# Anything the copy will not answer (a "pass", an error, a timeout) goes to the
+# live API exactly as before; when the live API is down or limiting, an older
+# copy answer is used instead of failing.
+
+COPY_URL_ENV = "FEDERAL_REGISTER_COPY_URL"
+COPY_TOOLS_ENV = "FEDERAL_REGISTER_COPY_TOOLS"
+COPY_MODE_ENV = "FEDERAL_REGISTER_COPY_MODE"
+COPY_SHADOW_RATE_ENV = "FEDERAL_REGISTER_COPY_SHADOW_RATE"
+_COPY_TIMEOUT = 8.0  # seconds, the whole copy request (keyword searches can take a few)
+
+# Name of the tool the current call is running, set by _with_running_tool.
+_running_tool: ContextVar[str | None] = ContextVar("federal_register_running_tool", default=None)
+# Per hosted request: "copy" or "live" for each upstream question; see http.py.
+_answer_sources: ContextVar[list[str] | None] = ContextVar("federal_register_answer_sources", default=None)
+_copy_client: httpx.AsyncClient | None = None
+# Aggregate counters only, per tool: never arguments, addresses or user ids.
+_copy_stats: dict[str, dict[str, Any]] = {}
+_copy_background: set[asyncio.Task] = set()
+
+
+def _copy_url() -> str | None:
+    return os.environ.get(COPY_URL_ENV, "").strip().rstrip("/") or None
+
+
+def _copy_tools() -> set[str]:
+    return {t.strip() for t in os.environ.get(COPY_TOOLS_ENV, "").split(",") if t.strip()}
+
+
+def _copy_mode() -> tuple[str, str] | None:
+    """(copy URL, "on" | "shadow") when the running tool may use the copy."""
+    url = _copy_url()
+    tool = _running_tool.get()
+    if url is None or tool is None:
+        return None
+    tools = _copy_tools()
+    if "*" not in tools and tool not in tools:
+        return None
+    mode = os.environ.get(COPY_MODE_ENV, "").strip().lower() or "on"
+    return (url, mode) if mode in ("on", "shadow") else None
+
+
+def _shadow_rate() -> float:
+    try:
+        rate = float(os.environ.get(COPY_SHADOW_RATE_ENV, "1.0"))
+    except ValueError:
+        return 1.0
+    return min(1.0, max(0.0, rate)) if rate == rate else 1.0
+
+
+def _copy_stat(tool: str) -> dict[str, Any]:
+    return _copy_stats.setdefault(tool, {
+        "answered": 0, "passed": 0, "rescued": 0, "matched": 0, "mismatched": 0, "mismatch_fields": {},
+    })
+
+
+def copy_stats() -> dict[str, Any] | None:
+    """Copy counters for the origin's /health, or None when the copy is not configured."""
+    if _copy_url() is None:
+        return None
+    tools = sorted(_copy_tools())
+    mode = os.environ.get(COPY_MODE_ENV, "").strip().lower() or "on"
+    return {
+        "mode": mode if tools else "off",
+        "tools": tools,
+        "counts": {
+            tool: {**counts, "mismatch_fields": dict(counts["mismatch_fields"])}
+            for tool, counts in sorted(_copy_stats.items())
+        },
+    }
+
+
+def _record_source(source: str) -> None:
+    holder = _answer_sources.get()
+    if holder is not None and _copy_url() is not None:
+        holder.append(source)
+
+
+async def _ask_copy(url: str, api_url: str, *, stale_ok: bool = False) -> bytes | None:
+    """The copy's answer as JSON bytes, or None to use the live API."""
+    global _copy_client
+    if _copy_client is None:
+        _copy_client = httpx.AsyncClient(timeout=_COPY_TIMEOUT)
+    try:
+        r = await asyncio.wait_for(
+            _copy_client.post(f"{url}/answer", json={"url": api_url, "stale_ok": stale_ok}), _COPY_TIMEOUT,
+        )
+        if r.status_code != 200:
+            return None
+        reply = r.json()
+        if not isinstance(reply, dict) or "answer" not in reply:
+            return None
+        content = json.dumps(reply["answer"], separators=(",", ":")).encode("utf-8")
+        _ensure_json_container(reply["answer"], url=api_url)
+        return content
+    except Exception:  # timeout, connection error, bad JSON, wrong shape: the live API answers
+        return None
+
+
+# Fields that change during the day on federalregister.gov; a nightly copy may lag.
+_VOLATILE_FIELDS = frozenset({"page_views", "regulations_dot_gov_info", "dockets"})
+
+
+def _differing_fields(live: Any, copy: Any) -> list[str]:
+    if isinstance(live, dict) and isinstance(copy, dict):
+        return [k for k in sorted(set(live) | set(copy))
+                if k not in _VOLATILE_FIELDS and live.get(k) != copy.get(k)
+                and not (k == "results" and _same_results(live.get(k), copy.get(k)))]
+    return [] if live == copy else ["(answer)"]
+
+
+def _same_results(live: Any, copy: Any) -> bool:
+    if not isinstance(live, list) or not isinstance(copy, list) or len(live) != len(copy):
+        return False
+    return all(not _differing_fields(a, b) for a, b in zip(live, copy))
+
+
+async def _shadow_compare(tool: str, copy_task: asyncio.Task, live_content: bytes) -> None:
+    found = await copy_task
+    stat = _copy_stat(tool)
+    if found is None:
+        stat["passed"] += 1
+        return
+    stat["answered"] += 1
+    try:
+        fields = _differing_fields(json.loads(live_content), json.loads(found))
+    except ValueError:
+        return
+    if fields:
+        stat["mismatched"] += 1
+        for field in fields:
+            stat["mismatch_fields"][field] = stat["mismatch_fields"].get(field, 0) + 1
+    else:
+        stat["matched"] += 1
+
+
+def _is_outage(exc: BaseException) -> bool:
+    """The live API is down, slow or limiting (not a request it rejected)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return isinstance(exc, (httpx.TimeoutException, httpx.RequestError, GovernmentApiError))
+
+
 async def _fetch(url: str) -> bytes:
+    """One Federal Register answer: from the local copy when enabled, else live."""
+    copy = _copy_mode()
+    if copy is None:
+        content = await _fetch_live(url)
+        _record_source("live")
+        return content
+    copy_url, mode = copy
+    tool = _running_tool.get() or ""
+    if mode == "on":
+        found = await _ask_copy(copy_url, url)
+        if found is not None:
+            _copy_stat(tool)["answered"] += 1
+            _record_source("copy")
+            return found
+        _copy_stat(tool)["passed"] += 1
+        copy_task = None
+    else:
+        copy_task = (asyncio.create_task(_ask_copy(copy_url, url))
+                     if random.random() < _shadow_rate() else None)
+    try:
+        content = await _fetch_live(url)
+    except BaseException as exc:
+        if copy_task is not None:
+            copy_task.cancel()
+        if isinstance(exc, Exception) and _is_outage(exc):
+            # The Federal Register is down or limiting: an older copy beats no answer.
+            found = await _ask_copy(copy_url, url, stale_ok=True)
+            if found is not None:
+                _copy_stat(tool)["rescued"] += 1
+                _record_source("copy")
+                return found
+        raise
+    if copy_task is not None:
+        task = asyncio.create_task(_shadow_compare(tool, copy_task, content))
+        _copy_background.add(task)
+        task.add_done_callback(_copy_background.discard)
+    _record_source("live")
+    return content
+
+
+async def _fetch_live(url: str) -> bytes:
     """One paced Federal Register request; only cache misses get here."""
     async with _pacer.request_slot() as pacing:
         r = await _get_client().get(url)
@@ -1525,7 +1721,30 @@ def _forbid_extra_params_on_all_tools() -> None:
         am.model_rebuild(force=True)
 
 
+def _with_running_tool(name: str, fn):
+    """Wrap a tool function so _fetch knows which tool is running."""
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        token = _running_tool.set(name)
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _running_tool.reset(token)
+    return run
+
+
+def _track_running_tool_on_all_tools() -> None:
+    """Record the running tool's name for every registered tool (see _copy_mode).
+
+    Only the registered entry point is wrapped, so a tool body that calls
+    another tool's function still counts as the tool the client called.
+    """
+    for tool in mcp._tool_manager.list_tools():
+        tool.fn = _with_running_tool(tool.name, tool.fn)
+
+
 _forbid_extra_params_on_all_tools()
+_track_running_tool_on_all_tools()
 
 
 # ---------------------------------------------------------------------------

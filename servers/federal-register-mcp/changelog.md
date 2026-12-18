@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.26
+
+Hosted only: the origin server can answer from its own copy of the Federal Register (every document record since 1994 and full text), passing a call to federalregister.gov only when the copy cannot answer it. When federalregister.gov is down or limiting, an older copy answer is used instead of an error. Ships switched off (`FEDERAL_REGISTER_COPY_TOOLS` empty); local installs and the PyPI package never use it. `/health` reports aggregate copy counters, and hosted responses carry `X-1102tools-Answer: copy|live`.
+
 ## 1.0.24
 
 Polish release. Strips leading/trailing whitespace in `_validate_date()`, documents `presidential_document_type` in `get_facet_counts` help/errors, adds truncation guidance `note` to `far_case_history`, validates control characters/length in `list_agencies(query=...)`, and aligns hosted Worker `HEAD` docs, `Allow: GET` on `/health` 405, and `X-1102tools-Cache` preservation.

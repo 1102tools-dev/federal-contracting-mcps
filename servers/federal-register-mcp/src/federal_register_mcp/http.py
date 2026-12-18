@@ -29,32 +29,44 @@ def create_app():
 class AdmissionControl(AdmissionQueue):
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and scope["path"] == "/health":
-            return await JSONResponse({
+            health = {
                 "status": "ok", "tools": len(await mcp.list_tools()),
                 "release_sha": os.environ.get("RELEASE_SHA", "development"),
                 "admission": self.admission_limits,
                 "cache": server._cache.stats(),
-            })(scope, receive, send)
+            }
+            copy = server.copy_stats()
+            if copy is not None:  # the origin's local Federal Register copy, when configured
+                health["copy"] = copy
+            return await JSONResponse(health)(scope, receive, send)
         release = os.environ.get("RELEASE_SHA", "").strip()
-        if scope["type"] == "http" and release:
-            release_header = (b"x-1102tools-release", release.encode("latin-1"))
+        # "copy" or "live" per upstream question; recorded only when the copy is configured.
+        answer_sources: list[str] = []
+        answer_token = server._answer_sources.set(answer_sources)
+        if scope["type"] == "http":
+            release_header = (b"x-1102tools-release", release.encode("latin-1")) if release else None
             original_send = send
 
-            async def send_with_release(message):
+            async def send_with_headers(message):
                 if message["type"] == "http.response.start":
                     headers = list(message.get("headers", []))
-                    if not any(k.lower() == b"x-1102tools-release" for k, _ in headers):
+                    if release_header and not any(k.lower() == b"x-1102tools-release" for k, _ in headers):
                         headers.append(release_header)
+                    if answer_sources and not any(k.lower() == b"x-1102tools-answer" for k, _ in headers):
+                        # copy only when every upstream question was answered by the copy
+                        answer = "copy" if all(a == "copy" for a in answer_sources) else "live"
+                        headers.append((b"x-1102tools-answer", answer.encode("latin-1")))
                     message = {**message, "headers": headers}
                 await original_send(message)
 
-            send = send_with_release
+            send = send_with_headers
         # 1102tools' own health checks are counted apart from real users.
         token = mark_monitor_call(scope["type"] == "http" and is_monitor_scope(scope))
         try:
             return await super().__call__(scope, receive, send)
         finally:
             reset_monitor_call(token)
+            server._answer_sources.reset(answer_token)
 
 
 _NOISY_LOGGERS = ("mcp", "httpx", "httpcore", "uvicorn.access")
