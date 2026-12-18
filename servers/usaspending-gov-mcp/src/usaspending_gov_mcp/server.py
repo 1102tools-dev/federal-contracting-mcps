@@ -362,7 +362,15 @@ COPY_URL_ENV = "USASPENDING_COPY_URL"
 COPY_TOOLS_ENV = "USASPENDING_COPY_TOOLS"
 COPY_MODE_ENV = "USASPENDING_COPY_MODE"
 COPY_SHADOW_RATE_ENV = "USASPENDING_COPY_SHADOW_RATE"
-_COPY_TIMEOUT = 3.0  # seconds, the whole copy request
+# How long the copy itself allows a query (its USASPENDING_COPY_QUERY_SECONDS).
+# This server waits a little longer, so the copy's own timeout fires first and
+# comes back as a counted "timeout" pass instead of a dropped connection.
+COPY_TIMEOUT_ENV = "USASPENDING_COPY_TIMEOUT_SECONDS"
+_COPY_TIMEOUT_DEFAULT = 6.0
+_COPY_TIMEOUT_MARGIN = 0.5
+# Pass reasons are kept as bounded counts only (some carry a filter or sort name).
+_COPY_REASON_RE = re.compile(r"[^a-z0-9_]")
+_COPY_REASON_MAX = 40
 # The copy has no USAspending internal numeric ids; shadow checks skip them.
 _COPY_IGNORED_IDS = frozenset({"internal_id", "id", "award_id"})
 _MONEY_TOLERANCE = 0.005
@@ -404,10 +412,35 @@ def _shadow_rate() -> float:
     return min(1.0, max(0.0, rate)) if math.isfinite(rate) else 1.0
 
 
+def _copy_timeout() -> float:
+    """Seconds to wait for the copy: its query limit plus a small margin."""
+    try:
+        seconds = float(os.environ.get(COPY_TIMEOUT_ENV, "") or _COPY_TIMEOUT_DEFAULT)
+    except ValueError:
+        seconds = _COPY_TIMEOUT_DEFAULT
+    if not math.isfinite(seconds) or seconds <= 0:
+        seconds = _COPY_TIMEOUT_DEFAULT
+    return seconds + _COPY_TIMEOUT_MARGIN
+
+
 def _copy_stat(tool: str) -> dict[str, Any]:
     return _copy_stats.setdefault(tool, {
-        "answered": 0, "passed": 0, "matched": 0, "mismatched": 0, "mismatch_fields": {},
+        "answered": 0, "passed": 0, "timeout": 0, "error": 0, "pass_reasons": {},
+        "matched": 0, "mismatched": 0, "mismatch_fields": {},
     })
+
+
+def _count_outcome(tool: str, kind: str, reason: str | None = None) -> None:
+    """Count one copy outcome: answered, passed (with its reason), timeout or error."""
+    stat = _copy_stat(tool)
+    stat[kind] += 1
+    if kind != "passed":
+        return
+    reason = _COPY_REASON_RE.sub("_", (reason or "unknown").lower())[:40] or "unknown"
+    reasons = stat["pass_reasons"]
+    if reason not in reasons and len(reasons) >= _COPY_REASON_MAX:
+        reason = "other"
+    reasons[reason] = reasons.get(reason, 0) + 1
 
 
 def copy_stats() -> dict[str, Any] | None:
@@ -420,7 +453,8 @@ def copy_stats() -> dict[str, Any] | None:
         "mode": mode if tools else "off",
         "tools": len(tools),
         "counts": {
-            tool: {**counts, "mismatch_fields": dict(counts["mismatch_fields"])}
+            tool: {**counts, "pass_reasons": dict(counts["pass_reasons"]),
+                   "mismatch_fields": dict(counts["mismatch_fields"])}
             for tool, counts in sorted(_copy_stats.items())
         },
     }
@@ -434,29 +468,41 @@ def _record_source(source: str) -> None:
 
 async def _ask_copy(
     url: str, method: str, path: str, params: dict[str, Any] | None, body: Any,
-) -> tuple[bytes, str] | None:
-    """The copy's answer as (JSON bytes, data date), or None to take the live path."""
+) -> tuple[str, Any]:
+    """What the copy said, as (kind, detail); only "answer" skips the live path.
+
+    ("answer", (JSON bytes, data date)), ("passed", reason), ("timeout", None)
+    or ("error", None) for a non-200, malformed reply or connection failure.
+    """
     global _copy_client
     if _copy_client is None:
-        _copy_client = httpx.AsyncClient(timeout=_COPY_TIMEOUT)
+        _copy_client = httpx.AsyncClient()
+    wait = _copy_timeout()
     try:
         r = await asyncio.wait_for(
             _copy_client.post(f"{url}/answer", json={
                 "method": method, "path": path, "params": params, "body": body,
-            }),
-            _COPY_TIMEOUT,
+            }, timeout=wait),
+            wait,
         )
         if r.status_code != 200:
-            return None
+            return "error", None
         reply = r.json()
-        if not isinstance(reply, dict) or "answer" not in reply:
-            return None
+        if not isinstance(reply, dict):
+            return "error", None
+        if "answer" not in reply:
+            if "pass" not in reply:
+                return "error", None
+            reason = str(reply["pass"])
+            return ("timeout", None) if reason == "timeout" else ("passed", reason)
         data_date = reply.get("data_date")
         if not isinstance(data_date, str) or not _COPY_DATE_RE.match(data_date):
-            return None
-        return _json.dumps(reply["answer"], separators=(",", ":")).encode("utf-8"), data_date
-    except Exception:  # timeout, connection error, bad JSON: the live path answers
-        return None
+            return "error", None
+        return "answer", (_json.dumps(reply["answer"], separators=(",", ":")).encode("utf-8"), data_date)
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        return "timeout", None
+    except Exception:  # connection error, bad JSON: the live path answers
+        return "error", None
 
 
 _MISSING = object()
@@ -495,10 +541,10 @@ def _differing_fields(live: Any, copy: Any) -> list[str]:
 
 
 async def _shadow_compare(tool: str, copy_task: asyncio.Task, live_content: bytes | None) -> None:
-    found = await copy_task
+    kind, found = await copy_task
     stat = _copy_stat(tool)
-    if found is None:
-        stat["passed"] += 1
+    if kind != "answer":
+        _count_outcome(tool, kind, found)
         return
     stat["answered"] += 1
     if live_content is None:
@@ -552,15 +598,15 @@ async def _cached(method: str, path: str, parse, *, params=None, body=None):
         _record_source("live")
         return result
 
-    found = await _ask_copy(url, method, path, params, body)
-    if found is not None:
+    kind, found = await _ask_copy(url, method, path, params, body)
+    if kind == "answer":
         content, data_date = found
         try:
             parse(content)
-        except Exception:  # an answer the tool cannot read is a pass
-            found = None
-    if found is None:
-        _copy_stat(tool)["passed"] += 1
+        except Exception:  # an answer the tool cannot read takes the live path
+            kind, found = "error", None
+    if kind != "answer":
+        _count_outcome(tool, kind, found)
         result = await _live(method, path, parse, params=params, body=body)
         _record_source("live")
         return result

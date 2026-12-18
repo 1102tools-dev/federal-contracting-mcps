@@ -54,7 +54,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_version_lock", None)
     monkeypatch.setattr(server, "_copy_stats", {})
     for name in (server.COPY_URL_ENV, server.COPY_TOOLS_ENV, server.COPY_MODE_ENV,
-                 server.COPY_SHADOW_RATE_ENV):
+                 server.COPY_SHADOW_RATE_ENV, server.COPY_TIMEOUT_ENV):
         monkeypatch.delenv(name, raising=False)
     state = {"live": [], "copy": [], "copy_reply": None, "copy_delay": 0.0}
 
@@ -147,7 +147,38 @@ def test_copy_pass_takes_the_live_path(env):
     assert result == LIVE_AWARD
     assert env["live"] == ["/api/v2/awards/last_updated/", f"/api/v2/awards/{AWARD_ID}/"]
     assert env["budget_starts"]() == 2
-    assert server.copy_stats()["counts"]["get_award_detail"]["passed"] == 1
+    counts = server.copy_stats()["counts"]["get_award_detail"]
+    assert counts["passed"] == 1
+    assert counts["pass_reasons"] == {"unsupported_filter": 1}
+    assert counts["timeout"] == counts["error"] == counts["answered"] == 0
+
+
+def test_copy_timeout_pass_counts_as_timeout(env):
+    env["enable"]()
+    env["copy_reply"] = {"pass": "timeout"}
+    assert asyncio.run(env["run"](detail)) == LIVE_AWARD
+    counts = server.copy_stats()["counts"]["get_award_detail"]
+    assert counts["timeout"] == 1
+    assert counts["passed"] == 0
+
+
+def test_pass_reasons_are_bounded(env, monkeypatch):
+    env["enable"]()
+    monkeypatch.setattr(server, "_COPY_REASON_MAX", 2)
+    for reason in ("a", "b", "c/../X", "a"):
+        server._count_outcome("get_award_detail", "passed", reason)
+    reasons = server.copy_stats()["counts"]["get_award_detail"]["pass_reasons"]
+    assert reasons == {"a": 2, "b": 1, "other": 1}
+
+
+def test_copy_timeout_setting(monkeypatch):
+    monkeypatch.delenv(server.COPY_TIMEOUT_ENV, raising=False)
+    assert server._copy_timeout() == 6.5
+    monkeypatch.setenv(server.COPY_TIMEOUT_ENV, "8")
+    assert server._copy_timeout() == 8.5
+    for bad in ("nope", "0", "-1", "inf"):
+        monkeypatch.setenv(server.COPY_TIMEOUT_ENV, bad)
+        assert server._copy_timeout() == 6.5
 
 
 @pytest.mark.parametrize("reply", [
@@ -160,11 +191,14 @@ def test_errors_and_malformed_replies_take_the_live_path(env, reply):
     env["enable"]()
     env["copy_reply"] = reply
     assert asyncio.run(env["run"](detail)) == LIVE_AWARD
-    assert server.copy_stats()["counts"]["get_award_detail"]["passed"] == 1
+    counts = server.copy_stats()["counts"]["get_award_detail"]
+    assert counts["error"] == 1
+    assert counts["passed"] == 0
 
 
 def test_timeout_takes_the_live_path(env, monkeypatch):
-    monkeypatch.setattr(server, "_COPY_TIMEOUT", 0.05)
+    monkeypatch.setenv(server.COPY_TIMEOUT_ENV, "0.01")
+    monkeypatch.setattr(server, "_COPY_TIMEOUT_MARGIN", 0.04)
     # asyncio's timers run on time.monotonic, which the fixture replaces with a fake clock.
     monkeypatch.setattr(server.time, "monotonic", REAL_MONOTONIC)
     env["enable"]()
@@ -172,6 +206,7 @@ def test_timeout_takes_the_live_path(env, monkeypatch):
     env["copy_delay"] = 1.0
     assert asyncio.run(env["run"](detail)) == LIVE_AWARD
     assert env["live"][-1] == f"/api/v2/awards/{AWARD_ID}/"
+    assert server.copy_stats()["counts"]["get_award_detail"]["timeout"] == 1
 
 
 def test_connection_error_takes_the_live_path(env):
@@ -183,6 +218,7 @@ def test_connection_error_takes_the_live_path(env):
         return await detail()
 
     assert asyncio.run(env["run"](broken)) == LIVE_AWARD
+    assert server.copy_stats()["counts"]["get_award_detail"]["error"] == 1
 
 
 def test_shadow_returns_live_and_counts(env):
@@ -195,7 +231,8 @@ def test_shadow_returns_live_and_counts(env):
     assert env["budget_starts"]() == 2
     counts = server.copy_stats()["counts"]["get_award_detail"]
     # The numeric id (null in the copy) and a 0.001 money difference both match.
-    assert counts == {"answered": 1, "passed": 0, "matched": 1, "mismatched": 0, "mismatch_fields": {}}
+    assert counts == {"answered": 1, "passed": 0, "timeout": 0, "error": 0, "pass_reasons": {},
+                      "matched": 1, "mismatched": 0, "mismatch_fields": {}}
 
     env["copy_reply"] = {"answer": {**COPY_AWARD, "description": "COPY", "piid": "X"},
                          "data_date": "2026-12-17"}
@@ -207,6 +244,7 @@ def test_shadow_returns_live_and_counts(env):
     env["copy_reply"] = {"pass": "grant"}
     asyncio.run(env["run"](detail))
     assert server.copy_stats()["counts"]["get_award_detail"]["passed"] == 1
+    assert server.copy_stats()["counts"]["get_award_detail"]["pass_reasons"] == {"grant": 1}
     assert server.copy_stats()["mode"] == "shadow"
 
 
@@ -250,6 +288,7 @@ def test_http_header_reports_which_path_answered(env, monkeypatch):
         health = client.get("/health").json()
         assert health["copy"]["counts"]["get_award_detail"]["answered"] == 1
         assert health["copy"]["counts"]["get_award_detail"]["passed"] == 1
+        assert health["copy"]["counts"]["get_award_detail"]["pass_reasons"] == {"stale": 1}
     monkeypatch.setattr(server, "_client", None)
     monkeypatch.setattr(server, "_copy_client", None)
 
