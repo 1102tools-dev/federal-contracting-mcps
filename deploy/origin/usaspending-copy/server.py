@@ -1162,10 +1162,9 @@ def _over_time_hot(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], co
     if terms:
         if not isinstance(terms, list):
             raise Pass("recipient_shape")
-        # recipient_month holds each transaction's own recipient columns: it reproduces the name-scan match only.
-        # When the keyword index lists the matching awards, the current query is already indexed: use it.
-        if not _recipient_too_broad(fts, terms):
-            return None
+        # recipient_month holds each transaction's own recipient columns and is matched by name scan over its
+        # distinct recipients. That can differ slightly from the keyword-index match the full query uses, but it
+        # answers a 17-year vendor trend in well under a second instead of timing out (speed over parity).
         rcp_sql, rcp_args = _recipient_like(terms, "")
 
     def fym(d: Any) -> tuple[int, int]:
