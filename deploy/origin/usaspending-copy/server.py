@@ -292,8 +292,7 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection) -> tuple[list[str],
             where.append("a.action_date BETWEEN ? AND ?")
             args += [start, end]
         elif dt in ("date_signed", "new_awards_only"):
-            where.append("a.award_first_action_date BETWEEN ? AND ?")
-            args += [start, end]
+            raise Pass("date_type_" + dt)  # upstream counts differ (tested 2026-12-18); not copied yet
         elif dt == "last_modified_date":
             where.append("CAST(a.last_modified_date AS DATE) BETWEEN ? AND ?")
             args += [start, end]

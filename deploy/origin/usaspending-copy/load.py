@@ -260,26 +260,46 @@ def base_from_staged(args) -> None:
     if args.scratch:
         con.execute(f"SET temp_directory='{args.scratch}'")
     t0 = time.time()
-    log(f"loading {len(files)} staged files")
-    parts = []
-    for i, f in enumerate(files):
-        con.execute(f"ATTACH '{f}' AS y{i} (READ_ONLY)")
-        parts.append(f"SELECT * FROM y{i}.tx_load")
-    con.execute("CREATE TABLE tx AS SELECT * FROM (" + " UNION ALL BY NAME ".join(parts) + ") "
-                "ORDER BY action_date, contract_award_unique_key")
-    for i in range(len(files)):
-        con.execute(f"DETACH y{i}")
-    # The same transaction can sit in two yearly files if it moved fiscal years; keep one copy.
+    # Load one file at a time in date order, each sorted on its own: a global sort of every wide
+    # row does not fit in memory, and per-file order is enough for date-range skipping.
+    order = []
+    for f in files:
+        c = duckdb.connect(f, read_only=True)
+        order.append((str(c.execute("SELECT min(action_date) FROM tx_load").fetchone()[0]), f))
+        c.close()
+    order.sort()
+    log(f"loading {len(order)} staged files")
+    for i, (_first, f) in enumerate(order):
+        con.execute(f"ATTACH '{f}' AS y (READ_ONLY)")
+        sel = "SELECT * FROM y.tx_load ORDER BY action_date, contract_award_unique_key"
+        if i == 0:
+            con.execute(f"CREATE TABLE tx AS {sel}")
+        else:
+            con.execute(f"INSERT INTO tx BY NAME {sel}")
+        con.execute("DETACH y")
+        log(f"  {os.path.basename(f)}")
+    # The same transaction can sit in two files (a year file and a quarter file, or a corrected
+    # row); keep the most recently modified copy. Found with narrow columns, deleted by rowid.
     dup = con.execute("SELECT count(*) - count(DISTINCT contract_transaction_unique_key) FROM tx").fetchone()[0]
     if dup:
         log(f"removing {dup:,} repeated transactions")
-        con.execute("CREATE TABLE tx2 AS SELECT * EXCLUDE (rn) FROM (SELECT *, row_number() OVER "
-                    "(PARTITION BY contract_transaction_unique_key ORDER BY last_modified_date DESC) rn FROM tx) "
-                    "WHERE rn = 1 ORDER BY action_date, contract_award_unique_key")
-        con.execute("DROP TABLE tx")
-        con.execute("ALTER TABLE tx2 RENAME TO tx")
+        con.execute("""DELETE FROM tx WHERE rowid IN (
+            SELECT rid FROM (
+              SELECT rowid AS rid, row_number() OVER (PARTITION BY contract_transaction_unique_key
+                                                      ORDER BY last_modified_date DESC, rowid DESC) AS rn
+              FROM tx WHERE contract_transaction_unique_key IN (
+                SELECT contract_transaction_unique_key FROM tx GROUP BY 1 HAVING count(*) > 1))
+            WHERE rn > 1)""")
     log("building awards")
-    con.execute(AWARDS_SQL)
+    con.execute("""CREATE TEMP TABLE pick AS
+        SELECT arg_max(rowid, (action_date, last_modified_date, contract_transaction_unique_key)) AS rid,
+               min(action_date) AS award_first_action_date, count(*) AS award_transaction_count,
+               sum(federal_action_obligation) AS award_sum_obligation
+        FROM tx GROUP BY contract_award_unique_key""")
+    con.execute("""CREATE TABLE awards AS
+        SELECT t.*, p.award_first_action_date, p.award_transaction_count, p.award_sum_obligation
+        FROM tx t JOIN pick p ON t.rowid = p.rid""")
+    con.execute("DROP TABLE pick")
     con.execute("ALTER TABLE awards ADD COLUMN award_rowid BIGINT")
     con.execute("CREATE SEQUENCE award_seq START 1")
     con.execute("UPDATE awards SET award_rowid = nextval('award_seq')")
