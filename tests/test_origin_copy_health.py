@@ -92,7 +92,7 @@ def test_stamped_copies_and_disabled_files(tmp_path: Path) -> None:
     assert ch.disabled_files(tmp_path) == ["ecfr-copy: DISABLED file present"]
 
 
-def test_decide_alerts_on_new_problems_reminds_and_recovers() -> None:
+def test_decide_alerts_on_new_problems_reminds_and_clears_quietly() -> None:
     p = ["usaspending-copy: data from 2026-12-10, 8.0 days old"]
     assert ch.decide(p, {}, NOW) == "alert"
     state = {"problems": p, "alerted_at": NOW.isoformat()}
@@ -101,7 +101,7 @@ def test_decide_alerts_on_new_problems_reminds_and_recovers() -> None:
     assert ch.decide(aged, state, NOW + dt.timedelta(hours=1)) is None
     assert ch.decide(aged, state, NOW + dt.timedelta(hours=13)) == "remind"
     assert ch.decide(aged + ["unit copy-sync@bls-oews.service failed"], state, NOW) == "alert"
-    assert ch.decide([], state, NOW) == "recovered"
+    assert ch.decide([], state, NOW) == "cleared"  # failures only: no recovery email
     assert ch.decide([], {"problems": []}, NOW) is None
 
 
