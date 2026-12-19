@@ -25,7 +25,7 @@ Research past federal contracts, incumbents, expiring recompetes, competitor awa
 
 ## Tools
 
-55 tools covering the USAspending.gov REST API (no key required, hosted or local):
+55 tools covering the USAspending.gov REST API (no key required) in the local version. The hosted server (`https://usaspending.1102tools.com/mcp`, the Claude and ChatGPT directory apps) offers the 23 most-used tools: `search_awards`, `get_award_count`, `spending_over_time`, `spending_by_category`, `spending_by_transaction`, `lookup_piid`, `get_award_detail`, `get_transactions`, `get_award_funding`, `get_award_subaward_count`, `get_idv_children`, `get_idv_amounts`, `get_idv_activity`, `search_subawards`, `search_recipients`, `get_recipient_profile`, `get_recipient_children`, `autocomplete_recipient`, `list_toptier_agencies`, `autocomplete_psc`, `autocomplete_naics`, `autocomplete_awarding_agency` and `awards_last_updated`. For the full set below, [install it locally](#installation).
 
 | Category | Tools |
 |---|---|

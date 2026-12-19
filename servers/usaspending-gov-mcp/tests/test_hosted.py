@@ -19,7 +19,7 @@ def test_full_tool_catalog_and_reject_extra_inputs():
         init = rpc('initialize', {"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"test","version":"1"}})
         assert init.status_code == 200
         tools = rpc('tools/list').json()['result']['tools']
-        assert len(tools) == 55
+        assert len(tools) == 23  # the hosted edition; see test_hosted_edition.py
         for tool in tools:
             assert tool['annotations']['readOnlyHint'] is True
             assert tool['annotations']['destructiveHint'] is False
@@ -34,7 +34,7 @@ def test_host_origin_and_size_guards():
         assert client.post('/mcp', headers={**HEADERS, 'origin':'https://evil.invalid'}, json=body).status_code == 403
         assert client.post('/mcp', headers=HEADERS, content='x'*65537).status_code == 413
         assert client.get('/health').json()['admission'] == {'processing':16,'waiting':200,'total':216,'deadline_seconds':55}
-        assert client.get('/health').json()['tools'] == 55
+        assert client.get('/health').json()['tools'] == 23
 
 
 def test_mcp_emits_release_header_when_env_set(monkeypatch):

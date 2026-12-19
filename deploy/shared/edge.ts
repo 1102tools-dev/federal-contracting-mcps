@@ -885,8 +885,9 @@ export interface ToolCallRecord {
   archive_backend?: "origin" | "d1";
   edits?: boolean;
   params?: string[];
-  /** Which path answered on the Origin: its local copy or the live government API. */
-  answer?: "copy" | "live";
+  /** Which path answered on the Origin: its local copy or the live government API,
+   * or "removed": a notice for a tool the hosted server no longer offers. */
+  answer?: "copy" | "live" | "removed";
   /** Time to the Origin's response headers, measured here. */
   origin_ms?: number;
   /** The Origin server's own time for the call, as it reports it. */
@@ -1154,7 +1155,7 @@ export async function logToolCall(
   const rawParams = response.headers.get("X-1102tools-Params");
   const params = rawParams ? rawParams.split(",").filter(Boolean) : [];
   const rawAnswer = response.headers.get("X-1102tools-Answer");
-  const answerPath = rawAnswer === "copy" || rawAnswer === "live" ? rawAnswer : null;
+  const answerPath = rawAnswer === "copy" || rawAnswer === "live" || rawAnswer === "removed" ? rawAnswer : null;
   // Edge hits and Worker-answered calls get their ID here; forwarded calls carry originFirst's.
   let rid = response.headers.get(REQUEST_ID_HEADER);
   if (!rid || !/^[0-9a-f]{8,64}$/.test(rid)) {

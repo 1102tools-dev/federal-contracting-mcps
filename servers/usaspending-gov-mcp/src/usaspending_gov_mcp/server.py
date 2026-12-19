@@ -3819,6 +3819,144 @@ _track_running_tool_on_all_tools()
 
 
 # ---------------------------------------------------------------------------
+# Hosted edition (usaspending.1102tools.com)
+# ---------------------------------------------------------------------------
+#
+# The hosted server offers the 23 tools people use; the local package (stdio,
+# this module's main()) keeps every tool. Only the hosted HTTP app (http.py)
+# turns the hosted edition on, per request, so nothing a local user sets can
+# hide tools. A hosted call to a tool that is no longer offered (an old saved
+# chat, or a client's cached tool list) gets a normal answer that points to
+# the local version, not an error.
+
+HOSTED_TOOLS = frozenset(
+    {
+        "search_awards",
+        "get_award_detail",
+        "get_transactions",
+        "lookup_piid",
+        "awards_last_updated",
+        "search_subawards",
+        "search_recipients",
+        "spending_by_category",
+        "spending_over_time",
+        "get_idv_children",
+        "autocomplete_recipient",
+        "spending_by_transaction",
+        "get_award_count",
+        "get_idv_amounts",
+        "get_recipient_profile",
+        "get_idv_activity",
+        "autocomplete_psc",
+        "autocomplete_awarding_agency",
+        "autocomplete_naics",
+        "get_award_funding",
+        "get_recipient_children",
+        "get_award_subaward_count",
+        "list_toptier_agencies",
+    }
+)
+LOCAL_INSTALL_URL = (
+    "https://github.com/1102tools-dev/federal-contracting-mcps/tree/main/"
+    "servers/usaspending-gov-mcp#installation"
+)
+_hosted_edition: ContextVar[bool] = ContextVar("usaspending_hosted_edition", default=False)
+
+# Hosted tool descriptions must not send the AI to a tool hosted does not
+# offer. Each pattern must still match (tests check), so a docstring edit
+# cannot quietly bring a hidden tool back into the hosted list.
+_HOSTED_DESCRIPTION_EDITS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\s*autocomplete_cfda\(\)\s+finds\s+numbers\s+by\s+program\s+name\."), ""),
+    (re.compile(r";\s*see\s+get_def_codes_reference\(\)(?:\s+for\s+the\s+list)?"), ""),
+    (re.compile(r"\s+and\s+get_agency_sub_agencies\(\)\s+for\s+exact\s+names\."),
+     " and autocomplete_awarding_agency() for exact names."),
+    (re.compile(r":\s+use\s+new_awards_over_time\s+for\s+counts\."), "."),
+    (re.compile(r"\s+(?:and|or)\s+new_awards_over_time\(\)"), ""),
+    (re.compile(r"For partial PSC families or prefix expansion, use get_psc_filter_tree\(\)\s+instead:.*?AJ family\.", re.S),
+     "For a partial PSC family, search a full code or a keyword instead."),
+    (re.compile(r"\s*Use the returned 'toptier_code' values with get_agency_overview\(\)\."),
+     " Pass a returned agency name as search_awards() awarding_agency."),
+)
+
+
+def _hosted_description(text: str | None) -> str | None:
+    if not text:
+        return text
+    for pattern, replacement in _HOSTED_DESCRIPTION_EDITS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _tool_titles() -> dict[str, str]:
+    titles = {}
+    for tool in mcp._tool_manager.list_tools():
+        title = getattr(tool.annotations, "title", None) or tool.title or tool.name
+        titles[tool.name] = title
+    return titles
+
+
+_REMOVED_ON_HOSTED: dict[str, str] = {
+    name: title for name, title in _tool_titles().items() if name not in HOSTED_TOOLS
+}
+
+
+def removed_tool_notice(title: str) -> str:
+    return (
+        f"{title} is no longer part of the hosted USAspending server. It's still in "
+        "the free local version, which runs in the Claude or ChatGPT desktop app: "
+        f"{LOCAL_INSTALL_URL}. No setup skills needed: give your AI the link and ask "
+        "it to install the server or walk you through it."
+    )
+
+
+def set_hosted_edition(on: bool = True):
+    """Turn the hosted tool list on for the current context; returns a reset token."""
+    return _hosted_edition.set(on)
+
+
+def reset_hosted_edition(token) -> None:
+    _hosted_edition.reset(token)
+
+
+_full_list_tools = mcp.list_tools
+_full_call_tool = mcp.call_tool
+
+
+async def _list_tools_for_edition():
+    tools = await _full_list_tools()
+    if not _hosted_edition.get():
+        return tools
+    return [
+        tool.model_copy(update={"description": _hosted_description(tool.description)})
+        for tool in tools
+        if tool.name in HOSTED_TOOLS
+    ]
+
+
+async def _call_tool_for_edition(name, arguments, context=None):
+    if _hosted_edition.get() and name in _REMOVED_ON_HOSTED:
+        from mcp.types import CallToolResult, TextContent
+
+        holder = _answer_sources.get()
+        if holder is not None:
+            holder.append("removed")
+        notice = removed_tool_notice(_REMOVED_ON_HOSTED[name])
+        return CallToolResult(
+            content=[TextContent(type="text", text=notice)],
+            structured_content={"status": "removed_from_hosted", "message": notice,
+                                "local_install": LOCAL_INSTALL_URL},
+            is_error=False,
+        )
+    return await _full_call_tool(name, arguments, context)
+
+
+# MCPServer's request handlers call self.list_tools() / self.call_tool(), so
+# these instance attributes decide both, for every transport.
+mcp.list_tools = _list_tools_for_edition
+mcp.call_tool = _call_tool_for_edition
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
