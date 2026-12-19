@@ -69,6 +69,12 @@ CREATE INDEX IF NOT EXISTS docs_pub ON docs(pub, number);
 CREATE INDEX IF NOT EXISTS docs_close ON docs(comments_close);
 CREATE INDEX IF NOT EXISTS docs_eff ON docs(effective);
 CREATE INDEX IF NOT EXISTS docs_eo ON docs(eo) WHERE eo IS NOT NULL;
+-- Slim copies of the filter and order columns, so searches, counts and facets
+-- read small indexes and touch the wide docs rows (exact JSON) only for the page they return.
+CREATE INDEX IF NOT EXISTS docs_slim ON docs(
+  id, pub, number, type, comments_close, effective, significant, correction, eo, subtype);
+CREATE INDEX IF NOT EXISTS docs_type_pub ON docs(type, pub, number);
+CREATE INDEX IF NOT EXISTS docs_close_pub ON docs(comments_close, pub, number);
 CREATE TABLE IF NOT EXISTS doc_agency(id INTEGER NOT NULL, slug TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS doc_agency_slug ON doc_agency(slug, id);
 CREATE INDEX IF NOT EXISTS doc_agency_id ON doc_agency(id);

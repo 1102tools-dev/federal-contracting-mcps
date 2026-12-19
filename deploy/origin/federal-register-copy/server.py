@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import calendar
+import contextlib
 import datetime as dt
 import json
 import os
@@ -160,6 +161,14 @@ def _valid(y: int, m: int, d: int) -> bool:
 def _doc(db: sqlite3.Connection, number: str) -> dict | None:
     row = db.execute("SELECT json FROM docs WHERE number=?", (number,)).fetchone()
     return json.loads(zlib.decompress(row[0])) if row else None
+
+
+def _rows_json(db: sqlite3.Connection, ids: list[int]) -> list[bytes]:
+    """The stored JSON of these documents, in the order given (one read of the wide rows)."""
+    if not ids:
+        return []
+    found = dict(db.execute(f"SELECT id, json FROM docs WHERE id IN ({','.join('?' * len(ids))})", ids))
+    return [found[i] for i in ids if i in found]
 
 
 def answer_documents(db, numbers_part: str, query: list[tuple[str, str]]) -> dict:
@@ -467,19 +476,25 @@ def answer_search(db, query, meta, stale_ok) -> dict:
         raise Pass("past the API's paging limit")
     order = f.single.get("order", "relevance" if f.term else "newest")
     frm, where, args = f.sql()
-    if order == "newest":
-        order_sql = "d.pub DESC, d.number DESC"
-    elif order == "oldest":
-        order_sql = "d.pub ASC, d.number ASC"
-    elif order == "relevance":
-        order_sql = "bm25(fts, 10.0, 5.0, 1.0), d.pub DESC" if f.term else "d.pub DESC, d.number DESC"
-    else:
+    if order not in ("newest", "oldest", "relevance"):
         raise Pass("order")
     total = db.execute(f"SELECT count(*) FROM (SELECT 1 FROM {frm}{where} LIMIT {COUNT_CAP})", args).fetchone()[0]
-    rows = db.execute(f"SELECT d.json FROM {frm}{where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                      args + [per_page, (page - 1) * per_page]).fetchall()
+    # Under the count cap the count above already walked every match through the
+    # filters' own indexes; sorting those few is cheaper than walking the date
+    # index from one end until enough match ("+" keeps the date index out of it).
+    # A search matching 10,000 or more walks the date index and stops early.
+    pub = "+d.pub" if total < COUNT_CAP else "d.pub"
+    if order == "relevance" and f.term:
+        order_sql = "bm25(fts, 10.0, 5.0, 1.0), d.pub DESC"
+    elif order == "oldest":
+        order_sql = f"{pub} ASC, d.number ASC"
+    else:
+        order_sql = f"{pub} DESC, d.number DESC"
+    ids = [r[0] for r in db.execute(f"SELECT d.id FROM {frm}{where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                                    args + [per_page, (page - 1) * per_page])]
+    rows = _rows_json(db, ids)
     results = []
-    for (blob,) in rows:
+    for blob in rows:
         doc = json.loads(zlib.decompress(blob))
         results.append({k: doc.get(k) for k in fields})
     out: dict = {"description": _describe(db, f), "count": total}
@@ -490,7 +505,7 @@ def answer_search(db, query, meta, stale_ok) -> dict:
     if page < total_pages and results:
         cursor = None
         if order in ("newest", "oldest") and not f.term:
-            last = json.loads(zlib.decompress(rows[-1][0]))
+            last = json.loads(zlib.decompress(rows[-1]))
             cursor = _cursor(last)
         out["next_page_url"] = _page_url(query, page + 1, cursor)
     if page > 1:
@@ -631,7 +646,7 @@ async def answer_route(request: Request) -> JSONResponse:
 def _health() -> dict:
     out = {"status": "ok", "release_sha": os.environ.get("RELEASE_SHA", "development"),
            "disabled": os.path.exists(os.path.join(DATA, "DISABLED")), "counts": dict(_counts),
-           "copy": _manifest().get("copy")}
+           "copy": _manifest().get("copy"), "warm": dict(_warm)}
     try:
         meta = _meta(_db())
         out.update(data_date=meta.get("data_date"), refreshed_at=meta.get("refreshed_at"),
@@ -649,4 +664,49 @@ async def health_route(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(_health))
 
 
-app = Starlette(routes=[Route("/answer", answer_route, methods=["POST"]), Route("/health", health_route)])
+# ---------------------------------------------------------------- warm-up
+
+# The small structures every search reads (about 0.5 GB), read through once per copy and
+# again every half hour so the page cache keeps them; the wide rows and the text index
+# (several GB) are left to the page cache's own choice.
+WARM = [("docs", "docs_slim"), ("docs", "docs_type_pub"), ("docs", "docs_close_pub"), ("docs", "docs_pub"),
+        ("doc_agency", "doc_agency_slug"), ("doc_topic", "doc_topic_slug"), ("doc_cfr", "doc_cfr_tp"),
+        ("doc_rin", "doc_rin_rin"), ("fts_idx", None), ("fts_docsize", None), ("docket_fts_data", None),
+        ("docket_fts_idx", None)]
+WARM_EVERY = 1800
+_warm = {"copy": None, "at": None, "seconds": None}
+
+
+def warm_once() -> None:
+    db = _db()
+    t = time.monotonic()
+    for table, index in WARM:
+        try:
+            db.execute(f"SELECT count(*) FROM {table}" + (f" INDEXED BY {index}" if index else "")).fetchone()
+        except sqlite3.Error:
+            pass  # an older copy without that index
+    _warm.update(copy=_local.name, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                 seconds=round(time.monotonic() - t, 1))
+
+
+def _warm_loop() -> None:
+    last = 0.0
+    while True:
+        try:
+            if _manifest().get("copy") != _warm["copy"] or time.monotonic() - last > WARM_EVERY:
+                warm_once()
+                last = time.monotonic()
+        except (Pass, sqlite3.Error):
+            pass
+        time.sleep(30)
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(app):
+    if os.environ.get("FEDERAL_REGISTER_COPY_WARM", "1") != "0":
+        threading.Thread(target=_warm_loop, name="warm", daemon=True).start()
+    yield
+
+
+app = Starlette(routes=[Route("/answer", answer_route, methods=["POST"]), Route("/health", health_route)],
+                lifespan=_lifespan)
