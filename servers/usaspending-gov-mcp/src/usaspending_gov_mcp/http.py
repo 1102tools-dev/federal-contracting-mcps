@@ -88,6 +88,13 @@ class AdmissionControl(AdmissionQueue):
                             # copy only when every upstream question was answered by the copy
                             answer = "copy" if all(a == "copy" for a in answer_sources) else "live"
                         headers.append((b"x-1102tools-answer", answer.encode("latin-1")))
+                        versions = copy_trace.get("versions")
+                        if answer == "copy" and versions and not any(
+                            k.lower() == b"x-1102tools-data-version" for k, _ in headers
+                        ):
+                            # The copy's data version (the oldest, when a call read more than one),
+                            # so the edge does not serve this answer once a newer copy is live.
+                            headers.append((b"x-1102tools-data-version", min(versions).encode("latin-1")))
                         if answer == "removed" and not any(
                             k.lower() == b"x-1102tools-no-edge-cache" for k, _ in headers
                         ):

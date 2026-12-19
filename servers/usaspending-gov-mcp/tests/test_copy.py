@@ -445,3 +445,42 @@ def test_copy_timeout_does_not_block_the_edge(env, monkeypatch):
         assert "x-1102tools-no-edge-cache" not in resp.headers
     monkeypatch.setattr(server, "_client", None)
     monkeypatch.setattr(server, "_copy_client", None)
+
+
+def test_http_header_reports_the_copy_data_version(env, monkeypatch):
+    """A copy answer carries X-1102tools-Data-Version, so the edge retires it after the nightly swap."""
+    env["enable"]()
+    state = {"base": "base-1", "reply": {"answer": COPY_AWARD, "data_date": _today()}}
+    live_client = httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json=LIVE_AWARD if "last_updated" not in r.url.path
+                                 else {"last_updated": "10/08/2026"})))
+
+    def copy(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ok": True, "data_date": _today(), "base": state["base"]})
+        return httpx.Response(200, json=state["reply"])
+
+    monkeypatch.setattr(server, "_client", live_client)
+    monkeypatch.setattr(server, "_copy_client", httpx.AsyncClient(transport=httpx.MockTransport(copy)))
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_award_detail", "arguments": {"generated_award_id": AWARD_ID}}}
+    with TestClient(create_app()) as client:
+        first = client.post("/mcp", headers=HEADERS, json=body)
+        assert first.headers.get("x-1102tools-answer") == "copy"
+        assert first.headers.get("x-1102tools-data-version") == f"{_today()}/base-1"
+        # Answered again from this server's cache: still the same copy version.
+        again = client.post("/mcp", headers=HEADERS, json=body)
+        assert again.headers.get("x-1102tools-data-version") == f"{_today()}/base-1"
+        # The swap: the new copy's version is sent once it is read.
+        state["base"] = "base-2"
+        server._copy_version_state = (server._copy_version_state[0], float("-inf"))
+        swapped = client.post("/mcp", headers=HEADERS, json=body)
+        assert swapped.headers.get("x-1102tools-data-version") == f"{_today()}/base-2"
+        # A live answer carries no data version.
+        state["reply"] = {"pass": "stale"}
+        body["params"]["arguments"]["generated_award_id"] = AWARD_ID.replace("9700_N", "9700_M")
+        live = client.post("/mcp", headers=HEADERS, json=body)
+        assert live.headers.get("x-1102tools-answer") == "live"
+        assert "x-1102tools-data-version" not in live.headers
+    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "_copy_client", None)

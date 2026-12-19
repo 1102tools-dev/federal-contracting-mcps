@@ -50,6 +50,11 @@ export class CooldownMemo {
   active(now: number = Date.now()): boolean {
     return now < this.until;
   }
+
+  /** Whole seconds of the noted cooldown still to run (0 when none). */
+  remainingSeconds(now: number = Date.now()): number {
+    return now < this.until ? Math.ceil((this.until - now) / 1000) : 0;
+  }
 }
 
 /** Most tools make 1 upstream request; get_federal_account_program_activities can make up to 5. */

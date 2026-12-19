@@ -9,7 +9,7 @@
 #   copy-sync.sh acquisition-gov|acquisition-gov-raw
 #
 # acquisition-gov: when the parser version stored with the current snapshot is
-# not the loader's (a release changed the parser or the version), the loader
+# not the loader's (a release changed the parsing code; see PARSER_VERSION), the loader
 # first re-parses every stored PDF offline from the raw cache
 # ($ACQ_RAW_CACHE, read-only here), then runs the normal daily pass, so the copy
 # never mixes old and new parses. If the raw cache cannot serve the re-parse,
@@ -71,7 +71,11 @@ PY
   wanted=$(uv run -q --frozen --python 3.12 --project "$src/servers/$slug-mcp" python -c \
     'import sys; sys.path.insert(0, sys.argv[1]); import load_acquisition_gov as l; print(l.PARSER_VERSION)' \
     "$src/scripts")
-  if [[ -n $stored && $stored != "$wanted" ]]; then
+  # parser_matches also accepts stamps from before the version followed the parsing code.
+  same=$(uv run -q --frozen --python 3.12 --project "$src/servers/$slug-mcp" python -c \
+    'import sys; sys.path.insert(0, sys.argv[1]); import load_acquisition_gov as l; m = getattr(l, "parser_matches", lambda s: s == l.PARSER_VERSION); print(int(m(sys.argv[2])))' \
+    "$src/scripts" "$stored")
+  if [[ -n $stored && $same != 1 ]]; then
     echo "parser: the copy was parsed by $stored, the loader is $wanted; re-parsing every stored PDF"
     if [[ -f $ACQ_RAW_CACHE/manifest.json ]] && run_loader --raw-cache "$ACQ_RAW_CACHE" --reparse > "$DATA/last-reparse.json.new"; then
       mv -f "$DATA/last-reparse.json.new" "$DATA/last-reparse.json"

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.41
+
+Hosted only (tools and local behavior unchanged): answers from the local copy carry an X-1102tools-Data-Version header, so the edge cache drops answers older than the copy's newest data after a nightly rebuild.
+
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
 ## 1.0.40

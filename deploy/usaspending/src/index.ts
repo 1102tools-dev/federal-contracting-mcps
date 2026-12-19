@@ -28,10 +28,14 @@ export class USASpending extends Container {
   override async fetch(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname;
     if (request.method === "POST" && pathname === BUDGET_RESERVE_PATH) {
-      const parsed = await request.json().catch(() => ({})) as {count?: unknown};
+      const parsed = await request.json().catch(() => ({})) as {count?: unknown; cooldown?: unknown};
       const count = typeof parsed.count === "number" && Number.isSafeInteger(parsed.count) && parsed.count >= 0
         ? parsed.count
         : 1;
+      // A government cooldown the Worker noted from an Origin answer, recorded with this reservation.
+      if (typeof parsed.cooldown === "number" && Number.isFinite(parsed.cooldown) && parsed.cooldown > 0) {
+        this.rollingBudget.observeCooldown(parsed.cooldown);
+      }
       return Response.json(this.rollingBudget.reserve(Date.now(), count));
     }
     if (request.method === "POST" && pathname === BUDGET_COOLDOWN_PATH) {
@@ -105,7 +109,7 @@ export default {
             const reserveRes = await backend.fetch(`http://container.internal${BUDGET_RESERVE_PATH}`, {
               method: "POST",
               headers: {"Content-Type": "application/json"},
-              body: JSON.stringify({count}),
+              body: JSON.stringify(seenCooldown.active() ? {count, cooldown: seenCooldown.remainingSeconds()} : {count}),
             });
             if (!reserveRes.ok) return null;
             const budget = await reserveRes.json() as BudgetReservation;
@@ -139,19 +143,26 @@ export default {
             if (cooling) return cooling;
           }
           const upstream = await originFirst(env, url.pathname, {method: request.method, headers, body},
-            async () => await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry(() => backend.fetch(forwarded())));
+            async () => await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry(() => backend.fetch(forwarded())),
+            {}, {waitUntil});
           const retryAfter = upstream.headers.get(PROVIDER_RETRY_AFTER_HEADER);
           if (retryAfter !== null) {
             const seconds = Number(retryAfter);
             if (Number.isFinite(seconds) && seconds > 0) {
               seenCooldown.note(seconds);
-              const recordCooldown = backend.fetch(`http://container.internal${BUDGET_COOLDOWN_PATH}`, {
-                method: "POST",
-                headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({seconds}),
-              }).catch(() => {});
-              if (waitUntil) waitUntil(recordCooldown);
-              else await recordCooldown;
+              // The Origin paces itself and honors its own cooldowns, so its report is only
+              // noted here: it reaches the shared budget with this isolate's next reservation
+              // (gate), and nothing calls the paid USASpending container object for it now.
+              // A cooldown the container itself reported is recorded at once.
+              if (upstream.headers.get("X-1102tools-Backend") !== "origin") {
+                const recordCooldown = backend.fetch(`http://container.internal${BUDGET_COOLDOWN_PATH}`, {
+                  method: "POST",
+                  headers: {"Content-Type": "application/json"},
+                  body: JSON.stringify({seconds}),
+                }).catch(() => {});
+                if (waitUntil) waitUntil(recordCooldown);
+                else await recordCooldown;
+              }
             }
             const cleanHeaders = new Headers(upstream.headers);
             cleanHeaders.delete(PROVIDER_RETRY_AFTER_HEADER);
