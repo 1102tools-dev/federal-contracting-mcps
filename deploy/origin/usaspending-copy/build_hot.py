@@ -26,6 +26,9 @@ Reads <src>/<base>/copy.duckdb read-only and writes <out>/<base>/hot.duckdb (bui
 Usage: python build_hot.py --src DIR --out DIR --base NAME [--data-date YYYY-MM-DD] [--threads 2] [--memory 3GB]
                            [--no-index]
                            [--display full|narrow|none]
+       python build_hot.py --src DIR --out DIR --base NAME --verify [--data-date YYYY-MM-DD --max-date-skew N]
+           checks an existing hot.duckdb (meta.base, row counts against the source, hash probe, 12-month window
+           end) and prints one JSON line; exit 0 when it is valid for the base. sync.py runs both.
 --data-date defaults to the manifest's data_date when <src>/manifest.json names this base, else today.
 Run it at low priority beside production, e.g. nice -n 15 ionice -c3.
 """
@@ -173,8 +176,59 @@ def step(con: duckdb.DuckDBPyConnection, label: str, sql: str) -> float:
     return took
 
 
+def verify(src: str, final: str, base: str, end: dt.date | None, max_skew_days: int) -> tuple[bool, dict]:
+    """Check an existing hot.duckdb against its source: meta names the base, row counts match the source, the
+    12-month window ends within max_skew_days of `end`, and the hash probe matches this DuckDB."""
+    report: dict = {"base": base, "hot": final}
+    problems: list[str] = []
+    try:
+        con = duckdb.connect(final, read_only=True)
+    except duckdb.Error as e:
+        return False, {**report, "problems": [f"unreadable: {type(e).__name__}: {e}"]}
+    try:
+        cols = {r[0] for r in con.execute("SELECT column_name FROM duckdb_columns() WHERE table_name = 'meta'").fetchall()}
+        meta = dict(zip([d[0] for d in con.execute("SELECT * FROM meta LIMIT 1").description],
+                        con.execute("SELECT * FROM meta LIMIT 1").fetchone() or ()))
+        report["meta"] = {k: (str(v) if isinstance(v, (dt.date, dt.datetime)) else v) for k, v in meta.items()}
+        if meta.get("base") != base:
+            problems.append(f"meta.base {meta.get('base')} != {base}")
+        tables = {r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
+        need = {"tx_by_award", "idv_kids", "recipient_month", "recipient_12m", "ref_psc", "ref_naics", "ref_agency", "meta"}
+        if need - tables:
+            problems.append(f"missing tables {sorted(need - tables)}")
+        if "hash_probe" in cols and con.execute("SELECT hash_probe = hash(?::VARCHAR) FROM meta",
+                                                [HASH_PROBE]).fetchone()[0] is not True:
+            problems.append("hash_probe differs from this DuckDB")
+        con.execute(f"ATTACH '{src}' AS src (READ_ONLY)")
+        src_tx = con.execute("SELECT count(*) FROM src.tx").fetchone()[0]
+        src_awards = con.execute("SELECT count(*) FROM src.awards").fetchone()[0]
+        got = {t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+               for t in ("tx_by_award", "idv_kids", "award_display") if t in tables}
+        report.update(src_tx=src_tx, src_awards=src_awards, rows=got)
+        if got.get("tx_by_award") != src_tx or meta.get("src_tx_rows") != src_tx:
+            problems.append(f"tx_by_award {got.get('tx_by_award')} / meta {meta.get('src_tx_rows')} != source tx {src_tx}")
+        if "idv_kids" in got and got["idv_kids"] != meta.get("src_awards_with_parent"):
+            problems.append(f"idv_kids {got['idv_kids']} != meta {meta.get('src_awards_with_parent')}")
+        if "award_display" in got and got["award_display"] != src_awards:
+            problems.append(f"award_display {got['award_display']} != source awards {src_awards}")
+        if end is not None:
+            got_end = meta.get("recipient_12m_end")
+            if got_end is None or abs((end - got_end).days) > max_skew_days:
+                problems.append(f"recipient_12m_end {got_end} is not within {max_skew_days} days of {end}")
+    except duckdb.Error as e:
+        problems.append(f"{type(e).__name__}: {e}")
+    finally:
+        con.close()
+    report["problems"] = problems
+    return not problems, report
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--verify", action="store_true",
+                    help="check the existing <out>/<base>/hot.duckdb against the source; build nothing")
+    ap.add_argument("--max-date-skew", type=int, default=0,
+                    help="with --verify and --data-date: days recipient_12m_end may differ from the data date")
     ap.add_argument("--src", required=True, help="directory holding <base>/copy.duckdb")
     ap.add_argument("--out", required=True, help="directory to write <base>/hot.duckdb under")
     ap.add_argument("--base", required=True, help="base directory name, e.g. base-final")
@@ -189,6 +243,14 @@ def main() -> int:
     src = os.path.join(a.src, a.base, "copy.duckdb")
     out_dir = os.path.join(a.out, a.base)
     final = os.path.join(out_dir, "hot.duckdb")
+    if a.verify:
+        if not os.path.exists(final):
+            print(json.dumps({"ok": False, "hot": final, "problems": ["missing"]}), flush=True)
+            return 1
+        end = dt.date.fromisoformat(a.data_date) if a.data_date else None
+        ok, report = verify(src, final, a.base, end, a.max_date_skew)
+        print(json.dumps({"ok": ok, **report}, default=str), flush=True)
+        return 0 if ok else 1
     tmp = final + ".tmp"
     spill = os.path.join(out_dir, ".spill")
     os.makedirs(out_dir, exist_ok=True)
