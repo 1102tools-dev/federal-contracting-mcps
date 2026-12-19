@@ -58,6 +58,13 @@ rollback journal and a read-only mount, as the SAM history copy does).
 - Nightly: `refresh --full --agencies` (every record again: page views, comment counts, late edits).
 - Every 5 minutes: `snapshots`.
 - Daily until done: `backfill` (1994-1999 text).
+
+The four schedules are `deploy/origin/federal-register-copy-{refresh,full,backfill,snapshots}.{service,timer}`,
+installed by `deploy/origin/install-units.sh`. refresh, full and backfill take turns on `DATA/.writer.lock`
+(an hourly refresh that finds the nightly full run holding it for over 10 minutes skips with exit 0;
+backfill takes it one document at a time). All commands share one request budget per host
+(`DATA/.pacing`), and an HTTP 403 stops the command that got it (exit 75) and makes every command skip that
+host for an hour.
 - Switch tools on in the origin server's own `federal-register.env`: `FEDERAL_REGISTER_COPY_TOOLS=*`
   (or a comma list), then recreate the `federal-register` container. `FEDERAL_REGISTER_COPY_MODE=shadow`
   answers live and only counts copy matches in `/health`.

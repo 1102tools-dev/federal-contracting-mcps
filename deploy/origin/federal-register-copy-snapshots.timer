@@ -1,0 +1,11 @@
+[Unit]
+Description=Federal Register copy: save public inspection (schedule)
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+RandomizedDelaySec=60s
+Unit=federal-register-copy-snapshots.service
+
+[Install]
+WantedBy=timers.target

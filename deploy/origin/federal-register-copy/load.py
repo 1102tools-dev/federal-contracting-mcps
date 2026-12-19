@@ -21,11 +21,25 @@ Commands:
 
 Stdlib only. One connection per host, at most one call every --pace seconds
 (default 2) to the Federal Register; govinfo files one at a time.
+
+All commands share one request budget per host across processes (the files in
+DATA/.pacing): a call waits until --pace seconds after the last call any of
+them made to that host. An HTTP 403 means the host is blocking us: the command
+that got it stops at once (exit 75) and every command skips that host for an
+hour (exit 0), so nothing keeps poking during a block.
+
+refresh and backfill write the live copy; they take turns on DATA/.writer.lock.
+refresh holds it for its whole run (if it cannot get it within --lock-wait
+seconds, it skips cleanly with exit 0: the nightly --full run holds it for over
+an hour); backfill takes it for one document at a time and so pauses while a
+refresh runs.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import gzip
 import io
 import json
@@ -102,21 +116,85 @@ def log(msg: str) -> None:
     print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
 
 
-class Paced:
-    """One request at a time per host, at least `pace` seconds apart, with backoff."""
+EX_TEMPFAIL = 75
+BLOCK_SECONDS = 3600
 
-    def __init__(self, pace: float):
+
+class Blocked(RuntimeError):
+    """A host answered 403 (now, or within the last BLOCK_SECONDS for another command)."""
+
+    def __init__(self, msg: str, *, ours: bool):
+        super().__init__(msg)
+        self.ours = ours
+
+
+class Paced:
+    """One request at a time per host, at least `pace` seconds apart, with backoff.
+
+    With `state_dir`, the spacing is shared by every process using that folder
+    (one lock file per host holds the time of the last call), and a 403 stops
+    every one of them for BLOCK_SECONDS.
+    """
+
+    def __init__(self, pace: float, state_dir: str | None = None):
         self.pace = pace
+        self.state_dir = state_dir
         self.last: dict[str, float] = {}
+        if state_dir:
+            os.makedirs(state_dir, exist_ok=True)
+
+    def _path(self, host: str, suffix: str) -> str:
+        return os.path.join(self.state_dir, re.sub(r"[^A-Za-z0-9.-]", "_", host) + suffix)
+
+    def _check_block(self, host: str) -> None:
+        if not self.state_dir:
+            return
+        try:
+            with open(self._path(host, ".blocked")) as f:
+                until = float(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return
+        if time.time() < until:
+            raise Blocked(f"{host} answered 403 recently; skipping it until "
+                          f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(until))}Z", ours=False)
+
+    def _set_block(self, host: str) -> None:
+        if not self.state_dir:
+            return
+        tmp = self._path(host, ".blocked.tmp")
+        with open(tmp, "w") as f:
+            f.write(f"{time.time() + BLOCK_SECONDS:.0f}\n")
+        os.replace(tmp, self._path(host, ".blocked"))
+
+    def _turn(self, host: str) -> None:
+        """Wait until `pace` seconds after the last call to `host` (by any process sharing state_dir)."""
+        if not self.state_dir:
+            wait = self.last.get(host, 0.0) + self.pace - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self.last[host] = time.monotonic()
+            return
+        with open(self._path(host, ".pace"), "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # held while waiting, so callers line up
+            f.seek(0)
+            try:
+                last = float(f.read().strip() or 0)
+            except ValueError:
+                last = 0.0
+            wait = last + self.pace - time.time()
+            if wait > 0:
+                time.sleep(min(wait, self.pace))
+            f.seek(0)
+            f.truncate()
+            f.write(f"{time.time():.3f}\n")
+            f.flush()
 
     def get(self, url: str, *, accept: str | None = None, timeout: int = 120, tries: int = 6) -> bytes:
         host = urllib.parse.urlsplit(url).netloc
         delay = 30.0
         for attempt in range(tries):
-            wait = self.last.get(host, 0.0) + self.pace - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            self.last[host] = time.monotonic()
+            self._check_block(host)
+            self._turn(host)
             headers = {"User-Agent": UA}
             if accept:
                 headers["Accept"] = accept
@@ -126,7 +204,11 @@ class Paced:
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     raise
-                if e.code not in (403, 429, 500, 502, 503, 504) or attempt == tries - 1:
+                if e.code == 403:
+                    self._set_block(host)
+                    raise Blocked(f"{host}: HTTP 403 (blocked); stopping, and every copy command skips "
+                                  f"{host} for {BLOCK_SECONDS // 60} minutes", ours=True) from e
+                if e.code not in (429, 500, 502, 503, 504) or attempt == tries - 1:
                     raise
                 log(f"{host}: HTTP {e.code}; waiting {delay:.0f}s")
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
@@ -136,6 +218,30 @@ class Paced:
             time.sleep(delay)
             delay = min(delay * 2, 600)
         raise RuntimeError("unreachable")
+
+
+def pacer(a) -> Paced:
+    return Paced(a.pace, os.path.join(a.data, ".pacing"))
+
+
+@contextlib.contextmanager
+def writer_lock(data: str, wait: float | None):
+    """Hold DATA/.writer.lock; yields False (without it) if not free within `wait` seconds (None: forever)."""
+    with open(os.path.join(data, ".writer.lock"), "a") as f:
+        deadline = None if wait is None else time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.5)
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------- records
@@ -454,7 +560,7 @@ def eastern_today() -> dt.date:
 # ---------------------------------------------------------------- commands
 
 def cmd_build(a) -> None:
-    http = Paced(a.pace)
+    http = pacer(a)
     stamp = time.strftime("%Y%m%d%H%M")
     folder = os.path.join(a.data, f"copy-{stamp}")
     os.makedirs(folder)
@@ -506,7 +612,16 @@ def live_db_path(data: str) -> str:
 
 
 def cmd_refresh(a) -> None:
-    http = Paced(a.pace)
+    with writer_lock(a.data, a.lock_wait) as held:
+        if not held:
+            log(f"refresh skipped: another writer (the nightly --full run?) has held {a.data}/.writer.lock "
+                f"for over {a.lock_wait:.0f}s")
+            return
+        _refresh(a)
+
+
+def _refresh(a) -> None:
+    http = pacer(a)
     db = open_db(live_db_path(a.data))
     end = eastern_today()
     topics = load_topics(db, http) if a.full else topic_map(db)
@@ -551,7 +666,7 @@ def snapshots(data: str, http: Paced, *, agencies: bool) -> None:
 
 def cmd_download_text(a) -> None:
     """Download govinfo's monthly issue files only (no database), so a build can run alongside it."""
-    http = Paced(a.pace)
+    http = pacer(a)
     raw = os.path.join(a.data, "raw", "govinfo")
     os.makedirs(raw, exist_ok=True)
     end = eastern_today()
@@ -576,38 +691,51 @@ def cmd_download_text(a) -> None:
 
 
 def cmd_snapshots(a) -> None:
-    snapshots(a.data, Paced(a.pace), agencies=a.agencies)
+    snapshots(a.data, pacer(a), agencies=a.agencies)
 
 
 def cmd_backfill(a) -> None:
-    """Full text for documents govinfo's bulk files do not cover (before 2000, a few later)."""
-    http = Paced(a.pace)
-    db = open_db(live_db_path(a.data))
-    rows = db.execute("SELECT number, json FROM docs WHERE has_text=0 AND pub<? ORDER BY pub DESC LIMIT ?",
-                      (a.before, a.limit)).fetchall()
+    """Full text for documents govinfo's bulk files do not cover (before 2000, a few later).
+
+    One document per turn on the writer lock (fetch and write), then a pause of --pace seconds
+    outside it, so a refresh waiting for the lock gets it within moments and the two never
+    fetch at the same time.
+    """
+    http = pacer(a)
+    with writer_lock(a.data, None):
+        db = open_db(live_db_path(a.data))
+        rows = db.execute("SELECT number, json FROM docs WHERE has_text=0 AND pub<? ORDER BY pub DESC LIMIT ?",
+                          (a.before, a.limit)).fetchall()
     done = gone = 0
     deadline = time.monotonic() + a.hours * 3600
-    for number, blob in rows:
-        if time.monotonic() > deadline:
-            break
-        url = json.loads(zlib.decompress(blob)).get("raw_text_url")
-        text = ""
-        if url:
-            try:
-                text = http.get(url, timeout=120).decode("utf-8", "replace")
-            except urllib.error.HTTPError as e:
-                if e.code != 404:
-                    raise
-        if not text:
-            gone += 1
-            db.execute("UPDATE docs SET has_text=2 WHERE number=?", (number,))  # 2 = no text exists
-        else:
-            set_body(db, number, re.sub(r"<[^>]+>", " ", text))
-            done += 1
-        db.commit()  # one document per write, so a refresh never waits long
-    set_meta(db, text_coverage=json.dumps(text_coverage(db)))
-    db.commit()
-    log(f"backfill: {done} texts added, {gone} without text")
+    try:
+        for number, blob in rows:
+            if time.monotonic() > deadline:
+                break
+            with writer_lock(a.data, None):
+                if db.execute("SELECT has_text FROM docs WHERE number=?", (number,)).fetchone() != (0,):
+                    continue  # a refresh filled it meanwhile
+                url = json.loads(zlib.decompress(blob)).get("raw_text_url")
+                text = ""
+                if url:
+                    try:
+                        text = http.get(url, timeout=120).decode("utf-8", "replace")
+                    except urllib.error.HTTPError as e:
+                        if e.code != 404:
+                            raise
+                if not text:
+                    gone += 1
+                    db.execute("UPDATE docs SET has_text=2 WHERE number=?", (number,))  # 2 = no text exists
+                else:
+                    set_body(db, number, re.sub(r"<[^>]+>", " ", text))
+                    done += 1
+                db.commit()  # one document per write, so a refresh never waits long
+            time.sleep(a.pace)
+    finally:
+        with writer_lock(a.data, None):
+            set_meta(db, text_coverage=json.dumps(text_coverage(db)))
+            db.commit()
+        log(f"backfill: {done} texts added, {gone} without text")
 
 
 def main() -> None:
@@ -622,6 +750,8 @@ def main() -> None:
     r.add_argument("--days", type=int, default=120)
     r.add_argument("--full", action="store_true")
     r.add_argument("--agencies", action="store_true")
+    r.add_argument("--lock-wait", type=float, default=600,
+                   help="seconds to wait for the writer lock before skipping (exit 0)")
     r.set_defaults(fn=cmd_refresh)
     s = sub.add_parser("snapshots")
     s.add_argument("--agencies", action="store_true")
@@ -633,7 +763,11 @@ def main() -> None:
     b.add_argument("--hours", type=float, default=20)
     b.set_defaults(fn=cmd_backfill)
     a = p.parse_args()
-    a.fn(a)
+    try:
+        a.fn(a)
+    except Blocked as e:
+        log(str(e))
+        sys.exit(EX_TEMPFAIL if e.ours else 0)
 
 
 if __name__ == "__main__":

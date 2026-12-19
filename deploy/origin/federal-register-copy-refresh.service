@@ -1,0 +1,27 @@
+[Unit]
+Description=Federal Register copy: re-read the last 120 days of records and new issues' text
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/federal-register-copy/manifest.json
+
+[Service]
+Type=oneshot
+# User/Group: install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+User=origin
+Group=origin
+WorkingDirectory=/opt/mcp-origin/federal-register-copy
+StandardOutput=journal
+StandardError=journal
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+# A writer killed mid-commit leaves a hot journal: roll it back so read-only readers recover.
+ExecStopPost=/usr/bin/python3 -c "import glob, sqlite3; [sqlite3.connect(p, timeout=60).execute(\"SELECT 1\").fetchone() for p in glob.glob(\"/var/lib/federal-register-copy/copy-*/copy.sqlite\")]"
+# load.py takes DATA/.writer.lock itself. While the nightly --full run holds it, this run
+# waits up to --lock-wait seconds and then skips with exit 0 (no failed unit, no alarm).
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/federal-register-copy/load.py --data /var/lib/federal-register-copy --pace 1.0 refresh --days 120 --lock-wait 600
+TimeoutStartSec=30m
+SyslogIdentifier=federal-register-copy-refresh
