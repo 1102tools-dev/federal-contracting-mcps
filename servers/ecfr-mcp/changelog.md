@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.24
+
+Hosted only (tools, the PyPI package and local installs are unchanged): up to 60 lookups a minute per connection address can go to eCFR live (was 20); calls past that wait in line up to 30 seconds before any refusal.
+
 ## 1.1.23
 
 Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the Worker replays the handshake from the edge cache keyed by release, answers ping at the edge, checks the Origin's data version, and logs when the Worker and Origin run different releases.
