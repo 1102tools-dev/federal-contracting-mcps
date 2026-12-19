@@ -46,6 +46,17 @@ dev = [
     "reportlab>=4",
 ]
 
+# The hosted copy's loader (scripts/load_acquisition_gov.py, run with
+# `uv run --project` here) renders pages for OCR with pypdfium2. It is not a
+# package dependency: the PyPI server never OCRs, and _pdf degrades cleanly
+# without it.
+copy = [
+    "pypdfium2>=4.30,<6",
+]
+
+[tool.uv]
+default-groups = ["dev", "copy"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/acquisition_gov_mcp"]
 

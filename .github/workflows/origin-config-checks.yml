@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Shell scripts
         run: |
-          shellcheck update.sh firewall.sh copy-src.sh install-units.sh apply-audit-fixes.sh
+          shellcheck update.sh firewall.sh copy-src.sh install-units.sh install-host-packages.sh apply-audit-fixes.sh
           cd ../.. && shellcheck -x deploy/origin/copy-sync.sh deploy/origin/ecfr-copy-sync.sh
       - name: Compose file
         run: |

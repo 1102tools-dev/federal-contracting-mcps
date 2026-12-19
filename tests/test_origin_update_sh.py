@@ -664,3 +664,45 @@ def test_install_units_needs_no_sudo_when_nothing_changed(tmp_path: Path) -> Non
         return
     assert res.returncode == 0, res.stderr
     assert not (tmp_path / "sudo.log").exists()
+
+
+INSTALL_HOST_PACKAGES = ROOT / "deploy" / "origin" / "install-host-packages.sh"
+
+
+def test_install_host_packages_installs_only_missing_and_skips_sudo_when_complete(tmp_path: Path) -> None:
+    """2026-12-19: tesseract (the Acquisition.gov copy's OCR) comes back on a rebuilt host."""
+    import pytest
+    if os.geteuid() == 0:
+        pytest.skip("runs as a non-root user so the sudo path is exercised")
+    bin_dir, calls, installed = tmp_path / "bin", tmp_path / "calls.log", tmp_path / "installed"
+    bin_dir.mkdir()
+    installed.write_text("tesseract-ocr\n")
+    _make_executable(bin_dir / "dpkg-query", f'#!/bin/sh\nfor p; do :; done\n'
+                                             f'grep -qx "$p" {installed} && printf "install ok installed" && exit 0\nexit 1\n')
+    _make_executable(bin_dir / "sudo", f'#!/bin/sh\necho "sudo $*" >> {calls}\n[ "$1" = -n ] && shift\nexec "$@"\n')
+    _make_executable(bin_dir / "apt-get", f'#!/bin/sh\necho "apt-get $*" >> {calls}\n'
+                                          f'[ "$1" = install ] && for p; do case $p in -*|install) ;; *) echo "$p" >> {installed} ;; esac; done\nexit 0\n')
+    listing = tmp_path / "host-packages.txt"
+    listing.write_text("# comment\ntesseract-ocr\ntesseract-ocr-eng  # English\n\n")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+    out = subprocess.run(["bash", str(INSTALL_HOST_PACKAGES), str(listing)], env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    log = calls.read_text()
+    assert "apt-get install -y -q --no-install-recommends tesseract-ocr-eng" in log
+    assert "install -y -q --no-install-recommends tesseract-ocr " not in log + " "
+
+    calls.write_text("")
+    out = subprocess.run(["bash", str(INSTALL_HOST_PACKAGES), str(listing)], env=env, capture_output=True, text=True)
+    assert out.returncode == 0 and calls.read_text() == ""  # all installed: no sudo, no journal lines
+
+    installed.write_text("")
+    _make_executable(bin_dir / "sudo", "#!/bin/sh\nexit 1\n")
+    out = subprocess.run(["bash", str(INSTALL_HOST_PACKAGES), str(listing)], env=env, capture_output=True, text=True)
+    assert out.returncode != 0 and "needs root" in out.stderr
+
+
+def test_update_sh_installs_host_packages_and_flags_a_failure() -> None:
+    text = UPDATE_SH.read_text()
+    assert 'bash "$ROOT/sync/install-host-packages.sh" "$ROOT/sync/host-packages.txt"' in text
+    assert 'needs_look "host packages: install-host-packages.sh failed' in text

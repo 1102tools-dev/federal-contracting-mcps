@@ -14,6 +14,8 @@
 # ($ACQ_RAW_CACHE, read-only here), then runs the normal daily pass, so the copy
 # never mixes old and new parses. If the raw cache cannot serve the re-parse,
 # it re-reads every PDF from the site instead (--full, about 75 minutes).
+# Pages with no usable text layer are read with OCR on every load; see
+# ACQUISITION_GOV_REQUIRE_OCR below.
 # acquisition-gov-raw: the weekly raw-cache sync (scripts/sync_acquisition_gov_raw_cache.py)
 # from the same commit. Both share one request budget toward www.acquisition.gov
 # ($ACQ_PACING_DIR, the package's cross-process pacer).
@@ -59,6 +61,11 @@ run_loader() {
 
 if [[ $slug == acquisition-gov ]]; then
   export FEDERAL_API_PACING_DIR=$ACQ_PACING_DIR
+  # Every load reads pages without a usable text layer with OCR (tesseract from
+  # host-packages.txt, pypdfium2 from the package's default dependency groups).
+  # A loader that cannot run OCR exits non-zero instead of skipping it; older
+  # loaders ignore the variable.
+  export ACQUISITION_GOV_REQUIRE_OCR=1
   mkdir -p "$ACQ_PACING_DIR"
   stored=$(python3 -I - "$DB" <<'PY'
 import json, sqlite3, sys

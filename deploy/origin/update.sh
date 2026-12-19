@@ -35,6 +35,7 @@
 #   Workers answer without an Origin, so nothing here builds or starts them.
 # - Config (compose, gateway, env defaults), the sync scripts in $ROOT/sync,
 #   the USAspending copy's host scripts in $ROOT/usaspending-copy and
+#   the apt packages in host-packages.txt (install-host-packages.sh: missing ones only),
 #   the systemd units (install-units.sh: changed units only, daemon-reload,
 #   never stops a running sync) come from main.
 # - Itself: a changed update.sh on main runs once as a trial and replaces this
@@ -368,7 +369,9 @@ if [[ -n $new_main ]]; then
     "deploy/origin/copy-sync.sh:copy-sync.sh" \
     "deploy/origin/copy-health.py:copy-health.py" \
     "deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py" \
-    "deploy/origin/install-units.sh:install-units.sh"; do
+    "deploy/origin/install-units.sh:install-units.sh" \
+    "deploy/origin/install-host-packages.sh:install-host-packages.sh" \
+    "deploy/origin/host-packages.txt:host-packages.txt"; do
     sync_file "${pair%%:*}" "$ROOT/sync/${pair#*:}" || true
   done
   # The copies' host scripts (loaders, sync, builders). Python reads a file at
@@ -402,6 +405,15 @@ if [[ -n $new_main && ${MCP_ORIGIN_UNITS:-1} == 1 && -f $ROOT/sync/install-units
     needs_look "units: install-units.sh failed; systemd units not installed"
   fi
   rm -rf "$units_dir"
+fi
+
+# apt packages the host jobs need (host-packages.txt), so a rebuilt host gets
+# them back; only reads dpkg's database when nothing is missing.
+if [[ -n $new_main && ${MCP_ORIGIN_HOST_PACKAGES:-1} == 1 && -f $ROOT/sync/install-host-packages.sh ]]; then
+  if ! bash "$ROOT/sync/install-host-packages.sh" "$ROOT/sync/host-packages.txt"; then
+    echo "host packages: not installed (see above)" >&2
+    needs_look "host packages: install-host-packages.sh failed; see host-packages.txt"
+  fi
 fi
 
 # build_tree_image NAME: builds mcp-origin/NAME:<tree of deploy/origin/NAME on main> if missing.

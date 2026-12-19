@@ -427,6 +427,9 @@ function documentFields(pages: Page[], dates: Record<string, [number, number, st
   };
 }
 
+/** The page failure flag the loader stores for a page read with OCR (_pdf.OCR_FAILURE). */
+const OCR_FAILURE = "OCR";
+
 /** _read_pdf over the stored pages of one PDF, as the isolated worker reports it. */
 function readPdf(info: Record<string, any>, rows: Row[], pageStart: PyInt, pageEnd: PyInt | null): Read {
   const total: number = info.total_pages;
@@ -443,11 +446,16 @@ function readPdf(info: Record<string, any>, rows: Row[], pageStart: PyInt, pageE
   const warnings: string[] = [];
   const pages: Page[] = [];
   let empty = 0;
+  let flagged = 0;
   let extracted = 0;
   for (let number = start; number <= end; number++) {
     const page = stored.get(number);
     if (!page) throw new DataMissing(`page ${number} is missing from the stored PDF`);
-    if (page.failure) warnings.push(`Page ${number} extraction failed: ${page.failure}.`);
+    // "OCR": the loader read this page from its image (the text carries a notice).
+    if (page.failure === OCR_FAILURE) warnings.push(`Page ${number} text was recovered with OCR from the page image; recognition errors are possible. Check the official PDF before relying on exact wording.`);
+    else if (page.failure) warnings.push(`Page ${number} extraction failed: ${page.failure}.`);
+    // Text kept despite a flagged page (OCR, or words missing from the text layer) is never a clean extraction.
+    if (page.failure && page.text) flagged++;
     if (page.failure === "UnreadableFontEncoding") warnings.push(`Page ${number} has unreadable font encoding; consult the official PDF for its text.`);
     let cleaned = page.text;
     let applicability = page.applicability.map(([from, to]) => squash(cpSlice(page.text, from, to)));
@@ -471,7 +479,7 @@ function readPdf(info: Record<string, any>, rows: Row[], pageStart: PyInt, pageE
   if (empty === pages.length) {
     status = "unextractable";
     warnings.push("Selected pages contain no extractable text and may be scanned images.");
-  } else if (empty || warnings.some(w => w.includes("parser limit"))) {
+  } else if (empty || flagged || warnings.some(w => w.includes("parser limit"))) {
     status = "partial";
     if (empty) warnings.push(`${empty} selected page(s) contained no extractable text.`);
   } else {

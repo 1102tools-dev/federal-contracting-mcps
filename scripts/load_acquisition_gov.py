@@ -29,7 +29,7 @@ deploy/acquisition-gov/wrangler.jsonc.
 """
 from __future__ import annotations
 
-import shutil, tempfile
+import importlib.util, shutil, tempfile
 import httpx
 from urllib.parse import urljoin
 import argparse, asyncio, datetime as dt, hashlib, json, os, re, sqlite3, sys, time, urllib.error, urllib.request
@@ -100,10 +100,37 @@ def source_id(kind: str, url: str) -> str:
     return _html._source_id(kind, url)
 
 
+# The hosted copy always reads pages without a usable text layer (scans,
+# letters drawn as outlines, unmapped Type3 fonts) from the page image. On the
+# origin server copy-sync.sh sets ACQUISITION_GOV_REQUIRE_OCR=1, so a host that
+# lost tesseract or pypdfium2 fails the run instead of quietly storing pages
+# without their text. Elsewhere (CI, local runs) OCR is used when available.
+REQUIRE_OCR_ENV = "ACQUISITION_GOV_REQUIRE_OCR"
+
+
+class OcrUnavailable(RuntimeError):
+    """OCR is required for this load but tesseract or pypdfium2 is missing."""
+
+
+def ocr_required() -> bool:
+    return os.environ.get(REQUIRE_OCR_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def check_ocr() -> None:
+    """Raise OcrUnavailable when this load requires OCR and cannot run it."""
+    if ocr_required() and not _pdf.ocr_available():
+        missing = [name for name, ok in (("tesseract", shutil.which("tesseract") is not None),
+                                         ("pypdfium2", importlib.util.find_spec("pypdfium2") is not None)) if not ok]
+        raise OcrUnavailable(
+            f"{REQUIRE_OCR_ENV}=1 but page OCR is unavailable (missing: {', '.join(missing) or 'disabled by ACQUISITION_GOV_PDF_OCR'}); "
+            "install tesseract-ocr, tesseract-ocr-eng and the package's default dependency groups")
+
+
 def read_pdf(body: bytes, start: int, end: int | None) -> list:
-    """_read_pdf exactly as the package's isolated PDF worker reports it."""
+    """_read_pdf as the package's isolated PDF worker reports it, plus page OCR."""
+    check_ocr()
     try:
-        return list(_pdf._read_pdf(body, page_start=start, page_end=end))
+        return list(_pdf._read_pdf(body, page_start=start, page_end=end, ocr=True))
     except _pdf.PdfPageRangeError as exc:
         return ["", "error", [str(exc)], {}, exc.total_pages, 0]
     except Exception as exc:  # noqa: BLE001 - mirrors _pdf_worker
@@ -174,7 +201,8 @@ def applicability(page: int, text: str) -> list:
 
 
 def _extract_pdf_pages_once(body: bytes) -> tuple[list[tuple[int, str, list[str]]] | None, list | None]:
-    """Open PdfReader once and extract all pages with _pdf._read_pdf semantics."""
+    """Open PdfReader once and extract all pages with _pdf._read_pdf semantics (OCR on)."""
+    check_ocr()
     try:
         reader = _pdf.PdfReader(_pdf.io.BytesIO(body))
     except Exception as exc:  # noqa: BLE001 - mirrors _pdf._read_pdf
@@ -189,31 +217,11 @@ def _extract_pdf_pages_once(body: bytes) -> tuple[list[tuple[int, str, list[str]
     total = len(reader.pages)
     if total == 0:
         return None, ["", "unextractable", ["The PDF contains no pages."], {}, 0, 0]
+    ocr = _pdf._PageOcr(body) if _pdf.ocr_available() else None
     extracted_pages: list[tuple[int, str, list[str]]] = []
     for number in range(1, total + 1):
         warnings: list[str] = []
-        try:
-            page = reader.pages[number - 1]
-            contents = page.get_contents()
-            if contents is not None and len(contents.get_data()) > constants.MAX_PDF_PAGE_STREAM_BYTES:
-                raise RuntimeError("decoded page content exceeds the parser limit")
-            text = page.extract_text() or ""
-            try:
-                outlined = _pdf._has_outlined_text(page, reader, extracted_text=text)
-            except Exception as exc:
-                outlined = False
-                warnings.append(f"Page {number} outlined-text check failed: {type(exc).__name__}.")
-            if outlined:
-                text = "[Parser notice: This page contains text drawn as outlines. Important words could not be extracted. Read the official PDF before deciding which rule applies.]"
-                warnings.append(f"Page {number} contains outlined text that could not be recovered; important words may be missing. Consult the official PDF.")
-            glyphs = re.findall(r"/(?:i?\d+)(?=/|\s|$)", text)
-            if len(glyphs) >= 20 and text.count("/i255") >= 10 and sum(map(len, glyphs)) > len(text) * 0.5:
-                raise _pdf.UnreadableFontEncoding("unresolved glyph identifiers")
-        except Exception as exc:  # noqa: BLE001 - mirrors _pdf._read_pdf
-            warnings.append(f"Page {number} extraction failed: {type(exc).__name__}.")
-            text = ""
-            if isinstance(exc, _pdf.UnreadableFontEncoding):
-                warnings.append(f"Page {number} has unreadable font encoding; consult the official PDF for its text.")
+        text, _ = _pdf._extract_page(reader, number, warnings, ocr)
         cleaned = text.strip()
         if len(cleaned) > constants.MAX_PDF_TEXT_CHARACTERS:
             cleaned = cleaned[:constants.MAX_PDF_TEXT_CHARACTERS]
@@ -252,14 +260,16 @@ def parse_pdf(body: bytes, source_url: str | None = None) -> dict:
         # The existing Worker reconstructs PDF warnings from page failure
         # flags. Preserve recovery disclosure in the already-visible page body
         # and suppress incomplete rule fragments when outlined words are lost.
-        if any("contains outlined text that could not be recovered" in w for w in warnings):
+        # An OCR'd page carries its own notice in the text; the Worker turns
+        # these failure flags back into the package's warnings and a partial status.
+        if _pdf.ocr_warning(number) in warnings:
+            failure = _pdf.OCR_FAILURE
+        elif _pdf.sparse_warning(number) in warnings:
+            failure = _pdf.SPARSE_FAILURE
+        elif any("contains outlined text that could not be recovered" in w for w in warnings):
             link = f"Read the official PDF: {source_url}" if source_url else "Open the official PDF using the source_url link in this tool response."
             failure = f"Important words drawn as outlines could not be extracted; rules may be missing. {link}"
             text = ""
-        else:
-            notices = [w for w in warnings if "text was recovered with OCR" in w]
-            if notices:
-                text = "\n".join(f"[Parser notice: {notice}]" for notice in notices) + "\n" + text
         pages.append({"page": number, "start": offset, "text": text, "failure": failure, "over_cap": over_cap,
                       "applicability": applicability(number, text)})
         offset += len(text) + 1
@@ -283,7 +293,8 @@ def parse_guidance_pdf(body: bytes) -> dict:
             end = total
             for number, cleaned, page_warnings in extracted_pages:
                 warnings.extend(page_warnings)
-                if any("contains outlined text that could not be recovered" in w for w in page_warnings):
+                if any("contains outlined text that could not be recovered" in w for w in page_warnings) \
+                        or _pdf.ocr_warning(number) in page_warnings or _pdf.sparse_warning(number) in page_warnings:
                     outlined_missing = True
                 remaining = constants.MAX_PDF_TEXT_CHARACTERS - extracted
                 if len(cleaned) > remaining:
@@ -1358,6 +1369,10 @@ def main(argv=None):
         stats = asyncio.run(record_only(Recorder(args.record), log=lambda m: print(m, file=sys.stderr, flush=True)))
         print(json.dumps(stats, indent=2))
         return
+    try:
+        check_ocr()
+    except OcrUnavailable as exc:
+        raise SystemExit(f"error: {exc}") from None
     if args.remote:
         token = os.environ.get("CLOUDFLARE_D1_TOKEN") or os.environ.get("CLOUDFLARE_API_TOKEN")
         if not token:

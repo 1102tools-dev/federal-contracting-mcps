@@ -1,0 +1,7 @@
+# Debian/Ubuntu packages the origin server's host jobs need, one per line.
+# update.sh installs any that are missing (install-host-packages.sh), so a
+# rebuilt host gets them back with its first run on main.
+# The Acquisition.gov copy loader reads pages with no usable text layer with OCR
+# (copy-sync.sh requires it), and the SAM.gov attachments job OCRs scans.
+tesseract-ocr
+tesseract-ocr-eng

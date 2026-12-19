@@ -60,9 +60,15 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+      - name: OCR engine (the origin server's copy loads OCR pages without a usable text layer)
+        run: sudo apt-get install -y -q --no-install-recommends tesseract-ocr tesseract-ocr-eng
       - name: Loader
         run: $PY --with pytest pytest -q tests/test_acquisition_gov_*.py
       - name: Fixture snapshot
+        # Parity below compares the Worker with the Python server, which never
+        # OCRs; the fixture copy is loaded without OCR so the two agree.
+        env:
+          ACQUISITION_GOV_PDF_OCR: '0'
         run: |
           $PY python deploy/acquisition-gov/test/fixture_recording.py "$RUNNER_TEMP/rec"
           $PY python scripts/load_acquisition_gov.py --local "$RUNNER_TEMP/d1.sqlite" --replay "$RUNNER_TEMP/rec"
@@ -76,6 +82,8 @@ jobs:
           npm test
           node --test ../shared/edge.test.ts
       - name: Parity with the Python server
+        env:
+          ACQUISITION_GOV_PDF_OCR: '0'
         run: $PY python deploy/acquisition-gov/scripts/parity.py --rec "$RUNNER_TEMP/rec" --db "$RUNNER_TEMP/d1.sqlite" --cases deploy/acquisition-gov/test/fixture-cases.json
       - name: Deploy dry run
         working-directory: deploy/acquisition-gov
