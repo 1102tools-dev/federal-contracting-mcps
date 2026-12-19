@@ -601,7 +601,7 @@ def test_release_previous_sha_follows_the_origin_tag_order(tmp_path, monkeypatch
 def test_release_plan_refuses_some_hosted_services_on_an_all_service_tag():
     rp = _release_plan()
     with pytest.raises(SystemExit, match='Origin rebuilds them all'):
-        rp.plan('gsa-perdiem', 'refs/tags/v1.0.33')
+        rp.plan('ecfr', 'refs/tags/v1.0.33')
     with pytest.raises(SystemExit, match='Origin rebuilds them all'):
         rp.plan('ecfr,usaspending', 'refs/tags/v1.0.33')
     assert rp.plan('all', 'refs/tags/v1.0.33')['scope'] == 'all'
