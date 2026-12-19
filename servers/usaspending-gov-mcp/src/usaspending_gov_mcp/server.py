@@ -1489,8 +1489,8 @@ async def get_award_count(
     competed vs sole-source, how many small business set-asides, etc.
 
     Unlike search_awards, this returns total counts across ALL award categories
-    in a single call and does not accept an award_type parameter; filters apply
-    to the count query directly.
+    in a single call (not just the one specified in award_type). The award_type
+    parameter is ignored here; filters apply to the count query directly.
 
     def_codes filters to Disaster Emergency Fund codes; see
     get_def_codes_reference().
