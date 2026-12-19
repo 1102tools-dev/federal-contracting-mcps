@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -44,6 +45,10 @@ MONEY_DRIFT = 0.0005    # multi-day totals: drift seen up to 0.0014%
 DAY_CHECK_DAYS = 60     # days checked one by one, ending DAY_CHECK_LAG days ago
 DAY_CHECK_LAG = 4       # late filings still land on the newest days
 DAY_MISSING = 0.05      # a day off by more than 5%: data missing or extra (lag seen up to 1.2%)
+# Days off by more than DAY_MISSING go to this file; the next sync re-fetches them by action date (sync.py
+# REFETCH_FILE). USAspending can republish a day's records late with their old last-modified dates (2026-11-10:
+# 128 civilian transactions, $159M, after 12-18), which the changed-records export never picks up again.
+REFETCH_FILE = "/var/lib/usaspending-copy/refetch_days.json"
 # USAspending's internal numeric ids (internal_id, award id) are in no bulk file: the copy returns null. A known,
 # documented gap (callers use generated_internal_id), so not counted unless --strict-ids.
 STRICT_IDS = False
@@ -540,8 +545,27 @@ def _recheck_amounts(diffs: list[str], live_ans: dict, copy_ans: dict, live, out
     return keep
 
 
+def add_refetch_days(path: str, days: list[str]) -> list[str]:
+    """Merge these days into the re-fetch file (a JSON list of YYYY-MM-DD); returns the full list. Skipped when its
+    folder does not exist (the compare run from a laptop)."""
+    if not os.path.isdir(os.path.dirname(path) or "."):
+        raise OSError("folder missing")
+    try:
+        with open(path) as f:
+            have = [str(d) for d in json.load(f)]
+    except (OSError, ValueError):
+        have = []
+    merged = sorted(set(have) | set(days))
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(merged, f)
+    os.replace(tmp, path)
+    return merged
+
+
 def run(qs: list[dict], copy, live, out=print) -> dict:
-    tally = {"compared": 0, "matched": 0, "mismatched": 0, "passed": 0, "copy_errors": 0, "live_errors": 0}
+    tally = {"compared": 0, "matched": 0, "mismatched": 0, "passed": 0, "copy_errors": 0, "live_errors": 0,
+             "off_days": []}
     for q in qs:
         try:
             got = copy(q["method"], q["path"], q["body"])
@@ -567,6 +591,8 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
         diffs = [d for d in diffs if not d.startswith("note: ")]
         if diffs:
             tally["mismatched"] += 1
+            if q["kind"] == "day_total":
+                tally["off_days"].append(q["body"]["filters"]["time_period"][0]["start_date"])
             out(f"MISMATCH   {q['name']} (copy data date {got.get('data_date')})")
             for d in diffs[:8]:
                 out(f"    {d[:1500]}")
@@ -606,6 +632,8 @@ def main(argv: list[str] | None = None) -> int:
                         "sets it wins, as in compose); missing files are skipped")
     p.add_argument("--list", action="store_true", help="print the queries and exit")
     p.add_argument("--copy-seconds", type=float, default=60, help="query limit asked of the copy")
+    p.add_argument("--refetch-file", default=REFETCH_FILE,
+                   help="add days off by more than DAY_MISSING here for the next sync to re-fetch ('' = off)")
     args = p.parse_args(argv)
     global STRICT_IDS
     STRICT_IDS = args.strict_ids
@@ -630,6 +658,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"summary: {len(qs)} queries, {tally['compared']} compared, {tally['matched']} matched, "
           f"{tally['mismatched']} MISMATCHED, {tally['passed']} passed to live, {tally['copy_errors']} copy errors, "
           f"{tally['live_errors']} live errors, {time.time() - t0:.0f}s")
+    if tally["off_days"] and args.refetch_file:
+        try:
+            print(f"days for the next sync to re-fetch: {', '.join(add_refetch_days(args.refetch_file, tally['off_days']))}")
+        except OSError as e:
+            print(f"could not write {args.refetch_file}: {e}")
     if tally["mismatched"]:
         return 1
     if tally["copy_errors"] == len(qs) or (tally["compared"] == 0 and tally["live_errors"]):

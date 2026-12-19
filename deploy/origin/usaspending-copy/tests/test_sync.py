@@ -481,3 +481,35 @@ def test_failed_delete_list_still_applies_changes_and_flags_it(nightly, monkeypa
     assert run(data, hot, "--apply-deletes") == 7
     assert "--deletes" not in applied[-1] and manifest(data)["base"].startswith("base-2")
     assert "delete list failed" in capsys.readouterr().err
+
+
+def test_refetch_days_are_fetched_applied_and_cleared(nightly):
+    """Days compare_live.py found off from live are re-fetched by action date, then dropped from the file."""
+    data, hot, asked, applied = nightly
+    d = D.today() - sync.dt.timedelta(days=40)
+    days = [d, d + sync.dt.timedelta(days=1), d + sync.dt.timedelta(days=5)]
+    (data / sync.REFETCH_FILE).write_text(json.dumps([str(x) for x in days]))
+    assert run(data, hot) == 0
+    assert ("action_date", (days[0], days[1]), "All") in asked and ("action_date", (days[2], days[2]), "All") in asked
+    assert not (data / sync.REFETCH_FILE).exists()
+
+
+def test_refetch_failure_keeps_the_days(nightly, monkeypatch):
+    data, hot, asked, applied = nightly
+    day = str(D.today() - sync.dt.timedelta(days=40))
+    (data / sync.REFETCH_FILE).write_text(json.dumps([day]))
+    real = sync.fetch_export
+
+    def flaky(data_dir, label, *a, **k):
+        if label.startswith("re-fetch"):
+            raise OSError("boom")
+        return real(data_dir, label, *a, **k)
+
+    monkeypatch.setattr(sync, "fetch_export", flaky)
+    assert run(data, hot) == 0
+    assert json.loads((data / sync.REFETCH_FILE).read_text()) == [day]
+
+
+def test_refetch_ranges_unreadable_file_is_no_days(tmp_path):
+    (tmp_path / sync.REFETCH_FILE).write_text("not json")
+    assert sync.refetch_ranges(str(tmp_path)) == ([], [])
