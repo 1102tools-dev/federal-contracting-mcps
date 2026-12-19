@@ -399,3 +399,179 @@ def test_trace_reports_hits_and_ignores_other_methods_and_bad_ids(rc):
     lines, _ = _run_traced(rc, _trace_app(rc), listing)
     assert lines == []
     assert rc.cache_label([2, 0]) == "hit" and rc.cache_label([2, 1]) == "miss" and rc.cache_label([0, 0]) is None
+
+
+# --- Edge lifetime (X-1102tools-Edge-Ttl) -----------------------------------------
+
+
+def _life_app(rc, cache, steps, extra_headers=()):
+    """An app that runs ``steps`` (async callables) and answers 200."""
+    async def inner(scope, receive, send):
+        while True:
+            message = await receive()
+            if not message.get("more_body"):
+                break
+        for step in steps:
+            await step()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json"), *extra_headers]})
+        await send({"type": "http.response.body", "body": b"{}"})
+    return inner
+
+
+def _call(name="t"):
+    import json as _json
+    return _json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}}).encode()
+
+
+def test_edge_ttl_is_the_remaining_life_here(rc):
+    clock = Clock()
+    cache = make(rc, clock=clock)
+
+    def ask(key, ttl):
+        return lambda: cache.get_or_fetch(key, ttl, _bytes(b"x"), bytes)
+
+    # A fresh answer: the full time.
+    _, headers = _run_traced(rc, _life_app(rc, cache, [ask("a", 3600)]), _call())
+    assert headers[b"x-1102tools-edge-ttl"] == b"3600"
+    # A hit kept here for most of its time: only what is left, so layers don't stack.
+    clock.now += 3000.5
+    _, headers = _run_traced(rc, _life_app(rc, cache, [ask("a", 3600)]), _call())
+    assert headers[b"x-1102tools-edge-ttl"] == b"599"
+    # Several answers: the shortest. Under a second still sends 1 (0 means no limit).
+    clock.now += 599.2
+    _, headers = _run_traced(rc, _life_app(rc, cache, [ask("b", 7200), ask("a", 3600)]), _call())
+    assert headers[b"x-1102tools-edge-ttl"] == b"1"
+
+
+def test_edge_ttl_absent_without_lookups_and_capped_per_tool(rc):
+    cache = make(rc)
+    # No cache lookup (an uncached call, or ttl 0): no limit from here.
+    uncached = [lambda: cache.get_or_fetch("z", 0, _bytes(b"x"), bytes)]
+    _, headers = _run_traced(rc, _life_app(rc, cache, uncached), _call())
+    assert b"x-1102tools-edge-ttl" not in headers
+    # A freshness tool is capped whether or not the cache answered it.
+    lines, sent = [], []
+    trace = rc.ToolCallTrace(_life_app(rc, cache, uncached), enabled=True, emit=lines.append,
+                             edge_ttl_caps={"awards_last_updated": 60})
+
+    async def go(body):
+        sent.clear()
+        chunks = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            return chunks.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        await trace({"type": "http", "path": "/mcp", "method": "POST", "headers": []}, receive, send)
+        return dict(sent[0]["headers"])
+
+    assert asyncio.run(go(_call("awards_last_updated")))[b"x-1102tools-edge-ttl"] == b"60"
+    assert b"x-1102tools-edge-ttl" not in asyncio.run(go(_call("search_awards")))
+
+
+def test_edge_ttl_keeps_the_smaller_of_app_and_cache(rc):
+    cache = make(rc, clock=Clock())
+    ask = [lambda: cache.get_or_fetch("a", 3600, _bytes(b"x"), bytes)]
+    _, headers = _run_traced(rc, _life_app(rc, cache, ask, [(b"X-1102tools-Edge-Ttl", b"30")]), _call())
+    assert headers[b"x-1102tools-edge-ttl"] == b"30"
+    assert b"X-1102tools-Edge-Ttl" not in headers  # one header, not two
+    _, headers = _run_traced(rc, _life_app(rc, cache, ask, [(b"x-1102tools-edge-ttl", b"99999")]), _call())
+    assert headers[b"x-1102tools-edge-ttl"] == b"3600"
+
+
+def test_limit_edge_ttl_outside_a_request_is_harmless(rc):
+    rc.limit_edge_ttl(5)
+    rc.skip_store()
+    assert rc.edge_ttl_value(float("inf")) is None and rc.edge_ttl_value(0.2) == b"1"
+
+
+# --- Stand-in answers are served, not kept ---------------------------------------
+
+
+def test_skip_store_serves_but_does_not_keep(rc):
+    cache = make(rc)
+    calls = {"n": 0}
+
+    async def stand_in():
+        calls["n"] += 1
+        rc.skip_store()
+        return b"older"
+
+    async def go():
+        life = [float("inf")]
+        token = rc._request_life.set(life)
+        try:
+            assert await cache.get_or_fetch("k", 3600, stand_in, parse) == "older"
+        finally:
+            rc._request_life.reset(token)
+        assert life[0] <= rc.UNKEPT_EDGE_TTL
+        assert await cache.get_or_fetch("k", 3600, stand_in, parse) == "older"
+        # The flag is per call: an ordinary answer afterwards is kept.
+        assert await cache.get_or_fetch("k", 3600, _bytes(b"fresh"), parse) == "fresh"
+        assert await cache.get_or_fetch("k", 3600, stand_in, parse) == "fresh"
+    run(go())
+    assert calls["n"] == 2
+    assert cache.stats()["entries"] == 1
+
+
+def test_waiters_on_a_stand_in_ask_again(rc):
+    cache = make(rc)
+    calls = {"n": 0}
+
+    async def slow_stand_in():
+        calls["n"] += 1
+        await asyncio.sleep(0.01)
+        rc.skip_store()
+        return b"older"
+
+    async def go():
+        return await asyncio.gather(*(cache.get_or_fetch("k", 60, slow_stand_in, parse) for _ in range(3)))
+    assert run(go()) == ["older"] * 3
+    assert calls["n"] >= 2 and cache.stats()["entries"] == 0
+
+
+# --- Expiry is amortized ----------------------------------------------------------
+
+
+def test_expired_entries_are_dropped_without_a_full_scan(rc):
+    clock = Clock()
+    cache = make(rc, clock=clock, max_bytes=10**6, max_entries=100_000)
+
+    async def go():
+        for i in range(50):
+            await cache.get_or_fetch(f"short{i}", 10, _bytes(b"s"), bytes)
+        for i in range(50):
+            await cache.get_or_fetch(f"long{i}", 1000, _bytes(b"l"), bytes)
+        clock.now += 11
+        await cache.get_or_fetch("new", 1000, _bytes(b"n"), bytes)
+    run(go())
+    assert cache.stats()["entries"] == 51 and cache.stats()["bytes"] == 51
+    assert all(k.startswith("long") or k == "new" for k in cache._entries)
+
+
+def test_expiry_heap_stays_bounded_under_rewrites(rc):
+    clock = Clock()
+    cache = make(rc, clock=clock, max_bytes=10**6, max_entries=10)
+
+    async def go():
+        for i in range(5000):
+            await cache.get_or_fetch(f"k{i % 37}", 1000, _bytes(b"x"), bytes)
+            clock.now += 0.01
+            if i % 3 == 0:
+                cache._drop(f"k{i % 37}")
+    run(go())
+    assert len(cache._entries) <= 10
+    assert len(cache._expiry) <= 2 * len(cache._entries) + 65
+    # Replacing a key keeps its newest time: the older heap item does not drop it.
+    cache2 = make(rc, clock=clock)
+
+    async def replace():
+        await cache2.get_or_fetch("r", 5, _bytes(b"a"), bytes)
+        cache2._drop("r")
+        await cache2.get_or_fetch("r", 100, _bytes(b"b"), bytes)
+        clock.now += 6
+        await cache2.get_or_fetch("other", 100, _bytes(b"c"), bytes)
+        assert await cache2.get_or_fetch("r", 100, _bytes(b"zzz"), bytes) == b"b"
+    run(replace())
