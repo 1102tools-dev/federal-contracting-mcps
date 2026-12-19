@@ -2,7 +2,7 @@
 # Builds and restarts an Origin MCP server when a newer release tag covers it,
 # and keeps the Origin's own files synced from origin/main. Runs every 5
 # minutes (mcp-origin-update.timer). Usage:
-#   update.sh [slug ...]       (default: all eight, sam-history and the copies)
+#   update.sh [slug ...]       (default: all four, sam-history and the copies)
 #
 # - Servers: the same commit as the Cloudflare container, the newest `v*` or
 #   `<slug>/v*` tag (what publish-pypi.yml releases). Once a server is healthy
@@ -12,7 +12,9 @@
 #   on main, labelled with that tree hash. The copy keeps one :prev image; if it
 #   does not get healthy it goes back to it (and that tree is not tried again).
 #   Nothing about the USAspending copy changes while its sync runs.
-#   (federal-register-copy is not managed here: that server is being retired.)
+#   The hosted GSA Per Diem, BLS OEWS, Federal Register, Regulations.gov and
+#   GSA CALC+ servers (and the Federal Register copy) are retired: their
+#   Workers answer without an Origin, so nothing here builds or starts them.
 # - Config (compose, gateway, env defaults), the sync scripts in $ROOT/sync,
 #   the USAspending copy's host scripts in $ROOT/usaspending-copy and
 #   the systemd units (install-units.sh: changed units only, daemon-reload,
@@ -36,7 +38,7 @@ LABEL=org.1102tools.release-sha
 copies=(usaspending-copy)
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
 INSTALLED=$(cd "$ROOT" && pwd)/update.sh
-all_slugs=(usaspending ecfr gsa-perdiem bls-oews acquisition-gov federal-register gsa-calc regulations-gov)
+all_slugs=(usaspending ecfr acquisition-gov)
 slugs=("${all_slugs[@]}")
 want_extra=1
 if (($#)); then
@@ -172,9 +174,8 @@ unit_active() {  # running, including a oneshot still in its ExecStart ("activat
 # applied-config stamp so a mid-run compose failure self-heals on the next run.
 config_changed=0
 gateway_changed=0
-regs_key_changed=0
 # The .env files before compose.yaml, which requires them.
-config_files=(gateway.conf.template usaspending.env federal-register.env compose.yaml regulations_key.py)
+config_files=(gateway.conf.template usaspending.env compose.yaml)
 if [[ -n $new_main ]]; then
   for f in "${config_files[@]}"; do
     sync_file "deploy/origin/$f" "$ROOT/$f" || true
@@ -184,7 +185,6 @@ if [[ -n $new_main ]]; then
       if [[ $current_hash != "$applied_hash" ]]; then
         config_changed=1
         [[ $f == "gateway.conf.template" ]] && gateway_changed=1
-        [[ $f == "regulations_key.py" ]] && regs_key_changed=1
       fi
     fi
   done
@@ -346,9 +346,6 @@ if ((${#deploy_list[@]} || config_changed)); then
   docker compose -f "$ROOT/compose.yaml" up -d --quiet-pull
   if ((gateway_changed)); then
     docker compose -f "$ROOT/compose.yaml" up -d --force-recreate --no-deps gateway
-  fi
-  if ((regs_key_changed)); then
-    docker compose -f "$ROOT/compose.yaml" up -d --force-recreate --no-deps regulations-gov
   fi
 fi
 

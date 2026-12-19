@@ -44,21 +44,6 @@ def test_data_date_covers_its_whole_day() -> None:
     assert ch.stale("x", "2026-12-16", NOW) is not None
 
 
-def test_federal_register_health() -> None:
-    assert ch.federal_register_problems({"data_date": "2026-12-18", "disabled": False}, NOW) == []
-    assert len(ch.federal_register_problems({"data_date": "2026-12-01", "disabled": True}, NOW)) == 2
-
-
-def test_federal_register_judged_by_last_refresh_not_newest_issue() -> None:
-    # Holiday weekend: newest issue Thu 12-24, checked Sun 12-27; refreshes keep succeeding.
-    sunday = dt.datetime(2026, 12, 27, 12, 0, tzinfo=dt.timezone.utc)
-    ok = {"data_date": "2026-12-24", "refreshed_at": "2026-12-27T11:26:00Z", "disabled": False}
-    assert ch.federal_register_problems(ok, sunday) == []
-    stuck = {"data_date": "2026-12-24", "refreshed_at": "2026-12-26T20:00:00Z", "disabled": False}
-    problems = ch.federal_register_problems(stuck, sunday)
-    assert len(problems) == 1 and "16 hours ago" in problems[0]
-
-
 def _sam(runs: int, pinned: int = 100, pin_at: str = "2026-12-19T00:55:00Z", **extra) -> dict:
     return {"release_sha": "abc", "pinned_bytes": pinned, "pin_error": None,
             "warmer": {"runs": runs, "last_error": None},
@@ -90,19 +75,19 @@ def test_sam_history_warmer_stall_needs_no_runs_for_a_while() -> None:
 
 def test_stamped_copies_and_disabled_files(tmp_path: Path) -> None:
     now = dt.datetime.now(dt.timezone.utc)
-    for d in ("ecfr-copy", "gsa-perdiem-copy", "bls-oews-copy", "acquisition-gov-copy"):
+    for d in ("ecfr-copy", "acquisition-gov-copy"):
         (tmp_path / d).mkdir()
-    (tmp_path / "ecfr-copy" / "last-ok-refresh").touch()
-    (tmp_path / "gsa-perdiem-copy" / "last-ok").touch()
+    # No stamp yet: a valid last-refresh.json counts.
+    (tmp_path / "ecfr-copy" / "last-refresh.json").write_text(json.dumps({"status": "unchanged"}))
+    (tmp_path / "acquisition-gov-copy" / "last-ok").touch()
     old = (now - dt.timedelta(days=3)).timestamp()
-    os.utime(tmp_path / "gsa-perdiem-copy" / "last-ok", (old, old))
-    # No stamp yet: a valid last-refresh.json counts; an empty one (a run died) does not.
-    (tmp_path / "bls-oews-copy" / "last-refresh.json").write_text(json.dumps({"status": "unchanged"}))
-    (tmp_path / "acquisition-gov-copy" / "last-refresh.json").write_text("")
+    os.utime(tmp_path / "acquisition-gov-copy" / "last-ok", (old, old))
     problems = ch.stamped_problems(tmp_path, now)
-    assert len(problems) == 2
-    assert problems[0].startswith("gsa-perdiem copy: last successful refresh")
-    assert problems[1] == "acquisition-gov copy: no successful refresh recorded"
+    assert len(problems) == 1
+    assert problems[0].startswith("acquisition-gov copy: last successful refresh")
+    # An empty last-refresh.json (a run died) does not count.
+    (tmp_path / "ecfr-copy" / "last-refresh.json").write_text("")
+    assert ch.stamped_problems(tmp_path, now)[0] == "ecfr copy: no successful refresh recorded"
     (tmp_path / "ecfr-copy" / "DISABLED").touch()
     assert ch.disabled_files(tmp_path) == ["ecfr-copy: DISABLED file present"]
 

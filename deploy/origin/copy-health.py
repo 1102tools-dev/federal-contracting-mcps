@@ -8,12 +8,9 @@ check runs on the origin server itself and looks for:
 
 - any failed systemd unit named *copy*, *sync*, sam-history* or mcp-origin-update*
 - a copy whose data is more than MAX_AGE_DAYS old: data_date from /health for
-  the USAspending copy; refreshed_at (the last successful refresh) for the
-  Federal Register copy, older than FR_MAX_REFRESH_HOURS (its newest issue date
-  would false-alarm over holiday weekends, when no issue appears for 3-4 days);
-  the last successful refresh
-  (last-ok stamp written by copy-sync.sh / ecfr-copy-sync.sh) for the eCFR,
-  GSA Per Diem, BLS OEWS and Acquisition.gov copies
+  the USAspending copy; the last successful refresh
+  (last-ok stamp written by copy-sync.sh / ecfr-copy-sync.sh) for the eCFR
+  and Acquisition.gov copies
 - a DISABLED file in any copy's data directory (every request passes through)
 - USAspending copy: hot_error set, or its warm lists failed
 - SAM.gov archive: pin_error set, pinned_bytes 0, warmer error, or warmer or
@@ -43,20 +40,13 @@ STATE = Path(os.environ.get("COPY_CHECK_STATE", "/var/lib/origin-copy-check/stat
 MAX_AGE_DAYS = 2
 REMIND_HOURS = 12
 WARMER_STALL_MINUTES = 30
-# The Federal Register copy refreshes hourly; the nightly full run can hold the
-# writer lock (refreshes skip) for a few hours, and its server answers from the
-# copy for recent dates only while refreshed_at is under 3 hours old.
-FR_MAX_REFRESH_HOURS = 12
 UNIT_PATTERNS = ("*copy*", "*sync*", "sam-history*", "mcp-origin-update*")
 # Copies refreshed by copy-sync@ / ecfr-copy-sync@: data dir -> success stamp.
 STAMPED = {
     "ecfr": ("ecfr-copy", "last-ok-refresh", "last-refresh.json"),
-    "gsa-perdiem": ("gsa-perdiem-copy", "last-ok", "last-refresh.json"),
-    "bls-oews": ("bls-oews-copy", "last-ok", "last-refresh.json"),
     "acquisition-gov": ("acquisition-gov-copy", "last-ok", "last-refresh.json"),
 }
-DATA_DIRS = ("usaspending-copy", "federal-register-copy", "ecfr-copy", "gsa-perdiem-copy",
-             "bls-oews-copy", "acquisition-gov-copy")
+DATA_DIRS = ("usaspending-copy", "ecfr-copy", "acquisition-gov-copy")
 
 
 def now_utc() -> dt.datetime:
@@ -111,20 +101,6 @@ def usaspending_problems(health: dict, now: dt.datetime) -> list[str]:
     warm = health.get("warm") or {}
     if warm.get("state") == "failed" or warm.get("error"):
         out.append(f"usaspending-copy: warm lists failed ({warm.get('error')})")
-    return [p for p in out if p]
-
-
-def federal_register_problems(health: dict, now: dt.datetime) -> list[str]:
-    refreshed = health.get("refreshed_at")
-    days = age_days(refreshed, now) if refreshed else None
-    if days is None:  # an older copy without refreshed_at: judge by its newest issue
-        out = [stale("federal-register-copy", health.get("data_date"), now)]
-    elif days * 24 > FR_MAX_REFRESH_HOURS:
-        out = [f"federal-register-copy: last successful refresh {refreshed}, {days * 24:.0f} hours ago"]
-    else:
-        out = []
-    if health.get("disabled"):
-        out.append("federal-register-copy: disabled (DISABLED file), every request passes through")
     return [p for p in out if p]
 
 
@@ -208,7 +184,6 @@ def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict]:
     memory: dict = {}
     checks = {
         "usaspending-copy": lambda h: usaspending_problems(h, now),
-        "federal-register-copy": lambda h: federal_register_problems(h, now),
     }
     for service, judge in checks.items():
         try:
