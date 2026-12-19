@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.24
+
+Hosted copy only (the PyPI package is unchanged): the copy's parser version now follows the code that parses pages and PDFs, not the package version, so a release that changes only the server or the Worker no longer re-parses every stored PDF from a raw cache that can be up to a week older than the copy.
+
 ## 1.0.23
 
 Hosted only (the PyPI package and local installs are unchanged): the Worker answers MCP notifications at the edge, replays the handshake (initialize, tools/list) for each release, keeps serving from the Origin while it rebuilds onto a new release, and caps freshness answers at 60 seconds at the edge.
