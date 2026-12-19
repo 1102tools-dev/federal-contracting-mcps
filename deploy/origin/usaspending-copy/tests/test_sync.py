@@ -219,3 +219,162 @@ def test_lock_blocks_a_second_run(copy):
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert run(data, hot, "--promote", "base-new") == 3
     assert manifest(data)["base"] == "base-test"
+
+
+# --- change windows: catch up from the last good run, DoD's late releases, gap limit -------------------------
+
+D = sync.dt.date
+
+
+def test_covered_through_prefers_manifest_then_source_files(tmp_path):
+    (tmp_path / "base-a").mkdir()
+    (tmp_path / "base-a" / "base.json").write_text(json.dumps({"source_files": [
+        "All_PrimeTransactions_2026-12-18_H15M47S44341011.duckdb", "FY2007_All_Contracts_Full_20261215.duckdb",
+        "FY2023_All_Contracts_Full_20261218.duckdb"]}))
+    m = {"base": "base-a", "data_date": "2026-12-18"}
+    assert sync.covered_through(str(tmp_path), m) == D(2026, 12, 15)  # the oldest full file
+    assert sync.covered_through(str(tmp_path), {**m, "changes_through": "2026-12-20"}) == D(2026, 12, 20)
+    (tmp_path / "base-a" / "base.json").write_text("{}")
+    assert sync.covered_through(str(tmp_path), m) == D(2026, 12, 18)
+
+
+def test_change_windows_daily_and_after_a_gap():
+    w = sync.change_windows(D(2026, 12, 19), D(2026, 12, 18), 30)
+    assert w["modified"] == (D(2026, 12, 16), D(2026, 12, 20))
+    # DoD actions released (signed + 84..96 days) on any day from the window start through today.
+    assert w["dod_actions"] == (D(2026, 9, 11), D(2026, 9, 26))
+    w = sync.change_windows(D(2026, 12, 29), D(2026, 12, 18), 30)  # ten days offline: the gap is fetched
+    assert w["modified"][0] == D(2026, 12, 16) and w["dod_actions"] == (D(2026, 9, 11), D(2026, 10, 6))
+    with pytest.raises(sync.GapError):
+        sync.change_windows(D(2027, 2, 1), D(2026, 12, 18), 30)
+    assert sync.change_windows(D(2027, 2, 1), D(2026, 12, 18), 30, since=D(2026, 12, 1))["modified"][0] == D(2026, 12, 1)
+
+
+@pytest.fixture
+def nightly(copy, monkeypatch):
+    """A nightly run with the exports and the apply container faked (apply = copy the live base)."""
+    data, hot = copy
+    shutil.rmtree(data / "base-new")
+    asked = []
+
+    def fake_fetch(data_dir, label, date_type, window, agency, wait):
+        asked.append((date_type, window, agency["name"]))
+        name = f"{date_type}.zip"
+        open(os.path.join(data_dir, "changes", name), "w").write("x")
+        return name
+
+    real_run = sync.subprocess.run
+    applied = []
+
+    def fake_run(cmd, *a, **k):
+        if cmd[0] != "docker":
+            return real_run(cmd, *a, **k)
+        applied.append(cmd)
+        new = cmd[cmd.index("--out") + 1].rsplit("/", 1)[1]
+        shutil.copytree(data / "base-test", data / new)
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(sync, "fetch_export", fake_fetch)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    return data, hot, asked, applied
+
+
+def test_nightly_fetches_from_last_good_run_and_records_it(nightly):
+    data, hot, asked, applied = nightly
+    m = manifest(data)
+    m["changes_through"] = str(D.today() - sync.dt.timedelta(days=5))
+    (data / "manifest.json").write_text(json.dumps(m))
+    assert run(data, hot) == 0
+    start = D.today() - sync.dt.timedelta(days=7)
+    assert asked == [("last_modified_date", (start, D.today() + sync.dt.timedelta(days=1)), "All"),
+                     ("action_date", (start - sync.dt.timedelta(days=96), D.today() - sync.dt.timedelta(days=84)),
+                      "Department of Defense")]
+    cmd = applied[0]
+    assert cmd[cmd.index("--zip") + 1:cmd.index("--zip") + 3] == ["/data/changes/last_modified_date.zip",
+                                                                   "/data/changes/action_date.zip"]
+    after = manifest(data)
+    assert after["base"].startswith("base-2") and after["changes_through"] == str(D.today())
+    assert after["data_date"] == str(D.today())
+
+
+def test_nightly_refuses_a_gap_too_long_to_fetch(nightly, capsys):
+    data, hot, asked, applied = nightly
+    m = manifest(data)
+    m["changes_through"] = "2020-01-01"
+    (data / "manifest.json").write_text(json.dumps(m))
+    assert run(data, hot) == 4
+    assert asked == [] and applied == [] and manifest(data) == m
+    assert "ALERT" in capsys.readouterr().err
+
+
+def test_failed_export_changes_nothing(nightly, monkeypatch, capsys):
+    data, hot, asked, applied = nightly
+    before = manifest(data)
+
+    def refused(*a, **k):
+        sys.exit("export status refused (HTTP 403); stopping")
+
+    monkeypatch.setattr(sync, "fetch_export", refused)
+    assert run(data, hot) == 5
+    assert applied == [] and manifest(data) == before
+    assert "HTTP 403" in capsys.readouterr().err
+
+
+def test_failed_apply_keeps_old_base_and_cleans_up(nightly, monkeypatch):
+    data, hot, asked, applied = nightly
+    before = manifest(data)
+    real_run = sync.subprocess.run
+
+    def failing(cmd, *a, **k):
+        if cmd[0] != "docker":
+            return real_run(cmd, *a, **k)
+        new = cmd[cmd.index("--out") + 1].rsplit("/", 1)[1]
+        os.makedirs(data / (new + ".tmp"))
+        return type("R", (), {"returncode": 137})()
+
+    monkeypatch.setattr(sync.subprocess, "run", failing)
+    assert run(data, hot) == 2
+    assert manifest(data) == before
+    assert not [d for d in os.listdir(data) if d.endswith(".tmp")]
+
+
+def test_wait_for_stops_on_a_block(monkeypatch):
+    import urllib.error
+    calls = []
+
+    def blocked(url, body=None, timeout=60):
+        calls.append(url)
+        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(sync, "http_json", blocked)
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    with pytest.raises(SystemExit, match="403"):
+        sync.wait_for("https://example.invalid/status", 90)
+    assert len(calls) == 1
+
+
+def test_clean_stale_removes_failed_run_leftovers(copy):
+    data, hot = copy
+    (data / "base-20261201-1130.tmp").mkdir()
+    (data / "scratch" / "apply-x").mkdir(parents=True)
+    (data / "changes").mkdir()
+    (data / "changes" / "a.zip.part").write_text("x")
+    (data / "changes" / "b.zip").write_text("x")
+    shutil.copytree(data / "base-new", data / "base-older")
+    os.utime(data / "base-older", (1, 1))  # older than base-new
+    (hot / "base-new" / ".tmp").mkdir(parents=True)
+    sync.clean_stale(str(data), str(hot), "base-test")
+    assert sorted(d for d in os.listdir(data) if d.startswith("base-")) == ["base-new", "base-test"]
+    assert os.listdir(data / "scratch") == [] and os.listdir(data / "changes") == ["b.zip"]
+    assert os.listdir(hot / "base-new") == []
+
+
+def test_builders_get_init_label_and_no_swap(monkeypatch):
+    seen = []
+    monkeypatch.setattr(sync.subprocess, "run", lambda cmd, **k: seen.append(cmd))
+    sync.DockerRunner("/d", "/h", "img")("build_hot.py", [], "5g", "base-x")
+    cmd = seen[0]
+    assert "--init" in cmd and cmd[cmd.index("--label") + 1] == sync.LABEL
+    assert cmd[cmd.index("--memory") + 1] == cmd[cmd.index("--memory-swap") + 1] == "5g"
+    cmd = sync.apply_cmd("/d", "img", "base-a", "base-b", ["x.zip"], "5g")
+    assert "--init" in cmd and cmd[cmd.index("--memory-swap") + 1] == "5g" and sync.LABEL in cmd

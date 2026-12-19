@@ -13,13 +13,22 @@ very likely, though not guaranteed, to reach GSA: another client may have asked
 for the same city recently, and manual runs use up rotation slots. When it does
 reach GSA, a revoked or rate-limited publisher key fails the check.
 
-Services with an "origin" also run on James's Origin (deploy/origin). The Worker
-falls back to the container when the Origin is down, so users never notice. A
-single service falling back (e.g. during a single-service rebuild) warns
-without failing the run; when ORIGIN_FAIL_THRESHOLD (2+) origin services
-simultaneously fall back or are unreachable, the Origin check fails so a
-down Origin or cloudflared tunnel alerts via outage-alert.yml (which ignores a
-single-run blip, so even a ~20-minute full-release rebuild does not flap).
+Services with an "origin" run on the Origin server (deploy/origin). The Worker
+uses it when it runs the Worker's release or the one before it (so a release
+does not fall back while the Origin rebuilds), and otherwise falls back per
+FALLBACK, which decides how bad that is:
+  - "unavailable" (BLS OEWS, Acquisition.gov): no fallback, every tool call is
+    answered "temporarily unavailable", so the run fails at once.
+  - "pass-through" (eCFR, GSA Per Diem): the Worker asks the government API
+    itself; degraded, so it warns, and fails once it lasts ORIGIN_GRACE_HOURS.
+  - "container" (the rest): a paid Cloudflare container serves; warns, and
+    fails once it lasts ORIGIN_GRACE_HOURS.
+An Origin still on the previous release also warns and fails after the grace
+(it rebuilds within ~20 minutes of a tag). Each row says why: the Origin's
+release against the Worker's (one of the two did not finish a release), or
+the Origin being unreachable or unhealthy. With --origin-state PATH the first
+time each service was seen off its Origin is kept between runs (the workflow
+keeps it in the Actions cache); without it the grace never ends.
 
 Data-freshness checks verify that SAM opportunities, eCFR, Acquisition.gov, and
 https://1102tools.com/data/usage.json (updated by origin-host) have refreshed within
@@ -81,7 +90,14 @@ SAM_MAX_AGE_HOURS = 48
 ACQUISITION_MAX_AGE_HOURS = 48
 ECFR_MAX_AGE_DAYS = 10
 USAGE_MAX_AGE_HOURS = 36
-ORIGIN_FAIL_THRESHOLD = 2
+# What users get when a service's Worker does not use its Origin (deploy/shared/origin-front.ts
+# backup: false, and the Workers' own pass-through); every other Origin service falls back to a container.
+FALLBACK = {"bls-oews": "unavailable", "acquisition-gov": "unavailable",
+            "ecfr": "pass-through", "gsa-perdiem": "pass-through"}
+FALLBACK_TEXT = {"unavailable": "users get \"temporarily unavailable\"",
+                 "pass-through": "the Worker asks the government API itself",
+                 "container": "a paid container serves"}
+ORIGIN_GRACE_HOURS = 1
 
 
 class UpstreamKeyRejected(RuntimeError):
@@ -101,11 +117,11 @@ class ServiceDown(RuntimeError):
 
 
 class DataStale(RuntimeError):
-    """D1 or usage data has not been refreshed within its expected freshness window."""
+    """Hosted data (SAM opportunities and archive, eCFR, Acquisition.gov, usage.json) is older than its freshness window."""
 
 
 class OriginDown(RuntimeError):
-    """Multiple Origin services are simultaneously falling back or unreachable."""
+    """A service is off its Origin in a way users notice, or for longer than ORIGIN_GRACE_HOURS."""
 
 
 def _now_utc(now=None):
@@ -242,40 +258,102 @@ def headline(slug, error):
     if isinstance(error, DataStale):
         return f"Our {slug} data is stale: {text[:100]}"
     if isinstance(error, OriginDown):
-        return f"Origin is down ({text[:100]}); Containers are serving fallback"
+        return f"Our {slug} hosted server is off its Origin: {text[:140]}"
     return f"{slug} check failed: {text[:100]}"
 
 
-def served_by(url):
-    """The Worker's X-1102tools-Backend header for a GET: origin or container."""
-    result = subprocess.run(["curl", "-fsS", "--max-time", "65", "-o", "/dev/null", "-D", "-", url],
-                            capture_output=True, text=True)
+def worker_health(url):
+    """GET a Worker's /health: (HTTP status, X-1102tools-Backend, JSON body or {})."""
+    result = subprocess.run(["curl", "-sS", "--max-time", "65", "-H", "X-1102tools-Monitor: 1",
+                             "-D", "-", "-w", "\n%{http_code}", url], capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError("Endpoint unavailable: " + result.stderr[:200])
-    for line in result.stdout.splitlines():
+    head, _, rest = result.stdout.replace("\r\n", "\n").partition("\n\n")
+    while head.startswith("HTTP/") and rest.startswith("HTTP/"):  # interim (1xx) answers
+        head, _, rest = rest.partition("\n\n")
+    body_text, _, code = rest.rpartition("\n")
+    backend = None
+    for line in head.splitlines():
         name, _, value = line.partition(":")
         if name.strip().lower() == "x-1102tools-backend":
-            return value.strip()
-    return None
+            backend = value.strip()
+    try:
+        body = json.loads(body_text)
+    except ValueError:
+        body = {}
+    return int(code or 0), backend, body if isinstance(body, dict) else {}
+
+
+def _short(sha):
+    return str(sha)[:7] if sha else "?"
+
+
+def origin_problem(slug, status, backend, body):
+    """None when the Worker uses its Origin on its own release, else what users get and why."""
+    policy = FALLBACK.get(slug, "container")
+    worker = body.get("worker_release_sha")
+    if backend == "origin":
+        if body.get("origin_release") != "previous":
+            return None
+        return {"kind": "previous", "users": "the Origin serves the previous release",
+                "why": f"Origin still on the previous release {_short(body.get('release_sha'))} "
+                       f"(Worker release {_short(worker)})"}
+    origin = body.get("origin") if isinstance(body.get("origin"), dict) else {}
+    reason = origin.get("reason")
+    worker = worker or body.get("release_sha")
+    if reason == "release_mismatch":
+        why = (f"Origin release {_short(origin.get('release_sha'))} vs Worker release {_short(worker)}: "
+               "the Origin or the Worker did not finish the last release")
+    elif reason:
+        why = f"Origin {reason.removeprefix('origin_').replace('_', ' ')}"
+    else:
+        why = f"answered by {backend or 'an unknown backend'} (HTTP {status}); the Worker gave no reason"
+    return {"kind": policy, "users": FALLBACK_TEXT[policy], "why": why}
 
 
 def check_origins(slugs, services):
-    """Each Origin is healthy and is what the public endpoint uses."""
+    """{slug: problem} for each Origin service whose public endpoint does not use its Origin on its own release."""
     if not slugs:
-        return []
+        return {}
 
     def _check_one(slug):
         try:
-            backend = served_by(services[slug]["endpoint"].removesuffix("/mcp") + "/health")
-            if backend != "origin":
-                return f"{slug}: answered by {backend or 'an unknown backend'} instead of origin"
+            return origin_problem(slug, *worker_health(services[slug]["endpoint"].removesuffix("/mcp") + "/health"))
         except Exception as e:  # noqa: BLE001 - report every origin
-            return f"{slug}: Origin unreachable ({type(e).__name__})"
-        return None
+            return {"kind": "unreachable", "users": "the Worker did not answer",
+                    "why": f"/health unreachable ({type(e).__name__})"}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(slugs)) as pool:
-        results = list(pool.map(_check_one, slugs))
-    return [p for p in results if p is not None]
+        results = dict(zip(slugs, pool.map(_check_one, slugs)))
+    return {slug: problem for slug, problem in results.items() if problem is not None}
+
+
+def judge_origins(problems, state, now=None):
+    """Split problems into failures and warnings, updating state ({slug: {kind, since}}) in place.
+
+    "unavailable" (and an unreachable Worker, which the service check also reports) fails at
+    once; anything else fails only after ORIGIN_GRACE_HOURS of the same kind in a row."""
+    now = _now_utc(now)
+    failures, warnings = {}, {}
+    for slug in list(state):
+        if slug not in problems:
+            del state[slug]
+    for slug, problem in problems.items():
+        seen = state.get(slug)
+        if not seen or seen.get("kind") != problem["kind"]:
+            seen = state[slug] = {"kind": problem["kind"], "since": now.isoformat()}
+        try:
+            hours = (now - datetime.fromisoformat(seen["since"])).total_seconds() / 3600
+        except (TypeError, ValueError):
+            seen["since"], hours = now.isoformat(), 0.0
+        text = f"{problem['why']}; {problem['users']}"
+        if hours >= 0.05:
+            text += f" for {hours:.1f}h"
+        if problem["kind"] in ("unavailable", "unreachable") or hours >= ORIGIN_GRACE_HOURS:
+            failures[slug] = text
+        else:
+            warnings[slug] = text
+    return failures, warnings
 
 
 def check_sam_native(base=SAM_NATIVE_BASE, now=None):
@@ -346,6 +424,8 @@ def _run_with_retries(label, fn):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("slugs", nargs="*")
     p.add_argument("--status", type=Path, help="write the failing slugs and a one-line headline as JSON")
+    p.add_argument("--origin-state", type=Path,
+                   help="JSON kept between runs: since when each service has been off its Origin")
     args = p.parse_args()
     services = json.loads((ROOT / "deploy/services.json").read_text())
     rows, failed, headlines = [], [], []
@@ -380,22 +460,25 @@ def main():
             problems = check_origins(origins, services)
             if not problems:
                 break
-        if len(problems) >= ORIGIN_FAIL_THRESHOLD:
-            # Multiple origin services simultaneously falling back or unreachable
-            # indicates a down Origin or cloudflared tunnel rather than a single-service rebuild.
-            warning = True
-            origin_err = OriginDown(f"{len(problems)}/{len(origins)} origins: " + "; ".join(problems))
-            failed.append("origin-origin")
-            headlines.append(headline("origin-origin", origin_err))
-            rows.append("| Origin | **FAILED** | Containers are serving instead (multiple origins down). "
-                        + "; ".join(problems)[:400] + " |")
-        elif problems:
-            # Single-service rebuild or blip: users are unaffected (container serves).
-            warning = True
-            rows.append("| Origin | warning | Containers are serving instead (users unaffected). "
-                        + "; ".join(problems)[:400] + " |")
-        else:
-            rows.append(f"| Origin | ok | {len(origins)} services answered by the Origin |")
+        state = {}
+        if args.origin_state and args.origin_state.exists():
+            try:
+                loaded = json.loads(args.origin_state.read_text())
+                state = {k: v for k, v in loaded.items() if k in origins and isinstance(v, dict)}
+            except ValueError:
+                state = {}
+        failures, warnings = judge_origins(problems, state)
+        if args.origin_state:
+            args.origin_state.write_text(json.dumps(state, indent=1, sort_keys=True))
+        warning = bool(problems)
+        for slug, text in failures.items():
+            failed.append(f"{slug}-origin")
+            headlines.append(headline(slug, OriginDown(text)))
+            rows.append(f"| {slug} Origin | **FAILED** | {text[:400]} |")
+        for slug, text in warnings.items():
+            rows.append(f"| {slug} Origin | warning | {text[:400]} |")
+        if not problems:
+            rows.append(f"| Origin | ok | {len(origins)} services answered by the Origin on their release |")
     if args.status:
         args.status.write_text(json.dumps({"failing": failed, "headline": "; ".join(headlines)}))
     if headlines:
@@ -406,8 +489,10 @@ def main():
               "upstream API status; see docs/unified-release.md for rollback.")
     if warning:
         print("\nOrigin server: on origin-host check `systemctl status cloudflared-mcp mcp-origin-update` and "
-                  "`docker compose -f /opt/mcp-origin/compose.yaml ps`. Just after a release the Origin "
-                  "rebuilds within about 20 minutes; until then the new container serves.")
+              "`docker compose -f /opt/mcp-origin/compose.yaml ps`. After a release the Origin rebuilds "
+              "within about 20 minutes and serves the previous release meanwhile. \"Origin release X vs "
+              "Worker release Y\" means one side did not finish a release: re-run the failed deploy-hosted "
+              "job, or let mcp-origin-update catch up.")
     return 1 if failed else 0
 
 

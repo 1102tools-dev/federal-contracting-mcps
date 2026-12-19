@@ -301,3 +301,104 @@ def test_copy_syncs_never_fetch_and_update_sh_fetches_their_blobs(tmp_path: Path
     res = _stage(repo, src)
     assert res.returncode == 0 and not res.stderr, res.stderr
     assert (src / "scripts" / "load_x.py").read_text() == "print('v2')\n"
+
+
+def _env(env_paths: dict[str, Path]) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PATH"] = f"{env_paths['bin_dir']}:{env['PATH']}"
+    env["MCP_ORIGIN_ROOT"] = str(env_paths["root"])
+    return env
+
+
+def _push_update_sh(env_paths: dict[str, Path], content: str, msg: str) -> None:
+    work = env_paths["work"]
+    (work / "deploy" / "origin" / "update.sh").write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-qm", msg], check=True)
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "main"], check=True)
+
+
+def _installed(env_paths: dict[str, Path]) -> Path:
+    installed = env_paths["root"] / "update.sh"
+    installed.write_text(UPDATE_SH.read_text(encoding="utf-8"), encoding="utf-8")
+    installed.chmod(0o755)
+    return installed
+
+
+def test_release_stamp_written_for_healthy_server(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    sha = subprocess.check_output(
+        ["git", "-C", str(env_paths["work"]), "rev-parse", "usaspending/v1.0.0^{commit}"], text=True).strip()
+    res = subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert (env_paths["root"] / "release" / "usaspending").read_text().strip() == sha
+
+
+def test_self_update_installs_main_version_after_a_good_trial_run(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    installed = _installed(env_paths)
+    v2 = UPDATE_SH.read_text(encoding="utf-8") + "\n# v2\n"
+    _push_update_sh(env_paths, v2, "update.sh v2")
+    res = subprocess.run(["bash", str(installed), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert "updated itself" in res.stdout
+    assert installed.read_text(encoding="utf-8") == v2
+    assert (env_paths["root"] / "update.sh.prev").read_text(encoding="utf-8") == UPDATE_SH.read_text(encoding="utf-8")
+    # Next run: nothing to update.
+    res = subprocess.run(["bash", str(installed), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
+    assert res.returncode == 0 and "trying" not in res.stdout, res.stderr
+
+
+def test_self_update_keeps_current_version_when_trials_fail(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    installed = _installed(env_paths)
+    original = installed.read_text(encoding="utf-8")
+    _push_update_sh(env_paths, "#!/usr/bin/env bash\necho broken >&2\nexit 1\n", "broken update.sh")
+    for _ in range(3):
+        res = subprocess.run(["bash", str(installed), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
+        assert res.returncode == 1
+        assert installed.read_text(encoding="utf-8") == original
+    assert (env_paths["root"] / ".applied-config" / "update.sh.rejected").exists()
+    # Rejected: the current version does the work again.
+    res = subprocess.run(["bash", str(installed), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert "trying" not in res.stdout and "usaspending: live on" in res.stdout
+
+
+def test_self_update_rejects_a_version_that_does_not_parse(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    installed = _installed(env_paths)
+    original = installed.read_text(encoding="utf-8")
+    _push_update_sh(env_paths, "#!/usr/bin/env bash\nif then\n", "unparseable update.sh")
+    res = subprocess.run(["bash", str(installed), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert "does not parse" in res.stderr
+    assert installed.read_text(encoding="utf-8") == original
+
+
+def test_copy_src_stages_the_release_commit_not_main(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    repo = _partial_clone(env_paths)
+    root = env_paths["root"]
+    subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
+    v1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "origin/main"], text=True).strip()
+    work = env_paths["work"]
+    (work / "scripts" / "load_x.py").write_text("print('v2')\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "commit", "-qam", "v2 (unreleased)"], check=True)
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "main"], check=True)
+    subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
+    (root / "release").mkdir(exist_ok=True)
+    (root / "release" / "x").write_text(v1 + "\n")
+    src = tmp_path / "copy" / "src"
+    src.parent.mkdir()
+    script = (f'. {COPY_SRC_SH}; COPY_SRC_REF=$(copy_src_ref "$1" x) '
+              f'stage_copy_src "$1/repo" "$2" scripts/load_x.py servers/x-mcp')
+    res = subprocess.run(["bash", "-c", script, "-", str(root), str(src)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert (src / "scripts" / "load_x.py").read_text() == "print('v1')\n"
+    assert (src / "SOURCE_COMMIT").read_text().strip() == v1
+    # No stamp: main, as before.
+    (root / "release" / "x").unlink()
+    res = subprocess.run(["bash", "-c", script, "-", str(root), str(src)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert (src / "scripts" / "load_x.py").read_text() == "print('v2')\n"

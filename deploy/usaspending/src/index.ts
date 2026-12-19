@@ -3,6 +3,7 @@ import { DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL } from "./cache-ttl";
 import {
   BUDGET_COOLDOWN_PATH,
   BUDGET_RESERVE_PATH,
+  CooldownMemo,
   PROVIDER_RETRY_AFTER_HEADER,
   RollingBudget,
   budgetRejectedResponse,
@@ -15,6 +16,9 @@ import { Container, getContainer } from "@cloudflare/containers";
 import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, WALL_HEADER, logTurnedAway, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, toolName, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 export { DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL };
+
+// Per isolate: a government cooldown reported on an answer this isolate passed on (see CooldownMemo).
+const seenCooldown = new CooldownMemo();
 
 export class USASpending extends Container {
   defaultPort = 8080;
@@ -122,13 +126,15 @@ export default {
             return budgetRejectedResponse(body, budget);
           };
           // The Origin paces its own USAspending requests (500 per 5 minutes) and
-          // counts only the ones its cache cannot answer, queueing a short burst
-          // instead of refusing it. So the Origin path checks only a government
-          // cooldown here; the counted budget applies when the container answers.
-          // Tools in COPY_TOOLS skip even that on the Origin path: the Origin may
-          // answer them from its local contracts copy, and its own pacer still
-          // guards the calls the copy passes through. The container path keeps it.
-          if (!isCopyTool((env as {COPY_TOOLS?: string}).COPY_TOOLS, calledTool)) {
+          // honors its own government cooldowns, counting only the calls its cache
+          // and copy cannot answer and queueing a short burst instead of refusing it.
+          // So the Origin path asks the shared budget DO nothing in the steady state;
+          // only while this isolate has seen a cooldown reported does it check one
+          // first (gate(0) counts nothing), so a refusal stays prompt after a 429.
+          // Tools in COPY_TOOLS skip even that: the Origin may answer them from its
+          // local contracts copy. The container path always reserves the counted
+          // budget, which checks the cooldown too.
+          if (seenCooldown.active() && !isCopyTool((env as {COPY_TOOLS?: string}).COPY_TOOLS, calledTool)) {
             const cooling = await gate(0);
             if (cooling) return cooling;
           }
@@ -138,6 +144,7 @@ export default {
           if (retryAfter !== null) {
             const seconds = Number(retryAfter);
             if (Number.isFinite(seconds) && seconds > 0) {
+              seenCooldown.note(seconds);
               const recordCooldown = backend.fetch(`http://container.internal${BUDGET_COOLDOWN_PATH}`, {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},

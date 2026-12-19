@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.30
+
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Each answer reports its remaining life in the origin cache as `X-1102tools-Edge-Ttl`, so the edge cache no longer keeps it longer on top of the origin's time.
+
 ## 1.0.26
 
 Round 2 P0-P2 audit maintenance release. Hardens GSA CALC+ server checks, Worker-layer `HourlyBudget`/cooldown coordination across Origin and Container fallback, protocol-era edge cache isolation, and syncs `_pacing.py` and `_admission.py`.

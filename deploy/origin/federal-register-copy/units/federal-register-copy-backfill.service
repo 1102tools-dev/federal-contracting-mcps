@@ -1,0 +1,27 @@
+[Unit]
+Description=Federal Register copy: fetch missing pre-2000 full text, slowly
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/federal-register-copy/manifest.json
+
+[Service]
+Type=oneshot
+# User/Group: install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+User=origin
+Group=origin
+WorkingDirectory=/opt/mcp-origin/federal-register-copy
+StandardOutput=journal
+StandardError=journal
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+# A writer killed mid-commit leaves a hot journal: roll it back so read-only readers recover.
+ExecStopPost=/usr/bin/python3 -c "import glob, sqlite3; [sqlite3.connect(p, timeout=60).execute(\"SELECT 1\").fetchone() for p in glob.glob(\"/var/lib/federal-register-copy/copy-*/copy.sqlite\")]"
+# One document per turn on DATA/.writer.lock, so it pauses while a refresh runs, and the same
+# per-host request budget (DATA/.pacing) as the other commands. A 403 stops it (exit 75).
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/federal-register-copy/load.py --data /var/lib/federal-register-copy --pace 2.0 backfill --hours 23
+TimeoutStartSec=24h
+SyslogIdentifier=federal-register-copy-backfill

@@ -190,12 +190,37 @@ export async function fetchWithRetry(send: () => Promise<Response>, pauseMs = RE
 // /health), a per-isolate circuit breaker opens for ORIGIN_BREAKER_MS so
 // subsequent requests skip straight to the container without waiting. Every
 // tool is read-only, so retrying on the container is safe.
+//
+// Release matching. The Origin rebuilds on its own timer (deploy/origin/
+// update.sh, up to ~20 minutes after a tag) while the release workflow deploys
+// the Worker at once. So the Worker uses the Origin when it runs this release
+// (RELEASE_SHA) or the one before it (PREVIOUS_RELEASE_SHA, written by
+// scripts/configure_hosted_image.py from the tag order update.sh uses): during
+// a release the Origin keeps serving instead of the fallback. Answers from the
+// previous release are tagged X-1102tools-Origin-Release: previous and kept at
+// the edge at most FALLBACK_EDGE_TTL seconds. Two releases' tool lists differ
+// by at most that release's changes; a client that listed tools on one and
+// calls a tool only the other has gets that server's ordinary "unknown tool"
+// answer, for the minutes until the Origin rebuilds. Any other release is never
+// used. WORKER_SHA is the commit the Worker itself was built from; /health
+// reports it, but nothing matches on it.
 
 export interface OriginEnv {
   ORIGIN_URL?: string;
   ORIGIN_SECRET?: string;
   RELEASE_SHA?: string;
+  PREVIOUS_RELEASE_SHA?: string;
+  WORKER_SHA?: string;
   MONITOR_SECRET?: string;
+}
+
+/** How an Origin's release relates to this Worker's: "current", "previous"
+ * (PREVIOUS_RELEASE_SHA: the Origin has not rebuilt for this release yet), or
+ * null for any other release, which is never used. */
+export function originReleaseFit(env: OriginEnv, sha: string | null | undefined): "current" | "previous" | null {
+  if (!env.RELEASE_SHA || sha === env.RELEASE_SHA) return "current";
+  if (sha && env.PREVIOUS_RELEASE_SHA && sha === env.PREVIOUS_RELEASE_SHA) return "previous";
+  return null;
 }
 
 export const ORIGIN_BREAKER_MS = 30_000;
@@ -275,6 +300,91 @@ const originReleaseSeen = new Map<string, {sha: string | null; at: number}>();
 export function resetOriginProbes(): void {
   originBrokenUntil.clear();
   originReleaseSeen.clear();
+  handshakeAnswers.clear();
+}
+
+// --- MCP handshake at the edge ------------------------------------------------
+//
+// Most calls an AI app makes are the handshake, not tool calls: initialize,
+// notifications/initialized and tools/list, again for every new conversation.
+// Every hosted server is stateless (no Mcp-Session-Id is issued), so:
+//  - A JSON-RPC notification on the initialize-handshake protocol versions is
+//    answered 202 with no body here, as both the Python SDK and the Worker
+//    servers answer it. The 2026-07-28 surface rejects notifications, so those,
+//    and anything malformed, still go to the server for its own error.
+//  - initialize and tools/list answers from the Origin on this Worker's own
+//    release are kept per isolate for HANDSHAKE_TTL_MS and replayed with the
+//    caller's id. The key holds the Origin, the release, the method, the
+//    complete params (clientInfo, protocolVersion, _meta and cursor included)
+//    and every request header the servers read before answering (protocol
+//    version, Accept, Content-Type, Mcp-Method, Mcp-Name, Mcp-Session-Id), so
+//    two calls share an answer only when the server would see the same call.
+//    Only successful results are kept, never errors, and never an answer from
+//    the previous release or a fallback.
+export const HANDSHAKE_TTL_MS = 10 * 60_000;
+const HANDSHAKE_MAX_ENTRIES = 64;
+const HANDSHAKE_MAX_BYTES = 512 * 1024;
+const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const HANDSHAKE_METHODS = new Set(["initialize", "tools/list"]);
+const handshakeAnswers = new Map<string, {at: number; result: Json; contentType: string}>();
+
+function mediaTypes(value: string | null): string[] {
+  return (value ?? "").split(",").map(part => part.split(";")[0].trim().toLowerCase()).filter(Boolean);
+}
+
+type Handshake = {kind: "notification"} | {kind: "cacheable"; key: string; id: string | number};
+
+/** Whether an MCP POST is a notification the edge may accept, or a handshake
+ * call whose answer may be kept; null for everything else. */
+function handshakeOf(env: OriginEnv, base: string | undefined, init: {headers: Headers; body: ArrayBuffer | null}): Handshake | null {
+  if (!init.body || !init.body.byteLength) return null;
+  const headers = init.headers;
+  if (!mediaTypes(headers.get("Content-Type")).includes("application/json")) return null;
+  const accept = mediaTypes(headers.get("Accept"));
+  if (!accept.some(type => type === "application/json" || type === "application/*" || type === "*/*")) return null;
+  let message: unknown;
+  try {
+    message = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(init.body));
+  } catch {
+    return null;
+  }
+  if (!isObject(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") return null;
+  if (message.params !== undefined && !isObject(message.params)) return null;
+  const version = headers.get("MCP-Protocol-Version");
+  if (message.method.startsWith("notifications/") && !Object.hasOwn(message, "id")) {
+    return version === null || HANDSHAKE_VERSIONS.includes(version) ? {kind: "notification"} : null;
+  }
+  if (!base || !env.RELEASE_SHA || !HANDSHAKE_METHODS.has(message.method)) return null;
+  const id = message.id;
+  if (typeof id !== "string" && !(typeof id === "number" && Number.isSafeInteger(id))) return null;
+  const key = JSON.stringify([
+    base, env.RELEASE_SHA, message.method, stableJson(message.params ?? null), version,
+    headers.get("Accept"), headers.get("Content-Type"), headers.get("Mcp-Method"), headers.get("Mcp-Name"),
+    headers.get("Mcp-Session-Id"),
+  ]);
+  return {kind: "cacheable", key, id};
+}
+
+/** Keeps an Origin handshake answer when it is a successful result for this id; returns the same answer. */
+async function keepHandshake(response: Response, key: string, id: string | number, at: number): Promise<Response> {
+  if (response.status !== 200 || !isJson(response) || !response.body) return response;
+  if (Number(response.headers.get("Content-Length") ?? "0") > HANDSHAKE_MAX_BYTES) return response;
+  const text = await response.text();
+  const out = new Response(text, response);
+  if (text.length > HANDSHAKE_MAX_BYTES) return out;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return out;
+  }
+  if (isObject(parsed) && parsed.jsonrpc === "2.0" && parsed.id === id && isObject(parsed.result)
+    && parsed.error === undefined && parsed.result.isError !== true) {
+    handshakeAnswers.delete(key);
+    handshakeAnswers.set(key, {at, result: parsed.result, contentType: response.headers.get("Content-Type") ?? "application/json"});
+    while (handshakeAnswers.size > HANDSHAKE_MAX_ENTRIES) handshakeAnswers.delete(handshakeAnswers.keys().next().value!);
+  }
+  return out;
 }
 
 function anySignal(a: AbortSignal, b: AbortSignal): AbortSignal {
@@ -299,7 +409,7 @@ function timeoutError(message: string): Error {
  * means false: the call is sent and its X-1102tools-Release decides. */
 async function knownOtherRelease(base: string, env: OriginEnv, now: () => number, recheckMs: number, requestId: string): Promise<boolean> {
   const seen = originReleaseSeen.get(base);
-  if (!env.RELEASE_SHA || !seen || seen.sha === env.RELEASE_SHA) return false;
+  if (!env.RELEASE_SHA || !seen || originReleaseFit(env, seen.sha)) return false;
   if (now() - seen.at < recheckMs) return true;
   let sha = seen.sha;
   try {
@@ -318,7 +428,7 @@ async function knownOtherRelease(base: string, env: OriginEnv, now: () => number
     // Unreachable: keep what was last seen; the breaker handles outages.
   }
   originReleaseSeen.set(base, {sha, at: now()});
-  return sha !== env.RELEASE_SHA;
+  return originReleaseFit(env, sha) === null;
 }
 
 function isJson(response: Response): boolean {
@@ -339,6 +449,43 @@ function tagged(response: Response, backend: string, requestId?: string, originM
   if (requestId) out.headers.set(REQUEST_ID_HEADER, requestId);
   if (originMs !== undefined) out.headers.set("X-1102tools-Origin-Ms", String(originMs));
   return out;
+}
+
+/** An Origin answer on the previous release: marked, and kept at the edge only briefly. */
+function fromPreviousRelease(response: Response): Response {
+  const out = new Response(response.body, response);
+  out.headers.set(ORIGIN_RELEASE_HEADER, "previous");
+  const header = out.headers.get(EDGE_TTL_HEADER);
+  const limit = header === null || header.trim() === "" ? NaN : Number(header);
+  out.headers.set(EDGE_TTL_HEADER, String(Number.isFinite(limit) && limit >= 0 ? Math.min(limit, FALLBACK_EDGE_TTL) : FALLBACK_EDGE_TTL));
+  return out;
+}
+
+/** Adds the Worker's own release and build (and, on a fallback, why the Origin
+ * was not used) to a JSON /health answer, next to the backend's release_sha. */
+function withWorkerHealth(text: string, env: OriginEnv, extra: Json): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!isObject(parsed)) return text;
+  return JSON.stringify({
+    ...parsed,
+    ...(env.RELEASE_SHA ? {worker_release_sha: env.RELEASE_SHA} : {}),
+    ...(env.PREVIOUS_RELEASE_SHA ? {worker_previous_release_sha: env.PREVIOUS_RELEASE_SHA} : {}),
+    ...(env.WORKER_SHA ? {worker_sha: env.WORKER_SHA} : {}),
+    ...extra,
+  });
+}
+
+async function annotateHealth(response: Response, env: OriginEnv, extra: Json): Promise<Response> {
+  if (!isJson(response) || !response.body) return response;
+  const text = withWorkerHealth(await response.text(), env, extra);
+  const headers = new Headers(response.headers);
+  headers.delete("Content-Length");
+  return new Response(text, {status: response.status, statusText: response.statusText, headers});
 }
 
 /**
@@ -367,10 +514,23 @@ export async function originFirst(
   init.headers.set(REQUEST_ID_HEADER, requestId);
   const fallback = options?.fallback ?? "container";
   const base = env.ORIGIN_URL?.replace(/\/+$/, "");
+  const now = options?.now ?? Date.now;
+  const handshake = path === "/mcp" ? handshakeOf(env, base && env.ORIGIN_SECRET ? base : undefined, init) : null;
+  if (handshake?.kind === "notification") return tagged(new Response(null, {status: 202}), "edge", requestId);
+  if (handshake?.kind === "cacheable") {
+    const kept = handshakeAnswers.get(handshake.key);
+    if (kept && now() - kept.at < HANDSHAKE_TTL_MS) {
+      return tagged(new Response(JSON.stringify({jsonrpc: "2.0", id: handshake.id, result: kept.result}), {
+        headers: {"Content-Type": kept.contentType, "X-1102tools-Release": env.RELEASE_SHA!, "X-1102tools-Cache": "hit"},
+      }), "edge-cache", requestId);
+    }
+    if (kept) handshakeAnswers.delete(handshake.key);
+  }
   let reason = "not_configured";
   let originMs: number | undefined;
+  // The release a mismatched Origin reported on this /health, for the fallback's answer.
+  let originSeen: string | null | undefined;
   if (base && env.ORIGIN_SECRET) {
-    const now = options?.now ?? Date.now;
     const breakerMs = options?.breakerMs ?? ORIGIN_BREAKER_MS;
     const deadlineMs = options?.deadlineMs ?? ORIGIN_DEADLINE_MS;
     const toolCall = path !== "/health" && toolName(init.body) !== null;
@@ -419,24 +579,33 @@ export async function originFirst(
               const parsed = JSON.parse(text);
               if (isObject(parsed)) health = parsed as {status?: string; release_sha?: string};
             } catch {}
-            if (health?.status === "ok") {
-              originReleaseSeen.set(base, {sha: typeof health.release_sha === "string" ? health.release_sha : null, at: now()});
-            }
-            if (health?.status === "ok" && (!env.RELEASE_SHA || health.release_sha === env.RELEASE_SHA)) {
+            const sha = typeof health?.release_sha === "string" ? health.release_sha : null;
+            if (health?.status === "ok") originReleaseSeen.set(base, {sha, at: now()});
+            const fit = health?.status === "ok" ? originReleaseFit(env, sha) : null;
+            if (fit) {
               originBrokenUntil.delete(base);
-              return tagged(new Response(text, response), "origin", requestId, originMs);
+              const headers = new Headers(response.headers);
+              headers.delete("Content-Length");
+              headers.set(ORIGIN_RELEASE_HEADER, fit);
+              return tagged(new Response(withWorkerHealth(text, env, {origin_release: fit}), {status: response.status, headers}),
+                "origin", requestId, originMs);
             }
+            originSeen = sha;
             reason = health?.status === "ok" ? "release_mismatch" : "origin_unhealthy";
           }
         } else {
-          if (env.RELEASE_SHA && reported !== env.RELEASE_SHA) {
+          const fit = originReleaseFit(env, reported);
+          if (!fit) {
             // Remembered: later calls skip the Origin until /health reports this release.
             originReleaseSeen.set(base, {sha: reported, at: now()});
             reason = "release_mismatch";
             await response.body?.cancel();
           } else {
             originBrokenUntil.delete(base);
-            return tagged(response, "origin", requestId, originMs);
+            if (fit === "previous") return tagged(fromPreviousRelease(response), "origin", requestId, originMs);
+            const answer = handshake?.kind === "cacheable"
+              ? await keepHandshake(response, handshake.key, handshake.id, now()) : response;
+            return tagged(answer, "origin", requestId, originMs);
           }
         }
       } catch (error) {
@@ -447,10 +616,16 @@ export async function originFirst(
       if (reason !== "release_mismatch") originBrokenUntil.set(base, now() + breakerMs);
     }
   }
-  const response = await container();
+  let response = await container();
   // Successful Origin answers write no line of their own: the tool_call line
   // already carries backend and origin_ms. Only fallbacks are logged here.
   console.log(JSON.stringify({event: "backend", backend: fallback, reason, status: response.status, rid: requestId, ...(originMs !== undefined ? {origin_ms: originMs} : {})}));
+  if (path === "/health") {
+    // Why the Origin was not used and the release it last reported, so a
+    // monitor can tell a lagging Origin (or Worker) from a down one.
+    const sha = originSeen !== undefined ? originSeen : (base ? originReleaseSeen.get(base)?.sha : undefined);
+    response = await annotateHealth(response, env, {origin: {reason, ...(sha !== undefined ? {release_sha: sha} : {})}});
+  }
   return tagged(response, fallback, requestId);
 }
 
@@ -803,8 +978,17 @@ function decodeMcpHeader(value: string | null): string | null {
 const PROVENANCE_HEADERS = ["X-1102tools-Answer", "X-1102tools-Release", "X-1102tools-Cached-From"];
 /** A fallback answer is kept at the edge at most this long (seconds). */
 export const FALLBACK_EDGE_TTL = 60;
-/** A server may shorten an answer's edge lifetime with this header (seconds). */
+/** A server may shorten an answer's edge lifetime with this header (seconds):
+ * an upper bound on the configured lifetime, and 0 keeps nothing. */
 export const EDGE_TTL_HEADER = "X-1102tools-Edge-Ttl";
+/** "current" or "previous": which of the Worker's accepted releases the Origin answered on. */
+export const ORIGIN_RELEASE_HEADER = "X-1102tools-Origin-Release";
+/** Tools that report freshness or status (get_data_status, awards_last_updated,
+ * get_latest_date, detect_latest_year, get_access_status) are kept at the edge
+ * at most this long: the edge key follows the release, not the Origin's data,
+ * so a longer lifetime would report a refresh late. */
+export const FRESHNESS_EDGE_TTL = 60;
+export const FRESHNESS_TOOL = /(?:^|_)(?:status|last_updated|latest_date|latest_year)$/;
 
 /** Edge L1 answer cache for Origin-backed MCP Workers (Cloudflare caches.default).
  * Caches successful JSON-RPC tools/call results under a SHA-256 fingerprint of
@@ -854,10 +1038,11 @@ export async function withEdgeCache(
       return fetchOrigin();
     }
   }
-  const seconds = typeof options.ttl === "number"
+  let seconds = typeof options.ttl === "number"
     ? options.ttl
     : (Object.hasOwn(options.ttl, name) ? options.ttl[name] : (options.defaultTtl ?? 0));
   if (!seconds || seconds <= 0) return fetchOrigin();
+  if (FRESHNESS_TOOL.test(name)) seconds = Math.min(seconds, FRESHNESS_EDGE_TTL);
 
   const cache = options.cache ?? (globalThis as {caches?: {default?: EdgeAnswerCache}}).caches?.default;
   if (!cache) return fetchOrigin();
@@ -918,18 +1103,22 @@ export async function withEdgeCache(
     // pass-through) is kept briefly, so the Origin's answer replaces it soon.
     const backend = response.headers.get("X-1102tools-Backend");
     if (backend === "container" || backend === "pass-through") ttl = Math.min(ttl, FALLBACK_EDGE_TTL);
-    const limit = Number(response.headers.get(EDGE_TTL_HEADER));
-    if (Number.isFinite(limit) && limit > 0) ttl = Math.min(ttl, Math.floor(limit));
-    const stored: Record<string, string> = {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`};
-    for (const name of PROVENANCE_HEADERS) {
-      const value = name === "X-1102tools-Cached-From" ? backend : response.headers.get(name);
-      if (value) stored[name] = value;
-    }
-    const put = cache.put(key, new Response(JSON.stringify(parsed.result), {headers: stored})).catch(() => {});
-    if (options.waitUntil) {
-      options.waitUntil(put);
-    } else {
-      await put;
+    // The server's own limit is an upper bound; 0 (or under a second) keeps nothing.
+    const header = response.headers.get(EDGE_TTL_HEADER);
+    const limit = header === null || header.trim() === "" ? NaN : Number(header);
+    if (Number.isFinite(limit) && limit >= 0) ttl = Math.min(ttl, Math.floor(limit));
+    if (ttl >= 1) {
+      const stored: Record<string, string> = {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`};
+      for (const name of PROVENANCE_HEADERS) {
+        const value = name === "X-1102tools-Cached-From" ? backend : response.headers.get(name);
+        if (value) stored[name] = value;
+      }
+      const put = cache.put(key, new Response(JSON.stringify(parsed.result), {headers: stored})).catch(() => {});
+      if (options.waitUntil) {
+        options.waitUntil(put);
+      } else {
+        await put;
+      }
     }
   }
   return bounded.response;

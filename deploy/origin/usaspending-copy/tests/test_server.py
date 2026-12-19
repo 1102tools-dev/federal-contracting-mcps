@@ -963,3 +963,16 @@ def test_transaction_keywords_page_from_hot(hot, monkeypatch):
     assert ask(hot, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)["answer"]["results"]
     assert any("FROM hot.tx_by_award" in s for s in sqls) and not any("FROM hot.tx_kw" in s for s in sqls)
 
+
+
+def test_caller_may_shorten_the_query_limit_and_health_names_the_base(srv, monkeypatch):
+    from starlette.testclient import TestClient
+    monkeypatch.setattr(srv, "_answer_sync", lambda *a: time.sleep(1.5) or {"answer": {}, "data_date": "x"})
+    client = TestClient(srv.app)
+    t = time.monotonic()
+    r = client.post("/answer", json={"method": "GET", "path": "/api/v2/awards/x/", "seconds": 0.2}).json()
+    assert r == {"pass": "timeout"} and time.monotonic() - t < 1.4
+    # A longer limit than the copy's own is ignored (the default 6 s here lets the slow answer finish).
+    r = client.post("/answer", json={"method": "GET", "path": "/api/v2/awards/x/", "seconds": 600}).json()
+    assert r == {"answer": {}, "data_date": "x"}
+    assert client.get("/health").json()["base"] == srv.SNAP.manifest["base"]

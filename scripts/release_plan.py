@@ -9,7 +9,11 @@ The sam-gov scope publishes only its Python package and registry manifest; its
 independently versioned native mirror is not part of this workflow.
 
 An all-service tag's version is the repository release number (v1.0.33 follows
-v1.0.32); it does not name any one package version. Every other ref, including
+v1.0.32); it does not name any one package version. It cannot be narrowed to
+some hosted services: the Origin (deploy/origin/update.sh) rebuilds every
+service on the newest `v*` tag, so a Worker left out would stay on the old
+release while its Origin moved on, and stop using it. Release some services
+with `<slug>/v<version>` tags instead. Every other ref, including
 a branch dispatch or a malformed tag such as v9nonsense, is rejected here so no
 build or deploy starts.
 """
@@ -68,6 +72,12 @@ def plan(services: str, ref: str = "") -> dict:
         if unknown:
             raise SystemExit(f"Unknown release scope(s): {', '.join(unknown)}. Known: {', '.join(scoped_packages)}")
         hosted = [s for s in requested if s in hosted_all]
+        if hosted and not tag and _ALL_SERVICE_TAG.match(ref or ""):
+            raise SystemExit(
+                f"{ref} releases every hosted service: the Origin rebuilds them all on a vX.Y.Z tag, so "
+                f"deploying only {', '.join(hosted)} would leave the other Workers on the old release. "
+                "Dispatch with services=all, or tag each service as <slug>/v<version>."
+            )
         dirs = sorted({scoped_packages[s] for s in requested})
         scope = ", ".join(requested)
     packages = [{"dir": d, "pkg": PYPI_NAMES.get(d, d)} for d in dirs]

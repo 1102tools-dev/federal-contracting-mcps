@@ -8,7 +8,10 @@ check runs on the origin server itself and looks for:
 
 - any failed systemd unit named *copy*, *sync*, sam-history* or mcp-origin-update*
 - a copy whose data is more than MAX_AGE_DAYS old: data_date from /health for
-  the USAspending and Federal Register copies, the last successful refresh
+  the USAspending copy; refreshed_at (the last successful refresh) for the
+  Federal Register copy, older than FR_MAX_REFRESH_HOURS (its newest issue date
+  would false-alarm over holiday weekends, when no issue appears for 3-4 days);
+  the last successful refresh
   (last-ok stamp written by copy-sync.sh / ecfr-copy-sync.sh) for the eCFR,
   GSA Per Diem, BLS OEWS and Acquisition.gov copies
 - a DISABLED file in any copy's data directory (every request passes through)
@@ -40,6 +43,10 @@ STATE = Path(os.environ.get("COPY_CHECK_STATE", "/var/lib/origin-copy-check/stat
 MAX_AGE_DAYS = 2
 REMIND_HOURS = 12
 WARMER_STALL_MINUTES = 30
+# The Federal Register copy refreshes hourly; the nightly full run can hold the
+# writer lock (refreshes skip) for a few hours, and its server answers from the
+# copy for recent dates only while refreshed_at is under 3 hours old.
+FR_MAX_REFRESH_HOURS = 12
 UNIT_PATTERNS = ("*copy*", "*sync*", "sam-history*", "mcp-origin-update*")
 # Copies refreshed by copy-sync@ / ecfr-copy-sync@: data dir -> success stamp.
 STAMPED = {
@@ -108,7 +115,14 @@ def usaspending_problems(health: dict, now: dt.datetime) -> list[str]:
 
 
 def federal_register_problems(health: dict, now: dt.datetime) -> list[str]:
-    out = [stale("federal-register-copy", health.get("data_date"), now)]
+    refreshed = health.get("refreshed_at")
+    days = age_days(refreshed, now) if refreshed else None
+    if days is None:  # an older copy without refreshed_at: judge by its newest issue
+        out = [stale("federal-register-copy", health.get("data_date"), now)]
+    elif days * 24 > FR_MAX_REFRESH_HOURS:
+        out = [f"federal-register-copy: last successful refresh {refreshed}, {days * 24:.0f} hours ago"]
+    else:
+        out = []
     if health.get("disabled"):
         out.append("federal-register-copy: disabled (DISABLED file), every request passes through")
     return [p for p in out if p]
