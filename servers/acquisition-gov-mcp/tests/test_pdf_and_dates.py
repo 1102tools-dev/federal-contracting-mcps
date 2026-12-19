@@ -92,7 +92,14 @@ def test_ordinary_pdf_text_remains_complete_without_outlined_text_warning():
 def test_saved_readable_pages_remain_usable_without_whole_page_replacement(name, expected_text):
     text, status, warnings, _, total, end = read(name, 1, 1)
     assert total == end == 1
-    assert status == 'complete'
+    if name == 'dos-part1-letterhead':
+        # 2026-12-19: this letterhead draws whole phrases as shapes ("Bureau of
+        # Administration", parts of the body) that its text layer lacks. Without
+        # OCR the readable text stays, but the page is no longer called complete.
+        assert status == 'partial'
+        assert warnings == [_pdf.sparse_warning(1)]
+    else:
+        assert status == 'complete'
     assert expected_text in ' '.join(text.split())
     if name == 'cftc-part12-supplement1-page3':
         assert 'DATE: August 20, 2025' in text

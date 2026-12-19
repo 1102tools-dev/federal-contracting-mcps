@@ -1,7 +1,12 @@
 """Bounded PDF text extraction; invoked in an isolated process by HTTP tools."""
 from __future__ import annotations
+import difflib
 import io
+import os
 import re
+import shutil
+import subprocess
+import time
 from datetime import datetime
 from typing import Any
 from pypdf import PdfReader
@@ -139,17 +144,17 @@ def _extract_document_fields(page_texts: list[tuple[int, str]]) -> dict[str, Any
     }
 
 
-def _has_outlined_text(page, reader, extracted_text: str | None = None) -> bool:
-    """Recognize aligned runs of outlined letters in the document body.
+def _outline_glyphs(page, reader, *, whole_page: bool = False) -> list[tuple[float, float, float, float]]:
+    """Glyph-sized filled curves (letters drawn as shapes) in the page body, or anywhere on it.
 
-    Tiny curves alone also describe seals and logos. Follow graphics transforms,
-    then require consecutive glyph-sized shapes along substantial text lines.
-    Compact emblems, repeated shapes, and page banners do not qualify. Withhold
-    a page only when substantial outlined lettering accompanies sparse text;
-    a small omitted phrase must not discard an otherwise usable page.
+    Cached on the page: the outlined-text check and the text-layer sanity
+    check both need them, and walking the content stream is the costly part.
     """
+    cached = getattr(page, "_acquisition_outline_glyphs", None)
+    if cached is not None:
+        return cached[whole_page]
     matrix = (1., 0., 0., 1., 0., 0.)
-    stack, coordinates, glyphs = [], [], []
+    stack, coordinates, glyphs, anywhere = [], [], [], []
     curved = False
     bounds = getattr(page, "mediabox", None)
     bottom, top = (float(bounds.bottom), float(bounds.top)) if bounds is not None else (None, None)
@@ -175,9 +180,28 @@ def _has_outlined_text(page, reader, extracted_text: str | None = None) -> bool:
                 y0, y1 = min(y for _, y in coordinates), max(y for _, y in coordinates)
                 width, height = x1 - x0, y1 - y0
                 in_body = bottom is None or bottom + (top - bottom) * .1 < y0 < bottom + (top - bottom) * .85
-                if in_body and .5 < width < 22 and 3 < height < 18 and .1 < width / height < 4:
-                    glyphs.append((x0, y0, x1, y1))
+                if .5 < width < 22 and 3 < height < 18 and .1 < width / height < 4:
+                    anywhere.append((x0, y0, x1, y1))
+                    if in_body:
+                        glyphs.append((x0, y0, x1, y1))
             curved, coordinates = False, []
+    try:
+        page._acquisition_outline_glyphs = (glyphs, anywhere)
+    except (AttributeError, TypeError):
+        pass
+    return anywhere if whole_page else glyphs
+
+
+def _has_outlined_text(page, reader, extracted_text: str | None = None) -> bool:
+    """Recognize aligned runs of outlined letters in the document body.
+
+    Tiny curves alone also describe seals and logos. Follow graphics transforms,
+    then require consecutive glyph-sized shapes along substantial text lines.
+    Compact emblems, repeated shapes, and page banners do not qualify. Withhold
+    a page only when substantial outlined lettering accompanies sparse text;
+    a small omitted phrase must not discard an otherwise usable page.
+    """
+    glyphs = _outline_glyphs(page, reader)
     rows = []
     for glyph in sorted(glyphs, key=lambda box: box[1]):
         if rows and glyph[1] - rows[-1][0][1] < 3:
@@ -213,9 +237,197 @@ def _has_outlined_text(page, reader, extracted_text: str | None = None) -> bool:
     return missing_glyphs >= max(50, readable / 3)
 
 
+# ---------- page-image OCR (optional) ----------
+#
+# Some agency PDFs have no usable text layer: scans, letters drawn as vector
+# outlines, or Type3 fonts with no character map. When pypdfium2 (to render the
+# page) and the tesseract binary are both installed, those pages are read from
+# the rendered page image instead. Both are optional: without them a page reads
+# exactly as before. OCR'd text is always labeled as such in the page text, and
+# the document is never reported as a clean extraction.
+
+OCR_FAILURE = "OCR"
+OCR_NOTICE = ("[Parser notice: This page was read from the page image with OCR because its text layer "
+              "is missing, unreadable, or incomplete. Recognition errors are possible; check the official "
+              "PDF before relying on exact wording.]")
+# Stored in the hosted copy's page failure column when the text layer drops
+# words drawn as shapes and OCR was unavailable to recover them.
+SPARSE_FAILURE = ("Some words on this page are drawn as shapes and are missing from its text layer; "
+                  "check the official PDF for the full wording")
+
+
+def ocr_warning(number: int) -> str:
+    return (f"Page {number} text was recovered with OCR from the page image; recognition errors are "
+            "possible. Check the official PDF before relying on exact wording.")
+
+
+def sparse_warning(number: int) -> str:
+    return f"Page {number} extraction failed: {SPARSE_FAILURE}."
+
+
+OCR_DPI = 300
+OCR_MAX_PIXELS = 14_000_000
+OCR_PAGE_SECONDS = 60
+OCR_DOCUMENT_SECONDS = 150
+# Glyph-shaped outlines anywhere on a text-layer page that make it worth
+# checking against OCR, and the count in the page body that marks it incomplete
+# when OCR is unavailable. Letterhead seals and logos stay under the second;
+# sentences drawn as shapes do not.
+OCR_CHECK_GLYPHS = 20
+SPARSE_GLYPHS = 100
+# Letters OCR must find beyond the text layer, in runs of at least
+# OCR_RUN_LETTERS, before the text layer counts as incomplete. Signature and
+# e-signature envelope stamps are left out of the comparison.
+OCR_MISSING_LETTERS = 36
+OCR_RUN_LETTERS = 12
+_STAMP_LINE = re.compile(r"docusign envelope|digitally signed|^\s*date:\s*\d{4}\.\d{2}\.\d{2}", re.I)
+
+
+def ocr_available() -> bool:
+    """pypdfium2 and tesseract are both installed (ACQUISITION_GOV_PDF_OCR=0 turns OCR off)."""
+    if os.environ.get("ACQUISITION_GOV_PDF_OCR", "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if shutil.which("tesseract") is None:
+        return False
+    try:
+        import pypdfium2  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+class _PageOcr:
+    """Renders pages with pypdfium2 and reads them with tesseract, within a time budget."""
+
+    def __init__(self, body: bytes, budget: float = OCR_DOCUMENT_SECONDS):
+        self.body = body
+        self.deadline = time.monotonic() + budget
+        self._document = None
+        self.tesseract = shutil.which("tesseract")
+
+    def _page_image(self, index: int) -> bytes:
+        import pypdfium2
+        if self._document is None:
+            self._document = pypdfium2.PdfDocument(self.body)
+        page = self._document[index]
+        width, height = page.get_size()
+        scale = OCR_DPI / 72
+        if width * height * scale * scale > OCR_MAX_PIXELS:
+            scale = (OCR_MAX_PIXELS / max(width * height, 1)) ** .5
+        bitmap = page.render(scale=scale, grayscale=True)
+        if bitmap.n_channels != 1:
+            raise RuntimeError("unexpected bitmap layout")
+        w, h, stride = bitmap.width, bitmap.height, bitmap.stride
+        raw = bytes(bitmap.buffer)
+        rows = raw if stride == w else b"".join(raw[y * stride:y * stride + w] for y in range(h))
+        # A binary PGM: tesseract reads it from stdin without Pillow.
+        return b"P5 %d %d 255\n" % (w, h) + rows
+
+    def read(self, index: int) -> str:
+        """The page's OCR text ("" when nothing was recognized); raises on failure or timeout."""
+        remaining = self.deadline - time.monotonic()
+        if remaining < 2 or self.tesseract is None:
+            raise TimeoutError("OCR time budget exhausted")
+        image = self._page_image(index)
+        result = subprocess.run(
+            [self.tesseract, "stdin", "stdout", "--psm", "3"], input=image,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=min(OCR_PAGE_SECONDS, remaining), env=dict(os.environ, OMP_THREAD_LIMIT="1"),
+        )
+        if result.returncode:
+            raise RuntimeError(f"tesseract exited with status {result.returncode}")
+        text = result.stdout.decode("utf-8", "replace").replace("\f", "")
+        lines = [line.rstrip() for line in text.splitlines()]
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _letters(text: str) -> str:
+    return re.sub(r"[^a-z]", "", text.casefold())
+
+
+def _ocr_missing_letters(layer: str, ocr: str) -> int:
+    """Letters OCR read that the text layer lacks, counted in runs of OCR_RUN_LETTERS or more."""
+    seen = _letters(layer)
+    found = _letters("\n".join(line for line in ocr.splitlines() if not _STAMP_LINE.search(line)))
+    matcher = difflib.SequenceMatcher(None, seen, found, autojunk=False)
+    return sum(j2 - j1 for tag, _, _, j1, j2 in matcher.get_opcodes()
+               if tag in ("insert", "replace") and j2 - j1 >= OCR_RUN_LETTERS)
+
+
+def _extract_page(reader, number: int, warnings: list[str], ocr: _PageOcr | None = None) -> tuple[str, str]:
+    """One page's text and how it was read: "text", "outlined", "ocr", "sparse" or "failed".
+
+    Appends this page's warnings. With `ocr`, a page whose text layer is
+    missing, unreadable, outlined, or demonstrably incomplete is read from the
+    page image instead, prefixed with OCR_NOTICE.
+    """
+    page_warnings: list[str] = []
+    kind = "text"
+    glyph_count = page_glyph_count = 0
+    try:
+        page = reader.pages[number - 1]
+        contents = page.get_contents()
+        if contents is not None and len(contents.get_data()) > MAX_PDF_PAGE_STREAM_BYTES:
+            raise RuntimeError("decoded page content exceeds the parser limit")
+        text = page.extract_text() or ""
+        try:
+            is_outlined = _has_outlined_text(page, reader, extracted_text=text)
+        except Exception as exc:
+            is_outlined = False
+            page_warnings.append(f"Page {number} outlined-text check failed: {type(exc).__name__}.")
+        if is_outlined:
+            kind = "outlined"
+            # Extractable fragments can retain deleted wording while the
+            # replacement rule is drawn as outlines. Do not expose those
+            # fragments as a usable account of this page's requirements.
+            text = "[Parser notice: This page contains text drawn as outlines. Important words could not be extracted. Read the official PDF before deciding which rule applies.]"
+            page_warnings.append(f"Page {number} contains outlined text that could not be recovered; important words may be missing. Consult the official PDF.")
+        glyphs = re.findall(r"/(?:i?\d+)(?=/|\s|$)", text)
+        if len(glyphs) >= 20 and text.count("/i255") >= 10 and sum(map(len, glyphs)) > len(text) * 0.5:
+            raise UnreadableFontEncoding("unresolved glyph identifiers")
+        if kind == "text" and text.strip():
+            try:
+                glyph_count = len(_outline_glyphs(page, reader))
+                page_glyph_count = len(_outline_glyphs(page, reader, whole_page=True))
+            except Exception:
+                glyph_count = page_glyph_count = 0
+    except Exception as exc:
+        kind = "failed"
+        page_warnings.append(f"Page {number} extraction failed: {type(exc).__name__}.")
+        text = ""
+        if isinstance(exc, UnreadableFontEncoding):
+            page_warnings.append(f"Page {number} has unreadable font encoding; consult the official PDF for its text.")
+
+    empty = kind == "text" and not text.strip()
+    # Letters drawn in a letterhead or footer count here too: OCR decides whether they matter.
+    check = kind == "text" and page_glyph_count >= OCR_CHECK_GLYPHS
+    if ocr is not None and (kind in ("failed", "outlined") or empty or check):
+        try:
+            recognized = ocr.read(number - 1)
+        except Exception as exc:
+            recognized = None
+            page_warnings.append(f"Page {number} OCR failed: {type(exc).__name__}.")
+        if recognized and len(_letters(recognized)) >= 20 and (
+                not check or _ocr_missing_letters(text, recognized) >= OCR_MISSING_LETTERS):
+            warnings.extend(w for w in page_warnings if "outlined-text check failed" in w)
+            warnings.append(ocr_warning(number))
+            return f"{OCR_NOTICE}\n{recognized}", "ocr"
+    if kind == "text" and glyph_count >= SPARSE_GLYPHS:
+        kind = "sparse"
+        page_warnings.append(sparse_warning(number))
+    warnings.extend(page_warnings)
+    return text, kind
+
+
 def _read_pdf(
-    body: bytes, *, page_start: int, page_end: int | None, allow_all_pages: bool = False
+    body: bytes, *, page_start: int, page_end: int | None, allow_all_pages: bool = False, ocr: bool = False
 ) -> tuple[str, str, list[str], dict[str, Any], int, int]:
+    """Page-numbered text, status, warnings, fields, total pages, last page read.
+
+    `ocr=True` reads pages without a usable text layer from the page image
+    when OCR is available (see ocr_available); the hosted copy's loader asks
+    for it. The MCP server's own PDF worker does not.
+    """
     warnings: list[str] = []
     try:
         reader = PdfReader(io.BytesIO(body))
@@ -244,34 +456,15 @@ def _read_pdf(
     pages: list[tuple[int, str]] = []
     empty = 0
     outlined_pages = 0
+    flagged_pages = 0
     extracted = 0
+    reader_ocr = _PageOcr(body) if ocr and ocr_available() else None
     for number in range(page_start, end + 1):
-        try:
-            page = reader.pages[number - 1]
-            contents = page.get_contents()
-            if contents is not None and len(contents.get_data()) > MAX_PDF_PAGE_STREAM_BYTES:
-                raise RuntimeError("decoded page content exceeds the parser limit")
-            text = page.extract_text() or ""
-            try:
-                is_outlined = _has_outlined_text(page, reader, extracted_text=text)
-            except Exception as exc:
-                is_outlined = False
-                warnings.append(f"Page {number} outlined-text check failed: {type(exc).__name__}.")
-            if is_outlined:
-                outlined_pages += 1
-                # Extractable fragments can retain deleted wording while the
-                # replacement rule is drawn as outlines. Do not expose those
-                # fragments as a usable account of this page's requirements.
-                text = "[Parser notice: This page contains text drawn as outlines. Important words could not be extracted. Read the official PDF before deciding which rule applies.]"
-                warnings.append(f"Page {number} contains outlined text that could not be recovered; important words may be missing. Consult the official PDF.")
-            glyphs = re.findall(r"/(?:i?\d+)(?=/|\s|$)", text)
-            if len(glyphs) >= 20 and text.count("/i255") >= 10 and sum(map(len, glyphs)) > len(text) * 0.5:
-                raise UnreadableFontEncoding("unresolved glyph identifiers")
-        except Exception as exc:
-            warnings.append(f"Page {number} extraction failed: {type(exc).__name__}.")
-            text = ""
-            if isinstance(exc, UnreadableFontEncoding):
-                warnings.append(f"Page {number} has unreadable font encoding; consult the official PDF for its text.")
+        text, kind = _extract_page(reader, number, warnings, reader_ocr)
+        if kind == "outlined":
+            outlined_pages += 1
+        elif kind in ("ocr", "sparse"):
+            flagged_pages += 1
         cleaned = text.strip()
         remaining = MAX_PDF_TEXT_CHARACTERS - extracted
         if len(cleaned) > remaining:
@@ -290,7 +483,7 @@ def _read_pdf(
         status = "unextractable"
         if empty == len(pages):
             warnings.append("Selected pages contain no extractable text and may be scanned images.")
-    elif empty or outlined_pages or any("parser limit" in warning for warning in warnings):
+    elif empty or outlined_pages or flagged_pages or any("parser limit" in warning for warning in warnings):
         status = "partial"
         if empty:
             warnings.append(f"{empty} selected page(s) contained no extractable text.")

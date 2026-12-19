@@ -40,12 +40,16 @@ def test_snapshot_adjacent_dates_choose_latest_value_before_worker_first_match_s
     assert text[start:end].strip() == 'March 13, 2026'
 
 
-def test_saved_gsa_incomplete_rules_are_replaced_with_explanation_and_official_link():
+def test_saved_gsa_incomplete_rules_are_replaced_with_explanation_and_official_link(monkeypatch):
+    # Without OCR (local loads; the origin server requires OCR and recovers the page instead).
+    monkeypatch.setattr(loader._pdf, 'ocr_available', lambda: False)
     source_url = 'https://www.acquisition.gov/sites/default/files/page_file_uploads/GSA_RFO_Deviation_Part-8_Supplement-1.pdf'
     parsed = loader.parse_pdf((FIXTURES / 'gsa-part8-supplement1.pdf').read_bytes(), source_url=source_url)
     assert len(parsed['pages']) == 2
     assert parsed['pages'][1]['failure'], 'the audited Required Use replacement words are missing on page 2'
-    for page in (page for page in parsed['pages'] if page['failure']):
+    # Page 1 draws sentences as shapes too ("subsequent review has identified the need..."): flagged, text kept.
+    assert parsed['pages'][0]['failure'] == loader._pdf.SPARSE_FAILURE and parsed['pages'][0]['text']
+    for page in parsed['pages'][1:]:
         assert 'Important words drawn as outlines could not be extracted' in page['failure']
         assert f'Read the official PDF: {source_url}' in page['failure']
         assert page['text'] == '', 'empty extraction makes the existing Worker report an incomplete status'

@@ -37,7 +37,8 @@ function fixtureDatabase(): string {
   const [python, ...prefix] = process.env.ACQ_PYTHON ? [process.env.ACQ_PYTHON]
     : existsSync(venv) ? [venv] : ["uv", "run", "--frozen", "--python", "3.12", "--project", project, "python"];
   const dir = mkdtempSync(join(tmpdir(), "acquisition-gov-"));
-  const options = {stdio: ["ignore", "ignore", "inherit"] as any, env: {...process.env, PYTHONPATH: join(project, "src")}};
+  // Loaded without OCR, as CI loads it: scripts/parity.py compares with the Python server, which never OCRs.
+  const options = {stdio: ["ignore", "ignore", "inherit"] as any, env: {...process.env, PYTHONPATH: join(project, "src"), ACQUISITION_GOV_PDF_OCR: "0"}};
   execFileSync(python, [...prefix, join(ROOT, "deploy/acquisition-gov/test/fixture_recording.py"), join(dir, "rec")], options);
   execFileSync(python, [...prefix, join(ROOT, "scripts/load_acquisition_gov.py"), "--local", join(dir, "d1.sqlite"), "--replay", join(dir, "rec")], options);
   return join(dir, "d1.sqlite");
@@ -319,6 +320,27 @@ for (const name of ["doe-part19", "hhs-amendment3", "nasa-part13"]) {
     sqlite.close();
   });
 }
+
+test("a page the loader read with OCR is labeled and never a complete extraction", async () => {
+  const {sqlite, db: local} = copy();
+  const source = (await data("list_rfo_agency_deviations", {part: 10}, local)).results[2];
+  const doc = sqlite.prepare("SELECT doc FROM sources WHERE key = ? AND snapshot = (SELECT value FROM meta WHERE key = 'current')")
+    .get(`pdf:${UPLOADS}/NASA_RFO_Deviation_Part-10.pdf`)!.doc as string;
+  const before = await data("get_rfo_agency_deviation", {source_id: source.source_id, page_start: 1, page_end: 1}, local);
+  assert.equal(before.text_extraction_status, "complete");
+  sqlite.prepare("UPDATE pages SET failure = 'OCR' WHERE doc = ? AND page = 1").run(doc);
+  const ocr = await data("get_rfo_agency_deviation", {source_id: source.source_id, page_start: 1, page_end: 1}, local);
+  assert.equal(ocr.text_extraction_status, "partial");
+  assert.equal(ocr.page_numbered_text, before.page_numbered_text);
+  assert.ok(ocr.warnings.includes("Page 1 text was recovered with OCR from the page image; recognition errors are possible. Check the official PDF before relying on exact wording."));
+  assert.ok(!ocr.warnings.some((w: string) => w.includes("extraction failed")));
+  // Words missing from a kept text layer (no OCR to recover them) are partial too.
+  sqlite.prepare("UPDATE pages SET failure = 'Some words are missing' WHERE doc = ? AND page = 1").run(doc);
+  const sparse = await data("get_rfo_agency_deviation", {source_id: source.source_id, page_start: 1, page_end: 1}, local);
+  assert.equal(sparse.text_extraction_status, "partial");
+  assert.ok(sparse.warnings.includes("Page 1 extraction failed: Some words are missing."));
+  sqlite.close();
+});
 
 test("audit section phrasing FAR 10.001 resolves the exact section", async () => {
   for (const section of ["FAR 10.001", "Section 10.001", "§ 10.001"]) {
