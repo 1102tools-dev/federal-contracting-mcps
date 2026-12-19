@@ -26,6 +26,7 @@ that stopped picks up where it left off without asking again.
 import argparse
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import socket
@@ -123,7 +124,8 @@ class Http:
                     self._store(key, e.code, None)
                     self.errors.append((method, path, e.code, msg))
                     return None
-            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError,
+                    http.client.HTTPException) as e:  # IncompleteRead: a big reply cut off mid-body (2026-12-19)
                 last_err = repr(e)
             except ValueError as e:  # not JSON
                 last_err = "bad JSON: %r" % e
