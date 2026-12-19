@@ -129,3 +129,15 @@ def test_day_drift_between_refetch_and_missing_is_queued_not_a_mismatch():
          "body": {"filters": {"time_period": [{"start_date": "2026-08-13", "end_date": "2026-08-13"}]}}}
     tally = c.run([q], lambda *a: {"answer": mid}, lambda *a: live, out=lambda *_: None)
     assert tally["mismatched"] == 0 and tally["off_days"] == ["2026-08-13"]
+
+
+def test_day_where_copy_has_more_than_live_is_a_note_but_a_doubled_day_is_a_mismatch():
+    import compare_live as cl
+    def day(x):
+        return {"results": [{"aggregated_amount": x}]}
+    extra = cl.cmp_day_total(day(246394669.60), day(261724908.08))
+    assert extra and extra[0].startswith("note: total:") and "copy has more" in extra[0]
+    doubled = cl.cmp_day_total(day(100_000_000.0), day(200_000_000.0))
+    assert doubled and not doubled[0].startswith("note:")
+    missing = cl.cmp_day_total(day(100_000_000.0), day(80_000_000.0))
+    assert missing and not missing[0].startswith("note:")
