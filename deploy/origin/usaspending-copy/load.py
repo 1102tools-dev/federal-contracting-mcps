@@ -388,6 +388,7 @@ def apply_changes(args) -> None:
     con = duckdb.connect(os.path.join(tmp_out, "copy.duckdb"))
     con.execute(f"SET memory_limit='{args.memory}'")
     con.execute(f"SET threads={args.threads}")
+    con.execute("SET preserve_insertion_order=false")
     scratch = tempfile.mkdtemp(prefix="apply-", dir=args.scratch or tmp_out)
     con.execute(f"SET temp_directory='{scratch}'")
     tx_cols = [r[0] for r in con.execute("DESCRIBE tx").fetchall()]
@@ -431,15 +432,20 @@ def apply_changes(args) -> None:
         # Transactions USAspending deleted: their awards are rebuilt (or dropped when nothing is left).
         con.execute("""INSERT INTO touched SELECT DISTINCT contract_award_unique_key FROM gone
                        WHERE contract_award_unique_key NOT IN (SELECT contract_award_unique_key FROM touched)""")
-    con.execute("BEGIN")
+    # No single transaction: DuckDB keeps a transaction's changes in memory until COMMIT, and one day's changes
+    # (312,491 rows, 2026-12-19) did not fit in 3GB. tmp_out is a private copy that is thrown away on any
+    # failure, so each step commits (and checkpoints) on its own.
     if n_gone:
         con.execute("DELETE FROM tx WHERE contract_transaction_unique_key IN "
                     "(SELECT contract_transaction_unique_key FROM gone)")
     con.execute("DELETE FROM tx WHERE contract_transaction_unique_key IN (SELECT contract_transaction_unique_key FROM chg1)")
+    con.execute("CHECKPOINT")
     con.execute("INSERT INTO tx BY NAME SELECT * EXCLUDE (is_delete) FROM chg1 WHERE NOT is_delete")
+    con.execute("CHECKPOINT")
     con.execute("CREATE TEMP TABLE old_ids AS SELECT contract_award_unique_key, award_rowid FROM awards "
                 "WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)")
     con.execute("DELETE FROM awards WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)")
+    con.execute("CHECKPOINT")
     con.execute("CREATE TEMP TABLE pick AS " + PICK_SQL.format(
         where="WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)"))
     con.execute("""INSERT INTO awards BY NAME
@@ -448,7 +454,6 @@ def apply_changes(args) -> None:
                coalesce(o.award_rowid, nextval('award_seq')) AS award_rowid
         FROM tx t JOIN pick p ON t.rowid = p.rid
         LEFT JOIN old_ids o USING (contract_award_unique_key)""")
-    con.execute("COMMIT")
     con.execute("CHECKPOINT")
     # Keyword index: drop every touched award's entry (gone awards included), then re-add the survivors.
     db = sqlite3.connect(os.path.join(tmp_out, "fts.sqlite"))

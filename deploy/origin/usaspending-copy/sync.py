@@ -541,6 +541,11 @@ def make_live(data: str, manifest: dict, new: str, data_date: str, changes_throu
     return info
 
 
+# DuckDB's own limit inside the apply container's cap (--apply-memory, 6g): 2026-12-19's 312,491 changes failed
+# at 3GB.
+APPLY_DUCKDB_MEMORY = "4GB"
+
+
 def apply_cmd(data: str, image: str, live: str, new: str, names: list[str], memory: str,
               deletes: list[str] | None = None) -> list[str]:
     uid, gid = os.getuid(), os.getgid()
@@ -551,7 +556,7 @@ def apply_cmd(data: str, image: str, live: str, new: str, names: list[str], memo
             "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--cpu-shares", "256",
             "-v", f"{data}:/data", "--entrypoint", "python", image, "load.py", "apply",
             "--base", f"/data/{live}", "--out", f"/data/{new}", *zips,
-            "--scratch", "/data/scratch", "--memory", "3GB", "--threads", "2"]
+            "--scratch", "/data/scratch", "--memory", APPLY_DUCKDB_MEMORY, "--threads", "2"]
 
 
 def main(argv: list[str] | None = None, runner=None) -> int:
@@ -577,7 +582,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
                         "(downloads ~1.2 GB once per Delta file); off by default")
     p.add_argument("--min-free-gb", type=float, default=40, help="free space the fast disk needs before a build")
     p.add_argument("--hot-memory", default="5g", help="memory cap for the hot.duckdb build (DuckDB itself: 3GB)")
-    p.add_argument("--apply-memory", default="5g", help="memory cap for load.py apply (DuckDB itself: 3GB)")
+    p.add_argument("--apply-memory", default="6g", help="memory cap for load.py apply (DuckDB itself: 4GB)")
     p.add_argument("--slim-memory", default="2g", help="memory cap for the slim index build")
     p.add_argument("--local", action="store_true", help="run builders with this Python instead of the image")
     args = p.parse_args(argv)
