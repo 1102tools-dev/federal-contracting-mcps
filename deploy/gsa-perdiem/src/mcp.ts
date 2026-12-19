@@ -6,9 +6,12 @@ import {dumps, loads} from "./py.ts";
 import {TOOLS, callTool, type Context} from "./tools.ts";
 import {DeadlineExceeded, PACKAGE_VERSION, Upstream, type CacheLike} from "./upstream.ts";
 
-// Stateless MCP over streamable HTTP with JSON responses, served by this
-// Worker: bundled GSA files from D1, live GSA Per Diem API calls with the
-// operator's key. Answers match the gsa-perdiem-mcp Python server.
+// Stateless MCP over streamable HTTP with JSON responses: bundled GSA files
+// from a copy (SQLite on the origin server, src/origin.ts; D1 in development
+// and tests), live GSA Per Diem API calls with the operator's key. In
+// production the Worker sends every call to the origin server and is a pure
+// pass-through to the GSA API only when it is down. Answers match the
+// gsa-perdiem-mcp Python server.
 
 /** The gsa-perdiem-mcp package version this Worker answers as. */
 export const SERVER_VERSION = PACKAGE_VERSION;

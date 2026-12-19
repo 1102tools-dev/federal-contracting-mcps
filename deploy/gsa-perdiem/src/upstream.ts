@@ -1,7 +1,11 @@
 // Live GSA Per Diem API calls with the operator's api.data.gov key, guarded
 // like the package's hosted mode (server.py _get, _pacing.py): a 24-hour
-// response cache, a D1-coordinated hourly upstream budget below api.data.gov's
-// 1,000 requests/hour, spacing between calls, and the provider's 429 cooldown.
+// response cache, an hourly upstream budget below api.data.gov's 1,000
+// requests/hour, spacing between calls, and the provider's 429 cooldown. On
+// the origin server (src/origin.ts, one process) the budget, spacing and
+// cooldown are kept in memory and the cache is its MemoryCache; with `db` set
+// (a D1-backed Worker, now only in development and tests) they are shared
+// through D1.
 import PACKAGE from "../../../servers/gsa-perdiem-mcp/server.json" with {type: "json"};
 import type {Database} from "./data.ts";
 import {PyFloat, dumps, loads, quote, quotePlus, squash, strip, pySlice} from "./py.ts";
@@ -217,7 +221,7 @@ export class Upstream {
     return this.cache && this.cacheSeconds > 0 ? new Request(`${this.cacheOrigin}/__gsa-api-cache/v1/${path}`) : null;
   }
 
-  /** Reserve one call in the rolling hour (D1-coordinated across isolates when db is set),
+  /** Reserve one call in the rolling hour (in memory; shared through D1 when db is set),
    * checking provider cooldown first so a long 429 cooldown never burns hourly quota. */
   private async reserveHourly(): Promise<void> {
     const now = this.clock() / 1000;
