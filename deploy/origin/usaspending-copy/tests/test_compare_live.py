@@ -97,9 +97,10 @@ def test_live_index_drift_is_a_note_and_a_missing_day_is_a_mismatch():
     assert tally["matched"] == 1 and lines[0].startswith("ok") and lines[1].strip().startswith("note: ")
 
 
-def test_day_checks_cover_sixty_days_ending_four_days_back():
+def test_day_checks_cover_150_days_ending_four_days_back():
+    """Past DoD's ~90-day release lag, so late DoD days get checked (and re-fetched)."""
     days = [q for q in cl.queries(dt.date(2026, 12, 19)) if q["kind"] == "day_total"]
-    assert len(days) == 60 and days[0]["name"] == "day total 2026-12-15" and days[-1]["name"] == "day total 2026-10-17"
+    assert len(days) == 150 and days[0]["name"] == "day total 2026-12-15" and days[-1]["name"] == "day total 2026-07-19"
 
 
 def test_off_days_go_to_the_refetch_file(tmp_path):
@@ -113,3 +114,18 @@ def test_off_days_go_to_the_refetch_file(tmp_path):
         assert False
     except OSError:
         pass
+
+
+def test_day_drift_between_refetch_and_missing_is_queued_not_a_mismatch():
+    import compare_live as c
+    live = {"results": [{"aggregated_amount": 100000.0}]}
+    small = {"results": [{"aggregated_amount": 99500.0}]}   # 0.5%: drift
+    mid = {"results": [{"aggregated_amount": 97000.0}]}     # 3%: re-fetch, not a mismatch
+    big = {"results": [{"aggregated_amount": 90000.0}]}     # 10%: mismatch
+    assert c.cmp_day_total(live, small)[0].startswith("note: total")
+    assert c.cmp_day_total(live, mid)[0].startswith("note: refetch:")
+    assert not c.cmp_day_total(live, big)[0].startswith("note:")
+    q = {"name": "day total 2026-08-13", "tool": "spending_over_time", "kind": "day_total", "method": "POST", "path": "/",
+         "body": {"filters": {"time_period": [{"start_date": "2026-08-13", "end_date": "2026-08-13"}]}}}
+    tally = c.run([q], lambda *a: {"answer": mid}, lambda *a: live, out=lambda *_: None)
+    assert tally["mismatched"] == 0 and tally["off_days"] == ["2026-08-13"]
