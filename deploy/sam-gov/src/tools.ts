@@ -632,7 +632,9 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     // records left active without an archive date; treat them as expired.
     const undatedCutoff = new Date(now.getTime() - 365 * 86_400_000).toISOString().slice(0, 10);
     q.where.push(
-      `(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc >= ? OR (o.response_deadline_utc IS NULL AND o.posted_date >= ?))`,
+      // A deadline before the posting date is a typo in SAM.gov's data (e.g. a year off); treat it like
+      // an undated notice instead of hiding an open solicitation as expired.
+      `(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc >= ? OR ((o.response_deadline_utc IS NULL OR substr(o.response_deadline_utc, 1, 10) < o.posted_date) AND o.posted_date >= ?))`,
     );
     q.params.push(...NO_RESPONSE_TYPES, now.toISOString().slice(0, 19) + "Z", undatedCutoff);
     q.notes.push("Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept); set include_past_deadlines to true to include them.");

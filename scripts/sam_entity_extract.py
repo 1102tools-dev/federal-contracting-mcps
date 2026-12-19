@@ -106,8 +106,21 @@ def parse_row(line):
         'businessTypes':{'businessTypeList':[{'businessTypeCode':v} for v in business],
         'sbaBusinessTypeList':[dict(sbaBusinessTypeCode=v[:2],**({'certificationExitDate':_date(v[2:])} if len(v)>2 else {})) for v in sba]}},
         'assertions':{'goodsAndServices':{'primaryNaics':row['primary_naics'],
-        'naicsList':[dict(naicsCode=v[:6], **({'sbaSmallBusiness':v[6:]} if v[6:] in ('Y','N') else {})) for v in naics]}}}
+        'naicsList':[_naics_entry(v) for v in naics]}}}
     return row
+
+def _naics_entry(v):
+    """One NAICS code and its small-business flag. The extract suffixes each code with Y (small),
+    N (not small) or E (small under the code's size-standard exception, e.g. 541519's IT value-added
+    reseller or 541330's military engineering); SAM.gov's entity API reports E as small (Y)."""
+    flag = v[6:]
+    entry = {'naicsCode': v[:6]}
+    if flag in ('Y', 'N'):
+        entry['sbaSmallBusiness'] = flag
+    elif flag == 'E':
+        entry['sbaSmallBusiness'] = 'Y'
+        entry['naicsException'] = 'Y'
+    return entry
 
 def _quarantined(fields, reason):
     """Identity of a skipped row, so search can say this company's record was dropped."""

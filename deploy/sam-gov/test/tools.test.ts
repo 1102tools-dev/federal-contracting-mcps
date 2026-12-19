@@ -2266,3 +2266,14 @@ test("Opus audit: blank-NAICS bucket keeps archived no-response count, all-skipp
   const sumArchived: any = await summarizeOpportunities(rolloverDb as any, {group_by: "agency", include_archived: true}, NOW, historyDatabase([]) as any);
   assert.equal(sumArchived.total_matches, 1, "summarize_opportunities(include_archived=true) must include active rows whose archive_date just passed");
 });
+
+test("an open solicitation whose deadline is a typo before its posting date stays in default search", async () => {
+  // Seen 2026-12-19: 36C26127Q0112_2 posted 2026-12-18 with a deadline of 2026-01-12 (a year off).
+  const typo = database(true, [notice(21, {title: "Typo deadline", posted_at: "2026-09-25 09:00:00", posted_date: "2026-09-25",
+    response_deadline: "2025-10-10T14:00:00-04:00", response_deadline_utc: "2025-10-10T18:00:00Z"})]);
+  const result = await searchOpportunities(typo, {}, NOW);
+  assert.deepEqual(ids(result), [21]);
+  // A real past deadline (after posting) is still hidden.
+  const past = database(true, [notice(22, {response_deadline: "2026-09-20T14:00:00-04:00", response_deadline_utc: "2026-09-20T18:00:00Z"})]);
+  assert.deepEqual(ids(await searchOpportunities(past, {}, NOW)), []);
+});

@@ -105,3 +105,15 @@ class EntityExtractTests(unittest.TestCase):
             p=Path(td)/'bad.zip'
             with zipfile.ZipFile(p,'w') as z:z.writestr('../entities.dat',FIXTURE.read_bytes())
             with self.assertRaises(ValueError):list(m.iter_rows(p))
+
+
+def test_naics_exception_suffix_is_small_with_exception_marker():
+    import importlib.util, sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("sam_entity_extract", root / "scripts/sam_entity_extract.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    assert mod._naics_entry("541519E") == {"naicsCode": "541519", "sbaSmallBusiness": "Y", "naicsException": "Y"}
+    assert mod._naics_entry("541330Y") == {"naicsCode": "541330", "sbaSmallBusiness": "Y"}
+    assert mod._naics_entry("236220N") == {"naicsCode": "236220", "sbaSmallBusiness": "N"}
+    assert mod._naics_entry("561210") == {"naicsCode": "561210"}
