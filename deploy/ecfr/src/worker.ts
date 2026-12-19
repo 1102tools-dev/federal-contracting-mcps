@@ -183,7 +183,7 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
         // Edge L1 cache -> RATE_COUNTER DO -> direct live fetch() to ecfr.gov.
         return await withEdgeCache(
           body,
-          {service: "ecfr", ttl: ECFR_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, variant: modern ? "modern" : "legacy", waitUntil},
+          {service: "ecfr", ttl: ECFR_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, variant: modern ? "modern" : "legacy", request, waitUntil},
           async () => {
             if (!countedExact && !await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) {
               return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
@@ -228,7 +228,7 @@ async function throughOrigin(request: Request, body: ArrayBuffer, env: Env, back
   const tool = toolName(body);
   return await withEdgeCache(
     body,
-    {service: "ecfr", ttl: ORIGIN_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, variant: modern ? "modern" : "legacy", waitUntil},
+    {service: "ecfr", ttl: ORIGIN_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, variant: modern ? "modern" : "legacy", request, waitUntil},
     async () => {
       if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
       // Calls that read eCFR live count toward the live limit wherever they run.
