@@ -161,13 +161,15 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
   if (url.pathname === "/health") {
     if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
     if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil);
-    if (!env.PERDIEM_API_KEY?.trim()) {
-      return json({status: "error", reason: "missing_api_key"}, 503);
-    }
+    // The key is needed only for lookups that go to the GSA API.
+    const keyMissing = !env.PERDIEM_API_KEY?.trim();
     if (viaOrigin(env)) {
-      // The origin server's own health, or the pass-through's when it is down.
+      // The origin server's own health, or the pass-through's when it is down:
+      // the pass-through sends every lookup to the GSA API, so it needs the key.
       return await originFirst(env, "/health", {method: "GET", headers: forwardHeaders(request), body: null},
-        async () => json({status: "ok", mode: "pass_through", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}),
+        async () => keyMissing
+          ? json({status: "error", reason: "missing_api_key", mode: "pass_through"}, 503)
+          : json({status: "ok", mode: "pass_through", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}),
         {}, {fallback: "pass-through"});
     }
     try {
@@ -181,7 +183,10 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
       return json({status: "error", reason: "d1_unavailable"}, 503);
     }
     // As the container reported it: "development" when no release is recorded.
-    return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION});
+    // Without the key the copy still answers ZIP, state and M&IE lookups for
+    // bundled years; city lookups it can't settle and other years fail, so say so.
+    return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION,
+      ...(keyMissing ? {gsa_api: "missing_api_key"} : {})});
   }
   if (request.method !== "POST") return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
   if (Number(request.headers.get("Content-Length") ?? "0") > MAX_BODY_BYTES) return tooLarge();

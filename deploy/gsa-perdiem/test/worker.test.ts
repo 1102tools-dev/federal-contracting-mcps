@@ -846,11 +846,16 @@ test("PD-1: reserveHourly runs before waitForSlot and coordinates budget + 429 c
   );
 });
 
-test("PD-3: /health returns 503 when PERDIEM_API_KEY, D1 release, or D1 itself is missing/unavailable", async () => {
+test("PD-3: /health returns 503 when the D1 release or D1 itself is missing/unavailable", async () => {
   const {env} = setup();
+  // The copy still answers bundled years without the key; health says the GSA API can't be asked.
   const noKey = await serve(new Request("https://gsa-perdiem.1102tools.com/health"), {...env, PERDIEM_API_KEY: ""});
-  assert.equal(noKey.status, 503);
-  assert.equal((await noKey.json() as any).reason, "missing_api_key");
+  assert.equal(noKey.status, 200);
+  const noKeyBody = await noKey.json() as any;
+  assert.equal(noKeyBody.status, "ok");
+  assert.equal(noKeyBody.gsa_api, "missing_api_key");
+  const withKey = await (await serve(new Request("https://gsa-perdiem.1102tools.com/health"), env)).json() as any;
+  assert.equal(withKey.gsa_api, undefined);
 
   const emptySql = new DatabaseSync(":memory:");
   emptySql.exec(schema);
@@ -936,6 +941,23 @@ test("with the origin server up, every MCP POST is answered there", async () => 
     assert.equal(gsaSeen.length, 0);
     assert.deepEqual(seen.map(s => s.split(" ")[1]), ["s3cret"]);
     assert.ok(seen[0].endsWith("/mcp s3cret"));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("via the origin server, /health needs the Worker's key only for the pass-through", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response('{"status":"ok","tools":7,"release_sha":"abc123"}',
+      {headers: {"Content-Type": "application/json", "X-1102tools-Release": "abc123"}})) as typeof fetch;
+    const up = await serve(new Request("https://gsa-perdiem.1102tools.com/health"), {...originEnv(), PERDIEM_API_KEY: undefined});
+    assert.equal(up.status, 200, "the origin server holds the key; the Worker's own is not needed");
+    assert.equal((await up.json() as any).status, "ok");
+    globalThis.fetch = (async () => { throw new TypeError("fetch failed"); }) as typeof fetch;
+    const down = await serve(new Request("https://gsa-perdiem.1102tools.com/health"), {...originEnv(), PERDIEM_API_KEY: ""});
+    assert.equal(down.status, 503, "the pass-through sends every lookup to the GSA API");
+    assert.deepEqual(await down.json(), {status: "error", reason: "missing_api_key", mode: "pass_through"});
   } finally {
     globalThis.fetch = realFetch;
   }
