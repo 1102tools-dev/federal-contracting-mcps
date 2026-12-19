@@ -65,18 +65,14 @@ def _parser_digest() -> str:
 
 PARSER_DIGEST = _parser_digest()
 PARSER_VERSION = f"{FORMAT}:{PARSER_DIGEST}"
-# Copies stamped before the switch carry "<package version>+<FORMAT>". The
-# parsing code is unchanged from 1.0.20 through 1.0.23, so those stamps match
-# the parser as it stood at the switch; they stop matching once it changes.
-_LEGACY_STAMPS = frozenset({"1.0.20+5", "1.0.21+5", "1.0.22+5", "1.0.23+5"})
-_DIGEST_AT_SWITCH = "7d48cbd37f90"
+# The digest line stays out of the hash so older checkouts' pins don't matter; the legacy
+# package-version stamps were retired when the parsing code changed on 2026-12-19.
+_DIGEST_AT_SWITCH = None
 
 
 def parser_matches(stored: str) -> bool:
     """True when a copy stamped `stored` was parsed by the code this loader runs."""
-    if stored == PARSER_VERSION:
-        return True
-    return stored in _LEGACY_STAMPS and FORMAT == 5 and PARSER_DIGEST == _DIGEST_AT_SWITCH
+    return stored == PARSER_VERSION
 HTML = (("text/html",), constants.MAX_HTML_BYTES)
 PDF = (("application/pdf",), constants.MAX_PDF_BYTES)
 PARTS = range(1, 54)
@@ -453,6 +449,11 @@ def unavailable(result: dict | None) -> bool:
     """Only an origin's explicit 404/410 is a durable recorded absence."""
     return bool(result and not result.get("transient")
                 and re.match(r"^Acquisition\.gov returned HTTP (?:404|410)\b", result.get("error", "")))
+
+
+def gone(message: str) -> bool:
+    """The page or PDF was removed from Acquisition.gov (not a passing failure)."""
+    return any(message.startswith(f"Acquisition.gov returned HTTP {code}") for code in (404, 410))
 
 
 def transient(message: str) -> bool:
@@ -1066,6 +1067,23 @@ class Loader:
         self.counts["fetched"] += 1
         if "error" in fetched:
             self.counts["fetch_errors"] += 1
+            # Any failure other than the source being removed (a 5xx, a network error, a maintenance page
+            # served as 200, an oversized body) keeps the last good copy instead of replacing it with an
+            # error row; the next run retries. Found 2026-12-19: a passing outage blanked a part for a day.
+            if (not gone(str(fetched["error"])) and previous_source and not previous_source.get("error")
+                    and previous_source.get("doc")):
+                self.counts["fetch_error_kept"] = self.counts.get("fetch_error_kept", 0) + 1
+                self.log(f"  kept last good copy of {key}: {str(fetched['error'])[:160]}")
+                if not key.startswith("pdf:"):
+                    kept = {**previous_source, "snapshot": snapshot}
+                    if batch_sources:
+                        self._source_buffer.append(kept)
+                        if len(self._source_buffer) >= 80:
+                            self.flush_sources()
+                    else:
+                        self.db.execute(inserts("sources", list(kept), [list(kept.values())]))
+                    self.stored.add(key)
+                return previous_source
         else:
             if kind:
                 row["source_id"] = source_id(kind, fetched["final_url"])
@@ -1209,8 +1227,8 @@ class Loader:
                 urls.remove(url)
                 continue
             old = previous_sources.get(f"pdf:{url}")
-            if fetched.get("transient") and old and not old["error"]:
-                self.counts["transient_kept"] += 1  # keep the last good copy
+            if "error" in fetched and not gone(str(fetched["error"])) and old and not old["error"]:
+                self.counts["transient_kept"] += 1  # keep the last good copy (carried forward below)
                 continue
             self.later(self.store(staging, f"pdf:{url}", fetched, None, "pdf",
                                   batch_sources=True, previous_source=old))
@@ -1219,14 +1237,19 @@ class Loader:
         await self.drain()
 
         # Guard against site-wide HTML DOM drift or 200-OK error pages overwriting live parts.
-        part_docs = self.db.query(
-            "SELECT d.info FROM sources s JOIN docs d ON d.id = s.doc WHERE s.snapshot = ? AND s.key LIKE 'part:%' AND s.error IS NULL",
+        # Fetch failures count too: a part with no good copy to keep is an error row, and if every
+        # part page failed to fetch the old guard saw zero pages and switched anyway.
+        part_rows = self.db.query(
+            "SELECT s.error AS error, d.info AS info FROM sources s LEFT JOIN docs d ON d.id = s.doc "
+            "WHERE s.snapshot = ? AND s.key LIKE 'part:%'",
             [staging],
         )
-        if part_docs:
-            failed_parts = sum(1 for r in part_docs if json.loads(r["info"]).get("error"))
-            if failed_parts / len(part_docs) > 0.2:
-                raise Abort(f"{failed_parts}/{len(part_docs)} fetched part pages failed to parse; stopping without switching.")
+        if part_rows:
+            failed_parts = sum(1 for r in part_rows
+                               if (r["error"] and not gone(str(r["error"])))
+                               or (r["info"] and json.loads(r["info"]).get("error")))
+            if failed_parts / len(part_rows) > 0.2:
+                raise Abort(f"{failed_parts}/{len(part_rows)} part pages failed to fetch or parse; stopping without switching.")
 
         # Indexed PDFs that neither this run nor the resumed one stored fresh
         # (not rechecked, or a transient failure) carry over from the current
