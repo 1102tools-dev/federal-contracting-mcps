@@ -40,6 +40,12 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 
 ## History
 
+### 2026-12-19 Overnight Audit and Releases (`1.0.24`, `1.0.25`)
+
+- **Stale re-parse P1:** the parser version followed the package version, so an edge-only release forced a full re-parse from old raw files. It now follows a digest of the parsing code (#411). The 09:40 run kept parser `5:7d48cbd37f90` and carried 1,323 PDFs forward.
+- **Source gaps:** 14 agency deviation PDFs linked from acquisition.gov return 404 at the source; `get_rfo_agency_deviation` reports the 404.
+- **Release 1.0.25:** edge changes (#412, #413). The release check timed out once during the Origin switch, then passed (1.0.25, 5 tools); PyPI publish completed on rerun. Cause not found; watch the next release.
+
 ### 2026-12-16 All-9-MCP Polish Pass (`1.0.19`)
 
 - **Worker HTTP edge polish (`deploy/acquisition-gov/src/worker.ts`):** Added `HEAD` support on `publicDocs` (`/privacy`, `/terms`, `/support`, `/.well-known/*` returning `200` with null body), added `Allow: GET` on `/health` HTTP 405, and moved `withinLocalLimit()` after method/body validation (passing `body` on `/mcp` so 405/413 never burn rate tokens and rate-limited JSON-RPC errors preserve `id`).

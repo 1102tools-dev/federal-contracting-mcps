@@ -46,6 +46,14 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-19 Overnight Audit Rounds 1–4: Copy Correctness and Completeness (`1.0.42`)
+
+- **Every difference traced to live's own records:** the 90 awards live counted for NAICS 541512 in Q3 FY26 and the copy did not were deleted on live (4) or had no action in the window per live's transactions (86); the one extra award has a 2026-07-01 action in live's record. The $9,100.22 DOC difference and the six largest day differences were transactions in live's award records that live's search index lacks. The copy was right in every case.
+- **No missing days:** daily contract totals for 2026-08-19..12-16 (120 days) compared with live: 86 days exact, the rest within 1.2% (live's index lag).
+- **Fixes:** award totals from transaction sums, keyword index on the award's own fields, recipient autocomplete in any word order (#415); NAICS category names from `ref/naics.json` (#417); copy memory budget DuckDB 3GB and 128MB index cache per worker after the copy sat at 4.6GB of its 6g limit (#419).
+- **Alarm:** `compare_live.py` notes live's index drift (counts 1%, totals 0.05%) and fails on any of the last 60 days more than 5% apart. origin-host run: **80 queries, 80 matched**.
+- **Stay on live:** `get_award_detail` (agency ids, account obligations, business categories, NAICS/PSC parents, subaward counts differ field by field), `search_awards`, the autocompletes and `search_recipients`.
+
 ### 2026-12-16 9-MCP Polish Pass & PyPI Release (`1.0.32` / `24cfef5`)
 
 - **Worker edge polish (`deploy/usaspending/src/index.ts`):** Enabled `GET || HEAD` on `publicDocs` (with `Cache-Control: no-store` on `/.well-known/openai-apps-challenge`), added `Allow: GET` on `/health` 405, moved `withinLocalLimit()` after method/body-size checks with `body`, added `sanitizeForwardHeaders(headers, env)`, and wrapped `catch` `explainUnavailable()` with `logToolCall()`.

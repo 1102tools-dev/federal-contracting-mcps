@@ -42,6 +42,13 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 
 ## History
 
+### 2026-12-19 Overnight Audit and Release (`1.1.23`)
+
+- **Completeness:** all 49 titles' dates match ecfr.gov's titles list.
+- **Part-by-part audit resumed** (stalled since Nov 1 at title 21): titles 21–28 at 2026-12-17; title 26 had 5 nodes in 4 parts that differed from eCFR's per-part answer and were rewritten; the rest matched. Further titles continue in later runs.
+- **Verify:** first origin-host run (title 40, 379 parts, 0 rows written).
+- **Release:** 1.1.23 ships the edge-cache handshake replay, edge ping and data-version check (#412, #413).
+
 ### 2026-12-16 Whole-Title `get_cfr_structure` D1 Speed Fix (`06a562f`)
 
 - **Shallow-depth D1 fast path (`deploy/ecfr/src/structure.ts`):** When `get_cfr_structure` is called for a whole title without `depth` (`target === null && depth === null`), fetches all nodes for small titles (`<= 6,000` nodes) or only the top 4 levels plus a fast node/size summary in the same single D1 batch for large titles (`> 6,000` nodes like Titles 48, 26, and 40). Eliminates the wasted 6,001-row D1 scan and 8–18 MB live `ecfr.gov` fallback on both cold misses and warm cache hits (zero schema changes, zero D1 writes).
