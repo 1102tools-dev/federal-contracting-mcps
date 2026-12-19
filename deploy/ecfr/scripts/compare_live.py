@@ -10,7 +10,7 @@ are normalized is reported as a date-only difference.
         https://ecfr.1102tools.com [--cases deploy/ecfr/test/parity-cases.json] [--only TEXT] [--json report.json]
 
 Each endpoint gets at most one request every 3.5 seconds (production allows
-20 a minute per address). Exits 1 if any case differs beyond dates.
+60 a minute per address). Exits 1 if any case differs beyond dates.
 """
 import argparse, datetime, difflib, json, re, sys, time, urllib.error, urllib.request
 from pathlib import Path
@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from parity import CASES, pretty, request  # noqa: E402
 
 DATE = re.compile(r"\b(20\d\d)-(\d\d)-(\d\d)\b")
-LIMITED = "limit of 20 calls per minute"
+LIMITED = "limit of 60 calls per minute"
 
 
 def normalize(body, today):

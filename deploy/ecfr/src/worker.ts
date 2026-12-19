@@ -48,7 +48,7 @@ const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 5
 // PER_MINUTE, and a call sent on to the Origin also toward LIVE_PER_MINUTE, since
 // the Origin's paced calls to eCFR are shared by everyone.
 const PER_MINUTE = 120;
-const LIVE_PER_MINUTE = 20;
+const LIVE_PER_MINUTE = 60;
 const LIVE_CALLS = "lookups that go to eCFR live, such as searches, version history and past dates (current regulation text allows 120 a minute)";
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any; result?: unknown; error?: unknown};
