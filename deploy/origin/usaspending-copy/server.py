@@ -1093,6 +1093,7 @@ TX_FIELDS = {
 }
 
 
+MAX_NAME_LITERALS = 5000  # matched name values written into the SQL (pushed into the scan); more go as a list
 MAX_TX_KEYWORD_AWARDS = int(os.environ.get("USASPENDING_COPY_MAX_TX_KEYWORD_AWARDS", "50000"))
 _A_COL = re.compile(r'\ba\."?([a-z_0-9]+)"?')
 
@@ -1152,14 +1153,15 @@ def _stem_forms(stem: str) -> list[str]:
     return [f for f in dict.fromkeys(c) if _min_stem(f) == stem]
 
 
-def _phrase_pat(toks: list[str], stem: bool, sep: str = _SEP) -> str:
+def _phrase_pat(toks: list[str], stem: bool, sep: str = _SEP, lead: bool = True) -> str:
     """RE2 / re pattern over lowercased text for upstream's phrase_prefix: the words in order, the last a prefix.
-    With stem, toks are stems and each earlier word may be any form that stems to it."""
+    With stem, toks are stems and each earlier word may be any form that stems to it. lead=False: without the
+    word boundary before the first word (the caller checks it)."""
     *head, last = toks
     forms = [_stem_forms(t) if stem else [t] for t in head]
     last_alt = [f for f in _stem_forms(last) if not f.startswith(last)] if stem else []
     bound = "[^0-9a-z_]" if sep == _SEP else "[^0-9a-z_\\n]"
-    return ("(?:^|" + bound + ")" + "".join("(?:" + "|".join(f) + ")" + sep for f in forms) +
+    return (("(?:^|" + bound + ")" if lead else "") + "".join("(?:" + "|".join(f) + ")" + sep for f in forms) +
             "(?:" + "|".join([last + "[0-9a-z_]*", *last_alt]) + ")")
 
 
@@ -1207,56 +1209,74 @@ def _name_src(db: Any) -> str:
     return "hot.award_display" if _display(db, NAME_COLS) else "awards"
 
 
-def _name_text(db: Any) -> dict[str, tuple[str, str]]:
+def _name_text(db: Any, src: str | None = None) -> dict[str, tuple[str, str]]:
     """Per column (its distinct values one per line, the same lowercased); the lowercased text has the same
-    offsets (values whose lowercase changes length are left out)."""
-    src = _name_src(db)
+    offsets (values whose lowercase changes length are left out). src: hot.tx_names (col, value) rows, or an
+    award table (default _name_src)."""
+    src = src or _name_src(db)
     path = (db.execute("SELECT path FROM duckdb_databases() WHERE database_name = 'hot'").fetchone() or [""])[0]
     key = f"{src}|{path}|{(SNAP.manifest or {}).get('base')}"
     with _NAMES_LOCK:
         if key not in _NAMES:
             got = {"": "\n".join(TYPE_DESCRIPTIONS)}
+            ok = "length(lower({c})) = length({c}) AND {c} NOT LIKE '%' || chr(10) || '%'"
             for c in NAME_COLS:
-                got[c] = "\n".join(v for (v,) in db.execute(
-                    f"SELECT DISTINCT {c} FROM {src} WHERE {c} IS NOT NULL AND length(lower({c})) = length({c}) "
-                    f"AND {c} NOT LIKE '%' || chr(10) || '%'").fetchall())
+                if src == "hot.tx_names":
+                    sql = f"SELECT value FROM hot.tx_names WHERE col = '{c}' AND {ok.format(c='value')}"
+                else:
+                    sql = f"SELECT DISTINCT {c} FROM {src} WHERE {c} IS NOT NULL AND {ok.format(c=c)}"
+                got[c] = "\n".join(v for (v,) in db.execute(sql).fetchall())
             _NAMES.clear()
             _NAMES[key] = {c: (t, t.lower()) for c, t in got.items()}
         return _NAMES[key]
 
 
-def _name_hits(pat: re.Pattern, first: str, texts: tuple[str, str]) -> set[str]:
+_WORD_CHARS = frozenset("0123456789abcdefghijklmnopqrstuvwxyz_")
+
+
+def _name_hits(body: re.Pattern, first: str, texts: tuple[str, str]) -> set[str]:
+    """Lines of the text where `body` (a _phrase_pat without its leading boundary) matches at a word start.
+    Every match begins with `first`, so only its occurrences are tried (a plain substring search)."""
     orig, low = texts
-    if first not in low:
-        return set()
-    return {orig[low.rfind("\n", 0, m.start()) + 1:(low.find("\n", m.start()) + 1 or len(low) + 1) - 1]
-            for m in pat.finditer(low)}
+    out: set[str] = set()
+    i = low.find(first)
+    while i >= 0:
+        if (i == 0 or low[i - 1] not in _WORD_CHARS) and body.match(low, i):
+            start, end = low.rfind("\n", 0, i) + 1, low.find("\n", i)
+            end = len(low) if end < 0 else end
+            out.add(orig[start:end])
+            i = low.find(first, end)
+        else:
+            i = low.find(first, i + 1)
+    return out
 
 
-def _tx_search_extra(db: Any, word: str) -> set[int]:
-    """Award rowids a transaction-search keyword matches through upstream's wider field list beyond the keyword
-    index: agency and sub-agency, parent recipient, place and recipient location names (every transaction of
-    those awards). Passes a code-like term (location codes, NAICS, ZIP, modification numbers, business categories,
-    query syntax) or an award type name."""
+def _tx_search_names(db: Any, word: str, src: str | None = None) -> dict[str, set[str]]:
+    """Per name column, the values a transaction-search keyword matches through upstream's wider field list
+    beyond the keyword index: agency and sub-agency, parent recipient, place and recipient location names.
+    Passes a code-like term (location codes, NAICS, ZIP, modification numbers, business categories, query
+    syntax) or an award type name."""
     terms = word.split()
     if (re.search(r'[_:*?~()"\\]', word) or {"AND", "OR", "NOT"} & set(terms)
             or any(re.fullmatch(r"[A-Z]{2,3}", t) or t in BUSINESS_WORDS for t in terms)):
         raise Pass("tx_keyword_code")
     toks = _TOKEN.findall(word.lower())
-    pat = re.compile(_phrase_pat(toks, False, "[^0-9a-z_\n]+"), re.M)
-    names = _name_text(db)
-    if _name_hits(pat, toks[0], names[""]):
+    body = re.compile(_phrase_pat(toks, False, "[^0-9a-z_\n]+", lead=False))
+    names = _name_text(db, src)
+    if _name_hits(body, toks[0], names[""]):
         raise Pass("tx_keyword_names")
-    where, args = [], []
-    for c in NAME_COLS:
-        hits = _name_hits(pat, toks[0], names[c])
-        if hits:
-            where.append(f"{c} IN (SELECT unnest(?::VARCHAR[]))")
-            args.append(sorted(hits))
-    if not where:
+    return {c: hits for c in NAME_COLS if (hits := _name_hits(body, toks[0], names[c]))}
+
+
+def _tx_search_extra(db: Any, word: str) -> set[int]:
+    """Award rowids a transaction-search keyword matches through _tx_search_names (every transaction of those
+    awards, by the award's own name values)."""
+    hits = _tx_search_names(db, word)
+    if not hits:
         return set()
-    return {r[0] for r in db.execute(f"SELECT award_rowid FROM {_name_src(db)} WHERE {' OR '.join(where)}",
-                                     args).fetchall()}
+    where = " OR ".join(f"{c} IN (SELECT unnest(?::VARCHAR[]))" for c in hits)
+    return {r[0] for r in db.execute(f"SELECT award_rowid FROM {_name_src(db)} WHERE {where}",
+                                     [sorted(v) for v in hits.values()]).fetchall()}
 
 
 def _piid_like(word: str) -> bool:
@@ -1264,11 +1284,12 @@ def _piid_like(word: str) -> bool:
     return bool(re.fullmatch(r"[0-9A-Z-]{9,}", w) and re.search(r"[0-9]", w) and re.search(r"[A-Z]", w))
 
 
-def _tx_keyword_match(db: Any, fts: sqlite3.Connection, words: Any,
-                      wide: bool = False) -> tuple[set[int], set[int], str | None]:
+def _tx_keyword_match(db: Any, fts: sqlite3.Connection, words: Any, wide: bool = False,
+                      names: dict[str, set[str]] | None = None) -> tuple[set[int], set[int], str | None]:
     """(award rowids whose every transaction matches, award rowids where only some transaction descriptions
     may match, RE2 pattern a lowercased transaction_description must match for those). wide: the transaction
-    search's field list (see _tx_search_extra)."""
+    search's field list (see _tx_search_extra). names: instead of adding the awards of matched name values to
+    the first set, put the values per column in this dict (matched per transaction from hot.tx_names)."""
     if not isinstance(words, list):
         raise Pass("keywords_shape")
     whole: set[int] = set()
@@ -1282,7 +1303,10 @@ def _tx_keyword_match(db: Any, fts: sqlite3.Connection, words: Any,
             raise Pass("keyword_no_tokens")
         if any(re.search(r"[0-9]", t) for t in tokens) and not _piid_like(w):
             raise Pass("tx_keyword_code")  # upstream matches it as a PIID / code prefix
-        if wide:
+        if wide and names is not None:
+            for c, hits in _tx_search_names(db, w, "hot.tx_names").items():
+                names.setdefault(c, set()).update(hits)
+        elif wide:
             whole |= _tx_search_extra(db, w)
         for q, into in ((KW_AWARD_COLS + ' : "' + " ".join(tokens) + '"*', whole), (rule[0], some)):
             rows = fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
@@ -1385,6 +1409,10 @@ def _tx_keyword_rows(db: Any, fts: sqlite3.Connection, words: Any, where: list[s
                      order_by: str, show: list[str], limit: int, offset: int) -> list[tuple]:
     """Transactions of the keyword-matched awards. With the hot file, everything is read from it (see
     _tx_keyword_rows_hot); otherwise filter, sort and page tx by the matched award keys."""
+    if _hot("tx_kw") and _hot("tx_names"):
+        got = _tx_keyword_rows_kw(db, fts, words, where, args, col, order_by, show, limit, offset)
+        if got is not None:
+            return got
     if _hot("tx_by_award"):
         got = _tx_keyword_rows_hot(db, fts, words, where, args, col, order_by, show, limit, offset)
         if got is not None:
@@ -1480,6 +1508,61 @@ def _tx_keyword_rows_hot(db: Any, fts: sqlite3.Connection, words: Any, where: li
         by_rowid = {d[0]: dict(zip(dnames, d)) for d in disp}
         for r in rows:
             r.update({c: by_rowid.get(rowid_of[r["contract_award_unique_key"]], {}).get(c) for c in award_cols})
+    return [tuple(r.get(c) for c in show) for r in rows]
+
+
+def _tx_keyword_rows_kw(db: Any, fts: sqlite3.Connection, words: Any, where: list[str], args: list[Any], col: str,
+                        order_by: str, show: list[str], limit: int, offset: int) -> list[tuple] | None:
+    """The tx_kw path (build_hot.py): hot.tx_kw holds each transaction's award_rowid, filter, sort, page and name
+    columns in action_date order, so a date window reads only its own row groups. Matched award rowids (every
+    transaction of a name / code match, the description pattern for the rest) and the matched agency, parent and
+    place names of the transaction itself pick the rows; then they are sorted and paged; the page's award-level
+    columns come from hot.award_display by award_rowid. None when a column needed is not there (the older paths
+    answer)."""
+    kw_cols = _hot_columns(db, "tx_kw")
+    need = _where_columns(where) | {col, "contract_transaction_unique_key", "award_rowid", "transaction_description",
+                                    *NAME_COLS}
+    award_cols = [c for c in show if c not in kw_cols]
+    if not (need <= kw_cols and set(award_cols) <= {*TX_AWARD_COLS, "contract_award_unique_key"}
+            and (not award_cols or _display(db, award_cols))):
+        return None
+    names: dict[str, set[str]] = {}
+    whole, some, pat = _tx_keyword_match(db, fts, words, wide=True, names=names)
+    if not (whole or some or names):
+        return []
+    db.execute("CREATE OR REPLACE TEMP TABLE txkw_aw AS SELECT unnest(?::BIGINT[]) AS award_rowid, "
+               "unnest(?::BOOLEAN[]) AS whole",
+               [[*sorted(whole), *sorted(some)], [True] * len(whole) + [False] * len(some)])
+    # Pass 1, narrow columns only: rowids of the window's transactions of matched awards or with a matched name
+    # (a constant IN list per name column, so the scan filters it on the column's dictionary).
+    w = " AND ".join(where or ["TRUE"])
+    parts = [f"SELECT a.rowid AS rid, k.whole FROM hot.tx_kw a JOIN txkw_aw k USING (award_rowid) WHERE {w}"]
+    pargs = list(args)
+    for c, hits in names.items():
+        if len(hits) <= MAX_NAME_LITERALS:
+            vals = ", ".join("'" + v.replace("'", "''") + "'" for v in sorted(hits))
+            parts.append(f"SELECT a.rowid AS rid, TRUE AS whole FROM hot.tx_kw a WHERE {w} AND a.{c} IN ({vals})")
+            pargs += args
+        else:
+            parts.append(f"SELECT a.rowid AS rid, TRUE AS whole FROM hot.tx_kw a WHERE {w} AND "
+                         f"a.{c} IN (SELECT unnest(?::VARCHAR[]))")
+            pargs += [*args, sorted(hits)]
+    db.execute("CREATE OR REPLACE TEMP TABLE txkw_c AS SELECT rid, bool_or(whole) AS whole FROM (" +
+               " UNION ALL ".join(parts) + ") GROUP BY rid", pargs)
+    # Pass 2, those rows only: the description pattern for transactions of description-matched awards, then
+    # sort and page.
+    tx_show = [c for c in show if c in kw_cols]
+    names_out = list(dict.fromkeys([*tx_show, "award_rowid"]))
+    sel = ", ".join(f'a."{c}"' for c in names_out)
+    rows = [dict(zip(names_out, r)) for r in db.execute(
+        f"SELECT {sel} FROM hot.tx_kw a JOIN txkw_c c ON a.rowid = c.rid WHERE c.whole OR "
+        f"regexp_matches(lower(coalesce(a.transaction_description, '')), ?) ORDER BY {order_by} LIMIT ? OFFSET ?",
+        [pat or "a^", limit, offset]).fetchall()]
+    if award_cols and rows:
+        disp, dnames = _display_by_rowid(db, ", ".join(award_cols), sorted({r["award_rowid"] for r in rows}))
+        by_rowid = {d[0]: dict(zip(dnames, d)) for d in disp}
+        for r in rows:
+            r.update({c: by_rowid.get(r["award_rowid"], {}).get(c) for c in award_cols})
     return [tuple(r.get(c) for c in show) for r in rows]
 
 
@@ -2348,7 +2431,9 @@ def _warm_build(key: tuple[str, str]) -> None:
                     continue
             got = _warm_from_hot(db, name, key)
             _warm_put(key, name, got if got is not None else _warm_compute(db, name, key))
-        if _hot("tx_by_award"):
+        if _hot("tx_kw") and _hot("tx_names"):
+            _name_text(db, "hot.tx_names")  # keyword transaction search reads it on every call
+        elif _hot("tx_by_award"):
             _tx_samples(db)  # keyword transaction search reads it on every call
             _name_text(db)
     except Exception as e:  # noqa: BLE001 - reported on /health; requests keep passing

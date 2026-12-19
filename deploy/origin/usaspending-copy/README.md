@@ -70,13 +70,14 @@ Time: 288 s. A PIID lookup takes 3 ms; keyword matches take under 1 ms.
 live base:
 
 - `fts-slim.sqlite` (`build_slim_fts.py`): contentless copy of the keyword index; about 40 min.
-- `hot.duckdb` (`build_hot.py`): side tables for transactions, IDV children, recipients, autocompletes and
-  award display; about 30 min at 4 GB / 2 CPUs (its `hot_tx_award` index does not fit and is skipped).
+- `hot.duckdb` (`build_hot.py`): side tables for transactions, IDV children, recipients, autocompletes,
+  award display and the keyword transaction search (`tx_kw`, `tx_names`: about 7.5 GB and 10 min of the
+  build); about 40 min at 4 GB / 2 CPUs (its `hot_tx_award` index does not fit and is skipped).
 
 Since every run makes a new base, both are rebuilt every run, and the new base goes live only after both are
 built and checked (slim: rows == base.json awards and identical rowids on 20 sample queries against the full
 index; hot: meta.base, row counts against the source, hash probe, 12-month recipient window ends on the data
-date). If either fails, or the fast disk lacks the space (40 GB, or 1.15x the live files), the old base stays
+date, `tx_kw` present with one row per transaction and every award rowid filled in). If either fails, or the fast disk lacks the space (40 GB, or 1.15x the live files), the old base stays
 live with its fast files, the run logs `ALERT` lines and exits 2. The copy keeps answering from the old base
 until its data date is more than `USASPENDING_COPY_MAX_AGE_DAYS` (3) old, then passes calls through.
 
