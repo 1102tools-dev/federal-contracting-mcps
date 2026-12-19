@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -572,26 +573,173 @@ def test_bls_monitor_requires_the_bundled_source(monkeypatch):
         hc.check('bls-oews', service)
 
 
-def test_monitor_fails_the_origin_row_when_the_container_is_serving(monkeypatch):
+def test_monitor_reads_why_each_worker_is_off_its_origin(monkeypatch):
     hc = _health_check()
-    services = {'ecfr': {'endpoint': 'https://ecfr.example/mcp', 'origin': 'https://ecfr-origin.example'},
-                'usaspending': {'endpoint': 'https://usa.example/mcp', 'origin': 'https://usa-origin.example'}}
+    services = {slug: {'endpoint': f'https://{slug}.example/mcp', 'origin': f'https://{slug}-origin.example'}
+                for slug in ('bls-oews', 'ecfr', 'usaspending')}
 
     def forbid_direct_origin(url, payload=None):
         raise AssertionError(f'check_origins must not hit origin directly: {url}')
 
     monkeypatch.setattr(hc._verify, 'request', forbid_direct_origin)
-    monkeypatch.setattr(hc, 'served_by', lambda url: 'origin')
-    assert hc.check_origins(list(services), services) == []
-    monkeypatch.setattr(hc, 'served_by', lambda url: 'origin' if 'usa' in url else 'container')
-    assert hc.check_origins(list(services), services) == ['ecfr: answered by container instead of origin']
-    monkeypatch.setattr(hc, 'served_by', lambda url: None)
-    assert hc.check_origins(['ecfr'], services) == ['ecfr: answered by an unknown backend instead of origin']
+    healthy = (200, 'origin', {'status': 'ok', 'release_sha': 'a' * 40, 'origin_release': 'current'})
+    monkeypatch.setattr(hc, 'worker_health', lambda url: healthy)
+    assert hc.check_origins(list(services), services) == {}
+
+    answers = {
+        'bls-oews': (503, 'pass-through', {'status': 'error', 'reason': 'origin_down', 'release_sha': 'n' * 40,
+                                           'worker_release_sha': 'n' * 40, 'origin': {'reason': 'origin_unreachable'}}),
+        'ecfr': (200, 'pass-through', {'status': 'ok', 'release_sha': 'n' * 40, 'worker_release_sha': 'n' * 40,
+                                       'origin': {'reason': 'release_mismatch', 'release_sha': 'o' * 40}}),
+        'usaspending': (200, 'origin', {'status': 'ok', 'release_sha': 'p' * 40, 'worker_release_sha': 'n' * 40,
+                                        'origin_release': 'previous'}),
+    }
+    monkeypatch.setattr(hc, 'worker_health', lambda url: answers[url.split('//')[1].split('.')[0]])
+    problems = hc.check_origins(list(services), services)
+    assert problems['bls-oews'] == {'kind': 'unavailable', 'users': 'users get "temporarily unavailable"',
+                                    'why': 'Origin unreachable'}
+    assert problems['ecfr']['kind'] == 'pass-through'
+    assert problems['ecfr']['why'].startswith('Origin release ooooooo vs Worker release nnnnnnn')
+    assert problems['usaspending']['kind'] == 'previous'
+    assert 'previous release ppppppp (Worker release nnnnnnn)' in problems['usaspending']['why']
+
+    # A Worker from before the reason field: the backend and status still say what users get.
+    monkeypatch.setattr(hc, 'worker_health', lambda url: (200, 'container', {'status': 'ok'}))
+    assert hc.check_origins(['usaspending'], services)['usaspending']['why'] == \
+        'answered by container (HTTP 200); the Worker gave no reason'
 
     def down(url):
         raise RuntimeError('Endpoint unavailable')
-    monkeypatch.setattr(hc, 'served_by', down)
-    assert hc.check_origins(['ecfr'], services) == ['ecfr: Origin unreachable (RuntimeError)']
+    monkeypatch.setattr(hc, 'worker_health', down)
+    assert hc.check_origins(['ecfr'], services)['ecfr']['kind'] == 'unreachable'
+
+
+def test_origin_fallback_fails_at_once_without_backup_and_after_the_grace_otherwise():
+    from datetime import datetime, timedelta, timezone
+    hc = _health_check()
+    t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    problem = lambda kind: {'kind': kind, 'users': 'u', 'why': 'w'}
+    problems = {'bls-oews': problem('unavailable'), 'ecfr': problem('pass-through'),
+                'usaspending': problem('container'), 'gsa-calc': problem('previous')}
+    state = {}
+    failures, warnings = hc.judge_origins(problems, state, now=t0)
+    assert set(failures) == {'bls-oews'}
+    assert set(warnings) == {'ecfr', 'usaspending', 'gsa-calc'}
+    failures, warnings = hc.judge_origins(problems, state, now=t0 + timedelta(minutes=30))
+    assert set(failures) == {'bls-oews'}
+    failures, warnings = hc.judge_origins(problems, state, now=t0 + timedelta(hours=1))
+    assert set(failures) == set(problems) and not warnings
+    assert 'for 1.0h' in failures['ecfr']
+    # A recovered service is forgotten; a changed kind starts its own clock.
+    problems = {'ecfr': problem('container')}
+    failures, warnings = hc.judge_origins(problems, state, now=t0 + timedelta(hours=2))
+    assert set(state) == {'ecfr'} and set(warnings) == {'ecfr'} and not failures
+
+
+def test_monitor_keeps_origin_state_between_runs_and_names_the_failing_service(monkeypatch, tmp_path, capsys):
+    hc = _health_check()
+    monkeypatch.setattr(hc, 'RETRY_WAITS', (0,))
+    monkeypatch.setattr(hc, 'check', lambda slug, service: 'ok')
+    monkeypatch.setattr(hc, 'check_origins', lambda slugs, services: {
+        'ecfr': {'kind': 'pass-through', 'users': 'the Worker asks the government API itself',
+                 'why': 'Origin release ooooooo vs Worker release nnnnnnn'}})
+    state = tmp_path / 'origin-state.json'
+    status = tmp_path / 'status.json'
+    argv = ['check_hosted_health.py', 'ecfr', 'usaspending', '--status', str(status), '--origin-state', str(state)]
+    monkeypatch.setattr(sys, 'argv', argv)
+    assert hc.main() == 0
+    assert 'warning' in capsys.readouterr().out
+    assert json.loads(state.read_text())['ecfr']['kind'] == 'pass-through'
+    state.write_text(json.dumps({'ecfr': {'kind': 'pass-through', 'since': '2026-01-01T00:00:00+00:00'}}))
+    assert hc.main() == 1
+    out = json.loads(status.read_text())
+    assert out['failing'] == ['ecfr-origin']
+    assert out['headline'].startswith('Our ecfr hosted server is off its Origin: Origin release ooooooo vs Worker release nnnnnnn')
+
+
+def test_wait_for_origin_release_waits_for_the_origin_on_this_release(monkeypatch, capsys):
+    spec = importlib.util.spec_from_file_location('wait_for_origin_release', ROOT / 'scripts/wait_for_origin_release.py')
+    wait = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wait)
+    clock = {'t': 0.0}
+    monkeypatch.setattr(wait.time, 'monotonic', lambda: clock['t'])
+    monkeypatch.setattr(wait.time, 'sleep', lambda s: clock.update(t=clock['t'] + s))
+    services = {'ecfr': {'endpoint': 'https://ecfr.example/mcp', 'origin': 'https://o.example'},
+                'plain': {'endpoint': 'https://plain.example/mcp'}}
+    answers = iter([
+        (200, 'origin', {'status': 'ok', 'release_sha': 'old', 'origin_release': 'previous'}),
+        (200, 'pass-through', {'status': 'ok', 'release_sha': 'new', 'origin': {'reason': 'origin_unreachable'}}),
+        (200, 'origin', {'status': 'ok', 'release_sha': 'new', 'origin_release': 'current'}),
+    ])
+    monkeypatch.setattr(wait._health, 'worker_health', lambda url: next(answers))
+    assert wait.wait('ecfr', 'new', 600, 30, services)
+    assert clock['t'] == 60  # a fallback answer on the new release is not the Origin
+    assert wait.wait('plain', 'new', 600, 30, services)
+    monkeypatch.setattr(wait._health, 'worker_health',
+                        lambda url: (200, 'origin', {'status': 'ok', 'release_sha': 'old', 'origin_release': 'previous'}))
+    clock['t'] = 0.0
+    assert not wait.wait('ecfr', 'new', 120, 30, services)
+    assert '::error::ecfr: the Origin did not serve new' in capsys.readouterr().out
+
+
+def test_release_previous_sha_follows_the_origin_tag_order(tmp_path, monkeypatch):
+    import subprocess
+    spec = importlib.util.spec_from_file_location('configure_hosted_image', ROOT / 'scripts/configure_hosted_image.py')
+    cfg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cfg)
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    run = lambda *a, **env: subprocess.run(['git', '-C', str(repo), *a], check=True, capture_output=True, text=True,
+                                           env={**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
+                                                'GIT_COMMITTER_EMAIL': 't@t', **env}).stdout.strip()
+    run('init', '-q')
+    shas = []
+    for i, (tag, annotated) in enumerate([('v1.0.1', True), ('ecfr/v2.0.0', False), ('gsa-calc/v3.0.0', True), ('v1.0.2', True)]):
+        date = f'2026-12-1{i} 12:00:00 +0000'
+        run('commit', '-q', '--allow-empty', '-m', tag, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+        shas.append(run('rev-parse', 'HEAD'))
+        run('tag', *(['-a', '-m', tag] if annotated else []), tag, GIT_COMMITTER_DATE=date)
+    (repo / 'deploy/ecfr').mkdir(parents=True)
+    (repo / 'deploy/ecfr/wrangler.jsonc').write_text(json.dumps({
+        'name': 'ecfr-mcp', 'account_id': 'acct', 'env': {'production': {'name': 'ecfr-mcp', 'vars': {'ORIGIN_URL': 'https://o'}}}}))
+    monkeypatch.setattr(cfg, 'ROOT', repo)
+    # ecfr's Origin runs the newest of v* and ecfr/v*; another service's scoped tag never counts.
+    assert cfg.previous_release('ecfr', shas[3]) == shas[1]
+    assert cfg.previous_release('gsa-calc', shas[3]) == shas[2]
+    assert cfg.previous_release('ecfr', shas[1]) == shas[3]
+    monkeypatch.setattr(sys, 'argv', ['configure_hosted_image.py', 'ecfr', shas[3]])
+    cfg.main()
+    vars_ = json.loads((repo / 'deploy/ecfr/wrangler.release.json').read_text())['env']['production']['vars']
+    assert vars_['RELEASE_SHA'] == shas[3] and vars_['PREVIOUS_RELEASE_SHA'] == shas[1]
+    assert vars_['WORKER_SHA'].startswith(run('rev-parse', 'HEAD'))
+    monkeypatch.setattr(sys, 'argv', ['configure_hosted_image.py', 'ecfr', shas[3], '--previous', 'none', '--worker-sha', 'abc'])
+    cfg.main()
+    vars_ = json.loads((repo / 'deploy/ecfr/wrangler.release.json').read_text())['env']['production']['vars']
+    assert 'PREVIOUS_RELEASE_SHA' not in vars_ and vars_['WORKER_SHA'] == 'abc'
+
+
+def test_release_plan_refuses_some_hosted_services_on_an_all_service_tag():
+    rp = _release_plan()
+    with pytest.raises(SystemExit, match='Origin rebuilds them all'):
+        rp.plan('gsa-perdiem', 'refs/tags/v1.0.33')
+    with pytest.raises(SystemExit, match='Origin rebuilds them all'):
+        rp.plan('ecfr,usaspending', 'refs/tags/v1.0.33')
+    assert rp.plan('all', 'refs/tags/v1.0.33')['scope'] == 'all'
+    # A package-only scope deploys no Worker, so it cannot split the Origin from its Workers.
+    assert json.loads(rp.plan('sam-gov', 'refs/tags/v1.0.33')['hosted']) == []
+
+
+def test_release_waits_for_the_origin_before_verifying():
+    jobs = yaml.safe_load((ROOT / '.github/workflows/publish-pypi.yml').read_text())['jobs']
+    steps = jobs['deploy-hosted']['steps']
+    names = [step.get('name', '') for step in steps]
+    deploy = names.index('Deploy verified service to Cloudflare')
+    wait = next(i for i, step in enumerate(steps) if 'wait_for_origin_release.py' in step.get('run', ''))
+    verify = next(i for i, step in enumerate(steps) if 'verify_hosted_release.py' in step.get('run', ''))
+    assert deploy < wait < verify
+    assert '--timeout-seconds 2100' in steps[wait]['run']
+    checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
+    assert checkout['with']['fetch-depth'] == 0  # tags, for PREVIOUS_RELEASE_SHA
 
 
 def test_hosted_health_runs_service_checks_in_parallel_preserving_row_order(monkeypatch, capsys):
@@ -619,7 +767,7 @@ def test_hosted_health_runs_service_checks_in_parallel_preserving_row_order(monk
     monkeypatch.setattr(hc, 'check_sam_native', fake_sam)
     monkeypatch.setattr(hc, 'check', fake_check)
     monkeypatch.setattr(hc, 'check_usage_freshness', fake_usage)
-    monkeypatch.setattr(hc, 'check_origins', lambda slugs, svcs: [])
+    monkeypatch.setattr(hc, 'check_origins', lambda slugs, svcs: {})
 
     assert hc.main() == 0
     out = capsys.readouterr().out

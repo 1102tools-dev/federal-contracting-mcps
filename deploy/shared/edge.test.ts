@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
-import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL} from "./edge.ts";
+import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -270,7 +270,7 @@ test("on /health, remembers a release_sha mismatch and serves matching origin in
   try {
     const response = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/health", healthInit(), async () => assert.fail("container used"));
     assert.equal(response.headers.get("X-1102tools-Backend"), "origin");
-    assert.deepEqual(await response.json(), {status: "ok", release_sha: "new"});
+    assert.deepEqual(await response.json(), {status: "ok", release_sha: "new", worker_release_sha: "new", origin_release: "current"});
     assert.equal(same.calls.length, 1);  // single fetch, no double-probe
   } finally {
     same.restore();
@@ -1490,4 +1490,230 @@ test("logToolCall logs the request ID, origin timing and origin cache, and mints
   } finally {
     console.log = original;
   }
+});
+
+// --- Release lag, handshake at the edge, freshness ---------------------------------
+
+const rpcBody = (message: Record<string, unknown>) =>
+  new TextEncoder().encode(JSON.stringify(message)).buffer as ArrayBuffer;
+const mcpHeaders = (extra: Record<string, string> = {}) => new Headers({
+  "Content-Type": "application/json", "Accept": "application/json, text/event-stream", ...extra,
+});
+const INIT_PARAMS = {protocolVersion: "2025-11-25", capabilities: {}, clientInfo: {name: "claude-ai", version: "0.1.0"}};
+const originAnswer = (release: string, body: unknown, extra: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), {headers: {"Content-Type": "application/json", "X-1102tools-Release": release, ...extra}});
+
+test("originReleaseFit accepts this release and the previous one only", () => {
+  const env = {RELEASE_SHA: "new", PREVIOUS_RELEASE_SHA: "old"};
+  assert.equal(originReleaseFit(env, "new"), "current");
+  assert.equal(originReleaseFit(env, "old"), "previous");
+  assert.equal(originReleaseFit(env, "older"), null);
+  assert.equal(originReleaseFit(env, null), null);
+  assert.equal(originReleaseFit({RELEASE_SHA: "new"}, "old"), null);
+  assert.equal(originReleaseFit({RELEASE_SHA: "new", PREVIOUS_RELEASE_SHA: ""}, ""), null);
+  assert.equal(originReleaseFit({}, "anything"), "current");
+});
+
+test("an Origin still on the previous release keeps serving, marked and briefly cached; an older one does not", async () => {
+  let release = "old";
+  const mock = withFetch(url => url.endsWith("/health")
+    ? json({status: "ok", release_sha: release})
+    : originAnswer(release, {jsonrpc: "2.0", id: 1, result: {content: []}}, {"X-1102tools-Edge-Ttl": "600"}));
+  try {
+    const env = {...ORIGIN, RELEASE_SHA: "new", PREVIOUS_RELEASE_SHA: "old", WORKER_SHA: "wsha"};
+    const call = () => originFirst(env, "/mcp", {method: "POST", headers: containerHeaders(), body: toolBody()},
+      async () => json({result: "fallback"}), {}, {fallback: "pass-through"});
+    const r = await call();
+    assert.equal(r.headers.get("X-1102tools-Backend"), "origin");
+    assert.equal(r.headers.get("X-1102tools-Origin-Release"), "previous");
+    assert.equal(r.headers.get("X-1102tools-Edge-Ttl"), String(FALLBACK_EDGE_TTL));
+    const health = await originFirst(env, "/health", {method: "GET", headers: containerHeaders(), body: null}, async () => assert.fail("fallback used"));
+    assert.equal(health.headers.get("X-1102tools-Backend"), "origin");
+    assert.deepEqual(await health.json(), {status: "ok", release_sha: "old", worker_release_sha: "new",
+      worker_previous_release_sha: "old", worker_sha: "wsha", origin_release: "previous"});
+    release = "new";
+    const current = await call();
+    assert.equal(current.headers.get("X-1102tools-Origin-Release"), null);
+    assert.equal(current.headers.get("X-1102tools-Edge-Ttl"), "600");
+    release = "older";
+    resetOriginProbes();
+    assert.equal((await call()).headers.get("X-1102tools-Backend"), "pass-through");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("a fallback /health says why the Origin was not used and which release it runs", async () => {
+  const mock = withFetch(() => json({status: "ok", release_sha: "older"}));
+  try {
+    const env = {...ORIGIN, RELEASE_SHA: "new", PREVIOUS_RELEASE_SHA: "old", WORKER_SHA: "wsha"};
+    const r = await originFirst(env, "/health", {method: "GET", headers: containerHeaders(), body: null},
+      async () => json({status: "error", reason: "origin_down", release_sha: "new"}, 503), {}, {fallback: "pass-through"});
+    assert.equal(r.status, 503);
+    assert.equal(r.headers.get("X-1102tools-Backend"), "pass-through");
+    assert.deepEqual(await r.json(), {status: "error", reason: "origin_down", release_sha: "new", worker_release_sha: "new",
+      worker_previous_release_sha: "old", worker_sha: "wsha", origin: {reason: "release_mismatch", release_sha: "older"}});
+  } finally {
+    mock.restore();
+  }
+  const down = withFetch(() => { throw new TypeError("network"); });
+  try {
+    const r = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/health", {method: "GET", headers: containerHeaders(), body: null},
+      async () => json({status: "ok", release_sha: "new"}));
+    assert.deepEqual(await r.json(), {status: "ok", release_sha: "new", worker_release_sha: "new", origin: {reason: "origin_unreachable"}});
+  } finally {
+    down.restore();
+  }
+});
+
+test("handshake notifications are accepted at the edge; anything a server would refuse still goes to it", async () => {
+  const mock = withFetch(() => new Response(null, {status: 202}));
+  try {
+    const env = ORIGIN;
+    let fallbacks = 0;
+    const send = (headers: Headers, message: Record<string, unknown>) =>
+      originFirst(env, "/mcp", {method: "POST", headers, body: rpcBody(message)}, async () => { fallbacks++; return new Response(null, {status: 202}); });
+    for (const headers of [mcpHeaders(), mcpHeaders({"MCP-Protocol-Version": "2025-06-18"}), mcpHeaders({"Accept": "*/*", "Content-Type": "application/json; charset=utf-8"})]) {
+      for (const message of [{jsonrpc: "2.0", method: "notifications/initialized"},
+        {jsonrpc: "2.0", method: "notifications/cancelled", params: {requestId: 3, reason: "x"}}]) {
+        const r = await send(headers, message);
+        assert.equal(r.status, 202);
+        assert.equal(await r.text(), "");
+        assert.equal(r.headers.get("X-1102tools-Backend"), "edge");
+        assert.ok(r.headers.get(REQUEST_ID_HEADER));
+      }
+    }
+    assert.equal(mock.calls.length, 0);
+    assert.equal(fallbacks, 0);
+    // The 2026-07-28 surface and unknown versions reject notifications; malformed
+    // ones, SSE-only Accept and non-JSON bodies get the server's own error.
+    const forwarded: Array<[Headers, Record<string, unknown>]> = [
+      [mcpHeaders({"MCP-Protocol-Version": "2026-07-28"}), {jsonrpc: "2.0", method: "notifications/initialized"}],
+      [mcpHeaders({"MCP-Protocol-Version": "1999-01-01"}), {jsonrpc: "2.0", method: "notifications/initialized"}],
+      [mcpHeaders(), {jsonrpc: "2.0", method: "notifications/initialized", params: [1]}],
+      [mcpHeaders(), {jsonrpc: "1.0", method: "notifications/initialized"}],
+      [mcpHeaders(), {jsonrpc: "2.0", id: null, method: "notifications/initialized"}],
+      [mcpHeaders({"Accept": "text/event-stream"}), {jsonrpc: "2.0", method: "notifications/initialized"}],
+      [mcpHeaders({"Content-Type": "text/plain"}), {jsonrpc: "2.0", method: "notifications/initialized"}],
+      [mcpHeaders(), {jsonrpc: "2.0", method: "ping"}],
+    ];
+    for (const [headers, message] of forwarded) await send(headers, message);
+    assert.equal(mock.calls.length, forwarded.length);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("initialize and tools/list answers on this release are replayed per isolate with the caller's id", async () => {
+  let release = "new";
+  const tools = {tools: [{name: "search", inputSchema: {type: "object"}}]};
+  const mock = withFetch((_url, fetchInit) => {
+    const message = JSON.parse(new TextDecoder().decode(fetchInit.body as ArrayBuffer));
+    if (message.params?.clientInfo?.name === "broken") return originAnswer(release, {jsonrpc: "2.0", id: message.id, error: {code: -32602, message: "bad"}});
+    const result = message.method === "initialize"
+      ? {capabilities: {tools: {listChanged: false}}, protocolVersion: message.params.protocolVersion, serverInfo: {name: "x", version: "1.0.0"}}
+      : tools;
+    return originAnswer(release, {jsonrpc: "2.0", id: message.id, result});
+  });
+  try {
+    let now = 1_000_000;
+    const env = {...ORIGIN, RELEASE_SHA: "new", PREVIOUS_RELEASE_SHA: "old"};
+    const send = (message: Record<string, unknown>, headers = mcpHeaders(), e: typeof env = env) =>
+      originFirst(e, "/mcp", {method: "POST", headers, body: rpcBody(message)}, async () => json({result: "container"}), {}, {now: () => now});
+    const first = await send({jsonrpc: "2.0", id: 1, method: "initialize", params: INIT_PARAMS});
+    assert.equal(first.headers.get("X-1102tools-Backend"), "origin");
+    assert.equal((await first.json()).result.protocolVersion, "2025-11-25");
+    const again = await send({jsonrpc: "2.0", id: "abc", method: "initialize", params: INIT_PARAMS});
+    assert.equal(again.headers.get("X-1102tools-Backend"), "edge-cache");
+    assert.equal(again.headers.get("X-1102tools-Release"), "new");
+    assert.deepEqual(await again.json(), {jsonrpc: "2.0", id: "abc",
+      result: {capabilities: {tools: {listChanged: false}}, protocolVersion: "2025-11-25", serverInfo: {name: "x", version: "1.0.0"}}});
+    assert.equal(mock.calls.length, 1);
+
+    // Anything the server reads makes its own entry: params, protocol version header, Accept, release.
+    await send({jsonrpc: "2.0", id: 2, method: "initialize", params: {...INIT_PARAMS, protocolVersion: "2025-06-18"}});
+    await send({jsonrpc: "2.0", id: 3, method: "initialize", params: INIT_PARAMS}, mcpHeaders({"Accept": "application/json"}));
+    await send({jsonrpc: "2.0", id: 4, method: "tools/list"}, mcpHeaders({"MCP-Protocol-Version": "2025-11-25"}));
+    await send({jsonrpc: "2.0", id: 5, method: "tools/list"});
+    assert.equal(mock.calls.length, 5);
+    // Another Worker release never reuses this one's entries (here the Origin is known to be on "new": fallback).
+    const other = await send({jsonrpc: "2.0", id: 6, method: "initialize", params: INIT_PARAMS}, mcpHeaders(), {...env, RELEASE_SHA: "newer"});
+    assert.equal(other.headers.get("X-1102tools-Backend"), "container");
+    const list = await send({jsonrpc: "2.0", id: 7, method: "tools/list"}, mcpHeaders({"MCP-Protocol-Version": "2025-11-25"}));
+    assert.equal(list.headers.get("X-1102tools-Backend"), "edge-cache");
+    assert.deepEqual(await list.json(), {jsonrpc: "2.0", id: 7, result: tools});
+    assert.equal(mock.calls.length, 5);
+
+    // Errors are never kept.
+    for (const id of [8, 9]) await send({jsonrpc: "2.0", id, method: "initialize", params: {...INIT_PARAMS, clientInfo: {name: "broken", version: "1"}}});
+    assert.equal(mock.calls.length, 7);
+
+    // Entries end after HANDSHAKE_TTL_MS.
+    now += HANDSHAKE_TTL_MS;
+    assert.equal((await send({jsonrpc: "2.0", id: 10, method: "initialize", params: INIT_PARAMS})).headers.get("X-1102tools-Backend"), "origin");
+    assert.equal(mock.calls.length, 8);
+
+    // An answer from the previous release is served but not kept.
+    resetOriginProbes();
+    release = "old";
+    for (const id of [11, 12]) {
+      const r = await send({jsonrpc: "2.0", id, method: "initialize", params: INIT_PARAMS});
+      assert.equal(r.headers.get("X-1102tools-Origin-Release"), "previous");
+    }
+    assert.equal(mock.calls.length, 10);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("handshake answers from a fallback are never kept, and an unreleased Worker keeps none", async () => {
+  const mock = withFetch(() => { throw new TypeError("network"); });
+  try {
+    let containerCalls = 0;
+    const container = async () => { containerCalls++; return json({jsonrpc: "2.0", id: 1, result: {tools: []}}); };
+    for (let i = 0; i < 2; i++) {
+      resetOriginProbes();
+      await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/mcp", {method: "POST", headers: mcpHeaders(), body: rpcBody({jsonrpc: "2.0", id: 1, method: "tools/list"})}, container);
+    }
+    assert.equal(containerCalls, 2);
+  } finally {
+    mock.restore();
+  }
+  const ok = withFetch(() => originAnswer("development", {jsonrpc: "2.0", id: 1, result: {tools: []}}));
+  try {
+    for (let i = 0; i < 2; i++) {
+      await originFirst(ORIGIN, "/mcp", {method: "POST", headers: mcpHeaders(), body: rpcBody({jsonrpc: "2.0", id: 1, method: "tools/list"})}, async () => assert.fail("container used"));
+    }
+    assert.equal(ok.calls.length, 2);
+  } finally {
+    ok.restore();
+  }
+});
+
+test("withEdgeCache caps freshness tools and treats X-1102tools-Edge-Ttl as an upper bound, 0 keeping nothing", async () => {
+  const store = new Map<string, Response>();
+  const cache = {
+    async match(req: Request) { return store.get(req.url)?.clone(); },
+    async put(req: Request, res: Response) { store.set(req.url, res.clone()); },
+  };
+  const answer = (headers: Record<string, string> = {}) => async () => new Response(
+    JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: JSON.stringify({results: [{id: 1}], total: 1})}]}}),
+    {headers: {"Content-Type": "application/json", "X-1102tools-Backend": "origin", ...headers}});
+  const ttl = {get_data_status: 3600, awards_last_updated: 3600, get_latest_date: 3600, detect_latest_year: 3600, get_access_status: 900, search: 3600};
+  const put = async (name: string, headers: Record<string, string> = {}) => {
+    store.clear();
+    await withEdgeCache(toolBody(name), {service: "t", ttl, cache}, answer(headers));
+    return [...store.values()].map(r => r.headers.get("Cache-Control"));
+  };
+  for (const name of ["get_data_status", "awards_last_updated", "get_latest_date", "detect_latest_year", "get_access_status"]) {
+    assert.deepEqual(await put(name), [`public, max-age=${FRESHNESS_EDGE_TTL}`], name);
+  }
+  assert.deepEqual(await put("search"), ["public, max-age=3600"]);
+  assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": "120"}), ["public, max-age=120"]);
+  assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": "86400"}), ["public, max-age=3600"]);
+  assert.deepEqual(await put("get_data_status", {"X-1102tools-Edge-Ttl": "30"}), ["public, max-age=30"]);
+  assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": "0"}), []);
+  assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": "0.5"}), []);
+  assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": "junk"}), ["public, max-age=3600"]);
+  assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": ""}), ["public, max-age=3600"]);
 });
