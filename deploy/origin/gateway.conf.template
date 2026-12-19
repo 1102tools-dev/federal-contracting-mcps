@@ -7,7 +7,10 @@
 log_format trace escape=json '{"time":"$time_iso8601","host":"$host","uri":"$uri",'
     '"rid":"$http_x_1102tools_request_id","status":$status,"request_time":$request_time,'
     '"upstream_time":"$upstream_response_time","bytes":$body_bytes_sent}';
-access_log /dev/stdout trace;
+# Off here, on in each server block: access_log directives at one level add
+# up, so a log set here would run beside the image's default "main" log,
+# which records addresses. A server-level access_log replaces both.
+access_log off;
 client_max_body_size 64k;
 proxy_http_version 1.1;
 proxy_read_timeout 60s;
@@ -92,6 +95,7 @@ upstream sam_history {
 server {
     listen 8080 default_server;
     server_tokens off;
+    access_log /dev/stdout trace;
     return 404;
 }
 
@@ -99,6 +103,7 @@ server {
     listen 8080;
     server_name usaspending-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
@@ -119,6 +124,7 @@ server {
     listen 8080;
     server_name gsa-perdiem-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
@@ -139,6 +145,7 @@ server {
     listen 8080;
     server_name bls-oews-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
@@ -159,6 +166,7 @@ server {
     listen 8080;
     server_name acquisition-gov-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
@@ -179,6 +187,7 @@ server {
     listen 8080;
     server_name ecfr-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
@@ -199,6 +208,7 @@ server {
     listen 8080;
     server_name federal-register-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
@@ -219,6 +229,7 @@ server {
     listen 8080;
     server_name gsa-calc-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
@@ -239,6 +250,7 @@ server {
     listen 8080;
     server_name regulations-gov-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
 
     if ($http_x_origin_auth = "") { return 403; }
     if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
@@ -273,6 +285,7 @@ server {
     listen 8080;
     server_name sam-history-origin.1102tools.com;
     server_tokens off;
+    access_log /dev/stdout trace;
     client_max_body_size 128k;
     proxy_read_timeout 20s;
     gzip on;
