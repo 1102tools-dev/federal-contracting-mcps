@@ -1,8 +1,13 @@
 # Routes <slug>-origin.1102tools.com to its server. Only the Workers know
 # ORIGIN_SECRET; both /health and /mcp require exact X-Origin-Auth.
-# No access log: the Workers already strip client IPs, and nothing here
-# needs per-request records.
-access_log off;
+# One access-log line per request, to stdout, keyed by the Worker's random
+# X-1102tools-Request-Id so a call can be followed from the edge to the
+# server. No client address, query, user agent or body is logged (the Workers
+# strip client addresses before the tunnel anyway).
+log_format trace escape=json '{"time":"$time_iso8601","host":"$host","uri":"$uri",'
+    '"rid":"$http_x_1102tools_request_id","status":$status,"request_time":$request_time,'
+    '"upstream_time":"$upstream_response_time","bytes":$body_bytes_sent}';
+access_log /dev/stdout trace;
 client_max_body_size 64k;
 proxy_http_version 1.1;
 proxy_read_timeout 60s;

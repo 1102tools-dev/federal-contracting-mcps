@@ -142,7 +142,8 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
         if (viaOrigin(env)) {
           // The origin server's own health, or the pass-through's when it is down.
           return await originFirst(env, "/health", {method: "GET", headers: forwardHeaders(request), body: null},
-            async () => local(json({status: "ok", mode: "pass_through", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}), {}));
+            async () => local(json({status: "ok", mode: "pass_through", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}), {}),
+            {}, {fallback: "pass-through"});
         }
         try {
           const {results} = await env.DB.prepare("SELECT value FROM meta WHERE key = 'version'").all<{value: string}>();
@@ -244,7 +245,7 @@ async function throughOrigin(request: Request, body: ArrayBuffer, env: Env, back
           // The same per-address limits as with the origin server up.
           return await backend(request, body, passEnv);
         }
-      });
+      }, {}, {fallback: "pass-through"});
     },
   );
 }

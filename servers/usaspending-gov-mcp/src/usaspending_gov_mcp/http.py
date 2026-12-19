@@ -7,7 +7,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
 from ._admission import AdmissionQueue
-from ._response_cache import is_monitor_scope, mark_monitor_call, reset_monitor_call
+from ._response_cache import ToolCallTrace, is_monitor_scope, mark_monitor_call, reset_monitor_call
 from .server import mcp
 from . import server
 
@@ -23,7 +23,8 @@ def create_app():
             allowed_hosts=hosts, allowed_origins=origins,
         ),
     )
-    return AdmissionControl(app)
+    # Outermost, so its log line sees the answer headers AdmissionControl adds.
+    return ToolCallTrace(AdmissionControl(app))
 
 
 class AdmissionControl(AdmissionQueue):
@@ -46,6 +47,8 @@ class AdmissionControl(AdmissionQueue):
         # "copy" or "live" per upstream question; recorded only when the copy is configured.
         answer_sources: list[str] = []
         answer_token = server._answer_sources.set(answer_sources)
+        copy_trace = {"ms": 0.0, "failed": False}
+        copy_token = server._copy_trace.set(copy_trace)
         if scope["type"] == "http":
             release_header = (
                 (b"x-1102tools-release", release.encode("latin-1")) if release else None
@@ -73,6 +76,15 @@ class AdmissionControl(AdmissionQueue):
                         # copy only when every upstream question was answered by the copy
                         answer = "copy" if all(a == "copy" for a in answer_sources) else "live"
                         headers.append((b"x-1102tools-answer", answer.encode("latin-1")))
+                    if copy_trace["ms"] and not any(
+                        k.lower() == b"x-1102tools-copy-ms" for k, _ in headers
+                    ):
+                        headers.append((b"x-1102tools-copy-ms", str(int(copy_trace["ms"])).encode("ascii")))
+                    if copy_trace["failed"] and not any(
+                        k.lower() == b"x-1102tools-no-edge-cache" for k, _ in headers
+                    ):
+                        # The copy failed and the live path stood in: not kept at the edge.
+                        headers.append((b"x-1102tools-no-edge-cache", b"1"))
                     message = {**message, "headers": headers}
                 await original_send(message)
 
@@ -85,6 +97,7 @@ class AdmissionControl(AdmissionQueue):
             reset_monitor_call(token)
             server._provider_retry_after.reset(retry_token)
             server._answer_sources.reset(answer_token)
+            server._copy_trace.reset(copy_token)
 
 
 def main():

@@ -167,7 +167,8 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
     if (viaOrigin(env)) {
       // The origin server's own health, or the pass-through's when it is down.
       return await originFirst(env, "/health", {method: "GET", headers: forwardHeaders(request), body: null},
-        async () => json({status: "ok", mode: "pass_through", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}));
+        async () => json({status: "ok", mode: "pass_through", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}),
+        {}, {fallback: "pass-through"});
     }
     try {
       const {results} = await readSession(env.DB)
@@ -248,7 +249,7 @@ export async function serve(request: Request, env: WorkerEnv, runtime: Runtime =
     // Origin server first; a pure pass-through to the GSA API when it is down.
     const throughOrigin = async (): Promise<Response> => {
       if (!await withinExactLimit(request, raw, env, 120, waitUntil)) return rateLimited(request, "GSA Per Diem", 120, waitUntil, raw);
-      return originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body: raw}, () => answerD1(true));
+      return originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body: raw}, () => answerD1(true), {}, {fallback: "pass-through"});
     };
     if (isModern && !isCacheableModernToolCall(request, raw)) return throughOrigin();
     return withEdgeCache(raw, {

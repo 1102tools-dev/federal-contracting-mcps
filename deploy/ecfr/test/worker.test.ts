@@ -716,7 +716,7 @@ test("with the origin server down or on another release, the Worker is a pure pa
       const e = originEnv();
       // Current text, which the copy answered before, goes to ecfr.gov too: D1 is never read.
       const content = await worker.fetch(post(toolCall("get_cfr_content", {section: "15.305"})), e);
-      assert.equal(content.headers.get("X-1102tools-Backend"), "container");
+      assert.equal(content.headers.get("X-1102tools-Backend"), "pass-through");
       const live = await worker.fetch(post(toolCall("search_cfr", {query: "novation"})), e);
       assert.equal(live.status, 200);
       assert.deepEqual(sent.map(s => JSON.parse(s.body).params.name), ["get_cfr_content", "search_cfr"]);
@@ -731,7 +731,7 @@ test("with the origin server down or on another release, the Worker is a pure pa
       const status = JSON.parse(await health.text());
       assert.equal(status.status, "ok");
       assert.equal(status.mode, "pass_through");
-      assert.equal(health.headers.get("X-1102tools-Backend"), "container");
+      assert.equal(health.headers.get("X-1102tools-Backend"), "pass-through");
     } finally {
       fetchMock.mock.restore();
     }

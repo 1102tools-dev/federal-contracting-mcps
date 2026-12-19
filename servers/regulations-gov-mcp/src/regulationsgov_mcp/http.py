@@ -7,7 +7,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
 from ._admission import AdmissionQueue
-from ._response_cache import is_monitor_scope, mark_monitor_call, reset_monitor_call
+from ._response_cache import ToolCallTrace, is_monitor_scope, mark_monitor_call, reset_monitor_call
 from .server import mcp
 from . import server
 
@@ -23,7 +23,8 @@ def create_app():
             allowed_hosts=hosts, allowed_origins=origins,
         ),
     )
-    return AdmissionControl(app)
+    # Outermost, so its log line sees the answer headers AdmissionControl adds.
+    return ToolCallTrace(AdmissionControl(app))
 
 
 class AdmissionControl(AdmissionQueue):

@@ -6,7 +6,7 @@
 import {statSync} from "node:fs";
 import {createServer, type IncomingMessage, type ServerResponse} from "node:http";
 import {DatabaseSync} from "node:sqlite";
-import {MAX_BODY_BYTES} from "./edge.ts";
+import {MAX_BODY_BYTES, REQUEST_ID_HEADER, toolName} from "./edge.ts";
 
 const REOPEN_CHECK_MS = 60_000;
 
@@ -119,7 +119,10 @@ async function readBody(req: IncomingMessage): Promise<ArrayBuffer | null> {
   return joined.buffer.slice(joined.byteOffset, joined.byteOffset + joined.byteLength) as ArrayBuffer;
 }
 
+const REQUEST_ID = /^[0-9a-f]{8,64}$/;
+
 async function handle(handler: Handler, host: string, release: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const started = Date.now();
   const body = req.method === "POST" ? await readBody(req) : null;
   if (req.method === "POST" && body === null) {
     res.writeHead(413).end();
@@ -141,7 +144,26 @@ async function handle(handler: Handler, host: string, release: string, req: Inco
   // The Worker uses this origin server only when its release matches (shared/edge.ts originFirst).
   outHeaders["x-1102tools-release"] = release;
   outHeaders["content-length"] = String(out.length);
+  // This server's own answer cache, under its own name: the Worker's
+  // X-1102tools-Cache describes the edge.
+  const cache = outHeaders["x-1102tools-cache"];
+  delete outHeaders["x-1102tools-cache"];
+  if (cache === "hit" || cache === "miss") outHeaders["x-1102tools-origin-cache"] = cache;
+  const ms = Date.now() - started;
+  outHeaders["x-1102tools-server-ms"] = String(ms);
   res.writeHead(response.status, outHeaders).end(out);
+  // One line per tool call: the request's ID, the tool, time and cache; never arguments or addresses.
+  const tool = path === "/mcp" ? toolName(body) : null;
+  if (tool !== null) {
+    const rid = headers.get(REQUEST_ID_HEADER);
+    const answer = outHeaders["x-1102tools-answer"];
+    console.log(JSON.stringify({
+      event: "tool_call", rid: rid && REQUEST_ID.test(rid) ? rid : null, tool, status: response.status, ms,
+      origin_cache: cache === "hit" || cache === "miss" ? cache : null,
+      ...(answer === "copy" || answer === "live" ? {answer} : {}),
+      ...(outHeaders["x-1102tools-no-edge-cache"] === "1" ? {edge_cache: "skip"} : {}),
+    }));
+  }
   await Promise.allSettled(pending);
 }
 

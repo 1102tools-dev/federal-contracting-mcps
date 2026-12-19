@@ -10,7 +10,7 @@ import {createRemoteHistoryDb, HistoryOriginError} from "./remote-sqlite.ts";
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.20";
+const SERVER_VERSION = "1.3.21";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -207,6 +207,12 @@ export function failureCategory(error: unknown): string {
   if (/timed? ?out|timeout/i.test(message)) return "d1_timeout";
   if (/D1_/.test(message)) return "d1";
   return error instanceof Error ? error.name : "unknown";
+}
+
+/** Where archived opportunities are read: the origin server, D1, or nowhere. */
+export function historyBackend(env: Env): "origin" | "d1" | "none" {
+  if (env.HISTORY_ORIGIN_URL?.trim() && env.ORIGIN_SECRET?.trim()) return "origin";
+  return env.HISTORY_DB || env.HISTORY_DB_OLDER ? "d1" : "none";
 }
 
 /** Resolves the active history backend: unified Origin SQLite origin when configured,
@@ -581,6 +587,10 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (trace.cache) out.headers.set("X-1102tools-Cache", trace.cache);
   if (trace.scope) out.headers.set("X-1102tools-Scope", trace.scope);
   if (trace.archiveYield) out.headers.set("X-1102tools-Archive-Yield", trace.archiveYield);
+  // Which store answered the archive part: the origin server's history copy or D1.
+  if (trace.scope === "archived" || trace.scope === "archived_older" || trace.archiveYield) {
+    out.headers.set("X-1102tools-Archive-Backend", historyBackend(env));
+  }
   if (trace.edits) out.headers.set("X-1102tools-Edits", "1");
   if (trace.params?.length) out.headers.set("X-1102tools-Params", trace.params.join(","));
   return out;

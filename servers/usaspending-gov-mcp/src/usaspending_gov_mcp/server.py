@@ -379,6 +379,10 @@ _MONEY_TOLERANCE = 0.005
 _running_tool: ContextVar[str | None] = ContextVar("usaspending_running_tool", default=None)
 # Per hosted request: "copy" or "live" for each upstream question; see http.py.
 _answer_sources: ContextVar[list[str] | None] = ContextVar("usaspending_answer_sources", default=None)
+# Per request: total ms spent asking the copy, and whether the copy failed
+# (timeout or error) so the live path answered in its place. http.py reports
+# both (X-1102tools-Copy-Ms, X-1102tools-No-Edge-Cache).
+_copy_trace: ContextVar[dict[str, Any] | None] = ContextVar("usaspending_copy_trace", default=None)
 _copy_client: httpx.AsyncClient | None = None
 # Aggregate counters only, per tool: never arguments, addresses or user ids.
 _copy_stats: dict[str, dict[str, Any]] = {}
@@ -598,7 +602,11 @@ async def _cached(method: str, path: str, parse, *, params=None, body=None):
         _record_source("live")
         return result
 
+    asked = time.monotonic()
     kind, found = await _ask_copy(url, method, path, params, body)
+    trace = _copy_trace.get()
+    if trace is not None:
+        trace["ms"] += (time.monotonic() - asked) * 1000
     if kind == "answer":
         content, data_date = found
         try:
@@ -607,6 +615,8 @@ async def _cached(method: str, path: str, parse, *, params=None, body=None):
             kind, found = "error", None
     if kind != "answer":
         _count_outcome(tool, kind, found)
+        if trace is not None and kind in ("timeout", "error"):
+            trace["failed"] = True
         result = await _live(method, path, parse, params=params, body=body)
         _record_source("live")
         return result

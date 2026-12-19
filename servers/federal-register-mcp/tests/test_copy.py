@@ -136,3 +136,31 @@ def test_every_tool_records_its_name():
     assert "get_document" in names
     for tool in srv.mcp._tool_manager.list_tools():
         assert getattr(tool.fn, "__wrapped__", None) is not None
+
+
+def test_cache_hit_still_reports_where_its_answer_came_from(copy_env, monkeypatch):
+    monkeypatch.setattr(srv, "_cache", srv.ResponseCache(enabled=True, max_bytes=1024 * 1024, max_entry_bytes=256 * 1024))
+    monkeypatch.setattr(srv, "_cached_sources", srv.OrderedDict())
+    calls = _patch(monkeypatch, copy=DOC, live={"document_number": "2026-03065", "title": "Live"})
+    url = f"{srv.BASE_URL}/documents/2026-03065.json"
+    _, first = _run("get_document", lambda: srv._get(url))
+    data, second = _run("get_document", lambda: srv._get(url))
+    assert calls["copy"] == 1  # the second answer came from this server's cache
+    assert first == ["copy"] and second == ["copy"] and data["title"] == "Copy title"
+
+
+def test_older_copy_during_an_outage_is_marked_not_for_the_edge(copy_env, monkeypatch):
+    request = httpx.Request("GET", "https://www.federalregister.gov/api/v1/documents/2026-03065.json")
+    error = httpx.HTTPStatusError("down", request=request, response=httpx.Response(503, request=request))
+    _patch(monkeypatch, copy=None, live_error=error, stale=DOC)
+    trace = {"ms": 0.0, "stale": False}
+
+    async def go():
+        token = srv._copy_trace.set(trace)
+        try:
+            return await srv._get(f"{srv.BASE_URL}/documents/2026-03065.json")
+        finally:
+            srv._copy_trace.reset(token)
+
+    _run("get_document", go)
+    assert trace["stale"] is True

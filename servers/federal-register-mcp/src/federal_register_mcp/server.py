@@ -19,6 +19,7 @@ import random
 import re
 import time
 import urllib.parse
+from collections import OrderedDict
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
@@ -439,6 +440,13 @@ _COPY_TIMEOUT = 8.0  # seconds, the whole copy request (keyword searches can tak
 _running_tool: ContextVar[str | None] = ContextVar("federal_register_running_tool", default=None)
 # Per hosted request: "copy" or "live" for each upstream question; see http.py.
 _answer_sources: ContextVar[list[str] | None] = ContextVar("federal_register_answer_sources", default=None)
+# Per hosted request: total ms spent asking the copy, and whether an older copy
+# answer stood in for a live API outage (not kept at the edge); see http.py.
+_copy_trace: ContextVar[dict[str, Any] | None] = ContextVar("federal_register_copy_trace", default=None)
+# The source ("copy" or "live") of each cached answer, so a cache hit still
+# reports where its answer came from. Bounded like the cache's entry count.
+_cached_sources: OrderedDict[str, str] = OrderedDict()
+_CACHED_SOURCES_MAX = 65536
 _copy_client: httpx.AsyncClient | None = None
 # Aggregate counters only, per tool: never arguments, addresses or user ids.
 _copy_stats: dict[str, dict[str, Any]] = {}
@@ -504,6 +512,16 @@ def _record_source(source: str) -> None:
 
 async def _ask_copy(url: str, api_url: str, *, stale_ok: bool = False) -> bytes | None:
     """The copy's answer as JSON bytes, or None to use the live API."""
+    asked = time.monotonic()
+    try:
+        return await _ask_copy_timed(url, api_url, stale_ok=stale_ok)
+    finally:
+        trace = _copy_trace.get()
+        if trace is not None:
+            trace["ms"] += (time.monotonic() - asked) * 1000
+
+
+async def _ask_copy_timed(url: str, api_url: str, *, stale_ok: bool = False) -> bytes | None:
     global _copy_client
     if _copy_client is None:
         _copy_client = httpx.AsyncClient(timeout=_COPY_TIMEOUT)
@@ -598,6 +616,9 @@ async def _fetch(url: str) -> bytes:
             if found is not None:
                 _copy_stat(tool)["rescued"] += 1
                 _record_source("copy")
+                trace = _copy_trace.get()
+                if trace is not None:
+                    trace["stale"] = True
                 return found
         raise
     if copy_task is not None:
@@ -673,11 +694,32 @@ async def _get(url: str) -> Any:
     key = cache_key("GET", url)
     if version:
         key = f"{version}|{key}"
+    fetched = False
+
+    async def fetch() -> bytes:
+        nonlocal fetched
+        fetched = True
+        holder = _answer_sources.get()
+        before = len(holder) if holder is not None else 0
+        content = await _fetch(url)
+        if holder is not None and len(holder) > before:
+            _cached_sources[key] = holder[-1]
+            _cached_sources.move_to_end(key)
+            while len(_cached_sources) > _CACHED_SOURCES_MAX:
+                _cached_sources.popitem(last=False)
+        return content
+
     try:
-        return await _cache.get_or_fetch(
-            key, _cache_seconds(url, versioned=version is not None), lambda: _fetch(url),
+        result = await _cache.get_or_fetch(
+            key, _cache_seconds(url, versioned=version is not None), fetch,
             lambda content: _ensure_json_container(_load_json(content), url=url),
         )
+        if not fetched:
+            # A cache hit: report the source the stored answer came from.
+            source = _cached_sources.get(key)
+            if source is not None:
+                _record_source(source)
+        return result
     except httpx.HTTPStatusError as e:
         status = e.response.status_code
         if status == 429:

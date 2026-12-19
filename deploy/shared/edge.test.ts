@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
-import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders} from "./edge.ts";
+import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -253,13 +253,13 @@ test("treats only non-JSON gateway and tunnel answers as origin failures", () =>
   assert.ok(!isOriginFailure(json({}, 503)));
 });
 
-test("on /health, trips the breaker on release_sha mismatch and serves matching origin in one fetch", async () => {
+test("on /health, remembers a release_sha mismatch and serves matching origin in one fetch", async () => {
   const healthInit = () => ({method: "GET", headers: containerHeaders(), body: null});
   const mismatch = withFetch(() => json({status: "ok", release_sha: "old"}));
   try {
     const r1 = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/health", healthInit(), async () => json({status: "ok", release_sha: "new"}));
     assert.equal(r1.headers.get("X-1102tools-Backend"), "container");
-    // Subsequent request skips origin while breaker is open.
+    // A later call skips the origin: it is known to run another release.
     const r2 = await originFirst({...ORIGIN, RELEASE_SHA: "new"}, "/mcp", init(), async () => json({result: "container"}));
     assert.equal(r2.headers.get("X-1102tools-Backend"), "container");
     assert.equal(mismatch.calls.length, 1);
@@ -371,7 +371,8 @@ test("logs the tool name of a tools/call and never its arguments", async () => {
   }
   assert.equal(lines.length, 1);
   const line = JSON.parse(lines[0]);
-  assert.deepEqual({...line, ms: 0}, {event: "tool_call", service: "gsa-calc", tool: "keyword_search", client: "claude", backend: "origin", cache: null, status: 200, result: "unknown", upstream: null, ms: 0, meta: []});
+  assert.match(line.rid, /^[0-9a-f]{24}$/);
+  assert.deepEqual({...line, ms: 0, rid: "x"}, {event: "tool_call", rid: "x", service: "gsa-calc", tool: "keyword_search", client: "claude", backend: "origin", cache: null, status: 200, result: "unknown", upstream: null, ms: 0, meta: []});
   assert.ok(line.ms >= 0);
   assert.ok(!lines[0].includes("secret"));
 });
@@ -444,7 +445,7 @@ test("the D1 wrapper logs answered tools/call requests only", async () => {
   }
   // The limit answer is logged once, as turned_away, never as a tool_call.
   assert.equal(lines.length, 2);
-  assert.deepEqual({...JSON.parse(lines[0]), ms: 0}, {event: "tool_call", service: "sam-gov", tool: "search_opportunities", client: "chatgpt", backend: null, cache: "hit", status: 200, result: "unknown", upstream: null, ms: 0, meta: []});
+  assert.deepEqual({...JSON.parse(lines[0]), ms: 0, rid: "x"}, {event: "tool_call", rid: "x", service: "sam-gov", tool: "search_opportunities", client: "chatgpt", backend: null, cache: "hit", status: 200, result: "unknown", upstream: null, ms: 0, meta: []});
   assert.deepEqual(JSON.parse(lines[1]), {event: "turned_away", service: "sam-gov", wall: "person", tool: "search_opportunities", client: "other"});
   assert.ok(!lines.join("").includes("secret"));
 });
@@ -988,7 +989,7 @@ test("withEdgeCache bypasses non-object arguments, isolates variant, and skips i
   assert.equal(store.size, 2);
 });
 
-test("originFirst trips breaker on X-1102tools-Release mismatch for POST /mcp", async () => {
+test("originFirst falls back on X-1102tools-Release mismatch for POST /mcp", async () => {
   const origFetch = globalThis.fetch;
   try {
     let containerCalls = 0;
@@ -1351,4 +1352,142 @@ test("exactCount holds the call for the wait the counter gives, then lets it run
     console.log = original;
   }
   assert.deepEqual(JSON.parse(logged[0]), {event: "waited_in_line", wall: "person", ms: 40});
+});
+
+
+// --- request IDs, release precheck, header deadline, edge provenance ---------
+
+const toolBody = (name = "search", args: Record<string, unknown> = {}) =>
+  new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name, arguments: args}})).buffer as ArrayBuffer;
+
+test("originFirst mints a request ID, sends it to the origin and the fallback, and returns it; a client's is ignored", async () => {
+  const mock = withFetch(() => new Response(JSON.stringify({result: "origin"}), {headers: {"Content-Type": "application/json", "X-1102tools-Release": "r1"}}));
+  try {
+    const headers = containerHeaders();
+    headers.set(REQUEST_ID_HEADER, "0000000000000000client");
+    const response = await originFirst({...ORIGIN, RELEASE_SHA: "r1"}, "/mcp", {method: "POST", headers, body: toolBody()}, async () => assert.fail("container used"));
+    const rid = response.headers.get(REQUEST_ID_HEADER)!;
+    assert.match(rid, /^[0-9a-f]{24}$/);
+    assert.equal(mock.calls[0].headers.get(REQUEST_ID_HEADER), rid);
+    assert.equal(headers.get(REQUEST_ID_HEADER), rid);  // the container-bound headers carry it too
+    assert.ok(Number(response.headers.get("X-1102tools-Origin-Ms")) >= 0);
+  } finally {
+    mock.restore();
+  }
+  const down = withFetch(() => { throw new TypeError("network"); });
+  try {
+    let seen: string | null = null;
+    const headers = containerHeaders();
+    const response = await originFirst(ORIGIN, "/mcp", {method: "POST", headers, body: toolBody()}, async () => { seen = headers.get(REQUEST_ID_HEADER); return json({}); },
+      {}, {fallback: "pass-through"});
+    assert.equal(response.headers.get("X-1102tools-Backend"), "pass-through");
+    assert.equal(response.headers.get(REQUEST_ID_HEADER), seen);
+  } finally {
+    down.restore();
+  }
+});
+
+test("originFirst decides a known release mismatch before sending, and rechecks /health after the window", async () => {
+  let release = "old";
+  const mock = withFetch(url => url.endsWith("/health")
+    ? json({status: "ok", release_sha: release})
+    : new Response(JSON.stringify({result: "origin"}), {headers: {"Content-Type": "application/json", "X-1102tools-Release": release}}));
+  try {
+    let now = 1_000_000;
+    const env = {...ORIGIN, RELEASE_SHA: "new"};
+    const opts = {now: () => now, releaseRecheckMs: 15_000};
+    const send = () => originFirst(env, "/mcp", {method: "POST", headers: containerHeaders(), body: toolBody()}, async () => json({result: "container"}), {}, opts);
+    assert.equal((await send()).headers.get("X-1102tools-Backend"), "container");
+    assert.equal(mock.calls.length, 1);  // sent once and discarded
+    now += 5_000;
+    assert.equal((await send()).headers.get("X-1102tools-Backend"), "container");
+    assert.equal(mock.calls.length, 1);  // not sent again: decided from what was seen
+    release = "new";
+    now += 11_000;
+    const r = await send();  // window over: /health is asked, then the call goes to the origin
+    assert.equal(r.headers.get("X-1102tools-Backend"), "origin");
+    assert.deepEqual(mock.calls.map(c => new URL(c.url).pathname), ["/mcp", "/health", "/mcp"]);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("originFirst gives non-tool calls a short header deadline and tool calls the full one", async () => {
+  const mock = withFetch((_url, fetchInit) => new Promise<Response>((_resolve, reject) => {
+    fetchInit.signal?.addEventListener("abort", () => reject(fetchInit.signal?.reason));
+  }));
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => { lines.push(line); };
+  try {
+    const started = Date.now();
+    const r = await originFirst(ORIGIN, "/mcp", init(), async () => json({}), {}, {deadlineMs: 2_000, headerDeadlineMs: 20});
+    assert.equal(r.headers.get("X-1102tools-Backend"), "container");
+    assert.ok(Date.now() - started < 1_000);
+    assert.equal(JSON.parse(lines.at(-1)!).reason, "origin_header_timeout");
+    resetOriginProbes();
+    const t0 = Date.now();
+    await originFirst(ORIGIN, "/mcp", {method: "POST", headers: containerHeaders(), body: toolBody()}, async () => json({}), {}, {deadlineMs: 150, headerDeadlineMs: 20});
+    assert.ok(Date.now() - t0 >= 140);  // a tool call waits out the full deadline
+    assert.equal(JSON.parse(lines.at(-1)!).reason, "origin_timeout");
+  } finally {
+    console.log = original;
+    mock.restore();
+  }
+});
+
+test("withEdgeCache keeps provenance with the entry, skips empty answers and keeps fallback answers briefly", async () => {
+  const store = new Map<string, Response>();
+  const cache = {
+    async match(req: Request) { return store.get(req.url)?.clone(); },
+    async put(req: Request, res: Response) { store.set(req.url, res.clone()); },
+  };
+  const answer = (text: string, headers: Record<string, string> = {}) => async () => new Response(
+    JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text}]}}),
+    {headers: {"Content-Type": "application/json", ...headers}});
+  const found = JSON.stringify({results: [{id: 1}], total: 1});
+
+  await withEdgeCache(toolBody("a"), {service: "t", ttl: 600, cache},
+    answer(found, {"X-1102tools-Answer": "copy", "X-1102tools-Release": "r1", "X-1102tools-Backend": "origin"}));
+  const hit = await withEdgeCache(toolBody("a"), {service: "t", ttl: 600, cache}, async () => assert.fail("not cached"));
+  assert.equal(hit.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(hit.headers.get("X-1102tools-Answer"), "copy");
+  assert.equal(hit.headers.get("X-1102tools-Release"), "r1");
+  assert.equal(hit.headers.get("X-1102tools-Cached-From"), "origin");
+
+  let calls = 0;
+  for (let i = 0; i < 2; i++) {
+    const r = await withEdgeCache(toolBody("b"), {service: "t", ttl: 600, cache}, async () => { calls++; return answer(JSON.stringify({results: [], total: 0}))(); });
+    assert.equal(r.headers.get("X-1102tools-Cache"), "miss");
+  }
+  assert.equal(calls, 2);
+
+  await withEdgeCache(toolBody("c"), {service: "t", ttl: 600, cache}, answer(found, {"X-1102tools-Backend": "pass-through"}));
+  await withEdgeCache(toolBody("d"), {service: "t", ttl: 600, cache}, answer(found, {"X-1102tools-Backend": "origin", "X-1102tools-Edge-Ttl": "30"}));
+  const ttls = [...store.values()].map(r => r.headers.get("Cache-Control"));
+  assert.deepEqual(ttls, ["public, max-age=600", `public, max-age=${FALLBACK_EDGE_TTL}`, "public, max-age=30"]);
+});
+
+test("logToolCall logs the request ID, origin timing and origin cache, and mints an ID for an edge hit", async () => {
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => { lines.push(line); };
+  try {
+    const forwarded = new Response("{}", {headers: {[REQUEST_ID_HEADER]: "abcdef0123456789abcdef01", "X-1102tools-Origin-Ms": "41",
+      "X-1102tools-Server-Ms": "37", "X-1102tools-Origin-Cache": "hit", "X-1102tools-Backend": "origin"}});
+    const out = await logToolCall("usaspending", toolBody(), forwarded, Date.now(), "Claude-User");
+    assert.equal(out.headers.get(REQUEST_ID_HEADER), "abcdef0123456789abcdef01");
+    const line = JSON.parse(lines[0]);
+    assert.equal(line.rid, "abcdef0123456789abcdef01");
+    assert.equal(line.origin_ms, 41);
+    assert.equal(line.server_ms, 37);
+    assert.equal(line.origin_cache, "hit");
+    const hit = await logToolCall("usaspending", toolBody(), new Response("{}", {headers: {"X-1102tools-Cache": "hit", "X-1102tools-Cached-From": "origin"}}), Date.now(), "Claude-User");
+    const rid = hit.headers.get(REQUEST_ID_HEADER)!;
+    assert.match(rid, /^[0-9a-f]{24}$/);
+    assert.equal(JSON.parse(lines[1]).rid, rid);
+    assert.equal(JSON.parse(lines[1]).cached_from, "origin");
+  } finally {
+    console.log = original;
+  }
 });

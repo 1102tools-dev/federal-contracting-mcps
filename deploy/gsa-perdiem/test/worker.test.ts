@@ -950,7 +950,7 @@ test("with the origin server down, the Worker passes every lookup to the GSA API
     const runtime: Runtime = {now: () => TODAY, cache: null, fetch: gsa({"zip/22201/year/2027": zipRates}, gsaSeen), upstream: {interval: 0}};
     const env = originEnv();
     const res = await serve(zipCall("22201"), env, runtime);
-    assert.equal(res.headers.get("X-1102tools-Backend"), "container");
+    assert.equal(res.headers.get("X-1102tools-Backend"), "pass-through");
     const body = JSON.parse(await res.text());
     assert.equal(body.result.isError, false, body.result.content?.[0]?.text);
     assert.deepEqual(gsaSeen.map(s => s.url.slice(BASE_URL.length + 1)), ["zip/22201/year/2027"]);
