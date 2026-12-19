@@ -66,6 +66,12 @@ CREATE INDEX IF NOT EXISTS opp_naics ON opportunities(naics_code);
 CREATE INDEX IF NOT EXISTS opp_psc ON opportunities(psc_code);
 CREATE INDEX IF NOT EXISTS opp_set_aside ON opportunities(set_aside_code);
 CREATE INDEX IF NOT EXISTS opp_pop_state ON opportunities(pop_state);
+-- Filter indexes for agency and office-state filters, so filtered counts and
+-- searches seek matching notices instead of scanning every one (see
+-- activeFilterIndex in src/tools.ts; D1 bills each index entry read).
+CREATE INDEX IF NOT EXISTS opp_department ON opportunities(department);
+CREATE INDEX IF NOT EXISTS opp_sub_tier ON opportunities(sub_tier);
+CREATE INDEX IF NOT EXISTS opp_office_state ON opportunities(office_state);
 CREATE INDEX IF NOT EXISTS opp_solicitation ON opportunities(solicitation_number COLLATE NOCASE);
 -- Covering index for summaries and counts: every column they filter or group
 -- on, so SQLite scans ~11 MB of index instead of full rows with descriptions.

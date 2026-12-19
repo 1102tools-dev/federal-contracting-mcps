@@ -396,6 +396,34 @@ def overview_rollup(shard, total):
     }
 
 
+ACTIVE_OVERVIEW_SQL = (
+    "WITH m AS MATERIALIZED ( SELECT substr(o.posted_date, 1, 7) AS ym, o.department AS dep, o.notice_type AS nt, "
+    "o.set_aside_code AS sa, o.naics_code AS na FROM opportunities o INDEXED BY opp_facets WHERE o.is_latest = 1 ) "
+    "SELECT * FROM (SELECT 'tl' AS k, ym AS value, COUNT(*) AS count FROM m WHERE ym IS NOT NULL GROUP BY ym ORDER BY ym DESC LIMIT 80) "
+    "UNION ALL SELECT * FROM (SELECT 'ag' AS k, dep AS value, COUNT(*) AS count FROM m GROUP BY dep ORDER BY count DESC LIMIT 150) "
+    "UNION ALL SELECT * FROM (SELECT 'nt' AS k, nt AS value, COUNT(*) AS count FROM m GROUP BY nt ORDER BY count DESC LIMIT 20) "
+    "UNION ALL SELECT * FROM (SELECT 'sa' AS k, sa AS value, COUNT(*) AS count FROM m GROUP BY sa ORDER BY count DESC LIMIT 100) "
+    "UNION ALL SELECT * FROM (SELECT 'na' AS k, na AS value, COUNT(*) AS count FROM m WHERE na IS NOT NULL AND na != '' "
+    "GROUP BY na ORDER BY count DESC LIMIT 600)"
+)
+
+
+def active_overview_rollup(db, source_sha):
+    """The Explorer landing page's unfiltered active rollup, computed once per load.
+
+    Same query and shape as the Worker's live path (explorer-api.ts runFacetBatch),
+    stored in load_status.active_overview_rollup with the load's source_sha256 so the
+    Worker serves it only for the data now in the table. One ~500K-row read per night
+    replaces one per landing-page cache miss."""
+    buckets = {"tl": [], "ag": [], "nt": [], "sa": [], "na": []}
+    for row in db.query(ACTIVE_OVERVIEW_SQL):
+        if row["k"] in buckets:
+            buckets[row["k"]].append({"value": row["value"], "count": int(row["count"] or 0)})
+    rollup = {"total": sum(r["count"] for r in buckets["nt"]), "timeline": buckets["tl"], "agency": buckets["ag"],
+              "notice_type": buckets["nt"], "set_aside": buckets["sa"], "naics": buckets["na"]}
+    return {"source_sha256": source_sha, "rollup": rollup}
+
+
 def merge_rollup_shapes(parts, caps=None):
     """Combine per-shard RollupShape dicts into one 6-year RollupShape."""
     caps = caps or SHALLOW_CAPS
@@ -1059,7 +1087,12 @@ def main(argv=None):
     try:
         for chunk in chunks(statements):
             db.execute_file(chunk)
-        db.execute_file(status_sql(status) + [f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
+        final = dict(status)
+        try:
+            final["active_overview_rollup"] = active_overview_rollup(db, source_sha)
+        except Exception as exc:  # the Worker computes it live when this key is missing or stale
+            print(f"WARN: active overview rollup not stored: {type(exc).__name__}: {exc}", file=sys.stderr)
+        db.execute_file(status_sql(final) + [f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
     except Exception:
         try:
             db.execute_file([f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
