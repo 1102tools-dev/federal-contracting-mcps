@@ -295,13 +295,78 @@ async function ecfrFetch(fetchFn: FetchFn, path: string, params?: Record<string,
   return response;
 }
 
-async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Obj> {
-  const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
-  const text = await readBoundedText(
-    response,
-    MAX_LIVE_JSON_BYTES,
-    "This eCFR API response exceeds the hosted 16 MB size limit. Narrow the request with a part, subpart, or section filter."
-  );
+// ---------- Origin-server answer cache ----------
+// On the origin server (src/origin.ts) eCFR's answers are kept in memory, so a
+// repeat lookup doesn't ask ecfr.gov again; the Worker configures none (its
+// edge cache sits in front). Lifetimes follow the Python server's hosted cache
+// (servers/ecfr-mcp _cache_seconds, without its update-state fingerprint).
+// Entries are filed under a SHA-256 fingerprint of the request URL and hold
+// only eCFR's public answer.
+
+/** A Cache-API-shaped store (deploy/shared/origin-node.ts MemoryCache). */
+export interface LiveCache {
+  match(key: string): Promise<Response | undefined>;
+  put(key: string, response: Response): Promise<void>;
+}
+
+const liveCaches = new WeakMap<FetchFn, LiveCache>();
+
+/** Keep eCFR's answers fetched with `fetchFn` in `cache` (null: keep none). */
+export function configureLiveCache(fetchFn: FetchFn, cache: LiveCache | null): void {
+  if (cache) liveCaches.set(fetchFn, cache);
+  else liveCaches.delete(fetchFn);
+}
+
+const MINUTE = 60;
+const HOUR = 3600;
+const DAY = 86400;
+const DATED_PATH = /^\/api\/versioner\/v1\/(?:full|structure|ancestry)\/(\d{4}-\d{2}-\d{2})\//;
+
+/** How long an eCFR answer is kept, by endpoint: text as of a past date a day
+ * (the last week's dates, which "current" resolves to, 6 hours); the latest
+ * date per title 15 minutes; the agency list a day; searches, recent changes,
+ * version history and corrections an hour. */
+export function liveCacheSeconds(path: string, now = Date.now()): number {
+  const dated = DATED_PATH.exec(path);
+  if (dated) {
+    const day = Date.parse(`${dated[1]}T00:00:00Z`);
+    if (Number.isNaN(day)) return HOUR;
+    const today = Date.parse(`${new Date(now).toISOString().slice(0, 10)}T00:00:00Z`);
+    return day >= today - 7 * DAY * 1000 ? 6 * HOUR : DAY;
+  }
+  if (path === "/api/versioner/v1/titles.json") return 15 * MINUTE;
+  if (path === "/api/admin/v1/agencies.json") return DAY;
+  return HOUR;
+}
+
+async function liveCacheKey(url: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
+  return `https://live-cache.ecfr.1102tools.com/${[...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** An eCFR answer from the cache, or loaded (paced, checked) and kept. Errors are never kept. */
+async function cachedRead<T>(
+  fetchFn: FetchFn, path: string, params: Record<string, string | string[]> | undefined,
+  load: () => Promise<{text: string; value: T}>, parse: (text: string) => T,
+): Promise<T> {
+  const cache = liveCaches.get(fetchFn);
+  if (!cache) return (await load()).value;
+  const key = await liveCacheKey(buildUrl(path, params));
+  const hit = await cache.match(key).then(r => r?.text(), () => undefined);
+  if (hit !== undefined) {
+    try {
+      return parse(hit);
+    } catch {
+      // A damaged entry is replaced below.
+    }
+  }
+  const {text, value} = await load();
+  const seconds = liveCacheSeconds(path, getLiveGate(fetchFn).now());
+  await cache.put(key, new Response(text, {headers: {"Cache-Control": `max-age=${seconds}`}})).catch(() => {});
+  return value;
+}
+
+function parseJsonBody(text: string): Obj {
   let parsed: unknown;
   try {
     parsed = parseJson(text);
@@ -316,17 +381,31 @@ async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, s
   return parsed as Obj;
 }
 
+async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Obj> {
+  return cachedRead(fetchFn, path, params, async () => {
+    const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
+    const text = await readBoundedText(
+      response,
+      MAX_LIVE_JSON_BYTES,
+      "This eCFR API response exceeds the hosted 16 MB size limit. Narrow the request with a part, subpart, or section filter."
+    );
+    return {text, value: parseJsonBody(text)};
+  }, parseJsonBody);
+}
+
 async function getXml(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<string> {
-  const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
-  const text = await readBoundedText(
-    response,
-    MAX_LIVE_XML_BYTES,
-    "This eCFR XML response exceeds the hosted 4 MB size limit. Narrow the request to a specific section, subpart, or smaller part (or omit raw_xml for paginated text)."
-  );
-  if (!text.trim() || HTML_PAGE_RE.test(text)) {
-    throw new ToolError(governmentUnavailableMessage("sent an unreadable response"));
-  }
-  return text;
+  return cachedRead(fetchFn, path, params, async () => {
+    const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
+    const text = await readBoundedText(
+      response,
+      MAX_LIVE_XML_BYTES,
+      "This eCFR XML response exceeds the hosted 4 MB size limit. Narrow the request to a specific section, subpart, or smaller part (or omit raw_xml for paginated text)."
+    );
+    if (!text.trim() || HTML_PAGE_RE.test(text)) {
+      throw new ToolError(governmentUnavailableMessage("sent an unreadable response"));
+    }
+    return {text, value: text};
+  }, text => text);
 }
 
 // ---------- Shared live helpers ----------
