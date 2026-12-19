@@ -18,7 +18,8 @@ if (import.meta.main) {
     RELEASE_SHA: releaseSha(),
   } as unknown as WorkerEnv;
   // One process: the GSA API budget and spacing are kept in memory, not in the read-only copy.
+  // GSA's answers, each kept as long as its Cache-Control allows (24 hours, src/upstream.ts).
   const cache = new MemoryCache(cacheBytes(64));
   serveOrigin("gsa-perdiem.1102tools.com", (request, ctx) =>
-    serve(request, env, {cache: cache as any, upstream: {db: undefined}}, ctx));
+    serve(request, env, {cache: cache as any, upstream: {db: undefined}}, ctx), {caches: [cache]});
 }

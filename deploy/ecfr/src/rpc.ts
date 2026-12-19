@@ -16,7 +16,8 @@ export const SERVER_INFO = {name: "ecfr", version: SERVER.version as string};
 type ReplicatedDatabase = Database & {withSession?(constraint: "first-unconstrained"): Database};
 export const readSession = (db: ReplicatedDatabase): Database => db.withSession?.("first-unconstrained") ?? db;
 
-// Answer cache: Cloudflare's cache at the location that answered. Answers the
+// Answer cache: on the origin server, its memory (src/origin.ts MemoryCache);
+// on a D1-backed Worker, Cloudflare's cache at the location that answered. Answers the
 // Worker builds from D1 (never errors, never forwarded answers) are filed under
 // a SHA-256 fingerprint of the release, the copy's version (meta 'version',
 // which the loader changes with every write), the tool and its validated
@@ -58,7 +59,7 @@ export interface Env {
   MONITOR_SECRET?: string;
   // Set on the Worker's failover path: every tool goes to ecfr.gov, never D1.
   PASS_THROUGH?: boolean;
-  ANSWER_CACHE?: AnswerCache; // tests only; deployed Workers use caches.default
+  ANSWER_CACHE?: AnswerCache; // the origin server's MemoryCache, or tests; otherwise caches.default
   LIVE_FETCH?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>; // tests only
 }
 

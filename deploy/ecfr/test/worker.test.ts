@@ -705,6 +705,46 @@ test("with the origin server up, every MCP POST is answered there", async () => 
   }
 });
 
+test("via the origin server, the edge cache checks Accept and the 2026-07-28 Mcp-Name header", async () => {
+  const store = new Map<string, string>();
+  const prevCaches = (globalThis as any).caches;
+  (globalThis as any).caches = {default: {
+    match: async (k: Request) => store.has(k.url) ? new Response(store.get(k.url)) : undefined,
+    put: async (k: Request, r: Response) => { store.set(k.url, await r.text()); },
+  }};
+  let originCalls = 0;
+  const fetchMock = mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    originCalls++;
+    const id = JSON.parse(String(init.body ? new TextDecoder().decode(init.body as ArrayBuffer) : "{}")).id ?? 1;
+    return new Response(JSON.stringify({jsonrpc: "2.0", id, result: {content: [{type: "text", text: "{}"}], isError: false, structuredContent: {ok: true}}}),
+      {headers: {"Content-Type": "application/json", "X-1102tools-Release": "abc123"}});
+  });
+  try {
+    const {worker} = recordingWorker();
+    const e = originEnv({RELEASE_SHA: "abc123"});
+    const args = {query: "novation"};
+    // A mismatched Mcp-Name goes to the origin server every time, for its HEADER_MISMATCH error.
+    for (let i = 0; i < 2; i++) {
+      const res = await worker.fetch(modern("tools/call", {name: "search_cfr", arguments: args}, {"Mcp-Name": "get_corrections"}), e);
+      assert.equal(res.headers.get("X-1102tools-Cache"), null);
+    }
+    assert.equal(originCalls, 2);
+    // A client that won't take JSON is never answered from the edge.
+    for (let i = 0; i < 2; i++) {
+      await worker.fetch(post(toolCall("search_cfr", args), {Accept: "text/event-stream"}), e);
+    }
+    assert.equal(originCalls, 4);
+    // Matching headers: a miss, then a hit.
+    const first = await worker.fetch(modern("tools/call", {name: "search_cfr", arguments: args}), e);
+    const second = await worker.fetch(modern("tools/call", {name: "search_cfr", arguments: args}), e);
+    assert.deepEqual([first.headers.get("X-1102tools-Cache"), second.headers.get("X-1102tools-Cache")], ["miss", "hit"]);
+    assert.equal(originCalls, 5);
+  } finally {
+    fetchMock.mock.restore();
+    (globalThis as any).caches = prevCaches;
+  }
+});
+
 test("with the origin server down or on another release, the Worker is a pure pass-through", async () => {
   for (const failure of ["down", "release"] as const) {
     const fetchMock = mock.method(globalThis, "fetch", async () => {
@@ -758,9 +798,10 @@ test("the origin server's own code answers current text from its SQLite copy", a
 test("the origin server's answer cache stays within its size", async () => {
   const {MemoryCache} = await import("../src/origin.ts");
   const cache = new MemoryCache(8000);
-  for (let i = 0; i < 20; i++) await cache.put(new Request(`https://k/${i}`), new Response("x".repeat(400)));
+  const kept = () => ({headers: {"Cache-Control": "max-age=60"}});
+  for (let i = 0; i < 20; i++) await cache.put(new Request(`https://k/${i}`), new Response("x".repeat(400), kept()));
   assert.equal(await cache.match(new Request("https://k/0")), undefined);
   assert.equal(await (await cache.match(new Request("https://k/19")))!.text(), "x".repeat(400));
-  await cache.put(new Request("https://k/big"), new Response("x".repeat(5000)));
+  await cache.put(new Request("https://k/big"), new Response("x".repeat(5000), kept()));
   assert.equal(await cache.match(new Request("https://k/big")), undefined, "one answer may not take over the cache");
 });
