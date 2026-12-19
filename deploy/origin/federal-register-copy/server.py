@@ -465,9 +465,7 @@ def answer_search(db, query, meta, stale_ok) -> dict:
         page = int(f.single.get("page", "1"))
     except ValueError:
         raise Pass("paging")
-    asked_per_page = per_page
-    if per_page == 1:
-        per_page = 20  # the API serves 20 when asked for 1 (but pages by 1)
+    asked_per_page = per_page  # the API serves exactly per_page, 1 included (checked 2026-12-19)
     if not 1 <= per_page <= 1000 or page < 1:
         raise Pass("paging")
     if page > MAX_PAGE:

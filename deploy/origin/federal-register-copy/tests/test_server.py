@@ -104,3 +104,11 @@ def test_type_facet_reads_an_index_not_the_wide_rows(server):
 def test_warm_once_reports(server):
     server.warm_once()
     assert server._warm["copy"] == "copy-1" and server._warm["seconds"] is not None
+
+
+def test_per_page_one_serves_one_and_cursors_from_it(server):
+    ans = _search(server, [], per_page=1)
+    assert [r["document_number"] for r in ans["results"]] == ["2026-00299"]
+    assert ans["total_pages"] == 300
+    cursor = urllib.parse.parse_qs(urllib.parse.urlsplit(ans["next_page_url"]).query)["search_after_cursor"][0]
+    assert "2026-00299" in __import__("base64").urlsafe_b64decode(cursor + "==").decode()
