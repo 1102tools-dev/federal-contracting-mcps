@@ -211,6 +211,23 @@ def fetch_export(data: str, label: str, date_type: str, window: tuple, agency: d
     return name
 
 
+def export_made_at(name: str) -> dt.datetime | None:
+    """When USAspending made an export file, from its name (All_PrimeTransactions_2026-12-19_H11M30S42497617.zip,
+    UTC), or None when the name carries no time."""
+    m = re.search(r"_(\d{4})-(\d{2})-(\d{2})_H(\d{2})M(\d{2})S(\d{2})", name)
+    if not m:
+        return None
+    return dt.datetime(*(int(x) for x in m.groups()), tzinfo=dt.timezone.utc)
+
+
+def stale_export_cap(names: list[str], checked_at: dt.datetime) -> dt.date | None:
+    """USAspending answers a repeated export request with the file it already made. A file made before this run
+    read USAspending's last-updated date may predate that update, so the changes are known complete only
+    through the day before it was made. Returns that day for the oldest such file, else None."""
+    made = [t for t in (export_made_at(n) for n in names) if t is not None and t < checked_at]
+    return min(t.date() for t in made) - dt.timedelta(days=1) if made else None
+
+
 def download(url: str, dest: str) -> None:
     tmp = dest + ".part"
     req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -639,6 +656,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
             try:
                 # Changes are complete only through the day USAspending says it last updated (never later than
                 # today): the data date and changes_through never claim a day USAspending has not finished loading.
+                checked_at = dt.datetime.now(dt.timezone.utc)
                 upstream = usaspending_last_updated()
                 names = [fetch_export(data, "changed records", "last_modified_date", win["modified"], ALL,
                                       args.wait_minutes, args.min_rows_per_day),
@@ -652,9 +670,16 @@ def main(argv: list[str] | None = None, runner=None) -> int:
                 alert(f"change export failed: {e}. Nothing applied; {live} stays live with data date "
                       f"{manifest.get('data_date')}; the next run fetches from {win['modified'][0]} again")
                 return 5
-            data_date = changes_through = str(min(today, upstream))
+            claim = min(today, upstream)
             if upstream < today:
                 log(f"USAspending last updated {upstream}: data date and changes_through capped there")
+            stale = stale_export_cap(names, checked_at)
+            if stale is not None and stale < claim:
+                # 2026-12-19: a rerun got the 11:30 file back after USAspending's 12-19 update and claimed 12-19.
+                claim = stale
+                log(f"an export file was made before this run (USAspending reused it): data date and "
+                    f"changes_through capped at {stale}; the next run fetches from there")
+            data_date = changes_through = str(claim)
             if args.apply_deletes:
                 try:
                     deletes, deletes_from = fetch_deletes(data, manifest, today)

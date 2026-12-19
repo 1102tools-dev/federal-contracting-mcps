@@ -2,8 +2,9 @@
 
 Reads <src>/<base>/copy.duckdb read-only and writes <out>/<base>/hot.duckdb (built as .tmp, then renamed):
 
-  tx_by_award      the columns the transactions endpoint returns, plus contract_award_unique_key,
-                   sorted by award then action_date so one award's rows sit together
+  tx_by_award      the columns the transactions endpoint returns, plus contract_award_unique_key and the two
+                   option values IDV amounts/activity sum, sorted by award then action_date so one award's rows sit
+                   together (the base keeps no indexes: this is the per-award transaction lookup)
   idv_kids         awards with a parent_award_id_piid, only the columns the IDV children /
                    activity / amounts endpoints read, sort or show, sorted by parent_award_id_piid
   recipient_month  obligation sums and transaction counts by recipient, agency, award type code,
@@ -51,7 +52,8 @@ import duckdb
 
 TX_COLS = ("contract_award_unique_key, contract_transaction_unique_key, award_or_idv_flag, award_type_code, award_type, "
            "idv_type_code, idv_type, type_of_idc_code, type_of_idc, action_date, action_type_code, action_type, "
-           "modification_number, transaction_description, federal_action_obligation")
+           "modification_number, transaction_description, federal_action_obligation, base_and_exercised_options_value, "
+           "base_and_all_options_value")
 
 # tx_kw: the keyword transaction search (server.py _tx_keyword_rows_kw). TX_KW_NAMES are the name fields upstream's
 # keyword_search matches beyond the keyword index (server.py NAME_COLS), read per transaction.

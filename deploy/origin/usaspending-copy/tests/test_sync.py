@@ -393,6 +393,32 @@ def test_nightly_caps_the_data_date_at_usaspendings_last_update(nightly, monkeyp
     assert "capped there" in capsys.readouterr().out
 
 
+def test_reused_export_file_does_not_claim_a_later_update(nightly, monkeypatch, capsys):
+    """USAspending hands back a file it made earlier for the same request; that file may predate the update."""
+    data, hot, asked, applied = nightly
+    made = D.today()
+    old_name = f"All_PrimeTransactions_{made}_H00M00S01000000.zip"
+
+    def fake_fetch(data_dir, label, date_type, window, agency, wait, min_rows=0):
+        open(os.path.join(data_dir, "changes", old_name), "w").write("x")
+        return old_name
+
+    monkeypatch.setattr(sync, "fetch_export", fake_fetch)
+    assert run(data, hot) == 0
+    after = manifest(data)
+    assert after["data_date"] == after["changes_through"] == str(made - sync.dt.timedelta(days=1))
+    assert "USAspending reused it" in capsys.readouterr().out
+
+
+def test_export_made_at_reads_the_file_name():
+    t = sync.export_made_at("All_PrimeTransactions_2026-12-19_H11M30S42497617.zip")
+    assert (t.date(), t.hour, t.minute, t.second) == (D(2026, 12, 19), 11, 30, 42)
+    assert sync.export_made_at("deletes-20261216.csv") is None
+    later = sync.dt.datetime(2026, 12, 19, 15, 6, tzinfo=sync.dt.timezone.utc)
+    assert sync.stale_export_cap(["All_PrimeTransactions_2026-12-19_H11M30S42497617.zip"], later) == D(2026, 12, 18)
+    assert sync.stale_export_cap(["All_PrimeTransactions_2026-12-19_H15M30S00000000.zip"], later) is None
+
+
 @pytest.mark.parametrize("rows", [0, 50])
 def test_empty_or_tiny_export_changes_nothing(nightly, monkeypatch, capsys, rows):
     data, hot, asked, applied = nightly

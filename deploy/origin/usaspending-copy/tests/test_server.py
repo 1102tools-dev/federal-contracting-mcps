@@ -1071,3 +1071,15 @@ def test_copy_errors_are_logged_by_type_only(srv, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "copy error: /api/v2/search/spending_by_award/ IOException; passed to live" in err
     assert "secret" not in err and "search text" not in err
+
+
+def test_hot_tx_sums_batched_matches_base(hot, monkeypatch):
+    """Many awards: one IN list on hot.tx_by_award gives the same sums as the per-award base lookup."""
+    db, _ = hot._connections()
+    keys = [k for (k,) in db.execute("SELECT DISTINCT contract_award_unique_key FROM tx").fetchall()]
+    missing = [f"CONT_AWD_NOPE{i}" for i in range(5)]
+    assert len(keys + missing) > 8  # past the per-award threshold
+    assert set(hot.TX_SUM_COLS) <= hot._hot_columns(db, "tx_by_award")
+    with_hot = hot._tx_sums(db, keys + missing)
+    monkeypatch.setattr(hot, "USE_HOT", False)
+    assert with_hot == hot._tx_sums(db, keys) and not set(missing) & set(with_hot)
