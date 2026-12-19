@@ -372,7 +372,7 @@ test("logs the tool name of a tools/call and never its arguments", async () => {
   assert.equal(lines.length, 1);
   const line = JSON.parse(lines[0]);
   assert.match(line.rid, /^[0-9a-f]{24}$/);
-  assert.deepEqual({...line, ms: 0, rid: "x"}, {event: "tool_call", rid: "x", service: "gsa-calc", tool: "keyword_search", client: "claude", backend: "origin", cache: null, status: 200, result: "unknown", upstream: null, ms: 0, meta: []});
+  assert.deepEqual({...line, ms: 0, rid: "x"}, {event: "tool_call", rid: "x", service: "gsa-calc", tool: "keyword_search", client: "claude", backend: "origin", cache: null, origin_release: "current", status: 200, result: "unknown", upstream: null, ms: 0, meta: []});
   assert.ok(line.ms >= 0);
   assert.ok(!lines[0].includes("secret"));
 });
@@ -1540,6 +1540,61 @@ test("an Origin still on the previous release keeps serving, marked and briefly 
     resetOriginProbes();
     assert.equal((await call()).headers.get("X-1102tools-Backend"), "pass-through");
   } finally {
+    mock.restore();
+  }
+});
+
+test("tool_call lines record origin_release; a release mismatch logs how long it has lasted", async () => {
+  let release = "old";
+  const mock = withFetch(url => url.endsWith("/health")
+    ? json({status: "ok", release_sha: release})
+    : originAnswer(release, {jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "{\"a\":1}"}]}}));
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => { lines.push(line); };
+  try {
+    let now = Date.parse("2026-12-19T06:00:00Z");
+    const env = {...ORIGIN, RELEASE_SHA: "new", PREVIOUS_RELEASE_SHA: "old"};
+    const call = async () => {
+      const body = toolBody();
+      const r = await originFirst(env, "/mcp", {method: "POST", headers: containerHeaders(), body},
+        async () => json({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "{\"a\":1}"}]}}), {},
+        {now: () => now, fallback: "pass-through", releaseRecheckMs: 0});
+      await logToolCall("acquisition-gov", body, r, Date.now(), "Claude-User");
+    };
+    const records = () => lines.map(l => JSON.parse(l));
+    const last = (event: string) => records().filter(r => r.event === event).at(-1);
+
+    await call();
+    assert.equal(last("tool_call").origin_release, "previous");
+    release = "new";
+    await call();
+    assert.equal(last("tool_call").origin_release, "current");
+    assert.equal(records().filter(r => r.event === "release_mismatch").length, 0);
+
+    // The Origin moves to a release the Worker does not accept: every fallback says so.
+    release = "newer";
+    await call();
+    assert.equal(last("tool_call").origin_release, "mismatch");
+    assert.equal(last("tool_call").backend, "pass-through");
+    assert.deepEqual(last("release_mismatch"), {event: "release_mismatch", rid: last("tool_call").rid,
+      origin_release_sha: "newer", worker_release_sha: "new", worker_previous_release_sha: "old",
+      since: "2026-12-19T06:00:00.000Z", mismatch_ms: 0});
+    now += 150_000;
+    await call();
+    assert.equal(last("release_mismatch").mismatch_ms, 150_000);
+    assert.equal(last("release_mismatch").since, "2026-12-19T06:00:00.000Z");
+
+    // Back on an accepted release: the clock resets.
+    release = "new";
+    await call();
+    assert.equal(last("tool_call").origin_release, "current");
+    release = "newer";
+    now += 1_000;
+    await call();
+    assert.equal(last("release_mismatch").mismatch_ms, 0);
+  } finally {
+    console.log = original;
     mock.restore();
   }
 });

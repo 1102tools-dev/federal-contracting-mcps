@@ -38,6 +38,9 @@ def _setup_fake_origin(tmp_path: Path) -> dict[str, Path]:
     (work / "deploy" / "origin" / "gateway.conf.template").write_text("gateway v1\n", encoding="utf-8")
     (work / "deploy" / "origin" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
     (work / "deploy" / "usaspending" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (work / "deploy" / "services.json").write_text(json.dumps({"usaspending": {
+        "endpoint": "https://usaspending.1102tools.com/mcp", "origin": "https://usaspending-origin.1102tools.com"}}),
+        encoding="utf-8")
     subprocess.run(["git", "-C", str(work), "add", "."], check=True)
     subprocess.run(["git", "-C", str(work), "commit", "-m", "v1"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(work), "tag", "usaspending/v1.0.0"], check=True)
@@ -133,7 +136,8 @@ if args[:2] == ["image", "rm"] or args[:2] == ["image", "prune"]:
 """,
     )
 
-    # Fake curl returning the running container's sha
+    # Fake curl: the Origin's /health (Host: <slug>-origin...) returns the running
+    # container's sha; a Worker's public /health returns state["worker"][slug].
     _make_executable(
         bin_dir / "curl",
         f"""#!/usr/bin/env python3
@@ -141,13 +145,23 @@ import json, sys
 from pathlib import Path
 
 state = json.loads(Path({str(state_file)!r}).read_text(encoding="utf-8"))
+with Path({str(calls_log)!r}).open("a", encoding="utf-8") as f:
+    f.write("curl " + " ".join(sys.argv[1:]) + "\\n")
 host = ""
 for i, a in enumerate(sys.argv):
     if a == "-H" and i + 1 < len(sys.argv) and sys.argv[i + 1].startswith("Host:"):
         host = sys.argv[i + 1].split(":", 1)[1].strip()
+if not host:
+    url = next(a for a in sys.argv[1:] if a.startswith("https://"))
+    slug = url.split("//", 1)[1].split(".", 1)[0]
+    worker = state.get("worker", {{}}).get(slug)
+    if worker is None:
+        sys.exit(22)
+    print(json.dumps({{"status": "ok", "release_sha": "x", "worker_release_sha": worker}}))
+    sys.exit(0)
 slug = host.split("-origin.", 1)[0]
 c = state["containers"].get(slug)
-if c and c["status"] == "running":
+if c and c["status"] == "running" and not state.get("origin_unhealthy"):
     print(json.dumps({{"status": "ok", "release_sha": c["sha"]}}))
 """,
     )
@@ -353,15 +367,38 @@ def test_self_update_keeps_current_version_when_trials_fail(tmp_path: Path) -> N
     installed = _installed(env_paths)
     original = installed.read_text(encoding="utf-8")
     _push_update_sh(env_paths, "#!/usr/bin/env bash\necho broken >&2\nexit 1\n", "broken update.sh")
-    for _ in range(3):
+    for i in range(3):
         res = subprocess.run(["bash", str(installed), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
         assert res.returncode == 1
         assert installed.read_text(encoding="utf-8") == original
+        # The current version did the run's work after the failed trial, so the failure counts.
+        assert f"counts against main's ({i + 1} of 3)" in res.stderr
+        if i == 0:
+            assert "usaspending: live on" in res.stdout
     assert (env_paths["root"] / ".applied-config" / "update.sh.rejected").exists()
-    # Rejected: the current version does the work again.
+    # Rejected: the current version does the work again, and says main's needs a look (exit 3).
     res = subprocess.run(["bash", str(installed), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
-    assert "trying" not in res.stdout and "usaspending: live on" in res.stdout
+    assert res.returncode == 3, res.stderr
+    assert "trying" not in res.stdout
+    assert "failed its trial runs" in (env_paths["root"] / ".applied-config" / "attention").read_text()
+
+
+def test_self_update_does_not_blame_main_for_failures_the_current_version_has_too(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    installed = _installed(env_paths)
+    original = installed.read_text(encoding="utf-8")
+    _push_update_sh(env_paths, UPDATE_SH.read_text(encoding="utf-8") + "\n# v2\n", "update.sh v2")
+    # Both versions fail the same way (here the server never gets healthy on its release).
+    curl = env_paths["bin_dir"] / "curl"
+    curl.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    env = {**_env(env_paths), "MCP_ORIGIN_HEALTH_TRIES": "1"}
+    for _ in range(4):
+        res = subprocess.run(["bash", str(installed), "usaspending"], env=env, capture_output=True, text=True,
+                             timeout=600)
+        assert res.returncode == 1
+        assert "not counted against main's" in res.stderr
+    assert not (env_paths["root"] / ".applied-config" / "update.sh.rejected").exists()
+    assert installed.read_text(encoding="utf-8") == original
 
 
 def test_self_update_rejects_a_version_that_does_not_parse(tmp_path: Path) -> None:
@@ -370,7 +407,7 @@ def test_self_update_rejects_a_version_that_does_not_parse(tmp_path: Path) -> No
     original = installed.read_text(encoding="utf-8")
     _push_update_sh(env_paths, "#!/usr/bin/env bash\nif then\n", "unparseable update.sh")
     res = subprocess.run(["bash", str(installed), "usaspending"], env=_env(env_paths), capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
+    assert res.returncode == 3, res.stderr
     assert "does not parse" in res.stderr
     assert installed.read_text(encoding="utf-8") == original
 
@@ -401,3 +438,175 @@ def test_copy_src_stages_the_release_commit_not_main(tmp_path: Path) -> None:
     res = subprocess.run(["bash", "-c", script, "-", str(root), str(src)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     assert (src / "scripts" / "load_x.py").read_text() == "print('v2')\n"
+
+
+# --- The Origin follows the Worker ------------------------------------------------
+
+
+def _state(env_paths: dict[str, Path]) -> dict:
+    return json.loads(env_paths["state_file"].read_text(encoding="utf-8"))
+
+
+def _set_state(env_paths: dict[str, Path], **changes) -> None:
+    state = _state(env_paths)
+    state.update(changes)
+    env_paths["state_file"].write_text(json.dumps(state), encoding="utf-8")
+
+
+def _release(env_paths: dict[str, Path], tag: str) -> str:
+    work = env_paths["work"]
+    (work / "deploy" / "usaspending" / "Dockerfile").write_text(f"FROM scratch\n# {tag}\n", encoding="utf-8")
+    # Later than the first release's commit (tags sort by date, as in production).
+    later = {**os.environ, "GIT_COMMITTER_DATE": "2030-01-01T00:00:00Z", "GIT_AUTHOR_DATE": "2030-01-01T00:00:00Z"}
+    subprocess.run(["git", "-C", str(work), "commit", "-qam", tag], check=True, env=later)
+    subprocess.run(["git", "-C", str(work), "tag", tag], check=True, env=later)
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "main", tag], check=True)
+    return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+
+
+def _run(env_paths: dict[str, Path], **extra: str) -> subprocess.CompletedProcess:
+    env = {**_env(env_paths), "MCP_ORIGIN_HEALTH_TRIES": "1", **extra}
+    return subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=env, capture_output=True, text=True, timeout=300)
+
+
+def _first_release(env_paths: dict[str, Path]) -> str:
+    sha1 = subprocess.check_output(
+        ["git", "-C", str(env_paths["work"]), "rev-parse", "usaspending/v1.0.0^{commit}"], text=True).strip()
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert _state(env_paths)["containers"]["usaspending"]["sha"] == sha1
+    return sha1
+
+
+def test_origin_switches_only_after_the_worker_runs_the_release(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    root = env_paths["root"]
+    sha1 = _first_release(env_paths)
+    sha2 = _release(env_paths, "usaspending/v1.0.1")
+
+    # Worker not deployed yet (still on sha1): the image is built, nothing switches.
+    _set_state(env_paths, worker={"usaspending": sha1})
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert "waiting for its Worker" in res.stdout
+    state = _state(env_paths)
+    assert state["images"][f"mcp-origin/usaspending:{sha2}"] == sha2  # pre-built
+    assert state["images"]["mcp-origin/usaspending:live"] == sha1
+    assert state["containers"]["usaspending"]["sha"] == sha1
+    assert (root / "release" / "usaspending").read_text().strip() == sha1
+    assert "https://usaspending.1102tools.com/health" in env_paths["calls_log"].read_text()
+    # Worker unreachable: same.
+    _set_state(env_paths, worker={})
+    assert _run(env_paths).returncode == 0
+    assert _state(env_paths)["containers"]["usaspending"]["sha"] == sha1
+
+    # Worker deployed: the Origin switches, keeps the old image as :prev, and accepts it once healthy.
+    _set_state(env_paths, worker={"usaspending": sha2})
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert "the Worker runs usaspending/v1.0.1" in res.stdout and f"usaspending: live on {sha2}" in res.stdout
+    state = _state(env_paths)
+    assert state["containers"]["usaspending"]["sha"] == sha2
+    assert state["images"]["mcp-origin/usaspending:prev"] == sha1
+    assert (root / "release" / "usaspending").read_text().strip() == sha2
+    assert not (root / ".applied-config" / "unverified" / "usaspending").exists()
+    stamp = (root / ".applied-config" / "last-ok-run").read_text()
+    assert "exit=0" in stamp
+    assert not (root / ".applied-config" / "attention").exists()
+
+
+def test_origin_never_accepts_a_release_whose_health_check_failed(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    root = env_paths["root"]
+    sha1 = _first_release(env_paths)
+    sha2 = _release(env_paths, "usaspending/v1.0.1")
+    _set_state(env_paths, worker={"usaspending": sha2}, origin_unhealthy=True)
+    (root / ".applied-config" / "last-ok-run").unlink()
+    for _ in range(2):  # the next run (container running on sha2) must check again, not accept it
+        res = _run(env_paths)
+        assert res.returncode == 1
+        assert f"not healthy on {sha2}" in res.stderr
+        assert (root / "release" / "usaspending").read_text().strip() == sha1
+        assert (root / ".applied-config" / "unverified" / "usaspending").read_text().strip() == sha2
+        assert not (root / ".applied-config" / "last-ok-run").exists()
+    _set_state(env_paths, origin_unhealthy=False)
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert (root / "release" / "usaspending").read_text().strip() == sha2
+    assert not (root / ".applied-config" / "unverified" / "usaspending").exists()
+
+
+def test_a_worker_that_never_deploys_needs_a_look_and_the_override_switches(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    root = env_paths["root"]
+    sha1 = _first_release(env_paths)
+    sha2 = _release(env_paths, "usaspending/v1.0.1")
+    _set_state(env_paths, worker={"usaspending": sha1})
+    res = _run(env_paths, MCP_ORIGIN_WORKER_WAIT_MINUTES="0")
+    assert res.returncode == 3
+    assert "MCP_ORIGIN_FORCE_SWITCH=usaspending" in res.stderr
+    assert _state(env_paths)["containers"]["usaspending"]["sha"] == sha1
+    assert "has not deployed usaspending/v1.0.1" in (root / ".applied-config" / "attention").read_text()
+    assert "exit=3" in (root / ".applied-config" / "last-ok-run").read_text()
+    # Held: left alone even with the override.
+    (root / "hold").mkdir()
+    (root / "hold" / "usaspending").touch()
+    res = _run(env_paths, MCP_ORIGIN_FORCE_SWITCH="usaspending")
+    assert "held" in res.stdout and _state(env_paths)["containers"]["usaspending"]["sha"] == sha1
+    (root / "hold" / "usaspending").unlink()
+    res = _run(env_paths, MCP_ORIGIN_FORCE_SWITCH="usaspending")
+    assert res.returncode == 0, res.stderr
+    assert "without waiting for the Worker" in res.stdout
+    assert _state(env_paths)["containers"]["usaspending"]["sha"] == sha2
+    assert not (root / ".applied-config" / "attention").exists()
+
+
+def test_a_stopped_server_restarts_on_its_current_release_while_waiting(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    sha1 = _first_release(env_paths)
+    sha2 = _release(env_paths, "usaspending/v1.0.1")
+    state = _state(env_paths)
+    state["containers"]["usaspending"]["status"] = "exited"
+    state["worker"] = {"usaspending": sha1}
+    env_paths["state_file"].write_text(json.dumps(state), encoding="utf-8")
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert f"usaspending: live on {sha1}" in res.stdout
+    assert _state(env_paths)["containers"]["usaspending"] == {"sha": sha1, "status": "running"}
+    assert _state(env_paths)["images"]["mcp-origin/usaspending:live"] == sha1
+    # The image built for the next release is kept for when its Worker deploys.
+    removed = [line for line in env_paths["calls_log"].read_text().splitlines() if line.startswith("docker image rm")]
+    assert not any(f"mcp-origin/usaspending:{sha2}" in line for line in removed), removed
+
+
+def test_deleted_tags_are_pruned(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    sha1 = _first_release(env_paths)
+    _release(env_paths, "usaspending/v1.0.1")
+    _set_state(env_paths, worker={"usaspending": sha1})
+    assert "waiting for its Worker" in _run(env_paths).stdout
+    subprocess.run(["git", "-C", str(env_paths["work"]), "push", "-q", "origin", ":refs/tags/usaspending/v1.0.1"], check=True)
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert "waiting" not in res.stdout
+    tags = subprocess.check_output(["git", "-C", str(env_paths["repo"]), "tag"], text=True).split()
+    assert tags == ["usaspending/v1.0.0"]
+
+
+def test_install_units_needs_no_sudo_when_nothing_changed(tmp_path: Path) -> None:
+    install = ROOT / "deploy" / "origin" / "install-units.sh"
+    src, dest, bin_dir = tmp_path / "src", tmp_path / "dest", tmp_path / "bin"
+    for d in (src, dest, bin_dir):
+        d.mkdir()
+    (src / "x.service").write_text("[Service]\nUser=origin\n", encoding="utf-8")
+    run_user = subprocess.check_output(["id", "-un"], text=True).strip()
+    (dest / "x.service").write_text(f"[Service]\nUser={run_user}\n", encoding="utf-8")
+    (tmp_path / "run-user").write_text(run_user, encoding="utf-8")
+    _make_executable(bin_dir / "sudo", f"#!/bin/sh\necho sudo >> {tmp_path / 'sudo.log'}\nexit 1\n")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "SYSTEMD_UNIT_DIR": str(dest),
+           "MCP_ORIGIN_RUN_USER_FILE": str(tmp_path / "run-user"), "MCP_ORIGIN_ROOT": str(tmp_path)}
+    res = subprocess.run(["bash", str(install), str(src)], env=env, capture_output=True, text=True)
+    if run_user == "root":
+        return
+    assert res.returncode == 0, res.stderr
+    assert not (tmp_path / "sudo.log").exists()

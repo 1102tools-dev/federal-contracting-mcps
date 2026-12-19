@@ -8,3 +8,9 @@ Type=oneshot
 User=origin
 ExecStart=/opt/mcp-origin/update.sh
 Nice=10
+# Exit 3 = finished, but something needs a look (listed in
+# /opt/mcp-origin/.applied-config/attention); not a failed run.
+SuccessExitStatus=3
+# A hung git fetch or docker build must not hold the lock (and stop every
+# later release) forever; the timer starts the next run after this one ends.
+TimeoutStartSec=30min
