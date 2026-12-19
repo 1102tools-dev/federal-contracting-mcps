@@ -91,17 +91,21 @@ export function freshSeconds(headers: Headers, now = Date.now()): number {
 // Python servers' ResponseCache.stats() does.
 const monitorCall = new AsyncLocalStorage<boolean>();
 
+const SWEEP_MS = 60_000;
+
 export type CacheStats = {hits: number; misses: number; entries: number; bytes: number; monitor: {hits: number; misses: number}};
 
 /** A Cache-API-shaped answer cache in memory: each entry lives as long as its
- * response's Cache-Control allows (freshSeconds), least recently used out
- * first when the byte limit is reached. */
+ * response's Cache-Control allows (freshSeconds) and is deleted within a
+ * minute or so after it expires (on the next put or stats); least recently
+ * used out first when the byte limit is reached. */
 export class MemoryCache {
   private entries = new Map<string, {text: string; headers: [string, string][]; expires: number}>();
   private bytes = 0;
   private limit: number;
   private clock: () => number;
   private counts = {hits: 0, misses: 0, monitorHits: 0, monitorMisses: 0};
+  private swept = 0;
 
   constructor(limit: number, clock: () => number = Date.now) {
     this.limit = limit;
@@ -125,6 +129,7 @@ export class MemoryCache {
   async put(key: Request | string, response: Response): Promise<void> {
     const url = typeof key === "string" ? key : key.url;
     const now = this.clock();
+    this.sweep(now);
     const seconds = freshSeconds(response.headers, now);
     const text = await response.text();
     const size = text.length * 2;
@@ -134,7 +139,7 @@ export class MemoryCache {
     this.bytes += size;
     if (this.bytes <= this.limit) return;
     // Expired entries go first, then the least recently used.
-    for (const [k, v] of this.entries) if (v.expires <= now) this.drop(k);
+    this.sweep(now, true);
     for (const k of this.entries.keys()) {
       if (this.bytes <= this.limit) break;
       this.drop(k);
@@ -147,8 +152,16 @@ export class MemoryCache {
 
   /** Counts since start, shaped like the Python servers' /health "cache". */
   stats(): CacheStats {
+    this.sweep(this.clock());
     const c = this.counts;
     return {hits: c.hits, misses: c.misses, entries: this.entries.size, bytes: this.bytes, monitor: {hits: c.monitorHits, misses: c.monitorMisses}};
+  }
+
+  /** Deletes expired entries: at most once a minute, or now when `force`. */
+  private sweep(now: number, force = false): void {
+    if (!force && now - this.swept < SWEEP_MS) return;
+    this.swept = now;
+    for (const [k, v] of this.entries) if (v.expires <= now) this.drop(k);
   }
 
   private drop(url: string): boolean {

@@ -42,6 +42,16 @@ test("an entry lives only as long as its Cache-Control allows", async () => {
   assert.equal(cache.stats().bytes, 0);
 });
 
+test("expired entries are deleted even if nobody asks for them again", async () => {
+  let now = 0;
+  const cache = new MemoryCache(1 << 20, () => now);
+  await cache.put("https://k/a", new Response("a", keep(10)));
+  await cache.put("https://k/b", new Response("b", keep(3600)));
+  now = 61_000;
+  assert.equal(cache.stats().entries, 1);
+  assert.equal(cache.stats().bytes, 2);
+});
+
 test("a full cache drops expired entries before fresh ones", async () => {
   let now = 0;
   // 1,800 bytes each (UTF-16): eight fit in 16,000; the ninth needs room.
