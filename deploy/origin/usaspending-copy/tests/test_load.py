@@ -81,6 +81,8 @@ def test_apply_deletes_transactions_and_rebuilds_awards(tmp_path):
     awards = dict(con.execute("SELECT contract_award_unique_key, award_sum_obligation FROM awards").fetchall())
     assert {k[9:13]: float(v) for k, v in awards.items()} == {"AAAA": 100.0, "CCCC": 35.0}
     rowids = [r[0] for r in con.execute("SELECT award_rowid FROM awards").fetchall()]
+    # apply takes the indexes off (they do not fit in memory to change or rebuild); the hot file serves lookups.
+    assert con.execute("SELECT count(*) FROM duckdb_indexes()").fetchone()[0] == 0
     con.close()
     fts = sqlite3.connect(str(tmp_path / "base-2" / "fts.sqlite"))
     assert fts.execute("SELECT count(*) FROM award_text").fetchone()[0] == 2
