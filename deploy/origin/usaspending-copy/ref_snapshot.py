@@ -26,6 +26,7 @@ that stopped picks up where it left off without asking again.
 import argparse
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import socket
@@ -123,7 +124,8 @@ class Http:
                     self._store(key, e.code, None)
                     self.errors.append((method, path, e.code, msg))
                     return None
-            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError,
+                    http.client.HTTPException) as e:  # IncompleteRead: a big reply cut off mid-body (2026-12-19)
                 last_err = repr(e)
             except ValueError as e:  # not JSON
                 last_err = "bad JSON: %r" % e
@@ -269,7 +271,11 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
         got = _subtier_names_from_list_agencies(http, t["agency_id"])
         if not got and t.get("toptier_code"):
             for fy in fiscal_years:
-                got += _subtier_names_from_sub_agency(http, t["toptier_code"], fy)
+                try:
+                    got += _subtier_names_from_sub_agency(http, t["toptier_code"], fy)
+                except RuntimeError as e:  # one agency's page failing every try (seen 2026-12-19: 247, FY2026)
+                    gaps.append("agency %s sub_agency FY%d skipped: %s" % (t["toptier_code"], fy, e))
+                    log("  skipped agency %s FY%d: %s" % (t["toptier_code"], fy, e))
         for name, code in got:
             subtier_names.setdefault(name, set())
             if code:
