@@ -818,10 +818,13 @@ def test_reg4_add_organizations_enforces_wall_clock_budget(monkeypatch):
 
 
 def test_reg5_origin_entrypoint_uses_suppress_noisy_loggers_and_hourly_cap_guard(monkeypatch):
-    origin_src = (REPO_ROOT / "deploy/origin/regulations_key.py").read_text()
-    assert "logging.disable" not in origin_src
-    assert "_suppress_noisy_loggers()" in origin_src
-    assert 'log_level="warning"' in origin_src
+    # The Origin entry point was removed when the hosted server was retired (Dec 19, 2026).
+    origin_path = REPO_ROOT / "deploy/origin/regulations_key.py"
+    if origin_path.exists():
+        origin_src = origin_path.read_text()
+        assert "logging.disable" not in origin_src
+        assert "_suppress_noisy_loggers()" in origin_src
+        assert 'log_level="warning"' in origin_src
 
     # Guard against HOURLY_UPSTREAM_CAP <= 0 (must not raise IndexError).
     monkeypatch.setattr(server, "HOURLY_UPSTREAM_CAP", 0)

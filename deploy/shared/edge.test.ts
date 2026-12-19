@@ -809,6 +809,7 @@ test("logToolCall records the X-1102tools-Answer path as an aggregate field only
   };
   assert.equal((await record("copy")).answer, "copy");
   assert.equal((await record("live")).answer, "live");
+  assert.equal((await record("removed")).answer, "removed");
   assert.equal("answer" in (await record(null)), false);
   assert.equal("answer" in (await record("something-else")), false);
 });

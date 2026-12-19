@@ -11,8 +11,12 @@ async def main():
     service=json.loads((ROOT/'deploy/services.json').read_text())[args.slug]
     os.environ['USASPENDING_TOOL_PROFILE']='full'
     sys.path.insert(0,str(ROOT/'servers'/service['package']/'src'))
-    mcp=import_module(service['module']+'.server').mcp
-    actual=[t.model_dump(mode='json',by_alias=True,exclude_none=True) for t in await mcp.list_tools()]
+    server=import_module(service['module']+'.server');mcp=server.mcp
+    # A server with a hosted edition (USAspending) lists fewer tools when hosted.
+    token=server.set_hosted_edition(True) if hasattr(server,'set_hosted_edition') else None
+    try:actual=[t.model_dump(mode='json',by_alias=True,exclude_none=True) for t in await mcp.list_tools()]
+    finally:
+        if token is not None:server.reset_hosted_edition(token)
     baseline=ROOT/'deploy'/args.slug/'tools-contract.json'
     if args.write:
         baseline.write_text(json.dumps(sorted(actual,key=lambda t:t['name']),indent=2,sort_keys=True)+'\n')

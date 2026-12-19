@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.39
+
+Hosted only: usaspending.1102tools.com now offers 23 tools, the ones people use (search_awards, get_award_detail, get_transactions, lookup_piid, awards_last_updated, search_subawards, search_recipients, spending_by_category, spending_over_time, get_idv_children, autocomplete_recipient, spending_by_transaction, get_award_count, get_idv_amounts, get_recipient_profile, get_idv_activity, autocomplete_psc, autocomplete_awarding_agency, autocomplete_naics, get_award_funding, get_recipient_children, get_award_subaward_count, list_toptier_agencies). The PyPI package and local installs are unchanged and keep all 55 tools. The hosted HTTP app decides this itself; no setting hides tools in a local install. A hosted call to one of the other 32 tools (an old chat, or a client's cached tool list) gets a normal answer pointing to the free local version instead of an error, labelled `X-1102tools-Answer: removed` and never kept at the edge. Hosted tool descriptions no longer point to tools the hosted server does not offer.
+
 ## 1.0.38
 
 Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Each answer reports its remaining life in the origin cache as `X-1102tools-Edge-Ttl`, so the edge cache no longer keeps it longer on top of the origin's time; `awards_last_updated` is kept at the edge at most 60 seconds.

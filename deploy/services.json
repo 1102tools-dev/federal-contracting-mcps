@@ -5,7 +5,7 @@
     "worker": "usaspending-mcp",
     "application": "usaspending-mcp-usaspending-production",
     "endpoint": "https://usaspending.1102tools.com/mcp",
-    "tools": 55,
+    "tools": 23,
     "application_id": "a0356bc1-45dd-455c-b821-31230cd03707",
     "origin": "https://usaspending-origin.1102tools.com"
   },

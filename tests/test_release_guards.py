@@ -426,12 +426,12 @@ def test_keyless_service_403_reports_upstream_down_not_rejected_key(monkeypatch)
             return {'status': 'ok', 'release_sha': 'aa64047'}
         if payload['method'] == 'initialize':
             return {'result': {'serverInfo': {'version': '1.0.29'}}}
-        return {'result': _error('Error executing tool get_award_types_reference: HTTP 403: Access Denied')}
+        return {'result': _error('Error executing tool list_toptier_agencies: HTTP 403: Access Denied')}
     monkeypatch.setattr(hc._verify, 'request', stub)
     with pytest.raises(hc.UpstreamDown) as caught:
         hc.check('usaspending', {'endpoint': 'https://usaspending.example/mcp'})
     assert hc.headline('usaspending', caught.value) == (
-        'USAspending.gov is down on its end (get_award_types_reference gets HTTP 403); our usaspending server is fine')
+        'USAspending.gov is down on its end (list_toptier_agencies gets HTTP 403); our usaspending server is fine')
 
 
 def test_bls_monitor_requires_the_bundled_source(monkeypatch):

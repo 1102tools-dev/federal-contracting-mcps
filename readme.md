@@ -30,7 +30,7 @@
 | MCP | Best for | Claude (hosted) | ChatGPT (hosted) | Local |
 |---|---|---|---|---|
 | [SAM.gov](https://1102tools.com/mcp/sam-gov) | Open opportunities, 6-year archive, 90-day active attachments, J&As, daily edits, entities & exclusions | [Add](https://claude.ai/directory/sam-gov-by-1102tools) (6 tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6ad986ea765081919a8856a5b5233f40) (6 tools) | [Setup](servers/sam-gov-mcp#installation) (20 tools, free key) |
-| [USAspending](https://1102tools.com/mcp/usaspending) | Past awards, incumbents, recompetes, and agency spending | [Add](https://claude.ai/directory/usaspending-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6a9ee668cc248191a0bdb9911b546799) | [Setup](servers/usaspending-gov-mcp#installation) |
+| [USAspending](https://1102tools.com/mcp/usaspending) | Past awards, incumbents, recompetes, and agency spending (hosted: 23 most-used tools; local: all 55) | [Add](https://claude.ai/directory/usaspending-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6a9ee668cc248191a0bdb9911b546799) | [Setup](servers/usaspending-gov-mcp#installation) |
 | [eCFR](https://1102tools.com/mcp/ecfr) | Exact FAR, DFARS, and agency supplement clause text & history | [Add](https://claude.ai/directory/ecfr-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6a9ef0341b04819192935fd4e5cd9b34) | [Setup](servers/ecfr-mcp#installation) |
 | [Acquisition.gov](https://1102tools.com/mcp/acquisition-gov) | FAR Overhaul (RFO) model text and agency class deviations | [Add](https://claude.ai/directory/acquisition-gov-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6ab2757102e08191887f75cc506c2333) | [Setup](servers/acquisition-gov-mcp#install) |
 

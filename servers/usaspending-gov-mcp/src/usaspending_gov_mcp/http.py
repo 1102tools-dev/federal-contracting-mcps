@@ -29,6 +29,14 @@ def create_app():
 
 class AdmissionControl(AdmissionQueue):
     async def __call__(self, scope, receive, send):
+        # This app is the hosted server: it lists only server.HOSTED_TOOLS.
+        edition_token = server.set_hosted_edition(True)
+        try:
+            return await self._serve(scope, receive, send)
+        finally:
+            server.reset_hosted_edition(edition_token)
+
+    async def _serve(self, scope, receive, send):
         if scope["type"] == "http" and scope["path"] == "/health":
             health = {
                 "status": "ok", "tools": len(await mcp.list_tools()),
@@ -73,9 +81,18 @@ class AdmissionControl(AdmissionQueue):
                     if answer_sources and not any(
                         k.lower() == b"x-1102tools-answer" for k, _ in headers
                     ):
-                        # copy only when every upstream question was answered by the copy
-                        answer = "copy" if all(a == "copy" for a in answer_sources) else "live"
+                        if "removed" in answer_sources:
+                            # A tool the hosted server no longer offers: a notice, not data.
+                            answer = "removed"
+                        else:
+                            # copy only when every upstream question was answered by the copy
+                            answer = "copy" if all(a == "copy" for a in answer_sources) else "live"
                         headers.append((b"x-1102tools-answer", answer.encode("latin-1")))
+                        if answer == "removed" and not any(
+                            k.lower() == b"x-1102tools-no-edge-cache" for k, _ in headers
+                        ):
+                            # Never kept at the edge, so a restored tool answers at once.
+                            headers.append((b"x-1102tools-no-edge-cache", b"1"))
                     if copy_trace["ms"] and not any(
                         k.lower() == b"x-1102tools-copy-ms" for k, _ in headers
                     ):
