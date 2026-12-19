@@ -1,5 +1,11 @@
-# MCP origin Cloudflare Tunnel ingress configuration.
-# Routes origin subdomains to the local reverse proxy.
+# MCP origin Cloudflare Tunnel configuration, installed as /etc/cloudflared-mcp/config.yml
+# (cloudflared-mcp.service reads it at start; apply-audit-fixes.sh installs it).
+#
+# The tunnel's ingress is REMOTE-MANAGED (Cloudflare dashboard / API): while it is,
+# cloudflared ignores the ingress list below and uses the remote one. The list is kept
+# complete and identical to the remote routes (the eight origin servers plus
+# sam-history), so the tunnel keeps routing every server if it is ever switched back
+# to this local configuration. Add a hostname here whenever one is added remotely.
 tunnel: b0c30636-7240-4799-bf48-66a90daf3b77
 metrics: 127.0.0.1:20241
 ingress:

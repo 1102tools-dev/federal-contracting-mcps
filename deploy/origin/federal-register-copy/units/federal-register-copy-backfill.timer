@@ -1,0 +1,11 @@
+[Unit]
+Description=Federal Register copy: fetch missing pre-2000 full text, slowly (schedule)
+
+[Timer]
+OnCalendar=*-*-* 10:00:00 UTC
+Persistent=true
+RandomizedDelaySec=60s
+Unit=federal-register-copy-backfill.service
+
+[Install]
+WantedBy=timers.target

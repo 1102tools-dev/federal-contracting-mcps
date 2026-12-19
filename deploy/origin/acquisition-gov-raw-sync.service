@@ -1,0 +1,34 @@
+[Unit]
+Description=Synchronize the Acquisition.gov raw-file cache (PDFs the copy re-parses from)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/acquisition-gov-raw/manifest.json
+
+[Service]
+Type=oneshot
+# User/Group: install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+User=origin
+Group=origin
+# Runs scripts/sync_acquisition_gov_raw_cache.py from the commit the acquisition-gov
+# container runs, staged into /var/lib/acquisition-gov-raw/src like the copy syncs
+# (the old frozen work/ copy is no longer used by this unit).
+ExecStart=/bin/bash /opt/mcp-origin/sync/copy-sync.sh acquisition-gov-raw
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=acquisition-gov-raw-sync
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+UMask=0022
+Environment=PYTHONUNBUFFERED=1
+Environment=UV_CACHE_DIR=/var/lib/acquisition-gov-raw/uv-cache
+Environment=UV_PYTHON_INSTALL_DIR=/var/lib/acquisition-gov-raw/uv-python
+UnsetEnvironment=CLOUDFLARE_API_TOKEN CLOUDFLARE_D1_TOKEN CF_API_TOKEN
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# The pacing folder is shared with copy-sync@acquisition-gov (one 3-second budget toward
+# www.acquisition.gov); apply-audit-fixes.sh creates it.
+ReadWritePaths=/var/lib/acquisition-gov-raw -/var/lib/acquisition-gov-copy/pacing
