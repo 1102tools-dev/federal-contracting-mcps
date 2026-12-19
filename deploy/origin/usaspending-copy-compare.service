@@ -7,7 +7,8 @@ ConditionPathExists=/var/lib/usaspending-copy/manifest.json
 [Service]
 Type=oneshot
 # Asks the copy (docker exec) and api.usaspending.gov (2 s apart) the same ~40 questions, for the tools the Origin
-# lets ask the copy, and fails on any difference; origin-copy-check mails failed *copy* units. Read-only.
+# lets ask the copy, and fails on any difference; origin-copy-check mails failed *copy* units. Writes only
+# refetch_days.json (days the next sync re-fetches) in the copy's data folder.
 # install-units.sh replaces origin with the account that owns /opt/mcp-origin.
 User=origin
 SupplementaryGroups=docker
@@ -19,3 +20,5 @@ TimeoutStartSec=30min
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+# Without this, ProtectSystem=strict made the refetch_days.json write fail (2026-12-19), so off days were never queued.
+ReadWritePaths=/var/lib/usaspending-copy
