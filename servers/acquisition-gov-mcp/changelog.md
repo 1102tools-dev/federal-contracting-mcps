@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.23
+
+Hosted only (the PyPI package and local installs are unchanged): the Worker answers MCP notifications at the edge, replays the handshake (initialize, tools/list) for each release, keeps serving from the Origin while it rebuilds onto a new release, and caps freshness answers at 60 seconds at the edge.
+
 ## 1.0.19
 
 Round 2 P0-P2 audit maintenance release. Hardens HTML/PDF extraction, PDF worker guards, Acquisition.gov Worker tools/routing, D1 loader validation, and shared `_pacing.py`.
