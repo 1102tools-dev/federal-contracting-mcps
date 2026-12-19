@@ -32,7 +32,7 @@ Warnings are printed and included in an alert email, but never send one alone.
 It reads aggregate status only (no request records, no addresses). When a
 problem appears it emails at once (a problem is new when its text differs from
 last run's ignoring numbers, except numbers in [brackets], such as an exit status), then every REMIND_HOURS while anything is
-still wrong, and once more when everything has recovered. Email goes through
+still wrong. It never emails a recovery or all-clear (failures only). Email goes through
 Resend, configured by RESEND_API_KEY, ALERT_FROM and ALERT_TO in the unit's
 EnvironmentFile. Usage: copy-health.py [--dry-run] [--json]
 """
@@ -362,7 +362,8 @@ def decide(problems: list[str], state: dict, now: dt.datetime) -> str | None:
         if not last or (now - parse_time(last)).total_seconds() >= REMIND_HOURS * 3600:
             return "remind"
         return None
-    return "recovered" if before and state.get("alerted_at") else None
+    # Failures only: no recovery or all-clear email. Clearing alerted_at lets the next problem alert at once.
+    return "cleared" if before and state.get("alerted_at") else None
 
 
 def email(subject: str, text: str) -> None:
@@ -390,6 +391,9 @@ def main(argv: list[str]) -> int:
             print(f"warning: {w}")
     action = decide(problems, state, now)
     status = 0
+    if action == "cleared" and "--dry-run" not in argv:
+        state["alerted_at"] = None
+        action = None
     if action and "--dry-run" not in argv:
         if action == "recovered":
             subject, body = "Origin copies recovered", "Every origin copy check passes again."
