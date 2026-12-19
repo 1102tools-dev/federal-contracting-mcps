@@ -112,3 +112,20 @@ def test_per_page_one_serves_one_and_cursors_from_it(server):
     assert ans["total_pages"] == 300
     cursor = urllib.parse.parse_qs(urllib.parse.urlsplit(ans["next_page_url"]).query)["search_after_cursor"][0]
     assert "2026-00299" in __import__("base64").urlsafe_b64decode(cursor + "==").decode()
+
+
+def test_id_filters_read_the_slim_index(server):
+    db = server._db()
+    f = server.Filters(db, [("conditions[agencies][]", "defense-department"), ("conditions[type][]", "RULE")],
+                       server._ALLOWED_SEARCH, server._meta(db), False)
+    frm, where, args = f.sql()
+    assert "INDEXED BY docs_slim" in frm
+    plan = " / ".join(r[3] for r in db.execute(
+        f"EXPLAIN QUERY PLAN SELECT d.id FROM {frm}{where} ORDER BY +d.pub DESC, d.number DESC", args))
+    assert "COVERING INDEX docs_slim" in plan and "PRIMARY KEY" not in plan, plan
+    ans = _search(server, [("conditions[agencies][]", "defense-department"), ("conditions[type][]", "RULE")],
+                  per_page=3)
+    assert [r["document_number"] for r in ans["results"]] == ["2026-00294", "2026-00288", "2026-00282"]
+    assert ans["count"] == 50
+    facet, _ = server.answer(f"{API}/documents/facets/type?conditions%5Bagencies%5D%5B%5D=defense-department", False)
+    assert facet == {"RULE": {"count": 50, "name": "Rule"}, "NOTICE": {"count": 50, "name": "Notice"}}
