@@ -4,37 +4,24 @@ const ACTIVE_STATUSES = ["queued", "in_progress", "requested", "waiting", "pendi
 type DispatchSpec = {
   workflow: string;
   inputs?: Record<string, string>;
-  // When set, dispatch only if the current America/Chicago hour (0-23) matches.
-  chicagoHour?: number;
 };
 
-const WORKFLOWS: Record<string, DispatchSpec> = {
+export const WORKFLOWS: Record<string, DispatchSpec> = {
   "15 */2 * * *": {workflow: "sam-opportunities-load.yml"},
   "15 */4 * * *": {workflow: "sam-public-load.yml"},
-  // Exclusions post ~04:40 Central; both UTC crons fire and only 05:10 America/Chicago dispatches.
-  "10 10 * * *": {workflow: "sam-public-load.yml", chicagoHour: 5},
-  "10 11 * * *": {workflow: "sam-public-load.yml", chicagoHour: 5},
+  // SAM.gov posts each day's exclusions file between about 12:15 and 16:15 UTC on its own date
+  // (December 2026: only the 16:15 UTC run ever found it; the old 05:10 Central check never did).
+  // Hourly checks across that window load it within the hour, so the daily "stale" stretch that
+  // starts at 12:00 UTC (36 h after the file date) ends as soon as SAM posts.
+  "45 12-17 * * *": {workflow: "sam-public-load.yml"},
   "7,37 * * * *": {workflow: "hosted-health.yml"},
-  // Acquisition.gov, eCFR, BLS OEWS and GSA Per Diem copies are refreshed on the
-  // origin server itself (deploy/origin/*copy-sync*), not dispatched here.
+  // Acquisition.gov and eCFR copies, the SAM archive and the SAM attachments job run on the
+  // Origin server itself (deploy/origin timers), not dispatched here.
 };
 
-export function chicagoHour(now: Date = new Date()): number {
-  const hour = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/Chicago",
-    hour: "2-digit",
-    hourCycle: "h23",
-  }).format(now);
-  return Number(hour);
-}
-
-export function dispatchesForCron(cron: string, now: Date = new Date()): DispatchSpec[] {
+export function dispatchesForCron(cron: string, _now: Date = new Date()): DispatchSpec[] {
   const spec = WORKFLOWS[cron];
-  if (!spec) return [];
-  if (spec.chicagoHour !== undefined && chicagoHour(now) !== spec.chicagoHour) {
-    return [];
-  }
-  return [spec];
+  return spec ? [spec] : [];
 }
 
 export function workflowsForCron(cron: string, now: Date = new Date()): string[] {

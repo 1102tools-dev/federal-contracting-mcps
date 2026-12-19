@@ -50,4 +50,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes 'Scheduled-only Cloudflare Worker dispatching existing SAM, Acquisition.gov and hosted-health workflows. Existing workflow schedules remain as backup.'
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes 'Scheduled-only Cloudflare Worker dispatching the SAM.gov load and hosted-health workflows. Hosted health also runs on its own hourly GitHub schedule, so a dead scheduler still alerts.'
