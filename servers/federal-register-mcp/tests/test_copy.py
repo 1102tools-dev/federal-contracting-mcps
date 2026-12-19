@@ -94,6 +94,50 @@ def test_live_outage_uses_older_copy(copy_env, monkeypatch):
     assert srv.copy_stats()["counts"]["get_document"]["rescued"] == 1
 
 
+def test_outage_answer_from_older_copy_is_not_kept(copy_env, monkeypatch):
+    """A stand-in served during an outage is not stored, so recovery answers live."""
+    monkeypatch.setattr(srv, "_cache", srv.ResponseCache(enabled=True, max_bytes=1024 * 1024, max_entry_bytes=256 * 1024))
+    request = httpx.Request("GET", "https://www.federalregister.gov/api/v1/documents/2026-03065.json")
+    error = httpx.HTTPStatusError("down", request=request, response=httpx.Response(503, request=request))
+    url = f"{srv.BASE_URL}/documents/2026-03065.json"
+    calls = _patch(monkeypatch, copy=None, live_error=error, stale=DOC)
+    data, _ = _run("get_document", lambda: srv._get(url))
+    assert data["title"] == "Copy title"
+    assert srv._cache.stats()["entries"] == 0
+    # The live API is back: the next ask goes live, not to a stored stand-in.
+    calls = _patch(monkeypatch, copy=None, live={"document_number": "2026-03065", "title": "Live"})
+    data, sources = _run("get_document", lambda: srv._get(url))
+    assert data["title"] == "Live" and calls["live"] == 1 and sources == ["live"]
+    assert srv._cache.stats()["entries"] == 1
+
+
+def test_outage_answer_limits_its_edge_life(copy_env, monkeypatch):
+    from federal_register_mcp import _response_cache as rc
+    monkeypatch.setattr(srv, "_cache", srv.ResponseCache(enabled=True, max_bytes=1024 * 1024, max_entry_bytes=256 * 1024))
+    request = httpx.Request("GET", "https://www.federalregister.gov/api/v1/documents/2026-03065.json")
+    error = httpx.HTTPStatusError("down", request=request, response=httpx.Response(503, request=request))
+    _patch(monkeypatch, copy=None, live_error=error, stale=DOC)
+    life = [float("inf")]
+    token = rc._request_life.set(life)
+    try:
+        _run("get_document", lambda: srv._get(f"{srv.BASE_URL}/documents/2026-03065.json"))
+    finally:
+        rc._request_life.reset(token)
+    assert life[0] <= 60
+
+
+def test_data_version_never_moves_back(monkeypatch):
+    monkeypatch.setattr(srv, "_cache", srv.ResponseCache(enabled=True, max_bytes=1024 * 1024, max_entry_bytes=256 * 1024))
+    monkeypatch.setattr(srv, "_version", ("2026-03-10", float("-inf")))
+    monkeypatch.setattr(srv, "_version_lock", None)
+
+    async def older(url):
+        return json.dumps({"results": [{"publication_date": "2026-03-09"}]}).encode()
+
+    monkeypatch.setattr(srv, "_fetch", older)
+    assert asyncio.run(srv._data_version()) == "2026-03-10"
+
+
 def test_live_rejection_is_not_rescued(copy_env, monkeypatch):
     request = httpx.Request("GET", "https://www.federalregister.gov/api/v1/documents/2099-99999.json")
     error = httpx.HTTPStatusError("nope", request=request, response=httpx.Response(404, request=request))

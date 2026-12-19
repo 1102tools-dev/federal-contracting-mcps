@@ -4,7 +4,7 @@ FROM python:3.12-slim
 # Glama-compatible: container starts the server on stdio for introspection.
 
 RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir tzdata federal-register-mcp==1.0.28
+RUN pip install --no-cache-dir tzdata federal-register-mcp==1.0.29
 
 # Stdio transport: server reads JSON-RPC from stdin, writes to stdout.
 CMD ["federal-register-mcp"]

@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.29
+
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Each answer reports its remaining life in the origin cache as `X-1102tools-Edge-Ttl`, so the edge cache no longer keeps it longer on top of the origin's time. An older copy answer used during a federalregister.gov outage is served but no longer kept in the origin cache, and the newest-issue date never moves back to an older one.
+
 ## 1.0.26
 
 Hosted only: the origin server can answer from its own copy of the Federal Register (every document record since 1994 and full text), passing a call to federalregister.gov only when the copy cannot answer it. When federalregister.gov is down or limiting, an older copy answer is used instead of an error. Ships switched off (`FEDERAL_REGISTER_COPY_TOOLS` empty); local installs and the PyPI package never use it. `/health` reports aggregate copy counters, and hosted responses carry `X-1102tools-Answer: copy|live`.
