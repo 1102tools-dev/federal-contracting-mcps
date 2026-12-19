@@ -316,7 +316,7 @@ test("COPY_TOOLS: listed tools skip the cooldown check on the Origin path only",
   const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
   // The Origin-path cooldown check runs only while a cooldown was seen, and never for copy tools ...
   assert.match(indexSource, /if \(seenCooldown\.active\(\) && !isCopyTool\(\(env as \{COPY_TOOLS\?: string\}\)\.COPY_TOOLS, calledTool\)\) \{\s*const cooling = await gate\(0\);/);
-  assert.match(indexSource, /seenCooldown\.note\(seconds\);\s*const recordCooldown/);
+  assert.match(indexSource, /seenCooldown\.note\(seconds\);/);
   // ... while the container fallback still reserves the counted budget (which checks the cooldown).
   assert.ok(indexSource.includes("await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry"));
 });
@@ -349,4 +349,20 @@ test("waitInLine holds the call and logs counts only; the gate waits before forw
   assert.deepEqual(logged.map((l) => JSON.parse(l)), [{ event: "waited_in_line", service: "usaspending", wall: "shared", ms: 50 }]);
   const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
   assert.ok(indexSource.includes('await waitInLine("usaspending", budget);'));
+});
+
+test("a cooldown the Origin reports is noted per isolate, not sent to the container object; it rides the next reservation", () => {
+  const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
+  // The cooldown POST runs only for an answer that did not come from the Origin ...
+  assert.match(indexSource, /seenCooldown\.note\(seconds\);[\s\S]{0,600}if \(upstream\.headers\.get\("X-1102tools-Backend"\) !== "origin"\) \{\s*const recordCooldown = backend\.fetch\(`http:\/\/container\.internal\$\{BUDGET_COOLDOWN_PATH\}`/);
+  // ... and the noted cooldown is handed to the budget with the next reservation, which records it.
+  assert.ok(indexSource.includes("JSON.stringify(seenCooldown.active() ? {count, cooldown: seenCooldown.remainingSeconds()} : {count})"));
+  assert.match(indexSource, /parsed\.cooldown > 0\) \{\s*this\.rollingBudget\.observeCooldown\(parsed\.cooldown\);\s*\}\s*return Response\.json\(this\.rollingBudget\.reserve\(Date\.now\(\), count\)\);/);
+  const memo = new CooldownMemo();
+  const t0 = 2_000_000;
+  assert.equal(memo.remainingSeconds(t0), 0);
+  memo.note(45, t0);
+  assert.equal(memo.remainingSeconds(t0 + 500), 45);
+  assert.equal(memo.remainingSeconds(t0 + 44_100), 1);
+  assert.equal(memo.remainingSeconds(t0 + 45_000), 0);
 });
