@@ -1,9 +1,9 @@
 [Unit]
-Description=Check for new MCP release tags every 5 minutes
+Description=Check for new MCP release tags every minute
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=5min
+OnUnitActiveSec=1min
 RandomizedDelaySec=30
 
 [Install]

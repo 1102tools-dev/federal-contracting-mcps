@@ -142,7 +142,8 @@ def test_release_dependency_gates_and_postpublication_verification():
         assert "!cancelled()" in jobs[name]["if"]
         assert "always()" not in jobs[name]["if"]
     assert "deploy-hosted" in jobs["publish"]["needs"]
-    assert "test-and-build" in jobs["deploy-hosted"]["needs"]
+    assert "hosted-build" in jobs["deploy-hosted"]["needs"]  # not the package test matrix: PyPI publish still waits for it
+    assert "test-and-build" in jobs["publish"]["needs"]
     assert "publish" not in jobs["deploy-hosted"]["needs"]
     assert set(jobs["publish-registry"]["needs"]) == {"plan", "publish"}
     # Every matrix job takes its scope from the plan job, never a hard-coded list.

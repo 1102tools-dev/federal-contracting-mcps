@@ -318,7 +318,9 @@ jobs:
           retention-days: 14
 
   deploy-hosted:
-    needs: [plan, test-and-build, hosted-build, cloudflare-access]
+    # The Worker deploy waits for its own image build and checks, not for the package test matrix;
+    # publishing to PyPI still needs every test.
+    needs: [plan, hosted-build, cloudflare-access]
     if: needs.plan.outputs.hosted != '[]'
     runs-on: ubuntu-latest
     environment: cloudflare-production

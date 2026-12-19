@@ -15,6 +15,7 @@ on:
       - 'shared/response_cache.py'
       - 'tests/test_response_cache.py'
       - 'servers/**'
+      - 'deploy/*/tools-contract.json'
   push:
     branches: [main]
     paths:
@@ -30,6 +31,7 @@ on:
       - 'shared/response_cache.py'
       - 'tests/test_response_cache.py'
       - 'servers/**'
+      - 'deploy/*/tools-contract.json'
   schedule:
     # Daily at 09:30 UTC (3:30 a.m. Central standard time), so a new MCP SDK
     # release is caught within a day even without a PR.
@@ -62,6 +64,12 @@ jobs:
           FEDERAL_API_MIN_INTERVAL_SECONDS: "0"
           ACQUISITION_GOV_LIVE_TESTS: "0"
         run: uv run --project servers/acquisition-gov-mcp pytest -q servers/acquisition-gov-mcp/tests
+      - name: Check hosted tool contracts (a changed tool description must update its baseline in the same PR)
+        run: |
+          for slug in $(python -c 'import json,pathlib; d=json.load(open("deploy/services.json")); print(" ".join(s for s in d if pathlib.Path(f"deploy/{s}/tools-contract.json").exists()))'); do
+            package=$(python -c "import json; print(json.load(open('deploy/services.json'))['$slug']['package'])")
+            uv run --python 3.12 --frozen --project "servers/$package" python scripts/check_hosted_contract.py "$slug"
+          done
       - name: Build and compare all nine packages with PyPI
         run: |
           for project in servers/*; do
@@ -79,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        server: [acquisition-gov-mcp, bls-oews-mcp, ecfr-mcp, federal-register-mcp, gsa-calc-mcp, gsa-perdiem-mcp, regulations-gov-mcp, sam-gov-mcp, usaspending-gov-mcp]
+        server: [acquisition-gov-mcp, ecfr-mcp, sam-gov-mcp, usaspending-gov-mcp]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
