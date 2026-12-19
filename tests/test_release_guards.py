@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -251,7 +252,14 @@ def test_release_workflow_accepts_scoped_tags():
     trigger = workflow.get("on") or workflow.get(True)
     assert trigger["push"]["tags"] == ["v*", "*/v*", "!sam-gov-hosted/v*"]
     assert "startsWith(github.ref, 'refs/tags/')" in workflow["jobs"]["release"]["if"]
-    assert workflow["concurrency"] == {"group": "mcp-production-release", "cancel-in-progress": False}
+    # Releases of different tags (services) never queue behind or cancel each other;
+    # one service's production deploys queue and are never cancelled midway.
+    assert workflow["concurrency"] == {"group": "mcp-release-${{ github.ref }}", "cancel-in-progress": False}
+    assert workflow["jobs"]["deploy-hosted"]["concurrency"] == {
+        "group": "mcp-production-deploy-${{ matrix.slug }}", "cancel-in-progress": False}
+    for name, job in workflow["jobs"].items():
+        if name != "deploy-hosted":
+            assert "concurrency" not in job, name
 
 
 def test_post_upload_visibility_delay_preserves_payload_verification(tmp_path, monkeypatch):
@@ -584,6 +592,7 @@ def test_release_previous_sha_follows_the_origin_tag_order(tmp_path, monkeypatch
     (repo / 'deploy/ecfr/wrangler.jsonc').write_text(json.dumps({
         'name': 'ecfr-mcp', 'account_id': 'acct', 'env': {'production': {'name': 'ecfr-mcp', 'vars': {'ORIGIN_URL': 'https://o'}}}}))
     monkeypatch.setattr(cfg, 'ROOT', repo)
+    monkeypatch.setattr(cfg, 'deployed_release', lambda slug, sha: None)  # /health unreadable: the tag order
     # ecfr's Origin runs the newest of v* and ecfr/v*; another service's scoped tag never counts.
     assert cfg.previous_release('ecfr', shas[3]) == shas[1]
     assert cfg.previous_release('gsa-calc', shas[3]) == shas[2]
@@ -597,6 +606,87 @@ def test_release_previous_sha_follows_the_origin_tag_order(tmp_path, monkeypatch
     cfg.main()
     vars_ = json.loads((repo / 'deploy/ecfr/wrangler.release.json').read_text())['env']['production']['vars']
     assert 'PREVIOUS_RELEASE_SHA' not in vars_ and vars_['WORKER_SHA'] == 'abc'
+
+
+def _configure_module():
+    spec = importlib.util.spec_from_file_location('configure_hosted_image', ROOT / 'scripts/configure_hosted_image.py')
+    cfg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cfg)
+    return cfg
+
+
+def test_release_previous_sha_is_the_release_of_the_worker_it_replaces(tmp_path, monkeypatch):
+    cfg = _configure_module()
+    (tmp_path / 'deploy').mkdir()
+    (tmp_path / 'deploy/services.json').write_text(json.dumps({'ecfr': {'endpoint': 'https://ecfr.example/mcp'}}))
+    monkeypatch.setattr(cfg, 'ROOT', tmp_path)
+    new, old, older = 'a' * 40, 'b' * 40, 'c' * 40
+    seen = []
+
+    def health(body):
+        def fetch(url):
+            seen.append(url)
+            if isinstance(body, Exception):
+                raise body
+            return body
+        return fetch
+
+    # The Worker deployed now runs `old`: that is exactly what the Origin runs until it follows.
+    assert cfg.deployed_release('ecfr', new, health({'worker_release_sha': old, 'worker_previous_release_sha': older})) == old
+    assert seen == ['https://ecfr.example/health']
+    # A redeploy of the same release keeps the Worker's own previous release.
+    assert cfg.deployed_release('ecfr', new, health({'worker_release_sha': new, 'worker_previous_release_sha': old})) == old
+    # Unknown: unreadable, not JSON, no or malformed field, or no such service.
+    assert cfg.deployed_release('ecfr', new, health(OSError('down'))) is None
+    assert cfg.deployed_release('ecfr', new, health(['x'])) is None
+    assert cfg.deployed_release('ecfr', new, health({'worker_release_sha': 'development'})) is None
+    assert cfg.deployed_release('ecfr', new, health({'worker_release_sha': new})) is None
+    assert cfg.deployed_release('usaspending', new, health({'worker_release_sha': old})) is None
+
+
+def test_release_configure_uses_the_deployed_worker_and_refuses_a_superseded_release(tmp_path, monkeypatch):
+    import subprocess
+    cfg = _configure_module()
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+    run = lambda *a, **e: subprocess.run(['git', '-C', str(repo), *a], check=True, capture_output=True, text=True,
+                                         env={**env, **e}).stdout.strip()
+    run('init', '-q')
+    shas = []
+    for i, tag in enumerate(['ecfr/v1.0.0', 'ecfr/v1.0.1']):
+        date = f'2026-12-1{i} 12:00:00 +0000'
+        run('commit', '-q', '--allow-empty', '-m', tag, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+        shas.append(run('rev-parse', 'HEAD'))
+        run('tag', '-a', '-m', tag, tag, GIT_COMMITTER_DATE=date)
+    (repo / 'deploy/ecfr').mkdir(parents=True)
+    (repo / 'deploy/ecfr/wrangler.jsonc').write_text(json.dumps({
+        'name': 'ecfr-mcp', 'account_id': 'acct', 'env': {'production': {'name': 'ecfr-mcp', 'vars': {'ORIGIN_URL': 'https://o'}}}}))
+    monkeypatch.setattr(cfg, 'ROOT', repo)
+    deployed = 'd' * 40  # not a tag at all: a Worker deployed by hand
+    monkeypatch.setattr(cfg, 'deployed_release', lambda slug, sha: deployed)
+    monkeypatch.setattr(sys, 'argv', ['configure_hosted_image.py', 'ecfr', shas[1]])
+    cfg.main()
+    vars_ = json.loads((repo / 'deploy/ecfr/wrangler.release.json').read_text())['env']['production']['vars']
+    assert vars_['RELEASE_SHA'] == shas[1] and vars_['PREVIOUS_RELEASE_SHA'] == deployed
+    # A newer tag of the service exists: the older release is never deployed over it.
+    monkeypatch.setattr(sys, 'argv', ['configure_hosted_image.py', 'ecfr', shas[0]])
+    with pytest.raises(SystemExit, match='newer release tag'):
+        cfg.main()
+    monkeypatch.setattr(sys, 'argv', ['configure_hosted_image.py', 'ecfr', shas[0], '--allow-superseded'])
+    cfg.main()
+
+
+def test_origin_update_follows_the_worker_hosts_in_services_json():
+    """update.sh reads each Origin-backed service's Worker /health from deploy/services.json."""
+    services = json.loads((ROOT / 'deploy/services.json').read_text())
+    update = (ROOT / 'deploy/origin/update.sh').read_text()
+    assert 'deploy/services.json' in update and 'worker_release_sha' in update
+    slugs = re.search(r'^all_slugs=\((.*)\)$', update, re.M).group(1).split()
+    for slug in slugs:
+        assert services[slug].get('origin') and services[slug]['endpoint'].endswith('/mcp'), slug
+    unit = (ROOT / 'deploy/origin/mcp-origin-update.service').read_text()
+    assert 'SuccessExitStatus=3' in unit and 'TimeoutStartSec=30min' in unit
 
 
 def test_release_plan_refuses_some_hosted_services_on_an_all_service_tag():

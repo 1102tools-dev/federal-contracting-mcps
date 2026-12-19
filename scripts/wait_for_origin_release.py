@@ -1,8 +1,8 @@
 """Wait until a hosted service's Origin serves this release, after its Worker is deployed.
 
-The Origin rebuilds on its own timer (deploy/origin/update.sh, about 20 minutes
-after a tag) and the Worker keeps using it on the previous release meanwhile
-(deploy/shared/edge.ts originFirst). This polls the public Worker's /health
+The Origin builds the release when its tag appears and switches to it once the
+Worker's /health reports it (deploy/origin/update.sh, every minute); the Worker
+keeps using it on the previous release meanwhile (deploy/shared/edge.ts originFirst). This polls the public Worker's /health
 until the Origin answers it on --sha, so the release check that follows tests
 the Origin's new code. If the Origin does not catch up within --timeout-seconds
 it exits 1 with what it last saw, so a stuck Origin fails the release loudly

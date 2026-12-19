@@ -191,12 +191,13 @@ export async function fetchWithRetry(send: () => Promise<Response>, pauseMs = RE
 // subsequent requests skip straight to the container without waiting. Every
 // tool is read-only, so retrying on the container is safe.
 //
-// Release matching. The Origin rebuilds on its own timer (deploy/origin/
-// update.sh, up to ~20 minutes after a tag) while the release workflow deploys
-// the Worker at once. So the Worker uses the Origin when it runs this release
-// (RELEASE_SHA) or the one before it (PREVIOUS_RELEASE_SHA, written by
-// scripts/configure_hosted_image.py from the tag order update.sh uses): during
-// a release the Origin keeps serving instead of the fallback. Answers from the
+// Release matching. The Origin follows the Worker: deploy/origin/update.sh
+// builds a new release as soon as its tag appears but switches to it only once
+// this Worker's /health reports it (worker_release_sha). So the Worker uses the
+// Origin when it runs this release (RELEASE_SHA) or the one before it
+// (PREVIOUS_RELEASE_SHA: the RELEASE_SHA of the Worker this deploy replaced,
+// written by scripts/configure_hosted_image.py): during a release the Origin
+// keeps serving instead of the fallback. Answers from the
 // previous release are tagged X-1102tools-Origin-Release: previous and kept at
 // the edge at most FALLBACK_EDGE_TTL seconds. Two releases' tool lists differ
 // by at most that release's changes; a client that listed tools on one and
@@ -296,10 +297,14 @@ export function sanitizeForwardHeaders(
 const originBrokenUntil = new Map<string, number>();
 // The release each Origin last reported (X-1102tools-Release or /health), per isolate.
 const originReleaseSeen = new Map<string, {sha: string | null; at: number}>();
+// When this isolate first fell back because the Origin ran another release
+// (that release), per Origin; cleared once the Origin answers on an accepted one.
+const releaseMismatchSince = new Map<string, {sha: string | null; since: number}>();
 
 export function resetOriginProbes(): void {
   originBrokenUntil.clear();
   originReleaseSeen.clear();
+  releaseMismatchSince.clear();
   isolateHandshakes.clear();
   dataVersionSeen.clear();
 }
@@ -588,6 +593,24 @@ async function annotateHealth(response: Response, env: OriginEnv, extra: Json): 
   return new Response(text, {status: response.status, statusText: response.statusText, headers});
 }
 
+/** One line per fallback caused by the Origin running another release, with
+ * how long this isolate has seen that mismatch (mismatch_ms), so an alert can
+ * fire when a release window lasts longer than expected (say mismatch_ms >
+ * 120000). Isolates start their own clock, so mismatch_ms is a lower bound. */
+function logReleaseMismatch(base: string, env: OriginEnv, seenOnHealth: string | null | undefined, at: number, requestId: string): void {
+  const sha = seenOnHealth !== undefined ? seenOnHealth : originReleaseSeen.get(base)?.sha ?? null;
+  let first = releaseMismatchSince.get(base);
+  if (!first || first.sha !== sha) {
+    first = {sha, since: at};
+    releaseMismatchSince.set(base, first);
+  }
+  console.log(JSON.stringify({
+    event: "release_mismatch", rid: requestId, origin_release_sha: sha,
+    worker_release_sha: env.RELEASE_SHA ?? null, worker_previous_release_sha: env.PREVIOUS_RELEASE_SHA ?? null,
+    since: new Date(first.since).toISOString(), mismatch_ms: Math.max(0, at - first.since),
+  }));
+}
+
 /**
  * Sends the request optimistically to the Origin when it is configured, its
  * per-isolate circuit breaker is closed and it is not known to run another
@@ -688,6 +711,7 @@ export async function originFirst(
             const fit = health?.status === "ok" ? originReleaseFit(env, sha) : null;
             if (fit) {
               originBrokenUntil.delete(base);
+              releaseMismatchSince.delete(base);
               const headers = new Headers(response.headers);
               headers.delete("Content-Length");
               headers.set(ORIGIN_RELEASE_HEADER, fit);
@@ -706,6 +730,7 @@ export async function originFirst(
             await response.body?.cancel();
           } else {
             originBrokenUntil.delete(base);
+            releaseMismatchSince.delete(base);
             if (fit === "previous") return tagged(fromPreviousRelease(response), "origin", requestId, originMs);
             const answer = handshake?.kind === "cacheable"
               ? await keepHandshake(keptAnswers!, response, env, handshake, now(), options?.waitUntil) : response;
@@ -724,6 +749,13 @@ export async function originFirst(
   // Successful Origin answers write no line of their own: the tool_call line
   // already carries backend and origin_ms. Only fallbacks are logged here.
   console.log(JSON.stringify({event: "backend", backend: fallback, reason, status: response.status, rid: requestId, ...(originMs !== undefined ? {origin_ms: originMs} : {})}));
+  if (reason === "release_mismatch" && base) logReleaseMismatch(base, env, originSeen, now(), requestId);
+  if (reason === "release_mismatch" && path !== "/health") {
+    // Read by the tool_call line (origin_release: "mismatch").
+    const marked = tagged(response, fallback, requestId);
+    marked.headers.set(ORIGIN_RELEASE_HEADER, "mismatch");
+    return marked;
+  }
   if (path === "/health") {
     // Why the Origin was not used and the release it last reported, so a
     // monitor can tell a lagging Origin (or Worker) from a down one.
@@ -1002,6 +1034,9 @@ export interface ToolCallRecord {
   origin_cache?: "hit" | "miss";
   /** For an edge hit, the backend that produced the stored answer. */
   cached_from?: string;
+  /** Which release the Origin answered on ("current" or "previous"), or
+   * "mismatch" when it ran another release and the fallback answered. */
+  origin_release?: "current" | "previous" | "mismatch";
   status: number;
   result: CallResult["result"];
   upstream: number | null;
@@ -1335,9 +1370,13 @@ export async function logToolCall(
   const serverMs = Number(response.headers.get("X-1102tools-Server-Ms") ?? NaN);
   const originCache = response.headers.get("X-1102tools-Origin-Cache");
   const cachedFrom = response.headers.get("X-1102tools-Cached-From");
+  const backend = response.headers.get("X-1102tools-Backend");
+  const releaseHeader = response.headers.get(ORIGIN_RELEASE_HEADER);
+  const originRelease = releaseHeader === "previous" || releaseHeader === "mismatch" ? releaseHeader
+    : backend === "origin" ? "current" : null;
   const record: ToolCallRecord = {
     event: "tool_call", rid, service, tool, client, ...(client === "other" ? {program: programName(userAgent)} : {}),
-    backend: response.headers.get("X-1102tools-Backend"), cache: response.headers.get("X-1102tools-Cache"),
+    backend, cache: response.headers.get("X-1102tools-Cache"),
     ...(scope ? {scope} : {}),
     ...(archiveYield ? {archive_yield: archiveYield} : {}),
     ...(archiveBackend === "origin" || archiveBackend === "d1" ? {archive_backend: archiveBackend} : {}),
@@ -1348,6 +1387,7 @@ export async function logToolCall(
     ...(Number.isFinite(serverMs) ? {server_ms: serverMs} : {}),
     ...(originCache === "hit" || originCache === "miss" ? {origin_cache: originCache} : {}),
     ...(cachedFrom ? {cached_from: cachedFrom} : {}),
+    ...(originRelease ? {origin_release: originRelease} : {}),
     status: response.status, result: outcome.result, upstream: outcome.upstream,
     ms: Date.now() - started, meta: metaKeys(body),
   };
