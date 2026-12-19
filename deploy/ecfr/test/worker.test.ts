@@ -240,7 +240,7 @@ test("a forwarded request goes on exactly as sent; local answers are tagged d1",
   assert.equal(sent.length, 2);
 });
 
-test("every call counts toward 120 a minute; calls sent to the Origin also toward 20", async () => {
+test("every call counts toward 120 a minute; calls sent to the Origin also toward 60", async () => {
   const counter = new MinuteCounter();
   const RATE_COUNTER = {
     idFromName: (name: string) => name,
@@ -252,16 +252,16 @@ test("every call counts toward 120 a minute; calls sent to the Origin also towar
   const {worker, sent} = recordingWorker();
   const limited = env(true, db, {RATE_COUNTER});
   const from = (body: unknown) => post(body, {"CF-Connecting-IP": "8.8.8.8"});
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     assert.equal(await (await worker.fetch(from(toolCall("search_cfr", {query: "set-aside"})), limited)).text(), '{"forwarded":true}');
   }
   const over = await worker.fetch(from(toolCall("search_cfr", {query: "set-aside"}, 7)), limited);
   const text = (await over.json() as any).result.content[0].text;
-  assert.match(text, /^You've reached the hosted eCFR limit of 20 calls per minute from your connection for lookups that go to eCFR live/);
+  assert.match(text, /^You've reached the hosted eCFR limit of 60 calls per minute from your connection for lookups that go to eCFR live/);
   assert.equal(over.headers.get(TURNED_AWAY_HEADER), "1");
-  assert.equal(sent.length, 20);
-  // The copy still answers: those calls only count toward 120 (21 used so far).
-  for (let i = 0; i < 99; i++) {
+  assert.equal(sent.length, 60);
+  // The copy still answers: those calls only count toward 120 (61 used so far).
+  for (let i = 0; i < 59; i++) {
     assert.equal((await worker.fetch(from(toolCall("get_latest_date", {})), limited)).headers.get("X-1102tools-Backend"), "d1");
   }
   const capped = await worker.fetch(from(toolCall("get_latest_date", {})), limited);
@@ -538,12 +538,12 @@ test("forwarded D1 calls do not double-count RATE_COUNTER and invalid LIVE_TOOLS
   const limited = env(true, db, {RATE_COUNTER});
   const from = (body: unknown) => post(body, {"CF-Connecting-IP": "1.2.3.4"});
 
-  // Forwarded D1 tool (past date) must charge the 120/min exact counter ONCE (plus 1 live 20/min counter), not twice.
+  // Forwarded D1 tool (past date) must charge the 120/min exact counter ONCE (plus 1 live 60/min counter), not twice.
   const res = await worker.fetch(from(toolCall("get_cfr_content", {section: "15.305", date: "2025-01-01"})), limited);
   assert.equal(res.status, 200);
   assert.equal(sent.length, 1);
   assert.equal(hits.filter(h => h.limit === 120).length, 1, "120/min counter must be incremented once, not twice");
-  assert.equal(hits.filter(h => h.limit === 20).length, 1, "20/min live counter must be incremented once");
+  assert.equal(hits.filter(h => h.limit === 60).length, 1, "60/min live counter must be incremented once");
 
   // Invalid LIVE_TOOLS arguments fail validateArgs before charging any rate limit.
   hits.length = 0;

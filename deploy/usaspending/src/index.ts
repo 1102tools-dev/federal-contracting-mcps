@@ -49,6 +49,11 @@ export class USASpending extends Container {
   }
 }
 
+// Per address (or per ChatGPT user) tool calls a minute. Calls past it wait in line
+// (LINE_WAIT_MS) before any refusal; REQUEST_LIMITER (240) sits above it so a
+// classroom on one school address waits instead of being turned away at once.
+const PER_MINUTE = 120;
+
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
@@ -78,7 +83,7 @@ export default {
     const listen = listenAtEdge(request.headers, body);
     if (listen) return listen;
     if (!await withinLocalLimit(request, env, waitUntil, body)) {
-      return rateLimited(request, "USAspending", 20, waitUntil, body);
+      return rateLimited(request, "USAspending", PER_MINUTE, waitUntil, body);
     }
     const started = Date.now();
     try {
@@ -99,8 +104,8 @@ export default {
         body,
         {service: "usaspending", ttl: USASPENDING_CACHE_TTL, defaultTtl: DEFAULT_CACHE_TTL, release: (env as {RELEASE_SHA?: string}).RELEASE_SHA, waitUntil, request},
         async () => {
-          if (!await withinExactLimit(request, body, env, 20, waitUntil)) {
-            return rateLimited(request, "USAspending", 20, waitUntil, body);
+          if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) {
+            return rateLimited(request, "USAspending", PER_MINUTE, waitUntil, body);
           }
           const calledTool = url.pathname === "/mcp" && request.method === "POST" ? toolName(body) : null;
           // The shared budget. count 0 checks only a government cooldown and counts nothing.
