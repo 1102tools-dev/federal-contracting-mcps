@@ -10,5 +10,6 @@ import worker, {type Env} from "./worker.ts";
 if (import.meta.main) {
   const copy = new SqliteCopy(process.env.COPY_DB ?? "/data/bls-oews.sqlite");
   const env = {DB: sqliteD1(() => copy.get()), REQUEST_LIMITER: ADMIT_ALL, RELEASE_SHA: releaseSha()} as unknown as Env;
-  serveOrigin("bls-oews.1102tools.com", (request, ctx) => worker.fetch(request, env, ctx));
+  // Answers carry the copy's data version, so a reload retires older edge entries.
+  serveOrigin("bls-oews.1102tools.com", (request, ctx) => worker.fetch(request, env, ctx), {copy});
 }

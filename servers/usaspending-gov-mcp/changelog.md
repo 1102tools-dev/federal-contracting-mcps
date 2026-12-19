@@ -1,10 +1,14 @@
 # Changelog
 
-Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
-
 ## 1.0.42
 
 Hosted only (tools, the PyPI package's answers and local installs are unchanged): when the origin's local contracts copy fails (an HTTP error or an unreadable reply) and the live API answers instead, the server writes one line to stderr naming the error type, never the request. Copy failures were only counted before.
+
+## 1.0.41
+
+Hosted only (tools and local behavior unchanged): answers from the local copy carry an X-1102tools-Data-Version header, so the edge cache drops answers older than the copy's newest data after a nightly rebuild.
+
+Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
 ## 1.0.40
 

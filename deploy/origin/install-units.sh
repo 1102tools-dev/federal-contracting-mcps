@@ -30,12 +30,6 @@ id "$run_user" >/dev/null 2>&1 || { echo "install-units: run user '$run_user' do
 [[ $run_user != root ]] || { echo "install-units: refusing to run the syncs as root (owner of $ROOT)" >&2; exit 1; }
 run_group=$(id -gn "$run_user")
 
-as_root=()
-if ((EUID != 0)) && ((dry == 0)); then
-  sudo -n true 2>/dev/null || { echo "install-units: needs root (sudo -n failed)" >&2; exit 1; }
-  as_root=(sudo -n)
-fi
-
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 shopt -s nullglob
@@ -47,6 +41,14 @@ for f in "$SRC"/*.service "$SRC"/*.timer "$SRC"/*.d/*.conf; do
   cmp -s "$work/$rel" "$DEST/$rel" 2>/dev/null || changed+=("$rel")
 done
 ((${#changed[@]})) || exit 0
+
+# Root only when something is to be installed: update.sh runs this every
+# minute, and each sudo writes lines to the journal.
+as_root=()
+if ((EUID != 0)) && ((dry == 0)); then
+  sudo -n true 2>/dev/null || { echo "install-units: needs root (sudo -n failed)" >&2; exit 1; }
+  as_root=(sudo -n)
+fi
 
 # Verify the rendered units (drop-ins are checked through their unit at daemon-reload).
 units=("$work"/*.service "$work"/*.timer)

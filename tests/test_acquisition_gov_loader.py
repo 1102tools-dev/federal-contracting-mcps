@@ -635,3 +635,24 @@ def test_acq5_parse_html_verifies_guidance_resource_identity():
     good_html = b"<html><body><main><h1>FAR Overhaul Frequently Asked Questions</h1><p>Answer text.</p></main></body></html>"
     ok = loader.parse_html(good_html, part=None, resource="faq")
     assert ok["info"].get("error") is None
+
+
+def test_parser_version_follows_parsing_code_not_package_version():
+    """A server- or Worker-only release must not re-parse every stored PDF."""
+    assert loader.PARSER_VERSION == f"{loader.FORMAT}:{loader.PARSER_DIGEST}"
+    assert loader.__version__ not in loader.PARSER_VERSION
+    assert loader.parser_matches(loader.PARSER_VERSION)
+    assert not loader.parser_matches("")
+    assert not loader.parser_matches("1.0.19+5")
+
+
+def test_legacy_stamps_match_only_while_parser_is_unchanged(monkeypatch):
+    assert loader.PARSER_DIGEST == loader._DIGEST_AT_SWITCH, (
+        "parsing code changed: re-parse is expected, and _LEGACY_STAMPS can be removed")
+    assert loader.parser_matches("1.0.23+5")
+    monkeypatch.setattr(loader, "PARSER_DIGEST", "000000000000")
+    assert not loader.parser_matches("1.0.23+5")
+
+
+def test_pinned_digest_line_does_not_change_the_digest(monkeypatch):
+    assert loader._parser_digest() == loader.PARSER_DIGEST

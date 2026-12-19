@@ -29,8 +29,11 @@ on:
         required: false
         default: false
 
+# Runs of one tag queue; runs of different tags run side by side, so one
+# service's release never waits behind (or, as a third queued run, cancels)
+# another's. Production deploys of one service queue in deploy-hosted.
 concurrency:
-  group: mcp-production-release
+  group: mcp-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -328,14 +331,21 @@ jobs:
       fail-fast: false
       matrix:
         slug: ${{ fromJSON(needs.plan.outputs.hosted) }}
+    # One production deploy per service at a time, never cancelled midway;
+    # other services deploy in parallel. configure_hosted_image.py refuses a
+    # release that a newer tag of the service has superseded meanwhile.
+    concurrency:
+      group: mcp-production-deploy-${{ matrix.slug }}
+      cancel-in-progress: false
     env:
       CLOUDFLARE_ACCOUNT_ID: 846d3e41e48446abcd3570c0959f9fb5
       SLUG: ${{ matrix.slug }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Every release tag, so configure_hosted_image.py can name the
-          # previous release the Origin may still be on (PREVIOUS_RELEASE_SHA).
+          # Every release tag, so configure_hosted_image.py can refuse a
+          # superseded release and, if the deployed Worker's /health cannot be
+          # read, name the previous release from the tag order.
           fetch-depth: 0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -376,10 +386,12 @@ jobs:
               ;;
           esac
       - name: Wait for the Origin server to serve this release
-        # The Worker keeps using the Origin on the previous release while it
-        # rebuilds (deploy/origin/update.sh, ~20 minutes), so users see no
-        # fallback; the check below then tests the Origin's new code. A stuck
-        # Origin fails the release here, saying what it last reported.
+        # The Origin has built this release already and switches once this
+        # Worker's /health reports it (deploy/origin/update.sh, within a
+        # minute or two); meanwhile the Worker keeps using it on the previous
+        # release (PREVIOUS_RELEASE_SHA = the Worker this deploy replaced), so
+        # users see no fallback. The check below then tests the Origin's new
+        # code. A stuck Origin fails the release here, saying what it last reported.
         if: ${{ github.event.inputs.skip_origin_wait != 'true' }}
         run: python scripts/wait_for_origin_release.py "$SLUG" --sha "$GITHUB_SHA" --timeout-seconds 2100
       - name: Verify production code and repeated upstream requests

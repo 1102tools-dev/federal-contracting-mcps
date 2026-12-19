@@ -764,3 +764,95 @@ test("the origin server's answer cache stays within its size", async () => {
   await cache.put(new Request("https://k/big"), new Response("x".repeat(5000)));
   assert.equal(await cache.match(new Request("https://k/big")), undefined, "one answer may not take over the cache");
 });
+
+test("through the origin server, the edge cache reads the request: SSE-only Accept and Mcp-Name checks reach the server", async () => {
+  const calls: Headers[] = [];
+  const fetchMock = mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls.push(new Headers(init.headers));
+    return new Response(JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "{\"total\":1,\"results\":[1]}"}], isError: false}}),
+      {headers: {"Content-Type": "application/json", "X-1102tools-Release": "abc123"}});
+  });
+  const cache = memoryCache();
+  const globals = globalThis as {caches?: unknown};
+  const saved = globals.caches;
+  globals.caches = {default: cache};
+  try {
+    const {worker} = recordingWorker();
+    const e = originEnv();
+    const body = toolCall("get_cfr_content", {section: "15.305"});
+    assert.equal((await worker.fetch(post(body), e)).headers.get("X-1102tools-Cache"), "miss");
+    assert.equal((await worker.fetch(post(body), e)).headers.get("X-1102tools-Cache"), "hit");
+    assert.equal(calls.length, 1);
+    // A client that accepts only an event stream gets the server's own answer, not a stored JSON one.
+    const sse = await worker.fetch(post(body, {Accept: "text/event-stream"}), e);
+    assert.equal(sse.headers.get("X-1102tools-Backend"), "origin");
+    assert.equal(calls.length, 2);
+    // 2026-07-28: a missing or mismatched Mcp-Name goes to the server for its -32020 answer.
+    const modern = {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call"};
+    await worker.fetch(post(body, {...modern, "Mcp-Name": "get_cfr_content"}), e);
+    assert.equal(calls.length, 3);
+    assert.equal((await worker.fetch(post(body, {...modern, "Mcp-Name": "get_cfr_content"}), e)).headers.get("X-1102tools-Cache"), "hit");
+    await worker.fetch(post(body, {...modern, "Mcp-Name": "search_cfr"}), e);
+    await worker.fetch(post(body, modern), e);
+    assert.equal(calls.length, 5);
+  } finally {
+    globals.caches = saved;
+    fetchMock.mock.restore();
+  }
+});
+
+test("the origin server's answer cache honors max-age like the Cache API", async () => {
+  const {MemoryCache} = await import("../src/origin.ts");
+  let now = 1_000_000;
+  const cache = new MemoryCache(1 << 20, () => now);
+  await cache.put(new Request("https://k/short"), new Response("a", {headers: {"Cache-Control": "public, max-age=60"}}));
+  await cache.put(new Request("https://k/shared"), new Response("b", {headers: {"Cache-Control": "max-age=600, s-maxage=30"}}));
+  await cache.put(new Request("https://k/forever"), new Response("c"));
+  await cache.put(new Request("https://k/none"), new Response("d", {headers: {"Cache-Control": "max-age=0"}}));
+  await cache.put(new Request("https://k/nostore"), new Response("e", {headers: {"Cache-Control": "no-store"}}));
+  assert.equal(await (await cache.match(new Request("https://k/short")))!.text(), "a");
+  assert.equal(await cache.match(new Request("https://k/none")), undefined);
+  assert.equal(await cache.match(new Request("https://k/nostore")), undefined);
+  now += 30_000;
+  assert.equal(await cache.match(new Request("https://k/shared")), undefined, "s-maxage wins");
+  assert.equal(await (await cache.match(new Request("https://k/short")))!.text(), "a");
+  now += 30_000;
+  assert.equal(await cache.match(new Request("https://k/short")), undefined, "gone once max-age has passed");
+  assert.equal(await (await cache.match(new Request("https://k/forever")))!.text(), "c");
+});
+
+test("the origin server sends the copy's data version and caps the edge lifetime of copy answers", async () => {
+  const {originAnswerHeaders, SqliteCopy} = await import("../../shared/origin-node.ts");
+  const copy = {version: () => "2026-12-19T05:00:00.000Z"};
+  const saved = process.env.ORIGIN_EDGE_TTL;
+  delete process.env.ORIGIN_EDGE_TTL;
+  try {
+    const copyAnswer: Record<string, string> = {"x-1102tools-answer": "copy"};
+    originAnswerHeaders(copyAnswer, {copy, edgeTtl: 3600});
+    assert.equal(copyAnswer["x-1102tools-data-version"], "2026-12-19T05:00:00.000Z");
+    assert.equal(copyAnswer["x-1102tools-edge-ttl"], "3600");
+    const shorter: Record<string, string> = {"x-1102tools-edge-ttl": "60"};
+    originAnswerHeaders(shorter, {copy, edgeTtl: 3600});
+    assert.equal(shorter["x-1102tools-edge-ttl"], "60", "the server's own shorter limit stays");
+    const live: Record<string, string> = {"x-1102tools-answer": "live"};
+    originAnswerHeaders(live, {copy, edgeTtl: 3600});
+    assert.deepEqual(live, {"x-1102tools-answer": "live"}, "answers read live keep their own lifetime");
+    const uncapped: Record<string, string> = {};
+    originAnswerHeaders(uncapped, {copy});
+    assert.equal(uncapped["x-1102tools-edge-ttl"], undefined);
+    process.env.ORIGIN_EDGE_TTL = "900";
+    const configured: Record<string, string> = {};
+    originAnswerHeaders(configured, {copy, edgeTtl: 3600});
+    assert.equal(configured["x-1102tools-edge-ttl"], "900");
+  } finally {
+    if (saved === undefined) delete process.env.ORIGIN_EDGE_TTL;
+    else process.env.ORIGIN_EDGE_TTL = saved;
+  }
+  // The copy's version is its file's last change, as text that sorts by time.
+  const dir = mkdtempSync(join(tmpdir(), "ecfr-version-"));
+  const path = join(dir, "copy.sqlite");
+  copyFileSync(FIXTURE, path);
+  const version = new SqliteCopy(path).version();
+  assert.match(version!, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.equal(new SqliteCopy(join(dir, "missing.sqlite")).version(), null);
+});

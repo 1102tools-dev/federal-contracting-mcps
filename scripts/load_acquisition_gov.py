@@ -46,7 +46,37 @@ from acquisition_gov_mcp import __version__, _html, _pdf, constants, server  # n
 
 # Bump when the stored layout or derived data changes, so content is re-parsed.
 FORMAT = 5
-PARSER_VERSION = f"{__version__}+{FORMAT}"
+# The parser version follows the code that turns pages and PDFs into rows (this
+# loader and the package's parsing modules), not the package version: a release
+# that only touches the server or the Worker must not re-parse every stored PDF
+# from a raw cache that can be up to a week older than the copy.
+_PARSER_SOURCES = ("_html.py", "_html_worker.py", "_pdf.py", "_pdf_worker.py", "constants.py")
+
+
+def _parser_digest() -> str:
+    # The pinned digest line below is left out, so pinning it doesn't change it.
+    own = re.sub(rb"(?m)^_DIGEST_AT_SWITCH = .*$", b"", Path(__file__).read_bytes())
+    h = hashlib.sha256(own)
+    pkg = ROOT / "servers/acquisition-gov-mcp/src/acquisition_gov_mcp"
+    for name in _PARSER_SOURCES:
+        h.update(name.encode() + b"\0" + (pkg / name).read_bytes())
+    return h.hexdigest()[:12]
+
+
+PARSER_DIGEST = _parser_digest()
+PARSER_VERSION = f"{FORMAT}:{PARSER_DIGEST}"
+# Copies stamped before the switch carry "<package version>+<FORMAT>". The
+# parsing code is unchanged from 1.0.20 through 1.0.23, so those stamps match
+# the parser as it stood at the switch; they stop matching once it changes.
+_LEGACY_STAMPS = frozenset({"1.0.20+5", "1.0.21+5", "1.0.22+5", "1.0.23+5"})
+_DIGEST_AT_SWITCH = "7d48cbd37f90"
+
+
+def parser_matches(stored: str) -> bool:
+    """True when a copy stamped `stored` was parsed by the code this loader runs."""
+    if stored == PARSER_VERSION:
+        return True
+    return stored in _LEGACY_STAMPS and FORMAT == 5 and PARSER_DIGEST == _DIGEST_AT_SWITCH
 HTML = (("text/html",), constants.MAX_HTML_BYTES)
 PDF = (("application/pdf",), constants.MAX_PDF_BYTES)
 PARTS = range(1, 54)
