@@ -45,7 +45,7 @@ def test_data_date_covers_its_whole_day() -> None:
 
 
 def _sam(runs: int, pinned: int = 100, pin_at: str = "2026-12-19T00:55:00Z", **extra) -> dict:
-    return {"release_sha": "abc", "pinned_bytes": pinned, "pin_error": None,
+    return {"release_sha": "abc", "pinned_bytes": pinned, "pin_error": None, "file_date": "2026-12-18",
             "warmer": {"runs": runs, "last_error": None},
             "pinner": {"last_pin_at": pin_at, "pin_error": None}, **extra}
 
@@ -103,3 +103,103 @@ def test_decide_alerts_on_new_problems_reminds_and_recovers() -> None:
     assert ch.decide(aged + ["unit copy-sync@bls-oews.service failed"], state, NOW) == "alert"
     assert ch.decide([], state, NOW) == "recovered"
     assert ch.decide([], {"problems": []}, NOW) is None
+
+
+def test_failed_unit_cause_makes_a_different_failure_a_new_problem(monkeypatch) -> None:
+    shown = {"mcp-origin-update.service": "Result=exit-code\nExecMainStatus=3\n"}
+    monkeypatch.setattr(ch, "run", lambda cmd: shown[cmd[-1]])
+    first = ch.unit_causes(["mcp-origin-update.service"])
+    assert first == ["unit mcp-origin-update.service failed [exit-code status=3]"]
+    state = {"problems": first, "alerted_at": NOW.isoformat()}
+    assert ch.decide(first, state, NOW + dt.timedelta(minutes=15)) is None
+    # Same unit, another way of failing: a new problem, so it alerts again.
+    shown["mcp-origin-update.service"] = "Result=exit-code\nExecMainStatus=128\n"
+    assert ch.decide(ch.unit_causes(["mcp-origin-update.service"]), state, NOW) == "alert"
+    shown["mcp-origin-update.service"] = "Result=timeout\nExecMainStatus=0\n"
+    assert ch.decide(ch.unit_causes(["mcp-origin-update.service"]), state, NOW) == "alert"
+    # Numbers outside brackets still do not count.
+    assert ch.problem_key("a 3.1 days [x=1]") == ch.problem_key("a 4.2 days [x=1]") != ch.problem_key("a [x=2]")
+
+
+def test_sam_archive_file_date_must_be_recent() -> None:
+    problems, _ = ch.sam_history_problems(_sam(5, file_date="2026-12-18", loaded_at="2026-12-18T06:21:20Z"), {}, NOW)
+    assert problems == []
+    problems, _ = ch.sam_history_problems(_sam(5, file_date="2026-12-17", loaded_at="2026-12-17T06:21:20Z"), {}, NOW)
+    assert problems == ["sam-history archive: data from 2026-12-17, 1.0 days old (loaded 2026-12-17T06:21:20Z)"]
+    problems, _ = ch.sam_history_problems(_sam(5, file_date=None), {}, NOW)
+    assert problems == ["sam-history archive: no data date"]
+
+
+def _copy_health(release="r1", **per_tool) -> dict:
+    counts = {tool: {"answered": 0, "cached": 0, "passed": 0, "timeout": 0, "error": 0, "pass_reasons": {}, **c}
+              for tool, c in per_tool.items()}
+    return {"release_sha": release, "copy": {"mode": "on", "tools": 13, "counts": counts}}
+
+
+def test_usaspending_copy_counters_alarm_on_errors_timeouts_and_error_passes() -> None:
+    base = _copy_health(lookup_piid={"answered": 100}, search_awards={"answered": 50})
+    # First look only records the counters.
+    problems, warnings, seen = ch.usaspending_copy_counter_problems(base, {})
+    assert problems == [] and warnings == [] and seen["totals"]["answered"] == 150
+    healthy = _copy_health(lookup_piid={"answered": 140, "passed": 2, "pass_reasons": {"unsupported_filter": 2}},
+                           search_awards={"answered": 60, "timeout": 1})
+    assert ch.usaspending_copy_counter_problems(healthy, {"usaspending_copy": seen})[0] == []
+    broken = _copy_health(lookup_piid={"answered": 105, "error": 3, "passed": 4, "pass_reasons": {"error_duckdb": 4}},
+                          search_awards={"answered": 52, "timeout": 2})
+    problems, _, _ = ch.usaspending_copy_counter_problems(broken, {"usaspending_copy": seen})
+    assert problems == ["usaspending-copy: 9 of 16 copy calls failed since the last check "
+                        "(3 errors, 2 timeouts, 4 error passes); the live API answered them"]
+    passing = _copy_health(lookup_piid={"answered": 101, "passed": 30, "pass_reasons": {"no_copy_table": 30}},
+                           search_awards={"answered": 50})
+    problems, _, _ = ch.usaspending_copy_counter_problems(passing, {"usaspending_copy": seen})
+    assert problems == ["usaspending-copy: passed 30 of 31 calls to the live API since the last check"]
+    # A restart (new release, or counters that went down) starts again from zero.
+    restarted = _copy_health("r2", lookup_piid={"answered": 3, "error": 1})
+    assert ch.usaspending_copy_counter_problems(restarted, {"usaspending_copy": seen})[0] == []
+    assert ch.usaspending_copy_counter_problems({"release_sha": "r1"}, {})[1][0].startswith("usaspending: copy not configured")
+
+
+def test_attachments_status(tmp_path: Path) -> None:
+    status = tmp_path / "status.json"
+    problems, warnings = ch.attachments_problems(status, NOW)
+    assert problems == [] and "not found" in warnings[0]
+    status.write_text(json.dumps({"ok": True, "last_run_at": "2026-12-18T20:30:00+00:00"}))
+    assert ch.attachments_problems(status, NOW) == ([], [])
+    status.write_text(json.dumps({
+        "ok": False, "last_run_at": "2026-12-18T12:30:00+00:00",
+        "last_error": "processed 1206 changed notices but uploaded 0 (s3_head_http_403=900); "
+                      "newest extracted posted_date 2026-12-16 is 2.0 days behind (limit 1)"}))
+    problems, _ = ch.attachments_problems(status, NOW)
+    assert problems == [
+        "sam-attachments: status ok:false: processed 1206 changed notices but uploaded 0; "
+        "newest extracted posted_date 2026-12-16 is 2.0 days behind",
+        "sam-attachments: last run 2026-12-18T12:30Z, 12 hours ago"]
+    status.write_text("{")
+    assert ch.attachments_problems(status, NOW)[0] == ["sam-attachments: status.json unreadable (JSONDecodeError)"]
+
+
+def test_updater_stamp(tmp_path: Path) -> None:
+    now = dt.datetime.now(dt.timezone.utc)
+    stamp = tmp_path / "last-update-ok"
+    problems, warnings = ch.updater_problems(stamp, now)
+    assert problems == [] and warnings == [f"mcp-origin-update: no success stamp at {stamp} yet"]
+    stamp.touch()
+    assert ch.updater_problems(stamp, now) == ([], [])
+    old = (now - dt.timedelta(hours=2)).timestamp()
+    os.utime(stamp, (old, old))
+    problems, _ = ch.updater_problems(stamp, now)
+    assert len(problems) == 1 and "120 minutes ago" in problems[0]
+
+
+def test_main_mails_warnings_only_with_a_problem(monkeypatch, tmp_path: Path, capsys) -> None:
+    sent = []
+    monkeypatch.setattr(ch, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(ch, "email", lambda subject, body: sent.append((subject, body)))
+    monkeypatch.setattr(ch, "collect", lambda prev, now: ([], {}, ["mcp-origin-update: no success stamp"]))
+    assert ch.main([]) == 0 and sent == []
+    assert "warning: mcp-origin-update: no success stamp" in capsys.readouterr().out
+    monkeypatch.setattr(ch, "collect", lambda prev, now: (["unit x.service failed [exit-code status=1]"], {},
+                                                          ["mcp-origin-update: no success stamp"]))
+    assert ch.main([]) == 0
+    assert sent[0][0] == "Origin copies: unit x.service failed [exit-code status=1]"
+    assert "Warnings:\n\n- mcp-origin-update: no success stamp" in sent[0][1]
