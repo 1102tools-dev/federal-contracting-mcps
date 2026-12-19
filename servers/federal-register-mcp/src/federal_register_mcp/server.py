@@ -38,7 +38,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from . import __version__
 from ._pacing import government_limited_message, government_unavailable_message
 from ._throughput import FederalRegisterPacer
-from ._response_cache import DAY, HOUR, MINUTE, ResponseCache, cache_key
+from ._response_cache import DAY, HOUR, MINUTE, ResponseCache, cache_key, skip_store
 from .constants import (
     BASE_URL,
     DEFAULT_FIELDS,
@@ -619,6 +619,8 @@ async def _fetch(url: str) -> bytes:
                 trace = _copy_trace.get()
                 if trace is not None:
                     trace["stale"] = True
+                # Served, but not kept: after the outage a hit would repeat it.
+                skip_store()
                 return found
         raise
     if copy_task is not None:
@@ -660,6 +662,8 @@ async def _data_version() -> str | None:
     If another coroutine is already refreshing it and we have a previous date,
     return the previous date instead of stalling behind the lock. If it can't
     be read, answers use the shorter times and it is read again after a minute.
+    It never moves back to an older date (an older copy standing in for an
+    outage), which would refile today's searches under yesterday's.
     """
     global _version, _version_lock
     if not _cache.enabled:
@@ -679,7 +683,7 @@ async def _data_version() -> str | None:
             payload = json.loads(await _fetch(_NEWEST))
             results = (payload.get("results") or []) if isinstance(payload, dict) else []
             found = results[0].get("publication_date") if results and isinstance(results[0], dict) else None
-            if isinstance(found, str) and found:
+            if isinstance(found, str) and found and (value is None or found >= value):
                 value = found
                 _version = (value, time.monotonic())
             else:
