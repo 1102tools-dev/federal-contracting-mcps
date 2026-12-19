@@ -150,6 +150,18 @@ PICK_SQL = """
 """
 
 
+INDEXES = (("tx_award", "tx", "contract_award_unique_key"), ("tx_piid", "tx", "award_id_piid"),
+           ("aw_key", "awards", "contract_award_unique_key"), ("aw_piid", "awards", "award_id_piid"),
+           ("aw_rowid", "awards", "award_rowid"), ("aw_parent", "awards", "parent_award_id_piid"),
+           ("aw_uei", "awards", "recipient_uei"))
+
+
+def create_indexes(con) -> None:
+    log("indexes")
+    for name, table, col in INDEXES:
+        con.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({col})")
+
+
 def build_fts(con, path: str) -> None:
     """Keyword index over the same award fields USAspending's keyword search reads.
 
@@ -208,12 +220,7 @@ def base(args) -> None:
     con.execute("ALTER TABLE awards ADD COLUMN award_rowid BIGINT")
     con.execute("CREATE SEQUENCE award_seq START 1")
     con.execute("UPDATE awards SET award_rowid = nextval('award_seq')")
-    log("indexes")
-    for name, table, col in (("tx_award", "tx", "contract_award_unique_key"), ("tx_piid", "tx", "award_id_piid"),
-                             ("aw_key", "awards", "contract_award_unique_key"), ("aw_piid", "awards", "award_id_piid"),
-                             ("aw_rowid", "awards", "award_rowid"), ("aw_parent", "awards", "parent_award_id_piid"),
-                             ("aw_uei", "awards", "recipient_uei")):
-        con.execute(f"CREATE INDEX {name} ON {table}({col})")
+    create_indexes(con)
     stats = con.execute("""SELECT count(*), count(DISTINCT contract_award_unique_key),
                                   min(action_date), max(action_date), sum(federal_action_obligation) FROM tx""").fetchone()
     by_fy = con.execute("SELECT action_date_fiscal_year, count(*), sum(federal_action_obligation) FROM tx GROUP BY 1 ORDER BY 1").fetchall()
@@ -326,12 +333,7 @@ def base_from_staged(args) -> None:
     con.execute("ALTER TABLE awards ADD COLUMN award_rowid BIGINT")
     con.execute("CREATE SEQUENCE award_seq START 1")
     con.execute("UPDATE awards SET award_rowid = nextval('award_seq')")
-    log("indexes")
-    for name, table, col in (("tx_award", "tx", "contract_award_unique_key"), ("tx_piid", "tx", "award_id_piid"),
-                             ("aw_key", "awards", "contract_award_unique_key"), ("aw_piid", "awards", "award_id_piid"),
-                             ("aw_rowid", "awards", "award_rowid"), ("aw_parent", "awards", "parent_award_id_piid"),
-                             ("aw_uei", "awards", "recipient_uei")):
-        con.execute(f"CREATE INDEX {name} ON {table}({col})")
+    create_indexes(con)
     stats = con.execute("""SELECT count(*), count(DISTINCT contract_award_unique_key),
                                   min(action_date), max(action_date), sum(federal_action_obligation) FROM tx""").fetchone()
     by_fy = con.execute("SELECT action_date_fiscal_year, count(*), sum(federal_action_obligation) FROM tx GROUP BY 1 ORDER BY 1").fetchall()
@@ -432,9 +434,15 @@ def apply_changes(args) -> None:
         # Transactions USAspending deleted: their awards are rebuilt (or dropped when nothing is left).
         con.execute("""INSERT INTO touched SELECT DISTINCT contract_award_unique_key FROM gone
                        WHERE contract_award_unique_key NOT IN (SELECT contract_award_unique_key FROM touched)""")
-    # No single transaction: DuckDB keeps a transaction's changes in memory until COMMIT, and one day's changes
-    # (312,491 rows, 2026-12-19) did not fit in 3GB. tmp_out is a private copy that is thrown away on any
-    # failure, so each step commits (and checkpoints) on its own.
+    # The indexes come off and stay off. Changing an index makes DuckDB hold and rewrite all of it, and building
+    # one on the full tables needs about 6-10GB per text-key index (measured), so both ran out of memory on
+    # 2026-12-19 (312,491 changes, at 3GB and 4GB). Lookups do not need them: the hot file (build_hot.py) has
+    # hash-sorted key tables, and a base goes live only with its hot file built and checked (sync.py
+    # ensure_derived). Without the hot file the base still answers, by scanning. No single transaction either:
+    # tmp_out is a private copy thrown away on any failure.
+    for name, _table, _col in INDEXES:
+        con.execute(f"DROP INDEX IF EXISTS {name}")
+    con.execute("CHECKPOINT")
     if n_gone:
         con.execute("DELETE FROM tx WHERE contract_transaction_unique_key IN "
                     "(SELECT contract_transaction_unique_key FROM gone)")
