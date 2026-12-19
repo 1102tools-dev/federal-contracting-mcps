@@ -6,16 +6,24 @@ ConditionPathExists=/var/lib/usaspending-copy/manifest.json
 
 [Service]
 Type=oneshot
-# The account must own /var/lib/usaspending-copy and /var/lib/usaspending-copy-hot and be allowed to run docker.
-# Exit 2 = a new base was built but its derived files were not, so the old base stayed live (see ALERT lines).
+# The account must own /var/lib/usaspending-copy and /var/lib/usaspending-copy-hot and be allowed to run docker
+# Where that account has another name, set it once in a drop-in (systemctl edit usaspending-copy-sync:
+# [Service] User=<name>) so this file installs unchanged.
+# Exit 2 = apply or a derived build failed, or a disk was short: the old base stayed live (see ALERT lines).
+# Exit 4 = the gap since the last good run is too long to fetch in one export (sync.py --since to force).
+# Exit 5 = a change export failed (refused, blocked or timed out); nothing applied, the next run retries the window.
 User=mcp-origin
 WorkingDirectory=/opt/mcp-origin/usaspending-copy
 ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy --hot /var/lib/usaspending-copy-hot
+# The builders run in their own containers; a stop or the timeout must not leave one running (still writing to
+# the fast disk and holding up to 5 GB). They run with --init so the stop signal reaches them; this is the backstop.
+ExecStopPost=-/bin/sh -c 'docker ps -q --filter label=mcp-origin.job=usaspending-copy-sync | xargs -r docker kill'
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=usaspending-copy-sync
-# Export wait (up to 90 min) + apply + both derived builds (about 75 min) before the swap.
+# Two exports (up to 90 min each) + apply (copies the ~115 GB base) + both derived builds (about 85 min).
 TimeoutStartSec=8h
+TimeoutStopSec=2min
 Nice=10
 IOSchedulingClass=idle
 Environment=PYTHONUNBUFFERED=1
