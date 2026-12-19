@@ -103,8 +103,6 @@ services:
     tmpfs: [/tmp:size=16m]
     volumes:
       - /var/lib/bls-oews-copy/db:/data:ro
-    environment:
-      ANSWER_CACHE_MB: "64"
     mem_limit: 384m
     cpus: 0.5
     cpu_shares: 256
@@ -127,8 +125,6 @@ services:
     tmpfs: [/tmp:size=16m]
     volumes:
       - /var/lib/acquisition-gov-copy/db:/data:ro
-    environment:
-      ANSWER_CACHE_MB: "64"
     mem_limit: 384m
     cpus: 0.5
     cpu_shares: 256
