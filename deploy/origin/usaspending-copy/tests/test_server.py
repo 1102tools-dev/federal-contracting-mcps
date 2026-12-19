@@ -759,17 +759,26 @@ def test_transaction_keywords(srv, monkeypatch):
     assert ask(srv, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY) == {"pass": "tx_keywords_too_broad"}
 
 
-@pytest.mark.parametrize("block", [1024, 1, 2, 3])
-def test_transaction_keywords_same_with_hot(hot, monkeypatch, block):
+@pytest.mark.parametrize("block,path", [(1024, "kw"), (1024, "kw-list"), (1024, "award"), (1, "award"), (2, "award"),
+                                        (3, "award")])
+def test_transaction_keywords_same_with_hot(hot, monkeypatch, block, path):
+    """Same answers from tx (no hot file), hot.tx_kw, and (hot files built before tx_kw) hot.tx_by_award."""
     monkeypatch.setattr(hot, "TX_BLOCK", block)
     hot._TX_SAMPLES.clear()
     used = []
-    real = hot._tx_keyword_rows_hot
-    monkeypatch.setattr(hot, "_tx_keyword_rows_hot", lambda *a: used.append(real(*a)) or used[-1])
+    if path == "award":
+        monkeypatch.setattr(hot, "_tx_keyword_rows_kw", lambda *a: None)
+    if path == "kw-list":  # matched names sent as a list, not written into the SQL
+        monkeypatch.setattr(hot, "MAX_NAME_LITERALS", 0)
+    name = "_tx_keyword_rows_kw" if path.startswith("kw") else "_tx_keyword_rows_hot"
+    real = getattr(hot, name)
+    monkeypatch.setattr(hot, name, lambda *a: used.append(real(*a)) or used[-1])
     for body in (TX_BODY, {**TX_BODY, "sort": "Action Date", "order": "asc", "limit": 1},
                  {**TX_BODY, "filters": {**TX_BODY["filters"], "award_type_codes": ["*ALL*"], "keywords": ["beta"]}},
                  {**TX_BODY, "filters": {**TX_BODY["filters"], "agencies": [
-                     {"type": "awarding", "tier": "toptier", "name": "General Services Administration"}]}}):
+                     {"type": "awarding", "tier": "toptier", "name": "General Services Administration"}]}},
+                 *({**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": w}}
+                   for w in (["acme holdings"], ["veterans affairs"], ["sonar arrays"], ["zzzunmatched"]))):
         cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_by_transaction/", body)
         assert "answer" in cold and cold == warm_, body
     assert ask(hot, "POST", "/api/v2/search/spending_by_transaction/",
@@ -915,5 +924,11 @@ def test_transaction_keywords_page_from_hot(hot, monkeypatch):
     monkeypatch.setattr(hot, "_tx_keyword_rows", spy)
     hot._CACHE.clear()
     assert ask(hot, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)["answer"]["results"]
-    assert any("FROM hot.tx_by_award" in s for s in sqls)
+    assert any("FROM hot.tx_kw" in s for s in sqls) and not any("FROM hot.tx_by_award" in s for s in sqls)
+    # A hot file built before tx_kw: the tx_by_award path.
+    sqls.clear()
+    hot._TLS.hot_tables = hot._TLS.hot_tables - {"tx_kw"}
+    hot._CACHE.clear()
+    assert ask(hot, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)["answer"]["results"]
+    assert any("FROM hot.tx_by_award" in s for s in sqls) and not any("FROM hot.tx_kw" in s for s in sqls)
 

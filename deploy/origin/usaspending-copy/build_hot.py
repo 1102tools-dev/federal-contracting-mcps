@@ -21,6 +21,11 @@ Reads <src>/<base>/copy.duckdb read-only and writes <out>/<base>/hot.duckdb (bui
   award_key        (key_hash, contract_award_unique_key, award_rowid) sorted by key_hash = hash(key): an
                    award key lookup reads one row group (sorted strings sharing the CONT_AWD_ prefix barely prune)
   piid_key         (piid_hash, award_id_piid, award_rowid, award_or_idv_flag) sorted by piid_hash, the same for PIIDs
+  tx_kw            the transaction keyword search's table: per transaction its award_rowid, the columns the search
+                   filters, sorts, shows or matches by name (TX_KW_COLS), sorted by action_date so a date window
+                   reads only its own row groups; a keyword's matched award rowids, description pattern and name
+                   values then filter, sort and page in one pass
+  tx_names         (col, value): the distinct values of tx_kw's name columns, the text a keyword is matched against
   meta             base name, build time, source and built row counts, recipient_12m_end
 
 Usage: python build_hot.py --src DIR --out DIR --base NAME [--data-date YYYY-MM-DD] [--threads 2] [--memory 3GB]
@@ -47,6 +52,65 @@ import duckdb
 TX_COLS = ("contract_award_unique_key, contract_transaction_unique_key, award_or_idv_flag, award_type_code, award_type, "
            "idv_type_code, idv_type, type_of_idc_code, type_of_idc, action_date, action_type_code, action_type, "
            "modification_number, transaction_description, federal_action_obligation")
+
+# tx_kw: the keyword transaction search (server.py _tx_keyword_rows_kw). TX_KW_NAMES are the name fields upstream's
+# keyword_search matches beyond the keyword index (server.py NAME_COLS), read per transaction.
+TX_KW_NAMES = ("awarding_agency_name", "awarding_sub_agency_name", "funding_agency_name", "funding_sub_agency_name",
+               "recipient_parent_name", "primary_place_of_performance_city_name",
+               "primary_place_of_performance_county_name", "primary_place_of_performance_country_name",
+               "recipient_city_name", "recipient_county_name", "recipient_country_name")
+TX_KW_COLS = ("action_date", "federal_action_obligation", "award_type_code", "award_or_idv_flag", "idv_type_code",
+              "type_of_idc_code", "action_type_code", "modification_number", "contract_transaction_unique_key",
+              "transaction_description", *TX_KW_NAMES)
+# Built in source order (src.tx is sorted by action_date, with each night's changes appended), so the wide rows
+# are never sorted, joined or spilled. Award rowids are found on narrow rows: the transactions' award key hashes
+# (temp table) are joined to award_key in TX_PASSES slices of the hash range (award_key is sorted by key_hash,
+# so each slice's build side is small and read alone); key hashes two awards share are joined on the key itself.
+# The result, sorted by source rowid, is lined up with the wide columns by POSITIONAL JOIN, and the line-up is
+# checked row by row through a hash of the transaction key.
+TX_PASSES = 8
+TX_KW = ("CREATE TABLE tx_kw AS SELECT w.award_rowid, " + ", ".join(f"t.{c}" for c in TX_KW_COLS) +
+         " FROM (SELECT " + ", ".join(TX_KW_COLS) + " FROM src.tx) t POSITIONAL JOIN (SELECT award_rowid FROM tx_aw) w")
+TX_KW_CHECK = ("SELECT count(*) FILTER (WHERE w.h IS DISTINCT FROM hash(k.contract_transaction_unique_key)), count(*) "
+               "FROM (SELECT contract_transaction_unique_key FROM tx_kw) k POSITIONAL JOIN (SELECT h FROM tx_aw) w")
+
+
+def build_tx_kw(con: duckdb.DuckDBPyConnection, timings: dict) -> tuple[int, int, int]:
+    """Create tx_kw (see TX_KW). Returns (rows, rows without an award, rows whose line-up check failed)."""
+    t = time.time()
+    con.execute("CREATE TEMP TABLE tx_h AS SELECT rowid AS r, hash(contract_award_unique_key) AS key_hash, "
+                "hash(contract_transaction_unique_key) AS h FROM src.tx")
+    con.execute("CREATE TEMP TABLE dup_hash AS SELECT key_hash FROM award_key GROUP BY 1 HAVING count(*) > 1")
+    con.execute("CREATE TEMP TABLE tx_aw_parts (r BIGINT, h UBIGINT, award_rowid BIGINT)")
+    edges = [round(i * 2**64 / TX_PASSES) for i in range(TX_PASSES + 1)]
+    # LEFT JOINs: a transaction whose award is missing keeps its place (NULL award_rowid), so the line-up holds.
+    for lo, hi in zip(edges, edges[1:]):
+        con.execute("INSERT INTO tx_aw_parts SELECT t.r, t.h, k.award_rowid FROM (SELECT * FROM tx_h WHERE key_hash >= "
+                    "?::UBIGINT AND key_hash < ?::HUGEINT AND key_hash NOT IN (SELECT key_hash FROM dup_hash)) t "
+                    "LEFT JOIN (SELECT key_hash, award_rowid FROM award_key WHERE key_hash >= ?::UBIGINT AND "
+                    "key_hash < ?::HUGEINT) k USING (key_hash)", [lo, hi, lo, hi])
+    if con.execute("SELECT count(*) FROM dup_hash").fetchone()[0]:
+        con.execute("INSERT INTO tx_aw_parts SELECT x.rowid, hash(x.contract_transaction_unique_key), k.award_rowid "
+                    "FROM (SELECT rowid, * FROM src.tx WHERE hash(contract_award_unique_key) IN "
+                    "(SELECT key_hash FROM dup_hash)) x LEFT JOIN award_key k ON k.key_hash = "
+                    "hash(x.contract_award_unique_key) AND k.contract_award_unique_key = x.contract_award_unique_key")
+    con.execute("CREATE TEMP TABLE tx_aw AS SELECT r, h, award_rowid FROM tx_aw_parts ORDER BY r")
+    con.execute("DROP TABLE tx_aw_parts")
+    con.execute("DROP TABLE tx_h")
+    timings["tx_aw"] = time.time() - t
+    log(f"tx_aw (award rowid per transaction, temp): {timings['tx_aw']:.1f}s")
+    timings["tx_kw"] = step(con, "tx_kw", TX_KW)
+    misaligned, _ = con.execute(TX_KW_CHECK).fetchone()
+    con.execute("DROP TABLE tx_aw")
+    con.execute("DROP TABLE dup_hash")
+    con.execute("CHECKPOINT")
+    rows, orphans = con.execute("SELECT count(*), count(*) FILTER (award_rowid IS NULL) FROM tx_kw").fetchone()
+    log(f"tx_kw: {rows:,} rows, {orphans:,} without an award, {misaligned:,} misaligned")
+    return rows, orphans, misaligned
+TX_NAMES = ("CREATE TABLE tx_names AS " + " UNION ALL ".join(
+    f"SELECT '{c}' AS col, {c} AS value FROM tx_kw WHERE {c} IS NOT NULL GROUP BY ALL" for c in TX_KW_NAMES) +
+    " ORDER BY col, value")
+
 
 # Union of the IDV children (CHILD_COLS + sort columns), activity (ACT_*) and amounts (AMOUNT_COLS) columns.
 KID_COLS = ("parent_award_id_piid, parent_award_agency_id, contract_award_unique_key, award_id_piid, award_or_idv_flag, "
@@ -193,7 +257,8 @@ def verify(src: str, final: str, base: str, end: dt.date | None, max_skew_days: 
         if meta.get("base") != base:
             problems.append(f"meta.base {meta.get('base')} != {base}")
         tables = {r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
-        need = {"tx_by_award", "idv_kids", "recipient_month", "recipient_12m", "ref_psc", "ref_naics", "ref_agency", "meta"}
+        need = {"tx_by_award", "idv_kids", "recipient_month", "recipient_12m", "ref_psc", "ref_naics", "ref_agency",
+                "meta", "tx_kw", "tx_names"}
         if need - tables:
             problems.append(f"missing tables {sorted(need - tables)}")
         if "hash_probe" in cols and con.execute("SELECT hash_probe = hash(?::VARCHAR) FROM meta",
@@ -203,12 +268,24 @@ def verify(src: str, final: str, base: str, end: dt.date | None, max_skew_days: 
         src_tx = con.execute("SELECT count(*) FROM src.tx").fetchone()[0]
         src_awards = con.execute("SELECT count(*) FROM src.awards").fetchone()[0]
         got = {t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
-               for t in ("tx_by_award", "idv_kids", "award_display") if t in tables}
+               for t in ("tx_by_award", "idv_kids", "award_display", "tx_kw") if t in tables}
         report.update(src_tx=src_tx, src_awards=src_awards, rows=got)
         if got.get("tx_by_award") != src_tx or meta.get("src_tx_rows") != src_tx:
             problems.append(f"tx_by_award {got.get('tx_by_award')} / meta {meta.get('src_tx_rows')} != source tx {src_tx}")
         if "idv_kids" in got and got["idv_kids"] != meta.get("src_awards_with_parent"):
             problems.append(f"idv_kids {got['idv_kids']} != meta {meta.get('src_awards_with_parent')}")
+        if "tx_kw" in got:
+            kw_cols = {r[0] for r in con.execute("SELECT column_name FROM duckdb_columns() WHERE database_name = "
+                                                 "current_database() AND table_name = 'tx_kw'").fetchall()}
+            if {"award_rowid", *TX_KW_COLS} - kw_cols:
+                problems.append(f"tx_kw lacks {sorted({'award_rowid', *TX_KW_COLS} - kw_cols)}")
+            if got["tx_kw"] != src_tx:
+                problems.append(f"tx_kw {got['tx_kw']} != source tx {src_tx}")
+            elif con.execute("SELECT count(*) FROM tx_kw WHERE award_rowid IS NULL").fetchone()[0]:
+                problems.append("tx_kw has transactions without an award_rowid")
+            odd = [r[0] for r in con.execute("SELECT DISTINCT col FROM tx_names").fetchall() if r[0] not in TX_KW_NAMES]
+            if odd:
+                problems.append(f"tx_names holds unknown columns {odd}")
         if "award_display" in got and got["award_display"] != src_awards:
             problems.append(f"award_display {got['award_display']} != source awards {src_awards}")
         if end is not None:
@@ -318,6 +395,12 @@ def main() -> int:
         con.execute("CHECKPOINT")
         got_display = con.execute("SELECT count(*) FROM award_display").fetchone()[0]
 
+    got_kw = kw_orphans = kw_misaligned = None
+    if a.display != "none":  # award rowids come from award_key
+        got_kw, kw_orphans, kw_misaligned = build_tx_kw(con, timings)
+        timings["tx_names"] = step(con, "tx_names", TX_NAMES)
+        con.execute("CHECKPOINT")
+
     indexes = []
     if not a.no_index:
         for name, sql in (("hot_tx_award", "CREATE INDEX hot_tx_award ON tx_by_award(contract_award_unique_key)"),
@@ -334,19 +417,21 @@ def main() -> int:
     got_rm = con.execute("SELECT count(*) FROM recipient_month").fetchone()[0]
     sum_src = con.execute("SELECT sum(federal_action_obligation) FROM src.tx WHERE action_date IS NOT NULL").fetchone()[0]
     sum_rm = con.execute("SELECT sum(obligation) FROM recipient_month").fetchone()[0]
-    ok = got_tx == src_tx and got_kids == src_kids and got_display in (None, src_awards) and abs(float(sum_src or 0) - float(sum_rm or 0)) < 1
+    kw_ok = got_kw is None or (got_kw == src_tx and not kw_orphans and not kw_misaligned)
+    ok = kw_ok and got_tx == src_tx and got_kids == src_kids and got_display in (None, src_awards) and abs(float(sum_src or 0) - float(sum_rm or 0)) < 1
     con.execute("DETACH src")
     con.execute("CREATE TABLE meta AS SELECT ?::VARCHAR AS base, ?::TIMESTAMP AS built_at, ?::BIGINT AS src_tx_rows, "
                 "?::BIGINT AS src_awards_with_parent, ?::BIGINT AS tx_by_award_rows, ?::BIGINT AS idv_kids_rows, "
                 "?::BIGINT AS recipient_month_rows, ?::VARCHAR AS indexes, ?::DOUBLE AS build_seconds, "
                 "?::DATE AS recipient_12m_end, ?::BIGINT AS src_awards, ?::BIGINT AS award_display_rows, "
-                "hash(?::VARCHAR) AS hash_probe",
+                "hash(?::VARCHAR) AS hash_probe, ?::BIGINT AS tx_kw_rows",
                 [a.base, dt.datetime.now(dt.timezone.utc).replace(tzinfo=None), src_tx, src_kids, got_tx, got_kids,
-                 got_rm, ",".join(indexes), time.time() - started, end, src_awards, got_display, HASH_PROBE])
+                 got_rm, ",".join(indexes), time.time() - started, end, src_awards, got_display, HASH_PROBE, got_kw])
     con.execute("CHECKPOINT")
     con.close()
     shutil.rmtree(spill, ignore_errors=True)
     log(f"built: tx_by_award={got_tx:,} idv_kids={got_kids:,} recipient_month={got_rm:,} award_display={got_display} "
+        f"tx_kw={got_kw} "
         f"obligation src={sum_src} hot={sum_rm}")
     if not ok:
         log("row counts or obligation total differ from the source; leaving hot.duckdb.tmp in place")

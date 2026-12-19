@@ -181,6 +181,27 @@ def test_hot_verify_rejects_other_base_and_date(copy):
     assert not st["valid"] and any("recipient_12m_end" in p for p in st["report"]["problems"])
 
 
+def test_hot_verify_needs_tx_kw(copy):
+    """A hot file built before tx_kw (or with a broken one) is rebuilt: the keyword transaction search needs it."""
+    import duckdb
+    data, hot = copy
+    assert run(data, hot, "--promote", "base-test") == 0
+    local = sync.LocalRunner(str(data), str(hot))
+    date = manifest(data)["data_date"]
+    assert sync.verify_derived(local, str(hot), sync.HOT, "base-test", date)["valid"]
+    con = duckdb.connect(str(hot / "base-test" / "hot.duckdb"))
+    con.execute("UPDATE tx_kw SET award_rowid = NULL WHERE rowid = 0")
+    con.close()
+    st = sync.verify_derived(local, str(hot), sync.HOT, "base-test", date)
+    assert not st["valid"] and any("without an award_rowid" in p for p in st["report"]["problems"])
+    con = duckdb.connect(str(hot / "base-test" / "hot.duckdb"))
+    con.execute("DROP TABLE tx_kw")
+    con.close()
+    st = sync.verify_derived(local, str(hot), sync.HOT, "base-test", date)
+    assert not st["valid"] and any("tx_kw" in p for p in st["report"]["problems"])
+    assert run(data, hot, "--check") == 1
+
+
 def test_clean_hot_never_deletes_live(copy):
     data, hot = copy
     for b in ("base-test", "base-new", "base-old"):
