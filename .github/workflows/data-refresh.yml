@@ -9,9 +9,9 @@ name: Bundled data refresh
 # (or updates) one issue per service and stops; nothing is committed or
 # released unless every check passed.
 
+# The hosted GSA Per Diem and BLS OEWS servers are retired and their local
+# packages are no longer maintained, so this no longer runs on a schedule.
 on:
-  schedule:
-    - cron: '47 13 * * 1'
   workflow_dispatch:
     inputs:
       service:

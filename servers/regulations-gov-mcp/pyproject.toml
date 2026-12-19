@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "regulationsgov-mcp"
 version = "2.0.15"
-description = "MCP server for the Regulations.gov API. Federal rulemaking dockets, documents, comments, and comment period tracking."
+description = "No longer maintained. MCP server for the Regulations.gov API. Federal rulemaking dockets, documents, comments, and comment period tracking."
 readme = "readme.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = ["mcp", "model-context-protocol", "regulations", "rulemaking", "far", "dockets", "comments", "1102"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 7 - Inactive",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

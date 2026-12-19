@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "gsa-calc-mcp"
 version = "1.0.29"
-description = "MCP server for the GSA CALC+ Labor Ceiling Rates API. GSA MAS schedule rate benchmarking for IGCEs and price analysis."
+description = "No longer maintained. MCP server for the GSA CALC+ Labor Ceiling Rates API. GSA MAS schedule rate benchmarking for IGCEs and price analysis."
 readme = "readme.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = ["mcp", "model-context-protocol", "gsa", "calc", "ceiling-rates", "igce", "pricing", "federal-contracts", "1102"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 7 - Inactive",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

@@ -20,7 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # PyPI distribution names that differ from their servers/ directory.
 PYPI_NAMES = {"regulations-gov-mcp": "regulationsgov-mcp"}
 # Explicit package-only scopes must never become implicit hosted deployments.
-PACKAGE_ONLY = {"sam-gov": "sam-gov-mcp"}
+# The five retired hosted servers (deploy/<slug>/wrangler.retired.jsonc) keep
+# their local packages, so a <slug>/v<version> tag publishes only the package.
+PACKAGE_ONLY = {"sam-gov": "sam-gov-mcp", "gsa-perdiem": "gsa-perdiem-mcp", "bls-oews": "bls-oews-mcp",
+                "federal-register": "federal-register-mcp", "regulations-gov": "regulations-gov-mcp",
+                "gsa-calc": "gsa-calc-mcp"}
 
 
 _SCOPED_TAG = re.compile(r"^refs/tags/([a-z0-9-]+)/v(\d[^/]*)$")

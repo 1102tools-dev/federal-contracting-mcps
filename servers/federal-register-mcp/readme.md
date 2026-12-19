@@ -6,17 +6,11 @@
 
 **Search proposed FAR rules, final rules, executive orders, public inspection filings, and open comment periods from the Federal Register — free, open source, and no API key required.**
 
-[Server page](https://1102tools.com/mcp/federal-register) · [Watch demo](https://1102tools.com/downloads/1102tools-federal-register-demo.mp4?v=20261213i) · [1102tools.com](https://1102tools.com)
+[1102tools.com](https://1102tools.com)
 
-Federal Register tracks what is changing. Pair it with [eCFR MCP](https://1102tools.com/mcp/ecfr) for current codified text and [Regulations.gov MCP](https://1102tools.com/mcp/regulations-gov) for public comments.
+Federal Register tracks what is changing. Pair it with [eCFR MCP](https://1102tools.com/mcp/ecfr) for current codified text and [Regulations.gov MCP](../regulations-gov-mcp) for public comments.
 
-## Hosted setup (no key, no install)
-
-Hosted runs on Cloudflare Workers, stays updated automatically, and works on web, desktop, and mobile.
-
-- **Claude:** [Add from the Claude directory](https://claude.ai/directory/federal-register-by-1102tools)
-- **ChatGPT:** [Add from the ChatGPT directory](https://chatgpt.com/plugins/plugin_asdk_app_6ad989cff4d4819187ca95781427b399)
-- **Google Antigravity / other MCP clients:** Connect to `https://federal-register.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/federal-register#antigravity))
+> **No longer supported.** The hosted Federal Register server is no longer supported, and this package is no longer maintained. It still works as a free local install in the Claude or ChatGPT desktop app: see [Installation](#installation). To give the core servers long-term support, 1102tools now focuses on SAM.gov, USAspending and eCFR. Acquisition.gov stays hosted until the Revolutionary FAR Overhaul (RFO) is complete.
 
 ## What you can ask
 

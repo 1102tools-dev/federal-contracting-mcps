@@ -1,0 +1,40 @@
+name: Retired hosted Workers
+
+# The five retired hosted servers (deploy/<slug>/wrangler.retired.jsonc) answer
+# every MCP call with a fixed notice. Tests the shared handler and that each
+# retired config bundles with no bindings.
+on:
+  pull_request:
+    paths:
+      - 'deploy/shared/retired*.ts'
+      - 'deploy/*/src/retired.ts'
+      - 'deploy/*/wrangler.retired.jsonc'
+      - '.github/workflows/retired-workers.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/shared/retired*.ts'
+      - 'deploy/*/src/retired.ts'
+      - 'deploy/*/wrangler.retired.jsonc'
+      - '.github/workflows/retired-workers.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Handler tests
+        run: node --test deploy/shared/retired.test.ts
+      - name: Bundle each retired Worker
+        run: |
+          for slug in gsa-perdiem bls-oews federal-register regulations-gov gsa-calc; do
+            npm ci --prefix "deploy/$slug" --ignore-scripts
+            (cd "deploy/$slug" && npx wrangler deploy --dry-run --config wrangler.retired.jsonc --env production --outdir "$RUNNER_TEMP/$slug")
+          done

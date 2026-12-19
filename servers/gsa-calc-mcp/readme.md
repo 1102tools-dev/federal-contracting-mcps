@@ -4,15 +4,11 @@
 
 <!-- mcp-name: com.1102tools/gsa-calc-mcp -->
 
-**Free, open-source MCP server for GSA CALC+ awarded labor ceiling rates.** Check competitor GSA MAS hourly rates, build IGCEs, and test price reasonableness from official GSA records. No API key required, Hosted or Local.
+**Free, open-source MCP server for GSA CALC+ awarded labor ceiling rates.** Check competitor GSA MAS hourly rates, build IGCEs, and test price reasonableness from official GSA records. No API key required.
 
-[Server page](https://1102tools.com/mcp/gsa-calc) · [Watch demo](https://1102tools.com/downloads/1102tools-gsa-calc-demo.mp4) · [1102tools.com](https://1102tools.com)
+[1102tools.com](https://1102tools.com)
 
-## Hosted setup (no API key)
-
-- **Claude:** [Add GSA CALC+ by 1102tools](https://claude.ai/directory/gsa-calc-by-1102tools)
-- **ChatGPT:** [Add GSA CALC+ by 1102tools](https://chatgpt.com/plugins/plugin_asdk_app_6a9eeeebfa8c81918945df0945276cb1)
-- **Google Antigravity / other MCP clients:** connect to `https://gsa-calc.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/gsa-calc#antigravity))
+> **No longer supported.** The hosted GSA CALC+ server is no longer supported, and this package is no longer maintained. It still works as a free local install in the Claude or ChatGPT desktop app: see [Installation](#installation). To give the core servers long-term support, 1102tools now focuses on SAM.gov, USAspending and eCFR. Acquisition.gov stays hosted until the Revolutionary FAR Overhaul (RFO) is complete.
 
 ## What you can ask
 
@@ -38,7 +34,7 @@
 
 ## Installation
 
-For **Local** setup (runs on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) with your own rate limits and nothing passing through 1102tools):
+Local setup (runs on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) with your own rate limits and nothing passing through 1102tools):
 
 ```sh
 # Claude Code

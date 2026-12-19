@@ -17,26 +17,6 @@
     "tools": 13,
     "origin": "https://ecfr-origin.1102tools.com"
   },
-  "gsa-calc": {
-    "package": "gsa-calc-mcp",
-    "module": "gsa_calc_mcp",
-    "worker": "gsa-calc-mcp",
-    "application": "gsa-calc-mcp-public",
-    "endpoint": "https://gsa-calc.1102tools.com/mcp",
-    "tools": 8,
-    "application_id": "a035fe0f-d8ea-4d62-9bb6-ea7f040f4b35",
-    "origin": "https://gsa-calc-origin.1102tools.com"
-  },
-  "federal-register": {
-    "package": "federal-register-mcp",
-    "module": "federal_register_mcp",
-    "worker": "federal-register-mcp",
-    "application": "federal-register-mcp-public",
-    "endpoint": "https://federal-register.1102tools.com/mcp",
-    "tools": 8,
-    "application_id": "a038891c-fed9-4296-8ed3-43e36827359f",
-    "origin": "https://federal-register-origin.1102tools.com"
-  },
   "acquisition-gov": {
     "package": "acquisition-gov-mcp",
     "module": "acquisition_gov_mcp",
@@ -44,31 +24,5 @@
     "endpoint": "https://acquisition-gov.1102tools.com/mcp",
     "tools": 5,
     "origin": "https://acquisition-gov-origin.1102tools.com"
-  },
-  "gsa-perdiem": {
-    "package": "gsa-perdiem-mcp",
-    "module": "gsa_perdiem_mcp",
-    "worker": "gsa-perdiem-mcp",
-    "endpoint": "https://gsa-perdiem.1102tools.com/mcp",
-    "tools": 7,
-    "origin": "https://gsa-perdiem-origin.1102tools.com"
-  },
-  "regulations-gov": {
-    "package": "regulations-gov-mcp",
-    "module": "regulationsgov_mcp",
-    "worker": "regulations-gov-mcp",
-    "application": "regulations-gov-mcp-public",
-    "endpoint": "https://regulations-gov.1102tools.com/mcp",
-    "tools": 9,
-    "application_id": "a0353bca-05c2-44bd-b5e2-bd703062f204",
-    "origin": "https://regulations-gov-origin.1102tools.com"
-  },
-  "bls-oews": {
-    "package": "bls-oews-mcp",
-    "module": "bls_oews_mcp",
-    "worker": "bls-oews-mcp",
-    "endpoint": "https://bls-oews.1102tools.com/mcp",
-    "tools": 8,
-    "origin": "https://bls-oews-origin.1102tools.com"
   }
 }

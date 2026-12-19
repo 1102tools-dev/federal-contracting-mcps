@@ -5,6 +5,8 @@
     "check": "wrangler types && tsc --noEmit && npm test",
     "dry-run": "wrangler deploy --dry-run --env production",
     "deploy": "wrangler deploy --env production",
+    "dry-run:retired": "wrangler deploy --dry-run --config wrangler.retired.jsonc --env production",
+    "deploy:retired": "wrangler deploy --config wrangler.retired.jsonc --env production",
     "test": "node --experimental-strip-types --test tests/*.test.mjs"
   },
   "dependencies": {
