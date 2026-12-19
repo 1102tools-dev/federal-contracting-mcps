@@ -59,8 +59,8 @@ rollback journal and a read-only mount, as the SAM history copy does).
 - Every 5 minutes: `snapshots`.
 - Daily until done: `backfill` (1994-1999 text).
 
-The four schedules are `deploy/origin/federal-register-copy-{refresh,full,backfill,snapshots}.{service,timer}`,
-installed by `deploy/origin/install-units.sh`. refresh, full and backfill take turns on `DATA/.writer.lock`
+The four schedules are `deploy/origin/federal-register-copy/units/*.{service,timer}` (not installed by
+`install-units.sh`/`update.sh`: the hosted Federal Register server is being retired). refresh, full and backfill take turns on `DATA/.writer.lock`
 (an hourly refresh that finds the nightly full run holding it for over 10 minutes skips with exit 0;
 backfill takes it one document at a time). All commands share one request budget per host
 (`DATA/.pacing`), and an HTTP 403 stops the command that got it (exit 75) and makes every command skip that

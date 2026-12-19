@@ -8,13 +8,13 @@
 #   `<slug>/v*` tag (what publish-pypi.yml releases). Once a server is healthy
 #   on it, $ROOT/release/<slug> records that commit; the copy syncs stage their
 #   loader from it (copy-src.sh), so loaders and schemas match the running server.
-# - sam-history, usaspending-copy, federal-register-copy: built from the tree of
-#   deploy/origin/<dir> on main, labelled with that tree hash. The copies keep
-#   one :prev image; a copy that does not get healthy goes back to it (and that
-#   tree is not tried again). Nothing about the USAspending copy changes while
-#   its sync runs.
+# - sam-history and usaspending-copy: built from the tree of deploy/origin/<dir>
+#   on main, labelled with that tree hash. The copy keeps one :prev image; if it
+#   does not get healthy it goes back to it (and that tree is not tried again).
+#   Nothing about the USAspending copy changes while its sync runs.
+#   (federal-register-copy is not managed here: that server is being retired.)
 # - Config (compose, gateway, env defaults), the sync scripts in $ROOT/sync,
-#   the copies' host scripts in $ROOT/{usaspending,federal-register}-copy and
+#   the USAspending copy's host scripts in $ROOT/usaspending-copy and
 #   the systemd units (install-units.sh: changed units only, daemon-reload,
 #   never stops a running sync) come from main.
 # - Itself: a changed update.sh on main runs once as a trial and replaces this
@@ -32,6 +32,8 @@ ORIGIN_ENV_FILE=${MCP_ORIGIN_ENV_FILE:-/etc/mcp-origin/origin.env}
 HEALTH_URL=${MCP_ORIGIN_HEALTH_URL:-http://127.0.0.1:8790/health}
 COPY_DATA=${MCP_ORIGIN_COPY_DATA:-/var/lib}
 LABEL=org.1102tools.release-sha
+# The copies update.sh builds and keeps running (compose profile "copy").
+copies=(usaspending-copy)
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
 INSTALLED=$(cd "$ROOT" && pwd)/update.sh
 all_slugs=(usaspending ecfr gsa-perdiem bls-oews acquisition-gov federal-register gsa-calc regulations-gov)
@@ -42,7 +44,7 @@ if (($#)); then
   want_extra=0
   for arg in "$@"; do
     case $arg in
-      sam-history|usaspending-copy|federal-register-copy) want_extra=1 ;;
+      sam-history|usaspending-copy) want_extra=1 ;;
       *) slugs+=("$arg") ;;
     esac
   done
@@ -235,7 +237,7 @@ if [[ -n $new_main ]]; then
   # The copies' host scripts (loaders, sync, builders). Python reads a file at
   # start and the rename leaves a running one its old file, but the USAspending
   # sync runs builders from this folder later on, so wait while it runs.
-  for dir in federal-register-copy usaspending-copy; do
+  for dir in "${copies[@]}"; do
     [[ -d $ROOT/$dir ]] || continue
     if [[ $dir == usaspending-copy ]] && unit_active usaspending-copy-sync.service; then
       echo "$dir: sync running; its scripts later"
@@ -306,7 +308,7 @@ if ((want_extra)) && [[ -n $new_main ]]; then
   # The copies run only with the compose "copy" profile; a copy never created
   # on this host is left alone.
   compose_hash=$(file_hash "$ROOT/compose.yaml" 2>/dev/null || true)
-  for name in usaspending-copy federal-register-copy; do
+  for name in "${copies[@]}"; do
     cid=$(copy_cid "$name")
     [[ -n $cid ]] || continue
     tree=$(git -C "$REPO" rev-parse "$new_main:deploy/origin/$name" 2>/dev/null || true)
@@ -372,7 +374,7 @@ if ((want_extra)); then
   # A copy whose container failed to start (its data folder missing, as when the
   # USB disk mounts late) comes back once its data is there. A copy someone
   # stopped on purpose (no start error) stays stopped.
-  for name in usaspending-copy federal-register-copy; do
+  for name in "${copies[@]}"; do
     cid=$(copy_cid "$name")
     [[ -n $cid ]] || continue
     state=$(docker inspect -f '{{.State.Status}}|{{.State.Error}}' "$cid" 2>/dev/null || true)
