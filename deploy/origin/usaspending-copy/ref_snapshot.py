@@ -269,7 +269,11 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
         got = _subtier_names_from_list_agencies(http, t["agency_id"])
         if not got and t.get("toptier_code"):
             for fy in fiscal_years:
-                got += _subtier_names_from_sub_agency(http, t["toptier_code"], fy)
+                try:
+                    got += _subtier_names_from_sub_agency(http, t["toptier_code"], fy)
+                except RuntimeError as e:  # one agency's page failing every try (seen 2026-12-19: 247, FY2026)
+                    gaps.append("agency %s sub_agency FY%d skipped: %s" % (t["toptier_code"], fy, e))
+                    log("  skipped agency %s FY%d: %s" % (t["toptier_code"], fy, e))
         for name, code in got:
             subtier_names.setdefault(name, set())
             if code:
