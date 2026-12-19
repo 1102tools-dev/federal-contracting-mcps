@@ -46,6 +46,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-19 Overnight Audit: Attachments, Archive Completeness, Monitoring
+
+- **Attachments stall P0:** S3 presigned URLs began refusing HEAD (403) while GET works, so no attachment text was saved from 12-17 while the status said ok. The job now GETs on a refused HEAD and lives in the repo under systemd (every 4 h, alarm on zero uploads or posted lag over a day) (#414). Verified: systemd run with newest posted date 12-19.
+- **Archive completeness:** zero missing weekdays in the archive from 2021-01-01 to 2026-12-18; low days are holidays and recent days.
+- **Monitoring:** hosted health checks attachments by newest posted date, exclusions 36 h from 17:00 UTC, entities 40 days, archive 3 days and a load dead-man; scheduler 1.1.0 crons live and matching the repo.
+
 ### 2026-12-16 Claude Opus 5.5 Round 2 & Loader/Sync Audit Fixes
 
 - **Nightly archive-date rollover P1 (`deploy/sam-gov/src/tools.ts`):** Skipped the active-only `archive_date >= today` filter when `include_archived=true` (matching SAM Explorer), eliminating the 00:00–06:16 UTC gap where ~1,909 active notices with yesterday's archive date disappeared from both MCP search and summary before moving to the Origin archive.
