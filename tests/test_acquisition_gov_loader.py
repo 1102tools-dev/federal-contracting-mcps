@@ -500,7 +500,7 @@ def test_part_parse_error_threshold_aborts_before_switch(tmp_path, recording, mo
 
     monkeypatch.setattr(loader, 'parse', broken_parts)
     monkeypatch.setattr(loader, 'PARSER_VERSION', loader.PARSER_VERSION + '+dom-drift')
-    with pytest.raises(loader.Abort, match='fetched part pages failed to parse'):
+    with pytest.raises(loader.Abort, match='part pages failed to fetch or parse'):
         run(loader.LocalD1(path), Fetcher(recording), full=True)
     assert meta(path)['current'] == '1'
 
@@ -646,13 +646,25 @@ def test_parser_version_follows_parsing_code_not_package_version():
     assert not loader.parser_matches("1.0.19+5")
 
 
-def test_legacy_stamps_match_only_while_parser_is_unchanged(monkeypatch):
-    assert loader.PARSER_DIGEST == loader._DIGEST_AT_SWITCH, (
-        "parsing code changed: re-parse is expected, and _LEGACY_STAMPS can be removed")
-    assert loader.parser_matches("1.0.23+5")
-    monkeypatch.setattr(loader, "PARSER_DIGEST", "000000000000")
-    assert not loader.parser_matches("1.0.23+5")
-
 
 def test_pinned_digest_line_does_not_change_the_digest(monkeypatch):
     assert loader._parser_digest() == loader.PARSER_DIGEST
+
+
+def test_passing_fetch_failure_keeps_the_last_good_part_and_pdf(tmp_path, recording):
+    """2026-12-19: a 503 on a part page, or an HTML page served for a PDF, replaced the good copy with an error."""
+    path = tmp_path / "d1.sqlite"
+    run(loader.LocalD1(path), Fetcher(recording))
+    good = rows(path, "SELECT key FROM sources WHERE snapshot=1 AND key LIKE 'part:%' AND error IS NULL AND doc IS NOT NULL")
+    key = good[0][0]
+    url = f"{loader.constants.RFO_INDEX_URL}/far-overhaul-part-{int(key.split(':')[1])}"
+    stats = run(loader.LocalD1(path), Fetcher(recording, {
+        url: RuntimeError("Acquisition.gov returned HTTP 503: busy"),
+        NASA: RuntimeError("Unexpected Content-Type 'text/html' from Acquisition.gov."),
+    }), full=True)
+    cur = int(meta(path)["current"])
+    part = rows(path, "SELECT error, doc IS NOT NULL FROM sources WHERE snapshot=? AND key=?", cur, key)
+    pdf = rows(path, "SELECT error, doc IS NOT NULL FROM sources WHERE snapshot=? AND key=?", cur, f"pdf:{NASA}")
+    assert [tuple(r) for r in part] == [(None, 1)]
+    assert [tuple(r) for r in pdf] == [(None, 1)]
+    assert stats["fetch_errors"] >= 1
