@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.0.42
+
+Hosted only (tools, the PyPI package's answers and local installs are unchanged): when the origin's local contracts copy fails (an HTTP error or an unreadable reply) and the live API answers instead, the server writes one line to stderr naming the error type, never the request. Copy failures were only counted before.
+
 ## 1.0.40
 
 The `get_award_count` description again says that `award_type` is accepted and ignored (counts always cover every award category), matching its inputs. It had said the tool does not accept `award_type`, which contradicted the listed parameter.

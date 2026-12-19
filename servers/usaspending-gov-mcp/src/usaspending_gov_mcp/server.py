@@ -19,6 +19,7 @@ import json as _json
 import os
 import random
 import re
+import sys
 import time
 from contextvars import ContextVar
 from datetime import date, timedelta
@@ -540,6 +541,8 @@ async def _ask_copy(
             wait,
         )
         if r.status_code != 200:
+            print(f"usaspending copy: HTTP {r.status_code} from the copy; answering from the live API",
+                  file=sys.stderr, flush=True)
             return "error", None
         reply = r.json()
         if not isinstance(reply, dict):
@@ -555,7 +558,10 @@ async def _ask_copy(
         return "answer", (_json.dumps(reply["answer"], separators=(",", ":")).encode("utf-8"), data_date)
     except (asyncio.TimeoutError, httpx.TimeoutException):
         return "timeout", None
-    except Exception:  # connection error, bad JSON: the live path answers
+    except Exception as e:  # connection error, bad JSON: the live path answers
+        # The error type only (its message can carry the request); stderr, never stdout (the stdio transport).
+        print(f"usaspending copy: {type(e).__name__} from the copy; answering from the live API", file=sys.stderr,
+              flush=True)
         return "error", None
 
 
