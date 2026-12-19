@@ -42,9 +42,11 @@ UA = "1102tools-copy-compare/1.0"
 LIVE_GAP_SECONDS = 2.0
 COUNT_DRIFT = 0.01      # award counts: live's index drift seen up to 0.83% (NAICS 541512, a quarter)
 MONEY_DRIFT = 0.0005    # multi-day totals: drift seen up to 0.0014%
-DAY_CHECK_DAYS = 60     # days checked one by one, ending DAY_CHECK_LAG days ago
+DAY_CHECK_DAYS = 150    # days checked one by one, ending DAY_CHECK_LAG days ago: past DoD's ~90-day release lag
+                        # (2026-12-19: Aug 11 to Sep 4 DoD actions, $3.4B, were 105-130 days back and unchecked)
 DAY_CHECK_LAG = 4       # late filings still land on the newest days
 DAY_MISSING = 0.05      # a day off by more than 5%: data missing or extra (lag seen up to 1.2%)
+REFETCH_DRIFT = 0.015   # a day off by more than 1.5% is re-fetched (cheap) even when it is not a mismatch
 # Days off by more than DAY_MISSING go to this file; the next sync re-fetches them by action date (sync.py
 # REFETCH_FILE). USAspending can republish a day's records late with their old last-modified dates (2026-11-10:
 # 128 civilian transactions, $159M, after 12-18), which the changed-records export never picks up again.
@@ -389,8 +391,11 @@ def cmp_day_total(live: dict, copy: dict) -> list[str]:
     ca = sum(float(r.get("aggregated_amount") or 0) for r in copy.get("results") or [])
     if money_eq(la, ca):
         return []
-    if drift_ok(la, ca, DAY_MISSING, floor=1000.0):
+    if drift_ok(la, ca, REFETCH_DRIFT, floor=1000.0):
         return [f"note: total: live {la:.2f} copy {ca:.2f} (within live's index drift)"]
+    if drift_ok(la, ca, DAY_MISSING, floor=1000.0):
+        return [f"note: refetch: total: live {la:.2f} copy {ca:.2f} (more than {REFETCH_DRIFT:.1%} apart; queued for "
+                f"the next sync)"]
     return [f"total: live {la:.2f} copy {ca:.2f} (more than {DAY_MISSING:.0%} apart: data missing or extra)"]
 
 
@@ -588,6 +593,8 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
         if q["kind"] == "awards" and diffs:
             diffs = _recheck_amounts(diffs, want, got["answer"], live, out)
         notes = [d for d in diffs if d.startswith("note: ")]
+        if q["kind"] == "day_total" and any(d.startswith("note: refetch:") for d in notes):
+            tally["off_days"].append(q["body"]["filters"]["time_period"][0]["start_date"])
         diffs = [d for d in diffs if not d.startswith("note: ")]
         if diffs:
             tally["mismatched"] += 1
