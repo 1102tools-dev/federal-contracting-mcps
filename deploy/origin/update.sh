@@ -231,6 +231,7 @@ if [[ -n $new_main ]]; then
     "deploy/origin/ecfr-copy-sync.sh:ecfr-copy-sync.sh" \
     "deploy/origin/copy-sync.sh:copy-sync.sh" \
     "deploy/origin/copy-health.py:copy-health.py" \
+    "deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py" \
     "deploy/origin/install-units.sh:install-units.sh"; do
     sync_file "${pair%%:*}" "$ROOT/sync/${pair#*:}" || true
   done
