@@ -99,7 +99,7 @@
       "invocation_logs": false
     },
     "traces": {
-      "enabled": true
+      "enabled": false
     }
   },
   "analytics_engine_datasets": [
@@ -119,7 +119,7 @@
           "invocation_logs": false
         },
         "traces": {
-          "enabled": true
+          "enabled": false
         }
       },
       "routes": [
