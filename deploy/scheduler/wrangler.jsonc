@@ -10,7 +10,7 @@
   "observability": {
     "enabled": true,
     "logs": {"enabled": true, "invocation_logs": false},
-    "traces": {"enabled": true}
+    "traces": {"enabled": false}
   },
   "env": {
     "production": {

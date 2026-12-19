@@ -61,7 +61,7 @@
       "invocation_logs": false
     },
     "traces": {
-      "enabled": true
+      "enabled": false
     }
   },
   "env": {
