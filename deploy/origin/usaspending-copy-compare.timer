@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily comparison of the USAspending contracts copy with live USAspending (after the nightly sync)
+
+[Timer]
+OnCalendar=*-*-* 21:00:00 UTC
+Persistent=true
+RandomizedDelaySec=15m
+Unit=usaspending-copy-compare.service
+
+[Install]
+WantedBy=timers.target

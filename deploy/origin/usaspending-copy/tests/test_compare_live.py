@@ -1,0 +1,78 @@
+"""compare_live.py: comparisons, tallies and exit codes, with fake copy and live answers (no network)."""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import compare_live as cl  # noqa: E402
+
+AWARD = {"generated_internal_id": "CONT_AWD_X_9700_-NONE-_-NONE-", "Award ID": "X", "Recipient Name": "ACME",
+         "Award Amount": 133842079.27, "internal_id": 5}
+
+
+def search(amount, ids=None):
+    return {"results": [{**AWARD, "Award Amount": amount, "internal_id": None}] if ids is None else ids,
+            "page_metadata": {"hasNext": False}}
+
+
+def test_queries_cover_every_copy_tool():
+    tools = {q["tool"] for q in cl.queries(dt.date(2026, 12, 19))}
+    assert tools >= {"search_awards", "lookup_piid", "get_award_count", "get_award_detail", "get_transactions",
+                     "get_idv_children", "get_idv_activity", "get_idv_amounts", "spending_by_category",
+                     "spending_over_time", "spending_by_transaction", "search_recipients", "autocomplete_recipient",
+                     "autocomplete_psc", "autocomplete_naics", "autocomplete_awarding_agency", "awards_last_updated"}
+    assert len(cl.queries(dt.date(2026, 12, 19))) >= 30
+    assert cl._quarter_window(dt.date(2026, 12, 19)) == ("2026-04-01", "2026-06-30")
+    assert cl._fy_window(dt.date(2026, 12, 19)) == ("2025-10-01", "2026-09-30")
+
+
+def test_award_amount_and_count_differences_are_found():
+    live = {"results": [AWARD], "page_metadata": {"hasNext": False}}
+    assert cl.cmp_awards(live, search(133842079.27)) == []  # null internal_id: a known gap, not counted
+    assert cl.cmp_awards(live, search(155539393.30)) == [
+        "X Award Amount: live 133842079.27 copy 155539393.3"]
+    assert cl.cmp_count({"results": {"contracts": 599, "idvs": 1}}, {"results": {"contracts": 844, "idvs": 1}}) == [
+        "contracts: live 599 copy 844"]
+    assert cl.cmp_detail({"total_obligation": 1.0, "piid": "X"}, {"total_obligation": 1.004, "piid": "X"}) == []
+
+
+def run(copy_answers, live_answers, kinds=("awards",)):
+    qs = [{"tool": "search_awards", "kind": k, "method": "POST", "path": f"/p{i}", "body": {}, "name": f"q{i}"}
+          for i, k in enumerate(kinds)]
+    lines = []
+
+    def copy(method, path, body):
+        return copy_answers[path]
+
+    def live(method, path, body):
+        return live_answers[path]
+    return cl.run(qs, copy, live, out=lines.append), lines
+
+
+def test_run_tallies_mismatches_and_passes():
+    tally, lines = run({"/p0": {"answer": search(1.0), "data_date": "2026-12-18"}, "/p1": {"pass": "timeout"}},
+                       {"/p0": {"results": [AWARD], "page_metadata": {"hasNext": False}}}, ("awards", "awards"))
+    assert tally["mismatched"] == 1 and tally["passed"] == 1
+    assert lines[0].startswith("MISMATCH") and lines[-1].startswith("pass")
+
+
+def test_live_search_index_behind_its_award_record_is_a_note():
+    live_detail = {"total_obligation": 919756073.83}
+    tally, lines = run({"/p0": {"answer": search(919756073.83), "data_date": "2026-12-18"}},
+                       {"/p0": {"results": [{**AWARD, "Award Amount": 922960274.14}],
+                                "page_metadata": {"hasNext": False}},
+                        f"/api/v2/awards/{AWARD['generated_internal_id']}/": live_detail})
+    assert tally["mismatched"] == 0 and tally["matched"] == 1
+    assert any("live's search index is behind" in x for x in lines)
+
+
+def test_tools_from_env_last_file_wins(tmp_path):
+    a, b = tmp_path / "a.env", tmp_path / "b.env"
+    a.write_text("USASPENDING_COPY_URL=x\nUSASPENDING_COPY_TOOLS=search_awards,lookup_piid\n")
+    b.write_text("# override\nUSASPENDING_COPY_TOOLS=lookup_piid\n")
+    assert cl.tools_from_env([str(a), str(b), str(tmp_path / "missing.env")]) == ["lookup_piid"]
+    assert cl.tools_from_env([str(a)]) == ["search_awards", "lookup_piid"]
