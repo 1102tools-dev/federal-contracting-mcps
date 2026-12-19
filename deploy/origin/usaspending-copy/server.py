@@ -1788,6 +1788,19 @@ CATEGORY_KEYS: dict[str, tuple[str, str] | None] = {
 }
 
 
+_NAICS_NAMES: dict[str, Any] = {"src": None, "map": {}}
+
+
+def _naics_names() -> dict[str, str]:
+    """code -> description from ref/naics.json (ref_snapshot.py), as live's category rows show them; {} without it."""
+    ref = SNAP.ref.get("naics")
+    if _NAICS_NAMES["src"] is not ref:
+        _NAICS_NAMES["map"] = {str(r["code"]): r["description"] for r in ref or []
+                               if r.get("code") and r.get("description")}
+        _NAICS_NAMES["src"] = ref
+    return _NAICS_NAMES["map"]
+
+
 def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
     if set(body) - {"filters", "limit", "page"}:
         raise Pass("body_keys")
@@ -1838,7 +1851,10 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
         if category in ("awarding_subagency", "funding_subagency"):
             out.append({"id": None, "code": None, "name": r[0], "amount": amt, "total_outlays": None})
         elif CATEGORY_KEYS[category]:
-            out.append({"id": None, "code": r[0], "name": r[2], "amount": amt, "total_outlays": None})
+            name = r[2]
+            if category == "naics":  # live names NAICS rows from its reference table, not the filed description
+                name = _naics_names().get(str(r[0]), name)
+            out.append({"id": None, "code": r[0], "name": name, "amount": amt, "total_outlays": None})
         elif category == "recipient":
             name, uei, duns, has_parent = r[2], r[3], r[4], r[5]
             out.append({"amount": amt, "recipient_id": _recipient_hash(uei, duns, bool(has_parent)), "name": name,

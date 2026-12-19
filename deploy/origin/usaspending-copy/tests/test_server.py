@@ -969,6 +969,17 @@ def test_more_categories(srv):
     assert ask(srv, "POST", "/api/v2/search/spending_by_category/cfda/", body) == {"pass": "category_cfda"}
 
 
+def test_naics_category_names_come_from_the_reference_table(srv, monkeypatch):
+    # Audit 2026-12-19: live names NAICS rows from its reference table ("Computer Systems Design Services"); the
+    # filed description is often upper case. Codes the table lacks keep the filed description.
+    monkeypatch.setitem(srv.SNAP.ref, "naics", [{"code": "541512", "description": "Reference Name", "level": 6}])
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"],
+                        "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}, "limit": 9}
+    rows = ask(srv, "POST", "/api/v2/search/spending_by_category/naics/", body)["answer"]["results"]
+    assert [(r["code"], r["name"]) for r in rows] == [
+        ("541512", "Reference Name"), ("541511", "Custom Computer Programming Services")]
+
+
 def test_transaction_keywords_page_from_hot(hot, monkeypatch):
     sqls = []
     real = hot._tx_keyword_rows

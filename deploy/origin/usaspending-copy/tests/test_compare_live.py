@@ -76,3 +76,27 @@ def test_tools_from_env_last_file_wins(tmp_path):
     b.write_text("# override\nUSASPENDING_COPY_TOOLS=lookup_piid\n")
     assert cl.tools_from_env([str(a), str(b), str(tmp_path / "missing.env")]) == ["lookup_piid"]
     assert cl.tools_from_env([str(a)]) == ["search_awards", "lookup_piid"]
+
+
+def test_live_index_drift_is_a_note_and_a_missing_day_is_a_mismatch():
+    # Audit 2026-12-19: live's count 10737 vs the copy's 10648 was live's index (deleted or re-dated awards).
+    assert cl.cmp_count({"results": {"contracts": 10737, "idvs": 3307}}, {"results": {"contracts": 10648,
+                                                                                    "idvs": 3306}}) == [
+        "note: contracts: live 10737 copy 10648 (within live's index drift)",
+        "note: idvs: live 3307 copy 3306 (within live's index drift)"]
+    assert cl.cmp_count({"results": {"contracts": 1000}}, {"results": {"contracts": 900}})[0].startswith("contracts")
+
+    def day(amount):
+        return {"results": [{"aggregated_amount": amount, "time_period": {"fiscal_year": "2027"}}]}
+    assert cl.cmp_day_total(day(367947693.08), day(367947693.08)) == []
+    assert cl.cmp_day_total(day(294480986.20), day(298018431.96))[0].startswith("note: ")  # 1.2%: drift
+    assert cl.cmp_day_total(day(294480986.20), day(0)) == [
+        "total: live 294480986.20 copy 0.00 (more than 5% apart: data missing or extra)"]
+    tally, lines = run({"/p0": {"answer": day(100.0), "data_date": "2026-12-18"}},
+                       {"/p0": day(101.0)}, ("day_total",))
+    assert tally["matched"] == 1 and lines[0].startswith("ok") and lines[1].strip().startswith("note: ")
+
+
+def test_day_checks_cover_sixty_days_ending_four_days_back():
+    days = [q for q in cl.queries(dt.date(2026, 12, 19)) if q["kind"] == "day_total"]
+    assert len(days) == 60 and days[0]["name"] == "day total 2026-12-15" and days[-1]["name"] == "day total 2026-10-17"

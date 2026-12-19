@@ -12,6 +12,12 @@ copy's /answer and to https://api.usaspending.gov (at least 2 s between live cal
 counts, totals, top results in order, award amounts (money to the cent). A copy "pass" (the copy declines and the
 tool asks live itself) is not a difference: it is listed and counted.
 
+Live's search index trails live's own award records (audit 2026-12-19: every one of 90 "missing" awards and every
+drilled day difference was live's index, not the copy). So totals over many awards may differ by a little: counts
+within COUNT_DRIFT, amounts within MONEY_DRIFT are printed as notes, not counted. A day-by-day check (the last
+DAY_CHECK_DAYS days, each day's contract total) catches a missing or half-loaded day: a day off by more than
+DAY_MISSING is a mismatch.
+
 Exit 0: every answer the copy gave matched live. 1: at least one mismatch (each printed as MISMATCH lines).
 2: the copy could not be asked at all, or most live calls failed (nothing was compared).
 
@@ -33,6 +39,11 @@ import urllib.request
 LIVE = "https://api.usaspending.gov"
 UA = "1102tools-copy-compare/1.0"
 LIVE_GAP_SECONDS = 2.0
+COUNT_DRIFT = 0.01      # award counts: live's index drift seen up to 0.83% (NAICS 541512, a quarter)
+MONEY_DRIFT = 0.0005    # multi-day totals: drift seen up to 0.0014%
+DAY_CHECK_DAYS = 60     # days checked one by one, ending DAY_CHECK_LAG days ago
+DAY_CHECK_LAG = 4       # late filings still land on the newest days
+DAY_MISSING = 0.05      # a day off by more than 5%: data missing or extra (lag seen up to 1.2%)
 # USAspending's internal numeric ids (internal_id, award id) are in no bulk file: the copy returns null. A known,
 # documented gap (callers use generated_internal_id), so not counted unless --strict-ids.
 STRICT_IDS = False
@@ -179,6 +190,11 @@ def queries(today: dt.date | None = None) -> list[dict]:
     add("autocomplete_awarding_agency", "ac_agency", "POST", ac + "awarding_agency/",
         {"search_text": "veterans", "limit": 10}, "autocomplete_awarding_agency 'veterans'")
     add("awards_last_updated", "last_updated", "GET", "/api/v2/awards/last_updated/", None, "awards_last_updated")
+    for i in range(DAY_CHECK_LAG, DAY_CHECK_LAG + DAY_CHECK_DAYS):
+        day = (today - dt.timedelta(days=i)).isoformat()
+        add("spending_over_time", "day_total", "POST", sot, {"group": "fiscal_year", "filters": {
+            "award_type_codes": CONTRACTS, "time_period": [{"start_date": day, "end_date": day}]}},
+            f"day total {day}")
     return q
 
 
@@ -193,6 +209,15 @@ def money_eq(a, b) -> bool:
         return abs(float(a) - float(b)) <= 0.011
     except (TypeError, ValueError):
         return a == b
+
+
+def drift_ok(a, b, rel: float, floor: float = 0.011) -> bool:
+    """True when a and b differ by no more than `rel` of the larger (or `floor`): live's search-index drift."""
+    try:
+        a, b = float(a), float(b)
+    except (TypeError, ValueError):
+        return False
+    return abs(a - b) <= max(floor, rel * max(abs(a), abs(b)))
 
 
 def _diff_fields(label: str, live: dict, copy: dict, money=(), exact=()) -> list[str]:
@@ -234,7 +259,13 @@ def cmp_awards(live: dict, copy: dict) -> list[str]:
 
 def cmp_count(live: dict, copy: dict) -> list[str]:
     l, c = live.get("results") or {}, copy.get("results") or {}
-    return [f"{k}: live {l.get(k)} copy {c.get(k)}" for k in ("contracts", "idvs") if l.get(k) != c.get(k)]
+    out = []
+    for k in ("contracts", "idvs"):
+        if l.get(k) != c.get(k):
+            drift = drift_ok(l.get(k), c.get(k), COUNT_DRIFT, floor=2)
+            out.append(f"{'note: ' if drift else ''}{k}: live {l.get(k)} copy {c.get(k)}"
+                       + (" (within live's index drift)" if drift else ""))
+    return out
 
 
 def cmp_detail(live: dict, copy: dict) -> list[str]:
@@ -319,7 +350,9 @@ def cmp_category(live: dict, copy: dict) -> list[str]:
     for a, b in zip(lr, cr):
         if (a.get("code"), a.get("name")) == (b.get("code"), b.get("name")) and not money_eq(a.get("amount"),
                                                                                              b.get("amount")):
-            out.append(f"{a.get('code') or a.get('name')} amount: live {a.get('amount')} copy {b.get('amount')}")
+            drift = drift_ok(a.get("amount"), b.get("amount"), MONEY_DRIFT)
+            out.append(f"{'note: ' if drift else ''}{a.get('code') or a.get('name')} amount: live {a.get('amount')} "
+                       f"copy {b.get('amount')}" + (" (within live's index drift)" if drift else ""))
     return out
 
 
@@ -338,8 +371,22 @@ def cmp_over_time(live: dict, copy: dict) -> list[str]:
         if c is not None:
             for k in ("aggregated_amount", "Contract_Obligations", "Idv_Obligations"):
                 if k in r and not money_eq(r.get(k), c.get(k)):
-                    out.append(f"{p} {k}: live {r.get(k)} copy {c.get(k)}")
+                    drift = drift_ok(r.get(k), c.get(k), MONEY_DRIFT)
+                    out.append(f"{'note: ' if drift else ''}{p} {k}: live {r.get(k)} copy {c.get(k)}"
+                               + (" (within live's index drift)" if drift else ""))
     return out
+
+
+def cmp_day_total(live: dict, copy: dict) -> list[str]:
+    """One day's contract obligations. Off by more than DAY_MISSING: the copy is missing (or doubled) part of the
+    day. Smaller differences are live's index drift (a note)."""
+    la = sum(float(r.get("aggregated_amount") or 0) for r in live.get("results") or [])
+    ca = sum(float(r.get("aggregated_amount") or 0) for r in copy.get("results") or [])
+    if money_eq(la, ca):
+        return []
+    if drift_ok(la, ca, DAY_MISSING, floor=1000.0):
+        return [f"note: total: live {la:.2f} copy {ca:.2f} (within live's index drift)"]
+    return [f"total: live {la:.2f} copy {ca:.2f} (more than {DAY_MISSING:.0%} apart: data missing or extra)"]
 
 
 def cmp_tx_search(live: dict, copy: dict) -> list[str]:
@@ -407,7 +454,7 @@ def cmp_last_updated(live: dict, copy: dict) -> list[str]:
 
 COMPARE = {"awards": cmp_awards, "count": cmp_count, "detail": cmp_detail, "transactions": cmp_transactions,
            "idv_children": cmp_idv_children, "idv_activity": cmp_idv_activity, "idv_amounts": cmp_idv_amounts,
-           "category": cmp_category, "over_time": cmp_over_time, "transactions_search": cmp_tx_search,
+           "category": cmp_category, "over_time": cmp_over_time, "day_total": cmp_day_total, "transactions_search": cmp_tx_search,
            "recipients": cmp_recipients, "ac_recipient": cmp_names("recipient_name"), "ac_psc": cmp_ac_code,
            "ac_naics": cmp_ac_code, "ac_agency": cmp_ac_agency, "last_updated": cmp_last_updated}
 
@@ -516,6 +563,8 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
         diffs = COMPARE[q["kind"]](want, got["answer"])
         if q["kind"] == "awards" and diffs:
             diffs = _recheck_amounts(diffs, want, got["answer"], live, out)
+        notes = [d for d in diffs if d.startswith("note: ")]
+        diffs = [d for d in diffs if not d.startswith("note: ")]
         if diffs:
             tally["mismatched"] += 1
             out(f"MISMATCH   {q['name']} (copy data date {got.get('data_date')})")
@@ -526,6 +575,8 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
         else:
             tally["matched"] += 1
             out(f"ok         {q['name']}")
+        for d in notes[:4]:
+            out(f"    {d[:600]}")
     return tally
 
 
