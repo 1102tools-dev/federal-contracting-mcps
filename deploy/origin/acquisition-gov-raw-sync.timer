@@ -1,0 +1,13 @@
+[Unit]
+Description=Weekly Acquisition.gov raw-file cache synchronization
+
+[Timer]
+# Sunday 06:30 UTC: done (about 80 minutes) well before the daily copy refresh at 09:40,
+# so the two never pace against www.acquisition.gov at once (they share one budget anyway).
+OnCalendar=Sun *-*-* 06:30:00 UTC
+Persistent=true
+RandomizedDelaySec=60s
+Unit=acquisition-gov-raw-sync.service
+
+[Install]
+WantedBy=timers.target
