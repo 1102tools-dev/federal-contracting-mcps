@@ -28,6 +28,12 @@ Status: being built. Nothing here is live yet.
   NAICS description, PSC description, PSC code, award and transaction descriptions, recipient and
   parent UEI/DUNS. Several keywords are OR'd. SQLite FTS5 (`detail=full`) supports the same phrase
   query with a prefix on the last word.
+- Transaction-level keywords (spending_by_transaction, spending_by_category) match each transaction on
+  its own fields, not its award's: the award's name and code fields match every transaction of it, the
+  transaction description (stemmed singular, Lucene `minimal_english`) only the transactions that say
+  so; the award description is not a field. spending_by_transaction (`keyword_search` upstream) also
+  reads agency, parent recipient, place and award type names and exact code terms: name matches add
+  every transaction of those awards, award type names and code-like terms are passed on.
 - Recipient id: `MD5(UPPER('uei-' || uei))`, or `'duns-' || duns` without a UEI, formatted as a UUID,
   plus `-P` / `-C` / `-R` for the recipient level.
 - `awarding_agency_id` / `agency_slug` in search results are the top-tier agency's id and slug from

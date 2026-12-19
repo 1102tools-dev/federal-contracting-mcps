@@ -1116,22 +1116,202 @@ def _piid_like_rowids(db: Any, words: list[Any]) -> set[int]:
     return out
 
 
-def _tx_keyword_keys(db: Any, fts: sqlite3.Connection, words: Any) -> int:
-    """Keywords -> the awards the keyword index matches -> TEMP TABLE txkw_keys of their award keys.
-    Returns how many awards matched. Transactions are then read for those awards only."""
+# Keywords upstream (usaspending-api common/query_with_filters.py) run on the transaction index, matched per
+# transaction. spending_by_category and spending_over_time send them as `keywords` (_Keywords): per keyword a
+# phrase_prefix multi_match (the words in order, the last one a prefix) on the transaction's recipient name, NAICS
+# and PSC descriptions, PSC code, recipient and parent UEI/DUNS and transaction_description (that field stemmed
+# singular, Lucene's minimal_english), plus a prefix match on the PIID. spending_by_transaction sends them as
+# `keyword_search` (_KeywordSearch): the same phrase_prefix over more fields (agency and sub-agency names, parent
+# recipient name, NAICS code, award type, place of performance and recipient city / county / country / ZIP,
+# modification number) plus exact terms on location codes, business categories and contract numbers.
+# The award description is not a field in either. So a transaction matches when its award's name / code fields
+# match (every transaction of that award), or when its own description does; the award-level text is the award's
+# latest transaction, which upstream's per-transaction values almost always equal. For the wider transaction
+# search, a keyword that matches any agency, parent, place or award type name, or looks like a code, is passed on.
+KW_AWARD_COLS = "{recipient_name naics_description psc_description psc_code recipient_ids}"
+_TOKEN = re.compile(r"[0-9a-z]+")
+_SEP = "[^0-9a-z_]+"
+
+
+def _min_stem(w: str) -> str:
+    """Lucene EnglishMinimalStemmer, the singular_stemmer on upstream's transaction_description."""
+    n = len(w)
+    if n < 3 or w[-1] != "s" or w[-2] in "us":
+        return w
+    if w[-2] == "e":
+        if n > 3 and w[-3] == "i" and w[-4] not in "ae":
+            return w[:-3] + "y"
+        if w[-3] in "iaoe":
+            return w
+    return w[:-1]
+
+
+def _stem_forms(stem: str) -> list[str]:
+    """Words the stemmer turns into `stem` (the stem itself, +s, -y+ies)."""
+    c = [stem, stem + "s"] + ([stem[:-1] + "ies"] if stem.endswith("y") else [])
+    return [f for f in dict.fromkeys(c) if _min_stem(f) == stem]
+
+
+def _phrase_pat(toks: list[str], stem: bool, sep: str = _SEP) -> str:
+    """RE2 / re pattern over lowercased text for upstream's phrase_prefix: the words in order, the last a prefix.
+    With stem, toks are stems and each earlier word may be any form that stems to it."""
+    *head, last = toks
+    forms = [_stem_forms(t) if stem else [t] for t in head]
+    last_alt = [f for f in _stem_forms(last) if not f.startswith(last)] if stem else []
+    bound = "[^0-9a-z_]" if sep == _SEP else "[^0-9a-z_\\n]"
+    return ("(?:^|" + bound + ")" + "".join("(?:" + "|".join(f) + ")" + sep for f in forms) +
+            "(?:" + "|".join([last + "[0-9a-z_]*", *last_alt]) + ")")
+
+
+def _desc_rule(word: str) -> tuple[str, str] | None:
+    """(FTS5 query on tx_descriptions that finds every award holding a match, RE2 pattern over a lowercased
+    transaction description) for one keyword, as upstream's phrase_prefix on the stemmed description field."""
+    toks = [_min_stem(t) for t in _TOKEN.findall(word.lower())]
+    if not toks:
+        return None
+    *head, last = toks
+    forms = [_stem_forms(t) for t in head]
+    last_alt = [f for f in _stem_forms(last) if not f.startswith(last)]
+    combos = [[]]
+    for f in forms:
+        combos = [c + [x] for c in combos for x in f]
+    if len(combos) * (1 + len(last_alt)) <= 16:
+        phrases = ['"' + " ".join(c + [x]) + '"' + ("*" if x == last else "") for c in combos for x in [last, *last_alt]]
+        q = " OR ".join(phrases)
+    else:  # many word forms: every word anywhere, the description check in DuckDB keeps the phrase
+        q = " AND ".join("(" + " OR ".join(f'"{x}"' for x in f) + ")" for f in forms)
+        q = (q + " AND " if q else "") + "(" + " OR ".join([f'"{last}"*', *(f'"{x}"' for x in last_alt)]) + ")"
+    return "{tx_descriptions} : (" + q + ")", _phrase_pat(toks, True)
+
+
+# Fields only the transaction search reads that the keyword index does not hold: per column its distinct values,
+# lowercased, one per line (built once per hot file). Upstream's award type descriptions are fixed.
+NAME_COLS = ("awarding_agency_name", "awarding_sub_agency_name", "funding_agency_name", "funding_sub_agency_name",
+             "recipient_parent_name", "primary_place_of_performance_city_name",
+             "primary_place_of_performance_county_name", "primary_place_of_performance_country_name",
+             "recipient_city_name", "recipient_county_name", "recipient_country_name")
+TYPE_DESCRIPTIONS = ("BPA Call", "Purchase Order", "Delivery Order", "Definitive Contract",
+                     "GWAC Government Wide Acquisition Contract",
+                     "IDC Multi-Agency Contract, Other Indefinite Delivery Contract",
+                     "IDC Indefinite Delivery Contract / Requirements",
+                     "IDC Indefinite Delivery Contract / Indefinite Quantity",
+                     "IDC Indefinite Delivery Contract / Definite Quantity", "FSS Federal Supply Schedule",
+                     "BOA Basic Ordering Agreement", "BPA Blanket Purchase Agreement")
+# Single-word business categories (exact, case-sensitive terms upstream); the rest hold an underscore.
+BUSINESS_WORDS = {"foundation", "government", "hospital", "individuals", "nonprofit"}
+_NAMES: dict[str, dict[str, str]] = {}
+_NAMES_LOCK = threading.Lock()
+
+
+def _name_src(db: Any) -> str:
+    return "hot.award_display" if _display(db, NAME_COLS) else "awards"
+
+
+def _name_text(db: Any) -> dict[str, tuple[str, str]]:
+    """Per column (its distinct values one per line, the same lowercased); the lowercased text has the same
+    offsets (values whose lowercase changes length are left out)."""
+    src = _name_src(db)
+    path = (db.execute("SELECT path FROM duckdb_databases() WHERE database_name = 'hot'").fetchone() or [""])[0]
+    key = f"{src}|{path}|{(SNAP.manifest or {}).get('base')}"
+    with _NAMES_LOCK:
+        if key not in _NAMES:
+            got = {"": "\n".join(TYPE_DESCRIPTIONS)}
+            for c in NAME_COLS:
+                got[c] = "\n".join(v for (v,) in db.execute(
+                    f"SELECT DISTINCT {c} FROM {src} WHERE {c} IS NOT NULL AND length(lower({c})) = length({c}) "
+                    f"AND {c} NOT LIKE '%' || chr(10) || '%'").fetchall())
+            _NAMES.clear()
+            _NAMES[key] = {c: (t, t.lower()) for c, t in got.items()}
+        return _NAMES[key]
+
+
+def _name_hits(pat: re.Pattern, first: str, texts: tuple[str, str]) -> set[str]:
+    orig, low = texts
+    if first not in low:
+        return set()
+    return {orig[low.rfind("\n", 0, m.start()) + 1:(low.find("\n", m.start()) + 1 or len(low) + 1) - 1]
+            for m in pat.finditer(low)}
+
+
+def _tx_search_extra(db: Any, word: str) -> set[int]:
+    """Award rowids a transaction-search keyword matches through upstream's wider field list beyond the keyword
+    index: agency and sub-agency, parent recipient, place and recipient location names (every transaction of
+    those awards). Passes a code-like term (location codes, NAICS, ZIP, modification numbers, business categories,
+    query syntax) or an award type name."""
+    terms = word.split()
+    if (re.search(r'[_:*?~()"\\]', word) or {"AND", "OR", "NOT"} & set(terms)
+            or any(re.fullmatch(r"[A-Z]{2,3}", t) or t in BUSINESS_WORDS for t in terms)):
+        raise Pass("tx_keyword_code")
+    toks = _TOKEN.findall(word.lower())
+    pat = re.compile(_phrase_pat(toks, False, "[^0-9a-z_\n]+"), re.M)
+    names = _name_text(db)
+    if _name_hits(pat, toks[0], names[""]):
+        raise Pass("tx_keyword_names")
+    where, args = [], []
+    for c in NAME_COLS:
+        hits = _name_hits(pat, toks[0], names[c])
+        if hits:
+            where.append(f"{c} IN (SELECT unnest(?::VARCHAR[]))")
+            args.append(sorted(hits))
+    if not where:
+        return set()
+    return {r[0] for r in db.execute(f"SELECT award_rowid FROM {_name_src(db)} WHERE {' OR '.join(where)}",
+                                     args).fetchall()}
+
+
+def _piid_like(word: str) -> bool:
+    w = word.strip().upper()
+    return bool(re.fullmatch(r"[0-9A-Z-]{9,}", w) and re.search(r"[0-9]", w) and re.search(r"[A-Z]", w))
+
+
+def _tx_keyword_match(db: Any, fts: sqlite3.Connection, words: Any,
+                      wide: bool = False) -> tuple[set[int], set[int], str | None]:
+    """(award rowids whose every transaction matches, award rowids where only some transaction descriptions
+    may match, RE2 pattern a lowercased transaction_description must match for those). wide: the transaction
+    search's field list (see _tx_search_extra)."""
     if not isinstance(words, list):
         raise Pass("keywords_shape")
-    try:
-        rowids = _keyword_rowids(fts, words)
-    except Pass as p:
-        raise Pass("tx_keywords_too_broad") if str(p) == "keyword_too_broad" else p
-    rowids |= _piid_like_rowids(db, words)
-    if len(rowids) > MAX_TX_KEYWORD_AWARDS:
+    whole: set[int] = set()
+    some: set[int] = set()
+    pats: list[str] = []
+    for w in words:
+        w = str(w)
+        tokens = re.findall(r"[0-9A-Za-z]+", w)
+        rule = _desc_rule(w)
+        if not tokens or not rule:
+            raise Pass("keyword_no_tokens")
+        if any(re.search(r"[0-9]", t) for t in tokens) and not _piid_like(w):
+            raise Pass("tx_keyword_code")  # upstream matches it as a PIID / code prefix
+        if wide:
+            whole |= _tx_search_extra(db, w)
+        for q, into in ((KW_AWARD_COLS + ' : "' + " ".join(tokens) + '"*', whole), (rule[0], some)):
+            rows = fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
+                               (q, MAX_KEYWORD_MATCHES + 1)).fetchall()
+            if len(rows) > MAX_KEYWORD_MATCHES:
+                raise Pass("tx_keywords_too_broad")
+            into.update(r[0] for r in rows)
+        pats.append(rule[1])
+    whole |= _piid_like_rowids(db, words)
+    some -= whole
+    if len(whole) + len(some) > MAX_TX_KEYWORD_AWARDS:
         raise Pass("tx_keywords_too_broad")
+    return whole, some, ("|".join(pats) if some else None)
+
+
+TX_KW_WHERE = ("(a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys WHERE whole) "
+               "OR regexp_matches(lower(coalesce(a.transaction_description, '')), ?))")
+
+
+def _tx_keyword_keys(db: Any, fts: sqlite3.Connection, words: Any, wide: bool = False) -> tuple[int, str]:
+    """Keywords -> TEMP TABLE txkw_keys(contract_award_unique_key, whole) of the awards that may hold a matching
+    transaction. Returns (how many awards, RE2 pattern for TX_KW_WHERE). Transactions are then read for those
+    awards only and filtered with TX_KW_WHERE."""
+    whole, some, pat = _tx_keyword_match(db, fts, words, wide)
     src = _awards_by_rowid(db, {"contract_award_unique_key"})
-    db.execute(f"CREATE OR REPLACE TEMP TABLE txkw_keys AS SELECT contract_award_unique_key FROM {src} "
-               "WHERE award_rowid IN (SELECT unnest(?::BIGINT[]))", [sorted(rowids)])
-    return len(rowids)
+    db.execute(f"CREATE OR REPLACE TEMP TABLE txkw_keys AS SELECT contract_award_unique_key, "
+               f"award_rowid IN (SELECT unnest(?::BIGINT[])) AS whole FROM {src} "
+               "WHERE award_rowid IN (SELECT unnest(?::BIGINT[]))", [sorted(whole), sorted(whole | some)])
+    return len(whole) + len(some), pat or "a^"
 
 
 def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
@@ -1209,12 +1389,13 @@ def _tx_keyword_rows(db: Any, fts: sqlite3.Connection, words: Any, where: list[s
         got = _tx_keyword_rows_hot(db, fts, words, where, args, col, order_by, show, limit, offset)
         if got is not None:
             return got
-    if not _tx_keyword_keys(db, fts, words):
+    n, pat = _tx_keyword_keys(db, fts, words, wide=True)
+    if not n:
         return []
-    where = [*where, "a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)"]
+    where = [*where, "a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)", TX_KW_WHERE]
     show_sql = ", ".join(f'a."{c}"' for c in show)
     return db.execute(f"SELECT {show_sql} FROM tx a WHERE {' AND '.join(where)} ORDER BY {order_by} LIMIT ? OFFSET ?",
-                      [*args, limit, offset]).fetchall()
+                      [*args, pat, limit, offset]).fetchall()
 
 
 # hot.tx_by_award is sorted by award key, but DuckDB keeps only an 8-byte prefix of string min/max, so the
@@ -1266,15 +1447,8 @@ def _tx_keyword_rows_hot(db: Any, fts: sqlite3.Connection, words: Any, where: li
     award_cols = [c for c in show if c not in tx_cols]
     if not (need <= tx_cols and set(award_cols) <= set(TX_AWARD_COLS) and _display(db, award_cols)):
         return None
-    if not isinstance(words, list):
-        raise Pass("keywords_shape")
-    try:
-        rowids = _keyword_rowids(fts, words)
-    except Pass as p:
-        raise Pass("tx_keywords_too_broad") if str(p) == "keyword_too_broad" else p
-    rowids |= _piid_like_rowids(db, words)
-    if len(rowids) > MAX_TX_KEYWORD_AWARDS:
-        raise Pass("tx_keywords_too_broad")
+    whole, some, pat = _tx_keyword_match(db, fts, words, wide=True)
+    rowids = whole | some
     if not rowids:
         return []
     got = db.execute("SELECT award_rowid, contract_award_unique_key FROM hot.award_display "
@@ -1285,16 +1459,18 @@ def _tx_keyword_rows_hot(db: Any, fts: sqlite3.Connection, words: Any, where: li
                                  "WHERE award_rowid IN (SELECT unnest(?::BIGINT[]))", [sorted(rowids)]).fetchall())
     keys = sorted(set(key_of.values()))
     ranges = _tx_ranges(_tx_samples(db), keys)
-    db.execute("CREATE OR REPLACE TEMP TABLE txkw_keys AS SELECT unnest(?::VARCHAR[]) AS contract_award_unique_key",
-               [keys])
+    whole_keys = {key_of[r] for r in whole if r in key_of}
+    db.execute("CREATE OR REPLACE TEMP TABLE txkw_keys AS SELECT k AS contract_award_unique_key, k IN "
+               "(SELECT unnest(?::VARCHAR[])) AS whole FROM unnest(?::VARCHAR[]) t(k)", [sorted(whole_keys), keys])
     db.execute("CREATE OR REPLACE TEMP TABLE txkw_rng AS SELECT unnest(?::BIGINT[]) AS lo, unnest(?::BIGINT[]) AS hi",
                [[a for a, _ in ranges], [b for _, b in ranges]])
     tx_show = [c for c in show if c in tx_cols]
     sel = ", ".join(dict.fromkeys(f'a."{c}"' for c in [*tx_show, "contract_award_unique_key"]))
     w = " AND ".join([*where, "a.rowid IN (SELECT unnest(range(lo, hi + 1)) FROM txkw_rng)",
-                      "a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)"])
+                      "a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)",
+                      TX_KW_WHERE])
     page = db.execute(f"SELECT {sel} FROM hot.tx_by_award a WHERE {w} ORDER BY {order_by} LIMIT ? OFFSET ?",
-                      [*args, limit, offset]).fetchall()
+                      [*args, pat or "a^", limit, offset]).fetchall()
     names = list(dict.fromkeys([*tx_show, "contract_award_unique_key"]))
     rows = [dict(zip(names, r)) for r in page]
     if award_cols and rows:
@@ -1527,10 +1703,12 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
         where.append("a.action_date BETWEEN ? AND ?")
         args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
     if words:
-        # Transactions of the awards the keyword index matches (as spending_by_transaction does).
-        if not _tx_keyword_keys(db, fts, words):
+        # Transactions matching the keywords on their own fields (as spending_by_transaction does).
+        n, pat = _tx_keyword_keys(db, fts, words)
+        if not n:
             where.append("FALSE")
-        where.append("a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)")
+        where += ["a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)", TX_KW_WHERE]
+        args.append(pat)
     w = " AND ".join(where or ["TRUE"])
     if CATEGORY_KEYS[category]:
         code, desc = CATEGORY_KEYS[category]
@@ -2172,6 +2350,7 @@ def _warm_build(key: tuple[str, str]) -> None:
             _warm_put(key, name, got if got is not None else _warm_compute(db, name, key))
         if _hot("tx_by_award"):
             _tx_samples(db)  # keyword transaction search reads it on every call
+            _name_text(db)
     except Exception as e:  # noqa: BLE001 - reported on /health; requests keep passing
         with _WARM_LOCK:
             if _WARM["key"] == key:

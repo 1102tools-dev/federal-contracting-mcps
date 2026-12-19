@@ -75,6 +75,7 @@ def _rows():
             product_or_service_code="R499", product_or_service_code_description="SUPPORT- PROFESSIONAL: OTHER",
             naics_code="541512", naics_description="Computer Systems Design Services"),
         _tx("CONT_AWD_TO1_4732_GS00Q14_4732", "T-TO1-1", str(RECENT), 50, mod="P00001", award_id_piid="TO1",
+            transaction_description="BODY ARMOR VESTS AND SONAR-ARRAY REPAIRS",
             award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER", parent_award_id_piid="GS00Q14",
             parent_award_agency_id="4732", recipient_name="ACME CORP", recipient_uei="UEIACME00001",
             recipient_parent_uei="UEIPARENT001", recipient_parent_name="ACME HOLDINGS",
@@ -132,10 +133,15 @@ def _build(tmp, server):
     db.execute("""CREATE VIRTUAL TABLE award_text USING fts5(recipient_name, naics_description, psc_description,
                   psc_code, description, tx_descriptions, recipient_ids, detail=full)""")
     con = duckdb.connect(str(base / "copy.duckdb"), read_only=True)
-    for rid, name, uei, puei in con.execute(
-            "SELECT award_rowid, recipient_name, recipient_uei, recipient_parent_uei FROM awards").fetchall():
-        db.execute("INSERT INTO award_text(rowid, recipient_name, recipient_ids) VALUES (?,?,?)",
-                   (rid, name, " ".join(x for x in (uei, puei) if x)))
+    # The columns load.py indexes (FTS_ROWS_SQL).
+    for rid, name, naics, psc_desc, psc, descs, uei, puei in con.execute(
+            "SELECT award_rowid, recipient_name, naics_description, product_or_service_code_description, "
+            "product_or_service_code, (SELECT string_agg(DISTINCT t.transaction_description, ' ¶ ') FROM tx t "
+            "WHERE t.contract_award_unique_key = a.contract_award_unique_key), recipient_uei, recipient_parent_uei "
+            "FROM awards a").fetchall():
+        db.execute("INSERT INTO award_text(rowid, recipient_name, naics_description, psc_description, psc_code, "
+                   "tx_descriptions, recipient_ids) VALUES (?,?,?,?,?,?,?)",
+                   (rid, name, naics, psc_desc, psc, descs, " ".join(x for x in (uei, puei) if x)))
     con.close()
     db.commit()
     db.close()
@@ -390,6 +396,18 @@ def test_two_phase_keyword_search_and_grandchildren(srv):
     assert [r["Award ID"] for r in p2["results"]] == ["CALL1"] and p2["page_metadata"]["hasNext"] is False
     g = ask(srv, "POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732", "type": "grandchild_awards"})
     assert [r["piid"] for r in g["answer"]["results"]] == ["CALL1"]
+
+
+def test_transaction_keyword_rule():
+    import re
+    from server import _desc_rule, _min_stem
+    assert [_min_stem(w) for w in ("parachutes", "armies", "asbestos", "glass", "bus", "shoes", "boxes", "a")] == [
+        "parachute", "army", "asbesto", "glass", "bus", "shoes", "boxe", "a"]
+    q, pat = _desc_rule("body armor")
+    assert q == '{tx_descriptions} : ("body armor"* OR "bodys armor"* OR "bodies armor"*)'
+    for text, hit in (("BODY ARMOR VESTS", True), ("bodies armored", True), ("nobody armor", False),
+                      ("body x armor", False), ("body_armor", False), ("body-armor", True)):
+        assert bool(re.search(pat, text.lower())) is hit, text
 
 
 def test_keyword_match_skips_slow_phrase_prefix():
@@ -702,7 +720,7 @@ def test_over_time_without_window_answers(srv):
 # more categories.
 # ---------------------------------------------------------------------------
 
-TX_BODY = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "keywords": ["acme"]},
+TX_BODY = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "keywords": ["computer systems"]},
            "fields": ["Award ID", "Recipient Name", "Transaction Amount", "Action Date", "Mod",
                       "generated_internal_id", "internal_id"],
            "sort": "Transaction Amount", "order": "desc", "limit": 10, "page": 1}
@@ -717,6 +735,22 @@ def test_transaction_keywords(srv, monkeypatch):
     page = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", {**TX_BODY, "limit": 1, "page": 2,
                                                                        "sort": "Action Date", "order": "asc"})["answer"]
     assert [r["Mod"] for r in page["results"]] == ["P00001"] and page["page_metadata"]["hasPrevious"] is True
+    # Upstream matches each transaction on its own description: only the modification that says so.
+    for words in (["sonar"], ["body armor"], ["armored vest"], ["bodies armor"], ["sonar arrays"], ["repair"]):
+        got = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
+                  {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": words}})
+        assert [r["Mod"] for r in got["answer"]["results"]] == ([] if words == ["armored vest"] else ["P00001"]), words
+    # Agency, parent recipient and place names match every transaction of the award (upstream's wider field list).
+    for words, want in ((["acme holdings"], [100.0, 50.0]), (["veterans affairs"], [999.0, 100.0, 50.0, 25.0, 10.0])):
+        got = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
+                  {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": words}})["answer"]
+        assert [r["Transaction Amount"] for r in got["results"]] == want, words
+    # Award type names and code-like terms are passed on.
+    for words, why in ((["delivery order"], "tx_keyword_names"),
+                       (["purchase"], "tx_keyword_names"),
+                       (["VA"], "tx_keyword_code"), (["541512"], "tx_keyword_code"), (["nonprofit"], "tx_keyword_code")):
+        assert ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
+                   {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": words}}) == {"pass": why}, words
     none = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
                {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": ["zzzunmatched"]}})["answer"]
     assert none["results"] == []
@@ -857,6 +891,11 @@ def test_more_categories(srv):
     assert [r["name"] for r in cat("funding_subagency")["results"]] == ["Department of Veterans Affairs"]
     kw = cat("naics", {**body, "filters": {**body["filters"], "keywords": ["beta"]}})
     assert [r["code"] for r in kw["results"]] == ["541511"]
+    # Per transaction: only TO1's modification mentions sonar; category keywords do not read parent names.
+    kw = cat("naics", {**body, "filters": {**body["filters"], "keywords": ["sonar"]}})
+    assert [(r["code"], r["amount"]) for r in kw["results"]] == [("541512", 50.0)]
+    kw = cat("recipient", {**body, "filters": {**body["filters"], "keywords": ["acme"]}})
+    assert [r["name"] for r in kw["results"]] == ["ACME CORP"]
     assert ask(srv, "POST", "/api/v2/search/spending_by_category/cfda/", body) == {"pass": "category_cfda"}
 
 
