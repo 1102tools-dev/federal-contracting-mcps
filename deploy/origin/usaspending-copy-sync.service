@@ -6,14 +6,16 @@ ConditionPathExists=/var/lib/usaspending-copy/manifest.json
 
 [Service]
 Type=oneshot
-# The account must own /var/lib/usaspending-copy and be allowed to run docker.
+# The account must own /var/lib/usaspending-copy and /var/lib/usaspending-copy-hot and be allowed to run docker.
+# Exit 2 = a new base was built but its derived files were not, so the old base stayed live (see ALERT lines).
 User=mcp-origin
 WorkingDirectory=/opt/mcp-origin/usaspending-copy
-ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy
+ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy --hot /var/lib/usaspending-copy-hot
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=usaspending-copy-sync
-TimeoutStartSec=3h
+# Export wait (up to 90 min) + apply + both derived builds (about 75 min) before the swap.
+TimeoutStartSec=8h
 Nice=10
 IOSchedulingClass=idle
 Environment=PYTHONUNBUFFERED=1

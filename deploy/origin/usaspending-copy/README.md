@@ -55,3 +55,32 @@ FY2023 test build (one year, 3 threads, 4 GB): 6,693,910 transactions and 5,923,
 $760,331,314,067.09, which matches USAspending's published FY2023 figures. Sizes: 7.32 GB DuckDB (all
 columns, transactions + awards + indexes) and 2.62 GB keyword index, so roughly 200 GB for FY2007 onward.
 Time: 288 s. A PIID lookup takes 3 ms; keyword matches take under 1 ms.
+
+## Nightly refresh and derived files
+
+`sync.py` (unit `usaspending-copy-sync`, daily) makes a new base folder every run (live base + changed records,
+`load.py apply`). The query service also reads two derived files per base from the fast internal disk
+(`/var/lib/usaspending-copy-hot/<base>/`, mounted as `/hot`), and uses each only when its metadata names the
+live base:
+
+- `fts-slim.sqlite` (`build_slim_fts.py`): contentless copy of the keyword index; about 40 min.
+- `hot.duckdb` (`build_hot.py`): side tables for transactions, IDV children, recipients, autocompletes and
+  award display; about 30 min at 4 GB / 2 CPUs (its `hot_tx_award` index does not fit and is skipped).
+
+Since every run makes a new base, both are rebuilt every run, and the new base goes live only after both are
+built and checked (slim: rows == base.json awards and identical rowids on 20 sample queries against the full
+index; hot: meta.base, row counts against the source, hash probe, 12-month recipient window ends on the data
+date). If either fails, or the fast disk lacks the space (40 GB, or 1.15x the live files), the old base stays
+live with its fast files, the run logs `ALERT` lines and exits 2. The copy keeps answering from the old base
+until its data date is more than `USASPENDING_COPY_MAX_AGE_DAYS` (3) old, then passes calls through.
+
+Before a build, derived folders of bases other than the live one and the one being built are deleted; after
+a swap the previous base's folder is kept (one-step rollback). There are no overlays: nothing changes a live
+base's data between builds, so nothing goes stale except the data date, which the service already checks.
+
+    sync.py --check                       read-only: are the live base's derived files present and valid
+    sync.py --promote BASE [--data-date]  build/check derived files for an existing base, then make it live
+                                          (a hand-built full rebuild, or a base whose derived build failed)
+
+Rollback: point `manifest.json` back at the previous base (still on disk with its derived folder), or put
+back the previous `sync.py` (the copy then serves a new base from the slow disk until derived files exist).
