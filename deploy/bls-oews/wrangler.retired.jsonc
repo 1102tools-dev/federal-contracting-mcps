@@ -1,0 +1,53 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "bls-oews-mcp",
+  "main": "src/retired.ts",
+  "compatibility_date": "2026-12-13",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "account_id": "846d3e41e48446abcd3570c0959f9fb5",
+  "workers_dev": false,
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "BLSOEWS"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "RateCounter"
+      ]
+    },
+    {
+      "tag": "v3",
+      "deleted_classes": [
+        "BLSOEWS"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    },
+    "traces": {
+      "enabled": false
+    }
+  },
+  "env": {
+    "production": {
+      "name": "bls-oews-mcp",
+      "workers_dev": false,
+      "routes": [
+        {
+          "pattern": "bls-oews.1102tools.com",
+          "custom_domain": true
+        }
+      ]
+    }
+  }
+}

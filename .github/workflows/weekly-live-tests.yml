@@ -1,17 +1,17 @@
 name: Daily live tests
 
-# Once a day, run the live tests of the five servers that call a government
-# API on every request, against the real API. They catch a changed field, a new
+# Once a day, run the live tests of the hosted servers that call a government
+# API on every request (eCFR and USAspending), against the real API. They catch a changed field, a new
 # error or a moved endpoint that the offline tests and the half-hourly health
 # check (one tool call per server) can't see. Each test is paced about a second
-# apart, and Regulations.gov uses its own key, not the hosted one.
+# apart.
 #
 # A failure alerts through outage-alert.yml (with backoff), not by failing the run.
 
 on:
   schedule:
     # 09:00 UTC: 3 a.m. Central standard time (4 a.m. in daylight time), when hosted traffic
-    # is lowest; Regulations.gov's run shares the publisher key's hourly allowance.
+    # is lowest.
     - cron: '0 9 * * *'
   workflow_dispatch:
 
@@ -35,15 +35,6 @@ jobs:
           - package: ecfr-mcp
             gate: ECFR_LIVE_TESTS
             timeout: 45
-          - package: federal-register-mcp
-            gate: FR_LIVE_TESTS
-            timeout: 45
-          - package: gsa-calc-mcp
-            gate: GSA_CALC_LIVE_TESTS
-            timeout: 45
-          - package: regulations-gov-mcp
-            gate: REGULATIONS_LIVE_TESTS
-            timeout: 45
           - package: usaspending-gov-mcp
             gate: USASPENDING_LIVE_TESTS
             timeout: 60
@@ -54,16 +45,10 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-      - name: Check credential
-        if: matrix.package == 'regulations-gov-mcp'
-        env:
-          REGULATIONS_GOV_API_KEY: ${{ secrets.REGULATIONS_GOV_API_KEY }}
-        run: test -n "$REGULATIONS_GOV_API_KEY" || { echo 'Add REGULATIONS_GOV_API_KEY to the live-tests environment'; exit 1; }
       - name: Live tests against the government API
         working-directory: servers/${{ matrix.package }}
         env:
           GATE: ${{ matrix.gate }}
-          REGULATIONS_GOV_API_KEY: ${{ matrix.package == 'regulations-gov-mcp' && secrets.REGULATIONS_GOV_API_KEY || '' }}
         run: |
           env "$GATE=1" uv run --frozen --group dev pytest -q -rs && exit 0
           # A slow or dropped government response fails one test now and then

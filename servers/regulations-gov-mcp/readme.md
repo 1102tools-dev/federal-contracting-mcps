@@ -6,17 +6,11 @@
 
 **Search federal rulemaking dockets, proposed rules, comment deadlines, and contractor comments on Regulations.gov — free and open source.**
 
-[Server page](https://1102tools.com/mcp/regulations-gov) · [Watch demo](https://1102tools.com/downloads/1102tools-regulations-gov-demo.mp4?v=20261213i) · [1102tools.com](https://1102tools.com)
+[1102tools.com](https://1102tools.com)
 
-**Hosted** requires no API key. **Local** uses a free `REGULATIONS_GOV_API_KEY` from [api.data.gov](https://api.data.gov/signup/).
+Uses a free `REGULATIONS_GOV_API_KEY` from [api.data.gov](https://api.data.gov/signup/).
 
-## Hosted setup (no key, no install)
-
-Hosted runs on Cloudflare Workers, stays updated automatically, and works on web, desktop, and mobile.
-
-- **Claude:** [Add from the Claude directory](https://claude.ai/directory/regulations-gov-by-1102tools)
-- **ChatGPT:** [Add from the ChatGPT directory](https://chatgpt.com/plugins/plugin_asdk_app_6ad988bee41c8191a72c0b0e94d84eb9)
-- **Google Antigravity / other MCP clients:** Connect to `https://regulations-gov.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/regulations-gov#antigravity))
+> **No longer supported.** The hosted Regulations.gov server is no longer supported, and this package is no longer maintained. It still works as a free local install in the Claude or ChatGPT desktop app: see [Installation](#installation). To give the core servers long-term support, 1102tools now focuses on SAM.gov, USAspending and eCFR. Acquisition.gov stays hosted until the Revolutionary FAR Overhaul (RFO) is complete.
 
 ## What you can ask
 

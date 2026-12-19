@@ -4,7 +4,7 @@
 
 **The core GovCon research tools that normally sit behind a paid subscription, free, open source, and ready right now at [1102tools.com](https://1102tools.com). No login, no paywall, no tracking.**
 
-- **9 free MCP servers** in the Claude and ChatGPT directories (or run locally): SAM.gov, USAspending, GSA CALC+, BLS OEWS, GSA Per Diem, eCFR, Federal Register, Regulations.gov, and Acquisition.gov.
+- **4 free hosted MCP servers** in the Claude and ChatGPT directories (or run locally): SAM.gov, USAspending, eCFR, and Acquisition.gov. GSA CALC+, BLS OEWS, GSA Per Diem, Federal Register, and Regulations.gov still run locally but are no longer supported.
 - **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** 6 years of history, plus 90 days of active attachments (PDF, DOCX, XLSX, ZIP with OCR), closed Sources Sought, sole-source J&As, and daily silent edits.
 - **[Daily SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a day for new and updated opportunities matching your filters.
 - **[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf):** ready-to-run capture, pricing, teaming, and FAR workflows.
@@ -33,13 +33,20 @@
 | [USAspending](https://1102tools.com/mcp/usaspending) | Past awards, incumbents, recompetes, and agency spending | [Add](https://claude.ai/directory/usaspending-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6a9ee668cc248191a0bdb9911b546799) | [Setup](servers/usaspending-gov-mcp#installation) |
 | [eCFR](https://1102tools.com/mcp/ecfr) | Exact FAR, DFARS, and agency supplement clause text & history | [Add](https://claude.ai/directory/ecfr-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6a9ef0341b04819192935fd4e5cd9b34) | [Setup](servers/ecfr-mcp#installation) |
 | [Acquisition.gov](https://1102tools.com/mcp/acquisition-gov) | FAR Overhaul (RFO) model text and agency class deviations | [Add](https://claude.ai/directory/acquisition-gov-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6ab2757102e08191887f75cc506c2333) | [Setup](servers/acquisition-gov-mcp#install) |
-| [GSA CALC+](https://1102tools.com/mcp/gsa-calc) | Awarded GSA labor ceiling rates for proposals and IGCEs | [Add](https://claude.ai/directory/gsa-calc-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6a9eeeebfa8c81918945df0945276cb1) | [Setup](servers/gsa-calc-mcp#installation) |
-| [BLS OEWS](https://1102tools.com/mcp/bls-oews) | Occupational market wage benchmarks by metro area | [Add](https://claude.ai/directory/bls-oews-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6ab872bf5360819186af0917c923e57e) | [Setup](servers/bls-oews-mcp#installation) |
-| [GSA Per Diem](https://1102tools.com/mcp/gsa-per-diem) | Lodging and M&IE travel rates for proposals and IGCEs | [Add](https://claude.ai/directory/gsa-perdiem-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6ab85f56d4ec8191970ab75fdeddd2f9) | [Setup](servers/gsa-perdiem-mcp#installation) |
-| [Federal Register](https://1102tools.com/mcp/federal-register) | Proposed FAR rules, final rules, and open comment periods | [Add](https://claude.ai/directory/federal-register-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6ad989cff4d4819187ca95781427b399) | [Setup](servers/federal-register-mcp#installation) |
-| [Regulations.gov](https://1102tools.com/mcp/regulations-gov) | Public rulemaking dockets and contractor comments | [Add](https://claude.ai/directory/regulations-gov-by-1102tools) | [Add](https://chatgpt.com/plugins/plugin_asdk_app_6ad988bee41c8191a72c0b0e94d84eb9) | [Setup](servers/regulations-gov-mcp#installation) (free key) |
 
 *SAM.gov hosted has 6 keyless tools (6 years of history, plus 90 days of active attachments, daily edits, entities, exclusions). Local adds 14 more tools (live APIs, reps & certs, integrity, contract awards) with a free SAM.gov key. [Compare editions](servers/sam-gov-mcp#two-editions-hosted-or-full).*
+
+### Local only (no longer supported)
+
+These servers are no longer hosted or maintained. They still work as a free local install in the Claude or ChatGPT desktop app.
+
+| MCP | Best for | Local |
+|---|---|---|
+| GSA CALC+ | Awarded GSA labor ceiling rates for proposals and IGCEs | [Setup](servers/gsa-calc-mcp#installation) |
+| BLS OEWS | Occupational market wage benchmarks by metro area | [Setup](servers/bls-oews-mcp#installation) |
+| GSA Per Diem | Lodging and M&IE travel rates for proposals and IGCEs | [Setup](servers/gsa-perdiem-mcp#installation) |
+| Federal Register | Proposed FAR rules, final rules, and open comment periods | [Setup](servers/federal-register-mcp#installation) |
+| Regulations.gov | Public rulemaking dockets and contractor comments | [Setup](servers/regulations-gov-mcp#installation) (free key) |
 
 ### Local setup
 

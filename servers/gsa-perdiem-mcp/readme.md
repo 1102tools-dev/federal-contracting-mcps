@@ -4,15 +4,11 @@
 
 <!-- mcp-name: com.1102tools/gsa-perdiem-mcp -->
 
-**Free, open-source MCP server for GSA federal per diem rates.** Look up official CONUS lodging and M&IE travel ceilings to estimate trip costs for proposals and IGCEs. Hosted needs no API key; Local works offline for bundled rates.
+**Free, open-source MCP server for GSA federal per diem rates.** Look up official CONUS lodging and M&IE travel ceilings to estimate trip costs for proposals and IGCEs. Works offline for bundled rates.
 
-[Server page](https://1102tools.com/mcp/gsa-per-diem) · [Watch demo](https://1102tools.com/downloads/1102tools-gsa-perdiem-demo.mp4) · [1102tools.com](https://1102tools.com)
+[1102tools.com](https://1102tools.com)
 
-## Hosted setup (no API key)
-
-- **Claude:** [Add GSA Per Diem by 1102tools](https://claude.ai/directory/gsa-perdiem-by-1102tools)
-- **ChatGPT:** [Add GSA Per Diem by 1102tools](https://chatgpt.com/plugins/plugin_asdk_app_6ab85f56d4ec8191970ab75fdeddd2f9)
-- **Google Antigravity / other MCP clients:** connect to `https://gsa-perdiem.1102tools.com/mcp` ([Antigravity setup](https://1102tools.com/mcp/gsa-per-diem#antigravity))
+> **No longer supported.** The hosted GSA Per Diem server is no longer supported, and this package is no longer maintained. It still works as a free local install in the Claude or ChatGPT desktop app: see [Installation](#installation). To give the core servers long-term support, 1102tools now focuses on SAM.gov, USAspending and eCFR. Acquisition.gov stays hosted until the Revolutionary FAR Overhaul (RFO) is complete.
 
 ## What you can ask
 
@@ -37,7 +33,7 @@
 
 ## Installation
 
-For **Local** setup (runs on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) with nothing passing through 1102tools):
+Local setup (runs on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) with nothing passing through 1102tools):
 
 ```sh
 # Claude Code

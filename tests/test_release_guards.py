@@ -186,11 +186,21 @@ def tomllib_name(path):
 
 
 def test_release_plan_scopes_single_service():
-    plan = _release_plan().plan('gsa-perdiem')
-    assert json.loads(plan['hosted']) == ['gsa-perdiem']
-    assert json.loads(plan['packages']) == [{'dir': 'gsa-perdiem-mcp', 'pkg': 'gsa-perdiem-mcp'}]
-    assert plan['manifests'] == 'servers/gsa-perdiem-mcp/server.json'
+    plan = _release_plan().plan('ecfr')
+    assert json.loads(plan['hosted']) == ['ecfr']
+    assert json.loads(plan['packages']) == [{'dir': 'ecfr-mcp', 'pkg': 'ecfr-mcp'}]
+    assert plan['manifests'] == 'servers/ecfr-mcp/server.json'
     assert 'all' not in plan['release_body'].split()
+
+
+@pytest.mark.parametrize('slug,pkg', [('gsa-perdiem', 'gsa-perdiem-mcp'), ('bls-oews', 'bls-oews-mcp'),
+                                      ('federal-register', 'federal-register-mcp'),
+                                      ('regulations-gov', 'regulationsgov-mcp'), ('gsa-calc', 'gsa-calc-mcp')])
+def test_retired_hosted_servers_release_only_their_package(slug, pkg):
+    plan = _release_plan().plan(slug)
+    assert json.loads(plan['hosted']) == []
+    assert [p['pkg'] for p in json.loads(plan['packages'])] == [pkg]
+    assert slug not in json.loads(_release_plan().plan('all')['hosted'])
 
 
 def test_release_plan_rejects_unknown_service():
@@ -201,13 +211,13 @@ def test_release_plan_rejects_unknown_service():
 def test_release_plan_scoped_tag_limits_push_release():
     import tomllib
     rp = _release_plan()
-    version = tomllib.loads((ROOT / 'servers/gsa-perdiem-mcp/pyproject.toml').read_text())['project']['version']
-    assert json.loads(rp.plan('all', f'refs/tags/gsa-perdiem/v{version}')['hosted']) == ['gsa-perdiem']
+    version = tomllib.loads((ROOT / 'servers/ecfr-mcp/pyproject.toml').read_text())['project']['version']
+    assert json.loads(rp.plan('all', f'refs/tags/ecfr/v{version}')['hosted']) == ['ecfr']
     assert rp.plan('all', 'refs/tags/v1.0.33')['scope'] == 'all'
     with pytest.raises(SystemExit):
         rp.plan('all', 'refs/tags/not-a-service/v1.0.0')
     with pytest.raises(SystemExit):
-        rp.plan('ecfr', f'refs/tags/gsa-perdiem/v{version}')
+        rp.plan('usaspending', f'refs/tags/ecfr/v{version}')
 
 
 def test_release_plan_rejects_scoped_tag_with_wrong_version():
@@ -326,93 +336,6 @@ def test_acquisition_release_gate_requires_real_html_and_pdf(monkeypatch, failur
         assert calls == ['list_rfo_parts'] * 3 + ['get_rfo_part', 'list_rfo_agency_deviations', 'get_rfo_agency_deviation']
 
 
-@pytest.mark.parametrize('failure', [None, 'instructions', 'city_unresolved', 'demo_key'])
-def test_perdiem_release_gate_requires_keyless_contract_and_live_city(monkeypatch, failure):
-    spec = importlib.util.spec_from_file_location('hosted_verify', ROOT / 'scripts/verify_hosted_release.py')
-    verifier = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(verifier)
-    calls = []
-    def request(url, payload=None, *, timeout_seconds=65):
-        if payload is None:
-            return {'release_sha': 'a' * 40,
-                    'admission': {'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}}
-        method = payload['method']
-        if method == 'initialize':
-            import tomllib
-            version = tomllib.loads((ROOT / 'servers/gsa-perdiem-mcp/pyproject.toml').read_text())['project']['version']
-            result = {'serverInfo': {'version': version}}
-            if failure == 'instructions':
-                result['instructions'] = 'Call get_access_status first.'
-            return {'result': result}
-        if method == 'tools/list':
-            return {'result': {'tools': json.loads((ROOT / 'deploy/gsa-perdiem/tools-contract.json').read_text())}}
-        name = payload['params']['name']; calls.append(name)
-        if name == 'get_data_status':
-            data = {'live_lookup_access': 'hosted_key_missing' if failure == 'key_missing' else 'hosted_publisher_key'}
-        elif name == 'lookup_city_perdiem':
-            data = {'status': 'unresolved' if failure == 'city_unresolved' else 'resolved',
-                    'source': {'kind': 'gsa_per_diem_api'}}
-            if failure == 'demo_key':
-                data['access_note'] = 'using DEMO_KEY'
-        else:
-            data = {'status': 'resolved', 'source': {'kind': 'bundled_gsa_files'}}
-        return {'result': {'structuredContent': data}}
-    monkeypatch.setattr(verifier, 'request', request)
-    monkeypatch.setattr('sys.argv', ['verify', 'gsa-perdiem', '--sha', 'a' * 40])
-    if failure:
-        with pytest.raises((AssertionError, RuntimeError)):
-            verifier.main()
-    else:
-        verifier.main()
-        assert calls == ['get_data_status'] + ['lookup_zip_perdiem'] * 3 + ['lookup_city_perdiem'] * 2
-
-
-def test_perdiem_release_gate_rejects_missing_publisher_key(monkeypatch):
-    test_perdiem_release_gate_requires_keyless_contract_and_live_city(monkeypatch, 'key_missing')
-
-
-@pytest.mark.parametrize('failure', [None, 'key_missing', 'uncompacted', 'demo_key', 'pre_deploy'])
-def test_regulations_release_gate_requires_publisher_key_and_compact_results(monkeypatch, failure):
-    spec = importlib.util.spec_from_file_location('hosted_verify', ROOT / 'scripts/verify_hosted_release.py')
-    verifier = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(verifier)
-    calls = []
-    def request(url, payload=None, *, timeout_seconds=65):
-        if payload is None:
-            return {'release_sha': 'a' * 40,
-                    'admission': {'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}}
-        method = payload['method']
-        if method == 'initialize':
-            import tomllib
-            version = tomllib.loads((ROOT / 'servers/regulations-gov-mcp/pyproject.toml').read_text())['project']['version']
-            return {'result': {'serverInfo': {'version': version}}}
-        if method == 'tools/list':
-            return {'result': {'tools': json.loads((ROOT / 'deploy/regulations-gov/tools-contract.json').read_text())}}
-        name = payload['params']['name']; calls.append(name)
-        if name == 'get_access_status':
-            data = {'status': 'hosted_key_missing' if failure == 'key_missing' else 'hosted_publisher_key'}
-        else:
-            data = {'data': [{'id': 'FAR-2026-0001-0001'}], 'meta': {'totalElements': 1}}
-            if failure == 'uncompacted':
-                data['meta']['aggregations'] = {'agencyId': []}
-            if failure == 'demo_key':
-                data['access_note'] = 'Regulations.gov data is using the shared api.data.gov DEMO_KEY'
-        return {'result': {'structuredContent': data}}
-    monkeypatch.setattr(verifier, 'request', request)
-    argv = ['verify', 'regulations-gov', '--sha', 'a' * 40]
-    if failure == 'pre_deploy':
-        argv += ['--base', 'http://localhost:8080', '--no-upstream']
-    monkeypatch.setattr('sys.argv', argv)
-    if failure in ('key_missing', 'uncompacted', 'demo_key'):
-        with pytest.raises((AssertionError, RuntimeError)):
-            verifier.main()
-    else:
-        verifier.main()
-        expected = ['get_access_status'] if failure == 'pre_deploy' else (
-            ['get_access_status'] + ['search_dockets'] * 3 + ['search_documents'])
-        assert calls == expected
-
-
 def _health_check():
     spec = importlib.util.spec_from_file_location('check_hosted_health', ROOT / 'scripts/check_hosted_health.py')
     module = importlib.util.module_from_spec(spec)
@@ -509,49 +432,6 @@ def test_keyless_service_403_reports_upstream_down_not_rejected_key(monkeypatch)
         hc.check('usaspending', {'endpoint': 'https://usaspending.example/mcp'})
     assert hc.headline('usaspending', caught.value) == (
         'USAspending.gov is down on its end (get_award_types_reference gets HTTP 403); our usaspending server is fine')
-
-
-@pytest.mark.parametrize('failure', [None, 'pre_deploy', 'instructions', 'not_bundled', 'wrong_source'])
-def test_bls_release_gate_requires_bundled_source(monkeypatch, failure):
-    spec = importlib.util.spec_from_file_location('hosted_verify', ROOT / 'scripts/verify_hosted_release.py')
-    verifier = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(verifier)
-    calls = []
-    def request(url, payload=None, *, timeout_seconds=65):
-        if payload is None:
-            return {'release_sha': 'a' * 40,
-                    'admission': {'processing': 16, 'waiting': 200, 'total': 216, 'deadline_seconds': 55}}
-        method = payload['method']
-        if method == 'initialize':
-            import tomllib
-            version = tomllib.loads((ROOT / 'servers/bls-oews-mcp/pyproject.toml').read_text())['project']['version']
-            result = {'serverInfo': {'version': version}}
-            if failure == 'instructions':
-                result['instructions'] = 'Call get_access_status first.'
-            return {'result': result}
-        if method == 'tools/list':
-            return {'result': {'tools': json.loads((ROOT / 'deploy/bls-oews/tools-contract.json').read_text())}}
-        name = payload['params']['name']; calls.append(name)
-        if name == 'get_data_status':
-            data = {'status': 'limited_fallback' if failure == 'not_bundled' else 'bundled', 'api_key_required': False}
-        else:
-            kind = 'bls_public_api' if failure == 'wrong_source' else 'bundled_bls_oews_files'
-            data = {'wages': {'Annual Mean Wage': {'numeric': 148100}}, 'source': {'kind': kind}}
-        return {'result': {'structuredContent': data}}
-    monkeypatch.setattr(verifier, 'request', request)
-    argv = ['verify', 'bls-oews', '--sha', 'a' * 40]
-    if failure == 'pre_deploy':
-        argv += ['--base', 'http://localhost:8080', '--no-upstream']
-    monkeypatch.setattr('sys.argv', argv)
-    if failure in ('instructions', 'not_bundled', 'wrong_source'):
-        with pytest.raises((AssertionError, RuntimeError)):
-            verifier.main()
-    else:
-        verifier.main()
-        expected = ['get_data_status', 'get_wage_data']
-        if failure is None:
-            expected += ['get_wage_data'] * 3
-        assert calls == expected
 
 
 def test_bls_monitor_requires_the_bundled_source(monkeypatch):
@@ -721,7 +601,7 @@ def test_release_previous_sha_follows_the_origin_tag_order(tmp_path, monkeypatch
 def test_release_plan_refuses_some_hosted_services_on_an_all_service_tag():
     rp = _release_plan()
     with pytest.raises(SystemExit, match='Origin rebuilds them all'):
-        rp.plan('gsa-perdiem', 'refs/tags/v1.0.33')
+        rp.plan('ecfr', 'refs/tags/v1.0.33')
     with pytest.raises(SystemExit, match='Origin rebuilds them all'):
         rp.plan('ecfr,usaspending', 'refs/tags/v1.0.33')
     assert rp.plan('all', 'refs/tags/v1.0.33')['scope'] == 'all'
