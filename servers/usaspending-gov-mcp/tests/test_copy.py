@@ -305,3 +305,32 @@ def test_running_tool_is_tracked_for_every_tool():
     for tool in server.mcp._tool_manager.list_tools():
         assert getattr(tool.fn, "__wrapped__", None) is not None, tool.name
     assert server._running_tool.get() is None
+
+
+def test_copy_failure_marks_the_answer_not_for_the_edge(env, monkeypatch):
+    """A copy error makes the live path stand in; that answer is not kept at the edge. A pass is."""
+    env["enable"]()
+    env["copy_reply"] = httpx.Response(500, text="down")
+    live_client = httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json=LIVE_AWARD if "last_updated" not in r.url.path
+                                 else {"last_updated": "10/08/2026"})))
+
+    def copy(request):
+        reply = env["copy_reply"]
+        return reply if isinstance(reply, httpx.Response) else httpx.Response(200, json=reply)
+
+    monkeypatch.setattr(server, "_client", live_client)
+    monkeypatch.setattr(server, "_copy_client", httpx.AsyncClient(transport=httpx.MockTransport(copy)))
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_award_detail", "arguments": {"generated_award_id": AWARD_ID}}}
+    with TestClient(create_app()) as client:
+        failed = client.post("/mcp", headers=HEADERS, json=body)
+        assert failed.headers.get("x-1102tools-answer") == "live"
+        assert failed.headers.get("x-1102tools-no-edge-cache") == "1"
+        env["copy_reply"] = {"pass": "unsupported_filter"}
+        body["params"]["arguments"]["generated_award_id"] = AWARD_ID.replace("9700_N", "9700_M")
+        passed = client.post("/mcp", headers=HEADERS, json=body)
+        assert passed.headers.get("x-1102tools-answer") == "live"
+        assert "x-1102tools-no-edge-cache" not in passed.headers
+    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "_copy_client", None)

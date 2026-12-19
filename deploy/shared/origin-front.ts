@@ -6,7 +6,9 @@
 // `passThrough(env)` gives it an environment with no D1, so a service with a
 // pass-through (PASS_THROUGH) asks the government API directly, and one
 // without answers every tool call "temporarily unavailable". Per-address
-// limits, already counted here, are not counted again.
+// limits, already counted here, are not counted again. Its answers are tagged
+// X-1102tools-Backend: pass-through, and the edge keeps them only briefly
+// (FALLBACK_EDGE_TTL), so they never stand in for the origin server's answers.
 import {
   MAX_BODY_BYTES, listenAtEdge, originFirst, rateLimited, readBounded, tooLarge,
   withEdgeCache, withinExactLimit, withinLocalLimit, type OriginEnv,
@@ -73,7 +75,8 @@ export function originFront<E extends OriginEnv & {RELEASE_SHA?: string}>(
           ? new Response(JSON.stringify({status: "error", reason: "origin_down", tools: options.tools, release_sha: env.RELEASE_SHA || "development", admission: options.admission}),
             {status: 503, headers: {"Content-Type": "application/json"}})
           : new Response(JSON.stringify({status: "ok", mode: "pass_through", tools: options.tools, release_sha: env.RELEASE_SHA || "development", admission: options.admission}),
-            {headers: {"Content-Type": "application/json"}}));
+            {headers: {"Content-Type": "application/json"}}),
+        {}, {fallback: "pass-through"});
     }
     if (request.method !== "POST") return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
     if (Number(request.headers.get("Content-Length") ?? "0") > MAX_BODY_BYTES) return tooLarge();
@@ -93,7 +96,7 @@ export function originFront<E extends OriginEnv & {RELEASE_SHA?: string}>(
           return rateLimited(request, options.label, options.perMinute, waitUntil, body);
         }
         return originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body},
-          () => inner(new Request(request, {body}), passThrough(env), ctx));
+          () => inner(new Request(request, {body}), passThrough(env), ctx), {}, {fallback: "pass-through"});
       },
     );
   };

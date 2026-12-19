@@ -69,6 +69,11 @@ def monitor_call_active() -> bool:
     return _monitor_call.get()
 
 
+# Per-request tally of cache hits and misses, so each tool call can report
+# whether this server answered it from its cache (see ToolCallTrace).
+_request_tally: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar("request_tally", default=None)
+
+
 def enabled_from_env(environment: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environment is None else environment
     return env.get(ENABLE_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
@@ -152,6 +157,9 @@ class ResponseCache:
         }
 
     def _count(self, hit: bool) -> None:
+        tally = _request_tally.get()
+        if tally is not None:
+            tally[0 if hit else 1] += 1
         monitor = monitor_call_active()
         if hit and monitor:
             self.monitor_hits += 1
@@ -236,3 +244,125 @@ class ResponseCache:
         finally:
             del self._inflight[key]
             future.set_result(shared)
+
+
+# --- Tool-call trace ------------------------------------------------------------
+#
+# Hosted only (MCP_RESPONSE_CACHE=1): one JSON line on stdout per tools/call,
+# with the Worker's random request ID, the tool name, the time taken, whether
+# this server's cache answered it and, where the server reports them, which
+# path answered (copy or live) and the copy's time. Never arguments, answers
+# or addresses. Each answer also carries X-1102tools-Origin-Cache (hit or miss)
+# and X-1102tools-Server-Ms, which the Worker logs on its own tool_call line.
+
+REQUEST_ID_HEADER = b"x-1102tools-request-id"
+_REQUEST_ID_CHARS = frozenset("0123456789abcdef")
+_TOOL_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+_MAX_TRACE_BODY = 65536
+
+
+def _request_id(scope: Mapping[str, Any]) -> str | None:
+    for name, value in scope.get("headers", ()):
+        if name.lower() == REQUEST_ID_HEADER:
+            rid = value.decode("latin-1")
+            if 8 <= len(rid) <= 64 and set(rid) <= _REQUEST_ID_CHARS:
+                return rid
+            return None
+    return None
+
+
+def _tool_name(body: bytes) -> str | None:
+    """The tools/call tool name in a request body, "other" for an odd one, else None."""
+    try:
+        message = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(message, dict) or message.get("method") != "tools/call":
+        return None
+    params = message.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    if isinstance(name, str) and 0 < len(name) <= 64 and name[0].isalpha() and set(name) <= _TOOL_NAME_CHARS:
+        return name
+    return "other"
+
+
+def cache_label(tally: list[int]) -> str | None:
+    """hit when every cached lookup hit, miss when any missed, None with no lookups."""
+    if tally[1]:
+        return "miss"
+    if tally[0]:
+        return "hit"
+    return None
+
+
+class ToolCallTrace:
+    """ASGI wrapper: per-request cache tally, trace headers and one log line per tool call."""
+
+    def __init__(self, app, *, enabled: bool | None = None, clock: Callable[[], float] = time.monotonic,
+                 emit: Callable[[str], None] | None = None) -> None:
+        self._traced = app
+        self.enabled = enabled_from_env() if enabled is None else enabled
+        self.clock = clock
+        self.emit = emit or (lambda line: print(line, flush=True))
+
+    def __getattr__(self, name: str) -> Any:
+        # The wrapped app's attributes (its inner app, admission limits, line stats) stay reachable.
+        if name == "_traced":
+            raise AttributeError(name)
+        return getattr(self._traced, name)
+
+    async def __call__(self, scope, receive, send):
+        if not self.enabled or scope.get("type") != "http" or scope.get("path") != "/mcp" or scope.get("method") != "POST":
+            return await self._traced(scope, receive, send)
+        started = self.clock()
+        body = bytearray()
+        tally = [0, 0]
+        token = _request_tally.set(tally)
+        status = 0
+        sent: dict[str, str] = {}
+
+        async def receive_body():
+            message = await receive()
+            if message.get("type") == "http.request" and len(body) < _MAX_TRACE_BODY:
+                body.extend(message.get("body", b"")[: _MAX_TRACE_BODY - len(body)])
+            return message
+
+        async def send_traced(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = int(message.get("status", 0))
+                headers = list(message.get("headers", []))
+                for name, value in headers:
+                    key = name.decode("latin-1").lower()
+                    if key in ("x-1102tools-answer", "x-1102tools-copy-ms", "x-1102tools-no-edge-cache"):
+                        sent[key] = value.decode("latin-1")
+                label = cache_label(tally)
+                if label:
+                    headers.append((b"x-1102tools-origin-cache", label.encode("ascii")))
+                ms = int((self.clock() - started) * 1000)
+                headers.append((b"x-1102tools-server-ms", str(ms).encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            return await self._traced(scope, receive_body, send_traced)
+        finally:
+            _request_tally.reset(token)
+            tool = _tool_name(bytes(body))
+            if tool is not None:
+                record: dict[str, Any] = {
+                    "event": "tool_call", "rid": _request_id(scope), "tool": tool, "status": status,
+                    "ms": int((self.clock() - started) * 1000), "origin_cache": cache_label(tally),
+                }
+                answer = sent.get("x-1102tools-answer")
+                if answer in ("copy", "live"):
+                    record["answer"] = answer
+                copy_ms = sent.get("x-1102tools-copy-ms", "")
+                if copy_ms.isdigit():
+                    record["copy_ms"] = int(copy_ms)
+                if sent.get("x-1102tools-no-edge-cache") == "1":
+                    record["edge_cache"] = "skip"
+                try:
+                    self.emit(json.dumps(record, separators=(",", ":")))
+                except Exception:  # logging never changes an answer
+                    pass

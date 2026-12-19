@@ -322,3 +322,80 @@ def test_monitor_header_detection(rc):
     assert not rc.is_monitor_scope({"headers": [(b"x-1102tools-monitor", b"0")]})
     assert not rc.is_monitor_scope({"headers": [(b"user-agent", b"Claude-User")]})
     assert not rc.is_monitor_scope({})
+
+
+# --- ToolCallTrace ----------------------------------------------------------------
+
+
+def _trace_app(rc, *, hits=0, misses=0, extra_headers=()):
+    cache = rc.ResponseCache(max_bytes=1 << 20, max_entry_bytes=1 << 16, enabled=True)
+
+    async def inner(scope, receive, send):
+        while True:
+            message = await receive()
+            if not message.get("more_body"):
+                break
+        for i in range(misses):
+            await cache.get_or_fetch(f"m{i}", 60, _bytes(b"x"), bytes)
+        for _ in range(hits):
+            await cache.get_or_fetch("m0", 60, _bytes(b"x"), bytes)
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json"), *extra_headers]})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    return inner
+
+
+def _bytes(content):
+    async def fetch():
+        return content
+    return fetch
+
+
+def _run_traced(rc, app, body, headers=()):
+    lines, sent = [], []
+    trace = rc.ToolCallTrace(app, enabled=True, emit=lines.append)
+    scope = {"type": "http", "path": "/mcp", "method": "POST", "headers": list(headers)}
+    chunks = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        return chunks.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(trace(scope, receive, send))
+    return lines, dict(sent[0]["headers"])
+
+
+def test_trace_logs_one_line_per_tool_call_without_arguments(rc):
+    import json as _json
+    body = _json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "search_awards", "arguments": {"keyword": "secret-term"}}}).encode()
+    rid = b"0123456789abcdef01234567"
+    lines, headers = _run_traced(
+        rc, _trace_app(rc, misses=1, extra_headers=[(b"x-1102tools-answer", b"copy"), (b"x-1102tools-copy-ms", b"12"),
+                                                    (b"x-1102tools-no-edge-cache", b"1")]),
+        body, [(b"x-1102tools-request-id", rid)])
+    assert headers[b"x-1102tools-origin-cache"] == b"miss"
+    assert headers[b"x-1102tools-server-ms"].isdigit()
+    assert len(lines) == 1 and "secret-term" not in lines[0]
+    record = _json.loads(lines[0])
+    assert record["rid"] == rid.decode() and record["tool"] == "search_awards" and record["status"] == 200
+    assert record["origin_cache"] == "miss" and record["answer"] == "copy" and record["copy_ms"] == 12
+    assert record["edge_cache"] == "skip"
+
+
+def test_trace_reports_hits_and_ignores_other_methods_and_bad_ids(rc):
+    import json as _json
+    call = _json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t"}}).encode()
+    app = _trace_app(rc, misses=1, hits=0)
+    lines, headers = _run_traced(rc, app, call, [(b"x-1102tools-request-id", b"not a hex id!")])
+    assert _json.loads(lines[0])["rid"] is None
+    # Only hits: hit. A second tool call in the same app sees m0 cached.
+    lines, headers = _run_traced(rc, _trace_app(rc, misses=0, hits=0), call)
+    assert b"x-1102tools-origin-cache" not in headers
+    assert _json.loads(lines[0])["origin_cache"] is None
+    listing = _json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+    lines, _ = _run_traced(rc, _trace_app(rc), listing)
+    assert lines == []
+    assert rc.cache_label([2, 0]) == "hit" and rc.cache_label([2, 1]) == "miss" and rc.cache_label([0, 0]) is None

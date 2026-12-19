@@ -201,6 +201,28 @@ export interface OriginEnv {
 export const ORIGIN_BREAKER_MS = 30_000;
 // Just past the server's 55-second admission deadline.
 export const ORIGIN_DEADLINE_MS = 58_000;
+// How long a call that is not a tool call (initialize, tools/list, /health)
+// may wait for the Origin's response headers before the fallback answers.
+// Tool calls keep ORIGIN_DEADLINE_MS: the servers answer JSON, so their
+// headers arrive only with the finished answer.
+export const ORIGIN_HEADER_DEADLINE_MS = 15_000;
+// How long an Origin release seen on another release is trusted before
+// /health is asked again; until then calls go straight to the fallback.
+export const RELEASE_RECHECK_MS = 15_000;
+const RELEASE_PROBE_MS = 5_000;
+
+// --- Request IDs ---------------------------------------------------------------
+//
+// Every request the Worker forwards carries a random ID, minted here (a client
+// cannot choose it). The Origin's gateway and servers log it, the tool_call
+// line logs it, and the answer returns it, so one call can be followed across
+// the edge, the gateway and the server. It identifies a request, never a person.
+export const REQUEST_ID_HEADER = "X-1102tools-Request-Id";
+
+export function mintRequestId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+}
 
 // The Origin never sees who is calling.
 const CLIENT_HEADERS = [
@@ -208,7 +230,7 @@ const CLIENT_HEADERS = [
   "x-real-ip", "forwarded", "cf-ipcountry", "cf-ipcity", "cf-ipcontinent", "cf-iplatitude",
   "cf-iplongitude", "cf-postal-code", "cf-region", "cf-region-code", "cf-metro-code", "cf-timezone",
   "cf-ray", "cf-visitor", "cf-worker", "cdn-loop", "user-agent", "referer", "host",
-  "x-1102tools-monitor", "x-1102tools-monitor-secret", "x-origin-auth",
+  "x-1102tools-monitor", "x-1102tools-monitor-secret", "x-origin-auth", "x-1102tools-request-id",
 ];
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -247,9 +269,56 @@ export function sanitizeForwardHeaders(
 }
 
 const originBrokenUntil = new Map<string, number>();
+// The release each Origin last reported (X-1102tools-Release or /health), per isolate.
+const originReleaseSeen = new Map<string, {sha: string | null; at: number}>();
 
 export function resetOriginProbes(): void {
   originBrokenUntil.clear();
+  originReleaseSeen.clear();
+}
+
+function anySignal(a: AbortSignal, b: AbortSignal): AbortSignal {
+  const any = (AbortSignal as {any?: (signals: AbortSignal[]) => AbortSignal}).any;
+  if (typeof any === "function") return any.call(AbortSignal, [a, b]);
+  const controller = new AbortController();
+  for (const signal of [a, b]) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener("abort", () => controller.abort(signal.reason), {once: true});
+  }
+  return controller.signal;
+}
+
+function timeoutError(message: string): Error {
+  const error = new Error(message);
+  error.name = "TimeoutError";
+  return error;
+}
+
+/** True when the Origin is known to run another release, asking its /health
+ * again (briefly) once the last report is RELEASE_RECHECK_MS old. Unknown
+ * means false: the call is sent and its X-1102tools-Release decides. */
+async function knownOtherRelease(base: string, env: OriginEnv, now: () => number, recheckMs: number, requestId: string): Promise<boolean> {
+  const seen = originReleaseSeen.get(base);
+  if (!env.RELEASE_SHA || !seen || seen.sha === env.RELEASE_SHA) return false;
+  if (now() - seen.at < recheckMs) return true;
+  let sha = seen.sha;
+  try {
+    const response = await fetch(`${base}/health`, {
+      method: "GET",
+      headers: {"X-Origin-Auth": env.ORIGIN_SECRET!, [REQUEST_ID_HEADER]: requestId},
+      signal: AbortSignal.timeout(RELEASE_PROBE_MS),
+    });
+    if (response.ok && isJson(response)) {
+      const health = await response.json().catch(() => null) as {release_sha?: unknown} | null;
+      sha = typeof health?.release_sha === "string" ? health.release_sha : null;
+    } else {
+      await response.body?.cancel();
+    }
+  } catch {
+    // Unreachable: keep what was last seen; the breaker handles outages.
+  }
+  originReleaseSeen.set(base, {sha, at: now()});
+  return sha !== env.RELEASE_SHA;
 }
 
 function isJson(response: Response): boolean {
@@ -264,17 +333,22 @@ export function isOriginFailure(response: Response): boolean {
   return [403, 404, 500, 502, 503, 504].includes(response.status) || response.status >= 520;
 }
 
-function tagged(response: Response, backend: string): Response {
+function tagged(response: Response, backend: string, requestId?: string, originMs?: number): Response {
   const out = new Response(response.body, response);
   out.headers.set("X-1102tools-Backend", backend);
+  if (requestId) out.headers.set(REQUEST_ID_HEADER, requestId);
+  if (originMs !== undefined) out.headers.set("X-1102tools-Origin-Ms", String(originMs));
   return out;
 }
 
 /**
- * Sends the request optimistically to the Origin when it is configured and
- * its per-isolate circuit breaker is closed, else to `container`. `headers` are
- * the container-bound headers; client-identifying ones are removed for the
- * origin. `extra` adds origin-only headers.
+ * Sends the request optimistically to the Origin when it is configured, its
+ * per-isolate circuit breaker is closed and it is not known to run another
+ * release, else to `container`. `headers` are the container-bound headers;
+ * client-identifying ones are removed for the origin. `extra` adds origin-only
+ * headers. Every answer carries X-1102tools-Request-Id; `fallback` names the
+ * backend that answers when the Origin does not ("container", or
+ * "pass-through" for a Worker that asks the government API itself).
  */
 export async function originFirst(
   env: OriginEnv,
@@ -282,30 +356,55 @@ export async function originFirst(
   init: {method: string; headers: Headers; body: ArrayBuffer | null},
   container: () => Promise<Response>,
   extra: Record<string, string> = {},
-  options?: {now?: () => number; breakerMs?: number; deadlineMs?: number},
+  options?: {now?: () => number; breakerMs?: number; deadlineMs?: number; headerDeadlineMs?: number;
+    releaseRecheckMs?: number; requestId?: string; fallback?: string},
 ): Promise<Response> {
   // Strip untrusted client-supplied monitor and origin-auth headers centrally
   // so neither the Origin nor the container fallback sees spoofed values.
   const trustedMonitor = isAuthenticatedMonitor(init.headers, env);
   sanitizeForwardHeaders(init.headers, env);
+  const requestId = options?.requestId ?? mintRequestId();
+  init.headers.set(REQUEST_ID_HEADER, requestId);
+  const fallback = options?.fallback ?? "container";
   const base = env.ORIGIN_URL?.replace(/\/+$/, "");
   let reason = "not_configured";
+  let originMs: number | undefined;
   if (base && env.ORIGIN_SECRET) {
     const now = options?.now ?? Date.now;
     const breakerMs = options?.breakerMs ?? ORIGIN_BREAKER_MS;
     const deadlineMs = options?.deadlineMs ?? ORIGIN_DEADLINE_MS;
+    const toolCall = path !== "/health" && toolName(init.body) !== null;
+    const headerMs = toolCall ? null : Math.min(deadlineMs, options?.headerDeadlineMs ?? ORIGIN_HEADER_DEADLINE_MS);
     if ((originBrokenUntil.get(base) ?? 0) > now()) {
       reason = "circuit_open";
+    } else if (path !== "/health"
+      && await knownOtherRelease(base, env, now, options?.releaseRecheckMs ?? RELEASE_RECHECK_MS, requestId)) {
+      // Decided before sending: no call is made only to be thrown away.
+      reason = "release_mismatch";
     } else {
       const headers = new Headers(init.headers);
       for (const name of CLIENT_HEADERS) headers.delete(name);
       if (trustedMonitor) headers.set("X-1102tools-Monitor", "1");
       for (const [name, value] of Object.entries(extra)) if (value) headers.set(name, value);
       headers.set("X-Origin-Auth", env.ORIGIN_SECRET);
+      headers.set(REQUEST_ID_HEADER, requestId);
+      const started = Date.now();
+      // Two clocks: the response headers must arrive within headerMs; the
+      // whole answer, body included, within deadlineMs.
+      const firstByte = new AbortController();
+      const firstByteTimer = headerMs === null ? undefined
+        : setTimeout(() => firstByte.abort(timeoutError("origin headers")), headerMs);
+      const signal = anySignal(firstByte.signal, AbortSignal.timeout(deadlineMs));
       try {
-        const response = await fetch(`${base}${path}`, {
-          method: init.method, headers, body: init.body, signal: AbortSignal.timeout(deadlineMs),
-        });
+        let response: Response;
+        try {
+          response = await fetch(`${base}${path}`, {method: init.method, headers, body: init.body, signal});
+        } finally {
+          clearTimeout(firstByteTimer);
+        }
+        originMs = Date.now() - started;
+        const reported = response.headers.get("X-1102tools-Release");
+        if (reported !== null) originReleaseSeen.set(base, {sha: reported, at: now()});
         if (isOriginFailure(response)) {
           reason = `origin_${response.status}`;
           await response.body?.cancel();
@@ -320,33 +419,39 @@ export async function originFirst(
               const parsed = JSON.parse(text);
               if (isObject(parsed)) health = parsed as {status?: string; release_sha?: string};
             } catch {}
+            if (health?.status === "ok") {
+              originReleaseSeen.set(base, {sha: typeof health.release_sha === "string" ? health.release_sha : null, at: now()});
+            }
             if (health?.status === "ok" && (!env.RELEASE_SHA || health.release_sha === env.RELEASE_SHA)) {
               originBrokenUntil.delete(base);
-              console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status}));
-              return tagged(new Response(text, response), "origin");
+              console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status, rid: requestId, origin_ms: originMs}));
+              return tagged(new Response(text, response), "origin", requestId, originMs);
             }
             reason = health?.status === "ok" ? "release_mismatch" : "origin_unhealthy";
           }
         } else {
-          const originRelease = response.headers.get("X-1102tools-Release");
-          if (env.RELEASE_SHA && originRelease !== env.RELEASE_SHA) {
+          if (env.RELEASE_SHA && reported !== env.RELEASE_SHA) {
+            // Remembered: later calls skip the Origin until /health reports this release.
+            originReleaseSeen.set(base, {sha: reported, at: now()});
             reason = "release_mismatch";
             await response.body?.cancel();
           } else {
             originBrokenUntil.delete(base);
-            console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status}));
-            return tagged(response, "origin");
+            console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status, rid: requestId, origin_ms: originMs}));
+            return tagged(response, "origin", requestId, originMs);
           }
         }
       } catch (error) {
-        reason = error instanceof Error && error.name === "TimeoutError" ? "origin_timeout" : "origin_unreachable";
+        reason = firstByte.signal.aborted ? "origin_header_timeout"
+          : error instanceof Error && error.name === "TimeoutError" ? "origin_timeout" : "origin_unreachable";
       }
-      originBrokenUntil.set(base, now() + breakerMs);
+      // A release mismatch is not an outage: the release check above handles it.
+      if (reason !== "release_mismatch") originBrokenUntil.set(base, now() + breakerMs);
     }
   }
   const response = await container();
-  console.log(JSON.stringify({event: "backend", backend: "container", reason, status: response.status}));
-  return tagged(response, "container");
+  console.log(JSON.stringify({event: "backend", backend: fallback, reason, status: response.status, rid: requestId, ...(originMs !== undefined ? {origin_ms: originMs} : {})}));
+  return tagged(response, fallback, requestId);
 }
 
 // --- Tool-call log ------------------------------------------------------------
@@ -591,6 +696,8 @@ export function callResult(text: string): CallResult {
 
 export interface ToolCallRecord {
   event: "tool_call";
+  /** The request's random ID (X-1102tools-Request-Id), also in the Origin's logs. */
+  rid?: string;
   service: string;
   tool: string;
   client: string;
@@ -599,10 +706,20 @@ export interface ToolCallRecord {
   cache: string | null;
   scope?: string;
   archive_yield?: string;
+  /** For a SAM.gov call that read archived opportunities: the store that answered. */
+  archive_backend?: "origin" | "d1";
   edits?: boolean;
   params?: string[];
   /** Which path answered on the Origin: its local copy or the live government API. */
   answer?: "copy" | "live";
+  /** Time to the Origin's response headers, measured here. */
+  origin_ms?: number;
+  /** The Origin server's own time for the call, as it reports it. */
+  server_ms?: number;
+  /** Whether the Origin answered from its own cache. */
+  origin_cache?: "hit" | "miss";
+  /** For an edge hit, the backend that produced the stored answer. */
+  cached_from?: string;
   status: number;
   result: CallResult["result"];
   upstream: number | null;
@@ -681,6 +798,14 @@ function decodeMcpHeader(value: string | null): string | null {
   }
 }
 
+// Kept with each edge entry and returned on a hit: which path answered on the
+// Origin (copy or live), the release that answered, and the backend it came from.
+const PROVENANCE_HEADERS = ["X-1102tools-Answer", "X-1102tools-Release", "X-1102tools-Cached-From"];
+/** A fallback answer is kept at the edge at most this long (seconds). */
+export const FALLBACK_EDGE_TTL = 60;
+/** A server may shorten an answer's edge lifetime with this header (seconds). */
+export const EDGE_TTL_HEADER = "X-1102tools-Edge-Ttl";
+
 /** Edge L1 answer cache for Origin-backed MCP Workers (Cloudflare caches.default).
  * Caches successful JSON-RPC tools/call results under a SHA-256 fingerprint of
  * (service, release, protocolVariant[:variant], tool, canonical args), never storing
@@ -752,18 +877,18 @@ export async function withEdgeCache(
 
   const hit = await cache.match(key).catch(() => undefined);
   const cachedResult = hit && await hit.json().catch(() => undefined);
-  if (cachedResult !== undefined) {
-    return new Response(
-      JSON.stringify({jsonrpc: "2.0", id: message.id, result: cachedResult}),
-      {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json",
-          "X-1102tools-Cache": "hit",
-          "X-1102tools-Backend": "edge-cache",
-        },
-      },
-    );
+  if (hit && cachedResult !== undefined) {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-1102tools-Cache": "hit",
+      "X-1102tools-Backend": "edge-cache",
+    };
+    // Where the stored answer came from, kept with the entry.
+    for (const name of PROVENANCE_HEADERS) {
+      const value = hit.headers.get(name);
+      if (value) headers[name] = value;
+    }
+    return new Response(JSON.stringify({jsonrpc: "2.0", id: message.id, result: cachedResult}), {status: 200, headers});
   }
 
   const response = await fetchOrigin();
@@ -783,14 +908,24 @@ export async function withEdgeCache(
     || /program_activity_list_complete\\?":\s*false/.test(text)
     || /includes_sub_agencies\\?":\s*false/.test(text)
     || /lookups_failed\\?":\s*[1-9]\d*/.test(text)
-    || /posted_comments_error\\?":\s*"/.test(text);
+    || /posted_comments_error\\?":\s*"/.test(text)
+    // Nothing found is not kept: the data may arrive, and a wrong filter
+    // should not be repeated back for an hour.
+    || callResult(text).result === "empty";
   if (!skipEdgeStore && isObject(parsed) && isObject(parsed.result) && parsed.result.isError !== true && !isObject(parsed.error)) {
-    const put = cache.put(
-      key,
-      new Response(JSON.stringify(parsed.result), {
-        headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${seconds}`},
-      }),
-    ).catch(() => {});
+    let ttl = seconds;
+    // An answer from the fallback (the container or the Worker's own
+    // pass-through) is kept briefly, so the Origin's answer replaces it soon.
+    const backend = response.headers.get("X-1102tools-Backend");
+    if (backend === "container" || backend === "pass-through") ttl = Math.min(ttl, FALLBACK_EDGE_TTL);
+    const limit = Number(response.headers.get(EDGE_TTL_HEADER));
+    if (Number.isFinite(limit) && limit > 0) ttl = Math.min(ttl, Math.floor(limit));
+    const stored: Record<string, string> = {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`};
+    for (const name of PROVENANCE_HEADERS) {
+      const value = name === "X-1102tools-Cached-From" ? backend : response.headers.get(name);
+      if (value) stored[name] = value;
+    }
+    const put = cache.put(key, new Response(JSON.stringify(parsed.result), {headers: stored})).catch(() => {});
     if (options.waitUntil) {
       options.waitUntil(put);
     } else {
@@ -825,19 +960,36 @@ export async function logToolCall(
   }
   const scope = response.headers.get("X-1102tools-Scope");
   const archiveYield = response.headers.get("X-1102tools-Archive-Yield");
+  const archiveBackend = response.headers.get("X-1102tools-Archive-Backend");
   const edits = response.headers.get("X-1102tools-Edits") === "1";
   const rawParams = response.headers.get("X-1102tools-Params");
   const params = rawParams ? rawParams.split(",").filter(Boolean) : [];
   const rawAnswer = response.headers.get("X-1102tools-Answer");
   const answerPath = rawAnswer === "copy" || rawAnswer === "live" ? rawAnswer : null;
+  // Edge hits and Worker-answered calls get their ID here; forwarded calls carry originFirst's.
+  let rid = response.headers.get(REQUEST_ID_HEADER);
+  if (!rid || !/^[0-9a-f]{8,64}$/.test(rid)) {
+    rid = mintRequestId();
+    if (answer === response) answer = new Response(response.body, response);
+    answer.headers.set(REQUEST_ID_HEADER, rid);
+  }
+  const originMs = Number(response.headers.get("X-1102tools-Origin-Ms") ?? NaN);
+  const serverMs = Number(response.headers.get("X-1102tools-Server-Ms") ?? NaN);
+  const originCache = response.headers.get("X-1102tools-Origin-Cache");
+  const cachedFrom = response.headers.get("X-1102tools-Cached-From");
   const record: ToolCallRecord = {
-    event: "tool_call", service, tool, client, ...(client === "other" ? {program: programName(userAgent)} : {}),
+    event: "tool_call", rid, service, tool, client, ...(client === "other" ? {program: programName(userAgent)} : {}),
     backend: response.headers.get("X-1102tools-Backend"), cache: response.headers.get("X-1102tools-Cache"),
     ...(scope ? {scope} : {}),
     ...(archiveYield ? {archive_yield: archiveYield} : {}),
+    ...(archiveBackend === "origin" || archiveBackend === "d1" ? {archive_backend: archiveBackend} : {}),
     ...(edits ? {edits: true} : {}),
     ...(params.length ? {params} : {}),
     ...(answerPath ? {answer: answerPath} : {}),
+    ...(Number.isFinite(originMs) ? {origin_ms: originMs} : {}),
+    ...(Number.isFinite(serverMs) ? {server_ms: serverMs} : {}),
+    ...(originCache === "hit" || originCache === "miss" ? {origin_cache: originCache} : {}),
+    ...(cachedFrom ? {cached_from: cachedFrom} : {}),
     status: response.status, result: outcome.result, upstream: outcome.upstream,
     ms: Date.now() - started, meta: metaKeys(body),
   };
