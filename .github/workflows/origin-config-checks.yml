@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Shell scripts
-        run: shellcheck update.sh firewall.sh
+        run: shellcheck update.sh firewall.sh copy-src.sh
       - name: Compose file
         run: |
           # The real env file holds the origin secret and lives only on origin-host.
@@ -49,6 +49,10 @@ jobs:
         run: |
           python3 -m pip install -q 'starlette>=0.45,<1' pytest
           python3 -m pytest -q federal-register-copy/tests
+      - name: Copy check and copy-sync staging tests
+        run: |
+          python3 -m pip install -q pytest
+          cd ../.. && python3 -m pytest -q tests/test_origin_copy_health.py tests/test_origin_update_sh.py
       - name: Tunnel config
         run: |
           python3 -m pip install -q pyyaml

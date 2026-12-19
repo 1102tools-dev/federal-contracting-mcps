@@ -1,0 +1,22 @@
+[Unit]
+Description=Alarm when an origin copy or its sync fails or goes stale
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=origin
+Group=origin
+# docker: reads the copies' /health inside their containers (internal networks).
+SupplementaryGroups=docker
+# RESEND_API_KEY, ALERT_FROM, ALERT_TO (root-owned, readable by the service group).
+EnvironmentFile=/etc/mcp-origin/alert.env
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/sync/copy-health.py
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=origin-copy-check
+TimeoutStartSec=5min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+StateDirectory=origin-copy-check

@@ -238,3 +238,66 @@ def test_shr3_retries_gateway_recreate_after_mid_run_compose_failure(tmp_path: P
     assert r3.returncode == 0, r3.stderr
     calls_r3 = env_paths["calls_log"].read_text(encoding="utf-8")
     assert "up -d" not in calls_r3
+
+
+COPY_SRC_SH = ROOT / "deploy" / "origin" / "copy-src.sh"
+
+
+def _stage(repo: Path, src: Path) -> subprocess.CompletedProcess:
+    script = f'. {COPY_SRC_SH}; stage_copy_src "$1" "$2" scripts/load_x.py servers/x-mcp'
+    return subprocess.run(["bash", "-c", script, "-", str(repo), str(src)], capture_output=True, text=True)
+
+
+def _partial_clone(env_paths: dict[str, Path]) -> Path:
+    """Replace $ROOT/repo with a blob-less partial clone, as on the origin server."""
+    origin, work, repo = env_paths["origin"], env_paths["work"], env_paths["repo"]
+    for key in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
+        subprocess.run(["git", "-C", str(origin), "config", key, "true"], check=True)
+    (work / "scripts").mkdir(exist_ok=True)
+    (work / "servers" / "x-mcp").mkdir(parents=True, exist_ok=True)
+    (work / "scripts" / "load_x.py").write_text("print('v1')\n", encoding="utf-8")
+    (work / "servers" / "x-mcp" / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "loader"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, capture_output=True)
+    subprocess.run(["rm", "-rf", str(repo)], check=True)
+    subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{origin}", str(repo)],
+                   check=True, capture_output=True)
+    return repo
+
+
+def test_copy_syncs_never_fetch_and_update_sh_fetches_their_blobs(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    repo = _partial_clone(env_paths)
+    src = tmp_path / "copy" / "src"
+    src.parent.mkdir()
+
+    # Blobs missing and nothing staged: the sync fails without writing to the checkout.
+    res = _stage(repo, src)
+    assert res.returncode != 0 and "run update.sh" in res.stderr
+    assert not src.exists()
+
+    env = os.environ.copy()
+    env["PATH"] = f"{env_paths['bin_dir']}:{env['PATH']}"
+    env["MCP_ORIGIN_ROOT"] = str(env_paths["root"])
+    res = subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=env, capture_output=True, text=True)
+    assert "blobs for the copy syncs" in res.stdout, res.stderr
+
+    res = _stage(repo, src)
+    assert res.returncode == 0, res.stderr
+    assert (src / "scripts" / "load_x.py").read_text() == "print('v1')\n"
+
+    # A new commit the sync sees before update.sh fetched its blobs: keep the staged code.
+    work = env_paths["work"]
+    (work / "scripts" / "load_x.py").write_text("print('v2')\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "commit", "-qam", "v2"], check=True)
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin"], check=True)
+    res = _stage(repo, src)
+    assert res.returncode == 0 and "staged last time" in res.stderr
+    assert (src / "scripts" / "load_x.py").read_text() == "print('v1')\n"
+
+    subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=env, capture_output=True, text=True)
+    res = _stage(repo, src)
+    assert res.returncode == 0 and not res.stderr, res.stderr
+    assert (src / "scripts" / "load_x.py").read_text() == "print('v2')\n"

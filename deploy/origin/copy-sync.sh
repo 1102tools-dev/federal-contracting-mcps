@@ -4,7 +4,8 @@
 # their packages (a no-op until the weekly data refresh lands on main),
 # Acquisition.gov from the live site, 3 seconds between requests. The loader
 # and its package come from origin/main of the checkout update.sh fetches
-# every 5 minutes. Usage: copy-sync.sh gsa-perdiem|bls-oews|acquisition-gov
+# every 5 minutes; update.sh also fetches the files this reads, because this
+# unit may not write to the checkout (see copy-src.sh). Usage: copy-sync.sh gsa-perdiem|bls-oews|acquisition-gov
 set -euo pipefail
 slug=${1:?usage: copy-sync.sh <slug>}
 case "$slug" in
@@ -18,12 +19,15 @@ DB=$DATA/db/$slug.sqlite
 loader=scripts/load_${slug//-/_}.py
 [[ -f $DB ]] || { echo "no copy at $DB; seed it first" >&2; exit 1; }
 
+# shellcheck source=deploy/origin/copy-src.sh
+. "$(dirname "$0")/copy-src.sh"
 src=$DATA/src
-rm -rf "$src.new" && mkdir -p "$src.new"
-git -C "$REPO" archive origin/main "$loader" "deploy/$slug/schema.sql" "servers/$slug-mcp" | tar -x -C "$src.new"
-rm -rf "$src" && mv "$src.new" "$src"
+stage_copy_src "$REPO" "$src" "$loader" "deploy/$slug/schema.sql" "servers/$slug-mcp"
 
 export UV_PROJECT_ENVIRONMENT=$DATA/venv
 uv run -q --frozen --python 3.12 --project "$src/servers/$slug-mcp" \
-  python "$src/$loader" --local "$DB" > "$DATA/last-refresh.json"
+  python "$src/$loader" --local "$DB" > "$DATA/last-refresh.json.new"
+mv -f "$DATA/last-refresh.json.new" "$DATA/last-refresh.json"
+# Written only after a successful run; the origin copy check alarms when it ages.
+touch "$DATA/last-ok"
 echo "refresh: $(cat "$DATA/last-refresh.json")"
