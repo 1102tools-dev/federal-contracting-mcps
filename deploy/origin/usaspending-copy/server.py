@@ -918,14 +918,16 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     elif kind == "child_idvs":
         cond, args = "a.parent_award_id_piid = ? AND a.parent_award_agency_id = ? AND a.award_or_idv_flag = 'IDV'", [piid, agency]
     elif kind == "grandchild_awards":
+        # The child IDVs come from the hot copy sorted by parent PIID when it is there (the base has no indexes).
+        kids = "hot.idv_kids" if _kids_source(db, AMOUNT_COLS + ", parent_award_id_piid") == "hot.idv_kids" else "awards"
         cond = ("a.award_or_idv_flag = 'AWARD' AND (a.parent_award_id_piid, a.parent_award_agency_id) IN ("
-                "SELECT award_id_piid, awarding_sub_agency_code FROM awards WHERE parent_award_id_piid = ? "
+                f"SELECT award_id_piid, awarding_sub_agency_code FROM {kids} WHERE parent_award_id_piid = ? "
                 "AND parent_award_agency_id = ? AND award_or_idv_flag = 'IDV')")
         args = [piid, agency]
     else:
         raise Pass("child_type")
     col = CHILD_SORT_COLS[sort]
-    if kind in ("child_awards", "child_idvs") and _kids_source(db, CHILD_COLS) == "hot.idv_kids":
+    if _kids_source(db, CHILD_COLS) == "hot.idv_kids":  # every child and grandchild has a parent PIID
         # Sorted by parent PIID: the filter, sort and page run in SQL (an IDV can have 700k+ children).
         rows = db.execute(f"SELECT {CHILD_COLS} FROM hot.idv_kids a WHERE {cond} ORDER BY a.\"{col}\" {order} "
                           f"NULLS LAST, a.contract_award_unique_key {order} LIMIT ? OFFSET ?",
@@ -2167,14 +2169,30 @@ def _children(db: Any, piid: str, agency: str) -> list[tuple]:
     return [r for r in rows if r[2] == agency]
 
 
+TX_SUM_COLS = ("contract_award_unique_key", "federal_action_obligation", "base_and_exercised_options_value",
+               "base_and_all_options_value")
+
+
 def _tx_sums(db: Any, keys: list[str]) -> dict[str, tuple[Any, Any, Any]]:
     """{award key: (obligated, base and exercised options, base and all options)}: sums over the award's
-    transactions, which is how USAspending computes an award's totals. One indexed equality per award (~1 ms);
-    an IN list or a join makes DuckDB scan every transaction."""
+    transactions, which is how USAspending computes an award's totals. Read from the hot copy (sorted by award) when
+    it holds the option values: one IN list for many awards, one equality each for a few."""
     out: dict[str, tuple[Any, Any, Any]] = {}
-    for k in dict.fromkeys(keys):
+    # The base keeps no indexes (load.py drops them): a lookup on tx scans 99M rows; tx_by_award is sorted by award.
+    src = "hot.tx_by_award" if _hot("tx_by_award") and set(TX_SUM_COLS) <= _hot_columns(db, "tx_by_award") else "tx"
+    keys = list(dict.fromkeys(keys))
+    if src != "tx" and len(keys) > 8:
+        # Measured 2026-12-19 on 99M rows: one IN list ~2.5 s for 60 to 3,000 awards; 0.2-0.4 s per scattered key.
+        for k, n, ob, ex, al in db.execute(
+                "SELECT contract_award_unique_key, count(*), sum(federal_action_obligation), "
+                "sum(base_and_exercised_options_value), sum(base_and_all_options_value) FROM hot.tx_by_award "
+                f"WHERE contract_award_unique_key IN ({','.join('?' * len(keys))}) GROUP BY 1", keys).fetchall():
+            if n:
+                out[k] = (ob, ex, al)
+        return out
+    for k in keys:
         row = db.execute("SELECT count(*), sum(federal_action_obligation), sum(base_and_exercised_options_value), "
-                         "sum(base_and_all_options_value) FROM tx WHERE contract_award_unique_key = ?", [k]).fetchone()
+                         f"sum(base_and_all_options_value) FROM {src} WHERE contract_award_unique_key = ?", [k]).fetchone()
         if row and row[0]:
             out[k] = (row[1], row[2], row[3])
     return out
@@ -2440,8 +2458,10 @@ def _warm_build(key: tuple[str, str]) -> None:
     t = time.monotonic()
     try:
         db, _ = _connections()
-        # One indexed lookup per index, so the first real calls find them loaded.
-        for sql in ("SELECT count(*) FROM tx WHERE contract_award_unique_key = 'x'",
+        # One indexed lookup per index, so the first real calls find them loaded. A base without indexes (load.py
+        # drops them) would scan every row instead: skip it.
+        has_idx = db.execute("SELECT count(*) FROM duckdb_indexes() WHERE database_name = current_database()").fetchone()[0]
+        for sql in () if not has_idx else ("SELECT count(*) FROM tx WHERE contract_award_unique_key = 'x'",
                     "SELECT count(*) FROM awards WHERE contract_award_unique_key = 'x'",
                     "SELECT count(*) FROM awards WHERE parent_award_id_piid = 'x'",
                     "SELECT count(*) FROM awards WHERE award_id_piid = 'x'",
