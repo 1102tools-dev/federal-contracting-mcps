@@ -10,5 +10,6 @@ import worker, {type Env} from "./worker.ts";
 if (import.meta.main) {
   const copy = new SqliteCopy(process.env.COPY_DB ?? "/data/acquisition-gov.sqlite");
   const env = {DB: sqliteD1(() => copy.get()), REQUEST_LIMITER: ADMIT_ALL, RELEASE_SHA: releaseSha()} as unknown as Env;
-  serveOrigin("acquisition-gov.1102tools.com", (request, ctx) => worker.fetch(request, env, ctx));
+  // Answers carry the copy's data version and are kept at the edge at most an hour.
+  serveOrigin("acquisition-gov.1102tools.com", (request, ctx) => worker.fetch(request, env, ctx), {copy, edgeTtl: 3600});
 }

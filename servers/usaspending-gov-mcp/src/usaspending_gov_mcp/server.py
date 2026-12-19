@@ -709,6 +709,9 @@ async def _cached(method: str, path: str, parse, *, params=None, body=None):
     # The copy answered (now or earlier): no pacer, no shared budget, no upstream version read.
     if not fetched:
         _copy_stat(tool)["cached"] += 1
+    if trace is not None and version is not None:
+        # Sent as X-1102tools-Data-Version (http.py): the edge retires answers from an older copy.
+        trace.setdefault("versions", set()).add(version)
     _record_source("copy")
     return result
 
