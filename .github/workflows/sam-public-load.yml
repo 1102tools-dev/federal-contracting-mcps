@@ -9,6 +9,10 @@ on:
         description: Test existing analytics and D1 credential without loading data
         type: boolean
         default: false
+      force_entities:
+        description: Reload the current monthly entities file even if it is already loaded (after a loader fix)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +59,7 @@ jobs:
         if: ${{ vars.SAM_PUBLIC_ENTITIES_RELOAD_ENABLED == 'true' && !inputs.credential_check_only }}
         continue-on-error: true
         run: |
-          python scripts/load_sam_public.py --remote --kind entities --cost-report-directory entities-cost-report > entities-status.json
+          python scripts/load_sam_public.py --remote --kind entities ${{ inputs.force_entities && '--force' || '' }} --cost-report-directory entities-cost-report > entities-status.json
           { echo '### Entities'; echo '```json'; cat entities-status.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Load newest daily exclusions
         id: exclusions
