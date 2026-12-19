@@ -758,9 +758,10 @@ test("the origin server's own code answers current text from its SQLite copy", a
 test("the origin server's answer cache stays within its size", async () => {
   const {MemoryCache} = await import("../src/origin.ts");
   const cache = new MemoryCache(8000);
-  for (let i = 0; i < 20; i++) await cache.put(new Request(`https://k/${i}`), new Response("x".repeat(400)));
+  const kept = () => ({headers: {"Cache-Control": "max-age=60"}});
+  for (let i = 0; i < 20; i++) await cache.put(new Request(`https://k/${i}`), new Response("x".repeat(400), kept()));
   assert.equal(await cache.match(new Request("https://k/0")), undefined);
   assert.equal(await (await cache.match(new Request("https://k/19")))!.text(), "x".repeat(400));
-  await cache.put(new Request("https://k/big"), new Response("x".repeat(5000)));
+  await cache.put(new Request("https://k/big"), new Response("x".repeat(5000), kept()));
   assert.equal(await cache.match(new Request("https://k/big")), undefined, "one answer may not take over the cache");
 });
