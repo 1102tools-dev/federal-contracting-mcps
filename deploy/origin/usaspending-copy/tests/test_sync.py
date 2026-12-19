@@ -224,6 +224,7 @@ def test_lock_blocks_a_second_run(copy):
 # --- change windows: catch up from the last good run, DoD's late releases, gap limit -------------------------
 
 D = sync.dt.date
+REAL_FETCH = sync.fetch_export
 
 
 def test_covered_through_prefers_manifest_then_source_files(tmp_path):
@@ -240,11 +241,11 @@ def test_covered_through_prefers_manifest_then_source_files(tmp_path):
 
 def test_change_windows_daily_and_after_a_gap():
     w = sync.change_windows(D(2026, 12, 19), D(2026, 12, 18), 30)
-    assert w["modified"] == (D(2026, 12, 16), D(2026, 12, 20))
+    assert w["modified"] == (D(2026, 12, 13), D(2026, 12, 20))  # 5-day margin: the newest days load late
     # DoD actions released (signed + 84..96 days) on any day from the window start through today.
-    assert w["dod_actions"] == (D(2026, 9, 11), D(2026, 9, 26))
+    assert w["dod_actions"] == (D(2026, 9, 8), D(2026, 9, 26))
     w = sync.change_windows(D(2026, 12, 29), D(2026, 12, 18), 30)  # ten days offline: the gap is fetched
-    assert w["modified"][0] == D(2026, 12, 16) and w["dod_actions"] == (D(2026, 9, 11), D(2026, 10, 6))
+    assert w["modified"][0] == D(2026, 12, 13) and w["dod_actions"] == (D(2026, 9, 8), D(2026, 10, 6))
     with pytest.raises(sync.GapError):
         sync.change_windows(D(2027, 2, 1), D(2026, 12, 18), 30)
     assert sync.change_windows(D(2027, 2, 1), D(2026, 12, 18), 30, since=D(2026, 12, 1))["modified"][0] == D(2026, 12, 1)
@@ -257,7 +258,7 @@ def nightly(copy, monkeypatch):
     shutil.rmtree(data / "base-new")
     asked = []
 
-    def fake_fetch(data_dir, label, date_type, window, agency, wait):
+    def fake_fetch(data_dir, label, date_type, window, agency, wait, min_rows=0):
         asked.append((date_type, window, agency["name"]))
         name = f"{date_type}.zip"
         open(os.path.join(data_dir, "changes", name), "w").write("x")
@@ -276,6 +277,7 @@ def nightly(copy, monkeypatch):
 
     monkeypatch.setattr(sync, "fetch_export", fake_fetch)
     monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync, "usaspending_last_updated", lambda: D.today())
     return data, hot, asked, applied
 
 
@@ -285,7 +287,7 @@ def test_nightly_fetches_from_last_good_run_and_records_it(nightly):
     m["changes_through"] = str(D.today() - sync.dt.timedelta(days=5))
     (data / "manifest.json").write_text(json.dumps(m))
     assert run(data, hot) == 0
-    start = D.today() - sync.dt.timedelta(days=7)
+    start = D.today() - sync.dt.timedelta(days=10)
     assert asked == [("last_modified_date", (start, D.today() + sync.dt.timedelta(days=1)), "All"),
                      ("action_date", (start - sync.dt.timedelta(days=96), D.today() - sync.dt.timedelta(days=84)),
                       "Department of Defense")]
@@ -378,3 +380,78 @@ def test_builders_get_init_label_and_no_swap(monkeypatch):
     assert cmd[cmd.index("--memory") + 1] == cmd[cmd.index("--memory-swap") + 1] == "5g"
     cmd = sync.apply_cmd("/d", "img", "base-a", "base-b", ["x.zip"], "5g")
     assert "--init" in cmd and cmd[cmd.index("--memory-swap") + 1] == "5g" and sync.LABEL in cmd
+
+
+def test_nightly_caps_the_data_date_at_usaspendings_last_update(nightly, monkeypatch, capsys):
+    """changes_through never claims a day USAspending has not finished loading."""
+    data, hot, asked, applied = nightly
+    lag = D.today() - sync.dt.timedelta(days=2)
+    monkeypatch.setattr(sync, "usaspending_last_updated", lambda: lag)
+    assert run(data, hot) == 0
+    after = manifest(data)
+    assert after["changes_through"] == str(lag) and after["data_date"] == str(lag)
+    assert "capped there" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("rows", [0, 50])
+def test_empty_or_tiny_export_changes_nothing(nightly, monkeypatch, capsys, rows):
+    data, hot, asked, applied = nightly
+    before = manifest(data)
+    monkeypatch.setattr(sync, "request_export", lambda *a, **k: "https://api.usaspending.gov/status")
+    monkeypatch.setattr(sync, "wait_for", lambda url, m: {"status": "finished", "total_rows": rows,
+                                                          "file_url": "https://files.usaspending.gov/x/y.zip"})
+    monkeypatch.setattr(sync, "download", lambda url, dest: pytest.fail("downloaded a broken export"))
+    monkeypatch.setattr(sync, "fetch_export", REAL_FETCH)
+    assert run(data, hot) == 6
+    assert applied == [] and manifest(data) == before
+    assert "ALERT" in capsys.readouterr().err
+
+
+def test_check_rows():
+    w = (D(2026, 12, 13), D(2026, 12, 20))
+    sync.check_rows("x", 50_000, w, 300)
+    sync.check_rows("x", None, w, 300)  # not reported: not checked
+    with pytest.raises(sync.SmallExportError):
+        sync.check_rows("x", 0, w, 0)
+    with pytest.raises(sync.SmallExportError):
+        sync.check_rows("x", 2_000, w, 300)
+
+
+def test_extract_deletes_reads_delta_d_rows(tmp_path):
+    import zipfile
+    z = tmp_path / "FY(All)_All_Contracts_Delta_20261216.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("part1.csv", 'correction_delete_ind,agency_id,contract_transaction_unique_key,transaction_description\n'
+                                'D,9700,T-1,"a quoted\nline break"\n,9700,T-2,changed\nd,9700,T-3,x\nD,9700,,no key\n')
+    out = tmp_path / "deletes.csv"
+    assert sync.extract_deletes(str(z), str(out), D(2026, 12, 16)) == 2
+    assert out.read_text().splitlines() == ["contract_transaction_unique_key,deleted_on", "T-1,2026-12-16",
+                                            "T-3,2026-12-16"]
+
+
+def test_deletes_are_off_by_default(nightly, monkeypatch):
+    data, hot, asked, applied = nightly
+    monkeypatch.setattr(sync, "delta_file", lambda today: pytest.fail("Delta file asked for without the flag"))
+    assert run(data, hot) == 0
+    assert "--deletes" not in applied[0] and "deletes_from" not in manifest(data)
+
+
+def test_deletes_passed_to_apply_when_on(nightly, monkeypatch):
+    data, hot, asked, applied = nightly
+
+    def fake_deletes(d, m, today):
+        open(os.path.join(d, "changes", "deletes-20261216.csv"), "w").write("contract_transaction_unique_key,deleted_on\n")
+        return ["deletes-20261216.csv"], "FY(All)_All_Contracts_Delta_20261216.zip"
+    monkeypatch.setattr(sync, "fetch_deletes", fake_deletes)
+    assert run(data, hot, "--apply-deletes") == 0
+    cmd = applied[-1]
+    assert cmd[cmd.index("--deletes") + 1] == "/data/changes/deletes-20261216.csv"
+    assert manifest(data)["deletes_from"] == "FY(All)_All_Contracts_Delta_20261216.zip"
+
+
+def test_failed_delete_list_still_applies_changes_and_flags_it(nightly, monkeypatch, capsys):
+    data, hot, asked, applied = nightly
+    monkeypatch.setattr(sync, "fetch_deletes", lambda *a: (_ for _ in ()).throw(OSError("403")))
+    assert run(data, hot, "--apply-deletes") == 7
+    assert "--deletes" not in applied[-1] and manifest(data)["base"].startswith("base-2")
+    assert "delete list failed" in capsys.readouterr().err

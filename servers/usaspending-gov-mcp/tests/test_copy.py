@@ -228,6 +228,16 @@ def test_connection_error_takes_the_live_path(env):
     assert server.copy_stats()["counts"]["get_award_detail"]["error"] == 1
 
 
+def test_copy_failures_are_logged_by_type_only(env, capsys):
+    """A copy failure that sends the call live is written to stderr (error type or HTTP status, never the request)."""
+    env["enable"]()
+    env["copy_reply"] = httpx.Response(503, json={"answer": COPY_AWARD, "data_date": "2026-12-17"})
+    assert asyncio.run(env["run"](detail)) == LIVE_AWARD
+    captured = capsys.readouterr()
+    assert "usaspending copy: HTTP 503 from the copy; answering from the live API" in captured.err
+    assert AWARD_ID not in captured.err and captured.out == ""
+
+
 def test_shadow_returns_live_and_counts(env):
     env["enable"](mode="shadow")
     env["copy_reply"] = {"answer": COPY_AWARD, "data_date": "2026-12-17"}

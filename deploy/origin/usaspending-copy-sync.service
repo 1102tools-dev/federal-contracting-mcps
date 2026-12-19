@@ -11,6 +11,8 @@ Type=oneshot
 # Exit 2 = apply or a derived build failed, or a disk was short: the old base stayed live (see ALERT lines).
 # Exit 4 = the gap since the last good run is too long to fetch in one export (sync.py --since to force).
 # Exit 5 = a change export failed (refused, blocked or timed out); nothing applied, the next run retries the window.
+# Exit 6 = an export was empty or abnormally small; nothing applied, the next run retries the window.
+# Deletions (sync.py --apply-deletes) are off here until run once by hand on a real Delta file (see README).
 User=origin
 WorkingDirectory=/opt/mcp-origin/usaspending-copy
 ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy --hot /var/lib/usaspending-copy-hot

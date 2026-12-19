@@ -4,7 +4,9 @@ Hosted USAspending keeps all 55 tools. Seventeen of them answer from this contra
 passing every call to api.usaspending.gov; anything the copy cannot answer exactly (a grant, an
 unsupported filter, a stale copy) still passes through. The local install is unchanged.
 
-Status: being built. Nothing here is live yet.
+Status: live on the Origin for the tools `deploy/origin/usaspending.env` lists (see its comments for the tools
+left out and why). `compare_live.py` is the check: it asks the copy and live USAspending the same questions and
+fails on any difference (daily as `usaspending-copy-compare.timer`, and by every audit).
 
 ## Source files (checked 2026-12-18)
 
@@ -23,11 +25,25 @@ Status: being built. Nothing here is live yet.
 
 ## Matching USAspending (from its public source, usaspending-api)
 
-- Keyword search (`filters.keywords`): each keyword matches when it is a prefix of the PIID, or a
-  phrase whose last word may be partial (Elasticsearch `phrase_prefix`) in any of: recipient name,
-  NAICS description, PSC description, PSC code, award and transaction descriptions, recipient and
-  parent UEI/DUNS. Several keywords are OR'd. SQLite FTS5 (`detail=full`) supports the same phrase
-  query with a prefix on the last word.
+- Keyword search on awards (`filters.keywords` in spending_by_award / _count): each keyword matches when it
+  is a prefix of the PIID, or a phrase whose last word may be partial (Elasticsearch `phrase_prefix`) in any
+  of the award index's fields: recipient name, NAICS description, PSC description, PSC code, the award
+  description, recipient and parent UEI/DUNS. Modification (transaction) descriptions are not in the award
+  index; the copy's `tx_descriptions` column serves the transaction-level searches only (matching it in award
+  search returned awards live does not, 2026-12-19). Several keywords are OR'd.
+- Award time window with no `date_type`: the award's latest action date >= start and its signing date <= end
+  (`AwardSearchTimePeriod`: `action_date` gte, `date_signed` lte); checked against live with PIID lookups.
+- Award amounts: an award's obligation and option values are the sums of its transactions
+  (`federal_action_obligation`, `base_and_exercised_options_value`, `base_and_all_options_value`), as
+  USAspending computes them. The bulk files' award-level columns (`total_dollars_obligated`,
+  `current_total_value_of_award`, `potential_total_value_of_award`) on the latest row can be stale
+  (N6523623F3039: 155.5M in the file, 133.8M live and summed). The copy stores the obligation sum per award
+  (`award_sum_obligation`) and sums options from `tx` per award when asked (one indexed lookup each).
+  Live's own award search index can trail its award record (W52P1J20C0005 on 2026-12-19: search 922.96M,
+  award detail 919.76M); the copy follows the award record.
+- Recipient autocomplete: live matches a phrase with a partial last word, or every word in any order, over
+  its recipient index (all recipients, latest names) and orders names by record count. The copy holds contract
+  recipients only, so it answers only with a full page of names and passes otherwise.
 - Transaction-level keywords (spending_by_transaction, spending_by_category) match each transaction on
   its own fields, not its award's: the award's name and code fields match every transaction of it, the
   transaction description (stemmed singular, Lucene `minimal_english`) only the transactions that say
@@ -68,7 +84,8 @@ Time: 288 s. A PIID lookup takes 3 ms; keyword matches take under 1 ms.
 `load.py apply`). Each run fetches two exports:
 
 - every contract transaction with `last_modified_date` from the day the last good run covered
-  (`changes_through` in `manifest.json`) minus 2 days, so a failed run or days offline leave no gap. A gap
+  (`changes_through` in `manifest.json`) minus 5 days (USAspending loads a day's changes over more than one night;
+  the newest day of an export is often partial), so a failed run or days offline leave no gap. A gap
   over `--max-gap-days` (30) is refused: `ALERT`, exit 4, nothing changes, the copy goes stale and passes
   through. Fetch it anyway with `sync.py --since YYYY-MM-DD`, or rebuild from full files.
 - Department of Defense transactions by `action_date`, 84-96 days before each day the first export covers.
@@ -76,7 +93,11 @@ Time: 288 s. A PIID lookup takes 3 ms; keyword matches take under 1 ms.
   (measured on the 2026-12-18 base: DoD rows stop at action week 2026-09-14; their `last_modified_date` is a
   median 20 days after the action), so the first export alone never sees them.
 
-`data_date` and `changes_through` advance only when both exports are applied and the new base is live. A run
+An export with 0 rows, or fewer than `--min-rows-per-day` (300) per day of the changed-records window (the
+smallest week seen averaged ~7,100 a day), is treated as broken: `ALERT`, exit 6, nothing applied.
+
+`data_date` and `changes_through` advance only when both exports are applied and the new base is live, and never
+past the day `GET /api/v2/awards/last_updated/` names (USAspending's own last load). A run
 first removes what a failed run left (`base-*.tmp`, `scratch/`, partial downloads, builder temp folders, and
 unpromoted bases except the newest). Builders and apply run with `--init`, a memory cap with no swap (apply and
 hot build 5 GB with DuckDB at 3 GB, slim 2 GB) and a label the unit's `ExecStopPost` uses to kill leftovers. The query service also reads two derived files per base from the fast internal disk
@@ -106,3 +127,36 @@ base's data between builds, so nothing goes stale except the data date, which th
 
 Rollback: point `manifest.json` back at the previous base (still on disk with its derived folder), or put
 back the previous `sync.py` (the copy then serves a new base from the slow disk until derived files exist).
+
+## Deletions (`sync.py --apply-deletes`, off by default)
+
+The custom exports carry no delete flag, so a transaction FPDS deletes stays in the copy. USAspending's monthly
+Delta file (`FY(All)_All_Contracts_Delta_YYYYMMDD.zip`, about 1.2 GB, listed by `list_monthly_files`) marks
+deletions with `correction_delete_ind = D`. With `--apply-deletes`, a run that sees a Delta file newer than
+`deletes_from` in the manifest downloads it once, keeps only its `D` rows as a delete list
+(`changes/deletes-YYYYMMDD.csv`: transaction key, file date) and passes it to `load.py apply --deletes`, which
+removes those transactions from the new base and rebuilds their awards (an award with nothing left goes). A
+transaction modified on or after the file's date is newer than the deletion and is kept. If the delete list
+fails, the changes still apply and the run exits 7 (`ALERT`).
+
+Tested on synthetic files only (tests/test_load.py, tests/test_sync.py); not yet run on a real Delta file. To turn
+it on: run `sync.py --apply-deletes` once by hand on the Origin and check the log's "deletions listed / present"
+counts, then add the flag to `usaspending-copy-sync.service`.
+
+## Exit codes (sync.py)
+
+0 done; 2 apply or a derived build failed, or a disk was short (old base stays live); 3 another run holds the
+lock; 4 gap too long; 5 an export failed; 6 an export was empty or abnormally small; 7 applied, but the delete
+list failed.
+
+## compare_live.py
+
+    python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1            on the Origin
+    python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1 --ssh HOST from another machine
+    python3 compare_live.py --copy-url http://127.0.0.1:8080 --only search_awards,get_award_detail
+
+About 40 requests across every tool the copy answers, each sent to the copy and to api.usaspending.gov (2 s apart);
+counts, totals, top results and award amounts are compared. Exit 1 on any mismatch. A copy pass is listed, not
+counted. `internal_id` is null in copy answers (no bulk file has USAspending's internal ids); counted only with
+`--strict-ids`. Where live's award search amount differs from live's own award detail and the copy equals the award
+detail, it prints a note instead of a mismatch.

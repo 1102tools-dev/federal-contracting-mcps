@@ -33,8 +33,9 @@ services:
   usaspending:
     <<: *server
     image: mcp-origin/usaspending:live
-    # The local contracts copy ships switched off (no tools listed). The optional
-    # file on the origin server overrides the defaults; later files win.
+    # ./usaspending.env lists the tools that ask the contracts copy first (the
+    # intended list; see its comments). The optional file on the origin server
+    # overrides it; later files win.
     env_file:
       - path: ./usaspending.env
       - path: /etc/mcp-origin/usaspending.env

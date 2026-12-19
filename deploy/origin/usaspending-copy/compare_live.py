@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""Ask the contracts copy and live USAspending the same questions; print every difference.
+
+    compare_live.py --copy-url http://127.0.0.1:8080          the copy's /answer endpoint
+    compare_live.py --copy-container mcp-origin-usaspending-copy-1   the same, through docker exec
+    compare_live.py --copy-container mcp-origin-usaspending-copy-1 --ssh HOST   from another machine
+    compare_live.py --only search_awards,get_award_detail     some tools only
+    compare_live.py --list                                    print the queries and stop
+
+About 35 realistic requests, the ones the MCP tools send, across every tool the copy answers. Each goes to the
+copy's /answer and to https://api.usaspending.gov (at least 2 s between live calls). Key fields are compared:
+counts, totals, top results in order, award amounts (money to the cent). A copy "pass" (the copy declines and the
+tool asks live itself) is not a difference: it is listed and counted.
+
+Exit 0: every answer the copy gave matched live. 1: at least one mismatch (each printed as MISMATCH lines).
+2: the copy could not be asked at all, or most live calls failed (nothing was compared).
+
+Stdlib only. Prints no secrets (it reads none). Run daily on the Origin after the copy sync as the alarm, and by
+every audit wave.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+LIVE = "https://api.usaspending.gov"
+UA = "1102tools-copy-compare/1.0"
+LIVE_GAP_SECONDS = 2.0
+# USAspending's internal numeric ids (internal_id, award id) are in no bulk file: the copy returns null. A known,
+# documented gap (callers use generated_internal_id), so not counted unless --strict-ids.
+STRICT_IDS = False
+CONTRACTS = ["A", "B", "C", "D"]
+IDVS = ["IDV_A", "IDV_B", "IDV_B_A", "IDV_B_B", "IDV_B_C", "IDV_C", "IDV_D", "IDV_E"]
+SEARCH_FIELDS = ["Award ID", "Recipient Name", "Award Amount", "Total Outlays", "Start Date", "End Date",
+                 "generated_internal_id", "Last Modified Date"]
+PIID_FIELDS = ["Award ID", "Recipient Name", "Description", "Award Amount", "Start Date", "End Date",
+               "Awarding Agency", "Awarding Sub Agency", "generated_internal_id"]
+TX_FIELDS = ["Action Date", "Mod", "Award ID", "Action Type", "Awarding Agency", "Recipient Name",
+             "Transaction Amount", "Transaction Description", "internal_id", "generated_internal_id"]
+
+
+def _fy_window(today: dt.date) -> tuple[str, str]:
+    """The last finished federal fiscal year (Oct 1 - Sep 30)."""
+    end_year = today.year if today.month >= 10 else today.year - 1
+    return f"{end_year - 1}-10-01", f"{end_year}-09-30"
+
+
+def _quarter_window(today: dt.date) -> tuple[str, str]:
+    """The fiscal quarter that ended at least ~95 days ago (past DoD's 90-day release lag)."""
+    d = today - dt.timedelta(days=95)
+    q_start_month = ((d.month - 1) // 3) * 3 + 1
+    start = dt.date(d.year, q_start_month, 1)
+    prev_end = start - dt.timedelta(days=1)
+    prev_start = dt.date(prev_end.year, ((prev_end.month - 1) // 3) * 3 + 1, 1)
+    return str(prev_start), str(prev_end)
+
+
+def _search(filters: dict, fields=None, limit=10, sort="Award Amount") -> dict:
+    return {"subawards": False, "limit": limit, "page": 1, "sort": sort, "order": "desc", "filters": filters,
+            "fields": list(fields or SEARCH_FIELDS)}
+
+
+def queries(today: dt.date | None = None) -> list[dict]:
+    today = today or dt.date.today()
+    fy0, fy1 = _fy_window(today)
+    q0, q1 = _quarter_window(today)
+    fy = [{"start_date": fy0, "end_date": fy1}]
+    qtr = [{"start_date": q0, "end_date": q1}]
+    va = {"type": "awarding", "tier": "toptier", "name": "Department of Veterans Affairs"}
+    dod = {"type": "awarding", "tier": "toptier", "name": "Department of Defense"}
+    q: list[dict] = []
+
+    def add(tool, kind, method, path, body=None, name=None):
+        q.append({"tool": tool, "kind": kind, "method": method, "path": path, "body": body,
+                  "name": name or f"{tool} #{sum(1 for x in q if x['tool'] == tool) + 1}"})
+
+    sba = "/api/v2/search/spending_by_award/"
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS,
+        "keywords": ["cybersecurity assessment"], "time_period": qtr}), "search_awards keyword phrase, quarter")
+    # Audit 2026-12-19: the copy ranked N6523619F3501 first here (matched on a modification's description).
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS,
+        "keywords": ["cybersecurity assessment"], "time_period": [{"start_date": "2025-10-01",
+                                                                   "end_date": "2025-12-31"}]}),
+        "search_awards keyword phrase, FY2026 Q1 (audit case)")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS, "naics_codes": ["541512"],
+        "time_period": qtr}, limit=20), "search_awards NAICS 541512, quarter, top 20")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS,
+        "recipient_search_text": ["BOOZ ALLEN HAMILTON"], "time_period": fy}), "search_awards recipient, FY")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS, "agencies": [va],
+        "psc_codes": ["D302"], "time_period": fy}), "search_awards VA + PSC D302, FY")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS, "naics_codes": ["541330"],
+        "award_amounts": [{"lower_bound": 10_000_000, "upper_bound": 50_000_000}], "time_period": fy}),
+        "search_awards award_amounts 10M-50M, NAICS 541330, FY")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": IDVS, "keywords": ["cloud"],
+        "time_period": fy}, fields=["Award ID", "Recipient Name", "Award Amount", "Last Date to Order",
+                                    "generated_internal_id"]), "search_awards IDVs keyword, FY")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS, "naics_codes": ["541511"],
+        "set_aside_type_codes": ["SBA"], "time_period": [{**qtr[0], "date_type": "action_date"}]}),
+        "search_awards set-aside SBA, action_date window")
+    add("lookup_piid", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS,
+        "award_ids": ["N6523623F3039"]}, fields=PIID_FIELDS, limit=5), "lookup_piid contract N6523623F3039")
+    add("lookup_piid", "awards", "POST", sba, _search({"award_type_codes": CONTRACTS,
+        "award_ids": ["W52P1J20C0005"]}, fields=PIID_FIELDS, limit=5), "lookup_piid contract W52P1J20C0005")
+    add("lookup_piid", "awards", "POST", sba, _search({"award_type_codes": IDVS, "award_ids": ["36C10B18D5000"]},
+        fields=[f if f != "End Date" else "Last Date to Order" for f in PIID_FIELDS], limit=5),
+        "lookup_piid IDV 36C10B18D5000")
+
+    cnt = "/api/v2/search/spending_by_award_count/"
+    add("get_award_count", "count", "POST", cnt, {"filters": {"keywords": ["cybersecurity"], "time_period": qtr}},
+        "get_award_count keyword, quarter")
+    add("get_award_count", "count", "POST", cnt, {"filters": {"naics_codes": ["541512"], "time_period": qtr}},
+        "get_award_count NAICS, quarter")
+    add("get_award_count", "count", "POST", cnt, {"filters": {"award_ids": ["N6523623F3039", "36C10B18D5000"]}},
+        "get_award_count award ids")
+
+    for key in ("CONT_AWD_N6523623F3039_9700_N0017819D7949_9700", "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
+                "CONT_IDV_36C10B18D5000_3600"):
+        add("get_award_detail", "detail", "GET", f"/api/v2/awards/{key}/", None, f"get_award_detail {key}")
+
+    tx = "/api/v2/transactions/"
+    add("get_transactions", "transactions", "POST", tx, {"award_id": "CONT_AWD_N6523619F3501_9700_N0017819D7949_9700",
+        "limit": 100, "page": 1, "sort": "action_date", "order": "desc"}, "get_transactions N6523619F3501")
+    add("get_transactions", "transactions", "POST", tx, {"award_id": "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
+        "limit": 50, "page": 1, "sort": "action_date", "order": "desc"}, "get_transactions W52P1J20C0005")
+
+    for idv in ("CONT_IDV_36C10B18D5000_3600", "CONT_IDV_FA862520D3000_9700"):
+        add("get_idv_children", "idv_children", "POST", "/api/v2/idvs/awards/", {"award_id": idv,
+            "type": "child_awards", "limit": 20, "page": 1, "sort": "period_of_performance_start_date",
+            "order": "desc"}, f"get_idv_children {idv}")
+        add("get_idv_activity", "idv_activity", "POST", "/api/v2/idvs/activity/", {"award_id": idv,
+            "hide_edge_cases": False, "limit": 20, "page": 1}, f"get_idv_activity {idv}")
+        add("get_idv_amounts", "idv_amounts", "GET", f"/api/v2/idvs/amounts/{idv}/", None, f"get_idv_amounts {idv}")
+
+    cat = "/api/v2/search/spending_by_category/"
+    add("spending_by_category", "category", "POST", cat + "awarding_agency/", {"filters": {
+        "award_type_codes": CONTRACTS, "naics_codes": ["541512"], "time_period": fy}, "limit": 10, "page": 1},
+        "spending_by_category awarding_agency, NAICS, FY")
+    add("spending_by_category", "category", "POST", cat + "naics/", {"filters": {
+        "award_type_codes": CONTRACTS, "agencies": [va], "time_period": fy}, "limit": 10, "page": 1},
+        "spending_by_category naics, VA, FY")
+    add("spending_by_category", "category", "POST", cat + "psc/", {"filters": {
+        "award_type_codes": CONTRACTS, "keywords": ["cybersecurity"], "time_period": qtr}, "limit": 10, "page": 1},
+        "spending_by_category psc, keyword, quarter")
+
+    sot = "/api/v2/search/spending_over_time/"
+    add("spending_over_time", "over_time", "POST", sot, {"group": "fiscal_year", "filters": {
+        "award_type_codes": CONTRACTS, "naics_codes": ["541512"],
+        "time_period": [{"start_date": f"{int(fy0[:4]) - 2}-10-01", "end_date": fy1}]}},
+        "spending_over_time FY, NAICS 541512, 3 years")
+    add("spending_over_time", "over_time", "POST", sot, {"group": "quarter", "filters": {
+        "award_type_codes": CONTRACTS, "agencies": [dod], "psc_codes": ["R425"], "time_period": fy}},
+        "spending_over_time quarter, DoD + PSC R425, FY")
+
+    add("spending_by_transaction", "transactions_search", "POST", "/api/v2/search/spending_by_transaction/", {
+        "filters": {"award_type_codes": CONTRACTS, "keywords": ["cybersecurity"], "time_period": qtr},
+        "fields": TX_FIELDS, "sort": "Transaction Amount", "order": "desc", "limit": 10, "page": 1},
+        "spending_by_transaction keyword, quarter")
+
+    add("search_recipients", "recipients", "POST", "/api/v2/recipient/", {"limit": 10, "page": 1, "order": "desc",
+        "sort": "amount", "award_type": "contracts", "keyword": "booz allen"}, "search_recipients booz allen")
+
+    ac = "/api/v2/autocomplete/"
+    for text in ("HAMILTON BOOZ ALLEN", "lockheed martin", "PENNSYLVANIA DEPARTMENT OF HUMAN SERVICES"):
+        add("autocomplete_recipient", "ac_recipient", "POST", ac + "recipient/", {"search_text": text, "limit": 10},
+            f"autocomplete_recipient {text!r}")
+    for text in ("R499", "software"):
+        add("autocomplete_psc", "ac_psc", "POST", ac + "psc/", {"search_text": text, "limit": 10},
+            f"autocomplete_psc {text!r}")
+    for text in ("541512", "engineering"):
+        add("autocomplete_naics", "ac_naics", "POST", ac + "naics/", {"search_text": text, "limit": 10},
+            f"autocomplete_naics {text!r}")
+    add("autocomplete_awarding_agency", "ac_agency", "POST", ac + "awarding_agency/",
+        {"search_text": "veterans", "limit": 10}, "autocomplete_awarding_agency 'veterans'")
+    add("awards_last_updated", "last_updated", "GET", "/api/v2/awards/last_updated/", None, "awards_last_updated")
+    return q
+
+
+# ---------------------------------------------------------------------------
+# Comparison: each returns a list of differences (empty = same).
+# ---------------------------------------------------------------------------
+
+def money_eq(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    try:
+        return abs(float(a) - float(b)) <= 0.011
+    except (TypeError, ValueError):
+        return a == b
+
+
+def _diff_fields(label: str, live: dict, copy: dict, money=(), exact=()) -> list[str]:
+    out = []
+    for k in money:
+        if not money_eq(live.get(k), copy.get(k)):
+            out.append(f"{label}{k}: live {live.get(k)!r} copy {copy.get(k)!r}")
+    for k in exact:
+        if live.get(k) != copy.get(k):
+            out.append(f"{label}{k}: live {live.get(k)!r} copy {copy.get(k)!r}")
+    return out
+
+
+def _rows(live: dict, copy: dict, key: str = "results") -> tuple[list, list]:
+    return list(live.get(key) or []), list(copy.get(key) or [])
+
+
+def cmp_awards(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+    out = []
+    lid = [r.get("generated_internal_id") for r in lr]
+    cid = [r.get("generated_internal_id") for r in cr]
+    if lid != cid:
+        out.append(f"results: live {lid} copy {cid}")
+    byid = {r.get("generated_internal_id"): r for r in cr}
+    for r in lr:
+        c = byid.get(r.get("generated_internal_id"))
+        if c is not None:
+            out += _diff_fields(f"{r.get('Award ID')} ", r, c, money=("Award Amount",),
+                                exact=("Recipient Name",))
+            if STRICT_IDS and isinstance(r.get("internal_id"), int) and not isinstance(c.get("internal_id"), int):
+                out.append(f"{r.get('Award ID')} internal_id: live {r.get('internal_id')} copy {c.get('internal_id')}")
+    lh = (live.get("page_metadata") or {}).get("hasNext")
+    ch = (copy.get("page_metadata") or {}).get("hasNext")
+    if lh != ch:
+        out.append(f"hasNext: live {lh} copy {ch}")
+    return out
+
+
+def cmp_count(live: dict, copy: dict) -> list[str]:
+    l, c = live.get("results") or {}, copy.get("results") or {}
+    return [f"{k}: live {l.get(k)} copy {c.get(k)}" for k in ("contracts", "idvs") if l.get(k) != c.get(k)]
+
+
+def cmp_detail(live: dict, copy: dict) -> list[str]:
+    out = _diff_fields("", live, copy, money=("total_obligation", "base_exercised_options", "base_and_all_options"),
+                       exact=("piid", "date_signed", "category", "type"))
+    lp, cp = live.get("period_of_performance") or {}, copy.get("period_of_performance") or {}
+    out += _diff_fields("period_of_performance.", lp, cp, exact=("start_date", "end_date"))
+    lr, cr = live.get("recipient") or {}, copy.get("recipient") or {}
+    out += _diff_fields("recipient.", lr, cr, exact=("recipient_uei",))
+    return out
+
+
+def cmp_transactions(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+
+    def key(r):
+        return (r.get("action_date"), r.get("modification_number"), round(float(r.get("federal_action_obligation")
+                                                                                or 0), 2))
+    lk, ck = sorted(map(key, lr), key=str), sorted(map(key, cr), key=str)
+    out = []
+    if len(lr) != len(cr):
+        out.append(f"rows: live {len(lr)} copy {len(cr)}")
+    missing = [k for k in lk if k not in ck][:5]
+    extra = [k for k in ck if k not in lk][:5]
+    if missing:
+        out.append(f"only live: {missing}")
+    if extra:
+        out.append(f"only copy: {extra}")
+    return out
+
+
+def cmp_idv_children(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+    out = []
+    lid = [r.get("generated_unique_award_id") for r in lr]
+    cid = [r.get("generated_unique_award_id") for r in cr]
+    if lid != cid:
+        out.append(f"results: live {lid[:10]} copy {cid[:10]}")
+    byid = {r.get("generated_unique_award_id"): r for r in cr}
+    for r in lr:
+        c = byid.get(r.get("generated_unique_award_id"))
+        if c is not None:
+            out += _diff_fields(f"{r.get('piid')} ", r, c, money=("obligated_amount",))
+    return out
+
+
+def cmp_idv_activity(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+    out = []
+    lt = (live.get("page_metadata") or {}).get("total")
+    ct = (copy.get("page_metadata") or {}).get("total")
+    if lt != ct:
+        out.append(f"page_metadata.total: live {lt} copy {ct}")
+    lid = [r.get("generated_unique_award_id") for r in lr]
+    cid = [r.get("generated_unique_award_id") for r in cr]
+    if lid != cid:
+        out.append(f"results: live {lid[:10]} copy {cid[:10]}")
+    byid = {r.get("generated_unique_award_id"): r for r in cr}
+    for r in lr:
+        c = byid.get(r.get("generated_unique_award_id"))
+        if c is not None:
+            out += _diff_fields(f"{r.get('piid')} ", r, c, money=("obligated_amount", "awarded_amount"))
+    return out
+
+
+def cmp_idv_amounts(live: dict, copy: dict) -> list[str]:
+    return _diff_fields("", live, copy,
+                        money=("child_award_total_obligation", "child_award_base_and_all_options_value",
+                               "child_award_base_exercised_options_val", "grandchild_award_total_obligation",
+                               "grandchild_award_base_and_all_options_value",
+                               "grandchild_award_base_exercised_options_val"),
+                        exact=("child_idv_count", "child_award_count", "grandchild_award_count"))
+
+
+def cmp_category(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+    out = []
+    lk = [(r.get("code"), r.get("name")) for r in lr]
+    ck = [(r.get("code"), r.get("name")) for r in cr]
+    if lk != ck:
+        out.append(f"results: live {lk} copy {ck}")
+    for a, b in zip(lr, cr):
+        if (a.get("code"), a.get("name")) == (b.get("code"), b.get("name")) and not money_eq(a.get("amount"),
+                                                                                             b.get("amount")):
+            out.append(f"{a.get('code') or a.get('name')} amount: live {a.get('amount')} copy {b.get('amount')}")
+    return out
+
+
+def cmp_over_time(live: dict, copy: dict) -> list[str]:
+    def period(r):
+        tp = r.get("time_period") or {}
+        return (tp.get("fiscal_year"), tp.get("quarter"), tp.get("month"))
+    lr, cr = _rows(live, copy)
+    lm = {period(r): r for r in lr}
+    cm = {period(r): r for r in cr}
+    out = []
+    if sorted(lm, key=str) != sorted(cm, key=str):
+        out.append(f"periods: live {sorted(lm, key=str)} copy {sorted(cm, key=str)}")
+    for p, r in lm.items():
+        c = cm.get(p)
+        if c is not None:
+            for k in ("aggregated_amount", "Contract_Obligations", "Idv_Obligations"):
+                if k in r and not money_eq(r.get(k), c.get(k)):
+                    out.append(f"{p} {k}: live {r.get(k)} copy {c.get(k)}")
+    return out
+
+
+def cmp_tx_search(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+
+    def key(r):
+        return (r.get("generated_internal_id"), r.get("Action Date"), r.get("Mod"),
+                round(float(r.get("Transaction Amount") or 0), 2))
+    lk, ck = [key(r) for r in lr], [key(r) for r in cr]
+    return [] if lk == ck else [f"results: live {lk} copy {ck}"]
+
+
+def cmp_recipients(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+    out = []
+    lk = [(r.get("name"), r.get("recipient_level")) for r in lr]
+    ck = [(r.get("name"), r.get("recipient_level")) for r in cr]
+    if lk != ck:
+        out.append(f"results: live {lk} copy {ck}")
+    for a, b in zip(lr, cr):
+        la, ca = a.get("amount"), b.get("amount")
+        if la is not None and ca is not None and abs(float(la) - float(ca)) > max(1.0, 0.001 * abs(float(la))):
+            out.append(f"{a.get('name')} amount: live {la} copy {ca}")
+    return out
+
+
+def cmp_names(field: str):
+    def f(live: dict, copy: dict) -> list[str]:
+        lr, cr = _rows(live, copy)
+        lk, ck = [r.get(field) for r in lr], [r.get(field) for r in cr]
+        out = [] if lk == ck else [f"results: live {lk} copy {ck}"]
+        if live.get("count") is not None and live.get("count") != copy.get("count"):
+            out.append(f"count: live {live.get('count')} copy {copy.get('count')}")
+        return out
+    return f
+
+
+def cmp_ac_code(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+    lk = [(r.get("product_or_service_code") or r.get("naics"), r.get("psc_description") or r.get("naics_description"))
+          for r in lr]
+    ck = [(r.get("product_or_service_code") or r.get("naics"), r.get("psc_description") or r.get("naics_description"))
+          for r in cr]
+    return [] if lk == ck else [f"results: live {lk} copy {ck}"]
+
+
+def cmp_ac_agency(live: dict, copy: dict) -> list[str]:
+    lr, cr = _rows(live, copy)
+
+    def key(r):
+        return ((r.get("toptier_agency") or {}).get("name"), (r.get("subtier_agency") or {}).get("name"))
+    lk, ck = [key(r) for r in lr], [key(r) for r in cr]
+    return [] if lk == ck else [f"results: live {lk} copy {ck}"]
+
+
+def cmp_last_updated(live: dict, copy: dict) -> list[str]:
+    try:
+        l = dt.datetime.strptime(live["last_updated"], "%m/%d/%Y").date()
+        c = dt.datetime.strptime(copy["last_updated"], "%m/%d/%Y").date()
+    except (KeyError, TypeError, ValueError):
+        return [f"last_updated: live {live.get('last_updated')!r} copy {copy.get('last_updated')!r}"]
+    # The copy reports its own data date; it may trail live by the sync's lag, never lead it or fall far behind.
+    return [] if 0 <= (l - c).days <= 3 else [f"last_updated: live {l} copy {c}"]
+
+
+COMPARE = {"awards": cmp_awards, "count": cmp_count, "detail": cmp_detail, "transactions": cmp_transactions,
+           "idv_children": cmp_idv_children, "idv_activity": cmp_idv_activity, "idv_amounts": cmp_idv_amounts,
+           "category": cmp_category, "over_time": cmp_over_time, "transactions_search": cmp_tx_search,
+           "recipients": cmp_recipients, "ac_recipient": cmp_names("recipient_name"), "ac_psc": cmp_ac_code,
+           "ac_naics": cmp_ac_code, "ac_agency": cmp_ac_agency, "last_updated": cmp_last_updated}
+
+
+# ---------------------------------------------------------------------------
+# Asking
+# ---------------------------------------------------------------------------
+
+class Live:
+    def __init__(self, base: str = LIVE, gap: float = LIVE_GAP_SECONDS, timeout: float = 90):
+        self.base, self.gap, self.timeout, self.last = base, gap, timeout, 0.0
+
+    def __call__(self, method: str, path: str, body) -> dict:
+        for attempt in (1, 2):
+            wait = self.last + self.gap - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            data = json.dumps(body).encode() if method == "POST" else None
+            req = urllib.request.Request(self.base + path, data=data, method=method,
+                                         headers={"Content-Type": "application/json", "User-Agent": UA})
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code < 500 or attempt == 2:
+                    raise
+            except (urllib.error.URLError, TimeoutError):
+                if attempt == 2:
+                    raise
+            finally:
+                self.last = time.monotonic()
+        raise RuntimeError("unreachable")
+
+
+_EXEC_SCRIPT = ("import sys,urllib.request\n"
+                "r=urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/answer',data=sys.stdin.buffer"
+                ".read(),headers={'Content-Type':'application/json'}),timeout=120)\n"
+                "sys.stdout.write(r.read().decode())\n")
+
+
+class Copy:
+    def __init__(self, url: str | None = None, container: str | None = None, seconds: float = 60,
+                 ssh: str | None = None):
+        self.url, self.container, self.seconds, self.ssh = url, container, seconds, ssh
+
+    def __call__(self, method: str, path: str, body) -> dict:
+        req = {"method": method, "path": path, "params": {} if method == "GET" else None,
+               "body": body if method == "POST" else None, "seconds": self.seconds}
+        payload = json.dumps(req).encode()
+        if self.container:
+            cmd = ["docker", "exec", "-i", self.container, "python3", "-c", _EXEC_SCRIPT]
+            if self.ssh:  # from another machine: the same command on the Origin
+                cmd = ["ssh", self.ssh, " ".join(shlex.quote(c) for c in cmd)]
+            r = subprocess.run(cmd, input=payload, capture_output=True, timeout=self.seconds + 60)
+            if r.returncode != 0:
+                raise RuntimeError(f"docker exec failed (exit {r.returncode})")
+            return json.loads(r.stdout)
+        http = urllib.request.Request(self.url.rstrip("/") + "/answer", data=payload,
+                                      headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(http, timeout=self.seconds + 30) as r:
+            return json.load(r)
+
+
+def _recheck_amounts(diffs: list[str], live_ans: dict, copy_ans: dict, live, out) -> list[str]:
+    """Live's award search reads its own search index, which can trail live's award record: when the copy's
+    "Award Amount" equals live's award detail total_obligation (the transaction sum), the copy is right and live's
+    search index is behind. Those are noted, not counted."""
+    copy_rows = {r.get("generated_internal_id"): r for r in copy_ans.get("results") or []}
+    keep = []
+    for d in diffs:
+        rid = next((r.get("generated_internal_id") for r in live_ans.get("results") or []
+                    if d.startswith(f"{r.get('Award ID')} Award Amount:")), None)
+        if rid and rid in copy_rows:
+            try:
+                detail = live("GET", f"/api/v2/awards/{rid}/", None)
+            except Exception:  # noqa: BLE001 - cannot recheck: keep the difference
+                detail = {}
+            if money_eq(detail.get("total_obligation"), copy_rows[rid].get("Award Amount")):
+                out(f"    note: {rid}: copy {copy_rows[rid].get('Award Amount')} = live award detail; live's search "
+                    f"index is behind")
+                continue
+        keep.append(d)
+    return keep
+
+
+def run(qs: list[dict], copy, live, out=print) -> dict:
+    tally = {"compared": 0, "matched": 0, "mismatched": 0, "passed": 0, "copy_errors": 0, "live_errors": 0}
+    for q in qs:
+        try:
+            got = copy(q["method"], q["path"], q["body"])
+        except Exception as e:  # noqa: BLE001 - reported, counted
+            tally["copy_errors"] += 1
+            out(f"COPY-ERROR {q['name']}: {type(e).__name__}")
+            continue
+        if "answer" not in got:
+            tally["passed"] += 1
+            out(f"pass       {q['name']}: copy declined ({got.get('pass')})")
+            continue
+        try:
+            want = live(q["method"], q["path"], q["body"])
+        except Exception as e:  # noqa: BLE001
+            tally["live_errors"] += 1
+            out(f"LIVE-ERROR {q['name']}: {type(e).__name__} {getattr(e, 'code', '')}".rstrip())
+            continue
+        tally["compared"] += 1
+        diffs = COMPARE[q["kind"]](want, got["answer"])
+        if q["kind"] == "awards" and diffs:
+            diffs = _recheck_amounts(diffs, want, got["answer"], live, out)
+        if diffs:
+            tally["mismatched"] += 1
+            out(f"MISMATCH   {q['name']} (copy data date {got.get('data_date')})")
+            for d in diffs[:8]:
+                out(f"    {d[:1500]}")
+            if len(diffs) > 8:
+                out(f"    ... {len(diffs) - 8} more")
+        else:
+            tally["matched"] += 1
+            out(f"ok         {q['name']}")
+    return tally
+
+
+def tools_from_env(paths: list[str]) -> list[str]:
+    value = ""
+    for p in paths:
+        try:
+            lines = open(p).read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if line.strip().startswith("USASPENDING_COPY_TOOLS="):
+                value = line.split("=", 1)[1].strip().strip('"').strip("'")
+    return [t.strip() for t in value.split(",") if t.strip()]
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--copy-url", help="the copy service's base URL (POST <url>/answer)")
+    g.add_argument("--copy-container", help="ask the copy through docker exec into this container")
+    p.add_argument("--ssh", metavar="HOST", help="with --copy-container: run docker exec on this host over ssh")
+    p.add_argument("--strict-ids", action="store_true", help="count a null internal_id as a mismatch")
+    p.add_argument("--only", help="comma list of tool names")
+    p.add_argument("--tools-from-env", nargs="+", metavar="FILE",
+                   help="compare only the tools USASPENDING_COPY_TOOLS lists in these env files (the last file that "
+                        "sets it wins, as in compose); missing files are skipped")
+    p.add_argument("--list", action="store_true", help="print the queries and exit")
+    p.add_argument("--copy-seconds", type=float, default=60, help="query limit asked of the copy")
+    args = p.parse_args(argv)
+    global STRICT_IDS
+    STRICT_IDS = args.strict_ids
+    qs = queries()
+    if args.tools_from_env:
+        listed = tools_from_env(args.tools_from_env)
+        args.only = ",".join(listed) if listed else None
+        if not listed:
+            print("summary: no tools ask the copy (USASPENDING_COPY_TOOLS empty); nothing to compare")
+            return 0
+    if args.only:
+        want = {t.strip() for t in args.only.split(",") if t.strip()}
+        qs = [q for q in qs if q["tool"] in want]
+    if args.list:
+        for q in qs:
+            print(json.dumps({k: q[k] for k in ("name", "method", "path", "body")}))
+        return 0
+    copy = Copy(args.copy_url or (None if args.copy_container else "http://127.0.0.1:8080"), args.copy_container,
+                args.copy_seconds, args.ssh)
+    t0 = time.time()
+    tally = run(qs, copy, Live())
+    print(f"summary: {len(qs)} queries, {tally['compared']} compared, {tally['matched']} matched, "
+          f"{tally['mismatched']} MISMATCHED, {tally['passed']} passed to live, {tally['copy_errors']} copy errors, "
+          f"{tally['live_errors']} live errors, {time.time() - t0:.0f}s")
+    if tally["mismatched"]:
+        return 1
+    if tally["copy_errors"] == len(qs) or (tally["compared"] == 0 and tally["live_errors"]):
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3,7 +3,7 @@
 
 1. Ask USAspending for two custom exports of contract and IDV transactions (see change_windows):
    a. every transaction whose last_modified_date is on or after the day the last good run covered, less a
-      2-day margin (a one-day range returns nothing, so windows overlap and the loader keeps the newest copy
+      5-day margin (a one-day range returns nothing, so windows overlap and the loader keeps the newest copy
       of each transaction). After a failed run or a few days offline, the next run fetches the whole gap.
       A gap longer than --max-gap-days is refused (ALERT, exit 4, nothing changed; the copy goes stale and
       passes through to the live API) rather than silently skipped; `--since DATE` forces a window.
@@ -36,14 +36,20 @@ this file, at low priority (nice 15, idle I/O class, 2 CPUs, a memory cap with n
 stop signal reaches them, and a label the unit's ExecStopPost uses to kill any left running) with temp files
 on the fast disk.
 
+Exit codes: 0 done; 2 the old base stayed live (apply or a derived build failed, or a disk was short); 3 another run
+holds the lock; 4 the gap is too long to fetch; 5 an export failed; 6 an export was empty or abnormally small
+(nothing applied); 7 applied, but the delete list (--apply-deletes) failed.
+
 Stdlib only. Never logs arguments beyond file names; makes at most two export requests per run, polls their
 status no faster than every 30 s, and stops polling on a 4xx answer (a block is not retried).
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import fcntl
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -53,6 +59,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 API = "https://api.usaspending.gov"
 UA = "1102tools-copy-sync/1.0"
@@ -72,7 +79,12 @@ def http_json(url: str, body: dict | None = None, timeout: int = 60) -> dict:
 
 # Change windows (see the docstring). DoD actions are released about 90 days after signing; the action-date
 # band covers releases 84-96 days after signing for every day the last-modified window covers.
-MARGIN_DAYS = 2
+# Days re-fetched before the last good run's changes_through: USAspending loads a day's changes over more than one
+# night (the newest day in an export is often partial), and the loader keeps the newest copy of each transaction.
+MARGIN_DAYS = 5
+# An export smaller than this many rows per day of its window is treated as broken (nothing applied, exit 6). The
+# smallest week seen (2026-11-26..12-02, Thanksgiving) averaged ~7,100 changed rows a day; single days go to ~450.
+MIN_ROWS_PER_DAY = 300
 DOD_LAG_DAYS = (84, 96)
 DOD = {"type": "awarding", "tier": "toptier", "name": "Department of Defense"}
 ALL = {"type": "awarding", "tier": "toptier", "name": "All"}
@@ -81,6 +93,34 @@ LABEL = "mcp-origin.job=usaspending-copy-sync"
 
 class GapError(Exception):
     pass
+
+
+class SmallExportError(Exception):
+    pass
+
+
+def usaspending_last_updated() -> dt.date:
+    """The day USAspending says its award data was last updated (GET /api/v2/awards/last_updated/, MM/DD/YYYY)."""
+    raw = http_json(API + "/api/v2/awards/last_updated/")["last_updated"]
+    return dt.datetime.strptime(str(raw), "%m/%d/%Y").date()
+
+
+def check_rows(label: str, rows, window: tuple, min_per_day: int) -> None:
+    """Raise SmallExportError for a zero-row export or one far below the usual volume for its window."""
+    if rows is None:
+        log(f"export {label}: no row count reported; size not checked")
+        return
+    try:
+        rows = int(rows)
+    except (TypeError, ValueError):
+        log(f"export {label}: row count {rows!r} unreadable; size not checked")
+        return
+    days = max(1, (window[1] - window[0]).days)
+    if rows == 0:
+        raise SmallExportError(f"{label} export has 0 rows for {window[0]} to {window[1]}")
+    if rows < min_per_day * days:
+        raise SmallExportError(f"{label} export has {rows:,} rows for {days} days ({window[0]} to {window[1]}); "
+                               f"expected at least {min_per_day * days:,} ({min_per_day}/day)")
 
 
 def request_export(date_type: str, start: dt.date, end: dt.date, agency: dict = ALL) -> str:
@@ -157,12 +197,15 @@ def wait_for(status_url: str, max_minutes: int, max_errors: int = 10) -> dict:
     sys.exit("export did not finish in time")
 
 
-def fetch_export(data: str, label: str, date_type: str, window: tuple, agency: dict, wait_minutes: int) -> str:
-    """Request one export, wait for it, download it into DATA/changes/; returns the file name."""
+def fetch_export(data: str, label: str, date_type: str, window: tuple, agency: dict, wait_minutes: int,
+                 min_rows_per_day: int = 0) -> str:
+    """Request one export, wait for it, check its size, download it into DATA/changes/; returns the file name.
+    Raises SmallExportError (before downloading) when it is empty or abnormally small."""
     status_url = request_export(date_type, window[0], window[1], agency)
     log(f"export requested: {label} ({date_type} {window[0]} to {window[1]})")
     s = wait_for(status_url, wait_minutes)
     name = s["file_url"].rsplit("/", 1)[1]
+    check_rows(label, s.get("total_rows"), window, min_rows_per_day)
     log(f"export finished: {label}, {s.get('total_rows')} rows; downloading {name}")
     download(s["file_url"], os.path.join(data, "changes", name))
     return name
@@ -174,6 +217,76 @@ def download(url: str, dest: str) -> None:
     with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
         shutil.copyfileobj(r, f, 16 * 1024 * 1024)
     os.replace(tmp, dest)
+
+
+# Deletions (off unless --apply-deletes). The custom exports above carry no delete flag, so a transaction FPDS
+# deletes would stay in the copy for good. USAspending's monthly Delta file (FY(All)_All_Contracts_Delta_YYYYMMDD.zip,
+# listed by list_monthly_files) marks them: correction_delete_ind = 'D'. When a newer Delta file than the one last
+# applied is listed, its 'D' rows become a small delete list (transaction key + the file's date) that load.py apply
+# removes from the new base; transactions modified on or after that date are newer than the deletion and are kept.
+DELTA_RE = re.compile(r"_Contracts_Delta_(\d{8})\.zip$")
+
+
+def delta_file(today: dt.date) -> dict | None:
+    """{"name", "url", "date"} of the newest contracts Delta file USAspending lists, or None."""
+    fy = today.year + (1 if today.month >= 10 else 0)
+    listed = http_json(API + "/api/v2/bulk_download/list_monthly_files/",
+                       {"agency": "all", "fiscal_year": fy, "type": "contracts"}).get("monthly_files") or []
+    found = []
+    for f in listed:
+        m = DELTA_RE.search(str(f.get("file_name") or ""))
+        if m and str(f.get("url") or "").startswith("https://files.usaspending.gov/"):
+            found.append({"name": f["file_name"], "url": f["url"],
+                          "date": dt.datetime.strptime(m.group(1), "%Y%m%d").date()})
+    return max(found, key=lambda f: f["date"]) if found else None
+
+
+def extract_deletes(zip_path: str, out_csv: str, deleted_on: dt.date) -> int:
+    """Write the transaction keys of a Delta zip's 'D' rows to out_csv (contract_transaction_unique_key,deleted_on).
+    Reads the CSVs as a stream with the csv module (descriptions hold quoted line breaks)."""
+    csv.field_size_limit(1 << 30)
+    n = 0
+    tmp = out_csv + ".part"
+    with zipfile.ZipFile(zip_path) as zf, open(tmp, "w", newline="") as out:
+        w = csv.writer(out)
+        w.writerow(["contract_transaction_unique_key", "deleted_on"])
+        for name in [i.filename for i in zf.infolist() if i.filename.endswith(".csv")]:
+            with zf.open(name) as raw:
+                rows = csv.reader(io.TextIOWrapper(raw, encoding="utf-8", newline=""))
+                header = next(rows, None) or []
+                try:
+                    flag, key = header.index("correction_delete_ind"), header.index("contract_transaction_unique_key")
+                except ValueError:
+                    raise ValueError(f"{name}: no correction_delete_ind / contract_transaction_unique_key column")
+                for r in rows:
+                    if len(r) > max(flag, key) and r[flag].strip().upper() == "D" and r[key].strip():
+                        w.writerow([r[key].strip(), str(deleted_on)])
+                        n += 1
+    os.replace(tmp, out_csv)
+    return n
+
+
+def fetch_deletes(data: str, manifest: dict, today: dt.date) -> tuple[list[str], str | None]:
+    """([delete list file names in DATA/changes], Delta file name) for a Delta file not applied yet; ([], None)
+    when there is none or the newest one was already applied (manifest deletes_from)."""
+    f = delta_file(today)
+    if f is None:
+        log("deletes: no Delta file listed")
+        return [], None
+    if manifest.get("deletes_from") == f["name"]:
+        log(f"deletes: {f['name']} already applied")
+        return [], None
+    changes = os.path.join(data, "changes")
+    zip_path = os.path.join(changes, f["name"])
+    out = f"deletes-{f['date']:%Y%m%d}.csv"
+    log(f"deletes: downloading {f['name']}")
+    download(f["url"], zip_path)
+    try:
+        n = extract_deletes(zip_path, os.path.join(changes, out), f["date"])
+    finally:
+        os.remove(zip_path)  # ~1.2 GB; only the delete list is kept
+    log(f"deletes: {n:,} deleted transactions listed in {f['name']}")
+    return [out], f["name"]
 
 
 def write_manifest(data: str, manifest: dict) -> None:
@@ -428,9 +541,12 @@ def make_live(data: str, manifest: dict, new: str, data_date: str, changes_throu
     return info
 
 
-def apply_cmd(data: str, image: str, live: str, new: str, names: list[str], memory: str) -> list[str]:
+def apply_cmd(data: str, image: str, live: str, new: str, names: list[str], memory: str,
+              deletes: list[str] | None = None) -> list[str]:
     uid, gid = os.getuid(), os.getgid()
     zips = ["--zip", *(f"/data/changes/{n}" for n in names)]  # load.py takes them all after one --zip
+    if deletes:
+        zips += ["--deletes", *(f"/data/changes/{n}" for n in deletes)]
     return ["docker", "run", "--rm", "--init", "--label", LABEL, "--user", f"{uid}:{gid}", "--network", "none",
             "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--cpu-shares", "256",
             "-v", f"{data}:/data", "--entrypoint", "python", image, "load.py", "apply",
@@ -448,12 +564,17 @@ def main(argv: list[str] | None = None, runner=None) -> int:
     p.add_argument("--since", type=dt.date.fromisoformat, metavar="YYYY-MM-DD",
                    help="fetch changes from this day instead of the last good run's (no gap limit)")
     p.add_argument("--wait-minutes", type=int, default=90, help="per export")
+    p.add_argument("--min-rows-per-day", type=int, default=MIN_ROWS_PER_DAY,
+                   help="refuse (exit 6) a changed-records export with fewer rows per day of its window")
     p.add_argument("--zip", help="apply this already-downloaded change file instead of requesting one")
     p.add_argument("--check", action="store_true", help="check the live base's derived files; change nothing")
     p.add_argument("--promote", metavar="BASE", help="make this existing base folder live (derived files first)")
     p.add_argument("--data-date", help="with --promote: the data date to publish (default today)")
     p.add_argument("--changes-through", help="with --promote: the day the base's changes are complete "
                    "(default: worked out from its base.json by the next run)")
+    p.add_argument("--apply-deletes", action="store_true",
+                   help="also apply FPDS deletions from USAspending's newest Delta file when it was not applied yet "
+                        "(downloads ~1.2 GB once per Delta file); off by default")
     p.add_argument("--min-free-gb", type=float, default=40, help="free space the fast disk needs before a build")
     p.add_argument("--hot-memory", default="5g", help="memory cap for the hot.duckdb build (DuckDB itself: 3GB)")
     p.add_argument("--apply-memory", default="5g", help="memory cap for load.py apply (DuckDB itself: 3GB)")
@@ -481,6 +602,9 @@ def main(argv: list[str] | None = None, runner=None) -> int:
     os.makedirs(hot, exist_ok=True)
     clean_stale(data, hot, live)
 
+    deletes: list[str] = []
+    deletes_from = None
+    deletes_failed = False
     if args.promote:
         new = args.promote
         if not os.path.isfile(os.path.join(data, new, "base.json")) or new.endswith(".tmp"):
@@ -508,15 +632,31 @@ def main(argv: list[str] | None = None, runner=None) -> int:
                       f"from full files, or fetch the gap in one export: sync.py --since YYYY-MM-DD")
                 return 4
             try:
+                # Changes are complete only through the day USAspending says it last updated (never later than
+                # today): the data date and changes_through never claim a day USAspending has not finished loading.
+                upstream = usaspending_last_updated()
                 names = [fetch_export(data, "changed records", "last_modified_date", win["modified"], ALL,
-                                      args.wait_minutes),
+                                      args.wait_minutes, args.min_rows_per_day),
                          fetch_export(data, "DoD released records", "action_date", win["dod_actions"], DOD,
-                                      args.wait_minutes)]
+                                      args.wait_minutes, 1)]
+            except SmallExportError as e:
+                alert(f"{e}. Treated as an incomplete export: nothing applied; {live} stays live with data date "
+                      f"{manifest.get('data_date')}; the next run fetches from {win['modified'][0]} again")
+                return 6
             except (SystemExit, OSError, ValueError, KeyError) as e:  # URLError/HTTPError are OSErrors
                 alert(f"change export failed: {e}. Nothing applied; {live} stays live with data date "
                       f"{manifest.get('data_date')}; the next run fetches from {win['modified'][0]} again")
                 return 5
-            data_date = changes_through = str(today)
+            data_date = changes_through = str(min(today, upstream))
+            if upstream < today:
+                log(f"USAspending last updated {upstream}: data date and changes_through capped there")
+            if args.apply_deletes:
+                try:
+                    deletes, deletes_from = fetch_deletes(data, manifest, today)
+                except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+                    deletes_failed = True
+                    alert(f"delete list failed ({type(e).__name__}: {e}); changes applied without deletions, "
+                          f"the next run tries again")
 
         need = 1.1 * dir_bytes(os.path.join(data, live)) + 20e9
         if free_bytes(data) < need:
@@ -526,7 +666,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
         new = f"base-{time.strftime('%Y%m%d-%H%M')}"
         os.makedirs(os.path.join(data, "scratch"), exist_ok=True)
         log(f"applying changes: {live} -> {new}")
-        r = subprocess.run(apply_cmd(data, args.image, live, new, names, args.apply_memory))
+        r = subprocess.run(apply_cmd(data, args.image, live, new, names, args.apply_memory, deletes))
         if r.returncode != 0:
             shutil.rmtree(os.path.join(data, new + ".tmp"), ignore_errors=True)
             alert(f"load.py apply failed (exit {r.returncode}); {live} stays live (data date "
@@ -545,6 +685,8 @@ def main(argv: list[str] | None = None, runner=None) -> int:
               + (f" --changes-through {changes_through}" if changes_through else ""))
         return 2
 
+    if deletes_from:
+        manifest["deletes_from"] = deletes_from
     make_live(data, manifest, new, data_date, changes_through)
 
     # Keep the new base and the one it replaced; readers finish on the old one within seconds.
@@ -560,7 +702,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
             path = os.path.join(changes, f)
             if time.time() - os.path.getmtime(path) > 14 * 86400:
                 os.remove(path)
-    return 0
+    return 7 if deletes_failed else 0
 
 
 if __name__ == "__main__":

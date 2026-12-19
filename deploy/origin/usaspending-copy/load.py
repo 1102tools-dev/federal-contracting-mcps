@@ -116,7 +116,11 @@ WITH ranked AS (
                                ORDER BY action_date DESC, last_modified_date DESC, contract_transaction_unique_key DESC) AS rn,
          min(action_date) OVER (PARTITION BY contract_award_unique_key) AS award_first_action_date,
          count(*) OVER (PARTITION BY contract_award_unique_key) AS award_transaction_count,
-         sum(federal_action_obligation) OVER (PARTITION BY contract_award_unique_key) AS award_sum_obligation
+         sum(federal_action_obligation) OVER (PARTITION BY contract_award_unique_key) AS award_sum_obligation,
+         arg_min(period_of_performance_start_date, (action_date, contract_transaction_unique_key))
+             OVER (PARTITION BY contract_award_unique_key) AS award_base_start_date,
+         arg_min(modification_number, (action_date, contract_transaction_unique_key))
+             OVER (PARTITION BY contract_award_unique_key) = '0' AS award_has_base
   FROM tx
 )
 SELECT * EXCLUDE (rn) FROM ranked WHERE rn = 1
@@ -348,6 +352,30 @@ def base_from_staged(args) -> None:
     log(f"base done: {stats[0]:,} transactions, {stats[1]:,} awards, {info['duckdb_bytes'] / 1e9:.2f} GB, {info['seconds']}s")
 
 
+def _load_deletes(con, paths: list[str]) -> int:
+    """Read delete lists (CSV: contract_transaction_unique_key, deleted_on; written by sync.py from USAspending's
+    monthly Delta file, whose correction_delete_ind 'D' rows are FPDS deletions) into TEMP TABLE gone: the base's
+    transactions to delete. A transaction modified on or after its delete list's date is newer than the deletion
+    (deleted, then reported again) and is kept; so is one this run's change files replace anyway."""
+    con.execute("CREATE TEMP TABLE dels (contract_transaction_unique_key VARCHAR, deleted_on DATE)")
+    for p in paths:
+        con.execute(f"""INSERT INTO dels SELECT contract_transaction_unique_key, TRY_CAST(deleted_on AS DATE)
+                        FROM read_csv('{p}', header=true, all_varchar=true)""")
+    bad = con.execute("SELECT count(*) FROM dels WHERE contract_transaction_unique_key IS NULL "
+                      "OR deleted_on IS NULL").fetchone()[0]
+    if bad:
+        sys.exit(f"delete lists: {bad} rows without a transaction key or date")
+    con.execute("""CREATE TEMP TABLE gone AS
+        SELECT t.contract_transaction_unique_key, t.contract_award_unique_key
+        FROM tx t JOIN (SELECT contract_transaction_unique_key, max(deleted_on) AS deleted_on FROM dels GROUP BY 1) d
+          USING (contract_transaction_unique_key)
+        WHERE (t.last_modified_date IS NULL OR CAST(t.last_modified_date AS DATE) < d.deleted_on)
+          AND t.contract_transaction_unique_key NOT IN (SELECT contract_transaction_unique_key FROM chg1)""")
+    listed, n = con.execute("SELECT (SELECT count(*) FROM dels), (SELECT count(*) FROM gone)").fetchone()
+    log(f"delete lists: {listed:,} deletions listed, {n:,} present in the base and deleted")
+    return n
+
+
 def apply_changes(args) -> None:
     """Make a new base from a live base plus change files (daily changed-record exports, or the
     monthly delta file with its delete flag). The live base is copied, never touched."""
@@ -392,13 +420,21 @@ def apply_changes(args) -> None:
     con.execute("DROP TABLE chg")
     n_chg, n_del = con.execute("SELECT count(*), count(*) FILTER (WHERE is_delete) FROM chg1").fetchone()
     log(f"{n_chg:,} changed transactions ({n_del:,} deletions)")
+    n_gone = _load_deletes(con, args.deletes) if getattr(args, "deletes", None) else 0
     con.execute("CREATE TEMP TABLE touched AS SELECT DISTINCT contract_award_unique_key FROM chg1 "
                 "WHERE contract_award_unique_key IS NOT NULL")
     # Deletions may carry only the transaction key; their award comes from the base.
     con.execute("""INSERT INTO touched SELECT DISTINCT t.contract_award_unique_key FROM tx t
                    JOIN chg1 c USING (contract_transaction_unique_key)
                    WHERE t.contract_award_unique_key NOT IN (SELECT contract_award_unique_key FROM touched)""")
+    if n_gone:
+        # Transactions USAspending deleted: their awards are rebuilt (or dropped when nothing is left).
+        con.execute("""INSERT INTO touched SELECT DISTINCT contract_award_unique_key FROM gone
+                       WHERE contract_award_unique_key NOT IN (SELECT contract_award_unique_key FROM touched)""")
     con.execute("BEGIN")
+    if n_gone:
+        con.execute("DELETE FROM tx WHERE contract_transaction_unique_key IN "
+                    "(SELECT contract_transaction_unique_key FROM gone)")
     con.execute("DELETE FROM tx WHERE contract_transaction_unique_key IN (SELECT contract_transaction_unique_key FROM chg1)")
     con.execute("INSERT INTO tx BY NAME SELECT * EXCLUDE (is_delete) FROM chg1 WHERE NOT is_delete")
     con.execute("CREATE TEMP TABLE old_ids AS SELECT contract_award_unique_key, award_rowid FROM awards "
@@ -441,7 +477,8 @@ def apply_changes(args) -> None:
     info = json.load(open(info_path)) if os.path.exists(info_path) else {}
     info.setdefault("changes", []).append({
         "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "files": [os.path.basename(z) for z in args.zip], "changed": n_chg, "deleted": n_del,
+        "files": [os.path.basename(z) for z in args.zip], "changed": n_chg, "deleted": n_del + n_gone,
+        "delete_lists": [os.path.basename(d) for d in (getattr(args, "deletes", None) or [])],
         "awards_touched": len(gone) or n,
     })
     info.update({"transactions": stats[0], "awards": n_awards, "last_modified": str(stats[1])})
@@ -477,6 +514,8 @@ def main() -> None:
     ap.add_argument("--base", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--zip", required=True, nargs="+")
+    ap.add_argument("--deletes", nargs="+", help="delete lists (CSV contract_transaction_unique_key,deleted_on) "
+                    "made by sync.py --apply-deletes from USAspending's Delta file")
     ap.add_argument("--scratch")
     ap.add_argument("--memory", default="3GB")
     ap.add_argument("--threads", type=int, default=2)

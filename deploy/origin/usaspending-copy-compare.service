@@ -1,0 +1,21 @@
+[Unit]
+Description=Compare the USAspending contracts copy with live USAspending (the copy's daily wrong-answer alarm)
+Wants=network-online.target
+After=network-online.target docker.service
+ConditionPathExists=/var/lib/usaspending-copy/manifest.json
+
+[Service]
+Type=oneshot
+# Asks the copy (docker exec) and api.usaspending.gov (2 s apart) the same ~40 questions, for the tools the Origin
+# lets ask the copy, and fails on any difference; origin-copy-check mails failed *copy* units. Read-only.
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+User=origin
+SupplementaryGroups=docker
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/usaspending-copy/compare_live.py --copy-container mcp-origin-usaspending-copy-1 --tools-from-env /opt/mcp-origin/usaspending.env /etc/mcp-origin/usaspending.env
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=usaspending-copy-compare
+TimeoutStartSec=30min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
