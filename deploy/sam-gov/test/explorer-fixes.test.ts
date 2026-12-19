@@ -1044,3 +1044,48 @@ test("Explorer search: comma lists of agencies and office states match any of th
   assert.deepEqual(await titles("office_state=" + encodeURIComponent("tx, va")), ["Air Force buy", "Navy buy"]);
   assert.deepEqual(await titles("agency=Army&office_state=MD,VA"), ["Army buy"]);
 });
+
+test("unfiltered active overview reads the loader's stored rollup for the current load, and ignores a stale one", async () => {
+  const rows = [notice(1), notice(2, {notice_type: "Sources Sought", naics_code: "236220"}), notice(3, {department: "GENERAL SERVICES ADMINISTRATION"})];
+  const build = (stored?: {sha: string; rollupSha: string}) => {
+    const seen: string[] = [];
+    const sqlite = new DatabaseSync(":memory:");
+    sqlite.exec(schema);
+    for (const row of rows) {
+      const cols = Object.keys(row);
+      sqlite.prepare(`INSERT INTO opportunities (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...(Object.values(row) as any[]));
+    }
+    const status: Record<string, unknown> = {file_date: day(0), loaded_at: `${day(0)}T06:20:00Z`, notices: rows.length, source_url: "https://sam.gov/x", by_notice_type: {}};
+    if (stored) {
+      status.source_sha256 = stored.sha;
+      // Deliberately different from the live answer, so the test can tell which one was served.
+      status.active_overview_rollup = {source_sha256: stored.rollupSha, rollup: {total: 99, timeline: [{value: "2026-01", count: 99}], agency: [{value: "STORED", count: 99}], notice_type: [{value: "Solicitation", count: 99}], set_aside: [], naics: []}};
+    }
+    for (const [k, v] of Object.entries(status)) sqlite.prepare("INSERT INTO load_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+    return {db: d1(sqlite, seen), seen};
+  };
+  const overview = async (db: any) => (await (await get(envFor(db), "overview?scope=active")).json()) as any;
+
+  const fresh = build({sha: "abc", rollupSha: "abc"});
+  const body = await overview(fresh.db);
+  assert.equal(body.totals.active, 99);
+  assert.ok(body.facets.agency.some((r: any) => r.value === "STORED"));
+  assert.ok(!fresh.seen.some(sql => /WITH m AS MATERIALIZED/.test(sql)), "no live rollup scan");
+
+  const stale = build({sha: "new", rollupSha: "old"});
+  const live = await overview(stale.db);
+  assert.equal(live.totals.active, 3);
+  assert.ok(stale.seen.some(sql => /WITH m AS MATERIALIZED/.test(sql)));
+  assert.deepEqual(live.facets, (await overview(build().db)).facets);
+});
+
+test("Explorer filtered facets seek the filter's index on the active table", async () => {
+  const seen: string[] = [];
+  const env = envFor(liveDb([notice(1), notice(2, {naics_code: "236220", department: "GENERAL SERVICES ADMINISTRATION"})], seen));
+  for (const [qs, idx] of [["naics_codes=541512", "opp_naics"], ["agency=General%20Services%20Administration", "opp_department"], ["office_state=MD", "opp_office_state"]]) {
+    seen.length = 0;
+    const res = await get(env, `overview?scope=active&${qs}`);
+    assert.equal(res.status, 200, qs);
+    assert.ok(seen.some(sql => sql.includes(`INDEXED BY ${idx}`)), `${qs} -> ${idx}`);
+  }
+});

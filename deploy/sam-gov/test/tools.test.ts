@@ -596,16 +596,61 @@ test("tool reads go through a D1 read-replication session", async () => {
   assert.deepEqual(constraints, ["first-unconstrained"]);
 });
 
-test("summaries and default counts scan the covering opp_facets index, not full rows", async () => {
-  const plans: string[] = [];
-  const explain = {prepare: (sql: string) => ({bind: (...values: unknown[]) => ({all: async () => {
-    if (/COUNT\(\*\)/.test(sql)) plans.push((db as any).raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values as any[]).map((r: any) => r.detail).join(" | "));
-    return (db as any).prepare(sql).bind(...values).all();
-  }})})};
-  await summarizeOpportunities(explain as any, {group_by: "agency"}, NOW);
-  await summarizeOpportunities(explain as any, {group_by: "naics", naics_codes: ["5415"]}, NOW);
-  assert.ok(plans.length >= 2);
-  for (const plan of plans) assert.match(plan, /COVERING INDEX opp_facets/, plan);
+test("unfiltered summaries scan the covering opp_facets index; filtered ones seek the filter's index", async () => {
+  const plansFor = async (args: Record<string, unknown>, run: (d: any, a: any) => Promise<unknown>) => {
+    const plans: string[] = [];
+    const explain = {prepare: (sql: string) => ({bind: (...values: unknown[]) => ({all: async () => {
+      if (/COUNT\(\*\)|INDEXED BY/.test(sql) && /FROM opportunities o INDEXED BY/.test(sql)) {
+        plans.push((db as any).raw.prepare("EXPLAIN QUERY PLAN " + sql).all(...values as any[]).map((r: any) => r.detail).join(" | "));
+      }
+      return (db as any).prepare(sql).bind(...values).all();
+    }})})};
+    const result: any = await run(explain, args);
+    assert.equal(result.error, undefined, JSON.stringify(args));
+    assert.ok(plans.length >= 1, JSON.stringify(args));
+    return plans;
+  };
+  const summarize = (d: any, a: any) => summarizeOpportunities(d, a, NOW);
+  const search = (d: any, a: any) => searchOpportunities(d, a, NOW);
+  for (const plan of await plansFor({group_by: "agency"}, summarize)) assert.match(plan, /COVERING INDEX opp_facets/, plan);
+  const cases: [Record<string, unknown>, RegExp][] = [
+    [{naics_codes: ["5415"]}, /INDEX opp_naics/],
+    [{naics_codes: ["541512", "5413"]}, /INDEX opp_naics/],
+    [{psc_codes: ["D3", "R425"]}, /INDEX opp_psc/],
+    [{agency: "General Services Administration"}, /INDEX opp_department/],
+    [{agency: "Defense Logistics Agency"}, /INDEX opp_sub_tier/],
+    [{office_state: "VA"}, /INDEX opp_office_state/],
+    [{place_of_performance_state: "VA"}, /INDEX opp_(pop|office)_state/],
+    [{set_aside_codes: ["SBA"]}, /INDEX opp_set_aside/],
+    [{posted_from: "2026-01-01"}, /INDEX opp_latest_posted/],
+    [{naics_codes: ["5415"], agency: "General Services Administration", set_aside_codes: ["SBA"]}, /INDEX opp_naics/],
+    // Most active notices are DoD: its index would read more than the covering scan.
+    [{agency: "Department of Defense"}, /COVERING INDEX opp_facets|INDEX opp_rid_facets/],
+    // A notice type already narrows opp_facets; a broad set-aside index would not help.
+    [{notice_types: ["Solicitation"], set_aside_codes: ["SBA"]}, /COVERING INDEX opp_facets|INDEX opp_rid_facets/],
+  ];
+  for (const [args, want] of cases) {
+    for (const run of [summarize, search]) {
+      const plans = await plansFor(run === summarize ? {...args, group_by: "notice_type"} : args, run);
+      for (const plan of plans) assert.match(plan, want, `${JSON.stringify(args)}: ${plan}`);
+    }
+  }
+});
+
+test("seeking a filter's index gives the same answers as the covering scan", async () => {
+  const forced = {prepare: (sql: string) => (db as any).prepare(sql.replace(/INDEXED BY opp_(naics|psc|department|sub_tier|office_state|pop_state|set_aside|latest_posted)\b/g, (_m: string) => "INDEXED BY opp_facets"))};
+  for (const args of [{naics_codes: ["5415"]}, {psc_codes: ["D3"]}, {agency: "General Services Administration"}, {office_state: "VA"}, {set_aside_codes: ["SBA"]}, {posted_from: "2026-01-01"}]) {
+    for (const group_by of ["agency", "naics", "notice_type"]) {
+      assert.deepEqual(
+        await summarizeOpportunities(db as any, {...args, group_by}, NOW),
+        await summarizeOpportunities(forced as any, {...args, group_by}, NOW),
+        JSON.stringify(args),
+      );
+    }
+    for (const sort of ["deadline", "newest"]) {
+      assert.deepEqual(await searchOpportunities(db as any, {...args, sort}, NOW), await searchOpportunities(forced as any, {...args, sort}, NOW), JSON.stringify(args));
+    }
+  }
 });
 
 test("get_opportunity answers in one database round trip, found or not", async () => {

@@ -1,4 +1,4 @@
-import {agencyListPredicate, agencyPredicate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {activeFilterIndex, agencyListPredicate, agencyPredicate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
@@ -212,6 +212,8 @@ interface SqlParts {
   solCandidate?: string;
   isNoticeId?: boolean;
   emptyMatch?: boolean;
+  /** Active table only: the filter index to seek instead of scanning opp_facets. */
+  activeIndex?: string | null;
 }
 
 /** Fills in agency_terms, so "Army, Navy" searches both agencies. */
@@ -235,7 +237,7 @@ function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): stri
   if (archivedTable && (f.deadline_from || f.deadline_to)) {
     return "archived_opportunities o INDEXED BY arch_deadline_posted";
   }
-  if (!archivedTable) return "opportunities o INDEXED BY opp_facets";
+  if (!archivedTable) return `opportunities o INDEXED BY ${q.activeIndex ?? "opp_facets"}`;
   if (canonicalDepartment(f.agency)) {
     return "archived_opportunities o INDEXED BY arch_dept_posted";
   }
@@ -404,7 +406,8 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     params.push(nowUtc);
   }
 
-  return {from, whereSql: ` WHERE ${where.join(" AND ")}`, params, fts, solCandidate, isNoticeId, emptyMatch};
+  const activeIndex = !archivedTable && !fts && !solCandidate && !isNoticeId ? activeFilterIndex(where, canonicalDepartment(f.agency)) : null;
+  return {from, whereSql: ` WHERE ${where.join(" AND ")}`, params, fts, solCandidate, isNoticeId, emptyMatch, activeIndex};
 }
 
 function mergeFacets(
@@ -698,7 +701,8 @@ async function getGlobalHeroStatus(
   const [dataStatus, closingSoonRes] = await Promise.all([
     getDataStatus(db, {}, now, historyDbs[0], historyDbs[1]),
     db.prepare(
-      `SELECT COUNT(*) AS n FROM opportunities
+      // opp_deadline seeks the 14-day window (~15K entries) instead of every latest notice (~53K).
+      `SELECT COUNT(*) AS n FROM opportunities INDEXED BY opp_deadline
        WHERE is_latest = 1 AND response_deadline_utc >= ? AND response_deadline_utc <= ?
          AND notice_type NOT IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`
     ).bind(nowUtc, in14dUtc, ...NO_RESPONSE_TYPES).all<{n: number}>(),
@@ -717,6 +721,24 @@ async function getGlobalHeroStatus(
     globalHeroMemCache = {key: heroKey, expiresAt: Date.now() + 60_000, value: statusObj};
   }
   return statusObj;
+}
+
+/** The unfiltered active overview rollup the nightly loader stores with each load
+ *  (load_status.active_overview_rollup): the same query the landing page would run
+ *  over every latest notice (~500K rows read), read as two rows. Used only when it was
+ *  computed from the load now in the table (matching source_sha256); else null. */
+export async function readActiveOverviewRollup(db: Database): Promise<RollupShape | null> {
+  try {
+    const row = (await db.prepare(
+      "SELECT (SELECT value FROM load_status WHERE key = 'active_overview_rollup') AS r, (SELECT value FROM load_status WHERE key = 'source_sha256') AS s"
+    ).bind().all<{r: string | null; s: string | null}>()).results?.[0];
+    if (!row?.r || !row.s) return null;
+    const stored = JSON.parse(row.r) as {source_sha256?: string; rollup?: RollupShape};
+    if (!stored.rollup || stored.source_sha256 !== JSON.parse(row.s)) return null;
+    return stored.rollup;
+  } catch {
+    return null;
+  }
 }
 
 /** Handles GET /api/explorer/overview — dual Present vs Historical summary + 72-month timeline + facets. */
@@ -738,6 +760,13 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     } else if (unfiltered && memStampKey) {
       const hit = shardRollupMemCache.get(`active_overview:${memStampKey}`);
       if (hit && hit.expiresAt > Date.now()) return hit.value as RollupShape;
+    }
+    if (!archivedTable && unfiltered) {
+      const pre = await readActiveOverviewRollup(targetDb);
+      if (pre) {
+        if (memStampKey) setRollupMemCache(`active_overview:${memStampKey}`, pre, 60_000);
+        return pre;
+      }
     }
     const q = buildSql(f, now, archivedTable);
     if (q.emptyMatch) {

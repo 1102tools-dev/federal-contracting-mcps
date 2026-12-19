@@ -642,6 +642,57 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
 
 const whereSql = (q: Query) => (q.where.length ? " WHERE " + q.where.join(" AND ") : "");
 
+// Single-column indexes on the active table, most selective filter first. D1 bills
+// every index entry a query visits, so a filtered count or search that scans the
+// covering opp_facets/opp_rid_facets index reads all ~46-66K notices even when a
+// few hundred match. Seeking the filter's own index reads only the matching entries
+// (plus a row lookup each); the WHERE clause, and so the answer, is unchanged.
+const ACTIVE_FILTER_INDEXES: readonly [string, string][] = [
+  ["naics_code", "opp_naics"],
+  ["psc_code", "opp_psc"],
+  ["department", "opp_department"],
+  ["sub_tier", "opp_sub_tier"],
+  ["office_state", "opp_office_state"],
+  ["pop_state", "opp_pop_state"],
+  ["set_aside_code", "opp_set_aside"],
+  // (is_latest, posted_date, ...): a posted-date range over latest versions only.
+  ["posted_date", "opp_latest_posted"],
+];
+// Columns whose index can be slower than the covering scan when a notice type
+// filter already narrows opp_facets (is_latest, notice_type, ...).
+const BROAD_FILTER_COLUMNS = new Set(["set_aside_code", "posted_date"]);
+// The department that holds most active notices: its index entries outnumber the
+// covering scan, so it stays on opp_facets.
+const BROAD_DEPARTMENTS = new Set(["DEPT OF DEFENSE"]);
+
+/** The one column a top-level WHERE clause constrains in an index-seekable way
+ *  (=, IN, range, OR of those), or null. `(o.sub_tier = ? AND (...))` counts as sub_tier. */
+function seekableColumn(clause: string): string | null {
+  if (clause.startsWith("(o.sub_tier = ? AND (")) return "sub_tier";
+  const cols = new Set(Array.from(clause.matchAll(/\bo\.(\w+)/g), m => m[1]));
+  if (cols.size !== 1) return null;
+  const rest = clause
+    .replace(/\bo\.\w+/g, "")
+    .replace(/\bIN \((?:\?, )*\?\)/g, "")
+    .replace(/>=|<=|<|=|\?|\bOR\b|\bAND\b|[()\s]/g, "");
+  return rest === "" ? [...cols][0] : null;
+}
+
+/** For a query on the active `opportunities` table that keeps latest versions only:
+ *  the single-column index to seek, or null to keep the covering scan. */
+export function activeFilterIndex(where: readonly string[], department?: string | null): string | null {
+  if (!where.includes("o.is_latest = 1")) return null;
+  const seekable = new Set(where.map(seekableColumn).filter((c): c is string => c !== null));
+  const hasNoticeType = where.some(c => c.startsWith("o.notice_type IN ("));
+  for (const [column, index] of ACTIVE_FILTER_INDEXES) {
+    if (!seekable.has(column)) continue;
+    if (hasNoticeType && BROAD_FILTER_COLUMNS.has(column)) continue;
+    if (column === "department" && department && BROAD_DEPARTMENTS.has(department)) continue;
+    return index;
+  }
+  return null;
+}
+
 const LEAN_COVERED_GROUPS = new Set(["agency", "naics", "set_aside", "notice_type", "posted_month"]);
 const RICH_COVERED_GROUPS = new Set(["agency", "naics", "psc", "set_aside", "notice_type", "place_of_performance_state", "office_state", "posted_month"]);
 
@@ -658,7 +709,9 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
       : "opportunities o INDEXED BY opp_solicitation";
   }
   if (!archivedTable) {
-    return bool(args, "include_earlier_versions") ? q.from : "opportunities o INDEXED BY opp_facets";
+    if (bool(args, "include_earlier_versions")) return q.from;
+    const seek = activeFilterIndex(q.where, canonicalDepartment(str(args, "agency", 200)));
+    return `opportunities o INDEXED BY ${seek ?? "opp_facets"}`;
   }
   const hasDeadline = Boolean(date(args, "deadline_from") || date(args, "deadline_to"));
   if (bool(args, "include_earlier_versions")) {
@@ -899,7 +952,7 @@ function summary(row: Row, isArchived = false) {
 const LARGE_ROLLUP_STATUS_KEYS = [
   "explorer_overview_rollup", "explorer_nt_rollups", "explorer_sa_rollups", "explorer_agency_rollups", "explorer_summary_rollups",
   "archive_explorer_overview_rollup", "archive_explorer_nt_rollups", "archive_explorer_sa_rollups", "archive_explorer_agency_rollups", "archive_explorer_summary_rollups",
-  "archive_latest_50_rows", "archive_loaded_stamp", "archive_loading_started_at",
+  "archive_latest_50_rows", "archive_loaded_stamp", "archive_loading_started_at", "active_overview_rollup",
 ].map(k => `'${k}'`).join(", ");
 
 async function status(db: Database, table = "load_status"): Promise<Row> {
@@ -1043,7 +1096,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     }
     const innerFrom = q.fts
       ? "opportunities_fts JOIN opportunities o INDEXED BY opp_rid_facets ON o.rowid = opportunities_fts.rowid"
-      : "opportunities o INDEXED BY opp_rid_facets";
+      : `opportunities o INDEXED BY ${activeFilterIndex(q.where, canonicalDepartment(str(args, "agency", 200))) ?? "opp_rid_facets"}`;
     if (sort === "relevance") {
       if (!q.fts) throw new ToolError("sort=relevance needs keywords.");
       const scoreExpr = includeArchived && historyDb ? relevanceScoreSql("opportunities_fts", false) : "bm25(opportunities_fts, 10.0, 1.0)";
