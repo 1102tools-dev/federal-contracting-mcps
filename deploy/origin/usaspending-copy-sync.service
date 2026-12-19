@@ -7,8 +7,9 @@ ConditionPathExists=/var/lib/usaspending-copy/manifest.json
 [Service]
 Type=oneshot
 # The account must own /var/lib/usaspending-copy and /var/lib/usaspending-copy-hot and be allowed to run docker.
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin.
 # Exit 2 = a new base was built but its derived files were not, so the old base stayed live (see ALERT lines).
-User=mcp-origin
+User=origin
 WorkingDirectory=/opt/mcp-origin/usaspending-copy
 ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy --hot /var/lib/usaspending-copy-hot
 StandardOutput=journal
