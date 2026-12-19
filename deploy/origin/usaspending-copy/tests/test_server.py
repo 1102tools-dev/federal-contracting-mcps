@@ -725,7 +725,13 @@ def test_transaction_keywords(srv, monkeypatch):
     assert ask(srv, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY) == {"pass": "tx_keywords_too_broad"}
 
 
-def test_transaction_keywords_same_with_hot(hot, monkeypatch):
+@pytest.mark.parametrize("block", [1024, 1, 2, 3])
+def test_transaction_keywords_same_with_hot(hot, monkeypatch, block):
+    monkeypatch.setattr(hot, "TX_BLOCK", block)
+    hot._TX_SAMPLES.clear()
+    used = []
+    real = hot._tx_keyword_rows_hot
+    monkeypatch.setattr(hot, "_tx_keyword_rows_hot", lambda *a: used.append(real(*a)) or used[-1])
     for body in (TX_BODY, {**TX_BODY, "sort": "Action Date", "order": "asc", "limit": 1},
                  {**TX_BODY, "filters": {**TX_BODY["filters"], "award_type_codes": ["*ALL*"], "keywords": ["beta"]}},
                  {**TX_BODY, "filters": {**TX_BODY["filters"], "agencies": [
@@ -735,6 +741,7 @@ def test_transaction_keywords_same_with_hot(hot, monkeypatch):
     assert ask(hot, "POST", "/api/v2/search/spending_by_transaction/",
                {**TX_BODY, "filters": {**TX_BODY["filters"], "award_type_codes": ["*ALL*"], "keywords": ["beta"]}}
                )["answer"]["results"][0]["Award ID"] == "TO2"
+    assert any(u is not None for u in used)  # the hot path answered, not the tx fallback
 
 
 def test_transaction_amounts_bound_the_transaction(srv):

@@ -1203,28 +1203,108 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
 
 def _tx_keyword_rows(db: Any, fts: sqlite3.Connection, words: Any, where: list[str], args: list[Any], col: str,
                      order_by: str, show: list[str], limit: int, offset: int) -> list[tuple]:
-    """Transactions of the keyword-matched awards. With the hot file, filter, sort and page on hot.tx_by_award
-    (one award's rows sit together) when it holds every column the filters and sort read, then read the shown
-    columns for just the page's transactions from tx by their award key (indexed)."""
+    """Transactions of the keyword-matched awards. With the hot file, everything is read from it (see
+    _tx_keyword_rows_hot); otherwise filter, sort and page tx by the matched award keys."""
+    if _hot("tx_by_award"):
+        got = _tx_keyword_rows_hot(db, fts, words, where, args, col, order_by, show, limit, offset)
+        if got is not None:
+            return got
     if not _tx_keyword_keys(db, fts, words):
         return []
     where = [*where, "a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)"]
-    w = " AND ".join(where)
     show_sql = ", ".join(f'a."{c}"' for c in show)
+    return db.execute(f"SELECT {show_sql} FROM tx a WHERE {' AND '.join(where)} ORDER BY {order_by} LIMIT ? OFFSET ?",
+                      [*args, limit, offset]).fetchall()
+
+
+# hot.tx_by_award is sorted by award key, but DuckDB keeps only an 8-byte prefix of string min/max, so the
+# key's zonemaps cannot prune ("CONT_AWD" starts every key). Instead keep every TX_BLOCK-th row's award key
+# in memory (about 100k strings, built once per hot file in a few seconds) and turn each matched award key
+# into the rowid range that must hold its transactions; rowid ranges do prune.
+TX_BLOCK = 1024
+_TX_SAMPLES: dict[str, tuple[int, list[str]]] = {}
+_TX_SAMPLES_LOCK = threading.Lock()
+TX_AWARD_COLS = ("award_id_piid", "recipient_name", "awarding_agency_name", "awarding_sub_agency_name")
+
+
+def _tx_samples(db: Any) -> tuple[int, list[str]]:
+    """(rows in hot.tx_by_award, award key of every TX_BLOCK-th row) for the attached hot file."""
+    path = db.execute("SELECT path FROM duckdb_databases() WHERE database_name = 'hot'").fetchone()[0]
+    with _TX_SAMPLES_LOCK:
+        if path not in _TX_SAMPLES:
+            n = db.execute("SELECT count(*) FROM hot.tx_by_award").fetchone()[0]
+            keys = [r[0] for r in db.execute(
+                "SELECT contract_award_unique_key FROM hot.tx_by_award WHERE rowid IN (SELECT unnest(range(0, ?, ?))) "
+                "ORDER BY rowid", [n, TX_BLOCK]).fetchall()]
+            _TX_SAMPLES.clear()
+            _TX_SAMPLES[path] = (n, keys)
+        return _TX_SAMPLES[path]
+
+
+def _tx_ranges(samples: tuple[int, list[str]], keys: list[str]) -> list[tuple[int, int]]:
+    """Merged rowid ranges [lo, hi] of hot.tx_by_award that hold every transaction of these (sorted) keys."""
+    import bisect
+    n, sample = samples
+    out: list[list[int]] = []
+    for k in keys:
+        lo = max(bisect.bisect_left(sample, k) - 1, 0) * TX_BLOCK  # the block where k may start
+        hi = min(bisect.bisect_right(sample, k) * TX_BLOCK, n) - 1  # the block where it must have ended
+        if out and lo <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return [(a, b) for a, b in out]
+
+
+def _tx_keyword_rows_hot(db: Any, fts: sqlite3.Connection, words: Any, where: list[str], args: list[Any], col: str,
+                         order_by: str, show: list[str], limit: int, offset: int) -> list[tuple] | None:
+    """The hot-file path: keyword rowids -> award keys from hot.award_display (its rowid is award_rowid - 1) ->
+    rowid ranges of hot.tx_by_award -> filter, sort and page there -> the page's award-level columns (PIID,
+    recipient and agency names) from hot.award_display. None when the hot file lacks a column needed."""
+    tx_cols = _hot_columns(db, "tx_by_award")
     need = _where_columns(where) | {col, "contract_transaction_unique_key", "contract_award_unique_key"}
-    if not (_hot("tx_by_award") and need <= _hot_columns(db, "tx_by_award")):
-        return db.execute(f"SELECT {show_sql} FROM tx a WHERE {w} ORDER BY {order_by} LIMIT ? OFFSET ?",
-                          [*args, limit, offset]).fetchall()
-    page = db.execute(f"SELECT a.contract_award_unique_key, a.contract_transaction_unique_key FROM hot.tx_by_award a "
-                      f"WHERE {w} ORDER BY {order_by} LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
-    if not page:
+    award_cols = [c for c in show if c not in tx_cols]
+    if not (need <= tx_cols and set(award_cols) <= set(TX_AWARD_COLS) and _display(db, award_cols)):
+        return None
+    if not isinstance(words, list):
+        raise Pass("keywords_shape")
+    try:
+        rowids = _keyword_rowids(fts, words)
+    except Pass as p:
+        raise Pass("tx_keywords_too_broad") if str(p) == "keyword_too_broad" else p
+    rowids |= _piid_like_rowids(db, words)
+    if len(rowids) > MAX_TX_KEYWORD_AWARDS:
+        raise Pass("tx_keywords_too_broad")
+    if not rowids:
         return []
-    got = db.execute(f"SELECT {show_sql} FROM tx a WHERE a.contract_award_unique_key IN "
-                     f"(SELECT unnest(?::VARCHAR[])) AND a.contract_transaction_unique_key IN (SELECT unnest(?::VARCHAR[]))",
-                     [sorted({k for k, _ in page}), [t for _, t in page]]).fetchall()
-    ki = show.index("contract_transaction_unique_key")
-    by_tx = {r[ki]: r for r in got}
-    return [by_tx[t] for _, t in page if t in by_tx]
+    got = db.execute("SELECT award_rowid, contract_award_unique_key FROM hot.award_display "
+                     "WHERE rowid IN (SELECT unnest(?::BIGINT[]))", [[r - 1 for r in sorted(rowids)]]).fetchall()
+    key_of = {r: k for r, k in got if r in rowids}
+    if len(key_of) != len(rowids):  # award_display is not laid out by award_rowid: read it by award_rowid
+        key_of = dict(db.execute("SELECT award_rowid, contract_award_unique_key FROM hot.award_display "
+                                 "WHERE award_rowid IN (SELECT unnest(?::BIGINT[]))", [sorted(rowids)]).fetchall())
+    keys = sorted(set(key_of.values()))
+    ranges = _tx_ranges(_tx_samples(db), keys)
+    db.execute("CREATE OR REPLACE TEMP TABLE txkw_keys AS SELECT unnest(?::VARCHAR[]) AS contract_award_unique_key",
+               [keys])
+    db.execute("CREATE OR REPLACE TEMP TABLE txkw_rng AS SELECT unnest(?::BIGINT[]) AS lo, unnest(?::BIGINT[]) AS hi",
+               [[a for a, _ in ranges], [b for _, b in ranges]])
+    tx_show = [c for c in show if c in tx_cols]
+    sel = ", ".join(dict.fromkeys(f'a."{c}"' for c in [*tx_show, "contract_award_unique_key"]))
+    w = " AND ".join([*where, "a.rowid IN (SELECT unnest(range(lo, hi + 1)) FROM txkw_rng)",
+                      "a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)"])
+    page = db.execute(f"SELECT {sel} FROM hot.tx_by_award a WHERE {w} ORDER BY {order_by} LIMIT ? OFFSET ?",
+                      [*args, limit, offset]).fetchall()
+    names = list(dict.fromkeys([*tx_show, "contract_award_unique_key"]))
+    rows = [dict(zip(names, r)) for r in page]
+    if award_cols and rows:
+        rowid_of = {k: r for r, k in key_of.items()}
+        want = sorted({rowid_of[r["contract_award_unique_key"]] for r in rows})
+        disp, dnames = _display_by_rowid(db, ", ".join(award_cols), want)
+        by_rowid = {d[0]: dict(zip(dnames, d)) for d in disp}
+        for r in rows:
+            r.update({c: by_rowid.get(rowid_of[r["contract_award_unique_key"]], {}).get(c) for c in award_cols})
+    return [tuple(r.get(c) for c in show) for r in rows]
 
 
 OVER_TIME_MESSAGES = ['For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01.  For data going back to 2000-10-01, use either the Custom Award Download feature on the website or one of our download or bulk_download API endpoints as listed on https://api.usaspending.gov/docs/endpoints. ', "The 'subawards' field will be deprecated in the future. Set 'spending_level' to 'subawards' instead. See documentation for more information.", "You may see additional month, quarter and year results when searching for Awards or Subawards. This is due to Awards or Subawards overlapping with the time period specified but having an 'action date' outside of that time period."]
@@ -2090,6 +2170,8 @@ def _warm_build(key: tuple[str, str]) -> None:
                     continue
             got = _warm_from_hot(db, name, key)
             _warm_put(key, name, got if got is not None else _warm_compute(db, name, key))
+        if _hot("tx_by_award"):
+            _tx_samples(db)  # keyword transaction search reads it on every call
     except Exception as e:  # noqa: BLE001 - reported on /health; requests keep passing
         with _WARM_LOCK:
             if _WARM["key"] == key:
