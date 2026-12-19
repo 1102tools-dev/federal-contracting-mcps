@@ -44,12 +44,12 @@ jobs:
           docker run --rm -e ORIGIN_SECRET=ci-placeholder \
             -v "$PWD/gateway.conf.template:/etc/nginx/templates/default.conf.template:ro" \
             "$image" sh -c '/docker-entrypoint.sh nginx -t'
-      - name: SAM history server
-        run: python3 -m py_compile sam-history/server.py
-      - name: Copy check and copy-sync staging tests
+      - name: SAM history server and attachments job
+        run: python3 -m py_compile sam-history/server.py sam-attachments/sync.py
+      - name: Copy check, attachments job and copy-sync staging tests
         run: |
           python3 -m pip install -q pytest
-          cd ../.. && python3 -m pytest -q tests/test_origin_copy_health.py tests/test_origin_update_sh.py
+          cd ../.. && python3 -m pytest -q tests/test_origin_copy_health.py tests/test_origin_update_sh.py tests/test_sam_attachments_sync.py
       - name: Tunnel config
         run: |
           python3 -m pip install -q pyyaml

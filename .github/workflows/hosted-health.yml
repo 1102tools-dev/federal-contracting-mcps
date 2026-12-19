@@ -1,10 +1,13 @@
 name: Hosted service health
 
 # Dispatched every 30 minutes by the 1102tools-scheduler Cloudflare Worker
-# (7,37 * * * * UTC). Checks each hosted MCP service end to end (health,
-# initialize, one upstream tool call, publisher-key mode, GSA API city lookup,
-# data freshness, and Origin routing: BLS and Acquisition.gov off their Origin
-# fail at once, the others after an hour). Opens one issue while
+# (7,37 * * * * UTC), and hourly by GitHub's own schedule as a dead-man: if the
+# scheduler Worker or its dispatch token dies, this still runs, and its
+# sam-loads check fails once no SAM opportunities load has succeeded for 5 hours.
+# Checks each hosted MCP service end to end (health, initialize, one upstream
+# tool call, data freshness including SAM attachments, exclusions, entities and
+# the archive, one USAspending answer from the Origin copy, and Origin routing:
+# Acquisition.gov off its Origin fails at once, the others after an hour). Opens one issue while
 # anything fails and closes it when all services recover. Read-only: never
 # deploys or changes a service.
 #
@@ -15,6 +18,9 @@ name: Hosted service health
 
 on:
   workflow_dispatch:
+  schedule:
+    # Between the scheduler's :07 and :37 dispatches. GitHub may start it late or skip it under load.
+    - cron: '22 * * * *'
 
 permissions:
   contents: read
@@ -28,6 +34,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
+    permissions:
+      contents: read
+      actions: read  # sam-loads: reads the SAM load runs' job results
     outputs:
       failing: ${{ steps.check.outputs.failing }}
       headline: ${{ steps.check.outputs.headline }}
@@ -47,6 +56,8 @@ jobs:
           restore-keys: origin-state-
       - name: Check every hosted service
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           python scripts/check_hosted_health.py --status status.json --origin-state origin-state.json > report.md

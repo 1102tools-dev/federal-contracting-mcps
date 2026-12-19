@@ -1,0 +1,36 @@
+[Unit]
+Description=Extract text from new SAM.gov notice attachments into R2 (rolling 90 days)
+Wants=network-online.target
+After=network-online.target
+# The data folder (/var/lib/sam-attachments) links to the USB disk. Pull the mount in but do not
+# require it: without the disk the run fails (no state, no .env) and the failure alerts.
+WantsMountsFor=/mnt/storage
+# Check at once instead of at the next 15-minute copy check; it reports this unit as failed.
+OnFailure=origin-copy-check.service
+
+[Service]
+Type=oneshot
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin (the one that ran the old crontab).
+User=origin
+Group=origin
+# state.sqlite, .env (SAM_API_KEY, SAM_API_KEY_EXPIRES, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID), status.json, sync.lock.
+Environment=SAM_ATTACHMENTS_DIR=/var/lib/sam-attachments
+WorkingDirectory=/var/lib/sam-attachments
+# update.sh keeps /opt/mcp-origin/sync/sam-attachments-sync.py at main's deploy/origin/sam-attachments/sync.py.
+# uv keeps the extraction libraries in the run user's cache (~/.cache/uv), as the crontab did.
+ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with httpx python3 /opt/mcp-origin/sync/sam-attachments-sync.py --days 7
+# Exit 3: the run finished but status.json says ok:false (nothing uploaded from changed notices, the
+# newest extracted posted date too old, the 429 circuit breaker, or R2 failures). The unit fails so it alerts.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sam-attachments-sync
+# A normal run takes 0.5-35 minutes; stop well before the next 4-hourly start.
+TimeoutStartSec=3h30min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full

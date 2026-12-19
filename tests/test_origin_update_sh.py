@@ -440,6 +440,60 @@ def test_copy_src_stages_the_release_commit_not_main(tmp_path: Path) -> None:
     assert (src / "scripts" / "load_x.py").read_text() == "print('v2')\n"
 
 
+INSTALL_UNITS = ROOT / "deploy" / "origin" / "install-units.sh"
+
+
+def _bash4() -> bool:
+    out = subprocess.run(["bash", "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True).stdout
+    return int(out.strip() or 0) >= 4
+
+
+def test_install_units_routes_journald_config_and_skips_sudo_when_nothing_changed(tmp_path: Path) -> None:
+    import getpass
+    import pytest
+    if not _bash4():
+        pytest.skip("install-units.sh needs bash 4 (mapfile)")
+    src, dest, journald, bin_dir = (tmp_path / d for d in ("src", "system", "journald.conf.d", "bin"))
+    for d in (src / "journald.conf.d", dest, bin_dir):
+        d.mkdir(parents=True)
+    (src / "demo.service").write_text("[Service]\nType=oneshot\nUser=origin\nExecStart=/bin/true\n")
+    (src / "demo.timer").write_text("[Timer]\nOnCalendar=hourly\n[Install]\nWantedBy=timers.target\n")
+    (src / "journald.conf.d" / "size.conf").write_text("[Journal]\nSystemMaxUse=2G\n")
+    run_user = tmp_path / "run-user"
+    run_user.write_text(getpass.getuser())
+    calls = tmp_path / "calls.log"
+    _make_executable(bin_dir / "sudo", f'#!/bin/sh\necho "sudo $*" >> {calls}\n[ "$1" = -n ] && shift\nexec "$@"\n')
+    _make_executable(bin_dir / "systemctl", f'#!/bin/sh\necho "systemctl $*" >> {calls}\n'
+                                            'case "$1" in is-active|is-enabled) exit 1 ;; esac\n')
+    _make_executable(bin_dir / "systemd-analyze", "#!/bin/sh\nexit 0\n")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "SYSTEMD_UNIT_DIR": str(dest),
+           "JOURNALD_CONF_DIR": str(journald), "MCP_ORIGIN_RUN_USER_FILE": str(run_user)}
+    if os.geteuid() == 0:
+        pytest.skip("runs as a non-root user so the sudo path is exercised")
+
+    out = subprocess.run(["bash", str(INSTALL_UNITS), str(src)], env=env, capture_output=True, text=True, check=True)
+    assert (journald / "size.conf").read_text() == "[Journal]\nSystemMaxUse=2G\n"
+    assert not (dest / "journald.conf.d").exists()
+    assert f"User={getpass.getuser()}" in (dest / "demo.service").read_text()
+    log = calls.read_text()
+    assert "systemctl restart systemd-journald" in log and "systemctl enable --now demo.timer" in log
+    assert "restarted systemd-journald" in out.stdout
+
+    calls.write_text("")
+    subprocess.run(["bash", str(INSTALL_UNITS), str(src)], env=env, capture_output=True, text=True, check=True)
+    assert calls.read_text() == ""  # nothing changed: no sudo, so no journal lines every minute
+
+
+def test_update_sh_keeps_the_attachments_job_script_in_sync() -> None:
+    text = UPDATE_SH.read_text()
+    assert '"deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py"' in text
+    unit = (ROOT / "deploy" / "origin" / "sam-attachments-sync.service").read_text()
+    assert "/opt/mcp-origin/sync/sam-attachments-sync.py" in unit
+    assert "User=origin" in unit and "OnFailure=origin-copy-check.service" in unit
+    timer = (ROOT / "deploy" / "origin" / "sam-attachments-sync.timer").read_text()
+    assert "OnCalendar=*-*-* 00/4:00:00 UTC" in timer and "Persistent=true" in timer
+
+
 # --- The Origin follows the Worker ------------------------------------------------
 
 

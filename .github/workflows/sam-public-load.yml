@@ -1,6 +1,7 @@
 name: SAM.gov public entities and exclusions daily check
 
-# Dispatched by the 1102tools-scheduler Worker (15 */4 * * * UTC plus 05:10 America/Chicago).
+# Dispatched by the 1102tools-scheduler Worker: 15 */4 * * * UTC, plus hourly at 12:45-17:45 UTC
+# while SAM.gov posts the day's exclusions file (between about 12:15 and 16:15 UTC).
 on:
   workflow_dispatch:
     inputs:

@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import worker, {chicagoHour, dispatchLoads, workflowsForCron} from "../src/index.ts";
+import {readFileSync} from "node:fs";
+import worker, {dispatchLoads, workflowsForCron, WORKFLOWS} from "../src/index.ts";
 
-const CDT_1010 = new Date("2026-07-15T10:10:00Z"); // 05:10 CDT
-const CDT_1110 = new Date("2026-07-15T11:10:00Z"); // 06:10 CDT
-const CST_1010 = new Date("2026-01-15T10:10:00Z"); // 04:10 CST
-const CST_1110 = new Date("2026-01-15T11:10:00Z"); // 05:10 CST
+const CDT_1010 = new Date("2026-07-15T10:10:00Z");
+const CST_1445 = new Date("2026-01-15T14:45:00Z");
 
 const cases: {cron: string; workflow: string; body: string; now: Date}[] = [
   {cron: "15 */2 * * *", workflow: "sam-opportunities-load.yml", body: '{"ref":"main"}', now: CDT_1010},
   {cron: "15 */4 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CDT_1010},
-  {cron: "10 10 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CDT_1010},
-  {cron: "10 11 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CST_1110},
+  {cron: "45 12-17 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CST_1445},
   {cron: "7,37 * * * *", workflow: "hosted-health.yml", body: '{"ref":"main"}', now: CDT_1010},
 ];
 const token = "test-only-secret-never-log";
@@ -38,21 +36,18 @@ for (const {cron, workflow, body, now} of cases) {
   });
 }
 
-test("DST gating dispatches sam-public-load only at 05:10 America/Chicago", async () => {
-  assert.equal(chicagoHour(CDT_1010), 5);
-  assert.equal(chicagoHour(CDT_1110), 6);
-  assert.equal(chicagoHour(CST_1010), 4);
-  assert.equal(chicagoHour(CST_1110), 5);
+test("exclusions are checked hourly while SAM posts them (12:45-17:45 UTC), whatever the season", () => {
+  for (const now of [new Date("2026-07-15T12:45:00Z"), new Date("2026-01-15T17:45:00Z")]) {
+    assert.deepEqual(workflowsForCron("45 12-17 * * *", now), ["sam-public-load.yml"]);
+  }
+  assert.deepEqual(workflowsForCron("10 10 * * *"), []);
+  assert.deepEqual(workflowsForCron("10 11 * * *"), []);
+});
 
-  assert.deepEqual(workflowsForCron("10 10 * * *", CDT_1010), ["sam-public-load.yml"]);
-  assert.deepEqual(workflowsForCron("10 11 * * *", CDT_1110), []);
-  assert.deepEqual(workflowsForCron("10 10 * * *", CST_1010), []);
-  assert.deepEqual(workflowsForCron("10 11 * * *", CST_1110), ["sam-public-load.yml"]);
-
-  let calls = 0;
-  await dispatchLoads("10 10 * * *", token, (async () => {calls++; return empty();}) as typeof fetch, () => {}, CST_1010);
-  await dispatchLoads("10 11 * * *", token, (async () => {calls++; return empty();}) as typeof fetch, () => {}, CDT_1110);
-  assert.equal(calls, 0);
+test("wrangler crons are exactly the dispatch table", () => {
+  const config = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+  const crons = JSON.parse(config.replace(/^\s*\/\/.*$/gm, "")).env.production.triggers.crons as string[];
+  assert.deepEqual([...crons].sort(), Object.keys(WORKFLOWS).sort());
 });
 
 for (const active of ["queued", "in_progress", "requested", "waiting", "pending"]) {

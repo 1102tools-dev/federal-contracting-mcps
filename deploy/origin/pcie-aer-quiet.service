@@ -1,0 +1,18 @@
+# The Origin's unused Qualcomm Wi-Fi card (and its PCIe root port) report a corrected PCIe error
+# every few seconds; the kernel logs up to 10 per 5 s each, ~6,600 journal lines a day. Corrected
+# errors need no action. This allows one log line per device per 10 minutes for corrected errors
+# only (non-fatal and fatal errors keep the kernel defaults). The kernel still counts every error in
+# /sys/bus/pci/devices/*/aer_dev_correctable.
+# install-units.sh installs it but does not enable a service: once, run
+#   sudo systemctl enable --now pcie-aer-quiet.service
+[Unit]
+Description=Rate-limit kernel log lines for corrected PCIe (AER) errors
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for d in /sys/bus/pci/devices/*/aer; do [ -w "$d/correctable_ratelimit_interval_ms" ] || continue; echo 600000 > "$d/correctable_ratelimit_interval_ms"; echo 1 > "$d/correctable_ratelimit_burst"; done'
+
+[Install]
+WantedBy=multi-user.target

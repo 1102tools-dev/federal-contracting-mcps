@@ -12,7 +12,11 @@
 # changed timers restarted (that never stops a running sync). Changed services
 # are not restarted: a oneshot sync picks up its new unit at its next start;
 # long-running ones are listed as "restart needed".
-# Idempotent. Usage: install-units.sh [--dry-run] [SRC_DIR]
+# journald.conf.d/*.conf goes to /etc/systemd/journald.conf.d instead, and a
+# change there restarts systemd-journald (that is when journald reads it).
+# Idempotent; when nothing changed it exits without asking for root (it runs
+# every minute from update.sh, and each sudo call writes journal lines).
+# Usage: install-units.sh [--dry-run] [SRC_DIR]
 set -euo pipefail
 dry=0
 if [[ ${1:-} == --dry-run ]]; then dry=1; shift; fi
@@ -20,6 +24,15 @@ SRC=${1:-$(cd "$(dirname "$0")" && pwd)}
 ROOT=${MCP_ORIGIN_ROOT:-/opt/mcp-origin}
 DEST=${SYSTEMD_UNIT_DIR:-/etc/systemd/system}
 RUN_USER_FILE=${MCP_ORIGIN_RUN_USER_FILE:-/etc/mcp-origin/run-user}
+JOURNALD_DEST=${JOURNALD_CONF_DIR:-/etc/systemd/journald.conf.d}
+
+# dest_of REL: where a rendered file is installed.
+dest_of() {
+  case $1 in
+    journald.conf.d/*) echo "$JOURNALD_DEST/${1#journald.conf.d/}" ;;
+    *) echo "$DEST/$1" ;;
+  esac
+}
 
 if [[ -r $RUN_USER_FILE ]]; then
   run_user=$(tr -d '[:space:]' < "$RUN_USER_FILE")
@@ -38,7 +51,7 @@ for f in "$SRC"/*.service "$SRC"/*.timer "$SRC"/*.d/*.conf; do
   rel=${f#"$SRC"/}
   mkdir -p "$work/$(dirname "$rel")"
   sed -e "s/^User=origin\$/User=$run_user/" -e "s/^Group=origin\$/Group=$run_group/" "$f" > "$work/$rel"
-  cmp -s "$work/$rel" "$DEST/$rel" 2>/dev/null || changed+=("$rel")
+  cmp -s "$work/$rel" "$(dest_of "$rel")" 2>/dev/null || changed+=("$rel")
 done
 ((${#changed[@]})) || exit 0
 
@@ -61,16 +74,18 @@ fi
 restart_needed=()
 for rel in "${changed[@]}"; do
   name=$(basename "$rel")
+  dest=$(dest_of "$rel")
   new=0
-  [[ -e $DEST/$rel ]] || new=1
+  [[ -e $dest ]] || new=1
   if ((dry)); then
     echo "would install $rel"
-    diff -u "$DEST/$rel" "$work/$rel" 2>/dev/null || true
+    diff -u "$dest" "$work/$rel" 2>/dev/null || true
     continue
   fi
-  "${as_root[@]}" install -D -m 0644 "$work/$rel" "$DEST/$rel"
+  "${as_root[@]}" install -D -m 0644 "$work/$rel" "$dest"
   echo "installed $rel"
   case $rel in
+    journald.conf.d/*) touch "$work/.journald" ;;
     *.d/*) restart_needed+=("${rel%%.d/*} (drop-in $name: next restart or boot)") ;;
     *.timer) [[ $new == 1 ]] && echo "$name" >> "$work/.enable" || echo "$name" >> "$work/.restart" ;;
     *@.service) ;;
@@ -84,6 +99,10 @@ done
 ((dry)) && exit 0
 
 "${as_root[@]}" systemctl daemon-reload
+if [[ -e $work/.journald ]]; then
+  "${as_root[@]}" systemctl restart systemd-journald
+  echo "restarted systemd-journald"
+fi
 if [[ -s $work/.enable ]]; then
   mapfile -t timers < "$work/.enable"
   "${as_root[@]}" systemctl enable --now "${timers[@]}"
