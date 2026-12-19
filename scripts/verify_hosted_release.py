@@ -2,7 +2,9 @@
 import argparse,json,subprocess,time,tomllib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-CASES={'usaspending':('list_toptier_agencies',{}),'ecfr':('get_latest_date',{}),'gsa-calc':('keyword_search',{'keyword':'program manager','page_size':1}),'federal-register':('search_documents',{'term':'Federal Acquisition Regulation','per_page':1}),'acquisition-gov':('list_rfo_parts',{'part':10}),'gsa-perdiem':('lookup_zip_perdiem',{'zip_code':'22201'}),'regulations-gov':('search_dockets',{'agency_id':'FAR','page_size':5}),'bls-oews':('get_wage_data',{'occ_code':'151252'})}
+# The hosted services still running. GSA Per Diem, BLS OEWS, GSA CALC+, Regulations.gov and
+# Federal Register are retired (their Workers only say so), so they have no case here.
+CASES={'usaspending':('list_toptier_agencies',{}),'ecfr':('get_latest_date',{}),'acquisition-gov':('list_rfo_parts',{'part':10})}
 
 def request(url,payload=None,*,timeout_seconds=65):
     # Marks 1102tools' own checks so servers count their cache use apart from real users.
@@ -63,21 +65,6 @@ def main():
             except (AssertionError,RuntimeError,KeyError,TypeError):
                 if attempt==2:raise
                 time.sleep(15)
-    # Operator-keyed services must run on the publisher key, never a DEMO_KEY
-    # fallback. This check is local to the server, so it also runs pre-deploy.
-    key_mode={'gsa-perdiem':('get_data_status','live_lookup_access'),'regulations-gov':('get_access_status','status')}
-    if args.slug in key_mode:
-        name,field=key_mode[args.slug]
-        mode=tool(name,{}).get(field)
-        assert mode=='hosted_publisher_key','Hosted service is not using the publisher key: '+str(mode)
-    if args.slug == 'bls-oews':
-        # Keyless: every answer comes from the bundled OEWS release. Local to
-        # the server, so it also runs pre-deploy.
-        status=tool('get_data_status',{})
-        assert status.get('status')=='bundled' and status.get('api_key_required') is False,'BLS service is not answering from bundled data'
-        wages=tool('get_wage_data',{'occ_code':'151252'})
-        assert wages['source']['kind']=='bundled_bls_oews_files','BLS result did not come from the bundled release'
-        assert wages['wages']['Annual Mean Wage']['numeric'],'Bundled BLS lookup returned no wage'
     if not args.no_upstream:
         name,arguments=CASES[args.slug]
         for _ in range(3):
@@ -91,20 +78,5 @@ def main():
             assert listing['results'],'NSF Part 1 deviation fixture unavailable upstream'
             pdf=tool('get_rfo_agency_deviation',{'source_id':listing['results'][0]['source_id'],'page_start':1,'page_end':2})
             assert pdf['text_extraction_status']=='complete' and pdf['page_numbered_text'],'Real PDF extraction incomplete'
-        if args.slug == 'gsa-perdiem':
-            # Most city lookups resolve from bundled Census and county data; a
-            # city whose counties sit in different rate areas still asks GSA,
-            # so exercise one to prove the hosted publisher key works.
-            def resolved(d):
-                assert d.get('status')=='resolved','Hosted city lookup did not resolve'
-            local=tool('lookup_city_perdiem',{'city':'Arlington','state':'VA'},resolved)
-            def via_gsa(d):
-                assert d['source']['kind']=='gsa_per_diem_api','Hosted GSA city lookup did not reach the GSA API'
-            city=tool('lookup_city_perdiem',{'city':'Fort Worth','state':'TX'},via_gsa)
-            assert 'DEMO_KEY' not in json.dumps(city),'Hosted result mentions DEMO_KEY'
-        if args.slug == 'regulations-gov':
-            docs=tool('search_documents',{'agency_id':'FAR','page_size':5})
-            assert docs.get('data') and 'aggregations' not in docs.get('meta',{}),'Search results are not compacted'
-            assert 'access_note' not in docs and 'DEMO_KEY' not in json.dumps(docs),'Hosted result mentions DEMO_KEY'
     print(f"Verified {args.slug}: {version}, commit {args.sha}, {len(actual)} tools")
 if __name__=='__main__':main()

@@ -344,80 +344,34 @@ def _health_check():
     return module
 
 
-def test_perdiem_monitor_city_does_not_repeat_within_the_response_cache():
-    hc = _health_check()
-    runs_per_cache_ttl = 86400 // 1800  # scheduled every 30 minutes
-    assert len(set(hc.PERDIEM_CITIES)) == len(hc.PERDIEM_CITIES) > runs_per_cache_ttl
-    for start in (1, 500, 4242):
-        cities = [hc.perdiem_city(run_number=n) for n in range(start, start + runs_per_cache_ttl + 1)]
-        assert len(set(cities)) == len(cities)
-    slots = [hc.perdiem_city(run_number='', now=1800 * n) for n in range(runs_per_cache_ttl + 1)]
-    assert len(set(slots)) == len(slots)
-
-
-def _mcp_stub(city_result):
-    def request(url, payload=None, *, timeout_seconds=65):
-        if url.endswith('/health'):
-            return {'status': 'ok', 'release_sha': '001e536ae6'}
-        name = payload['params'].get('name')
-        if payload['method'] == 'initialize':
-            return {'result': {'serverInfo': {'version': '1.1.1'}}}
-        if name == 'get_data_status':
-            return {'result': {'structuredContent': {'live_lookup_access': 'hosted_publisher_key'}}}
-        if name == 'lookup_zip_perdiem':
-            return {'result': {'structuredContent': {'status': 'resolved'}}}
-        assert name == 'lookup_city_perdiem' and set(payload['params']['arguments']) == {'city', 'state'}
-        return {'result': city_result}
-    return request
-
-
 def _error(text):
     return {'isError': True, 'content': [{'type': 'text', 'text': text}]}
 
 
-def test_perdiem_monitor_requires_a_live_gsa_city_lookup(monkeypatch):
-    hc = _health_check()
-    service = {'endpoint': 'https://perdiem.example/mcp'}
-    ok = {'structuredContent': {'status': 'resolved', 'source': {'kind': 'gsa_per_diem_api'}}}
-    monkeypatch.setattr(hc._verify, 'request', _mcp_stub(ok))
-    assert 'GSA API city lookup' in hc.check('gsa-perdiem', service)
-    unknown = {'structuredContent': {'status': 'resolved', 'source': {'kind': 'gsa_bundled_snapshot'}}}
-    monkeypatch.setattr(hc._verify, 'request', _mcp_stub(unknown))
-    with pytest.raises(RuntimeError, match='expected resolved'):
-        hc.check('gsa-perdiem', service)
-    # Bundled answers pass for the rotating city, but the GSA-path city must still reach GSA.
-    bundled = {'structuredContent': {'status': 'resolved', 'source': {'kind': 'bundled_gsa_files'}}}
-    monkeypatch.setattr(hc._verify, 'request', _mcp_stub(bundled))
-    with pytest.raises(RuntimeError, match='expected resolved from gsa_per_diem_api'):
-        hc.check('gsa-perdiem', service)
-
-
-@pytest.mark.parametrize('text, error', [
-    ("HTTP 403: the GSA Per Diem API rejected this service's credential.", 'UpstreamKeyRejected'),
-    ('HTTP 429: the GSA Per Diem API rate limit was reached. Retry later.', 'UpstreamRateLimited'),
-    ('Network error calling GSA Per Diem API: timed out', 'UpstreamDown'),
-    ('HTTP 500: GSA Per Diem API error', 'UpstreamDown'),
-    ('lookup failed: unexpected field', 'RuntimeError'),
-])
-def test_perdiem_monitor_reports_rejected_and_rate_limited_keys_separately(monkeypatch, text, error):
-    hc = _health_check()
-    monkeypatch.setattr(hc._verify, 'request', _mcp_stub(_error(text)))
-    with pytest.raises(RuntimeError) as caught:
-        hc.check('gsa-perdiem', {'endpoint': 'https://perdiem.example/mcp'})
-    assert type(caught.value).__name__ == error and text in str(caught.value)
-
-
 @pytest.mark.parametrize('error, expected', [
-    ('UpstreamDown', 'Regulations.gov is down on its end (search_dockets gets HTTP 500); our regulations-gov server is fine'),
-    ('ServiceDown', 'Our regulations-gov hosted server is down: /health status None'),
-    ('UpstreamKeyRejected', 'Regulations.gov rejected our publisher key (HTTP 403)'),
+    ('UpstreamDown', 'eCFR.gov is down on its end (get_latest_date gets HTTP 500); our ecfr server is fine'),
+    ('ServiceDown', 'Our ecfr hosted server is down: /health status None'),
+    ('CopyNotAnswering', 'Our USAspending Origin copy is not answering: lookup_piid X was answered by live'),
+    ('LoadsStopped', 'SAM.gov opportunity loads stopped: newest successful SAM opportunities load last updated 7.0h ago'),
 ])
 def test_health_headline_says_what_broke_and_whose_side(error, expected):
     hc = _health_check()
-    text = {'UpstreamDown': 'search_dockets returned an error. Error executing tool search_dockets: HTTP 500: {\n "status" : 500',
+    text = {'UpstreamDown': 'get_latest_date returned an error. Error executing tool get_latest_date: HTTP 500: {\n "status" : 500',
             'ServiceDown': '/health status None',
-            'UpstreamKeyRejected': 'search_dockets: upstream rejected the publisher key (HTTP 403).'}[error]
-    assert hc.headline('regulations-gov', getattr(hc, error)(text)).startswith(expected)
+            'CopyNotAnswering': 'lookup_piid X was answered by live (X-1102tools-Answer), not the Origin copy',
+            'LoadsStopped': 'newest successful SAM opportunities load last updated 7.0h ago'}[error]
+    slug = {'CopyNotAnswering': 'usaspending-copy', 'LoadsStopped': 'sam-loads'}.get(error, 'ecfr')
+    assert hc.headline(slug, getattr(hc, error)(text)).startswith(expected)
+
+
+def test_monitor_no_longer_checks_the_five_retired_services():
+    hc = _health_check()
+    retired = {'gsa-perdiem', 'bls-oews', 'gsa-calc', 'regulations-gov', 'federal-register'}
+    assert not retired & set(hc._verify.CASES)
+    assert not retired & set(hc.FALLBACK)
+    assert not retired & set(hc.UPSTREAM)
+    assert not retired & set(json.loads((ROOT / 'deploy/services.json').read_text()))
+    assert not hasattr(hc, 'KEY_MODE') and not hasattr(hc, 'PERDIEM_CITIES')
 
 
 def test_keyless_service_403_reports_upstream_down_not_rejected_key(monkeypatch):
@@ -435,29 +389,10 @@ def test_keyless_service_403_reports_upstream_down_not_rejected_key(monkeypatch)
         'USAspending.gov is down on its end (list_toptier_agencies gets HTTP 403); our usaspending server is fine')
 
 
-def test_bls_monitor_requires_the_bundled_source(monkeypatch):
-    hc = _health_check()
-    service = {'endpoint': 'https://bls.example/mcp'}
-    def stub(kind):
-        def request(url, payload=None, *, timeout_seconds=65):
-            if url.endswith('/health'):
-                return {'status': 'ok', 'release_sha': '8f87c41aaa'}
-            if payload['method'] == 'initialize':
-                return {'result': {'serverInfo': {'version': '1.1.0'}}}
-            assert payload['params']['name'] == 'get_wage_data'
-            return {'result': {'structuredContent': {'source': {'kind': kind, 'release': 'May 2025'}}}}
-        return request
-    monkeypatch.setattr(hc._verify, 'request', stub('bundled_bls_oews_files'))
-    assert 'bundled May 2025 OEWS release' in hc.check('bls-oews', service)
-    monkeypatch.setattr(hc._verify, 'request', stub('bls_public_api'))
-    with pytest.raises(RuntimeError, match='expected bundled_bls_oews_files'):
-        hc.check('bls-oews', service)
-
-
 def test_monitor_reads_why_each_worker_is_off_its_origin(monkeypatch):
     hc = _health_check()
     services = {slug: {'endpoint': f'https://{slug}.example/mcp', 'origin': f'https://{slug}-origin.example'}
-                for slug in ('bls-oews', 'ecfr', 'usaspending')}
+                for slug in ('acquisition-gov', 'ecfr', 'usaspending')}
 
     def forbid_direct_origin(url, payload=None):
         raise AssertionError(f'check_origins must not hit origin directly: {url}')
@@ -468,7 +403,7 @@ def test_monitor_reads_why_each_worker_is_off_its_origin(monkeypatch):
     assert hc.check_origins(list(services), services) == {}
 
     answers = {
-        'bls-oews': (503, 'pass-through', {'status': 'error', 'reason': 'origin_down', 'release_sha': 'n' * 40,
+        'acquisition-gov': (503, 'pass-through', {'status': 'error', 'reason': 'origin_down', 'release_sha': 'n' * 40,
                                            'worker_release_sha': 'n' * 40, 'origin': {'reason': 'origin_unreachable'}}),
         'ecfr': (200, 'pass-through', {'status': 'ok', 'release_sha': 'n' * 40, 'worker_release_sha': 'n' * 40,
                                        'origin': {'reason': 'release_mismatch', 'release_sha': 'o' * 40}}),
@@ -477,7 +412,7 @@ def test_monitor_reads_why_each_worker_is_off_its_origin(monkeypatch):
     }
     monkeypatch.setattr(hc, 'worker_health', lambda url: answers[url.split('//')[1].split('.')[0]])
     problems = hc.check_origins(list(services), services)
-    assert problems['bls-oews'] == {'kind': 'unavailable', 'users': 'users get "temporarily unavailable"',
+    assert problems['acquisition-gov'] == {'kind': 'unavailable', 'users': 'users get "temporarily unavailable"',
                                     'why': 'Origin unreachable'}
     assert problems['ecfr']['kind'] == 'pass-through'
     assert problems['ecfr']['why'].startswith('Origin release ooooooo vs Worker release nnnnnnn')
@@ -500,14 +435,14 @@ def test_origin_fallback_fails_at_once_without_backup_and_after_the_grace_otherw
     hc = _health_check()
     t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
     problem = lambda kind: {'kind': kind, 'users': 'u', 'why': 'w'}
-    problems = {'bls-oews': problem('unavailable'), 'ecfr': problem('pass-through'),
-                'usaspending': problem('container'), 'gsa-calc': problem('previous')}
+    problems = {'acquisition-gov': problem('unavailable'), 'ecfr': problem('pass-through'),
+                'usaspending': problem('container'), 'other': problem('previous')}
     state = {}
     failures, warnings = hc.judge_origins(problems, state, now=t0)
-    assert set(failures) == {'bls-oews'}
-    assert set(warnings) == {'ecfr', 'usaspending', 'gsa-calc'}
+    assert set(failures) == {'acquisition-gov'}
+    assert set(warnings) == {'ecfr', 'usaspending', 'other'}
     failures, warnings = hc.judge_origins(problems, state, now=t0 + timedelta(minutes=30))
-    assert set(failures) == {'bls-oews'}
+    assert set(failures) == {'acquisition-gov'}
     failures, warnings = hc.judge_origins(problems, state, now=t0 + timedelta(hours=1))
     assert set(failures) == set(problems) and not warnings
     assert 'for 1.0h' in failures['ecfr']
@@ -630,7 +565,7 @@ def test_hosted_health_runs_service_checks_in_parallel_preserving_row_order(monk
     monkeypatch.setattr(sys, 'argv', ['check_hosted_health.py'])
 
     services = json.loads((ROOT / 'deploy/services.json').read_text())
-    expected_labels = ['sam-gov', *services.keys(), 'usage-data']
+    expected_labels = ['sam-gov', *services.keys(), 'usaspending-copy', 'sam-loads', 'usage-data']
     barrier = threading.Barrier(len(expected_labels), timeout=5)
 
     def fake_sam():
@@ -645,6 +580,16 @@ def test_hosted_health_runs_service_checks_in_parallel_preserving_row_order(monk
         barrier.wait()
         return 'usage-ok'
 
+    def fake_copy(svcs):
+        barrier.wait()
+        return 'copy-ok'
+
+    def fake_loads():
+        barrier.wait()
+        return 'loads-ok'
+
+    monkeypatch.setattr(hc, 'check_usaspending_copy', fake_copy)
+    monkeypatch.setattr(hc, 'check_sam_loads', fake_loads)
     monkeypatch.setattr(hc, 'check_sam_native', fake_sam)
     monkeypatch.setattr(hc, 'check', fake_check)
     monkeypatch.setattr(hc, 'check_usage_freshness', fake_usage)
@@ -883,42 +828,173 @@ def test_outage_recovery_closes_issue_without_an_email(monkeypatch, tmp_path):
     assert not output.exists() or 'alert=' not in output.read_text()
 
 
+def _sam_native_stub(hist_loaded_at='2026-12-15T07:53:34Z', *, latest_posted='2026-12-14', att=None,
+                     exclusions='2026-12-14', entities='2026-12-06', loaded_at='2026-12-15T06:20:18Z'):
+    def request(url, payload=None):
+        if url.endswith('/health'):
+            return {'status': 'ok', 'release_sha': '402470b6aecfb45f'}
+        if url.endswith('/mcp'):
+            if payload['method'] == 'tools/call':
+                assert payload['params']['name'] == 'get_data_status'
+                return {'result': {'structuredContent': {'exclusions': {'file_date': exclusions},
+                                                         'entities': {'file_date': entities}}}}
+            return {'result': {'serverInfo': {'version': '1.3.18'}}}
+        if '/api/explorer/overview' in url:
+            hist = {'archived_latest_versions': 1_673_021, 'latest_posted_date': latest_posted}
+            if hist_loaded_at is not None:
+                hist['loaded_at'] = hist_loaded_at
+            return {
+                'status': {'loaded_at': loaded_at, 'history': hist},
+                'totals': {'archived': 1_673_021},
+            }
+        if '/api/explorer/attachments-status' in url:
+            return att or {'ok': True, 'last_run_at': '2026-12-15T10:00:00Z', 'newest_posted_date': '2026-12-14',
+                           'key_days_left': 73, 'key_expires': '2027-02-28'}
+        return {'results': []}
+    return request
+
+
 def test_sam_native_health_alerts_on_stale_or_missing_archive_loaded_at(monkeypatch):
     from datetime import datetime, timezone
 
     hc = _health_check()
     now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
 
-    def make_stub(hist_loaded_at):
-        def request(url, payload=None):
-            if url.endswith('/health'):
-                return {'status': 'ok', 'release_sha': '402470b6aecfb45f'}
-            if url.endswith('/mcp'):
-                return {'result': {'serverInfo': {'version': '1.3.18'}}}
-            if '/api/explorer/overview' in url:
-                hist = {'archived_latest_versions': 1_673_021}
-                if hist_loaded_at is not None:
-                    hist['loaded_at'] = hist_loaded_at
-                return {
-                    'status': {'loaded_at': '2026-12-15T06:20:18Z', 'history': hist},
-                    'totals': {'archived': 1_673_021},
-                }
-            if '/api/explorer/attachments-status' in url:
-                return {'ok': True, 'last_run_at': '2026-12-15T10:00:00Z', 'key_days_left': 73, 'key_expires': '2027-02-28'}
-            return {'results': []}
-        return request
-
-    monkeypatch.setattr(hc._verify, 'request', make_stub('2026-12-15T07:53:34Z'))
+    monkeypatch.setattr(hc._verify, 'request', _sam_native_stub('2026-12-15T07:53:34Z'))
     detail = hc.check_sam_native('https://sam.example', now=now)
-    assert '1,673,021 archived warm (fresh (4.1h old))' in detail
+    assert '1,673,021 archived warm (fresh (4.1h old), newest as of 2026-12-14)' in detail
+    assert 'exclusions file 2026-12-14; entities as of 2026-12-06' in detail
 
-    monkeypatch.setattr(hc._verify, 'request', make_stub('2026-12-12T00:00:00Z'))
+    monkeypatch.setattr(hc._verify, 'request', _sam_native_stub('2026-12-12T00:00:00Z'))
     with pytest.raises(hc.DataStale, match='SAM 6-year archive'):
         hc.check_sam_native('https://sam.example', now=now)
 
-    monkeypatch.setattr(hc._verify, 'request', make_stub(None))
+    monkeypatch.setattr(hc._verify, 'request', _sam_native_stub(None))
     with pytest.raises(hc.DataStale, match='SAM 6-year archive missing freshness timestamp'):
         hc.check_sam_native('https://sam.example', now=now)
+
+    # Loaded on time, but no newly posted notice reached the archive.
+    monkeypatch.setattr(hc._verify, 'request', _sam_native_stub(latest_posted='2026-12-11'))
+    with pytest.raises(hc.DataStale, match='SAM 6-year archive newest posted notice up to date as of 2026-12-11'):
+        hc.check_sam_native('https://sam.example', now=now)
+
+
+def test_sam_native_attachments_fresh_by_newest_extracted_posted_date_not_run_time(monkeypatch):
+    from datetime import datetime, timezone
+    hc = _health_check()
+    now = datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc)
+    stub = lambda att: _sam_native_stub('2026-12-19T06:21:20Z', latest_posted='2026-12-18', att=att,
+                                        exclusions='2026-12-18', loaded_at='2026-12-19T06:16:26Z')
+    # December 2026: the job ran every 4 hours and said ok, but extracted nothing posted after the 16th.
+    silent = {'ok': True, 'last_run_at': '2026-12-19T04:30:38Z', 'newest_posted_date': '2026-12-16', 'key_days_left': 71}
+    monkeypatch.setattr(hc._verify, 'request', stub(silent))
+    with pytest.raises(hc.DataStale, match='SAM attachments newest extracted notice up to date as of 2026-12-16'):
+        hc.check_sam_native('https://sam.example', now=now)
+    # A status from before the job reported newest_posted_date also fails, naming the field.
+    monkeypatch.setattr(hc._verify, 'request', stub({**silent, 'newest_posted_date': None}))
+    with pytest.raises(hc.DataStale, match='SAM attachments newest extracted notice missing freshness date'):
+        hc.check_sam_native('https://sam.example', now=now)
+    monkeypatch.setattr(hc._verify, 'request', stub({**silent, 'newest_posted_date': '2026-12-18'}))
+    assert 'attachments newest extracted as of 2026-12-18' in hc.check_sam_native('https://sam.example', now=now)
+    # A job that stopped running is still caught by its run time.
+    monkeypatch.setattr(hc._verify, 'request', stub({**silent, 'newest_posted_date': '2026-12-18',
+                                                     'last_run_at': '2026-12-18T16:00:00Z'}))
+    with pytest.raises(hc.DataStale, match='SAM attachments run last updated 15.0h ago'):
+        hc.check_sam_native('https://sam.example', now=now)
+    monkeypatch.setattr(hc._verify, 'request', stub({**silent, 'ok': False, 'last_error': 'processed 9 changed notices but uploaded 0'}))
+    with pytest.raises(hc.DataStale, match='uploaded 0'):
+        hc.check_sam_native('https://sam.example', now=now)
+
+
+@pytest.mark.parametrize('now, exclusions, entities, error', [
+    # The 18th's exclusions file posts ~12:15-16:15 UTC on the 18th: still fine at 12:00 on the 19th,
+    # when the Worker's own midnight-based stale flag has already flipped.
+    ('2026-12-19T12:00:00', '2026-12-18', '2026-12-06', None),
+    ('2026-12-20T04:59:00', '2026-12-18', '2026-12-06', None),
+    ('2026-12-20T05:01:00', '2026-12-18', '2026-12-06', 'SAM exclusions file 2026-12-18 is 36.0h past its usual 17:00 UTC'),
+    ('2026-12-19T12:00:00', None, '2026-12-06', 'SAM exclusions missing file date'),
+    ('2027-01-15T12:00:00', '2027-01-15', '2026-12-06', 'SAM entities up to date as of 2026-12-06 \\(40d old'),
+    ('2027-01-16T12:00:00', '2027-01-15', '2026-12-06', 'SAM entities up to date as of 2026-12-06 \\(41d old'),
+])
+def test_sam_exclusions_and_entities_freshness(monkeypatch, now, exclusions, entities, error):
+    from datetime import datetime, timezone
+    hc = _health_check()
+    when = datetime.fromisoformat(now).replace(tzinfo=timezone.utc)
+    monkeypatch.setattr(hc._verify, 'request', _sam_native_stub(exclusions=exclusions, entities=entities))
+    if error is None or '40d old' in error:
+        assert 'exclusions file' in hc.sam_public_freshness('https://sam.example', now=when)
+    else:
+        with pytest.raises(hc.DataStale, match=error):
+            hc.sam_public_freshness('https://sam.example', now=when)
+
+
+def _copy_answer(headers, results=({'Award ID': 'X'},), is_error=False, status=200):
+    def request(url, payload):
+        assert url == 'https://usaspending.example/mcp'
+        assert payload['params']['name'] == 'lookup_piid' and set(payload['params']['arguments']) == {'piid', 'limit'}
+        result = {'isError': True, 'content': [{'type': 'text', 'text': 'HTTP 503: down'}]} if is_error else \
+            {'structuredContent': {'match': 'exact', 'results': list(results)}}
+        return status, headers, {'jsonrpc': '2.0', 'id': 1, 'result': result}
+    return request
+
+
+def test_usaspending_copy_check_requires_the_origin_copy_to_answer():
+    hc = _health_check()
+    services = {'usaspending': {'endpoint': 'https://usaspending.example/mcp'}}
+    copy = {'x-1102tools-backend': 'origin', 'x-1102tools-answer': 'copy', 'x-1102tools-cache': 'miss',
+            'x-1102tools-copy-ms': '24'}
+    assert 'answered by the Origin copy in 24 ms' in hc.check_usaspending_copy(services, 0, _copy_answer(copy))
+    with pytest.raises(hc.CopyNotAnswering, match='answered by live'):
+        hc.check_usaspending_copy(services, 0, _copy_answer({**copy, 'x-1102tools-answer': 'live'}))
+    with pytest.raises(hc.CopyNotAnswering, match='found nothing'):
+        hc.check_usaspending_copy(services, 0, _copy_answer(copy, results=()))
+    with pytest.raises(hc.UpstreamDown):
+        hc.check_usaspending_copy(services, 0, _copy_answer(copy, is_error=True))
+    with pytest.raises(hc.ServiceDown, match='HTTP 502'):
+        hc.check_usaspending_copy(services, 0, _copy_answer(copy, status=502))
+    # A cache hit or a fallback backend proves nothing about the copy; other rows report those.
+    assert 'copy not exercised' in hc.check_usaspending_copy(services, 0, _copy_answer({**copy, 'x-1102tools-cache': 'hit'}))
+    edge_hit = {'x-1102tools-backend': 'edge-cache', 'x-1102tools-answer': 'copy', 'x-1102tools-cache': 'hit'}
+    assert 'copy not exercised' in hc.check_usaspending_copy(services, 0, _copy_answer(edge_hit))
+    assert 'not the Origin' in hc.check_usaspending_copy(services, 0, _copy_answer({**copy, 'x-1102tools-backend': 'container'}))
+
+
+def test_usaspending_copy_question_rotates_past_the_answer_caches():
+    hc = _health_check()
+    slots_per_day = 48
+    questions = [hc.copy_question(1800 * n) for n in range(5 * slots_per_day)]
+    assert len(set(questions)) == len(questions)  # no repeat within 5 days of 30-minute slots
+    assert len(set(hc.COPY_PIIDS)) == len(hc.COPY_PIIDS) == 50
+
+
+def test_sam_loads_dead_man_reads_the_load_job_not_the_run(monkeypatch):
+    from datetime import datetime, timezone
+    hc = _health_check()
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    runs = {'workflow_runs': [{'id': 3, 'created_at': '2026-12-19T10:15:00Z'},
+                              {'id': 2, 'created_at': '2026-12-19T08:15:00Z'},
+                              {'id': 1, 'created_at': '2026-12-19T06:15:00Z'}]}
+    jobs = {3: 'failure', 2: 'success', 1: 'success'}
+
+    def github(path, token):
+        assert token == 't'
+        if path.startswith('repos/o/r/actions/workflows/sam-opportunities-load.yml/runs'):
+            return runs
+        run_id = int(path.split('/')[5])
+        return {'jobs': [{'name': 'load', 'conclusion': jobs[run_id], 'completed_at': f'2026-12-19T{6 + 2 * (run_id - 1):02d}:20:00Z'},
+                         {'name': 'alert / track', 'conclusion': 'success'}]}
+    # The newest run's load failed (its run still says success); the one before loaded 3.7h ago.
+    assert hc.check_sam_loads('o/r', 't', now, github) == 'fresh (3.7h old)'
+    jobs[2] = 'failure'
+    with pytest.raises(hc.LoadsStopped, match='scheduler Worker'):
+        hc.check_sam_loads('o/r', 't', now, github)  # newest success 5.7h ago
+    jobs[1] = 'failure'
+    with pytest.raises(hc.LoadsStopped, match='no successful load in the last 3'):
+        hc.check_sam_loads('o/r', 't', now, github)
+    monkeypatch.delenv('GH_TOKEN', raising=False)
+    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
+    monkeypatch.delenv('GITHUB_REPOSITORY', raising=False)
+    assert hc.check_sam_loads().startswith('not checked')
 
 
 @pytest.mark.parametrize('admission,ok', [

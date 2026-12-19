@@ -1,27 +1,21 @@
 """Scheduled production check for every hosted MCP service.
 
-For each service in deploy/services.json: /health is ok, initialize answers,
-one representative tool call succeeds upstream, and operator-keyed services
-report that they run on the publisher key (not a DEMO_KEY fallback).
-Prints a Markdown report; exits 1 if any service fails. Read-only.
-
-GSA Per Diem's representative ZIP lookup is served from bundled files, and its
-status tool only proves a key is configured. So each run also looks up one city
-through the GSA API, rotating through PERDIEM_CITIES so the monitor itself does
-not repeat a city within the hosted 24-hour response cache. The lookup is then
-very likely, though not guaranteed, to reach GSA: another client may have asked
-for the same city recently, and manual runs use up rotation slots. When it does
-reach GSA, a revoked or rate-limited publisher key fails the check.
+For each service in deploy/services.json (USAspending, eCFR, Acquisition.gov):
+/health is ok, initialize answers, and one representative tool call succeeds
+upstream. SAM.gov (its own Worker + D1, archive and attachments on the Origin)
+is checked by check_sam_native. Prints a Markdown report; exits 1 if any check
+fails. Read-only. The five retired servers (GSA Per Diem, BLS OEWS, GSA CALC+,
+Regulations.gov, Federal Register) are no longer checked.
 
 Services with an "origin" run on the Origin server (deploy/origin). The Worker
 uses it when it runs the Worker's release or the one before it (so a release
 does not fall back while the Origin rebuilds), and otherwise falls back per
 FALLBACK, which decides how bad that is:
-  - "unavailable" (BLS OEWS, Acquisition.gov): no fallback, every tool call is
-    answered "temporarily unavailable", so the run fails at once.
-  - "pass-through" (eCFR, GSA Per Diem): the Worker asks the government API
-    itself; degraded, so it warns, and fails once it lasts ORIGIN_GRACE_HOURS.
-  - "container" (the rest): a paid Cloudflare container serves; warns, and
+  - "unavailable" (Acquisition.gov): no fallback, every tool call is answered
+    "temporarily unavailable", so the run fails at once.
+  - "pass-through" (eCFR): the Worker asks the government API itself;
+    degraded, so it warns, and fails once it lasts ORIGIN_GRACE_HOURS.
+  - "container" (USAspending): a paid Cloudflare container serves; warns, and
     fails once it lasts ORIGIN_GRACE_HOURS.
 An Origin still on the previous release also warns and fails after the grace
 (it rebuilds within ~20 minutes of a tag). Each row says why: the Origin's
@@ -30,9 +24,28 @@ the Origin being unreachable or unhealthy. With --origin-state PATH the first
 time each service was seen off its Origin is kept between runs (the workflow
 keeps it in the Actions cache); without it the grace never ends.
 
-Data-freshness checks verify that SAM opportunities, eCFR, Acquisition.gov, and
-https://1102tools.com/data/usage.json (updated by origin-host) have refreshed within
-their expected windows, so a dead loader or dead origin-host alerts.
+Data freshness:
+  - SAM opportunities: loaded within SAM_MAX_AGE_HOURS; 6-year archive loaded
+    within SAM_MAX_AGE_HOURS and its newest posted date within
+    SAM_ARCHIVE_MAX_AGE_DAYS.
+  - SAM attachments: status ok, run within ATTACHMENTS_MAX_RUN_AGE_HOURS, and the
+    newest posted date among extracted notices within ATTACHMENTS_MAX_POSTED_AGE_DAYS
+    (a job that runs but extracts nothing new is stale; run time alone hid that
+    for two days in December 2026).
+  - SAM exclusions: the daily file appears between about 12:15 and 16:15 UTC on
+    its own date, so its age is counted from EXCLUSIONS_POSTED_HOUR_UTC on the file
+    date, limit EXCLUSIONS_MAX_AGE_HOURS. (Counting from midnight, as the Worker's
+    stale flag does, would fail every day from 12:00 UTC until the new file loads.)
+  - SAM entities: the monthly file within ENTITIES_MAX_AGE_DAYS.
+  - eCFR, Acquisition.gov, and https://1102tools.com/data/usage.json (updated by
+    the Origin) within their windows.
+  - SAM loads (sam-loads): the newest sam-opportunities-load run whose load job
+    succeeded is at most SAM_LOAD_MAX_AGE_HOURS old (needs GH_TOKEN with actions:
+    read). Loads run every two hours, dispatched by the scheduler Worker; this
+    fails when the Worker or its dispatch token dies, or every load fails.
+  - USAspending copy (usaspending-copy): one lookup_piid through the hosted
+    endpoint must be answered by the Origin's local copy (X-1102tools-Answer:
+    copy). The PIID and limit rotate so the hosted answer caches do not hide it.
 
 A failing check is retried after RETRY_WAITS seconds before it counts, so a
 brief upstream blip does not fail the run.
@@ -42,7 +55,7 @@ headline says in one line what broke and whether it is our service or the
 government API behind it. The workflow uses it as the alert's job name, which
 is what the GitHub failure email shows.
 """
-import argparse, concurrent.futures, importlib.util, json, os, re, subprocess, sys, time
+import argparse, concurrent.futures, importlib.util, json, os, re, subprocess, sys, time, urllib.request
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -51,49 +64,39 @@ RETRY_WAITS = (0, 60, 180)
 _spec = importlib.util.spec_from_file_location("verify_hosted_release", ROOT / "scripts/verify_hosted_release.py")
 _verify = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_verify)
-KEY_MODE = {"gsa-perdiem": ("get_data_status", "live_lookup_access"),
-            "regulations-gov": ("get_access_status", "status")}
-# Each resolved as an exact GSA API match for FY2027 on 2026-09-26. 79 runs at
-# one per 30 minutes is about 39 hours, longer than the 86,400-second cache.
-# Since 1.2.6 most resolve from bundled Census and county data, so either source passes.
-PERDIEM_CITIES = [
-    ("Huntsville", "AL"), ("Gulf Shores", "AL"), ("Hot Springs", "AR"), ("Sedona", "AZ"), ("Tucson", "AZ"),
-    ("Fresno", "CA"), ("Monterey", "CA"), ("Napa", "CA"), ("Visalia", "CA"), ("Stockton", "CA"),
-    ("Santa Rosa", "CA"), ("Aspen", "CO"), ("Durango", "CO"), ("Telluride", "CO"), ("Montrose", "CO"),
-    ("Hartford", "CT"), ("New Haven", "CT"), ("Lewes", "DE"), ("Key West", "FL"), ("Sarasota", "FL"),
-    ("Tallahassee", "FL"), ("Pensacola", "FL"), ("Sebring", "FL"), ("Naples", "FL"), ("Savannah", "GA"),
-    ("Athens", "GA"), ("Boise", "ID"), ("Bloomington", "IN"), ("Lexington", "KY"), ("New Orleans", "LA"),
-    ("Nantucket", "MA"), ("Pittsfield", "MA"), ("Worcester", "MA"), ("Annapolis", "MD"), ("Ocean City", "MD"),
-    ("Ann Arbor", "MI"), ("Traverse City", "MI"), ("Petoskey", "MI"), ("Midland", "MI"), ("Duluth", "MN"),
-    ("Oxford", "MS"), ("Starkville", "MS"), ("Helena", "MT"), ("Missoula", "MT"), ("Asheville", "NC"),
-    ("Greensboro", "NC"), ("Omaha", "NE"), ("Laconia", "NH"), ("Portsmouth", "NH"), ("Flemington", "NJ"),
-    ("Taos", "NM"), ("Carlsbad", "NM"), ("Ithaca", "NY"), ("Glens Falls", "NY"), ("Binghamton", "NY"),
-    ("Lake Placid", "NY"), ("Sandusky", "OH"), ("Bend", "OR"), ("Seaside", "OR"), ("Gettysburg", "PA"),
-    ("Hershey", "PA"), ("State College", "PA"), ("Myrtle Beach", "SC"), ("Rapid City", "SD"),
-    ("Chattanooga", "TN"), ("Knoxville", "TN"), ("Galveston", "TX"), ("Pecos", "TX"), ("Moab", "UT"),
-    ("Provo", "UT"), ("Blacksburg", "VA"), ("Lynchburg", "VA"), ("Roanoke", "VA"), ("Stowe", "VT"),
-    ("Montpelier", "VT"), ("Spokane", "WA"), ("Sturgeon Bay", "WI"), ("Charles Town", "WV"), ("Cody", "WY"),
+# Rotated by 30-minute slot, with lookup_piid's limit (1-5), so the same question comes back only
+# every 250 slots (~5 days), longer than the edge and Origin answer caches (24 hours). Each is a
+# contract or IDV in the copy (checked 2026-12-19).
+COPY_PIIDS = [
+    'SAQMMA11F0233', 'DOCDG133E09CN0094', '36C10B18N0003', '36C10B21N10070021', '47QFCA21F0001', '36C10B21N10150056', '75FCMC18F0045', '47QFRA24F0005',
+    '47QFCA19F0006', '91003119F0003', '47QFCA24F0020', 'W52P1J20C0005', '47QFCA24F0002', '36C10B22N10070023', '36C10B19N10070015', '19AQMM21F2945',
+    '75FCMC21F0002', '75FCMC23F0010', '36C10B18F0278', '36C10B21N10150057', '47QFRA20F0016', '47QFCA20F0015', '47QFRA24F0006', '70B04C24F00001129',
+    '47QFRA19F0011', '47QFMA19F0013', '47QFNA21F0001', '47QFMA24F0014', '15A00020FAQA00189', '70B04C20F00001359', '47QFCA20F0044', '140D0423F0882',
+    'DTFAWA16C00021', '75FCMC25FJ022', '47QFMA21F0003', '75FCMC23F0002', '47QFCA23F0058', '47QFCA20F0032', '36C10B21N10050019', 'GSQ0017AJ0079',
+    'EDFSA15O0090', '36C10B24F0237', '36C10B19N0008', '47QFMA24F0013', 'HHSM500201700002C', '36C10D21N0007', '47QFCA21F0073', '47QFCA22F0018',
+    'HHSN31600002', 'SECHQ116C0032',
 ]
-
-
-# Cities whose counties sit in different rate areas, so they still ask GSA's API
-# (checked 2026-10-12). One per run proves the hosted publisher key still works.
-PERDIEM_API_CITIES = [("Fort Worth", "TX"), ("Aurora", "CO"), ("Thornton", "CO"), ("Independence", "MO")]
-PERDIEM_SOURCES = {"bundled_gsa_files", "gsa_per_diem_api"}
-UPSTREAM = {"usaspending": "USAspending.gov", "ecfr": "eCFR.gov", "gsa-calc": "GSA CALC+",
-            "federal-register": "FederalRegister.gov", "acquisition-gov": "Acquisition.gov",
-            "gsa-perdiem": "the GSA Per Diem API", "regulations-gov": "Regulations.gov",
-            "bls-oews": "BLS OEWS", "sam-gov": "SAM.gov"}
+UPSTREAM = {"usaspending": "USAspending.gov", "usaspending-copy": "USAspending.gov", "ecfr": "eCFR.gov",
+            "acquisition-gov": "Acquisition.gov", "sam-gov": "SAM.gov"}
 SAM_NATIVE_BASE = "https://sam.1102tools.com"
 USAGE_DATA_URL = "https://1102tools.com/data/usage.json"
-SAM_MAX_AGE_HOURS = 48
+# SAM posts the daily opportunities file ~04:30 UTC and it loads by ~06:20, so a loaded_at older
+# than 36 hours means no file loaded on a whole day.
+SAM_MAX_AGE_HOURS = 36
+SAM_ARCHIVE_MAX_AGE_DAYS = 3  # newest archived posted date; weekends post few notices
+ATTACHMENTS_MAX_RUN_AGE_HOURS = 12  # the job runs every 4 hours
+ATTACHMENTS_MAX_POSTED_AGE_DAYS = 2  # the job itself reports ok:false past 1 day
+EXCLUSIONS_POSTED_HOUR_UTC = 17
+EXCLUSIONS_MAX_AGE_HOURS = 36
+ENTITIES_MAX_AGE_DAYS = 40
+SAM_LOAD_MAX_AGE_HOURS = 5  # loads every 2 hours
+SAM_LOAD_WORKFLOW = "sam-opportunities-load.yml"
 ACQUISITION_MAX_AGE_HOURS = 48
 ECFR_MAX_AGE_DAYS = 10
 USAGE_MAX_AGE_HOURS = 36
 # What users get when a service's Worker does not use its Origin (deploy/shared/origin-front.ts
 # backup: false, and the Workers' own pass-through); every other Origin service falls back to a container.
-FALLBACK = {"bls-oews": "unavailable", "acquisition-gov": "unavailable",
-            "ecfr": "pass-through", "gsa-perdiem": "pass-through"}
+FALLBACK = {"acquisition-gov": "unavailable", "ecfr": "pass-through"}
 FALLBACK_TEXT = {"unavailable": "users get \"temporarily unavailable\"",
                  "pass-through": "the Worker asks the government API itself",
                  "container": "a paid container serves"}
@@ -122,6 +125,14 @@ class DataStale(RuntimeError):
 
 class OriginDown(RuntimeError):
     """A service is off its Origin in a way users notice, or for longer than ORIGIN_GRACE_HOURS."""
+
+
+class CopyNotAnswering(RuntimeError):
+    """The USAspending Origin copy did not answer a question it should (the live API did, or nothing did)."""
+
+
+class LoadsStopped(RuntimeError):
+    """No SAM opportunities load has succeeded recently: the scheduler Worker, its token, or every load failed."""
 
 
 def _now_utc(now=None):
@@ -158,11 +169,26 @@ def _check_date_age_days(label, date_str, max_days, now=None):
     return f"as of {parsed.isoformat()}"
 
 
-def perdiem_city(run_number=None, now=None):
-    """The city for this run: by workflow run number, else by 30-minute slot."""
-    run_number = run_number if run_number is not None else os.environ.get("GITHUB_RUN_NUMBER")
-    slot = int(run_number) if run_number else int((time.time() if now is None else now) // 1800)
-    return PERDIEM_CITIES[slot % len(PERDIEM_CITIES)]
+def _check_posted_age_hours(label, date_str, posted_hour, max_hours, now=None):
+    """Age of a daily file counted from the hour (UTC) it is normally posted on its file date."""
+    if not isinstance(date_str, str) or not date_str.strip():
+        raise DataStale(f"{label} missing file date")
+    try:
+        day = date.fromisoformat(date_str.strip()[:10])
+    except ValueError as e:
+        raise DataStale(f"{label} unparseable file date {date_str!r}") from e
+    posted = datetime(day.year, day.month, day.day, posted_hour, tzinfo=timezone.utc)
+    age_hours = (_now_utc(now) - posted).total_seconds() / 3600
+    if age_hours > max_hours:
+        raise DataStale(f"{label} file {day.isoformat()} is {age_hours:.1f}h past its usual "
+                        f"{posted_hour:02d}:00 UTC posting (limit {max_hours}h): no newer file has loaded")
+    return f"file {day.isoformat()}"
+
+
+def copy_question(now=None):
+    """(piid, limit) for this 30-minute slot."""
+    slot = int((time.time() if now is None else now) // 1800)
+    return COPY_PIIDS[slot % len(COPY_PIIDS)], (slot // len(COPY_PIIDS)) % 5 + 1
 
 
 def tool_error(name, result, *, keyed=True):
@@ -195,44 +221,17 @@ def check(slug, service):
         if data.get("error"):
             raise (ServiceDown if method == "initialize" else RuntimeError)(f"{method} returned an error")
         if data.get("result", {}).get("isError"):
-            raise tool_error(params.get("name", method), data["result"], keyed=slug in KEY_MODE)
+            raise tool_error(params.get("name", method), data["result"], keyed=False)
         return data["result"]
 
     init = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                               "clientInfo": {"name": "1102tools-health-check", "version": "1"}})
-    if slug in KEY_MODE:
-        name, field = KEY_MODE[slug]
-        mode = rpc("tools/call", {"name": name, "arguments": {}}).get("structuredContent", {}).get(field)
-        if mode != "hosted_publisher_key":
-            raise RuntimeError(f"credential mode is {mode!r}, expected hosted_publisher_key")
     name, arguments = _verify.CASES[slug]
     result = rpc("tools/call", {"name": name, "arguments": arguments})
     data = result.get("structuredContent")
     if isinstance(data, dict) and data.get("error"):
         raise RuntimeError(f"{name} returned an error result")
     detail = f"{init['serverInfo']['version']} at {health.get('release_sha', '?')[:7]}"
-    if slug == "bls-oews":
-        # Keyless: prove the answer came from the bundled OEWS release.
-        source = (data or {}).get("source") or {}
-        if source.get("kind") != "bundled_bls_oews_files":
-            raise RuntimeError(f"wage lookup came from {source.get('kind')!r}, expected bundled_bls_oews_files")
-        detail += f"; bundled {source.get('release')} OEWS release"
-    if slug == "gsa-perdiem":
-        city, state = perdiem_city()
-        data = rpc("tools/call", {"name": "lookup_city_perdiem",
-                                  "arguments": {"city": city, "state": state}}).get("structuredContent") or {}
-        kind = (data.get("source") or {}).get("kind")
-        if data.get("status") != "resolved" or kind not in PERDIEM_SOURCES:
-            raise RuntimeError(f"city lookup {city}, {state} was {data.get('status')!r} from {kind!r}, "
-                               "expected resolved")
-        api_city, api_state = PERDIEM_API_CITIES[PERDIEM_CITIES.index((city, state)) % len(PERDIEM_API_CITIES)]
-        data = rpc("tools/call", {"name": "lookup_city_perdiem",
-                                  "arguments": {"city": api_city, "state": api_state}}).get("structuredContent") or {}
-        kind = (data.get("source") or {}).get("kind")
-        if data.get("status") != "resolved" or kind != "gsa_per_diem_api":
-            raise RuntimeError(f"city lookup {api_city}, {api_state} was {data.get('status')!r} from {kind!r}, "
-                               "expected resolved from gsa_per_diem_api")
-        detail += f"; city lookup {city}, {state} and GSA API city lookup {api_city}, {api_state} resolved"
     if slug == "ecfr":
         detail += "; " + _check_date_age_days("eCFR", (data or {}).get("up_to_date_as_of"), ECFR_MAX_AGE_DAYS)
     if slug == "acquisition-gov":
@@ -259,29 +258,41 @@ def headline(slug, error):
         return f"Our {slug} data is stale: {text[:100]}"
     if isinstance(error, OriginDown):
         return f"Our {slug} hosted server is off its Origin: {text[:140]}"
+    if isinstance(error, CopyNotAnswering):
+        return f"Our USAspending Origin copy is not answering: {text[:140]}"
+    if isinstance(error, LoadsStopped):
+        return f"SAM.gov opportunity loads stopped: {text[:160]}"
     return f"{slug} check failed: {text[:100]}"
 
 
-def worker_health(url):
-    """GET a Worker's /health: (HTTP status, X-1102tools-Backend, JSON body or {})."""
-    result = subprocess.run(["curl", "-sS", "--max-time", "65", "-H", "X-1102tools-Monitor: 1",
-                             "-D", "-", "-w", "\n%{http_code}", url], capture_output=True, text=True)
+def curl_with_headers(url, payload=None):
+    """(HTTP status, {lower-case header: value}, JSON body or {}) for a GET, or a POST of payload."""
+    cmd = ["curl", "-sS", "--max-time", "65", "-H", "X-1102tools-Monitor: 1", "-D", "-", "-w", "\n%{http_code}"]
+    if payload is not None:
+        cmd += ["-H", "Content-Type: application/json", "-H", "Accept: application/json, text/event-stream",
+                "--data-binary", json.dumps(payload)]
+    result = subprocess.run(cmd + [url], capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError("Endpoint unavailable: " + result.stderr[:200])
     head, _, rest = result.stdout.replace("\r\n", "\n").partition("\n\n")
     while head.startswith("HTTP/") and rest.startswith("HTTP/"):  # interim (1xx) answers
         head, _, rest = rest.partition("\n\n")
     body_text, _, code = rest.rpartition("\n")
-    backend = None
-    for line in head.splitlines():
+    headers = {}
+    for line in head.splitlines()[1:]:
         name, _, value = line.partition(":")
-        if name.strip().lower() == "x-1102tools-backend":
-            backend = value.strip()
+        headers[name.strip().lower()] = value.strip()
     try:
         body = json.loads(body_text)
     except ValueError:
         body = {}
-    return int(code or 0), backend, body if isinstance(body, dict) else {}
+    return int(code or 0), headers, body if isinstance(body, dict) else {}
+
+
+def worker_health(url):
+    """GET a Worker's /health: (HTTP status, X-1102tools-Backend, JSON body or {})."""
+    status, headers, body = curl_with_headers(url)
+    return status, headers.get("x-1102tools-backend"), body
 
 
 def _short(sha):
@@ -377,6 +388,8 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
     freshness = _check_age_hours("SAM opportunities", status.get("loaded_at"), SAM_MAX_AGE_HOURS, now=now)
     hist = status.get("history") or {}
     arch_freshness = _check_age_hours("SAM 6-year archive", hist.get("loaded_at"), SAM_MAX_AGE_HOURS, now=now)
+    arch_data = _check_date_age_days("SAM 6-year archive newest posted notice", hist.get("latest_posted_date"),
+                                     SAM_ARCHIVE_MAX_AGE_DAYS, now=now)
     arch_latest = int(hist.get("archived_latest_versions") or 0)
     tot_arch = int((ov.get("totals") or {}).get("archived") or 0)
     if arch_latest < 1_000_000 or tot_arch < 1_000_000:
@@ -384,7 +397,12 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
     att = _verify.request(base + "/api/explorer/attachments-status")
     if not isinstance(att, dict) or not att.get("ok"):
         raise DataStale(f"SAM attachments sync failed: {att.get('last_error') if isinstance(att, dict) else 'bad payload'}")
-    att_freshness = _check_age_hours("SAM attachments", att.get("last_run_at"), 12, now=now)
+    _check_age_hours("SAM attachments run", att.get("last_run_at"), ATTACHMENTS_MAX_RUN_AGE_HOURS, now=now)
+    if not att.get("newest_posted_date"):
+        raise DataStale("SAM attachments newest extracted notice missing freshness date (status from the old "
+                        "crontab sync.py? finish the cutover in deploy/origin/sam-attachments/README.md)")
+    att_freshness = _check_date_age_days("SAM attachments newest extracted notice", att.get("newest_posted_date"),
+                                         ATTACHMENTS_MAX_POSTED_AGE_DAYS, now=now)
     key_days = att.get("key_days_left")
     if key_days is not None and int(key_days) < 14:
         raise DataStale(f"SAM attachments API key expires in {key_days} days ({att.get('key_expires')})")
@@ -392,7 +410,94 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
     slot = int(time.time() // 1800)
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_from=2025-01-01&naics_codes=54151{slot % 3 + 1}&limit=1")
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_to=2022-12-31&naics_codes=54151{slot % 3 + 1}&limit=1")
-    return f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm ({arch_freshness}); attachments {att_freshness}; {freshness}"
+    public = sam_public_freshness(base, now=now)
+    return (f"{ver} at {str(health.get('release_sha', '?'))[:7]}; Explorer live + {tot_arch:,} archived warm "
+            f"({arch_freshness}, newest {arch_data}); attachments newest extracted {att_freshness}; "
+            f"opportunities {freshness}; {public}")
+
+
+def sam_public_freshness(base=SAM_NATIVE_BASE, now=None):
+    """Exclusions and entities file dates from the hosted get_data_status tool."""
+    data = _verify.request(base + "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                           "params": {"name": "get_data_status", "arguments": {}}})
+    result = data.get("result") or {}
+    if data.get("error") or result.get("isError"):
+        raise RuntimeError("get_data_status returned an error")
+    status = result.get("structuredContent")
+    if status is None:
+        try:
+            status = json.loads(result["content"][0]["text"])
+        except (KeyError, IndexError, TypeError, ValueError):
+            status = {}
+    exclusions = _check_posted_age_hours("SAM exclusions", (status.get("exclusions") or {}).get("file_date"),
+                                         EXCLUSIONS_POSTED_HOUR_UTC, EXCLUSIONS_MAX_AGE_HOURS, now=now)
+    entities = _check_date_age_days("SAM entities", (status.get("entities") or {}).get("file_date"),
+                                    ENTITIES_MAX_AGE_DAYS, now=now)
+    return f"exclusions {exclusions}; entities {entities}"
+
+
+def check_usaspending_copy(services=None, now=None, request=None):
+    """One lookup_piid through the hosted USAspending endpoint must be answered by the Origin copy."""
+    services = services or json.loads((ROOT / "deploy/services.json").read_text())
+    request = request or curl_with_headers
+    piid, limit = copy_question(now)
+    url = services["usaspending"]["endpoint"]
+    status, headers, body = request(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                          "params": {"name": "lookup_piid", "arguments": {"piid": piid, "limit": limit}}})
+    if status != 200 or body.get("error"):
+        raise ServiceDown(f"lookup_piid {piid} got HTTP {status}{' with a JSON-RPC error' if body.get('error') else ''}")
+    result = body.get("result") or {}
+    if result.get("isError"):
+        raise tool_error("lookup_piid", result, keyed=False)
+    data = result.get("structuredContent")
+    if data is None:
+        try:
+            data = json.loads(result["content"][0]["text"])
+        except (KeyError, IndexError, TypeError, ValueError):
+            data = {}
+    if not (data or {}).get("results"):
+        raise CopyNotAnswering(f"lookup_piid {piid} found nothing (match {(data or {}).get('match')!r}); "
+                               "the PIID is in the copy")
+    backend, answer = headers.get("x-1102tools-backend"), headers.get("x-1102tools-answer")
+    if "hit" in (headers.get("x-1102tools-cache"), headers.get("x-1102tools-origin-cache")) or backend == "edge-cache":
+        return f"lookup_piid {piid} (limit {limit}): from an answer cache ({answer}); copy not exercised this run"
+    if backend != "origin":
+        return f"lookup_piid {piid}: answered by {backend or 'an unknown backend'}, not the Origin; copy not checked"
+    if answer != "copy":
+        raise CopyNotAnswering(f"lookup_piid {piid} was answered by {answer or 'an unknown path'} "
+                               "(X-1102tools-Answer), not the Origin copy")
+    return f"lookup_piid {piid} (limit {limit}) answered by the Origin copy in {headers.get('x-1102tools-copy-ms', '?')} ms"
+
+
+def _github(path, token):
+    req = urllib.request.Request(f"https://api.github.com/{path}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "1102tools-health-check"})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        return json.load(response)
+
+
+def check_sam_loads(repo=None, token=None, now=None, github=None):
+    """The newest SAM opportunities load whose load job succeeded is recent (dead-man for the scheduler)."""
+    repo = repo or os.environ.get("GITHUB_REPOSITORY")
+    token = token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if not (repo and token):
+        return "not checked (needs GITHUB_REPOSITORY and GH_TOKEN with actions: read)"
+    github = github or _github
+    runs = github(f"repos/{repo}/actions/workflows/{SAM_LOAD_WORKFLOW}/runs?status=completed&per_page=15",
+                  token).get("workflow_runs") or []
+    for run in runs:  # newest first
+        jobs = github(f"repos/{repo}/actions/runs/{run['id']}/jobs", token).get("jobs") or []
+        # The load job uses continue-on-error, so the run says success even when the load failed.
+        load = next((j for j in jobs if j.get("name") == "load"), None)
+        if load and load.get("conclusion") == "success" and load.get("completed_at"):
+            try:
+                return _check_age_hours("newest successful SAM opportunities load", load["completed_at"],
+                                        SAM_LOAD_MAX_AGE_HOURS, now=now)
+            except DataStale as e:
+                raise LoadsStopped(f"{e}; check the 1102tools-scheduler Worker and its GITHUB_DISPATCH_TOKEN") from e
+    newest = runs[0].get("created_at") if runs else "never"
+    raise LoadsStopped(f"no successful load in the last {len(runs)} {SAM_LOAD_WORKFLOW} runs (newest run {newest})")
 
 
 def check_usage_freshness(url=USAGE_DATA_URL, now=None):
@@ -429,15 +534,19 @@ def main():
     args = p.parse_args()
     services = json.loads((ROOT / "deploy/services.json").read_text())
     rows, failed, headlines = [], [], []
-    include_sam = not args.slugs or "sam-gov" in args.slugs
-    include_usage = not args.slugs or "usage-data" in args.slugs
-    slugs = [s for s in (args.slugs or list(services)) if s not in ("sam-gov", "usage-data")]
+    extra = ("sam-gov", "usaspending-copy", "sam-loads", "usage-data")
+    include = {label: not args.slugs or label in args.slugs for label in extra}
+    slugs = [s for s in (args.slugs or list(services)) if s not in extra]
     tasks = []
-    if include_sam:
+    if include["sam-gov"]:
         tasks.append(("sam-gov", check_sam_native))
     for slug in slugs:
         tasks.append((slug, lambda s=slug: check(s, services[s])))
-    if include_usage:
+    if include["usaspending-copy"] and "usaspending" in services:
+        tasks.append(("usaspending-copy", lambda: check_usaspending_copy(services)))
+    if include["sam-loads"]:
+        tasks.append(("sam-loads", check_sam_loads))
+    if include["usage-data"]:
         tasks.append(("usage-data", check_usage_freshness))
     if tasks:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
