@@ -98,6 +98,15 @@ def _db() -> sqlite3.Connection:
     return conn
 
 
+def _has_slim(db: sqlite3.Connection) -> bool:
+    """True when this copy has the slim index (copies built before it do not)."""
+    name = getattr(_local, "name", None)
+    if getattr(_local, "slim_for", None) != name:
+        _local.slim = db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='docs_slim'").fetchone() is not None
+        _local.slim_for = name
+    return _local.slim
+
+
 def _meta(db: sqlite3.Connection) -> dict:
     return dict(db.execute("SELECT key, value FROM meta").fetchall())
 
@@ -255,11 +264,13 @@ def _date(v: str) -> str:
 
 class Filters:
     def __init__(self, db, query: list[tuple[str, str]], allowed: set[str], meta: dict, stale_ok: bool):
+        self.db = db
         self.where: list[str] = []
         self.args: list = []
         self.term: str | None = None
         self.pub_gte: str | None = None
         self.pub_lte: str | None = None
+        self.by_id = False  # a filter that names documents by id (agency, docket, RIN, CFR)
         multi: dict[str, list[str]] = {}
         single: dict[str, str] = {}
         for k, v in query:
@@ -278,6 +289,7 @@ class Filters:
             slugs = multi[f"{c}[agencies][]"]
             if any(s not in known for s in slugs):
                 raise Pass("unknown agency")  # the live API answers with its own error
+            self.by_id = True
             self.where.append(f"d.id IN (SELECT id FROM doc_agency WHERE slug IN ({','.join('?' * len(slugs))}))")
             self.args += slugs
         if f"{c}[type][]" in multi:
@@ -293,9 +305,11 @@ class Filters:
             words = re.findall(r"\w+", single[f"{c}[docket_id]"])
             if not words:
                 raise Pass("docket")
+            self.by_id = True
             self.where.append("d.id IN (SELECT rowid FROM docket_fts WHERE docket_fts MATCH ?)")
             self.args.append('"' + " ".join(words) + '"')
         if f"{c}[regulation_id_number]" in single:
+            self.by_id = True
             self.where.append("d.id IN (SELECT id FROM doc_rin WHERE rin=?)")
             self.args.append(single[f"{c}[regulation_id_number]"].strip())
         for key, col in (("publication_date", "d.pub"), ("comment_date", "d.comments_close"),
@@ -326,9 +340,11 @@ class Filters:
             except ValueError:
                 raise Pass("cfr")
             if part is None:
+                self.by_id = True
                 self.where.append("d.id IN (SELECT id FROM doc_cfr WHERE title=?)")
                 self.args.append(title)
             else:
+                self.by_id = True
                 self.where.append("d.id IN (SELECT id FROM doc_cfr WHERE title=? AND part=?)")
                 self.args += [title, part]
         elif f"{c}[cfr][part]" in single:
@@ -362,11 +378,14 @@ class Filters:
 
     def sql(self) -> tuple[str, str, list]:
         """(FROM clause, WHERE clause, args)."""
-        frm = "docs d"
+        # Documents picked by id (or by the text index) are read from the slim index, never
+        # the wide rows; SQLite would otherwise look each one up in the table itself.
+        docs = "docs d INDEXED BY docs_slim" if (self.by_id or self.term) and _has_slim(self.db) else "docs d"
+        frm = docs
         where = list(self.where)
         args = list(self.args)
         if self.term:
-            frm = "fts JOIN docs d ON d.id = fts.rowid"
+            frm = f"fts JOIN {docs} ON d.id = fts.rowid"
             where.insert(0, "fts MATCH ?")
             args.insert(0, self.term)
         return frm, (" WHERE " + " AND ".join(where)) if where else "", args
@@ -481,7 +500,7 @@ def answer_search(db, query, meta, stale_ok) -> dict:
     # filters' own indexes; sorting those few is cheaper than walking the date
     # index from one end until enough match ("+" keeps the date index out of it).
     # A search matching 10,000 or more walks the date index and stops early.
-    pub = "+d.pub" if total < COUNT_CAP else "d.pub"
+    pub = "+d.pub" if total < COUNT_CAP or f.by_id or f.term else "d.pub"
     if order == "relevance" and f.term:
         order_sql = "bm25(fts, 10.0, 5.0, 1.0), d.pub DESC"
     elif order == "oldest":
