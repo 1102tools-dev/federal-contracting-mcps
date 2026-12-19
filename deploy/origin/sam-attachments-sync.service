@@ -2,9 +2,9 @@
 Description=Extract text from new SAM.gov notice attachments into R2 (rolling 90 days)
 Wants=network-online.target
 After=network-online.target
-# The data folder (/var/lib/sam-attachments) links to the USB disk. Pull the mount in but do not
-# require it: without the disk the run fails (no state, no .env) and the failure alerts.
-WantsMountsFor=/mnt/storage
+# The data folder (/var/lib/sam-attachments) links to the NVMe data volume (/mnt/fast, nofail). Pull the
+# mount in but do not require it: without it the run fails (no state, no .env) and the failure alerts.
+WantsMountsFor=/mnt/fast
 # Check at once instead of at the next 15-minute copy check; it reports this unit as failed.
 OnFailure=origin-copy-check.service
 

@@ -121,7 +121,7 @@ grep -q 'flock -n 9' "$ROOT/sync/ecfr-copy-sync.sh" && ok "eCFR sync lock" || ba
 grep -q 'acquisition-gov-raw' "$ROOT/sync/copy-sync.sh" && ok "copy-sync.sh knows acquisition-gov-raw and re-parses" || bad "copy-sync.sh is old"
 grep -q 'Sun \*-\*-\* 06:30:00 UTC' <<< "$(systemctl cat acquisition-gov-raw-sync.timer)" && ok "raw sync Sun 06:30 UTC" || bad "raw sync timer is old"
 [[ -d /var/lib/acquisition-gov-copy/pacing ]] && ok "acquisition-gov pacing folder" || bad "no /var/lib/acquisition-gov-copy/pacing"
-[[ $(systemctl show docker -P WantsMountsFor) == *"/mnt/storage"* ]] && ok "docker wants /mnt/storage" || bad "docker drop-in not loaded"
+[[ $(systemctl show docker -P WantsMountsFor) == *"/mnt/fast"* ]] && ok "docker wants /mnt/fast" || bad "docker drop-in not loaded"
 for s in usaspending ecfr acquisition-gov; do
   [[ -s $ROOT/release/$s ]] && ok "release stamp $s $(cut -c1-12 "$ROOT/release/$s")" || bad "no release stamp for $s"
 done
