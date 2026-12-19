@@ -24,5 +24,6 @@ if (import.meta.main) {
     ANSWER_CACHE: new MemoryCache(cacheBytes(128)),
   } as unknown as Env;
   const worker = makeWorker(makeLiveBackend());
-  serveOrigin("ecfr.1102tools.com", (request, ctx) => worker.fetch(request, env, ctx));
+  // Copy answers carry the copy's data version and are kept at the edge at most an hour.
+  serveOrigin("ecfr.1102tools.com", (request, ctx) => worker.fetch(request, env, ctx), {copy, edgeTtl: 3600});
 }
