@@ -49,6 +49,16 @@ def test_federal_register_health() -> None:
     assert len(ch.federal_register_problems({"data_date": "2026-12-01", "disabled": True}, NOW)) == 2
 
 
+def test_federal_register_judged_by_last_refresh_not_newest_issue() -> None:
+    # Holiday weekend: newest issue Thu 12-24, checked Sun 12-27; refreshes keep succeeding.
+    sunday = dt.datetime(2026, 12, 27, 12, 0, tzinfo=dt.timezone.utc)
+    ok = {"data_date": "2026-12-24", "refreshed_at": "2026-12-27T11:26:00Z", "disabled": False}
+    assert ch.federal_register_problems(ok, sunday) == []
+    stuck = {"data_date": "2026-12-24", "refreshed_at": "2026-12-26T20:00:00Z", "disabled": False}
+    problems = ch.federal_register_problems(stuck, sunday)
+    assert len(problems) == 1 and "16 hours ago" in problems[0]
+
+
 def _sam(runs: int, pinned: int = 100, pin_at: str = "2026-12-19T00:55:00Z", **extra) -> dict:
     return {"release_sha": "abc", "pinned_bytes": pinned, "pin_error": None,
             "warmer": {"runs": runs, "last_error": None},

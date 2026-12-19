@@ -20,9 +20,14 @@ on:
   workflow_dispatch:
     inputs:
       services:
-        description: 'Release scopes: "all", or comma-separated slugs from deploy/services.json (e.g. gsa-perdiem), or sam-gov for its Python package only. Dispatch on a release tag.'
+        description: 'Release scopes: "all", or comma-separated slugs from deploy/services.json (e.g. gsa-perdiem), or sam-gov for its Python package only. Dispatch on a release tag; a vX.Y.Z tag takes only "all" (or sam-gov).'
         required: false
         default: all
+      skip_origin_wait:
+        description: 'Do not wait for the Origin server to serve the release (only when it is known to be down: its Workers fall back meanwhile).'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: mcp-production-release
@@ -326,6 +331,10 @@ jobs:
       SLUG: ${{ matrix.slug }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every release tag, so configure_hosted_image.py can name the
+          # previous release the Origin may still be on (PREVIOUS_RELEASE_SHA).
+          fetch-depth: 0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
@@ -364,6 +373,13 @@ jobs:
               npx wrangler deploy --config wrangler.release.json --env production
               ;;
           esac
+      - name: Wait for the Origin server to serve this release
+        # The Worker keeps using the Origin on the previous release while it
+        # rebuilds (deploy/origin/update.sh, ~20 minutes), so users see no
+        # fallback; the check below then tests the Origin's new code. A stuck
+        # Origin fails the release here, saying what it last reported.
+        if: ${{ github.event.inputs.skip_origin_wait != 'true' }}
+        run: python scripts/wait_for_origin_release.py "$SLUG" --sha "$GITHUB_SHA" --timeout-seconds 2100
       - name: Verify production code and repeated upstream requests
         run: python scripts/verify_hosted_release.py "$SLUG" --sha "$GITHUB_SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 2.0.16
+
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Each answer reports its remaining life in the origin cache as `X-1102tools-Edge-Ttl`, so the edge cache no longer keeps it longer on top of the origin's time; `get_access_status` is kept at the edge at most 60 seconds.
+
 ## 2.0.12
 
 Round 2 P0-P2 audit maintenance release. Adds Worker-layer hourly budget coordination (`hourly-budget.ts`), hardens HTTP/server edge cases and hosted Worker checks, and syncs `_pacing.py` and `_admission.py`.

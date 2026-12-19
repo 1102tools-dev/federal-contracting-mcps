@@ -1,0 +1,11 @@
+[Unit]
+Description=Federal Register copy: re-read every record (page views, comment counts, late edits) and the agency list (schedule)
+
+[Timer]
+OnCalendar=*-*-* 08:40:00 UTC
+Persistent=true
+RandomizedDelaySec=60s
+Unit=federal-register-copy-full.service
+
+[Install]
+WantedBy=timers.target

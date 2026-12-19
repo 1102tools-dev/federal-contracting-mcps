@@ -1,14 +1,18 @@
 // The Worker side of a service whose origin server runs the Worker's own code
 // over a local copy (deploy/shared/origin-node.ts). With ORIGIN_URL and
 // ORIGIN_SECRET set, every MCP POST and /health goes to the origin server
-// first (originFirst: release-matched, circuit breaker). When it is down,
-// unhealthy or on another release, the same Worker code answers with no copy:
+// first (originFirst: on this release or the previous one, circuit breaker;
+// the handshake is answered at the edge). When it is down, unhealthy or on any
+// other release, the same Worker code answers with no copy:
 // `passThrough(env)` gives it an environment with no D1, so a service with a
 // pass-through (PASS_THROUGH) asks the government API directly, and one
 // without answers every tool call "temporarily unavailable". Per-address
 // limits, already counted here, are not counted again. Its answers are tagged
 // X-1102tools-Backend: pass-through, and the edge keeps them only briefly
 // (FALLBACK_EDGE_TTL), so they never stand in for the origin server's answers.
+// /health then also says why (origin.reason, origin.release_sha), which
+// scripts/check_hosted_health.py reads: with backup: false users get
+// "temporarily unavailable", so that service's check fails at once.
 import {
   MAX_BODY_BYTES, listenAtEdge, originFirst, rateLimited, readBounded, tooLarge,
   withEdgeCache, withinExactLimit, withinLocalLimit, type OriginEnv,

@@ -1,5 +1,6 @@
-# Five MCP servers on origin-host, behind the Workers. Images are built
-# by update.sh from each server's release tag; nothing here builds or pulls code.
+# The MCP servers on origin-host, behind the Workers. Images are built by
+# update.sh (each server from its release tag; sam-history and the two copies
+# from their deploy/origin/<dir> tree on main); nothing here builds or pulls code.
 name: mcp-origin
 
 x-server: &server
@@ -184,7 +185,14 @@ services:
     environment:
       SAM_HISTORY_MMAP_BYTES: "4294967296"
       SAM_HISTORY_PIN_MAX_BYTES: "1073741824"
-    mem_limit: 2g
+    # Room for the 4 GiB mmap window plus the pinned index. mem_reservation is the cgroup v2
+    # memory.low: under memory pressure the kernel reclaims everything else first, so the
+    # archive's cached database pages stay resident (replaces the hand-made
+    # sam-archive-memprot timer, which re-applied 6g / 8g swap / memory.low 4G every 5 minutes).
+    # Revisit after the 32 GB RAM upgrade.
+    mem_limit: 6g
+    memswap_limit: 8g
+    mem_reservation: 4g
     cpus: 2.0
     cpu_shares: 256
     pids_limit: 96
@@ -202,7 +210,6 @@ services:
   # still comes up before the image and the data exist.
   usaspending-copy:
     image: mcp-origin/usaspending-copy:live
-    build: ./usaspending-copy
     profiles: [copy]
     restart: unless-stopped
     networks: [copy]
@@ -211,11 +218,15 @@ services:
     read_only: true
     tmpfs: [/tmp:size=64m]
     user: "65534:65534"
+    # create_host_path: false: if a folder is missing (the USB disk behind
+    # /var/lib/usaspending-copy not mounted yet), the container fails to start
+    # instead of Docker creating an empty folder and the copy serving nothing;
+    # update.sh starts it again once the data is back.
     volumes:
-      - /var/lib/usaspending-copy:/data:ro
+      - {type: bind, source: /var/lib/usaspending-copy, target: /data, read_only: true, bind: {create_host_path: false}}
       # Hot copy of the keyword index on the server's internal disk; the service
       # falls back to /data when it is missing or older than the base it serves.
-      - /var/lib/usaspending-copy-hot:/hot:ro
+      - {type: bind, source: /var/lib/usaspending-copy-hot, target: /hot, read_only: true, bind: {create_host_path: false}}
     mem_limit: 6g
     cpus: 3.0
     cpu_shares: 256
@@ -232,7 +243,6 @@ services:
   # (built and refreshed on the host by federal-register-copy/load.py).
   federal-register-copy:
     image: mcp-origin/federal-register-copy:live
-    build: ./federal-register-copy
     profiles: [copy]
     restart: unless-stopped
     networks: [frcopy]
@@ -242,7 +252,7 @@ services:
     tmpfs: [/tmp:size=64m]
     user: "65534:65534"
     volumes:
-      - /var/lib/federal-register-copy:/data:ro
+      - {type: bind, source: /var/lib/federal-register-copy, target: /data, read_only: true, bind: {create_host_path: false}}
     mem_limit: 2g
     cpus: 1.5
     cpu_shares: 256

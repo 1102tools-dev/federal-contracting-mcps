@@ -7,10 +7,9 @@ This Cloudflare Worker has only a scheduled handler: no route, workers.dev addre
 | SAM opportunities | `15 */2 * * *` | Every two hours at :15 (odd hours CDT, even hours CST) | |
 | SAM public entities/exclusions | `15 */4 * * *` | Every four hours at :15 (03/07/11/15/19/23 CDT; 02/06/10/14/18/22 CST) | |
 | SAM public post-publication check | `10 10 * * *`, `10 11 * * *` | 05:10 CDT / 05:10 CST | DST-gated to `America/Chicago` hour 05 so only one of the two UTC crons dispatches each day |
-| Acquisition.gov | `40 9 * * *` | 04:40 CDT; 03:40 CST | |
-| eCFR copy refresh (hourly) | `23 * * * *` | Every hour at :23 | Dispatches `inputs.command=refresh` |
-| eCFR copy verify (daily safety net) | `50 9 * * *` | 04:50 CDT; 03:50 CST | Dispatches `inputs.command=verify` |
 | Hosted health | `7,37 * * * *` | Every hour at :07 and :37 | |
+
+Acquisition.gov, eCFR, BLS OEWS and GSA Per Diem copies refresh on the origin server itself (`deploy/origin/*copy-sync*` timers), so they have no cron here. The live Worker's schedules must be exactly these five; check with `GET /accounts/{account}/workers/scripts/1102tools-scheduler/schedules` after a deploy.
 
 Before dispatch, the Worker checks for queued, in-progress, requested, waiting and pending runs. An active run or an unreadable status response prevents dispatch. The workflow concurrency controls protect the remaining race between checking and dispatching.
 

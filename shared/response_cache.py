@@ -15,7 +15,13 @@ validates: if it raises, nothing is stored.
 Callers check the cache before entering their pacer, so a hit uses no spacing,
 no in-flight slot and no budget. Identical misses that overlap share the one
 government call already running; different questions still queue in the pacer
-as before. Errors, refusals, timeouts and cancellations are never stored.
+as before. Errors, refusals, timeouts and cancellations are never stored, and
+neither is a stand-in answer whose ``fetch`` called ``skip_store()``.
+
+Each lookup also notes how long its answer has left here (the remaining life
+of a hit, the full time of a fresh answer). ToolCallTrace sends the shortest
+for the request as X-1102tools-Edge-Ttl, so the Worker's edge cache keeps the
+answer no longer than this cache would: the two layers' times do not stack.
 """
 
 from __future__ import annotations
@@ -23,7 +29,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import heapq
 import json
+import math
 import os
 import time
 import urllib.parse
@@ -72,6 +80,35 @@ def monitor_call_active() -> bool:
 # Per-request tally of cache hits and misses, so each tool call can report
 # whether this server answered it from its cache (see ToolCallTrace).
 _request_tally: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar("request_tally", default=None)
+
+
+# Per-request shortest remaining life (seconds) of the answers used, for
+# X-1102tools-Edge-Ttl; set by ToolCallTrace. One-element list, inf when unset.
+_request_life: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar("request_life", default=None)
+# Set by get_or_fetch around ``fetch``; skip_store() flips it.
+_skip_store: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar("skip_store", default=None)
+
+# An answer that must not be kept is kept at the edge at most this long.
+UNKEPT_EDGE_TTL = 60.0
+
+
+def limit_edge_ttl(seconds: float) -> None:
+    """Keep this request's answer at the edge at most ``seconds`` (hosted only)."""
+    life = _request_life.get()
+    if life is not None and seconds < life[0]:
+        life[0] = max(0.0, float(seconds))
+
+
+def skip_store() -> None:
+    """Called inside a ``fetch``: serve this answer but do not keep it.
+
+    For stand-in answers (an older copy used during an outage). The answer is
+    also kept at the edge no longer than UNKEPT_EDGE_TTL.
+    """
+    holder = _skip_store.get()
+    if holder is not None:
+        holder[0] = True
+    limit_edge_ttl(UNKEPT_EDGE_TTL)
 
 
 def enabled_from_env(environment: Mapping[str, str] | None = None) -> bool:
@@ -135,6 +172,10 @@ class ResponseCache:
         self.max_entries = max_entries
         self.clock = clock
         self._entries: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+        # (expires, key) per store, soonest first, so expired entries are found
+        # without scanning them all. Replaced or evicted keys leave stale items,
+        # skipped when popped and cleared by _compact.
+        self._expiry: list[tuple[float, str]] = []
         self._inflight: dict[str, asyncio.Future[bytes | None]] = {}
         self.bytes = 0
         self.hits = 0
@@ -175,15 +216,33 @@ class ResponseCache:
         if entry is not None:
             self.bytes -= len(entry[1])
 
-    def _lookup(self, key: str) -> bytes | None:
+    def _lookup(self, key: str) -> tuple[float, bytes] | None:
+        """(seconds left, content) for a live entry, else None."""
         entry = self._entries.get(key)
         if entry is None:
             return None
-        if entry[0] <= self.clock():
+        left = entry[0] - self.clock()
+        if left <= 0:
             self._drop(key)
             return None
         self._entries.move_to_end(key)
-        return entry[1]
+        return left, entry[1]
+
+    def _expire(self, now: float) -> None:
+        """Drop entries whose time is up: amortized O(log n) per store."""
+        heap = self._expiry
+        while heap and heap[0][0] <= now:
+            expires, key = heapq.heappop(heap)
+            entry = self._entries.get(key)
+            if entry is not None and entry[0] == expires:
+                self._drop(key)
+
+    def _compact(self) -> None:
+        # Stale heap items (replaced or evicted keys) are bounded to about the
+        # live count; rebuilding costs O(n) but happens once per ~n stores.
+        if len(self._expiry) > 2 * len(self._entries) + 64:
+            self._expiry = [(expires, k) for k, (expires, _) in self._entries.items()]
+            heapq.heapify(self._expiry)
 
     def _store(self, key: str, ttl: float, content: bytes) -> None:
         size = len(content)
@@ -191,15 +250,17 @@ class ResponseCache:
             return
         self._drop(key)
         now = self.clock()
-        for expired in [k for k, (expires, _) in self._entries.items() if expires <= now]:
-            self._drop(expired)
+        self._expire(now)
         # Least recently used first.
         while self._entries and (
             len(self._entries) >= self.max_entries or self.bytes + size > self.max_bytes
         ):
             self._drop(next(iter(self._entries)))
-        self._entries[key] = (now + ttl, content)
+        expires = now + ttl
+        self._entries[key] = (expires, content)
         self.bytes += size
+        heapq.heappush(self._expiry, (expires, key))
+        self._compact()
 
     async def get_or_fetch(
         self,
@@ -216,10 +277,11 @@ class ResponseCache:
         if not self.enabled or ttl <= 0:
             return parse(await fetch())
         while True:
-            content = self._lookup(key)
-            if content is not None:
+            found = self._lookup(key)
+            if found is not None:
                 self._count(hit=True)
-                return parse(content)
+                limit_edge_ttl(found[0])
+                return parse(found[1])
             pending = self._inflight.get(key)
             if pending is None:
                 break
@@ -228,18 +290,26 @@ class ResponseCache:
             content = await asyncio.shield(pending)
             if content is not None:
                 self._count(hit=True)
+                limit_edge_ttl(ttl)
                 return parse(content)
-            # That call failed and stored nothing: ask again ourselves.
+            # That call failed or was not kept: ask again ourselves.
 
         future: asyncio.Future[bytes | None] = asyncio.get_running_loop().create_future()
         self._inflight[key] = future
         shared: bytes | None = None
+        unkept = [False]
         try:
             self._count(hit=False)
-            content = await fetch()
+            token = _skip_store.set(unkept)
+            try:
+                content = await fetch()
+            finally:
+                _skip_store.reset(token)
             result = parse(content)
-            self._store(key, ttl, content)
-            shared = content
+            if not unkept[0]:
+                self._store(key, ttl, content)
+                shared = content
+                limit_edge_ttl(ttl)
             return result
         finally:
             del self._inflight[key]
@@ -253,9 +323,12 @@ class ResponseCache:
 # this server's cache answered it and, where the server reports them, which
 # path answered (copy or live) and the copy's time. Never arguments, answers
 # or addresses. Each answer also carries X-1102tools-Origin-Cache (hit or miss)
-# and X-1102tools-Server-Ms, which the Worker logs on its own tool_call line.
+# and X-1102tools-Server-Ms, which the Worker logs on its own tool_call line,
+# and, when this cache answered or a tool has a cap, X-1102tools-Edge-Ttl: the
+# most seconds the Worker's edge cache may keep the answer.
 
 REQUEST_ID_HEADER = b"x-1102tools-request-id"
+EDGE_TTL_HEADER = b"x-1102tools-edge-ttl"
 _REQUEST_ID_CHARS = frozenset("0123456789abcdef")
 _TOOL_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 _MAX_TRACE_BODY = 65536
@@ -286,6 +359,13 @@ def _tool_name(body: bytes) -> str | None:
     return "other"
 
 
+def edge_ttl_value(seconds: float) -> bytes | None:
+    """Whole seconds for X-1102tools-Edge-Ttl (at least 1), or None with no limit."""
+    if not math.isfinite(seconds):
+        return None
+    return str(max(1, int(seconds))).encode("ascii")
+
+
 def cache_label(tally: list[int]) -> str | None:
     """hit when every cached lookup hit, miss when any missed, None with no lookups."""
     if tally[1]:
@@ -296,14 +376,21 @@ def cache_label(tally: list[int]) -> str | None:
 
 
 class ToolCallTrace:
-    """ASGI wrapper: per-request cache tally, trace headers and one log line per tool call."""
+    """ASGI wrapper: per-request cache tally, trace headers and one log line per tool call.
+
+    ``edge_ttl_caps`` maps a tool name to the most seconds its answers may be
+    kept at the edge, for tools that report freshness (a data-status or
+    last-updated tool), whether or not this cache answered them.
+    """
 
     def __init__(self, app, *, enabled: bool | None = None, clock: Callable[[], float] = time.monotonic,
-                 emit: Callable[[str], None] | None = None) -> None:
+                 emit: Callable[[str], None] | None = None,
+                 edge_ttl_caps: Mapping[str, float] | None = None) -> None:
         self._traced = app
         self.enabled = enabled_from_env() if enabled is None else enabled
         self.clock = clock
         self.emit = emit or (lambda line: print(line, flush=True))
+        self.edge_ttl_caps = dict(edge_ttl_caps or {})
 
     def __getattr__(self, name: str) -> Any:
         # The wrapped app's attributes (its inner app, admission limits, line stats) stay reachable.
@@ -318,6 +405,8 @@ class ToolCallTrace:
         body = bytearray()
         tally = [0, 0]
         token = _request_tally.set(tally)
+        life = [math.inf]
+        life_token = _request_life.set(life)
         status = 0
         sent: dict[str, str] = {}
 
@@ -331,11 +420,26 @@ class ToolCallTrace:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = int(message.get("status", 0))
-                headers = list(message.get("headers", []))
-                for name, value in headers:
+                headers = []
+                edge_ttl = life[0]
+                for name, value in message.get("headers", []):
                     key = name.decode("latin-1").lower()
                     if key in ("x-1102tools-answer", "x-1102tools-copy-ms", "x-1102tools-no-edge-cache"):
                         sent[key] = value.decode("latin-1")
+                    if key == EDGE_TTL_HEADER.decode("ascii"):
+                        # The app set its own limit: keep the smaller.
+                        try:
+                            edge_ttl = min(edge_ttl, float(value))
+                        except ValueError:
+                            pass
+                        continue
+                    headers.append((name, value))
+                cap = self.edge_ttl_caps.get(_tool_name(bytes(body)) or "")
+                if cap is not None:
+                    edge_ttl = min(edge_ttl, cap)
+                ttl_value = edge_ttl_value(edge_ttl)
+                if ttl_value is not None:
+                    headers.append((EDGE_TTL_HEADER, ttl_value))
                 label = cache_label(tally)
                 if label:
                     headers.append((b"x-1102tools-origin-cache", label.encode("ascii")))
@@ -348,6 +452,7 @@ class ToolCallTrace:
             return await self._traced(scope, receive_body, send_traced)
         finally:
             _request_tally.reset(token)
+            _request_life.reset(life_token)
             tool = _tool_name(bytes(body))
             if tool is not None:
                 record: dict[str, Any] = {
