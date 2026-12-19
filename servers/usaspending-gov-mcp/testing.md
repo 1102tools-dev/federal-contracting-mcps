@@ -46,6 +46,17 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-19 Daytime Audit: Sync Fixes and Missing-Day Re-fetch (#421–#424, #426, #427)
+
+- **Sync fixes:** the nightly apply failed partway and the data date stayed at 12-18; apply now commits step by step (#421) and drops the key-table indexes instead of rebuilding them, since lookups are answered from the hot file and a base only goes live once its hot file is built and checked (#422).
+- **Data date capped on a reused export:** a sync re-run got back an export USAspending had made earlier and claimed changes through 12-19. The data date is now capped at the day before any export file made before the run read USAspending's last-updated date (#423).
+- **IDV queries back on the copy:** `get_idv_amounts` and `get_idv_activity` were timing out and passing to live; the copy now answers them from precomputed per-award tables in the hot file (#423).
+- **Missing days found vs live:** Nov 10–11 (live had ~$150M of civilian transactions republished after 12-18 with old last-modified dates, which the changed-records export never offered again), Nov 6 and Oct 14; and Aug 11–Sep 4 DoD actions (~$3.4B) that were never fetched because they fell between the yearly files and the nightly DoD window.
+- **Fix:** `compare_live.py` writes days off from live to `refetch_days.json` and the next sync re-fetches them whole by action date, replacing rows by transaction key and clearing the days once the new base is live; a failed re-fetch keeps them (#424). The day-total check now looks 150 days back (was 60) and queues any day off by more than 1.5%; a mismatch is still only above 5% (#426). The nightly compare ran with a read-only data folder and could not write that queue; fixed (#427).
+- **Re-fetches:** the Nov and Oct days were re-fetched and applied 12-19, then Aug 3–Sep 4 (683,956 rows).
+- **Verification:** compare_live after all re-fetches: **170 compared, 169 matched, 1 mismatched** (Oct 14, where the copy still holds transactions live deleted). Monthly contract totals for Oct 2007–Dec 2026 against live: no month where the copy has less; 21 months in 2015–2021 hold 0.5–1.1% more (deletions not yet applied; open). FPDS spot check: 63 of 63 sampled transactions (25 small FY2025 orders, 38 large actions across 2008–2026) match FPDS's obligated amount to the cent. 93 copy tests pass.
+- **Open:** apply USAspending's deletions for 2015–2021 and Oct 14; day-by-day totals for 2007–2026 against live.
+
 ### 2026-12-19 Overnight Audit Rounds 1–4: Copy Correctness and Completeness (`1.0.42`)
 
 - **Every difference traced to live's own records:** the 90 awards live counted for NAICS 541512 in Q3 FY26 and the copy did not were deleted on live (4) or had no action in the window per live's transactions (86); the one extra award has a 2026-07-01 action in live's record. The $9,100.22 DOC difference and the six largest day differences were transactions in live's award records that live's search index lacks. The copy was right in every case.

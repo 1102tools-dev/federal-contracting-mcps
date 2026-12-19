@@ -42,6 +42,10 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 
 ## History
 
+### 2026-12-19 Part-by-Part Audit Complete (Titles 49–50)
+
+- **Part-by-part audit:** titles 49 and 50 checked part by part against ecfr.gov: **0 corrections**. This completes the part-by-part audit of all titles.
+
 ### 2026-12-19 Overnight Audit and Release (`1.1.23`)
 
 - **Completeness:** all 49 titles' dates match ecfr.gov's titles list.
