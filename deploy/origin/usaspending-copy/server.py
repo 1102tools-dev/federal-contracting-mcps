@@ -2770,8 +2770,16 @@ async def answer(request: Request) -> JSONResponse:
     loop = asyncio.get_running_loop()
     holder: dict[str, Any] = {}
     fut = loop.run_in_executor(_EXECUTOR, _run_tracked, holder, method, path, req.get("params"), req.get("body") or {})
+    # The caller may ask for a shorter limit (broad-search tools go live sooner); never a longer one.
+    limit = QUERY_SECONDS
     try:
-        result = await asyncio.wait_for(asyncio.shield(fut), QUERY_SECONDS)
+        asked = float(req.get("seconds") or 0)
+        if 0 < asked < QUERY_SECONDS:
+            limit = asked
+    except (TypeError, ValueError):
+        pass
+    try:
+        result = await asyncio.wait_for(asyncio.shield(fut), limit)
     except asyncio.TimeoutError:
         # Stop the query, or it keeps a worker and the CPU busy after the call has already gone live.
         holder["cancelled"] = True
@@ -2809,7 +2817,7 @@ def _warm_status() -> dict[str, Any]:
 async def health(_request: Request) -> JSONResponse:
     SNAP.refresh()
     m = SNAP.manifest or {}
-    return JSONResponse({"ok": SNAP.manifest is not None, "data_date": m.get("data_date"),
+    return JSONResponse({"ok": SNAP.manifest is not None, "data_date": m.get("data_date"), "base": m.get("base"),
                          "disabled": SNAP.disabled(), "release_sha": RELEASE_SHA,
                          "coverage_start": m.get("coverage_start"), "coverage_end": m.get("coverage_end"),
                          "complete": bool(m.get("complete")),

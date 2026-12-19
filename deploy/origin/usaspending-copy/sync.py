@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Nightly refresh of the USAspending contracts copy on the origin server.
 
-1. Ask USAspending for a custom export of every contract and IDV transaction changed in the last
-   few days (date_type last_modified_date; a one-day range returns nothing, so the window overlaps
-   and the loader keeps the newest copy of each transaction).
-2. Wait for it, download it into DATA/changes/.
+1. Ask USAspending for two custom exports of contract and IDV transactions (see change_windows):
+   a. every transaction whose last_modified_date is on or after the day the last good run covered, less a
+      2-day margin (a one-day range returns nothing, so windows overlap and the loader keeps the newest copy
+      of each transaction). After a failed run or a few days offline, the next run fetches the whole gap.
+      A gap longer than --max-gap-days is refused (ALERT, exit 4, nothing changed; the copy goes stale and
+      passes through to the live API) rather than silently skipped; `--since DATE` forces a window.
+   b. Department of Defense transactions by action_date, for the action dates DoD released in the same days.
+      DoD contract actions reach USAspending about 90 days after they are signed, carrying their original
+      last_modified_date (usually 0-50 days after the action), so window (a) never sees them.
+   The manifest records `changes_through`, the day both exports covered; data_date advances only with it.
+2. Wait for each, download it into DATA/changes/.
 3. Build a new base = live base + changes with `load.py apply` inside the copy's own image
    (the live base is copied, never edited).
 4. Build the new base's two derived files on the fast disk (HOT/<base>/), each checked before it counts:
@@ -17,15 +24,20 @@
    answering from the old base until its data date is more than MAX_AGE_DAYS old, then passes through.
 6. Keep the newest two bases (and their derived files); delete older ones.
 
+Each run first removes what an earlier failed run left (base-*.tmp, scratch, partial downloads, builder temp
+folders, failed bases beyond the newest one), under the run lock.
+
   sync.py --check            check the live base's derived files (read-only; builds and deletes nothing)
   sync.py --promote BASE     build/check derived files for an existing base folder (e.g. a full rebuild
                              from load.py base), then make it live the same way
 
 Builders run in the copy's own image (same DuckDB and SQLite as the query service), from the scripts beside
-this file, at low priority (nice 15, idle I/O class, 2 CPUs, a memory cap) with temp files on the fast disk.
+this file, at low priority (nice 15, idle I/O class, 2 CPUs, a memory cap with no swap, an init process so a
+stop signal reaches them, and a label the unit's ExecStopPost uses to kill any left running) with temp files
+on the fast disk.
 
-Stdlib only. Never logs arguments beyond file names; makes at most one export request per run and
-polls its status no faster than every 30 s.
+Stdlib only. Never logs arguments beyond file names; makes at most two export requests per run, polls their
+status no faster than every 30 s, and stops polling on a 4xx answer (a block is not retried).
 """
 from __future__ import annotations
 
@@ -34,6 +46,7 @@ import fcntl
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,34 +70,102 @@ def http_json(url: str, body: dict | None = None, timeout: int = 60) -> dict:
         return json.load(r)
 
 
-def request_export(days: int) -> str:
-    today = dt.date.today()
+# Change windows (see the docstring). DoD actions are released about 90 days after signing; the action-date
+# band covers releases 84-96 days after signing for every day the last-modified window covers.
+MARGIN_DAYS = 2
+DOD_LAG_DAYS = (84, 96)
+DOD = {"type": "awarding", "tier": "toptier", "name": "Department of Defense"}
+ALL = {"type": "awarding", "tier": "toptier", "name": "All"}
+LABEL = "mcp-origin.job=usaspending-copy-sync"
+
+
+class GapError(Exception):
+    pass
+
+
+def request_export(date_type: str, start: dt.date, end: dt.date, agency: dict = ALL) -> str:
     body = {
         "filters": {
             "prime_award_types": TYPES,
-            "date_type": "last_modified_date",
-            "date_range": {"start_date": str(today - dt.timedelta(days=days)), "end_date": str(today + dt.timedelta(days=1))},
-            "agencies": [{"type": "awarding", "tier": "toptier", "name": "All"}],
+            "date_type": date_type,
+            "date_range": {"start_date": str(start), "end_date": str(end)},
+            "agencies": [agency],
         },
         "file_format": "csv",
     }
     return http_json(API + "/api/v2/bulk_download/awards/", body)["status_url"]
 
 
-def wait_for(status_url: str, max_minutes: int) -> dict:
+def covered_through(data: str, manifest: dict) -> dt.date:
+    """The last day the live base's changes are known complete: the manifest's changes_through, else (a base
+    built from full files) the oldest file date in its base.json, else its data date."""
+    if manifest.get("changes_through"):
+        return dt.date.fromisoformat(str(manifest["changes_through"]))
+    try:
+        with open(os.path.join(data, manifest["base"], "base.json")) as f:
+            names = json.load(f).get("source_files") or []
+    except (OSError, ValueError, KeyError):
+        names = []
+    days = []
+    for n in names:
+        m = re.search(r"_(\d{4})-?(\d{2})-?(\d{2})(?:[._]|_H)", n)
+        if m:
+            try:
+                days.append(dt.date(int(m[1]), int(m[2]), int(m[3])))
+            except ValueError:
+                pass
+    if days:
+        return min(days)
+    return dt.date.fromisoformat(str(manifest["data_date"]))
+
+
+def change_windows(today: dt.date, through: dt.date, max_gap_days: int, since: dt.date | None = None) -> dict:
+    """{"modified": (start, end), "dod_actions": (start, end)} for a run on `today` after a good run through
+    `through`. Raises GapError when the window would start more than max_gap_days back (unless `since`)."""
+    start = since or (through - dt.timedelta(days=MARGIN_DAYS))
+    if since is None and (today - start).days > max_gap_days:
+        raise GapError(f"changes are known complete only through {through}; fetching {(today - start).days} days "
+                       f"of changes exceeds --max-gap-days {max_gap_days}")
+    lo, hi = DOD_LAG_DAYS
+    return {"modified": (start, today + dt.timedelta(days=1)),
+            "dod_actions": (start - dt.timedelta(days=hi), today - dt.timedelta(days=lo))}
+
+
+def wait_for(status_url: str, max_minutes: int, max_errors: int = 10) -> dict:
     deadline = time.time() + max_minutes * 60
+    errors = 0
     while time.time() < deadline:
         time.sleep(30)
         try:
             s = http_json(status_url, timeout=60)
-        except (urllib.error.URLError, TimeoutError) as e:
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500:  # a refusal or a block: polling on only prolongs it
+                sys.exit(f"export status refused (HTTP {e.code}); stopping")
+            errors += 1
+            log(f"status check failed (HTTP {e.code}); retrying")
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            errors += 1
             log(f"status check failed ({e}); retrying")
-            continue
-        if s.get("status") == "finished":
-            return s
-        if s.get("status") == "failed":
-            sys.exit(f"export failed: {s.get('message')}")
+        else:
+            errors = 0
+            if s.get("status") == "finished":
+                return s
+            if s.get("status") == "failed":
+                sys.exit(f"export failed: {s.get('message')}")
+        if errors >= max_errors:
+            sys.exit(f"export status failed {errors} times in a row; stopping")
     sys.exit("export did not finish in time")
+
+
+def fetch_export(data: str, label: str, date_type: str, window: tuple, agency: dict, wait_minutes: int) -> str:
+    """Request one export, wait for it, download it into DATA/changes/; returns the file name."""
+    status_url = request_export(date_type, window[0], window[1], agency)
+    log(f"export requested: {label} ({date_type} {window[0]} to {window[1]})")
+    s = wait_for(status_url, wait_minutes)
+    name = s["file_url"].rsplit("/", 1)[1]
+    log(f"export finished: {label}, {s.get('total_rows')} rows; downloading {name}")
+    download(s["file_url"], os.path.join(data, "changes", name))
+    return name
 
 
 def download(url: str, dest: str) -> None:
@@ -131,7 +212,7 @@ class DockerRunner:
     def __call__(self, script: str, args: list[str], memory: str, base: str, capture: bool = False):
         uid, gid = os.getuid(), os.getgid()
         tmp = f"{self.hot_path}/{base}/.tmp"
-        cmd = ["docker", "run", "--rm", "--user", f"{uid}:{gid}", "--network", "none",
+        cmd = ["docker", "run", "--rm", "--init", "--label", LABEL, "--user", f"{uid}:{gid}", "--network", "none",
                "--memory", memory, "--memory-swap", memory, "--cpus", self.cpus, "--cpu-shares", "256",
                "-e", f"SQLITE_TMPDIR={tmp}", "-e", f"TMPDIR={tmp}", "-e", "PYTHONUNBUFFERED=1",
                "-v", f"{self.data}:{self.data_path}:ro", "-v", f"{self.hot}:{self.hot_path}",
@@ -219,6 +300,47 @@ def clean_tmp(hot: str, base: str) -> None:
             os.remove(p)
 
 
+def clean_stale(data: str, hot: str, live: str) -> None:
+    """Remove what an earlier failed run left: unfinished bases (base-*.tmp), apply scratch, partial downloads,
+    builder temp folders, and finished bases that never went live beyond the newest one (kept for --promote).
+    Called only while holding the run lock, so no other run is using any of it."""
+    for d in os.listdir(data):
+        p = os.path.join(data, d)
+        if d.startswith("base-") and d.endswith(".tmp") and os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+            log(f"removed unfinished base {d}")
+    scratch = os.path.join(data, "scratch")
+    if os.path.isdir(scratch):
+        for f in os.listdir(scratch):
+            p = os.path.join(scratch, f)
+            shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+            log(f"removed leftover scratch {f}")
+    changes = os.path.join(data, "changes")
+    if os.path.isdir(changes):
+        for f in os.listdir(changes):
+            if f.endswith(".part"):
+                os.remove(os.path.join(changes, f))
+                log(f"removed partial download {f}")
+    others = sorted((d for d in base_dirs(data) if d != live and not d.endswith(".tmp")),
+                    key=lambda d: os.path.getmtime(os.path.join(data, d)))
+    for d in others[:-1]:
+        shutil.rmtree(os.path.join(data, d), ignore_errors=True)
+        log(f"removed old base {d}")
+    for d in base_dirs(hot):
+        clean_tmp(hot, d)
+
+
+def dir_bytes(path: str) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
 def free_bytes(path: str) -> int:
     st = os.statvfs(path)
     return st.f_bavail * st.f_frsize
@@ -289,15 +411,31 @@ def check(runner, data: str, hot: str, min_free_gb: float) -> int:
     return 0 if not todo else 1
 
 
-def make_live(data: str, manifest: dict, new: str, data_date: str) -> dict:
+def make_live(data: str, manifest: dict, new: str, data_date: str, changes_through: str | None) -> dict:
+    """Point the manifest at `new`. changes_through: the day its changes are known complete (None: unknown,
+    e.g. a full rebuild, so the next run works it out from the base's own files)."""
     with open(os.path.join(data, new, "base.json")) as f:
         info = json.load(f)
     d = dt.date.fromisoformat(data_date)
     manifest.update({"base": new, "data_date": data_date, "last_updated": d.strftime("%m/%d/%Y"),
                      "last_modified": info.get("last_modified")})
+    if changes_through:
+        manifest["changes_through"] = changes_through
+    else:
+        manifest.pop("changes_through", None)
     write_manifest(data, manifest)
-    log(f"live: {new} ({info.get('transactions'):,} transactions)")
+    log(f"live: {new} ({info.get('transactions'):,} transactions, changes through {changes_through or 'unknown'})")
     return info
+
+
+def apply_cmd(data: str, image: str, live: str, new: str, names: list[str], memory: str) -> list[str]:
+    uid, gid = os.getuid(), os.getgid()
+    zips = ["--zip", *(f"/data/changes/{n}" for n in names)]  # load.py takes them all after one --zip
+    return ["docker", "run", "--rm", "--init", "--label", LABEL, "--user", f"{uid}:{gid}", "--network", "none",
+            "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--cpu-shares", "256",
+            "-v", f"{data}:/data", "--entrypoint", "python", image, "load.py", "apply",
+            "--base", f"/data/{live}", "--out", f"/data/{new}", *zips,
+            "--scratch", "/data/scratch", "--memory", "3GB", "--threads", "2"]
 
 
 def main(argv: list[str] | None = None, runner=None) -> int:
@@ -305,14 +443,20 @@ def main(argv: list[str] | None = None, runner=None) -> int:
     p.add_argument("--data", default="/var/lib/usaspending-copy")
     p.add_argument("--hot", default="/var/lib/usaspending-copy-hot", help="fast disk for derived files")
     p.add_argument("--image", default="mcp-origin/usaspending-copy:live")
-    p.add_argument("--days", type=int, default=3, help="change window (days back from today)")
-    p.add_argument("--wait-minutes", type=int, default=90)
+    p.add_argument("--max-gap-days", type=int, default=30,
+                   help="refuse (exit 4) when the changes to fetch go back further than this; see --since")
+    p.add_argument("--since", type=dt.date.fromisoformat, metavar="YYYY-MM-DD",
+                   help="fetch changes from this day instead of the last good run's (no gap limit)")
+    p.add_argument("--wait-minutes", type=int, default=90, help="per export")
     p.add_argument("--zip", help="apply this already-downloaded change file instead of requesting one")
     p.add_argument("--check", action="store_true", help="check the live base's derived files; change nothing")
     p.add_argument("--promote", metavar="BASE", help="make this existing base folder live (derived files first)")
     p.add_argument("--data-date", help="with --promote: the data date to publish (default today)")
+    p.add_argument("--changes-through", help="with --promote: the day the base's changes are complete "
+                   "(default: worked out from its base.json by the next run)")
     p.add_argument("--min-free-gb", type=float, default=40, help="free space the fast disk needs before a build")
-    p.add_argument("--hot-memory", default="4g", help="memory cap for the hot.duckdb build")
+    p.add_argument("--hot-memory", default="5g", help="memory cap for the hot.duckdb build (DuckDB itself: 3GB)")
+    p.add_argument("--apply-memory", default="5g", help="memory cap for load.py apply (DuckDB itself: 3GB)")
     p.add_argument("--slim-memory", default="2g", help="memory cap for the slim index build")
     p.add_argument("--local", action="store_true", help="run builders with this Python instead of the image")
     args = p.parse_args(argv)
@@ -335,6 +479,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
         manifest = json.load(f)
     live = manifest["base"]
     os.makedirs(hot, exist_ok=True)
+    clean_stale(data, hot, live)
 
     if args.promote:
         new = args.promote
@@ -342,32 +487,51 @@ def main(argv: list[str] | None = None, runner=None) -> int:
             alert(f"{new} is not a finished base folder")
             return 2
         data_date = args.data_date or str(dt.date.today())
+        changes_through = args.changes_through
     else:
         os.makedirs(os.path.join(data, "changes"), exist_ok=True)
         if args.zip:
-            name = os.path.basename(args.zip)
+            # A hand-picked change file covers no known window: the data date and changes_through stay as they are.
+            names = [os.path.basename(args.zip)]
             if os.path.dirname(os.path.realpath(args.zip)) != os.path.join(data, "changes"):
-                shutil.copy(args.zip, os.path.join(data, "changes", name))
+                shutil.copy(args.zip, os.path.join(data, "changes", names[0]))
+            data_date = str(manifest.get("data_date"))
+            changes_through = manifest.get("changes_through")
         else:
-            status_url = request_export(args.days)
-            log("export requested")
-            s = wait_for(status_url, args.wait_minutes)
-            name = s["file_url"].rsplit("/", 1)[1]
-            log(f"export finished: {s.get('total_rows')} rows; downloading {name}")
-            download(s["file_url"], os.path.join(data, "changes", name))
+            today = dt.date.today()
+            through = covered_through(data, manifest)
+            try:
+                win = change_windows(today, through, args.max_gap_days, args.since)
+            except GapError as e:
+                alert(f"{e}. Nothing fetched; {live} stays live with data date {manifest.get('data_date')} and "
+                      f"the copy passes through to the live API once that is too old. Either rebuild the base "
+                      f"from full files, or fetch the gap in one export: sync.py --since YYYY-MM-DD")
+                return 4
+            try:
+                names = [fetch_export(data, "changed records", "last_modified_date", win["modified"], ALL,
+                                      args.wait_minutes),
+                         fetch_export(data, "DoD released records", "action_date", win["dod_actions"], DOD,
+                                      args.wait_minutes)]
+            except (SystemExit, OSError, ValueError, KeyError) as e:  # URLError/HTTPError are OSErrors
+                alert(f"change export failed: {e}. Nothing applied; {live} stays live with data date "
+                      f"{manifest.get('data_date')}; the next run fetches from {win['modified'][0]} again")
+                return 5
+            data_date = changes_through = str(today)
 
-        stamp = time.strftime("%Y%m%d-%H%M")
-        new = f"base-{stamp}"
-        uid, gid = os.getuid(), os.getgid()
-        cmd = ["docker", "run", "--rm", "--user", f"{uid}:{gid}", "--network", "none",
-               "--memory", "5g", "--cpus", "2", "--cpu-shares", "256",
-               "-v", f"{data}:/data", "--entrypoint", "python", args.image, "load.py", "apply",
-               "--base", f"/data/{live}", "--out", f"/data/{new}", "--zip", f"/data/changes/{name}",
-               "--scratch", "/data/scratch", "--memory", "3GB", "--threads", "2"]
+        need = 1.1 * dir_bytes(os.path.join(data, live)) + 20e9
+        if free_bytes(data) < need:
+            alert(f"{data} has {free_bytes(data) / 1e9:.0f} GB free, a new base needs about {need / 1e9:.0f} GB; "
+                  f"{live} stays live")
+            return 2
+        new = f"base-{time.strftime('%Y%m%d-%H%M')}"
         os.makedirs(os.path.join(data, "scratch"), exist_ok=True)
         log(f"applying changes: {live} -> {new}")
-        subprocess.run(cmd, check=True)
-        data_date = str(dt.date.today())
+        r = subprocess.run(apply_cmd(data, args.image, live, new, names, args.apply_memory))
+        if r.returncode != 0:
+            shutil.rmtree(os.path.join(data, new + ".tmp"), ignore_errors=True)
+            alert(f"load.py apply failed (exit {r.returncode}); {live} stays live (data date "
+                  f"{manifest.get('data_date')})")
+            return 2
 
     # The new base goes live only with both derived files built and checked; otherwise the old base stays live.
     try:
@@ -377,10 +541,11 @@ def main(argv: list[str] | None = None, runner=None) -> int:
         clean_tmp(hot, new)
         alert(f"{e}")
         alert(f"{new} NOT made live; {live} stays live (data date {manifest.get('data_date')}). "
-              f"Fix, then: sync.py --promote {new}")
+              f"Fix, then: sync.py --promote {new} --data-date {data_date}"
+              + (f" --changes-through {changes_through}" if changes_through else ""))
         return 2
 
-    make_live(data, manifest, new, data_date)
+    make_live(data, manifest, new, data_date, changes_through)
 
     # Keep the new base and the one it replaced; readers finish on the old one within seconds.
     keep = {new, live}

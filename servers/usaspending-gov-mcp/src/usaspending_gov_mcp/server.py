@@ -13,6 +13,7 @@ defaults matching common federal acquisition workflows.
 from __future__ import annotations
 
 import asyncio
+import collections
 import functools
 import json as _json
 import os
@@ -321,9 +322,9 @@ async def _data_version() -> str | None:
 async def _live(method: str, path: str, parse, *, params=None, body=None):
     """Send through the hosted cache, with actionable error translation."""
     version = None if path == _LAST_UPDATED else await _data_version()
-    key = cache_key(method, path, params, body)
+    key = f"live|{cache_key(method, path, params, body)}"
     if version:
-        key = f"{version}|{key}"
+        key = f"live|{version}|{key[5:]}"
     try:
         return await _cache.get_or_fetch(
             key, _cache_seconds(path, versioned=version is not None),
@@ -416,20 +417,67 @@ def _shadow_rate() -> float:
     return min(1.0, max(0.0, rate)) if math.isfinite(rate) else 1.0
 
 
-def _copy_timeout() -> float:
-    """Seconds to wait for the copy: its query limit plus a small margin."""
+# Tools whose slow copy queries are broad searches: when the copy is not done by then, the live API is usually
+# faster than waiting out the full limit. Measured on the origin (2026-12-18/19): copy answers for these took
+# at most 3.2 s (search_awards) and 2.6 s (spending_over_time); every slower one ran into the 6 s limit and went
+# live anyway, after ~6.5 s. Override with USASPENDING_COPY_TOOL_TIMEOUTS="tool=seconds,...".
+COPY_TOOL_TIMEOUTS_ENV = "USASPENDING_COPY_TOOL_TIMEOUTS"
+_COPY_TOOL_TIMEOUTS_DEFAULT = {"search_awards": 4.0, "spending_over_time": 4.0}
+
+
+def _seconds(raw: str | None) -> float | None:
     try:
-        seconds = float(os.environ.get(COPY_TIMEOUT_ENV, "") or _COPY_TIMEOUT_DEFAULT)
+        seconds = float(raw or "")
     except ValueError:
-        seconds = _COPY_TIMEOUT_DEFAULT
-    if not math.isfinite(seconds) or seconds <= 0:
-        seconds = _COPY_TIMEOUT_DEFAULT
-    return seconds + _COPY_TIMEOUT_MARGIN
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def _copy_query_seconds(tool: str | None = None) -> float:
+    """How long the copy may spend on a query for this tool (sent to the copy, which stops there)."""
+    seconds = _seconds(os.environ.get(COPY_TIMEOUT_ENV)) or _COPY_TIMEOUT_DEFAULT
+    per_tool = dict(_COPY_TOOL_TIMEOUTS_DEFAULT)
+    for item in os.environ.get(COPY_TOOL_TIMEOUTS_ENV, "").split(","):
+        name, _, value = item.partition("=")
+        if name.strip() and _seconds(value) is not None:
+            per_tool[name.strip()] = _seconds(value)
+    if tool in per_tool:
+        seconds = min(seconds, per_tool[tool])
+    return seconds
+
+
+def _copy_timeout(tool: str | None = None) -> float:
+    """Seconds to wait for the copy: its query limit plus a small margin."""
+    return _copy_query_seconds(tool) + _COPY_TIMEOUT_MARGIN
+
+
+# Requests the copy timed out on, by copy version and request: they go straight to the live path (whose answer
+# the caches keep) until the copy's version changes or SLOW_SECONDS pass, instead of waiting out the limit again.
+_COPY_SLOW_SECONDS = 6 * 3600.0
+_COPY_SLOW_MAX = 1024
+_copy_slow: "collections.OrderedDict[str, float]" = collections.OrderedDict()
+
+
+def _copy_slow_seen(key: str) -> bool:
+    expires = _copy_slow.get(key)
+    if expires is None:
+        return False
+    if expires <= time.monotonic():
+        del _copy_slow[key]
+        return False
+    return True
+
+
+def _copy_slow_add(key: str) -> None:
+    _copy_slow[key] = time.monotonic() + _COPY_SLOW_SECONDS
+    _copy_slow.move_to_end(key)
+    while len(_copy_slow) > _COPY_SLOW_MAX:
+        _copy_slow.popitem(last=False)
 
 
 def _copy_stat(tool: str) -> dict[str, Any]:
     return _copy_stats.setdefault(tool, {
-        "answered": 0, "passed": 0, "timeout": 0, "error": 0, "pass_reasons": {},
+        "answered": 0, "cached": 0, "passed": 0, "timeout": 0, "error": 0, "pass_reasons": {},
         "matched": 0, "mismatched": 0, "mismatch_fields": {},
     })
 
@@ -481,11 +529,13 @@ async def _ask_copy(
     global _copy_client
     if _copy_client is None:
         _copy_client = httpx.AsyncClient()
-    wait = _copy_timeout()
+    tool = _running_tool.get()
+    wait = _copy_timeout(tool)
     try:
         r = await asyncio.wait_for(
             _copy_client.post(f"{url}/answer", json={
                 "method": method, "path": path, "params": params, "body": body,
+                "seconds": _copy_query_seconds(tool),
             }, timeout=wait),
             wait,
         )
@@ -602,33 +652,124 @@ async def _cached(method: str, path: str, parse, *, params=None, body=None):
         _record_source("live")
         return result
 
-    asked = time.monotonic()
-    kind, found = await _ask_copy(url, method, path, params, body)
+    # The response cache is asked first, under the copy's own data version, so a repeat neither queries the
+    # copy nor stores a second copy of the answer. Copy answers are filed under "copy|<version>|", live ones
+    # under "live|..." (see _live), so the two never share an entry. With no version known (copy unreachable,
+    # disabled or stale) the copy is asked directly and nothing is kept here (the copy keeps its own answers).
+    version = await _copy_version(url)
     trace = _copy_trace.get()
-    if trace is not None:
-        trace["ms"] += (time.monotonic() - asked) * 1000
-    if kind == "answer":
+    slow_key = f"{version or ''}|{cache_key(method, path, params, body)}"
+    if _copy_slow_seen(slow_key):
+        _count_outcome(tool, "passed", "slow_before")
+        result = await _live(method, path, parse, params=params, body=body)
+        _record_source("live")
+        return result
+
+    async def from_copy() -> bytes:
+        asked = time.monotonic()
+        kind, found = await _ask_copy(url, method, path, params, body)
+        if trace is not None:
+            trace["ms"] += (time.monotonic() - asked) * 1000
+        if kind != "answer":
+            raise _CopyDeclined(kind, found)
         content, data_date = found
+        if version is not None and not version.startswith(data_date):
+            _copy_version_expire()  # the copy moved to a new data date: read its version again
         try:
             parse(content)
         except Exception:  # an answer the tool cannot read takes the live path
-            kind, found = "error", None
-    if kind != "answer":
-        _count_outcome(tool, kind, found)
-        if trace is not None and kind in ("timeout", "error"):
+            raise _CopyDeclined("error", None) from None
+        _copy_stat(tool)["answered"] += 1
+        return content
+
+    fetched = False
+
+    async def fetch() -> bytes:
+        nonlocal fetched
+        fetched = True
+        return await from_copy()
+
+    try:
+        if version is None:
+            result = parse(await fetch())
+        else:
+            result = await _cache.get_or_fetch(f"copy|{version}|{cache_key(method, path, params, body)}",
+                                               _cache_seconds(path, versioned=True), fetch, parse)
+    except _CopyDeclined as declined:
+        _count_outcome(tool, declined.kind, declined.found)
+        if declined.kind == "timeout":
+            # Too slow for the copy: remembered, so a repeat goes live at once. The live answer may be kept at
+            # the edge like any other (the same request would time out on the copy again).
+            _copy_slow_add(slow_key)
+        elif trace is not None and declined.kind == "error":
             trace["failed"] = True
         result = await _live(method, path, parse, params=params, body=body)
         _record_source("live")
         return result
-    # The copy answered: no pacer, no shared budget, no upstream version read.
-    _copy_stat(tool)["answered"] += 1
+    # The copy answered (now or earlier): no pacer, no shared budget, no upstream version read.
+    if not fetched:
+        _copy_stat(tool)["cached"] += 1
     _record_source("copy")
-    key = f"{data_date}|{cache_key(method, path, params, body)}"
+    return result
 
-    async def copied() -> bytes:
-        return content
 
-    return await _cache.get_or_fetch(key, _cache_seconds(path, versioned=True), copied, parse)
+class _CopyDeclined(Exception):
+    """The copy did not answer (pass, timeout, error or an unreadable answer): the live path answers."""
+
+    def __init__(self, kind: str, found: Any):
+        super().__init__(kind)
+        self.kind, self.found = kind, found
+
+
+# The copy's data version ("<data date>/<base>"), read from its /health at most every minute; see _copy_version.
+_COPY_VERSION_SECONDS = 60.0
+_COPY_MAX_AGE_DAYS = 3  # the copy's own USASPENDING_COPY_MAX_AGE_DAYS default: older, it passes everything
+_copy_version_state: tuple[str | None, float] = (None, float("-inf"))
+_copy_version_lock: asyncio.Lock | None = None
+
+
+def _copy_version_expire() -> None:
+    global _copy_version_state
+    _copy_version_state = (_copy_version_state[0], float("-inf"))
+
+
+async def _copy_version(url: str) -> str | None:
+    """The copy's current data version, or None (cache off, copy unreachable, disabled, or too old to answer).
+
+    Answers are filed under it, so the copy's nightly swap retires them within a minute. While one caller
+    re-reads it, others use the previous value instead of waiting.
+    """
+    global _copy_version_state, _copy_version_lock, _copy_client
+    if not _cache.enabled:
+        return None
+    value, read_at = _copy_version_state
+    if time.monotonic() - read_at < _COPY_VERSION_SECONDS:
+        return value
+    if _copy_version_lock is None:
+        _copy_version_lock = asyncio.Lock()
+    if _copy_version_lock.locked() and value is not None:
+        return value
+    async with _copy_version_lock:
+        value, read_at = _copy_version_state
+        if time.monotonic() - read_at < _COPY_VERSION_SECONDS:
+            return value
+        if _copy_client is None:
+            _copy_client = httpx.AsyncClient()
+        try:
+            r = await _copy_client.get(f"{url}/health", timeout=2.0)
+            health = r.json() if r.status_code == 200 else None
+            value = None
+            if isinstance(health, dict) and health.get("ok") and not health.get("disabled"):
+                data_date, base = health.get("data_date"), health.get("base")
+                if isinstance(data_date, str) and _COPY_DATE_RE.match(data_date):
+                    age = (date.today() - date.fromisoformat(data_date)).days
+                    if age <= _COPY_MAX_AGE_DAYS:
+                        value = f"{data_date}/{base}" if isinstance(base, str) and base else data_date
+            _copy_version_state = (value, time.monotonic())
+        except Exception:  # unreachable or odd: ask the copy directly, and read again in 10 s
+            value = None
+            _copy_version_state = (None, time.monotonic() - _COPY_VERSION_SECONDS + 10)
+    return value
 
 
 async def _post(path: str, json: dict[str, Any]) -> dict[str, Any]:

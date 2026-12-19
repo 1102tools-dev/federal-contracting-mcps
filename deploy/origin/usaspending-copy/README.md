@@ -65,14 +65,28 @@ Time: 288 s. A PIID lookup takes 3 ms; keyword matches take under 1 ms.
 ## Nightly refresh and derived files
 
 `sync.py` (unit `usaspending-copy-sync`, daily) makes a new base folder every run (live base + changed records,
-`load.py apply`). The query service also reads two derived files per base from the fast internal disk
+`load.py apply`). Each run fetches two exports:
+
+- every contract transaction with `last_modified_date` from the day the last good run covered
+  (`changes_through` in `manifest.json`) minus 2 days, so a failed run or days offline leave no gap. A gap
+  over `--max-gap-days` (30) is refused: `ALERT`, exit 4, nothing changes, the copy goes stale and passes
+  through. Fetch it anyway with `sync.py --since YYYY-MM-DD`, or rebuild from full files.
+- Department of Defense transactions by `action_date`, 84-96 days before each day the first export covers.
+  DoD actions reach USAspending about 90 days after signing with their original `last_modified_date`
+  (measured on the 2026-12-18 base: DoD rows stop at action week 2026-09-14; their `last_modified_date` is a
+  median 20 days after the action), so the first export alone never sees them.
+
+`data_date` and `changes_through` advance only when both exports are applied and the new base is live. A run
+first removes what a failed run left (`base-*.tmp`, `scratch/`, partial downloads, builder temp folders, and
+unpromoted bases except the newest). Builders and apply run with `--init`, a memory cap with no swap (apply and
+hot build 5 GB with DuckDB at 3 GB, slim 2 GB) and a label the unit's `ExecStopPost` uses to kill leftovers. The query service also reads two derived files per base from the fast internal disk
 (`/var/lib/usaspending-copy-hot/<base>/`, mounted as `/hot`), and uses each only when its metadata names the
 live base:
 
 - `fts-slim.sqlite` (`build_slim_fts.py`): contentless copy of the keyword index; about 40 min.
 - `hot.duckdb` (`build_hot.py`): side tables for transactions, IDV children, recipients, autocompletes,
   award display and the keyword transaction search (`tx_kw`, `tx_names`: about 7.5 GB and 10 min of the
-  build); about 40 min at 4 GB / 2 CPUs (its `hot_tx_award` index does not fit and is skipped).
+  build); about 40 min at 5 GB / 2 CPUs (its `hot_tx_award` index does not fit and is skipped).
 
 Since every run makes a new base, both are rebuilt every run, and the new base goes live only after both are
 built and checked (slim: rows == base.json awards and identical rowids on 20 sample queries against the full
@@ -86,7 +100,8 @@ a swap the previous base's folder is kept (one-step rollback). There are no over
 base's data between builds, so nothing goes stale except the data date, which the service already checks.
 
     sync.py --check                       read-only: are the live base's derived files present and valid
-    sync.py --promote BASE [--data-date]  build/check derived files for an existing base, then make it live
+    sync.py --promote BASE [--data-date D] [--changes-through D]
+                                          build/check derived files for an existing base, then make it live
                                           (a hand-built full rebuild, or a base whose derived build failed)
 
 Rollback: point `manifest.json` back at the previous base (still on disk with its derived folder), or put

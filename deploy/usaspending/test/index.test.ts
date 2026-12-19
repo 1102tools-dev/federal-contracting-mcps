@@ -14,6 +14,7 @@ import {
   MAX_QUEUE_WAIT_MS,
   budgetMessage,
   budgetRejectedResponse,
+  CooldownMemo,
   isCopyTool,
   toolBudgetCost,
   waitInLine,
@@ -313,10 +314,24 @@ test("COPY_TOOLS: listed tools skip the cooldown check on the Origin path only",
   assert.equal(isCopyTool("search_awards", "search_award"), false);
   assert.equal(isCopyTool("search_awards", null), false);
   const indexSource = readFileSync(resolve(import.meta.dirname, "..", "src", "index.ts"), "utf8");
-  // The Origin-path cooldown check is skipped for copy tools ...
-  assert.match(indexSource, /if \(!isCopyTool\(\(env as \{COPY_TOOLS\?: string\}\)\.COPY_TOOLS, calledTool\)\) \{\s*const cooling = await gate\(0\);/);
+  // The Origin-path cooldown check runs only while a cooldown was seen, and never for copy tools ...
+  assert.match(indexSource, /if \(seenCooldown\.active\(\) && !isCopyTool\(\(env as \{COPY_TOOLS\?: string\}\)\.COPY_TOOLS, calledTool\)\) \{\s*const cooling = await gate\(0\);/);
+  assert.match(indexSource, /seenCooldown\.note\(seconds\);\s*const recordCooldown/);
   // ... while the container fallback still reserves the counted budget (which checks the cooldown).
   assert.ok(indexSource.includes("await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry"));
+});
+
+test("CooldownMemo: the Origin path asks the budget DO only while a reported cooldown may run", () => {
+  const memo = new CooldownMemo();
+  const t0 = 1_000_000;
+  assert.equal(memo.active(t0), false);
+  memo.note(30, t0);
+  assert.equal(memo.active(t0 + 29_000), true);
+  memo.note(5, t0 + 1000); // a shorter report never shortens it
+  assert.equal(memo.active(t0 + 29_000), true);
+  assert.equal(memo.active(t0 + 30_000), false);
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) memo.note(bad, t0 + 40_000);
+  assert.equal(memo.active(t0 + 40_000), false);
 });
 
 test("waitInLine holds the call and logs counts only; the gate waits before forwarding", async () => {

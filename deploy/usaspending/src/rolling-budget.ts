@@ -36,6 +36,22 @@ export function isCopyTool(copyTools: unknown, tool: string | null): boolean {
   return copyTools.split(",").some((name) => name.trim() === tool);
 }
 
+/** This isolate's memory of a government cooldown it has seen reported (a provider Retry-After header on an
+ * answer). The Origin paces itself and honors its own cooldowns, so the Origin path asks the shared budget
+ * Durable Object about a cooldown only while this memo says one may be running: no extra Durable Object round
+ * trip per call in the steady state, and still a prompt refusal right after a 429. */
+export class CooldownMemo {
+  private until = 0;
+
+  note(seconds: number, now: number = Date.now()): void {
+    if (Number.isFinite(seconds) && seconds > 0) this.until = Math.max(this.until, now + seconds * 1000);
+  }
+
+  active(now: number = Date.now()): boolean {
+    return now < this.until;
+  }
+}
+
 /** Most tools make 1 upstream request; get_federal_account_program_activities can make up to 5. */
 export function toolBudgetCost(toolName: unknown): number {
   return toolName === "get_federal_account_program_activities" ? 5 : 1;

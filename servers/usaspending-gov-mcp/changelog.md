@@ -6,6 +6,8 @@ Release evidence for October 10, 2026 is in the [release record](../../docs/rele
 
 Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Each answer reports its remaining life in the origin cache as `X-1102tools-Edge-Ttl`, so the edge cache no longer keeps it longer on top of the origin's time; `awards_last_updated` is kept at the edge at most 60 seconds.
 
+The hosted server checks its answer cache before asking the local copy (keyed by the copy's data version, with copy and live answers kept apart), waits at most 4 seconds for the copy on `search_awards` and `spending_over_time`, and sends a timed-out question straight to the live API for 6 hours or until the copy changes.
+
 ## 1.0.34
 
 The hosted server can answer some calls from a local copy of USAspending's contract records, falling back to the live API whenever the copy cannot answer exactly. It ships switched off: no tool uses the copy until the origin server lists it. The local install and PyPI package are unchanged, and tool names, inputs and answers are unchanged.
