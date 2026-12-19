@@ -55,6 +55,8 @@ for f in "$SRC"/*.service "$SRC"/*.timer "$SRC"/*.d/*.conf; do
 done
 ((${#changed[@]})) || exit 0
 
+# Root only when something is to be installed: update.sh runs this every
+# minute, and each sudo writes lines to the journal.
 as_root=()
 if ((EUID != 0)) && ((dry == 0)); then
   sudo -n true 2>/dev/null || { echo "install-units: needs root (sudo -n failed)" >&2; exit 1; }

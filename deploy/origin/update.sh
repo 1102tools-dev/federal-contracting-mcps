@@ -1,12 +1,30 @@
 #!/usr/bin/env bash
 # Builds and restarts an Origin MCP server when a newer release tag covers it,
-# and keeps the Origin's own files synced from origin/main. Runs every 5
-# minutes (mcp-origin-update.timer). Usage:
-#   update.sh [slug ...]       (default: all four, sam-history and the copies)
+# and keeps the Origin's own files synced from origin/main. Runs every minute
+# (mcp-origin-update.timer). Usage:
+#   update.sh [slug ...]       (default: all three, sam-history and the copies)
 #
 # - Servers: the same commit as the Cloudflare container, the newest `v*` or
-#   `<slug>/v*` tag (what publish-pypi.yml releases). Once a server is healthy
-#   on it, $ROOT/release/<slug> records that commit; the copy syncs stage their
+#   `<slug>/v*` tag (what publish-pypi.yml releases). The Origin follows the
+#   Worker: the image is built as soon as the tag appears, but the server
+#   switches to it only once the service's public /health (the endpoint in
+#   deploy/services.json) reports worker_release_sha = the tag's commit. Until
+#   then the Worker runs the old release and the Origin keeps serving it
+#   (deploy/shared/edge.ts accepts only its own release and the one before).
+#   A Worker that never deploys means the Origin never switches; after
+#   MCP_ORIGIN_WORKER_WAIT_MINUTES (default 60) the run says so (exit 3).
+#   Emergency override (switch without the Worker), from a shell:
+#     MCP_ORIGIN_FORCE_SWITCH=<slug>[,<slug>...|all] /opt/mcp-origin/update.sh <slug>
+#   Once switched, a server stays "unverified" ($ROOT/.applied-config/
+#   unverified/<slug>) until its health check shows the commit: later runs
+#   check it again and never accept it before. The image it replaced stays
+#   tagged mcp-origin/<slug>:prev for a rollback. To roll back by hand, hold
+#   the slug so this script leaves it alone, then start :prev:
+#     touch $ROOT/hold/<slug>
+#     docker tag mcp-origin/<slug>:prev mcp-origin/<slug>:live
+#     docker compose -f $ROOT/compose.yaml up -d <slug>
+#   (rm $ROOT/hold/<slug> to resume). Once a server is healthy on its release,
+#   $ROOT/release/<slug> records that commit; the copy syncs stage their
 #   loader from it (copy-src.sh), so loaders and schemas match the running server.
 # - sam-history and usaspending-copy: built from the tree of deploy/origin/<dir>
 #   on main, labelled with that tree hash. The copy keeps one :prev image; if it
@@ -20,11 +38,21 @@
 #   the systemd units (install-units.sh: changed units only, daemon-reload,
 #   never stops a running sync) come from main.
 # - Itself: a changed update.sh on main runs once as a trial and replaces this
-#   file only if that run finishes; one that fails its trial 3 times is not
-#   tried again until main changes it (see below).
+#   file only if that run finishes; one that fails its trial 3 times (while
+#   this version does the same work fine) is not tried again until main
+#   changes it (see below).
 #
 # Exit 0 = all done; 3 = finished, but something needs a look (units not
-# installed, a copy rolled back); anything else = stopped part-way.
+# installed, a copy rolled back, a Worker that has not deployed a release);
+# the unit counts 3 as success (SuccessExitStatus=3). Anything else = a server
+# not healthy on its release, or stopped part-way.
+#
+# Stamps (for monitors such as copy-health.py):
+#   $ROOT/.applied-config/last-ok-run  rewritten by every run that finishes
+#       (exit 0 or 3): "<UTC time> exit=<0|3> main=<commit>". Its mtime going
+#       stale (the timer fires every minute) means the updater is stuck or failing.
+#   $ROOT/.applied-config/attention    what needs a look, one line each, while
+#       runs exit 3; removed by a run that exits 0.
 set -euo pipefail
 ROOT=${MCP_ORIGIN_ROOT:-/opt/mcp-origin}
 REPO=$ROOT/repo
@@ -51,8 +79,15 @@ if (($#)); then
     esac
   done
 fi
-soft_fail=0
-mkdir -p "$STAMP_DIR"
+WORKER_WAIT_MINUTES=${MCP_ORIGIN_WORKER_WAIT_MINUTES:-60}
+FORCE_SWITCH=${MCP_ORIGIN_FORCE_SWITCH:-}
+# A stalled transfer fails instead of hanging the run (the unit's
+# TimeoutStartSec is the last resort): below 1 KB/s for 60 s aborts.
+export GIT_HTTP_LOW_SPEED_LIMIT=${GIT_HTTP_LOW_SPEED_LIMIT:-1000}
+export GIT_HTTP_LOW_SPEED_TIME=${GIT_HTTP_LOW_SPEED_TIME:-60}
+attention=()
+needs_look() { attention+=("$*"); }
+mkdir -p "$STAMP_DIR" "$STAMP_DIR/unverified" "$STAMP_DIR/worker-wait"
 
 file_hash() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -71,7 +106,9 @@ if [[ -z ${MCP_ORIGIN_UPDATE_LOCKED:-} ]]; then
   export MCP_ORIGIN_UPDATE_LOCKED=1
 fi
 
-git -C "$REPO" fetch -q --tags --force origin
+# --prune-tags: a deleted or re-pointed tag is never released from a stale copy.
+fetch_main() { git -C "$REPO" fetch -q --prune --prune-tags --tags --force origin; }
+fetch_main || { sleep 5; fetch_main; }
 new_main=$(git -C "$REPO" rev-parse origin/main 2>/dev/null || true)
 
 # Self-update, before anything else. main's version first runs once as a trial
@@ -102,16 +139,30 @@ if [[ -n $new_main && $SELF == "$INSTALLED" && -z ${MCP_ORIGIN_UPDATE_TRIAL:-} ]
       rm -f "$STAMP_DIR/update.sh.fails"
       echo "update.sh: updated itself from $new_main (previous version: update.sh.prev)"
     else
-      fails=$(( $(cat "$STAMP_DIR/update.sh.fails" 2>/dev/null || echo 0) + 1 ))
-      echo "$fails" > "$STAMP_DIR/update.sh.fails"
-      echo "update.sh: main's update.sh failed its trial run (exit $rc, $fails of 3)" >&2
-      if ((fails >= 3)); then
-        echo "$new_hash" > "$STAMP_DIR/update.sh.rejected"
-        rm -f "$next" "$STAMP_DIR/update.sh.fails"
-        echo "update.sh: keeping this version until main changes update.sh again" >&2
+      # main's script, or something else (a server not healthy on its release,
+      # GitHub, Docker)? This version does the same work; only if it finishes
+      # does the failure count against main's.
+      echo "update.sh: main's update.sh failed its trial run (exit $rc); running this version" >&2
+      base_rc=0
+      MCP_ORIGIN_UPDATE_TRIAL=1 bash "$SELF" "$@" || base_rc=$?
+      if ((base_rc == 0 || base_rc == 3)); then
+        fails=$(( $(cat "$STAMP_DIR/update.sh.fails" 2>/dev/null || echo 0) + 1 ))
+        echo "$fails" > "$STAMP_DIR/update.sh.fails"
+        echo "update.sh: this version finished, so the failure counts against main's ($fails of 3)" >&2
+        if ((fails >= 3)); then
+          echo "$new_hash" > "$STAMP_DIR/update.sh.rejected"
+          rm -f "$next" "$STAMP_DIR/update.sh.fails"
+          echo "update.sh: keeping this version until main changes update.sh again" >&2
+        fi
+      else
+        echo "update.sh: this version fails too (exit $base_rc); not counted against main's" >&2
+        rc=$base_rc
       fi
     fi
     exit "$rc"
+  fi
+  if [[ -f $STAMP_DIR/update.sh.rejected && $(cat "$STAMP_DIR/update.sh.rejected") == "$new_hash" ]]; then
+    needs_look "main's update.sh ($new_main) failed its trial runs; this host runs its older update.sh"
   fi
 fi
 
@@ -190,9 +241,72 @@ if [[ -n $new_main ]]; then
   done
 fi
 
+# The public /health URL of a service's Worker, from deploy/services.json on main.
+worker_health_url() {
+  git -C "$REPO" show "$new_main:deploy/services.json" 2>/dev/null | python3 -c '
+import json, sys
+endpoint = json.load(sys.stdin).get(sys.argv[1], {}).get("endpoint", "")
+if endpoint.endswith("/mcp"):
+    print(endpoint[:-len("/mcp")] + "/health")
+' "$1" 2>/dev/null || true
+}
+
+# The release the service's Worker runs (its /health worker_release_sha), or "".
+worker_release() {
+  local url
+  url=$(worker_health_url "$1")
+  [[ -n $url ]] || return 0
+  curl -fsS -m 10 -H 'Cache-Control: no-cache' "$url" 2>/dev/null \
+    | grep -o '"worker_release_sha" *: *"[0-9a-f]\{40\}"' | grep -o '[0-9a-f]\{40\}' | head -1 || true
+}
+
+force_switch() {
+  [[ -n $FORCE_SWITCH ]] || return 1
+  [[ $FORCE_SWITCH == all || ",$FORCE_SWITCH," == *",$1,"* ]]
+}
+
+# worker_ready SLUG SHA TAG LIVE: true once the Worker runs SHA (or on
+# MCP_ORIGIN_FORCE_SWITCH). Otherwise says what it waits for; past
+# WORKER_WAIT_MINUTES since the tag was first seen, that needs a look.
+worker_ready() {
+  local slug=$1 sha=$2 tag=$3 live=$4 seen wait_file first_sha first_at now waited
+  wait_file=$STAMP_DIR/worker-wait/$slug
+  if force_switch "$slug"; then
+    echo "$slug: switching to $tag ($sha) without waiting for the Worker (MCP_ORIGIN_FORCE_SWITCH)"
+    rm -f "$wait_file"
+    return 0
+  fi
+  seen=$(worker_release "$slug")
+  if [[ $seen == "$sha" ]]; then
+    echo "$slug: the Worker runs $tag ($sha); switching from ${live:0:7}"
+    rm -f "$wait_file"
+    return 0
+  fi
+  now=$(date +%s)
+  { read -r first_sha first_at < "$wait_file"; } 2>/dev/null || true
+  if [[ ${first_sha:-} != "$sha" || ! ${first_at:-} =~ ^[0-9]+$ ]]; then
+    first_at=$now
+    echo "$sha $first_at" > "$wait_file"
+  fi
+  waited=$(( (now - first_at) / 60 ))
+  if ((waited >= WORKER_WAIT_MINUTES)); then
+    echo "$slug: $tag ($sha) is built, but the Worker still runs ${seen:-an unknown release} after $waited minutes;" \
+      "staying on ${live:0:7}. Deploy the Worker, or switch anyway with MCP_ORIGIN_FORCE_SWITCH=$slug" >&2
+    needs_look "$slug: the Worker has not deployed $tag ($sha) after $waited minutes; the Origin stays on $live"
+  else
+    echo "$slug: $tag ($sha) is built; waiting for its Worker (now on ${seen:-unknown}), $waited of $WORKER_WAIT_MINUTES min"
+  fi
+  return 1
+}
+
 deploy_list=()
+verify_list=()
 release_ok=()
 for slug in ${slugs[@]+"${slugs[@]}"}; do
+  if [[ -e $ROOT/hold/$slug ]]; then
+    echo "$slug: held ($ROOT/hold/$slug exists); not changed"
+    continue
+  fi
   tag=$(release_tag "$slug")
   sha=$(git -C "$REPO" rev-parse "$tag^{commit}")
   live_sha=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/$slug:live" 2>/dev/null || true)
@@ -204,10 +318,17 @@ for slug in ${slugs[@]+"${slugs[@]}"}; do
     running_state=$(docker inspect -f "{{.State.Status}}" "$cid" 2>/dev/null || true)
   fi
   if [[ $live_sha == "$sha" && $running_sha == "$sha" && $running_state == "running" ]]; then
-    release_ok+=("$slug:$sha")
+    rm -f "$STAMP_DIR/worker-wait/$slug"
+    # Switched before but its health check failed: check again, never accept unchecked.
+    if [[ $(cat "$STAMP_DIR/unverified/$slug" 2>/dev/null || true) == "$sha" ]]; then
+      verify_list+=("$slug:$sha")
+    else
+      release_ok+=("$slug:$sha")
+    fi
     continue
   fi
 
+  # Built as soon as the tag appears, so the switch is quick once the Worker deploys.
   built_sha=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/$slug:$sha" 2>/dev/null || true)
   if [[ $built_sha != "$sha" ]]; then
     echo "$slug: building $tag ($sha)"
@@ -217,7 +338,22 @@ for slug in ${slugs[@]+"${slugs[@]}"}; do
     docker build -q --build-arg RELEASE_SHA="$sha" --label "$LABEL=$sha" \
       -f "$src/deploy/$slug/Dockerfile" -t "mcp-origin/$slug:$sha" "$src" >/dev/null
   fi
+  # The Origin follows the Worker: a server on another release switches only
+  # once the Worker runs this one. (No :live yet = a new host: nothing to break.)
+  if [[ -n $live_sha && $live_sha != "$sha" ]] && ! worker_ready "$slug" "$sha" "$tag" "$live_sha"; then
+    # Not switching; bring the release it has back up if its container is not running it.
+    if [[ $running_sha != "$live_sha" || $running_state != "running" ]]; then
+      echo "$slug: not running its current release ${live_sha:0:7}; starting it"
+      echo "$live_sha" > "$STAMP_DIR/unverified/$slug"
+      deploy_list+=("$slug:$live_sha")
+    fi
+    continue
+  fi
+  if [[ -n $live_sha && $live_sha != "$sha" ]]; then
+    docker tag "mcp-origin/$slug:live" "mcp-origin/$slug:prev"
+  fi
   docker tag "mcp-origin/$slug:$sha" "mcp-origin/$slug:live"
+  echo "$sha" > "$STAMP_DIR/unverified/$slug"
   deploy_list+=("$slug:$sha")
 done
 
@@ -263,7 +399,7 @@ if [[ -n $new_main && ${MCP_ORIGIN_UNITS:-1} == 1 && -f $ROOT/sync/install-units
     | grep -E '^deploy/origin/([^/]+\.(service|timer)|[^/]+\.d/[^/]+\.conf)$' || true)
   if ! bash "$ROOT/sync/install-units.sh" "$units_dir"; then
     echo "units: not installed (see above)" >&2
-    soft_fail=1
+    needs_look "units: install-units.sh failed; systemd units not installed"
   fi
   rm -rf "$units_dir"
 fi
@@ -321,7 +457,7 @@ if ((want_extra)) && [[ -n $new_main ]]; then
     [[ $live == "$tree" && $run_sha == "$tree" ]] || image_due=1
     if ((image_due)) && [[ $tree == "$(cat "$STAMP_DIR/$name.rejected" 2>/dev/null || true)" ]]; then
       echo "$name: $tree did not get healthy before; staying on the image it runs" >&2
-      soft_fail=1
+      needs_look "$name: $tree did not get healthy before; staying on the image it runs"
       image_due=0
     fi
     ((image_due)) || [[ $applied != "$compose_hash" ]] || continue
@@ -378,7 +514,7 @@ if ((want_extra)); then
     state=$(docker inspect -f '{{.State.Status}}|{{.State.Error}}' "$cid" 2>/dev/null || true)
     if [[ ${state%%|*} != running && -n ${state#*|} && -f $COPY_DATA/$name/manifest.json ]]; then
       echo "$name: had failed to start (${state#*|}); starting it again"
-      docker compose -f "$ROOT/compose.yaml" --profile copy up -d --no-deps "$name" || soft_fail=1
+      docker compose -f "$ROOT/compose.yaml" --profile copy up -d --no-deps "$name" || needs_look "$name: could not be started again"
     fi
   done
 
@@ -387,7 +523,7 @@ if ((want_extra)); then
     if wait_healthy "$name"; then
       echo "$compose_hash" > "$STAMP_DIR/$name.compose.sha256"
     else
-      soft_fail=1
+      needs_look "$name: not healthy after its compose change"
     fi
   done
 
@@ -404,7 +540,7 @@ if ((want_extra)); then
     else
       echo "$name: rolling back to :prev; $tree is not tried again until main changes it" >&2
       echo "$tree" > "$STAMP_DIR/$name.rejected"
-      soft_fail=1
+      needs_look "$name: $tree did not get healthy; rolled back to :prev"
       if docker image inspect "mcp-origin/$name:prev" >/dev/null 2>&1; then
         docker tag "mcp-origin/$name:prev" "mcp-origin/$name:live"
         docker compose -f "$ROOT/compose.yaml" --profile copy up -d --no-deps "$name" || true
@@ -426,20 +562,33 @@ if [[ -r $ORIGIN_ENV_FILE ]]; then
   ORIGIN_SECRET=$(grep -m1 '^ORIGIN_SECRET=' "$ORIGIN_ENV_FILE" | cut -d= -f2- || true)
 fi
 
-for entry in ${deploy_list[@]+"${deploy_list[@]}"}; do
+# Each server switched or restarted this run, and each one still unverified,
+# must report its commit on /health. One that does not stays unverified (and
+# out of $RELEASE_DIR); the others carry on.
+unhealthy=0
+for entry in ${deploy_list[@]+"${deploy_list[@]}"} ${verify_list[@]+"${verify_list[@]}"}; do
   slug=${entry%%:*} sha=${entry#*:} health=
-  for _ in $(seq 30); do
+  for _ in $(seq "${MCP_ORIGIN_HEALTH_TRIES:-30}"); do
     health=$(curl -fs -m 5 -H "Host: $slug-origin.1102tools.com" \
       -H "X-Origin-Auth: $ORIGIN_SECRET" "$HEALTH_URL" || true)
     [[ $health == *"$sha"* ]] && break
     sleep 2
   done
-  [[ $health == *"$sha"* ]] || { echo "$slug: not healthy on $sha" >&2; exit 1; }
+  if [[ $health != *"$sha"* ]]; then
+    echo "$slug: not healthy on $sha; not accepted (checked again next run)." \
+      "The image before it is mcp-origin/$slug:prev (rollback: see the top of update.sh)" >&2
+    unhealthy=1
+    continue
+  fi
   echo "$slug: live on $sha"
+  rm -f "$STAMP_DIR/unverified/$slug"
   [[ $slug == sam-history ]] || release_ok+=("$slug:$sha")
-  old_tags=$(docker image ls --format '{{.Tag}}' "mcp-origin/$slug" | grep -vxE "live|$sha" || true)
+  # Keeps :prev (the release before, for a rollback), this release and one
+  # built while waiting for its Worker.
+  pending=$(awk '{print $1}' "$STAMP_DIR/worker-wait/$slug" 2>/dev/null || true)
+  old_tags=$(docker image ls --format '{{.Tag}}' "mcp-origin/$slug" | grep -vxE "live|prev|$sha${pending:+|$pending}" || true)
   if [[ -n $old_tags ]]; then
-    printf '%s\n' "$old_tags" | sed "s|^|mcp-origin/$slug:|" | xargs docker image rm -f >/dev/null
+    printf '%s\n' "$old_tags" | sed "s|^|mcp-origin/$slug:|" | xargs docker image rm -f >/dev/null || true
   fi
 done
 
@@ -458,7 +607,18 @@ done
 if ((${#deploy_list[@]} || ${#copy_deploy[@]})); then
   docker image prune -f >/dev/null
 fi
-if ((soft_fail)); then
-  exit 3
+if ((unhealthy)); then
+  exit 1
 fi
-exit 0
+# The run finished: stamp it (see the top), with what needs a look.
+rc=0
+if ((${#attention[@]})); then
+  rc=3
+  printf '%s\n' "${attention[@]}" > "$STAMP_DIR/.attention.tmp"
+  mv -f "$STAMP_DIR/.attention.tmp" "$STAMP_DIR/attention"
+else
+  rm -f "$STAMP_DIR/attention"
+fi
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) exit=$rc main=${new_main:-unknown}" > "$STAMP_DIR/.last-ok-run.tmp"
+mv -f "$STAMP_DIR/.last-ok-run.tmp" "$STAMP_DIR/last-ok-run"
+exit "$rc"

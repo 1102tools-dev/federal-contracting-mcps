@@ -203,3 +203,15 @@ def test_main_mails_warnings_only_with_a_problem(monkeypatch, tmp_path: Path, ca
     assert ch.main([]) == 0
     assert sent[0][0] == "Origin copies: unit x.service failed [exit-code status=1]"
     assert "Warnings:\n\n- mcp-origin-update: no success stamp" in sent[0][1]
+
+
+def test_updater_attention_file_is_reported(tmp_path):
+    import datetime as dt
+    stamp = tmp_path / "last-ok-run"
+    stamp.write_text("2026-12-19T07:17:50Z exit=3 main=abc\n")
+    now = dt.datetime.fromtimestamp(stamp.stat().st_mtime, dt.timezone.utc)
+    assert ch.updater_problems(stamp, now) == ([], [])
+    (tmp_path / "attention").write_text("ecfr: waiting for the Worker to deploy 1234567\n\n")
+    problems, warnings = ch.updater_problems(stamp, now)
+    assert problems == ["mcp-origin-update needs a look: ecfr: waiting for the Worker to deploy 1234567"]
+    assert warnings == []

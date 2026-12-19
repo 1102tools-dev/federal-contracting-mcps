@@ -23,7 +23,7 @@ check runs on the origin server itself and looks for:
   the live API answered) or passes taking over most calls
 - SAM attachments job (sam-attachments-sync.service): status.json ok:false, or
   no run for ATTACHMENTS_MAX_RUN_AGE_HOURS
-- mcp-origin-update: its success stamp ($ROOT/state/last-update-ok) older than
+- mcp-origin-update: its success stamp ($ROOT/.applied-config/last-ok-run, rewritten by every run that exits 0 or 3) older than
   UPDATE_STALE_MINUTES (a hung or failing updater stops all deploys); a missing
   stamp is a warning
 
@@ -66,7 +66,7 @@ COPY_PASS_MIN = 20
 COPY_PASS_SHARE = 0.9
 ATTACHMENTS_STATUS = Path(os.environ.get("SAM_ATTACHMENTS_STATUS", str(VAR / "sam-attachments" / "status.json")))
 ATTACHMENTS_MAX_RUN_AGE_HOURS = 9  # runs every 4 hours
-UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / "state" / "last-update-ok")))
+UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
 UPDATE_STALE_MINUTES = 60  # mcp-origin-update runs every minute
 UNIT_PATTERNS = ("*copy*", "*sync*", "sam-history*", "mcp-origin-update*")
 # Copies refreshed by copy-sync@ / ecfr-copy-sync@: data dir -> success stamp.
@@ -249,7 +249,16 @@ def updater_problems(stamp: Path, now: dt.datetime) -> tuple[list[str], list[str
     if minutes > UPDATE_STALE_MINUTES:
         return [f"mcp-origin-update: last successful run {when:%Y-%m-%d %H:%M}Z, {minutes:.0f} minutes ago "
                 "(hung or failing: releases and config changes are not deployed)"], []
-    return [], []
+    # Exit 3 ("needs a look") counts as success for the unit, so what needs a
+    # look is only in the attention file next to the stamp.
+    attention = stamp.with_name("attention")
+    try:
+        lines = [line.strip() for line in attention.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except FileNotFoundError:
+        return [], []
+    except OSError as e:
+        return [f"mcp-origin-update: attention file unreadable ({type(e).__name__})"], []
+    return [f"mcp-origin-update needs a look: {line[:200]}" for line in lines[:10]], []
 
 
 def stamped_problems(var: Path, now: dt.datetime) -> list[str]:
