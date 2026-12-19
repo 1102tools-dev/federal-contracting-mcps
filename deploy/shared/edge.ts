@@ -424,7 +424,6 @@ export async function originFirst(
             }
             if (health?.status === "ok" && (!env.RELEASE_SHA || health.release_sha === env.RELEASE_SHA)) {
               originBrokenUntil.delete(base);
-              console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status, rid: requestId, origin_ms: originMs}));
               return tagged(new Response(text, response), "origin", requestId, originMs);
             }
             reason = health?.status === "ok" ? "release_mismatch" : "origin_unhealthy";
@@ -437,7 +436,6 @@ export async function originFirst(
             await response.body?.cancel();
           } else {
             originBrokenUntil.delete(base);
-            console.log(JSON.stringify({event: "backend", backend: "origin", status: response.status, rid: requestId, origin_ms: originMs}));
             return tagged(response, "origin", requestId, originMs);
           }
         }
@@ -450,6 +448,8 @@ export async function originFirst(
     }
   }
   const response = await container();
+  // Successful Origin answers write no line of their own: the tool_call line
+  // already carries backend and origin_ms. Only fallbacks are logged here.
   console.log(JSON.stringify({event: "backend", backend: fallback, reason, status: response.status, rid: requestId, ...(originMs !== undefined ? {origin_ms: originMs} : {})}));
   return tagged(response, fallback, requestId);
 }
