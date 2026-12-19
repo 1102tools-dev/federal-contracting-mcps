@@ -7,12 +7,11 @@ ConditionPathExists=/var/lib/usaspending-copy/manifest.json
 [Service]
 Type=oneshot
 # The account must own /var/lib/usaspending-copy and /var/lib/usaspending-copy-hot and be allowed to run docker
-# Where that account has another name, set it once in a drop-in (systemctl edit usaspending-copy-sync:
-# [Service] User=<name>) so this file installs unchanged.
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin.
 # Exit 2 = apply or a derived build failed, or a disk was short: the old base stayed live (see ALERT lines).
 # Exit 4 = the gap since the last good run is too long to fetch in one export (sync.py --since to force).
 # Exit 5 = a change export failed (refused, blocked or timed out); nothing applied, the next run retries the window.
-User=mcp-origin
+User=origin
 WorkingDirectory=/opt/mcp-origin/usaspending-copy
 ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy --hot /var/lib/usaspending-copy-hot
 # The builders run in their own containers; a stop or the timeout must not leave one running (still writing to
