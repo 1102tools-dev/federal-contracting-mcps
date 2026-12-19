@@ -14,13 +14,14 @@ shift || true
 case "$command" in refresh|verify|audit) ;; *) echo "unknown command $command" >&2; exit 2 ;; esac
 [[ -f $DB ]] || { echo "no copy at $DB; seed it first" >&2; exit 1; }
 
+# shellcheck source=deploy/origin/copy-src.sh
+. "$(dirname "$0")/copy-src.sh"
 src=$DATA/src
-rm -rf "$src.new" && mkdir -p "$src.new"
-git -C "$REPO" archive origin/main scripts/load_ecfr.py deploy/ecfr/schema.sql servers/ecfr-mcp \
-  | tar -x -C "$src.new"
-rm -rf "$src" && mv "$src.new" "$src"
+stage_copy_src "$REPO" "$src" scripts/load_ecfr.py deploy/ecfr/schema.sql servers/ecfr-mcp
 
 export UV_PROJECT_ENVIRONMENT=$DATA/venv
 uv run -q --frozen --python 3.12 --project "$src/servers/ecfr-mcp" \
   python "$src/scripts/load_ecfr.py" "$command" --local "$DB" --json "$DATA/last-$command.json" "$@" >/dev/null
+# Written only after a successful run; the origin copy check alarms when it ages.
+touch "$DATA/last-ok-$command"
 echo "$command: $(cat "$DATA/last-$command.json")"

@@ -30,6 +30,21 @@ file_hash() {
 git -C "$REPO" fetch -q --tags --force origin
 new_main=$(git -C "$REPO" rev-parse origin/main 2>/dev/null || true)
 
+# The checkout is a blob-less partial clone, and the copy syncs (copy-src.sh)
+# read origin/main from it under ProtectSystem=strict, so they cannot fetch a
+# blob it lacks; git archive wants blobs outside the paths it is given, too.
+# Fetch every blob main lacks now, in one request.
+if [[ -n $new_main ]]; then
+  missing=$(git -C "$REPO" ls-tree -r --format='%(objecttype) %(objectname)' "$new_main" \
+    | awk '$1 == "blob" {print $2}' \
+    | GIT_NO_LAZY_FETCH=1 git -C "$REPO" cat-file --batch-check | awk '$2 == "missing" {print $1}')
+  if [[ -n $missing ]]; then
+    printf '%s\n' "$missing" | git -C "$REPO" -c fetch.negotiationAlgorithm=noop fetch -q --no-tags \
+      --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin origin
+    echo "main: fetched $(printf '%s\n' "$missing" | wc -l) blobs for the copy syncs"
+  fi
+fi
+
 # Always compare origin/main config files against disk AND against the
 # applied-config stamp so a mid-run compose failure self-heals on the next run.
 config_changed=0
@@ -98,8 +113,10 @@ if [[ -n $new_main ]]; then
     "scripts/sync_sam_history_local.py:sync_sam_history_local.py" \
     "scripts/load_sam_opportunities.py:load_sam_opportunities.py" \
     "deploy/sam-gov/history-schema.sql:history-schema.sql" \
+    "deploy/origin/copy-src.sh:copy-src.sh" \
     "deploy/origin/ecfr-copy-sync.sh:ecfr-copy-sync.sh" \
-    "deploy/origin/copy-sync.sh:copy-sync.sh"; do
+    "deploy/origin/copy-sync.sh:copy-sync.sh" \
+    "deploy/origin/copy-health.py:copy-health.py"; do
     repo_path=${pair%%:*}
     dest_name=${pair#*:}
     if git -C "$REPO" cat-file -e "$new_main:$repo_path" 2>/dev/null; then

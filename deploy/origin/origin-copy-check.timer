@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the origin copies and their syncs every 15 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
