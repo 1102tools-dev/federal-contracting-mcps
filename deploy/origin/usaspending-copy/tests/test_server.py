@@ -474,6 +474,129 @@ def test_hot_same_transactions_and_idv_answers(hot, monkeypatch):
     assert hot._kids_source(hot._TLS.db, hot.AMOUNT_COLS) == "hot.idv_kids"
 
 
+ALL_TIME = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+DISPLAY_CALLS = [
+    ("GET", "/api/v2/awards/CONT_AWD_TO1_4732_GS00Q14_4732/", None),  # child order: parent IDV row too
+    ("GET", "/api/v2/awards/CONT_IDV_GS00Q14_4732/", None),
+    ("GET", "/api/v2/awards/CONT_IDV_BPA1_4732/", None),
+    ("GET", "/api/v2/awards/CONT_AWD_TO9_9700_GS00Q14_9700/", None),  # parent key not in the copy
+    ("GET", "/api/v2/awards/CONT_AWD_NOPE_4732/", None),
+    *(("POST", "/api/v2/search/spending_by_award/", {
+        "filters": {"award_type_codes": codes, "time_period": ALL_TIME, **extra}, "fields": fields, "sort": sort,
+        "order": order, "limit": limit, "page": page})
+      for codes, extra, fields, sort, order, limit, page in (
+          (["A", "B", "C", "D"], {}, ["Award ID", "Recipient Name", "Award Amount", "NAICS", "PSC"], "Award Amount",
+           "desc", 2, 1),
+          (["A", "B", "C", "D"], {}, ["Award ID", "Award Amount"], "Award Amount", "desc", 2, 2),
+          (["A", "B", "C", "D"], {}, ["Award ID", "Description", "Start Date", "End Date", "Last Modified Date",
+                                      "generated_internal_id", "Contract Award Type"], "Start Date", "asc", 10, 1),
+          (["A", "B", "C", "D"], {"keywords": ["beta"]}, ["Award ID", "Award Amount", "NAICS"], "Award Amount",
+           "desc", 1, 2),
+          (["A", "B", "C", "D"], {"recipient_search_text": ["acme"]}, ["Award ID", "Recipient UEI", "Total Outlays"],
+           "Recipient Name", "asc", 10, 1),
+          (["A", "B", "C", "D"], {"award_ids": ["to1", "TO2", "CALL1"]}, ["Award ID", "Awarding Sub Agency",
+                                                                          "Funding Agency"], "Award ID", "asc", 10, 1),
+          (["A", "B", "C", "D"], {"keywords": ["TO9-000"]}, ["Award ID"], "Award ID", "asc", 10, 1),
+          (["IDV_A", "IDV_B", "IDV_B_A", "IDV_B_B", "IDV_B_C", "IDV_C", "IDV_D", "IDV_E"], {},
+           ["Award ID", "Last Date to Order", "Funding Sub Agency"], "Last Date to Order", "desc", 10, 1),
+          (["A", "B", "C", "D"], {"agencies": [{"type": "awarding", "tier": "subtier",
+                                                "name": "Department of the Army"}],
+                                  "place_of_performance_locations": [{"country": "usa"}]},
+           ["Award ID", "Awarding Agency"], "Awarding Agency", "asc", 10, 1),
+      )),
+    ("POST", "/api/v2/search/spending_by_award_count/", {"filters": {"award_ids": ["TO1", "gs00q14", "NOPE"]}}),
+    ("POST", "/api/v2/search/spending_by_award_count/", {"filters": {"keywords": ["acme"], "time_period": ALL_TIME}}),
+    ("POST", "/api/v2/search/spending_by_transaction/", {
+        "filters": {"award_type_codes": ["A", "B", "C", "D"], "keywords": ["beta"], "time_period": ALL_TIME},
+        "fields": ["Award ID", "Transaction Amount"], "limit": 10}),
+    ("POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732", "type": "grandchild_awards"}),
+    ("POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_NOPE_4732", "type": "child_awards"}),
+    ("POST", "/api/v2/idvs/activity/", {"award_id": "CONT_IDV_GS00Q14_4732", "limit": 10}),
+    ("POST", "/api/v2/idvs/activity/", {"award_id": "CONT_IDV_GS00Q14_4732", "limit": 1, "page": 2}),
+    ("GET", "/api/v2/idvs/amounts/CONT_IDV_GS00Q14_4732/", None),
+    ("POST", "/api/v2/autocomplete/recipient/", {"search_text": "acm", "limit": 5}),
+]
+
+
+def _same_display_answers(srv, monkeypatch):
+    for method, path, body in DISPLAY_CALLS:
+        cold, warm_ = _both(srv, monkeypatch, method, path, body)
+        assert cold == warm_, (path, body, cold, warm_)
+
+
+def test_display_columns_cover_every_reader():
+    """build_hot.py's award_display holds every awards column the answers read or filter on."""
+    import build_hot
+    import server
+    full = set(build_hot.DISPLAY_NARROW) | set(build_hot.DISPLAY_DETAIL)
+    narrow = set(build_hot.DISPLAY_NARROW)
+    assert set(server.AWARD_DETAIL_COLS) <= full
+    reads = {c for c, _ in server.AWARD_FIELDS.values()} | {
+        "naics_code", "naics_description", "product_or_service_code", "product_or_service_code_description",
+        "awarding_agency_name", "contract_award_unique_key", "award_rowid", "award_id_piid"}
+    for cols in (server.CHILD_COLS, server.ACT_PAGE_COLS, server.ACT_KEY_COLS, server.ACT_EDGE_COLS, server.AMOUNT_COLS,
+                 "awarding_agency_name, type_of_idc, idv_type, multiple_or_single_award_idv"):
+        reads |= server._col_set(cols.strip(", "))
+    # Every column a search filter reads (alias a.) after the keyword / PIID phase.
+    filters = {"award_type_codes": ["A"], "agencies": [
+        {"type": t, "tier": "subtier", "name": "x", "toptier_name": "y"} for t in ("awarding", "funding")],
+        "award_ids": ["X"], "set_aside_type_codes": ["x"], "extent_competed_type_codes": ["x"],
+        "contract_pricing_type_codes": ["x"], "naics_codes": ["1"], "psc_codes": ["x"],
+        "award_amounts": [{"lower_bound": 1, "upper_bound": 2}],
+        "place_of_performance_locations": [{"country": "USA", "state": "VA"}]}
+    for dt_ in (None, "action_date", "date_signed", "last_modified_date"):
+        where, *_ = server._where({**filters, "time_period": [{"date_type": dt_}] if dt_ else [{}]}, None)
+        reads |= server._where_columns(where)
+    reads |= server._where_columns([server._recipient_like(["ABC123"])[0]])
+    assert reads <= narrow, sorted(reads - narrow)
+
+
+def test_hot_display_same_answers(hot, monkeypatch):
+    con = hot._TLS.db
+    _same_display_answers(hot, monkeypatch)
+    assert hot._display(con, hot.AWARD_DETAIL_COLS) and hot._keys_ok(con)
+    # The answers really read the side file.
+    seen = []
+    real = hot._display_by_rowid
+    monkeypatch.setattr(hot, "_display_by_rowid", lambda *a: seen.append(a[1]) or real(*a))
+    hot._CACHE.clear()
+    assert ask(hot, "GET", "/api/v2/awards/CONT_AWD_TO1_4732_GS00Q14_4732/")["answer"]["piid"] == "TO1"
+    assert len(seen) == 2  # the award and its parent IDV
+    meta = duckdb.connect(hot._hot_path("base-test"), read_only=True)
+    n_display, n_src = meta.execute("SELECT award_display_rows, src_awards FROM meta").fetchone()
+    meta.close()
+    assert n_display == n_src == 6
+
+
+def test_hot_display_narrow_build(srv, tmp_path, monkeypatch):
+    """--display narrow: search, PIID and IDV pages read the side file; award detail falls back to copy.duckdb."""
+    import build_hot
+    out = tmp_path / "hot"
+    monkeypatch.setattr(sys, "argv", ["build_hot.py", "--src", os.environ["USASPENDING_COPY_DIR"], "--out", str(out),
+                                      "--base", "base-test", "--threads", "1", "--memory", "256MB",
+                                      "--display", "narrow"])
+    assert build_hot.main() == 0
+    monkeypatch.setattr(srv, "HOT_DIR", str(out))
+    try:
+        _same_display_answers(srv, monkeypatch)
+        con = srv._TLS.db
+        assert not srv._display(con, srv.AWARD_DETAIL_COLS) and srv._display(con, srv.CHILD_COLS)
+    finally:
+        srv._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+        srv._hot_reset()
+        srv._CACHE.clear()
+
+
+def test_hot_display_hash_mismatch_falls_back(hot, monkeypatch):
+    hot._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+    con = duckdb.connect(hot._hot_path("base-test"))
+    con.execute("UPDATE meta SET hash_probe = hash_probe + 1")
+    con.close()
+    _same_display_answers(hot, monkeypatch)
+    assert hot._hot("award_display") and not hot._keys_ok(hot._TLS.db)
+    assert not hot._display(hot._TLS.db, hot.CHILD_COLS)
+
+
 def test_hot_same_spending_over_time(hot, monkeypatch):
     used = []
     real = hot._over_time_hot
@@ -747,3 +870,4 @@ def test_transaction_keywords_page_from_hot(hot, monkeypatch):
     hot._CACHE.clear()
     assert ask(hot, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)["answer"]["results"]
     assert any("FROM hot.tx_by_award" in s for s in sqls)
+

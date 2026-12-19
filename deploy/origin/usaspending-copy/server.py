@@ -259,6 +259,71 @@ def _hot_columns(db: Any, table: str) -> set[str]:
     return cache[table]
 
 
+# hot.award_display (one row per award, sorted by award_rowid) with hot.award_key / hot.piid_key (sorted by a
+# DuckDB hash of the key): display, detail and PIID reads from the side file instead of copy.duckdb's awards.
+HASH_PROBE = "CONT_AWD_HASH_PROBE"  # build_hot.py stores hash(HASH_PROBE) as meta.hash_probe
+
+
+def _keys_ok(db: Any) -> bool:
+    """True when hot.award_key and hot.piid_key are attached and were hashed the way this DuckDB hashes."""
+    if not (_hot("award_key") and _hot("piid_key") and _hot("award_display")):
+        return False
+    cache = _TLS.hot_cols
+    if "\0hash_ok" not in cache:
+        ok = "hash_probe" in _hot_columns(db, "meta") and bool(db.execute(
+            "SELECT coalesce((SELECT hash_probe FROM hot.meta LIMIT 1) = hash(?::VARCHAR), FALSE)",
+            [HASH_PROBE]).fetchone()[0])
+        cache["\0hash_ok"] = ok
+    return cache["\0hash_ok"]
+
+
+def _col_set(cols: Any) -> set[str]:
+    if isinstance(cols, str):
+        cols = cols.split(",")
+    return {c.strip().strip('"') for c in cols if c.strip()}
+
+
+def _display(db: Any, cols: Any) -> bool:
+    """True when hot.award_display holds every one of these columns (a column list string or an iterable)."""
+    return _keys_ok(db) and _col_set(cols) | {"award_rowid"} <= _hot_columns(db, "award_display")
+
+
+def _rowids_by_key(db: Any, keys: Any) -> list[int]:
+    """award_rowids of these award keys, from hot.award_key (one row group each)."""
+    out: list[int] = []
+    for k in dict.fromkeys(keys):
+        out += [r[0] for r in db.execute("SELECT award_rowid FROM hot.award_key WHERE key_hash = hash(?::VARCHAR) "
+                                         "AND contract_award_unique_key = ?", [k, k]).fetchall()]
+    return out
+
+
+def _piid_rows(db: Any, piid: str) -> list[tuple[int, str]]:
+    """(award_rowid, award_or_idv_flag) of every award with this PIID, from hot.piid_key."""
+    return [tuple(r) for r in db.execute("SELECT award_rowid, award_or_idv_flag FROM hot.piid_key WHERE "
+                                         "piid_hash = hash(?::VARCHAR) AND award_id_piid = ?", [piid, piid]).fetchall()]
+
+
+def _key_exists(db: Any, key: str) -> bool:
+    if _keys_ok(db):
+        return bool(_rowids_by_key(db, [key]))
+    return bool(db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [key]).fetchone()[0])
+
+
+def _display_by_rowid(db: Any, cols: str, rowids: list[int]) -> tuple[list[tuple], list[str]]:
+    """SELECT award_rowid, <cols> from hot.award_display for these rows (any order; caller orders)."""
+    if not rowids:
+        db.execute(f"SELECT award_rowid, {cols} FROM hot.award_display WHERE FALSE")
+        return [], [d[0] for d in db.description]
+    rows = db.execute(f"SELECT award_rowid, {cols} FROM hot.award_display WHERE award_rowid IN "
+                      f"({','.join('?' * len(rowids))})", list(rowids)).fetchall()
+    return rows, [d[0] for d in db.description]
+
+
+def _awards_by_rowid(db: Any, cols: Any) -> str:
+    """The table to read these columns of awards by award_rowid from: the hot copy when it holds them all."""
+    return "hot.award_display" if _display(db, cols) else "awards"
+
+
 def _kids_source(db: Any, cols: str) -> str:
     """Where to read an IDV's children with these columns: the hot copy sorted by parent PIID when it holds them all."""
     if _hot("idv_kids") and {c.strip() for c in cols.split(",")} <= _hot_columns(db, "idv_kids"):
@@ -465,7 +530,8 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
             _TLS.db.execute("CREATE OR REPLACE TEMP TABLE rcp_ids AS SELECT unnest(?::BIGINT[]) AS award_rowid",
                             [sorted(found)])
             if table == "tx":
-                where.append("a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM awards "
+                src = _awards_by_rowid(_TLS.db, {"contract_award_unique_key"})
+                where.append(f"a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM {src} "
                              "WHERE award_rowid IN (SELECT award_rowid FROM rcp_ids))")
             else:
                 where.append("a.award_rowid IN (SELECT award_rowid FROM rcp_ids)")
@@ -559,21 +625,28 @@ def _from_where(db: Any, filters: dict[str, Any], fts: sqlite3.Connection,
                 need: set[str] | frozenset[str] = frozenset()) -> tuple[str, list[Any]]:
     """FROM + WHERE over awards (alias a). `need` names the other columns of a the caller reads (its sort)."""
     where, args, rowids, kw = _where(filters, fts)
-    source = "awards"
+    cols = sorted(_where_columns(where) | set(need) | {"award_rowid", "contract_award_unique_key", "award_id_piid"})
+    awards = "hot.award_display" if _display(db, cols) else "awards"  # the side file holds every column read here
+    source = awards
     if rowids is not None:
         rowids |= _piid_like_rowids(db, filters.get("keywords") or [])
         db.execute("CREATE OR REPLACE TEMP TABLE kw_ids AS SELECT unnest(?::BIGINT[]) AS award_rowid",
                    [sorted(rowids)])
-        source = "(SELECT * FROM awards SEMI JOIN kw_ids USING (award_rowid))"
+        source = f"(SELECT * FROM {awards} SEMI JOIN kw_ids USING (award_rowid))"
     ids = filters.get("award_ids")
     if ids and rowids is None:
         # Pull only these contract numbers through the index; any other filter on the full table scans it.
         # Only the columns the filters, sort and paging read: a cold read of all ~300 columns is slow.
-        cols = sorted(_where_columns(where) | set(need) | {"award_rowid", "contract_award_unique_key", "award_id_piid"})
         col_sql = ", ".join(f'"{c}"' for c in cols)
-        db.execute(f"CREATE OR REPLACE TEMP TABLE piid_rows AS SELECT {col_sql} FROM awards WHERE FALSE")
+        db.execute(f"CREATE OR REPLACE TEMP TABLE piid_rows AS SELECT {col_sql} FROM {awards} WHERE FALSE")
         for v in dict.fromkeys(str(x).upper() for x in ids):
-            db.execute(f"INSERT INTO piid_rows SELECT {col_sql} FROM awards WHERE award_id_piid = ?", [v])
+            if awards == "awards":
+                db.execute(f"INSERT INTO piid_rows SELECT {col_sql} FROM awards WHERE award_id_piid = ?", [v])
+                continue
+            found = [r[0] for r in _piid_rows(db, v)]
+            if found:
+                db.execute(f"INSERT INTO piid_rows SELECT {col_sql} FROM hot.award_display WHERE award_rowid IN "
+                           f"({','.join('?' * len(found))})", found)
         source = "piid_rows"
     sql = f" FROM {source} a WHERE " + " AND ".join(where or ["TRUE"])
     return sql, args
@@ -613,10 +686,11 @@ def _two_phase(db: Any, cols: str, frm: str, args: list[Any], order_by: str, lim
     (sorting wide rows made keyword searches take tens of seconds). Rows come back in the page's order."""
     ids = [r[0] for r in db.execute("SELECT a.award_rowid" + frm + f" ORDER BY {order_by} LIMIT ? OFFSET ?",
                                     [*args, limit, offset]).fetchall()]
+    src = _awards_by_rowid(db, cols)  # hot.award_display: sorted by award_rowid, a page reads its row groups only
     if not ids:
-        db.execute(f"SELECT award_rowid, {cols} FROM awards WHERE FALSE")
+        db.execute(f"SELECT award_rowid, {cols} FROM {src} WHERE FALSE")
         return [], [d[0] for d in db.description][1:]
-    got = db.execute(f"SELECT award_rowid, {cols} FROM awards WHERE award_rowid IN ({','.join('?' * len(ids))})",
+    got = db.execute(f"SELECT award_rowid, {cols} FROM {src} WHERE award_rowid IN ({','.join('?' * len(ids))})",
                      ids).fetchall()
     names = [d[0] for d in db.description][1:]
     by_id = {r[0]: r[1:] for r in got}
@@ -707,6 +781,10 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
         # Contract-number lookup: one indexed equality per id (an IN list with a type filter skips the index).
         counts = {"contracts": 0, "idvs": 0}
         for v in dict.fromkeys(x.upper() for x in ids):
+            if _keys_ok(db):
+                for _rid, flag in _piid_rows(db, v):
+                    counts["idvs" if flag == "IDV" else "contracts"] += 1
+                continue
             for flag, n in db.execute("SELECT award_or_idv_flag, count(*) FROM awards WHERE award_id_piid = ? "
                                       "GROUP BY 1", [v]).fetchall():
                 counts["idvs" if flag == "IDV" else "contracts"] += n
@@ -822,7 +900,7 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     page = int(body.get("page") or 1)
     piid, agency = m.group(1), m.group(2)
     db, _ = _connections()
-    if not db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]:
+    if not _key_exists(db, award_id):
         raise Pass("idv_not_in_copy")
     if kind == "child_awards":
         cond, args = "a.parent_award_id_piid = ? AND a.parent_award_agency_id = ? AND a.award_or_idv_flag = 'AWARD'", [piid, agency]
@@ -932,7 +1010,7 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
     page = int(body.get("page") or 1)
     piid, agency = m.group(1), m.group(2)
     db, _ = _connections()
-    if not db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]:
+    if not _key_exists(db, award_id):
         raise Pass("idv_not_in_copy")
     hide = bool(body.get("hide_edge_cases"))
     cols = ACT_KEY_COLS + (ACT_EDGE_COLS if hide else "")
@@ -965,8 +1043,13 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
                    key=lambda k: k[0]["contract_award_unique_key"], reverse=True)
     picked = (present + nulls)[(page - 1) * limit:(page - 1) * limit + limit]
     keys = list(dict.fromkeys(k[0]["contract_award_unique_key"] for k in picked))
-    extra = {r["contract_award_unique_key"]: r for r in _rows(
-        db, f"SELECT {ACT_PAGE_COLS} FROM awards WHERE contract_award_unique_key IN ({','.join('?' * len(keys))})", keys)} if keys else {}
+    if keys and _display(db, ACT_PAGE_COLS):
+        got, names = _display_by_rowid(db, ACT_PAGE_COLS, _rowids_by_key(db, keys))
+        extra = {r["contract_award_unique_key"]: r for r in (dict(zip(names[1:], g[1:])) for g in got)}
+    else:
+        extra = {r["contract_award_unique_key"]: r for r in _rows(
+            db, f"SELECT {ACT_PAGE_COLS} FROM awards WHERE contract_award_unique_key IN ({','.join('?' * len(keys))})",
+            keys)} if keys else {}
     rows = [{**a, **extra[a["contract_award_unique_key"]], "grandchild": g, "parent_key": pk} for a, g, pk in picked]
     out = []
     for a in rows:
@@ -1026,7 +1109,10 @@ def _piid_like_rowids(db: Any, words: list[Any]) -> set[int]:
     for w in words:
         w = str(w).strip().upper()
         if re.fullmatch(r"[0-9A-Z-]{6,}", w) and re.search(r"[0-9]", w):
-            out |= {r[0] for r in db.execute("SELECT award_rowid FROM awards WHERE award_id_piid = ?", [w]).fetchall()}
+            if _keys_ok(db):
+                out |= {r[0] for r in _piid_rows(db, w)}
+            else:
+                out |= {r[0] for r in db.execute("SELECT award_rowid FROM awards WHERE award_id_piid = ?", [w]).fetchall()}
     return out
 
 
@@ -1042,7 +1128,8 @@ def _tx_keyword_keys(db: Any, fts: sqlite3.Connection, words: Any) -> int:
     rowids |= _piid_like_rowids(db, words)
     if len(rowids) > MAX_TX_KEYWORD_AWARDS:
         raise Pass("tx_keywords_too_broad")
-    db.execute("CREATE OR REPLACE TEMP TABLE txkw_keys AS SELECT contract_award_unique_key FROM awards "
+    src = _awards_by_rowid(db, {"contract_award_unique_key"})
+    db.execute(f"CREATE OR REPLACE TEMP TABLE txkw_keys AS SELECT contract_award_unique_key FROM {src} "
                "WHERE award_rowid IN (SELECT unnest(?::BIGINT[]))", [sorted(rowids)])
     return len(rowids)
 
@@ -1545,11 +1632,16 @@ def award_detail(award_id: str) -> dict[str, Any]:
     if not re.fullmatch(r"CONT_(AWD|IDV)_.+", award_id or ""):
         raise Pass("award_id_form")
     db, _ = _connections()
-    found = db.execute("SELECT " + ", ".join(f'"{c}"' for c in AWARD_DETAIL_COLS)
-                       + " FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchall()
+    cols = ", ".join(f'"{c}"' for c in AWARD_DETAIL_COLS)
+    if _display(db, AWARD_DETAIL_COLS):
+        got, names = _display_by_rowid(db, cols, _rowids_by_key(db, [award_id]))
+        found, names = [g[1:] for g in got], names[1:]
+    else:
+        found = db.execute("SELECT " + cols + " FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchall()
+        names = [d[0] for d in db.description]
     if not found:
         raise Pass("award_not_in_copy")
-    a = dict(zip([d[0] for d in db.description], found[0]))
+    a = dict(zip(names, found[0]))
     is_idv = a["award_or_idv_flag"] == "IDV"
     if is_idv:
         try:
@@ -1561,8 +1653,12 @@ def award_detail(award_id: str) -> dict[str, Any]:
     parent = None
     if a["parent_award_id_piid"]:
         pkey = f"CONT_IDV_{a['parent_award_id_piid']}_{a['parent_award_agency_id']}"
-        prow = db.execute("SELECT awarding_agency_name, type_of_idc, idv_type, multiple_or_single_award_idv "
-                          "FROM awards WHERE contract_award_unique_key = ?", [pkey]).fetchone()
+        pcols = "awarding_agency_name, type_of_idc, idv_type, multiple_or_single_award_idv"
+        if _display(db, pcols):
+            got, _names = _display_by_rowid(db, pcols, _rowids_by_key(db, [pkey]))
+            prow = got[0][1:] if got else None
+        else:
+            prow = db.execute(f"SELECT {pcols} FROM awards WHERE contract_award_unique_key = ?", [pkey]).fetchone()
         top = prow[0] if prow else None
         trow = SNAP.toptier.get(top or "") or {}
         parent = {"agency_id": trow.get("agency_id"), "agency_name": top, "agency_slug": trow.get("agency_slug"),
@@ -1700,7 +1796,7 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
         raise Pass("needs_all_years")
     piid, agency = m.group(1), m.group(2)
     db, _ = _connections()
-    if not db.execute("SELECT count(*) FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()[0]:
+    if not _key_exists(db, award_id):
         raise Pass("idv_not_in_copy")
     if _kids_source(db, AMOUNT_COLS) == "hot.idv_kids":
         return _idv_amounts_out(award_id, *_idv_amounts_hot(db, piid, agency))
@@ -2084,7 +2180,8 @@ def autocomplete_recipient(body: dict[str, Any]) -> dict[str, Any]:
                                              (phrase,))]
             sample = ids[::max(1, len(ids) // 1000)][:1000]
             counts: dict[str, int] = dict(db.execute(
-                "SELECT recipient_name, count(*) FROM awards WHERE award_rowid IN (SELECT unnest(?::BIGINT[])) "
+                f"SELECT recipient_name, count(*) FROM {_awards_by_rowid(db, {'recipient_name'})} "
+                "WHERE award_rowid IN (SELECT unnest(?::BIGINT[])) "
                 "AND recipient_name IS NOT NULL GROUP BY 1", [sample]).fetchall()) if sample else {}
             for n in sorted(counts, key=lambda n: (not n.upper().startswith(up), -counts[n], n)):
                 if n not in names:
