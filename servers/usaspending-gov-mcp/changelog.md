@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.43
+
+Hosted only (tools, the PyPI package and local installs are unchanged): 120 tool calls a minute per connection address (was 20), and calls past that wait in line up to 30 seconds before any refusal, so a class sharing one school address waits a moment instead of being turned away.
+
 ## 1.0.42
 
 Hosted only (tools, the PyPI package's answers and local installs are unchanged): when the origin's local contracts copy fails (an HTTP error or an unreadable reply) and the live API answers instead, the server writes one line to stderr naming the error type, never the request. Copy failures were only counted before.
