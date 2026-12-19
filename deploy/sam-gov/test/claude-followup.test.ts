@@ -108,11 +108,13 @@ test("zero matches lead with dated non-clearance summary and untruncated empty c
 
 test("date-only freshness marks stale only after each dataset boundary", () => {
   for (const kind of ["opportunities"] as const) {
-    const at = dataFreshness(kind, "2026-10-10", new Date("2026-10-11T06:00:00Z"));
+    const at = dataFreshness(kind, "2026-10-10", new Date("2026-10-11T12:00:00Z"));
     assert.equal(at.stale, false);
-    assert.equal(at.file_age_hours, 30);
-    assert.equal(at.stale_after_hours, 30);
-    assert.equal(dataFreshness(kind, "2026-10-10", new Date("2026-10-11T06:00:00.001Z")).stale, true);
+    assert.equal(at.file_age_hours, 36);
+    assert.equal(at.stale_after_hours, 36);
+    // The next file normally posts ~04:30 and loads by 06:15 or 08:15: not stale before then.
+    assert.equal(dataFreshness(kind, "2026-10-10", new Date("2026-10-11T06:30:00Z")).stale, false);
+    assert.equal(dataFreshness(kind, "2026-10-10", new Date("2026-10-11T12:00:00.001Z")).stale, true);
     assert.match(at.freshness_basis, /Source file date at 00:00 UTC/);
   }
   const at = dataFreshness("entities", "2026-09-01", new Date("2026-10-11T00:00:00Z"));
@@ -140,14 +142,14 @@ test("recent load time cannot freshen an old source file in either search respon
 });
 
 
-test("Oct 11 exclusions remain current at Oct 12 09:00 UTC and stale at 13:00 UTC", () => {
+test("Oct 11 exclusions stay current while the Oct 12 file may still be posting (to 20:00 UTC), stale after", () => {
   const current = dataFreshness("exclusions", "2026-10-11", new Date("2026-10-12T09:00:00Z"));
   assert.equal(current.stale, false);
   assert.equal(current.file_age_hours, 33);
-  assert.equal(current.stale_after_hours, 36);
-  assert.equal(dataFreshness("exclusions", "2026-10-11", new Date("2026-10-12T12:00:00Z")).stale, false);
-  const stale = dataFreshness("exclusions", "2026-10-11", new Date("2026-10-12T13:00:00Z"));
+  assert.equal(current.stale_after_hours, 44);
+  assert.equal(dataFreshness("exclusions", "2026-10-11", new Date("2026-10-12T16:15:00Z")).stale, false);
+  const stale = dataFreshness("exclusions", "2026-10-11", new Date("2026-10-12T21:00:00Z"));
   assert.equal(stale.stale, true);
-  assert.equal(stale.file_age_hours, 37);
-  assert.match(stale.notes[0], /36 hours/);
+  assert.equal(stale.file_age_hours, 45);
+  assert.match(stale.notes[0], /44 hours/);
 });

@@ -336,7 +336,7 @@ test("posted_month groups come back in month order with a note on archiving", as
 
 test("get_data_status reports freshness", async () => {
   const current = await getDataStatus(db, {}, NOW) as any;
-  assert.deepEqual([current.status, current.file_age_days, current.active_notices, current.api_key_required], ["stale", 1, 7, false]);
+  assert.deepEqual([current.status, current.file_age_days, current.active_notices, current.api_key_required], ["current", 1, 7, false]);
   assert.equal((await getDataStatus(db, {}, new Date("2026-10-01T12:00:00Z")) as any).status, "stale");
   assert.equal((await getDataStatus(database(false), {}, NOW) as any).status, "not_loaded");
   await assert.rejects(getDataStatus(db, {x: 1}, NOW), /Unknown argument/);
@@ -512,13 +512,13 @@ test("new tools use the separate database and existing data status reports both 
 });
 
 
-test("opportunity source freshness uses an exact 30-hour boundary", async () => {
-  const boundary = new Date("2026-09-27T06:00:00Z");
+test("opportunity source freshness uses an exact 36-hour boundary", async () => {
+  const boundary = new Date("2026-09-27T12:00:00Z");
   const current: any = await getDataStatus(db, {}, boundary);
   assert.equal(current.stale, false);
   assert.equal(current.status, "current");
-  assert.equal(current.file_age_hours, 30);
-  assert.equal(current.stale_after_hours, 30);
+  assert.equal(current.file_age_hours, 36);
+  assert.equal(current.stale_after_hours, 36);
   const expired: any = await getDataStatus(db, {}, new Date(boundary.getTime() + 1));
   assert.equal(expired.stale, true);
   assert.equal(expired.status, "stale");
@@ -526,18 +526,19 @@ test("opportunity source freshness uses an exact 30-hour boundary", async () => 
 });
 
 test("every opportunity result includes source-file freshness and stale warnings", async () => {
+  const LATE = new Date(NOW.getTime() + 3_600_000);  // one hour past the 36-hour boundary
   const results = [
-    await searchOpportunities(db, {}, NOW),
-    await searchOpportunities(db, {keywords: "absentword"}, NOW),
-    await getOpportunity(db, {notice_id: id(1)}, NOW),
-    await getOpportunity(db, {notice_id: id(999)}, NOW),
-    await summarizeOpportunities(db, {group_by: "agency"}, NOW),
-    await summarizeOpportunities(db, {group_by: "agency", keywords: "absentword"}, NOW),
+    await searchOpportunities(db, {}, LATE),
+    await searchOpportunities(db, {keywords: "absentword"}, LATE),
+    await getOpportunity(db, {notice_id: id(1)}, LATE),
+    await getOpportunity(db, {notice_id: id(999)}, LATE),
+    await summarizeOpportunities(db, {group_by: "agency"}, LATE),
+    await summarizeOpportunities(db, {group_by: "agency", keywords: "absentword"}, LATE),
   ];
   for (const result of results) {
     assert.equal(result.stale, true);
-    assert.equal(result.file_age_hours, 36);
-    assert.equal(result.stale_after_hours, 30);
+    assert.equal(result.file_age_hours, 37);
+    assert.equal(result.stale_after_hours, 36);
     assert.ok(result.notes.some((note: string) => /stale/i.test(note)), JSON.stringify(result));
   }
 });
