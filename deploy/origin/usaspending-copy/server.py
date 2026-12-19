@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
@@ -367,6 +368,10 @@ def _toptier_id(name: str | None) -> int | None:
 # Filters -> SQL over the awards table (alias a)
 # ---------------------------------------------------------------------------
 
+# An award's obligated total: the sum of its transactions' obligations (load.py stores it per award), which is what
+# USAspending reports. The bulk files' total_dollars_obligated on the award's latest row can be stale or wrong.
+OBLIGATION = "award_sum_obligation"
+
 SUPPORTED_FILTERS = {
     "keywords", "award_type_codes", "agencies", "recipient_search_text", "award_ids", "naics_codes", "psc_codes",
     "set_aside_type_codes", "extent_competed_type_codes", "contract_pricing_type_codes", "time_period",
@@ -404,6 +409,12 @@ def _check_window(filters: dict[str, Any]) -> None:
             raise Pass("window_after_copy")
 
 
+# Award search reads the award's own fields only (USAspending's award index: recipient, NAICS and PSC names, PSC code,
+# the award description, UEI/DUNS). Modification descriptions (tx_descriptions) are not in it: matching them made
+# the copy return awards live does not (2026-12-19 audit: N6523619F3501 for "cybersecurity assessment").
+AWARD_KW_COLS = "{recipient_name naics_description psc_description psc_code description recipient_ids}"
+
+
 def _keyword_rowids(fts: sqlite3.Connection, words: list[str]) -> set[int]:
     ids: set[int] = set()
     for w in words:
@@ -411,7 +422,7 @@ def _keyword_rowids(fts: sqlite3.Connection, words: list[str]) -> set[int]:
         if not tokens:
             raise Pass("keyword_no_tokens")
         rows = fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
-                           (_keyword_match(tokens), MAX_KEYWORD_MATCHES + 1)).fetchall()
+                           (AWARD_KW_COLS + " : (" + _keyword_match(tokens) + ")", MAX_KEYWORD_MATCHES + 1)).fetchall()
         if len(rows) > MAX_KEYWORD_MATCHES:
             raise Pass("keyword_too_broad")
         ids.update(r[0] for r in rows)
@@ -595,10 +606,10 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
         if len(filters["award_amounts"]) > 1:
             raise Pass("many_amounts")
         if b.get("lower_bound") is not None:
-            where.append("a.total_dollars_obligated >= ?")
+            where.append(f"a.{OBLIGATION} >= ?")
             args.append(b["lower_bound"])
         if b.get("upper_bound") is not None:
-            where.append("a.total_dollars_obligated <= ?")
+            where.append(f"a.{OBLIGATION} <= ?")
             args.append(b["upper_bound"])
 
     for loc in filters.get("place_of_performance_locations") or []:
@@ -665,7 +676,7 @@ AWARD_FIELDS = {
     "Awarding Sub Agency": ("awarding_sub_agency_name", None),
     "Funding Agency": ("funding_agency_name", None),
     "Funding Sub Agency": ("funding_sub_agency_name", None),
-    "Award Amount": ("total_dollars_obligated", _money),
+    "Award Amount": (OBLIGATION, _money),
     "Total Outlays": ("total_outlayed_amount_for_overall_award", _money),
     "Contract Award Type": ("award_type", None),
     "Award Type": ("award_type", None),
@@ -808,7 +819,7 @@ _IDC_BY_TEXT = {"INDEFINITE DELIVERY / REQUIREMENTS": "A", "INDEFINITE DELIVERY 
 TX_COLS = ("contract_transaction_unique_key, award_or_idv_flag, award_type_code, award_type, idv_type_code, idv_type, type_of_idc_code, type_of_idc, action_date, action_type_code, action_type, modification_number, transaction_description, federal_action_obligation")
 CHILD_COLS = ("contract_award_unique_key, award_id_piid, parent_award_agency_id, award_or_idv_flag, award_has_base, "
               "award_type, idv_type, prime_award_base_transaction_description, funding_agency_name, "
-              "awarding_agency_name, ordering_period_end_date, total_dollars_obligated, "
+              "awarding_agency_name, ordering_period_end_date, award_sum_obligation, "
               "period_of_performance_current_end_date, award_base_start_date")
 
 
@@ -879,7 +890,7 @@ CHILD_SORTS = {"period_of_performance_start_date", "period_of_performance_curren
                "obligated_amount", "piid", "description", "award_type", "funding_agency"}
 CHILD_SORT_COLS = {"period_of_performance_start_date": "award_base_start_date",
                    "period_of_performance_current_end_date": "period_of_performance_current_end_date",
-                   "last_date_to_order": "ordering_period_end_date", "obligated_amount": "total_dollars_obligated",
+                   "last_date_to_order": "ordering_period_end_date", "obligated_amount": OBLIGATION,
                    "piid": "award_id_piid", "description": "prime_award_base_transaction_description",
                    "award_type": "award_type", "funding_agency": "funding_agency_name"}
 
@@ -951,7 +962,7 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
             "awarding_agency_id": None,
             "generated_unique_award_id": a["contract_award_unique_key"],
             "last_date_to_order": _day(a["ordering_period_end_date"]),
-            "obligated_amount": _money(a["total_dollars_obligated"]),
+            "obligated_amount": _money(a[OBLIGATION]),
             "period_of_performance_current_end_date": _day(a["period_of_performance_current_end_date"]),
             "period_of_performance_start_date": _day(a["award_base_start_date"]),
             "piid": a["award_id_piid"],
@@ -981,7 +992,7 @@ def _recipient_hash(uei: str | None, duns: str | None, has_parent: bool, name: s
 
 
 ACT_KEY_COLS = ("contract_award_unique_key, award_id_piid, parent_award_id_piid, parent_award_agency_id, award_or_idv_flag, "
-                "awarding_sub_agency_code, total_dollars_obligated")
+                "awarding_sub_agency_code, award_sum_obligation")
 ACT_EDGE_COLS = ", potential_total_value_of_award, period_of_performance_potential_end_date"
 ACT_PAGE_COLS = ("contract_award_unique_key, award_has_base, awarding_agency_name, potential_total_value_of_award, "
                  "period_of_performance_potential_end_date, award_base_start_date, recipient_name, recipient_uei, "
@@ -1016,7 +1027,7 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
     cols = ACT_KEY_COLS + (ACT_EDGE_COLS if hide else "")
     def keep(a):
         return a["award_or_idv_flag"] == "AWARD" and (not hide or (
-            a["total_dollars_obligated"] is not None and a["potential_total_value_of_award"] is not None
+            a[OBLIGATION] is not None and a["potential_total_value_of_award"] is not None
             and a["period_of_performance_potential_end_date"] is not None))
     # Parent-PIID equality / IN list alone uses the index; any second condition makes DuckDB scan all 77M awards.
     # Fetch only the columns that filter and sort, then the display columns for the one page.
@@ -1037,9 +1048,9 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             kids += [(a, True, p["contract_award_unique_key"]) for a in by_parent.get(p["award_id_piid"], [])
                      if a["parent_award_agency_id"] == p["awarding_sub_agency_code"] and keep(a)]
     total = len(kids)
-    present = sorted((k for k in kids if k[0]["total_dollars_obligated"] is not None),
-                     key=lambda k: (k[0]["total_dollars_obligated"], k[0]["contract_award_unique_key"]), reverse=True)
-    nulls = sorted((k for k in kids if k[0]["total_dollars_obligated"] is None),
+    present = sorted((k for k in kids if k[0][OBLIGATION] is not None),
+                     key=lambda k: (k[0][OBLIGATION], k[0]["contract_award_unique_key"]), reverse=True)
+    nulls = sorted((k for k in kids if k[0][OBLIGATION] is None),
                    key=lambda k: k[0]["contract_award_unique_key"], reverse=True)
     picked = (present + nulls)[(page - 1) * limit:(page - 1) * limit + limit]
     keys = list(dict.fromkeys(k[0]["contract_award_unique_key"] for k in picked))
@@ -1051,6 +1062,7 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             db, f"SELECT {ACT_PAGE_COLS} FROM awards WHERE contract_award_unique_key IN ({','.join('?' * len(keys))})",
             keys)} if keys else {}
     rows = [{**a, **extra[a["contract_award_unique_key"]], "grandchild": g, "parent_key": pk} for a, g, pk in picked]
+    sums = _tx_sums(db, keys)  # awarded = the award's summed base-and-all-options value, as live computes it
     out = []
     for a in rows:
         parent_key = a["parent_key"]
@@ -1065,8 +1077,8 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             "parent_award_id": None,
             "parent_generated_unique_award_id": parent_key,
             "parent_award_piid": pm.group(1) if pm else a["parent_award_id_piid"],
-            "obligated_amount": _money(a["total_dollars_obligated"]),
-            "awarded_amount": _money(a["potential_total_value_of_award"]),
+            "obligated_amount": _money(a[OBLIGATION]),
+            "awarded_amount": _money(sums.get(a["contract_award_unique_key"], (None, None, None))[2]),
             "period_of_performance_start_date": _day(a["award_base_start_date"]),
             "piid": a["award_id_piid"],
             "recipient_name": a["recipient_name"],
@@ -2083,14 +2095,17 @@ def award_detail(award_id: str) -> dict[str, Any]:
     psc, naics = a["product_or_service_code"] or "", a["naics_code"] or ""
     pot = a["period_of_performance_potential_end_date"]
     outlay = a["total_outlayed_amount_for_overall_award"]
+    # Award totals are the sums of the award's transactions, as USAspending computes them. The bulk files' award-level
+    # columns (total_dollars_obligated, current/potential_total_value_of_award) on the latest row can be stale.
+    obligated, exercised, all_options = _tx_sums(db, [award_id]).get(award_id, (None, None, None))
     return {
         "id": None, "generated_unique_award_id": award_id, "piid": a["award_id_piid"],
         "category": "idv" if is_idv else "contract", "type": typ, "type_description": typ_desc,
         "description": a["prime_award_base_transaction_description"],
-        "total_obligation": _money(a["total_dollars_obligated"]), "subaward_count": None, "total_subaward_amount": None,
+        "total_obligation": _money(obligated), "subaward_count": None, "total_subaward_amount": None,
         "date_signed": _day(a["award_first_action_date"]),
-        "base_exercised_options": None if is_idv else _money(a["current_total_value_of_award"]),
-        "base_and_all_options": _money(a["potential_total_value_of_award"]),
+        "base_exercised_options": None if is_idv else _money(exercised),
+        "base_and_all_options": _money(all_options),
         "total_account_outlay": _money(outlay), "total_account_obligation": _money(a["total_dollars_obligated"]),
         "account_outlays_by_defc": _defc(a, outlay), "account_obligations_by_defc": _defc(a, a["total_dollars_obligated"]),
         "parent_award": parent, "latest_transaction_contract_data": ltcd,
@@ -2124,7 +2139,8 @@ def award_detail(award_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 AMOUNT_COLS = ("award_id_piid, awarding_sub_agency_code, parent_award_agency_id, award_or_idv_flag, "
-               "total_dollars_obligated, current_total_value_of_award, potential_total_value_of_award")
+               "contract_award_unique_key")
+MAX_SUM_AWARDS = 3000  # child + grandchild awards whose transactions idv_amounts sums (about 1 ms each)
 MAX_CHILD_IDVS = 5000
 
 
@@ -2135,11 +2151,26 @@ def _children(db: Any, piid: str, agency: str) -> list[tuple]:
     return [r for r in rows if r[2] == agency]
 
 
-def _sums(rows: list[tuple]) -> tuple[int, float, float, float]:
+def _tx_sums(db: Any, keys: list[str]) -> dict[str, tuple[Any, Any, Any]]:
+    """{award key: (obligated, base and exercised options, base and all options)}: sums over the award's
+    transactions, which is how USAspending computes an award's totals. One indexed equality per award (~1 ms);
+    an IN list or a join makes DuckDB scan every transaction."""
+    out: dict[str, tuple[Any, Any, Any]] = {}
+    for k in dict.fromkeys(keys):
+        row = db.execute("SELECT count(*), sum(federal_action_obligation), sum(base_and_exercised_options_value), "
+                         "sum(base_and_all_options_value) FROM tx WHERE contract_award_unique_key = ?", [k]).fetchone()
+        if row and row[0]:
+            out[k] = (row[1], row[2], row[3])
+    return out
+
+
+def _sums(db: Any, rows: list[tuple]) -> tuple[int, float, float, float]:
     from decimal import Decimal
     zero = Decimal(0)
-    return (len(rows), float(sum((r[4] or zero for r in rows), zero)), float(sum((r[5] or zero for r in rows), zero)),
-            float(sum((r[6] or zero for r in rows), zero)))
+    got = _tx_sums(db, [r[4] for r in rows])
+    vals = [got.get(r[4], (None, None, None)) for r in rows]
+    return (len(rows), float(sum((v[0] or zero for v in vals), zero)), float(sum((v[1] or zero for v in vals), zero)),
+            float(sum((v[2] or zero for v in vals), zero)))
 
 
 def idv_amounts(award_id: str) -> dict[str, Any]:
@@ -2152,8 +2183,6 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
     db, _ = _connections()
     if not _key_exists(db, award_id):
         raise Pass("idv_not_in_copy")
-    if _kids_source(db, AMOUNT_COLS) == "hot.idv_kids":
-        return _idv_amounts_out(award_id, *_idv_amounts_hot(db, piid, agency))
     kids = _children(db, piid, agency)
     child_idvs = [r for r in kids if r[3] == "IDV"]
     child_awards = [r for r in kids if r[3] == "AWARD"]
@@ -2173,43 +2202,9 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
                 queue.append((r[0], r[1]))
             else:
                 grand.append(r)
-    return _idv_amounts_out(award_id, len(child_idvs), _sums(child_awards), _sums(grand))
-
-
-_SUM_SQL = ("count(*), coalesce(sum(total_dollars_obligated), 0), coalesce(sum(current_total_value_of_award), 0), "
-            "coalesce(sum(potential_total_value_of_award), 0)")
-
-
-def _idv_amounts_hot(db: Any, piid: str, agency: str) -> tuple[int, tuple, tuple]:
-    """The same rollup with the sums in SQL on hot.idv_kids (only child IDV keys come back to Python)."""
-    from decimal import Decimal
-
-    def level(p: str, ag: str) -> tuple[list[tuple[str, str]], list[Any]]:
-        idvs = db.execute("SELECT award_id_piid, awarding_sub_agency_code FROM hot.idv_kids WHERE "
-                          "parent_award_id_piid = ? AND parent_award_agency_id = ? AND award_or_idv_flag = 'IDV'",
-                          [p, ag]).fetchall()
-        row = db.execute(f"SELECT {_SUM_SQL} FROM hot.idv_kids WHERE parent_award_id_piid = ? AND "
-                         "parent_award_agency_id = ? AND award_or_idv_flag = 'AWARD'", [p, ag]).fetchone()
-        return [tuple(r) for r in idvs], [row[0], *(Decimal(str(v)) for v in row[1:])]
-
-    def out(t: list[Any]) -> tuple:
-        return (t[0], float(t[1]), float(t[2]), float(t[3]))
-
-    child_idvs, child = level(piid, agency)
-    seen = {(piid, agency)}
-    acc: list[Any] = [0, Decimal(0), Decimal(0), Decimal(0)]
-    queue = list(child_idvs)
-    while queue:
-        key = queue.pop()
-        if key in seen or key[0] is None:
-            continue
-        seen.add(key)
-        if len(seen) > MAX_CHILD_IDVS:
-            raise Pass("idv_too_many_children")
-        more, sums = level(*key)
-        queue += more
-        acc = [x + y for x, y in zip(acc, sums)]
-    return len(child_idvs), out(child), out(acc)
+    if len(child_awards) + len(grand) > MAX_SUM_AWARDS:
+        raise Pass("idv_too_many_awards_to_sum")
+    return _idv_amounts_out(award_id, len(child_idvs), _sums(db, child_awards), _sums(db, grand))
 
 
 def _idv_amounts_out(award_id: str, n_child_idvs: int, child: tuple, grand: tuple) -> dict[str, Any]:
@@ -2512,42 +2507,59 @@ def _ac_args(body: dict[str, Any]) -> tuple[str, int]:
     return text, max(1, min(int(body.get("limit") or 10), 500))
 
 
+_UEI_OR_DUNS = re.compile(r"^(?:[0-9A-Z]{12}|[0-9]{9})$")
+AC_RECIPIENT_SCAN = 20000  # award ids read from the keyword index per query; an even sample when there are more
+
+
+def _ac_recipient_query(tokens: list[str]) -> str:
+    """FTS5 query over recipient names that matches what live's recipient autocomplete matches: the text as a phrase
+    whose last word may be partial (anywhere in the name), or every word, whole, in any order."""
+    phrase = '"' + " ".join(tokens) + '"*'
+    if len(tokens) == 1:
+        return "recipient_name : " + phrase
+    every = " AND ".join('"' + t + '"' for t in tokens)
+    return f"recipient_name : ({phrase} OR ({every}))"
+
+
+def _ac_name_matches(name: str, tokens: list[str]) -> bool:
+    """The same rule as _ac_recipient_query, on one name (a recipient's latest name may differ from the matched one)."""
+    have = re.findall(r"[0-9a-z]+", name.lower())
+    want = [t.lower() for t in tokens]
+    if all(w in have for w in want):  # every word, whole, in any order
+        return True
+    n = len(want)
+    return any(have[i:i + n - 1] == want[:-1] and have[i + n - 1].startswith(want[-1])
+               for i in range(len(have) - n + 1))
+
+
 def autocomplete_recipient(body: dict[str, Any]) -> dict[str, Any]:
-    """Recipient names: recent contractors (by 12-month amount, names starting with the text first), then
-    any other name in the keyword index (most awards first)."""
+    """Recipient names, matched and ranked the way live's recipient autocomplete does (USAspending's recipient
+    index: a phrase whose last word may be partial, or all words in any order; names with more recipients first,
+    then by name). The copy holds contract recipients only, so it answers only when it finds a full page of names:
+    with fewer, live may hold more (grant, loan and other assistance recipients) and the call passes through."""
     text, limit = _ac_args(body)
     up = text.upper()
-    names: list[str] = []
-    try:
-        recent = [r for r in _warm_get("recipients") if r[4] != "P" and up in r[6]]
-    except Pass:
-        recent = []
-    recent.sort(key=lambda r: not r[6].startswith(up))
-    for r in recent:
-        if r[3] and r[3] not in names:
-            names.append(r[3])
-        if len(names) >= limit:
-            break
+    if _UEI_OR_DUNS.match(up):
+        raise Pass("recipient_id_text")  # live also matches UEI / DUNS values; not in this index
+    tokens = re.findall(r"[0-9A-Za-z]+", text)
+    if not tokens:
+        raise Pass("search_text")
+    db, fts = _connections()
+    ids = [r[0] for r in fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
+                                     (_ac_recipient_query(tokens), AC_RECIPIENT_SCAN * 5))]
+    if not ids:
+        raise Pass("recipient_not_in_copy")
+    sample = ids[::max(1, len(ids) // AC_RECIPIENT_SCAN)][:AC_RECIPIENT_SCAN]
+    cols = {"recipient_name", "recipient_uei", "recipient_duns", "action_date"}
+    # Live counts recipient records per name (one per UEI / DUNS): each recipient's latest name, counted once.
+    rows = db.execute(
+        f"SELECT name, count(*) AS n FROM (SELECT coalesce(recipient_uei, recipient_duns, recipient_name) AS rid, "
+        f"arg_max(recipient_name, action_date) AS name FROM {_awards_by_rowid(db, cols)} "
+        "WHERE award_rowid IN (SELECT unnest(?::BIGINT[])) AND recipient_name IS NOT NULL GROUP BY 1) "
+        "GROUP BY 1 ORDER BY n DESC, name", [sample]).fetchall()
+    names = [r[0] for r in rows if _ac_name_matches(r[0], tokens)][:limit]
     if len(names) < limit:
-        tokens = re.findall(r"[0-9A-Za-z]+", text)
-        if tokens:
-            db, fts = _connections()
-            phrase = 'recipient_name : "' + " ".join(tokens) + '"*'
-            # Award ids only (reading the index's stored text is slow), an even sample of them, then the
-            # names from the awards table: a name's share of the sample ranks it.
-            ids = [r[0] for r in fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT 20000",
-                                             (phrase,))]
-            sample = ids[::max(1, len(ids) // 1000)][:1000]
-            counts: dict[str, int] = dict(db.execute(
-                f"SELECT recipient_name, count(*) FROM {_awards_by_rowid(db, {'recipient_name'})} "
-                "WHERE award_rowid IN (SELECT unnest(?::BIGINT[])) "
-                "AND recipient_name IS NOT NULL GROUP BY 1", [sample]).fetchall()) if sample else {}
-            for n in sorted(counts, key=lambda n: (not n.upper().startswith(up), -counts[n], n)):
-                if n not in names:
-                    names.append(n)
-                if len(names) >= limit:
-                    break
-    names = names[:limit]
+        raise Pass("recipient_page_not_full")
     return {"count": len(names),
             "results": [{"recipient_name": n, "recipient_level": None, "uei": None, "duns": None} for n in names],
             "messages": list(RECIPIENT_AC_MESSAGES)}
@@ -2661,6 +2673,12 @@ _CACHE: collections.OrderedDict[tuple, dict[str, Any]] = collections.OrderedDict
 _CACHE_LOCK = threading.Lock()
 
 
+def _log_error(method: str, path: Any, e: BaseException) -> None:
+    """One stderr line per copy error that sends a call to live: the endpoint pattern and the error type only (never
+    its message or the request, which can carry a caller's search text)."""
+    print(f"copy error: {_path_pattern(method, path)} {type(e).__name__}; passed to live", file=sys.stderr, flush=True)
+
+
 def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, Any]:
     SNAP.refresh()
     if SNAP.disabled():
@@ -2689,6 +2707,7 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     except Pass as p:
         return {"pass": str(p)}
     except (duckdb.Error, sqlite3.Error, ValueError, TypeError, KeyError) as e:
+        _log_error(method, path, e)
         return {"pass": "error_" + type(e).__name__}
     result = {"answer": answer, "data_date": SNAP.manifest.get("data_date")}
     if key is not None:
@@ -2790,6 +2809,7 @@ async def answer(request: Request) -> JSONResponse:
                 pass
         result = {"pass": "timeout"}
     except Exception as e:  # noqa: BLE001 - any failure is a pass; the caller asks USAspending
+        _log_error(method, path, e)
         result = {"pass": "error_" + type(e).__name__}
     _record(_path_pattern(method, path), _outcome(result), time.monotonic() - t0)
     return JSONResponse(result)

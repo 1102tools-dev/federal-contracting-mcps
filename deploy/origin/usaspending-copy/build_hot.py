@@ -118,7 +118,7 @@ KID_COLS = ("parent_award_id_piid, parent_award_agency_id, contract_award_unique
             "funding_agency_name, awarding_agency_name, ordering_period_end_date, total_dollars_obligated, "
             "current_total_value_of_award, potential_total_value_of_award, period_of_performance_current_end_date, "
             "period_of_performance_potential_end_date, award_base_start_date, recipient_name, recipient_uei, "
-            "recipient_duns, recipient_parent_uei, recipient_parent_duns")
+            "recipient_duns, recipient_parent_uei, recipient_parent_duns, award_sum_obligation")
 
 DISPLAY_NARROW = tuple(c.strip() for c in (
     "award_rowid, contract_award_unique_key, award_id_piid, parent_award_id_piid, parent_award_agency_id, "
@@ -131,7 +131,8 @@ DISPLAY_NARROW = tuple(c.strip() for c in (
     "primary_place_of_performance_state_code, prime_award_base_transaction_description, product_or_service_code, "
     "product_or_service_code_description, recipient_duns, recipient_name, recipient_parent_duns, "
     "recipient_parent_name, recipient_parent_uei, recipient_uei, total_dollars_obligated, "
-    "total_outlayed_amount_for_overall_award, type_of_contract_pricing_code, type_of_idc, type_of_set_aside_code "
+    "total_outlayed_amount_for_overall_award, type_of_contract_pricing_code, type_of_idc, type_of_set_aside_code, "
+    "award_sum_obligation "
 ).split(","))
 DISPLAY_DETAIL = tuple(c.strip() for c in (
     "awarding_office_name, clinger_cohen_act_planning, clinger_cohen_act_planning_code, "

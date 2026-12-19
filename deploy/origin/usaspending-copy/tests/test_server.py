@@ -26,10 +26,12 @@ DATE_COLS = {"action_date", "period_of_performance_start_date", "period_of_perfo
              "award_base_start_date"}
 MONEY_COLS = {"federal_action_obligation", "total_dollars_obligated", "total_outlayed_amount_for_overall_award",
               "current_total_value_of_award", "potential_total_value_of_award",
+              "base_and_exercised_options_value", "base_and_all_options_value",
               *(f"highly_compensated_officer_{i}_amount" for i in range(1, 6))}
 EXTRA_COLS = ["contract_award_unique_key", "contract_transaction_unique_key", "action_date", "federal_action_obligation",
               "modification_number", "transaction_description", "action_type_code", "action_type",
-              "awarding_agency_code", "funding_agency_code", "period_of_performance_start_date"]
+              "awarding_agency_code", "funding_agency_code", "period_of_performance_start_date",
+              "base_and_exercised_options_value", "base_and_all_options_value"]
 
 
 def _columns(server) -> list[str]:
@@ -66,8 +68,10 @@ def _rows():
         _tx("CONT_IDV_GS00Q14_4732", "T-IDV-0", "2015-01-05", 0, award_id_piid="GS00Q14", award_or_idv_flag="IDV",
             idv_type_code="B", idv_type="IDC", type_of_idc="INDEFINITE DELIVERY / INDEFINITE QUANTITY",
             type_of_idc_code="B", recipient_name="ACME CORP", recipient_uei="UEIACME00001",
-            potential_total_value_of_award=1000, current_total_value_of_award=500),
+            potential_total_value_of_award=1000, current_total_value_of_award=500,
+            base_and_exercised_options_value=500, base_and_all_options_value=1000),
         _tx("CONT_AWD_TO1_4732_GS00Q14_4732", "T-TO1-0", "2003-02-01", 100, award_id_piid="TO1",
+            base_and_exercised_options_value=150, base_and_all_options_value=250,
             award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER", parent_award_id_piid="GS00Q14",
             parent_award_agency_id="4732", recipient_name="ACME CORP", recipient_uei="UEIACME00001",
             recipient_parent_uei="UEIPARENT001", recipient_parent_name="ACME HOLDINGS",
@@ -75,6 +79,7 @@ def _rows():
             product_or_service_code="R499", product_or_service_code_description="SUPPORT- PROFESSIONAL: OTHER",
             naics_code="541512", naics_description="Computer Systems Design Services"),
         _tx("CONT_AWD_TO1_4732_GS00Q14_4732", "T-TO1-1", str(RECENT), 50, mod="P00001", award_id_piid="TO1",
+            base_and_exercised_options_value=50, base_and_all_options_value=50,
             transaction_description="BODY ARMOR VESTS AND SONAR-ARRAY REPAIRS",
             award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER", parent_award_id_piid="GS00Q14",
             parent_award_agency_id="4732", recipient_name="ACME CORP", recipient_uei="UEIACME00001",
@@ -84,10 +89,13 @@ def _rows():
             naics_code="541512", naics_description="Computer Systems Design Services",
             primary_place_of_performance_state_code="VA", primary_place_of_performance_state_name="VIRGINIA",
             primary_place_of_performance_country_code="USA", primary_place_of_performance_country_name="UNITED STATES"),
+        # TO2's award-level bulk columns are stale (as for N6523623F3039 in the 2026-12-19 audit): USAspending
+        # reports the sums of its transactions (25 obligated, 40 exercised, 60 all options), not these.
         _tx("CONT_AWD_TO2_4732_GS00Q14_4732", "T-TO2-0", str(RECENT), 25, award_id_piid="TO2",
             award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER", parent_award_id_piid="GS00Q14",
             parent_award_agency_id="4732", recipient_name="BETA LLC", recipient_uei="UEIBETA00001",
-            total_dollars_obligated=25, current_total_value_of_award=40, potential_total_value_of_award=60,
+            total_dollars_obligated=9025, current_total_value_of_award=9040, potential_total_value_of_award=9060,
+            base_and_exercised_options_value=40, base_and_all_options_value=60,
             product_or_service_code="D302", product_or_service_code_description="IT AND TELECOM- SYSTEMS DEVELOPMENT",
             naics_code="541511", naics_description="Custom Computer Programming Services",
             primary_place_of_performance_state_code="MD", primary_place_of_performance_state_name="MARYLAND",
@@ -98,7 +106,8 @@ def _rows():
         _tx("CONT_AWD_CALL1_4732_BPA1_4732", "T-CALL-0", str(RECENT), 10, award_id_piid="CALL1",
             award_or_idv_flag="AWARD", award_type_code="A", award_type="BPA CALL", parent_award_id_piid="BPA1",
             parent_award_agency_id="4732", recipient_name="BETA LLC", recipient_uei="UEIBETA00001",
-            total_dollars_obligated=10, current_total_value_of_award=11, potential_total_value_of_award=12),
+            total_dollars_obligated=10, current_total_value_of_award=11, potential_total_value_of_award=12,
+            base_and_exercised_options_value=11, base_and_all_options_value=12),
         # Same PIID under another agency: not a child.
         _tx("CONT_AWD_TO9_9700_GS00Q14_9700", "T-TO9-0", str(RECENT), 999, award_id_piid="TO9",
             award_or_idv_flag="AWARD", award_type_code="C", parent_award_id_piid="GS00Q14",
@@ -246,11 +255,32 @@ def test_autocompletes(srv):
                                 "subtier_agency": {"abbreviation": "VA", "name": "Department of Veterans Affairs"}}
     assert ask(srv, "POST", "/api/v2/autocomplete/awarding_agency/", {"search_text": "veterans"})["answer"][
         "results"] == []
-    rc = ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": "acme", "limit": 5})["answer"]
+    rc = ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": "acme", "limit": 1})["answer"]
     assert rc["count"] == 1 and rc["results"] == [{"recipient_name": "ACME CORP", "recipient_level": None,
                                                     "uei": None, "duns": None}]
-    old = ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": "gam", "limit": 5})["answer"]
+    old = ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": "gam", "limit": 1})["answer"]
     assert old["results"][0]["recipient_name"] == "GAMMA INC"
+
+
+def test_autocomplete_recipient_matches_live_rules(srv):
+    """Audit 2026-12-19: "HAMILTON BOOZ ALLEN" gave 0 names (live 8), a grant recipient gave 0 (live 1)."""
+    def ac(text, limit=1):
+        return ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": text, "limit": limit})
+    # Every word, in any order (live's match with operator AND), and a phrase with a partial last word.
+    assert ac("corp acme")["answer"]["results"][0]["recipient_name"] == "ACME CORP"
+    assert ac("acme co")["answer"]["results"][0]["recipient_name"] == "ACME CORP"
+    # Fewer names than asked: live may also hold assistance recipients the copy lacks, so live answers.
+    assert ac("acme", limit=5) == {"pass": "recipient_page_not_full"}
+    # Nothing in the contracts copy is never an empty answer (a grant recipient, say): live answers.
+    assert ac("pennsylvania department of human services") == {"pass": "recipient_not_in_copy"}
+    # UEI / DUNS text: live matches those fields too.
+    assert ac("UEIACME00001") == {"pass": "recipient_id_text"}
+    assert ac("123456789") == {"pass": "recipient_id_text"}
+    # Names with more recipients rank first, then by name (live's terms aggregation order).
+    assert srv._ac_name_matches("BOOZ ALLEN HAMILTON INC", ["hamilton", "booz", "allen"])
+    assert srv._ac_name_matches("LOCKHEED MARTIN CORP", ["martin", "corp"])
+    assert srv._ac_name_matches("LOCKHEED MARTIN CORP", ["martin", "co"])
+    assert not srv._ac_name_matches("LOCKHEED MARTIN CORP", ["martin", "inc"])
 
 
 def test_contracts_only_note(srv):
@@ -856,7 +886,7 @@ def test_warm_lists_from_hot_without_waiting(hot, monkeypatch):
     warm(hot)
     calls = [("/api/v2/recipient/", {"award_type": "contracts", "limit": 10}),
              ("/api/v2/recipient/", {"award_type": "contracts", "keyword": "acme"}),
-             ("/api/v2/autocomplete/recipient/", {"search_text": "acme"}),
+             ("/api/v2/autocomplete/recipient/", {"search_text": "acme", "limit": 1}),
              ("/api/v2/autocomplete/psc/", {"search_text": "professional"}),
              ("/api/v2/autocomplete/naics/", {"search_text": "5415"}),
              ("/api/v2/autocomplete/awarding_agency/", {"search_text": "army"}),
@@ -976,3 +1006,57 @@ def test_caller_may_shorten_the_query_limit_and_health_names_the_base(srv, monke
     r = client.post("/answer", json={"method": "GET", "path": "/api/v2/awards/x/", "seconds": 600}).json()
     assert r == {"answer": {}, "data_date": "x"}
     assert client.get("/health").json()["base"] == srv.SNAP.manifest["base"]
+
+
+# ---------------------------------------------------------------------------
+# Regressions from the 2026-12-19 audit (copy answers that differed from live)
+# ---------------------------------------------------------------------------
+
+def test_award_totals_are_transaction_sums(srv):
+    """Award amounts are the sums of the award's transactions (USAspending's rule), not the bulk file's award-level
+    columns on the latest row: TO2 carries stale 9025 / 9040 / 9060 there (live: 25 / 40 / 60)."""
+    d = ask(srv, "GET", "/api/v2/awards/CONT_AWD_TO2_4732_GS00Q14_4732/")["answer"]
+    assert (d["total_obligation"], d["base_exercised_options"], d["base_and_all_options"]) == (25.0, 40.0, 60.0)
+    search = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "award_ids": ["TO2"]},
+              "fields": ["Award ID", "Award Amount"], "sort": "Award Amount", "order": "desc", "limit": 5}
+    assert ask(srv, "POST", "/api/v2/search/spending_by_award/", search)["answer"]["results"][0]["Award Amount"] == 25.0
+    # The award_amounts filter reads the same total: TO2 is not a $1,000+ award.
+    big = {**search, "filters": {"award_type_codes": ["A", "B", "C", "D"], "naics_codes": ["541511"],
+                                 "award_amounts": [{"lower_bound": 1000}]}}
+    assert ask(srv, "POST", "/api/v2/search/spending_by_award/", big)["answer"]["results"] == []
+    small = {**big, "filters": {**big["filters"], "award_amounts": [{"lower_bound": 20, "upper_bound": 30}]}}
+    assert [r["Award ID"] for r in ask(srv, "POST", "/api/v2/search/spending_by_award/", small)["answer"]["results"]] \
+        == ["TO2"]
+    kids = ask(srv, "POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732", "type": "child_awards",
+                                                       "sort": "obligated_amount", "order": "desc"})["answer"]
+    assert [(r["piid"], r["obligated_amount"]) for r in kids["results"]] == [("TO1", 150.0), ("TO2", 25.0)]
+    act = ask(srv, "POST", "/api/v2/idvs/activity/", {"award_id": "CONT_IDV_GS00Q14_4732", "limit": 10})["answer"]
+    to2 = next(r for r in act["results"] if r["piid"] == "TO2")
+    assert (to2["obligated_amount"], to2["awarded_amount"]) == (25.0, 60.0)
+
+
+def test_award_keywords_skip_modification_descriptions(srv):
+    """Award search matches the award's own fields; a word only in a modification's description (TO1 P00001:
+    "BODY ARMOR VESTS AND SONAR-ARRAY REPAIRS") does not match the award (live's award index has no such field)."""
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "keywords": ["sonar"]},
+            "fields": ["Award ID", "Award Amount"], "sort": "Award Amount", "order": "desc", "limit": 5}
+    assert ask(srv, "POST", "/api/v2/search/spending_by_award/", body)["answer"]["results"] == []
+    cnt = ask(srv, "POST", "/api/v2/search/spending_by_award_count/", {"filters": {"keywords": ["sonar"]}})
+    assert cnt["answer"]["results"]["contracts"] == 0
+    # The award's own fields still match (recipient name, NAICS description).
+    hit = {**body, "filters": {**body["filters"], "keywords": ["computer systems design"]}}
+    assert [r["Award ID"] for r in ask(srv, "POST", "/api/v2/search/spending_by_award/", hit)["answer"]["results"]] \
+        == ["TO1"]
+    assert srv.AWARD_KW_COLS.startswith("{") and "tx_descriptions" not in srv.AWARD_KW_COLS
+
+
+def test_copy_errors_are_logged_by_type_only(srv, monkeypatch, capsys):
+    def boom(_body):
+        raise srv.duckdb.IOException("disk read failed at /data/secret-path for 'some search text'")
+    monkeypatch.setitem(srv.ROUTES, ("POST", "/api/v2/search/spending_by_award/"), boom)
+    srv._CACHE.clear()
+    assert ask(srv, "POST", "/api/v2/search/spending_by_award/", {"filters": {"keywords": ["x"]}}) == {
+        "pass": "error_IOException"}
+    err = capsys.readouterr().err
+    assert "copy error: /api/v2/search/spending_by_award/ IOException; passed to live" in err
+    assert "secret" not in err and "search text" not in err
