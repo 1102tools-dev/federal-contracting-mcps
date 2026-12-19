@@ -211,6 +211,41 @@ def fetch_export(data: str, label: str, date_type: str, window: tuple, agency: d
     return name
 
 
+REFETCH_FILE = "refetch_days.json"  # in DATA; compare_live.py adds days whose totals are off from live
+MAX_REFETCH_RANGES = 6
+
+
+def refetch_ranges(data: str) -> tuple[list[str], list[tuple[dt.date, dt.date]]]:
+    """(the days listed in DATA/refetch_days.json, those days as at most MAX_REFETCH_RANGES (first, last) runs of
+    consecutive days, oldest first). A missing or unreadable file is no days."""
+    try:
+        with open(os.path.join(data, REFETCH_FILE)) as f:
+            days = sorted({dt.date.fromisoformat(str(d)) for d in json.load(f)})
+    except (OSError, ValueError, TypeError):
+        return [], []
+    ranges: list[list[dt.date]] = []
+    for d in days:
+        if ranges and (d - ranges[-1][1]).days <= 1:
+            ranges[-1][1] = d
+        else:
+            ranges.append([d, d])
+    return [str(d) for d in days], [(a, b) for a, b in ranges[:MAX_REFETCH_RANGES]]
+
+
+def clear_refetch(data: str, done: list[tuple[dt.date, dt.date]]) -> None:
+    """Drop the re-fetched days from DATA/refetch_days.json (days added meanwhile stay)."""
+    path = os.path.join(data, REFETCH_FILE)
+    listed, _ = refetch_ranges(data)
+    left = [d for d in listed if not any(a <= dt.date.fromisoformat(d) <= b for a, b in done)]
+    if left:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(left, f)
+        os.replace(tmp, path)
+    elif os.path.exists(path):
+        os.remove(path)
+
+
 def export_made_at(name: str) -> dt.datetime | None:
     """When USAspending made an export file, from its name (All_PrimeTransactions_2026-12-19_H11M30S42497617.zip,
     UTC), or None when the name carries no time."""
@@ -627,6 +662,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
     deletes: list[str] = []
     deletes_from = None
     deletes_failed = False
+    refetched: list[tuple[dt.date, dt.date]] = []
     if args.promote:
         new = args.promote
         if not os.path.isfile(os.path.join(data, new, "base.json")) or new.endswith(".tmp"):
@@ -662,6 +698,14 @@ def main(argv: list[str] | None = None, runner=None) -> int:
                                       args.wait_minutes, args.min_rows_per_day),
                          fetch_export(data, "DoD released records", "action_date", win["dod_actions"], DOD,
                                       args.wait_minutes, 1)]
+                for a, b in refetch_ranges(data)[1]:
+                    # Days whose totals were off from live: re-fetch them whole (rows replace by transaction key).
+                    try:
+                        names.append(fetch_export(data, f"re-fetch {a} to {b}", "action_date", (a, b), ALL,
+                                                  args.wait_minutes))
+                        refetched.append((a, b))
+                    except (SystemExit, OSError, ValueError, KeyError) as e:
+                        alert(f"re-fetch of {a} to {b} failed ({e}); left for the next run")
             except SmallExportError as e:
                 alert(f"{e}. Treated as an incomplete export: nothing applied; {live} stays live with data date "
                       f"{manifest.get('data_date')}; the next run fetches from {win['modified'][0]} again")
@@ -718,6 +762,9 @@ def main(argv: list[str] | None = None, runner=None) -> int:
     if deletes_from:
         manifest["deletes_from"] = deletes_from
     make_live(data, manifest, new, data_date, changes_through)
+    if refetched:
+        clear_refetch(data, refetched)
+        log(f"re-fetched days applied: {', '.join(f'{a} to {b}' for a, b in refetched)}")
 
     # Keep the new base and the one it replaced; readers finish on the old one within seconds.
     keep = {new, live}

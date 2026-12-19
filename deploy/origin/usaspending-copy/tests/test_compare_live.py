@@ -100,3 +100,16 @@ def test_live_index_drift_is_a_note_and_a_missing_day_is_a_mismatch():
 def test_day_checks_cover_sixty_days_ending_four_days_back():
     days = [q for q in cl.queries(dt.date(2026, 12, 19)) if q["kind"] == "day_total"]
     assert len(days) == 60 and days[0]["name"] == "day total 2026-12-15" and days[-1]["name"] == "day total 2026-10-17"
+
+
+def test_off_days_go_to_the_refetch_file(tmp_path):
+    import compare_live
+    path = tmp_path / "refetch_days.json"
+    path.write_text('["2026-11-06"]')
+    assert compare_live.add_refetch_days(str(path), ["2026-11-10", "2026-11-06"]) == ["2026-11-06", "2026-11-10"]
+    assert compare_live.json.loads(path.read_text()) == ["2026-11-06", "2026-11-10"]
+    try:
+        compare_live.add_refetch_days(str(tmp_path / "nope" / "f.json"), ["2026-11-10"])
+        assert False
+    except OSError:
+        pass
