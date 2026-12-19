@@ -26,6 +26,8 @@ export type RetiredService = {
   name: string;
   /** Folder under servers/, e.g. "gsa-perdiem-mcp". */
   packageDir: string;
+  /** The server's free bulk-download page, e.g. {data: "GSA Per Diem rate", url: "https://1102tools.com/perdiem-downloads"}. */
+  downloads?: {data: string; url: string};
   /** The ChatGPT app domain-verification token served at /.well-known/openai-apps-challenge. */
   openaiChallenge?: string;
 };
@@ -34,21 +36,31 @@ export type RetiredService = {
 
 export const RETIRED_DATE = "December 19, 2026";
 
-/** The one notice: the install_locally result, the initialize / server/discover
- * instructions and the / page. {name} and {setup} are filled in per server. */
-export const RETIRED_NOTICE = "The hosted {name} server is no longer supported. "
-  + "It still works as a free local install in the Claude or ChatGPT desktop app: {setup}. "
-  + "To give the core servers long-term support, 1102tools now focuses on SAM.gov, USAspending and eCFR. "
+/** The notice, one paragraph per entry; {name}, {setup}, {data} and {downloads}
+ * are filled in per server. The install_locally result and the / page use all
+ * of it (DOWNLOADS only for servers with a downloads page); the initialize and
+ * server/discover instructions use only the first two sentences. */
+export const NOTICE_HEAD = "The hosted {name} server is no longer supported.";
+export const NOTICE_LOCAL = "It still works as a free local install in the Claude or ChatGPT desktop app: {setup}.";
+export const NOTICE_HELP = "No setup skills needed: give your AI the link and ask it to install the server or walk you through it.";
+export const NOTICE_DOWNLOADS = "The official {data} files are also free to download, ready for a spreadsheet or your own AI tools: {downloads}";
+export const NOTICE_FOCUS = "To give the core servers long-term support, 1102tools now focuses on SAM.gov, USAspending and eCFR. "
   + "Acquisition.gov stays hosted until the Revolutionary FAR Overhaul (RFO) is complete.";
 
 export const setupUrl = (s: RetiredService) => `${REPO}/tree/main/servers/${s.packageDir}#installation`;
 
+function fill(template: string, s: RetiredService): string {
+  return template.replaceAll("{name}", s.name).replaceAll("{setup}", setupUrl(s))
+    .replaceAll("{data}", s.downloads?.data ?? "").replaceAll("{downloads}", s.downloads?.url ?? "");
+}
+
 export function retiredMessage(s: RetiredService): string {
-  return RETIRED_NOTICE.replaceAll("{name}", s.name).replaceAll("{setup}", setupUrl(s));
+  const paragraphs = [NOTICE_HEAD, `${NOTICE_LOCAL} ${NOTICE_HELP}`, ...(s.downloads ? [NOTICE_DOWNLOADS] : []), NOTICE_FOCUS];
+  return paragraphs.map(p => fill(p, s)).join("\n\n");
 }
 
 export function instructions(s: RetiredService): string {
-  return retiredMessage(s);
+  return fill(`${NOTICE_HEAD} ${NOTICE_LOCAL}`, s);
 }
 
 export function retiredTool(s: RetiredService) {

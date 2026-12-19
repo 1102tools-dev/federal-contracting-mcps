@@ -2,11 +2,12 @@
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {test} from "node:test";
-import {HANDSHAKE_VERSIONS, MODERN_VERSION, RETIRED_TOOL, retiredMessage, retiredWorker, setupUrl, type RetiredService} from "./retired.ts";
+import {HANDSHAKE_VERSIONS, MODERN_VERSION, RETIRED_TOOL, instructions, retiredMessage, retiredWorker, setupUrl, type RetiredService} from "./retired.ts";
 
 const ROOT = new URL("../", import.meta.url);
 const SLUGS = ["gsa-perdiem", "bls-oews", "federal-register", "regulations-gov", "gsa-calc"];
-const SERVICE: RetiredService = {slug: "gsa-perdiem", name: "GSA Per Diem", packageDir: "gsa-perdiem-mcp", openaiChallenge: "token-123"};
+const SERVICE: RetiredService = {slug: "gsa-perdiem", name: "GSA Per Diem", packageDir: "gsa-perdiem-mcp",
+  downloads: {data: "GSA Per Diem rate", url: "https://1102tools.com/perdiem-downloads"}, openaiChallenge: "token-123"};
 const worker = retiredWorker(SERVICE, {pingMs: 5, maxMs: 12});
 const BASE = "https://gsa-perdiem.1102tools.com";
 
@@ -33,7 +34,7 @@ for (const version of HANDSHAKE_VERSIONS) {
     assert.equal(result.protocolVersion, version);
     assert.deepEqual(result.capabilities, {tools: {listChanged: false}});
     assert.equal(result.serverInfo.name, "gsa-perdiem");
-    assert.equal(result.instructions, retiredMessage(SERVICE));
+    assert.equal(result.instructions, instructions(SERVICE));
     assert.ok(result.instructions.includes(setupUrl(SERVICE)));
 
     const notified = await post({jsonrpc: "2.0", method: "notifications/initialized"}, headers);
@@ -92,7 +93,7 @@ test(`${MODERN_VERSION}: server/discover, tools/list and tools/call`, async () =
   const discover = await (await modern("server/discover")).json() as any;
   assert.deepEqual(discover.result.supportedVersions, [MODERN_VERSION]);
   assert.equal(discover.result.resultType, "complete");
-  assert.equal(discover.result.instructions, retiredMessage(SERVICE));
+  assert.equal(discover.result.instructions, instructions(SERVICE));
   assert.equal(discover.result._meta["io.modelcontextprotocol/serverInfo"].name, "gsa-perdiem");
 
   const list = await (await modern("tools/list")).json() as any;
@@ -153,12 +154,24 @@ test("home, privacy, terms, support and the ChatGPT domain token are served", as
   assert.equal((await worker.fetch(new Request(`${BASE}/nope`))).status, 404);
 });
 
-test("the notice renders with the server's name and its own setup link", () => {
-  assert.equal(retiredMessage(SERVICE),
-    "The hosted GSA Per Diem server is no longer supported. It still works as a free local install in the Claude or ChatGPT desktop app: "
-    + "https://github.com/1102tools-dev/federal-contracting-mcps/tree/main/servers/gsa-perdiem-mcp#installation. "
-    + "To give the core servers long-term support, 1102tools now focuses on SAM.gov, USAspending and eCFR. "
-    + "Acquisition.gov stays hosted until the Revolutionary FAR Overhaul (RFO) is complete.");
+test("the notice renders with the server's name, setup link and downloads page", () => {
+  const setup = "https://github.com/1102tools-dev/federal-contracting-mcps/tree/main/servers/gsa-perdiem-mcp#installation";
+  const focus = "To give the core servers long-term support, 1102tools now focuses on SAM.gov, USAspending and eCFR. "
+    + "Acquisition.gov stays hosted until the Revolutionary FAR Overhaul (RFO) is complete.";
+  assert.equal(retiredMessage(SERVICE), [
+    "The hosted GSA Per Diem server is no longer supported.",
+    `It still works as a free local install in the Claude or ChatGPT desktop app: ${setup}. `
+      + "No setup skills needed: give your AI the link and ask it to install the server or walk you through it.",
+    "The official GSA Per Diem rate files are also free to download, ready for a spreadsheet or your own AI tools: https://1102tools.com/perdiem-downloads",
+    focus,
+  ].join("\n\n"));
+  assert.equal(instructions(SERVICE),
+    `The hosted GSA Per Diem server is no longer supported. It still works as a free local install in the Claude or ChatGPT desktop app: ${setup}.`);
+  // No downloads page: the paragraph is left out.
+  const calc = retiredMessage({slug: "gsa-calc", name: "GSA CALC+", packageDir: "gsa-calc-mcp"});
+  assert.equal(calc.split("\n\n").length, 3);
+  assert.doesNotMatch(calc, /download/);
+  assert.ok(calc.endsWith(focus));
 });
 
 test("no user-facing sentence uses first person or 'plain English'", () => {
@@ -180,6 +193,9 @@ for (const slug of SLUGS) {
     }));
     const text = (await res.json() as any).result.content[0].text as string;
     assert.ok(text.includes(`/servers/`) && text.includes("#installation"));
+    const downloads: Record<string, string> = {"gsa-perdiem": "/perdiem-downloads", "bls-oews": "/bls-downloads", "federal-register": "/federal-register-downloads"};
+    if (downloads[slug]) assert.ok(text.includes(`https://1102tools.com${downloads[slug]}`));
+    else assert.doesNotMatch(text, /download/);
 
     const live = JSON.parse(readFileSync(new URL(`${slug}/wrangler.jsonc`, ROOT), "utf8"));
     const retired = JSON.parse(readFileSync(new URL(`${slug}/wrangler.retired.jsonc`, ROOT), "utf8"));

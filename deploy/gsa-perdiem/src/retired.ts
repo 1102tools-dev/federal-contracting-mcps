@@ -6,6 +6,7 @@ export default retiredWorker({
   slug: "gsa-perdiem",
   name: "GSA Per Diem",
   packageDir: "gsa-perdiem-mcp",
+  downloads: {data: "GSA Per Diem rate", url: "https://1102tools.com/perdiem-downloads"},
   openaiChallenge: "4iEnNO5K7K3FqOnh9tyUtH6Sno66LC2A6eY_6Xkejz8",
 });
 

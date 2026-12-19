@@ -6,6 +6,7 @@ export default retiredWorker({
   slug: "federal-register",
   name: "Federal Register",
   packageDir: "federal-register-mcp",
+  downloads: {data: "Federal Register", url: "https://1102tools.com/federal-register-downloads"},
   openaiChallenge: "NaKJN7H8hUpKoAEoBSJUbQDa_w4WAYixUTR-l3KJw-c",
 });
 
