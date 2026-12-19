@@ -1656,11 +1656,26 @@ def _over_time_scan(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], c
 def _over_time_hot(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], codes: list[str] | None,
                    start: str, end: str, group: str, parts: dict[str, list[str]]) -> dict[tuple[int, int], dict[str, float]] | None:
     """Sums from hot.recipient_month (one row per recipient, agency, award type and fiscal month) when the only
-    filters are award types and recipient text (name-scan form, or none) and the window covers whole fiscal months (the last month may be
-    partial when nothing in it falls after the end date). None: answer with the transaction scan."""
+    filters are award types plus either recipient text (name-scan form) or toptier agencies, and the window covers
+    whole fiscal months (the last month may be partial when nothing in it falls after the end date). None: answer
+    with the transaction scan."""
     import datetime as _dt
-    if not _hot("recipient_month") or set(k for k, v in filters.items() if v) - {"award_type_codes", "recipient_search_text"}:
+    used = set(k for k, v in filters.items() if v)
+    if not _hot("recipient_month") or used - {"award_type_codes", "recipient_search_text", "agencies"}:
         return None
+    # Agencies only without recipient text: with it the full query matches recipients through the keyword index,
+    # and moving those answers to the name scan would change them.
+    if {"agencies", "recipient_search_text"} <= used:
+        return None
+    ag_sql: list[str] = []
+    ag_args: list[Any] = []
+    for ag in filters.get("agencies") or []:
+        # recipient_month carries toptier awarding and funding agency names only; subtiers use the scan.
+        if set(ag) - {"type", "tier", "name"} or ag.get("type") not in ("awarding", "funding") \
+                or ag.get("tier") != "toptier":
+            return None
+        ag_sql.append(f"{ag['type']}_agency_name = ?")
+        ag_args.append(ag["name"])
     s_day, e_day = _dt.date.fromisoformat(start), _dt.date.fromisoformat(end)
     if s_day.day != 1 or s_day > e_day:
         return None
@@ -1701,16 +1716,14 @@ def _over_time_hot(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], co
     sums_sql = ", ".join(f"sum(r.obligation) FILTER (WHERE {conds[k][0]})" for k in keys)
     any_type = "(" + " OR ".join(conds[k][0] for k in keys) + ")"
     targs = [x for k in keys for x in conds[k][1]]
-    rcols = "recipient_name, recipient_uei, recipient_duns, recipient_parent_name, recipient_parent_uei, recipient_parent_duns"
-    on = " AND ".join(f"r.{c.strip()} IS NOT DISTINCT FROM m.{c.strip()}" for c in rcols.split(","))
     win = "(fiscal_year::INTEGER * 100 + fiscal_month) BETWEEN ? AND ?"
     wargs = [fy0 * 100 + fm0, fy1 * 100 + fm1]
-    # Match the (few) distinct recipients first, then sum only their rows.
-    sql = (f"WITH m AS (SELECT * FROM (SELECT DISTINCT {rcols} FROM hot.recipient_month WHERE {win}) WHERE {rcp_sql}) "
-           f"SELECT r.fiscal_year, r.fiscal_month, max(r.last_action_date), {sums_sql} "
-           f"FROM hot.recipient_month r SEMI JOIN m ON {on} WHERE {any_type} AND {win.replace('fiscal_', 'r.fiscal_')} "
-           f"GROUP BY 1, 2")
-    rows = db.execute(sql, [*wargs, *rcp_args, *targs, *targs, *wargs]).fetchall()
+    # The recipient match reads only the row's own recipient columns, so one filtered scan of the table gives the
+    # same rows as matching the distinct recipients first and joining back, without building that distinct set
+    # (17M rows into memory, 2-3 s a call on the full copy; this scan takes well under half a second).
+    sql = (f"SELECT fiscal_year, fiscal_month, max(last_action_date), {sums_sql} FROM hot.recipient_month r "
+           f"WHERE {any_type} AND {win} AND {' AND '.join([rcp_sql, *ag_sql])} GROUP BY 1, 2")
+    rows = db.execute(sql, [*targs, *targs, *wargs, *rcp_args, *ag_args]).fetchall()
     from decimal import Decimal
     exact: dict[tuple[int, int], dict[str, Decimal]] = {}
     for row in rows:

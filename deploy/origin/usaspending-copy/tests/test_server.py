@@ -682,6 +682,37 @@ def test_hot_over_time_falls_back(hot, monkeypatch):
         assert cold == warm_ and used[-1] is None, body
 
 
+def test_hot_over_time_agencies_same_answers(hot, monkeypatch):
+    """Toptier agency trends (no recipient text) sum from recipient_month with the full query's exact answers;
+    subtiers, and agencies together with recipient text, keep the transaction scan."""
+    used = []
+    real = hot._over_time_hot
+
+    def spy(*a):
+        r = real(*a)
+        used.append(r is not None)
+        return r
+    monkeypatch.setattr(hot, "_over_time_hot", spy)
+    ag = lambda t, n, **k: {"type": t, "tier": "toptier", "name": n, **k}
+    cases = [
+        ({"agencies": [ag("awarding", "General Services Administration")]}, True),
+        ({"agencies": [ag("awarding", "Department of Defense")], "award_type_codes": ["A", "B", "C", "D"]}, True),
+        ({"agencies": [ag("funding", "Department of Veterans Affairs")], "award_type_codes": hot.IDV_CODES}, True),
+        ({"agencies": [ag("awarding", "General Services Administration"),
+                       ag("funding", "Department of Veterans Affairs")]}, True),
+        ({"agencies": [ag("awarding", "Nobody")], "award_type_codes": ["C"]}, True),
+        ({"agencies": [{"type": "awarding", "tier": "subtier", "name": "Federal Acquisition Service"}]}, False),
+        ({"agencies": [ag("awarding", "General Services Administration")], "recipient_search_text": ["acme"]}, False),
+    ]
+    for f, want in cases:
+        for group in ("fiscal_year", "quarter", "month"):
+            body = {"group": group, "filters": {**f, "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
+            used.clear()
+            cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
+            assert "answer" in cold and cold == warm_, body
+            assert used == [False, want], body
+
+
 def test_hot_over_time_broad_recipient_scans_names(hot, monkeypatch):
     monkeypatch.setattr(hot, "MAX_KEYWORD_MATCHES", 0)  # every term "too broad": the name scan (parent names too)
     for terms in (["acme holdings"], ["UEIACME"], ["beta"]):
