@@ -46,7 +46,9 @@ DAY_CHECK_DAYS = 150    # days checked one by one, ending DAY_CHECK_LAG days ago
                         # (2026-12-19: Aug 11 to Sep 4 DoD actions, $3.4B, were 105-130 days back and unchecked)
 DAY_CHECK_LAG = 4       # late filings still land on the newest days
 DAY_MISSING = 0.05      # a day off by more than 5%: data missing or extra (lag seen up to 1.2%)
-REFETCH_DRIFT = 0.015   # a day off by more than 1.5% is re-fetched (cheap) even when it is not a mismatch
+REFETCH_DRIFT = 0.015
+# A day where the copy has up to this much MORE than live is live's index missing records (see cmp_day_total).
+COPY_EXTRA_MAX = 0.5   # a day off by more than 1.5% is re-fetched (cheap) even when it is not a mismatch
 # Days off by more than DAY_MISSING go to this file; the next sync re-fetches them by action date (sync.py
 # REFETCH_FILE). USAspending can republish a day's records late with their old last-modified dates (2026-11-10:
 # 128 civilian transactions, $159M, after 12-18), which the changed-records export never picks up again.
@@ -396,6 +398,11 @@ def cmp_day_total(live: dict, copy: dict) -> list[str]:
     if drift_ok(la, ca, DAY_MISSING, floor=1000.0):
         return [f"note: refetch: total: live {la:.2f} copy {ca:.2f} (more than {REFETCH_DRIFT:.1%} apart; queued for "
                 f"the next sync)"]
+    if la < ca <= la * (1 + COPY_EXTRA_MAX):
+        # FPDS spot checks (2026-12-19) found the copy's extra on such days were real contract actions that
+        # live's search index lacks; the copy is right, so this is a note, not an alarm. A doubled load
+        # (copy ~2x live) is still a mismatch.
+        return [f"note: total: live {la:.2f} copy {ca:.2f} (copy has more; live's index is missing records)"]
     return [f"total: live {la:.2f} copy {ca:.2f} (more than {DAY_MISSING:.0%} apart: data missing or extra)"]
 
 
