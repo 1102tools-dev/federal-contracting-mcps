@@ -6,7 +6,7 @@
 # come from the commit the matching server container runs (see copy-src.sh);
 # update.sh also fetches the files this reads, because this unit may not write
 # to the checkout. Usage:
-#   copy-sync.sh gsa-perdiem|bls-oews|acquisition-gov|acquisition-gov-raw
+#   copy-sync.sh acquisition-gov|acquisition-gov-raw
 #
 # acquisition-gov: when the parser version stored with the current snapshot is
 # not the loader's (a release changed the parser or the version), the loader
@@ -20,7 +20,7 @@
 set -euo pipefail
 slug=${1:?usage: copy-sync.sh <slug>}
 case "$slug" in
-  gsa-perdiem|bls-oews|acquisition-gov|acquisition-gov-raw) ;;
+  acquisition-gov|acquisition-gov-raw) ;;
   *) echo "unknown copy $slug" >&2; exit 2 ;;
 esac
 ROOT=${MCP_ORIGIN_ROOT:-/opt/mcp-origin}

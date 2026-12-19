@@ -50,39 +50,9 @@ upstream mcp_ecfr {
     keepalive 16;
 }
 
-upstream mcp_gsa_perdiem {
-    zone mcp_gsa_perdiem 64k;
-    server gsa-perdiem:8080 resolve;
-    keepalive 16;
-}
-
-upstream mcp_bls_oews {
-    zone mcp_bls_oews 64k;
-    server bls-oews:8080 resolve;
-    keepalive 16;
-}
-
 upstream mcp_acquisition_gov {
     zone mcp_acquisition_gov 64k;
     server acquisition-gov:8080 resolve;
-    keepalive 16;
-}
-
-upstream mcp_federal_register {
-    zone mcp_federal_register 64k;
-    server federal-register:8080 resolve;
-    keepalive 16;
-}
-
-upstream mcp_gsa_calc {
-    zone mcp_gsa_calc 64k;
-    server gsa-calc:8080 resolve;
-    keepalive 16;
-}
-
-upstream mcp_regulations_gov {
-    zone mcp_regulations_gov 64k;
-    server regulations-gov:8080 resolve;
     keepalive 16;
 }
 
@@ -115,48 +85,6 @@ server {
 
     location = /mcp {
         proxy_pass http://mcp_usaspending;
-    }
-
-    location / { return 404; }
-}
-
-server {
-    listen 8080;
-    server_name gsa-perdiem-origin.1102tools.com;
-    server_tokens off;
-    access_log /dev/stdout trace;
-
-    if ($http_x_origin_auth = "") { return 403; }
-    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
-
-    location = /health {
-        limit_except GET { deny all; }
-        proxy_pass http://mcp_gsa_perdiem;
-    }
-
-    location = /mcp {
-        proxy_pass http://mcp_gsa_perdiem;
-    }
-
-    location / { return 404; }
-}
-
-server {
-    listen 8080;
-    server_name bls-oews-origin.1102tools.com;
-    server_tokens off;
-    access_log /dev/stdout trace;
-
-    if ($http_x_origin_auth = "") { return 403; }
-    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
-
-    location = /health {
-        limit_except GET { deny all; }
-        proxy_pass http://mcp_bls_oews;
-    }
-
-    location = /mcp {
-        proxy_pass http://mcp_bls_oews;
     }
 
     location / { return 404; }
@@ -199,83 +127,6 @@ server {
 
     location = /mcp {
         proxy_pass http://mcp_ecfr;
-    }
-
-    location / { return 404; }
-}
-
-server {
-    listen 8080;
-    server_name federal-register-origin.1102tools.com;
-    server_tokens off;
-    access_log /dev/stdout trace;
-
-    if ($http_x_origin_auth = "") { return 403; }
-    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
-
-    location = /health {
-        limit_except GET { deny all; }
-        proxy_pass http://mcp_federal_register;
-    }
-
-    location = /mcp {
-        proxy_pass http://mcp_federal_register;
-    }
-
-    location / { return 404; }
-}
-
-server {
-    listen 8080;
-    server_name gsa-calc-origin.1102tools.com;
-    server_tokens off;
-    access_log /dev/stdout trace;
-
-    if ($http_x_origin_auth = "") { return 403; }
-    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
-
-    location = /health {
-        limit_except GET { deny all; }
-        proxy_pass http://mcp_gsa_calc;
-    }
-
-    location = /mcp {
-        proxy_pass http://mcp_gsa_calc;
-    }
-
-    location / { return 404; }
-}
-
-server {
-    listen 8080;
-    server_name regulations-gov-origin.1102tools.com;
-    server_tokens off;
-    access_log /dev/stdout trace;
-
-    if ($http_x_origin_auth = "") { return 403; }
-    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
-
-    location = /health {
-        limit_except GET { deny all; }
-        proxy_pass http://mcp_regulations_gov;
-    }
-
-    location = /mcp {
-        proxy_pass http://mcp_regulations_gov;
-        proxy_set_header Host container.internal;
-        proxy_set_header Connection "";
-        proxy_set_header X-Origin-Auth "";
-        proxy_set_header X-Forwarded-For "";
-        proxy_set_header X-Real-IP "";
-        proxy_set_header CF-Connecting-IP "";
-        proxy_set_header CF-Connecting-IPv6 "";
-        proxy_set_header True-Client-IP "";
-        proxy_set_header CF-IPCountry "";
-        proxy_set_header CF-Ray "";
-        proxy_set_header CF-Visitor "";
-        proxy_set_header CF-Worker "";
-        # The key goes only to the Regulations.gov server.
-        proxy_set_header X-Regulations-Key $http_x_regulations_key;
     }
 
     location / { return 404; }

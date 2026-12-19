@@ -37,7 +37,6 @@ def _setup_fake_origin(tmp_path: Path) -> dict[str, Path]:
     (work / "deploy" / "usaspending").mkdir(parents=True)
     (work / "deploy" / "origin" / "gateway.conf.template").write_text("gateway v1\n", encoding="utf-8")
     (work / "deploy" / "origin" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
-    (work / "deploy" / "origin" / "regulations_key.py").write_text("# key v1\n", encoding="utf-8")
     (work / "deploy" / "usaspending" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(work), "add", "."], check=True)
     subprocess.run(["git", "-C", str(work), "commit", "-m", "v1"], check=True, capture_output=True)
