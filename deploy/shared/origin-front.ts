@@ -100,7 +100,7 @@ export function originFront<E extends OriginEnv & {RELEASE_SHA?: string}>(
           return rateLimited(request, options.label, options.perMinute, waitUntil, body);
         }
         return originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body},
-          () => inner(new Request(request, {body}), passThrough(env), ctx), {}, {fallback: "pass-through"});
+          () => inner(new Request(request, {body}), passThrough(env), ctx), {}, {fallback: "pass-through", waitUntil});
       },
     );
   };

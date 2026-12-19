@@ -300,7 +300,8 @@ const originReleaseSeen = new Map<string, {sha: string | null; at: number}>();
 export function resetOriginProbes(): void {
   originBrokenUntil.clear();
   originReleaseSeen.clear();
-  handshakeAnswers.clear();
+  isolateHandshakes.clear();
+  dataVersionSeen.clear();
 }
 
 // --- MCP handshake at the edge ------------------------------------------------
@@ -312,31 +313,95 @@ export function resetOriginProbes(): void {
 //    answered 202 with no body here, as both the Python SDK and the Worker
 //    servers answer it. The 2026-07-28 surface rejects notifications, so those,
 //    and anything malformed, still go to the server for its own error.
-//  - initialize and tools/list answers from the Origin on this Worker's own
-//    release are kept per isolate for HANDSHAKE_TTL_MS and replayed with the
-//    caller's id. The key holds the Origin, the release, the method, the
-//    complete params (clientInfo, protocolVersion, _meta and cursor included)
-//    and every request header the servers read before answering (protocol
-//    version, Accept, Content-Type, Mcp-Method, Mcp-Name, Mcp-Session-Id), so
-//    two calls share an answer only when the server would see the same call.
-//    Only successful results are kept, never errors, and never an answer from
-//    the previous release or a fallback.
+//  - ping on those versions is answered here: its answer is always {}.
+//  - initialize, tools/list, prompts/list and resources/list answers from the
+//    Origin on this Worker's own release are kept in the colo's edge cache
+//    (caches.default; per isolate where there is none) for HANDSHAKE_TTL_MS and
+//    replayed with the caller's id. The key holds only what the answer depends
+//    on: the Origin (one per service), the release, the method, the protocol
+//    version (header, initialize's protocolVersion, the 2026-07-28 _meta
+//    version and client capabilities), the cursor, whether the caller accepts
+//    an event stream, and the hosted edition. clientInfo and the id are left
+//    out, so every app and conversation shares one entry. Only successful JSON
+//    results are kept, never errors, never an answer from the previous release
+//    or a fallback, and an entry is only ever served to the release that
+//    stored it. Each kept or replayed handshake logs one line:
+//    {event: "handshake", handshake: "hit" | "miss" | "edge", method}.
 export const HANDSHAKE_TTL_MS = 10 * 60_000;
 const HANDSHAKE_MAX_ENTRIES = 64;
 const HANDSHAKE_MAX_BYTES = 512 * 1024;
 const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const HANDSHAKE_METHODS = new Set(["initialize", "tools/list"]);
-const handshakeAnswers = new Map<string, {at: number; result: Json; contentType: string}>();
+const HANDSHAKE_METHODS = new Set(["initialize", "tools/list", "prompts/list", "resources/list"]);
+// The edition a hosted Origin serves (server.set_hosted_edition: the hosted tool list).
+const HOSTED_EDITION = "hosted";
+const STORED_AT_HEADER = "X-1102tools-Stored-At";
+
+/** The isolate's stand-in for caches.default (tests, local dev): least recently stored out first. */
+class IsolateCache implements EdgeAnswerCache {
+  private entries = new Map<string, {text: string; headers: [string, string][]}>();
+  async match(key: Request): Promise<Response | undefined> {
+    const entry = this.entries.get(key.url);
+    return entry ? new Response(entry.text, {headers: entry.headers}) : undefined;
+  }
+  async put(key: Request, response: Response): Promise<void> {
+    const text = await response.text();
+    this.entries.delete(key.url);
+    this.entries.set(key.url, {text, headers: [...response.headers]});
+    while (this.entries.size > HANDSHAKE_MAX_ENTRIES) this.entries.delete(this.entries.keys().next().value!);
+  }
+  clear(): void {
+    this.entries.clear();
+  }
+}
+const isolateHandshakes = new IsolateCache();
 
 function mediaTypes(value: string | null): string[] {
   return (value ?? "").split(",").map(part => part.split(";")[0].trim().toLowerCase()).filter(Boolean);
 }
 
-type Handshake = {kind: "notification"} | {kind: "cacheable"; key: string; id: string | number};
+type Handshake = {kind: "notification"} | {kind: "ping"; id: string | number}
+  | {kind: "cacheable"; key: string; id: string | number; method: string};
 
-/** Whether an MCP POST is a notification the edge may accept, or a handshake
- * call whose answer may be kept; null for everything else. */
-function handshakeOf(env: OriginEnv, base: string | undefined, init: {headers: Headers; body: ArrayBuffer | null}): Handshake | null {
+const validId = (id: unknown): id is string | number =>
+  typeof id === "string" || (typeof id === "number" && Number.isSafeInteger(id));
+
+/** What the answer to a cacheable handshake call depends on, or null when it
+ * should go to the server (anything the server might answer differently). */
+function handshakeKeyParts(method: string, params: Json, headers: Headers, version: string | null): unknown[] | null {
+  const modern = version !== null && !HANDSHAKE_VERSIONS.includes(version);
+  const mcpMethod = headers.get("Mcp-Method");
+  if (mcpMethod !== null && mcpMethod !== method) return null;
+  if (headers.get("Mcp-Name") !== null || headers.get("Mcp-Session-Id") !== null) return null;
+  let requested: unknown = null;
+  let metaVersion: unknown = null;
+  let capabilities: unknown = null;
+  if (method === "initialize") {
+    // The SDK's own checks; anything less gets the server's validation error.
+    if (modern || typeof params.protocolVersion !== "string" || !isObject(params.capabilities)) return null;
+    const client = params.clientInfo;
+    if (!isObject(client) || typeof client.name !== "string" || typeof client.version !== "string") return null;
+    requested = params.protocolVersion;
+  } else if (params.cursor !== undefined && typeof params.cursor !== "string") {
+    return null;
+  }
+  if (modern) {
+    // 2026-07-28: Mcp-Method must name the method, and _meta carries the version and capabilities.
+    if (mcpMethod !== method) return null;
+    const meta = params._meta;
+    if (!isObject(meta) || meta[PROTOCOL_META] !== version || !isObject(meta[CAPABILITIES_META])) return null;
+    metaVersion = meta[PROTOCOL_META];
+    capabilities = stableJson(meta[CAPABILITIES_META]);
+  } else if (params._meta !== undefined && !isObject(params._meta)) {
+    return null;
+  }
+  const accept = mediaTypes(headers.get("Accept"));
+  const stream = accept.some(type => type === "text/event-stream" || type === "text/*" || type === "*/*");
+  return [method, version, requested, metaVersion, capabilities, params.cursor ?? null, stream];
+}
+
+/** Whether an MCP POST is a notification or ping the edge may answer, or a
+ * handshake call whose answer may be kept; null for everything else. */
+async function handshakeOf(env: OriginEnv, base: string | undefined, init: {headers: Headers; body: ArrayBuffer | null}): Promise<Handshake | null> {
   if (!init.body || !init.body.byteLength) return null;
   const headers = init.headers;
   if (!mediaTypes(headers.get("Content-Type")).includes("application/json")) return null;
@@ -351,23 +416,53 @@ function handshakeOf(env: OriginEnv, base: string | undefined, init: {headers: H
   if (!isObject(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") return null;
   if (message.params !== undefined && !isObject(message.params)) return null;
   const version = headers.get("MCP-Protocol-Version");
+  const legacy = version === null || HANDSHAKE_VERSIONS.includes(version);
   if (message.method.startsWith("notifications/") && !Object.hasOwn(message, "id")) {
-    return version === null || HANDSHAKE_VERSIONS.includes(version) ? {kind: "notification"} : null;
+    return legacy ? {kind: "notification"} : null;
   }
-  if (!base || !env.RELEASE_SHA || !HANDSHAKE_METHODS.has(message.method)) return null;
   const id = message.id;
-  if (typeof id !== "string" && !(typeof id === "number" && Number.isSafeInteger(id))) return null;
-  const key = JSON.stringify([
-    base, env.RELEASE_SHA, message.method, stableJson(message.params ?? null), version,
-    headers.get("Accept"), headers.get("Content-Type"), headers.get("Mcp-Method"), headers.get("Mcp-Name"),
-    headers.get("Mcp-Session-Id"),
-  ]);
-  return {kind: "cacheable", key, id};
+  if (!validId(id)) return null;
+  if (message.method === "ping") return legacy && headers.get("Mcp-Session-Id") === null ? {kind: "ping", id} : null;
+  if (!base || !env.RELEASE_SHA || !HANDSHAKE_METHODS.has(message.method)) return null;
+  const parts = handshakeKeyParts(message.method, (message.params ?? {}) as Json, headers, version);
+  if (parts === null) return null;
+  const text = JSON.stringify([base, env.RELEASE_SHA, HOSTED_EDITION, ...parts]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+  return {kind: "cacheable", key: `https://handshake.1102tools.com/${hex}`, id, method: message.method};
+}
+
+function logHandshake(handshake: "hit" | "miss" | "edge", method: string): void {
+  console.log(JSON.stringify({event: "handshake", handshake, method}));
+}
+
+function handshakeCache(override?: EdgeAnswerCache): EdgeAnswerCache {
+  return override ?? (globalThis as {caches?: {default?: EdgeAnswerCache}}).caches?.default ?? isolateHandshakes;
+}
+
+/** A kept answer for this handshake on this release, replayed with the caller's id; null on a miss. */
+async function replayHandshake(cache: EdgeAnswerCache, env: OriginEnv, handshake: {key: string; id: string | number}, now: number): Promise<Response | null> {
+  const hit = await cache.match(new Request(handshake.key)).catch(() => undefined);
+  if (!hit) return null;
+  const at = Number(hit.headers.get(STORED_AT_HEADER));
+  // Never another release's answer, and never past HANDSHAKE_TTL_MS whatever the cache does.
+  if (hit.headers.get("X-1102tools-Release") !== env.RELEASE_SHA || !Number.isFinite(at) || now - at >= HANDSHAKE_TTL_MS || now < at) {
+    await hit.body?.cancel();
+    return null;
+  }
+  const result = await hit.json().catch(() => undefined);
+  if (!isObject(result)) return null;
+  return new Response(JSON.stringify({jsonrpc: "2.0", id: handshake.id, result}), {
+    headers: {"Content-Type": hit.headers.get("Content-Type") ?? "application/json",
+      "X-1102tools-Release": env.RELEASE_SHA!, "X-1102tools-Cache": "hit"},
+  });
 }
 
 /** Keeps an Origin handshake answer when it is a successful result for this id; returns the same answer. */
-async function keepHandshake(response: Response, key: string, id: string | number, at: number): Promise<Response> {
+async function keepHandshake(cache: EdgeAnswerCache, response: Response, env: OriginEnv, handshake: {key: string; id: string | number},
+  at: number, waitUntil?: (promise: Promise<unknown>) => void): Promise<Response> {
   if (response.status !== 200 || !isJson(response) || !response.body) return response;
+  if (response.headers.get("X-1102tools-Release") !== env.RELEASE_SHA) return response;
   if (Number(response.headers.get("Content-Length") ?? "0") > HANDSHAKE_MAX_BYTES) return response;
   const text = await response.text();
   const out = new Response(text, response);
@@ -378,11 +473,16 @@ async function keepHandshake(response: Response, key: string, id: string | numbe
   } catch {
     return out;
   }
-  if (isObject(parsed) && parsed.jsonrpc === "2.0" && parsed.id === id && isObject(parsed.result)
+  if (isObject(parsed) && parsed.jsonrpc === "2.0" && parsed.id === handshake.id && isObject(parsed.result)
     && parsed.error === undefined && parsed.result.isError !== true) {
-    handshakeAnswers.delete(key);
-    handshakeAnswers.set(key, {at, result: parsed.result, contentType: response.headers.get("Content-Type") ?? "application/json"});
-    while (handshakeAnswers.size > HANDSHAKE_MAX_ENTRIES) handshakeAnswers.delete(handshakeAnswers.keys().next().value!);
+    const put = cache.put(new Request(handshake.key), new Response(JSON.stringify(parsed.result), {headers: {
+      "Content-Type": response.headers.get("Content-Type") ?? "application/json",
+      "Cache-Control": `public, max-age=${HANDSHAKE_TTL_MS / 1000}`,
+      "X-1102tools-Release": env.RELEASE_SHA!,
+      [STORED_AT_HEADER]: String(at),
+    }})).catch(() => {});
+    if (waitUntil) waitUntil(put);
+    else await put;
   }
   return out;
 }
@@ -504,7 +604,9 @@ export async function originFirst(
   container: () => Promise<Response>,
   extra: Record<string, string> = {},
   options?: {now?: () => number; breakerMs?: number; deadlineMs?: number; headerDeadlineMs?: number;
-    releaseRecheckMs?: number; requestId?: string; fallback?: string},
+    releaseRecheckMs?: number; requestId?: string; fallback?: string;
+    /** Where handshake answers are kept: caches.default by default. */
+    handshakeCache?: EdgeAnswerCache; waitUntil?: (promise: Promise<unknown>) => void},
 ): Promise<Response> {
   // Strip untrusted client-supplied monitor and origin-auth headers centrally
   // so neither the Origin nor the container fallback sees spoofed values.
@@ -515,16 +617,18 @@ export async function originFirst(
   const fallback = options?.fallback ?? "container";
   const base = env.ORIGIN_URL?.replace(/\/+$/, "");
   const now = options?.now ?? Date.now;
-  const handshake = path === "/mcp" ? handshakeOf(env, base && env.ORIGIN_SECRET ? base : undefined, init) : null;
+  const handshake = path === "/mcp" ? await handshakeOf(env, base && env.ORIGIN_SECRET ? base : undefined, init) : null;
   if (handshake?.kind === "notification") return tagged(new Response(null, {status: 202}), "edge", requestId);
+  if (handshake?.kind === "ping") {
+    logHandshake("edge", "ping");
+    return tagged(new Response(JSON.stringify({jsonrpc: "2.0", id: handshake.id, result: {}}),
+      {headers: {"Content-Type": "application/json"}}), "edge", requestId);
+  }
+  const keptAnswers = handshake?.kind === "cacheable" ? handshakeCache(options?.handshakeCache) : null;
   if (handshake?.kind === "cacheable") {
-    const kept = handshakeAnswers.get(handshake.key);
-    if (kept && now() - kept.at < HANDSHAKE_TTL_MS) {
-      return tagged(new Response(JSON.stringify({jsonrpc: "2.0", id: handshake.id, result: kept.result}), {
-        headers: {"Content-Type": kept.contentType, "X-1102tools-Release": env.RELEASE_SHA!, "X-1102tools-Cache": "hit"},
-      }), "edge-cache", requestId);
-    }
-    if (kept) handshakeAnswers.delete(handshake.key);
+    const replay = await replayHandshake(keptAnswers!, env, handshake, now());
+    logHandshake(replay ? "hit" : "miss", handshake.method);
+    if (replay) return tagged(replay, "edge-cache", requestId);
   }
   let reason = "not_configured";
   let originMs: number | undefined;
@@ -604,7 +708,7 @@ export async function originFirst(
             originBrokenUntil.delete(base);
             if (fit === "previous") return tagged(fromPreviousRelease(response), "origin", requestId, originMs);
             const answer = handshake?.kind === "cacheable"
-              ? await keepHandshake(response, handshake.key, handshake.id, now()) : response;
+              ? await keepHandshake(keptAnswers!, response, env, handshake, now(), options?.waitUntil) : response;
             return tagged(answer, "origin", requestId, originMs);
           }
         }
@@ -708,9 +812,11 @@ export function programName(userAgent: string | null): string {
 // the tool said so), "tool_error" (any other error from the tool: the ones
 // worth looking at) or "upstream_error" (the government site failed or rate
 // limited us), plus the government site's HTTP code when the error message
-// names one. Only the label is logged; the answer itself is never logged or kept.
+// names one. "removed" is a notice for a tool the hosted server no longer
+// offers (X-1102tools-Answer: removed), not a success. Only the label is
+// logged; the answer itself is never logged or kept.
 
-export type CallResult = {result: "ok" | "empty" | "not_found" | "bad_input" | "tool_error" | "upstream_error" | "unknown"; upstream: number | null};
+export type CallResult = {result: "ok" | "empty" | "not_found" | "bad_input" | "tool_error" | "upstream_error" | "removed" | "unknown"; upstream: number | null};
 
 export const MAX_RESULT_BYTES = 4 * 1024 * 1024;
 
@@ -976,7 +1082,51 @@ function decodeMcpHeader(value: string | null): string | null {
 
 // Kept with each edge entry and returned on a hit: which path answered on the
 // Origin (copy or live), the release that answered, and the backend it came from.
-const PROVENANCE_HEADERS = ["X-1102tools-Answer", "X-1102tools-Release", "X-1102tools-Cached-From"];
+const PROVENANCE_HEADERS = ["X-1102tools-Answer", "X-1102tools-Release", "X-1102tools-Cached-From", "X-1102tools-Data-Version"];
+/** The version of the Origin's local copy (or other data) an answer was read
+ * from, sent by the Origin. Versions sort as text (an ISO time or
+ * "<data date>/<base>"), so the newest is the greatest. The edge key follows
+ * the release, not the data, so each stored answer keeps its data version and
+ * is not served once a newer version has been seen for the service: after a
+ * nightly copy swap the first answer from the new copy retires the old ones. */
+export const DATA_VERSION_HEADER = "X-1102tools-Data-Version";
+// How long a colo's newest-version record is trusted per isolate before it is read again.
+const DATA_VERSION_RECHECK_MS = 15_000;
+const DATA_VERSION_MAX = 128;
+// Per isolate: the newest data version seen for each service, and when the colo's record was last read.
+const dataVersionSeen = new Map<string, {version: string | null; readAt: number}>();
+
+const dataVersionKey = (service: string) => new Request(`https://answer-cache.${service}.1102tools.com/data-version`);
+
+function validDataVersion(value: string | null): string | null {
+  return value !== null && value.length > 0 && value.length <= DATA_VERSION_MAX && /^[\x21-\x7e]+$/.test(value) ? value : null;
+}
+
+/** The newest data version this colo has seen for a service, or null. */
+async function newestDataVersion(cache: EdgeAnswerCache, service: string): Promise<string | null> {
+  const seen = dataVersionSeen.get(service);
+  if (seen && Date.now() - seen.readAt < DATA_VERSION_RECHECK_MS) return seen.version;
+  const record = await cache.match(dataVersionKey(service)).catch(() => undefined);
+  const stored = validDataVersion(record ? (await record.text().catch(() => "")).trim() : null);
+  const version = seen?.version && (!stored || seen.version > stored) ? seen.version : stored;
+  dataVersionSeen.set(service, {version, readAt: Date.now()});
+  return version;
+}
+
+/** Records a data version an Origin answered from, when it is newer than any seen. */
+async function noteDataVersion(cache: EdgeAnswerCache, service: string, version: string): Promise<void> {
+  const newest = await newestDataVersion(cache, service);
+  if (newest !== null && newest >= version) return;
+  dataVersionSeen.set(service, {version, readAt: Date.now()});
+  await cache.put(dataVersionKey(service), new Response(version, {headers: {
+    "Content-Type": "text/plain", "Cache-Control": "public, max-age=172800",
+  }})).catch(() => {});
+}
+
+/** Test hook: forget the data versions seen. */
+export function resetDataVersions(): void {
+  dataVersionSeen.clear();
+}
 /** A fallback answer is kept at the edge at most this long (seconds). */
 export const FALLBACK_EDGE_TTL = 60;
 /** A server may shorten an answer's edge lifetime with this header (seconds):
@@ -1061,7 +1211,16 @@ export async function withEdgeCache(
   const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
   const key = new Request(`https://answer-cache.${options.service}.1102tools.com/${hex}`);
 
-  const hit = await cache.match(key).catch(() => undefined);
+  let hit = await cache.match(key).catch(() => undefined);
+  const storedVersion = hit ? validDataVersion(hit.headers.get(DATA_VERSION_HEADER)) : null;
+  if (hit && storedVersion !== null) {
+    // Read from data a newer copy has replaced: answer it afresh.
+    const newest = await newestDataVersion(cache, options.service);
+    if (newest !== null && storedVersion < newest) {
+      await hit.body?.cancel();
+      hit = undefined;
+    }
+  }
   const cachedResult = hit && await hit.json().catch(() => undefined);
   if (hit && cachedResult !== undefined) {
     const headers: Record<string, string> = {
@@ -1090,6 +1249,13 @@ export async function withEdgeCache(
   }
   const text = bounded.text;
   const parsed = rpcAnswer(text);
+  const answeredVersion = validDataVersion(response.headers.get(DATA_VERSION_HEADER));
+  if (answeredVersion !== null && response.headers.get("X-1102tools-Backend") === "origin"
+    && response.headers.get(ORIGIN_RELEASE_HEADER) === null) {
+    const noted = noteDataVersion(cache, options.service, answeredVersion);
+    if (options.waitUntil) options.waitUntil(noted);
+    else await noted;
+  }
   const skipEdgeStore = response.headers.get("X-1102tools-No-Edge-Cache") === "1"
     || /program_activity_list_complete\\?":\s*false/.test(text)
     || /includes_sub_agencies\\?":\s*false/.test(text)
@@ -1156,6 +1322,8 @@ export async function logToolCall(
   const params = rawParams ? rawParams.split(",").filter(Boolean) : [];
   const rawAnswer = response.headers.get("X-1102tools-Answer");
   const answerPath = rawAnswer === "copy" || rawAnswer === "live" || rawAnswer === "removed" ? rawAnswer : null;
+  // A notice that the tool was removed reads like a success; it is not one.
+  if (answerPath === "removed" && response.status === 200) outcome = {result: "removed", upstream: null};
   // Edge hits and Worker-answered calls get their ID here; forwarded calls carry originFirst's.
   let rid = response.headers.get(REQUEST_ID_HEADER);
   if (!rid || !/^[0-9a-f]{8,64}$/.test(rid)) {

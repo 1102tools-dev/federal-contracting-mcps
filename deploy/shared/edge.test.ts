@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
-import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit} from "./edge.ts";
+import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -809,7 +809,11 @@ test("logToolCall records the X-1102tools-Answer path as an aggregate field only
   };
   assert.equal((await record("copy")).answer, "copy");
   assert.equal((await record("live")).answer, "live");
-  assert.equal((await record("removed")).answer, "removed");
+  const removed = await record("removed");
+  assert.equal(removed.answer, "removed");
+  // A removed-tool notice is not counted as a success.
+  assert.equal(removed.result, "removed");
+  assert.equal((await record("copy")).result, "empty");
   assert.equal("answer" in (await record(null)), false);
   assert.equal("answer" in (await record("something-else")), false);
 });
@@ -1596,16 +1600,27 @@ test("handshake notifications are accepted at the edge; anything a server would 
       [mcpHeaders(), {jsonrpc: "2.0", id: null, method: "notifications/initialized"}],
       [mcpHeaders({"Accept": "text/event-stream"}), {jsonrpc: "2.0", method: "notifications/initialized"}],
       [mcpHeaders({"Content-Type": "text/plain"}), {jsonrpc: "2.0", method: "notifications/initialized"}],
+      // ping without an id is malformed; on 2026-07-28 it is the server's to answer.
       [mcpHeaders(), {jsonrpc: "2.0", method: "ping"}],
+      [mcpHeaders({"MCP-Protocol-Version": "2026-07-28"}), {jsonrpc: "2.0", id: 1, method: "ping"}],
     ];
     for (const [headers, message] of forwarded) await send(headers, message);
     assert.equal(mock.calls.length, forwarded.length);
+    // ping on the handshake versions is answered here, with the caller's id.
+    for (const id of [7, "p-1"]) {
+      const r = await send(mcpHeaders({"MCP-Protocol-Version": "2025-06-18"}), {jsonrpc: "2.0", id, method: "ping"});
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get("X-1102tools-Backend"), "edge");
+      assert.deepEqual(await r.json(), {jsonrpc: "2.0", id, result: {}});
+    }
+    assert.equal(mock.calls.length, forwarded.length);
+    assert.equal(fallbacks, 0);
   } finally {
     mock.restore();
   }
 });
 
-test("initialize and tools/list answers on this release are replayed per isolate with the caller's id", async () => {
+test("initialize and tools/list answers on this release are replayed from the edge cache with the caller's id", async () => {
   let release = "new";
   const tools = {tools: [{name: "search", inputSchema: {type: "object"}}]};
   const mock = withFetch((_url, fetchInit) => {
@@ -1631,7 +1646,13 @@ test("initialize and tools/list answers on this release are replayed per isolate
       result: {capabilities: {tools: {listChanged: false}}, protocolVersion: "2025-11-25", serverInfo: {name: "x", version: "1.0.0"}}});
     assert.equal(mock.calls.length, 1);
 
-    // Anything the server reads makes its own entry: params, protocol version header, Accept, release.
+    // clientInfo is left out of the key: another app shares the entry.
+    const otherApp = await send({jsonrpc: "2.0", id: 99, method: "initialize", params: {...INIT_PARAMS, clientInfo: {name: "chatgpt", version: "9"}}});
+    assert.equal(otherApp.headers.get("X-1102tools-Backend"), "edge-cache");
+    assert.equal((await otherApp.json()).id, 99);
+    assert.equal(mock.calls.length, 1);
+
+    // What the answer depends on makes its own entry: protocol version (params and header), Accept, release.
     await send({jsonrpc: "2.0", id: 2, method: "initialize", params: {...INIT_PARAMS, protocolVersion: "2025-06-18"}});
     await send({jsonrpc: "2.0", id: 3, method: "initialize", params: INIT_PARAMS}, mcpHeaders({"Accept": "application/json"}));
     await send({jsonrpc: "2.0", id: 4, method: "tools/list"}, mcpHeaders({"MCP-Protocol-Version": "2025-11-25"}));
@@ -1646,7 +1667,7 @@ test("initialize and tools/list answers on this release are replayed per isolate
     assert.equal(mock.calls.length, 5);
 
     // Errors are never kept.
-    for (const id of [8, 9]) await send({jsonrpc: "2.0", id, method: "initialize", params: {...INIT_PARAMS, clientInfo: {name: "broken", version: "1"}}});
+    for (const id of [8, 9]) await send({jsonrpc: "2.0", id, method: "initialize", params: {...INIT_PARAMS, protocolVersion: "2025-03-26", clientInfo: {name: "broken", version: "1"}}});
     assert.equal(mock.calls.length, 7);
 
     // Entries end after HANDSHAKE_TTL_MS.
@@ -1717,4 +1738,158 @@ test("withEdgeCache caps freshness tools and treats X-1102tools-Edge-Ttl as an u
   assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": "0.5"}), []);
   assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": "junk"}), ["public, max-age=3600"]);
   assert.deepEqual(await put("search", {"X-1102tools-Edge-Ttl": ""}), ["public, max-age=3600"]);
+});
+
+// --- Handshake in the edge cache, data versions, MemoryCache ---------------------------------
+
+/** A Cache-API-shaped store like caches.default: keeps what is put, honors nothing else. */
+function recordingCache() {
+  const store = new Map<string, {text: string; headers: [string, string][]}>();
+  const cache: EdgeAnswerCache = {
+    async match(key: Request) {
+      const entry = store.get(key.url);
+      return entry ? new Response(entry.text, {headers: entry.headers}) : undefined;
+    },
+    async put(key: Request, response: Response) {
+      store.set(key.url, {text: await response.text(), headers: [...response.headers]});
+    },
+  };
+  return {cache, store};
+}
+
+function captureLog() {
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => { lines.push(line); };
+  return {lines, restore: () => { console.log = original; }};
+}
+
+test("handshake answers are kept in the shared edge cache by release, method, version and cursor only", async () => {
+  resetOriginProbes();
+  const mock = withFetch((_url, fetchInit) => {
+    const message = JSON.parse(new TextDecoder().decode(fetchInit.body as ArrayBuffer));
+    const result = message.method === "initialize" ? {protocolVersion: message.params.protocolVersion, capabilities: {}, serverInfo: {name: "x", version: "1"}}
+      : message.method === "prompts/list" ? {prompts: [{name: "p"}]}
+      : message.method === "resources/list" ? {resources: []}
+      : {tools: [{name: message.params?.cursor ? "page2" : "page1"}]};
+    return originAnswer("new", {jsonrpc: "2.0", id: message.id, result});
+  });
+  const log = captureLog();
+  try {
+    const {cache, store} = recordingCache();
+    const env = {...ORIGIN, RELEASE_SHA: "new"};
+    const send = (message: Record<string, unknown>, headers = mcpHeaders(), e: Record<string, string> = env) =>
+      originFirst(e, "/mcp", {method: "POST", headers, body: rpcBody(message)}, async () => json({result: "container"}), {}, {handshakeCache: cache});
+    for (const method of ["tools/list", "prompts/list", "resources/list"]) {
+      const first = await send({jsonrpc: "2.0", id: 1, method});
+      assert.equal(first.headers.get("X-1102tools-Backend"), "origin", method);
+      const second = await send({jsonrpc: "2.0", id: `${method}-2`, method});
+      assert.equal(second.headers.get("X-1102tools-Backend"), "edge-cache", method);
+      assert.equal((await second.json()).id, `${method}-2`);
+    }
+    assert.equal(mock.calls.length, 3);
+    // Entries go to the cache with a lifetime and the release that stored them; never clientInfo.
+    assert.equal(store.size, 3);
+    for (const [url, entry] of store) {
+      assert.match(url, /^https:\/\/handshake\.1102tools\.com\/[0-9a-f]{64}$/);
+      const headers = new Headers(entry.headers);
+      assert.equal(headers.get("Cache-Control"), `public, max-age=${HANDSHAKE_TTL_MS / 1000}`);
+      assert.equal(headers.get("X-1102tools-Release"), "new");
+    }
+    // The cursor is part of the key.
+    const page2 = await send({jsonrpc: "2.0", id: 5, method: "tools/list", params: {cursor: "abc"}});
+    assert.equal(page2.headers.get("X-1102tools-Backend"), "origin");
+    assert.deepEqual((await page2.json()).result, {tools: [{name: "page2"}]});
+    const page2Again = await send({jsonrpc: "2.0", id: 6, method: "tools/list", params: {cursor: "abc"}});
+    assert.deepEqual((await page2Again.json()).result, {tools: [{name: "page2"}]});
+    assert.equal(mock.calls.length, 4);
+    // An initialize the server would reject (no clientInfo) is never answered from the cache.
+    await send({jsonrpc: "2.0", id: 7, method: "initialize", params: INIT_PARAMS});
+    await send({jsonrpc: "2.0", id: 8, method: "initialize", params: {protocolVersion: "2025-11-25", capabilities: {}}});
+    assert.equal(mock.calls.length, 6);
+    // An entry from another release in the cache is never served, even under the same key.
+    for (const [url, entry] of store) store.set(url, {...entry, headers: entry.headers.map(([k, v]) => [k, k.toLowerCase() === "x-1102tools-release" ? "old" : v] as [string, string])});
+    assert.equal((await send({jsonrpc: "2.0", id: 9, method: "tools/list"})).headers.get("X-1102tools-Backend"), "origin");
+    // One line per handshake: hit or miss, never the request.
+    const events = log.lines.map(line => JSON.parse(line)).filter(line => line.event === "handshake");
+    assert.ok(events.some(e => e.handshake === "hit" && e.method === "prompts/list"));
+    assert.ok(events.some(e => e.handshake === "miss" && e.method === "initialize"));
+    assert.deepEqual(Object.keys(events[0]).sort(), ["event", "handshake", "method"]);
+  } finally {
+    log.restore();
+    mock.restore();
+  }
+});
+
+test("2026-07-28 tools/list is kept only with a matching Mcp-Method, keyed by its _meta version and capabilities", async () => {
+  resetOriginProbes();
+  const mock = withFetch((_url, fetchInit) => {
+    const message = JSON.parse(new TextDecoder().decode(fetchInit.body as ArrayBuffer));
+    return originAnswer("new", {jsonrpc: "2.0", id: message.id, result: {tools: []}});
+  });
+  try {
+    const {cache} = recordingCache();
+    const env = {...ORIGIN, RELEASE_SHA: "new"};
+    const meta = (caps: Record<string, unknown>) => ({_meta: {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": caps}});
+    const modern = (extra: Record<string, string> = {}) => mcpHeaders({"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list", ...extra});
+    const send = (params: Record<string, unknown>, headers: Headers) =>
+      originFirst(env, "/mcp", {method: "POST", headers, body: rpcBody({jsonrpc: "2.0", id: 1, method: "tools/list", params})}, async () => json({}), {}, {handshakeCache: cache});
+    await send(meta({}), modern());
+    assert.equal((await send(meta({}), modern())).headers.get("X-1102tools-Backend"), "edge-cache");
+    assert.equal(mock.calls.length, 1);
+    await send(meta({sampling: {}}), modern());  // other capabilities: own entry
+    assert.equal(mock.calls.length, 2);
+    // A missing or wrong Mcp-Method header gets the server's -32020 answer, never a replay.
+    await send(meta({}), mcpHeaders({"MCP-Protocol-Version": "2026-07-28"}));
+    await send(meta({}), modern({"Mcp-Method": "tools/call"}));
+    await send({}, modern());
+    assert.equal(mock.calls.length, 5);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("withEdgeCache does not serve an answer read from a copy older than the newest data version seen", async () => {
+  resetDataVersions();
+  const {cache, store} = recordingCache();
+  let version = "2026-12-18T05:00:00.000Z";
+  let originCalls = 0;
+  const origin = async () => {
+    originCalls++;
+    return new Response(JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: JSON.stringify({results: [{v: version}], total: 1})}]}}),
+      {headers: {"Content-Type": "application/json", "X-1102tools-Backend": "origin", [DATA_VERSION_HEADER]: version}});
+  };
+  const call = (name = "search") => withEdgeCache(toolBody(name), {service: "dv", ttl: 3600, cache}, origin);
+  await call();
+  const hit = await call();
+  assert.equal(hit.headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(hit.headers.get(DATA_VERSION_HEADER), version);
+  assert.equal(originCalls, 1);
+  // The colo's record of the newest version is kept in the cache itself.
+  assert.equal(store.get("https://answer-cache.dv.1102tools.com/data-version")?.text, version);
+  // The nightly swap: the first answer from the new copy (any tool) retires the older entries.
+  version = "2026-12-19T05:00:00.000Z";
+  await call("other_tool");
+  assert.equal(originCalls, 2);
+  const fresh = await call();
+  assert.equal(fresh.headers.get("X-1102tools-Cache"), "miss");
+  assert.equal(originCalls, 3);
+  assert.equal((await call()).headers.get("X-1102tools-Cache"), "hit");
+  assert.equal(originCalls, 3);
+  // Another isolate learns the newest version from the colo's record.
+  resetDataVersions();
+  store.set("https://answer-cache.dv.1102tools.com/data-version", {text: "2026-12-20T05:00:00.000Z", headers: []});
+  assert.equal((await call()).headers.get("X-1102tools-Cache"), "miss");
+  // An answer from an older copy (a stand-in) never moves the record back.
+  resetDataVersions();
+  version = "2026-12-01T00:00:00.000Z";
+  await call("third");
+  assert.equal(store.get("https://answer-cache.dv.1102tools.com/data-version")?.text, "2026-12-20T05:00:00.000Z");
+  // Answers with no data version are served as before.
+  resetDataVersions();
+  const plain = recordingCache();
+  const noVersion = async () => new Response(JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "{\"total\":1,\"results\":[1]}"}]}}),
+    {headers: {"Content-Type": "application/json", "X-1102tools-Backend": "origin"}});
+  await withEdgeCache(toolBody(), {service: "dv2", ttl: 3600, cache: plain.cache}, noVersion);
+  assert.equal((await withEdgeCache(toolBody(), {service: "dv2", ttl: 3600, cache: plain.cache}, noVersion)).headers.get("X-1102tools-Cache"), "hit");
 });
