@@ -24,7 +24,7 @@ def create_app():
         ),
     )
     # Outermost, so its log line sees the answer headers AdmissionControl adds.
-    return ToolCallTrace(AdmissionControl(app))
+    return ToolCallTrace(AdmissionControl(app), edge_ttl_caps={"get_access_status": 60})
 
 
 class AdmissionControl(AdmissionQueue):
