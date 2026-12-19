@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.22
+
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store, and supports serving a stand-in answer without keeping it (vendored `_response_cache.py` kept in sync).
+
 ## 1.1.17
 
 Round 2 P0-P2 audit maintenance release. Hardens eCFR definitions, live Worker RPC/fallback handling, D1 loader validation, Python 3.10-compatible `_admission.py` request timeout handling (synced across all hosted packages), and shared `_pacing.py`.
