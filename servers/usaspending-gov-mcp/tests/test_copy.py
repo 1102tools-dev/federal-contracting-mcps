@@ -53,10 +53,13 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_version", (None, float("-inf")))
     monkeypatch.setattr(server, "_version_lock", None)
     monkeypatch.setattr(server, "_copy_stats", {})
+    monkeypatch.setattr(server, "_copy_version_state", (None, float("-inf")))
+    monkeypatch.setattr(server, "_copy_version_lock", None)
+    monkeypatch.setattr(server, "_copy_slow", server.collections.OrderedDict())
     for name in (server.COPY_URL_ENV, server.COPY_TOOLS_ENV, server.COPY_MODE_ENV,
-                 server.COPY_SHADOW_RATE_ENV, server.COPY_TIMEOUT_ENV):
+                 server.COPY_SHADOW_RATE_ENV, server.COPY_TIMEOUT_ENV, server.COPY_TOOL_TIMEOUTS_ENV):
         monkeypatch.delenv(name, raising=False)
-    state = {"live": [], "copy": [], "copy_reply": None, "copy_delay": 0.0}
+    state = {"live": [], "copy": [], "copy_reply": None, "copy_delay": 0.0, "copy_health": None, "health_reads": 0}
 
     def live(request):
         state["live"].append(request.url.path)
@@ -65,6 +68,10 @@ def env(monkeypatch, tmp_path):
         return httpx.Response(200, json=LIVE_AWARD)
 
     async def copy(request):
+        if request.url.path == "/health":
+            state["health_reads"] += 1
+            health = state["copy_health"]
+            return httpx.Response(200, json=health) if health is not None else httpx.Response(404)
         state["copy"].append(json.loads(request.content))
         if state["copy_delay"]:
             await asyncio.sleep(state["copy_delay"])
@@ -133,7 +140,7 @@ def test_copy_answer_is_used_and_skips_pacer_budget_and_version_read(env):
     result = asyncio.run(env["run"](detail))
     assert result == COPY_AWARD
     assert env["copy"] == [{"method": "GET", "path": f"/api/v2/awards/{AWARD_ID}/",
-                            "params": {}, "body": None}]
+                            "params": {}, "body": None, "seconds": 6.0}]
     # Neither the award nor USAspending's load date was asked upstream.
     assert env["live"] == []
     assert env["budget_starts"]() == 0
@@ -231,7 +238,7 @@ def test_shadow_returns_live_and_counts(env):
     assert env["budget_starts"]() == 2
     counts = server.copy_stats()["counts"]["get_award_detail"]
     # The numeric id (null in the copy) and a 0.001 money difference both match.
-    assert counts == {"answered": 1, "passed": 0, "timeout": 0, "error": 0, "pass_reasons": {},
+    assert counts == {"answered": 1, "cached": 0, "passed": 0, "timeout": 0, "error": 0, "pass_reasons": {},
                       "matched": 1, "mismatched": 0, "mismatch_fields": {}}
 
     env["copy_reply"] = {"answer": {**COPY_AWARD, "description": "COPY", "piid": "X"},
@@ -332,5 +339,109 @@ def test_copy_failure_marks_the_answer_not_for_the_edge(env, monkeypatch):
         passed = client.post("/mcp", headers=HEADERS, json=body)
         assert passed.headers.get("x-1102tools-answer") == "live"
         assert "x-1102tools-no-edge-cache" not in passed.headers
+    monkeypatch.setattr(server, "_client", None)
+    monkeypatch.setattr(server, "_copy_client", None)
+
+
+# --- response cache in front of the copy ------------------------------------------------------------------
+
+def _today():
+    import datetime
+    return str(datetime.date.today())
+
+
+def test_repeat_is_answered_from_the_cache_without_asking_the_copy(env):
+    env["enable"]()
+    env["copy_health"] = {"ok": True, "disabled": False, "data_date": _today(), "base": "base-1"}
+    env["copy_reply"] = {"answer": COPY_AWARD, "data_date": _today()}
+
+    async def twice():
+        return [await detail(), await detail()]
+
+    assert asyncio.run(env["run"](twice)) == [COPY_AWARD, COPY_AWARD]
+    assert len(env["copy"]) == 1 and env["health_reads"] == 1
+    assert env["live"] == []
+    counts = server.copy_stats()["counts"]["get_award_detail"]
+    assert counts["answered"] == 1 and counts["cached"] == 1
+    keys = list(server._cache._entries)
+    assert len(keys) == 1 and keys[0].startswith(f"copy|{_today()}/base-1|")  # one entry, explicitly the copy's
+
+
+def test_new_copy_version_retires_cached_answers(env):
+    env["enable"]()
+    env["copy_health"] = {"ok": True, "data_date": _today(), "base": "base-1"}
+    env["copy_reply"] = {"answer": COPY_AWARD, "data_date": _today()}
+    asyncio.run(env["run"](detail))
+    env["copy_health"] = {"ok": True, "data_date": _today(), "base": "base-2"}
+    server._copy_version_state = (server._copy_version_state[0], float("-inf"))  # a minute later
+    asyncio.run(env["run"](detail))
+    assert len(env["copy"]) == 2
+
+
+def test_copy_and_live_answers_never_share_an_entry(env):
+    env["enable"]()
+    env["copy_health"] = {"ok": True, "data_date": _today(), "base": "base-1"}
+    env["copy_reply"] = {"pass": "unsupported filter"}
+    assert asyncio.run(env["run"](detail)) == LIVE_AWARD
+    assert all(k.startswith("live|") for k in server._cache._entries)
+    env["copy_reply"] = {"answer": COPY_AWARD, "data_date": _today()}
+    assert asyncio.run(env["run"](detail)) == COPY_AWARD  # the live answer kept above is not used for the copy
+
+
+@pytest.mark.parametrize("health", [None, {"ok": True, "disabled": True, "data_date": "2026-12-17"},
+                                    {"ok": True, "data_date": "2020-01-01"}, {"ok": False}])
+def test_without_a_usable_copy_version_the_copy_is_asked_each_time(env, health):
+    env["enable"]()
+    env["copy_health"] = health
+    env["copy_reply"] = {"answer": COPY_AWARD, "data_date": _today()}
+
+    async def twice():
+        return [await detail(), await detail()]
+
+    assert asyncio.run(env["run"](twice)) == [COPY_AWARD, COPY_AWARD]
+    assert len(env["copy"]) == 2
+    assert not any(k.startswith("copy|") for k in server._cache._entries)
+
+
+def test_broad_search_tools_wait_less(monkeypatch):
+    monkeypatch.delenv(server.COPY_TIMEOUT_ENV, raising=False)
+    monkeypatch.delenv(server.COPY_TOOL_TIMEOUTS_ENV, raising=False)
+    assert server._copy_timeout("get_award_detail") == 6.5
+    assert server._copy_timeout("search_awards") == server._copy_timeout("spending_over_time") == 4.5
+    monkeypatch.setenv(server.COPY_TOOL_TIMEOUTS_ENV, "search_awards=2, get_award_detail=3,bad=x,=1")
+    assert server._copy_query_seconds("search_awards") == 2.0 and server._copy_query_seconds("get_award_detail") == 3.0
+    monkeypatch.setenv(server.COPY_TIMEOUT_ENV, "1")  # a per-tool limit never lengthens the copy's own
+    assert server._copy_query_seconds("search_awards") == 1.0
+
+
+def test_a_request_that_timed_out_goes_live_next_time(env, monkeypatch):
+    monkeypatch.setenv(server.COPY_TIMEOUT_ENV, "0.01")
+    monkeypatch.setattr(server, "_COPY_TIMEOUT_MARGIN", 0.04)
+    monkeypatch.setattr(server.time, "monotonic", REAL_MONOTONIC)
+    env["enable"]()
+    env["copy_reply"] = {"pass": "timeout"}
+    assert asyncio.run(env["run"](detail)) == LIVE_AWARD
+    asked = len(env["copy"])
+    assert asked == 1 and env["copy"][0]["seconds"] == 0.01
+    assert asyncio.run(env["run"](detail)) == LIVE_AWARD
+    assert len(env["copy"]) == asked  # not asked again
+    counts = server.copy_stats()["counts"]["get_award_detail"]
+    assert counts["timeout"] == 1 and counts["pass_reasons"] == {"slow_before": 1}
+
+
+def test_copy_timeout_does_not_block_the_edge(env, monkeypatch):
+    env["enable"]()
+    live_client = httpx.AsyncClient(base_url=BASE_URL, transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json=LIVE_AWARD if "last_updated" not in r.url.path
+                                 else {"last_updated": "10/08/2026"})))
+    monkeypatch.setattr(server, "_client", live_client)
+    monkeypatch.setattr(server, "_copy_client", httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"pass": "timeout"}))))
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_award_detail", "arguments": {"generated_award_id": AWARD_ID}}}
+    with TestClient(create_app()) as client:
+        resp = client.post("/mcp", headers=HEADERS, json=body)
+        assert resp.headers.get("x-1102tools-answer") == "live"
+        assert "x-1102tools-no-edge-cache" not in resp.headers
     monkeypatch.setattr(server, "_client", None)
     monkeypatch.setattr(server, "_copy_client", None)
