@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.23
+
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the Worker replays the handshake from the edge cache keyed by release, answers ping at the edge, checks the Origin's data version, and logs when the Worker and Origin run different releases.
+
 ## 1.1.22
 
 Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store, and supports serving a stand-in answer without keeping it (vendored `_response_cache.py` kept in sync).

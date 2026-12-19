@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.25
+
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the Worker replays the handshake from the edge cache keyed by release, answers ping at the edge, checks the Origin's data version, and logs when the Worker and Origin run different releases.
+
 ## 1.0.24
 
 Hosted copy only (the PyPI package is unchanged): the copy's parser version now follows the code that parses pages and PDFs, not the package version, so a release that changes only the server or the Worker no longer re-parses every stored PDF from a raw cache that can be up to a week older than the copy.
