@@ -459,15 +459,16 @@ OFFICE_VIEW = [("097", "Department of Defense", "DOD", "Department of Defense", 
 
 def _office_answer(view, text, kind="awarding"):
     """Live's agency-office autocomplete (upstream agency_office_autocomplete): top tiers whose name or abbreviation
-    holds the text, with all their sub-tiers; sub-tiers whose name or abbreviation holds it, with their top tier."""
+    holds the text, each with ONE sub-tier, the first in live's order (the top-tier row: its "already added" key
+    joins the sub-tier dict's keys, the same for every sub-tier); sub-tiers whose name or abbreviation holds it,
+    each with its top tier."""
     t = text.strip().upper()
-    view = [v for v in view if kind in v[6]]
+    view = sorted((v for v in view if kind in v[6]), key=lambda v: (v[3].upper() != v[1].upper(), v[3].upper()))
     tops, subs = {}, {}
     for tc, tn, ta, sn, sc, sa, _k in view:
         top = {"abbreviation": ta, "code": tc, "name": tn}
-        if t in tn.upper() or t in ta.upper():
-            tops.setdefault(tc, dict(top, subtier_agencies=[], offices=[]))["subtier_agencies"].append(
-                {"abbreviation": sa, "code": sc, "name": sn})
+        if (t in tn.upper() or t in ta.upper()) and tc not in tops:
+            tops[tc] = dict(top, subtier_agencies=[{"abbreviation": sa, "code": sc, "name": sn}], offices=[])
         if t in sn.upper() or t in (sa or "").upper():
             subs[(sa, sc, sn)] = {"abbreviation": sa, "code": sc, "name": sn, "toptier_agency": top, "offices": []}
     return {"results": {"toptier_agency": list(tops.values()), "subtier_agency": list(subs.values()), "office": []},
@@ -628,6 +629,10 @@ def test_sub_tier_codes_are_kept_per_top_tier():
     assert code[60] == "3630"
     funding = [b["search_text"] for p, b in http.asked if "funding_agency_office" in p]
     assert funding == ["Department of Veterans Affairs"]
+    # Live's answer to a top-tier name lists one sub-tier: each other one is asked by its own name.
+    awarding = [b["search_text"] for p, b in http.asked if "awarding_agency_office" in p]
+    assert awarding == ["Department of Agriculture", "Department of Veterans Affairs", "Office of Inspector General",
+                        "Twin Office", "Veterans Health Administration"]
     cov = rs.subtier_coverage(snap)
     # USDA (012) has no top-tier table id in the fake lists: its code is known but not named.
     assert cov["codes_named"] == 3 and cov["codes_known"] == 4

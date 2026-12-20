@@ -108,9 +108,13 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   asks five sub-agency questions (one with keywords) and compares every field of each category row.
   Sub-tier codes come from the agency-office autocompletes, kept per top tier (`subtier_codes_by_toptier`) and
   attached to a row only when its top tier gives its name one code with the row's abbreviation. Live's answer to a
-  top-tier name lists every office of that top tier (DoD's, about 4 MB, was cut off on every try), so DoD, and any
-  top tier whose answer fails, is asked by each sub-tier name instead. `snapshot.json` `subtier_code_coverage`
-  (and the log) gives how many codes the copy can name and why the others are not named.
+  top-tier name lists every office of that top tier (DoD's, about 4 MB, was cut off on every try) but only one of
+  its sub-tiers (upstream keys its "already added" check on `"".join(subtier_result)`, the dict's keys, the same for
+  every sub-tier), so every sub-tier still without a code is asked by its own name, and DoD only by sub-tier name.
+  Before 2026-12-20 only DoD was: 173 of 561 rows had a code ("173 of 173 named" counted only the codes known), and
+  FAS, CMS, FEMA, FAA and other big sub-tiers passed (`category_subagency_unknown_code`). `snapshot.json`
+  `subtier_code_coverage` (and the log) gives how many codes the copy can name and why the others are not named;
+  `counts.agencies_with_subtier_code` against `counts.agencies` shows how many rows have none.
 - No bulk source has USAspending's internal numeric ids (`internal_id`, award `id`, IDV children's
   `award_id`, `last_record_unique_id`). Copy answers return them as null; a numeric id as input passes
   through.
@@ -235,6 +239,23 @@ pages that the old per-agency `list_agencies` call used to skip (an estimated 10
 `compare_live.py --only spending_by_category`.
 
 ## Passes by design (contracts copy)
+
+- FPDS deletions between full files. The daily changes carry new and changed transactions only; deletions arrive
+  with the next full file or monthly Delta file. When an agency re-reports a contract, FPDS deletes its
+  transactions and enters them again under new transaction numbers, so for a while the copy holds both
+  (compare_live 2026-12-20: USN FY2026 +$156.4M, N0001923F2625 re-reported on 2026-12-17/18; the FPDS feed and live
+  hold only the new records). The trace: an (award, modification) with a record first reported (`initial_report_date`)
+  after the base's oldest source file less 7 days, beside one first reported more than 7 days earlier. Such awards
+  (4 on 2026-12-20) are found once per base in the background (about 6-8 s) and every answer that reads one passes
+  (`pending_fpds_deletes`): spending_by_category, spending_over_time, spending_by_transaction and spending_by_award
+  when a transaction or award of theirs meets the filters, and the award's transactions, detail, and its parent
+  IDV's amounts, children and activity. No dated source file in base.json, or no `initial_report_date` column:
+  those answers pass (`no_rekey_check`). More than 200 such awards: they all pass.
+- Late USAspending loads. A transaction USAspending loads long after FPDS last modified it (MCP Computer Products
+  orders H9240326FE026 and FE049 under USSOCOM, FPDS last modified 2026-10-26, live internal ids ~190M against
+  ~140M for orders loaded on time) is in no daily export: the last-modified window has passed and the DoD window
+  covers action dates about 90 days back. The copy cannot see it until the next full file (USSOCOM FY2026 -$2.9M on
+  2026-12-20); nothing in the copy marks it.
 
 - Award detail (`get_award_detail`, contracts, IDVs and assistance): live adds File C account sums per disaster
   code (`total_account_obligation` / `_outlay`, `account_*_by_defc`, `total_outlay`), the subaward count and

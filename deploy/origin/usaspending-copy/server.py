@@ -460,6 +460,121 @@ def _check_window(filters: dict[str, Any]) -> None:
             raise Pass("window_after_copy")
 
 
+# FPDS deletions the copy cannot see yet. The daily changes carry new and changed transactions only; deletions
+# reach the copy with the next full file or monthly Delta file (sync.py). When an agency re-reports a contract,
+# FPDS deletes the award's transactions and enters them again under new transaction numbers, so for a while the copy
+# holds both. compare_live 2026-12-20 (awarding_subagency, DoD, FY2026): USN copy +$156.4M. FPDS re-reported
+# N0001923F2625 on 2026-12-17/18 (mods 0 to P00005 as transaction number 0, every _4/_5 record deleted, P00006 on
+# not entered again yet); the FPDS feed and live's transactions list hold only the six new records, the copy kept
+# every _4/_5 record (P00017 to P00026: $152.0M in FY2026). N0017826FD402 (+$4.3M) and N0001920F0340 the same.
+# The trace in the copy: an (award, modification) holding a record first reported (initial_report_date) after the
+# base's oldest source file, beside one first reported more than REKEY_GAP_DAYS earlier. Until a deletion list
+# clears the older records, every answer that reads such an award passes ("pending_fpds_deletes").
+REKEY_MARGIN_DAYS = 7  # a source file can be written a few days after the data in it
+REKEY_GAP_DAYS = 7
+MAX_REKEYED_AWARDS = 200  # more than this: something larger is going on; every guarded answer passes
+
+
+def _rekey_cutoff(base: str) -> Any:
+    """The day from which a newly reported record can sit beside records FPDS has deleted: the oldest date in the
+    base's source file names (full files and exports, as sync.covered_through reads them) less REKEY_MARGIN_DAYS.
+    None when base.json names no dated file."""
+    import datetime as _dt
+    try:
+        with open(os.path.join(DATA_DIR, base, "base.json")) as f:
+            names = json.load(f).get("source_files") or []
+    except (OSError, ValueError, AttributeError):
+        return None
+    days = []
+    for n in names:
+        m = re.search(r"_(\d{4})-?(\d{2})-?(\d{2})(?:[._]|_H)", str(n))
+        if m:
+            try:
+                days.append(_dt.date(int(m[1]), int(m[2]), int(m[3])))
+            except ValueError:
+                pass
+    return min(days) - _dt.timedelta(days=REKEY_MARGIN_DAYS) if days else None
+
+
+def _rekeyed_compute(db: Any, key: tuple[str, str]) -> dict[str, Any] | None:
+    """{"keys": award keys, "rowids": rowids of every tx row of those awards}; None when it cannot be told (no dated
+    source file, or tx has no initial_report_date): the guarded answers then pass."""
+    cutoff = _rekey_cutoff(key[0])
+    if cutoff is None:
+        return None
+    db.execute("SELECT * FROM tx LIMIT 0")
+    if "initial_report_date" not in {d[0] for d in db.description}:
+        return None
+    keys = sorted(r[0] for r in db.execute(f"""
+        WITH n AS (SELECT contract_award_unique_key k, modification_number m, max(initial_report_date) i1
+                   FROM tx WHERE initial_report_date >= ? GROUP BY 1, 2)
+        SELECT DISTINCT t.contract_award_unique_key FROM tx t
+        JOIN n ON t.contract_award_unique_key = n.k AND t.modification_number IS NOT DISTINCT FROM n.m
+        WHERE t.initial_report_date < n.i1 - INTERVAL {int(REKEY_GAP_DAYS)} DAY""", [cutoff]).fetchall())
+    rowids: list[int] = []
+    if keys and len(keys) <= MAX_REKEYED_AWARDS:
+        rowids = [r[0] for r in db.execute(
+            f"SELECT rowid FROM tx WHERE contract_award_unique_key IN ({','.join('?' * len(keys))})", keys).fetchall()]
+    return {"keys": tuple(keys), "rowids": tuple(sorted(rowids))}
+
+
+_REKEY_LOCK = threading.Lock()
+
+
+def _rekeyed_once(db: Any, key: tuple[str, str]) -> dict[str, Any] | None:
+    """_rekeyed_compute once per base: the background build and requests that arrive before it is done wait for one
+    computation (about 6-8 s on the full copy) instead of each scanning the table."""
+    with _REKEY_LOCK:
+        with _WARM_LOCK:
+            if _WARM["key"] == key and "rekeyed" in _WARM["data"]:
+                return _WARM["data"]["rekeyed"]
+        got = _rekeyed_compute(db, key)
+        _warm_put(key, "rekeyed", got)
+        return got
+
+
+def _rekeyed() -> dict[str, Any]:
+    """The re-reported awards of the live base (warm list)."""
+    got = _warm_get("rekeyed", lambda db: _rekeyed_once(db, _warm_key()))
+    if got is None:
+        raise Pass("no_rekey_check")
+    if len(got["keys"]) > MAX_REKEYED_AWARDS:
+        raise Pass("pending_fpds_deletes")
+    return got
+
+
+def _rekeyed_award(*keys: Any) -> None:
+    """Pass when any of these award keys was re-reported."""
+    bad = set(_rekeyed()["keys"])
+    if bad and any(k in bad for k in keys):
+        raise Pass("pending_fpds_deletes")
+
+
+def _rekey_awards_guard(db: Any, frm: str, args: list[Any]) -> None:
+    """Pass when a re-reported award meets an award search's FROM + WHERE (_from_where; alias a): its amounts and
+    dates come from transactions FPDS has deleted."""
+    keys = _rekeyed()["keys"]
+    if not keys:
+        return
+    if _keys_ok(db):
+        ids = _rowids_by_key(db, keys)
+        if ids and db.execute("SELECT 1" + frm + f" AND a.award_rowid IN ({','.join('?' * len(ids))}) LIMIT 1",
+                              [*args, *ids]).fetchone():
+            raise Pass("pending_fpds_deletes")
+    elif db.execute("SELECT 1" + frm + f" AND a.contract_award_unique_key IN ({','.join('?' * len(keys))}) LIMIT 1",
+                    [*args, *keys]).fetchone():
+        raise Pass("pending_fpds_deletes")
+
+
+def _rekey_guard(db: Any, where: list[str], args: list[Any]) -> None:
+    """Pass when a transaction of a re-reported award meets these conditions over tx (alias a). Its rows are read by
+    rowid (measured 2026-12-20 on 99M rows: 10-40 ms; copying them to a temp table was 1-13 s)."""
+    ids = _rekeyed()["rowids"]
+    if ids and db.execute(f"SELECT 1 FROM tx a WHERE a.rowid IN ({','.join('?' * len(ids))}) AND "
+                          + " AND ".join(where or ["TRUE"]) + " LIMIT 1", [*ids, *args]).fetchone():
+        raise Pass("pending_fpds_deletes")
+
+
 # Award search reads the award's own fields only (USAspending's award index: recipient, NAICS and PSC names, PSC code,
 # the award description, UEI/DUNS). Modification descriptions (tx_descriptions) are not in it: matching them made
 # the copy return awards live does not (2026-12-19 audit: N6523619F3501 for "cybersecurity assessment").
@@ -789,6 +904,7 @@ def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
             "awarding_agency_name", "contract_award_unique_key", col}
     need |= {AWARD_FIELDS[f][0] for f in fields if f in AWARD_FIELDS}
     cols = ", ".join(f'"{c}"' for c in sorted(need))
+    _rekey_awards_guard(db, frm, args)
     rows, names = _two_phase(db, cols, frm, args, f"a.\"{col}\" {order} NULLS LAST, a.contract_award_unique_key {order}",
                              limit + 1, (page - 1) * limit)
     has_next = len(rows) > limit
@@ -922,6 +1038,7 @@ def transactions(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("assistance_transactions")
     if not isinstance(award_id, str) or not award_id.startswith(("CONT_AWD_", "CONT_IDV_")):
         raise Pass("award_id_form")
+    _rekeyed_award(award_id)
     sort = body.get("sort") or "action_date"
     sort_cols = {"action_date": "action_date", "modification_number": "modification_number",
                  "federal_action_obligation": "federal_action_obligation"}
@@ -1012,6 +1129,14 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     else:
         raise Pass("child_type")
     col = CHILD_SORT_COLS[sort]
+    # A re-reported child (see _rekeyed_compute) on any page changes the amounts and the order: pass. The SQL paths
+    # ask the same source with the same conditions; the in-memory path checks its list below.
+    bad = _rekeyed()["keys"]
+    src = "hot.idv_kids" if _kids_source(db, CHILD_COLS) == "hot.idv_kids" else "awards"
+    if bad and (src == "hot.idv_kids" or kind == "grandchild_awards") and db.execute(
+            f"SELECT 1 FROM {src} a WHERE {cond} AND a.contract_award_unique_key IN ({','.join('?' * len(bad))}) "
+            "LIMIT 1", [*args, *bad]).fetchone():
+        raise Pass("pending_fpds_deletes")
     if _kids_source(db, CHILD_COLS) == "hot.idv_kids":  # every child and grandchild has a parent PIID
         # Sorted by parent PIID: the filter, sort and page run in SQL (an IDV can have 700k+ children).
         rows = db.execute(f"SELECT {CHILD_COLS} FROM hot.idv_kids a WHERE {cond} ORDER BY a.\"{col}\" {order} "
@@ -1027,6 +1152,7 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
                                                    "contract_award_unique_key"))
         want = "AWARD" if kind == "child_awards" else "IDV"
         mine = [r for r in every if r[ai] == agency and r[fi] == want]
+        _rekeyed_award(*(r[ki] for r in mine))
         present = sorted((r for r in mine if r[ci] is not None), key=lambda r: (r[ci], r[ki]), reverse=(order == "DESC"))
         nulls = sorted((r for r in mine if r[ci] is None), key=lambda r: r[ki], reverse=(order == "DESC"))
         rows = (present + nulls)[(page - 1) * limit:(page - 1) * limit + limit + 1]
@@ -1134,6 +1260,7 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
         for p in parents:
             kids += [(a, True, p["contract_award_unique_key"]) for a in by_parent.get(p["award_id_piid"], [])
                      if a["parent_award_agency_id"] == p["awarding_sub_agency_code"] and keep(a)]
+    _rekeyed_award(*(k[0]["contract_award_unique_key"] for k in kids))
     total = len(kids)
     present = sorted((k for k in kids if k[0][OBLIGATION] is not None),
                      key=lambda k: (k[0][OBLIGATION], k[0]["contract_award_unique_key"]), reverse=True)
@@ -1488,6 +1615,7 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("tx_past_window")
     lo = offset - 1 if offset else 0
     want = limit + 1 + (1 if offset else 0)
+    _rekey_guard(db, where, args)  # keywords left out: only makes more answers pass
     if words:
         rows = _tx_keyword_rows(db, fts, words, where, args, col, order_by, show, want, lo)
     else:
@@ -1759,6 +1887,7 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
                 db, fts = _connections()
                 cf = {k: v for k, v in filters.items() if k != "program_numbers"}
                 parts = {"Contract_Obligations": CONTRACT_CODES, "Idv_Obligations": IDV_CODES}
+                _over_time_guard(db, fts, cf, start, end)
                 sums = _over_time_hot(db, fts, cf, codes, start, end, group, parts)
                 if sums is None:
                     sums = _over_time_scan(db, fts, cf, codes, start, end, group, parts)
@@ -1772,10 +1901,19 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
         note = note or bool(set(codes) - copied)
     db, fts = _connections()
     parts = {"Contract_Obligations": CONTRACT_CODES, "Idv_Obligations": IDV_CODES}
+    _over_time_guard(db, fts, filters, start, end)
     sums = _over_time_hot(db, fts, filters, codes, start, end, group, parts)
     if sums is None:
         sums = _over_time_scan(db, fts, filters, codes, start, end, group, parts)
     return _over_time_results(sums, start, end, group, note)
+
+
+def _over_time_guard(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], start: str, end: str) -> None:
+    """_rekey_guard for spending_over_time (either path): every award type, and recipient text left out (the hot path
+    matches it by name scan); leaving filters out only makes more answers pass."""
+    f = {k: v for k, v in filters.items() if k not in ("award_type_codes", "recipient_search_text")}
+    where, args, _r, _k = _where({**f, "award_type_codes": ["*ALL*"]}, fts, "tx")
+    _rekey_guard(db, [*where, "a.action_date BETWEEN ? AND ?"], [*args, start, end])
 
 
 def _contracts_wanted(codes: list[str] | None, filters: dict[str, Any]) -> bool:
@@ -2099,6 +2237,7 @@ def _category_rows(db: Any, fts: sqlite3.Connection, category: str, filters: dic
             where.append("FALSE")
         where += ["a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)", TX_KW_WHERE]
         args.append(pat)
+    _rekey_guard(db, where, args)
     w = " AND ".join(where or ["TRUE"])
     if CATEGORY_KEYS[category]:
         code, desc = CATEGORY_KEYS[category]
@@ -2352,6 +2491,7 @@ def award_detail(award_id: str) -> dict[str, Any]:
         raise Pass("award_id_form")
     if "award_detail" not in INEXACT:
         raise Pass("award_detail_needs_subawards" if fc.enabled() else "award_detail_needs_file_c_and_subawards")
+    _rekeyed_award(award_id)
     db, _ = _connections()
     cols = ", ".join(f'"{c}"' for c in AWARD_DETAIL_COLS)
     if _display(db, AWARD_DETAIL_COLS):
@@ -2631,6 +2771,7 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
                 grand.append(r)
     if len(child_awards) + len(grand) > MAX_SUM_AWARDS:
         raise Pass("idv_too_many_awards_to_sum")
+    _rekeyed_award(award_id, *(r[4] for r in child_awards + grand))
     return _idv_amounts_out(award_id, len(child_idvs), _sums(db, child_awards), _sums(db, grand))
 
 
@@ -2663,7 +2804,8 @@ def _idv_amounts_out(award_id: str, n_child_idvs: int, child: tuple, grand: tupl
 
 _WARM_LOCK = threading.Lock()
 _WARM: dict[str, Any] = {"key": None, "state": "idle", "seconds": None, "error": None, "data": {}}
-WARM_NAMES = ("recipients",)  # served as soon as it is built (autocompletes read the reference files instead)
+# Each served as soon as it is built (autocompletes read the reference files instead). rekeyed: _rekeyed_compute.
+WARM_NAMES = ("recipients", "rekeyed")
 HOT_WARM_TABLES = {"recipients": "recipient_12m"}
 
 
@@ -2715,8 +2857,8 @@ def _warm_get(name: str, fallback: Any = None) -> Any:
 
 def _warm_from_hot(db: Any, name: str, key: tuple[str, str]) -> Any:
     """The list from the hot file (build_hot.py), or None when the file or its table is not there."""
-    table = HOT_WARM_TABLES[name]
-    if not _hot(table):
+    table = HOT_WARM_TABLES.get(name)
+    if not table or not _hot(table):
         return None
     if name == "recipients":
         import datetime as _dt
@@ -2782,6 +2924,8 @@ def _recipient_finish(rows: list[tuple]) -> list[tuple]:
 
 
 def _warm_compute(db: Any, name: str, key: tuple[str, str]) -> Any:
+    if name == "rekeyed":
+        return _rekeyed_once(db, key)
     return _recipient_rows(db, key[1])
 
 
