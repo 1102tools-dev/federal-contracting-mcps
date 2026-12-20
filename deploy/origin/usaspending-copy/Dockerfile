@@ -5,8 +5,9 @@ ENV RELEASE_SHA=$RELEASE_SHA \
     PYTHONUNBUFFERED=1 \
     USASPENDING_COPY_DIR=/data
 WORKDIR /app
-# One image builds the copy (load.py, run by the sync timer) and serves it (server.py, read-only).
+# One image builds the copy (load.py and build_assistance.py, run by the sync timer) and serves it (server.py with
+# assistance.py, read-only).
 RUN pip install --no-cache-dir 'duckdb==2.0.1' 'starlette>=0.45,<1' 'uvicorn>=0.34,<1'
-COPY load.py server.py ./
+COPY load.py server.py assistance.py build_assistance.py ./
 EXPOSE 8080
 CMD ["python", "-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log", "--timeout-keep-alive", "30"]

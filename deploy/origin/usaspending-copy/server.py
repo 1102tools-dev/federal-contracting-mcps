@@ -71,6 +71,11 @@ class Pass(Exception):
     """The copy cannot answer this exactly."""
 
 
+import assistance as asst  # noqa: E402  (grants, loans and other assistance; off unless USASPENDING_ASSISTANCE_DB)
+
+asst.Pass = Pass
+
+
 # ---------------------------------------------------------------------------
 # Data files
 # ---------------------------------------------------------------------------
@@ -714,6 +719,12 @@ def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
     if set(body) - {"subawards", "limit", "page", "sort", "order", "filters", "fields", "spending_level"}:
         raise Pass("body_keys")
     filters = body.get("filters") or {}
+    codes = filters.get("award_type_codes")
+    if asst.enabled() and isinstance(codes, list) and set(codes) & asst.CODES:
+        if not set(codes) <= asst.CODES:
+            raise Pass("award_type_mix")
+        db, _fts = _connections()
+        return asst.search_awards(db, asst.ready(db), body, _toptier_id, _slug, SEARCH_MESSAGE)
     _check_window(filters)
     fields = body.get("fields") or []
     for f in fields:
@@ -786,6 +797,11 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
     note = not contract_only & set(k for k, v in filters.items() if v)
     _check_window(filters)
     db, fts = _connections()
+    assisted = _assistance_counts(db, filters)  # None: the copy holds no assistance answer for this question
+    contract_filters = filters
+    if assisted is not None:
+        note = False
+        contract_filters = {k: v for k, v in filters.items() if k != "program_numbers"}
     counts = {}
     ids = filters.get("award_ids")
     if set(k for k, v in filters.items() if v) == {"award_ids"} and all(isinstance(v, str) and not v.startswith('"') for v in ids):
@@ -799,16 +815,35 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
             for flag, n in db.execute("SELECT award_or_idv_flag, count(*) FROM awards WHERE award_id_piid = ? "
                                       "GROUP BY 1", [v]).fetchall():
                 counts["idvs" if flag == "IDV" else "contracts"] += n
+    if assisted is not None and filters.get("program_numbers"):  # contracts carry no assistance listing
+        counts = {"contracts": 0, "idvs": 0}
     for group, codes in (() if counts else (("contracts", CONTRACT_CODES), ("idvs", IDV_CODES))):
-        frm, args = _from_where(db, {**filters, "award_type_codes": codes}, fts)
+        frm, args = _from_where(db, {**contract_filters, "award_type_codes": codes}, fts)
         counts[group] = db.execute("SELECT count(*)" + frm, args).fetchone()[0]
-    # A PIID-shaped id never names a grant, loan or other assistance award (those use FAIN/URI).
+    # Without the assistance copy, a PIID-shaped id never names a grant, loan or other assistance award (those use
+    # FAIN/URI) and other questions are answered for contracts and IDVs only (said in messages).
+    a = assisted or {}
     return {
-        "results": {"contracts": counts["contracts"], "direct_payments": 0, "grants": 0, "idvs": counts["idvs"],
-                    "loans": 0, "other": 0},
+        "results": {"contracts": counts["contracts"], "direct_payments": a.get("direct_payments", 0),
+                    "grants": a.get("grants", 0), "idvs": counts["idvs"], "loans": a.get("loans", 0),
+                    "other": a.get("other", 0)},
         "spending_level": "awards",
         "messages": [SEARCH_MESSAGE] + ([CONTRACTS_ONLY_NOTE] if note else []),
     }
+
+
+def _assistance_counts(db: Any, filters: dict[str, Any]) -> dict[str, int] | None:
+    """Assistance award counts for spending_by_award_count, or None when the assistance copy is off, not usable now,
+    or cannot answer these filters exactly (the count then stays contracts-only, as without it)."""
+    if not asst.enabled():
+        return None
+    try:
+        meta = asst.ready(db)
+        return asst.award_counts(db, meta, filters)
+    except Pass:
+        if filters.get("program_numbers"):
+            raise
+        return None
 
 
 _IDC_BY_TEXT = {"INDEFINITE DELIVERY / REQUIREMENTS": "A", "INDEFINITE DELIVERY / INDEFINITE QUANTITY": "B",
@@ -835,6 +870,10 @@ def _idc_type(t: dict[str, Any]) -> tuple[str, str]:
 
 def transactions(body: dict[str, Any]) -> dict[str, Any]:
     award_id = body.get("award_id")
+    if asst.enabled() and isinstance(award_id, str) and award_id.startswith("ASST_"):
+        # USAspending's transactions endpoint returns the stored (nullable) amounts; the assistance files print every
+        # empty amount as 0, so the copy cannot tell 0 from null.
+        raise Pass("assistance_transactions")
     if not isinstance(award_id, str) or not award_id.startswith(("CONT_AWD_", "CONT_IDV_")):
         raise Pass("award_id_form")
     sort = body.get("sort") or "action_date"
@@ -1619,8 +1658,23 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
     periods = [{**periods[0], "start_date": periods[0].get("start_date") or "2007-10-01",
                 "end_date": periods[0].get("end_date") or __import__("datetime").date.today().isoformat()}]
     start, end = periods[0]["start_date"], periods[0]["end_date"]
-    _check_window({"time_period": [{"start_date": start, "end_date": end}]})
     codes = filters.get("award_type_codes")
+    if asst.enabled() and (not codes or set(codes) & asst.CODES):
+        a_sums = _assistance_part(lambda db, meta: (asst.check_tx_window(meta, start, end),
+                                                    asst.over_time_sums(db, meta, filters, codes, start, end,
+                                                                        group))[1], codes)
+        if a_sums is not None:
+            sums: dict[tuple[int, int], dict[str, float]] = {}
+            if _contracts_wanted(codes, filters):
+                _check_window({"time_period": [{"start_date": start, "end_date": end}]})
+                db, fts = _connections()
+                cf = {k: v for k, v in filters.items() if k != "program_numbers"}
+                parts = {"Contract_Obligations": CONTRACT_CODES, "Idv_Obligations": IDV_CODES}
+                sums = _over_time_hot(db, fts, cf, codes, start, end, group, parts)
+                if sums is None:
+                    sums = _over_time_scan(db, fts, cf, codes, start, end, group, parts)
+            return _over_time_results(sums, start, end, group, False, a_sums)
+    _check_window({"time_period": [{"start_date": start, "end_date": end}]})
     note = not codes and not any(filters.get(k) for k in CONTRACT_ONLY_FILTERS)  # answered contracts-only
     if codes:
         copied = set(CONTRACT_CODES) | set(IDV_CODES)
@@ -1633,6 +1687,25 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
     if sums is None:
         sums = _over_time_scan(db, fts, filters, codes, start, end, group, parts)
     return _over_time_results(sums, start, end, group, note)
+
+
+def _contracts_wanted(codes: list[str] | None, filters: dict[str, Any]) -> bool:
+    """Whether contracts or IDVs can match: some of their types asked for (or none named), and no assistance-listing
+    filter (contracts carry none)."""
+    return (not codes or bool(set(codes) & (set(CONTRACT_CODES) | set(IDV_CODES)))) \
+        and not filters.get("program_numbers")
+
+
+def _assistance_part(run: Any, codes: list[str] | None) -> Any:
+    """run(db, meta) on the assistance copy. None when it cannot answer and contracts are asked for too (the caller
+    then answers as without the assistance copy: contracts only, said in messages); Pass when only assistance is."""
+    try:
+        db, _fts = _connections()
+        return run(db, asst.ready(db))
+    except Pass:
+        if codes and not set(codes) & (set(CONTRACT_CODES) | set(IDV_CODES)):
+            raise
+        return None
 
 
 def _over_time_scan(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], codes: list[str] | None,
@@ -1753,20 +1826,23 @@ def _over_time_hot(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], co
 
 
 def _over_time_results(sums: dict[tuple[int, int], dict[str, float]], start: str, end: str, group: str,
-                       note: bool) -> dict[str, Any]:
+                       note: bool, assisted: dict[tuple[int, int], dict[str, Any]] | None = None) -> dict[str, Any]:
     results = []
     for y, q in _fy_periods(start, end, group):
         got = sums.get((y, q), {})
         c, i = round(got.get("Contract_Obligations", 0), 2), round(got.get("Idv_Obligations", 0), 2)
+        a = {k: round(float(v), 2) for k, v in (assisted or {}).get((y, q), {}).items()}
         tp: dict[str, str] = {"fiscal_year": str(y)}
         if group == "quarter":
             tp["quarter"] = str(q)
         elif group == "month":
             tp["month"] = str(q)
         results.append({
-            "aggregated_amount": round(c + i, 2), "time_period": tp,
-            "Contract_Obligations": c, "Direct_Obligations": 0, "Grant_Obligations": 0, "Idv_Obligations": i,
-            "Loan_Obligations": 0, "Other_Obligations": 0, "total_outlays": None, "Contract_Outlays": None,
+            "aggregated_amount": round(c + i + sum(a.values()), 2), "time_period": tp,
+            "Contract_Obligations": c, "Direct_Obligations": a.get("Direct_Obligations", 0),
+            "Grant_Obligations": a.get("Grant_Obligations", 0), "Idv_Obligations": i,
+            "Loan_Obligations": a.get("Loan_Obligations", 0), "Other_Obligations": a.get("Other_Obligations", 0),
+            "total_outlays": None, "Contract_Outlays": None,
             "Direct_Outlays": None, "Grant_Outlays": None, "Idv_Outlays": None, "Loan_Outlays": None,
             "Other_Outlays": None,
         })
@@ -1813,14 +1889,25 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
     periods = filters.pop("time_period", None) or []
     if len(periods) > 1 or (periods and periods[0].get("date_type") not in (None, "action_date")):
         raise Pass("category_period")
-    _check_window({"time_period": periods} if periods else {})
     codes = filters.get("award_type_codes")
+    limit = int(body.get("limit") or 10)
+    page = int(body.get("page") or 1)
+    if asst.enabled() and (not codes or set(codes) & asst.CODES):
+        merged = _category_with_assistance(category, filters, words, periods, codes, limit, page)
+        if merged is not None:
+            return merged
+    _check_window({"time_period": periods} if periods else {})
     note = not codes and not any(filters.get(k) for k in CONTRACT_ONLY_FILTERS)  # answered contracts-only
     if not codes:
         filters["award_type_codes"] = ["*ALL*"]
-    limit = int(body.get("limit") or 10)
-    page = int(body.get("page") or 1)
     db, fts = _connections()
+    rows = _category_rows(db, fts, category, filters, words, periods, limit + 1, (page - 1) * limit)
+    return _category_answer(category, rows, limit, page, note)
+
+
+def _category_rows(db: Any, fts: sqlite3.Connection, category: str, filters: dict[str, Any], words: Any,
+                   periods: list[dict[str, Any]], limit: int | None, offset: int) -> list[tuple]:
+    """(key, amount, extra...) per category value over contract and IDV transactions, largest first."""
     where, args, _r, _k = _where(filters, fts, "tx")
     for p in periods:
         where.append("a.action_date BETWEEN ? AND ?")
@@ -1843,9 +1930,58 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
     else:
         col = "awarding_agency_name" if category == "awarding_agency" else "funding_agency_name"
         key, extra = f"a.{col}", f"min(a.{col})"
-    rows = db.execute(f"SELECT {key} AS k, sum(a.federal_action_obligation) AS amt, {extra} FROM tx a WHERE {w} "
-                      f"GROUP BY 1 HAVING k IS NOT NULL ORDER BY amt DESC, k LIMIT ? OFFSET ?",
-                      [*args, limit + 1, (page - 1) * limit]).fetchall()
+    page_sql = "" if limit is None else " LIMIT ? OFFSET ?"
+    return db.execute(f"SELECT {key} AS k, sum(a.federal_action_obligation) AS amt, {extra} FROM tx a WHERE {w} "
+                      f"GROUP BY 1 HAVING k IS NOT NULL ORDER BY amt DESC, k{page_sql}",
+                      [*args, *([] if limit is None else [limit, offset])]).fetchall()
+
+
+def _category_with_assistance(category: str, filters: dict[str, Any], words: Any, periods: list[dict[str, Any]],
+                              codes: list[str] | None, limit: int, page: int) -> dict[str, Any] | None:
+    """spending_by_category over contracts and assistance together. None: the assistance copy cannot answer and
+    contracts are asked for too (answer as without it); Pass when only assistance is asked for."""
+    from decimal import Decimal
+    start = (periods[0].get("start_date") if periods else None) or "2007-10-01"
+    end = (periods[0].get("end_date") if periods else None) or "2099-12-31"
+
+    def run(db: Any, meta: dict[str, Any]) -> dict[str, Any]:
+        if words:
+            raise Pass("assistance_keywords")
+        if category in ("psc", "naics"):
+            # Assistance transactions carry no PSC or NAICS code: they add no rows. Still check the filters.
+            asst.check_tx_window(meta, start, end)
+            asst.tx_filters(meta, filters, codes, start, end)
+            return {}
+        if category not in asst.CATEGORY_COLS:
+            raise Pass("assistance_category_" + category)
+        asst.check_tx_window(meta, start, end)
+        return asst.category_sums(db, meta, filters, codes, start, end, category)
+
+    a_sums = _assistance_part(run, codes)
+    if a_sums is None:
+        return None
+    totals: dict[Any, Decimal] = {k: Decimal(v) for k, v in a_sums.items()}
+    if _contracts_wanted(codes, filters):
+        _check_window({"time_period": periods} if periods else {})
+        db, fts = _connections()
+        cf = {k: v for k, v in filters.items() if k != "program_numbers"}
+        if not cf.get("award_type_codes"):
+            cf["award_type_codes"] = ["*ALL*"]
+        else:
+            cf["award_type_codes"] = [c for c in cf["award_type_codes"] if c not in asst.CODES]
+        if category in ("psc", "naics"):
+            rows = _category_rows(db, fts, category, cf, words, periods, limit + 1, (page - 1) * limit)
+            return _category_answer(category, rows, limit, page, False)
+        for r in _category_rows(db, fts, category, cf, words, periods, None, 0):
+            totals[r[0]] = totals.get(r[0], Decimal(0)) + Decimal(str(r[1] or 0))
+    elif category in ("psc", "naics"):
+        return _category_answer(category, [], limit, page, False)
+    ordered = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))
+    rows = [(k, v, k) for k, v in ordered[(page - 1) * limit:(page - 1) * limit + limit + 1]]
+    return _category_answer(category, rows, limit, page, False)
+
+
+def _category_answer(category: str, rows: list[tuple], limit: int, page: int, note: bool) -> dict[str, Any]:
     has_next = len(rows) > limit
     out = []
     for r in rows[:limit]:
@@ -2727,8 +2863,9 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     if fn is None:
         return {"pass": "endpoint"}
     arg = body if method == "POST" else params
+    asst.begin()
     try:
-        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), method, path,
+        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), method, path,
                json.dumps(arg, sort_keys=True, default=str))
     except (TypeError, ValueError):
         key = None
@@ -2745,10 +2882,13 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     except (duckdb.Error, sqlite3.Error, ValueError, TypeError, KeyError) as e:
         _log_error(method, path, e)
         return {"pass": "error_" + type(e).__name__}
-    result = {"answer": answer, "data_date": SNAP.manifest.get("data_date")}
+    data_date = SNAP.manifest.get("data_date")
+    if asst.used_data_date():  # the answer read the assistance copy too: the older of the two dates
+        data_date = min(str(data_date), str(asst.used_data_date()))
+    result = {"answer": answer, "data_date": data_date}
     if key is not None:
         with _CACHE_LOCK:
-            if _CACHE and next(iter(_CACHE))[:2] != key[:2]:
+            if _CACHE and next(iter(_CACHE))[:3] != key[:3]:
                 _CACHE.clear()  # a new copy (or data date): older answers are retired
             _CACHE[key] = result
             while len(_CACHE) > CACHE_ENTRIES:
@@ -2880,7 +3020,8 @@ async def health(_request: Request) -> JSONResponse:
                          "fts_path": _fts_path(m["base"])[1] if m.get("base") else None,
                          "hot_db": bool(_HOT["attached"] and _HOT["base"] == m.get("base")),
                          "hot_tables": list(_HOT["tables"]) if _HOT["base"] == m.get("base") else [],
-                         "hot_error": _HOT["error"], "warm": _warm_status(), "stats": stats_snapshot()})
+                         "hot_error": _HOT["error"], "warm": _warm_status(), "stats": stats_snapshot(),
+                         **({"assistance": asst.health()} if asst.enabled() else {})})
 
 
 async def stats(_request: Request) -> JSONResponse:

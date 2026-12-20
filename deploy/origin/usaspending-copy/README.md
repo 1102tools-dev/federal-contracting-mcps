@@ -147,7 +147,85 @@ counts, then add the flag to `usaspending-copy-sync.service`.
 
 0 done; 2 apply or a derived build failed, or a disk was short (old base stays live); 3 another run holds the
 lock; 4 gap too long; 5 an export failed; 6 an export was empty or abnormally small; 7 applied, but the delete
-list failed.
+list failed; 8 the assistance update failed (the assistance copy stays as it was).
+
+## Assistance copy (grants, loans, direct payments, other; off unless `USASPENDING_ASSISTANCE_DB`)
+
+With `USASPENDING_ASSISTANCE_DB` naming the assistance DuckDB file, the query service also answers assistance award
+types (grants 02-05/F001/F002, direct payments 06/10/F006/F007, loans 07/08/F003/F004, other 09/11/-1/F005/F008-F010)
+and questions over every type, from `assistance.py`. Without the variable nothing changes. When the file is missing,
+unreadable, from another schema or older than `USASPENDING_ASSISTANCE_MAX_AGE_DAYS` (default 3), assistance-only
+questions pass and every-type questions are answered as before (contracts only, said in `messages`).
+
+Source files: `FY{YYYY}_All_Assistance_Full_{YYYYMMDD}.zip` (116 columns, one Parquet per year for
+`build_assistance.py`; FY2008 on, as USAspending's searches start 2007-10-01) and the change file
+`FY(All)_All_Assistance_Delta_{YYYYMMDD}.zip` (`list_monthly_files` with `"type": "assistance"`). The Delta file's
+first column is `correction_delete_indicator` (`D` = delete; the older layout called it `correction_delete_ind`;
+deletion rows carry only the upper-cased transaction key and a date).
+
+    build_assistance.py PARQUET_DIR OUT.duckdb [--threads N --memory 20GB]     full build (big machine)
+    build_assistance.py apply --db LIVE --out NEW --zip DELTA.zip...           new file = live + Delta files
+    build_assistance.py verify FILE                                            read-only check (JSON)
+
+Tables: `atx` (every transaction, typed; `award_type_code` = its award's type), `aawards` (one row per award: its
+latest transaction plus award values), `agap` (awards whose history starts before FY2008), `aaw_id` (displayed award
+id, hash-sorted), `aaw_cfda` (every award's assistance listings), `aday` / `arday` (obligations per day, transaction type, award type, agencies, place country and
+assistance listing; `arday` also per recipient), `arcp` / `arcpa` (distinct transaction / award recipients), `ameta`
+(data date, coverage, files and Delta files applied). No ART indexes: an update never rebuilds one.
+
+Matching USAspending (usaspending-api master, 2026-12-17):
+
+- An award's latest transaction is `action_date DESC NULLS FIRST, modification_number DESC NULLS FIRST,
+  transaction key DESC`; the earliest is the same ascending with NULLs last (`load_transactions_in_delta.py`). Type,
+  agencies, recipient, CFDA, end date and last-modified date come from the latest; date signed (first action date),
+  start date and description from the earliest. Totals are sums of the transactions (`federal_action_obligation`,
+  `face_value_of_loan`, `original_loan_subsidy_cost`).
+- Award search values (`award_search.py`): Award Amount is the obligation sum (0 for loans); loans show Loan Value and
+  Subsidy Cost instead; the displayed id is the FAIN, or the URI for type -1 or no FAIN; a type outside USAspending's
+  list is "-1" with type description "NOT SPECIFIED". Fields outside the award group's field map
+  (`elasticsearch_lookups.py`) come back null, as live returns them. Amounts are floats only when non-zero.
+- History before FY2008: the full files' award totals (`total_obligated_amount`, `total_face_value_of_loan`,
+  `total_loan_subsidy_cost`) minus the copy's sums is kept per award in `agap` and added to its totals; its
+  description is the file's `prime_award_base_transaction_description`. Such an award's start date is unknown: a page
+  showing or sorting by it passes. Its true first action is before FY2008, so the default window
+  (`date_signed <= end`) still matches exactly. An update recomputes the gap of every award with a changed row from
+  that row's award totals (the Delta file carries them too, and rows dated before FY2008), so a change to older
+  history is followed; an award touched only by deletions keeps its gap.
+- Spending over time sums `generated_pragmatic_obligation` (the subsidy cost for loan transactions, else the
+  obligation) per fiscal period into the award category's bucket (the award's latest type: grant, direct payment,
+  loans, insurance and other into Other; type -1 in no bucket). The award type filter reads each transaction's own
+  type (`transaction_search`'s `award_category` vs `type`). Daily rollups make any window exact.
+- spending_by_category: awarding / funding agency and sub-agency for assistance (same sum); PSC and NAICS add
+  nothing for assistance (no codes). Recipient, country, state, CFDA and the other categories pass when assistance is
+  asked for (live names them from reference tables the files do not carry).
+- spending_by_award_count buckets by award type; its window ignores `date_type` (live passes no time period object
+  there, so the default rule applies).
+- Filters: award types (one group per award search; a mix passes), agencies (exact names; awarding values OR'd,
+  funding values OR'd), `program_numbers` (transactions: their own CFDA; awards: any transaction's CFDA, passing while
+  an award with history before FY2008 could match), place of performance country (a state passes: the files carry
+  no place-of-performance state code), award amounts (subsidy cost for loans), award ids (exact, case-sensitive;
+  anything live's regexp cleaning would change passes), time period (no date type or `action_date`; others pass).
+- Recipient text: live's unquoted search is a `phrase_prefix` query on the names' ngram "contains" fields (the
+  upper-cased text anywhere in the name; award index: recipient name and raw parent name, transaction index: recipient
+  and parent name) plus a prefix query on UEI/DUNS fields for a one-word term. A short prefix that reaches recipients
+  only through an id passes (live expands it to at most 50 terms per shard); quoted terms and non-ASCII text pass.
+- Ties at a page edge (live breaks them by its internal award id) pass. Pages past 10,000 results pass.
+- Passes by design: keywords; Total Outlays (live's index sums File C rows treating missing parts as 0, the files
+  only when every part is present; `USASPENDING_ASSISTANCE_OUTLAYS=file` answers from the files as the contracts copy
+  does); `/api/v2/transactions/` for `ASST_` awards (live returns stored amounts that may be null, the files print 0);
+  award detail; date types other than `action_date`.
+
+Nightly: `sync.py --assistance DIR` (after the contracts run, or alone with `--assistance-only`). DIR holds
+`assistance.duckdb`, `assistance-state.json` and `changes/`. Every Delta file listed after the copy's data date is
+downloaded and applied in date order (`build_assistance.py apply` in the copy's image, no network, 5 GB cap, DuckDB
+3 GB), checked (`verify`), and renamed over `assistance.duckdb`; the previous file stays as
+`assistance.prev.duckdb` (a hard link) for a rollback by hand. The query service sees the new file within 5 s and
+keeps running queries on the old one. Any failure leaves the live file unchanged and exits 8 (`ALERT`). Delta rows
+dated before FY2008 are left out, as in the full files.
+
+To turn it on (after a live compare): build the file from full files on a big machine, copy it to the Origin, mount
+its folder read-only into the query service and set `USASPENDING_ASSISTANCE_DB`, add `--assistance DIR` to the sync
+unit, then add the assistance questions' tools to the copy's tool list.
 
 ## compare_live.py
 
@@ -155,7 +233,8 @@ list failed.
     python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1 --ssh HOST from another machine
     python3 compare_live.py --copy-url http://127.0.0.1:8080 --only search_awards,get_award_detail
 
-About 40 requests across every tool the copy answers, each sent to the copy and to api.usaspending.gov (2 s apart);
+About 55 requests across every tool the copy answers (the `assistance:` ones are passes until the assistance copy
+is on; a contracts-only answer's assistance figures are not compared), each sent to the copy and to api.usaspending.gov (2 s apart);
 counts, totals, top results and award amounts are compared. Exit 1 on any mismatch. A copy pass is listed, not
 counted. `internal_id` is null in copy answers (no bulk file has USAspending's internal ids); counted only with
 `--strict-ids`. Where live's award search amount differs from live's own award detail and the copy equals the award

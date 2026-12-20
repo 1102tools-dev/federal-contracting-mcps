@@ -7,7 +7,8 @@
     compare_live.py --only search_awards,get_award_detail     some tools only
     compare_live.py --list                                    print the queries and stop
 
-About 35 realistic requests, the ones the MCP tools send, across every tool the copy answers. Each goes to the
+About 50 realistic requests, the ones the MCP tools send, across every tool the copy answers (grants and loans
+included: those are copy passes unless the assistance copy is on). Each goes to the
 copy's /answer and to https://api.usaspending.gov (at least 2 s between live calls). Key fields are compared:
 counts, totals, top results in order, award amounts (money to the cent). A copy "pass" (the copy declines and the
 tool asks live itself) is not a difference: it is listed and counted.
@@ -62,6 +63,18 @@ SEARCH_FIELDS = ["Award ID", "Recipient Name", "Award Amount", "Total Outlays", 
                  "generated_internal_id", "Last Modified Date"]
 PIID_FIELDS = ["Award ID", "Recipient Name", "Description", "Award Amount", "Start Date", "End Date",
                "Awarding Agency", "Awarding Sub Agency", "generated_internal_id"]
+GRANTS = ["02", "03", "04", "05"]
+LOANS = ["07", "08"]
+DIRECT = ["06", "10"]
+# Grant fields the MCP tools ask for, minus Total Outlays (the copy passes it; see the README).
+GRANT_FIELDS = ["Award ID", "Recipient Name", "Recipient UEI", "Description", "Award Amount", "Award Type",
+                "Awarding Agency", "Awarding Sub Agency", "Funding Agency", "Start Date", "End Date", "CFDA Number",
+                "generated_internal_id", "Last Modified Date"]
+LOAN_FIELDS = ["Award ID", "Recipient Name", "Recipient UEI", "Description", "Loan Value", "Subsidy Cost",
+               "Awarding Agency", "Awarding Sub Agency", "generated_internal_id", "Last Modified Date"]
+ASSISTANCE_BUCKETS = ("Grant_Obligations", "Direct_Obligations", "Loan_Obligations", "Other_Obligations")
+ASSISTANCE_COUNTS = ("grants", "loans", "direct_payments", "other")
+CONTRACTS_ONLY = "Answered from a copy of USAspending's contract data"
 TX_FIELDS = ["Action Date", "Mod", "Award ID", "Action Type", "Awarding Agency", "Recipient Name",
              "Transaction Amount", "Transaction Description", "internal_id", "generated_internal_id"]
 
@@ -199,6 +212,47 @@ def queries(today: dt.date | None = None) -> list[dict]:
     add("autocomplete_awarding_agency", "ac_agency", "POST", ac + "awarding_agency/",
         {"search_text": "veterans", "limit": 10}, "autocomplete_awarding_agency 'veterans'")
     add("awards_last_updated", "last_updated", "GET", "/api/v2/awards/last_updated/", None, "awards_last_updated")
+
+    # Assistance (grants, loans, direct payments, other), answered when the assistance copy is on
+    # (USASPENDING_ASSISTANCE_DB). Without it these are copy passes, not differences.
+    ed = {"type": "awarding", "tier": "toptier", "name": "Department of Education"}
+    hhs = {"type": "awarding", "tier": "toptier", "name": "Department of Health and Human Services"}
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": GRANTS, "time_period": fy},
+        fields=GRANT_FIELDS), "assistance: search_awards grants, FY")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": GRANTS, "agencies": [hhs],
+        "program_numbers": ["93.310"], "time_period": fy}, fields=GRANT_FIELDS),
+        "assistance: search_awards grants, HHS + assistance listing 93.310, FY")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": GRANTS,
+        "recipient_search_text": ["UNIVERSITY OF MICHIGAN"], "time_period": fy}, fields=GRANT_FIELDS),
+        "assistance: search_awards grants, recipient, FY")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": LOANS, "time_period": fy},
+        fields=LOAN_FIELDS, sort="Loan Value"), "assistance: search_awards loans by loan value, FY")
+    add("search_awards", "awards", "POST", sba, _search({"award_type_codes": DIRECT, "agencies": [ed],
+        "time_period": fy}, fields=GRANT_FIELDS), "assistance: search_awards direct payments, Education, FY")
+    add("get_award_count", "count", "POST", cnt, {"filters": {"time_period": fy}},
+        "assistance: get_award_count every type, FY")
+    add("get_award_count", "count", "POST", cnt, {"filters": {"program_numbers": ["84.063"], "time_period": fy}},
+        "assistance: get_award_count assistance listing 84.063, FY")
+    add("get_award_count", "count", "POST", cnt, {"filters": {"agencies": [hhs], "time_period": qtr}},
+        "assistance: get_award_count HHS, quarter")
+    add("spending_over_time", "over_time", "POST", sot, {"group": "fiscal_year", "filters": {
+        "award_type_codes": GRANTS, "time_period": [{"start_date": f"{int(fy0[:4]) - 2}-10-01", "end_date": fy1}]}},
+        "assistance: spending_over_time grants, 3 years")
+    add("spending_over_time", "over_time", "POST", sot, {"group": "quarter", "filters": {
+        "award_type_codes": LOANS, "time_period": fy}}, "assistance: spending_over_time loans by quarter, FY")
+    add("spending_over_time", "over_time", "POST", sot, {"group": "month", "filters": {
+        "award_type_codes": GRANTS + DIRECT, "agencies": [ed], "time_period": fy}},
+        "assistance: spending_over_time grants + direct payments, Education, by month, FY")
+    add("spending_over_time", "over_time", "POST", sot, {"group": "fiscal_year", "filters": {"time_period": fy}},
+        "assistance: spending_over_time every type, FY")
+    add("spending_by_category", "category", "POST", cat + "awarding_agency/", {"filters": {
+        "award_type_codes": GRANTS, "time_period": fy}, "limit": 10, "page": 1},
+        "assistance: spending_by_category awarding_agency, grants, FY")
+    add("spending_by_category", "category", "POST", cat + "awarding_subagency/", {"filters": {
+        "award_type_codes": LOANS, "time_period": fy}, "limit": 10, "page": 1},
+        "assistance: spending_by_category awarding_subagency, loans, FY")
+    add("spending_by_category", "category", "POST", cat + "funding_agency/", {"filters": {"time_period": fy},
+        "limit": 10, "page": 1}, "assistance: spending_by_category funding_agency, every type, FY")
     for i in range(DAY_CHECK_LAG, DAY_CHECK_LAG + DAY_CHECK_DAYS):
         day = (today - dt.timedelta(days=i)).isoformat()
         add("spending_over_time", "day_total", "POST", sot, {"group": "fiscal_year", "filters": {
@@ -255,7 +309,7 @@ def cmp_awards(live: dict, copy: dict) -> list[str]:
     for r in lr:
         c = byid.get(r.get("generated_internal_id"))
         if c is not None:
-            out += _diff_fields(f"{r.get('Award ID')} ", r, c, money=("Award Amount",),
+            out += _diff_fields(f"{r.get('Award ID')} ", r, c, money=("Award Amount", "Loan Value", "Subsidy Cost"),
                                 exact=("Recipient Name",))
             if STRICT_IDS and isinstance(r.get("internal_id"), int) and not isinstance(c.get("internal_id"), int):
                 out.append(f"{r.get('Award ID')} internal_id: live {r.get('internal_id')} copy {c.get('internal_id')}")
@@ -266,10 +320,15 @@ def cmp_awards(live: dict, copy: dict) -> list[str]:
     return out
 
 
+def _contracts_only(copy: dict) -> bool:
+    """The copy answered for contracts and IDVs only (no assistance copy): its assistance figures are not compared."""
+    return any(str(m).startswith(CONTRACTS_ONLY) for m in copy.get("messages") or [])
+
+
 def cmp_count(live: dict, copy: dict) -> list[str]:
     l, c = live.get("results") or {}, copy.get("results") or {}
     out = []
-    for k in ("contracts", "idvs"):
+    for k in ("contracts", "idvs") + (() if _contracts_only(copy) else ASSISTANCE_COUNTS):
         if l.get(k) != c.get(k):
             drift = drift_ok(l.get(k), c.get(k), COUNT_DRIFT, floor=2)
             out.append(f"{'note: ' if drift else ''}{k}: live {l.get(k)} copy {c.get(k)}"
@@ -350,6 +409,8 @@ def cmp_idv_amounts(live: dict, copy: dict) -> list[str]:
 
 
 def cmp_category(live: dict, copy: dict) -> list[str]:
+    if _contracts_only(copy):  # every type asked for, answered for contracts only by design
+        return ["note: contracts-only answer (no assistance copy); not compared"]
     lr, cr = _rows(live, copy)
     out = []
     lk = [(r.get("code"), r.get("name")) for r in lr]
@@ -378,7 +439,10 @@ def cmp_over_time(live: dict, copy: dict) -> list[str]:
     for p, r in lm.items():
         c = cm.get(p)
         if c is not None:
-            for k in ("aggregated_amount", "Contract_Obligations", "Idv_Obligations"):
+            # A contracts-only answer's total leaves assistance out by design (said in its messages).
+            keys = ("Contract_Obligations", "Idv_Obligations") if _contracts_only(copy) else \
+                ("aggregated_amount", "Contract_Obligations", "Idv_Obligations", *ASSISTANCE_BUCKETS)
+            for k in keys:
                 if k in r and not money_eq(r.get(k), c.get(k)):
                     drift = drift_ok(r.get(k), c.get(k), MONEY_DRIFT)
                     out.append(f"{'note: ' if drift else ''}{p} {k}: live {r.get(k)} copy {c.get(k)}"
