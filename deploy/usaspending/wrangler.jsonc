@@ -124,7 +124,7 @@
       ],
       "vars": {
         "ORIGIN_URL": "https://usaspending-origin.1102tools.com",
-        "COPY_TOOLS": "lookup_piid,get_idv_amounts,get_transactions,spending_by_category,spending_over_time,get_idv_children,get_idv_activity,get_award_count,awards_last_updated,autocomplete_awarding_agency,autocomplete_psc,autocomplete_glossary,list_toptier_agencies",
+        "COPY_TOOLS": "lookup_piid,get_idv_amounts,get_transactions,spending_by_category,spending_over_time,get_idv_children,get_idv_activity,get_award_count,awards_last_updated,autocomplete_awarding_agency,autocomplete_funding_agency,autocomplete_psc,autocomplete_glossary,list_toptier_agencies",
         "FAILOVER_PER_MINUTE": "30",
         "FAILOVER_BURST": "5"
       }
