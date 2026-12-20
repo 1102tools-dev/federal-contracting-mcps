@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.53 — 2026-12-20
+
+- Hosted: answers that asked USAspending carry X-1102tools-Source-Ms (USAspending's own time) and X-1102tools-Wait-Ms (the wait for a pacer turn), for the public speed card.
+
 ## 1.0.52 — 2026-12-20
 
 - Hosted: privacy notice says the copy answers many questions, not most.

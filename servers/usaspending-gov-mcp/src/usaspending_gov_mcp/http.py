@@ -57,6 +57,8 @@ class AdmissionControl(AdmissionQueue):
         answer_token = server._answer_sources.set(answer_sources)
         copy_trace = {"ms": 0.0, "failed": False}
         copy_token = server._copy_trace.set(copy_trace)
+        source_trace = {"ms": 0.0, "wait_ms": 0.0}
+        source_token = server._source_trace.set(source_trace)
         # The government source's status behind an error, if any (never in the error text).
         upstream_statuses: list[int] = []
         upstream_token = server._upstream_status.set(upstream_statuses)
@@ -111,6 +113,12 @@ class AdmissionControl(AdmissionQueue):
                         k.lower() == b"x-1102tools-copy-ms" for k, _ in headers
                     ):
                         headers.append((b"x-1102tools-copy-ms", str(int(copy_trace["ms"])).encode("ascii")))
+                    if source_trace["ms"] and not any(
+                        k.lower() == b"x-1102tools-source-ms" for k, _ in headers
+                    ):
+                        # How long USAspending itself took, and the wait for a pacer turn before it.
+                        headers.append((b"x-1102tools-source-ms", str(int(source_trace["ms"])).encode("ascii")))
+                        headers.append((b"x-1102tools-wait-ms", str(int(source_trace["wait_ms"])).encode("ascii")))
                     if copy_trace["failed"] and not any(
                         k.lower() == b"x-1102tools-no-edge-cache" for k, _ in headers
                     ):
@@ -128,6 +136,7 @@ class AdmissionControl(AdmissionQueue):
             reset_monitor_call(token)
             server._provider_retry_after.reset(retry_token)
             server._answer_sources.reset(answer_token)
+            server._source_trace.reset(source_token)
             server._copy_trace.reset(copy_token)
             server._upstream_status.reset(upstream_token)
 
