@@ -743,8 +743,8 @@ def _subtier_names_from_sub_agency(http, toptier_code, fy):
 OFFICE_PATH = "/api/v2/autocomplete/%s_agency_office/"
 # Top tiers whose agency-office answer is too big to fetch whole. Live's answer to a top-tier name lists that top tier
 # with every one of its offices (the limit caps the number of agencies, not the offices), and DoD's (about 4 MB) was
-# cut off mid-body on every try (2026-12-19), so its sub-tier codes were lost. These, and any top tier whose answer
-# fails every try, are asked by each sub-tier name instead (a few hundred offices each).
+# cut off mid-body on every try (2026-12-19), so its sub-tier codes were lost. These are not asked by top-tier name
+# at all, only by each sub-tier name (a few hundred offices each), as every top tier's unnamed sub-tiers are.
 OFFICE_SPLIT_TOPTIERS = ("097",)
 
 
@@ -771,10 +771,15 @@ def _office_subtiers(data):
 
 def office_codes(http, kind, toptier, rows, seen_as, found, gaps, only=None):
     """Add (toptier code, sub-tier name, code, abbreviation) tuples to `found` from the `kind` agency-office
-    autocomplete, one request per top-tier name (the same requests as before, so a warm cache answers them). A top
-    tier in OFFICE_SPLIT_TOPTIERS, or whose answer fails every try, is asked by the name of each of its sub-tiers
-    seen as `kind` (rows from the agency sweep) that `found` does not name yet; a name that the top tier's own name
-    or abbreviation contains is skipped (it would bring back the whole top tier). `only`: top-tier codes to ask."""
+    autocomplete: one request per top-tier name (skipped for OFFICE_SPLIT_TOPTIERS), then one per name of each of
+    its sub-tiers seen as `kind` (rows from the agency sweep) that `found` does not name yet; a name that the top
+    tier's own name or abbreviation contains is skipped (it would bring back the whole top tier). `only`: top-tier
+    codes to ask.
+    Live's answer to a top-tier name lists only one of the top tier's sub-tiers, the first in its order (the top-tier
+    row): upstream agency_office_autocomplete keys its "already added" check on "".join(subtier_result), which joins
+    the dict's keys ("abbreviationcodename"), the same for every sub-tier. Asking by top-tier name alone named 173
+    of 561 agency rows (2026-12-20; FAS 4732, CMS 7530, FEMA 7022 among those left without a code), so every
+    sub-tier still unnamed is asked by its own name (the sub-tier part of the answer is keyed by code and complete)."""
     path = OFFICE_PATH % kind
     for t in toptier:
         code = t.get("toptier_code")
@@ -784,8 +789,7 @@ def office_codes(http, kind, toptier, rows, seen_as, found, gaps, only=None):
             try:
                 data = http.post(path, {"search_text": t["agency_name"], "limit": AC_LIMIT})
                 found += _office_subtiers(data)
-                continue
-            except RuntimeError as e:  # a multi-MB answer cut off every try: ask by sub-tier instead
+            except RuntimeError as e:  # a multi-MB answer cut off every try: the sub-tier names still follow
                 log("  %s office answer for %s failed (%s); asking by sub-tier name" % (kind, t["agency_name"], e))
         have = {n.upper() for tc, n, _c, _a in found if tc == code}
         big = [str(x).lower() for x in (t.get("agency_name"), t.get("abbreviation")) if x]
@@ -805,7 +809,8 @@ def office_codes(http, kind, toptier, rows, seen_as, found, gaps, only=None):
                 asked += 1
             except RuntimeError as e:
                 gaps.append("%s_agency_office for sub-tier %r skipped: %s" % (kind, n, e))
-        log("  %s office codes for %s by %d sub-tier names" % (kind, t["agency_name"], asked))
+        if asked:
+            log("  %s office codes for %s by %d sub-tier names" % (kind, t["agency_name"], asked))
         for n in sorted(set(skipped)):
             gaps.append("%s office codes for %s: sub-tier %r not asked (the top tier's name contains it, whose "
                         "answer is too big)" % (kind, t["agency_name"], n))

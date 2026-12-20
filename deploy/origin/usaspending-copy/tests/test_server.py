@@ -23,7 +23,7 @@ RECENT = TODAY - dt.timedelta(days=30)
 
 DATE_COLS = {"action_date", "period_of_performance_start_date", "period_of_performance_current_end_date",
              "period_of_performance_potential_end_date", "ordering_period_end_date", "award_first_action_date",
-             "award_base_start_date"}
+             "award_base_start_date", "initial_report_date"}
 MONEY_COLS = {"federal_action_obligation", "total_dollars_obligated", "total_outlayed_amount_for_overall_award",
               "current_total_value_of_award", "potential_total_value_of_award",
               "base_and_exercised_options_value", "base_and_all_options_value",
@@ -31,7 +31,9 @@ MONEY_COLS = {"federal_action_obligation", "total_dollars_obligated", "total_out
 EXTRA_COLS = ["contract_award_unique_key", "contract_transaction_unique_key", "action_date", "federal_action_obligation",
               "modification_number", "transaction_description", "action_type_code", "action_type",
               "awarding_agency_code", "funding_agency_code", "period_of_performance_start_date",
-              "base_and_exercised_options_value", "base_and_all_options_value"]
+              "base_and_exercised_options_value", "base_and_all_options_value", "initial_report_date"]
+# The base's oldest source file (base.json): records first reported after it may sit beside deleted ones.
+SOURCE_DAY = TODAY - dt.timedelta(days=10)
 
 
 def _columns(server) -> list[str]:
@@ -138,6 +140,9 @@ def _build(tmp, server):
                  row_number() OVER (ORDER BY contract_award_unique_key) AS award_rowid
           FROM tx GROUP BY contract_award_unique_key) p ON t.rowid = p.rid""")
     con.close()
+    (base / "base.json").write_text(json.dumps({"source_files": [
+        f"FY2026_All_Contracts_Full_{SOURCE_DAY:%Y%m%d}.duckdb",
+        f"All_PrimeTransactions_{SOURCE_DAY + dt.timedelta(days=2)}_H15M47S44341011.duckdb"]}))
     db = sqlite3.connect(str(base / "fts.sqlite"))
     db.execute("""CREATE VIRTUAL TABLE award_text USING fts5(recipient_name, naics_description, psc_description,
                   psc_code, description, tx_descriptions, recipient_ids, detail=full)""")
@@ -1635,3 +1640,135 @@ def test_slugify_matches_django():
         "bureau-of-alcohol-tobacco-firearms-and-explosives"
     assert server._slugify("U.S. Marshals Service") == "us-marshals-service"
     assert server._slugify("Office of the Secretary - Café") == "office-of-the-secretary-cafe"
+
+
+# FPDS re-reports (server._rekeyed_compute). As N0001923F2625 on 2026-12-17/18: FPDS deleted the order's _4/_5
+# records and entered mod 0 again as transaction 0 after the base's source files; the copy still holds the _4/_5
+# records (P00001's too, not entered again yet). Live and the FPDS feed hold only the new record.
+REKEY_KEY = "CONT_AWD_N1_9700_IDVN_9700"
+
+
+def _rekey_rows():
+    navy = dict(award_id_piid="N1", award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER",
+                parent_award_id_piid="IDVN", parent_award_agency_id="9700", recipient_name="DELTA CORP",
+                recipient_uei="UEIDELTA0001", awarding_agency_name="Department of Defense", awarding_agency_code="097",
+                awarding_sub_agency_name="Department of the Navy", awarding_sub_agency_code="1700",
+                funding_agency_name="Department of Defense", funding_agency_code="097",
+                funding_sub_agency_name="Department of the Navy", funding_sub_agency_code="1700")
+    first = str(SOURCE_DAY - dt.timedelta(days=400))
+    late = SOURCE_DAY + dt.timedelta(days=1)
+    corrected = dict(navy, award_id_piid="N2", parent_award_id_piid=None, parent_award_agency_id=None)
+    return [
+        _tx("CONT_IDV_IDVN_9700", "9700_-NONE-_IDVN_0_-NONE-_0", first, 0, initial_report_date=first,
+            **dict(navy, award_id_piid="IDVN", award_or_idv_flag="IDV", award_type_code=None, idv_type_code="B",
+                   idv_type="IDC", parent_award_id_piid=None, parent_award_agency_id=None)),
+        _tx(REKEY_KEY, "9700_9700_N1_0_IDVN_4", first, 60, initial_report_date=first, **navy),
+        _tx(REKEY_KEY, "9700_9700_N1_0_IDVN_5", first, 40, initial_report_date=first, **navy),
+        _tx(REKEY_KEY, "9700_9700_N1_0_IDVN_0", first, 100, initial_report_date=str(late), **navy),
+        _tx(REKEY_KEY, "9700_9700_N1_P00001_IDVN_4", str(RECENT), 7, mod="P00001", initial_report_date=str(RECENT),
+            **navy),
+        # Two records of one mod first reported days apart, both before the source files: FPDS kept both.
+        _tx("CONT_AWD_N2_9700_-NONE-_-NONE-", "9700_-NONE-_N2_0_-NONE-_1", first, 5, initial_report_date=first,
+            **corrected),
+        _tx("CONT_AWD_N2_9700_-NONE-_-NONE-", "9700_-NONE-_N2_0_-NONE-_2", first, 6,
+            initial_report_date=str(SOURCE_DAY - dt.timedelta(days=30)), **corrected),
+    ]
+
+
+@pytest.fixture
+def rekey_srv(srv, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_rows", lambda base=_rows: base() + _rekey_rows())
+    _build(tmp_path, srv)
+    os.rename(tmp_path / "base-test", tmp_path / "base-rekey")
+    m = json.loads((tmp_path / "manifest.json").read_text())
+    (tmp_path / "manifest.json").write_text(json.dumps({**m, "base": "base-rekey"}))
+    monkeypatch.setattr(srv, "DATA_DIR", str(tmp_path))
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
+    yield srv
+    monkeypatch.undo()
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
+
+
+def test_rekey_cutoff_reads_the_oldest_source_file(srv, tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "DATA_DIR", str(tmp_path))
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "base.json").write_text(json.dumps({"source_files": [
+        "All_PrimeTransactions_2026-12-18_H15M47S44341011.duckdb", "FY2007_All_Contracts_Full_20261215.duckdb",
+        "FY2023_All_Contracts_Full_20261218.duckdb"]}))
+    assert srv._rekey_cutoff("b") == dt.date(2026, 12, 8)  # the oldest file less the margin
+    (tmp_path / "b" / "base.json").write_text(json.dumps({"source_files": ["copy.duckdb"]}))
+    assert srv._rekey_cutoff("b") is None
+    assert srv._rekey_cutoff("missing") is None
+
+
+def test_rekeyed_award_found(rekey_srv):
+    srv = rekey_srv
+    db, _ = srv._connections()
+    got = srv._rekeyed_compute(db, srv._warm_key())
+    assert got["keys"] == (REKEY_KEY,)  # N2's later record came before the source files: kept
+    n = db.execute("SELECT count(*) FROM tx WHERE contract_award_unique_key = ?", [REKEY_KEY]).fetchone()[0]
+    assert len(got["rowids"]) == n == 4  # the IDV's own record is not part of the order
+
+
+def test_answers_reading_a_rekeyed_award_pass(rekey_srv):
+    srv = rekey_srv
+    wide = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+    recent = [{"start_date": str(RECENT), "end_date": str(TODAY)}]
+    codes = ["A", "B", "C", "D"]
+    dod = [{"type": "awarding", "tier": "toptier", "name": "Department of Defense"}]
+    gsa = [{"type": "awarding", "tier": "toptier", "name": "General Services Administration"}]
+    pend = {"pass": "pending_fpds_deletes"}
+    for cat in ("awarding_agency", "funding_agency", "recipient", "psc"):
+        assert ask(srv, "POST", f"/api/v2/search/spending_by_category/{cat}/",
+                   {"filters": {"award_type_codes": codes, "time_period": wide}}) == pend, cat
+    cat = "/api/v2/search/spending_by_category/awarding_agency/"
+    # P00001 alone (deleted in FPDS, not entered again) is enough.
+    assert ask(srv, "POST", cat, {"filters": {"award_type_codes": codes, "time_period": recent, "agencies": dod}}) == pend
+    # Filters no transaction of the award meets: answered.
+    a = ask(srv, "POST", cat, {"filters": {"award_type_codes": codes, "time_period": wide, "agencies": gsa}})
+    assert a["answer"]["results"][0]["name"] == "General Services Administration"
+    sot = "/api/v2/search/spending_over_time/"
+    assert ask(srv, "POST", sot, {"group": "fiscal_year", "filters": {"award_type_codes": codes, "time_period": wide,
+                                                                      "agencies": dod}}) == pend
+    assert ask(srv, "POST", sot, {"group": "fiscal_year", "filters": {"time_period": wide}}) == pend
+    assert "answer" in ask(srv, "POST", sot, {"group": "fiscal_year", "filters": {
+        "award_type_codes": codes, "time_period": wide, "agencies": gsa}})
+    tx = {"filters": {"award_type_codes": codes, "time_period": wide}, "fields": ["Award ID", "Transaction Amount"],
+          "sort": "Transaction Amount", "limit": 10}
+    assert ask(srv, "POST", "/api/v2/search/spending_by_transaction/", tx) == pend
+    aw = {"filters": {"award_type_codes": codes, "time_period": wide}, "fields": ["Award ID", "Award Amount"],
+          "limit": 10}
+    assert ask(srv, "POST", "/api/v2/search/spending_by_award/", aw) == pend
+    assert "answer" in ask(srv, "POST", "/api/v2/search/spending_by_award/",
+                           {**aw, "filters": {**aw["filters"], "agencies": gsa}})
+    assert ask(srv, "POST", "/api/v2/transactions/", {"award_id": REKEY_KEY, "limit": 10}) == pend
+    assert ask(srv, "GET", f"/api/v2/awards/{REKEY_KEY}/") == pend
+    assert "answer" in ask(srv, "POST", "/api/v2/transactions/", {"award_id": "CONT_AWD_TO1_4732_GS00Q14_4732"})
+    # The parent IDV's rollups and child lists read the order too.
+    assert ask(srv, "GET", "/api/v2/idvs/amounts/CONT_IDV_IDVN_9700/") == pend
+    assert ask(srv, "POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_IDVN_9700", "type": "child_awards"}) == pend
+    assert ask(srv, "POST", "/api/v2/idvs/activity/", {"award_id": "CONT_IDV_IDVN_9700"}) == pend
+    assert "answer" in ask(srv, "GET", "/api/v2/idvs/amounts/CONT_IDV_GS00Q14_4732/")
+    assert "answer" in ask(srv, "POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_GS00Q14_4732",
+                                                                 "type": "child_awards"})
+
+
+def test_rekey_check_fails_closed(rekey_srv, monkeypatch):
+    srv = rekey_srv
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"],
+                        "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}],
+                        "agencies": [{"type": "awarding", "tier": "toptier",
+                                      "name": "General Services Administration"}]}}
+    path = "/api/v2/search/spending_by_category/awarding_agency/"
+    assert "answer" in ask(srv, "POST", path, body)
+    srv._CACHE.clear()
+    with monkeypatch.context() as m:
+        m.setattr(srv, "MAX_REKEYED_AWARDS", 0)  # too many re-reported awards to check: every guarded answer passes
+        assert ask(srv, "POST", path, body) == {"pass": "pending_fpds_deletes"}
+    srv._CACHE.clear()
+    with srv._WARM_LOCK:
+        srv._WARM["data"].pop("rekeyed", None)
+    (open(os.path.join(srv.DATA_DIR, "base-rekey", "base.json"), "w")).write("{}")  # no dated source file
+    assert ask(srv, "POST", path, body) == {"pass": "no_rekey_check"}
