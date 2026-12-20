@@ -101,6 +101,10 @@ sa.Pass = Pass
 import ref_answers as ra  # noqa: E402  (CFDA and glossary autocompletes from ref/cfda.json and ref/glossary.json)
 
 ra.Pass = Pass
+import award_detail as ad  # noqa: E402  (contract and IDV award detail: exact or pass)
+
+ad.Pass = Pass
+ad.srv = sys.modules[__name__]
 
 
 # ---------------------------------------------------------------------------
@@ -2571,7 +2575,7 @@ def last_updated(_params: dict[str, Any] | None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# awards/{generated id}: award detail from the award's latest transaction (FPDS values)
+# awards/{generated id}: award detail (award_detail.py); _biz_categories also serves the recipient profile
 # ---------------------------------------------------------------------------
 
 _TRUE = ("t", "true", "y", "yes", "1")
@@ -2600,275 +2604,14 @@ def _biz_categories(a: dict[str, Any]) -> list[str]:
     return sorted(out)
 
 
-def _loc(a: dict[str, Any], pre: str, place: bool) -> dict[str, Any]:
-    if place:
-        cc, cn, city = a["primary_place_of_performance_country_code"], a["primary_place_of_performance_country_name"], a["primary_place_of_performance_city_name"]
-        fips, county = a["prime_award_transaction_place_of_performance_county_fips_code"], a["primary_place_of_performance_county_name"]
-        st, stn, zipc = a["primary_place_of_performance_state_code"], a["primary_place_of_performance_state_name"], a["primary_place_of_performance_zip_4"]
-        cd = a["prime_award_transaction_place_of_performance_cd_current"]
-    else:
-        cc, cn, city = a["recipient_country_code"], a["recipient_country_name"], a["recipient_city_name"]
-        fips, county = a["prime_award_transaction_recipient_county_fips_code"], a["recipient_county_name"]
-        st, stn, zipc = a["recipient_state_code"], a["recipient_state_name"], a["recipient_zip_4_code"]
-        cd = a["prime_award_transaction_recipient_cd_current"]
-    zipc = (zipc or "").strip()
-    loc = {"location_country_code": cc, "country_name": cn, "state_code": st, "state_name": stn, "city_name": city,
-           "county_code": fips[-3:] if fips else None, "county_name": county,
-           "address_line1": None if place else a["recipient_address_line_1"],
-           "address_line2": None if place else a["recipient_address_line_2"], "address_line3": None,
-           "congressional_code": cd.split("-")[-1] if cd else None,
-           "zip4": zipc[5:9] or None if len(zipc) > 5 else None, "zip5": zipc[:5] or None,
-           "foreign_postal_code": None, "foreign_province": None}
-    if place:
-        order = ["location_country_code", "country_name", "county_code", "county_name", "city_name", "state_code",
-                 "state_name", "congressional_code", "zip4", "zip5", "address_line1", "address_line2", "address_line3",
-                 "foreign_province", "foreign_postal_code"]
-    else:
-        order = ["location_country_code", "country_name", "state_code", "state_name", "city_name", "county_code",
-                 "county_name", "address_line1", "address_line2", "address_line3", "congressional_code", "zip4", "zip5",
-                 "foreign_postal_code", "foreign_province"]
-    return {k: loc[k] for k in order}
-
-
-def _agency(name: str | None, sub_code: str | None, sub_name: str | None, office: str | None) -> dict[str, Any] | None:
-    if not name:
-        return None
-    row = SNAP.toptier.get(name) or {}
-    return {"id": row.get("agency_id"), "has_agency_page": bool(row),
-            "toptier_agency": {"name": name, "code": row.get("toptier_code"), "abbreviation": row.get("abbreviation"),
-                               "slug": row.get("agency_slug")},
-            "subtier_agency": {"name": sub_name, "code": sub_code,
-                               "abbreviation": row.get("abbreviation") if sub_name == name else None},
-            "office_agency_name": office}
-
-
-def _defc(a: dict[str, Any], amount: Any) -> list[dict[str, Any]]:
-    codes = [c.split(":")[0].strip() for c in (a.get("disaster_emergency_fund_codes_for_overall_award") or "").split(";") if c.strip()]
-    if len(codes) != 1 or amount is None:
-        return []
-    return [{"code": codes[0], "amount": _money(amount)}]
-
-
-# Every column award_detail reads (plus the business-category flags and officers): a cold read of all
-# ~300 columns costs seconds on a slow disk.
-AWARD_DETAIL_COLS = tuple(dict.fromkeys((
-    "award_base_start_date", "award_first_action_date", "award_id_piid", "award_or_idv_flag", "award_type",
-    "award_type_code", "awarding_agency_name", "awarding_office_name", "awarding_sub_agency_code",
-    "awarding_sub_agency_name", "clinger_cohen_act_planning", "clinger_cohen_act_planning_code",
-    "commercial_item_acquisition_procedures", "commercial_item_acquisition_procedures_code",
-    "consolidated_contract", "consolidated_contract_code", "construction_wage_rate_requirements",
-    "construction_wage_rate_requirements_code", "contracting_officers_determination_of_business_size",
-    "cost_or_pricing_data", "cost_or_pricing_data_code", "current_total_value_of_award",
-    "disaster_emergency_fund_codes_for_overall_award", "dod_acquisition_program_code",
-    "dod_acquisition_program_description", "dod_claimant_program_code", "dod_claimant_program_description",
-    "domestic_or_foreign_entity", "domestic_or_foreign_entity_code", "evaluated_preference",
-    "evaluated_preference_code", "extent_competed", "extent_competed_code", "fair_opportunity_limited_sources",
-    "fair_opportunity_limited_sources_code", "fed_biz_opps", "fed_biz_opps_code", "for_profit_organization",
-    "foreign_funding", "foreign_funding_description", "funding_agency_name", "funding_office_name",
-    "funding_sub_agency_code", "funding_sub_agency_name", "idv_type", "idv_type_code",
-    "information_technology_commercial_item_category", "information_technology_commercial_item_category_code",
-    "interagency_contracting_authority", "interagency_contracting_authority_code", "labor_standards",
-    "labor_standards_code", "last_modified_date", "major_program", "materials_supplies_articles_equipment",
-    "materials_supplies_articles_equipment_code", "multi_year_contract", "multi_year_contract_code",
-    "multiple_or_single_award_idv", "naics_code", "naics_description", "national_interest_action",
-    "national_interest_action_code", "nonprofit_organization", "number_of_offers_received",
-    "ordering_period_end_date", "other_than_full_and_open_competition",
-    "other_than_full_and_open_competition_code", "parent_award_agency_id", "parent_award_agency_name",
-    "parent_award_id_piid", "parent_award_single_or_multiple", "parent_award_type",
-    "period_of_performance_current_end_date", "period_of_performance_potential_end_date",
-    "potential_total_value_of_award", "price_evaluation_adjustment_preference_percent_difference",
-    "primary_place_of_performance_city_name", "primary_place_of_performance_country_code",
-    "primary_place_of_performance_country_name", "primary_place_of_performance_county_name",
-    "primary_place_of_performance_state_code", "primary_place_of_performance_state_name",
-    "primary_place_of_performance_zip_4", "prime_award_base_transaction_description",
-    "prime_award_transaction_place_of_performance_cd_current",
-    "prime_award_transaction_place_of_performance_county_fips_code",
-    "prime_award_transaction_recipient_cd_current", "prime_award_transaction_recipient_county_fips_code",
-    "product_or_service_code", "product_or_service_code_description", "program_acronym",
-    "purchase_card_as_payment_method", "purchase_card_as_payment_method_code", "recipient_address_line_1",
-    "recipient_address_line_2", "recipient_city_name", "recipient_country_code", "recipient_country_name",
-    "recipient_county_name", "recipient_duns", "recipient_name", "recipient_parent_duns",
-    "recipient_parent_name", "recipient_parent_uei", "recipient_state_code", "recipient_state_name",
-    "recipient_uei", "recipient_zip_4_code", "sea_transportation", "sea_transportation_code",
-    "simplified_procedures_for_certain_commercial_items",
-    "simplified_procedures_for_certain_commercial_items_code",
-    "small_business_competitiveness_demonstration_program", "solicitation_identifier",
-    "solicitation_procedures", "solicitation_procedures_code", "subcontracting_plan",
-    "subcontracting_plan_code", "total_dollars_obligated", "total_outlayed_amount_for_overall_award",
-    "type_of_contract_pricing", "type_of_contract_pricing_code", "type_of_idc", "type_of_idc_code",
-    "type_of_set_aside", "type_of_set_aside_code",
-    *(col for col, _label in _BIZ),
-    *(f"highly_compensated_officer_{i}_{k}" for i in range(1, 6) for k in ("name", "amount")),
-)))
+# Every awards column award_detail.py reads (a cold read of all ~300 columns costs seconds on a slow disk).
+AWARD_DETAIL_COLS = ad.COLS
 
 
 def award_detail(award_id: str) -> dict[str, Any]:
-    """Live's award detail also holds File C account sums per disaster code (total_account_obligation /
-    _outlay, account_*_by_defc, total_outlay), subaward count and amount, USAspending's business categories and
-    PSC parents from its PSC table (3-character research and development rows the reference snapshot lacks). No
-    award file carries those. With the File C copy on (USASPENDING_FILEC_DB) the account sums come from it (exact or
-    pass, filec.account_details), with the subaward copy on (USASPENDING_SUBAWARDS_DB) the subaward count and amount
-    (exact or pass, subawards.detail_fields); business categories and PSC parents are still missing, so the copy
-    passes (INEXACT "award_detail" answers with them approximated, and with File C's sums and the subaward totals
-    when those copies can give them)."""
-    if not re.fullmatch(r"CONT_(AWD|IDV)_.+", award_id or ""):
-        raise Pass("award_id_form")
-    if "award_detail" not in INEXACT:
-        missing = [x for x, on in (("file_c", fc.enabled()), ("subawards", sa.enabled())) if not on]
-        raise Pass("award_detail_needs_" + ("_and_".join(missing) if missing else "categories_and_psc"))
-    _rekeyed_award(award_id)
-    db, _ = _connections()
-    cols = ", ".join(f'"{c}"' for c in AWARD_DETAIL_COLS)
-    if _display(db, AWARD_DETAIL_COLS):
-        got, names = _display_by_rowid(db, cols, _rowids_by_key(db, [award_id]))
-        found, names = [g[1:] for g in got], names[1:]
-    else:
-        found = db.execute("SELECT " + cols + " FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchall()
-        names = [d[0] for d in db.description]
-    if not found:
-        raise Pass("award_not_in_copy")
-    a = dict(zip(names, found[0]))
-    is_idv = a["award_or_idv_flag"] == "IDV"
-    if is_idv:
-        try:
-            typ, typ_desc = _idc_type(a)
-        except Pass:
-            typ, typ_desc = "IDV_" + (a["idv_type_code"] or ""), a["idv_type"]
-    else:
-        typ, typ_desc = a["award_type_code"], a["award_type"]
-    parent = None
-    if a["parent_award_id_piid"]:
-        pkey = f"CONT_IDV_{a['parent_award_id_piid']}_{a['parent_award_agency_id']}"
-        pcols = "awarding_agency_name, type_of_idc, idv_type, multiple_or_single_award_idv"
-        if _display(db, pcols):
-            got, _names = _display_by_rowid(db, pcols, _rowids_by_key(db, [pkey]))
-            prow = got[0][1:] if got else None
-        else:
-            prow = db.execute(f"SELECT {pcols} FROM awards WHERE contract_award_unique_key = ?", [pkey]).fetchone()
-        top = prow[0] if prow else None
-        trow = SNAP.toptier.get(top or "") or {}
-        parent = {"agency_id": trow.get("agency_id"), "agency_name": top, "agency_slug": trow.get("agency_slug"),
-                  "sub_agency_id": a["parent_award_agency_id"], "sub_agency_name": a["parent_award_agency_name"],
-                  "award_id": None, "generated_unique_award_id": pkey,
-                  "idv_type_description": prow[2] if prow else a["parent_award_type"],
-                  "multiple_or_single_aw_desc": prow[3] if prow else a["parent_award_single_or_multiple"],
-                  "piid": a["parent_award_id_piid"], "type_of_idc_description": prow[1] if prow else None}
-    g = a.get
-    ltcd = {
-        "idv_type_description": g("idv_type") if is_idv else None, "type_of_idc_description": g("type_of_idc") if is_idv else None,
-        "referenced_idv_agency_iden": g("parent_award_agency_id"), "referenced_idv_agency_desc": g("parent_award_agency_name"),
-        "solicitation_identifier": g("solicitation_identifier"), "solicitation_procedures": g("solicitation_procedures_code"),
-        "number_of_offers_received": None if g("number_of_offers_received") is None else str(g("number_of_offers_received")),
-        "extent_competed": g("extent_competed_code"), "type_set_aside": g("type_of_set_aside_code"),
-        "type_set_aside_description": g("type_of_set_aside"), "evaluated_preference": g("evaluated_preference_code"),
-        "fed_biz_opps": g("fed_biz_opps_code"), "fed_biz_opps_description": g("fed_biz_opps"),
-        "small_business_competitive": _flag(g("small_business_competitiveness_demonstration_program")),
-        "product_or_service_code": g("product_or_service_code"), "naics": g("naics_code"), "naics_description": g("naics_description"),
-        "sea_transportation": g("sea_transportation_code"), "clinger_cohen_act_planning": g("clinger_cohen_act_planning_code"),
-        "labor_standards": g("labor_standards_code"), "cost_or_pricing_data": g("cost_or_pricing_data_code"),
-        "domestic_or_foreign_entity": g("domestic_or_foreign_entity_code"), "foreign_funding": g("foreign_funding"),
-        "major_program": g("major_program"), "program_acronym": g("program_acronym"),
-        "subcontracting_plan": g("subcontracting_plan_code"), "multi_year_contract": g("multi_year_contract_code"),
-        "consolidated_contract": g("consolidated_contract_code"), "type_of_contract_pricing": g("type_of_contract_pricing_code"),
-        "national_interest_action": g("national_interest_action_code"),
-        "multiple_or_single_award_description": g("multiple_or_single_award_idv"),
-        "solicitation_procedures_description": g("solicitation_procedures"), "extent_competed_description": g("extent_competed"),
-        "other_than_full_and_open": g("other_than_full_and_open_competition_code"),
-        "other_than_full_and_open_description": g("other_than_full_and_open_competition"),
-        "commercial_item_acquisition": g("commercial_item_acquisition_procedures_code"),
-        "commercial_item_acquisition_description": g("commercial_item_acquisition_procedures"),
-        "commercial_item_test_program": g("simplified_procedures_for_certain_commercial_items_code"),
-        "commercial_item_test_program_description": g("simplified_procedures_for_certain_commercial_items"),
-        "evaluated_preference_description": g("evaluated_preference"),
-        "fair_opportunity_limited": g("fair_opportunity_limited_sources_code"),
-        "fair_opportunity_limited_description": g("fair_opportunity_limited_sources"),
-        "product_or_service_description": g("product_or_service_code_description"),
-        "dod_claimant_program": g("dod_claimant_program_code"), "dod_claimant_program_description": g("dod_claimant_program_description"),
-        "dod_acquisition_program": g("dod_acquisition_program_code"),
-        "dod_acquisition_program_description": g("dod_acquisition_program_description"),
-        "information_technology_commercial_item_category": g("information_technology_commercial_item_category_code"),
-        "information_technology_commercial_item_category_description": g("information_technology_commercial_item_category"),
-        "sea_transportation_description": g("sea_transportation"),
-        "clinger_cohen_act_planning_description": g("clinger_cohen_act_planning"),
-        "construction_wage_rate": g("construction_wage_rate_requirements_code"),
-        "construction_wage_rate_description": g("construction_wage_rate_requirements"),
-        "labor_standards_description": g("labor_standards"),
-        "materials_supplies": g("materials_supplies_articles_equipment_code"),
-        "materials_supplies_description": g("materials_supplies_articles_equipment"),
-        "cost_or_pricing_data_description": g("cost_or_pricing_data"),
-        "domestic_or_foreign_entity_description": g("domestic_or_foreign_entity"),
-        "foreign_funding_description": g("foreign_funding_description"),
-        "interagency_contracting_authority": g("interagency_contracting_authority_code"),
-        "interagency_contracting_authority_description": g("interagency_contracting_authority"),
-        "price_evaluation_adjustment": g("price_evaluation_adjustment_preference_percent_difference"),
-        "subcontracting_plan_description": g("subcontracting_plan"), "multi_year_contract_description": g("multi_year_contract"),
-        "purchase_card_as_payment_method": g("purchase_card_as_payment_method_code"),
-        "purchase_card_as_payment_method_description": g("purchase_card_as_payment_method"),
-        "consolidated_contract_description": g("consolidated_contract"),
-        "type_of_contract_pricing_description": g("type_of_contract_pricing"),
-        "national_interest_action_description": g("national_interest_action"),
-    }
-    has_parent = bool(a["recipient_parent_uei"] or a["recipient_parent_duns"])
-    rhash = _recipient_hash(a["recipient_uei"], a["recipient_duns"], has_parent)
-    phash = _recipient_hash(a["recipient_parent_uei"], a["recipient_parent_duns"], True)
-    phash = phash[:-2] + "-P" if phash and has_parent else None
-    psc, naics = a["product_or_service_code"] or "", a["naics_code"] or ""
-    pot = a["period_of_performance_potential_end_date"]
-    outlay = a["total_outlayed_amount_for_overall_award"]
-    # Award totals are the sums of the award's transactions, as USAspending computes them. The bulk files' award-level
-    # columns (total_dollars_obligated, current/potential_total_value_of_award) on the latest row can be stale.
-    obligated, exercised, all_options = _tx_sums(db, [award_id]).get(award_id, (None, None, None))
-    account = {"total_account_outlay": _money(outlay), "total_account_obligation": _money(a["total_dollars_obligated"]),
-               "account_outlays_by_defc": _defc(a, outlay),
-               "account_obligations_by_defc": _defc(a, a["total_dollars_obligated"]), "total_outlay": _money(outlay)}
-    if fc.enabled():
-        try:
-            account = fc.account_details(award_id, _filec_award, _toptier_by_code())
-        except Pass:
-            pass  # INEXACT only: keep the approximations
-    subs = {"subaward_count": None, "total_subaward_amount": None}
-    if sa.enabled():
-        try:
-            subs = sa.detail_fields(award_id, _sub_award)
-        except Pass:
-            pass  # INEXACT only: left unknown
-    return {
-        "id": None, "generated_unique_award_id": award_id, "piid": a["award_id_piid"],
-        "category": "idv" if is_idv else "contract", "type": typ, "type_description": typ_desc,
-        "description": a["prime_award_base_transaction_description"],
-        "total_obligation": _money(obligated), "subaward_count": subs["subaward_count"],
-        "total_subaward_amount": subs["total_subaward_amount"],
-        "date_signed": _day(a["award_first_action_date"]),
-        "base_exercised_options": None if is_idv else _money(exercised),
-        "base_and_all_options": _money(all_options),
-        "total_account_outlay": account["total_account_outlay"],
-        "total_account_obligation": account["total_account_obligation"],
-        "account_outlays_by_defc": account["account_outlays_by_defc"],
-        "account_obligations_by_defc": account["account_obligations_by_defc"],
-        "parent_award": parent, "latest_transaction_contract_data": ltcd,
-        "funding_agency": _agency(a["funding_agency_name"], a["funding_sub_agency_code"], a["funding_sub_agency_name"], a["funding_office_name"]),
-        "awarding_agency": _agency(a["awarding_agency_name"], a["awarding_sub_agency_code"], a["awarding_sub_agency_name"], a["awarding_office_name"]),
-        "period_of_performance": {"start_date": _day(a["award_base_start_date"]),
-                                  "end_date": _day(a["ordering_period_end_date"] if is_idv else a["period_of_performance_current_end_date"]),
-                                  "last_modified_date": _day(a["last_modified_date"]),
-                                  "potential_end_date": (_day(pot) + " 00:00:00") if pot else None},
-        "recipient": {"recipient_hash": rhash, "recipient_name": a["recipient_name"], "recipient_uei": a["recipient_uei"],
-                      "recipient_unique_id": a["recipient_duns"], "parent_recipient_hash": phash,
-                      "parent_recipient_name": a["recipient_parent_name"], "parent_recipient_uei": a["recipient_parent_uei"],
-                      "parent_recipient_unique_id": a["recipient_parent_duns"],
-                      "business_categories": _biz_categories(a), "location": _loc(a, "recipient", False)},
-        "executive_details": {"officers": [{"name": a[f"highly_compensated_officer_{i}_name"],
-                                            "amount": _money(a[f"highly_compensated_officer_{i}_amount"])} for i in range(1, 6)]},
-        "place_of_performance": _loc(a, "pop", True),
-        "psc_hierarchy": {"toptier_code": {"code": psc[:1], "description": None} if psc else {},
-                          "midtier_code": {"code": psc[:2], "description": None} if psc else {},
-                          "subtier_code": {},
-                          "base_code": {"code": psc, "description": a["product_or_service_code_description"]} if psc else {}},
-        "naics_hierarchy": {"toptier_code": {"code": naics[:2], "description": None} if naics else {},
-                            "midtier_code": {"code": naics[:4], "description": None} if naics else {},
-                            "base_code": {"code": naics, "description": a["naics_description"]} if naics else {}},
-        "total_outlay": account["total_outlay"],
-    }
+    """GET /api/v2/awards/{id}/ (get_award_detail) for contracts and IDVs: exact or pass (award_detail.py). Needs the
+    File C and subaward copies; INEXACT "award_detail" answers with unproven parts approximated or null."""
+    return ad.answer(award_id, "award_detail" in INEXACT)
 
 
 # ---------------------------------------------------------------------------

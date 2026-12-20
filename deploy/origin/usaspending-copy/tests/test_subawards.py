@@ -472,7 +472,9 @@ def test_award_detail_subaward_fields(srv, monkeypatch):
 
 def test_award_detail_reason_lists_what_is_missing(srv, monkeypatch):
     monkeypatch.setattr(srv.fc, "DB_PATH", "x.duckdb")
-    assert ask(srv, "GET", f"/api/v2/awards/{TO2}/") == {"pass": "award_detail_needs_categories_and_psc"}
+    # Both copies on: award_detail.py goes on to the award itself (this fixture's award description is not its
+    # earliest transaction's, so it passes for that).
+    assert ask(srv, "GET", f"/api/v2/awards/{TO2}/") == {"pass": "award_description_differs"}
     monkeypatch.setattr(srv.sa, "DB_PATH", "")
     assert ask(srv, "GET", f"/api/v2/awards/{TO2}/") == {"pass": "award_detail_needs_subawards"}
 
