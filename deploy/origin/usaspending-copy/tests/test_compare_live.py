@@ -325,3 +325,15 @@ def test_sub_agency_category_questions_and_every_field_compared():
     # Amounts as before.
     assert cl.cmp_category(live, {"results": [{**SUB, "amount": 1.0}]}) == [
         "USN amount: live 151916583169.35 copy 1.0"]
+
+
+def test_category_row_differences_lead_with_codes_and_amounts():
+    # 2026-12-20: the psc keyword mismatch printed both full lists on one line and the log cut the copy's list.
+    row = lambda c, a: {"id": None, "code": c, "name": c.lower(), "amount": a, "total_outlays": None}
+    live = {"results": [row("R425", 9.0), row("DJ01", 8.0), row("7A21", 2.0)]}
+    copy = {"results": [row("R425", 9.0), row("DJ01", 8.0), row("DG01", 2.5), row("7A21", 2.0)]}
+    out = cl.cmp_category(live, copy)
+    assert out[0] == "results differ at #3 live ('7A21', 2.0) copy ('DG01', 2.5); #4 live None copy ('7A21', 2.0)"
+    assert out[1].startswith("results: live [('R425', 'r425')")
+    names = [q["name"] for q in cl.queries(dt.date(2026, 12, 20))]
+    assert "spending_by_category naics, keyword, quarter" in names

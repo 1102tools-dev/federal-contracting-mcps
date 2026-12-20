@@ -1076,6 +1076,10 @@ def test_more_categories(srv):
     assert [(r["code"], r["amount"]) for r in cat("country")["results"]] == [("USA", 75.0)]
     assert [(r["code"], r["name"]) for r in cat("naics")["results"]] == [
         ("541512", "Computer Systems Design Services"), ("541511", "Custom Computer Programming Services")]
+    # compare_live 2026-12-20: PSC rows with keywords differed from live's top 10; that shape goes to live.
+    psc_kw = {**body, "filters": {**body["filters"], "keywords": ["beta"]}}
+    assert ask(srv, "POST", "/api/v2/search/spending_by_category/psc/", psc_kw) == {"pass": "category_psc_keywords"}
+    assert cat("psc")["results"]  # without keywords the copy still answers
     # Sub-agency rows pass: live's carry the top-tier agency's own table id (DoD 126), which the copy's reference
     # lacks; the copy had answered code None with no ids or slugs (review 2026-12-20).
     for sub in ("awarding_subagency", "funding_subagency"):
@@ -1092,13 +1096,25 @@ def test_more_categories(srv):
 
 def test_naics_category_names_come_from_the_reference_table(srv, monkeypatch):
     # Audit 2026-12-19: live names NAICS rows from its reference table ("Computer Systems Design Services"); the
-    # filed description is often upper case. Codes the table lacks keep the filed description.
-    monkeypatch.setitem(srv.SNAP.ref, "naics", [{"code": "541512", "description": "Reference Name", "level": 6}])
+    # filed description is often upper case. compare_live 2026-12-20: live's rows also carry that table's
+    # year_retired (null for current codes).
+    monkeypatch.setitem(srv.SNAP.ref, "naics", [
+        {"code": "541512", "description": "Reference Name", "year_retired": None, "level": 6},
+        {"code": "541511", "description": "Old Name", "year_retired": 2022, "level": 6}])
     body = {"filters": {"award_type_codes": ["A", "B", "C", "D"],
                         "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}, "limit": 9}
     rows = ask(srv, "POST", "/api/v2/search/spending_by_category/naics/", body)["answer"]["results"]
-    assert [(r["code"], r["name"]) for r in rows] == [
-        ("541512", "Reference Name"), ("541511", "Custom Computer Programming Services")]
+    assert [(r["code"], r["name"], r["year_retired"]) for r in rows] == [
+        ("541512", "Reference Name", None), ("541511", "Old Name", 2022)]
+    assert set(rows[0]) == {"id", "code", "name", "year_retired", "amount", "total_outlays"}
+    # A code the reference lacks: live's name and year_retired are unknown, so pass.
+    monkeypatch.setitem(srv.SNAP.ref, "naics", [{"code": "541512", "description": "Reference Name", "level": 6}])
+    srv._CACHE.clear()
+    assert ask(srv, "POST", "/api/v2/search/spending_by_category/naics/", body) == {
+        "pass": "category_naics_unknown_code"}
+    monkeypatch.setitem(srv.SNAP.ref, "naics", [])
+    srv._CACHE.clear()
+    assert ask(srv, "POST", "/api/v2/search/spending_by_category/naics/", body) == {"pass": "no_naics_reference"}
 
 
 def test_transaction_keywords_page_from_hot(hot, monkeypatch):
