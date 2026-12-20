@@ -85,6 +85,13 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
 - `awarding_agency_id` / `agency_slug` in search results are the top-tier agency's id and slug from
   `/api/v2/references/toptier_agencies/` (VA 561, GSA 614, DoD 1173). Sub-agency ids come from the
   agency autocomplete.
+- spending_by_category awarding_subagency / funding_subagency pass (`category_awarding_subagency`,
+  `category_funding_subagency`), for contracts, assistance and both. Live (`spending_by_agency_types.py`) groups on
+  the sub-tier code and names each row from its agency tables: `id` (the sub-tier's agency id), `code` (the sub-tier
+  abbreviation: USN, DLA, FEMA), `name`, `agency_id` (the top-tier agency's own table id: DoD 126, VA 37, not the
+  1173 / 561 above), `agency_abbreviation`, `agency_name`, `agency_slug`, `subagency_slug`. `ref/` has no top-tier
+  table id, so those rows cannot match; the copy had returned `code` null with no ids or slugs. `compare_live.py`
+  asks four sub-agency questions and compares every field of each category row.
 - No bulk source has USAspending's internal numeric ids (`internal_id`, award `id`, IDV children's
   `award_id`, `last_record_unique_id`). Copy answers return them as null; a numeric id as input passes
   through.
@@ -112,7 +119,9 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
   kind: `ref_snapshot.py` sweeps both autocompletes with every letter and digit, asking longer texts while a page
   is full (500 rows), so every row of the view is found and `seen_as` is exactly its awarding / funding flags.
   Names whose order could depend on the database collation (a first difference at a space or punctuation mark)
-  pass.
+  pass. The funding autocomplete is the same view and query with `has_funding_data` in place of
+  `has_awarding_data` (`FundingAgencyAutocompleteViewSet`), so the copy answers it the same way from the funding
+  sweep; `compare_live.py` asks it the awarding questions (`--only autocomplete_funding_agency`).
 - list_toptier_agencies: budget figures come from agency submissions (File A / GTAS), in no award file.
   `ref/toptier_agencies_api.json` holds live's own answer to the tool's request and when it was fetched; the copy
   returns it while it is under `USASPENDING_COPY_TOPTIER_MAX_HOURS` (24) old. Live changes it when a submission
@@ -383,9 +392,10 @@ Matching USAspending (usaspending-api master, 2026-12-17):
   loans, insurance and other into Other; type -1 in no bucket). The award type filter reads each transaction's own
   type (`transaction_search`'s `award_category` vs `type`). Daily rollups make any window exact.
 - spending_by_category: awarding / funding agency for assistance (same sum); PSC and NAICS add nothing for
-  assistance (no codes). Sub-agency, recipient, country, state, CFDA and the other categories pass when assistance is
-  asked for (live names them from reference tables the files do not carry: a sub-agency row's `code` is the sub-tier
-  abbreviation, such as RUS, SBA or FEMA, with ids, its top-tier agency and slugs; the copy returned `code` None).
+  assistance (no codes). Recipient, country, state, CFDA and the other categories pass when assistance is asked
+  for (live names them from reference tables the files do not carry). Sub-agency categories pass for contracts
+  too (see above: a sub-agency row's `code` is the sub-tier abbreviation, such as RUS, SBA or FEMA, with ids, its
+  top-tier agency and slugs).
 - spending_by_award_count buckets by award type; its window ignores `date_type` (live passes no time period object
   there, so the default rule applies).
 - Filters: award types (one group per award search; a mix passes), agencies (exact names; awarding values OR'd,
@@ -539,9 +549,9 @@ call per keyword), so profiles and children of a child (Booz Allen), parents (Lo
 Dynamics), a university and a small business are compared without known hashes. A `?year=` in a question's path is
 sent to the copy as a parameter.
 
-About 110 requests across every tool the copy answers or may answer (`get_award_funding` passes until the File C copy is on; the `assistance:` ones until the assistance copy
+About 160 questions (plus the day totals) across every tool the copy answers or may answer (`get_award_funding` passes until the File C copy is on; the `assistance:` ones until the assistance copy
 is on; a contracts-only answer's assistance figures are not compared), each sent to the copy and to api.usaspending.gov (2 s apart);
-counts, totals, top results and award amounts are compared. Grant, loan and direct-payment questions ask for every
+counts, totals, top results and award amounts are compared (category rows: every field). Grant, loan and direct-payment questions ask for every
 code of the group, F codes included (`assistance.py`'s `GROUPS`). One copy-only question checks the assistance
 copy's freshness: its `newest_last_modified` (from the copy's `/health`) may trail live's awards `last_updated`
 (already asked; no extra live call) by at most 3 days. Exit 1 on any mismatch. A copy pass is listed, not

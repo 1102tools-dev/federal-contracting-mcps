@@ -1076,9 +1076,10 @@ def test_more_categories(srv):
     assert [(r["code"], r["amount"]) for r in cat("country")["results"]] == [("USA", 75.0)]
     assert [(r["code"], r["name"]) for r in cat("naics")["results"]] == [
         ("541512", "Computer Systems Design Services"), ("541511", "Custom Computer Programming Services")]
-    sub = cat("awarding_subagency")["results"]
-    assert [(r["name"], r["amount"]) for r in sub] == [("Department of the Army", 999.0), ("Federal Acquisition Service", 85.0)]
-    assert [r["name"] for r in cat("funding_subagency")["results"]] == ["Department of Veterans Affairs"]
+    # Sub-agency rows pass: live's carry the top-tier agency's own table id (DoD 126), which the copy's reference
+    # lacks; the copy had answered code None with no ids or slugs (review 2026-12-20).
+    for sub in ("awarding_subagency", "funding_subagency"):
+        assert ask(srv, "POST", f"/api/v2/search/spending_by_category/{sub}/", body) == {"pass": "category_" + sub}
     kw = cat("naics", {**body, "filters": {**body["filters"], "keywords": ["beta"]}})
     assert [r["code"] for r in kw["results"]] == ["541511"]
     # Per transaction: only TO1's modification mentions sonar; category keywords do not read parent names.
