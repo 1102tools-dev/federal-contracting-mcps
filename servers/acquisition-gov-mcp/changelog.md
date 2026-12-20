@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.31 — 2026-12-20
+
+- Hosted: while the 1102tools copy is down, lists, deviation links and lookups answer from a saved index of titles and links (refreshed every six hours) without contacting acquisition.gov; only reading a page's text goes live, paced for all users together (30 a minute), with a brief pause if acquisition.gov refuses.
+
 ## 1.0.30 — 2026-12-19
 
 - Hosted only (the PyPI package and local installs are unchanged; tools unchanged): when the 1102tools server is down, the hosted server no longer answers "temporarily unavailable". It reads acquisition.gov live and answers every tool the way the copy does, with a note that the answer was read live. The index, part pages and guidance pages are read and parsed exactly as the copy parses them. PDFs (agency deviations and the deviation guidance) aren't read then: the answer gives the document's details and says its text isn't available right now, with the official PDF link.

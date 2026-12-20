@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.48 — 2026-12-20
+
+- Hosted: while the 1102tools copy is down, answers that come straight from USAspending are paced for all users together (30 a minute), and a refusal from USAspending pauses them briefly with a plain message instead of retrying.
+
 ## 1.0.47 — 2026-12-20
 
 - Hosted: agency lookup (autocomplete_awarding_agency), PSC lookup by code (autocomplete_psc) and the agency list (list_toptier_agencies) answer from the 1102tools copy of USAspending, after matching live answers. PSC description searches still read USAspending live.
