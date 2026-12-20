@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.55 — 2026-12-20
+
+- Hosted: spending_by_transaction answers from the copy when live's rows are fully determined (8 of 8 matched live side by side); ties at a page edge, long text-sorted pages and slow searches go to live.
+
 ## 1.0.54 — 2026-12-20
 
 - Hosted: autocomplete_naics answers from the copy when every match fits the limit (12 of 12 matched live side by side); otherwise it goes to live.
