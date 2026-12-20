@@ -54,6 +54,9 @@ WARM_AT_START = os.environ.get("USASPENDING_COPY_WARM", "1") != "0"
 USE_HOT = os.environ.get("USASPENDING_COPY_USE_HOT", "1") != "0"
 HOT_TEMP_DIR = os.environ.get("USASPENDING_COPY_TEMP_DIR", "/tmp")  # attaching needs a writable temp directory
 HOT_RECHECK_SECONDS = 30.0
+# Endpoints whose copy answer cannot equal live's (data no award file carries; see README "Passes by design"). They
+# pass unless named here (comma list: award_detail, recipients), for side-by-side checks only.
+INEXACT = {x.strip() for x in os.environ.get("USASPENDING_COPY_INEXACT", "").split(",") if x.strip()}
 
 SEARCH_MESSAGE = (
     "For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01.  "
@@ -80,6 +83,10 @@ asst.Pass = Pass
 # Data files
 # ---------------------------------------------------------------------------
 
+REF_FILES = ("toptier_agencies.json", "psc.json", "naics.json", "agencies.json", "toptier_agencies_api.json")
+_ref_tables: dict[str, Any] = {}  # tables derived from the reference files, rebuilt when they change
+
+
 class Snapshot:
     def __init__(self) -> None:
         self.loaded_at = 0.0
@@ -87,6 +94,8 @@ class Snapshot:
         self.mtime = None
         self.toptier: dict[str, dict[str, Any]] = {}
         self.ref: dict[str, list[dict[str, Any]]] = {}
+        self.ref_meta: dict[str, dict[str, Any]] = {}
+        self.toptier_api: dict[str, Any] | None = None
 
     def refresh(self) -> None:
         path = os.path.join(DATA_DIR, "manifest.json")
@@ -98,6 +107,13 @@ class Snapshot:
         except FileNotFoundError:
             self.manifest = None
             return
+        # The reference files may be replaced without a new manifest (ref_snapshot.py runs on its own): their
+        # times are part of the check.
+        for name in REF_FILES:
+            try:
+                mtime = (mtime, os.stat(os.path.join(DATA_DIR, "ref", name)).st_mtime_ns)
+            except OSError:
+                mtime = (mtime, None)
         if mtime == self.mtime:
             return
         with open(path) as f:
@@ -113,13 +129,22 @@ class Snapshot:
         # Optional reference snapshots (ref_snapshot.py). Without them, autocompletes use the copy's own
         # distinct values (no numeric ids or retired years).
         self.ref = {}
+        self.ref_meta = {}
         for name in ("psc", "naics", "agencies"):
             try:
                 with open(os.path.join(DATA_DIR, "ref", name + ".json")) as f:
                     data = json.load(f)
                 self.ref[name] = data.get("rows", data) if isinstance(data, dict) else data
+                self.ref_meta[name] = data if isinstance(data, dict) else {}
             except (OSError, ValueError):
                 pass
+        _ref_tables.clear()
+        # GET /api/v2/references/toptier_agencies/ exactly as live answered it (ref_snapshot.py), with its time.
+        try:
+            with open(os.path.join(DATA_DIR, "ref", "toptier_agencies_api.json")) as f:
+                self.toptier_api = json.load(f)
+        except (OSError, ValueError):
+            self.toptier_api = None
 
     def disabled(self) -> bool:
         return os.path.exists(os.path.join(DATA_DIR, "DISABLED"))
@@ -1431,11 +1456,22 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     order_by = f"a.\"{col}\" {order} NULLS LAST, a.contract_transaction_unique_key {order}"
     show = sorted({TX_FIELDS[f][0] for f in fields if f in TX_FIELDS} | {col, "contract_transaction_unique_key"})
     show_sql = ", ".join(f'a."{c}"' for c in show)
+    # Live sorts its transaction index on the one field with no tie-breaker (Elasticsearch then keeps its own
+    # document order), so equal values on or next to the page cannot be ordered as live orders them: read one row
+    # before the page and one after it, and pass on any tie among them.
+    offset = (page - 1) * limit
+    lo = offset - 1 if offset else 0
+    want = limit + 1 + (1 if offset else 0)
     if words:
-        rows = _tx_keyword_rows(db, fts, words, where, args, col, order_by, show, limit + 1, (page - 1) * limit)
+        rows = _tx_keyword_rows(db, fts, words, where, args, col, order_by, show, want, lo)
     else:
         rows = db.execute(f"SELECT {show_sql} FROM tx a WHERE " + " AND ".join(where or ["TRUE"]) +
-                          f" ORDER BY {order_by} LIMIT ? OFFSET ?", [*args, limit + 1, (page - 1) * limit]).fetchall()
+                          f" ORDER BY {order_by} LIMIT ? OFFSET ?", [*args, want, lo]).fetchall()
+    i = show.index(col)
+    if any(a[i] == b[i] or (a[i] is None and b[i] is None) for a, b in zip(rows, rows[1:])):
+        raise Pass("sort_ties")
+    if offset:
+        rows = rows[1:]
     names = show
     has_next = len(rows) > limit
     out = []
@@ -1586,22 +1622,21 @@ def _tx_keyword_rows_kw(db: Any, fts: sqlite3.Connection, words: Any, where: lis
     db.execute("CREATE OR REPLACE TEMP TABLE txkw_aw AS SELECT unnest(?::BIGINT[]) AS award_rowid, "
                "unnest(?::BOOLEAN[]) AS whole",
                [[*sorted(whole), *sorted(some)], [True] * len(whole) + [False] * len(some)])
-    # Pass 1, narrow columns only: rowids of the window's transactions of matched awards or with a matched name
-    # (a constant IN list per name column, so the scan filters it on the column's dictionary).
+    # Pass 1, narrow columns only, one scan of the window: rowids of transactions of matched awards or with a
+    # matched name (a constant IN list per name column, filtered on the column's dictionary).
     w = " AND ".join(where or ["TRUE"])
-    parts = [f"SELECT a.rowid AS rid, k.whole FROM hot.tx_kw a JOIN txkw_aw k USING (award_rowid) WHERE {w}"]
-    pargs = list(args)
+    name_parts, name_args = [], []
     for c, hits in names.items():
         if len(hits) <= MAX_NAME_LITERALS:
-            vals = ", ".join("'" + v.replace("'", "''") + "'" for v in sorted(hits))
-            parts.append(f"SELECT a.rowid AS rid, TRUE AS whole FROM hot.tx_kw a WHERE {w} AND a.{c} IN ({vals})")
-            pargs += args
+            name_parts.append(f"a.{c} IN (" + ", ".join("'" + v.replace("'", "''") + "'" for v in sorted(hits)) + ")")
         else:
-            parts.append(f"SELECT a.rowid AS rid, TRUE AS whole FROM hot.tx_kw a WHERE {w} AND "
-                         f"a.{c} IN (SELECT unnest(?::VARCHAR[]))")
-            pargs += [*args, sorted(hits)]
-    db.execute("CREATE OR REPLACE TEMP TABLE txkw_c AS SELECT rid, bool_or(whole) AS whole FROM (" +
-               " UNION ALL ".join(parts) + ") GROUP BY rid", pargs)
+            name_parts.append(f"a.{c} IN (SELECT unnest(?::VARCHAR[]))")
+            name_args.append(sorted(hits))
+    nm = "(" + " OR ".join(name_parts) + ")" if name_parts else "FALSE"
+    db.execute("CREATE OR REPLACE TEMP TABLE txkw_c AS SELECT rid, kw OR nm AS whole FROM ("
+               f"SELECT a.rowid AS rid, coalesce(k.whole, FALSE) AS kw, k.award_rowid IS NOT NULL AS ka, {nm} AS nm "
+               f"FROM hot.tx_kw a LEFT JOIN txkw_aw k USING (award_rowid) WHERE {w}) WHERE ka OR nm",
+               [*name_args, *args])
     # Pass 2, those rows only: the description pattern for transactions of description-matched awards, then
     # sort and page.
     tx_show = [c for c in show if c in kw_cols]
@@ -2149,8 +2184,14 @@ AWARD_DETAIL_COLS = tuple(dict.fromkeys((
 
 
 def award_detail(award_id: str) -> dict[str, Any]:
+    """Live's award detail also holds File C account sums per disaster code (total_account_obligation /
+    _outlay, account_*_by_defc, total_outlay), subaward count and amount, USAspending's business categories and
+    PSC parents from its PSC table (3-character research and development rows the reference snapshot lacks). No
+    award file carries those: the copy passes (INEXACT "award_detail" answers with them approximated)."""
     if not re.fullmatch(r"CONT_(AWD|IDV)_.+", award_id or ""):
         raise Pass("award_id_form")
+    if "award_detail" not in INEXACT:
+        raise Pass("award_detail_needs_file_c_and_subawards")
     db, _ = _connections()
     cols = ", ".join(f'"{c}"' for c in AWARD_DETAIL_COLS)
     if _display(db, AWARD_DETAIL_COLS):
@@ -2401,15 +2442,13 @@ def _idv_amounts_out(award_id: str, n_child_idvs: int, child: tuple, grand: tupl
 # ---------------------------------------------------------------------------
 # Warm lists: built once per copy (and data date) in the background, then answered from memory.
 #   recipients  trailing-12-month contract obligations per recipient (P / C / R rows, like /recipient/)
-#   psc, naics  distinct codes with their latest description
-#   agencies    distinct awarding / funding agency + sub-agency pairs
 # A precomputed table in copy.duckdb (built by load.py) would make the first build unnecessary.
 # ---------------------------------------------------------------------------
 
 _WARM_LOCK = threading.Lock()
 _WARM: dict[str, Any] = {"key": None, "state": "idle", "seconds": None, "error": None, "data": {}}
-WARM_NAMES = ("psc", "naics", "agencies", "recipients")  # cheapest first; each is served as soon as it is built
-HOT_WARM_TABLES = {"recipients": "recipient_12m", "psc": "ref_psc", "naics": "ref_naics", "agencies": "ref_agency"}
+WARM_NAMES = ("recipients",)  # served as soon as it is built (autocompletes read the reference files instead)
+HOT_WARM_TABLES = {"recipients": "recipient_12m"}
 
 
 def _warm_key() -> tuple[str, str] | None:
@@ -2476,10 +2515,7 @@ def _warm_from_hot(db: Any, name: str, key: tuple[str, str]) -> Any:
         return _recipient_finish(db.execute("SELECT recipient_uei, recipient_duns, recipient_name, recipient_parent_uei, "
                                             "recipient_parent_duns, recipient_parent_name, amount "
                                             "FROM hot.recipient_12m").fetchall())
-    if name == "agencies":
-        return _agency_finish(db.execute("SELECT kind, toptier_code, toptier_name, subtier_name "
-                                         "FROM hot.ref_agency").fetchall())
-    return [tuple(r) for r in db.execute(f"SELECT code, description FROM hot.{table} ORDER BY code").fetchall()]
+    return None
 
 
 def _recipient_window(data_date: str) -> tuple[Any, Any]:
@@ -2529,65 +2565,8 @@ def _recipient_finish(rows: list[tuple]) -> list[tuple]:
     return out
 
 
-def _code_rows(db: Any, code: str, desc: str) -> list[tuple[str, str]]:
-    return sorted(db.execute(f"SELECT {code}, arg_max({desc}, action_date) FROM awards WHERE {code} IS NOT NULL "
-                             f"GROUP BY 1").fetchall())
-
-
-def _code_rows_matching(db: Any, code: str, desc: str, up: str, code_exact: bool) -> list[tuple[str, str]]:
-    """The code list for one autocomplete, before the full list is built: only codes whose code or description
-    holds the text (one pass over two columns, no full list)."""
-    match = f"upper({code}) = ?" if code_exact else f"contains(upper({code}), ?)"
-    return sorted(db.execute(f"SELECT {code}, arg_max({desc}, action_date) FROM awards WHERE {code} IS NOT NULL "
-                             f"AND ({match} OR contains(upper({desc}), ?)) GROUP BY 1", [up, up]).fetchall())
-
-
-AGENCY_PAIRS_SQL = ("SELECT '{k}' AS kind, {k}_agency_code AS toptier_code, {k}_agency_name AS toptier_name, "
-                    "{k}_sub_agency_name AS subtier_name FROM awards WHERE {k}_sub_agency_name IS NOT NULL{extra} "
-                    "GROUP BY ALL")
-
-
-def _agency_rows(db: Any, up: str | None = None) -> list[dict[str, Any]]:
-    """Agency + sub-agency pairs seen in the copy, shaped like ref_snapshot's agencies.json rows. With `up`,
-    only sub-agencies whose name holds it, or top tiers whose abbreviation does."""
-    raw: list[tuple] = []
-    for kind in ("awarding", "funding"):
-        extra, args = "", []
-        if up is not None:
-            tops = [n for n, r in SNAP.toptier.items() if up in str(r.get("abbreviation") or "").upper()]
-            extra = f" AND (contains(upper({kind}_sub_agency_name), ?)"
-            args.append(up)
-            if tops:
-                extra += f" OR {kind}_sub_agency_name IN (" + ",".join("?" * len(tops)) + ")"
-                args += tops
-            extra += ")"
-        raw += db.execute(AGENCY_PAIRS_SQL.format(k=kind, extra=extra), args).fetchall()
-    return _agency_finish(raw)
-
-
-def _agency_finish(raw: list[tuple]) -> list[dict[str, Any]]:
-    by_key: dict[tuple, dict[str, Any]] = {}
-    for kind, top_code, top, sub in raw:
-        ref = SNAP.toptier.get(top or "") or {}
-        is_top = bool(top) and sub == top
-        row = by_key.setdefault((top, sub), {
-            "id": ref.get("agency_id") if is_top else None, "toptier_flag": is_top,
-            "toptier_code": ref.get("toptier_code") or top_code, "toptier_abbreviation": ref.get("abbreviation"),
-            "toptier_name": top, "subtier_name": sub,
-            "subtier_abbreviation": ref.get("abbreviation") if is_top else None, "seen_as": []})
-        if kind not in row["seen_as"]:
-            row["seen_as"].append(kind)
-    return list(by_key.values())
-
-
 def _warm_compute(db: Any, name: str, key: tuple[str, str]) -> Any:
-    if name == "recipients":
-        return _recipient_rows(db, key[1])
-    if name == "psc":
-        return _code_rows(db, "product_or_service_code", "product_or_service_code_description")
-    if name == "naics":
-        return _code_rows(db, "naics_code", "naics_description")
-    return _agency_rows(db)
+    return _recipient_rows(db, key[1])
 
 
 def _warm_build(key: tuple[str, str]) -> None:
@@ -2636,7 +2615,16 @@ def _page_meta(page: int, limit: int, total: int) -> dict[str, Any]:
             "previous": page - 1 if page > 1 else None, "hasNext": has_next, "hasPrevious": page > 1}
 
 
+RECIPIENT_PASS = "recipient_names_from_sam"
+
+
 def search_recipients(body: dict[str, Any]) -> dict[str, Any]:
+    """Live reads rpt.recipient_profile (restock_recipient_profile.sql): one row per recipient hash and level from
+    rpt.recipient_lookup, whose names are SAM's legal business names (upper-cased) before transaction names; C / R
+    levels and P rows follow the transaction's parent UEI only; amount ties have no tie-breaker. The copy has no
+    SAM names: it passes (INEXACT "recipients" answers from transaction names)."""
+    if "recipients" not in INEXACT:
+        raise Pass(RECIPIENT_PASS)
     if set(body) - {"keyword", "award_type", "sort", "order", "limit", "page"}:
         raise Pass("body_keys")
     if (body.get("award_type") or "all") != "contracts":
@@ -2709,6 +2697,8 @@ def autocomplete_recipient(body: dict[str, Any]) -> dict[str, Any]:
     index: a phrase whose last word may be partial, or all words in any order; names with more recipients first,
     then by name). The copy holds contract recipients only, so it answers only when it finds a full page of names:
     with fewer, live may hold more (grant, loan and other assistance recipients) and the call passes through."""
+    if "recipients" not in INEXACT:
+        raise Pass(RECIPIENT_PASS)  # live's recipient index holds recipient_profile rows (SAM names, one per level)
     text, limit = _ac_args(body)
     up = text.upper()
     if _UEI_OR_DUNS.match(up):
@@ -2737,46 +2727,143 @@ def autocomplete_recipient(body: dict[str, Any]) -> dict[str, Any]:
             "messages": list(RECIPIENT_AC_MESSAGES)}
 
 
+# ---------------------------------------------------------------------------
+# Reference autocompletes and the top-tier agency list: from the reference snapshots (ref_snapshot.py), never from
+# the copy's own distinct values (those lack USAspending's numeric ids, retired years and codes no award uses).
+# usaspending-api references/v2/views/autocomplete.py: icontains is Postgres UPPER(x) LIKE UPPER('%text%').
+# ---------------------------------------------------------------------------
+
+_ASCII_UP = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _icontains(up: str, value: Any) -> bool:
+    """Postgres `value ILIKE '%text%'` for an ASCII search text (upper-cased in `up`). Python and Postgres upper-case
+    some non-ASCII letters differently (German sharp s becomes SS in Python only): a value where that changes the
+    outcome passes."""
+    if value is None:
+        return False
+    value = str(value)
+    hit = up in value.translate(_ASCII_UP)
+    if not value.isascii() and hit != (up in value.upper()):
+        raise Pass("non_ascii_value")
+    return hit
+
+
+def _ac_text(body: dict[str, Any]) -> tuple[str, int]:
+    """(search text, limit) as live validates them (AutocompleteRequest: text stripped, 1 <= limit <= 500); anything
+    live would reject, and non-ASCII text, passes (live answers its own error)."""
+    if set(body) - {"search_text", "limit"}:
+        raise Pass("body_keys")
+    text = body.get("search_text")
+    if not isinstance(text, str) or not text.strip():
+        raise Pass("search_text")
+    limit = body.get("limit", 10)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise Pass("limit")
+    text = text.strip()
+    if not text.isascii():
+        raise Pass("non_ascii_text")
+    return text, limit
+
+
+def _psc_codes() -> dict[str, str] | None:
+    """The four-character rows of USAspending's PSC table, from psc.json (the PSC filter tree): every 4-character
+    node, plus research and development codes ending in 0, which the tree shows under their first three characters
+    (psc_filter_tree.py tier_2_search: id = code[:3]). The tree hides 1- and 3-character rows, so this is not the
+    whole table: only exact 4-character lookups use it."""
+    if "psc4" not in _ref_tables:
+        rows = SNAP.ref.get("psc")
+        out: dict[str, str] = {}
+        for r in rows or ():
+            code, desc = str(r.get("code") or ""), r.get("description")
+            if not (code.isascii() and code.isalnum() and code == code.upper()) or desc is None:
+                continue
+            if len(code) == 4:
+                out[code] = desc
+            elif len(code) == 3 and code[0] == "A":
+                out.setdefault(code + "0", desc)
+        _ref_tables["psc4"] = out or None
+    return _ref_tables["psc4"]
+
+
 def autocomplete_psc(body: dict[str, Any]) -> dict[str, Any]:
-    """Live matches the exact code, or the text anywhere in the description; ordered by code."""
-    text, limit = _ac_args(body)
+    """Live: a 4-character text that is a PSC code returns that code alone; anything else matches descriptions with
+    no ORDER BY (table order) over the whole table, 1- and 3-character rows included. The copy answers the first
+    shape only."""
+    text, limit = _ac_text(body)
+    codes = _psc_codes()
+    if codes is None:
+        raise Pass("no_psc_reference")
     up = text.upper()
-    ref = SNAP.ref.get("psc")
-    if ref:
-        rows = sorted({(r["code"], r.get("description")) for r in ref
-                       if r.get("level", 1) >= 1 and r.get("code") and r.get("description")})
-    else:
-        rows = _warm_get("psc", lambda db: _code_rows_matching(
-            db, "product_or_service_code", "product_or_service_code_description", up, True))
-    out = [{"product_or_service_code": c, "psc_description": d} for c, d in rows
-           if c.upper() == up or up in (d or "").upper()]
-    return {"results": out[:limit]}
+    if len(text) == 4 and up in codes:
+        return {"results": [{"product_or_service_code": up, "psc_description": codes[up]}]}
+    raise Pass("psc_description_search")
+
+
+def _naics6() -> list[tuple[str, Any, Any]] | None:
+    """Six-digit NAICS rows (code, description, year_retired) from naics.json, in code order."""
+    if "naics6" not in _ref_tables:
+        rows = {(str(r.get("code")), r.get("description"), r.get("year_retired")) for r in SNAP.ref.get("naics") or ()
+                if len(str(r.get("code") or "")) == 6 and str(r.get("code")).isdigit()}
+        _ref_tables["naics6"] = sorted(rows) or None
+    return _ref_tables["naics6"]
 
 
 def autocomplete_naics(body: dict[str, Any]) -> dict[str, Any]:
-    """Six-digit codes containing the text, or descriptions containing it. Current codes first."""
-    text, limit = _ac_args(body)
+    """Live: digits match inside six-digit codes, other text inside descriptions (never both). The query has no
+    ORDER BY; live's answers come back in code order, retired codes in place (2026 answers kept in
+    servers/usaspending-gov-mcp/tests/fixtures/naics_current_retired_1021.json), so the copy uses code order."""
+    text, limit = _ac_text(body)
+    rows = _naics6()
+    if rows is None:
+        raise Pass("no_naics_reference")
     up = text.upper()
-    ref = SNAP.ref.get("naics")
-    if ref:
-        rows = [(str(r["code"]), r.get("description"), r.get("year_retired")) for r in ref
-                if len(str(r.get("code") or "")) == 6]
+    if text.isnumeric():
+        hits = [r for r in rows if text in r[0]]
     else:
-        rows = [(c, d, None) for c, d in _warm_get("naics", lambda db: _code_rows_matching(
-            db, "naics_code", "naics_description", up, False)) if len(c) == 6]
-    out = [r for r in rows if up in r[0] or up in (r[1] or "").upper()]
-    out.sort(key=lambda r: (r[2] is not None, r[0]))
-    return {"results": [{"naics": c, "naics_description": d, "year_retired": y} for c, d, y in out[:limit]]}
+        hits = [r for r in rows if _icontains(up, r[1])]
+    return {"results": [{"naics": c, "naics_description": d, "year_retired": y} for c, d, y in hits[:limit]]}
+
+
+def _collation_safe(a: str, b: str) -> bool:
+    """True when every usual Postgres collation orders these two different upper-cased names the same way as a
+    byte comparison: their first difference is between two ASCII letters or digits (C and glibc / ICU agree there,
+    whether punctuation and spaces are ignored or not), or the shorter is a prefix and the longer adds a letter or
+    digit. A first difference at a space or punctuation mark is not safe (glibc may skip it)."""
+    if not (a.isascii() and b.isascii()):
+        return False
+    n = min(len(a), len(b))
+    i = next((k for k in range(n) if a[k] != b[k]), n)
+    if i == n:
+        return any(c.isalnum() for c in (a[n:] or b[n:]))
+    return a[i].isalnum() and b[i].isalnum()
+
+
+def _agency_order(r: dict[str, Any]) -> tuple:
+    """Live's ORDER BY: fema_sort, -toptier_flag, UPPER(toptier_name), UPPER(subtier_name)."""
+    fema = (1 if r.get("subtier_abbreviation") == "FEMA" else 2) if r.get("toptier_abbreviation") == "FEMA" else 0
+    return (fema, not r.get("toptier_flag"), str(r.get("toptier_name") or "").upper(),
+            str(r.get("subtier_name") or "").upper())
 
 
 def _autocomplete_agency(body: dict[str, Any], kind: str) -> dict[str, Any]:
-    """Sub-agency name or abbreviation containing the text; top-tier rows first, then by agency names."""
-    text, limit = _ac_args(body)
+    """Live (AgencyAutocompleteMatview): sub-agency name or abbreviation containing the text, among agencies cited as
+    `kind` (has_awarding_data / has_funding_data); FEMA's rows after the others, then top tiers first, then by
+    upper-cased top-tier and sub-tier names. From agencies.json only when its sweep found every agency of the view
+    (complete: true); names whose order could depend on the database collation pass."""
+    text, limit = _ac_text(body)
+    meta = SNAP.ref_meta.get("agencies") or {}
+    if meta.get("complete") is not True or kind not in (meta.get("complete_kinds") or ()):
+        raise Pass("no_agency_reference")
     up = text.upper()
-    rows = SNAP.ref.get("agencies") or _warm_get("agencies", lambda db: _agency_rows(db, up))
-    hits = [r for r in rows if (not r.get("seen_as") or kind in r["seen_as"])
-            and (up in (r.get("subtier_name") or "").upper() or up in (r.get("subtier_abbreviation") or "").upper())]
-    hits.sort(key=lambda r: (not r.get("toptier_flag"), r.get("toptier_name") or "", r.get("subtier_name") or ""))
+    hits = [r for r in SNAP.ref.get("agencies") or () if kind in (r.get("seen_as") or ())
+            and (_icontains(up, r.get("subtier_name")) or _icontains(up, r.get("subtier_abbreviation")))]
+    hits.sort(key=_agency_order)
+    for x, y in zip(hits, hits[1:]):
+        kx, ky = _agency_order(x), _agency_order(y)
+        diff = next((i for i in range(4) if kx[i] != ky[i]), None)
+        if diff is None or (diff >= 2 and not _collation_safe(kx[diff], ky[diff])):
+            raise Pass("agency_name_order")
     return {"results": [{"id": r.get("id"), "toptier_flag": bool(r.get("toptier_flag")),
                          "toptier_agency": {"toptier_code": r.get("toptier_code"),
                                             "abbreviation": r.get("toptier_abbreviation"),
@@ -2784,6 +2871,34 @@ def _autocomplete_agency(body: dict[str, Any], kind: str) -> dict[str, Any]:
                          "subtier_agency": {"abbreviation": r.get("subtier_abbreviation"),
                                             "name": r.get("subtier_name")}} for r in hits[:limit]],
             "messages": list(AGENCY_AC_MESSAGES)}
+
+
+TOPTIER_MAX_HOURS = float(os.environ.get("USASPENDING_COPY_TOPTIER_MAX_HOURS", "24"))
+
+
+def toptier_agencies(params: dict[str, Any] | None) -> dict[str, Any]:
+    """GET /api/v2/references/toptier_agencies/ (list_toptier_agencies). Its budget figures come from agency
+    submissions (File A / GTAS), which no award file carries: the copy returns live's own answer as ref_snapshot.py
+    stored it, only while that is under TOPTIER_MAX_HOURS old; live changes it when a submission window is
+    revealed."""
+    import datetime as _dt
+    params = params or {}
+    if set(params) - {"sort", "order"} or params.get("sort", "agency_name") != "agency_name" \
+            or params.get("order", "asc") != "asc":
+        raise Pass("toptier_params")
+    snap = SNAP.toptier_api
+    if not isinstance(snap, dict) or not isinstance(snap.get("response"), dict):
+        raise Pass("no_toptier_snapshot")
+    try:
+        fetched = _dt.datetime.fromisoformat(str(snap.get("fetched_at")))
+    except ValueError:
+        raise Pass("no_toptier_snapshot") from None
+    if fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=_dt.timezone.utc)
+    age = (_dt.datetime.now(_dt.timezone.utc) - fetched).total_seconds() / 3600
+    if not 0 <= age <= TOPTIER_MAX_HOURS:
+        raise Pass("toptier_snapshot_old")
+    return snap["response"]
 
 
 ROUTES = {
@@ -2801,6 +2916,7 @@ ROUTES = {
     ("POST", "/api/v2/autocomplete/naics/"): autocomplete_naics,
     ("POST", "/api/v2/autocomplete/awarding_agency/"): lambda b: _autocomplete_agency(b, "awarding"),
     ("POST", "/api/v2/autocomplete/funding_agency/"): lambda b: _autocomplete_agency(b, "funding"),
+    ("GET", "/api/v2/references/toptier_agencies/"): toptier_agencies,
 }
 # Paths that carry an id: (method or None for any, regex, handler taking the id, stats pattern).
 ID_ROUTES = (
@@ -2839,7 +2955,7 @@ def _route(method: str, path: Any) -> Any:
     return fn
 
 
-# Answers kept in memory, keyed on the copy, data date and the exact request (passes are never kept).
+# Answers kept in memory, keyed on the copy, data date, file times and the exact request (passes are never kept).
 CACHE_ENTRIES = int(os.environ.get("USASPENDING_COPY_CACHE_ENTRIES", "512"))
 _CACHE: collections.OrderedDict[tuple, dict[str, Any]] = collections.OrderedDict()
 _CACHE_LOCK = threading.Lock()
@@ -2865,7 +2981,7 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     arg = body if method == "POST" else params
     asst.begin()
     try:
-        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), method, path,
+        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), str(SNAP.mtime), method, path,
                json.dumps(arg, sort_keys=True, default=str))
     except (TypeError, ValueError):
         key = None
@@ -2888,7 +3004,7 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     result = {"answer": answer, "data_date": data_date}
     if key is not None:
         with _CACHE_LOCK:
-            if _CACHE and next(iter(_CACHE))[:3] != key[:3]:
+            if _CACHE and next(iter(_CACHE))[:4] != key[:4]:
                 _CACHE.clear()  # a new copy (or data date): older answers are retired
             _CACHE[key] = result
             while len(_CACHE) > CACHE_ENTRIES:
@@ -2899,6 +3015,23 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
 # ---------------------------------------------------------------------------
 # Counters: per endpoint pattern, outcomes and a latency histogram. Counts only.
 # ---------------------------------------------------------------------------
+
+def _path_seconds(raw: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for item in raw.split(","):
+        path, _, value = item.rpartition("=")
+        try:
+            if path.strip() and float(value) > 0:
+                out[path.strip()] = float(value)
+        except ValueError:
+            pass
+    return out
+
+
+# Shorter query limits for some paths ("path=seconds,..."): a keyword transaction search the copy has not finished
+# by then is sent to live (the caller remembers it as slow) instead of holding the call for the full limit.
+PATH_SECONDS = _path_seconds(os.environ.get("USASPENDING_COPY_PATH_SECONDS",
+                                            "/api/v2/search/spending_by_transaction/=3"))
 
 LATENCY_BUCKETS = ((0.25, "<0.25"), (0.5, "<0.5"), (1.0, "<1"), (2.0, "<2"), (4.0, "<4"), (8.0, "<8"))
 _STATS: dict[str, dict[str, dict[str, int]]] = {}
@@ -2966,10 +3099,10 @@ async def answer(request: Request) -> JSONResponse:
     holder: dict[str, Any] = {}
     fut = loop.run_in_executor(_EXECUTOR, _run_tracked, holder, method, path, req.get("params"), req.get("body") or {})
     # The caller may ask for a shorter limit (broad-search tools go live sooner); never a longer one.
-    limit = QUERY_SECONDS
+    limit = min(QUERY_SECONDS, PATH_SECONDS.get(path, QUERY_SECONDS)) if isinstance(path, str) else QUERY_SECONDS
     try:
         asked = float(req.get("seconds") or 0)
-        if 0 < asked < QUERY_SECONDS:
+        if 0 < asked < limit:
             limit = asked
     except (TypeError, ValueError):
         pass

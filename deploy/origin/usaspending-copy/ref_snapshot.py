@@ -10,8 +10,13 @@ script copies them from https://api.usaspending.gov.
 
 Writes, in DIR:
   toptier_agencies.json  toptier agencies (agency_id, toptier_code, ...)
+  toptier_agencies_api.json  live's whole answer to GET /api/v2/references/toptier_agencies/ and when it was
+                         fetched (list_toptier_agencies; the copy returns it while under a day old, so refresh
+                         it daily: --only toptier, one request)
   agencies.json          every awarding/funding agency row with its numeric id,
-                         plus lookup maps by subtier name and subtier code
+                         plus lookup maps by subtier name and subtier code; "complete" when a
+                         sweep of both agency autocompletes found every row (an estimated
+                         1,000-2,000 requests: one to two hours at the 2 s pace)
   naics.json             the NAICS tree (2, 4 and 6 digit) with descriptions
   psc.json               the PSC tree with ancestors and descriptions
   snapshot.json          when it ran, counts, checks and gaps
@@ -158,12 +163,24 @@ def log(msg):
 # --------------------------------------------------------------------------
 # Toptier agencies
 
-def snap_toptier(http):
-    data = http.get("/api/v2/references/toptier_agencies/?sort=agency_name&order=asc")
+TOPTIER_PATH = "/api/v2/references/toptier_agencies/"
+
+
+def snap_toptier(http, out=None):
+    """The toptier list (5 fields per agency, by name). With `out`, also writes toptier_agencies_api.json: live's
+    whole answer to the request list_toptier_agencies sends (no parameters; sorted by agency name), with the time it
+    was fetched, which the copy returns while it is fresh. Always asked anew (one request), never from the cache."""
+    cached = http._key("GET", TOPTIER_PATH, None)
+    if os.path.exists(cached):
+        os.remove(cached)
+    fetched_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    data = http.get(TOPTIER_PATH)
+    if out is not None and isinstance(data, dict) and isinstance(data.get("results"), list):
+        write_json(out, "toptier_agencies_api.json", {"fetched_at": fetched_at, "path": TOPTIER_PATH, "response": data})
     rows = []
     for r in (data or {}).get("results", []):
         rows.append({k: r.get(k) for k in ("agency_id", "toptier_code", "abbreviation", "agency_name", "agency_slug")})
-    return rows
+    return sorted(rows, key=lambda r: str(r.get("agency_name") or ""))
 
 
 # --------------------------------------------------------------------------
@@ -185,9 +202,54 @@ def _norm_agency_row(r):
 
 
 def _autocomplete(http, kind, text, rows, seen_as):
-    data = http.post("/api/v2/autocomplete/%s_agency/" % kind, {"search_text": text, "limit": 500})
+    data = http.post("/api/v2/autocomplete/%s_agency/" % kind, {"search_text": text, "limit": AC_LIMIT})
+    return _merge_agency_rows((data or {}).get("results", []), kind, rows, seen_as)
+
+
+AC_LIMIT = 500  # the autocomplete's largest page
+SWEEP_START = "abcdefghijklmnopqrstuvwxyz0123456789"
+SWEEP_EXTEND = SWEEP_START + " -&,.'()/"
+SWEEP_MAX_LEN = 12
+
+
+def sweep_agencies(http, rows, seen_as, gaps):
+    """Ask each agency autocomplete for every letter and digit; a text that fills a whole page (AC_LIMIT rows) is
+    asked again with each next character, until no page is full. Every agency the view cites as awarding (funding)
+    has a name with a letter or digit, so it is in some page that is not full: the awarding (funding) rows found are
+    all of them, and seen_as is exactly has_awarding_data / has_funding_data. Returns the kinds swept completely.
+    Live strips the text, so a text ending in a space is not asked; it only leads to longer texts."""
+    complete = []
+    for kind in ("awarding", "funding"):
+        todo, asked, ok = list(SWEEP_START), 0, True
+        while todo:
+            text = todo.pop(0)
+            if text.endswith(" "):
+                full = True
+            else:
+                data = http.post("/api/v2/autocomplete/%s_agency/" % kind, {"search_text": text, "limit": AC_LIMIT})
+                asked += 1
+                if data is None:
+                    ok = False
+                    gaps.append("agency sweep: %s %r gave no answer" % (kind, text))
+                    continue
+                got = (data.get("results") or [])
+                _merge_agency_rows(got, kind, rows, seen_as)
+                full = len(got) >= AC_LIMIT
+            if full:
+                if len(text) >= SWEEP_MAX_LEN:
+                    ok = False
+                    gaps.append("agency sweep: %s %r still fills a page at %d characters" % (kind, text, len(text)))
+                    continue
+                todo.extend(text + c for c in SWEEP_EXTEND if not (c == " " and text.endswith(" ")))
+        log("agencies: %s sweep %s, %d requests" % (kind, "complete" if ok else "INCOMPLETE", asked))
+        if ok:
+            complete.append(kind)
+    return complete
+
+
+def _merge_agency_rows(results, kind, rows, seen_as):
     n = 0
-    for r in (data or {}).get("results", []) or []:
+    for r in results or []:
         row = _norm_agency_row(r)
         if row["id"] is None:
             continue
@@ -282,6 +344,9 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
                 subtier_names[name].add(str(code))
                 code_sources.setdefault(name, set()).add("list_agencies/sub_agency")
 
+    log("agencies: sweep of both agency autocompletes (every agency the view holds)")
+    complete_kinds = sweep_agencies(http, rows, seen_as, gaps)
+
     known_sub = {(r["subtier_name"] or "").lower() for r in rows.values()}
     missing = sorted(n for n in subtier_names if n.lower() not in known_sub)
     log("agencies: %d subtier names, %d not yet matched; querying those" % (len(subtier_names), len(missing)))
@@ -364,6 +429,9 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
         gaps.append("%d subtier names have several candidate codes (see ambiguous_codes)" % len(ambiguous_codes))
 
     return {
+        # The copy answers the agency autocompletes only from a complete sweep of that kind (server.py).
+        "complete": bool(complete_kinds),
+        "complete_kinds": complete_kinds,
         "rows": out_rows,
         "id_by_subtier_name": {n: ids[0] if len(ids) == 1 else ids for n, ids in sorted(by_name.items())},
         "id_by_subtier_code": {c: ids[0] if len(ids) == 1 else ids for c, ids in sorted(by_code.items())},
@@ -525,7 +593,7 @@ def main(argv=None):
         toptier = None
         if parts & {"toptier", "agencies"}:
             log("toptier agencies")
-            toptier = snap_toptier(http)
+            toptier = snap_toptier(http, out)
             files["toptier_agencies"] = write_json(out, "toptier_agencies.json", toptier)
             counts["toptier_agencies"] = len(toptier)
         if "agencies" in parts:

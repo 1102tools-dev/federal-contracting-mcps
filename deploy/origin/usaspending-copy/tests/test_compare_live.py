@@ -159,3 +159,31 @@ def test_assistance_questions_and_comparisons():
     loan = {"generated_internal_id": "ASST_NON_L_12F0", "Award ID": "L", "Loan Value": 10.0, "Recipient Name": "R"}
     assert cl.cmp_awards({"results": [loan]}, {"results": [{**loan, "Loan Value": 11.0}]}) == [
         "L Loan Value: live 10.0 copy 11.0"]
+
+
+def test_new_tools_have_several_questions():
+    qs = cl.queries(dt.date(2026, 12, 19))
+    count = {t: sum(1 for q in qs if q["tool"] == t) for t in (
+        "autocomplete_psc", "autocomplete_naics", "autocomplete_awarding_agency", "list_toptier_agencies",
+        "spending_by_transaction", "get_award_detail", "search_recipients", "get_recipient_profile",
+        "get_recipient_children", "autocomplete_recipient")}
+    assert all(n >= 1 for n in count.values()), count
+    assert min(count[t] for t in ("autocomplete_psc", "autocomplete_naics", "autocomplete_awarding_agency",
+                                  "spending_by_transaction")) >= 5
+    # The NAICS tool asks for 500 rows when it drops retired codes itself.
+    assert any(q["body"]["limit"] == 500 for q in qs if q["tool"] == "autocomplete_naics")
+
+
+def test_exact_comparisons_see_every_field():
+    live = {"results": [{"naics": "541710", "naics_description": "R&D", "year_retired": 2007}]}
+    assert cl.cmp_ac_code(live, live) == []
+    assert cl.cmp_ac_code(live, {"results": [{**live["results"][0], "year_retired": None}]}) == [
+        "results[0].year_retired: live 2007 copy None"]
+    agency = {"results": [{"id": 1188, "toptier_flag": False, "toptier_agency": {"toptier_code": "097"},
+                           "subtier_agency": {"name": "Department of the Army"}}], "messages": ["m"]}
+    assert cl.cmp_ac_agency(agency, {**agency, "messages": []}) == ["messages: live 1 rows copy 0"]
+    # Numeric internal ids the copy cannot know are skipped (counted with --strict-ids).
+    assert cl.cmp_detail({"id": 5, "subaward_count": 3, "total_obligation": 1.0},
+                         {"id": None, "subaward_count": None, "total_obligation": 1.0}) == [
+        "subaward_count: live 3 copy None"]
+    assert cl.cmp_exact({"a": 1}, {"a": 1, "b": 2}) == ["b: only copy"]
