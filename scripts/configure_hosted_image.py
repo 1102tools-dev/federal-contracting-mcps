@@ -98,7 +98,7 @@ def main():
     if previous is not None and (not SHA.fullmatch(previous) or previous==args.sha):raise SystemExit(f'Bad previous release {previous!r}')
     if previous is None:print('No previous release tag found: the Worker will use the Origin only on this release',file=sys.stderr)
     built=args.worker_sha or worker_sha()
-    config_path=ROOT/'deploy'/args.slug/'wrangler.jsonc';config=json.loads(config_path.read_text())
+    config_path=ROOT/'deploy'/args.slug/'wrangler.jsonc';config=json.loads(re.sub(r'^\s*//.*$','',config_path.read_text(),flags=re.M))
     account=config['account_id'];image=f"registry.cloudflare.com/{account}/{config['name']}:{args.sha}"
     for entry in [config,*config.get('env',{}).values()]:
         for container in entry.get('containers',[]):
