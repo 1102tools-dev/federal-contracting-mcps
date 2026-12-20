@@ -131,6 +131,25 @@ def ready() -> tuple[Any, dict[str, Any]]:
     return con, cached
 
 
+def published_toptiers() -> tuple[set[str], set[str]]:
+    """(toptier codes, normalized names) of the agencies in the snapshot's publish dates: live's
+    vw_published_dabs_toptier_agency (agencies with a submission in a revealed window), which decides award detail's
+    has_agency_page and agency slugs. Pass unless the snapshot is fresh (ready())."""
+    ready()
+    with _LOCK:
+        snap = _STATE["snapshot"] or {}
+    codes, names = set(), set()
+    for rows in (snap.get("publish_dates") or {}).values():
+        for r in rows or []:
+            if r.get("toptier_code"):
+                codes.add(str(r["toptier_code"]))
+            if r.get("agency_name"):
+                names.add(build_filec.norm(r["agency_name"]))
+    if not names:
+        raise Pass("filec_no_publish_dates")
+    return codes, names
+
+
 def health() -> dict[str, Any]:
     if not DB_PATH:
         return {"enabled": False}

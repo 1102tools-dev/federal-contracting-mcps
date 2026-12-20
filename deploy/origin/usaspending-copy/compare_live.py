@@ -166,10 +166,15 @@ def queries(today: dt.date | None = None) -> list[dict]:
     add("get_award_count", "count", "POST", cnt, {"filters": {"award_ids": ["N6523623F3039", "36C10B18D5000"]}},
         "get_award_count award ids")
 
-    # Award detail passes by design (business categories and PSC parents are in no award file; File C account sums
-    # and subaward totals come from their own copies); compared in full if the copy is ever set to answer.
+    # Award detail (award_detail.py) answers contracts and IDVs once the File C and subaward copies are on; passes
+    # otherwise, and for any part it cannot prove. Award types: DoD delivery order under an IDV, DoD definitive
+    # contract, VA IDV, GSA order under OASIS and that IDV, HHS definitive contract (services PSC), Interior BPA call,
+    # VA BPA under a schedule (IDV with a parent IDV); then a grant, which always goes to live.
     for key in ("CONT_AWD_N6523623F3039_9700_N0017819D7949_9700", "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
-                "CONT_IDV_36C10B18D5000_3600", "ASST_NON_FL-2021-064_069"):  # a grant seen in the MCP's tests
+                "CONT_IDV_36C10B18D5000_3600", "CONT_AWD_47QFCA22F0047_4732_GS00Q14OADU108_4732",
+                "CONT_IDV_GS00Q14OADU108_4732", "CONT_AWD_75ACF122C00029_7590_-NONE-_-NONE-",
+                "CONT_AWD_140FS223F0011_1448_140F0918A0009_1448", "CONT_IDV_36C25922A0015_3600",
+                "ASST_NON_FL-2021-064_069"):  # a grant seen in the MCP's tests
         add("get_award_detail", "detail", "GET", f"/api/v2/awards/{key}/", None, f"get_award_detail {key}")
 
     # File C (get_award_funding), answered when the File C copy is on (USASPENDING_FILEC_DB); passes otherwise.

@@ -270,16 +270,40 @@ pages that the old per-agency `list_agencies` call used to skip (an estimated 10
   covers action dates about 90 days back. The copy cannot see it until the next full file (USSOCOM FY2026 -$2.9M on
   2026-12-20); nothing in the copy marks it.
 
-- Award detail (`get_award_detail`, contracts, IDVs and assistance): live adds File C account sums per disaster
-  code (`total_account_obligation` / `_outlay`, `account_*_by_defc`, `total_outlay`), the subaward count and
-  amount, USAspending's business categories and PSC parents from its PSC table (3-character research and
-  development rows the snapshot lacks); assistance adds `cfda_info` from the assistance listing table and the
-  funding opportunity. None is in the award files: the copy passes (`USASPENDING_COPY_INEXACT=award_detail` answers
-  with them approximated, for side-by-side checks only). Needed to answer: File C by award (now the File C copy
-  below, which supplies the account sums), subaward files (now the subaward copy below, which supplies the count and
-  amount), the PSC manual file USAspending loads (`load_psc.py`), and the business-category rules of
-  `business_categories`. The pass reason names what is still missing: `award_detail_needs_file_c_and_subawards`,
-  `_file_c`, `_subawards`, then `award_detail_needs_categories_and_psc` with both copies on.
+- Award detail (`get_award_detail`): assistance awards always go to live (`cfda_info` and the funding opportunity
+  are in no award file). Contracts and IDVs are answered by `award_detail.py` once both the File C copy and the
+  subaward copy are on (until then: `award_detail_needs_file_c_and_subawards`, `_file_c` or `_subawards`), field by
+  field as `construct_contract_response` / `construct_idv_response` build them:
+  - from the award's transactions in live's own order (action date, modification number, transaction key; the
+    latest for type, agencies, recipient, places, contract data and end dates, the earliest for `date_signed`,
+    `description` and the start date): sums for `total_obligation`, `base_exercised_options` and
+    `base_and_all_options` (IDVs too); officers from the latest transaction that names them; `type` /
+    `type_description` / `category` as `load_transactions_in_delta.py` derives them (IDV_B_* from the IDC type);
+  - `business_categories`: `get_business_categories_fpds` run on the latest transaction's FPDS flags (all 85 are in
+    the bulk file), named in slug order;
+  - agencies from the reference agency table by sub-tier code, `has_agency_page` and slugs from the agencies in the
+    File C snapshot's publish dates (live's `vw_published_dabs_toptier_agency`); the parent IDV from the copy
+    (`CONT_IDV_{parent PIID}_{parent agency}`);
+  - `recipient_hash` (UEI, or name only) and `parent_recipient_hash` (parent UEI with a parent name) as
+    `obtain_recipient_uri` builds them; FPDS's own recipient names (`recipient_name_raw`); places with the county
+    code, district and ZIP split the way the broker and the bulk files derive them;
+  - PSC and NAICS parents from `ref/psc.json` / `ref/naics.json`, used only where the tree's own counts prove it
+    lists every code of the group;
+  - File C account sums (`filec.account_details`) and subaward totals (`subawards.detail_fields`).
+  It passes with a reason naming the part it cannot prove: `tx_order_unproven` (same-day ties collation could
+  reorder), `award_description_differs`, `recipient_duns_only` (live may hash a UEI it looked up),
+  `recipient_lookup_unproven`, `recipient_name_not_ascii`, `parent_recipient_duns_only`,
+  `parent_recipient_lookup_unproven`, `recipient_zip_form` / `pop_zip_form` (a ZIP the broker would not split, or
+  outside the US), `*_county_unproven`, `*_cd_form` / `*_cd_unproven`, `pop_state_derived`, `agency_unknown_code`,
+  `no_subagency_reference`, `parent_idv_not_in_copy`, `parent_idv_unproven`, `parent_agency_unknown_code`,
+  `psc_research_parents` (R&D codes: the tree lacks the A and 3-character rows), `psc_reference_incomplete` (on
+  2026-12-20 the snapshot's Product group lists none of its 773 codes: product PSCs pass until it is refetched),
+  `naics_reference_incomplete`, `award_before_copy`, `award_too_many_transactions`, plus File C's and the subaward
+  copy's own reasons. Not provable from any file and accepted: `address_line3` (null in the copy), city names
+  trimmed by the bulk export, `number_of_offers_received` printed as text, the potential end date's time part.
+  `USASPENDING_COPY_INEXACT=award_detail` answers anyway with each unproven part null or approximated (side-by-side
+  checks only). The hot copy's `award_display` holds every column it reads once rebuilt with `build_hot.py`; before
+  that, reads go to the awards and tx tables.
 - spending_by_transaction sorts its index on the one requested field with no tie-breaker (Elasticsearch keeps its
   own document order for ties), so tied rows come back in no fixed order. Which rows are on the page is still fixed
   unless a tie crosses a page edge: the copy reads one row before and one after the page and passes when the row
@@ -587,9 +611,8 @@ Award detail (`awards/v2/data_layer/orm.py`): per disaster code (rows whose code
 obligations summed over every submission and outlays (gross outlay + 4872 + 4972) over each agency's final submission
 of each fiscal year (its submission in the year's latest revealed window, `populate_is_final_balances_for_fy.py`),
 ordered by obligation (ties pass); `total_outlay` sums the final submissions' rows that have a gross outlay, null when
-the final submissions sum to zero. Business categories and PSC parents are still missing (and the subaward totals
-until the subaward copy is on), so award detail keeps passing; with `USASPENDING_COPY_INEXACT=award_detail` the
-side-by-side answer uses File C's exact sums and the subaward copy's totals.
+the final submissions sum to zero. With the subaward copy also on, award detail answers contracts and IDVs
+(`award_detail.py`, above); the File C snapshot's publish dates also decide each agency's `has_agency_page`.
 
     build_filec.py stage ZIP|DIR|GLOB... STAGE_DIR   one year -> STAGE_DIR/filec-FY{N}.parquet + .json (counts)
     build_filec.py build STAGE_DIR filec.duckdb      every staged year -> one file (fc, fc_ids, fc_sub, fc_meta)
