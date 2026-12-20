@@ -38,7 +38,11 @@ on the fast disk.
 
 Exit codes: 0 done; 2 the old base stayed live (apply or a derived build failed, or a disk was short); 3 another run
 holds the lock; 4 the gap is too long to fetch; 5 an export failed; 6 an export was empty or abnormally small
-(nothing applied); 7 applied, but the delete list (--apply-deletes) failed.
+(nothing applied); 7 applied, but the delete list (--apply-deletes) failed; 8 the assistance copy's update
+(--assistance DIR) failed and it stays as it was.
+
+  sync.py --assistance DIR             after the contracts run, apply new assistance Delta files (see sync_assistance)
+  sync.py --assistance DIR --assistance-only   the assistance step alone
 
 Stdlib only. Never logs arguments beyond file names; makes at most two export requests per run, polls their
 status no faster than every 30 s, and stops polling on a 4xx answer (a block is not retried).
@@ -341,6 +345,153 @@ def fetch_deletes(data: str, manifest: dict, today: dt.date) -> tuple[list[str],
     return [out], f["name"]
 
 
+# Assistance copy (grants, loans, direct payments, other; build_assistance.py), off unless --assistance DIR.
+# DIR holds assistance.duckdb (the file the query service reads, USASPENDING_ASSISTANCE_DB), assistance-state.json
+# (which Delta files are in it) and changes/. USAspending publishes assistance changes as Delta files
+# (FY(All)_All_Assistance_Delta_YYYYMMDD.zip, listed by list_monthly_files type "assistance"): new and corrected
+# transactions plus deletions flagged 'D'. Each one not applied yet is applied in date order: a new file is built
+# from the live one (never edited), checked, then renamed over it; the previous file stays as assistance.prev.duckdb
+# (a hard link, no copy) for a rollback by hand. Any failure leaves the live file as it was.
+ASSIST_DELTA_RE = re.compile(r"_Assistance_Delta_(\d{8})\.zip$")
+ASSIST_DB, ASSIST_NEXT, ASSIST_PREV = "assistance.duckdb", "assistance.next.duckdb", "assistance.prev.duckdb"
+ASSIST_STATE = "assistance-state.json"
+ASSIST_DUCKDB_MEMORY = "3GB"
+
+
+class AssistanceError(Exception):
+    pass
+
+
+def assistance_delta_files(today: dt.date) -> list[dict]:
+    """[{"name", "url", "date"}] of every assistance Delta file USAspending lists for this fiscal year, oldest first."""
+    fy = today.year + (1 if today.month >= 10 else 0)
+    listed = http_json(API + "/api/v2/bulk_download/list_monthly_files/",
+                       {"agency": "all", "fiscal_year": fy, "type": "assistance"}).get("monthly_files") or []
+    found = []
+    for f in listed:
+        m = ASSIST_DELTA_RE.search(str(f.get("file_name") or ""))
+        if m and str(f.get("url") or "").startswith("https://files.usaspending.gov/"):
+            found.append({"name": f["file_name"], "url": f["url"],
+                          "date": dt.datetime.strptime(m.group(1), "%Y%m%d").date()})
+    return sorted(found, key=lambda f: f["date"])
+
+
+def read_assistance_state(asst: str) -> dict:
+    try:
+        with open(os.path.join(asst, ASSIST_STATE)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_assistance_state(asst: str, state: dict) -> None:
+    tmp = os.path.join(asst, "." + ASSIST_STATE + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, os.path.join(asst, ASSIST_STATE))
+
+
+def assistance_cmd(asst: str, image: str, args: list[str], memory: str, local: bool) -> list[str]:
+    """build_assistance.py inside the copy's image (DIR mounted at /asst, no network), or with this Python (--local)."""
+    if local:
+        return [sys.executable, os.path.join(SCRIPTS, "build_assistance.py"),
+                *[a.replace("/asst", asst, 1) if a.startswith("/asst") else a for a in args]]
+    uid, gid = os.getuid(), os.getgid()
+    return ["docker", "run", "--rm", "--init", "--label", LABEL, "--user", f"{uid}:{gid}", "--network", "none",
+            "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--cpu-shares", "256",
+            "-v", f"{asst}:/asst", "--entrypoint", "nice", image, "-n", "15", "ionice", "-c3",
+            "python", "build_assistance.py", *args]
+
+
+def verify_assistance(asst: str, image: str, name: str, local: bool) -> dict:
+    """build_assistance.py verify on DIR/name: {"ok", "problems", "data_date", ...} ({"ok": False} if unreadable)."""
+    v = subprocess.run(assistance_cmd(asst, image, ["verify", f"/asst/{name}"], "2g", local),
+                       stdout=subprocess.PIPE, text=True)
+    for line in reversed((v.stdout or "").strip().splitlines()):
+        try:
+            report = json.loads(line)
+        except ValueError:
+            continue
+        return {**report, "ok": bool(report.get("ok")) and v.returncode == 0}
+    return {"ok": False, "problems": [f"verify exit {v.returncode}"]}
+
+
+def sync_assistance(asst: str, image: str, today: dt.date, memory: str, local: bool,
+                    zips: list[str] | None = None) -> str:
+    """Apply every assistance Delta file newer than the copy (or the given zips). Returns a one-line summary;
+    raises AssistanceError when something failed (the live file is then unchanged)."""
+    live = os.path.join(asst, ASSIST_DB)
+    if not os.path.isfile(live):
+        raise AssistanceError(f"no {ASSIST_DB} in the assistance folder; build one from full files first")
+    state = read_assistance_state(asst)
+    live_meta = verify_assistance(asst, image, ASSIST_DB, local)
+    if not live_meta.get("ok"):
+        raise AssistanceError(f"the live {ASSIST_DB} fails its check ({live_meta.get('problems')}); not updated")
+    changes = os.path.join(asst, "changes")
+    os.makedirs(changes, exist_ok=True)
+    for f in os.listdir(changes):
+        if f.endswith(".part"):
+            os.remove(os.path.join(changes, f))
+    for p in (ASSIST_NEXT, ASSIST_NEXT + ".tmp", ASSIST_NEXT + ".tmp.wal"):
+        if os.path.exists(os.path.join(asst, p)):
+            os.remove(os.path.join(asst, p))
+    if zips:
+        todo = []
+        for z in zips:
+            m = ASSIST_DELTA_RE.search(os.path.basename(z))
+            if not m:
+                raise AssistanceError(f"{os.path.basename(z)} is not an assistance Delta file")
+            dest = os.path.join(changes, os.path.basename(z))
+            if os.path.realpath(z) != os.path.realpath(dest):
+                shutil.copy(z, dest)
+            todo.append({"name": os.path.basename(z), "url": None,
+                         "date": dt.datetime.strptime(m.group(1), "%Y%m%d").date()})
+    else:
+        try:
+            listed = assistance_delta_files(today)
+        except (OSError, ValueError, KeyError) as e:
+            raise AssistanceError(f"listing assistance Delta files failed ({type(e).__name__}: {e})")
+        # The copy holds changes through its data date (a Delta file dated D holds those before D): every listed
+        # file dated after that day, oldest first.
+        held = dt.date.fromisoformat(str(live_meta["data_date"]))
+        applied = set(state.get("applied") or [])
+        todo = [f for f in listed if f["date"] > held and f["name"] not in applied]
+        if not todo:
+            return f"assistance: nothing new ({len(listed)} Delta files listed; copy holds data through {held})"
+        for f in todo:
+            log(f"assistance: downloading {f['name']}")
+            download(f["url"], os.path.join(changes, f["name"]))
+    names = [f["name"] for f in todo]
+    log(f"assistance: applying {', '.join(names)}")
+    r = subprocess.run(assistance_cmd(asst, image, ["apply", "--db", f"/asst/{ASSIST_DB}", "--out",
+                                                    f"/asst/{ASSIST_NEXT}", "--zip",
+                                                    *(f"/asst/changes/{n}" for n in names),
+                                                    "--scratch", "/asst", "--memory", ASSIST_DUCKDB_MEMORY,
+                                                    "--threads", "2"], memory, local))
+    nxt = os.path.join(asst, ASSIST_NEXT)
+    if r.returncode != 0 or not os.path.isfile(nxt):
+        raise AssistanceError(f"build_assistance.py apply failed (exit {r.returncode}); {ASSIST_DB} unchanged")
+    report = verify_assistance(asst, image, ASSIST_NEXT, local)
+    if not report.get("ok"):
+        os.remove(nxt)
+        raise AssistanceError(f"the new assistance copy failed its check ({(report or {}).get('problems')}); "
+                              f"{ASSIST_DB} unchanged")
+    prev = os.path.join(asst, ASSIST_PREV)
+    if os.path.exists(prev):
+        os.remove(prev)
+    os.link(live, prev)
+    os.replace(nxt, live)  # the query service picks the new file up within seconds; running queries finish on the old
+    through = max(f["date"] for f in todo)
+    state.update({"through": str(through), "applied": sorted(set(state.get("applied") or []) | set(names))[-50:],
+                  "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    write_assistance_state(asst, state)
+    for f in os.listdir(changes):
+        path = os.path.join(changes, f)
+        if f in names or time.time() - os.path.getmtime(path) > 14 * 86400:
+            os.remove(path)
+    return f"assistance: applied {', '.join(names)}; data through {through - dt.timedelta(days=1)}"
+
+
 def write_manifest(data: str, manifest: dict) -> None:
     tmp = os.path.join(data, ".manifest.json.tmp")
     with open(tmp, "w") as f:
@@ -637,6 +788,13 @@ def main(argv: list[str] | None = None, runner=None) -> int:
     p.add_argument("--apply-memory", default="6g", help="memory cap for load.py apply (DuckDB itself: 4GB)")
     p.add_argument("--slim-memory", default="2g", help="memory cap for the slim index build")
     p.add_argument("--local", action="store_true", help="run builders with this Python instead of the image")
+    p.add_argument("--assistance", metavar="DIR",
+                   help="also bring the assistance copy in DIR up to date from USAspending's assistance Delta files "
+                        "(after the contracts run; a failure there exits 8 and leaves it unchanged)")
+    p.add_argument("--assistance-only", action="store_true", help="with --assistance: skip the contracts run")
+    p.add_argument("--assistance-zip", nargs="+", help="with --assistance: apply these Delta files instead of "
+                                                       "listing USAspending's")
+    p.add_argument("--assistance-memory", default="5g", help="memory cap for the assistance apply (DuckDB: 3GB)")
     args = p.parse_args(argv)
     data = os.path.realpath(args.data)
     hot = os.path.realpath(args.hot)
@@ -644,7 +802,36 @@ def main(argv: list[str] | None = None, runner=None) -> int:
         runner = LocalRunner(data, hot) if args.local else DockerRunner(data, hot, args.image)
     if args.check:
         return check(runner, data, hot, args.min_free_gb)
+    if args.assistance_only:
+        if not args.assistance:
+            p.error("--assistance-only needs --assistance DIR")
+        return run_assistance(args)
+    code = run_contracts(args, data, hot, runner)
+    if args.assistance:  # independent of the contracts result: its own files, lock and exit code
+        a = run_assistance(args)
+        return code if code != 0 else a
+    return code
 
+
+def run_assistance(args) -> int:
+    """The assistance step under its own lock: 0 done (or nothing new), 3 locked, 8 failed (copy unchanged)."""
+    asst = os.path.realpath(args.assistance)
+    lock = open(os.path.join(asst, ".sync.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        alert("another assistance sync is running; nothing done")
+        return 3
+    try:
+        log(sync_assistance(asst, args.image, dt.date.today(), args.assistance_memory, args.local,
+                            args.assistance_zip))
+    except AssistanceError as e:
+        alert(str(e))
+        return 8
+    return 0
+
+
+def run_contracts(args, data: str, hot: str, runner) -> int:
     lock = open(os.path.join(data, ".sync.lock"), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

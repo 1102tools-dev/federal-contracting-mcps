@@ -141,3 +141,21 @@ def test_day_where_copy_has_more_than_live_is_a_note_but_a_doubled_day_is_a_mism
     assert doubled and not doubled[0].startswith("note:")
     missing = cl.cmp_day_total(day(100_000_000.0), day(80_000_000.0))
     assert missing and not missing[0].startswith("note:")
+
+
+def test_assistance_questions_and_comparisons():
+    qs = [q for q in cl.queries(dt.date(2026, 12, 19)) if q["name"].startswith("assistance:")]
+    assert len(qs) >= 12 and {q["kind"] for q in qs} == {"awards", "count", "over_time", "category"}
+    assert all("Total Outlays" not in (q["body"] or {}).get("fields", []) for q in qs)
+    note = {"messages": [cl.CONTRACTS_ONLY + ": contracts and IDVs only."]}
+    live = {"results": {"contracts": 5, "idvs": 1, "grants": 9, "loans": 2, "direct_payments": 0, "other": 0}}
+    assert cl.cmp_count(live, {**note, "results": {"contracts": 5, "idvs": 1, "grants": 0}}) == []
+    assert cl.cmp_count(live, {"results": {**live["results"], "grants": 8}}) == ["note: grants: live 9 copy 8 "
+                                                                                 "(within live's index drift)"]
+    row = {"time_period": {"fiscal_year": "2026"}, "aggregated_amount": 10.0, "Contract_Obligations": 4.0,
+           "Idv_Obligations": 0, "Grant_Obligations": 6.0}
+    assert cl.cmp_over_time({"results": [row]}, {"results": [{**row, "Grant_Obligations": 5.0}]}) == [
+        "('2026', None, None) Grant_Obligations: live 6.0 copy 5.0"]
+    loan = {"generated_internal_id": "ASST_NON_L_12F0", "Award ID": "L", "Loan Value": 10.0, "Recipient Name": "R"}
+    assert cl.cmp_awards({"results": [loan]}, {"results": [{**loan, "Loan Value": 11.0}]}) == [
+        "L Loan Value: live 10.0 copy 11.0"]
