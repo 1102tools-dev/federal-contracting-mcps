@@ -46,6 +46,15 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-19 Evening: Classroom Line, Copy Tool List, Own-Call Labeling, Government Block Fallback (#429, #430, #433, #441, #443, #444)
+
+- **Agency snapshot:** one agency page that always failed stopped the whole reference snapshot; it is now skipped and reported (#429).
+- **Classroom bursts:** many users from one network were refused; they now wait in line instead (#430, released 1.0.43).
+- **Compare alarm:** days where the copy holds more than live (deletions live has applied but the copy has not yet) are a note, not a daily alarm (#433).
+- **Copy tool list:** the hosted list of tools answered from the copy named tools that actually went to live; the list now matches what runs (9 tools) (#441).
+- **Usage counts:** our own test calls are labeled by a secret header and kept out of usage counts (#443, released 1.0.44). Verified: a labeled call was recorded as our own.
+- **Government block:** USAspending blocked the origin server's address for about 18 minutes and live-path tools returned "HTTP 403: Access Denied" to users. Those answers now fall back to Cloudflare automatically (#444, released 1.0.45). Tests: 67 shared edge tests pass.
+
 ### 2026-12-19 Daytime Audit: Sync Fixes and Missing-Day Re-fetch (#421–#424, #426, #427)
 
 - **Sync fixes:** the nightly apply failed partway and the data date stayed at 12-18; apply now commits step by step (#421) and drops the key-table indexes instead of rebuilding them, since lookups are answered from the hot file and a base only goes live once its hot file is built and checked (#422).
