@@ -358,7 +358,12 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
     code_by_name = {n: set(c) for n, c in subtier_names.items() if c}
     office_ok = False
     for t in toptier:
-        data = http.post("/api/v2/autocomplete/awarding_agency_office/", {"search_text": t["agency_name"], "limit": 500})
+        try:
+            data = http.post("/api/v2/autocomplete/awarding_agency_office/", {"search_text": t["agency_name"], "limit": 500})
+        except RuntimeError as e:  # e.g. a multi-MB answer cut off every try; other sources still give codes
+            gaps.append("awarding_agency_office for %s skipped: %s" % (t["agency_name"], e))
+            log("  skipped office codes for %s: %s" % (t["agency_name"], e))
+            continue
         if data is None:
             continue
         office_ok = True
