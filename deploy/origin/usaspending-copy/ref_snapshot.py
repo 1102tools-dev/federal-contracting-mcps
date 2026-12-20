@@ -1128,7 +1128,8 @@ def prove_shared_codes(http, agencies, picks, gaps):
 def subtier_coverage(agencies):
     """How many sub-tier codes the copy can name in the sub-agency categories, by the rules of server.py
     _subagency_names (a code is named when one row has it, the row's top tier knows no other code for its name, no
-    other row of that top tier has the same name, and the names and top-tier table id are present). Returns
+    other row of that top tier has the same name, and the names and top-tier table id are present; or when it is a
+    shared-name code whose award-detail proof holds up, ref_answers.shared_name_proofs). Returns
     {"codes_known", "codes_named", "not_named": {reason: count}, "unnamed_codes": {code: reason}}."""
     rows = {r.get("id"): r for r in agencies.get("rows") or () if r.get("id") is not None}
     by_top = agencies.get("subtier_codes_by_toptier") or {}
@@ -1137,7 +1138,7 @@ def subtier_coverage(agencies):
         k = (r.get("toptier_code"), str(r.get("subtier_name") or "").upper())
         same_name[k] = same_name.get(k, 0) + 1
     ready = agencies.get("complete") is True and agencies.get("toptier_ids_verified") is True
-    named, why = 0, {}
+    named, why, named_ids = 0, {}, {}
     for code, rid in sorted((agencies.get("id_by_subtier_code") or {}).items()):
         r = rows.get(rid) if isinstance(rid, int) and not isinstance(rid, bool) else None
         sub = (r or {}).get("subtier_name")
@@ -1154,6 +1155,7 @@ def subtier_coverage(agencies):
             why[code] = "another row of the top tier has the same name"
         else:
             named += 1
+            named_ids[code] = {"id": rid}
     # Codes the office autocompletes and award checks gave that no agency row carries: a name with several codes in
     # its top tier (live's agency rows merge them, so which row id and abbreviation live shows for each code is not
     # proven: FAS 4730 / 4732 / 4735), or an abbreviation that differs. Counted as known and not named, so the
@@ -1168,12 +1170,16 @@ def subtier_coverage(agencies):
                 known.add(code)
                 why.setdefault(code, "the name has several codes in its top tier" if len(codes) > 1
                                else "no agency row carries the code")
-    # Shared-name codes proven by award detail (shared_name_codes): counted apart, and named only once server.py
-    # reads that proof.
+    # Shared-name codes proven by award detail (shared_name_codes): named when the proof holds up, by the rule
+    # server.py uses (ref_answers.shared_name_proofs); a proof that does not is said as such.
     proven = set(agencies.get("shared_name_codes") or {})
-    for code in proven:
-        if why.get(code) == "the name has several codes in its top tier":
-            why[code] = "the name has several codes in its top tier (id proven by award detail)"
+    usable = set(_ref_answers().shared_name_proofs(agencies, rows, named_ids)) if ready else set()
+    for code in sorted(proven & known):
+        if code in usable:
+            why.pop(code, None)
+            named += 1
+        elif why.get(code) == "the name has several codes in its top tier":
+            why[code] = "the name has several codes in its top tier (award-detail proof not usable)"
     reasons = {}
     for w in why.values():
         reasons[w] = reasons.get(w, 0) + 1

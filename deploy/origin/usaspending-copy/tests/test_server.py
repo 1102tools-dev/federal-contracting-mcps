@@ -1615,6 +1615,68 @@ def test_sub_agency_rows_that_cannot_be_proven_pass(sub_srv, monkeypatch):
     assert ask(srv, "POST", path, {**body, "limit": 1}) == {"pass": "category_subagency_ties"}
 
 
+FAS_SHARED = {"subtier_codes_by_toptier": {"097": {"DEPARTMENT OF THE ARMY": ["2100"]},
+                                           "047": {"FEDERAL ACQUISITION SERVICE": ["4730", "4732", "4735"]}},
+              "id_by_subtier_code": {"2100": 1188}}
+FAS_PROOF = {"id": 634, "subtier_name": "Federal Acquisition Service", "subtier_abbreviation": "FAS",
+             "toptier_code": "047", "toptier_name": "General Services Administration", "toptier_abbreviation": "GSA",
+             "toptier_agency_id": 140, "award": "CONT_AWD_X", "source": "award detail"}
+
+
+def test_shared_name_codes_are_named_from_their_award_detail_proof(sub_srv, monkeypatch):
+    # PR #495: ref_snapshot.py proves each shared-name code's agency row from one award detail (agencies.json
+    # shared_name_codes). The fixture's 4732 rows then answer with the proof's id; any doubt about a proof passes.
+    import ref_snapshot as rs
+    srv = sub_srv
+    path = "/api/v2/search/spending_by_category/awarding_subagency/"
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"],
+                        "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}, "limit": 10}
+    fas_row = {**_agency_row(633, "General Services Administration", "047", "GSA", "Federal Acquisition Service",
+                             "FAS", False, ["awarding"]), "toptier_agency_id": 140}  # live's merged row: no code
+    rows = [{**_agency_row(1188, "Department of Defense", "097", "DOD", "Department of the Army", "USA", False,
+                           ["awarding"]), "subtier_code": "2100", "toptier_agency_id": 126}, fas_row]
+
+    def asks(proofs, extra_rows=(), **meta):
+        _sub_ref(srv, monkeypatch, {**FAS_SHARED, "shared_name_codes": proofs, **meta}, rows=rows + list(extra_rows))
+        srv._CACHE.clear()  # the reference changed without a new file time
+        return ask(srv, "POST", path, body)
+
+    a = asks({"4732": FAS_PROOF})["answer"]
+    fas = {"id": 634, "code": "FAS", "name": "Federal Acquisition Service", "agency_id": 140,
+           "agency_abbreviation": "GSA", "agency_name": "General Services Administration",
+           "agency_slug": "general-services-administration", "subagency_slug": "federal-acquisition-service",
+           "amount": 85.0, "total_outlays": None}
+    assert a["results"] == [ARMY, fas]
+    assert list(a["results"][1]) == list(ARMY)
+    meta = srv.SNAP.ref_meta["agencies"]
+    assert sorted(srv._subagency_names()) == ["2100", "4732"]
+    assert rs.subtier_coverage(meta)["codes_named"] == 2
+    # The proof's id may be the merged row's own (633, no code): still one-to-one.
+    assert asks({"4732": dict(FAS_PROOF, id=633)})["answer"]["results"][1]["id"] == 633
+    # No proof, or one that does not hold up: the code passes as a shared name, as before.
+    shared = {"pass": "category_subagency_shared_name"}
+    assert asks({}) == shared
+    assert asks({"4730": FAS_PROOF}) == shared                                   # another code's proof
+    assert asks({"4732": dict(FAS_PROOF, toptier_agency_id=141)}) == shared      # top-tier table id differs
+    assert asks({"4732": dict(FAS_PROOF, toptier_agency_id=True)}) == shared
+    assert asks({"4732": dict(FAS_PROOF, id="634")}) == shared                    # not an integer id
+    assert asks({"4732": dict(FAS_PROOF, id=1188)}) == shared                     # the Army's row (code 2100)
+    assert asks({"4732": dict(FAS_PROOF, subtier_name="")}) == shared
+    assert asks({"4732": dict(FAS_PROOF, toptier_name=None)}) == shared
+    assert asks({"4732": dict(FAS_PROOF, toptier_code="097")}) == shared         # not a shared name there
+    assert asks({"4732": dict(FAS_PROOF, subtier_name="Public Buildings Service")}) == shared
+    assert asks({"4732": FAS_PROOF, "4735": dict(FAS_PROOF, award="CONT_AWD_Y")}) == shared  # one id, two codes
+    assert asks({"4732": FAS_PROOF}, subtier_codes_by_toptier={
+        "097": {"DEPARTMENT OF THE ARMY": ["2100"]}, "047": {"FEDERAL ACQUISITION SERVICE": ["4732"]}}) == {
+        "pass": "category_subagency_unknown_code"}                                # the name has one code only
+    # The id is a known row of another top tier or name.
+    other = {**_agency_row(634, "General Services Administration", "047", "GSA", "Public Buildings Service", "PBS",
+                           False, ["awarding"]), "toptier_agency_id": 140}
+    assert asks({"4732": FAS_PROOF}, extra_rows=[other]) == shared
+    # The file's own checks failed: nothing is named, proofs included.
+    assert asks({"4732": FAS_PROOF}, toptier_ids_verified=False) == {"pass": "no_subagency_reference"}
+
+
 def test_sub_agency_names_judge_other_codes_within_the_top_tier(sub_srv, monkeypatch):
     # Live merges same-named sub-tiers only within a top tier (mv_agency_autocomplete groups by top tier and
     # upper(name)), so a name another top tier also uses (with its own code) does not make a code unproven when the

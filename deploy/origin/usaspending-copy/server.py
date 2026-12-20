@@ -2331,6 +2331,7 @@ def _subagency_names() -> dict[str, dict[str, Any]] | None:
     abbreviation unproven), the names are present and the top tier's table id is known. "Other known code" is
     judged within the row's top tier (subtier_codes_by_toptier: live merges same-named sub-tiers only within a top
     tier) when the file carries that map, otherwise across every top tier (subtier_code_by_name, older files).
+    A shared-name code is also named when its award-detail proof (shared_name_codes) holds up.
     ref_snapshot.subtier_coverage counts codes by the same rules."""
     meta = SNAP.ref_meta.get("agencies") or {}
     if "subagency" not in _ref_tables:
@@ -2361,6 +2362,16 @@ def _subagency_names() -> dict[str, dict[str, Any]] | None:
                              "agency_abbreviation": r.get("toptier_abbreviation"), "agency_name": top,
                              "agency_slug": _slugify(top), "subagency_slug": _slugify(sub),
                              "_top": r.get("toptier_code")}
+            # Codes whose name has several codes in its top tier (FAS 4730 / 4732 / 4735) have no agency row of
+            # their own in the file; ref_snapshot.py proves each one's row from one award detail (live names a
+            # code from the same Agency / SubtierAgency row there and in spending_by_agency_types.py). Only proofs
+            # that hold up are used (ref_answers.shared_name_proofs); the rest pass as before.
+            for code, p in ra.shared_name_proofs(meta, rows, out).items():
+                sub, top = p["subtier_name"], p["toptier_name"]
+                out[code] = {"id": p["id"], "code": p.get("subtier_abbreviation"), "name": sub,
+                             "agency_id": p["toptier_agency_id"], "agency_abbreviation": p.get("toptier_abbreviation"),
+                             "agency_name": top, "agency_slug": _slugify(top), "subagency_slug": _slugify(sub),
+                             "_top": p["toptier_code"]}
         _ref_tables["subagency"] = out
     return _ref_tables["subagency"]
 

@@ -724,8 +724,14 @@ def test_shared_name_codes_are_proven_one_award_each(tmp_path):
     rs.prove_shared_codes(http, snap, {"4730": "A30"}, [])
     assert asked == [] and snap["shared_name_unproven"]["4732"].startswith("no award in the copy")
     cov = rs.subtier_coverage(snap)
-    assert cov["codes_proven_shared_name"] == 1 and cov["codes_named"] == 1  # 4740 only: server.py names it
-    assert cov["unnamed_codes"]["4730"].endswith("(id proven by award detail)")
+    # 4740 by its row, 4730 by its award-detail proof (server.py names it by the same rule).
+    assert cov["codes_proven_shared_name"] == 1 and cov["codes_named"] == 2 and "4730" not in cov["unnamed_codes"]
+    assert cov["unnamed_codes"]["4732"] == "the name has several codes in its top tier"
+    # A proof that does not hold up (here: the top tier's table id differs) is counted as known, not named.
+    bad = dict(snap, shared_name_codes={"4730": dict(snap["shared_name_codes"]["4730"], toptier_agency_id=615)})
+    cov = rs.subtier_coverage(bad)
+    assert cov["codes_named"] == 1
+    assert cov["unnamed_codes"]["4730"] == "the name has several codes in its top tier (award-detail proof not usable)"
 
 
 def test_shared_code_awards_come_from_the_copy(tmp_path):

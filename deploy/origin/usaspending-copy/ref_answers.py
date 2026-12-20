@@ -248,3 +248,64 @@ def glossary_answer(snap: dict[str, Any], text: str, limit: int) -> dict[str, An
     take = [rows[i] for i in hits[:limit]]
     names = sorted_terms([str(rows[i].get("term")) for i in hits], limit)
     return {"search_text": text, "results": names, "count": len(names), "matched_terms": take}
+
+
+# ---------------------------------------------------------------------------
+# Shared-name sub-tier codes (agencies.json shared_name_codes)
+# ---------------------------------------------------------------------------
+
+def _int_id(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def shared_name_proofs(meta: dict[str, Any], rows: dict[Any, dict[str, Any]],
+                       named: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """{code: proof} for the shared-name sub-tier codes (FAS 4730 / 4732 / 4735) whose award-detail proof in
+    agencies.json shared_name_codes (ref_snapshot.prove_shared_codes) holds up, given the codes already named
+    (`named`: code -> {"id": ...}) and the agency rows by id. server.py _subagency_names names these codes and
+    ref_snapshot.subtier_coverage counts them, both from this one rule.
+
+    A proof is used only when all of these hold; any doubt leaves the code unnamed (its rows pass):
+      - its name has two or more codes in its top tier (subtier_codes_by_toptier), this code among them, and the
+        code is on no agency row of its own (id_by_subtier_code) and not already named;
+      - the sub-tier and top-tier names are present;
+      - the agency id is an integer that no other proof, named code or coded agency row uses (live's Agency to
+        SubtierAgency key is one-to-one), and if that id is a known row, the row has no other code and the same top
+        tier and name;
+      - the top-tier table id is an integer equal to the file's verified one (toptier_agency_ids)."""
+    proofs = meta.get("shared_name_codes")
+    by_top = meta.get("subtier_codes_by_toptier")
+    if not isinstance(proofs, dict) or not isinstance(by_top, dict):
+        return {}
+    table_ids = meta.get("toptier_agency_ids") or {}
+    on_rows = meta.get("id_by_subtier_code") or {}
+    taken = {v.get("id") for v in named.values() if isinstance(v, dict)}
+    taken |= {v for v in on_rows.values() if _int_id(v)}
+    uses: dict[int, int] = {}
+    for p in proofs.values():
+        if isinstance(p, dict) and _int_id(p.get("id")):
+            uses[p["id"]] = uses.get(p["id"], 0) + 1
+    out: dict[str, dict[str, Any]] = {}
+    for code, p in sorted(proofs.items()):
+        if not isinstance(p, dict):
+            continue
+        tc, sub, top = p.get("toptier_code"), p.get("subtier_name"), p.get("toptier_name")
+        rid, tid = p.get("id"), p.get("toptier_agency_id")
+        if not (isinstance(sub, str) and sub.strip() and isinstance(top, str) and top.strip()):
+            continue
+        names = by_top.get(tc)
+        known = names.get(sub.upper()) if isinstance(names, dict) else None
+        if not isinstance(known, list) or code not in known or len(known) < 2:
+            continue
+        if code in named or code in on_rows:
+            continue
+        if not _int_id(rid) or not _int_id(tid) or tid != table_ids.get(tc):
+            continue
+        if rid in taken or uses.get(rid) != 1:
+            continue
+        r = rows.get(rid)
+        if r is not None and (r.get("subtier_code") not in (None, code) or r.get("toptier_code") != tc
+                              or str(r.get("subtier_name") or "").upper() != sub.upper()):
+            continue
+        out[str(code)] = p
+    return out
