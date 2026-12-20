@@ -1511,8 +1511,15 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
         "results": out,
         "page_metadata": {"page": page, "next": page + 1 if has_next else None,
                           "previous": page - 1 if page > 1 else None, "hasNext": has_next, "hasPrevious": page > 1},
-        "messages": [SEARCH_MESSAGE],
+        "messages": [SEARCH_MESSAGE] + ([TX_KEYWORD_MESSAGE] if words else []),
     }
+
+
+# Live (spending_by_transaction.py) renames "keywords" to "keyword_search" before listing the filters it did not
+# recognize, so every keyword search also says this filter was not used (generic_helper.unused_filters_message on a
+# one-element set). compare_live 2026-12-20: keyword questions had this second message and the copy's did not.
+TX_KEYWORD_MESSAGE = ("The following filters from the request were not used: {'keyword_search'}. See "
+                      "https://api.usaspending.gov/docs/endpoints for a list of appropriate filters")
 
 
 # Sort columns whose order the copy and live's index agree on whatever the collation: dates and money. A text
