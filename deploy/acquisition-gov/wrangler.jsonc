@@ -13,6 +13,10 @@
       {
         "class_name": "RateCounter",
         "name": "RATE_COUNTER"
+      },
+      {
+        "class_name": "LinkIndexStore",
+        "name": "LINK_INDEX"
       }
     ]
   },
@@ -34,8 +38,20 @@
       "deleted_classes": [
         "AcquisitionGov"
       ]
+    },
+    {
+      "tag": "v4",
+      "new_sqlite_classes": [
+        "LinkIndexStore"
+      ]
     }
   ],
+  // Every six hours: fetch the link index from the origin server (src/link-index.ts).
+  "triggers": {
+    "crons": [
+      "25 */6 * * *"
+    ]
+  },
   "ratelimits": [
     {
       "name": "REQUEST_LIMITER",
@@ -79,6 +95,10 @@
           {
             "class_name": "RateCounter",
             "name": "RATE_COUNTER"
+          },
+          {
+            "class_name": "LinkIndexStore",
+            "name": "LINK_INDEX"
           }
         ]
       },
@@ -100,6 +120,11 @@
           }
         }
       ],
+      "triggers": {
+        "crons": [
+          "25 */6 * * *"
+        ]
+      },
       "vars": {
         "ORIGIN_URL": "https://acquisition-gov-origin.1102tools.com",
         "FAILOVER_PER_MINUTE": "30",

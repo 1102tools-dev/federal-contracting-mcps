@@ -108,6 +108,12 @@ server {
         proxy_pass http://mcp_acquisition_gov;
     }
 
+    # The link index the Worker's cron trigger keeps on Cloudflare (titles and links, no text).
+    location = /link-index {
+        limit_except GET { deny all; }
+        proxy_pass http://mcp_acquisition_gov;
+    }
+
     location / { return 404; }
 }
 

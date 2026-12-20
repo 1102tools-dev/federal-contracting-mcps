@@ -16,10 +16,17 @@
 // redirects within acquisition.gov, are bounded in size, send a 1102tools user
 // agent, and are kept briefly in Cloudflare's cache and this isolate's memory,
 // so repeated questions don't each cost acquisition.gov a request.
+//
+// With a recent link index (src/link-index.ts) a call is first answered from it
+// alone (`fromSavedIndex`): the RFO index, each page's source details and
+// section titles, and PDF links, with nothing fetched. Only a call that needs a
+// page's text falls through to the live read, which still takes the RFO index
+// from the link index rather than acquisition.gov.
 import SERVER from "../../../servers/acquisition-gov-mcp/server.json" with {type: "json"};
 import {casefold} from "./casefold.ts";
 import {labeledDate} from "./dates.ts";
 import {Element, parseHtml, validateHtmlBody} from "./html.ts";
+import {linkIndexFresh, type LinkIndex} from "./link-index.ts";
 import {CURRENT_SQL, DOC_OF_SQL, PDF_KEY_SQL, SOURCE_SQL, type Database, type Statement} from "./tools.ts";
 import {cpLen, cpSlice, pySorted, splitlines, squash} from "./text.ts";
 
@@ -462,6 +469,31 @@ const errorSource = (fetched: {error: string; fetched_at: string}): Loaded =>
 export interface LiveOptions {
   fetch?: FetchFn;
   now?: () => Date;
+  /** The stored link index, if any (src/link-index.ts readLinkIndex); used only while fresh. */
+  savedIndex?: () => Promise<LinkIndex | null>;
+}
+
+/** Raised by an index-only read that needs a page's text: the call is read live instead. */
+export class IndexMiss extends Error {
+  override name = "IndexMiss";
+}
+
+/** A source as the link index holds it, with the rows the tools read for it (no text). */
+function savedSource(index: LinkIndex, key: string): Loaded | null {
+  const s = index.sources[key];
+  if (!s) return null;
+  const doc = s.error ? null : `saved:${index.snapshot}:${key}`;
+  const rows: Record<string, Row[]> = Object.fromEntries(TABLES.map(t => [t, []]));
+  if (doc && key === "index") {
+    for (const r of index.index_parts) rows.index_parts.push({doc, ...r, item: JSON.stringify(r.item)});
+    for (const r of index.index_deviations) rows.index_deviations.push({doc, ...r, item: JSON.stringify(r.item)});
+  }
+  if (doc) for (const [idx, [hkey, start, end]] of (s.headings ?? []).entries()) rows.headings.push({doc, idx, key: hkey, start, end});
+  return {
+    source: {final_url: s.final_url, source_id: s.source_id, retrieved_at: s.retrieved_at, content_sha256: s.content_sha256,
+      error: s.error, doc, info: s.info === null ? null : JSON.stringify(s.info)},
+    rows,
+  };
 }
 
 // Parsed pages shared by the calls this isolate answers. Only finished results
@@ -508,10 +540,17 @@ class LiveStore {
   readonly tables: Record<string, Row[]> = Object.fromEntries(TABLES.map(t => [t, []]));
   // Guidance PDF headings: the pass-through has no text to search, so any heading "starts" at 0.
   readonly unread = new Set<string>();
+  // Pages read from the link index: their text is not there (reading it raises IndexMiss).
+  readonly textless = new Set<string>();
 
   private options: LiveOptions;
-  constructor(options: LiveOptions) {
+  private saved: () => Promise<LinkIndex | null>;
+  private indexOnly: boolean;
+  /** indexOnly: answer from the link index alone, never fetching. */
+  constructor(options: LiveOptions, saved: () => Promise<LinkIndex | null> = async () => null, indexOnly = false) {
     this.options = options;
+    this.saved = saved;
+    this.indexOnly = indexOnly;
   }
 
   source(key: string): Promise<Source | null> {
@@ -529,6 +568,16 @@ class LiveStore {
 
   private async load(key: string): Promise<Loaded | null> {
     const part = /^part:([0-9]{1,2})$/.exec(key);
+    const page = part !== null || key === "guidance:faq" || key === "guidance:policy_and_guidance";
+    if (key === "index" || (page && this.indexOnly)) {
+      const index = await this.saved();
+      const loaded = index ? savedSource(index, key) : null;
+      if (loaded) {
+        if (loaded.source.doc && key !== "index") this.textless.add(loaded.source.doc);
+        return loaded;
+      }
+      if (this.indexOnly) throw new IndexMiss(key);
+    }
     if (key === "index") {
       return loadHtml(key, RFO_INDEX_URL, null, f => parseIndexPage(f.text, f.bytes, f.final_url), this.options);
     }
@@ -648,6 +697,8 @@ async function run(store: LiveStore, rawSql: string, rawValues: unknown[]): Prom
   const [, distinct, columns, table, where, order, limit] = m;
   const limitValue = limit === undefined ? null : limit === "?" ? Number(values.at(-1)) : Number(limit);
   const tests = conditions(where, limit === "?" ? values.slice(0, -1) : values);
+  // A page read from the link index has no text: read the call live instead.
+  if (table === "chunks" && store.textless.has(values[0] as string)) throw new IndexMiss("text");
   // Guidance PDF headings the pass-through can't read: every heading is "at" the start.
   if (table === "headings" && /^start$/.test(columns)) {
     const doc = values[0];
@@ -703,19 +754,43 @@ class LiveStatement implements Statement {
   }
 }
 
+function storeDatabase(store: LiveStore): Database {
+  return {
+    prepare: (sql: string) => new LiveStatement(store, sql),
+    // One at a time, in order: a call never fans out in parallel.
+    async batch<T = Row>(statements: Statement[]) {
+      const results: {results: T[]}[] = [];
+      for (const statement of statements) results.push(await statement.all<T>());
+      return results;
+    },
+  };
+}
+
+/** What rpc.ts's callTool asks a pass-through session for first: a database over
+ * the link index alone and the index's as-of date, or null without a fresh index. */
+export type FromSavedIndex = () => Promise<{db: Database; asOf: string} | null>;
+
 /** A D1-shaped database that reads acquisition.gov live; each session (tool call) fetches afresh. */
 export function liveDatabase(options: LiveOptions = {}) {
-  const session = (): Database & {withSession(): Database} => {
-    const store = new LiveStore(options);
+  const session = (): Database & {withSession(): Database; fromSavedIndex: FromSavedIndex} => {
+    let saved: Promise<LinkIndex | null> | undefined;
+    const fresh = () => saved ??= (async () => {
+      let index: LinkIndex | null = null;
+      try {
+        index = (await options.savedIndex?.()) ?? null;
+      } catch {
+        index = null;
+      }
+      return index && linkIndexFresh(index, options.now?.() ?? new Date()) ? index : null;
+    })();
+    const store = new LiveStore(options, fresh);
     return {
-      prepare: (sql: string) => new LiveStatement(store, sql),
-      // One at a time, in order: a call never fans out in parallel.
-      async batch<T = Row>(statements: Statement[]) {
-        const results: {results: T[]}[] = [];
-        for (const statement of statements) results.push(await statement.all<T>());
-        return results;
-      },
+      ...storeDatabase(store),
       withSession: () => session(),
+      async fromSavedIndex() {
+        const index = await fresh();
+        return index ? {db: storeDatabase(new LiveStore(options, fresh, true)), asOf: index.as_of} : null;
+      },
     };
   };
   return session();

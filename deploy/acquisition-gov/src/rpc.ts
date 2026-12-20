@@ -26,10 +26,18 @@ export interface Env {
   MONITOR_SECRET?: string;
   // Set when the origin server is down: DB reads acquisition.gov live (src/live.ts).
   PASS_THROUGH?: boolean;
+  // The link index the pass-through answers from first (src/link-index.ts).
+  LINK_INDEX?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
 }
 
 /** The note a pass-through answer carries (src/live.ts), kept here so the origin server never loads live.ts. */
 export const LIVE_NOTE = "The 1102tools copy of Acquisition.gov is unavailable right now, so this was read live from acquisition.gov.";
+/** The note an answer from the link index carries (the copy's as-of date). */
+export const indexNote = (asOf: string) =>
+  `The 1102tools copy of Acquisition.gov is unavailable right now, so this answer comes from its saved list of titles, numbers and links as of ${asOf.slice(0, 10)}; acquisition.gov was not contacted.`;
+
+/** A pass-through session (src/live.ts) can answer from the link index alone first. */
+type PassThroughDatabase = Database & {fromSavedIndex?(): Promise<{db: Database; asOf: string} | null>};
 
 // A JSON object (parseJson turns floats into PyFloat objects, which are not).
 export const isObject = (value: unknown): value is Record<string, any> =>
@@ -47,19 +55,35 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return textResult(unknownToolMessage(name), true);
   const db = readSession(env.DB);
+  const answer = (data: Py, note: string | null) => {
+    const warnings = isObject(data) ? (data as Record<string, unknown>).warnings : undefined;
+    if (note !== null && Array.isArray(warnings)) warnings.push(note);
+    return {content: [{text: dumps(data, 2), type: "text"}], isError: false, structuredContent: data};
+  };
+  const refused = (error: ToolError) =>
+    textResult(`Error executing tool ${name}: ${error instanceof StoredSourceError ? plainSourceError(error.message) : error.message}`, true);
+  if (env.PASS_THROUGH) {
+    // With the copy down, the link index answers whatever needs no page text;
+    // anything else (IndexMiss, or an index that can't answer) is read live below.
+    const saved = await (db as PassThroughDatabase).fromSavedIndex?.();
+    if (saved) {
+      try {
+        return answer(await handler(saved.db, args), indexNote(saved.asOf));
+      } catch (error) {
+        if (error instanceof ToolError) return refused(error);
+        if (!(error instanceof Error && error.name === "IndexMiss")) {
+          console.log(JSON.stringify({event: "link_index_skipped", tool: name, reason: failureReason(error)}));
+        }
+      }
+    }
+  }
   // An unexpected failure (a D1 hiccup) gets one quiet retry; missing data and
   // deliberate tool errors don't, since the same read gives the same answer.
   for (let attempt = 1; ; attempt++) {
     try {
-      const data = await handler(db, args);
-      const warnings = isObject(data) ? (data as Record<string, unknown>).warnings : undefined;
-      if (env.PASS_THROUGH && Array.isArray(warnings)) warnings.push(LIVE_NOTE);
-      return {content: [{text: dumps(data, 2), type: "text"}], isError: false, structuredContent: data};
+      return answer(await handler(db, args), env.PASS_THROUGH ? LIVE_NOTE : null);
     } catch (error) {
-      if (error instanceof ToolError) {
-        const text = error instanceof StoredSourceError ? plainSourceError(error.message) : error.message;
-        return textResult(`Error executing tool ${name}: ${text}`, true);
-      }
+      if (error instanceof ToolError) return refused(error);
       if (attempt < 2 && !(error instanceof DataMissing)) continue;
       // A category only: error text can carry arguments or SQL.
       if (env.PASS_THROUGH) {
