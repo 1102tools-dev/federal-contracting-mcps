@@ -921,7 +921,9 @@ def test_current_unavailable_fy_preserves_source_range_and_recovery(monkeypatch)
     # The exact authoritative explanation, unavailable requested year and
     # supported parameter recovery must reach the client, not a crash label.
     message = str(caught.value)
-    assert FIXTURE_s7['source_http400']['raw']['detail'] in message
+    available = re.findall(r"'(\d{4})'", FIXTURE_s7['source_http400']['raw']['detail'])
+    assert available and ', '.join(available) in message
+    assert "HTTP 400" not in message and "outside valid values" not in message
     assert str(FIXTURE_s7['year']) in message
     assert 'fiscal_year' in message and 'fy' in message
 
@@ -948,7 +950,7 @@ def test_unexpected_503_is_not_relabelled_as_unavailable_year(monkeypatch):
     # A government outage gets the plain, visible outage message, never the
     # unavailable-year recovery and never the raw response body.
     assert any(
-        "The government's USAspending API isn't responding right now (error 503). "
+        "The government's USAspending API isn't responding right now (it answered with an error). "
         "This is on the government's side; try again in a few minutes." in error
         for error in errors
     )

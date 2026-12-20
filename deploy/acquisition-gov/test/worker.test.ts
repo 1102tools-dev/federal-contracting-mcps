@@ -20,7 +20,7 @@ import worker, {callTool, handleMessage} from "../src/worker.ts";
 import {casefold} from "../src/casefold.ts";
 import {dumps} from "../src/pyjson.ts";
 import {cpLen, cpSlice, pySorted, splitlines, squash, strip} from "../src/text.ts";
-import {TOOLS} from "../src/tools.ts";
+import {TOOLS, plainSourceError, plainWarning} from "../src/tools.ts";
 import {d1} from "./d1.ts";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -86,7 +86,7 @@ test("initialize matches the Python server", async () => {
   const init = await handleMessage({jsonrpc: "2.0", id: 1, method: "initialize", params: {protocolVersion: "2025-11-25", capabilities: {}, clientInfo: {name: "t", version: "1"}}}, env());
   assert.equal(dumps(init), `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{},"prompts":{"listChanged":false},"resources":{"listChanged":false,"subscribe":false},"tools":{"listChanged":false}},"protocolVersion":"2025-11-25","serverInfo":{"name":"acquisition-gov","version":"${SERVER.version}"}}}`);
   const unknown = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "nope", arguments: {}}}, env()) as any;
-  assert.equal(dumps(unknown.result), `{"content":[{"text":"Unknown tool: nope","type":"text"}],"isError":true}`);
+  assert.equal(dumps(unknown.result), `{"content":[{"text":"There's no tool named 'nope' on this server. Check the tool list for the right name.","type":"text"}],"isError":true}`);
 });
 
 // ---------- the snapshot ----------
@@ -385,13 +385,35 @@ test("a section from another part reads that part; real misses stay errors", asy
     "Error executing tool get_rfo_part: section '99.101' was not found in the official source.");
 });
 
-test("a missing part without index parts keeps the fetch error", async () => {
+test("a missing part without index parts keeps the fetch error, in plain words", async () => {
   const {sqlite, db: bare} = copy();
   sqlite.exec("DELETE FROM index_parts");
   const result = await call("get_rfo_part", {part: 11}, bare);
   assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /^Error executing tool get_rfo_part: Acquisition.gov returned HTTP 404: <!DOCTYPE html>/);
+  // The stored text is "Acquisition.gov returned HTTP 404: <!DOCTYPE html>...": never shown as is.
+  assert.equal(result.content[0].text, "Error executing tool get_rfo_part: Acquisition.gov doesn't have this page right now; "
+    + "it may have moved. Check acquisition.gov directly.");
   sqlite.close();
+});
+
+test("stored source errors and PDF warnings read as plain words", () => {
+  assert.equal(plainSourceError("Acquisition.gov returned HTTP 403 for this page."), "Acquisition.gov refused this request right now. "
+    + "This is on the government's side; try again later, or read the page on acquisition.gov.");
+  assert.match(plainSourceError("Acquisition.gov returned HTTP 503: <html>busy</html>"), /^Acquisition.gov isn't responding right now\./);
+  assert.match(plainSourceError("Acquisition.gov returned HTTP 429 for this page."), /^Acquisition.gov is limiting requests right now\./);
+  assert.equal(plainSourceError("The government's Acquisition.gov API isn't responding right now (error 503). This is on the government's side; try again in a few minutes."),
+    "The government's Acquisition.gov API isn't responding right now (it answered with an error). This is on the government's side; try again in a few minutes.");
+  assert.match(plainSourceError("Network error calling Acquisition.gov: ConnectTimeout"), /^Acquisition.gov isn't responding right now\./);
+  for (const raw of ["Unexpected Content-Type 'text/html' from Acquisition.gov.", "HTML parsing exceeded its 40-second time budget.",
+    "Acquisition.gov content exceeds the 5000000-byte limit.", "The returned HTML could not be verified as FAR Overhaul Part 5."]) {
+    assert.equal(plainSourceError(raw), "Acquisition.gov sent this page in a form that couldn't be read. Try again later, or read it on acquisition.gov.");
+  }
+  assert.match(plainSourceError("The Acquisition.gov index structure was not recognized; no results can be confirmed."), /^Acquisition.gov's index page has changed/);
+  assert.equal(plainWarning("Page 3 extraction failed: KeyError."), "Page 3 couldn't be read; consult the official PDF for its text.");
+  assert.equal(plainWarning("Page 4 OCR failed: TimeoutError."), "Page 4 couldn't be read from its image either; consult the official PDF for its text.");
+  assert.match(plainWarning("Page 5 outlined-text check failed: ValueError."), /^Page 5 couldn't be fully checked for missing words/);
+  assert.equal(plainWarning("PDF parsing failed: PdfReadError: EOF marker not found"), "The PDF couldn't be read. Consult the official PDF on acquisition.gov.");
+  assert.equal(plainWarning("Selected pages contain no extractable text and may be scanned images."), "Selected pages contain no extractable text and may be scanned images.");
 });
 
 test("audit State filter excludes United States Treasury token", async () => {

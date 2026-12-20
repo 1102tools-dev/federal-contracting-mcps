@@ -153,7 +153,7 @@ def test_cite_with_no_base_section_becomes_none():
 
 def test_compare_versions_reports_unavailable_old_snapshot(monkeypatch):
     async def latest(*args):return "2026-10-07"
-    async def absent(*args,**kwargs):raise RuntimeError("HTTP 404: not found")
+    async def absent(*args,**kwargs):raise srv.SourceNotFoundError("eCFR has no such section.")
     monkeypatch.setattr(srv,"_resolve_date",latest)
     monkeypatch.setattr(srv,"_get_xml",absent)
     asyncio.run(_call_expect_error(
@@ -188,9 +188,13 @@ def test_agency_slugs_rejects_invalid_slug():
 
 
 def test_404_guidance_mentions_cites_and_history_floor():
-    msg = srv._format_error(404, "not found")
-    assert "15.305(a)" in msg
-    assert "2017-01-01" in msg
+    path = "/api/versioner/v1/full/{}/title-48.xml"
+    msg = srv._format_error(404, "not found", path.format("2026-10-07"), {"section": "15.305(a)"})
+    assert msg.startswith("eCFR has no section 15.305(a) in Title 48 as of 2026-10-07.")
+    assert "15.305(a)(2)" in msg and "get_version_history" in msg
+    old = srv._format_error(404, "not found", path.format("2016-05-01"), {"section": "15.305"})
+    assert "2017-01-01" in old and "get_version_history" in old
+    assert "get_latest_date" in srv._format_error(404, "not found")
 
 
 def test_user_agent_matches_installed_version():
@@ -1025,7 +1029,7 @@ def test_wrong_chapter_and_wrong_title_are_errors():
 def test_compare_versions_reports_a_removed_section(mock_xml):
     def answers(path, params):
         if "2026-10-07" in path:
-            return RuntimeError("HTTP 404: Resource not found.")
+            return srv.SourceNotFoundError("eCFR has no such section.")
         return '<DIV8 N="9904.407" TYPE="SECTION"><HEAD>9904.407 Standard.</HEAD><P>text</P></DIV8>'
     mock_xml(answers)
     r = _run(srv.compare_versions("9904.407", "2026-09-30", "2026-10-07", chapter="99"))
@@ -1148,7 +1152,7 @@ def test_compare_versions_changes_only(mock_xml):
 
 
 def test_loose_appendix_name_gets_a_hint(mock_xml):
-    mock_xml(lambda path, params: RuntimeError("HTTP 404: Resource not found."))
+    mock_xml(lambda path, params: srv.SourceNotFoundError("eCFR has no such section."))
     with pytest.raises(RuntimeError, match="Appendix II to Part 200"):
         _run(srv.get_cfr_content(title_number=2, part="200", appendix="II"))
 
@@ -1183,7 +1187,7 @@ def _resp(status: int, text: str = "", json_data=None):
 def test_raise_for_status_uses_tool_error_subclasses():
     for status, expected in (
         (400, UserInputError),
-        (406, UserInputError),
+        (406, GovernmentApiError),
         (422, UserInputError),
         (403, GovernmentApiError),
         (404, SourceNotFoundError),
@@ -1192,6 +1196,9 @@ def test_raise_for_status_uses_tool_error_subclasses():
         with pytest.raises(expected) as exc_info:
             server._raise_for_status(_resp(status, "err"), "/api/test", None)
         assert isinstance(exc_info.value, ToolError)
+        assert f"HTTP {status}" not in str(exc_info.value)
+        if status in (403, 406):
+            assert str(exc_info.value) == server.REFUSED_MESSAGE
 
 
 @pytest.mark.asyncio

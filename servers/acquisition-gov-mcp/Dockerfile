@@ -1,3 +1,3 @@
 FROM python:3.12-slim
-RUN pip install --no-cache-dir acquisition-gov-mcp==1.0.27
+RUN pip install --no-cache-dir acquisition-gov-mcp==1.0.28
 CMD ["acquisition-gov-mcp"]

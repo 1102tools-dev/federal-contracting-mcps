@@ -1,9 +1,9 @@
 // Tool argument validation as the Python server does it: the MCP SDK's
 // pre_parse_json, then the pydantic argument model built from each tool's
-// signature (lax mode, extra="forbid"). Failures carry pydantic's exact
-// ValidationError text, which the SDK reports as the tool error.
+// signature (lax mode, extra="forbid"). Failures carry the same plain words
+// the Python server shows (shared/tool_errors.py).
 import CONTRACT from "../tools-contract.json" with {type: "json"};
-import {PyFloat, parseJson, pyType, repr} from "./pyjson.ts";
+import {PyFloat, parseJson, repr} from "./pyjson.ts";
 
 /** Deliberate tool errors (Python exceptions): "Error executing tool <name>: <message>". */
 export class ToolError extends Error {}
@@ -18,7 +18,6 @@ type Result = {ok: true; value: unknown} | {ok: false; issue: Issue};
 /** A Python int after validation: a number, or a bigint beyond 2**53. */
 export type PyInt = number | bigint;
 
-const PYDANTIC_DOCS = "https://errors.pydantic.dev/2.13/v/";
 const I64 = 2 ** 63;
 // Rust's char::is_whitespace, which pydantic_core strips before parsing an int.
 const RUST_EDGES = /^[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
@@ -81,7 +80,84 @@ function inputValue(value: unknown): string {
   return `${decode(bytes.slice(0, head))}...${decode(bytes.slice(tail))}`;
 }
 
-/** Validated keyword arguments, or ToolError with pydantic's message. Fields
+// Plain words for argument problems, as the Python server words them
+// (shared/tool_errors.py validation_message; parity compares them byte for byte).
+
+/** What a value must be, in plain words, for one pydantic error type. */
+function kindOf(type: string, msg: string): string | null {
+  if (type.startsWith("int_") || type === "finite_number") return "a whole number";
+  if (type.startsWith("bool_")) return "true or false";
+  if (type === "string_type") return "text";
+  if (type === "list_type") return "a list";
+  if (msg.startsWith("Input should be ")) return msg.slice("Input should be ".length);
+  return null;
+}
+
+/** Python's sorted() order for strings (by code point). */
+const byCodePoint = (a: string, b: string): number => {
+  const x = [...a].map(c => c.codePointAt(0)!), y = [...b].map(c => c.codePointAt(0)!);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return x.length - y.length;
+};
+
+/** Plain sentences for a tool's argument problems: "'part' is required.",
+ * "'part' must be a whole number (got 'fifteen').", "<tool> doesn't take a setting called 'bogus'. It accepts: ...". */
+export function validationMessage(tool: string, issues: Issue[], accepted: string[]): string {
+  const extras: string[] = [];
+  const order: string[] = [];
+  const problems = new Map<string, {missing?: true; subject: string; kinds: string[]; input?: unknown; msgs: string[]}>();
+  for (const issue of issues) {
+    if (issue.type === "extra_forbidden") {
+      extras.push(issue.loc);
+      continue;
+    }
+    const [field, ...rest] = issue.loc.split(".");
+    let subject = `'${field}'`;
+    for (const part of rest) if (/^\d+$/.test(part)) subject += ` entry ${Number(part) + 1}`;
+    if (issue.type === "missing") {
+      const key = `missing:${subject}`;
+      if (!problems.has(key)) {
+        order.push(key);
+        problems.set(key, {missing: true, subject, kinds: [], msgs: []});
+      }
+      continue;
+    }
+    const key = `value:${subject}`;
+    if (!problems.has(key)) {
+      order.push(key);
+      problems.set(key, {subject, kinds: [], input: issue.input, msgs: []});
+    }
+    const problem = problems.get(key)!;
+    const kind = kindOf(issue.type, issue.msg);
+    if (kind === null) problem.msgs.push(issue.msg);
+    else if (!problem.kinds.includes(kind)) problem.kinds.push(kind);
+  }
+  const sentences: string[] = [];
+  for (const key of order) {
+    const problem = problems.get(key)!;
+    if (problem.missing) {
+      sentences.push(`${problem.subject} is required.`);
+      continue;
+    }
+    const got = inputValue(problem.input);
+    sentences.push(problem.kinds.length
+      ? `${problem.subject} must be ${problem.kinds.join(" or ")} (got ${got}).`
+      : `${problem.subject} isn't valid (got ${got}): ${problem.msgs.join("; ")}.`);
+  }
+  if (extras.length) {
+    const names = [...extras].sort(byCodePoint).map(inputValue).join(", ");
+    sentences.push(`${tool} doesn't take ${extras.length === 1 ? "a setting" : "settings"} called ${names}. `
+      + `It accepts: ${[...accepted].sort(byCodePoint).join(", ")}.`);
+  }
+  return sentences.join(" ");
+}
+
+/** An unknown tool name, as the Python server words it (shared/tool_errors.py unknown_tool_message). */
+export function unknownToolMessage(name: string): string {
+  return `There's no tool named ${inputValue(name)} on this server. Check the tool list for the right name.`;
+}
+
+/** Validated keyword arguments, or ToolError with plain words for what is wrong. Fields
  * are checked in the Python signature's order, which tools-contract.json keeps. */
 export function validateArgs(name: string, args: Record<string, unknown>): Record<string, any> {
   const tool = CONTRACT.find(t => t.name === name)!;
@@ -117,9 +193,6 @@ export function validateArgs(name: string, args: Record<string, unknown>): Recor
   for (const key of Object.keys(input)) {
     if (!Object.hasOwn(properties, key)) issues.push({loc: key, type: "extra_forbidden", msg: "Extra inputs are not permitted", input: input[key]});
   }
-  if (issues.length) {
-    throw new ToolError(`${issues.length} validation error${issues.length > 1 ? "s" : ""} for ${name}Arguments\n`
-      + issues.map(i => `${i.loc}\n  ${i.msg} [type=${i.type}, input_value=${inputValue(i.input)}, input_type=${pyType(i.input)}]\n    For further information visit ${PYDANTIC_DOCS}${i.type}`).join("\n"));
-  }
+  if (issues.length) throw new ToolError(validationMessage(name, issues, Object.keys(properties)));
   return out;
 }

@@ -2,7 +2,7 @@
 // historical/raw_xml/fallback cases for the 8 D1 tools, calling
 // https://www.ecfr.gov/api/... directly from the Cloudflare Worker.
 import SERVER from "../../../servers/ecfr-mcp/server.json" with {type: "json"};
-import {ToolError, validateArgs} from "./args.ts";
+import {ToolError, unknownToolMessage, validateArgs} from "./args.ts";
 import {PAGE_CHARS, paginate, sizeOf} from "./assemble.ts";
 import {truthy} from "./data.ts";
 import {cleanQuery, closeMatches, definingBlock, find, key} from "./definitions.ts";
@@ -53,23 +53,7 @@ const safeInt = (value: unknown, fallback: number | null = null): number | null 
 const cleanHeading = (name: unknown): unknown => (typeof name === "string" ? name.trim().replace(/\s+/g, " ") : name);
 
 const HTML_MARK_RE = /<(?:!doctype|html)/i;
-const TITLE_RE = /<title[^>]*>(.*?)<\/title>/is;
-const H1_RE = /<h1[^>]*>(.*?)<\/h1>/is;
 const HTML_PAGE_RE = /^(?:\ufeff)?\s*<(?:!doctype\s+html|html[\s>])/i;
-
-function cleanErrorBody(text: string | null | undefined): string {
-  if (!text) return "(empty body)";
-  if (!HTML_MARK_RE.test(text)) return text.slice(0, 400);
-  const pieces: string[] = [];
-  const title = TITLE_RE.exec(text);
-  if (title) pieces.push(title[1].replace(/\s+/g, " ").trim());
-  const h1 = H1_RE.exec(text);
-  if (h1) {
-    const h1Text = h1[1].replace(/\s+/g, " ").trim();
-    if (h1Text && (!pieces.length || h1Text !== pieces[0])) pieces.push(h1Text);
-  }
-  return pieces.length ? pieces.join(" - ") : "upstream returned HTML page";
-}
 
 function minutesText(seconds: number): string {
   const minutes = Math.max(1, Math.ceil(seconds / 60));
@@ -95,49 +79,97 @@ function governmentLimitedMessage(retryAfterSeconds: number | null = null): stri
   const wait = retryAfterSeconds !== null
     ? `Try again in ${minutesText(retryAfterSeconds)}.`
     : "Wait a few minutes before trying again.";
-  return `The government's eCFR API is limiting requests right now (HTTP 429). This is on the government's side. ${wait}`;
+  return `The government's eCFR API is limiting requests right now. This is on the government's side. ${wait}`;
 }
 
-function formatError(status: number, body: string, retryAfterSeconds: number | null = null): string {
-  const cleaned = cleanErrorBody(body);
-  const low = cleaned.toLowerCase();
-  if (status === 404) {
-    return "HTTP 404: Resource not found. Common causes: (1) the date exceeds "
-      + "the title's up_to_date_as_of value -- use get_latest_date() first; "
-      + "(2) the section/part does not exist at the requested date; "
-      + "(3) 'current' is not a valid date keyword -- use a specific YYYY-MM-DD date; "
-      + "(4) paragraph cites like '15.305(a)(2)' are not separate documents -- "
-      + "request the base section and read the paragraph from its text; "
-      + `(5) older snapshot availability varies by section (common baseline ${ECFR_EARLIEST_DATE}) -- consult get_version_history; `
-      + "(6) a chapter that doesn't own the section (Title 48: 52.x is chapter 1, "
-      + "252.x chapter 2, 552.x chapter 5) -- leave chapter out. "
-      + `API response: ${cleaned}`;
+/** The government's side refused (401, 403, 405, 451, an HTML block page ...). The phrase
+ * "refused this request" is what shared/edge.ts upstreamBlocked and callResult read. */
+export const REFUSED_MESSAGE = "The government's eCFR API refused this request right now. "
+  + "This is on the government's side; try again in a few minutes, or check ecfr.gov.";
+
+const UNEXPECTED_MESSAGE = "Something went wrong reading eCFR's answer. "
+  + "Try again; if it keeps happening, check ecfr.gov directly.";
+
+/** eCFR's own short explanation from an error body: its JSON "error"/"message", or plain text; never HTML. */
+function sourceDetail(body: string | null | undefined): string {
+  if (!body || HTML_MARK_RE.test(body)) return "";
+  let text = body;
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const value = parsed.error ?? parsed.message ?? parsed.detail ?? parsed.errors;
+      text = typeof value === "string" ? value
+        : Array.isArray(value) ? value.filter(item => typeof item === "string").join("; ") : "";
+    }
+  } catch {
+    // Not JSON: the text itself.
   }
-  if (status === 406) {
-    return "HTTP 406: Not Acceptable. The eCFR content endpoint only returns XML. "
-      + "This server handles the XML parsing automatically -- if you see this "
-      + "error, the request path may be malformed.";
+  return text.replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+/** What was asked for, from the request: "section 52.999-99", "part 15" ... (null if unclear). */
+function askedFor(params?: Record<string, string | string[]>): string | null {
+  const one = (key: string) => {
+    const value = params?.[key];
+    return typeof value === "string" && value ? value : null;
+  };
+  const section = one("section"), appendix = one("appendix"), subpart = one("subpart"), part = one("part"), chapter = one("chapter");
+  if (section) return `section ${section}`;
+  if (appendix) return `appendix '${appendix}'`;
+  if (subpart) return `subpart ${subpart}` + (part ? ` of part ${part}` : "");
+  if (part) return `part ${part}`;
+  if (chapter) return `chapter ${chapter}`;
+  return null;
+}
+
+/** eCFR found nothing: say what, in which title and on which date, and what to check. */
+function notFoundMessage(path: string, params?: Record<string, string | string[]>): string {
+  const where = /\/(\d{4}-\d{2}-\d{2})\/title-(\d+)\./.exec(path);
+  const what = askedFor(params);
+  if (where && what && where[1] < ECFR_EARLIEST_DATE) {
+    return `eCFR has no text for ${what} in Title ${where[2]} on ${where[1]}. Its history mostly starts at `
+      + `${ECFR_EARLIEST_DATE}; get_version_history lists the dates it has.`;
   }
-  if (status === 400) {
+  if (where && what) {
+    return `eCFR has no ${what} in Title ${where[2]} as of ${where[1]}. Check the number: read a paragraph cite `
+      + "like 15.305(a)(2) from its section (15.305), and leave chapter out if you passed one. "
+      + "get_version_history lists the dates a section existed.";
+  }
+  return "eCFR has nothing matching this request for the date asked. Check the identifiers and the date "
+    + "(get_latest_date gives the newest date eCFR has), then try again.";
+}
+
+function formatError(status: number, body: string, path: string, params?: Record<string, string | string[]>,
+  retryAfterSeconds: number | null = null): string {
+  const detail = sourceDetail(body);
+  const low = detail.toLowerCase();
+  if (status === 404) return notFoundMessage(path, params);
+  if (status === 400 || status === 422) {
     if (low.includes("section") && (low.includes("filter") || low.includes("not supported"))) {
-      return "HTTP 400: The structure endpoint does not support section-level "
-        + "filtering. Use part or subpart filters instead, then walk the children to find sections.";
+      return "eCFR's structure lookup can't filter by section. Use part or subpart instead, "
+        + "then walk the children to find sections.";
     }
     if (low.includes("per_page") || low.includes("9999")) {
-      return `HTTP 400: per_page value too high (max ${SEARCH_MAX_PER_PAGE}). API response: ${cleaned}`;
+      return `per_page is over eCFR's maximum of ${SEARCH_MAX_PER_PAGE}. Use a smaller value.`;
     }
-    return `HTTP 400: ${cleaned}`;
+    return `eCFR couldn't use this request${detail ? `: ${detail.replace(/\.$/, "")}.` : "."} Check the values, then try again.`;
   }
-  if (status === 429) {
-    return governmentLimitedMessage(retryAfterSeconds);
-  }
-  if (status >= 500 && status < 600) {
-    return governmentUnavailableMessage(`HTTP ${status}`);
-  }
-  return `HTTP ${status}: ${cleaned}`;
+  if (status === 429) return governmentLimitedMessage(retryAfterSeconds);
+  if (status >= 500 && status < 600) return governmentUnavailableMessage("it answered with an error");
+  return REFUSED_MESSAGE;
 }
 
 class NotFoundError extends ToolError {}
+
+/** A tool error caused by eCFR's answer, carrying eCFR's HTTP status for the
+ * X-1102tools-Upstream-Status header (never in the text). */
+class UpstreamError extends ToolError {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function buildUrl(path: string, params?: Record<string, string | string[]>): string {
   const url = new URL(path, BASE_URL);
@@ -151,12 +183,6 @@ function buildUrl(path: string, params?: Record<string, string | string[]>): str
     }
   }
   return url.toString();
-}
-
-function whatWasAsked(status: number, path: string, params?: Record<string, string | string[]>): string {
-  if (status !== 404) return "";
-  const entries = Object.entries(params ?? {}).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(",") : v}`);
-  return ` Request sent: ${path}${entries.length ? ` (${entries.join(", ")})` : ""}`;
 }
 
 export interface LiveGateOptions {
@@ -283,14 +309,11 @@ async function ecfrFetch(fetchFn: FetchFn, path: string, params?: Record<string,
       const retryAfter = parseRetryAfterSeconds(response.headers.get("Retry-After"), gate.now());
       const cooldownSec = retryAfter !== null ? retryAfter : DEFAULT_COOLDOWN_SECONDS;
       gate.cooldownUntil = Math.max(gate.cooldownUntil, gate.now() + cooldownSec * 1000);
-      throw new ToolError(governmentLimitedMessage(retryAfter));
+      throw new UpstreamError(governmentLimitedMessage(retryAfter), 429);
     }
-    if (response.status >= 500) {
-      throw new ToolError(governmentUnavailableMessage(`HTTP ${response.status}`));
-    }
-    const msg = formatError(response.status, text) + whatWasAsked(response.status, path, params);
+    const msg = formatError(response.status, text, path, params);
     if (response.status === 404) throw new NotFoundError(msg);
-    throw new ToolError(msg);
+    throw new UpstreamError(msg, response.status);
   }
   return response;
 }
@@ -1683,21 +1706,27 @@ const LIVE_HANDLERS: Record<string, (fetchFn: FetchFn, args: Record<string, unkn
 
 const textResult = (text: string, isError: boolean) => ({content: [{text, type: "text"}], isError});
 
+/** eCFR's HTTP status behind a failed tool result (for X-1102tools-Upstream-Status). */
+export const upstreamStatusOf = new WeakMap<object, number>();
+
 /** Execute any of the 13 eCFR tools directly against https://www.ecfr.gov/api/... */
 export async function callLiveTool(name: string, args: Record<string, unknown>, fetchFn: FetchFn = fetch): Promise<Record<string, Py>> {
   const handler = Object.hasOwn(LIVE_HANDLERS, name) ? LIVE_HANDLERS[name] : undefined;
-  if (!handler) return textResult(`Unknown tool: ${name}`, true);
+  if (!handler) return textResult(unknownToolMessage(name), true);
   try {
     const data = await handler(fetchFn, args);
     const text = dumps(data, 2);
     return {content: [{text, type: "text"}], isError: false, structuredContent: data};
   } catch (error) {
     if (error instanceof ToolError) {
-      return textResult(`Error executing tool ${name}: ${error.message}`, true);
+      const result = textResult(`Error executing tool ${name}: ${error.message}`, true);
+      const status = error instanceof UpstreamError ? error.status : error instanceof NotFoundError ? 404 : null;
+      if (status !== null) upstreamStatusOf.set(result, status);
+      return result;
     }
     const reason = error instanceof Error ? error.name : "Error";
     console.log(JSON.stringify({event: "live_tool_internal_error", tool: name, reason}));
-    return textResult(`Error executing tool ${name}: internal error while processing the eCFR response (${reason}).`, true);
+    return textResult(`Error executing tool ${name}: ${UNEXPECTED_MESSAGE}`, true);
   }
 }
 
@@ -1722,9 +1751,11 @@ export function makeLiveBackend(defaultFetch: FetchFn = fetch) {
     const payload = isModern
       ? dumpsPython({jsonrpc: "2.0", id: message.id as Py, result: decorateModern({...toolResult, resultType: "complete"})})
       : dumps({jsonrpc: "2.0", id: message.id as Py, result: toolResult});
+    const upstream = upstreamStatusOf.get(toolResult);
     return new Response(payload, {
       status: 200,
-      headers: {"Content-Type": "application/json", "X-1102tools-Backend": "live"},
+      headers: {"Content-Type": "application/json", "X-1102tools-Backend": "live",
+        ...(upstream !== undefined ? {"X-1102tools-Upstream-Status": String(upstream)} : {})},
     });
   };
 }

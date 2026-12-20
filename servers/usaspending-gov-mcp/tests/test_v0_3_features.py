@@ -86,7 +86,7 @@ def test_search_subawards_award_id_control_char():
 
 
 def test_search_subawards_unknown_param():
-    asyncio.run(_call_expect_error("search_subawards", "extra", garbage="x"))
+    asyncio.run(_call_expect_error("search_subawards", "doesn't take", garbage="x"))
 
 
 def test_spending_by_subaward_grouped_negative_page():
@@ -98,7 +98,7 @@ def test_spending_by_subaward_grouped_limit_too_high():
 
 
 def test_spending_by_subaward_grouped_unknown_param():
-    asyncio.run(_call_expect_error("spending_by_subaward_grouped", "extra", foo="bar"))
+    asyncio.run(_call_expect_error("spending_by_subaward_grouped", "doesn't take", foo="bar"))
 
 
 # --- recipients ---
@@ -116,7 +116,7 @@ def test_search_recipients_keyword_control_char():
 
 
 def test_search_recipients_unknown_param():
-    asyncio.run(_call_expect_error("search_recipients", "extra", junk=1))
+    asyncio.run(_call_expect_error("search_recipients", "doesn't take", junk=1))
 
 
 def test_get_recipient_profile_empty_hash():
@@ -172,7 +172,7 @@ def test_get_recipient_children_rejects_garbage():
 def test_get_recipient_children_old_param_name_rejected():
     """The pre-1.0.1 recipient_hash parameter name no longer exists."""
     asyncio.run(_call_expect_error(
-        "get_recipient_children", "input",
+        "get_recipient_children", "doesn't take",
         recipient_hash="QWVJEXMKMFP3",
     ))
 
@@ -275,7 +275,7 @@ def test_agency_sub_agencies_invalid_fy_string():
 
 
 def test_agency_obligations_unknown_param():
-    asyncio.run(_call_expect_error("get_agency_obligations_by_award_category", "extra",
+    asyncio.run(_call_expect_error("get_agency_obligations_by_award_category", "doesn't take",
                                     toptier_code="097", page=1))
 
 
@@ -334,36 +334,36 @@ def test_spending_by_transaction_limit_too_high():
 
 def test_spending_by_transaction_bad_award_type():
     asyncio.run(_call_expect_error(
-        "spending_by_transaction", "input",  # pydantic Literal
+        "spending_by_transaction", "must be",  # Literal
         award_type="bogus",
     ))
 
 
 def test_spending_by_transaction_unknown_param():
-    asyncio.run(_call_expect_error("spending_by_transaction", "extra", foo="bar"))
+    asyncio.run(_call_expect_error("spending_by_transaction", "doesn't take", foo="bar"))
 
 
 def test_spending_by_geography_bad_scope():
     asyncio.run(_call_expect_error(
-        "spending_by_geography", "input",
+        "spending_by_geography", "must be",
         scope="recipient_loc",  # typo - not in literal
     ))
 
 
 def test_spending_by_geography_bad_layer():
     asyncio.run(_call_expect_error(
-        "spending_by_geography", "input",
+        "spending_by_geography", "must be",
         geo_layer="zip",
     ))
 
 
 def test_spending_by_geography_unknown_param():
-    asyncio.run(_call_expect_error("spending_by_geography", "extra", junk=1))
+    asyncio.run(_call_expect_error("spending_by_geography", "doesn't take", junk=1))
 
 
 def test_new_awards_over_time_no_recipient():
     """recipient_id is required."""
-    asyncio.run(_call_expect_error("new_awards_over_time", "field required"))
+    asyncio.run(_call_expect_error("new_awards_over_time", "is required"))
 
 
 def test_new_awards_over_time_bad_recipient_id():
@@ -375,7 +375,7 @@ def test_new_awards_over_time_bad_recipient_id():
 
 def test_new_awards_over_time_bad_group():
     asyncio.run(_call_expect_error(
-        "new_awards_over_time", "input",
+        "new_awards_over_time", "must be",
         recipient_id=RECIPIENT_HASH_VALID,
         group="weekly",
     ))
@@ -428,7 +428,7 @@ def test_idv_activity_sort_param_removed():
     """Round 10: the API ignores sort/order on /idvs/activity/ (results are
     always obligated-amount descending), so the params were removed. Passing
     sort now fails as an unknown parameter."""
-    asyncio.run(_call_expect_error("get_idv_activity", "input",
+    asyncio.run(_call_expect_error("get_idv_activity", "doesn't take",
                                     award_id=AWARD_ID_IDV, sort="obligated_amount"))
 
 
@@ -521,7 +521,7 @@ def test_glossary_limit_too_high():
 
 
 def test_glossary_unknown_param():
-    asyncio.run(_call_expect_error("get_glossary", "extra", junk=1))
+    asyncio.run(_call_expect_error("get_glossary", "doesn't take", junk=1))
 
 
 # ===========================================================================
@@ -1810,13 +1810,21 @@ def test_q03_http_errors_surfaced(status, detail, tool, kwargs, _, monkeypatch):
         asyncio.run(_call(tool, **kwargs))
     except Exception as e:
         if status == 429 or status >= 500:
-            # Government-side: visible plain message, no raw body.
+            # Government-side: visible plain message, no raw body or code.
             msg = government_error_text(e, tool)
-            assert msg == (_GOV_LIMITED if status == 429 else _gov_down(f"error {status}"))
+            assert msg == (_GOV_LIMITED if status == 429 else _gov_down("it answered with an error"))
             assert detail not in msg.lower()
+        elif status in (401, 403):
+            # The government's side refused: plain words, no code or body.
+            msg = government_error_text(e, tool)
+            assert msg == srv.REFUSED_MESSAGE
         else:
             msg = unexpected_source_error_text(e, tool)
-            assert str(status) in msg or detail in msg.lower()
+            if status == 404:
+                assert "has no" in msg
+            else:
+                assert "couldn't use this request" in msg and detail in msg.lower()
+        assert f"HTTP {status}" not in msg and "API response" not in msg
         return
     raise AssertionError(f"expected error for HTTP {status}")
 
@@ -1947,7 +1955,7 @@ def test_q12_html_error_cleaned(tool, kwargs, _, monkeypatch):
     except Exception as e:
         msg = government_error_text(e, tool)
         # The status number only; no HTML or page title leaks through.
-        assert msg == _gov_down("error 502")
+        assert msg == _gov_down("it answered with an error")
         assert "<html" not in msg and "Bad Gateway" not in msg
         return
     raise AssertionError("expected error")
@@ -2283,7 +2291,7 @@ def test_states_q19_http_error_surfaced(monkeypatch):
         asyncio.run(_call("list_states"))
     except Exception as e:
         msg = government_error_text(e, 'list_states')
-        assert msg == _gov_down("error 500")
+        assert msg == _gov_down("it answered with an error")
         assert "db down" not in msg.lower()
         return
     raise AssertionError("expected error")
@@ -2338,7 +2346,7 @@ def test_states_q24_idempotent(monkeypatch):
 
 def test_states_q25_no_args_required():
     """list_states takes no arguments."""
-    asyncio.run(_call_expect_error("list_states", "extra", garbage="x"))
+    asyncio.run(_call_expect_error("list_states", "doesn't take", garbage="x"))
 
 
 def test_states_q26_record_with_full_keys(monkeypatch):

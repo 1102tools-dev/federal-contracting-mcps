@@ -77,7 +77,7 @@ def test_connect_failure(monkeypatch):
 @pytest.mark.parametrize("status", [500, 502, 503, 504])
 def test_server_error(monkeypatch, status):
     msg = _run(monkeypatch, (status, f'{{"detail":"{RAW}"}}'.encode(), {}))
-    assert msg == _down(f"error {status}")
+    assert msg == _down("it answered with an error")
 
 
 @pytest.mark.parametrize("body", [
@@ -120,7 +120,7 @@ def test_client_404_keeps_request_guidance(monkeypatch):
         asyncio.run(srv.mcp.call_tool("get_award_detail", {"generated_award_id": "CONT_AWD_X_9700_-NONE-_-NONE-"}))
     text = str(caught.value)
     assert "government's" not in text
-    assert "HTTP 404" in text
+    assert "USAspending has no award with that ID" in text and "HTTP 404" not in text
     err = caught.value
     while err is not None and type(err).__name__ != "UpstreamValidationError":
         err = err.__cause__
@@ -229,11 +229,12 @@ def test_unknown_programming_and_source_errors_are_not_expected_guidance(monkeyp
     with pytest.raises(ToolError) as raised:
         asyncio.run(srv.mcp.call_tool('get_award_count', {'awarding_agency': 'Department of Energy'}))
     assert type(raised.value.__cause__) is ValueError
-    unexpected = getattr(sdk_errors, 'UnexpectedToolError', None)
-    if unexpected is not None:
-        assert isinstance(raised.value, unexpected)
-        assert str(raised.value) == 'Error executing tool get_award_count'
-        assert secret not in str(raised.value)
+    # An unexpected failure never shows its own text: plain words and a next step.
+    assert str(raised.value) == (
+        "Error executing tool get_award_count: Something went wrong reading USAspending's answer. "
+        "Try again; if it keeps happening, check usaspending.gov directly."
+    )
+    assert secret not in str(raised.value)
     request = httpx.Request('GET', 'https://example.invalid/private?api_key=' + secret)
     response = httpx.Response(503, json={'detail': secret}, request=request)
     async def send(*args, **kwargs):
@@ -250,7 +251,7 @@ def test_unknown_programming_and_source_errors_are_not_expected_guidance(monkeyp
         outage = outage.__cause__
     assert type(outage) is srv.GovernmentApiError and isinstance(outage, ToolError)
     assert str(outage) == (
-        "The government's USAspending API isn't responding right now (error 503). "
+        "The government's USAspending API isn't responding right now (it answered with an error). "
         "This is on the government's side; try again in a few minutes."
     )
     assert str(outage) in str(unavailable.value)

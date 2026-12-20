@@ -55,6 +55,8 @@ jobs:
         run: uv run --with pytest --with packaging --with pyyaml pytest -q tests/test_release_guards.py
       - name: Test bounded hosted admission queue
         run: uv run --with pytest --with pytest-asyncio --with starlette pytest -q tests/test_hosted_admission.py
+      - name: Verify synchronized plain-words tool error helpers
+        run: python scripts/sync_tool_errors.py --check
       - name: Test the hosted response cache and its five copies
         run: |
           python scripts/sync_response_cache.py --check

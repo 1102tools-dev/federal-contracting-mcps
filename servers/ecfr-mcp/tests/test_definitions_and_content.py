@@ -55,7 +55,7 @@ def test_grant_comparison_hint_completes_the_historical_read(monkeypatch):
 
     async def get_xml(path, params):
         if 'title-2.xml' not in path:
-            raise RuntimeError('HTTP 404: No matching content found.')
+            raise srv.SourceNotFoundError('eCFR has no such section.')
         return xml
 
     monkeypatch.setattr(srv, '_resolve_date', resolve)
@@ -181,7 +181,8 @@ async def test_not_found_guidance_is_expected_and_runtimeerror_compatible(monkey
                 await srv._get_xml_uncached("/api/versioner/v1/full/2026-10-07/title-41.xml", {"section": "102-75.45"})
             else:
                 await srv._fetch_json("/api/versioner/v1/structure/2026-10-07/title-41.json", {"part": "102-75"}, 1)
-        assert "HTTP 404" in str(exc.value) and "get_version_history" in str(exc.value)
+        assert "in Title 41 as of 2026-10-07" in str(exc.value) and "get_version_history" in str(exc.value)
+        assert "HTTP 404" not in str(exc.value) and "Request sent" not in str(exc.value)
         assert isinstance(exc.value, ToolError)
     finally:
         await client.aclose()
@@ -205,7 +206,7 @@ async def test_server_failure_is_a_visible_government_message(monkeypatch, kind)
         # RuntimeError-compatible for existing fallbacks, ToolError so it shows.
         assert isinstance(exc.value, ToolError)
         assert str(exc.value) == (
-            "The government's eCFR API isn't responding right now (error 503). "
+            "The government's eCFR API isn't responding right now (it answered with an error). "
             "This is on the government's side; try again in a few minutes."
         )
         assert "upstream" not in str(exc.value)
@@ -251,11 +252,11 @@ def test_stdio_legacy_reference_guidance_history_and_dated_recovery():
                 await session.initialize()
                 missing = await session.call_tool("get_cfr_content", {"title_number": 41, "section": "102-75.45"})
                 assert missing.is_error
-                assert "HTTP 404" in missing.content[0].text
+                assert "eCFR has no section 102-75.45 in Title 41" in missing.content[0].text
                 assert "get_version_history" in missing.content[0].text
-                assert "section=102-75.45" in missing.content[0].text
+                assert "HTTP 404" not in missing.content[0].text
                 missing_part = await session.call_tool("get_cfr_structure", {"title_number": 41, "part": "102-75"})
-                assert missing_part.is_error and "HTTP 404" in missing_part.content[0].text
+                assert missing_part.is_error and "eCFR has no part 102-75 in Title 41" in missing_part.content[0].text
                 assert "get_version_history" in missing_part.content[0].text
                 history = await session.call_tool("get_version_history", {"title_number": 41, "section": "102-75.45"})
                 assert not history.is_error
@@ -397,7 +398,7 @@ def comparison_source(monkeypatch):
     async def xml(path, params=None):
         calls.append(path)
         if "2026-10-01" not in path:
-            raise RuntimeError("HTTP 404: Resource not found.")
+            raise srv.SourceNotFoundError("eCFR has no such section.")
         return '<DIV8 N="15.305" TYPE="SECTION"><HEAD>15.305 Proposal evaluation.</HEAD><P>Evaluate proposals.</P></DIV8>'
     monkeypatch.setattr(srv, "_resolve_date", latest)
     monkeypatch.setattr(srv, "_get_xml", xml)
@@ -422,7 +423,7 @@ def test_changes_only_omits_text_for_added_and_removed_sections(monkeypatch, mis
     async def xml(path, params=None):
         is_before = "2026-10-01" in path
         if is_before == (missing == "before"):
-            raise RuntimeError("HTTP 404: Resource not found.")
+            raise srv.SourceNotFoundError("eCFR has no such section.")
         return '<DIV8 N="15.305" TYPE="SECTION"><HEAD>15.305 Proposal evaluation.</HEAD><P>Evaluate proposals.</P></DIV8>'
     monkeypatch.setattr(srv, "_resolve_date", latest)
     monkeypatch.setattr(srv, "_get_xml", xml)

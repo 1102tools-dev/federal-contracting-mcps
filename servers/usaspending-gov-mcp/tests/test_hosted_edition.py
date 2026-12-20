@@ -88,11 +88,12 @@ def test_removed_tool_on_hosted_returns_the_notice(name):
     assert resp.headers.get("x-1102tools-no-edge-cache") == "1"
 
 
-def test_unknown_tool_on_hosted_keeps_todays_error():
+def test_unknown_tool_on_hosted_reads_as_plain_words():
     with TestClient(create_app()) as client:
         result = _rpc(client, "tools/call", {"name": "not_a_tool", "arguments": {}}).json()["result"]
     assert result["isError"] is True
-    assert "Unknown tool" in result["content"][0]["text"]
+    assert result["content"][0]["text"] == (
+        "There's no tool named 'not_a_tool' on this server. Check the tool list for the right name.")
 
 
 def test_removed_tool_still_runs_locally(monkeypatch):

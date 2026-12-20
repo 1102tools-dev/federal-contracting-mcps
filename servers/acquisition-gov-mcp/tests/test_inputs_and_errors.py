@@ -279,7 +279,9 @@ async def test_part_without_page_names_the_parts_that_exist(monkeypatch, fixture
 async def test_part_without_page_keeps_original_error_when_index_is_unavailable(monkeypatch, fixtures):
     calls = []
     monkeypatch.setattr(s, "_fetch_bytes", missing_part_fetch(fixtures, calls, index_ok=False))
-    assert (await error_text("get_rfo_part", {"part": 21})).endswith("Acquisition.gov returned HTTP 404 for this page.")
+    # The raw "Acquisition.gov returned HTTP 404 for this page." is shown in plain words.
+    assert (await error_text("get_rfo_part", {"part": 21})).endswith(
+        "Acquisition.gov doesn't have this page right now; it may have moved. Check acquisition.gov directly.")
 
 
 @pytest.mark.p2
@@ -481,7 +483,8 @@ async def test_tool_call_shows_government_message(monkeypatch):
             await s.mcp.call_tool("get_rfo_part", {"part": 10})
     finally:
         await client.aclose()
-    assert "(error 503)" in str(excinfo.value)
+    assert "isn't responding right now (it answered with an error)" in str(excinfo.value)
+    assert "503" not in str(excinfo.value)
     assert "xyz123" not in str(excinfo.value)
 
 

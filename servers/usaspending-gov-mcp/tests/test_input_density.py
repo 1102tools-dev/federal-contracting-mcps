@@ -732,7 +732,7 @@ UNKNOWN_PARAM_TOOLS = [
 @pytest.mark.parametrize("tool_name,kwargs", UNKNOWN_PARAM_TOOLS)
 def test_extra_forbid_on_every_tool(tool_name, kwargs):
     asyncio.run(
-        _call_expect_error(tool_name, "extra inputs are not permitted", **kwargs)
+        _call_expect_error(tool_name, "doesn't take a setting called", **kwargs)
     )
 
 
@@ -740,20 +740,20 @@ def test_extra_forbid_on_every_tool(tool_name, kwargs):
 def test_typo_keyword_vs_keywords():
     """Singular typo vs the real plural parameter."""
     asyncio.run(
-        _call_expect_error("search_awards", "extra inputs", keyword="cyber")
+        _call_expect_error("search_awards", "doesn't take", keyword="cyber")
     )
 
 
 def test_typo_search_query_vs_search_text():
     asyncio.run(
-        _call_expect_error("autocomplete_psc", "extra inputs", search_query="cyber")
+        _call_expect_error("autocomplete_psc", "doesn't take", search_query="cyber")
     )
 
 
 def test_typo_naics_vs_naics_codes():
     asyncio.run(
         _call_expect_error(
-            "search_awards", "extra inputs",
+            "search_awards", "doesn't take",
             keywords=["abc"], naics="541512",
         )
     )
@@ -762,7 +762,7 @@ def test_typo_naics_vs_naics_codes():
 def test_typo_agency_vs_awarding_agency():
     asyncio.run(
         _call_expect_error(
-            "search_awards", "extra inputs",
+            "search_awards", "doesn't take",
             keywords=["abc"], agency="DoD",
         )
     )
@@ -1545,7 +1545,7 @@ def test_spending_by_category_invalid_category():
     """category is a Literal; invalid value rejected by pydantic."""
     asyncio.run(
         _call_expect_error(
-            "spending_by_category", "literal_error",
+            "spending_by_category", "must be",
             category="not_a_category",
             time_period_start="2025-01-01", time_period_end="2025-12-31",
         )
@@ -1605,7 +1605,7 @@ def test_award_type_invalid_search_awards(award_type):
     """Literal type validation; pydantic rejects."""
     asyncio.run(
         _call_expect_error(
-            "search_awards", "literal_error",
+            "search_awards", "must be",
             keywords=["abc"], award_type=award_type,
         )
     )
@@ -1615,7 +1615,7 @@ def test_award_type_invalid_search_awards(award_type):
 def test_award_type_invalid_get_award_count(award_type):
     asyncio.run(
         _call_expect_error(
-            "get_award_count", "literal_error",
+            "get_award_count", "must be",
             time_period_start="2025-01-01", time_period_end="2025-12-31",
             award_type=award_type,
         )
@@ -1641,7 +1641,7 @@ INVALID_ORDER_CASES = [
 def test_order_invalid_search_awards(order):
     asyncio.run(
         _call_expect_error(
-            "search_awards", "literal_error",
+            "search_awards", "must be",
             keywords=["abc"], order=order,
         )
     )
@@ -1651,7 +1651,7 @@ def test_order_invalid_search_awards(order):
 def test_order_invalid_get_transactions(order):
     asyncio.run(
         _call_expect_error(
-            "get_transactions", "literal_error",
+            "get_transactions", "must be",
             generated_award_id=VALID_AWARD_ID, order=order,
         )
     )
@@ -1675,7 +1675,7 @@ INVALID_GROUP_CASES = [
 def test_group_invalid_spending_over_time(group):
     asyncio.run(
         _call_expect_error(
-            "spending_over_time", "literal_error",
+            "spending_over_time", "must be",
             time_period_start="2025-01-01", time_period_end="2025-12-31",
             group=group,
         )
@@ -1698,7 +1698,7 @@ INVALID_CHILD_TYPE_CASES = [
 def test_child_type_invalid_get_idv_children(child_type):
     asyncio.run(
         _call_expect_error(
-            "get_idv_children", "literal_error",
+            "get_idv_children", "must be",
             generated_idv_id=VALID_IDV_ID, child_type=child_type,
         )
     )

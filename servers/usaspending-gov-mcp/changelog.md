@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.46 — 2026-12-19
+
+- Errors read as plain words with a next step, without HTTP codes, raw API responses or Python details: a wrong or missing argument says which setting and what it accepts; a missing award says to find it with search_awards or lookup_piid; a refusal from USAspending says it is on the government's side; an unexpected failure no longer shows its internal text; an unknown tool name says so plainly.
+- Hosted: the government source's status for an error goes to the Worker in a header, so a refusal of the origin server's address (403) still falls back to Cloudflare.
+
 ## 1.0.45 — 2026-12-19
 
 - Hosted: when USAspending refuses the origin server's own address (HTTP 403 Access Denied), calls are answered through Cloudflare instead of returning the error.

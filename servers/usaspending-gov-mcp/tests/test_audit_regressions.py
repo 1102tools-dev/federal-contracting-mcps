@@ -424,8 +424,8 @@ def test_cached_4xx_raises_visible_tool_error(monkeypatch):
     with pytest.raises(ToolError) as caught:
         _call("get_award_detail", generated_award_id=AWD)
 
-    assert "HTTP 404" in str(caught.value)
-    assert "Not found." in str(caught.value)
+    assert "USAspending has no award with that ID" in str(caught.value)
+    assert "HTTP 404" not in str(caught.value) and "Not found." not in str(caught.value)
     err = caught.value
     while err is not None and not isinstance(err, srv.UpstreamValidationError):
         err = err.__cause__
@@ -770,7 +770,9 @@ def test_usa8_cached_wraps_bare_runtime_error_into_tool_error(monkeypatch):
 
     with pytest.raises(ToolError) as caught:
         _call_s2("awards_last_updated")
-    assert "USAspending pacing state is unreadable" in str(caught.value)
+    # Internal exception text never reaches the client: plain words instead.
+    assert "USAspending pacing state is unreadable" not in str(caught.value)
+    assert "Something went wrong reading USAspending's answer" in str(caught.value)
 
 
 # ===========================================================================

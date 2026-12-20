@@ -28,7 +28,7 @@ from typing import Any
 import httpx
 from mcp.server import MCPServer
 
-from . import __version__, _definitions, _xml_text
+from . import __version__, _definitions, _tool_errors, _xml_text
 from ._pacing import government_limited_message, government_unavailable_message
 from ._throughput import EcfrPacer, EcfrXmlPacer
 from ._response_cache import DAY, HOUR, MINUTE, ResponseCache, cache_key, positive_int_from_env
@@ -173,7 +173,10 @@ def _validate_date_ymd(value: str | None, *, field: str) -> str | None:
         parts = s.split("-")
         _date(int(parts[0]), int(parts[1]), int(parts[2]))
     except (ValueError, IndexError) as exc:
-        raise UserInputError(f"{field}={value!r} is not a valid calendar date: {exc}") from exc
+        raise UserInputError(
+            f"{field}={value!r} isn't a real calendar date. "
+            "Check the month and day (YYYY-MM-DD, e.g. '2026-04-16')."
+        ) from exc
     return s
 
 
@@ -500,47 +503,97 @@ _UNREADABLE = "sent an unreadable response"
 _HTML_PAGE_RE = re.compile(r"\A(?:\ufeff)?\s*<(?:!doctype\s+html|html[\s>])", re.IGNORECASE)
 
 
-def _format_error(status: int, body: Any) -> str:
-    """Translate common eCFR errors into actionable messages."""
-    cleaned = _clean_error_body(body)
-    low = cleaned.lower() if isinstance(cleaned, str) else ""
+# The government's side refused (401, 403, 405, 451, an HTML block page ...). The
+# phrase "refused this request" is what the hosted Worker's logs and fallback read.
+REFUSED_MESSAGE = (
+    "The government's eCFR API refused this request right now. "
+    "This is on the government's side; try again in a few minutes, or check ecfr.gov."
+)
+
+
+def _source_detail(body: Any) -> str:
+    """eCFR's own short explanation from an error body: its JSON "error"/"message", or plain text; never HTML."""
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="replace")
+    if not body or not isinstance(body, str) or _HTML_MARK_RE.search(body):
+        return ""
+    text: Any = body
+    try:
+        parsed = _json.loads(body)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        value = next((parsed[k] for k in ("error", "message", "detail", "errors") if parsed.get(k) is not None), None)
+        if isinstance(value, str):
+            text = value
+        elif isinstance(value, list):
+            text = "; ".join(item for item in value if isinstance(item, str))
+        else:
+            text = ""
+    return " ".join(text.split())[:300]
+
+
+def _asked_for(params: dict[str, Any] | None) -> str | None:
+    """What was asked for, from the request: "section 52.999-99", "part 15" ... (None if unclear)."""
+    def one(key: str) -> str | None:
+        value = (params or {}).get(key)
+        return value if isinstance(value, str) and value else None
+    section, appendix, subpart, part, chapter = (one(k) for k in ("section", "appendix", "subpart", "part", "chapter"))
+    if section:
+        return f"section {section}"
+    if appendix:
+        return f"appendix '{appendix}'"
+    if subpart:
+        return f"subpart {subpart}" + (f" of part {part}" if part else "")
+    if part:
+        return f"part {part}"
+    if chapter:
+        return f"chapter {chapter}"
+    return None
+
+
+def _not_found_message(path: str, params: dict[str, Any] | None) -> str:
+    """eCFR found nothing: say what, in which title and on which date, and what to check."""
+    where = re.search(r"/(\d{4}-\d{2}-\d{2})/title-(\d+)\.", path)
+    what = _asked_for(params)
+    if where and what and where.group(1) < ECFR_EARLIEST_DATE:
+        return (
+            f"eCFR has no text for {what} in Title {where.group(2)} on {where.group(1)}. Its history mostly starts at "
+            f"{ECFR_EARLIEST_DATE}; get_version_history lists the dates it has."
+        )
+    if where and what:
+        return (
+            f"eCFR has no {what} in Title {where.group(2)} as of {where.group(1)}. Check the number: read a paragraph cite "
+            "like 15.305(a)(2) from its section (15.305), and leave chapter out if you passed one. "
+            "get_version_history lists the dates a section existed."
+        )
+    return (
+        "eCFR has nothing matching this request for the date asked. Check the identifiers and the date "
+        "(get_latest_date gives the newest date eCFR has), then try again."
+    )
+
+
+def _format_error(status: int, body: Any, path: str = "", params: dict[str, Any] | None = None) -> str:
+    """Translate an eCFR error answer into plain words with a next step (no codes or raw bodies)."""
+    detail = _source_detail(body)
+    low = detail.lower()
     if status == 404:
-        return (
-            "HTTP 404: Resource not found. Common causes: (1) the date exceeds "
-            "the title's up_to_date_as_of value -- use get_latest_date() first; "
-            "(2) the section/part does not exist at the requested date; "
-            "(3) 'current' is not a valid date keyword -- use a specific YYYY-MM-DD date; "
-            "(4) paragraph cites like '15.305(a)(2)' are not separate documents -- "
-            "request the base section and read the paragraph from its text; "
-            f"(5) older snapshot availability varies by section (common baseline {ECFR_EARLIEST_DATE}) -- consult get_version_history; "
-            "(6) a chapter that doesn't own the section (Title 48: 52.x is chapter 1, "
-            "252.x chapter 2, 552.x chapter 5) -- leave chapter out. "
-            f"API response: {cleaned}"
-        )
-    if status == 406:
-        return (
-            "HTTP 406: Not Acceptable. The eCFR content endpoint only returns XML. "
-            "This server handles the XML parsing automatically -- if you see this "
-            "error, the request path may be malformed."
-        )
-    if status == 400:
+        return _not_found_message(path, params)
+    if status in (400, 422):
         if "section" in low and ("filter" in low or "not supported" in low):
             return (
-                "HTTP 400: The structure endpoint does not support section-level "
-                "filtering. Use part or subpart filters instead, then walk the "
-                "children to find sections."
+                "eCFR's structure lookup can't filter by section. Use part or subpart instead, "
+                "then walk the children to find sections."
             )
         if "per_page" in low or "9999" in low:
-            return (
-                f"HTTP 400: per_page value too high (max {SEARCH_MAX_PER_PAGE}). "
-                f"API response: {cleaned}"
-            )
-        return f"HTTP 400: {cleaned}"
+            return f"per_page is over eCFR's maximum of {SEARCH_MAX_PER_PAGE}. Use a smaller value."
+        explained = f": {detail[:-1] if detail.endswith('.') else detail}." if detail else "."
+        return f"eCFR couldn't use this request{explained} Check the values, then try again."
     if status == 429:
         return government_limited_message(_SERVICE)
     if 500 <= status < 600:
-        return government_unavailable_message(_SERVICE, f"error {status}")
-    return f"HTTP {status}: {cleaned}"
+        return government_unavailable_message(_SERVICE, "it answered with an error")
+    return REFUSED_MESSAGE
 
 
 def _unavailable(reason: str) -> GovernmentApiError:
@@ -548,26 +601,18 @@ def _unavailable(reason: str) -> GovernmentApiError:
 
 
 def _raise_for_status(r: Any, path: str, params: dict[str, Any] | None) -> None:
-    """404 keeps its 'HTTP 404' guidance; 5xx is the government's side."""
+    """404 is "not found" with what to check; 400/422 the request; 5xx and refusals the government's side."""
     if r.status_code < 400:
         return
     if r.status_code >= 500:
-        raise _unavailable(f"error {r.status_code}")
+        raise _unavailable("it answered with an error")
     if r.status_code == 404:
         error_type: type[Exception] = SourceNotFoundError
-    elif r.status_code in (400, 406, 422):
+    elif r.status_code in (400, 422):
         error_type = UserInputError
     else:
         error_type = GovernmentApiError
-    raise error_type(_format_error(r.status_code, r.text) + _what_was_asked(r.status_code, path, params))
-
-
-def _what_was_asked(status: int, path: str, params: dict[str, Any] | None) -> str:
-    """Echo a not-found request, so the reader sees how the input was read."""
-    if status != 404:
-        return ""
-    asked = ", ".join(f"{k}={v}" for k, v in (params or {}).items())
-    return f" Request sent: {path}" + (f" ({asked})" if asked else "")
+    raise error_type(_format_error(r.status_code, r.text, path, params))
 
 
 async def _get_json(
@@ -943,7 +988,7 @@ async def _cfr_content(
     try:
         xml_content = await _get_xml(path, params)
     except RuntimeError as e:
-        if appendix and str(e).startswith("HTTP 404"):
+        if appendix and isinstance(e, SourceNotFoundError):
             raise SourceNotFoundError(
                 f"{e} Appendix names must be eCFR's full name, like 'Appendix II to Part 200' "
                 f"(with part='200') or 'Appendix A to Chapter 2' (with chapter='2'); "
@@ -1905,7 +1950,7 @@ async def compare_versions(
                 {**params, "section": section_id},
             )
         except RuntimeError as e:
-            if not str(e).startswith("HTTP 404"):
+            if not isinstance(e, SourceNotFoundError):
                 raise
             if day < ECFR_EARLIEST_DATE:
                 raise UserInputError(
@@ -2494,6 +2539,10 @@ def _forbid_extra_params_on_all_tools() -> None:
 
 
 _forbid_extra_params_on_all_tools()
+
+# Plain words for argument problems, unknown tools and unexpected failures
+# (the hosted Worker words them the same way: deploy/ecfr/src/args.ts).
+_tool_errors.install(mcp, source=_SERVICE, site="ecfr.gov")
 
 
 # ---------------------------------------------------------------------------
