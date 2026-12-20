@@ -186,6 +186,8 @@ def _fake_http(tmp_path, live):
             if os.path.exists(key):
                 self.cache_hits += 1
                 return json.load(open(key))["data"]
+            if self.max_requests is not None and self.requests >= self.max_requests:
+                raise rs.Blocked("request cap")
             self.requests += 1
             data = live(method, path, body)
             self._store(key, 200, data)
@@ -351,3 +353,71 @@ def test_cfda_full_and_first_runs_ask_live_anew(monkeypatch, tmp_path):
     live = FakeLive(rows, limit=5)
     rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), [], full=True, resume=True)
     assert live.asked == []
+
+
+def _alpha_rows():
+    """60 rows under 93. (fills a page of 5 at every depth tried) plus numbers with letters after the dot, which
+    no number search can list once "93." is full (origin 2026-12-20: 93.AA1, 93.AR1, 93.CN1, 93.SR0)."""
+    rows = _cfda_rows(30)
+    rows += [{"program_number": "93.%03d" % (i * 7), "program_title": "Health program %d" % i, "popular_name": None}
+             for i in range(25)]
+    rows += [{"program_number": "93.%s" % code, "program_title": title, "popular_name": None}
+             for code, title in (("AA1", "Alcohol Research Projects"), ("AR1", "Kidney Research"),
+                                 ("CN1", "Xenograft Studies"), ("SR0", "Zoonotic Surveillance"))]
+    return rows
+
+
+def test_numbers_with_letters_make_an_open_region_not_a_failure(monkeypatch, tmp_path):
+    import ref_snapshot as rs
+    import ref_answers as ra
+    live = FakeLive(_alpha_rows(), limit=5)
+    gaps = []
+    snap = rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), gaps)
+    assert snap["complete"] and snap["verified"], gaps
+    assert "93." in snap["open_nodes"] and not snap["titles_complete"] and snap["full_answers"]["93."] == 5
+    saved = json.loads((tmp_path / "cfda.json").read_text())
+    for text, why in (("kidney", "cfda_titles_incomplete"), ("93", "cfda_numbers_incomplete"),
+                      ("1", "cfda_numbers_incomplete"), ("3.", "cfda_numbers_incomplete")):
+        try:
+            ra.cfda_answer(saved, text, 10)
+            raise AssertionError(text)
+        except ra.Pass as e:
+            assert str(e) == why, text
+    # A number under a region swept to the end answers.
+    got = ra.cfda_answer(saved, "93.007", 10)
+    assert got == live("POST", rs.CFDA_PATH, {"search_text": "93.007", "limit": 10})
+    # Rule checks: a digit run short enough to follow the letter could match 93.AA1; with a dot it cannot.
+    assert not ra.numbers_covered("1", ["93."]) and not ra.numbers_covered("93.", ["93."])
+    assert ra.numbers_covered("93.7", ["93."]) and ra.numbers_covered("123", ["93.1"])
+    assert ra.in_open("93.AA1", ["93."]) and not ra.in_open("93.123", ["93."]) and ra.in_open("93.1A", ["93.1"])
+
+
+def test_a_row_outside_every_number_region_is_a_gap(monkeypatch, tmp_path):
+    import ref_snapshot as rs
+    for odd, why in (("UAA", "outside every swept program-number region"), ("U01", "do not start with two digits")):
+        rows = _cfda_rows(40) + [{"program_number": odd, "program_title": "Jobs without a prefix",
+                                  "popular_name": None}]
+        gaps = []
+        snap = rs.snap_cfda(_fake_http(tmp_path / odd, FakeLive(rows, limit=5)), str(tmp_path / odd), gaps)
+        assert not snap["complete"] and any(why in g for g in gaps), (odd, gaps)
+
+
+def test_title_sweep_closes_the_open_regions(monkeypatch, tmp_path):
+    import ref_snapshot as rs
+    import ref_answers as ra
+    rows = _alpha_rows()
+    live = FakeLive(rows, limit=5)
+    gaps = []
+    snap = rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), gaps, titles=True)
+    assert snap["titles_complete"] and snap["open_nodes"] == [] and snap["verified"], gaps
+    assert sorted(map(ra.row_key, snap["rows"])) == sorted(map(ra.row_key, rows))
+    saved = json.loads((tmp_path / "cfda.json").read_text())
+    got = ra.cfda_answer(saved, "kidney", 10)
+    assert got == live("POST", rs.CFDA_PATH, {"search_text": "kidney", "limit": 10})
+    # A request cap stops the title sweep cleanly: the number snapshot is still written, titles stay incomplete.
+    gaps = []
+    plain = rs.snap_cfda(_fake_http(tmp_path / "plain", FakeLive(rows, limit=5)), str(tmp_path / "plain"), [])
+    http = _fake_http(tmp_path / "capped", FakeLive(rows, limit=5))
+    http.max_requests = plain["requests"] + 20  # room for the number sweep and a few title texts
+    capped = rs.snap_cfda(http, str(tmp_path / "capped"), gaps, titles=True)
+    assert not capped["titles_complete"] and capped["open_nodes"] and any("title sweep stopped" in g for g in gaps)

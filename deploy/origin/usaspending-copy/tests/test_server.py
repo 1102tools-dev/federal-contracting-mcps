@@ -1288,7 +1288,7 @@ def _ref_table(ra, rows, texts, match, key):
     out, edges, ok = ra.merge_order(list(answers.values()))
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     return {"fetched_at": now, "checked_at": now, "complete": True, "verified": True, "consistent": ok,
-            "rows": out, "edges": edges, "envelope": {}}
+            "rows": out, "edges": edges, "envelope": {}, "open_nodes": [], "titles_complete": True}
 
 
 CFDA_ROWS = [  # table order on purpose not by number
@@ -1335,6 +1335,15 @@ def test_cfda_autocomplete_from_the_snapshot(srv, monkeypatch):
     monkeypatch.setitem(srv.SNAP.answers_ref, "cfda", {**snap, "edges": []})
     assert ac("snap")["answer"]["results"] == [CFDA_ROWS[4]]  # one row: no order to prove
     assert ac("10.55") == {"pass": "order_unknown"}
+    # Open regions (a full "93." page): numbers that could fall there and every title search pass.
+    monkeypatch.setitem(srv.SNAP.answers_ref, "cfda", {**snap, "open_nodes": ["93."], "titles_complete": False})
+    assert ac("10.55")["answer"]["results"] == [CFDA_ROWS[1], CFDA_ROWS[4]]
+    assert ac("93") == {"pass": "cfda_numbers_incomplete"} and ac("snap") == {"pass": "cfda_titles_incomplete"}
+    # As many matches as live's page cap: live's cut is not proven, so the copy passes.
+    monkeypatch.setitem(srv.SNAP.answers_ref, "cfda", {**snap, "page_cap": 2})
+    assert ac("10.55") == {"pass": "cfda_cap_page"} and ac("snap")["answer"]["results"] == [CFDA_ROWS[4]]
+    monkeypatch.setitem(srv.SNAP.answers_ref, "cfda", {k: v for k, v in snap.items() if k != "open_nodes"})
+    assert ac("snap") == {"pass": "cfda_snapshot_format"}
     monkeypatch.delitem(srv.SNAP.answers_ref, "cfda")
     assert ac("snap") == {"pass": "no_cfda_snapshot"}
     assert srv._path_pattern("POST", "/api/v2/autocomplete/cfda/") == "/api/v2/autocomplete/cfda/"
