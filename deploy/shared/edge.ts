@@ -967,7 +967,7 @@ const NO_MATCH_TEXT = /^(no (record|result|match|data|document|entit|opportunit|
 // The tool rejected the request itself: a missing filter, a wrong value or type.
 const BAD_INPUT = /validation error|input should be|requires at least one|require(s)? attachment_index|is required|are required|must be (one of|between|a |an |the |at least|at most|on or before|true or false|deadline\b|\d)|must (include|provide|supply|specify|use|contain a meaningful)|invalid |not a valid|is not a |unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|is longer than \d+ characters|accepts at most \d+ values|out of range|not supported|unsupported|supports only |use one of|pass (either |notice_id|it as )|did you mean|cannot be empty|contains (a )?control character|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid|predates the federal register|yyyy-mm-dd format|is silently ignored|contains only empty|cannot be combined with|50-page limit|cfr_part requires|max 20 documents|cannot contain|colon|has no searchable words|needs keywords|doesn't take (a setting|settings) called|isn't a real calendar date|must be text\b|there's no tool named/i;
 const NOT_FOUND = /\bnot found\b|\bhas no (award|section|part|record|subpart|appendix) |could not be found|couldn't be found|does not exist|doesn't exist|no such |no (document|docket|comment|award|record|entity|section|part|opportunity|notice|extracted attachment) (with|for|matching|matches|found)/i;
-const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error|refused this request)|isn't responding right now|refused this request/i;
+const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error|refused this request)|isn't responding right now|refused this request|is limiting requests for now/i;
 
 function countIn(value: Record<string, unknown>): number | null {
   for (const key of COUNT_KEYS) {
@@ -1100,10 +1100,11 @@ export interface ToolCallRecord {
  * person   - a per-person or per-connection limit (a ChatGPT user, or one address)
  * platform - the limit on one Anthropic or OpenAI address, shared by its users
  * shared   - a budget all users share for one government source (USAspending 500 / 5 min, GSA CALC+ 500 / hr)
- * source   - the government source itself pushed back (its 429 / Retry-After)
+ * failover - the pace for calls sent straight to a government site, all users together, while the origin server is down
+ * source   - the government source itself pushed back (its 429 / Retry-After, or a cooldown after a pass-through call's 429 or 403 block)
  * busy     - the server's queue was full or timed out
  * down     - the server could not be reached */
-export type Wall = "person" | "platform" | "shared" | "source" | "busy" | "down";
+export type Wall = "person" | "platform" | "shared" | "failover" | "source" | "busy" | "down";
 /** Set on an answer that a limit produced, so logToolCall can record which limit. */
 export const WALL_HEADER = "X-1102tools-Wall";
 const SERVICE_SLUGS: Record<string, string> = {
@@ -1936,4 +1937,245 @@ export function explainCapacity(response: Response, body: ArrayBuffer | null, se
   response.body?.cancel();
   const text = body ? new TextDecoder().decode(body) : null;
   return explain(rpcOf(text), busyMessage(service), response.status, {[WALL_HEADER]: "busy"});
+}
+
+// --- Failover pace ---------------------------------------------------------
+//
+// Normally USAspending, eCFR and Acquisition.gov answer through the origin
+// server, which serves most calls from its own copies, so the government sites
+// see little traffic. When the origin server is down (or its address is
+// refused), the Worker falls back to a pass-through: the container or the
+// Worker itself asks the government site directly, from Cloudflare's shared
+// addresses. Those calls are paced for all users together: FAILOVER_PER_MINUTE
+// a minute per service with FAILOVER_BURST at once (Worker vars; defaults set
+// by each Worker), a call past the pace waiting up to FAILOVER_WAIT_MS for its
+// turn before it is turned away (wall "failover"). The count lives in one
+// RateCounter object named "failover" (rate-counter.ts FailoverBudget), so it
+// is one count across every Cloudflare location, unlike the rate-limit
+// bindings, which count per location. Only a call that is about to go to the
+// government takes a turn: edge-cache hits, answers the origin server gave and
+// errors answered before any upstream call never reach it, so normal
+// operation pays nothing. When the government answers a pass-through call with
+// a 429 or a 403 block, the service cools down (FAILOVER_COOLDOWN_SECONDS, or
+// the site's Retry-After; FAILOVER_BLOCK_SECONDS after a 403) and answers in
+// plain words instead of asking again (wall "source").
+
+/** Longest a pass-through call waits for its turn before it is turned away. */
+export const FAILOVER_WAIT_MS = 10_000;
+/** Cooldown after a 429 that names no Retry-After (seconds). */
+export const FAILOVER_COOLDOWN_SECONDS = 60;
+/** Cooldown after a 403 block (seconds). */
+export const FAILOVER_BLOCK_SECONDS = 120;
+/** Longest cooldown a Retry-After can ask for (seconds). */
+export const FAILOVER_MAX_COOLDOWN_SECONDS = 600;
+/** Same name as FAILOVER_REASON_HEADER in rate-counter.ts. */
+const FAILOVER_REASON_HEADER = "X-Failover-Reason";
+
+/** One service's pass-through pace. `label` names the service in messages and
+ * logs ("USAspending"); `site` names the government site ("acquisition.gov"). */
+export interface FailoverPace {
+  label: string;
+  site: string;
+  perMinute: number;
+  burst: number;
+}
+
+/** A turned-away pass-through call: over the pace, or the site's cooldown is running. */
+export interface FailoverRefusal {
+  reason: "failover" | "source";
+  retryAfter: number;
+}
+
+function positiveWhole(value: unknown, fallback: number): number {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+/** A service's pace: FAILOVER_PER_MINUTE and FAILOVER_BURST from the Worker's vars, else `defaults`. */
+export function failoverPace(
+  env: object,
+  label: string,
+  site: string,
+  defaults: {perMinute: number; burst: number},
+): FailoverPace {
+  const vars = env as {FAILOVER_PER_MINUTE?: unknown; FAILOVER_BURST?: unknown};
+  const perMinute = positiveWhole(vars.FAILOVER_PER_MINUTE, defaults.perMinute);
+  return {label, site, perMinute, burst: Math.min(perMinute, positiveWhole(vars.FAILOVER_BURST, defaults.burst))};
+}
+
+// Per isolate: cooldowns seen (so a refusal during one needs no Durable Object
+// round trip), and a stand-in pace for when the "failover" counter can't be reached.
+const failoverCooldowns = new Map<string, number>();
+const failoverDue = new Map<string, number>();
+
+/** Test hook: forget this isolate's failover cooldowns and stand-in pace. */
+export function resetFailover(): void {
+  failoverCooldowns.clear();
+  failoverDue.clear();
+}
+
+function failoverKey(pace: FailoverPace): string {
+  return SERVICE_SLUGS[pace.label] ?? pace.label;
+}
+
+function coolingFor(key: string, now = Date.now()): number {
+  const until = failoverCooldowns.get(key) ?? 0;
+  if (until <= now) {
+    failoverCooldowns.delete(key);
+    return 0;
+  }
+  return Math.ceil((until - now) / 1000);
+}
+
+function coolLocally(key: string, seconds: number, now = Date.now()): void {
+  if (Number.isFinite(seconds) && seconds > 0) failoverCooldowns.set(key, Math.max(failoverCooldowns.get(key) ?? 0, now + seconds * 1000));
+}
+
+/** The stand-in pace (rate-counter.ts PacedCounter with a burst): ms to wait, or -1 when over. */
+function localFailoverWait(key: string, pace: FailoverPace, now = Date.now()): number {
+  const interval = 60_000 / pace.perMinute;
+  const due = Math.max(failoverDue.get(key) ?? 0, now);
+  const wait = Math.max(0, due - (pace.burst - 1) * interval - now);
+  if (wait > FAILOVER_WAIT_MS) return -1;
+  failoverDue.set(key, due + interval);
+  return Math.ceil(wait);
+}
+
+/** Takes a turn for one call that is about to go to the government site.
+ * Null means go (after any wait in line, done here); a refusal means answer
+ * with failoverRefused instead. Call it only once the call is really going
+ * upstream, never for calls the origin server or the edge cache answer. */
+export async function failoverTurn(
+  env: {RATE_COUNTER?: CounterNamespace},
+  pace: FailoverPace,
+): Promise<FailoverRefusal | null> {
+  const key = failoverKey(pace);
+  const cooling = coolingFor(key);
+  if (cooling > 0) return {reason: "source", retryAfter: cooling};
+  let wait: number | null = null;
+  if (env.RATE_COUNTER) {
+    try {
+      const stub = env.RATE_COUNTER.get(env.RATE_COUNTER.idFromName("failover"));
+      const response = await stub.fetch("https://rate-counter/failover", {method: "POST",
+        body: JSON.stringify({key, limit: pace.perMinute, burst: pace.burst, wait: FAILOVER_WAIT_MS})});
+      if (response.status === 429) {
+        const reason = response.headers.get(FAILOVER_REASON_HEADER) === "source" ? "source" : "failover";
+        const retryAfter = positiveWhole(response.headers.get("Retry-After"), 60);
+        if (reason === "source") coolLocally(key, retryAfter);
+        return {reason, retryAfter};
+      }
+      if (response.status >= 400) throw new Error(`failover counter ${response.status}`);
+      wait = Math.min(FAILOVER_WAIT_MS, Number(response.headers.get(WAIT_HEADER)) || 0);
+    } catch {
+      console.log(JSON.stringify({event: "failover_counter_unavailable", service: key}));
+    }
+  }
+  if (wait === null) {
+    wait = localFailoverWait(key, pace);
+    if (wait < 0) return {reason: "failover", retryAfter: 60};
+  }
+  if (wait > 0) {
+    // Counts only: how long, never who.
+    console.log(JSON.stringify({event: "waited_in_line", service: key, wall: "failover", ms: wait}));
+    await sleep(wait);
+  }
+  return null;
+}
+
+/** After a pass-through call: when the government site answered 429 or a 403
+ * block, start the service's cooldown, here and in the shared counter.
+ * `status` is the site's status (X-1102tools-Upstream-Status or the raw
+ * response), `retryAfter` its Retry-After when known. Returns the cooldown in
+ * seconds (0 when none). */
+export function noteFailoverPushback(
+  env: {RATE_COUNTER?: CounterNamespace},
+  pace: FailoverPace,
+  status: number | null,
+  retryAfter: string | null,
+  waitUntil?: (p: Promise<unknown>) => void,
+): number {
+  if (status !== 429 && status !== 403) return 0;
+  let seconds = FAILOVER_BLOCK_SECONDS;
+  if (status === 429) {
+    const asked = retryAfter === null ? NaN : Number(retryAfter.trim());
+    seconds = Number.isFinite(asked) && asked > 0
+      ? Math.min(FAILOVER_MAX_COOLDOWN_SECONDS, Math.ceil(asked))
+      : FAILOVER_COOLDOWN_SECONDS;
+  }
+  const key = failoverKey(pace);
+  coolLocally(key, seconds);
+  console.log(JSON.stringify({event: "failover_cooldown", service: key, status, seconds}));
+  if (env.RATE_COUNTER) {
+    const counter = env.RATE_COUNTER;
+    const record = (async () => {
+      try {
+        await counter.get(counter.idFromName("failover")).fetch("https://rate-counter/failover-cooldown", {
+          method: "POST", body: JSON.stringify({key, seconds}),
+        });
+      } catch {
+        // This isolate still knows; other isolates learn from their own calls.
+      }
+    })();
+    if (waitUntil) waitUntil(record);
+  }
+  return seconds;
+}
+
+function waitWords(seconds: number): string {
+  if (seconds <= 60) return "about a minute";
+  const minutes = Math.ceil(seconds / 60);
+  return `about ${minutes} minutes`;
+}
+
+/** The plain-words answer for a turned-away pass-through call. Over the pace it is
+ * marked turned away (logged as wall "failover"); during a cooldown it is a
+ * tool error the government caused (wall "source"), logged like other calls. */
+export function failoverRefused(body: ArrayBuffer | null, pace: FailoverPace, refusal: FailoverRefusal, userAgent: string | null = null): Response {
+  const opening = `The 1102tools copy of ${pace.label} is down right now, so answers come straight from ${pace.site}`;
+  const rpc = rpcOf(body ? new TextDecoder().decode(body) : null);
+  if (refusal.reason === "failover") {
+    logTurnedAway(pace.label, "failover", body, userAgent);
+    return explain(rpc, `${opening}, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.`,
+      429, {[TURNED_AWAY_HEADER]: "1", [WALL_HEADER]: "failover", "Cache-Control": "no-store"});
+  }
+  const seconds = Math.max(1, refusal.retryAfter);
+  return explain(rpc, `${opening}, and ${pace.site} is limiting requests for now. This is on the government's side; try again in ${waitWords(seconds)}.`,
+    503, {[WALL_HEADER]: "source", "Retry-After": String(seconds), "Cache-Control": "no-store"});
+}
+
+/** A fetch for a pass-through that reads the government site page by page
+ * (Acquisition.gov): the call takes its failover turn at its first fetch, so a
+ * call answered without one (an argument error, a page this isolate kept)
+ * costs nothing, and a call reading two pages counts once. Each answer is
+ * checked for a 429 or a 403 block. After a refusal every fetch throws; ask
+ * `refusal()` after the call and answer with failoverRefused. */
+export function failoverFetch(
+  env: {RATE_COUNTER?: CounterNamespace},
+  pace: FailoverPace,
+  waitUntil?: (p: Promise<unknown>) => void,
+  fetchFn: (input: string, init?: RequestInit) => Promise<Response> = (input, init) => globalThis.fetch(input, init),
+): {fetch: (input: string, init?: RequestInit) => Promise<Response>; refusal(): FailoverRefusal | null} {
+  let turn: Promise<FailoverRefusal | null> | null = null;
+  let refused: FailoverRefusal | null = null;
+  const refuse = (refusal: FailoverRefusal): never => {
+    refused ??= refusal;
+    throw new Error("pass-through turned away");
+  };
+  return {
+    async fetch(input, init) {
+      if (refused) refuse(refused);
+      if (turn === null) {
+        turn = failoverTurn(env, pace);
+      } else {
+        const cooling = coolingFor(failoverKey(pace));
+        if (cooling > 0) refuse({reason: "source", retryAfter: cooling});
+      }
+      const refusal = await turn;
+      if (refusal) refuse(refusal);
+      const response = await fetchFn(input, init);
+      noteFailoverPushback(env, pace, response.status, response.headers.get("Retry-After"), waitUntil);
+      return response;
+    },
+    refusal: () => refused,
+  };
 }

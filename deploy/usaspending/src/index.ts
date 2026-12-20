@@ -13,7 +13,7 @@ import {
   type BudgetReservation,
 } from "./rolling-budget";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, markOwnCall, TURNED_AWAY_HEADER, WALL_HEADER, logTurnedAway, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, toolName, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, markOwnCall, TURNED_AWAY_HEADER, WALL_HEADER, logTurnedAway, fetchWithRetry, failoverPace, failoverRefused, failoverTurn, listenAtEdge, logToolCall, noteFailoverPushback, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, toolName, upstreamStatus, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 export { DEFAULT_CACHE_TTL, USASPENDING_CACHE_TTL };
 
@@ -53,6 +53,10 @@ export class USASpending extends Container {
 // (LINE_WAIT_MS) before any refusal; REQUEST_LIMITER (240) sits above it so a
 // classroom on one school address waits instead of being turned away at once.
 const PER_MINUTE = 120;
+// With the origin server down, tool calls the container sends straight to
+// USAspending, for all users together (shared/edge.ts failoverPace;
+// FAILOVER_PER_MINUTE and FAILOVER_BURST vars override).
+const FAILOVER = {perMinute: 30, burst: 5};
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
@@ -148,9 +152,24 @@ export default {
             const cooling = await gate(0);
             if (cooling) return cooling;
           }
+          // The container asks USAspending directly, so a tool call takes a turn of
+          // the shared failover pace first; calls the Origin answers never do.
+          const pace = failoverPace(env, "USAspending", "USAspending", FAILOVER);
           const upstream = await originFirst(env, url.pathname, {method: request.method, headers, body},
-            async () => await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry(() => backend.fetch(forwarded())),
+            async () => {
+              if (calledTool !== null) {
+                const refusal = await failoverTurn(env, pace);
+                if (refusal) return failoverRefused(body, pace, refusal, request.headers.get("User-Agent"));
+              }
+              return await gate(toolBudgetCost(calledTool)) ?? fetchWithRetry(() => backend.fetch(forwarded()));
+            },
             {}, {waitUntil});
+          // USAspending answered the container with a 429 or a 403 block: cool down
+          // the pass-through instead of asking again (a refusal above carries a wall).
+          if (calledTool !== null && upstream.headers.get("X-1102tools-Backend") !== "origin" && !upstream.headers.has(WALL_HEADER)) {
+            noteFailoverPushback(env, pace, upstreamStatus(upstream.headers),
+              upstream.headers.get(PROVIDER_RETRY_AFTER_HEADER), waitUntil);
+          }
           const retryAfter = upstream.headers.get(PROVIDER_RETRY_AFTER_HEADER);
           if (retryAfter !== null) {
             const seconds = Number(retryAfter);

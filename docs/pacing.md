@@ -91,6 +91,21 @@ Pacing identities incorporate the API bucket and credential where applicable. GS
 
 The Acquisition.gov hosted endpoint answers from a daily copy of Acquisition.gov stored in Cloudflare D1, so hosted requests make no upstream call and share no upstream gate. Its entrance limit is **600 HTTP requests per 60 seconds** for Claude and ChatGPT addresses and **120** for every other address (it has no shared upstream budget to protect), per incoming IP and Cloudflare location. The local package still calls Acquisition.gov one request at a time, with a three-second completion delay. Its hosted HTTP backend uses the same admission line as the other services: 16 processing slots plus 200 FIFO waiting slots, with the same 55-second deadline.
 
+## Hosted failover pace (origin server down)
+
+Normally hosted USAspending, eCFR and Acquisition.gov answer through the 1102tools origin server, which serves most calls from its own copies, so the government sites see little traffic. When the origin server is down, or the government refuses its address, the hosted endpoint falls back to a pass-through: the call goes straight to the government site from Cloudflare's shared addresses. Those calls get one extra limit, counted for **all users of that service together** (not per address, and the same count at every Cloudflare location):
+
+| Hosted MCP | Pass-through calls per minute, all users together | At once (burst) |
+| --- | --- | --- |
+| USAspending | 30 | 5 |
+| eCFR | 60 | 10 |
+| Acquisition.gov | 30 | 5 |
+
+- **What counts:** a tool call that is actually about to go to the government site, once per call however many upstream requests it makes. Edge-cache hits, answers the origin server gave, argument errors answered before any upstream call, and Acquisition.gov pages the endpoint already holds do not count. While the origin server answers, this limit is never consulted.
+- **Over the pace:** a call waits up to 10 seconds for its turn; past that it gets a readable tool error in the same shape as the per-minute limits: *"The 1102tools copy of USAspending is down right now, so answers come straight from USAspending, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute."* The Capacity dashboard records it as the `failover` limit.
+- **Government pushback:** if the government site answers a pass-through call with HTTP 429 or a 403 block, the service stops asking for a while and answers in plain words that the site is limiting requests: the site's `Retry-After` (up to 10 minutes; 60 seconds when none is given) after a 429, 2 minutes after a 403. These are recorded as the `source` limit.
+- **Configuration:** `FAILOVER_PER_MINUTE` and `FAILOVER_BURST` in each Worker's `wrangler.jsonc` vars. The per-address and AI-platform limits above still apply on top.
+
 ## Configuration and evidence
 
 The tables describe defaults. `FEDERAL_API_MIN_INTERVAL_SECONDS` can override pacing. In the four accelerated packages, positive values below 0.6 are clamped to 0.6; eCFR XML retains a three-second minimum for positive values. Explicit zero disables pacing for externally managed/offline use. The hosted deployments use 0.6 and do not expose that override to plugin users. `FEDERAL_API_PACING_DIR` determines the local coordination directory.

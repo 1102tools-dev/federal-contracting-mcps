@@ -46,6 +46,13 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-20 Outage Pace and Government Pushback
+
+- **Outage P1:** with the 1102tools server down, every hosted call went straight to USAspending under the same per-person limits as normal, so a classroom could send hundreds a minute and get the shared addresses blocked. During an outage, calls that go to USAspending are now paced for all users together: 30 a minute, 5 at once, a short wait in line before a plain refusal ("Too many people are asking at once; try again in about a minute"). Edge-cache hits and answers from the 1102tools server do not count, and normal operation is unchanged.
+- **Government pushback P1:** a 403 block from USAspending during an outage was not treated as a reason to slow down. A 429 or a 403 block now pauses outage calls (Retry-After, or 2 minutes after a 403) with a plain message instead of asking again.
+- **Capacity dashboard:** outage refusals are recorded as their own limit, `failover`.
+- **Tests:** 9 new shared edge tests; shared edge **79 passed**; Worker **12 passed**.
+
 ### 2026-12-20 Overnight: Full Day Audit, Missing Actions, Three More Tools on the Copy (#452, #453)
 
 - **Full day audit (one time):** every day from 2007-10-01 to 2026-06-30 (6,848 days) checked against live for contracts and IDVs. No missing days. Where copy and live differ, FPDS settled it: on six of seven days checked the copy matched FPDS and live was off.

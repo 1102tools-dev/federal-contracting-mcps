@@ -42,6 +42,12 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 
 ## History
 
+### 2026-12-20 Outage Pace and Government Pushback
+
+- **Outage P1:** with the 1102tools server down, every hosted tool call went straight to ecfr.gov under the same per-person limits as normal. During an outage, calls that go to ecfr.gov are now paced for all users together: 60 a minute, 10 at once, a short wait in line before a plain refusal. Argument errors, edge-cache hits and answers from the 1102tools server do not count, and normal operation is unchanged.
+- **Government pushback P2:** a 429 cooled down only one Cloudflare machine and a 403 block not at all. Either now pauses outage calls everywhere (2 minutes after a 403) with a plain message.
+- **Tests:** 3 new Worker tests (`test/failover.test.ts`) and 9 new shared edge tests; Worker **48 passed**; shared edge **79 passed**.
+
 ### 2026-12-19 Night: Plain-Words Errors (#447)
 
 - **Raw errors P1:** a missing section showed "HTTP 404: Resource not found", six generic causes, the raw API response and the request path. It now names the section, title and date and what to check; argument problems, impossible dates, refusals, unexpected failures and unknown tools read as plain words, with no codes (released 1.1.26).

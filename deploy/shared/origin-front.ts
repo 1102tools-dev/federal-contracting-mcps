@@ -15,8 +15,8 @@
 // status ok, mode pass_through; with backup: false (no pass-through) users get
 // "temporarily unavailable", so /health answers 503 and the check fails at once.
 import {
-  MAX_BODY_BYTES, listenAtEdge, originFirst, rateLimited, readBounded, tooLarge,
-  withEdgeCache, withinExactLimit, withinLocalLimit, type OriginEnv,
+  MAX_BODY_BYTES, failoverFetch, failoverPace, failoverRefused, listenAtEdge, originFirst, rateLimited, readBounded, tooLarge,
+  withEdgeCache, withinExactLimit, withinLocalLimit, type CounterNamespace, type OriginEnv,
 } from "./edge.ts";
 
 const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -32,7 +32,14 @@ export interface FrontOptions {
   tools: number;        // reported by the pass-through's /health
   admission: Record<string, number>;
   backup?: boolean;     // false: no pass-through, so /health reports the outage (503)
+  // A pass-through that reads the government site: its pace for all users
+  // together (edge.ts failoverPace; FAILOVER_PER_MINUTE / FAILOVER_BURST vars
+  // override). `passThrough` then gets the fetch to read the site with.
+  failover?: {site: string; perMinute: number; burst: number};
 }
+
+/** The fetch a pass-through reads the government site with, when the service is paced (FrontOptions.failover). */
+export type UpstreamFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 export const viaOrigin = (env: OriginEnv) => Boolean(env.ORIGIN_URL && env.ORIGIN_SECRET);
 
@@ -61,7 +68,7 @@ function forwardHeaders(request: Request): Headers {
 export function originFront<E extends OriginEnv & {RELEASE_SHA?: string}>(
   options: FrontOptions,
   inner: Fetch<E>,
-  passThrough: (env: E) => E,
+  passThrough: (env: E, upstreamFetch?: UpstreamFetch) => E,
 ): Fetch<E> {
   return async (request, env, ctx) => {
     if (!viaOrigin(env)) return inner(request, env, ctx);
@@ -100,8 +107,18 @@ export function originFront<E extends OriginEnv & {RELEASE_SHA?: string}>(
         if (!await withinExactLimit(request, body, limits, options.perMinute, waitUntil)) {
           return rateLimited(request, options.label, options.perMinute, waitUntil, body);
         }
-        return originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body},
-          () => inner(new Request(request, {body}), passThrough(env), ctx), {}, {fallback: "pass-through", waitUntil});
+        return originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body}, async () => {
+          if (!options.failover) return inner(new Request(request, {body}), passThrough(env), ctx);
+          // Only now, with the origin server not answering, does a call that
+          // reads the government site take a turn of the shared pace.
+          const pace = failoverPace(env, options.label, options.failover.site, options.failover);
+          const gate = failoverFetch(env as {RATE_COUNTER?: CounterNamespace}, pace, waitUntil);
+          const answer = await inner(new Request(request, {body}), passThrough(env, gate.fetch), ctx);
+          const refusal = gate.refusal();
+          if (!refusal) return answer;
+          await answer.body?.cancel();
+          return failoverRefused(body, pace, refusal, request.headers.get("User-Agent"));
+        }, {}, {fallback: "pass-through", waitUntil});
       },
     );
   };

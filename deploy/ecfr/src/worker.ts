@@ -1,4 +1,4 @@
-import {MAX_BODY_BYTES, listenAtEdge, originFirst, originLimited, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit, withinOriginLimit} from "../../shared/edge.ts";
+import {MAX_BODY_BYTES, failoverPace, failoverRefused, failoverTurn, listenAtEdge, noteFailoverPushback, originFirst, originLimited, rateLimited, readBounded, tooLarge, upstreamStatus, withEdgeCache, withinExactLimit, withinLocalLimit, withinOriginLimit} from "../../shared/edge.ts";
 import {Forward} from "./args.ts";
 import {makeLiveBackend} from "./live.ts";
 import {handleModern} from "./modern.ts";
@@ -50,6 +50,10 @@ const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 5
 const PER_MINUTE = 120;
 const LIVE_PER_MINUTE = 60;
 const LIVE_CALLS = "lookups that go to eCFR live, such as searches, version history and past dates (current regulation text allows 120 a minute)";
+// With the origin server down, tool calls sent straight to ecfr.gov, for all
+// users together (deploy/shared/edge.ts failoverPace; FAILOVER_PER_MINUTE and
+// FAILOVER_BURST vars override).
+const FAILOVER = {perMinute: 60, burst: 10};
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any; result?: unknown; error?: unknown};
 
@@ -242,8 +246,14 @@ async function throughOrigin(request: Request, body: ArrayBuffer, env: Env, back
           return local(await answer(request, body, passEnv, {waitUntil}), {});
         } catch (error) {
           if (!(error instanceof Forward)) throw error;
-          // The same per-address limits as with the origin server up.
-          return await backend(request, body, passEnv);
+          // The same per-address limits as with the origin server up, and the
+          // shared failover pace now that this call goes to ecfr.gov.
+          const pace = failoverPace(env, "eCFR", "eCFR", FAILOVER);
+          const refusal = await failoverTurn(env, pace);
+          if (refusal) return failoverRefused(body, pace, refusal, request.headers.get("User-Agent"));
+          const answer = await backend(request, body, passEnv);
+          noteFailoverPushback(env, pace, upstreamStatus(answer.headers), null, waitUntil);
+          return answer;
         }
       }, {}, {fallback: "pass-through", waitUntil});
     },
