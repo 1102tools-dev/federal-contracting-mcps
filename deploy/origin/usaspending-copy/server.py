@@ -1910,13 +1910,17 @@ CATEGORY_MESSAGES = ['For searches, time period start and end dates are currentl
 
 # Categories the copy answers: (group-by column, name column) for the code-and-name ones, None for the rest.
 # state_territory and country group on the place of performance.
+# awarding_subagency / funding_subagency pass (category_<name>). Live (spending_by_agency_types.py) groups on the
+# sub-tier code and names each row from its agency tables: id (the sub-tier's agency id), code (the sub-tier
+# abbreviation: USN, DLA, FEMA ...), name, agency_id (the top-tier agency's own table id, e.g. DoD 126, VA 37, not the
+# 1173 / 561 of /references/toptier_agencies/), agency_abbreviation, agency_name, agency_slug and subagency_slug. The
+# copy's reference has no top-tier table id (ref_snapshot.py keeps the agency ids only), so it cannot answer those
+# rows exactly; it returned code None and no ids or slugs (review 2026-12-20).
 CATEGORY_KEYS: dict[str, tuple[str, str] | None] = {
     "psc": ("product_or_service_code", "product_or_service_code_description"),
     "naics": ("naics_code", "naics_description"),
     "state_territory": ("primary_place_of_performance_state_code", "primary_place_of_performance_state_name"),
     "country": ("primary_place_of_performance_country_code", "primary_place_of_performance_country_name"),
-    "awarding_subagency": ("awarding_sub_agency_name", "awarding_sub_agency_name"),
-    "funding_subagency": ("funding_sub_agency_name", "funding_sub_agency_name"),
     "recipient": None, "awarding_agency": None, "funding_agency": None,
 }
 
@@ -2041,9 +2045,7 @@ def _category_answer(category: str, rows: list[tuple], limit: int, page: int, no
     out = []
     for r in rows[:limit]:
         amt = _money(r[1])
-        if category in ("awarding_subagency", "funding_subagency"):
-            out.append({"id": None, "code": None, "name": r[0], "amount": amt, "total_outlays": None})
-        elif CATEGORY_KEYS[category]:
+        if CATEGORY_KEYS[category]:
             name = r[2]
             if category == "naics":  # live names NAICS rows from its reference table, not the filed description
                 name = _naics_names().get(str(r[0]), name)

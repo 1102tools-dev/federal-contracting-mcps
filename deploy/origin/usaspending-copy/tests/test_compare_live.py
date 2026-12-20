@@ -24,7 +24,8 @@ def test_queries_cover_every_copy_tool():
     assert tools >= {"search_awards", "lookup_piid", "get_award_count", "get_award_detail", "get_transactions",
                      "get_idv_children", "get_idv_activity", "get_idv_amounts", "spending_by_category",
                      "spending_over_time", "spending_by_transaction", "search_recipients", "autocomplete_recipient",
-                     "autocomplete_psc", "autocomplete_naics", "autocomplete_awarding_agency", "awards_last_updated"}
+                     "autocomplete_psc", "autocomplete_naics", "autocomplete_awarding_agency", "autocomplete_funding_agency",
+                     "awards_last_updated"}
     assert len(cl.queries(dt.date(2026, 12, 19))) >= 30
     assert cl._quarter_window(dt.date(2026, 12, 19)) == ("2026-04-01", "2026-06-30")
     assert cl._fy_window(dt.date(2026, 12, 19)) == ("2025-10-01", "2026-09-30")
@@ -167,11 +168,13 @@ def test_assistance_questions_and_comparisons():
 def test_new_tools_have_several_questions():
     qs = cl.queries(dt.date(2026, 12, 19))
     count = {t: sum(1 for q in qs if q["tool"] == t) for t in (
-        "autocomplete_psc", "autocomplete_naics", "autocomplete_awarding_agency", "list_toptier_agencies",
+        "autocomplete_psc", "autocomplete_naics", "autocomplete_awarding_agency", "autocomplete_funding_agency",
+        "list_toptier_agencies",
         "spending_by_transaction", "get_award_detail", "search_recipients", "get_recipient_profile",
         "get_recipient_children", "autocomplete_recipient")}
     assert all(n >= 1 for n in count.values()), count
     assert min(count[t] for t in ("autocomplete_psc", "autocomplete_naics", "autocomplete_awarding_agency",
+                                  "autocomplete_funding_agency",
                                   "spending_by_transaction")) >= 5
     # The NAICS tool asks for 500 rows when it drops retired codes itself.
     assert any(q["body"]["limit"] == 500 for q in qs if q["tool"] == "autocomplete_naics")
@@ -288,3 +291,37 @@ def test_freshness_question_uses_the_last_updated_answer_already_fetched():
             return {"ok": True}
     tally = cl.run(qs[1:], Off(), live, out=lines.append)
     assert tally["passed"] == 1 and tally["mismatched"] == 0
+
+
+def test_funding_agency_autocomplete_questions_mirror_awarding():
+    qs = cl.queries(dt.date(2026, 12, 19))
+    ask = {k: [(q["kind"], q["body"]) for q in qs if q["tool"] == f"autocomplete_{k}_agency"]
+           for k in ("awarding", "funding")}
+    assert ask["funding"] == ask["awarding"] and len(ask["funding"]) >= 5
+    assert all(q["path"] == "/api/v2/autocomplete/funding_agency/" for q in qs
+               if q["tool"] == "autocomplete_funding_agency")
+
+
+SUB = {"id": 1174, "code": "USN", "name": "Department of the Navy", "agency_id": 126, "agency_abbreviation": "DOD",
+       "agency_name": "Department of Defense", "agency_slug": "department-of-defense",
+       "subagency_slug": "department-of-the-navy", "amount": 151916583169.35, "total_outlays": None}
+
+
+def test_sub_agency_category_questions_and_every_field_compared():
+    qs = [q for q in cl.queries(dt.date(2026, 12, 19)) if q["tool"] == "spending_by_category"
+          and not q["name"].startswith("assistance:")]
+    paths = [q["path"].rstrip("/").rsplit("/", 1)[-1] for q in qs]
+    assert paths.count("awarding_subagency") >= 2 and paths.count("funding_subagency") >= 2
+    live = {"results": [SUB]}
+    assert cl.cmp_category(live, {"results": [dict(SUB)]}) == []
+    # The copy's old row: code None, no ids or slugs. Code differs, so the row list differs.
+    old = {"id": None, "code": None, "name": SUB["name"], "amount": SUB["amount"], "total_outlays": None}
+    assert cl.cmp_category(live, {"results": [old]})
+    # Same code and name: every other field is still compared.
+    diffs = cl.cmp_category(live, {"results": [{**SUB, "agency_id": 1173, "subagency_slug": None}]})
+    assert diffs == ["USN agency_id: live 126 copy 1173", "USN subagency_slug: live 'department-of-the-navy' copy None"]
+    missing = {k: v for k, v in SUB.items() if k not in ("agency_slug", "agency_name")}
+    assert cl.cmp_category(live, {"results": [missing]}) == ["USN agency_name: only live", "USN agency_slug: only live"]
+    # Amounts as before.
+    assert cl.cmp_category(live, {"results": [{**SUB, "amount": 1.0}]}) == [
+        "USN amount: live 151916583169.35 copy 1.0"]

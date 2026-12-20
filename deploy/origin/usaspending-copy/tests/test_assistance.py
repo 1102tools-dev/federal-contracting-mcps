@@ -403,11 +403,14 @@ def test_categories(srv):
     a = ask(srv, "POST", CAT + "awarding_agency/", {"filters": {"award_type_codes": GRANTS, "time_period": period},
                                                      "limit": 10, "page": 1})["answer"]
     assert [(r["name"], r["amount"]) for r in a["results"]] == [(HHS[0], 300.0), (ED[0], 210.0)]
-    # Sub-agency rows: live's code is the sub-tier abbreviation (RUS, SBA, FEMA ...) from its agency tables, which
-    # the files lack; the copy answered code None (compare_live 2026-12-20). They pass for assistance.
+    # Sub-agency rows: live's code is the sub-tier abbreviation (RUS, SBA, FEMA ...) from its agency tables, with ids
+    # and slugs the copy cannot supply; the copy answered code None (compare_live 2026-12-20). They pass for
+    # assistance, contracts and both together.
     for sub in ("awarding_subagency", "funding_subagency"):
-        assert ask(srv, "POST", CAT + sub + "/", {"filters": {"award_type_codes": GRANTS, "time_period": period},
-                                                  "limit": 1, "page": 1}) == {"pass": "assistance_category_" + sub}
+        for codes in (GRANTS, None):
+            f = {"time_period": period, **({"award_type_codes": codes} if codes else {})}
+            assert ask(srv, "POST", CAT + sub + "/", {"filters": f, "limit": 1, "page": 1}) == {
+                "pass": "category_" + sub}
     # Everything: contracts and assistance together, one list, no contracts-only note.
     allr = ask(srv, "POST", CAT + "awarding_agency/", {"filters": {"time_period": period}})["answer"]
     names = [r["name"] for r in allr["results"]]

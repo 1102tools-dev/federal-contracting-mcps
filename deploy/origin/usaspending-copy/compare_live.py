@@ -210,6 +210,20 @@ def queries(today: dt.date | None = None) -> list[dict]:
     add("spending_by_category", "category", "POST", cat + "psc/", {"filters": {
         "award_type_codes": CONTRACTS, "keywords": ["cybersecurity"], "time_period": qtr}, "limit": 10, "page": 1},
         "spending_by_category psc, keyword, quarter")
+    # Sub-agency rows carry live's agency-table fields (sub-tier abbreviation as code, ids, top-tier name, slugs);
+    # cmp_category compares every field. The copy passes these (server.py CATEGORY_KEYS).
+    add("spending_by_category", "category", "POST", cat + "awarding_subagency/", {"filters": {
+        "award_type_codes": CONTRACTS, "agencies": [dod], "time_period": fy}, "limit": 10, "page": 1},
+        "spending_by_category awarding_subagency, DoD, FY")
+    add("spending_by_category", "category", "POST", cat + "awarding_subagency/", {"filters": {
+        "award_type_codes": CONTRACTS, "naics_codes": ["541512"], "time_period": fy}, "limit": 10, "page": 1},
+        "spending_by_category awarding_subagency, NAICS, FY")
+    add("spending_by_category", "category", "POST", cat + "funding_subagency/", {"filters": {
+        "award_type_codes": CONTRACTS, "agencies": [va], "time_period": fy}, "limit": 10, "page": 1},
+        "spending_by_category funding_subagency, VA, FY")
+    add("spending_by_category", "category", "POST", cat + "funding_subagency/", {"filters": {
+        "award_type_codes": CONTRACTS, "psc_codes": ["D302"], "time_period": qtr}, "limit": 10, "page": 1},
+        "spending_by_category funding_subagency, PSC D302, quarter")
 
     sot = "/api/v2/search/spending_over_time/"
     add("spending_over_time", "over_time", "POST", sot, {"group": "fiscal_year", "filters": {
@@ -306,9 +320,12 @@ def queries(today: dt.date | None = None) -> list[dict]:
                         ("software", 500), ("construction", 15), ("5417", 15), ("research", 10)):
         add("autocomplete_naics", "ac_naics", "POST", ac + "naics/", {"search_text": text, "limit": limit},
             f"autocomplete_naics {text!r} limit {limit}")
-    for text in ("veterans", "army", "defense", "health", "office", "navy", "gsa", "fema"):
-        add("autocomplete_awarding_agency", "ac_agency", "POST", ac + "awarding_agency/",
-            {"search_text": text, "limit": 10}, f"autocomplete_awarding_agency {text!r}")
+    # Both agency autocompletes run the same query on the same view; only the flag differs (has_awarding_data /
+    # has_funding_data), so the funding questions mirror the awarding ones.
+    for kind in ("awarding", "funding"):
+        for text in ("veterans", "army", "defense", "health", "office", "navy", "gsa", "fema"):
+            add(f"autocomplete_{kind}_agency", "ac_agency", "POST", ac + f"{kind}_agency/",
+                {"search_text": text, "limit": 10}, f"autocomplete_{kind}_agency {text!r}")
     add("list_toptier_agencies", "exact", "GET", "/api/v2/references/toptier_agencies/", None,
         "list_toptier_agencies")
     add("awards_last_updated", "last_updated", "GET", "/api/v2/awards/last_updated/", None, "awards_last_updated")
@@ -569,10 +586,16 @@ def cmp_category(live: dict, copy: dict) -> list[str]:
     if lk != ck:
         out.append(f"results: live {lk} copy {ck}")
     for a, b in zip(lr, cr):
-        if (a.get("code"), a.get("name")) == (b.get("code"), b.get("name")) and not money_eq(a.get("amount"),
-                                                                                             b.get("amount")):
+        if (a.get("code"), a.get("name")) != (b.get("code"), b.get("name")):
+            continue
+        label = a.get("code") or a.get("name")
+        # Every other field of the row (ids, abbreviations, top-tier names, slugs, outlays): a sub-agency row whose
+        # code, ids and slugs were missing went unseen when only code, name and amount were compared.
+        rest = [k for k in dict.fromkeys(list(a) + list(b)) if k != "amount"]
+        out += [f"{label} {d}" for d in deep_diff({k: a[k] for k in rest if k in a}, {k: b[k] for k in rest if k in b})]
+        if not money_eq(a.get("amount"), b.get("amount")):
             drift = drift_ok(a.get("amount"), b.get("amount"), MONEY_DRIFT)
-            out.append(f"{'note: ' if drift else ''}{a.get('code') or a.get('name')} amount: live {a.get('amount')} "
+            out.append(f"{'note: ' if drift else ''}{label} amount: live {a.get('amount')} "
                        f"copy {b.get('amount')}" + (" (within live's index drift)" if drift else ""))
     return out
 
