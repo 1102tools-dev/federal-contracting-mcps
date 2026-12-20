@@ -925,6 +925,11 @@ def test_transaction_keywords(srv, monkeypatch):
         ("TO1", 100.0, "0"), ("TO1", 50.0, "P00001")]  # the IDV is not a contract award type
     assert a["results"][0]["internal_id"] is None and a["page_metadata"]["hasNext"] is False
     assert a["results"][0]["generated_internal_id"] == "CONT_AWD_TO1_4732_GS00Q14_4732"
+    # Live's two messages on a keyword search (the renamed keyword filter is listed as not used); one without.
+    assert a["messages"] == [srv.SEARCH_MESSAGE, srv.TX_KEYWORD_MESSAGE]
+    plain = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
+                {**TX_BODY, "filters": {"award_type_codes": ["A", "B", "C", "D"]}})["answer"]
+    assert plain["messages"] == [srv.SEARCH_MESSAGE]
     page = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", {**TX_BODY, "limit": 1, "page": 2,
                                                                        "sort": "Action Date", "order": "asc"})["answer"]
     assert [r["Mod"] for r in page["results"]] == ["P00001"] and page["page_metadata"]["hasPrevious"] is True
