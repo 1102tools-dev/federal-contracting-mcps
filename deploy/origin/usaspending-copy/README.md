@@ -41,9 +41,16 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   (`award_sum_obligation`) and sums options from `tx` per award when asked (one indexed lookup each).
   Live's own award search index can trail its award record (W52P1J20C0005 on 2026-12-19: search 922.96M,
   award detail 919.76M); the copy follows the award record.
-- Recipient autocomplete: live matches a phrase with a partial last word, or every word in any order, over
-  its recipient index (all recipients, latest names) and orders names by record count. The copy holds contract
-  recipients only, so it answers only with a full page of names and passes otherwise.
+- Recipient tools (search_recipients, autocomplete_recipient, get_recipient_profile, get_recipient_children) pass
+  by design. Live reads `rpt.recipient_profile` / `rpt.recipient_lookup` (`restock_recipient_profile.sql`,
+  `recipient_lookup/010_sam_primary.sql`): names are SAM's legal business names, upper-cased, before any
+  transaction name; levels C / R and P rows follow the transaction's parent UEI only (a DUNS-only parent makes
+  no P row); the autocomplete's index holds one document per profile row (P, C and R count separately) and
+  matches any substring (ngram); profiles add SAM addresses, business types and alternate names; children are
+  ordered by transaction count. The copy has transaction names only. `USASPENDING_COPY_INEXACT=recipients`
+  turns the old approximate answers back on, for side-by-side checks only. To answer exactly the copy would need
+  USAspending's recipient lookup data (SAM entity names, parents, addresses, business types, with history), which
+  no award download carries.
 - Transaction-level keywords (spending_by_transaction, spending_by_category) match each transaction on
   its own fields, not its award's: the award's name and code fields match every transaction of it, the
   transaction description (stemmed singular, Lucene `minimal_english`) only the transactions that say
@@ -62,6 +69,54 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   File C award totals: `POST /api/v2/download/accounts/` with `submission_types: ["award_financial"]`
   ("Account Breakdown by Award"). Both are generated on request and take a long time.
 
+## Reference tools (from `ref/`, written by `ref_snapshot.py`)
+
+Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies.py`,
+`filter_tree/psc_filter_tree.py`, `mv_agency_autocomplete.json` (master, 2026-12-17). icontains is Postgres
+`UPPER(x) LIKE UPPER('%text%')`; non-ASCII search text passes; a limit outside 1-500 passes (live rejects it).
+
+- autocomplete_psc: live returns the code alone when the text has 4 characters and is a PSC code; otherwise it
+  matches descriptions over the whole PSC table with no ORDER BY (table order). `psc.json` is the PSC filter tree,
+  which hides 1- and 3-character rows and lists research and development codes ending in 0 under their first three
+  characters (`AC1` = row `AC10`). The copy answers exact 4-character codes and passes description searches.
+- autocomplete_naics: digits match inside six-digit codes, other text inside descriptions (never both). No ORDER
+  BY upstream; live's answers come back in code order with retired codes in place
+  (`servers/usaspending-gov-mcp/tests/fixtures/naics_current_retired_1021.json`: "construction", "5417"), so the
+  copy answers in code order from `naics.json`. The compare questions check this ordering on more texts.
+- autocomplete_awarding_agency (and funding): `AgencyAutocompleteMatview` rows cited as awarding (funding)
+  agencies, sub-agency name or abbreviation containing the text, ordered FEMA last, top tiers first, then
+  `UPPER(toptier_name)`, `UPPER(subtier_name)`. From `agencies.json` only when it says `complete: true` for that
+  kind: `ref_snapshot.py` sweeps both autocompletes with every letter and digit, asking longer texts while a page
+  is full (500 rows), so every row of the view is found and `seen_as` is exactly its awarding / funding flags.
+  Names whose order could depend on the database collation (a first difference at a space or punctuation mark)
+  pass.
+- list_toptier_agencies: budget figures come from agency submissions (File A / GTAS), in no award file.
+  `ref/toptier_agencies_api.json` holds live's own answer to the tool's request and when it was fetched; the copy
+  returns it while it is under `USASPENDING_COPY_TOPTIER_MAX_HOURS` (24) old. Live changes it when a submission
+  window is revealed, so the file must be refreshed daily (`ref_snapshot.py --only toptier`, one request).
+
+Expected speed: in-memory lists of about 3,000 PSC nodes, 2,000 NAICS codes and 1,000 agencies, built once per
+file change; a few milliseconds per call. No hot rebuild.
+
+Getting the files onto the Origin (none of this has been run yet): promote the finished `psc.json`; run
+`ref_snapshot.py --only toptier,agencies` once in a quiet window (the sweep is an estimated 1,000-2,000 requests at
+the 2 s pace); then `--only toptier` daily.
+
+## Passes by design (contracts copy)
+
+- Award detail (`get_award_detail`, contracts, IDVs and assistance): live adds File C account sums per disaster
+  code (`total_account_obligation` / `_outlay`, `account_*_by_defc`, `total_outlay`), the subaward count and
+  amount, USAspending's business categories and PSC parents from its PSC table (3-character research and
+  development rows the snapshot lacks); assistance adds `cfda_info` from the assistance listing table and the
+  funding opportunity. None is in the award files: the copy passes (`USASPENDING_COPY_INEXACT=award_detail` answers
+  with them approximated, for side-by-side checks only). Needed to answer: File C by award ("Account Breakdown by
+  Award", `POST /api/v2/download/accounts/`), subaward files (`bulk_download/awards/` with `sub_award_types`), the
+  PSC manual file USAspending loads (`load_psc.py`), and the business-category rules of `business_categories`.
+- spending_by_transaction sorts its index on the one requested field with no tie-breaker (Elasticsearch keeps its
+  own document order for ties), so a page where the sort value ties on or beside the page passes. The tool's
+  default sort, Action Date, almost always ties; Transaction Amount rarely does. Keyword searches stop at 3 s
+  (`USASPENDING_COPY_PATH_SECONDS`), then live answers and the hosted server remembers the request as slow.
+
 ## Layout
 
     copy-data/                     (mounted read-only into the query service)
@@ -70,6 +125,8 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
       overlay-YYYYMMDD.*           changes since the base, plus tombstones for replaced/deleted rows
       manifest.json                names the live base and overlay; replaced in one step
       DISABLED                     kill switch: every call passes through
+      ref/                         reference snapshots (ref_snapshot.py): toptier_agencies.json, psc.json,
+                                   naics.json, agencies.json, toptier_agencies_api.json; reread when they change
 
 `load.py base` builds a new base folder from the full files; it never changes a live one.
 
@@ -233,7 +290,7 @@ unit, then add the assistance questions' tools to the copy's tool list.
     python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1 --ssh HOST from another machine
     python3 compare_live.py --copy-url http://127.0.0.1:8080 --only search_awards,get_award_detail
 
-About 55 requests across every tool the copy answers (the `assistance:` ones are passes until the assistance copy
+About 90 requests across every tool the copy answers or may answer (the `assistance:` ones are passes until the assistance copy
 is on; a contracts-only answer's assistance figures are not compared), each sent to the copy and to api.usaspending.gov (2 s apart);
 counts, totals, top results and award amounts are compared. Exit 1 on any mismatch. A copy pass is listed, not
 counted. `internal_id` is null in copy answers (no bulk file has USAspending's internal ids); counted only with

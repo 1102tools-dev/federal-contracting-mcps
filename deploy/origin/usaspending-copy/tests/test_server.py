@@ -160,9 +160,62 @@ def _build(tmp, server):
          "agency_slug": "general-services-administration"},
         {"agency_id": 561, "toptier_code": "036", "abbreviation": "VA", "agency_name": "Department of Veterans Affairs",
          "agency_slug": "department-of-veterans-affairs"}]))
+    _write_refs(tmp / "ref")
     (tmp / "manifest.json").write_text(json.dumps({
         "base": "base-test", "data_date": str(TODAY), "last_updated": TODAY.strftime("%m/%d/%Y"),
         "coverage_start": "2007-10-01", "coverage_end": str(TODAY), "complete": True}))
+
+
+PSC_REF = [  # psc.json rows as ref_snapshot.py writes them (the PSC filter tree)
+    {"code": "Service", "description": "", "ancestors": [], "level": 0},
+    {"code": "R", "description": "SUPPORT SVCS (PROF, ADMIN, MGMT)", "ancestors": ["Service"], "level": 1},
+    {"code": "R4", "description": "PROFESSIONAL SERVICES", "ancestors": ["Service", "R"], "level": 2},
+    {"code": "R499", "description": "SUPPORT- PROFESSIONAL: OTHER", "ancestors": ["Service", "R", "R4"], "level": 3},
+    {"code": "D302", "description": "IT AND TELECOM- SYSTEMS DEVELOPMENT", "ancestors": ["Service", "D", "D3"],
+     "level": 3},
+    {"code": "AC1", "description": "NATIONAL DEFENSE R&D SERVICES; DEPARTMENT OF DEFENSE - MILITARY; BASIC RESEARCH",
+     "ancestors": ["Research and Development", "AC"], "level": 2},
+    {"code": "AC11", "description": "NATIONAL DEFENSE R&D SVCS; DOD - MILITARY; BASIC RESEARCH",
+     "ancestors": ["Research and Development", "AC", "AC1"], "level": 3},
+]
+NAICS_REF = [
+    {"code": "54", "description": "Professional, Scientific, and Technical Services", "year_retired": None, "level": 2},
+    {"code": "5415", "description": "Computer Systems Design and Related Services", "year_retired": None,
+     "level": 4},
+    {"code": "541512", "description": "Computer Systems Design Services", "year_retired": None, "level": 6},
+    {"code": "541511", "description": "Custom Computer Programming Services", "year_retired": None, "level": 6},
+    {"code": "541510", "description": "Computer Systems Design and Related Services", "year_retired": 2002,
+     "level": 6},
+    {"code": "541710", "description": "Research and Development in the Physical, Engineering, and Life Sciences",
+     "year_retired": 2007, "level": 6},
+    {"code": "541713", "description": "Research and Development in Nanotechnology", "year_retired": None, "level": 6},
+]
+
+
+def _agency_row(i, top, top_code, top_abbr, sub, sub_abbr, flag, seen):
+    return {"id": i, "toptier_flag": flag, "toptier_code": top_code, "toptier_abbreviation": top_abbr,
+            "toptier_name": top, "subtier_name": sub, "subtier_abbreviation": sub_abbr, "subtier_code": None,
+            "seen_as": seen}
+
+
+AGENCY_REF = {"complete": True, "complete_kinds": ["awarding", "funding"], "rows": [
+    _agency_row(1173, "Department of Defense", "097", "DOD", "Department of Defense", "DOD", True,
+                ["awarding", "funding"]),
+    _agency_row(1188, "Department of Defense", "097", "DOD", "Department of the Army", "USA", False,
+                ["awarding", "funding"]),
+    _agency_row(561, "Department of Veterans Affairs", "036", "VA", "Department of Veterans Affairs", "VA", True,
+                ["funding"]),
+    _agency_row(614, "General Services Administration", "047", "GSA", "General Services Administration", "GSA",
+                True, ["awarding", "funding"]),
+    _agency_row(633, "General Services Administration", "047", "GSA", "Federal Acquisition Service", "FAS", False,
+                ["awarding"]),
+]}
+
+
+def _write_refs(ref):
+    (ref / "psc.json").write_text(json.dumps(PSC_REF))
+    (ref / "naics.json").write_text(json.dumps(NAICS_REF))
+    (ref / "agencies.json").write_text(json.dumps(AGENCY_REF))
 
 
 @pytest.fixture(scope="module")
@@ -172,6 +225,8 @@ def srv(tmp_path_factory):
     os.environ["USASPENDING_COPY_WARM"] = "0"
     os.environ["USASPENDING_COPY_THREADS"] = "1"
     os.environ["USASPENDING_COPY_MEMORY"] = "256MB"
+    # The approximate recipient and award detail answers are still tested here; production passes them.
+    os.environ["USASPENDING_COPY_INEXACT"] = "award_detail,recipients"
     import server
     server = importlib.reload(server)
     _build(tmp, server)
@@ -236,30 +291,103 @@ def test_recipients_and_warm(srv):
 
 
 def test_autocompletes(srv):
-    warm(srv)
-    psc = ask(srv, "POST", "/api/v2/autocomplete/psc/", {"search_text": "professional", "limit": 5})["answer"]
-    assert psc == {"results": [{"product_or_service_code": "R499", "psc_description": "SUPPORT- PROFESSIONAL: OTHER"}]}
-    assert ask(srv, "POST", "/api/v2/autocomplete/psc/", {"search_text": "d302"})["answer"]["results"][0][
-        "product_or_service_code"] == "D302"
-    assert ask(srv, "POST", "/api/v2/autocomplete/psc/", {"search_text": "R49"})["answer"] == {"results": []}
-    naics = ask(srv, "POST", "/api/v2/autocomplete/naics/", {"search_text": "5415", "limit": 1})["answer"]
-    assert naics == {"results": [{"naics": "541511", "naics_description": "Custom Computer Programming Services",
-                                  "year_retired": None}]}
-    ag = ask(srv, "POST", "/api/v2/autocomplete/awarding_agency/", {"search_text": "army"})["answer"]
+    def ac(kind, text, limit=10):
+        body = {"search_text": text} if limit is None else {"search_text": text, "limit": limit}
+        return ask(srv, "POST", f"/api/v2/autocomplete/{kind}/", body)
+    # PSC: a 4-character code alone (any case); research and development codes ending in 0 sit under 3 characters
+    # in the filter tree. Description searches pass (live returns them in table order, hidden rows included).
+    assert ac("psc", "d302")["answer"] == {"results": [{"product_or_service_code": "D302",
+                                                        "psc_description": "IT AND TELECOM- SYSTEMS DEVELOPMENT"}]}
+    assert ac("psc", "AC10")["answer"]["results"][0]["psc_description"].endswith("BASIC RESEARCH")
+    assert ac("psc", "professional") == {"pass": "psc_description_search"}
+    assert ac("psc", "R49") == {"pass": "psc_description_search"}
+    assert ac("psc", "AC1") == {"pass": "psc_description_search"}
+    # NAICS: digits inside six-digit codes, other text inside descriptions; code order, retired codes in place.
+    assert [r["naics"] for r in ac("naics", "5415")["answer"]["results"]] == ["541510", "541511", "541512"]
+    assert ac("naics", "5415", 1)["answer"] == {"results": [{
+        "naics": "541510", "naics_description": "Computer Systems Design and Related Services", "year_retired": 2002}]}
+    assert [r["naics"] for r in ac("naics", "research and")["answer"]["results"]] == ["541710", "541713"]
+    assert ac("naics", "54")["answer"]["results"][0]["naics"] == "541510"  # 2- and 4-digit rows never
+    assert ac("naics", "professional")["answer"] == {"results": []}  # only the 2-digit row says it
+    # Agencies: sub-agency name or abbreviation, cited as awarding / funding; top tiers first, then by names.
+    ag = ac("awarding_agency", "army")["answer"]
     assert [r["subtier_agency"]["name"] for r in ag["results"]] == ["Department of the Army"]
-    assert ag["messages"] == srv.AGENCY_AC_MESSAGES
-    va = ask(srv, "POST", "/api/v2/autocomplete/funding_agency/", {"search_text": "veterans"})["answer"]
+    assert ag["results"][0]["id"] == 1188 and ag["messages"] == srv.AGENCY_AC_MESSAGES
+    va = ac("funding_agency", "veterans")["answer"]
     assert va["results"][0] == {"id": 561, "toptier_flag": True,
                                 "toptier_agency": {"toptier_code": "036", "abbreviation": "VA",
                                                    "name": "Department of Veterans Affairs"},
                                 "subtier_agency": {"abbreviation": "VA", "name": "Department of Veterans Affairs"}}
-    assert ask(srv, "POST", "/api/v2/autocomplete/awarding_agency/", {"search_text": "veterans"})["answer"][
-        "results"] == []
-    rc = ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": "acme", "limit": 1})["answer"]
-    assert rc["count"] == 1 and rc["results"] == [{"recipient_name": "ACME CORP", "recipient_level": None,
-                                                    "uei": None, "duns": None}]
-    old = ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": "gam", "limit": 1})["answer"]
-    assert old["results"][0]["recipient_name"] == "GAMMA INC"
+    assert ac("awarding_agency", "veterans")["answer"]["results"] == []  # VA is not cited as awarding here
+    dep = [r["subtier_agency"]["name"] for r in ac("awarding_agency", "e")["answer"]["results"]]
+    assert dep == ["Department of Defense", "General Services Administration", "Department of the Army",
+                   "Federal Acquisition Service"]
+    assert ac("awarding_agency", "fas")["answer"]["results"][0]["id"] == 633  # abbreviation
+    # What live would reject, and non-ASCII text, pass.
+    assert ac("naics", "5415", 0) == {"pass": "limit"} and ac("naics", "5415", 501) == {"pass": "limit"}
+    assert ac("naics", "  ") == {"pass": "search_text"} and ac("naics", "caf\u00e9") == {"pass": "non_ascii_text"}
+    assert ac("naics", "5415", None)["answer"]["results"]  # limit defaults to 10
+
+
+def test_reference_autocompletes_need_the_reference_files(srv, monkeypatch):
+    monkeypatch.setattr(srv, "_ref_tables", {})
+    monkeypatch.setattr(srv.SNAP, "ref", {})
+    monkeypatch.setattr(srv.SNAP, "ref_meta", {})
+    monkeypatch.setattr(srv.SNAP, "loaded_at", time.monotonic() + 3600)  # no reload during the test
+    srv._CACHE.clear()
+    for kind, text, why in (("psc", "R499", "no_psc_reference"), ("naics", "5415", "no_naics_reference"),
+                            ("awarding_agency", "army", "no_agency_reference")):
+        assert srv._answer_sync("POST", f"/api/v2/autocomplete/{kind}/", {}, {"search_text": text}) == {"pass": why}
+
+
+def test_agency_autocomplete_needs_a_complete_sweep_and_a_safe_order(srv, monkeypatch):
+    def ac(text):
+        srv._CACHE.clear()
+        return srv._answer_sync("POST", "/api/v2/autocomplete/awarding_agency/", {}, {"search_text": text})
+    monkeypatch.setattr(srv.SNAP, "loaded_at", time.monotonic() + 3600)
+    monkeypatch.setitem(srv.SNAP.ref_meta, "agencies", {**AGENCY_REF, "complete": False})
+    assert ac("army") == {"pass": "no_agency_reference"}
+    monkeypatch.setitem(srv.SNAP.ref_meta, "agencies", {**AGENCY_REF, "complete_kinds": ["funding"]})
+    assert ac("army") == {"pass": "no_agency_reference"}
+    monkeypatch.setitem(srv.SNAP.ref_meta, "agencies", AGENCY_REF)
+    # "Air Force" / "Aircraft": glibc may skip the space and put AIRCRAFT first; C puts AIR FORCE first.
+    rows = [_agency_row(1, "Department of Defense", "097", "DOD", "Air Force Unit", None, False, ["awarding"]),
+            _agency_row(2, "Department of Defense", "097", "DOD", "Aircraft Unit", None, False, ["awarding"])]
+    monkeypatch.setitem(srv.SNAP.ref, "agencies", rows)
+    assert ac("unit") == {"pass": "agency_name_order"}
+    assert ac("force")["answer"]["results"][0]["id"] == 1  # one row: nothing to order
+    # FEMA sorts after every other agency (fema_sort), its own sub-tier first.
+    rows = [_agency_row(10, "Federal Emergency Management Agency", "058", "FEMA", "Federal Emergency Management "
+                        "Agency", "FEMA", True, ["awarding"]),
+            _agency_row(11, "Federal Emergency Management Agency", "058", "FEMA", "Agency Office", None, False,
+                        ["awarding"]),
+            _agency_row(12, "Small Business Administration", "073", "SBA", "Small Business Agency Unit", None,
+                        False, ["awarding"])]
+    monkeypatch.setitem(srv.SNAP.ref, "agencies", rows)
+    assert [r["id"] for r in ac("agency")["answer"]["results"]] == [12, 10, 11]
+    assert srv._collation_safe("DEPARTMENT OF THE ARMY", "DEPARTMENT OF THE NAVY")
+    assert not srv._collation_safe("AIR FORCE", "AIRCRAFT")
+    assert srv._collation_safe("OFFICE", "OFFICE OF X") and not srv._collation_safe("OFFICE", "OFFICE.")
+
+
+def test_toptier_agencies_from_a_fresh_snapshot(srv, monkeypatch):
+    response = {"results": [{"agency_id": 614, "toptier_code": "047", "abbreviation": "GSA",
+                             "agency_name": "General Services Administration", "obligated_amount": 1.5}]}
+    path = "/api/v2/references/toptier_agencies/"
+    monkeypatch.setattr(srv.SNAP, "loaded_at", time.monotonic() + 3600)
+
+    def get(fetched, params=None):
+        srv._CACHE.clear()
+        monkeypatch.setattr(srv.SNAP, "toptier_api", None if fetched is None else
+                            {"fetched_at": fetched.isoformat(), "response": response})
+        return srv._answer_sync("GET", path, params, None)
+    now = dt.datetime.now(dt.timezone.utc)
+    assert get(now - dt.timedelta(hours=2))["answer"] == response
+    assert get(now - dt.timedelta(hours=2), {"sort": "agency_name", "order": "asc"})["answer"] == response
+    assert get(now - dt.timedelta(hours=30)) == {"pass": "toptier_snapshot_old"}
+    assert get(None) == {"pass": "no_toptier_snapshot"}
+    assert get(now, {"sort": "obligated_amount"}) == {"pass": "toptier_params"}
+    assert srv._path_pattern("GET", path) == path
 
 
 def test_autocomplete_recipient_matches_live_rules(srv):
@@ -864,21 +992,17 @@ def _cold_warm(srv):
 
 
 def test_autocompletes_answer_before_warm(srv, monkeypatch):
-    warm(srv)
-    calls = [("/api/v2/autocomplete/psc/", {"search_text": "professional"}),
-             ("/api/v2/autocomplete/psc/", {"search_text": "d302"}),
+    calls = [("/api/v2/autocomplete/psc/", {"search_text": "d302"}),
              ("/api/v2/autocomplete/naics/", {"search_text": "5415"}),
              ("/api/v2/autocomplete/naics/", {"search_text": "programming"}),
              ("/api/v2/autocomplete/awarding_agency/", {"search_text": "army"}),
              ("/api/v2/autocomplete/funding_agency/", {"search_text": "veterans"}),
              ("/api/v2/autocomplete/funding_agency/", {"search_text": "va"}),
              ("/api/v2/autocomplete/awarding_agency/", {"search_text": "gsa"})]
-    srv._CACHE.clear()
-    want = [ask(srv, "POST", path, body) for path, body in calls]
     monkeypatch.setattr(srv, "_warm_start", lambda: None)  # the background build never finishes
     _cold_warm(srv)
     got = [ask(srv, "POST", path, body) for path, body in calls]
-    assert got == want and all("answer" in g for g in got)
+    assert all("answer" in g for g in got)
     assert ask(srv, "POST", "/api/v2/recipient/", {"award_type": "contracts"}) == {"pass": "warming"}
 
 
@@ -886,11 +1010,7 @@ def test_warm_lists_from_hot_without_waiting(hot, monkeypatch):
     warm(hot)
     calls = [("/api/v2/recipient/", {"award_type": "contracts", "limit": 10}),
              ("/api/v2/recipient/", {"award_type": "contracts", "keyword": "acme"}),
-             ("/api/v2/autocomplete/recipient/", {"search_text": "acme", "limit": 1}),
-             ("/api/v2/autocomplete/psc/", {"search_text": "professional"}),
-             ("/api/v2/autocomplete/naics/", {"search_text": "5415"}),
-             ("/api/v2/autocomplete/awarding_agency/", {"search_text": "army"}),
-             ("/api/v2/autocomplete/funding_agency/", {"search_text": "veterans"})]
+             ("/api/v2/autocomplete/recipient/", {"search_text": "acme", "limit": 1})]
     hot._CACHE.clear()
     want = [ask(hot, "POST", path, body) for path, body in calls]
     used = []
@@ -901,7 +1021,7 @@ def test_warm_lists_from_hot_without_waiting(hot, monkeypatch):
     _cold_warm(hot)
     got = [ask(hot, "POST", path, body) for path, body in calls]
     assert got == want and all("answer" in g for g in got)
-    assert {"recipients", "psc", "naics", "agencies"} <= set(used)
+    assert "recipients" in used
     # A recipient window for another data date is not used.
     _cold_warm(hot)
     hot.SNAP.manifest["data_date"] = str(TODAY + dt.timedelta(days=30))
@@ -1083,3 +1203,48 @@ def test_hot_tx_sums_batched_matches_base(hot, monkeypatch):
     with_hot = hot._tx_sums(db, keys + missing)
     monkeypatch.setattr(hot, "USE_HOT", False)
     assert with_hot == hot._tx_sums(db, keys) and not set(missing) & set(with_hot)
+
+
+# ---------------------------------------------------------------------------
+# More tools (2026-12-19 round): what passes by design, sort ties, per-path query limits
+# ---------------------------------------------------------------------------
+
+def test_inexact_endpoints_pass_by_default(srv, monkeypatch):
+    monkeypatch.setattr(srv, "INEXACT", set())
+    srv._CACHE.clear()
+    assert ask(srv, "GET", "/api/v2/awards/CONT_AWD_TO1_4732_GS00Q14_4732/") == {
+        "pass": "award_detail_needs_file_c_and_subawards"}
+    assert ask(srv, "POST", "/api/v2/recipient/", {"award_type": "contracts"}) == {"pass": "recipient_names_from_sam"}
+    assert ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": "acme", "limit": 1}) == {
+        "pass": "recipient_names_from_sam"}
+    for path in ("/api/v2/recipient/0b6a0ca8-1c2c-4f1e-0d3a-6f2a3c0f9e1d-P/", "/api/v2/recipient/children/UEIPARENT001/",
+                 "/api/v2/awards/ASST_NON_X_123/"):
+        assert ask(srv, "GET", path) == {"pass": "endpoint"}, path
+
+
+def test_transaction_search_passes_on_sort_ties(srv):
+    """Live sorts on the one field with no tie-breaker: tied rows on or beside the page pass."""
+    tx = "/api/v2/search/spending_by_transaction/"
+    body = {**TX_BODY, "filters": {"award_type_codes": ["A", "B", "C", "D"],
+                                   "time_period": [{"start_date": str(RECENT), "end_date": str(RECENT)}]}}
+    # Four contract transactions share RECENT's action date.
+    assert ask(srv, "POST", tx, {**body, "sort": "Action Date"}) == {"pass": "sort_ties"}
+    amounts = ask(srv, "POST", tx, {**body, "sort": "Transaction Amount", "limit": 2})["answer"]
+    assert [r["Transaction Amount"] for r in amounts["results"]] == [999.0, 50.0]
+    assert amounts["page_metadata"]["hasNext"] is True
+    # Page 2 reads the row before it as well: still no tie, same rows as one long page.
+    p2 = ask(srv, "POST", tx, {**body, "sort": "Transaction Amount", "limit": 2, "page": 2})["answer"]
+    assert [r["Transaction Amount"] for r in p2["results"]] == [25.0, 10.0] and p2["page_metadata"]["hasNext"] is False
+
+
+def test_transaction_search_has_a_shorter_query_limit(srv, monkeypatch):
+    from starlette.testclient import TestClient
+    assert srv._path_seconds("/a/=3,/b/=x,=2,/c/=0") == {"/a/": 3.0}
+    assert srv.PATH_SECONDS == {"/api/v2/search/spending_by_transaction/": 3.0}
+    monkeypatch.setattr(srv, "PATH_SECONDS", {"/api/v2/search/spending_by_transaction/": 0.2})
+    monkeypatch.setattr(srv, "_answer_sync", lambda *a: time.sleep(1.5) or {"answer": {}, "data_date": "x"})
+    client = TestClient(srv.app)
+    t = time.monotonic()
+    r = client.post("/answer", json={"method": "POST", "path": "/api/v2/search/spending_by_transaction/",
+                                     "body": {}, "seconds": 6}).json()
+    assert r == {"pass": "timeout"} and time.monotonic() - t < 1.4

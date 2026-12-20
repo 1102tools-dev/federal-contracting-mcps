@@ -7,7 +7,7 @@
     compare_live.py --only search_awards,get_award_detail     some tools only
     compare_live.py --list                                    print the queries and stop
 
-About 50 realistic requests, the ones the MCP tools send, across every tool the copy answers (grants and loans
+About 90 realistic requests, the ones the MCP tools send, across every tool the copy answers (grants and loans
 included: those are copy passes unless the assistance copy is on). Each goes to the
 copy's /answer and to https://api.usaspending.gov (at least 2 s between live calls). Key fields are compared:
 counts, totals, top results in order, award amounts (money to the cent). A copy "pass" (the copy declines and the
@@ -75,6 +75,10 @@ LOAN_FIELDS = ["Award ID", "Recipient Name", "Recipient UEI", "Description", "Lo
 ASSISTANCE_BUCKETS = ("Grant_Obligations", "Direct_Obligations", "Loan_Obligations", "Other_Obligations")
 ASSISTANCE_COUNTS = ("grants", "loans", "direct_payments", "other")
 CONTRACTS_ONLY = "Answered from a copy of USAspending's contract data"
+# A parent recipient (Lockheed Martin's UEI, from the MCP server's live tests) and its recipient hash,
+# MD5(UPPER('uei-' || uei)) as a UUID (see README).
+PARENT_UEI = "CWM4UN76ZQW8"
+PARENT_HASH = "d7df489c-5a15-3e1b-e7fa-0e93eb94a166"
 TX_FIELDS = ["Action Date", "Mod", "Award ID", "Action Type", "Awarding Agency", "Recipient Name",
              "Transaction Amount", "Transaction Description", "internal_id", "generated_internal_id"]
 
@@ -153,8 +157,10 @@ def queries(today: dt.date | None = None) -> list[dict]:
     add("get_award_count", "count", "POST", cnt, {"filters": {"award_ids": ["N6523623F3039", "36C10B18D5000"]}},
         "get_award_count award ids")
 
+    # Award detail passes by design (File C account sums, subaward totals and business categories are in no award
+    # file); compared in full if the copy is ever set to answer.
     for key in ("CONT_AWD_N6523623F3039_9700_N0017819D7949_9700", "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
-                "CONT_IDV_36C10B18D5000_3600"):
+                "CONT_IDV_36C10B18D5000_3600", "ASST_NON_FL-2021-064_069"):  # a grant seen in the MCP's tests
         add("get_award_detail", "detail", "GET", f"/api/v2/awards/{key}/", None, f"get_award_detail {key}")
 
     tx = "/api/v2/transactions/"
@@ -191,26 +197,60 @@ def queries(today: dt.date | None = None) -> list[dict]:
         "award_type_codes": CONTRACTS, "agencies": [dod], "psc_codes": ["R425"], "time_period": fy}},
         "spending_over_time quarter, DoD + PSC R425, FY")
 
-    add("spending_by_transaction", "transactions_search", "POST", "/api/v2/search/spending_by_transaction/", {
-        "filters": {"award_type_codes": CONTRACTS, "keywords": ["cybersecurity"], "time_period": qtr},
-        "fields": TX_FIELDS, "sort": "Transaction Amount", "order": "desc", "limit": 10, "page": 1},
-        "spending_by_transaction keyword, quarter")
+    sbt = "/api/v2/search/spending_by_transaction/"
 
-    add("search_recipients", "recipients", "POST", "/api/v2/recipient/", {"limit": 10, "page": 1, "order": "desc",
-        "sort": "amount", "award_type": "contracts", "keyword": "booz allen"}, "search_recipients booz allen")
+    def tx_search(filters, sort="Transaction Amount", limit=10, page=1, order="desc"):
+        return {"filters": {"award_type_codes": CONTRACTS, **filters}, "fields": TX_FIELDS, "sort": sort,
+                "order": order, "limit": limit, "page": page}
+    add("spending_by_transaction", "transactions_search", "POST", sbt,
+        tx_search({"keywords": ["cybersecurity"], "time_period": qtr}), "spending_by_transaction keyword, quarter")
+    add("spending_by_transaction", "transactions_search", "POST", sbt,
+        tx_search({"agencies": [va], "time_period": qtr}, limit=25), "spending_by_transaction VA, quarter, top 25")
+    add("spending_by_transaction", "transactions_search", "POST", sbt,
+        tx_search({"naics_codes": ["541512"], "time_period": qtr}, page=2),
+        "spending_by_transaction NAICS 541512, quarter, page 2")
+    add("spending_by_transaction", "transactions_search", "POST", sbt,
+        tx_search({"recipient_search_text": ["BOOZ ALLEN HAMILTON"], "time_period": fy}),
+        "spending_by_transaction recipient, FY")
+    add("spending_by_transaction", "transactions_search", "POST", sbt,
+        tx_search({"keywords": ["body armor"], "time_period": fy}), "spending_by_transaction keyword phrase, FY")
+    add("spending_by_transaction", "transactions_search", "POST", sbt,
+        tx_search({"psc_codes": ["R425"], "agencies": [dod], "time_period": qtr}, order="asc"),
+        "spending_by_transaction DoD + PSC R425, quarter, smallest first")
+    # The tool's default sort: action dates tie (live keeps its index order), so the copy usually passes.
+    add("spending_by_transaction", "transactions_search", "POST", sbt,
+        tx_search({"agencies": [va], "time_period": qtr}, sort="Action Date", limit=25),
+        "spending_by_transaction VA, quarter, by action date (ties pass)")
+
+    # Recipients pass by design (names, levels and locations come from USAspending's SAM-based recipient table).
+    rcp = "/api/v2/recipient/"
+    for body, name in (({"keyword": "booz allen"}, "booz allen"), ({}, "top contract recipients"),
+                       ({"keyword": "lockheed", "sort": "name", "order": "asc"}, "lockheed by name")):
+        add("search_recipients", "recipients", "POST", rcp, {"limit": 10, "page": 1, "order": "desc", "sort": "amount",
+            "award_type": "contracts", **body}, f"search_recipients {name}")
+    add("get_recipient_profile", "exact", "GET", f"/api/v2/recipient/{PARENT_HASH}-P/", None,
+        "get_recipient_profile parent (Lockheed Martin)")
+    add("get_recipient_children", "exact", "GET", f"/api/v2/recipient/children/{PARENT_UEI}/", None,
+        "get_recipient_children Lockheed Martin")
 
     ac = "/api/v2/autocomplete/"
     for text in ("HAMILTON BOOZ ALLEN", "lockheed martin", "PENNSYLVANIA DEPARTMENT OF HUMAN SERVICES"):
         add("autocomplete_recipient", "ac_recipient", "POST", ac + "recipient/", {"search_text": text, "limit": 10},
             f"autocomplete_recipient {text!r}")
-    for text in ("R499", "software"):
+    # PSC: exact 4-character codes are answered; description searches pass (live: table order, hidden rows).
+    for text in ("R499", "d302", "AJ11", "AC10", "7030", "r425", "software", "cyber"):
         add("autocomplete_psc", "ac_psc", "POST", ac + "psc/", {"search_text": text, "limit": 10},
             f"autocomplete_psc {text!r}")
-    for text in ("541512", "engineering"):
-        add("autocomplete_naics", "ac_naics", "POST", ac + "naics/", {"search_text": text, "limit": 10},
-            f"autocomplete_naics {text!r}")
-    add("autocomplete_awarding_agency", "ac_agency", "POST", ac + "awarding_agency/",
-        {"search_text": "veterans", "limit": 10}, "autocomplete_awarding_agency 'veterans'")
+    # NAICS: the tool asks for 500 rows (it drops retired codes itself) unless exclude_retired=False.
+    for text, limit in (("541512", 500), ("5415", 500), ("54151", 10), ("236", 500), ("engineering", 500),
+                        ("software", 500), ("construction", 15), ("5417", 15), ("research", 10)):
+        add("autocomplete_naics", "ac_naics", "POST", ac + "naics/", {"search_text": text, "limit": limit},
+            f"autocomplete_naics {text!r} limit {limit}")
+    for text in ("veterans", "army", "defense", "health", "office", "navy", "gsa", "fema"):
+        add("autocomplete_awarding_agency", "ac_agency", "POST", ac + "awarding_agency/",
+            {"search_text": text, "limit": 10}, f"autocomplete_awarding_agency {text!r}")
+    add("list_toptier_agencies", "exact", "GET", "/api/v2/references/toptier_agencies/", None,
+        "list_toptier_agencies")
     add("awards_last_updated", "last_updated", "GET", "/api/v2/awards/last_updated/", None, "awards_last_updated")
 
     # Assistance (grants, loans, direct payments, other), answered when the assistance copy is on
@@ -336,14 +376,44 @@ def cmp_count(live: dict, copy: dict) -> list[str]:
     return out
 
 
+NUMERIC_IDS = ("id", "award_id", "internal_id")  # USAspending's internal ids: in no bulk file (see STRICT_IDS)
+
+
+def deep_diff(live, copy, path: str = "") -> list[str]:
+    """Every place two JSON answers differ: values, list lengths and order, missing or extra keys. Money and other
+    numbers within a cent are equal; numeric internal ids are skipped unless --strict-ids."""
+    if isinstance(live, dict) and isinstance(copy, dict):
+        out = []
+        for k in list(live) + [k for k in copy if k not in live]:
+            p = f"{path}.{k}" if path else str(k)
+            if k not in copy or k not in live:
+                out.append(f"{p}: {'only live' if k in live else 'only copy'}")
+            elif not STRICT_IDS and k in NUMERIC_IDS and (isinstance(live[k], int) or isinstance(copy[k], int)) \
+                    and (live[k] is None or copy[k] is None):
+                continue
+            else:
+                out += deep_diff(live[k], copy[k], p)
+        return out
+    if isinstance(live, list) and isinstance(copy, list):
+        out = [] if len(live) == len(copy) else [f"{path or 'answer'}: live {len(live)} rows copy {len(copy)}"]
+        for i, (a, b) in enumerate(zip(live, copy)):
+            out += deep_diff(a, b, f"{path}[{i}]")
+        return out
+    num = (int, float)
+    if isinstance(live, num) and isinstance(copy, num) and not isinstance(live, bool) and not isinstance(copy, bool):
+        return [] if abs(live - copy) <= 0.011 else [f"{path}: live {live!r} copy {copy!r}"]
+    return [] if live == copy else [f"{path}: live {live!r} copy {copy!r}"]
+
+
+def cmp_exact(live: dict, copy: dict) -> list[str]:
+    """The whole answer, field by field (reference lists, award detail, recipient pages the copy would answer)."""
+    return deep_diff(live, copy)
+
+
 def cmp_detail(live: dict, copy: dict) -> list[str]:
-    out = _diff_fields("", live, copy, money=("total_obligation", "base_exercised_options", "base_and_all_options"),
-                       exact=("piid", "date_signed", "category", "type"))
-    lp, cp = live.get("period_of_performance") or {}, copy.get("period_of_performance") or {}
-    out += _diff_fields("period_of_performance.", lp, cp, exact=("start_date", "end_date"))
-    lr, cr = live.get("recipient") or {}, copy.get("recipient") or {}
-    out += _diff_fields("recipient.", lr, cr, exact=("recipient_uei",))
-    return out
+    """Award detail, every field: what the tool returns. (Before 2026-12-19 only a handful of fields were compared,
+    which hid the File C, subaward and business-category differences.)"""
+    return deep_diff(live, copy)
 
 
 def cmp_transactions(live: dict, copy: dict) -> list[str]:
@@ -506,21 +576,13 @@ def cmp_names(field: str):
 
 
 def cmp_ac_code(live: dict, copy: dict) -> list[str]:
-    lr, cr = _rows(live, copy)
-    lk = [(r.get("product_or_service_code") or r.get("naics"), r.get("psc_description") or r.get("naics_description"))
-          for r in lr]
-    ck = [(r.get("product_or_service_code") or r.get("naics"), r.get("psc_description") or r.get("naics_description"))
-          for r in cr]
-    return [] if lk == ck else [f"results: live {lk} copy {ck}"]
+    """PSC / NAICS autocomplete: every row in order, retired years and all."""
+    return deep_diff(live, copy)
 
 
 def cmp_ac_agency(live: dict, copy: dict) -> list[str]:
-    lr, cr = _rows(live, copy)
-
-    def key(r):
-        return ((r.get("toptier_agency") or {}).get("name"), (r.get("subtier_agency") or {}).get("name"))
-    lk, ck = [key(r) for r in lr], [key(r) for r in cr]
-    return [] if lk == ck else [f"results: live {lk} copy {ck}"]
+    """Agency autocomplete: every row in order with its ids, codes and abbreviations, and the messages."""
+    return deep_diff(live, copy)
 
 
 def cmp_last_updated(live: dict, copy: dict) -> list[str]:
@@ -537,7 +599,8 @@ COMPARE = {"awards": cmp_awards, "count": cmp_count, "detail": cmp_detail, "tran
            "idv_children": cmp_idv_children, "idv_activity": cmp_idv_activity, "idv_amounts": cmp_idv_amounts,
            "category": cmp_category, "over_time": cmp_over_time, "day_total": cmp_day_total, "transactions_search": cmp_tx_search,
            "recipients": cmp_recipients, "ac_recipient": cmp_names("recipient_name"), "ac_psc": cmp_ac_code,
-           "ac_naics": cmp_ac_code, "ac_agency": cmp_ac_agency, "last_updated": cmp_last_updated}
+           "ac_naics": cmp_ac_code, "ac_agency": cmp_ac_agency, "last_updated": cmp_last_updated,
+           "exact": cmp_exact}
 
 
 # ---------------------------------------------------------------------------
