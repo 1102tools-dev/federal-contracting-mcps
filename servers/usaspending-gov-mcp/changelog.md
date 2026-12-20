@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.45 — 2026-12-19
+
+- Hosted: when USAspending refuses the origin server's own address (HTTP 403 Access Denied), calls are answered through Cloudflare instead of returning the error.
+
 ## 1.0.44 — 2026-12-19
 
 - Hosted: calls from the maintainer's own tests and tools are left out of usage counts by a shared secret, not by app name.

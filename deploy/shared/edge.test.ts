@@ -1964,3 +1964,36 @@ test("markOwnCall relabels only a request with the right secret, and always drop
   const none = mk({});
   assert.equal(markOwnCall(none, env), none);
 });
+
+test("falls back when the Origin's government source blocked the Origin's address (HTTP 403 Access Denied)", async () => {
+  const blocked = {jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "Error executing tool autocomplete_naics: HTTP 403: Access Denied"}], isError: true}};
+  const mock = withFetch(() => json(blocked));
+  try {
+    const call = () => ({method: "POST", headers: containerHeaders(),
+      body: new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "autocomplete_naics", arguments: {}}})).buffer as ArrayBuffer});
+    let containerCalls = 0;
+    const send = async () => { containerCalls++; return json({result: "container"}); };
+    const first = await originFirst(ORIGIN, "/mcp", call(), send);
+    assert.equal(first.headers.get("X-1102tools-Backend"), "container");
+    assert.deepEqual(await first.json(), {result: "container"});
+    // The breaker opens: the next call skips the blocked Origin.
+    assert.equal((await originFirst(ORIGIN, "/mcp", call(), send)).headers.get("X-1102tools-Backend"), "container");
+    assert.equal(mock.calls.length, 1);
+    assert.equal(containerCalls, 2);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("an ordinary tool error from the Origin is still the Origin's answer", async () => {
+  const toolError = {jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: "No award found for PIID X"}], isError: true}};
+  const mock = withFetch(() => json(toolError));
+  try {
+    const body = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "lookup_piid", arguments: {}}})).buffer as ArrayBuffer;
+    const response = await originFirst(ORIGIN, "/mcp", {method: "POST", headers: containerHeaders(), body}, async () => json({result: "container"}));
+    assert.equal(response.headers.get("X-1102tools-Backend"), "origin");
+    assert.deepEqual(await response.json(), toolError);
+  } finally {
+    mock.restore();
+  }
+});
