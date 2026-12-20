@@ -27,7 +27,8 @@ index) with
   aday     per day, transaction type, award type, agencies, place country and assistance listing: obligations
   arday    the same per recipient (rkey), sorted by rkey
   arcp     distinct transaction recipients (rkey); arcpa distinct award recipients (award_rkey)
-  ameta    data date (full and Delta files), checked_through (daily exports), coverage, files and changes applied
+  ameta    data date (full and Delta files), checked_through (daily exports), coverage, files and changes applied,
+           newest_last_modified (the newest last_modified_date the copy holds)
 and a by-fiscal-year count/sum check printed at the end (and saved as <out>.check.json).
 
 Nothing is dropped: rows whose dates or amounts don't parse keep NULL in the typed column, and the raw text of those
@@ -321,6 +322,17 @@ def held_checked_through(db_path: str, meta: dict) -> str:
     return held
 
 
+def newest_modified(con, table: str = "atx") -> str | None:
+    """The newest last_modified_date in a table (or select), as text; None when it holds none."""
+    v = con.execute(f"SELECT max(last_modified_date) FROM {table}").fetchone()[0]
+    return None if v is None else str(v)
+
+
+def data_day(newest: str | None) -> str | None:
+    """The day of a newest_modified value: what the data shows USAspending had loaded by then."""
+    return None if newest is None else str(dt.date.fromisoformat(newest[:10]))
+
+
 def checks(con) -> dict:
     by_fy = con.execute("SELECT action_date_fiscal_year, count(*), sum(federal_action_obligation), "
                         "sum(face_value_of_loan) FROM atx GROUP BY 1 ORDER BY 1").fetchall()
@@ -372,7 +384,7 @@ def verify(path: str) -> dict:
     return {"ok": not problems, "problems": problems, "copy_id": copy_id(meta) if meta else None,
             "checked_through": held_checked_through(path, meta) if meta else None,
             **{k: meta.get(k) for k in ("data_date", "coverage_end", "complete", "rows", "awards", "fiscal_years",
-                                        "full_fys_through")}}
+                                        "full_fys_through", "newest_last_modified")}}
 
 
 def build(a) -> None:
@@ -443,9 +455,12 @@ def build(a) -> None:
 
     fys = sorted({int(m.group(1)) for f in files if (m := FULL_RE.search(os.path.basename(f)))})
     dates = [m.group(2) for f in files if (m := FULL_RE.search(os.path.basename(f)))]
-    # A full file made on day D holds what USAspending had loaded before D: the data date is the day before the
-    # oldest file.
-    data_date = a.data_date or str(dt.datetime.strptime(min(dates), "%Y%m%d").date() - dt.timedelta(days=1))
+    # The data date comes from the data: the day of the newest last_modified_date the files hold, and never later
+    # than the day before the oldest file (a file made on day D holds at most what was loaded before D). The file
+    # name alone overstated it: 2026-12, full files named 12-15 whose rows ended on 12-04.
+    newest = newest_modified(con)
+    by_name = str(dt.datetime.strptime(min(dates), "%Y%m%d").date() - dt.timedelta(days=1))
+    data_date = a.data_date or min(by_name, data_day(newest) or by_name)
     check = {"files": [os.path.basename(f) for f in files], "unparsed": unparsed, **checks(con)}
     if a.last_full_fy is not None and a.last_full_fy not in fys:
         raise SystemExit(f"--last-full-fy {a.last_full_fy}: no full file for that year")
@@ -453,6 +468,7 @@ def build(a) -> None:
             "copy_id": uuid.uuid4().hex, "data_date": data_date, "fiscal_years": fys,
             **coverage(fys, data_date, data_date, a.last_full_fy),
             "source_files": check["files"], "deltas": [], "rows": check["rows"], "awards": check["awards"],
+            "newest_last_modified": newest,
             "gap_awards": con.execute("SELECT count(*) FROM agap").fetchone()[0]}
     write_meta(con, meta)
     con.execute("CHECKPOINT")
@@ -487,8 +503,11 @@ def apply(a) -> None:
     awards are rebuilt (an award with nothing left goes), and every derived table is made again.
 
     An export covers transactions modified from --since (which must not be after the copy's checked_through: no gap)
-    to --checked-through; the copy's checked_through moves there. A Delta file dated D moves the data date to D - 1
-    (never back) and checked_through with it."""
+    to --checked-through; the copy's checked_through becomes exactly that day (sync.py caps it when USAspending
+    handed back an older file, and the repair resets it). A Delta file dated D moves the data date (never back) to the
+    day of the newest last_modified_date its rows hold, at most D - 1, and checked_through to that data date: a Delta
+    file proves nothing about later days, so the old file's checked_through is never carried past it (2026-12-20: a
+    daily check that had wrongly claimed 12-20 was baked into the Delta-applied file)."""
     exports = bool(a.export)
     if exports == bool(a.zip):
         sys.exit("give Delta files (--zip) or exports (--export), not both")
@@ -566,6 +585,7 @@ def apply(a) -> None:
                                                     is_delete DESC)
         AS rn FROM chg) WHERE rn = 1""")
     con.execute("DROP TABLE chg")
+    chg_newest = data_day(newest_modified(con, "chg1"))
     # Never roll back: a changed row older than the copy's row for its transaction, or a deletion of a row modified
     # after it (after the Delta file's date when the deletion row carries no date), is skipped. A row with no
     # last_modified_date on either side applies.
@@ -620,15 +640,17 @@ def apply(a) -> None:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if exports:
         data_date = meta["data_date"]
-        checked = max(held_through, a.checked_through)
+        checked = a.checked_through
     else:
-        # An older Delta file (its rows already held) never moves the data date back.
+        # The data date is what the Delta rows show (their newest last_modified_date), at most the day before the
+        # newest file's date; an older Delta file (its rows already held) never moves it back.
         newest = max(d["date"] for d in deltas)
-        data_date = max(meta["data_date"], str(dt.date.fromisoformat(newest) - dt.timedelta(days=1)))
-        checked = max(held_through, data_date)
+        by_name = str(dt.date.fromisoformat(newest) - dt.timedelta(days=1))
+        data_date = max(meta["data_date"], min(by_name, chg_newest)) if chg_newest else meta["data_date"]
+        checked = data_date
     meta.update({"copy_id": uuid.uuid4().hex, "data_date": data_date,
                  **coverage(meta["fiscal_years"], data_date, checked, meta.get("full_fys_through")),
-                 "rows": stats["rows"], "awards": stats["awards"],
+                 "rows": stats["rows"], "awards": stats["awards"], "newest_last_modified": newest_modified(con),
                  "gap_awards": con.execute("SELECT count(*) FROM agap").fetchone()[0]})
     entries = [{**d, "applied_at": stamp, "changed": n_chg, "deleted": n_del, "removed": gone, "skipped_older": n_stale}
                for d in deltas]
@@ -674,7 +696,8 @@ def main(argv=None) -> None:
     ap.add_argument("out")
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--memory", default="20GB")
-    ap.add_argument("--data-date", help="default: the day before the oldest full file's date")
+    ap.add_argument("--data-date", help="default: the day of the newest last_modified_date in the files, at most "
+                                        "the day before the oldest full file's date")
     ap.add_argument("--last-full-fy", type=int, help="the last fiscal year USAspending published a full file for "
                                                      "(default: the newest year in PARQUET_DIR)")
     build(ap.parse_args(argv))

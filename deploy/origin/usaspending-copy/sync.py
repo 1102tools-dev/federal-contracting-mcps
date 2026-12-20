@@ -44,6 +44,10 @@ holds the lock; 4 the gap is too long to fetch; 5 an export failed; 6 an export 
   sync.py --assistance DIR             after the contracts run: apply new assistance Delta files, then the daily
                                        check of changed assistance transactions (see sync_assistance)
   sync.py --assistance DIR --assistance-only   the assistance step alone
+  sync.py --assistance DIR --assistance-only --assistance-since YYYY-MM-DD
+                                       repair: one export of every assistance transaction modified from that day
+                                       through today (every type, F codes included), applied as changes;
+                                       checked_through is then exactly the day the export covers (see README)
 
 Stdlib only. Never logs arguments beyond file names; makes at most two contract export requests per run (plus any
 re-fetch days) and one assistance export request, polls their
@@ -355,8 +359,12 @@ def fetch_deletes(data: str, manifest: dict, today: dt.date) -> tuple[list[str],
 #     corrected transactions plus deletions flagged 'D' (the only source of deletions). Each one dated after the
 #     copy's data date and not applied yet is applied in date order.
 #  2. Daily check: one custom export of every assistance transaction whose last_modified_date is from the copy's
-#     checked_through less ASSIST_OVERLAP_DAYS to today. No rows: checked_through = today, recorded in
-#     assistance.checked.json (bound to the live file's copy_id), no rebuild. Rows: applied as changes.
+#     checked_through less ASSIST_OVERLAP_DAYS to today, applied as changes; checked_through becomes the day the
+#     export covers (today, or less when USAspending handed back a file made before this run). A window longer
+#     than one day always holds rows (thousands a day): 0 rows is a broken export, as for contracts (check_rows),
+#     and nothing moves. (2026-12-20: the export left out the F001-F010 codes, came back with 0 rows, and was taken
+#     for a quiet day; the copy missed every change after 2026-12-04.) Only a one-day window may be empty: then
+#     checked_through is recorded in assistance.checked.json (bound to the live file's copy_id), no rebuild.
 # A change is applied by building a new file from the live one (never edited), checking it, then renaming it over the
 # live one; the previous file stays as assistance.prev.duckdb (a hard link, no copy) for a rollback by hand. Neither
 # step can roll a transaction back (build_assistance.py apply skips rows older than the copy's). Any failure leaves
@@ -367,8 +375,13 @@ ASSIST_DB, ASSIST_NEXT, ASSIST_PREV = "assistance.duckdb", "assistance.next.duck
 ASSIST_STATE = "assistance-state.json"
 ASSIST_CHECKED = "assistance.checked.json"  # = USASPENDING_ASSISTANCE_DB without .duckdb, plus .checked.json
 ASSIST_DUCKDB_MEMORY = "3GB"
-# Every assistance award type code (bulk download's prime_award_types; "-1" is Not Specified).
-ASSIST_TYPES = ["02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "-1"]
+# Every assistance award type code (bulk download's prime_award_types; "-1" is Not Specified), F001-F010 included:
+# USAspending files most grant and loan transactions under them now. The same codes as assistance.py's GROUPS (a test
+# holds the two equal; sync.py runs on the host without duckdb, so it cannot import assistance.py).
+ASSIST_TYPES = ["02", "03", "04", "05", "F001", "F002",   # grants
+                "06", "10", "F006", "F007",               # direct payments
+                "07", "08", "F003", "F004",               # loans
+                "09", "11", "-1", "F005", "F008", "F009", "F010"]  # other (insurance and the rest)
 ASSIST_OVERLAP_DAYS = 2  # re-checked before checked_through: a day's changes can load over more than one night
 
 
@@ -530,11 +543,15 @@ def assistance_deltas(asst: str, image: str, today: dt.date, memory: str, local:
 
 
 def assistance_daily(asst: str, image: str, today: dt.date, memory: str, local: bool, live_meta: dict,
-                     wait_minutes: int, max_gap_days: int) -> str:
+                     wait_minutes: int, max_gap_days: int, since: dt.date | None = None) -> str:
     """The daily check: one export of assistance transactions modified since the copy's checked_through (less the
-    overlap). Returns a one-line summary; raises AssistanceError (nothing changed) on any failure."""
+    overlap), or since `since` (the repair: --assistance-since). Returns a one-line summary; raises AssistanceError
+    (nothing changed) on any failure."""
     held = dt.date.fromisoformat(str(live_meta.get("checked_through") or live_meta["data_date"]))
-    start = held - dt.timedelta(days=ASSIST_OVERLAP_DAYS)
+    start = since if since is not None else held - dt.timedelta(days=ASSIST_OVERLAP_DAYS)
+    if since is not None and since > held:
+        raise AssistanceError(f"--assistance-since {since} is after the copy's checked_through {held}: the days "
+                              f"between would never be checked; nothing fetched")
     if (today - start).days > max_gap_days:
         raise AssistanceError(f"the assistance copy is checked only through {held}; fetching {(today - start).days} "
                               f"days of changes exceeds --assistance-max-gap-days {max_gap_days}. Rebuild from full "
@@ -560,6 +577,11 @@ def assistance_daily(asst: str, image: str, today: dt.date, memory: str, local: 
         rows = None  # unknown: download it and let apply read what is there
     state = read_assistance_state(asst)
     if rows == 0:
+        days = (window[1] - window[0]).days
+        if days > 1:
+            # Thousands of assistance transactions change every day: an empty multi-day export is a broken one.
+            raise AssistanceError(f"assistance export has 0 rows for {days} days ({window[0]} to {window[1]}); "
+                                  f"treated as broken, nothing applied; checked_through stays {held}")
         if claim > held:
             write_assistance_checked(asst, live_meta["copy_id"], claim, export=name, rows=0)
         state.update({"checked_through": str(max(claim, held)), "checked_at": checked_at.isoformat(timespec="seconds")})
@@ -578,7 +600,7 @@ def assistance_daily(asst: str, image: str, today: dt.date, memory: str, local: 
     try:
         report = _apply_assistance(asst, image, memory, local,
                                    ["--export", f"/asst/changes/{name}", "--since", str(start),
-                                    "--checked-through", str(max(claim, held))], name)
+                                    "--checked-through", str(claim)], name)
     finally:
         if os.path.exists(dest):
             os.remove(dest)
@@ -593,7 +615,7 @@ def assistance_daily(asst: str, image: str, today: dt.date, memory: str, local: 
 
 def sync_assistance(asst: str, image: str, today: dt.date, memory: str, local: bool,
                     zips: list[str] | None = None, daily: bool = True, wait_minutes: int = 90,
-                    max_gap_days: int = 30) -> str:
+                    max_gap_days: int = 30, since: dt.date | None = None) -> str:
     """Delta files (new ones, or the given zips), then the daily check (unless zips are given or daily is off).
     Each step runs even when the other failed. Returns the summary lines; raises AssistanceError naming every step
     that failed (each failed step left the copy as it was)."""
@@ -618,7 +640,8 @@ def sync_assistance(asst: str, image: str, today: dt.date, memory: str, local: b
         failed.append(str(e))
     if daily and not zips:
         try:
-            done.append(assistance_daily(asst, image, today, memory, local, live_meta, wait_minutes, max_gap_days))
+            done.append(assistance_daily(asst, image, today, memory, local, live_meta, wait_minutes, max_gap_days,
+                                         since))
         except AssistanceError as e:
             failed.append(str(e))
     for line in done:
@@ -938,7 +961,14 @@ def main(argv: list[str] | None = None, runner=None) -> int:
                    help="refuse (exit 8) a daily assistance check reaching back further than this")
     p.add_argument("--assistance-no-daily", action="store_true",
                    help="with --assistance: Delta files only, no daily export check")
+    p.add_argument("--assistance-since", type=dt.date.fromisoformat, metavar="YYYY-MM-DD",
+                   help="with --assistance: the repair. The daily export starts on this day instead of the copy's "
+                        "checked_through (still within --assistance-max-gap-days), and checked_through becomes "
+                        "exactly the day it covers, even when that is earlier than the copy claimed")
     args = p.parse_args(argv)
+    if args.assistance_since and (args.assistance_no_daily or args.assistance_zip or not args.assistance):
+        p.error("--assistance-since needs --assistance DIR and the daily export (not --assistance-no-daily or "
+                "--assistance-zip)")
     data = os.path.realpath(args.data)
     hot = os.path.realpath(args.hot)
     if runner is None:
@@ -968,7 +998,7 @@ def run_assistance(args) -> int:
     try:
         log(sync_assistance(asst, args.image, dt.date.today(), args.assistance_memory, args.local,
                             args.assistance_zip, daily=not args.assistance_no_daily, wait_minutes=args.wait_minutes,
-                            max_gap_days=args.assistance_max_gap_days))
+                            max_gap_days=args.assistance_max_gap_days, since=args.assistance_since))
     except AssistanceError as e:
         alert(str(e))
         return 8

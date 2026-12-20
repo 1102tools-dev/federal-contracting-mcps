@@ -218,7 +218,7 @@ def health() -> dict[str, Any]:
     return {"enabled": True, "present": present, "error": error,
             "data_date": meta.get("data_date"), "checked_through": meta.get("checked_through"),
             "coverage_start": meta.get("coverage_start"), "coverage_end": meta.get("coverage_end"),
-            "complete": meta.get("complete")}
+            "complete": meta.get("complete"), "newest_last_modified": meta.get("newest_last_modified")}
 
 
 def check_tx_window(meta: dict[str, Any], start: str, end: str) -> None:
@@ -416,8 +416,10 @@ def over_time_sums(db: Any, meta: dict[str, Any], filters: dict[str, Any], codes
     return out
 
 
-CATEGORY_COLS = {"awarding_agency": "awarding_agency_name", "funding_agency": "funding_agency_name",
-                 "awarding_subagency": "awarding_sub_agency_name", "funding_subagency": "funding_sub_agency_name"}
+# Sub-agency categories pass: live's rows name each sub-agency from its own agency tables (code = the sub-tier
+# abbreviation such as RUS, SBA or FEMA, plus ids, the top-tier agency's name and abbreviation, and slugs), which no
+# assistance file carries; the copy's rows had code None (compare_live, 2026-12-20).
+CATEGORY_COLS = {"awarding_agency": "awarding_agency_name", "funding_agency": "funding_agency_name"}
 
 
 def category_sums(db: Any, meta: dict[str, Any], filters: dict[str, Any], codes: list[str] | None, start: str,

@@ -216,6 +216,40 @@ def test_apply_delta(built, tmp_path):
         build_assistance.main(["apply", "--db", live, "--out", out, "--zip", z])
 
 
+def test_build_data_date_comes_from_the_data(tmp_path):
+    """2026-12: full files named 12-15 whose rows ended on 12-04 made a copy claim 12-14. The data date is the day of
+    the newest last_modified_date, never later than the day before the oldest file."""
+    rows = fixture_rows()
+    pq = str(tmp_path / "pq")
+    write_parquet(pq, rows)
+    out = str(tmp_path / "a.duckdb")
+    build_assistance.main([pq, out, "--threads", "1", "--memory", "500MB"])
+    newest = max(r["last_modified_date"] for r in rows if r.get("last_modified_date"))
+    m = {k: json.loads(v) for k, v in q(out, "SELECT k, v FROM ameta")}
+    assert m["data_date"] == min(newest[:10], "2026-12-14") and m["checked_through"] == m["data_date"]
+    assert m["newest_last_modified"][:19] == newest[:19]
+    assert build_assistance.verify(out)["newest_last_modified"] == m["newest_last_modified"]
+
+
+def test_delta_data_date_comes_from_its_rows_and_caps_checked_through(built, tmp_path):
+    """A Delta file moves the data date to its rows' newest change (at most the day before its date), and
+    checked_through to that day: an old claim (here a record of a later check) is never carried past it."""
+    live = str(tmp_path / "live.duckdb")
+    shutil.copy(built, live)
+    with open(str(tmp_path / "live.checked.json"), "w") as f:
+        json.dump({"copy_id": build_assistance.copy_id(meta_of(live)),
+                   "checked_through": str(TODAY + dt.timedelta(days=20))}, f)
+    assert build_assistance.verify(live)["checked_through"] == str(TODAY + dt.timedelta(days=20))
+    rows_end = TODAY + dt.timedelta(days=2)
+    z = delta_zip(str(tmp_path / f"FY(All)_All_Assistance_Delta_{TODAY + dt.timedelta(days=10):%Y%m%d}.zip"),
+                  [tx("T-N9-0", "ASST_NON_N-FAIN-9_9100", str(TODAY), 9, fain="N-FAIN-9", lm=f"{rows_end} 08:00:00")])
+    out = str(tmp_path / "next.duckdb")
+    build_assistance.main(["apply", "--db", live, "--out", out, "--zip", z, "--memory", "500MB", "--threads", "1"])
+    m = meta_of(out)
+    assert m["data_date"] == str(rows_end) and m["checked_through"] == str(rows_end)
+    assert m["newest_last_modified"].startswith(f"{rows_end} 08:00:00")
+
+
 def test_apply_follows_award_totals_in_delta_rows(built, tmp_path):
     """A changed row carries USAspending's award totals: a change to an award's history before FY2008 (a row the
     copy leaves out) moves its gap; a change in the copy's years with the same totals leaves it."""
@@ -369,9 +403,11 @@ def test_categories(srv):
     a = ask(srv, "POST", CAT + "awarding_agency/", {"filters": {"award_type_codes": GRANTS, "time_period": period},
                                                      "limit": 10, "page": 1})["answer"]
     assert [(r["name"], r["amount"]) for r in a["results"]] == [(HHS[0], 300.0), (ED[0], 210.0)]
-    s = ask(srv, "POST", CAT + "awarding_subagency/", {"filters": {"award_type_codes": GRANTS, "time_period": period},
-                                                        "limit": 1, "page": 1})["answer"]
-    assert s["results"][0]["name"] == HHS[2] and s["page_metadata"]["hasNext"] is True
+    # Sub-agency rows: live's code is the sub-tier abbreviation (RUS, SBA, FEMA ...) from its agency tables, which
+    # the files lack; the copy answered code None (compare_live 2026-12-20). They pass for assistance.
+    for sub in ("awarding_subagency", "funding_subagency"):
+        assert ask(srv, "POST", CAT + sub + "/", {"filters": {"award_type_codes": GRANTS, "time_period": period},
+                                                  "limit": 1, "page": 1}) == {"pass": "assistance_category_" + sub}
     # Everything: contracts and assistance together, one list, no contracts-only note.
     allr = ask(srv, "POST", CAT + "awarding_agency/", {"filters": {"time_period": period}})["answer"]
     names = [r["name"] for r in allr["results"]]
@@ -736,7 +772,9 @@ def test_an_older_delta_file_cannot_roll_back_daily_changes(built, tmp_path):
     assert got["ASST_AGG_URI1_9100"] == 80  # modified after the Delta file was made: not deleted
     assert "ASST_NON_L-FAIN-1_12F0" not in got  # an ordinary deletion still applies
     m = meta_of(out)
-    assert m["data_date"] == DATA_DATE and m["checked_through"] == str(TODAY)  # neither moved back
+    # The data date never moves back; checked_through goes to it (a Delta file proves nothing about later days; the
+    # next daily check re-fetches from there).
+    assert m["data_date"] == DATA_DATE and m["checked_through"] == DATA_DATE
     assert m["deltas"][0]["skipped_older"] == 2
 
 
@@ -780,22 +818,102 @@ def fake_usaspending(monkeypatch, tmp_path):
     return fake
 
 
-def test_daily_check_with_no_changes_records_the_day_without_a_rebuild(asst_dir, fake_usaspending):
+def test_assistance_type_lists_match_the_query_services_groups():
+    """sync.py and compare_live.py cannot import assistance.py (host Python, no duckdb): their lists must equal it."""
+    import assistance
+    import compare_live
+    import sync
+    every = [c for codes in assistance.GROUPS.values() for c in codes]
+    assert sorted(sync.ASSIST_TYPES) == sorted(every) and len(set(sync.ASSIST_TYPES)) == len(sync.ASSIST_TYPES)
+    assert {f"F{i:03d}" for i in range(1, 11)} <= set(sync.ASSIST_TYPES)
+    assert compare_live.GRANTS == assistance.GRANTS and compare_live.LOANS == assistance.LOANS
+    assert compare_live.DIRECT == assistance.DIRECT
+
+
+def test_daily_check_with_zero_rows_over_days_is_a_broken_export(asst_dir, fake_usaspending, capsys):
+    """2026-12-20: the export (without the F codes) came back with 0 rows and was taken for a quiet day; the copy then
+    claimed to be current while missing every change after 12-04. 0 rows over more than a day changes nothing now."""
     import sync
     live = asst_dir / "assistance.duckdb"
     before = os.stat(live)
-    assert _sync(asst_dir) == 0
+    assert _sync(asst_dir) == 8
     r = fake_usaspending.requests
     assert len(r) == 1 and r[0]["date_type"] == "last_modified_date" and r[0]["types"] == sync.ASSIST_TYPES
+    assert "F001" in r[0]["types"] and "F003" in r[0]["types"]
     assert r[0]["start"] == dt.date.fromisoformat(DATA_DATE) - dt.timedelta(days=2)
     assert r[0]["end"] == TODAY + dt.timedelta(days=1)
     after = os.stat(live)
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)  # no rebuild
+    assert not (asst_dir / "assistance.checked.json").exists()
+    state = asst_dir / "assistance-state.json"
+    assert "checked_through" not in (json.loads(state.read_text()) if state.exists() else {})
+    assert "0 rows" in capsys.readouterr().out
+    assert build_assistance.verify(str(live))["checked_through"] == DATA_DATE
+    # The next run asks from the same day again.
+    assert _sync(asst_dir) == 8 and r[1]["start"] == r[0]["start"]
+
+
+def test_a_one_day_window_may_be_empty(asst_dir, fake_usaspending):
+    # A repair may not start after checked_through (the days between would never be checked) ...
+    assert _sync(asst_dir, "--assistance-since", str(TODAY)) == 8 and fake_usaspending.requests == []
+    # ... but from it, a one-day window with no rows is a quiet day.
+    live = asst_dir / "assistance.duckdb"
+    with open(asst_dir / "assistance.checked.json", "w") as f:
+        json.dump({"copy_id": meta_of(live)["copy_id"], "checked_through": str(TODAY)}, f)
+    assert _sync(asst_dir, "--assistance-since", str(TODAY)) == 0
+    assert fake_usaspending.requests[0]["start"] == TODAY
     side = json.loads((asst_dir / "assistance.checked.json").read_text())
-    assert side["checked_through"] == str(TODAY) and side["copy_id"] == meta_of(live)["copy_id"]
-    assert json.loads((asst_dir / "assistance-state.json").read_text())["checked_through"] == str(TODAY)
-    # The next run starts from the recorded day.
-    assert _sync(asst_dir) == 0 and r[1]["start"] == TODAY - dt.timedelta(days=2)
+    assert side["checked_through"] == str(TODAY)
+
+
+def test_reused_export_caps_checked_through_below_the_old_value(asst_dir, fake_usaspending, monkeypatch, tmp_path):
+    """A file USAspending made before this run is complete only through the day before it was made: that is what
+    the copy is checked through afterwards, even when it claimed a later day before."""
+    import sync
+    live = asst_dir / "assistance.duckdb"
+    later = (TODAY + dt.timedelta(days=1)).isoformat()
+    with open(asst_dir / "assistance.checked.json", "w") as f:
+        json.dump({"copy_id": meta_of(live)["copy_id"], "checked_through": later}, f)
+    made = TODAY - dt.timedelta(days=1)
+    fake_usaspending.name = f"All_Assistance_PrimeTransactions_{made}_H00M00S00000000.zip"
+    fake_usaspending.rows = 1
+    fake_usaspending.zip = export_zip(str(tmp_path / "x.zip"), [
+        tx("T-N6-0", "ASST_NON_N-FAIN-6_9100", str(TODAY), 6, fain="N-FAIN-6", lm=f"{made} 00:00:00")])
+    seen = []
+
+    def fake_apply(asst, image, memory, local, change_args, label):
+        seen.append(change_args)
+        return {"copy_id": "x", "checked_through": change_args[change_args.index("--checked-through") + 1]}
+    monkeypatch.setattr(sync, "_apply_assistance", fake_apply)
+    assert _sync(asst_dir) == 0
+    cap = str(made - dt.timedelta(days=1))
+    assert seen[0][seen[0].index("--checked-through") + 1] == cap
+    assert json.loads((asst_dir / "assistance-state.json").read_text())["checked_through"] == cap
+
+
+def test_repair_resets_checked_through_from_a_given_day(asst_dir, fake_usaspending, tmp_path):
+    """--assistance-since: one export of every type from that day through today, applied; checked_through is then
+    exactly today even though the copy claimed later (the 2026-12-20 repair)."""
+    import sync
+    live = asst_dir / "assistance.duckdb"
+    claimed = (TODAY + dt.timedelta(days=5)).isoformat()
+    with open(asst_dir / "assistance.checked.json", "w") as f:
+        json.dump({"copy_id": meta_of(live)["copy_id"], "checked_through": claimed}, f)
+    since = TODAY - dt.timedelta(days=3)
+    fake_usaspending.rows = 1
+    fake_usaspending.zip = export_zip(str(tmp_path / "x.zip"), [
+        tx("T-N7-0", "ASST_NON_N-FAIN-7_9100", str(TODAY), 7, fain="N-FAIN-7", typ="04", lm=f"{TODAY} 03:00:00")])
+    assert _sync(asst_dir, "--assistance-since", str(since)) == 0
+    r = fake_usaspending.requests
+    assert len(r) == 1 and r[0]["start"] == since and r[0]["types"] == sync.ASSIST_TYPES
+    m = meta_of(live)
+    assert m["checked_through"] == str(TODAY) and m["exports"][-1]["since"] == str(since)
+    assert build_assistance.verify(str(live))["checked_through"] == str(TODAY)
+    assert dict(q(str(live), "SELECT assistance_award_unique_key, 1 FROM aawards"))["ASST_NON_N-FAIN-7_9100"] == 1
+    # Still within the gap limit, and only with the daily export.
+    assert _sync(asst_dir, "--assistance-since", str(TODAY - dt.timedelta(days=40))) == 8
+    with pytest.raises(SystemExit):
+        _sync(asst_dir, "--assistance-since", str(since), "--assistance-no-daily")
 
 
 def test_daily_check_applies_changed_rows(asst_dir, fake_usaspending, tmp_path):
@@ -818,7 +936,7 @@ def test_daily_check_applies_changed_rows(asst_dir, fake_usaspending, tmp_path):
 def test_changes_after_quiet_days_apply_from_the_recorded_day(asst_dir, fake_usaspending, tmp_path):
     """Quiet days move checked_through in the record only; the next day's changes start from there (no gap)."""
     live = asst_dir / "assistance.duckdb"
-    later = (TODAY + dt.timedelta(days=5)).isoformat()
+    later = TODAY.isoformat()
     with open(asst_dir / "assistance.checked.json", "w") as f:
         json.dump({"copy_id": meta_of(live)["copy_id"], "checked_through": later}, f)
     assert build_assistance.verify(str(live))["checked_through"] == later
@@ -828,8 +946,8 @@ def test_changes_after_quiet_days_apply_from_the_recorded_day(asst_dir, fake_usa
     assert _sync(asst_dir) == 0
     assert fake_usaspending.requests[0]["start"] == dt.date.fromisoformat(later) - dt.timedelta(days=2)
     m = meta_of(live)
-    assert m["checked_through"] == later and m["exports"][0]["since"] == str(dt.date.fromisoformat(later)
-                                                                             - dt.timedelta(days=2))
+    assert m["checked_through"] == str(TODAY) and m["exports"][0]["since"] == str(dt.date.fromisoformat(later)
+                                                                                  - dt.timedelta(days=2))
 
 
 @pytest.mark.parametrize("fail", ["request", "export", "download", "apply"])
@@ -856,9 +974,12 @@ def test_daily_check_refuses_a_long_gap(asst_dir, fake_usaspending):
     assert fake_usaspending.requests == [] and not (asst_dir / "assistance.checked.json").exists()
 
 
-def test_a_failed_delta_step_does_not_stop_the_daily_check(asst_dir, fake_usaspending, monkeypatch):
+def test_a_failed_delta_step_does_not_stop_the_daily_check(asst_dir, fake_usaspending, monkeypatch, tmp_path):
     import sync
     monkeypatch.setattr(sync, "assistance_delta_files", lambda today: (_ for _ in ()).throw(OSError("blocked")))
+    fake_usaspending.rows = 1
+    fake_usaspending.zip = export_zip(str(tmp_path / "x.zip"), [
+        tx("T-N8-0", "ASST_NON_N-FAIN-8_9100", str(TODAY), 8, fain="N-FAIN-8", lm=f"{TODAY} 03:00:00")])
     assert _sync(asst_dir) == 8  # the Delta step failed ...
     side = json.loads((asst_dir / "assistance.checked.json").read_text())
     assert side["checked_through"] == str(TODAY)  # ... the daily check still ran
