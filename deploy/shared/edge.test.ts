@@ -1,8 +1,9 @@
 // Run: node --test deploy/shared/edge.test.ts
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
-import {WALL_HEADER, UPSTREAM_STATUS_HEADER, ORIGIN_FAILURE_HEADER, upstreamBlocked, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache} from "./edge.ts";
+import {FailoverBudget, MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
+import {originFront} from "./origin-front.ts";
+import {WALL_HEADER, UPSTREAM_STATUS_HEADER, ORIGIN_FAILURE_HEADER, upstreamBlocked, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache, FAILOVER_BLOCK_SECONDS, FAILOVER_COOLDOWN_SECONDS, FAILOVER_MAX_COOLDOWN_SECONDS, failoverFetch, failoverPace, failoverRefused, failoverTurn, noteFailoverPushback, resetFailover} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -2054,4 +2055,241 @@ test("callResult takes the upstream status from the header when the words carry 
     "There's no tool named 'nope' on this server. Check the tool list for the right name.",
   ]) assert.equal(callResult(toolError(words)).result, "bad_input", words);
   assert.deepEqual(callResult(toolError("Error executing tool x: Something went wrong reading eCFR's answer. Try again.")), {result: "tool_error", upstream: null});
+});
+
+// ---------- failover pace: calls sent straight to the government while the origin server is down ----------
+
+/** A RATE_COUNTER namespace over real RateCounter objects, recording which object each call reached. */
+function counterNamespace() {
+  const objects = new Map<string, RateCounter>();
+  const reached: string[] = [];
+  const namespace = {
+    idFromName: (name: string) => name,
+    get: (id: unknown) => {
+      const name = String(id);
+      if (!objects.has(name)) objects.set(name, new RateCounter());
+      const object = objects.get(name)!;
+      return {fetch: async (input: string, init?: RequestInit) => {
+        reached.push(name);
+        return object.fetch(new Request(input, init));
+      }};
+    },
+  };
+  return {namespace, reached};
+}
+
+const failoverBody = (name = "search_awards", id: number | string = 7) =>
+  new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id, method: "tools/call", params: {name, arguments: {}}})).buffer as ArrayBuffer;
+
+test("the failover pace lets a burst through, then one call every 60/limit seconds, and refuses past its wait", () => {
+  const budget = new FailoverBudget();
+  const t0 = 5_000_000;
+  // 30 a minute with a burst of 5: five at once, then one every 2 seconds.
+  for (let i = 0; i < 5; i++) assert.deepEqual(budget.take("usaspending", 30, 5, 10_000, t0), {waitMs: 0});
+  for (let i = 1; i <= 5; i++) assert.deepEqual(budget.take("usaspending", 30, 5, 10_000, t0), {waitMs: i * 2_000});
+  assert.deepEqual(budget.take("usaspending", 30, 5, 10_000, t0), {reason: "failover", retryAfter: 60});
+  // Each service has its own pace.
+  assert.deepEqual(budget.take("ecfr", 60, 10, 10_000, t0), {waitMs: 0});
+  // A government cooldown answers every call until it ends.
+  budget.cool("ecfr", 120, t0);
+  assert.deepEqual(budget.take("ecfr", 60, 10, 10_000, t0 + 1_000), {reason: "source", retryAfter: 119});
+  assert.deepEqual(budget.take("ecfr", 60, 10, 10_000, t0 + 121_000), {waitMs: 0});
+  // PacedCounter keeps its old behavior (burst = limit) unless a burst is given.
+  const line = new PacedCounter();
+  for (let i = 0; i < 3; i++) assert.equal(line.take("k", 3, 0, t0), 0);
+  assert.equal(line.take("k", 3, 0, t0), -1);
+  assert.equal(line.take("b", 3, 0, t0, 1), 0);
+  assert.equal(line.take("b", 3, 0, t0, 1), -1);
+});
+
+test("the RateCounter object keeps the failover pace and cooldowns for every location together", async () => {
+  const counter = new RateCounter();
+  const turn = () => counter.fetch(new Request("https://rate-counter/failover", {method: "POST", body: JSON.stringify({key: "ecfr", limit: 1, burst: 1, wait: 10_000})}));
+  assert.equal((await turn()).status, 204);
+  const over = await turn();
+  assert.equal(over.status, 429);
+  assert.equal(over.headers.get("X-Failover-Reason"), "failover");
+  await counter.fetch(new Request("https://rate-counter/failover-cooldown", {method: "POST", body: JSON.stringify({key: "ecfr", seconds: 90})}));
+  const cooling = await turn();
+  assert.equal(cooling.headers.get("X-Failover-Reason"), "source");
+  assert.equal(cooling.headers.get("Retry-After"), "90");
+  assert.equal((await counter.fetch(new Request("https://rate-counter/failover", {method: "POST", body: "{}"}))).status, 400);
+  // The per-address tally on the same object is untouched.
+  assert.equal((await counter.fetch(new Request("https://rate-counter/hit", {method: "POST", body: JSON.stringify({key: "ecfr", limit: 1})}))).status, 204);
+});
+
+test("failoverPace reads FAILOVER_PER_MINUTE and FAILOVER_BURST, falling back to the Worker's defaults", () => {
+  const defaults = {perMinute: 30, burst: 5};
+  assert.deepEqual(failoverPace({}, "USAspending", "USAspending", defaults), {label: "USAspending", site: "USAspending", perMinute: 30, burst: 5});
+  assert.deepEqual(failoverPace({FAILOVER_PER_MINUTE: "45", FAILOVER_BURST: 8}, "eCFR", "eCFR", defaults), {label: "eCFR", site: "eCFR", perMinute: 45, burst: 8});
+  // Nonsense keeps the default; a burst never exceeds the minute.
+  assert.equal(failoverPace({FAILOVER_PER_MINUTE: "-3"}, "eCFR", "eCFR", defaults).perMinute, 30);
+  assert.equal(failoverPace({FAILOVER_PER_MINUTE: "1.5"}, "eCFR", "eCFR", defaults).perMinute, 30);
+  assert.equal(failoverPace({FAILOVER_PER_MINUTE: "3"}, "eCFR", "eCFR", defaults).burst, 3);
+});
+
+test("failoverTurn counts every caller against one shared object and refuses past the pace", async () => {
+  resetFailover();
+  const {namespace, reached} = counterNamespace();
+  const pace = failoverPace({FAILOVER_PER_MINUTE: "1", FAILOVER_BURST: "1"}, "eCFR", "eCFR", {perMinute: 60, burst: 10});
+  assert.equal(await failoverTurn({RATE_COUNTER: namespace}, pace), null);
+  // Another isolate (its own memory) reaches the same object, so the count is shared.
+  resetFailover();
+  assert.deepEqual(await failoverTurn({RATE_COUNTER: namespace}, pace), {reason: "failover", retryAfter: 60});
+  assert.deepEqual(reached, ["failover", "failover"]);
+});
+
+test("without the shared object, failoverTurn paces this isolate on its own", async () => {
+  resetFailover();
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => { lines.push(line); };
+  try {
+    const broken = {idFromName: (n: string) => n, get: () => ({fetch: async () => { throw new Error("unreachable"); }})};
+    const pace = failoverPace({}, "Acquisition.gov", "acquisition.gov", {perMinute: 1, burst: 1});
+    assert.equal(await failoverTurn({RATE_COUNTER: broken}, pace), null);
+    assert.deepEqual(await failoverTurn({}, pace), {reason: "failover", retryAfter: 60});
+    assert.deepEqual(JSON.parse(lines[0]), {event: "failover_counter_unavailable", service: "acquisition-gov"});
+  } finally {
+    console.log = original;
+  }
+});
+
+test("a 429 or a 403 block from the government starts a cooldown shared through the object", async () => {
+  resetFailover();
+  const {namespace, reached} = counterNamespace();
+  const env = {RATE_COUNTER: namespace};
+  const pace = failoverPace({}, "USAspending", "USAspending", {perMinute: 30, burst: 5});
+  const pending: Promise<unknown>[] = [];
+  const waitUntil = (p: Promise<unknown>) => { pending.push(p); };
+  assert.equal(noteFailoverPushback(env, pace, 200, null, waitUntil), 0);
+  assert.equal(noteFailoverPushback(env, pace, 404, null, waitUntil), 0);
+  assert.equal(noteFailoverPushback(env, pace, 429, null, waitUntil), FAILOVER_COOLDOWN_SECONDS);
+  assert.equal(noteFailoverPushback(env, pace, 429, "99999", waitUntil), FAILOVER_MAX_COOLDOWN_SECONDS);
+  assert.equal(noteFailoverPushback(env, pace, 403, null, waitUntil), FAILOVER_BLOCK_SECONDS);
+  await Promise.all(pending);
+  // This isolate answers from memory, without a round trip.
+  const before = reached.length;
+  const local = await failoverTurn(env, pace);
+  assert.equal(local?.reason, "source");
+  assert.equal(reached.length, before);
+  // Another isolate learns it from the shared object.
+  resetFailover();
+  const shared = await failoverTurn(env, pace);
+  assert.equal(shared?.reason, "source");
+  assert.ok(shared!.retryAfter > FAILOVER_BLOCK_SECONDS && shared!.retryAfter <= FAILOVER_MAX_COOLDOWN_SECONDS);
+  resetFailover();
+});
+
+test("failoverRefused answers in plain words, in the per-minute limits' shape, and names its wall", async () => {
+  const pace = failoverPace({}, "USAspending", "USAspending", {perMinute: 30, burst: 5});
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => { lines.push(line); };
+  let busy: Response, cooling: Response;
+  try {
+    busy = failoverRefused(failoverBody(), pace, {reason: "failover", retryAfter: 60}, "Claude-User");
+    cooling = failoverRefused(failoverBody(), pace, {reason: "source", retryAfter: 150});
+  } finally {
+    console.log = original;
+  }
+  assert.equal(busy.status, 200);
+  assert.equal(busy.headers.get(TURNED_AWAY_HEADER), "1");
+  assert.equal(busy.headers.get(WALL_HEADER), "failover");
+  const answer = await busy.json() as any;
+  assert.equal(answer.id, 7);
+  assert.equal(answer.result.isError, true);
+  assert.equal(answer.result.content[0].text,
+    "The 1102tools copy of USAspending is down right now, so answers come straight from USAspending, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
+  assert.deepEqual(JSON.parse(lines[0]), {event: "turned_away", service: "usaspending", wall: "failover", tool: "search_awards", client: "claude"});
+  assert.equal(lines.length, 1, "a cooldown answer is logged as a tool call, not turned away");
+  // A cooldown is the government's doing: logged like other calls, as an upstream error.
+  assert.equal(cooling.headers.get(TURNED_AWAY_HEADER), null);
+  assert.equal(cooling.headers.get(WALL_HEADER), "source");
+  assert.equal(cooling.headers.get("Retry-After"), "150");
+  const text = await cooling.text();
+  assert.match(JSON.parse(text).result.content[0].text, /USAspending is limiting requests for now\. This is on the government's side; try again in about 3 minutes\.$/);
+  assert.deepEqual(callResult(text), {result: "upstream_error", upstream: 429});
+  // Anything but a tool call gets a JSON-RPC error.
+  const list = failoverRefused(new TextEncoder().encode('{"jsonrpc":"2.0","id":1,"method":"tools/list"}').buffer as ArrayBuffer, pace, {reason: "failover", retryAfter: 60});
+  assert.equal(list.status, 429);
+});
+
+test("failoverFetch takes one turn per call at its first fetch, and watches every answer for pushback", async () => {
+  resetFailover();
+  const {namespace, reached} = counterNamespace();
+  const env = {RATE_COUNTER: namespace};
+  const pace = failoverPace({FAILOVER_PER_MINUTE: "2", FAILOVER_BURST: "2"}, "Acquisition.gov", "acquisition.gov", {perMinute: 30, burst: 5});
+  const site: string[] = [];
+  const upstream = (status = 200) => async (url: string) => { site.push(url); return new Response("<html></html>", {status}); };
+  // A call that never fetches costs nothing.
+  const idle = failoverFetch(env, pace, undefined, upstream());
+  assert.equal(idle.refusal(), null);
+  assert.equal(reached.length, 0);
+  // A call reading two pages counts once.
+  const two = failoverFetch(env, pace, undefined, upstream());
+  await two.fetch("https://www.acquisition.gov/a");
+  await two.fetch("https://www.acquisition.gov/b");
+  assert.equal(reached.filter(name => name === "failover").length, 1);
+  // The second call of the minute goes; the third is refused before acquisition.gov sees it.
+  await failoverFetch(env, pace, undefined, upstream()).fetch("https://www.acquisition.gov/c");
+  const third = failoverFetch(env, pace, undefined, upstream());
+  await assert.rejects(third.fetch("https://www.acquisition.gov/d"));
+  assert.deepEqual(third.refusal(), {reason: "failover", retryAfter: 60});
+  await assert.rejects(third.fetch("https://www.acquisition.gov/e"), "after a refusal, nothing more is fetched");
+  assert.deepEqual(site, ["https://www.acquisition.gov/a", "https://www.acquisition.gov/b", "https://www.acquisition.gov/c"]);
+  // A 403 block starts the cooldown: the call's next page is not asked for.
+  resetFailover();
+  const blocked = failoverFetch({}, failoverPace({}, "Acquisition.gov", "acquisition.gov", {perMinute: 30, burst: 5}), undefined, upstream(403));
+  assert.equal((await blocked.fetch("https://www.acquisition.gov/f")).status, 403);
+  await assert.rejects(blocked.fetch("https://www.acquisition.gov/g"));
+  assert.equal(blocked.refusal()?.reason, "source");
+  assert.equal(site.length, 4);
+  resetFailover();
+});
+
+test("originFront paces only the pass-through: the origin server's answers never take a turn", async () => {
+  resetFailover();
+  const {namespace, reached} = counterNamespace();
+  let originUp = true;
+  const site: string[] = [];
+  const mock = withFetch(async (url) => {
+    if (url.startsWith(ORIGIN.ORIGIN_URL)) {
+      if (!originUp) throw new TypeError("fetch failed");
+      return new Response(JSON.stringify({jsonrpc: "2.0", id: 7, result: {content: [{type: "text", text: "{}"}], isError: false}}),
+        {headers: {"Content-Type": "application/json"}});
+    }
+    return new Response("unexpected", {status: 500});
+  });
+  type E = typeof ORIGIN & {RATE_COUNTER: typeof namespace; REQUEST_LIMITER: {limit(): Promise<{success: boolean}>}; FAILOVER_PER_MINUTE: string; FAILOVER_BURST: string};
+  const front = originFront<E>(
+    {service: "acquisition-gov", label: "Acquisition.gov", perMinute: 120, defaultTtl: 0, tools: 5, admission: {}, failover: {site: "acquisition.gov", perMinute: 30, burst: 5}},
+    async (_request, env) => {
+      // The pass-through reads the site with the fetch it was given.
+      const read = (env as unknown as {READ: (url: string) => Promise<Response>}).READ;
+      await read("https://www.acquisition.gov/page");
+      return new Response(JSON.stringify({jsonrpc: "2.0", id: 7, result: {content: [{type: "text", text: "{}"}], isError: false}}), {headers: {"Content-Type": "application/json"}});
+    },
+    (env, upstreamFetch) => ({...env, READ: (url: string) => { site.push(url); return upstreamFetch!(url, {}).catch(() => new Response(null, {status: 599})); }}),
+  );
+  const env: E = {...ORIGIN, RATE_COUNTER: namespace, REQUEST_LIMITER: {limit: async () => ({success: true})}, FAILOVER_PER_MINUTE: "1", FAILOVER_BURST: "1"};
+  const post = () => new Request("https://acquisition-gov.1102tools.com/mcp", {method: "POST",
+    headers: {"Content-Type": "application/json", Accept: "application/json"}, body: failoverBody("get_rfo_part")});
+  try {
+    for (let i = 0; i < 3; i++) assert.equal((await front(post(), env)).headers.get("X-1102tools-Backend"), "origin");
+    assert.equal(reached.filter(name => name === "failover").length, 0, "no failover round trip while the origin server answers");
+    originUp = false;
+    resetOriginProbes();
+    const first = await front(post(), env);
+    assert.equal(first.headers.get("X-1102tools-Backend"), "pass-through");
+    assert.equal((await first.json() as any).result.isError, false);
+    const second = await front(post(), env);
+    assert.equal(second.headers.get(WALL_HEADER), "failover");
+    assert.match((await second.json() as any).result.content[0].text, /^The 1102tools copy of Acquisition\.gov is down right now, so answers come straight from acquisition\.gov/);
+    // The first pass-through call read the site once; the refused one never did.
+    assert.equal(mock.calls.filter(c => c.url === "https://www.acquisition.gov/page").length, 1);
+  } finally {
+    mock.restore();
+    resetFailover();
+  }
 });

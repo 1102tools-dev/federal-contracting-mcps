@@ -41,6 +41,12 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 
 ## History
 
+### 2026-12-20 Outage Pace and Government Pushback
+
+- **Outage P1:** reading acquisition.gov live during an outage had no limit across users. Those reads are now paced for all users together: 30 calls a minute, 5 at once, a short wait in line before a plain refusal. A call counts once however many pages it reads; a page the server already holds, argument errors, edge-cache hits and answers from the 1102tools server do not count, and normal operation is unchanged.
+- **Government pushback P2:** a 429 or a 403 block from acquisition.gov now pauses outage reads (2 minutes after a 403) with a plain message instead of asking again.
+- **Tests:** 3 new Worker tests (`test/failover.test.ts`) and 9 new shared edge tests; Worker **47 passed**; shared edge **79 passed**.
+
 ### 2026-12-19 Night: Answers During an Outage (`1.0.30`)
 
 - **Outage P1:** with the 1102tools server down, every hosted tool call answered "Acquisition.gov data is temporarily unavailable." The hosted server now reads acquisition.gov live and answers all five tools, with a note that the answer was read live. Agency deviation PDFs and the deviation guidance PDF aren't read then: the answer gives the document's details and says "This document's text isn't available right now. Read the official PDF on Acquisition.gov:" with the link. /health reports the outage as degraded, not down (released 1.0.30).

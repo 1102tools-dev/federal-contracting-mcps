@@ -101,7 +101,9 @@
         }
       ],
       "vars": {
-        "ORIGIN_URL": "https://ecfr-origin.1102tools.com"
+        "ORIGIN_URL": "https://ecfr-origin.1102tools.com",
+        "FAILOVER_PER_MINUTE": "60",
+        "FAILOVER_BURST": "10"
       }
     }
   }
