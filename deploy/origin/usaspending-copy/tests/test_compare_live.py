@@ -337,3 +337,68 @@ def test_category_row_differences_lead_with_codes_and_amounts():
     assert out[1].startswith("results: live [('R425', 'r425')")
     names = [q["name"] for q in cl.queries(dt.date(2026, 12, 20))]
     assert "spending_by_category naics, keyword, quarter" in names
+
+
+def test_naics_and_transaction_rows_compare_as_sets_every_field():
+    a = {"naics": "541511", "naics_description": "Custom Computer Programming Services", "year_retired": None}
+    b = {"naics": "541710", "naics_description": "R&D", "year_retired": 2007}
+    live = {"results": [a, b]}
+    assert cl.cmp_ac_naics(live, {"results": [b, a]}) == []  # live's order is not fixed
+    assert cl.cmp_ac_naics(live, {"results": [a, {**b, "year_retired": None}]}) == [
+        'results only live (1): {"naics": "541710", "naics_description": "R&D", "year_retired": 2007.0}',
+        'results only copy (1): {"naics": "541710", "naics_description": "R&D", "year_retired": null}']
+    assert cl.cmp_ac_naics(live, {"results": [a]})[0] == "results: live 2 rows copy 1"
+    assert cl.cmp_ac_naics(live, {"results": [a, a]})[0].startswith("results only live (1)")  # a multiset
+    assert cl.cmp_ac_naics(live, {"results": [a, b], "extra": 1}) == ["extra: only copy"]
+
+    row = {"Action Date": "2026-05-01", "Mod": "P00001", "Award ID": "X", "Action Type": "B",
+           "Awarding Agency": "Department of Veterans Affairs", "Recipient Name": "ACME",
+           "Transaction Amount": 100.0, "Transaction Description": "SERVICES", "internal_id": 77,
+           "generated_internal_id": "CONT_AWD_X_3600_-NONE-_-NONE-"}
+    other = {**row, "Mod": "P00002", "Transaction Amount": 100.004, "internal_id": 78}
+    meta = {"page": 1, "next": None, "previous": None, "hasNext": False, "hasPrevious": False}
+    live = {"limit": 25, "results": [row, other], "page_metadata": meta, "messages": ["m"]}
+    copy = {"limit": 25, "results": [{**other, "internal_id": None}, {**row, "internal_id": None}],
+            "page_metadata": meta, "messages": ["m"]}
+    assert cl.cmp_tx_search(live, copy) == []  # tied rows in another order, money within a cent, null ids
+    assert cl.cmp_tx_search(live, {**copy, "results": [{**row, "internal_id": None},
+                                                       {**other, "Transaction Description": "X"}]})[0].startswith(
+        "results only live (1)")
+    assert cl.cmp_tx_search(live, {**copy, "page_metadata": {**meta, "hasNext": True}}) == [
+        "page_metadata.hasNext: live False copy True"]
+    cl.STRICT_IDS = True
+    try:
+        assert cl.cmp_tx_search(live, copy)
+    finally:
+        cl.STRICT_IDS = False
+
+
+def test_naics_and_transaction_questions_cover_typical_tool_use():
+    qs = cl.queries(dt.date(2026, 12, 19))
+    naics = [q["body"] for q in qs if q["tool"] == "autocomplete_naics"]
+    tx = [q["body"] for q in qs if q["tool"] == "spending_by_transaction"]
+    assert all(q["kind"] == "ac_naics" for q in qs if q["tool"] == "autocomplete_naics")
+    texts = [b["search_text"] for b in naics]
+    assert any(t.isdigit() and len(t) <= 3 for t in texts) and any(t.isdigit() and len(t) == 6 for t in texts)
+    assert any(not t.isdigit() and " " not in t for t in texts) and any(" " in t for t in texts)
+    assert {b["limit"] for b in naics} >= {500, 10}
+    assert 8 <= len(naics) <= 15 and 8 <= len(tx) <= 15
+    filters = [b["filters"] for b in tx]
+    assert all(f["award_type_codes"] == cl.CONTRACTS and f.get("time_period") for f in filters)
+    for key in ("keywords", "agencies", "naics_codes", "recipient_search_text", "psc_codes"):
+        assert any(key in f for f in filters), key
+    assert any(f["time_period"][0]["start_date"].endswith("-10-01") and f["time_period"][0]["end_date"].endswith("-09-30")
+               for f in filters)  # a fiscal year
+    # The tool's own request: its fields, Action Date newest first, 25 rows.
+    assert all(b["fields"] == cl.TX_FIELDS for b in tx)
+    assert any((b["sort"], b["order"], b["limit"], b["page"]) == ("Action Date", "desc", 25, 1) for b in tx)
+    assert any(b["page"] > 1 for b in tx)
+
+
+def test_run_counts_a_naics_answer_in_another_order_as_a_match():
+    a = {"naics": "541511", "naics_description": "D1", "year_retired": None}
+    b = {"naics": "541512", "naics_description": "D2", "year_retired": None}
+    tally, lines = run({"/p0": {"answer": {"results": [a, b]}, "data_date": "2026-12-18"},
+                        "/p1": {"answer": {"results": [a]}, "data_date": "2026-12-18"}},
+                       {"/p0": {"results": [b, a]}, "/p1": {"results": [a, b]}}, ("ac_naics", "ac_naics"))
+    assert tally["matched"] == 1 and tally["mismatched"] == 1
