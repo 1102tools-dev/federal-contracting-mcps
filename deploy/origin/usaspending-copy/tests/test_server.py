@@ -338,6 +338,50 @@ def test_autocompletes(srv):
     assert ac("naics", "5415", None)["answer"]["results"]  # limit defaults to 10
 
 
+def test_psc_autocomplete_from_the_table(srv, monkeypatch, tmp_path):
+    # psc.json with "table" (ref_snapshot.snap_psc, here against tests/fake_psc_live.py): description searches
+    # answer as live, exactly or not at all; a stale or unverified table passes them (codes in the tree still answer).
+    import datetime as _dt
+    import random
+    import fake_psc_live as F
+    import ref_snapshot as rs
+    rows = F.sample_table()
+    random.Random(4).shuffle(rows)
+    live = F.FakePSC(rows)
+
+    class Http(rs.Http):
+        def call(self, method, path, body):
+            self.requests += 1
+            return live(method, path, body)
+    psc = rs.snap_psc(Http(str(tmp_path / "_cache")), str(tmp_path), [])
+
+    def use(table_changes=None):
+        meta = dict(psc, table={**psc["table"], **(table_changes or {})})
+        monkeypatch.setitem(srv.SNAP.ref, "psc", meta["rows"])
+        monkeypatch.setitem(srv.SNAP.ref_meta, "psc", meta)
+        monkeypatch.setattr(srv.SNAP, "loaded_at", time.monotonic() + 3600)  # no reload during the test
+        srv._ref_tables.pop("psc4", None)
+        srv._CACHE.clear()
+
+    def ac(text, limit=10):
+        return srv._answer_sync("POST", "/api/v2/autocomplete/psc/", {}, {"search_text": text, "limit": limit})
+    use()
+    for text in ("medical", "IT", "software", "D3", "construction", "fuel", "furniture", "research", "AJ"):
+        assert ac(text) == {"answer": live.autocomplete(text, 10), "data_date": str(TODAY)}, text
+    assert ac("7030")["answer"] == live.autocomplete("7030", 10)  # a product code (the old snapshot had none)
+    assert ac("AU10")["answer"] == live.autocomplete("AU10", 10)  # a row no tree answer lists
+    assert ac("zzqx")["answer"] == {"results": []}
+    assert ac("office") == {"pass": "order_unknown"}
+    old = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=srv.PSC_MAX_HOURS + 1)).isoformat()
+    use({"checked_at": old})
+    assert ac("medical") == {"pass": "psc_table_old"}
+    assert ac("R425")["answer"]["results"][0]["product_or_service_code"] == "R425"  # from the tree
+    use({"verified": False})
+    assert ac("medical") == {"pass": "psc_table_unverified"}
+    use({"rows": None})
+    assert ac("medical") == {"pass": "psc_table_format"}
+
+
 def test_reference_autocompletes_need_the_reference_files(srv, monkeypatch):
     monkeypatch.setattr(srv, "_ref_tables", {})
     monkeypatch.setattr(srv.SNAP, "ref", {})

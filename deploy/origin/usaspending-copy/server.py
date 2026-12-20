@@ -3259,7 +3259,7 @@ def _psc_codes() -> dict[str, str] | None:
     """The four-character rows of USAspending's PSC table, from psc.json (the PSC filter tree): every 4-character
     node, plus research and development codes ending in 0, which the tree shows under their first three characters
     (psc_filter_tree.py tier_2_search: id = code[:3]). The tree hides 1- and 3-character rows, so this is not the
-    whole table: only exact 4-character lookups use it."""
+    whole table: only exact 4-character lookups use it (the whole table is psc.json "table", _psc_table)."""
     if "psc4" not in _ref_tables:
         rows = SNAP.ref.get("psc")
         out: dict[str, str] = {}
@@ -3275,18 +3275,48 @@ def _psc_codes() -> dict[str, str] | None:
     return _ref_tables["psc4"]
 
 
+PSC_MAX_HOURS = float(os.environ.get("USASPENDING_COPY_PSC_MAX_HOURS", "192"))
+
+
+def _psc_table() -> dict[str, Any] | None:
+    """psc.json "table" (ref_snapshot.py snap_psc): every row of live's PSC table it found, in live's table order as
+    far as its answers prove it, with the group counts that say whether it is complete and live's own answers to
+    the sweep's texts. None when the file predates it; Pass when it is unverified or last checked over
+    USASPENDING_COPY_PSC_MAX_HOURS (192) ago (the weekly refresh failed)."""
+    import datetime as _dt
+    t = (SNAP.ref_meta.get("psc") or {}).get("table")
+    if t is None:
+        return None
+    if not isinstance(t, dict) or not isinstance(t.get("rows"), list):
+        raise Pass("psc_table_format")
+    if t.get("consistent") is not True or t.get("verified") is not True:
+        raise Pass("psc_table_unverified")
+    try:
+        checked = _dt.datetime.fromisoformat(str(t.get("checked_at")))
+    except ValueError:
+        raise Pass("psc_table_format") from None
+    if checked.tzinfo is None:
+        checked = checked.replace(tzinfo=_dt.timezone.utc)
+    age = (_dt.datetime.now(_dt.timezone.utc) - checked).total_seconds() / 3600
+    if not 0 <= age <= PSC_MAX_HOURS:
+        raise Pass("psc_table_old")
+    return t
+
+
 def autocomplete_psc(body: dict[str, Any]) -> dict[str, Any]:
-    """Live: a 4-character text that is a PSC code returns that code alone; anything else matches descriptions with
-    no ORDER BY (table order) over the whole table, 1- and 3-character rows included. The copy answers the first
-    shape only."""
+    """Live (references/v2/views/autocomplete.py): a 4-character text that is a PSC code returns that code alone;
+    anything else matches descriptions (icontains) over the whole table, 1- and 3-character rows included, with no
+    ORDER BY (table order), cut at the limit. A code in the filter tree answers from it; everything else answers
+    from psc.json "table" by ref_answers.psc_answer (exact or pass); without that table description searches pass."""
     text, limit = _ac_text(body)
     codes = _psc_codes()
-    if codes is None:
-        raise Pass("no_psc_reference")
     up = text.upper()
-    if len(text) == 4 and up in codes:
+    if codes is not None and len(text) == 4 and up in codes:
         return {"results": [{"product_or_service_code": up, "psc_description": codes[up]}]}
-    raise Pass("psc_description_search")
+    table = _psc_table()
+    if table is None:
+        raise Pass("no_psc_reference" if codes is None else "psc_description_search")
+    return ra.psc_answer(table, text, limit)
 
 
 def _naics6() -> list[tuple[str, Any, Any]] | None:

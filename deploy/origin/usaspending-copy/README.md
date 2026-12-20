@@ -132,10 +132,23 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
 `filter_tree/psc_filter_tree.py`, `mv_agency_autocomplete.json` (master, 2026-12-17). icontains is Postgres
 `UPPER(x) LIKE UPPER('%text%')`; non-ASCII search text passes; a limit outside 1-500 passes (live rejects it).
 
-- autocomplete_psc: live returns the code alone when the text has 4 characters and is a PSC code; otherwise it
-  matches descriptions over the whole PSC table with no ORDER BY (table order). `psc.json` is the PSC filter tree,
-  which hides 1- and 3-character rows and lists research and development codes ending in 0 under their first three
-  characters (`AC1` = row `AC10`). The copy answers exact 4-character codes and passes description searches.
+- autocomplete_psc: live (`PSCAutocompleteViewSet`) returns the code alone when the text has 4 characters and is
+  a PSC code; otherwise `description__icontains` over the whole `psc` table (1- to 4-character rows, expired codes
+  too; no date filter), `[:limit]`, with no ORDER BY. The model has no Meta ordering, so rows come in the table's
+  own order, which `load_psc`'s bulk insert and later row saves (embedding generation) leave unproven: it is learned
+  from live's answers, as for CFDA. `psc.json` holds the filter tree (`rows`; it hides 1- and 3-character rows and
+  lists R&D codes ending in 0 under their first three characters, `AC1` = row `AC10`) and `table`: every row found,
+  the group counts that prove it complete, the order edges, and live's answers to the sweep's texts
+  (`ref_answers.psc_answer` has the rules). The copy answers: a code in the tree or table; any text live answered
+  in the sweep (the 30-minute speed check's 21 PSC words and `cyber`), from that answer cut at the limit; and, when
+  the table is complete, any other text whose rows' order the edges prove (`order_unknown` otherwise). Passes:
+  `psc_table_incomplete`, `psc_code_unproven` (a 4-character text not in an incomplete group), `psc_table_old`
+  (over `USASPENDING_COPY_PSC_MAX_HOURS`, 192), `psc_table_unverified`; an older `psc.json` (a bare list) answers
+  codes only (`psc_description_search`).
+  Completeness: each top-level group's `count` (`get_count`) is the number of distinct 4-character prefixes of the
+  codes matching `^[A]`, `^[B-Z]` or `^\d\d`; codes are at most 4 characters, so it is the group's row count, hidden
+  rows included. Accepted risk: a code fitting none of the three patterns (a single digit, a digit then a letter)
+  is counted nowhere; PSC Manual codes never take those forms.
 - autocomplete_naics: digits match inside six-digit codes, other text inside descriptions (never both). No ORDER
   BY upstream, so live fixes neither the row order nor, when more rows match than the limit, which rows it keeps
   (its answers have come back in code order with retired codes in place:
@@ -225,6 +238,19 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
 Expected speed: in-memory lists of about 3,000 PSC nodes, 2,000 NAICS codes and 1,000 agencies, built once per
 file change; a few milliseconds per call. No hot rebuild.
 
+PSC: `--only psc`, weekly (no timer yet: one like `usaspending-ref-glossary` with `--only psc` is needed, or the
+table ages past 192 hours and description searches pass). The tree takes 34 requests: the top level, Service whole,
+R&D and its 21 two-character groups, and the Product group by ten whole-tree searches (`?depth=-1&filter=0` .. `9`;
+the group's own answer is empty below it, because `tier_1_search` keeps only codes equal to a child's id minus its
+last character, which no 2-digit group is). Then 22 autocomplete searches (500 rows each) for the sweep's texts,
+then, while R&D's count is not matched, searches for its "A" and 3-character rows (each 2-character group's
+description, then per 3-character group the start its first two codes share, its A??0 row's text and its first
+code's text up to the last separator, then "RESEARCH AND DEVELOPMENT"), stopping when it is: 56 requests, plus at
+most about 300 (about 80 in a test on the live tree's rows with assumed texts for the hidden ones). Check
+`snapshot.json` `counts.psc_table_rows`, the psc `known_fact_checks` entry (groups `known/count`) and `gaps`.
+
+    python3 -I ref_snapshot.py --out "$REF" --only psc        ($REF: the copy's ref folder, as for glossary)
+
 Getting the files onto the Origin (none of this has been run yet): promote the finished `psc.json`; run
 `ref_snapshot.py --only toptier,agencies` once in a quiet window (the sweep is an estimated 1,000-2,000 requests at
 the 2 s pace); then `--only toptier` daily. CFDA and glossary, once by hand in a quiet window, then by their timers:
@@ -257,8 +283,12 @@ alone on the existing file:
         --copy-container mcp-origin-usaspending-copy-1          (about 21 requests; --copy-db FILE in the image,
                                                                  or --shared-code-awards picks.json)
 
-`snapshot.json` `counts.subtier_codes_proven_shared_name` counts them. server.py does not read `shared_name_codes`
-yet, so these codes still pass until it does.
+`snapshot.json` `counts.subtier_codes_proven_shared_name` counts them. server.py `_subagency_names` names a code from
+its proof when it holds up (`ref_answers.shared_name_proofs`): the name has two or more codes in its top tier, this
+one among them, and no agency row of its own; the names are present; the id is an integer no other proof, named
+code or coded row uses, and a known row with that id has no other code and the same top tier and name; the top-tier
+table id equals the verified one. Otherwise the code still passes (`category_subagency_shared_name`).
+`subtier_coverage` counts usable proofs as named.
 
 ## Passes by design (contracts copy)
 
@@ -306,7 +336,8 @@ yet, so these codes still pass until it does.
     `obtain_recipient_uri` builds them; FPDS's own recipient names (`recipient_name_raw`); places with the county
     code, district and ZIP split the way the broker and the bulk files derive them;
   - PSC and NAICS parents from `ref/psc.json` / `ref/naics.json`, used only where the tree's own counts prove it
-    lists every code of the group;
+    lists every code of the group; R&D parents ("A", the 3-character row) from `psc.json` `table` once R&D's count
+    is matched;
   - File C account sums (`filec.account_details`) and subaward totals (`subawards.detail_fields`).
   It passes with a reason naming the part it cannot prove: `tx_order_unproven` (same-day ties collation could
   reorder), `award_description_differs`, `recipient_duns_only` (live may hash a UEI it looked up),
@@ -314,8 +345,9 @@ yet, so these codes still pass until it does.
   `parent_recipient_lookup_unproven`, `recipient_zip_form` / `pop_zip_form` (a ZIP the broker would not split, or
   outside the US), `*_county_unproven`, `*_cd_form` / `*_cd_unproven`, `pop_state_derived`, `agency_unknown_code`,
   `no_subagency_reference`, `parent_idv_not_in_copy`, `parent_idv_unproven`, `parent_agency_unknown_code`,
-  `psc_research_parents` (R&D codes: the tree lacks the A and 3-character rows), `psc_reference_incomplete` (on
-  2026-12-20 the snapshot's Product group lists none of its 773 codes: product PSCs pass until it is refetched),
+  `psc_research_parents` (R&D codes while `psc.json` `table` has not matched R&D's count), `psc_reference_incomplete`
+  (on 2026-12-20 the snapshot's Product group listed none of its 773 rows: product PSCs pass until `--only psc` is
+  rerun with the fixed fetch),
   `naics_reference_incomplete`, `award_before_copy`, `award_too_many_transactions`, plus File C's and the subaward
   copy's own reasons. Not provable from any file and accepted: `address_line3` (null in the copy), city names
   trimmed by the bulk export, `number_of_offers_received` printed as text, the potential end date's time part.

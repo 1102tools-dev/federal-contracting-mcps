@@ -1,4 +1,4 @@
-"""Answers from saved reference snapshots: the CFDA (assistance listing) and glossary autocompletes.
+"""Answers from saved reference snapshots: the CFDA (assistance listing), glossary and PSC autocompletes.
 
 Standard library only: server.py answers with it, and ref_snapshot.py checks every saved live answer against it
 before it writes a snapshot, so the two never disagree on the rules.
@@ -9,6 +9,9 @@ ref_snapshot.py, which marks a snapshot unverified when any answer differs):
             program_title or popular_name. Rows: program_number, program_title, popular_name. No ORDER BY.
   glossary  text inside term. {"search_text", "results", "count", "matched_terms"}: matched_terms in table order
             (no ORDER BY), results every matching term in term order, both cut at the limit.
+  psc       a 4-character text that is a code returns that row alone; any other text matches inside description,
+            over the whole PSC table (1- to 4-character rows, expired codes too). Rows: product_or_service_code,
+            psc_description. No ORDER BY.
 Matching is Django's icontains, Postgres UPPER(x) LIKE UPPER('%text%').
 
 Neither query has an ORDER BY, so live returns rows in the table's own order. That order is not in any response
@@ -248,6 +251,95 @@ def glossary_answer(snap: dict[str, Any], text: str, limit: int) -> dict[str, An
     take = [rows[i] for i in hits[:limit]]
     names = sorted_terms([str(rows[i].get("term")) for i in hits], limit)
     return {"search_text": text, "results": names, "count": len(names), "matched_terms": take}
+
+
+# ---------------------------------------------------------------------------
+# PSC autocomplete (psc.json "table", ref_snapshot.snap_psc)
+# ---------------------------------------------------------------------------
+# usaspending-api references/v2/views/autocomplete.py PSCAutocompleteViewSet:
+#     queryset = PSC.objects.all()
+#     if len(search_text) == 4 and queryset.filter(code=search_text.upper()).exists():
+#         queryset = queryset.filter(code=search_text.upper())
+#     else:
+#         queryset = queryset.filter(description__icontains=search_text)
+#     ... values("product_or_service_code", "psc_description")[:limit]
+# The PSC model (references/models/psc.py) has no Meta ordering, so rows come in the table's own order, which
+# load_psc's bulk insert and later row updates (embedding generation saves each row) leave unproven: it is learned
+# from live's answers, as for CFDA. Nothing filters on start or end dates.
+#
+# The table is complete when every group's count is matched. Each top-level group of the filter tree counts the
+# distinct 4-character prefixes of the codes matching its pattern (psc_filter_tree.get_count: ^[A], ^[B-Z],
+# ^\d\d); codes are at most 4 characters, so that is the number of rows in the group, 1- and 3-character rows
+# included. Accepted risk, stated: a row whose code fits none of the three patterns (a single digit, a digit then a
+# letter, punctuation) is counted nowhere; PSC Manual codes never take those forms.
+
+PSC_GROUPS = ("Research and Development", "Service", "Product")
+
+
+def psc_group(code: str) -> str | None:
+    """The filter tree's top-level group whose count includes this code (None: no group counts it)."""
+    c = str(code)
+    if c[:1] == "A":
+        return "Research and Development"
+    if c[:1].isascii() and "B" <= c[:1] <= "Z":
+        return "Service"
+    if len(c) >= 2 and c[:2].isascii() and c[:2].isdigit():
+        return "Product"
+    return None
+
+
+def _psc_index(snap: dict[str, Any]) -> dict[str, int]:
+    cached = snap.get("_index")
+    if cached is not None and cached[0] is snap["rows"]:
+        return cached[1]
+    index = {str(r.get("product_or_service_code")): i for i, r in enumerate(snap["rows"])}
+    snap["_index"] = (snap["rows"], index)
+    return index
+
+
+def psc_answer(snap: dict[str, Any], text: str, limit: int, replay: bool = True) -> dict[str, Any]:
+    """Live's PSC autocomplete answer from the table snapshot, or Pass.
+
+    1. A 4-character text that is a known code: that row. Not known: the code is proven absent only when its group
+       is complete; otherwise it passes (psc_code_unproven).
+    2. A text live answered during the snapshot run (answers, keyed by upper-case text: the match ignores case) is
+       answered from that answer's rows, cut at the limit: LIMIT keeps the first rows of the same scan, and the
+       answer was asked with the largest limit (500). This needs no completeness.
+    3. Otherwise, only with a complete table: every row whose description contains the text, in the snapshot's
+       order, when the edges prove the order of the rows given and that every later match comes after them
+       (order_unknown otherwise)."""
+    up = text.translate(_ASCII_UP)
+    rows = snap["rows"]
+    index = _psc_index(snap)
+    groups = snap.get("groups") or {}
+    if len(text) == 4:
+        i = index.get(up)
+        if i is not None:
+            return {"results": [rows[i]]}
+        g = psc_group(up)
+        if g is None or (groups.get(g) or {}).get("complete") is not True:
+            raise Pass("psc_code_unproven")
+    saved = (snap.get("answers") or {}).get(up) if replay else None
+    if saved is not None:
+        return {"results": [rows[i] for i in saved["rows"][:limit]]}
+    if snap.get("complete") is not True:
+        raise Pass("psc_table_incomplete")
+    hits = [i for i, r in enumerate(rows) if icontains(up, r.get("psc_description"))]
+    take = hits[:limit]
+    if len(hits) > 1:
+        edges, cached = snap.get("edges") or [], snap.get("_order")
+        if cached is not None and cached[0] is edges and cached[1] is rows:
+            order = cached[2]
+        else:
+            order = Order(len(rows), edges)
+            snap["_order"] = (edges, rows, order)
+        for a, b in zip(take, take[1:]):
+            if not order.before(a, b):
+                raise Pass("order_unknown")
+        for c in hits[limit:]:
+            if not order.before(take[-1], c):
+                raise Pass("order_unknown")
+    return {"results": [rows[i] for i in take]}
 
 
 # ---------------------------------------------------------------------------
