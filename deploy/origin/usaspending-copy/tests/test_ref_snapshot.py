@@ -165,8 +165,9 @@ class FakeLive:
             hits = [r for r in self.glossary if t.upper() in r["term"].upper()]
             if self.order:
                 hits = sorted(hits, key=self.order(t))
+            names = sorted(r["term"] for r in hits)[:body["limit"]]  # live: every match by term, then the limit
             hits = hits[:body["limit"]]
-            return {"search_text": t, "results": [r["term"] for r in hits], "count": len(hits), "matched_terms": hits}
+            return {"search_text": t, "results": names, "count": len(names), "matched_terms": hits}
         if path.startswith(rs.GLOSSARY_PATH):
             import urllib.parse
             q = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))
@@ -296,3 +297,57 @@ def test_main_runs_the_cfda_and_glossary_parts(monkeypatch, tmp_path):
     snap = json.loads((tmp_path / "snapshot.json").read_text())
     assert snap["counts"]["cfda"] == 10 and snap["counts"]["glossary"] == 3
     assert all(c["ok"] for c in snap["known_fact_checks"]) and snap["files"]["cfda"] == "cfda.json"
+
+
+def test_cfda_sweep_learns_live_page_cap_and_sweeps_by_prefix(monkeypatch, tmp_path):
+    """Origin 2026-12-20: live returned fewer than 500 rows for every digit (a page cap), so the old digit sweep
+    never went deeper and the letters found rows it had missed: complete false after 36 requests."""
+    import ref_snapshot as rs
+    import ref_answers as ra
+    rows = _cfda_rows(40) + [{"program_number": "10.%03d" % (997 - i * 13), "program_title": "Farm grant %d" % i,
+                              "popular_name": None} for i in range(20)]  # 10.xxx fills pages: 10.0, 10.1 ... asked
+    live = FakeLive(rows, limit=5)  # live caps at 5 rows whatever the limit (500) asked
+    gaps = []
+    snap = rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), gaps)
+    assert snap["page_cap"] == 5 and snap["complete"] and snap["verified"], gaps
+    assert sorted(map(ra.row_key, snap["rows"])) == sorted(map(ra.row_key, rows))
+    asked = [t for _, t in live.asked]
+    assert "10." in asked and any(len(t) == 4 and t.endswith(tuple("0123456789")) for t in asked)
+    assert snap["adjacent_pairs"] == len(rows) - 1 and "answers_in_number_order" in snap
+    # The copy's answers carry live's cap too.
+    saved = json.loads((tmp_path / "cfda.json").read_text())
+    multi = 0
+    for t in json.loads((tmp_path / "cfda_answers.json").read_text()):
+        try:
+            got = ra.cfda_answer(saved, t, 500)
+        except ra.Pass:
+            continue
+        assert got == live("POST", rs.CFDA_PATH, {"search_text": t, "limit": 500}) and len(got["results"]) <= 5
+        multi += len(got["results"]) > 1
+    assert multi
+
+
+def test_cfda_full_and_first_runs_ask_live_anew(monkeypatch, tmp_path):
+    """Origin 2026-12-20: --cfda-full right after a failed run answered from the day's cache (0 requests)."""
+    import ref_snapshot as rs
+    rows = _cfda_rows(30)
+    # A first run that cannot complete (live answers nothing for one prefix) leaves no verified file ...
+    class Broken(FakeLive):
+        def __call__(self, method, path, body):
+            if body and body.get("search_text") == "10.":
+                return None
+            return super().__call__(method, path, body)
+    gaps = []
+    first = rs.snap_cfda(_fake_http(tmp_path, Broken(rows, limit=5)), str(tmp_path), gaps)
+    assert not first["verified"] and any("'10.' gave no answer" in g for g in gaps)
+    # ... so the next daily run sweeps in full again, asking live (not the cache) for every text.
+    live = FakeLive(rows, limit=5)
+    second = rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), [])
+    assert second["verified"] and len(live.asked) >= 100
+    # --cfda-full on a verified file also asks everything anew; --cfda-resume reuses the day's answers.
+    live = FakeLive(rows, limit=5)
+    rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), [], full=True)
+    assert len(live.asked) >= 100
+    live = FakeLive(rows, limit=5)
+    rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), [], full=True, resume=True)
+    assert live.asked == []
