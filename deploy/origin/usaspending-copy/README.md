@@ -276,8 +276,10 @@ pages that the old per-agency `list_agencies` call used to skip (an estimated 10
   development rows the snapshot lacks); assistance adds `cfda_info` from the assistance listing table and the
   funding opportunity. None is in the award files: the copy passes (`USASPENDING_COPY_INEXACT=award_detail` answers
   with them approximated, for side-by-side checks only). Needed to answer: File C by award (now the File C copy
-  below, which supplies the account sums), subaward files (`bulk_download/awards/` with `sub_award_types`), the
-  PSC manual file USAspending loads (`load_psc.py`), and the business-category rules of `business_categories`.
+  below, which supplies the account sums), subaward files (now the subaward copy below, which supplies the count and
+  amount), the PSC manual file USAspending loads (`load_psc.py`), and the business-category rules of
+  `business_categories`. The pass reason names what is still missing: `award_detail_needs_file_c_and_subawards`,
+  `_file_c`, `_subawards`, then `award_detail_needs_categories_and_psc` with both copies on.
 - spending_by_transaction sorts its index on the one requested field with no tie-breaker (Elasticsearch keeps its
   own document order for ties), so tied rows come back in no fixed order. Which rows are on the page is still fixed
   unless a tie crosses a page edge: the copy reads one row before and one after the page and passes when the row
@@ -585,9 +587,9 @@ Award detail (`awards/v2/data_layer/orm.py`): per disaster code (rows whose code
 obligations summed over every submission and outlays (gross outlay + 4872 + 4972) over each agency's final submission
 of each fiscal year (its submission in the year's latest revealed window, `populate_is_final_balances_for_fy.py`),
 ordered by obligation (ties pass); `total_outlay` sums the final submissions' rows that have a gross outlay, null when
-the final submissions sum to zero. Subaward totals, business categories and PSC parents are still missing, so award
-detail keeps passing (`award_detail_needs_subawards`); with `USASPENDING_COPY_INEXACT=award_detail` the side-by-side
-answer uses File C's exact sums.
+the final submissions sum to zero. Business categories and PSC parents are still missing (and the subaward totals
+until the subaward copy is on), so award detail keeps passing; with `USASPENDING_COPY_INEXACT=award_detail` the
+side-by-side answer uses File C's exact sums and the subaward copy's totals.
 
     build_filec.py stage ZIP|DIR|GLOB... STAGE_DIR   one year -> STAGE_DIR/filec-FY{N}.parquet + .json (counts)
     build_filec.py build STAGE_DIR filec.duckdb      every staged year -> one file (fc, fc_ids, fc_sub, fc_meta)
@@ -660,19 +662,74 @@ exists. Do not run the agency downloader for the same years while the refresh ru
 To turn it on: mount the file's folder read-only into the query service, set `USASPENDING_FILEC_DB`, refresh the
 snapshot daily, run `compare_live.py --only get_award_funding`, then add the tool.
 
-## Subaward downloads (fetch only)
+## Subawards (search_subawards, get_award_subaward_count, award detail's subaward totals)
 
-USAspending's subaward bulk generation fails for a whole fiscal year (FY2011, about 43k rows: a generic "An error
-occurred"). `get_subawards.sh DIR` asks for them in quarter windows instead (`WINDOW=month` for month windows;
-`YEARS="2011 2012"` for some years; default FY2011 through the current one), with the same rules as the File C
-downloaders: one request at a time, at least `GAP` (3, never under 2) seconds apart including polls and downloads,
-a stop on a 403, 429 or "Access Denied" (exit 2), waiting while another USAspending job runs. Only windows that
-ended before today are asked. A quarter that fails is asked again as its three months; a month that fails is logged
-and asked again on the next run (exit 1). Each zip is checked (`zipfile.testzip`, holds a CSV) before
+`get_subawards.sh DIR` downloads USAspending's subaward bulk files; `build_subawards.py` loads them into one DuckDB
+file; `subawards.py` answers from it when `USASPENDING_SUBAWARDS_DB` names it (off otherwise; every call passes).
+
+Downloads. USAspending's subaward bulk generation fails for a whole fiscal year (FY2011, about 43k rows: a generic
+"An error occurred"). `get_subawards.sh DIR` asks for them in quarter windows instead (`WINDOW=month` for month
+windows; `YEARS="2011 2012"` for some years; default FY2011 through the current one), with the same rules as the
+File C downloaders: one request at a time, at least `GAP` (3, never under 2) seconds apart including polls and
+downloads, a stop on a 403, 429 or "Access Denied" (exit 2), waiting while another USAspending job runs. Only windows
+that ended before today are asked. A quarter that fails is asked again as its three months; a month that fails is
+logged and asked again on the next run (exit 1). Each zip is checked (`zipfile.testzip`, holds a CSV) before
 `DIR/done.log` records it; windows listed there (done or empty) are skipped, so the script can simply be run again.
-Zips land in `DIR/zips/` as `FY2011Q1_<file name>.zip`. Nothing builds a subaward copy from them yet.
+Zips land in `DIR/zips/` as `FY2011Q1_<file name>.zip`. `TAIL=1` also asks the window not yet ended, from the start of
+the current quarter (month) through 366 days later, the most one request may span, labelled
+`TAIL{start}_{end}_{today}` (asked again each day it runs; the loader uses the newest).
 
     nohup ./get_subawards.sh DIR >/dev/null 2>&1 &        then: tail DIR/run.log DIR/done.log
+
+What live answers (usaspending-api `awards/v2/views/subawards.py`, `count/subaward_count.py`,
+`etl/.../update_postgres_award_with_subaward_counts.py`, `search/delta_models/subaward_search.py`):
+
+- `/api/v2/subawards/`: rows of `subaward_search` whose `unique_award_key` is the requested id, ordered by the sort
+  column (desc NULLS LAST, asc NULLS FIRST) then `broker_subaward_id`; `id` is `broker_subaward_id`.
+- `subaward_count` / `total_subaward_amount` (the count endpoint and award detail): `count(*)` and
+  `sum(coalesce(subaward_amount, 0))` of the award's rows; 0 and null without rows.
+- `subaward_search` keeps broker subawards with a subaward number, action date and amount, joined to awards on the
+  generated id; the broker gives every subaward of a contract award the award's earliest FPDS action date.
+
+What the files hold: the bulk download reads ids from the subaward search index, which holds only rows whose PRIME
+award's base action date is on or after 2007-10-01 (`subaward_es_view.sql`), filtered on the subaward's action date
+(`sub_action_date`) between the window's dates. `*_Contracts_Subawards_*.csv` (d1) carries `subawardee_name` from
+the same column as `recipient_name`; `*_Assistance_Subawards_*.csv` (d2) carries the raw name, so assistance awards
+pass. No file carries `broker_subaward_id`: `id` is null (as every internal id in the copy; compare skips it) and
+live's order among equal sort values is unknown.
+
+Answered only for contract and IDV ids the contracts copy holds, otherwise passed:
+
+- the file is younger than `USASPENDING_SUBAWARDS_MAX_AGE_DAYS` (3) by its data date, the oldest window's
+  generation day (`subawards_stale`): reports filed or corrected since are not in it, so refresh it as below;
+- the prime award's base action date is on or after 2007-10-01: its rows carry it (one value, else
+  `subaward_base_dates`), or with no rows the copy's earliest action of the award is its base (modification 0) and on
+  or after that day (`subaward_award_before_index`);
+- the downloaded windows cover every day from the award's first action date through the newest tail's end
+  (`subaward_window_missing`, `subawards_no_tail`). Not checked further: a subaward dated before its prime award
+  began or after the tail's end;
+- search_subawards also passes with no `award_id` (`subawards_all_awards`: the files miss pre-FY2008 primes), an
+  internal numeric id, `sort: id`, ties on the sort value touching the page unless the tied rows read the same
+  (`sort_ties`), text orders where Postgres collations could differ (`subawards_collation`), over 20,000 rows.
+
+Building, in the copy's image (no network), after `get_subawards.sh` (with `TAIL=1`) has finished:
+
+    python3 build_subawards.py build DIR DIR/stage DIR/subawards.duckdb    stages each window (kept: a rerun stages
+                                                                         only new zips), builds, verifies, renames
+    python3 build_subawards.py verify DIR/subawards.duckdb --dir DIR --recount
+                                                                         rows and amounts per window against the
+                                                                         zips read again, done.log, award sums
+
+Each CSV is read strictly and counted twice (DuckDB and the csv module); those counts, done.log's row count for the
+window, parsing every amount and action date, and every row falling inside its window must all hold or the stage
+stops. Every column is kept as text, with typed `sa_key`, `sa_amount`, `sa_action_date`, `sa_base_date` beside them.
+Tables: `sub_contract`, `sub_assistance`, `sub_award` (rows and amount per prime award key), `sub_window`,
+`sub_meta`. An empty window has no zip and so no date: the build stops unless `--allow-empty`.
+
+To turn it on: mount the file's folder read-only into the query service and set `USASPENDING_SUBAWARDS_DB`, run
+`compare_live.py --only search_subawards,get_award_subaward_count`, then add the two tools to `USASPENDING_COPY_TOOLS`.
+To refresh: run `get_subawards.sh` into a new folder (a fresh `done.log`; YEARS from 2008 if the first run had them),
+build there, and move the new file over the live one (the service reopens it within seconds).
 
 ## compare_live.py
 
@@ -685,7 +742,7 @@ call per keyword), so profiles and children of a child (Booz Allen), parents (Lo
 Dynamics), a university and a small business are compared without known hashes. A `?year=` in a question's path is
 sent to the copy as a parameter.
 
-About 160 questions (plus the day totals) across every tool the copy answers or may answer (`get_award_funding` passes until the File C copy is on; the `assistance:` ones until the assistance copy
+About 175 questions (plus the day totals) across every tool the copy answers or may answer (`get_award_funding` passes until the File C copy is on, `search_subawards` and `get_award_subaward_count` until the subaward copy is on; the `assistance:` ones until the assistance copy
 is on; a contracts-only answer's assistance figures are not compared), each sent to the copy and to api.usaspending.gov (2 s apart);
 counts, totals, top results and award amounts are compared (category rows: every field). Grant, loan and direct-payment questions ask for every
 code of the group, F codes included (`assistance.py`'s `GROUPS`). One copy-only question checks the assistance

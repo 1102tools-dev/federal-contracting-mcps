@@ -1,10 +1,15 @@
 #!/bin/bash
 # Subaward bulk downloads in small windows (USAspending's generator fails on a whole fiscal year, e.g. FY2011's
-# ~43k rows with a generic "An error occurred"). Fetch only; nothing builds a subaward copy from these yet.
+# ~43k rows with a generic "An error occurred"). build_subawards.py turns them into the copy's subaward file.
 #
 #   get_subawards.sh DIR                     quarters of FY2011 through the current fiscal year
 #   YEARS="2011 2012" get_subawards.sh DIR   those fiscal years only
 #   WINDOW=month get_subawards.sh DIR        month windows from the start
+#   TAIL=1 get_subawards.sh DIR              also the window not yet ended: from the start of the current quarter
+#                                            (month with WINDOW=month) through 366 days later (the most USAspending
+#                                            allows), so subawards dated this quarter, or later, are in a file too.
+#                                            Labelled TAIL{start}_{end}_{today}: asked once a day, never "done" for
+#                                            good; build_subawards.py uses the newest.
 #
 # DIR/zips/  FY2011Q1_<USAspending's file name>.zip (FY2011P01_... for month windows; P01 = October)
 # DIR/done.log  "done LABEL ROWS rows FILE MB" or "empty LABEL": a window listed there is never asked again (a
@@ -117,6 +122,20 @@ fetch() {
   return 1
 }
 
+# tail_window: "START END" of the window not yet ended (TAIL=1).
+tail_window() {
+  python3 - "$TODAY" "$WINDOW" <<'PY'
+import datetime as dt, sys
+t, kind = dt.date.fromisoformat(sys.argv[1]), sys.argv[2]
+if kind == "quarter":
+    m = t.month - (t.month - 10) % 3   # fiscal quarters start in October, January, April and July
+    start = dt.date(t.year, m, 1)
+else:
+    start = t.replace(day=1)
+print(start, start + dt.timedelta(days=366))
+PY
+}
+
 cur=$(python3 -c "import datetime as d,sys; t=d.date.fromisoformat(sys.argv[1]); print(t.year + (t.month >= 10))" "$TODAY")
 YEARS=${YEARS:-$(seq 2011 "$cur")}
 for fy in $YEARS; do
@@ -147,5 +166,10 @@ for fy in $YEARS; do
   done 3< <(windows "$fy" "$WINDOW")
   note "FY$fy pass finished"
 done
+if [ "${TAIL:-0}" = 1 ]; then
+  read -r ts te < <(tail_window)
+  label="TAIL${ts}_${te}_${TODAY}"
+  done_already "$label" || fetch "$label" "$ts" "$te" || failed=$((failed+1))
+fi
 if [ "$failed" -gt 0 ]; then note "$failed windows failed; run again to retry them"; exit 1; fi
 note "all done"
