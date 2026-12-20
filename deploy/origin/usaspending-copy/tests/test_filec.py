@@ -150,6 +150,149 @@ def test_verify_finds_a_broken_file(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# One zip per agency (FY2020 on: USAspending cannot generate the whole-year file)
+# ---------------------------------------------------------------------------
+
+def agency_zip(folder, fy: int, code: str, parts: dict[str, str], stamp: str = STAMP) -> str:
+    """Named as the agency downloader saves USAspending's one-agency download: CODE_ + the generated name."""
+    prefix = f"FY{fy}Q1-P12_{code}_TAS"
+    os.makedirs(str(folder), exist_ok=True)
+    path = os.path.join(str(folder), f"{code}_{prefix}_AccountBreakdownByAward_{stamp}.zip")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for cat, src in parts.items():
+            z.write(src, f"{prefix}_{cat}_AccountBreakdownByAward_{stamp}_1.csv")
+    return path
+
+
+def stage_many(srcs, stage_dir, **kw) -> None:
+    build_filec.stage(SimpleNamespace(srcs=list(srcs), stage_dir=stage_dir, fy=kw.get("fy"), scratch=None, threads=1,
+                                      memory="256MB", agencies=kw.get("agencies"), done_log=kw.get("done_log")))
+
+
+def agency_csvs(tmp_path):
+    """GSA (047) and VA (036) rows of FY2021, as their two one-agency downloads would hold them."""
+    g, v = str(tmp_path / "g.csv"), str(tmp_path / "v.csv")
+    write_csv(g, [row(TO1, GSA, "FY2021P03", "1.00", lmd="2021-01-20"),
+                  row(TO2, GSA, "FY2021P03", "2.00", lmd="2021-01-20")])
+    write_csv(v, [row(TO1, VA, "FY2021P03", "4.00", fa="036-0160", lmd="2021-01-21"),
+                  row("", VA, "FY2021P03", "8.00", piid="CALL9", fa="036-0160", lmd="2021-01-21")])
+    return g, v
+
+
+def test_stage_takes_a_folder_of_agency_zips(tmp_path):
+    g, v = agency_csvs(tmp_path)
+    d = tmp_path / "zips-agency" / "FY2021"
+    agency_zip(d, 2021, "047", {"Contracts": g})
+    agency_zip(d, 2021, "036", {"Contracts": v})
+    stage_many([str(d)], str(tmp_path / "st"))
+    info = json.loads((tmp_path / "st" / "filec-FY2021.json").read_text())
+    assert info["source"] == "agency" and info["agencies"] == ["036", "047"] and info["rows"] == 4
+    assert {z["agency"]: (z["rows"], z["reporting_agencies"]) for z in info["zips"]} == {"036": (2, [VA]),
+                                                                                        "047": (2, [GSA])}
+    out = str(tmp_path / "fc.duckdb")
+    build(str(tmp_path / "st"), out)
+    res = build_filec.verify(out)
+    assert res["ok"] and res["agencies_by_fy"] == {"2021": ["036", "047"]} and res["rows"] == 4
+
+
+def test_stage_takes_a_glob_and_keeps_the_newest_zip_per_agency(tmp_path):
+    g, v = agency_csvs(tmp_path)
+    d = tmp_path / "z"
+    old = str(tmp_path / "old.csv")
+    write_csv(old, [row(TO1, GSA, "FY2021P03", "999.00", lmd="2021-01-20")])
+    agency_zip(d, 2021, "047", {"Contracts": old}, stamp="2026-12-01_H01M00S00123456")
+    agency_zip(d, 2021, "047", {"Contracts": g}, stamp="2026-12-20_H11M44S13718084")
+    agency_zip(d, 2021, "036", {"Contracts": v})
+    stage_many([str(d / "*.zip"), str(d / "036_*.zip")], str(tmp_path / "st"))  # 036 named twice: once
+    info = json.loads((tmp_path / "st" / "filec-FY2021.json").read_text())
+    assert info["rows"] == 4 and [s["agency"] for s in info["skipped"]] == ["047"]
+    assert info["generated"] == "2026-12-20T11:44:13"
+    con = duckdb.connect()
+    total = con.execute(f"SELECT sum(transaction_obligated_amount) FROM "
+                        f"'{tmp_path / 'st' / 'filec-FY2021.parquet'}'").fetchone()[0]
+    assert float(total) == 15.0
+
+
+def test_stage_refuses_whole_year_and_agency_zips_together(tmp_path):
+    g, v = agency_csvs(tmp_path)
+    d = tmp_path / "z"
+    agency_zip(d, 2021, "047", {"Contracts": g})
+    whole = make_zip(d, 2021, {"Contracts": g})
+    with pytest.raises(SystemExit, match="same rows"):
+        stage_many([str(d)], str(tmp_path / "st"))
+    with pytest.raises(SystemExit, match="more than one fiscal year"):
+        stage_many([whole, agency_zip(tmp_path / "y", 2022, "036", {"Contracts": v})], str(tmp_path / "st"))
+    assert not (tmp_path / "st" / "filec-FY2021.json").exists()
+
+
+def test_stage_stops_on_a_row_in_two_agency_zips(tmp_path):
+    g, _ = agency_csvs(tmp_path)
+    d = tmp_path / "z"
+    agency_zip(d, 2021, "047", {"Contracts": g})
+    agency_zip(d, 2021, "036", {"Contracts": g})  # the same rows under another agency's name
+    with pytest.raises(SystemExit, match="more than one zip"):
+        stage_many([str(d)], str(tmp_path / "st"))
+
+
+def test_verify_names_missing_agencies(tmp_path, capsys):
+    g, v = agency_csvs(tmp_path)
+    d = tmp_path / "z"
+    agency_zip(d, 2021, "047", {"Contracts": g})
+    agency_zip(d, 2021, "036", {"Contracts": v})
+    lst = tmp_path / "agency_ids.txt"
+    lst.write_text("1 036\n2 047\n3 012\n4 089\n")
+    done = tmp_path / "agency_done.log"
+    done.write_text("done FY2021 047 2 rows 1 MB\nempty FY2021 089\nempty FY2020 012\n")
+    stage_many([str(d)], str(tmp_path / "st"), agencies=str(lst), done_log=str(done))
+    assert "listed agencies have no zip: 012" in capsys.readouterr().out
+    # An older whole-year FY2019 file beside it is "all" and not checked against the list.
+    p = str(tmp_path / "c19.csv")
+    write_csv(p, [row(TO1, GSA, "FY2019P09", "1.00")])
+    stage(make_zip(tmp_path, 2019, {"Contracts": p}), str(tmp_path / "st"))
+    write_csv(p, [row(TO1, GSA, "FY2020P09", "1.00")])
+    stage(make_zip(tmp_path, 2020, {"Contracts": p}), str(tmp_path / "st"))
+    out = str(tmp_path / "fc.duckdb")
+    build(str(tmp_path / "st"), out)
+    res = build_filec.verify(out, str(lst), str(done))
+    assert not res["ok"] and res["missing_agencies"] == {"2021": ["012"]}
+    assert res["agencies_by_fy"] == {"2019": "all", "2020": "all", "2021": ["036", "047"]}
+    assert build_filec.verify(out, str(lst), str(done), allow_missing=True)["ok"]
+    capsys.readouterr()
+    assert build_filec.main(["verify", out, "--agencies", str(lst), "--done-log", str(done)]) == 1
+    assert "012" in json.loads(capsys.readouterr().out)["problems"][0]
+    with pytest.raises(SystemExit, match="verify failed"):
+        build_filec.build(SimpleNamespace(stage_dir=str(tmp_path / "st"), out=out, threads=1, memory="256MB",
+                                          agencies=str(lst), done_log=str(done)))
+
+
+def test_zip_names(tmp_path):
+    names = {"FY2017_FY2017Q1-P12_All_TAS_AccountBreakdownByAward_2026-12-18_H10M11S12.zip": (2017, "All"),
+             "FY2019Q1-P12_All_TAS_AccountBreakdownByAward_2026-12-18_H10M11S12.zip": (2019, "All"),
+             "012_FY2020Q1-P12_012_TAS_AccountBreakdownByAward_2026-12-20_H11M44S13718084.zip": (2020, "012"),
+             "FY2018.zip": (2018, "All")}
+    for n, want in names.items():
+        (tmp_path / n).write_bytes(b"")
+        info = build_filec.zip_info(str(tmp_path / n))
+        assert (info["fy"], info["agency"]) == want
+    (tmp_path / "012_FY2020Q1-P12_013_TAS_AccountBreakdownByAward_x.zip").write_bytes(b"")
+    with pytest.raises(SystemExit, match="differ"):
+        build_filec.zip_info(str(tmp_path / "012_FY2020Q1-P12_013_TAS_AccountBreakdownByAward_x.zip"))
+
+
+def test_agency_zip_columns_match_the_whole_year_zip(tmp_path):
+    """A one-agency download is the same generator with an agency filter: the same header (the real FY2019 sample's)
+    staged either way gives the same rows."""
+    whole = make_zip(tmp_path, 2019, {"Contracts": SAMPLE_CONTRACTS, "Unlinked": SAMPLE_UNLINKED})
+    stage(whole, str(tmp_path / "a"))
+    one = agency_zip(tmp_path / "g", 2019, "097", {"Contracts": SAMPLE_CONTRACTS, "Unlinked": SAMPLE_UNLINKED})
+    stage_many([one], str(tmp_path / "b"))
+    con = duckdb.connect()
+    q = "SELECT * FROM '{}' ORDER BY ALL"
+    assert con.execute(q.format(tmp_path / "a" / "filec-FY2019.parquet")).fetchall() == \
+        con.execute(q.format(tmp_path / "b" / "filec-FY2019.parquet")).fetchall()
+
+
+# ---------------------------------------------------------------------------
 # Freshness against USAspending's submission records
 # ---------------------------------------------------------------------------
 

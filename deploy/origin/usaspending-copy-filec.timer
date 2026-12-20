@@ -1,0 +1,12 @@
+[Unit]
+Description=Monthly File C refresh for the USAspending copy (runs only once refresh-enabled exists; see the service)
+
+[Timer]
+# Agencies publish File C monthly; the run waits for the nightly contracts sync if it is still going.
+OnCalendar=*-*-20 14:00:00 UTC
+Persistent=true
+RandomizedDelaySec=30m
+Unit=usaspending-copy-filec.service
+
+[Install]
+WantedBy=timers.target

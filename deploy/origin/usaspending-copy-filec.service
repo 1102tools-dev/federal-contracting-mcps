@@ -1,0 +1,30 @@
+[Unit]
+Description=Monthly File C refresh for the USAspending copy (current and previous fiscal year, one download per agency)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+# Off until the operator enables it: touch this file (rm it to turn the refresh off again). See the README's File C
+# section. Without it the timer still fires, and the run is skipped.
+ConditionPathExists=/var/lib/usaspending-filec/refresh-enabled
+
+[Service]
+Type=oneshot
+# One request at a time, at least 3 s apart; stops on a 403, 429 or Access Denied (exit 2); waits while the contracts
+# sync, the compare or a reference refresh is active (exit 4 after 12 h). Exit 5 = built, but some agencies'
+# downloads failed (their older zips were used); exit 6 = stage or build failed and the live file stayed.
+# The name matches copy-health.py's *copy* pattern, so a failed run is mailed like the other copy units.
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+User=origin
+SupplementaryGroups=docker
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/usaspending-copy/filec_refresh.py --dir /var/lib/usaspending-filec --out /var/lib/usaspending-filec/filec.duckdb
+ExecStopPost=-/bin/sh -c 'docker ps -q --filter label=mcp-origin.job=usaspending-copy-filec | xargs -r docker kill'
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=usaspending-copy-filec
+# About 110 agencies x 2 years, each a request, polls and a download, 3 s apart; plus waits and the build.
+TimeoutStartSec=24h
+TimeoutStopSec=2min
+Nice=10
+IOSchedulingClass=idle
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
