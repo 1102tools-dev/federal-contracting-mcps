@@ -645,6 +645,8 @@ def main(argv: list[str] | None = None) -> int:
     ld.add_argument("--pg-dump-version")
     v = sub.add_parser("verify")
     v.add_argument("path")
+    v.add_argument("--image", default="mcp-origin/usaspending-copy:live",
+                   help="the copy's image, used when this Python has no DuckDB")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "fetch":
@@ -656,6 +658,11 @@ def main(argv: list[str] | None = None) -> int:
             extract(a.dir, os.path.basename(path), a.work, a.out, a.pg_image, a.jobs, a.image)
         elif a.cmd == "load":
             load(a.csv_dir, a.out, a.dump_file, a.pg_dump_version or None)
+        elif duckdb is None:  # the host: the same check in the copy's image, no network, read-only
+            d = os.path.dirname(os.path.abspath(a.path))
+            return subprocess.run(["docker", "run", "--rm", "--init", "--network", "none", "-v", f"{d}:/in:ro",
+                                   a.image, "python", "build_recipients.py", "verify",
+                                   "/in/" + os.path.basename(a.path)]).returncode
         else:
             r = verify(a.path)
             print(json.dumps(r, indent=1, default=str))
