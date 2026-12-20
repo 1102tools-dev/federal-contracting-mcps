@@ -489,7 +489,29 @@ only after a clean live compare.
 Source: USAspending's custom account download, one per fiscal year, FY2017 (the first DATA Act submissions) to the
 current one: `POST /api/v2/download/accounts/` with `{"account_level": "treasury_account", "filters":
 {"submission_types": ["award_financial"], "fy": N, "period": 12, "agency": "all"}}`. The zip holds
-`*_Contracts_AccountBreakdownByAward_*_N.csv`, `*_Assistance_..._N.csv` and `*_Unlinked_..._N.csv`. What it holds
+`*_Contracts_AccountBreakdownByAward_*_N.csv`, `*_Assistance_..._N.csv` and `*_Unlinked_..._N.csv`.
+
+USAspending's generator fails on the whole-year file for FY2020 on, so those years come as one download per toptier
+agency (`"agency"`: USAspending's internal toptier id), saved by the agency downloader as
+`zips-agency/FY{N}/CODE_FY{N}Q1-P12_CODE_TAS_AccountBreakdownByAward_<generated>.zip` (CODE = toptier code). Same
+generator, same columns (the agency filter only narrows the rows: each Treasury account belongs to one agency);
+`stage` checks every CSV's header against the same required list either way, and a test stages one CSV set both
+ways and gets identical rows. `stage` takes one fiscal year's zips as files, folders or globs and treats them
+together as that year:
+
+- whole-year and one-agency zips of the same year are refused together (they hold the same rows);
+- of two zips for the same agency (fetched again), the newest by the generated time in its name is kept (the
+  others are listed in the year's JSON as `skipped`); a zip named twice counts once;
+- a row identical in every kept column in two agencies' zips stops the stage (overlapping downloads or a renamed
+  zip would otherwise count it twice);
+- the year's JSON lists each zip with its agency code, rows and reporting agency names.
+
+`verify` reports `agencies_by_fy` (`"all"` for a whole-year file, else the codes staged) and, with `--agencies
+agency_ids.txt`, fails when a listed agency is missing from a year split by agency (`missing_agencies`); `--done-log
+agency_done.log` excuses an agency recorded as `empty FY{N} CODE` (no rows that year), and `--allow-missing` turns
+the failure into a warning. `build --agencies ... --done-log ...` runs that check before renaming the file in.
+
+What a download holds
 (usaspending-api `download/delta_downloads/award_financial.py`, `delta_models/award_financial_download.py`):
 
 - Every submission of fiscal year N: monthly periods 1-12 and quarters 1-4 (period 12 is only the upper bound). One
@@ -523,9 +545,10 @@ the final submissions sum to zero. Subaward totals, business categories and PSC 
 detail keeps passing (`award_detail_needs_subawards`); with `USASPENDING_COPY_INEXACT=award_detail` the side-by-side
 answer uses File C's exact sums.
 
-    build_filec.py stage FY{N}...zip STAGE_DIR       one year -> STAGE_DIR/filec-FY{N}.parquet + .json (counts)
+    build_filec.py stage ZIP|DIR|GLOB... STAGE_DIR   one year -> STAGE_DIR/filec-FY{N}.parquet + .json (counts)
     build_filec.py build STAGE_DIR filec.duckdb      every staged year -> one file (fc, fc_ids, fc_sub, fc_meta)
-    build_filec.py verify filec.duckdb               read-only check (JSON; exit 1 on a problem)
+    build_filec.py verify filec.duckdb [--agencies agency_ids.txt --done-log agency_done.log]
+                                                     read-only check (JSON; exit 1 on a problem)
     build_filec.py stale filec.duckdb ref/filec_submissions.json   which fiscal years to download again
 
 Each CSV is read single-threaded and strictly (a malformed row stops the stage) and counted twice, by DuckDB and by
@@ -550,23 +573,62 @@ Freshness (checked per answer; any failure passes):
   to another award (USAspending may link it to this award later); the award must be in the contracts copy (or the
   assistance copy, for `ASST_` ids) with the agencies its rows name.
 
-Refresh (to be wired into `sync.py`; nothing fetches downloads yet): after the daily snapshot, run `build_filec.py
-stale`. For each fiscal year in `refetch_fys` (the current year after each monthly reveal, an older year when an
-agency republished it), request the download above for that year, poll `GET /api/v2/download/status/?file_name=...`
-until it is finished, fetch the zip from the URL it gives, `stage` it into the staging folder (replacing that year's
-files), `build`, `verify`, and rename the new file over the live one (the service opens the new file within 5 s).
-The current fiscal year therefore comes again at least monthly; a year nobody republished is never fetched again.
+Building on the Origin (in the copy's image, no network, as the other builders), from the File C folder DIR (the
+downloads: `zips/` with the FY2017-FY2019 whole-year zips, `zips-agency/FY2020`... with one zip per agency,
+`agency_ids.txt`, `agency_done.log`):
 
-Building on the Origin (in the copy's image, no network, as the other builders):
-
-    for z in FY20*.zip; do python3 build_filec.py stage "$z" filec-stage; done
-    python3 build_filec.py build filec-stage filec.duckdb --threads 4 --memory 8GB
-    python3 build_filec.py verify filec.duckdb
+    cd DIR
+    for fy in 2017 2018 2019; do python3 build_filec.py stage zips/FY${fy}*.zip stage --fy $fy; done
+    for fy in $(seq 2020 2026); do
+      python3 build_filec.py stage zips-agency/FY$fy stage --fy $fy --agencies agency_ids.txt --done-log agency_done.log
+    done
+    python3 build_filec.py build stage filec.duckdb --threads 4 --memory 8GB --agencies agency_ids.txt --done-log agency_done.log
+    python3 build_filec.py verify filec.duckdb --agencies agency_ids.txt --done-log agency_done.log
     python3 ref_snapshot.py --out ref --only filec     (network; the daily snapshot)
     python3 build_filec.py stale filec.duckdb ref/filec_submissions.json
 
+(Years already staged stay: staging FY2020 on does not touch FY2017-FY2019's files. Stage FY2027 the same way once
+its zips exist; `build` needs every year from FY2017 contiguous.)
+
+Monthly refresh (`filec_refresh.py`, unit `usaspending-copy-filec.service` and its timer, the 20th at 14:00 UTC;
+off by default). Each run asks for the current and the previous fiscal year once per agency in `agency_ids.txt`
+(about 220 downloads), downloads each zip into `zips-agency/FY{N}/` beside the older one and checks it, then stages
+each year that got a new zip, builds with the agency check, and only then moves the superseded zips to `zips-superseded/FY<year>/` (kept, never deleted, and outside the build's folder). The new file
+replaces the live one by rename (the service opens it within 5 s); a stage or build failure keeps the live file
+(exit 6). Pacing: one request at a time, at least 3 s apart (`--gap`, never under 2) including status polls and
+downloads; a 403, a 429 or "Access Denied" stops the run at once (exit 2); before every request it waits while the
+contracts sync, the compare or a reference refresh is active, or the pause file exists (exit 4 after 12 h). An
+agency whose generation fails keeps its older zip (exit 5 after the build). `refresh_done.log` records each agency
+fetched in the month's run, so a run that stopped resumes where it left off. The unit's name matches the copy units'
+failure mail. Older years are not refetched by this; `build_filec.py stale` still names a year an agency republished
+(fetch it with the agency downloader for that year, then stage and build as above).
+
+To enable it on the Origin (after the full build above):
+
+    sudo ln -s DIR /var/lib/usaspending-filec        (the unit's --dir; the live file is DIR/filec.duckdb)
+    python3 filec_refresh.py --dir DIR --out DIR/filec.duckdb --dry-run      (lists the downloads; no requests)
+    touch /var/lib/usaspending-filec/refresh-enabled    (the unit's ConditionPathExists; rm it to turn it off)
+    sudo systemctl start usaspending-copy-filec.service  (a first run now, or wait for the timer)
+
+`install-units.sh` installs and starts the timer like the others, but each run is skipped until `refresh-enabled`
+exists. Do not run the agency downloader for the same years while the refresh runs (they would ask twice).
+
 To turn it on: mount the file's folder read-only into the query service, set `USASPENDING_FILEC_DB`, refresh the
 snapshot daily, run `compare_live.py --only get_award_funding`, then add the tool.
+
+## Subaward downloads (fetch only)
+
+USAspending's subaward bulk generation fails for a whole fiscal year (FY2011, about 43k rows: a generic "An error
+occurred"). `get_subawards.sh DIR` asks for them in quarter windows instead (`WINDOW=month` for month windows;
+`YEARS="2011 2012"` for some years; default FY2011 through the current one), with the same rules as the File C
+downloaders: one request at a time, at least `GAP` (3, never under 2) seconds apart including polls and downloads,
+a stop on a 403, 429 or "Access Denied" (exit 2), waiting while another USAspending job runs. Only windows that
+ended before today are asked. A quarter that fails is asked again as its three months; a month that fails is logged
+and asked again on the next run (exit 1). Each zip is checked (`zipfile.testzip`, holds a CSV) before
+`DIR/done.log` records it; windows listed there (done or empty) are skipped, so the script can simply be run again.
+Zips land in `DIR/zips/` as `FY2011Q1_<file name>.zip`. Nothing builds a subaward copy from them yet.
+
+    nohup ./get_subawards.sh DIR >/dev/null 2>&1 &        then: tail DIR/run.log DIR/done.log
 
 ## compare_live.py
 
