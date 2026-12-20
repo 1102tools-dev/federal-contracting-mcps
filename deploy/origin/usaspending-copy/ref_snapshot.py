@@ -19,6 +19,11 @@ Writes, in DIR:
                          1,000-2,000 requests: one to two hours at the 2 s pace)
   naics.json             the NAICS tree (2, 4 and 6 digit) with descriptions
   psc.json               the PSC tree with ancestors and descriptions
+  filec_submissions.json  (--only filec) USAspending's revealed submission windows
+                         (/api/v2/references/submission_periods/) and every agency's submission publication dates per
+                         fiscal year from FY2017 (/api/v2/reporting/agencies/publish_dates/): the File C copy answers
+                         only while this is under a day old and its rows match these dates (about 20 requests;
+                         refresh daily)
   snapshot.json          when it ran, counts, checks and gaps
 
 Rules it keeps: standard library only, at most one request per second,
@@ -181,6 +186,55 @@ def snap_toptier(http, out=None):
     for r in (data or {}).get("results", []):
         rows.append({k: r.get(k) for k in ("agency_id", "toptier_code", "abbreviation", "agency_name", "agency_slug")})
     return sorted(rows, key=lambda r: str(r.get("agency_name") or ""))
+
+
+# --------------------------------------------------------------------------
+# File C submissions (filec.py / build_filec.py status)
+
+SUBMISSION_PERIODS_PATH = "/api/v2/references/submission_periods/"
+PUBLISH_DATES_PATH = "/api/v2/reporting/agencies/publish_dates/"
+FILEC_FIRST_FY = 2017
+PUBLISH_DATES_LIMIT = 100
+
+
+def _fresh(http, path):
+    """GET asked anew (never from the cache): these records change when agencies publish."""
+    cached = http._key("GET", path, None)
+    if os.path.exists(cached):
+        os.remove(cached)
+    return http.get(path)
+
+
+def snap_filec(http, out, cur_fy, gaps):
+    """filec_submissions.json: {"fetched_at", "windows": revealed submission windows, "publish_dates": {fy: rows}}.
+    Written only when every request succeeded (a partial snapshot would make the copy think files are stale or, worse,
+    current)."""
+    fetched_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    wins = _fresh(http, SUBMISSION_PERIODS_PATH)
+    periods = (wins or {}).get("available_periods")
+    if not isinstance(periods, list) or not periods:
+        gaps.append("filec: no submission windows")
+        return None
+    newest = max(int(w["submission_fiscal_year"]) for w in periods)
+    dates = {}
+    for fy in range(FILEC_FIRST_FY, max(newest, cur_fy) + 1):
+        rows, page = [], 1
+        while True:
+            q = urllib.parse.urlencode({"fiscal_year": fy, "limit": PUBLISH_DATES_LIMIT, "page": page,
+                                        "sort": "agency_name", "order": "asc"})
+            data = _fresh(http, PUBLISH_DATES_PATH + "?" + q)
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                gaps.append("filec: publish dates FY%d page %d failed" % (fy, page))
+                return None
+            rows += data["results"]
+            if not (data.get("page_metadata") or {}).get("hasNext"):
+                break
+            page += 1
+        dates[str(fy)] = rows
+        log("filec: FY%d, %d agencies" % (fy, len(rows)))
+    snap = {"fetched_at": fetched_at, "windows": periods, "publish_dates": dates}
+    write_json(out, "filec_submissions.json", snap)
+    return snap
 
 
 # --------------------------------------------------------------------------
@@ -578,7 +632,7 @@ def main(argv=None):
     ap.add_argument("--award-ids", default=",".join(DEFAULT_AWARD_IDS),
                     help="generated award ids to read for subtier code checks (comma list)")
     ap.add_argument("--only", default="toptier,agencies,naics,psc",
-                    help="parts to run (comma list of toptier,agencies,naics,psc)")
+                    help="parts to run (comma list of toptier,agencies,naics,psc,filec)")
     ap.add_argument("--max-requests", type=int, default=None, help="stop after this many network requests")
     args = ap.parse_args(argv)
 
@@ -623,6 +677,15 @@ def main(argv=None):
             files["psc"] = write_json(out, "psc.json", psc)
             counts["psc_nodes"] = len(psc)
             counts["psc_leaves"] = sum(1 for r in psc if r["is_leaf"])
+        if "filec" in parts:
+            log("filec submissions")
+            fsnap = snap_filec(http, out, cur_fy, gaps)
+            if fsnap is None:
+                status = "failed: filec submissions incomplete"
+            else:
+                files["filec"] = os.path.join(out, "filec_submissions.json")
+                counts["filec_windows"] = len(fsnap["windows"])
+                counts["filec_fiscal_years"] = len(fsnap["publish_dates"])
     except Blocked as e:
         status = "stopped: " + str(e)
         print("STOPPED: " + str(e), file=sys.stderr)

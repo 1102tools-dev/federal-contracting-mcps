@@ -109,8 +109,8 @@ the 2 s pace); then `--only toptier` daily.
   amount, USAspending's business categories and PSC parents from its PSC table (3-character research and
   development rows the snapshot lacks); assistance adds `cfda_info` from the assistance listing table and the
   funding opportunity. None is in the award files: the copy passes (`USASPENDING_COPY_INEXACT=award_detail` answers
-  with them approximated, for side-by-side checks only). Needed to answer: File C by award ("Account Breakdown by
-  Award", `POST /api/v2/download/accounts/`), subaward files (`bulk_download/awards/` with `sub_award_types`), the
+  with them approximated, for side-by-side checks only). Needed to answer: File C by award (now the File C copy
+  below, which supplies the account sums), subaward files (`bulk_download/awards/` with `sub_award_types`), the
   PSC manual file USAspending loads (`load_psc.py`), and the business-category rules of `business_categories`.
 - spending_by_transaction sorts its index on the one requested field with no tie-breaker (Elasticsearch keeps its
   own document order for ties), so a page where the sort value ties on or beside the page passes. The tool's
@@ -324,13 +324,102 @@ To turn it on (after a live compare): build the file from full files on a big ma
 its folder read-only into the query service and set `USASPENDING_ASSISTANCE_DB`, add `--assistance DIR` to the sync
 unit, then add the assistance questions' tools to the copy's tool list.
 
+## File C copy (account rows by award; off unless `USASPENDING_FILEC_DB`)
+
+With `USASPENDING_FILEC_DB` naming `build_filec.py`'s DuckDB file, the query service answers
+`POST /api/v2/awards/funding/` (get_award_funding) from it, and award detail can take its account sums from it.
+Without the variable nothing changes. No tool is switched on by this: add `get_award_funding` to the copy's tool list
+only after a clean live compare.
+
+Source: USAspending's custom account download, one per fiscal year, FY2017 (the first DATA Act submissions) to the
+current one: `POST /api/v2/download/accounts/` with `{"account_level": "treasury_account", "filters":
+{"submission_types": ["award_financial"], "fy": N, "period": 12, "agency": "all"}}`. The zip holds
+`*_Contracts_AccountBreakdownByAward_*_N.csv`, `*_Assistance_..._N.csv` and `*_Unlinked_..._N.csv`. What it holds
+(usaspending-api `download/delta_downloads/award_financial.py`, `delta_models/award_financial_download.py`):
+
+- Every submission of fiscal year N: monthly periods 1-12 and quarters 1-4 (period 12 is only the upper bound). One
+  row per `financial_accounts_by_awards` row: `transaction_obligated_amount` is that period's obligation,
+  `gross_outlay_amount_FYB_to_period_end` the row's own cumulative outlay (not only the year-end's).
+- Rows whose obligation, outlay and USSGL 4872/4972 adjustments are all zero or empty are left out of the download.
+  `/awards/funding/` still lists them: an award with no rows in the file passes (`USASPENDING_FILEC_EMPTY=answer`
+  answers "no rows" instead, once compares show such awards are rare), and an award with some rows could still miss
+  an all-zero row (the compare would show it as a row count difference).
+- `award_unique_key` is the generated id of the award the row is linked to (the same key the contracts and
+  assistance copies use), empty when unlinked. `last_modified_date` is the submission's publication date.
+  `submission_period` is `FY2019Q2` (quarterly: period = quarter x 3) or `FY2021P07` (monthly: quarter = its quarter).
+- The FY2019 sample (DoD, quarterly that year) holds Q1-Q4 rows; its "assistance" sample's rows have no award key,
+  agency or award type: they are unlinked rows (the `Unlinked` file's layout), with PIIDs or FAINs.
+
+Mapping to `/awards/funding/` (`awards/v2/views/funding.py`): `transaction_obligated_amount`,
+`gross_outlay_amount` (the row's `gross_outlay_amount_by_award_cpe`), `disaster_emergency_fund_code`,
+`federal_account` = `federal_account_symbol`, `account_title` = `federal_account_name`, `object_class` /
+`object_class_name` = `object_class_code` / `_name`, `program_activity_code` / `_name`, `reporting_fiscal_year`,
+`reporting_fiscal_quarter`, `reporting_fiscal_month` (the period), `is_quarterly_submission`. The agency names are the
+award's toptier awarding and funding agencies (from the award, not the row), with slugs; their four numeric ids are
+USAspending's internal ids, null in the copy (compare skips them unless `--strict-ids`). Live shows only submissions
+whose window is revealed, sorts by one field (Postgres: NULLs last ascending, first descending) with no tie-breaker:
+any tie on or beside the page passes, and text sorts pass where collation could change the order.
+
+Award detail (`awards/v2/data_layer/orm.py`): per disaster code (rows whose code is in USAspending's code table),
+obligations summed over every submission and outlays (gross outlay + 4872 + 4972) over each agency's final submission
+of each fiscal year (its submission in the year's latest revealed window, `populate_is_final_balances_for_fy.py`),
+ordered by obligation (ties pass); `total_outlay` sums the final submissions' rows that have a gross outlay, null when
+the final submissions sum to zero. Subaward totals, business categories and PSC parents are still missing, so award
+detail keeps passing (`award_detail_needs_subawards`); with `USASPENDING_COPY_INEXACT=award_detail` the side-by-side
+answer uses File C's exact sums.
+
+    build_filec.py stage FY{N}...zip STAGE_DIR       one year -> STAGE_DIR/filec-FY{N}.parquet + .json (counts)
+    build_filec.py build STAGE_DIR filec.duckdb      every staged year -> one file (fc, fc_ids, fc_sub, fc_meta)
+    build_filec.py verify filec.duckdb               read-only check (JSON; exit 1 on a problem)
+    build_filec.py stale filec.duckdb ref/filec_submissions.json   which fiscal years to download again
+
+Each CSV is read single-threaded and strictly (a malformed row stops the stage) and counted twice, by DuckDB and by
+Python's csv module; the counts must agree, and amounts, dates and periods that do not parse stop it. `build` checks
+the staged counts again and runs `verify` (counts against `fc_meta`, the CSV counts, sort order, one publication date
+per submission, contiguous years) before renaming the file into place.
+
+Freshness (checked per answer; any failure passes):
+
+- `ref/filec_submissions.json` (`ref_snapshot.py --only filec`, about 20 requests): the revealed submission windows
+  (`/api/v2/references/submission_periods/`) and every agency's revealed submissions with their publication dates
+  (`/api/v2/reporting/agencies/publish_dates/`, FY2017 on). It must be under `USASPENDING_FILEC_SNAPSHOT_MAX_HOURS`
+  (24) old: refresh it daily, after the contracts sync.
+- The file must hold every fiscal year from FY2017 to the newest revealed window's (so the new fiscal year's file is
+  needed once its first window is revealed).
+- No agency that reported rows for the award, nor its awarding or funding agency, may be stale: a revealed submission
+  missing from the file, published again since (its date differs from the file's), or in the file but no longer on
+  live. Agencies are matched by name (the file has the CGAC name, the snapshot the toptier name); an unmatched name
+  counts as stale. File C is published monthly, and agencies republish earlier periods, so this is what keeps answers
+  exact between downloads.
+- No row elsewhere in the file shares the award's PIID (with its parent PIID), FAIN or URI while unlinked or linked
+  to another award (USAspending may link it to this award later); the award must be in the contracts copy (or the
+  assistance copy, for `ASST_` ids) with the agencies its rows name.
+
+Refresh (to be wired into `sync.py`; nothing fetches downloads yet): after the daily snapshot, run `build_filec.py
+stale`. For each fiscal year in `refetch_fys` (the current year after each monthly reveal, an older year when an
+agency republished it), request the download above for that year, poll `GET /api/v2/download/status/?file_name=...`
+until it is finished, fetch the zip from the URL it gives, `stage` it into the staging folder (replacing that year's
+files), `build`, `verify`, and rename the new file over the live one (the service opens the new file within 5 s).
+The current fiscal year therefore comes again at least monthly; a year nobody republished is never fetched again.
+
+Building on the Origin (in the copy's image, no network, as the other builders):
+
+    for z in FY20*.zip; do python3 build_filec.py stage "$z" filec-stage; done
+    python3 build_filec.py build filec-stage filec.duckdb --threads 4 --memory 8GB
+    python3 build_filec.py verify filec.duckdb
+    python3 ref_snapshot.py --out ref --only filec     (network; the daily snapshot)
+    python3 build_filec.py stale filec.duckdb ref/filec_submissions.json
+
+To turn it on: mount the file's folder read-only into the query service, set `USASPENDING_FILEC_DB`, refresh the
+snapshot daily, run `compare_live.py --only get_award_funding`, then add the tool.
+
 ## compare_live.py
 
     python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1            on the Origin
     python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1 --ssh HOST from another machine
     python3 compare_live.py --copy-url http://127.0.0.1:8080 --only search_awards,get_award_detail
 
-About 90 requests across every tool the copy answers or may answer (the `assistance:` ones are passes until the assistance copy
+About 110 requests across every tool the copy answers or may answer (`get_award_funding` passes until the File C copy is on; the `assistance:` ones until the assistance copy
 is on; a contracts-only answer's assistance figures are not compared), each sent to the copy and to api.usaspending.gov (2 s apart);
 counts, totals, top results and award amounts are compared. Exit 1 on any mismatch. A copy pass is listed, not
 counted. `internal_id` is null in copy answers (no bulk file has USAspending's internal ids); counted only with

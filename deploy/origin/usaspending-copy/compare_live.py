@@ -7,7 +7,7 @@
     compare_live.py --only search_awards,get_award_detail     some tools only
     compare_live.py --list                                    print the queries and stop
 
-About 90 realistic requests, the ones the MCP tools send, across every tool the copy answers (grants and loans
+About 110 realistic requests, the ones the MCP tools send, across every tool the copy answers (grants and loans
 included: those are copy passes unless the assistance copy is on). Each goes to the
 copy's /answer and to https://api.usaspending.gov (at least 2 s between live calls). Key fields are compared:
 counts, totals, top results in order, award amounts (money to the cent). A copy "pass" (the copy declines and the
@@ -162,6 +162,23 @@ def queries(today: dt.date | None = None) -> list[dict]:
     for key in ("CONT_AWD_N6523623F3039_9700_N0017819D7949_9700", "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
                 "CONT_IDV_36C10B18D5000_3600", "ASST_NON_FL-2021-064_069"):  # a grant seen in the MCP's tests
         add("get_award_detail", "detail", "GET", f"/api/v2/awards/{key}/", None, f"get_award_detail {key}")
+
+    # File C (get_award_funding), answered when the File C copy is on (USASPENDING_FILEC_DB); passes otherwise.
+    # Awards from the FY2019 sample download (DoD, two rows each), large well-known contracts and a grant; the MCP
+    # tool's default sort and order, then other sorts and a second page.
+    fund = "/api/v2/awards/funding/"
+    for key in ("CONT_AWD_FA810818F0021_9700_FA810817D0006_9700", "CONT_AWD_SPE4A719V0565_9700_-NONE-_-NONE-",
+                "CONT_AWD_M6785416C0006_9700_-NONE-_-NONE-", "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
+                "CONT_AWD_N6523623F3039_9700_N0017819D7949_9700", "CONT_AWD_W912QR25C0022_9700_-NONE-_-NONE-",
+                "CONT_AWD_47QFCA22F0047_4732_GS00Q14OADU108_4732", "ASST_NON_FL-2021-064_069"):
+        add("get_award_funding", "funding", "POST", fund, {"award_id": key, "limit": 50, "page": 1,
+            "sort": "reporting_fiscal_date", "order": "desc"}, f"get_award_funding {key}")
+    for sort, order in (("transaction_obligated_amount", "desc"), ("gross_outlay_amount", "asc"),
+                        ("federal_account", "asc"), ("object_class", "desc"), ("program_activity", "asc")):
+        add("get_award_funding", "funding", "POST", fund, {"award_id": "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
+            "limit": 10, "page": 1, "sort": sort, "order": order}, f"get_award_funding W52P1J20C0005 by {sort} {order}")
+    add("get_award_funding", "funding", "POST", fund, {"award_id": "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
+        "limit": 5, "page": 2, "sort": "reporting_fiscal_date", "order": "asc"}, "get_award_funding W52P1J20C0005 page 2")
 
     tx = "/api/v2/transactions/"
     add("get_transactions", "transactions", "POST", tx, {"award_id": "CONT_AWD_N6523619F3501_9700_N0017819D7949_9700",
@@ -416,6 +433,23 @@ def cmp_detail(live: dict, copy: dict) -> list[str]:
     return deep_diff(live, copy)
 
 
+FUNDING_IDS = ("funding_agency_id", "funding_toptier_agency_id", "awarding_agency_id", "awarding_toptier_agency_id")
+
+
+def cmp_funding(live: dict, copy: dict) -> list[str]:
+    """get_award_funding, every field in order. USAspending's internal agency ids are in no file (null in the copy):
+    skipped unless --strict-ids."""
+    if not STRICT_IDS:
+        def strip(ans):
+            if not isinstance(ans, dict):
+                return ans
+            rows = [{k: v for k, v in r.items() if k not in FUNDING_IDS} if isinstance(r, dict) else r
+                    for r in ans.get("results") or []]
+            return {**ans, "results": rows}
+        live, copy = strip(live), strip(copy)
+    return deep_diff(live, copy)
+
+
 def cmp_transactions(live: dict, copy: dict) -> list[str]:
     lr, cr = _rows(live, copy)
 
@@ -600,7 +634,7 @@ COMPARE = {"awards": cmp_awards, "count": cmp_count, "detail": cmp_detail, "tran
            "category": cmp_category, "over_time": cmp_over_time, "day_total": cmp_day_total, "transactions_search": cmp_tx_search,
            "recipients": cmp_recipients, "ac_recipient": cmp_names("recipient_name"), "ac_psc": cmp_ac_code,
            "ac_naics": cmp_ac_code, "ac_agency": cmp_ac_agency, "last_updated": cmp_last_updated,
-           "exact": cmp_exact}
+           "exact": cmp_exact, "funding": cmp_funding}
 
 
 # ---------------------------------------------------------------------------

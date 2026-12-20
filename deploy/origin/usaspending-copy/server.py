@@ -14,7 +14,10 @@ Data (mounted read-only at USASPENDING_COPY_DIR):
     <base>/fts.sqlite      award_text keyword index, rowid = awards.award_rowid
                            (a slim contentless copy at <hot>/<base>/fts-slim.sqlite is preferred, see _fts_path)
     ref/toptier_agencies.json
+    ref/filec_submissions.json  USAspending's submission windows and publication dates (filec.py freshness)
     DISABLED               if present, every request passes through
+File C (optional, USASPENDING_FILEC_DB): build_filec.py's DuckDB file, read by filec.py for /awards/funding/ and
+award detail's account sums.
 
 Rule: FPDS (the bulk contract files) is the source of truth. Answer from the copy wherever it can
 give USAspending's response shape; internal numeric ids are null. Speed beats exact parity.
@@ -77,6 +80,10 @@ class Pass(Exception):
 import assistance as asst  # noqa: E402  (grants, loans and other assistance; off unless USASPENDING_ASSISTANCE_DB)
 
 asst.Pass = Pass
+import filec as fc  # noqa: E402  (File C account rows; off unless USASPENDING_FILEC_DB)
+
+fc.Pass = Pass
+fc.REF_DIR = os.path.join(DATA_DIR, "ref")
 
 
 # ---------------------------------------------------------------------------
@@ -2187,11 +2194,13 @@ def award_detail(award_id: str) -> dict[str, Any]:
     """Live's award detail also holds File C account sums per disaster code (total_account_obligation /
     _outlay, account_*_by_defc, total_outlay), subaward count and amount, USAspending's business categories and
     PSC parents from its PSC table (3-character research and development rows the reference snapshot lacks). No
-    award file carries those: the copy passes (INEXACT "award_detail" answers with them approximated)."""
+    award file carries those. With the File C copy on (USASPENDING_FILEC_DB) the account sums come from it (exact or
+    pass, filec.account_details); the subaward totals and the rest are still missing, so the copy passes (INEXACT
+    "award_detail" answers with them approximated, and with File C's sums when the File C copy can give them)."""
     if not re.fullmatch(r"CONT_(AWD|IDV)_.+", award_id or ""):
         raise Pass("award_id_form")
     if "award_detail" not in INEXACT:
-        raise Pass("award_detail_needs_file_c_and_subawards")
+        raise Pass("award_detail_needs_subawards" if fc.enabled() else "award_detail_needs_file_c_and_subawards")
     db, _ = _connections()
     cols = ", ".join(f'"{c}"' for c in AWARD_DETAIL_COLS)
     if _display(db, AWARD_DETAIL_COLS):
@@ -2293,6 +2302,14 @@ def award_detail(award_id: str) -> dict[str, Any]:
     # Award totals are the sums of the award's transactions, as USAspending computes them. The bulk files' award-level
     # columns (total_dollars_obligated, current/potential_total_value_of_award) on the latest row can be stale.
     obligated, exercised, all_options = _tx_sums(db, [award_id]).get(award_id, (None, None, None))
+    account = {"total_account_outlay": _money(outlay), "total_account_obligation": _money(a["total_dollars_obligated"]),
+               "account_outlays_by_defc": _defc(a, outlay),
+               "account_obligations_by_defc": _defc(a, a["total_dollars_obligated"]), "total_outlay": _money(outlay)}
+    if fc.enabled():
+        try:
+            account = fc.account_details(award_id, _filec_award, _toptier_by_code())
+        except Pass:
+            pass  # INEXACT only: keep the approximations
     return {
         "id": None, "generated_unique_award_id": award_id, "piid": a["award_id_piid"],
         "category": "idv" if is_idv else "contract", "type": typ, "type_description": typ_desc,
@@ -2301,8 +2318,10 @@ def award_detail(award_id: str) -> dict[str, Any]:
         "date_signed": _day(a["award_first_action_date"]),
         "base_exercised_options": None if is_idv else _money(exercised),
         "base_and_all_options": _money(all_options),
-        "total_account_outlay": _money(outlay), "total_account_obligation": _money(a["total_dollars_obligated"]),
-        "account_outlays_by_defc": _defc(a, outlay), "account_obligations_by_defc": _defc(a, a["total_dollars_obligated"]),
+        "total_account_outlay": account["total_account_outlay"],
+        "total_account_obligation": account["total_account_obligation"],
+        "account_outlays_by_defc": account["account_outlays_by_defc"],
+        "account_obligations_by_defc": account["account_obligations_by_defc"],
         "parent_award": parent, "latest_transaction_contract_data": ltcd,
         "funding_agency": _agency(a["funding_agency_name"], a["funding_sub_agency_code"], a["funding_sub_agency_name"], a["funding_office_name"]),
         "awarding_agency": _agency(a["awarding_agency_name"], a["awarding_sub_agency_code"], a["awarding_sub_agency_name"], a["awarding_office_name"]),
@@ -2325,8 +2344,54 @@ def award_detail(award_id: str) -> dict[str, Any]:
         "naics_hierarchy": {"toptier_code": {"code": naics[:2], "description": None} if naics else {},
                             "midtier_code": {"code": naics[:4], "description": None} if naics else {},
                             "base_code": {"code": naics, "description": a["naics_description"]} if naics else {}},
-        "total_outlay": _money(outlay),
+        "total_outlay": account["total_outlay"],
     }
+
+
+# ---------------------------------------------------------------------------
+# File C (filec.py): /awards/funding/ and award detail's account sums
+# ---------------------------------------------------------------------------
+
+def _toptier_by_code() -> dict[str, str]:
+    return {r.get("toptier_code"): name for name, r in SNAP.toptier.items() if r.get("toptier_code")}
+
+
+def _filec_award(award_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The award as the copy holds it: toptier awarding and funding agency names (what /awards/funding/ shows, from
+    the award) and the ids USAspending links File C rows by. Pass when the copy does not hold the award."""
+    db, _ = _connections()
+    if award_id.startswith("CONT_"):
+        cols = ("awarding_agency_name", "funding_agency_name", "award_id_piid", "parent_award_id_piid")
+        sel = ", ".join(cols)
+        if _display(db, cols):
+            got, _names = _display_by_rowid(db, sel, _rowids_by_key(db, [award_id]))
+            row = got[0][1:] if got else None
+        else:
+            row = db.execute(f"SELECT {sel} FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()
+        if not row:
+            raise Pass("award_not_in_copy")
+        return {"awarding": row[0], "funding": row[1], "piid": row[2], "parent_piid": row[3]}
+    # Assistance: the award's displayed id (FAIN, or URI for aggregate records) finds it in the assistance copy.
+    meta = asst.ready(db)
+    A = meta["alias"]
+    kind = "uri" if award_id.startswith("ASST_AGG_") else "fain"
+    shown = {r[f"award_id_{kind}"] for r in rows if r.get(f"award_id_{kind}")} or {award_id[9:].rsplit("_", 1)[0]}
+    for v in shown:
+        rids = [r[0] for r in db.execute(f"SELECT award_rowid FROM {A}.aaw_id WHERE id_hash = md5_number_upper(?) "
+                                         "AND award_display_id = ?", [v, v]).fetchall()]
+        if not rids:
+            continue
+        got = db.execute(f"SELECT awarding_agency_name, funding_agency_name, award_id_fain, award_id_uri FROM {A}.aawards "
+                         f"WHERE award_rowid IN ({','.join(str(int(x)) for x in rids)}) "
+                         "AND assistance_award_unique_key = ?", [award_id]).fetchone()
+        if got:
+            return {"awarding": got[0], "funding": got[1], "fain": got[2], "uri": got[3]}
+    raise Pass("award_not_in_copy")
+
+
+def award_funding(body: dict[str, Any]) -> dict[str, Any]:
+    """POST /api/v2/awards/funding/ (get_award_funding), from the File C copy: exact or pass (filec.py)."""
+    return fc.funding(body, _filec_award, _toptier_by_code(), _slug)
 
 
 # ---------------------------------------------------------------------------
@@ -2917,6 +2982,7 @@ ROUTES = {
     ("POST", "/api/v2/autocomplete/awarding_agency/"): lambda b: _autocomplete_agency(b, "awarding"),
     ("POST", "/api/v2/autocomplete/funding_agency/"): lambda b: _autocomplete_agency(b, "funding"),
     ("GET", "/api/v2/references/toptier_agencies/"): toptier_agencies,
+    ("POST", "/api/v2/awards/funding/"): award_funding,
 }
 # Paths that carry an id: (method or None for any, regex, handler taking the id, stats pattern).
 ID_ROUTES = (
@@ -2981,7 +3047,8 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     arg = body if method == "POST" else params
     asst.begin()
     try:
-        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), str(SNAP.mtime), method, path,
+        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), fc.version(), str(SNAP.mtime),
+               method, path,
                json.dumps(arg, sort_keys=True, default=str))
     except (TypeError, ValueError):
         key = None
@@ -3004,7 +3071,7 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     result = {"answer": answer, "data_date": data_date}
     if key is not None:
         with _CACHE_LOCK:
-            if _CACHE and next(iter(_CACHE))[:4] != key[:4]:
+            if _CACHE and next(iter(_CACHE))[:5] != key[:5]:
                 _CACHE.clear()  # a new copy (or data date): older answers are retired
             _CACHE[key] = result
             while len(_CACHE) > CACHE_ENTRIES:
@@ -3154,7 +3221,8 @@ async def health(_request: Request) -> JSONResponse:
                          "hot_db": bool(_HOT["attached"] and _HOT["base"] == m.get("base")),
                          "hot_tables": list(_HOT["tables"]) if _HOT["base"] == m.get("base") else [],
                          "hot_error": _HOT["error"], "warm": _warm_status(), "stats": stats_snapshot(),
-                         **({"assistance": asst.health()} if asst.enabled() else {})})
+                         **({"assistance": asst.health()} if asst.enabled() else {}),
+                         **({"filec": fc.health()} if fc.enabled() else {})})
 
 
 async def stats(_request: Request) -> JSONResponse:
