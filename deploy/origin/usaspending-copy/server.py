@@ -57,6 +57,9 @@ WORKERS = int(os.environ.get("USASPENDING_COPY_WORKERS", "6"))
 # When every worker is already busy, a new question waits at most this long before going live (a classroom burst
 # would otherwise queue each question for the full limit, then go live anyway).
 BUSY_SECONDS = float(os.environ.get("USASPENDING_COPY_BUSY_SECONDS", "1"))
+# Keyword transaction searches: live answers them in about 0.5 s, so a slow copy search goes live after this long
+# (speed check 2026-12-20: keyword searches timing out at 3 s took 3.9 s in all, against 0.5 s from live).
+TX_KEYWORD_SECONDS = float(os.environ.get("USASPENDING_COPY_TX_KEYWORD_SECONDS", "1.5"))
 _IN_FLIGHT = 0  # questions handed to the executor and not finished (event-loop only)
 MAX_KEYWORD_MATCHES = 1_500_000
 FTS_MMAP_BYTES = int(os.environ.get("USASPENDING_COPY_FTS_MMAP_BYTES", str(8 * 1024 ** 3)))
@@ -3892,6 +3895,8 @@ async def answer(request: Request) -> JSONResponse:
     limit = min(QUERY_SECONDS, PATH_SECONDS.get(path, QUERY_SECONDS)) if isinstance(path, str) else QUERY_SECONDS
     if busy:
         limit = min(limit, BUSY_SECONDS)
+    if path == "/api/v2/search/spending_by_transaction/" and _has_keywords(req.get("body")):
+        limit = min(limit, TX_KEYWORD_SECONDS)
     try:
         asked = float(req.get("seconds") or 0)
         if 0 < asked < limit:
@@ -3914,6 +3919,11 @@ async def answer(request: Request) -> JSONResponse:
         result = {"pass": "error_" + type(e).__name__}
     _record(_path_pattern(method, path), _outcome(result), time.monotonic() - t0)
     return JSONResponse(result)
+
+
+def _has_keywords(body: Any) -> bool:
+    f = body.get("filters") if isinstance(body, dict) else None
+    return isinstance(f, dict) and bool(f.get("keywords"))
 
 
 def _finished(_fut: Any) -> None:
