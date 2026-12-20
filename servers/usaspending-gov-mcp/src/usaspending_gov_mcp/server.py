@@ -308,13 +308,21 @@ async def _send(
     method: str, path: str, *, params: dict[str, Any] | None = None, body: Any = None,
 ) -> bytes:
     """One paced USAspending request; only cache misses get here."""
+    trace = _source_trace.get()
+    queued = time.monotonic()
     async with _pacer.request_slot() as pacing:
-        if method == "POST":
-            r = await _get_client().post(path, json=body)
-        elif params is None:
-            r = await _get_client().get(path)
-        else:
-            r = await _get_client().get(path, params=params)
+        sent = time.monotonic()
+        try:
+            if method == "POST":
+                r = await _get_client().post(path, json=body)
+            elif params is None:
+                r = await _get_client().get(path)
+            else:
+                r = await _get_client().get(path, params=params)
+        finally:
+            if trace is not None:
+                trace["wait_ms"] += (sent - queued) * 1000
+                trace["ms"] += (time.monotonic() - sent) * 1000
         pacing.observe_response(r)
         if pacing.cooldown_until:
             holder = _provider_retry_after.get()
@@ -425,6 +433,10 @@ _answer_sources: ContextVar[list[str] | None] = ContextVar("usaspending_answer_s
 # (timeout or error) so the live path answered in its place. http.py reports
 # both (X-1102tools-Copy-Ms, X-1102tools-No-Edge-Cache).
 _copy_trace: ContextVar[dict[str, Any] | None] = ContextVar("usaspending_copy_trace", default=None)
+# Per request: total ms USAspending itself took to answer (from sending a request to its full answer) and
+# total ms spent waiting for a turn of the pacer first. http.py reports them as X-1102tools-Source-Ms and
+# X-1102tools-Wait-Ms, so the speed card can show how much of a call's time was the government's.
+_source_trace: ContextVar[dict[str, float] | None] = ContextVar("usaspending_source_trace", default=None)
 _copy_client: httpx.AsyncClient | None = None
 # Aggregate counters only, per tool: never arguments, addresses or user ids.
 _copy_stats: dict[str, dict[str, Any]] = {}
