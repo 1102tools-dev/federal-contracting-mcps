@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.52 — 2026-12-20
+
+- Hosted: privacy notice says the copy answers many questions, not most.
+
 ## 1.0.51 — 2026-12-20
 
 - Hosted: privacy notice says most answers now come from the 1102tools copy of USAspending's public award records, so those searches are never sent to USAspending.
