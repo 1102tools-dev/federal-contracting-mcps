@@ -19,6 +19,8 @@ Data (mounted read-only at USASPENDING_COPY_DIR):
     DISABLED               if present, every request passes through
 File C (optional, USASPENDING_FILEC_DB): build_filec.py's DuckDB file, read by filec.py for /awards/funding/ and
 award detail's account sums.
+Subawards (optional, USASPENDING_SUBAWARDS_DB): build_subawards.py's DuckDB file, read by subawards.py for
+/subawards/, /awards/count/subaward/{id}/ and award detail's subaward totals.
 
 Rule: FPDS (the bulk contract files) is the source of truth. Answer from the copy wherever it can
 give USAspending's response shape; internal numeric ids are null. Speed beats exact parity.
@@ -86,6 +88,9 @@ import filec as fc  # noqa: E402  (File C account rows; off unless USASPENDING_F
 
 fc.Pass = Pass
 fc.REF_DIR = os.path.join(DATA_DIR, "ref")
+import subawards as sa  # noqa: E402  (subaward rows; off unless USASPENDING_SUBAWARDS_DB)
+
+sa.Pass = Pass
 import ref_answers as ra  # noqa: E402  (CFDA and glossary autocompletes from ref/cfda.json and ref/glossary.json)
 
 ra.Pass = Pass
@@ -2485,12 +2490,15 @@ def award_detail(award_id: str) -> dict[str, Any]:
     _outlay, account_*_by_defc, total_outlay), subaward count and amount, USAspending's business categories and
     PSC parents from its PSC table (3-character research and development rows the reference snapshot lacks). No
     award file carries those. With the File C copy on (USASPENDING_FILEC_DB) the account sums come from it (exact or
-    pass, filec.account_details); the subaward totals and the rest are still missing, so the copy passes (INEXACT
-    "award_detail" answers with them approximated, and with File C's sums when the File C copy can give them)."""
+    pass, filec.account_details), with the subaward copy on (USASPENDING_SUBAWARDS_DB) the subaward count and amount
+    (exact or pass, subawards.detail_fields); business categories and PSC parents are still missing, so the copy
+    passes (INEXACT "award_detail" answers with them approximated, and with File C's sums and the subaward totals
+    when those copies can give them)."""
     if not re.fullmatch(r"CONT_(AWD|IDV)_.+", award_id or ""):
         raise Pass("award_id_form")
     if "award_detail" not in INEXACT:
-        raise Pass("award_detail_needs_subawards" if fc.enabled() else "award_detail_needs_file_c_and_subawards")
+        missing = [x for x, on in (("file_c", fc.enabled()), ("subawards", sa.enabled())) if not on]
+        raise Pass("award_detail_needs_" + ("_and_".join(missing) if missing else "categories_and_psc"))
     _rekeyed_award(award_id)
     db, _ = _connections()
     cols = ", ".join(f'"{c}"' for c in AWARD_DETAIL_COLS)
@@ -2601,11 +2609,18 @@ def award_detail(award_id: str) -> dict[str, Any]:
             account = fc.account_details(award_id, _filec_award, _toptier_by_code())
         except Pass:
             pass  # INEXACT only: keep the approximations
+    subs = {"subaward_count": None, "total_subaward_amount": None}
+    if sa.enabled():
+        try:
+            subs = sa.detail_fields(award_id, _sub_award)
+        except Pass:
+            pass  # INEXACT only: left unknown
     return {
         "id": None, "generated_unique_award_id": award_id, "piid": a["award_id_piid"],
         "category": "idv" if is_idv else "contract", "type": typ, "type_description": typ_desc,
         "description": a["prime_award_base_transaction_description"],
-        "total_obligation": _money(obligated), "subaward_count": None, "total_subaward_amount": None,
+        "total_obligation": _money(obligated), "subaward_count": subs["subaward_count"],
+        "total_subaward_amount": subs["total_subaward_amount"],
         "date_signed": _day(a["award_first_action_date"]),
         "base_exercised_options": None if is_idv else _money(exercised),
         "base_and_all_options": _money(all_options),
@@ -2683,6 +2698,40 @@ def _filec_award(award_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
 def award_funding(body: dict[str, Any]) -> dict[str, Any]:
     """POST /api/v2/awards/funding/ (get_award_funding), from the File C copy: exact or pass (filec.py)."""
     return fc.funding(body, _filec_award, _toptier_by_code(), _slug)
+
+
+# ---------------------------------------------------------------------------
+# Subawards (subawards.py): /subawards/, /awards/count/subaward/{id}/ and award detail's subaward totals
+# ---------------------------------------------------------------------------
+
+SUB_AWARD_COLS = ("award_first_action_date", "award_has_base")
+
+
+def _sub_award(award_id: str) -> dict[str, Any]:
+    """The contracts copy's earliest action date of the award and whether that action is its base (modification 0):
+    what tells an award with no subaward rows from one the bulk files leave out. Pass when the copy does not hold it
+    or the award has pending FPDS deletes."""
+    _rekeyed_award(award_id)
+    db, _ = _connections()
+    sel = ", ".join(SUB_AWARD_COLS)
+    if _display(db, SUB_AWARD_COLS):
+        got, _names = _display_by_rowid(db, sel, _rowids_by_key(db, [award_id]))
+        row = got[0][1:] if got else None
+    else:
+        row = db.execute(f"SELECT {sel} FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()
+    if not row:
+        raise Pass("award_not_in_copy")
+    return {"first_action_date": row[0], "has_base": bool(row[1])}
+
+
+def subawards_search(body: dict[str, Any]) -> dict[str, Any]:
+    """POST /api/v2/subawards/ (search_subawards) for one contract or IDV award: exact or pass (subawards.py)."""
+    return sa.search(body, _sub_award)
+
+
+def subaward_count(award_id: str) -> dict[str, Any]:
+    """GET /api/v2/awards/count/subaward/{id}/ (get_award_subaward_count): exact or pass (subawards.py)."""
+    return sa.count(award_id, _sub_award)
 
 
 # ---------------------------------------------------------------------------
@@ -3429,6 +3478,7 @@ ROUTES = {
     ("POST", "/api/v2/autocomplete/glossary/"): autocomplete_glossary,
     ("GET", "/api/v2/references/toptier_agencies/"): toptier_agencies,
     ("POST", "/api/v2/awards/funding/"): award_funding,
+    ("POST", "/api/v2/subawards/"): subawards_search,
 }
 # Paths that carry an id: (method or None for any, regex, handler taking the id, stats pattern).
 ID_ROUTES = (
@@ -3436,6 +3486,8 @@ ID_ROUTES = (
      lambda cat: (lambda b: spending_by_category(b, cat)), "/api/v2/search/spending_by_category/{category}/"),
     ("GET", re.compile(r"/api/v2/awards/(CONT_(?:AWD|IDV)_[^/]+)/"),
      lambda aid: (lambda _p: award_detail(aid)), "/api/v2/awards/{id}/"),
+    ("GET", re.compile(r"/api/v2/awards/count/subaward/([^/]+)/"),
+     lambda aid: (lambda _p: subaward_count(aid)), "/api/v2/awards/count/subaward/{id}/"),
     (None, re.compile(r"/api/v2/idvs/amounts/([^/]+)/"),
      lambda aid: (lambda _p: idv_amounts(aid)), "/api/v2/idvs/amounts/{id}/"),
     ("GET", re.compile(r"/api/v2/recipient/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[PCR])/"),
@@ -3496,9 +3548,10 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
         return {"pass": "endpoint"}
     arg = body if method == "POST" else params
     asst.begin()
+    sa.begin()
     try:
-        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), fc.version(), str(SNAP.mtime),
-               method, path,
+        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), fc.version(), sa.version(),
+               str(SNAP.mtime), method, path,
                json.dumps(arg, sort_keys=True, default=str))
     except (TypeError, ValueError):
         key = None
@@ -3518,10 +3571,12 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     data_date = SNAP.manifest.get("data_date")
     if asst.used_data_date():  # the answer read the assistance copy too: the older of the two dates
         data_date = min(str(data_date), str(asst.used_data_date()))
+    if sa.used_data_date():  # the subaward copy too
+        data_date = min(str(data_date), str(sa.used_data_date()))
     result = {"answer": answer, "data_date": data_date}
     if key is not None:
         with _CACHE_LOCK:
-            if _CACHE and next(iter(_CACHE))[:5] != key[:5]:
+            if _CACHE and next(iter(_CACHE))[:6] != key[:6]:
                 _CACHE.clear()  # a new copy (or data date): older answers are retired
             _CACHE[key] = result
             while len(_CACHE) > CACHE_ENTRIES:
@@ -3672,7 +3727,8 @@ async def health(_request: Request) -> JSONResponse:
                          "hot_tables": list(_HOT["tables"]) if _HOT["base"] == m.get("base") else [],
                          "hot_error": _HOT["error"], "warm": _warm_status(), "stats": stats_snapshot(),
                          **({"assistance": asst.health()} if asst.enabled() else {}),
-                         **({"filec": fc.health()} if fc.enabled() else {})})
+                         **({"filec": fc.health()} if fc.enabled() else {}),
+                         **({"subawards": sa.health()} if sa.enabled() else {})})
 
 
 async def stats(_request: Request) -> JSONResponse:

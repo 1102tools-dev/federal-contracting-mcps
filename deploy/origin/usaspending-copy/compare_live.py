@@ -166,8 +166,8 @@ def queries(today: dt.date | None = None) -> list[dict]:
     add("get_award_count", "count", "POST", cnt, {"filters": {"award_ids": ["N6523623F3039", "36C10B18D5000"]}},
         "get_award_count award ids")
 
-    # Award detail passes by design (File C account sums, subaward totals and business categories are in no award
-    # file); compared in full if the copy is ever set to answer.
+    # Award detail passes by design (business categories and PSC parents are in no award file; File C account sums
+    # and subaward totals come from their own copies); compared in full if the copy is ever set to answer.
     for key in ("CONT_AWD_N6523623F3039_9700_N0017819D7949_9700", "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
                 "CONT_IDV_36C10B18D5000_3600", "ASST_NON_FL-2021-064_069"):  # a grant seen in the MCP's tests
         add("get_award_detail", "detail", "GET", f"/api/v2/awards/{key}/", None, f"get_award_detail {key}")
@@ -188,6 +188,27 @@ def queries(today: dt.date | None = None) -> list[dict]:
             "limit": 10, "page": 1, "sort": sort, "order": order}, f"get_award_funding W52P1J20C0005 by {sort} {order}")
     add("get_award_funding", "funding", "POST", fund, {"award_id": "CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-",
         "limit": 5, "page": 2, "sort": "reporting_fiscal_date", "order": "asc"}, "get_award_funding W52P1J20C0005 page 2")
+
+    # Subawards (search_subawards, get_award_subaward_count), answered when the subaward copy is on
+    # (USASPENDING_SUBAWARDS_DB); pass otherwise. Large contracts and orders likely to have subcontract reports, with
+    # the MCP tool's defaults (amount desc, 25 a page), then every other sort and a second page. "id" is
+    # broker_subaward_id, in no file (null in the copy): skipped unless --strict-ids.
+    subs = "/api/v2/subawards/"
+    sub_keys = ("CONT_AWD_W52P1J20C0005_9700_-NONE-_-NONE-", "CONT_AWD_N6523623F3039_9700_N0017819D7949_9700",
+                "CONT_AWD_47QFCA22F0047_4732_GS00Q14OADU108_4732", "CONT_AWD_W912QR25C0022_9700_-NONE-_-NONE-",
+                "CONT_IDV_36C10B18D5000_3600")
+    for key in sub_keys[:3]:
+        add("search_subawards", "exact", "POST", subs, {"award_id": key, "sort": "amount", "order": "desc",
+            "limit": 25, "page": 1}, f"search_subawards {key}")
+    for sort, order in (("action_date", "desc"), ("subaward_number", "asc"), ("recipient_name", "asc"),
+                        ("description", "desc")):
+        add("search_subawards", "exact", "POST", subs, {"award_id": sub_keys[0], "sort": sort, "order": order,
+            "limit": 10, "page": 1}, f"search_subawards W52P1J20C0005 by {sort} {order}")
+    add("search_subawards", "exact", "POST", subs, {"award_id": sub_keys[0], "sort": "amount", "order": "asc",
+        "limit": 5, "page": 2}, "search_subawards W52P1J20C0005 page 2")
+    for key in sub_keys:
+        add("get_award_subaward_count", "exact", "GET", f"/api/v2/awards/count/subaward/{key}/", None,
+            f"get_award_subaward_count {key}")
 
     tx = "/api/v2/transactions/"
     add("get_transactions", "transactions", "POST", tx, {"award_id": "CONT_AWD_N6523619F3501_9700_N0017819D7949_9700",
