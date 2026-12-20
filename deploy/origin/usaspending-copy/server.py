@@ -473,6 +473,7 @@ def _check_window(filters: dict[str, Any]) -> None:
 REKEY_MARGIN_DAYS = 7  # a source file can be written a few days after the data in it
 REKEY_GAP_DAYS = 7
 MAX_REKEYED_AWARDS = 200  # more than this: something larger is going on; every guarded answer passes
+MAX_REKEYED_ROWS = 20_000  # more transactions than this: not kept in memory; answers needing them (_rekey_rows) pass
 
 
 def _rekey_cutoff(base: str) -> Any:
@@ -497,8 +498,10 @@ def _rekey_cutoff(base: str) -> Any:
 
 
 def _rekeyed_compute(db: Any, key: tuple[str, str]) -> dict[str, Any] | None:
-    """{"keys": award keys, "rowids": rowids of every tx row of those awards}; None when it cannot be told (no dated
-    source file, or tx has no initial_report_date): the guarded answers then pass."""
+    """{"keys": award keys, "rowids": rowids of every tx row of those awards, "rows": (column names, rows) of those
+    rows' REKEY_COLS, read once here (about 5 s on the full copy for 245 rows: a cold read of wide text columns),
+    None past MAX_REKEYED_ROWS}; None when it cannot be told (no dated source file, or tx has no
+    initial_report_date): the guarded answers then pass."""
     cutoff = _rekey_cutoff(key[0])
     if cutoff is None:
         return None
@@ -515,7 +518,15 @@ def _rekeyed_compute(db: Any, key: tuple[str, str]) -> dict[str, Any] | None:
     if keys and len(keys) <= MAX_REKEYED_AWARDS:
         rowids = [r[0] for r in db.execute(
             f"SELECT rowid FROM tx WHERE contract_award_unique_key IN ({','.join('?' * len(keys))})", keys).fetchall()]
-    return {"keys": tuple(keys), "rowids": tuple(sorted(rowids))}
+    rows: tuple[tuple[str, ...], tuple[tuple, ...]] | None = None
+    if len(rowids) <= MAX_REKEYED_ROWS:
+        db.execute("SELECT * FROM tx LIMIT 0")
+        have = {d[0] for d in db.description}
+        cols = [c for c in dict.fromkeys(REKEY_COLS) if c in have]
+        got = db.execute(f"SELECT rowid, {', '.join(cols)} FROM tx WHERE rowid IN (SELECT unnest(?::BIGINT[]))",
+                         [sorted(rowids)]).fetchall() if rowids else []
+        rows = (("rid", *cols), tuple(got))
+    return {"keys": tuple(keys), "rowids": tuple(sorted(rowids)), "rows": rows}
 
 
 _REKEY_LOCK = threading.Lock()
@@ -550,28 +561,196 @@ def _rekeyed_award(*keys: Any) -> None:
         raise Pass("pending_fpds_deletes")
 
 
-def _rekey_awards_guard(db: Any, frm: str, args: list[Any]) -> None:
-    """Pass when a re-reported award meets an award search's FROM + WHERE (_from_where; alias a): its amounts and
-    dates come from transactions FPDS has deleted."""
-    keys = _rekeyed()["keys"]
-    if not keys:
-        return
-    if _keys_ok(db):
-        ids = _rowids_by_key(db, keys)
-        if ids and db.execute("SELECT 1" + frm + f" AND a.award_rowid IN ({','.join('?' * len(ids))}) LIMIT 1",
-                              [*args, *ids]).fetchone():
-            raise Pass("pending_fpds_deletes")
-    elif db.execute("SELECT 1" + frm + f" AND a.contract_award_unique_key IN ({','.join('?' * len(keys))}) LIMIT 1",
-                    [*args, *keys]).fetchone():
-        raise Pass("pending_fpds_deletes")
-
-
 def _rekey_guard(db: Any, where: list[str], args: list[Any]) -> None:
     """Pass when a transaction of a re-reported award meets these conditions over tx (alias a). Its rows are read by
     rowid (measured 2026-12-20 on 99M rows: 10-40 ms; copying them to a temp table was 1-13 s)."""
+    if _rekey_hit(db, where, args):
+        raise Pass("pending_fpds_deletes")
+
+
+def _rekey_hit(db: Any, where: list[str], args: list[Any]) -> bool:
+    """Whether a transaction of a re-reported award meets these conditions over tx (alias a)."""
     ids = _rekeyed()["rowids"]
-    if ids and db.execute(f"SELECT 1 FROM tx a WHERE a.rowid IN ({','.join('?' * len(ids))}) AND "
-                          + " AND ".join(where or ["TRUE"]) + " LIMIT 1", [*ids, *args]).fetchone():
+    if not ids:
+        return False
+    return db.execute(f"SELECT 1 FROM tx a WHERE a.rowid IN ({','.join('?' * len(ids))}) AND "
+                      + " AND ".join(where or ["TRUE"]) + " LIMIT 1", [*ids, *args]).fetchone() is not None
+
+
+# Which answers a re-reported award can change. Only its rows are wrong, and not every one of them can be told: FPDS
+# deleted every _4/_5 record of N0001923F2625, P00006 on as well, which were not entered again (so dropping only the
+# records a newer one replaced would not give live's six rows). The copy cannot list FPDS's deletes, so it never
+# answers without them; it passes when one of the award's transactions could be among the rows an answer reads.
+# Transaction answers (rows, sums) read a transaction's own fields, which stay what they are for the rows FPDS keeps,
+# so the full filter is applied to the award's rows as the answer applies it. Two parts read the award instead:
+# recipient text (the keyword index, one entry per award) and the keyword search's name and code fields. The award's
+# text is its latest transaction's, and which transaction is latest once the deletes arrive is not known: those parts
+# match when any transaction of the award has text that would match (REKEY_TEXT_COLS, the same tokenizer and queries).
+REKEY_TEXT_COLS = ("recipient_name", "naics_description", "product_or_service_code_description",
+                   "product_or_service_code", "prime_award_base_transaction_description", "recipient_uei",
+                   "recipient_duns", "recipient_parent_uei", "recipient_parent_duns")
+# Every column the guards read from those rows (the text above and NAME_COLS, and what _where filters awards on).
+REKEY_COLS = ("contract_award_unique_key", "award_id_piid", "transaction_description", *REKEY_TEXT_COLS,
+              "awarding_agency_name", "awarding_sub_agency_name", "funding_agency_name", "funding_sub_agency_name",
+              "recipient_parent_name", "primary_place_of_performance_city_name",
+              "primary_place_of_performance_county_name", "primary_place_of_performance_country_name",
+              "recipient_city_name", "recipient_county_name", "recipient_country_name",
+              "award_or_idv_flag", "award_type_code", "type_of_set_aside_code", "extent_competed_code",
+              "type_of_contract_pricing_code", "naics_code", "action_date", "last_modified_date",
+              "primary_place_of_performance_country_code", "primary_place_of_performance_state_code",
+              "federal_action_obligation")
+
+
+def _rekey_rows() -> tuple[tuple[str, ...], tuple[tuple, ...]]:
+    """(column names, rows) of every transaction of the re-reported awards (_rekeyed_compute); pass when they were
+    too many to keep."""
+    rows = _rekeyed().get("rows")
+    if rows is None:
+        raise Pass("pending_fpds_deletes")
+    return rows
+
+
+def _rekey_table(db: Any) -> None:
+    """TEMP TABLE rekey_rows on this connection: _rekey_rows with tx's column types (rid = tx rowid). Made once per
+    connection and list."""
+    names, data = _rekey_rows()
+    tag = (getattr(_TLS, "base", None), id(data), len(data))  # a new base opens a new connection and list
+    if getattr(_TLS, "rekey_table", None) == (id(db), tag):
+        return
+    db.execute(f"CREATE OR REPLACE TEMP TABLE rekey_rows AS SELECT rowid AS rid, {', '.join(names[1:])} FROM tx "
+               "LIMIT 0")
+    if data:
+        db.executemany(f"INSERT INTO rekey_rows VALUES ({','.join('?' * len(names))})", [list(r) for r in data])
+    _TLS.rekey_table = (id(db), tag)
+
+
+def _rekey_text(fts: sqlite3.Connection) -> tuple[sqlite3.Connection, list[dict[str, Any]]]:
+    """(an in-memory keyword index holding one entry per transaction of the re-reported awards, laid out as
+    award_text with rowid = tx rowid; those rows with their award key, PIID, transaction description and NAME_COLS).
+    A column the answers read that tx lacks: pass."""
+    names, data = _rekey_rows()
+    want = ["contract_award_unique_key", "award_id_piid", "transaction_description", *REKEY_TEXT_COLS, *NAME_COLS]
+    if set(want) - set(names):
+        raise Pass("pending_fpds_deletes")
+    rows = [dict(zip(names, r)) for r in data]
+    sql = (fts.execute("SELECT sql FROM sqlite_master WHERE name = 'award_text'").fetchone() or [""])[0]
+    m = re.search(r"tokenize\s*=\s*'([^']*)'", sql or "")
+    mem = sqlite3.connect(":memory:")
+    mem.execute("CREATE VIRTUAL TABLE award_text USING fts5(recipient_name, naics_description, psc_description, "
+                f"psc_code, description, tx_descriptions, recipient_ids, "
+                f"tokenize='{m[1] if m else 'unicode61 remove_diacritics 2'}', detail=full)")
+    mem.executemany("INSERT INTO award_text(rowid, recipient_name, naics_description, psc_description, psc_code, "
+                    "description, tx_descriptions, recipient_ids) VALUES (?,?,?,?,?,?,?,?)",
+                    [(r["rid"], r["recipient_name"], r["naics_description"], r["product_or_service_code_description"],
+                      r["product_or_service_code"], r["prime_award_base_transaction_description"],
+                      r["transaction_description"],
+                      " ".join(str(r[c]) for c in ("recipient_uei", "recipient_duns", "recipient_parent_uei",
+                                                    "recipient_parent_duns") if r[c] is not None))
+                     for r in rows])
+    return mem, rows
+
+
+def _rekey_text_conds(fts: sqlite3.Connection, terms: Any, words: Any,
+                      mode: str) -> tuple[list[str], list[Any]]:
+    """Conditions over alias a (a transaction of a re-reported award) that hold whenever the answer's recipient
+    text (terms) and keywords (words) could match it, before or after FPDS's deletes arrive. mode "tx": keywords as
+    the transaction search and categories match them (_tx_keyword_match, the wider field list included); "award":
+    as the award search does (_keyword_rowids, _piid_like_rowids)."""
+    if not terms and not words:
+        return [], []
+    mem, rows = _rekey_text(fts)
+    key_of = {r["rid"]: r["contract_award_unique_key"] for r in rows}
+
+    def keys(q: str) -> set[str]:
+        return {key_of[r[0]] for r in mem.execute("SELECT rowid FROM award_text WHERE award_text MATCH ?", (q,))}
+    where: list[str] = []
+    args: list[Any] = []
+    if terms:
+        if not isinstance(terms, list):
+            raise Pass("recipient_shape")
+        hit: set[str] = set()
+        for t in terms:  # as _recipient_rowids; the name-scan form (_recipient_like) on the row itself
+            t = str(t)
+            exact = len(t) > 1 and t.startswith('"') and t.endswith('"')
+            tokens = re.findall(r"[0-9A-Za-z]+", t)
+            if not tokens:
+                raise Pass("recipient_no_tokens")
+            hit |= keys('{recipient_name recipient_ids} : "' + " ".join(tokens) + '"' + ("" if exact else "*"))
+        like, more = _recipient_like(terms)
+        where.append(f"(a.contract_award_unique_key IN (SELECT unnest(?::VARCHAR[])) OR {like})")
+        args += [sorted(hit), *more]
+    if words:
+        if not isinstance(words, list):
+            raise Pass("keywords_shape")
+        hit = set()
+        pats: list[str] = []
+        for w in map(str, words):
+            tokens = re.findall(r"[0-9A-Za-z]+", w)
+            if not tokens:
+                raise Pass("keyword_no_tokens")
+            if mode == "award":
+                hit |= keys(AWARD_KW_COLS + " : (" + _keyword_match(tokens) + ")")
+            else:
+                rule = _desc_rule(w)
+                if not rule:
+                    raise Pass("keyword_no_tokens")
+                pats.append(rule[1])
+                hit |= keys(KW_AWARD_COLS + ' : "' + " ".join(tokens) + '"*')
+                toks = _TOKEN.findall(w.lower())
+                body = re.compile(_phrase_pat(toks, False, "[^0-9a-z_\n]+", lead=False))
+                hit |= {r["contract_award_unique_key"] for r in rows for c in NAME_COLS
+                        if r[c] and _name_hits(body, toks[0], (str(r[c]).lower(), str(r[c]).lower()))}
+            u = w.strip().upper()
+            if re.fullmatch(r"[0-9A-Z-]{6,}", u) and re.search(r"[0-9]", u):  # _piid_like_rowids
+                hit |= {r["contract_award_unique_key"] for r in rows if str(r["award_id_piid"] or "").upper() == u}
+        if pats:
+            where.append("(a.contract_award_unique_key IN (SELECT unnest(?::VARCHAR[])) OR "
+                         "regexp_matches(lower(coalesce(a.transaction_description, '')), ?))")
+            args += [sorted(hit), "|".join(pats)]
+        else:
+            where.append("a.contract_award_unique_key IN (SELECT unnest(?::VARCHAR[]))")
+            args.append(sorted(hit))
+    return where, args
+
+
+def _rekey_tx_guard(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], more: list[str], more_args: list[Any],
+                    words: Any = None) -> None:
+    """Pass when a transaction of a re-reported award could be among the rows of a transaction answer (rows, sums):
+    the answer's filters (_where over tx, plus `more`), with recipient text and keywords matched as
+    _rekey_text_conds says."""
+    if not _rekeyed()["rowids"]:
+        return
+    f = {k: v for k, v in filters.items() if k not in ("recipient_search_text", "keywords")}
+    where, args, _r, _k = _where(f, fts, "tx")
+    where, args = [*where, *more], [*args, *more_args]
+    if not _rekey_hit(db, where, args):
+        return
+    tw, ta = _rekey_text_conds(fts, filters.get("recipient_search_text"), words, "tx")
+    _rekey_guard(db, [*where, *tw], [*args, *ta])
+
+
+def _rekey_awards_guard(db: Any, fts: sqlite3.Connection, filters: dict[str, Any]) -> None:
+    """Pass when a re-reported award could meet an award search's filters, now or once FPDS's deletes arrive. Its
+    award row is its latest transaction's fields plus sums over its transactions (load.AWARDS_SQL); after the
+    deletes the latest is one of its transactions now, and the sums are not known. So each of its transactions is
+    tried as the award row: every filter on its own fields, the earliest action date as now (it can only move
+    later, which only narrows "first action on or before the end"), recipient text and keywords per
+    _rekey_text_conds, and the filters on sums (award_amounts, a signing-date window) left out."""
+    ids = _rekeyed()["rowids"]
+    if not ids:
+        return
+    f = {k: v for k, v in filters.items() if k not in ("recipient_search_text", "keywords", "award_amounts")}
+    if f.get("time_period"):
+        f["time_period"] = [p for p in f["time_period"]
+                            if not (isinstance(p, dict) and p.get("date_type") in ("date_signed", "new_awards_only"))]
+    where, args, _r, _k = _where(f, fts)
+    tw, ta = _rekey_text_conds(fts, filters.get("recipient_search_text"), filters.get("keywords"), "award")
+    if _where_columns([*where, *tw]) - set(_rekey_rows()[0]) - {"award_first_action_date"}:
+        raise Pass("pending_fpds_deletes")  # a filter on a column the kept rows lack
+    _rekey_table(db)
+    if db.execute("SELECT 1 FROM (SELECT *, min(action_date) OVER (PARTITION BY contract_award_unique_key) AS "
+                  "award_first_action_date FROM rekey_rows) a WHERE " + " AND ".join([*where, *tw] or ["TRUE"]) +
+                  " LIMIT 1", [*args, *ta]).fetchone():
         raise Pass("pending_fpds_deletes")
 
 
@@ -904,7 +1083,7 @@ def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
             "awarding_agency_name", "contract_award_unique_key", col}
     need |= {AWARD_FIELDS[f][0] for f in fields if f in AWARD_FIELDS}
     cols = ", ".join(f'"{c}"' for c in sorted(need))
-    _rekey_awards_guard(db, frm, args)
+    _rekey_awards_guard(db, fts, filters)
     rows, names = _two_phase(db, cols, frm, args, f"a.\"{col}\" {order} NULLS LAST, a.contract_award_unique_key {order}",
                              limit + 1, (page - 1) * limit)
     has_next = len(rows) > limit
@@ -980,6 +1159,9 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
     if assisted is not None and filters.get("program_numbers"):  # contracts carry no assistance listing
         counts = {"contracts": 0, "idvs": 0}
     for group, codes in (() if counts else (("contracts", CONTRACT_CODES), ("idvs", IDV_CODES))):
+        # A re-reported award counts once whatever its transactions say only for a contract-number lookup (its PIID
+        # and award/IDV flag are on every transaction): any other filter is checked (_rekey_awards_guard).
+        _rekey_awards_guard(db, fts, {**contract_filters, "award_type_codes": codes})
         frm, args = _from_where(db, {**contract_filters, "award_type_codes": codes}, fts)
         counts[group] = db.execute("SELECT count(*)" + frm, args).fetchone()[0]
     # Without the assistance copy, a PIID-shaped id never names a grant, loan or other assistance award (those use
@@ -1583,20 +1765,23 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     amounts = filters.pop("award_amounts", None) or []
     db, fts = _connections()
     where, args, _rowids, _kw = _where(filters, fts, "tx")
+    more: list[str] = []
+    more_args: list[Any] = []
     for p in periods:
         if len(periods) > 1 or p.get("date_type") not in (None, "action_date"):
             raise Pass("tx_period")
-        where.append("a.action_date BETWEEN ? AND ?")
-        args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
+        more.append("a.action_date BETWEEN ? AND ?")
+        more_args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
     for b in amounts:
         if len(amounts) > 1:
             raise Pass("many_amounts")
         if b.get("lower_bound") is not None:
-            where.append("a.federal_action_obligation >= ?")
-            args.append(b["lower_bound"])
+            more.append("a.federal_action_obligation >= ?")
+            more_args.append(b["lower_bound"])
         if b.get("upper_bound") is not None:
-            where.append("a.federal_action_obligation <= ?")
-            args.append(b["upper_bound"])
+            more.append("a.federal_action_obligation <= ?")
+            more_args.append(b["upper_bound"])
+    where, args = [*where, *more], [*args, *more_args]
     order = "ASC" if body.get("order") == "asc" else "DESC"
     limit = int(body.get("limit") or 10)
     page = int(body.get("page") or 1)
@@ -1615,12 +1800,14 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("tx_past_window")
     lo = offset - 1 if offset else 0
     want = limit + 1 + (1 if offset else 0)
-    _rekey_guard(db, where, args)  # keywords left out: only makes more answers pass
     if words:
         rows = _tx_keyword_rows(db, fts, words, where, args, col, order_by, show, want, lo)
     else:
         rows = db.execute(f"SELECT {show_sql} FROM tx a WHERE " + " AND ".join(where or ["TRUE"]) +
                           f" ORDER BY {order_by} LIMIT ? OFFSET ?", [*args, want, lo]).fetchall()
+    # After the answer, so the keywords are checked (and pass on their own terms) first. A matched transaction of
+    # a re-reported award anywhere in the result can be a deleted row on the page or move the page: pass.
+    _rekey_tx_guard(db, fts, filters, more, more_args, words)
     rows, has_next = _tx_page_rows(rows, show.index(col), limit, bool(offset), col in TX_ORDERED_COLS)
     names = show
     out = []
@@ -1909,11 +2096,25 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def _over_time_guard(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], start: str, end: str) -> None:
-    """_rekey_guard for spending_over_time (either path): every award type, and recipient text left out (the hot path
-    matches it by name scan); leaving filters out only makes more answers pass."""
-    f = {k: v for k, v in filters.items() if k not in ("award_type_codes", "recipient_search_text")}
-    where, args, _r, _k = _where({**f, "award_type_codes": ["*ALL*"]}, fts, "tx")
-    _rekey_guard(db, [*where, "a.action_date BETWEEN ? AND ?"], [*args, start, end])
+    """_rekey_tx_guard for spending_over_time (either path): the award types summed (contract codes as asked, any
+    IDV code as every IDV: the answer passes an IDV subset), and recipient text matched by both forms (the hot path
+    scans names on the row, the full query uses the keyword index)."""
+    codes = filters.get("award_type_codes")
+    types: list[str] = []
+    targs: list[Any] = []
+    if codes:
+        con = [c for c in codes if c in CONTRACT_CODES]
+        if set(con) == set(CONTRACT_CODES):
+            types.append("a.award_or_idv_flag = 'AWARD'")
+        elif con:
+            types.append("a.award_type_code IN (" + ",".join("?" * len(con)) + ")")
+            targs += con
+        if set(codes) & set(IDV_CODES):
+            types.append("a.award_or_idv_flag = 'IDV'")
+        if not types:
+            return  # no contract or IDV type asked for: no transaction of the copy is summed
+    more = (["(" + " OR ".join(types) + ")"] if types else []) + ["a.action_date BETWEEN ? AND ?"]
+    _rekey_tx_guard(db, fts, {**filters, "award_type_codes": ["*ALL*"]}, more, [*targs, start, end])
 
 
 def _contracts_wanted(codes: list[str] | None, filters: dict[str, Any]) -> bool:
@@ -2159,6 +2360,12 @@ def _subagency_row(r: tuple, amt: float | None) -> dict[str, Any]:
         raise Pass("no_subagency_reference")
     ref = names.get(str(r[0]))
     if ref is None:
+        # One sub-tier name with several codes in its top tier (FAS: 4730, 4732, 4735): live's agency rows merge
+        # them under one id, and which id and abbreviation live shows for each code is not in the reference.
+        by_top = (SNAP.ref_meta.get("agencies") or {}).get("subtier_codes_by_toptier") or {}
+        if any(str(r[0]) in codes and len(codes) > 1 for m in by_top.values() if isinstance(m, dict)
+               for codes in m.values() if isinstance(codes, list)):
+            raise Pass("category_subagency_shared_name")
         raise Pass("category_subagency_unknown_code")
     if not (r[2] == r[3] == ref["name"]) or not (r[4] == r[5] == ref["_top"]):
         raise Pass("category_subagency_names")
@@ -2227,9 +2434,13 @@ def _category_rows(db: Any, fts: sqlite3.Connection, category: str, filters: dic
                    periods: list[dict[str, Any]], limit: int | None, offset: int) -> list[tuple]:
     """(key, amount, extra...) per category value over contract and IDV transactions, largest first."""
     where, args, _r, _k = _where(filters, fts, "tx")
+    more: list[str] = []
+    more_args: list[Any] = []
     for p in periods:
-        where.append("a.action_date BETWEEN ? AND ?")
-        args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
+        more.append("a.action_date BETWEEN ? AND ?")
+        more_args += [p.get("start_date") or "2007-10-01", p.get("end_date") or "2099-12-31"]
+    where, args = [*where, *more], [*args, *more_args]
+    _rekey_tx_guard(db, fts, filters, more, more_args, words)
     if words:
         # Transactions matching the keywords on their own fields (as spending_by_transaction does).
         n, pat = _tx_keyword_keys(db, fts, words)
@@ -2237,7 +2448,6 @@ def _category_rows(db: Any, fts: sqlite3.Connection, category: str, filters: dic
             where.append("FALSE")
         where += ["a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)", TX_KW_WHERE]
         args.append(pat)
-    _rekey_guard(db, where, args)
     w = " AND ".join(where or ["TRUE"])
     if CATEGORY_KEYS[category]:
         code, desc = CATEGORY_KEYS[category]

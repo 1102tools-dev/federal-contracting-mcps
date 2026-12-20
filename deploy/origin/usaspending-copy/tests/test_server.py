@@ -1586,6 +1586,11 @@ def test_sub_agency_rows_that_cannot_be_proven_pass(sub_srv, monkeypatch):
     assert asks(subtier_code_by_name={"Department of the Army": ["2100"],
                                       "Federal Acquisition Service": ["4732", "4740"]}) == {
         "pass": "category_subagency_unknown_code"}
+    # The FAS case on the origin server (2026-12-20, NAICS 541512 FY2026): its top tier gives the name three codes
+    # and its agency row none; said as its own reason.
+    assert asks(subtier_codes_by_toptier={"097": {"DEPARTMENT OF THE ARMY": ["2100"]},
+                                          "047": {"FEDERAL ACQUISITION SERVICE": ["4730", "4732", "4735"]}},
+                id_by_subtier_code={"2100": 1188}) == {"pass": "category_subagency_shared_name"}
     # A row without its top-tier table id.
     _sub_ref(srv, monkeypatch, rows=[
         {**_agency_row(1188, "Department of Defense", "097", "DOD", "Department of the Army", "USA", False,
@@ -1630,7 +1635,10 @@ def test_sub_agency_names_judge_other_codes_within_the_top_tier(sub_srv, monkeyp
     assert sorted(srv._subagency_names()) == ["4732"]
     meta = srv.SNAP.ref_meta["agencies"]
     cov = rs.subtier_coverage(meta)
-    assert cov["codes_named"] == 1 and cov["unnamed_codes"] == {"2100": "the name has another code in its top tier"}
+    # 2101 is on no agency row: known (the autocompletes gave it) and not named.
+    assert cov["codes_named"] == 1 and cov["unnamed_codes"] == {"2100": "the name has another code in its top tier",
+                                                                "2101": "the name has several codes in its top tier"}
+    assert cov["codes_known"] == 3
 
 
 def test_slugify_matches_django():
@@ -1662,7 +1670,9 @@ def _rekey_rows():
         _tx("CONT_IDV_IDVN_9700", "9700_-NONE-_IDVN_0_-NONE-_0", first, 0, initial_report_date=first,
             **dict(navy, award_id_piid="IDVN", award_or_idv_flag="IDV", award_type_code=None, idv_type_code="B",
                    idv_type="IDC", parent_award_id_piid=None, parent_award_agency_id=None)),
-        _tx(REKEY_KEY, "9700_9700_N1_0_IDVN_4", first, 60, initial_report_date=first, **navy),
+        # Its oldest record names the recipient before a rename and has its own description.
+        _tx(REKEY_KEY, "9700_9700_N1_0_IDVN_4", first, 60, initial_report_date=first,
+            **dict(navy, recipient_name="ECHO MARINE", transaction_description="PERISCOPE OVERHAUL")),
         _tx(REKEY_KEY, "9700_9700_N1_0_IDVN_5", first, 40, initial_report_date=first, **navy),
         _tx(REKEY_KEY, "9700_9700_N1_0_IDVN_0", first, 100, initial_report_date=str(late), **navy),
         _tx(REKEY_KEY, "9700_9700_N1_P00001_IDVN_4", str(RECENT), 7, mod="P00001", initial_report_date=str(RECENT),
@@ -1755,6 +1765,81 @@ def test_answers_reading_a_rekeyed_award_pass(rekey_srv):
                                                                  "type": "child_awards"})
 
 
+def test_rekey_guard_reads_the_answers_own_filters(rekey_srv):
+    """Only questions a transaction of the re-reported award could change pass: keywords and recipient text are
+    matched against every transaction of the award (its award-level text after FPDS's deletes is one of them)."""
+    srv = rekey_srv
+    wide = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+    codes = ["A", "B", "C", "D"]
+    dod = [{"type": "awarding", "tier": "toptier", "name": "Department of Defense"}]
+    pend = {"pass": "pending_fpds_deletes"}
+    sbt = "/api/v2/search/spending_by_transaction/"
+    tx = {"filters": {"award_type_codes": codes, "time_period": wide}, "fields": ["Award ID", "Transaction Amount"],
+          "sort": "Transaction Amount", "limit": 10}
+    # A keyword no transaction of the order matches: answered (the old guard left keywords out and passed).
+    got = ask(srv, "POST", sbt, {**tx, "filters": {**tx["filters"], "keywords": ["sonar"]}})
+    assert got["answer"]["results"] and all(r["Award ID"] != "N1" for r in got["answer"]["results"])
+    assert "answer" in ask(srv, "POST", sbt, {**tx, "filters": {**tx["filters"], "keywords": ["zzzunmatched"]}})
+    # Its own description (a record FPDS deleted), or the name on an older record (the award's text once the newer
+    # ones are deleted): pass.
+    assert ask(srv, "POST", sbt, {**tx, "filters": {**tx["filters"], "keywords": ["periscope"]}}) == pend
+    assert ask(srv, "POST", sbt, {**tx, "filters": {**tx["filters"], "keywords": ["echo marine"]}}) == pend
+    assert ask(srv, "POST", sbt, {**tx, "filters": {**tx["filters"], "keywords": ["delta corp"]}}) == pend
+    # A matched transaction outside the window: answered.
+    old = [{"start_date": str(RECENT - dt.timedelta(days=5)), "end_date": str(TODAY)}]
+    assert "answer" in ask(srv, "POST", sbt, {**tx, "filters": {**tx["filters"], "time_period": old,
+                                                                 "keywords": ["periscope"]}})
+    # Recipient text: by any transaction's name, in categories, transaction rows, award search and the trend.
+    cat = "/api/v2/search/spending_by_category/awarding_agency/"
+    for who, want in ((["ECHO MARINE"], pend), (["DELTA CORP"], pend), (["ACME"], None)):
+        f = {"award_type_codes": codes, "time_period": wide, "recipient_search_text": who}
+        for path, body in ((cat, {"filters": f}), (sbt, {**tx, "filters": f}),
+                           ("/api/v2/search/spending_by_award/", {"filters": f, "fields": ["Award ID"], "limit": 10}),
+                           ("/api/v2/search/spending_over_time/", {"group": "fiscal_year", "filters": f})):
+            got = ask(srv, "POST", path, body)
+            assert (got == want) if want else ("answer" in got), (who, path, got)
+    # Trend over IDVs only: the order is a contract, so it is not summed (the old guard read every award type).
+    sot = "/api/v2/search/spending_over_time/"
+    idvs = ["IDV_A", "IDV_B", "IDV_B_A", "IDV_B_B", "IDV_B_C", "IDV_C", "IDV_D", "IDV_E"]
+    assert "answer" in ask(srv, "POST", sot, {"group": "fiscal_year", "filters": {
+        "award_type_codes": idvs, "time_period": wide, "agencies": dod}})
+    assert ask(srv, "POST", sot, {"group": "fiscal_year", "filters": {
+        "award_type_codes": ["C"], "time_period": wide, "agencies": dod}}) == pend
+    assert "answer" in ask(srv, "POST", sot, {"group": "fiscal_year", "filters": {
+        "award_type_codes": ["A"], "time_period": wide, "agencies": dod}})
+
+
+def test_rekey_award_search_tries_each_transaction_as_the_award(rekey_srv):
+    """The award's row after the deletes is one of its transactions with sums not known: an award-amount bound it
+    misses now can still pass, and a filter none of its transactions meets is answered."""
+    srv = rekey_srv
+    wide = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+    codes = ["A", "B", "C", "D"]
+    dod = [{"type": "awarding", "tier": "toptier", "name": "Department of Defense"}]
+    pend = {"pass": "pending_fpds_deletes"}
+    sba = "/api/v2/search/spending_by_award/"
+    aw = {"filters": {"award_type_codes": codes, "time_period": wide, "agencies": dod},
+          "fields": ["Award ID", "Award Amount"], "limit": 10}
+    db, _ = srv._connections()
+    now = float(db.execute("SELECT sum(federal_action_obligation) FROM tx WHERE contract_award_unique_key = ?",
+                           [REKEY_KEY]).fetchone()[0])
+    # The copy's sum (207) is outside the bound, live's (the records FPDS kept) may not be.
+    assert ask(srv, "POST", sba, {**aw, "filters": {**aw["filters"], "award_amounts": [
+        {"lower_bound": now + 1}]}}) == pend
+    # Keywords on the award's own fields, any transaction's: the old recipient name matches, a word does not.
+    assert ask(srv, "POST", sba, {**aw, "filters": {**aw["filters"], "keywords": ["echo marine"]}}) == pend
+    assert "answer" in ask(srv, "POST", sba, {**aw, "filters": {**aw["filters"], "keywords": ["zzzunmatched"]}})
+    # Modification descriptions are not in the award search: answered.
+    assert "answer" in ask(srv, "POST", sba, {**aw, "filters": {**aw["filters"], "keywords": ["periscope"]}})
+    # No transaction of the order is a purchase order (type A): answered.
+    assert "answer" in ask(srv, "POST", sba, {**aw, "filters": {**aw["filters"], "award_type_codes": ["A"]}})
+    # Award counts read the award the same way; a contract-number lookup counts it either way.
+    cnt = "/api/v2/search/spending_by_award_count/"
+    assert ask(srv, "POST", cnt, {"filters": {"time_period": wide, "agencies": dod}}) == pend
+    assert ask(srv, "POST", cnt, {"filters": {"award_ids": ["N1"]}})["answer"]["results"]["contracts"] == 1
+    assert "answer" in ask(srv, "POST", cnt, {"filters": {"time_period": wide, "keywords": ["zzzunmatched"]}})
+
+
 def test_rekey_check_fails_closed(rekey_srv, monkeypatch):
     srv = rekey_srv
     body = {"filters": {"award_type_codes": ["A", "B", "C", "D"],
@@ -1767,6 +1852,21 @@ def test_rekey_check_fails_closed(rekey_srv, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(srv, "MAX_REKEYED_AWARDS", 0)  # too many re-reported awards to check: every guarded answer passes
         assert ask(srv, "POST", path, body) == {"pass": "pending_fpds_deletes"}
+    # Too many re-reported transactions to keep in memory: answers that read them through the kept rows (keywords,
+    # recipient text, award search) pass; the rest still check tx.
+    srv._CACHE.clear()
+    with srv._WARM_LOCK:
+        srv._WARM["data"].pop("rekeyed", None)
+    with monkeypatch.context() as m:
+        m.setattr(srv, "MAX_REKEYED_ROWS", 1)
+        kw = {"filters": {**body["filters"], "keywords": ["sonar"]}, "fields": ["Award ID"],
+              "sort": "Transaction Amount", "limit": 10}
+        kw["filters"]["agencies"] = [{"type": "awarding", "tier": "toptier", "name": "Department of Defense"}]
+        assert ask(srv, "POST", "/api/v2/search/spending_by_transaction/", kw) == {"pass": "pending_fpds_deletes"}
+        assert ask(srv, "POST", "/api/v2/search/spending_by_award/", {"filters": body["filters"],
+                                                                      "fields": ["Award ID"]}) == \
+            {"pass": "pending_fpds_deletes"}
+        assert "answer" in ask(srv, "POST", path, body)
     srv._CACHE.clear()
     with srv._WARM_LOCK:
         srv._WARM["data"].pop("rekeyed", None)

@@ -635,8 +635,12 @@ def test_sub_tier_codes_are_kept_per_top_tier():
                         "Twin Office", "Veterans Health Administration"]
     cov = rs.subtier_coverage(snap)
     # USDA (012) has no top-tier table id in the fake lists: its code is known but not named.
-    assert cov["codes_named"] == 3 and cov["codes_known"] == 4
-    assert cov["unnamed_codes"] == {"12C2": "name or top-tier table id missing"}
+    # The twin office's two codes and the clashing abbreviation's code are on no row: known, not named.
+    assert cov["codes_named"] == 3 and cov["codes_known"] == 7
+    assert cov["unnamed_codes"] == {"12C2": "name or top-tier table id missing",
+                                    "3611": "the name has several codes in its top tier",
+                                    "3612": "the name has several codes in its top tier",
+                                    "3620": "no agency row carries the code"}
 
 
 def test_an_office_answer_that_fails_is_asked_by_sub_tier_name():
