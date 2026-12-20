@@ -127,8 +127,13 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
   table's row order, which live returns, is in no file): the autocomplete's own rows match live by definition.
   Every program number has a digit, so asking each digit and, while a page is full (500 rows), each longer text
   finds every row; each letter is asked once more for order evidence and as a check that nothing was missed.
-- autocomplete_glossary: live's rule (`GlossaryAutocompleteViewSet`): `term` containing the text, no ORDER BY;
-  answer `{"search_text", "results": [terms], "count", "matched_terms": [rows]}`, count being the rows returned.
+- autocomplete_glossary: live's rule (`GlossaryAutocompleteViewSet`): `term` containing the text. Answer
+  `{"search_text", "results", "count", "matched_terms"}`: `matched_terms` are the matching rows in table order (no
+  ORDER BY), cut at the limit; `results` are all matching terms sorted by term, then cut at the limit, so usually
+  not the names of `matched_terms` (seen on the origin server 2026-12-20: "a", limit 10); `count` is the number of
+  `results`. The sort is the database's collation, which no answer names: the copy answers only when byte order,
+  case-insensitive order and case-insensitive order ignoring spaces and punctuation give the same first `limit`
+  terms (and every term is ASCII); otherwise it passes (`term_order_collation`).
   Source: `ref_snapshot.py --only glossary` (about 40 requests): live's whole glossary from
   `/api/v2/references/glossary/` (every page, for completeness) and the glossary autocomplete's answer for every
   letter and digit (its rows are what the copy returns).

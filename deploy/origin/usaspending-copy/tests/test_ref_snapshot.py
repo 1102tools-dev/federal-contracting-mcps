@@ -165,8 +165,9 @@ class FakeLive:
             hits = [r for r in self.glossary if t.upper() in r["term"].upper()]
             if self.order:
                 hits = sorted(hits, key=self.order(t))
+            names = sorted(r["term"] for r in hits)[:body["limit"]]  # live: every match by term, then the limit
             hits = hits[:body["limit"]]
-            return {"search_text": t, "results": [r["term"] for r in hits], "count": len(hits), "matched_terms": hits}
+            return {"search_text": t, "results": names, "count": len(names), "matched_terms": hits}
         if path.startswith(rs.GLOSSARY_PATH):
             import urllib.parse
             q = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))

@@ -7,7 +7,8 @@ Upstream (usaspending-api references/v2/views/autocomplete.py; checked against t
 ref_snapshot.py, which marks a snapshot unverified when any answer differs):
   cfda      text that is digits once the dots are removed matches inside program_number; any other text inside
             program_title or popular_name. Rows: program_number, program_title, popular_name. No ORDER BY.
-  glossary  text inside term. {"search_text", "results": [terms], "count", "matched_terms": [rows]}. No ORDER BY.
+  glossary  text inside term. {"search_text", "results", "count", "matched_terms"}: matched_terms in table order
+            (no ORDER BY), results every matching term in term order, both cut at the limit.
 Matching is Django's icontains, Postgres UPPER(x) LIKE UPPER('%text%').
 
 Neither query has an ORDER BY, so live returns rows in the table's own order. That order is not in any response
@@ -172,11 +173,35 @@ def cfda_answer(snap: dict[str, Any], text: str, limit: int) -> dict[str, Any]:
     return {**(snap.get("envelope") or {}), "results": [rows[i] for i in hits[:limit]]}
 
 
+def _collation_keys(term: str) -> tuple[str, str, str]:
+    """Sort keys for the collations live's database might use: C (bytes), case-insensitive, and case-insensitive
+    with spaces and punctuation ignored at the first level (glibc / ICU locales such as en_US.UTF-8)."""
+    up = term.upper()
+    return term, up, "".join(c for c in up if c.isalnum())
+
+
+def sorted_terms(terms: list[str], limit: int) -> list[str]:
+    """The first `limit` terms in live's ORDER BY term, when every likely collation gives the same answer; else
+    Pass. Non-ASCII terms, and distinct terms that tie once case and punctuation are ignored, pass."""
+    if not all(t.isascii() for t in terms):
+        raise Pass("term_order_collation")
+    keys = [_collation_keys(t) for t in terms]
+    if len({k[2] for k in keys}) != len(set(terms)):
+        raise Pass("term_order_collation")
+    cuts = [[t for _, t in sorted(zip((k[i] for k in keys), terms))][:limit] for i in range(3)]
+    if not cuts[0] == cuts[1] == cuts[2]:
+        raise Pass("term_order_collation")
+    return cuts[0]
+
+
 def glossary_answer(snap: dict[str, Any], text: str, limit: int) -> dict[str, Any]:
+    """Live (checked on the origin server, 2026-12-20): `matched_terms` are the matching rows in table order, cut at
+    the limit; `results` are ALL matching terms sorted by term (ORDER BY term), then cut at the limit, so they are
+    usually not the names of matched_terms; `count` is the number returned (len(results))."""
     up = text.translate(_ASCII_UP)
     rows = snap["rows"]
     hits = [i for i, r in enumerate(rows) if icontains(up, r.get("term"))]
     _ordered(snap, hits)
     take = [rows[i] for i in hits[:limit]]
-    return {"search_text": text, "results": [r.get("term") for r in take], "count": len(take),
-            "matched_terms": take}
+    names = sorted_terms([str(rows[i].get("term")) for i in hits], limit)
+    return {"search_text": text, "results": names, "count": len(names), "matched_terms": take}

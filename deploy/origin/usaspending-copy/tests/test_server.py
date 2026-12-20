@@ -1353,10 +1353,63 @@ def test_glossary_autocomplete_from_the_snapshot(srv, monkeypatch):
     a = ac("ou")["answer"]
     assert a == {"search_text": "ou", "results": ["Outlay"], "count": 1, "matched_terms": [GLOSSARY_ROWS[2]]}
     a = ac("o", 2)["answer"]
-    assert a["results"] == ["Obligation", "Outlay"] and a["count"] == 2  # table order, cut at the limit
+    # matched_terms: table order, cut at the limit; results: every match sorted by term, then cut.
+    assert [r["term"] for r in a["matched_terms"]] == ["Obligation", "Outlay"]
+    assert a["results"] == ["Budget Authority", "Obligation"] and a["count"] == 2
     assert ac("BUDGET")["answer"]["results"] == ["Budget Authority"]
     assert ac("nothing")["answer"] == {"search_text": "nothing", "results": [], "count": 0, "matched_terms": []}
     assert ac("o", 0) == {"pass": "limit"}
     old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=9)).isoformat()
     monkeypatch.setitem(srv.SNAP.answers_ref, "glossary", {**snap, "checked_at": old})
     assert ac("ou") == {"pass": "glossary_snapshot_old"}
+
+
+# Live's glossary on the origin server, 2026-12-20: "a", limit 10, and "obligation".
+LIVE_A_RESULTS = ["Account Balance (File A)", "Account Breakdown by Award (File C)",
+                  "Account Breakdown by Program Activity & Object Class (File B)", "Acquisition of Assets",
+                  "Action Date", "Action Type", "Agency", "Agency Identifier",
+                  "Allocation Transfer Agency (ATA) Identifier", "Appropriation"]
+
+
+def test_glossary_results_are_every_match_in_term_order(srv, monkeypatch):
+    table = ["Task Order Contract", "Transaction", "Transaction Description", "Treasury Account Symbol (TAS)",
+             "Ultimate Parent Legal Entity Name", "Unlinked Award", "Account Balance (File A)",
+             "Federal Action Obligation", "Deobligation", "Obligation"] + LIVE_A_RESULTS[1:][::-1]
+    rows = [{"term": t, "slug": None, "data_act_term": None, "plain": "x", "official": None, "resources": None}
+            for t in table]
+    snap = _ref_table(srv.ra, rows, list("abcdefghijklmnopqrstuvwxyz0123456789"),
+                      lambda t, r: t.upper() in r["term"].upper(), "term")
+    monkeypatch.setattr(srv.SNAP, "loaded_at", time.monotonic() + 3600)
+    monkeypatch.setitem(srv.SNAP.answers_ref, "glossary", snap)
+
+    def ac(text, limit=10):
+        srv._CACHE.clear()
+        return srv._answer_sync("POST", "/api/v2/autocomplete/glossary/", {}, {"search_text": text, "limit": limit})
+    a = ac("a")["answer"]
+    assert a["results"] == LIVE_A_RESULTS and a["count"] == 10
+    assert [r["term"] for r in a["matched_terms"]][:7] == table[:7]
+    o = ac("obligation")["answer"]
+    assert o["results"] == ["Deobligation", "Federal Action Obligation", "Obligation"] and o["count"] == 3
+    assert [r["term"] for r in o["matched_terms"]] == ["Federal Action Obligation", "Deobligation", "Obligation"]
+
+
+def test_glossary_term_order_passes_when_collations_disagree(srv):
+    ra = srv.ra
+    assert ra.sorted_terms(["Obligation", "Deobligation", "Federal Action Obligation"], 10) == [
+        "Deobligation", "Federal Action Obligation", "Obligation"]
+    for terms in (["Award Type", "Awarding Agency"],            # C: space first; glibc ignores it (AWARDI < AWARDT)
+                  ["abc", "ABD"],                             # C puts upper case first, a locale does not
+                  ["Caf\u00e9", "Cafe"],                      # non-ASCII
+                  ["A-B", "AB"]):                             # tie once punctuation is ignored
+        try:
+            ra.sorted_terms(terms, 10)
+            raise AssertionError(terms)
+        except ra.Pass as e:
+            assert str(e) == "term_order_collation"
+    # A cut that is the same under every collation answers even when later terms would disagree.
+    assert ra.sorted_terms(["Agency", "abd", "ABC"], 1) == ["ABC"]
+    try:
+        ra.sorted_terms(["Agency", "abd", "ABC"], 2)  # C: ABC, Agency; a locale: ABC, abd
+        raise AssertionError("should pass")
+    except ra.Pass:
+        pass
