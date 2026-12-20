@@ -529,7 +529,7 @@ def test_sync_applies_new_delta_files_in_order(asst_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "download", lambda url, dest: (fetched.append(os.path.basename(dest)),
                                                              shutil.copy(src / os.path.basename(dest), dest)))
     before = os.stat(asst_dir / "assistance.duckdb").st_ino
-    assert _sync(asst_dir) == 0
+    assert _sync(asst_dir, "--assistance-no-daily") == 0
     assert fetched == [os.path.basename(z1), os.path.basename(z2)]
     live = str(asst_dir / "assistance.duckdb")
     assert os.stat(live).st_ino != before and os.stat(asst_dir / "assistance.prev.duckdb").st_ino == before
@@ -540,7 +540,7 @@ def test_sync_applies_new_delta_files_in_order(asst_dir, tmp_path, monkeypatch):
     assert state["through"] == str(day2) and not os.listdir(asst_dir / "changes")
     # Nothing new on the next run.
     fetched.clear()
-    assert _sync(asst_dir) == 0 and fetched == []
+    assert _sync(asst_dir, "--assistance-no-daily") == 0 and fetched == []
 
 
 def test_sync_failure_keeps_the_live_copy(asst_dir, tmp_path, monkeypatch, capsys):
@@ -554,7 +554,7 @@ def test_sync_failure_keeps_the_live_copy(asst_dir, tmp_path, monkeypatch, capsy
     assert not (asst_dir / "assistance.next.duckdb").exists()
     assert "ALERT" in capsys.readouterr().out
     monkeypatch.setattr(sync, "assistance_delta_files", lambda today: (_ for _ in ()).throw(OSError("blocked")))
-    assert _sync(asst_dir) == 8
+    assert _sync(asst_dir, "--assistance-no-daily") == 8
 
 
 def test_sync_assistance_docker_command_has_no_network():
@@ -562,3 +562,331 @@ def test_sync_assistance_docker_command_has_no_network():
     cmd = sync.assistance_cmd("/srv/asst", "img", ["verify", "/asst/assistance.duckdb"], "2g", local=False)
     assert cmd[:3] == ["docker", "run", "--rm"] and "--network" in cmd and cmd[cmd.index("--network") + 1] == "none"
     assert "/srv/asst:/asst" in cmd and cmd[-2:] == ["verify", "/asst/assistance.duckdb"]
+
+
+# ---------------------------------------------------------------------------
+# Daily check: custom exports of assistance transactions by last_modified_date
+# ---------------------------------------------------------------------------
+
+# The header of a real export (POST /api/v2/bulk_download/awards/, every assistance type, date_type
+# last_modified_date): All_Assistance_PrimeTransactions_<stamp>_1.csv, 116 columns.
+EXPORT_HEADER = ["assistance_transaction_unique_key", "assistance_award_unique_key", "award_id_fain",
+    "modification_number", "award_id_uri", "sai_number", "federal_action_obligation", "total_obligated_amount",
+    "total_outlayed_amount_for_overall_award", "indirect_cost_federal_share_amount", "non_federal_funding_amount",
+    "total_non_federal_funding_amount", "face_value_of_loan", "original_loan_subsidy_cost",
+    "total_face_value_of_loan", "total_loan_subsidy_cost", "generated_pragmatic_obligations",
+    "disaster_emergency_fund_codes_for_overall_award",
+    "outlayed_amount_from_COVID-19_supplementals_for_overall_award",
+    "obligated_amount_from_COVID-19_supplementals_for_overall_award",
+    "outlayed_amount_from_IIJA_supplemental_for_overall_award",
+    "obligated_amount_from_IIJA_supplemental_for_overall_award", "action_date", "action_date_fiscal_year",
+    "period_of_performance_start_date", "period_of_performance_current_end_date", "awarding_agency_code",
+    "awarding_agency_name", "awarding_sub_agency_code", "awarding_sub_agency_name", "awarding_office_code",
+    "awarding_office_name", "funding_agency_code", "funding_agency_name", "funding_sub_agency_code",
+    "funding_sub_agency_name", "funding_office_code", "funding_office_name", "treasury_accounts_funding_this_award",
+    "federal_accounts_funding_this_award", "object_classes_funding_this_award",
+    "program_activities_funding_this_award", "recipient_uei", "recipient_duns", "recipient_name",
+    "recipient_name_raw", "recipient_parent_uei", "recipient_parent_duns", "recipient_parent_name",
+    "recipient_parent_name_raw", "recipient_country_code", "recipient_country_name", "recipient_address_line_1",
+    "recipient_address_line_2", "recipient_city_code", "recipient_city_name",
+    "prime_award_transaction_recipient_county_fips_code", "recipient_county_name",
+    "prime_award_transaction_recipient_state_fips_code", "recipient_state_code", "recipient_state_name",
+    "recipient_zip_code", "recipient_zip_last_4_code", "prime_award_transaction_recipient_cd_original",
+    "prime_award_transaction_recipient_cd_current", "recipient_foreign_city_name",
+    "recipient_foreign_province_name", "recipient_foreign_postal_code", "primary_place_of_performance_scope",
+    "primary_place_of_performance_country_code", "primary_place_of_performance_country_name",
+    "primary_place_of_performance_code", "primary_place_of_performance_city_name",
+    "prime_award_transaction_place_of_performance_county_fips_code", "primary_place_of_performance_county_name",
+    "prime_award_transaction_place_of_performance_state_fips_code", "primary_place_of_performance_state_name",
+    "primary_place_of_performance_zip_4", "prime_award_transaction_place_of_performance_cd_original",
+    "prime_award_transaction_place_of_performance_cd_current", "primary_place_of_performance_foreign_location",
+    "cfda_number", "cfda_title", "funding_opportunity_number", "funding_opportunity_goals_text",
+    "assistance_type_code", "assistance_type_description", "award_amount_basis_code", "award_amount_basis_name",
+    "award_recipient_basis_code", "award_recipient_basis_name", "transaction_description",
+    "prime_award_base_transaction_description", "business_funds_indicator_code",
+    "business_funds_indicator_description", "business_types_code", "business_types_description",
+    "correction_delete_indicator_code", "correction_delete_indicator_description", "action_type_code",
+    "action_type_description", "record_type_code", "record_type_description", "highly_compensated_officer_1_name",
+    "highly_compensated_officer_1_amount", "highly_compensated_officer_2_name",
+    "highly_compensated_officer_2_amount", "highly_compensated_officer_3_name",
+    "highly_compensated_officer_3_amount", "highly_compensated_officer_4_name",
+    "highly_compensated_officer_4_amount", "highly_compensated_officer_5_name",
+    "highly_compensated_officer_5_amount", "usaspending_permalink", "initial_report_date", "last_modified_date"]
+
+
+def export_zip(path: str, rows: list[dict], header: list[str] = EXPORT_HEADER) -> str:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(header)
+    for r in rows:
+        w.writerow([r.get(c) if r.get(c) is not None else "" for c in header])
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("All_Assistance_PrimeTransactions_2026-12-20_H12M00S00000000_1.csv", buf.getvalue())
+    return path
+
+
+def meta_of(path) -> dict:
+    return {k: json.loads(v) for k, v in q(str(path), "SELECT k, v FROM ameta")}
+
+
+def apply_export(live, out, z, since, through):
+    build_assistance.main(["apply", "--db", live, "--out", out, "--export", z, "--since", since,
+                           "--checked-through", through, "--memory", "500MB", "--threads", "1"])
+
+
+def test_export_header_holds_every_column_the_copy_reads():
+    assert len(EXPORT_HEADER) == 116 and set(COLS) <= set(EXPORT_HEADER)
+    for c in (build_assistance.KEY, build_assistance.TXKEY, *build_assistance.MONEY_COLS,
+              *build_assistance.DATE_COLS, *build_assistance.TIMESTAMP_COLS, *build_assistance.INT_COLS,
+              *build_assistance.AWARD_RCP_COLS, *build_assistance.TX_RCP_COLS):
+        assert c in EXPORT_HEADER, c
+    # No delete flag the Delta reader would take: an export never deletes.
+    with pytest.raises(ValueError):
+        build_assistance.delete_flag_column(EXPORT_HEADER)
+
+
+def test_coverage_complete_without_a_full_file_for_an_empty_new_year():
+    fys = list(range(2008, 2027))
+    c = build_assistance.coverage(fys, "2026-12-14", "2026-12-20")
+    assert c["complete"] and c["coverage_end"] == "2026-12-20" and c["full_fys_through"] == 2026
+    assert c["checked_through"] == "2026-12-20"
+    # A missing year, or full files stopping before last fiscal year: incomplete.
+    assert not build_assistance.coverage([y for y in fys if y != 2015], "2026-12-14")["complete"]
+    stale = build_assistance.coverage(list(range(2008, 2026)), "2026-12-14", "2026-12-20")
+    assert not stale["complete"] and stale["coverage_end"] == "2025-09-30"
+    # checked_through never reads earlier than the data date.
+    assert build_assistance.coverage(fys, "2026-12-14", "2026-12-01")["checked_through"] == "2026-12-14"
+    # A last full year asserted beyond what is held is incomplete.
+    assert not build_assistance.coverage(fys, "2026-12-14", None, 2027)["complete"]
+
+
+def test_apply_export(built, tmp_path):
+    live = str(tmp_path / "live.duckdb")
+    shutil.copy(built, live)
+    held = meta_of(live)
+    assert held["checked_through"] == DATA_DATE and held["copy_id"]
+    changed = tx("T-G2-0", "ASST_NON_G-FAIN-2_7529", "2020-05-01", 375, typ="05", fain="G-FAIN-2", agency=HHS,
+                 rec="BETA COLLEGE", uei="ZZZZ00000001", parent=None, cfda="93.000", total=375,
+                 base_desc="first ASST_NON_G-FAIN-2_7529", lm=f"{TODAY} 01:00:00")
+    added = tx("T-N2-0", "ASST_NON_N-FAIN-2_9100", str(TODAY), 44, fain="N-FAIN-2", rec="NEW COLLEGE",
+               uei="NNNN00000002", lm=f"{TODAY} 02:00:00")
+    # Held at 2026-01-02: an export row from before then (cannot happen live, but never applied) is skipped.
+    older = tx("T-D1-0", "ASST_AGG_URI1_9100", str(RECENT), 1, typ="10", uri="URI1", lm="2025-01-01 00:00:00")
+    z = export_zip(str(tmp_path / "All_Assistance_PrimeTransactions_2026-12-20_H12M00S00000000.zip"),
+                   [changed, added, older])
+    out = str(tmp_path / "next.duckdb")
+    since = str(dt.date.fromisoformat(DATA_DATE) - dt.timedelta(days=2))
+    apply_export(live, out, z, since, str(TODAY))
+    assert build_assistance.verify(out)["ok"]
+    got = dict(q(out, "SELECT assistance_award_unique_key, award_obligation FROM aawards"))
+    assert got["ASST_NON_G-FAIN-2_7529"] == 375 and got["ASST_NON_N-FAIN-2_9100"] == 44
+    assert got["ASST_AGG_URI1_9100"] == 70  # not rolled back
+    assert got["ASST_NON_H-FAIN-1_9100"] == 140 and len(got) == len(dict(q(live, "SELECT assistance_award_unique_key, "
+                                                                                "1 FROM aawards"))) + 1
+    m = meta_of(out)
+    assert m["data_date"] == DATA_DATE and m["checked_through"] == str(TODAY) and m["coverage_end"] == str(TODAY)
+    assert m["complete"] and m["copy_id"] != held["copy_id"] and m["deltas"] == []
+    assert m["exports"][0]["changed"] == 2 and m["exports"][0]["skipped_older"] == 1
+    assert m["exports"][0]["since"] == since
+
+
+def test_apply_export_refuses_a_gap_or_missing_columns(built, tmp_path):
+    live = str(tmp_path / "live.duckdb")
+    shutil.copy(built, live)
+    z = export_zip(str(tmp_path / "exp.zip"), [tx("T-N2-0", "ASST_NON_N-FAIN-2_9100", str(TODAY), 44, fain="N-2")])
+    after = str(dt.date.fromisoformat(DATA_DATE) + dt.timedelta(days=1))
+    with pytest.raises(SystemExit):  # starts after checked_through: the days between were never checked
+        apply_export(live, str(tmp_path / "a.duckdb"), z, after, str(TODAY))
+    assert not os.path.exists(tmp_path / "a.duckdb")
+    short = export_zip(str(tmp_path / "short.zip"), [tx("T-N2-0", "ASST_NON_N-FAIN-2_9100", str(TODAY), 44)],
+                       header=[c for c in EXPORT_HEADER if c != "cfda_title"])
+    with pytest.raises(SystemExit):
+        apply_export(live, str(tmp_path / "b.duckdb"), short, DATA_DATE, str(TODAY))
+    assert not os.path.exists(tmp_path / "b.duckdb")
+    # A clean empty export (header only) still moves checked_through.
+    empty = export_zip(str(tmp_path / "empty.zip"), [])
+    apply_export(live, str(tmp_path / "c.duckdb"), empty, DATA_DATE, str(TODAY))
+    assert meta_of(tmp_path / "c.duckdb")["checked_through"] == str(TODAY)
+
+
+def test_an_older_delta_file_cannot_roll_back_daily_changes(built, tmp_path):
+    """A daily export already applied a newer version; the monthly Delta file arriving later (made before it)
+    carries the older version and a deletion of a row re-modified since: neither is applied."""
+    live = str(tmp_path / "live.duckdb")
+    shutil.copy(built, live)
+    newer = tx("T-G2-0", "ASST_NON_G-FAIN-2_7529", "2020-05-01", 400, typ="05", fain="G-FAIN-2", agency=HHS,
+               rec="BETA COLLEGE", uei="ZZZZ00000001", parent=None, cfda="93.000", total=400,
+               base_desc="first ASST_NON_G-FAIN-2_7529", lm=f"{TODAY} 05:00:00")
+    remodified = tx("T-D1-0", "ASST_AGG_URI1_9100", str(RECENT), 80, typ="10", uri="URI1", rec="MULTIPLE RECIPIENTS",
+                    uei=None, parent=None, desc="first ASST_AGG_URI1_9100", total=80, lm=f"{TODAY} 06:00:00")
+    z = export_zip(str(tmp_path / "exp.zip"), [newer, remodified])
+    mid = str(tmp_path / "mid.duckdb")
+    apply_export(live, mid, z, DATA_DATE, str(TODAY))
+    delta_day = dt.date.fromisoformat(DATA_DATE)  # older than the export: made before its rows were modified
+    stale = dict(newer, federal_action_obligation="350", total_obligated_amount="350",
+                 last_modified_date=f"{delta_day - dt.timedelta(days=3)} 00:00:00")
+    delete_undated = {"assistance_transaction_unique_key": "t-d1-0", "correction_delete_indicator": "D"}
+    delete_real = {"assistance_transaction_unique_key": "t-l1-0", "correction_delete_indicator": "D"}
+    dz = delta_zip(str(tmp_path / f"FY(All)_All_Assistance_Delta_{delta_day:%Y%m%d}.zip"),
+                   [stale, delete_undated, delete_real])
+    out = str(tmp_path / "out.duckdb")
+    build_assistance.main(["apply", "--db", mid, "--out", out, "--zip", dz, "--memory", "500MB", "--threads", "1"])
+    got = dict(q(out, "SELECT assistance_award_unique_key, award_obligation FROM aawards"))
+    assert got["ASST_NON_G-FAIN-2_7529"] == 400  # the newer version stays
+    assert got["ASST_AGG_URI1_9100"] == 80  # modified after the Delta file was made: not deleted
+    assert "ASST_NON_L-FAIN-1_12F0" not in got  # an ordinary deletion still applies
+    m = meta_of(out)
+    assert m["data_date"] == DATA_DATE and m["checked_through"] == str(TODAY)  # neither moved back
+    assert m["deltas"][0]["skipped_older"] == 2
+
+
+@pytest.fixture
+def fake_usaspending(monkeypatch, tmp_path):
+    """Stands in for USAspending's bulk download: request_export / wait_for / download, no network. Set
+    .rows and .zip (a local export zip) before running; .requests lists each request."""
+    import sync
+
+    class Fake:
+        rows: int | None = 0
+        zip: str | None = None
+        fail: str | None = None
+        name = "All_Assistance_PrimeTransactions_2099-01-01_H00M00S00000000.zip"  # made after the run starts
+        requests: list = []
+
+    fake = Fake()
+    fake.requests = []
+
+    def request_export(date_type, start, end, agency=sync.ALL, types=sync.TYPES):
+        fake.requests.append({"date_type": date_type, "start": start, "end": end, "types": types})
+        if fake.fail == "request":
+            raise OSError("refused")
+        return "https://api.usaspending.gov/api/v2/download/status?file_name=x"
+
+    def wait_for(url, minutes, max_errors=10):
+        if fake.fail == "export":
+            sys.exit("export failed: An error occurred")
+        return {"status": "finished", "total_rows": fake.rows,
+                "file_url": "https://files.usaspending.gov/generated_downloads/" + fake.name}
+
+    def download(url, dest):
+        if fake.fail == "download":
+            raise OSError("reset")
+        shutil.copy(fake.zip, dest)
+
+    monkeypatch.setattr(sync, "request_export", request_export)
+    monkeypatch.setattr(sync, "wait_for", wait_for)
+    monkeypatch.setattr(sync, "download", download)
+    monkeypatch.setattr(sync, "assistance_delta_files", lambda today: [])
+    return fake
+
+
+def test_daily_check_with_no_changes_records_the_day_without_a_rebuild(asst_dir, fake_usaspending):
+    import sync
+    live = asst_dir / "assistance.duckdb"
+    before = os.stat(live)
+    assert _sync(asst_dir) == 0
+    r = fake_usaspending.requests
+    assert len(r) == 1 and r[0]["date_type"] == "last_modified_date" and r[0]["types"] == sync.ASSIST_TYPES
+    assert r[0]["start"] == dt.date.fromisoformat(DATA_DATE) - dt.timedelta(days=2)
+    assert r[0]["end"] == TODAY + dt.timedelta(days=1)
+    after = os.stat(live)
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)  # no rebuild
+    side = json.loads((asst_dir / "assistance.checked.json").read_text())
+    assert side["checked_through"] == str(TODAY) and side["copy_id"] == meta_of(live)["copy_id"]
+    assert json.loads((asst_dir / "assistance-state.json").read_text())["checked_through"] == str(TODAY)
+    # The next run starts from the recorded day.
+    assert _sync(asst_dir) == 0 and r[1]["start"] == TODAY - dt.timedelta(days=2)
+
+
+def test_daily_check_applies_changed_rows(asst_dir, fake_usaspending, tmp_path):
+    live = asst_dir / "assistance.duckdb"
+    before = os.stat(live).st_ino
+    fake_usaspending.rows = 1
+    fake_usaspending.zip = export_zip(str(tmp_path / "x.zip"), [
+        tx("T-N3-0", "ASST_NON_N-FAIN-3_9100", str(TODAY), 9, fain="N-FAIN-3", lm=f"{TODAY} 03:00:00")])
+    assert _sync(asst_dir) == 0
+    assert os.stat(live).st_ino != before and os.stat(asst_dir / "assistance.prev.duckdb").st_ino == before
+    m = meta_of(live)
+    assert m["checked_through"] == str(TODAY) and m["data_date"] == DATA_DATE and m["complete"]
+    assert dict(q(str(live), "SELECT assistance_award_unique_key, award_obligation FROM aawards"))[
+        "ASST_NON_N-FAIN-3_9100"] == 9
+    side = json.loads((asst_dir / "assistance.checked.json").read_text())
+    assert side["copy_id"] == m["copy_id"] and side["checked_through"] == str(TODAY)
+    assert not os.listdir(asst_dir / "changes") and not (asst_dir / "assistance.next.duckdb").exists()
+
+
+def test_changes_after_quiet_days_apply_from_the_recorded_day(asst_dir, fake_usaspending, tmp_path):
+    """Quiet days move checked_through in the record only; the next day's changes start from there (no gap)."""
+    live = asst_dir / "assistance.duckdb"
+    later = (TODAY + dt.timedelta(days=5)).isoformat()
+    with open(asst_dir / "assistance.checked.json", "w") as f:
+        json.dump({"copy_id": meta_of(live)["copy_id"], "checked_through": later}, f)
+    assert build_assistance.verify(str(live))["checked_through"] == later
+    fake_usaspending.rows = 1
+    fake_usaspending.zip = export_zip(str(tmp_path / "x.zip"), [
+        tx("T-N5-0", "ASST_NON_N-FAIN-5_9100", str(TODAY), 5, fain="N-FAIN-5", lm=f"{TODAY} 03:00:00")])
+    assert _sync(asst_dir) == 0
+    assert fake_usaspending.requests[0]["start"] == dt.date.fromisoformat(later) - dt.timedelta(days=2)
+    m = meta_of(live)
+    assert m["checked_through"] == later and m["exports"][0]["since"] == str(dt.date.fromisoformat(later)
+                                                                             - dt.timedelta(days=2))
+
+
+@pytest.mark.parametrize("fail", ["request", "export", "download", "apply"])
+def test_daily_check_failure_changes_nothing(asst_dir, fake_usaspending, tmp_path, capsys, fail):
+    live = asst_dir / "assistance.duckdb"
+    before = os.stat(live)
+    fake_usaspending.fail = None if fail == "apply" else fail
+    fake_usaspending.rows = 5
+    # "apply": an export missing a column the copy holds is refused by build_assistance.py apply.
+    fake_usaspending.zip = export_zip(str(tmp_path / "x.zip"), [tx("T-N4-0", "ASST_NON_N4_9100", str(TODAY), 1)],
+                                      header=[c for c in EXPORT_HEADER if c != "cfda_title"])
+    assert _sync(asst_dir) == 8
+    after = os.stat(live)
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert not (asst_dir / "assistance.checked.json").exists()
+    assert "checked_through" not in json.loads((asst_dir / "assistance-state.json").read_text()
+                                               if (asst_dir / "assistance-state.json").exists() else "{}")
+    assert not (asst_dir / "assistance.next.duckdb").exists() and not os.listdir(asst_dir / "changes")
+    assert "ALERT" in capsys.readouterr().out
+
+
+def test_daily_check_refuses_a_long_gap(asst_dir, fake_usaspending):
+    assert _sync(asst_dir, "--assistance-max-gap-days", "1") == 8
+    assert fake_usaspending.requests == [] and not (asst_dir / "assistance.checked.json").exists()
+
+
+def test_a_failed_delta_step_does_not_stop_the_daily_check(asst_dir, fake_usaspending, monkeypatch):
+    import sync
+    monkeypatch.setattr(sync, "assistance_delta_files", lambda today: (_ for _ in ()).throw(OSError("blocked")))
+    assert _sync(asst_dir) == 8  # the Delta step failed ...
+    side = json.loads((asst_dir / "assistance.checked.json").read_text())
+    assert side["checked_through"] == str(TODAY)  # ... the daily check still ran
+
+
+def test_query_service_goes_by_checked_through(srv, monkeypatch):
+    import assistance
+    body = {"group": "fiscal_year", "filters": {"award_type_codes": GRANTS,
+                                                "time_period": [{"start_date": "2018-10-01", "end_date": "2019-09-30"}]}}
+    side = assistance.CHECKED_PATH
+    assert side.endswith("assistance.checked.json")
+    meta = meta_of(assistance.DB_PATH)
+    # The file's own checked_through (its data date, yesterday) is more than 0 days old: stale.
+    monkeypatch.setattr(assistance, "MAX_AGE_DAYS", 0)
+    srv._CACHE.clear()
+    assert ask(srv, "POST", SOT, body) == {"pass": "assistance_stale"}
+    try:
+        # A record of today's clean check for this very file: current, and answers carry that day.
+        with open(side, "w") as f:
+            json.dump({"copy_id": meta["copy_id"], "checked_through": str(TODAY)}, f)
+        got = ask(srv, "POST", SOT, body)
+        assert got["answer"]["results"][0]["Grant_Obligations"] == 100
+        assert assistance.health()["checked_through"] == str(TODAY) and assistance.health()["complete"]
+        # A record for another file counts for nothing.
+        with open(side, "w") as f:
+            json.dump({"copy_id": "another-file", "checked_through": str(TODAY + dt.timedelta(days=1))}, f)
+        assert ask(srv, "POST", SOT, body) == {"pass": "assistance_stale"}
+    finally:
+        if os.path.exists(side):
+            os.remove(side)
+        srv._CACHE.clear()

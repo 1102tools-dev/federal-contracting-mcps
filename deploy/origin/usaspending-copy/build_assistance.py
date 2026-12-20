@@ -2,12 +2,19 @@
 
     build_assistance.py PARQUET_DIR OUT.duckdb [--threads N] [--memory 20GB] [--data-date YYYY-MM-DD]
     build_assistance.py apply --db LIVE.duckdb --out NEW.duckdb --zip DELTA.zip [...] [--memory 3GB] [--threads 2]
+    build_assistance.py apply --db LIVE.duckdb --out NEW.duckdb --export EXPORT.zip --since YYYY-MM-DD
+                              --checked-through YYYY-MM-DD [...]
     build_assistance.py verify DB.duckdb
 
 Build input: one Parquet per fiscal year, every column text exactly as published in USAspending's
 FY{YYYY}_All_Assistance_Full_{date}.zip (116 columns). Apply input: USAspending's assistance Delta file
 (FY(All)_All_Assistance_Delta_{date}.zip): new and corrected transactions, plus deletions flagged 'D' in
-correction_delete_indicator (or correction_delete_ind in the older file layout).
+correction_delete_indicator (or correction_delete_ind in the older file layout). Or a custom export of assistance
+transactions by last_modified_date (POST /api/v2/bulk_download/awards/; All_Assistance_PrimeTransactions_*.csv, the
+same 116 columns as the full files, no delete flag): new and corrected transactions only.
+
+Neither kind of change file can roll a transaction back: a changed row older (last_modified_date) than the copy's row
+for the same transaction is skipped, and so is a deletion of a row modified after the deletion.
 
 Output: one DuckDB file (no ART indexes: lookups go through hash-sorted tables, so an update never rebuilds an
 index) with
@@ -20,7 +27,7 @@ index) with
   aday     per day, transaction type, award type, agencies, place country and assistance listing: obligations
   arday    the same per recipient (rkey), sorted by rkey
   arcp     distinct transaction recipients (rkey); arcpa distinct award recipients (award_rkey)
-  ameta    data date, coverage, files and deltas applied
+  ameta    data date (full and Delta files), checked_through (daily exports), coverage, files and changes applied
 and a by-fiscal-year count/sum check printed at the end (and saved as <out>.check.json).
 
 Nothing is dropped: rows whose dates or amounts don't parse keep NULL in the typed column, and the raw text of those
@@ -35,6 +42,7 @@ import os
 import re
 import shutil
 import sys
+import uuid
 import tempfile
 import time
 import zipfile
@@ -258,17 +266,59 @@ def read_meta(con) -> dict:
     return {k: json.loads(v) for k, v in con.execute("SELECT k, v FROM ameta").fetchall()}
 
 
-def coverage(fys: list[int], data_date: str) -> dict:
-    """Coverage of a copy holding these fiscal years with data through data_date: transactions from FY2008's first day
-    to the earlier of the last year's end and the data date; complete when every year from FY2008 to the data date's
-    fiscal year is present (award-level answers need every year: an award's totals and latest action span years)."""
-    d = dt.date.fromisoformat(data_date)
-    current = d.year + (1 if d.month >= 10 else 0)
-    want = set(range(2008, current + 1))
-    complete = want <= set(fys)
-    end = min(fy_end(max(fys)), data_date) if fys else COVERAGE_START
+def fiscal_year(day: str) -> int:
+    d = dt.date.fromisoformat(day)
+    return d.year + (1 if d.month >= 10 else 0)
+
+
+def coverage(fys: list[int], data_date: str, checked_through: str | None = None,
+             full_through: int | None = None) -> dict:
+    """Coverage of a copy holding the full files of these fiscal years with data through data_date, and every
+    transaction modified up to checked_through (daily exports since data_date, without a gap; default data_date).
+
+    Complete (award-level answers need every year: an award's totals and latest action span years) when it holds the
+    full file of every fiscal year from FY2008 to full_through (the last fiscal year USAspending had published a full
+    file for when the files were fetched; default the newest year held), full_through is at least the year before the
+    data date's (that year has ended, so its file exists), and the daily checks reach back to the data date. A later
+    fiscal year with no full file is then fine: any action in it was modified after the data date, so a daily check
+    picked it up. Coverage then ends on checked_through; otherwise on the earlier of the last year's end and that day.
+    """
+    checked = max(checked_through or data_date, data_date)
+    full_through = full_through if full_through is not None else (max(fys) if fys else 0)
+    complete = (bool(fys) and set(range(2008, full_through + 1)) <= set(fys)
+                and full_through >= fiscal_year(data_date) - 1)
+    end = min(fy_end(max(fys)), checked) if fys else COVERAGE_START
     return {"coverage_start": COVERAGE_START if 2008 in fys else f"{min(fys) - 1}-10-01",
-            "coverage_end": data_date if complete else end, "complete": complete}
+            "coverage_end": checked if complete else end, "complete": complete, "checked_through": checked,
+            "full_fys_through": full_through}
+
+
+def copy_id(meta: dict) -> str:
+    """Identity of one copy file (a new one for every file built or updated). Files made before copy_id existed:
+    a fingerprint of their build stamp and counts."""
+    return str(meta.get("copy_id") or
+               f"{meta.get('built_at')}|{meta.get('data_date')}|{meta.get('rows')}|{meta.get('awards')}|"
+               f"{len(meta.get('deltas') or [])}")
+
+
+def checked_path(db_path: str) -> str:
+    """The daily check record beside a copy file (sync.py writes it after a clean check with no changes)."""
+    return os.path.splitext(db_path)[0] + ".checked.json"
+
+
+def held_checked_through(db_path: str, meta: dict) -> str:
+    """The copy's checked_through: its ameta's, moved later by the daily check record beside it when that record
+    names this file's copy_id (the query service applies the same rule)."""
+    held = str(meta.get("checked_through") or meta.get("data_date"))
+    try:
+        with open(checked_path(db_path)) as f:
+            side = json.load(f)
+    except (OSError, ValueError):
+        return held
+    if (isinstance(side, dict) and side.get("copy_id") == copy_id(meta)
+            and str(side.get("checked_through") or "") > held):
+        return str(side["checked_through"])
+    return held
 
 
 def checks(con) -> dict:
@@ -319,8 +369,10 @@ def verify(path: str) -> dict:
         meta = {}
     finally:
         con.close()
-    return {"ok": not problems, "problems": problems,
-            **{k: meta.get(k) for k in ("data_date", "coverage_end", "complete", "rows", "awards")}}
+    return {"ok": not problems, "problems": problems, "copy_id": copy_id(meta) if meta else None,
+            "checked_through": held_checked_through(path, meta) if meta else None,
+            **{k: meta.get(k) for k in ("data_date", "coverage_end", "complete", "rows", "awards", "fiscal_years",
+                                        "full_fys_through")}}
 
 
 def build(a) -> None:
@@ -395,8 +447,11 @@ def build(a) -> None:
     # oldest file.
     data_date = a.data_date or str(dt.datetime.strptime(min(dates), "%Y%m%d").date() - dt.timedelta(days=1))
     check = {"files": [os.path.basename(f) for f in files], "unparsed": unparsed, **checks(con)}
+    if a.last_full_fy is not None and a.last_full_fy not in fys:
+        raise SystemExit(f"--last-full-fy {a.last_full_fy}: no full file for that year")
     meta = {"schema": SCHEMA, "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "data_date": data_date, "fiscal_years": fys, **coverage(fys, data_date),
+            "copy_id": uuid.uuid4().hex, "data_date": data_date, "fiscal_years": fys,
+            **coverage(fys, data_date, data_date, a.last_full_fy),
             "source_files": check["files"], "deltas": [], "rows": check["rows"], "awards": check["awards"],
             "gap_awards": con.execute("SELECT count(*) FROM agap").fetchone()[0]}
     write_meta(con, meta)
@@ -424,11 +479,21 @@ def delete_flag_column(cols: list[str]) -> str:
 
 
 def apply(a) -> None:
-    """Make a new copy = live copy + one or more Delta files, step by step with a checkpoint after each (the live
-    file is copied, never touched; the copy is thrown away on any failure). Rows are kept one per transaction key (the
-    most recently modified; a deletion wins a tie); every listed key is removed, then the new and corrected rows are
-    inserted (FY2008 on, as the full files hold), the touched awards are rebuilt (an award with nothing left goes), and
-    every derived table is made again."""
+    """Make a new copy = live copy + one or more Delta files (--zip) or custom exports (--export), step by step with a
+    checkpoint after each (the live file is copied, never touched; the copy is thrown away on any failure). Rows are
+    kept one per transaction key (the most recently modified; a deletion wins a tie); rows that would roll the copy
+    back are skipped (a changed row older than the copy's, a deletion of a row modified after it); every other listed
+    key is removed, then the new and corrected rows are inserted (FY2008 on, as the full files hold), the touched
+    awards are rebuilt (an award with nothing left goes), and every derived table is made again.
+
+    An export covers transactions modified from --since (which must not be after the copy's checked_through: no gap)
+    to --checked-through; the copy's checked_through moves there. A Delta file dated D moves the data date to D - 1
+    (never back) and checked_through with it."""
+    exports = bool(a.export)
+    if exports == bool(a.zip):
+        sys.exit("give Delta files (--zip) or exports (--export), not both")
+    if exports and not (a.since and a.checked_through):
+        sys.exit("--export needs --since and --checked-through")
     if os.path.exists(a.out):
         sys.exit(f"{a.out} exists; a copy is never changed in place")
     t0 = time.time()
@@ -447,12 +512,20 @@ def apply(a) -> None:
     if meta.get("schema") != SCHEMA:
         sys.exit(f"{a.db}: schema {meta.get('schema')}, this script makes {SCHEMA}; rebuild from full files")
     atx_cols = [r[0] for r in con.execute("DESCRIBE atx").fetchall() if r[0] != "award_type_code"]
+    held_through = held_checked_through(a.db, meta)
+    if exports and a.since > held_through:
+        sys.exit(f"export starts {a.since}, after the copy's checked_through {held_through}: a gap; nothing applied")
     n_files, deltas = 0, []
-    for z in a.zip:
-        m = DELTA_RE.search(os.path.basename(z))
-        if not m:
-            sys.exit(f"{z}: not an assistance Delta file name")
-        deltas.append({"file": os.path.basename(z), "date": str(dt.datetime.strptime(m.group(1), "%Y%m%d").date())})
+    for z in (a.export or a.zip):
+        if exports:
+            # Every row of an export dates (for ordering only) from the day it was checked through.
+            deltas.append({"file": os.path.basename(z), "date": a.checked_through})
+        else:
+            m = DELTA_RE.search(os.path.basename(z))
+            if not m:
+                sys.exit(f"{z}: not an assistance Delta file name")
+            deltas.append({"file": os.path.basename(z),
+                           "date": str(dt.datetime.strptime(m.group(1), "%Y%m%d").date())})
         with zipfile.ZipFile(z) as zf:
             for name in [i.filename for i in zf.infolist() if i.filename.endswith(".csv")]:
                 dest = os.path.join(scratch, os.path.basename(name))
@@ -462,18 +535,29 @@ def apply(a) -> None:
                 src_sql = (f"read_csv('{dest}', header=true, all_varchar=true, quote='\"', escape='\"', "
                            f"strict_mode=false, parallel=false)")
                 cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src_sql}").fetchall()]
-                flag = delete_flag_column(cols)
+                if exports:
+                    # An export is the transaction as it stands: never a deletion. It must carry every column the
+                    # copy holds, or the rows it replaces would lose values.
+                    gone_cols = [c for c in atx_cols if c not in cols]
+                    if gone_cols:
+                        sys.exit(f"{name}: export lacks columns the copy holds: {gone_cols}")
+                    is_delete = "false"
+                else:
+                    is_delete = f"upper(trim(coalesce(\"{delete_flag_column(cols)}\", ''))) = 'D'"
                 missing = [c for c in (TXKEY, KEY, "action_date", "last_modified_date") if c not in cols]
                 if missing:
                     sys.exit(f"{name}: missing columns {missing}")
                 sel = ", ".join(typed(c) if c in cols else f'NULL AS "{c}"' for c in atx_cols)
                 verb = "CREATE TEMP TABLE chg AS" if n_files == 0 else "INSERT INTO chg BY NAME"
-                con.execute(f"{verb} SELECT {sel}, upper(trim(coalesce(\"{flag}\", ''))) = 'D' AS is_delete, "
+                con.execute(f"{verb} SELECT {sel}, {is_delete} AS is_delete, "
                             f"DATE '{deltas[-1]['date']}' AS delta_date FROM {src_sql}")
                 os.remove(dest)
                 n_files += 1
-    if n_files == 0:
+    if n_files == 0 and not exports:
         sys.exit("no change files")
+    if n_files == 0:  # an export zip with no CSV: nothing changed
+        con.execute(f"CREATE TEMP TABLE chg AS SELECT * EXCLUDE (award_type_code), false AS is_delete, "
+                    f"DATE '{a.checked_through}' AS delta_date FROM atx LIMIT 0")
     con.execute(f"DELETE FROM chg WHERE {TXKEY} IS NULL")
     # Deletion rows carry the key in upper case (populate_monthly_delta_files.py split_transaction_id).
     con.execute(f"UPDATE chg SET {TXKEY} = upper({TXKEY}) WHERE is_delete")
@@ -482,6 +566,19 @@ def apply(a) -> None:
                                                     is_delete DESC)
         AS rn FROM chg) WHERE rn = 1""")
     con.execute("DROP TABLE chg")
+    # Never roll back: a changed row older than the copy's row for its transaction, or a deletion of a row modified
+    # after it (after the Delta file's date when the deletion row carries no date), is skipped. A row with no
+    # last_modified_date on either side applies.
+    n_stale = con.execute(f"""SELECT count(*) FROM chg1 c JOIN atx t USING ({TXKEY}) WHERE
+        (NOT c.is_delete AND t.last_modified_date > c.last_modified_date)
+        OR (c.is_delete AND (t.last_modified_date > c.last_modified_date OR (c.last_modified_date IS NULL
+            AND t.last_modified_date >= CAST(c.delta_date AS TIMESTAMP))))""").fetchone()[0]
+    if n_stale:
+        con.execute(f"""DELETE FROM chg1 WHERE {TXKEY} IN (SELECT c.{TXKEY} FROM chg1 c JOIN atx t USING ({TXKEY})
+            WHERE (NOT c.is_delete AND t.last_modified_date > c.last_modified_date)
+               OR (c.is_delete AND (t.last_modified_date > c.last_modified_date OR (c.last_modified_date IS NULL
+                   AND t.last_modified_date >= CAST(c.delta_date AS TIMESTAMP)))))""")
+        log(f"{n_stale:,} rows older than the copy's skipped (never rolled back)")
     n_chg, n_del, n_old = con.execute(
         f"SELECT count(*), count(*) FILTER (WHERE is_delete), count(*) FILTER (WHERE NOT is_delete AND "
         f"(action_date IS NULL OR action_date < DATE '{COVERAGE_START}')) FROM chg1").fetchone()
@@ -520,15 +617,25 @@ def apply(a) -> None:
     con.execute("CHECKPOINT")
     make_derived(con)
     stats = checks(con)
-    newest = max(d["date"] for d in deltas)
-    data_date = str(dt.date.fromisoformat(newest) - dt.timedelta(days=1))
-    if data_date < meta["data_date"]:
-        sys.exit(f"Delta file {newest} is older than the copy's data date {meta['data_date']}")
-    meta.update({"data_date": data_date, **coverage(meta["fiscal_years"], data_date), "rows": stats["rows"],
-                 "awards": stats["awards"], "gap_awards": con.execute("SELECT count(*) FROM agap").fetchone()[0]})
-    meta["deltas"] = meta.get("deltas", []) + [{**d, "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                                 "changed": n_chg, "deleted": n_del, "removed": gone}
-                                                for d in deltas]
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if exports:
+        data_date = meta["data_date"]
+        checked = max(held_through, a.checked_through)
+    else:
+        # An older Delta file (its rows already held) never moves the data date back.
+        newest = max(d["date"] for d in deltas)
+        data_date = max(meta["data_date"], str(dt.date.fromisoformat(newest) - dt.timedelta(days=1)))
+        checked = max(held_through, data_date)
+    meta.update({"copy_id": uuid.uuid4().hex, "data_date": data_date,
+                 **coverage(meta["fiscal_years"], data_date, checked, meta.get("full_fys_through")),
+                 "rows": stats["rows"], "awards": stats["awards"],
+                 "gap_awards": con.execute("SELECT count(*) FROM agap").fetchone()[0]})
+    entries = [{**d, "applied_at": stamp, "changed": n_chg, "deleted": n_del, "removed": gone, "skipped_older": n_stale}
+               for d in deltas]
+    if exports:
+        meta["exports"] = (meta.get("exports") or [])[-59:] + [{**e, "since": a.since} for e in entries]
+    else:
+        meta["deltas"] = meta.get("deltas", []) + entries
     write_meta(con, meta)
     con.execute("CHECKPOINT")
     con.close()
@@ -539,7 +646,7 @@ def apply(a) -> None:
         sys.exit(f"VERIFY FAILED: {v['problems']}")
     os.replace(tmp, a.out)
     log(f"applied {', '.join(d['file'] for d in deltas)}: {n_chg:,} changes, {gone:,} rows replaced or removed, "
-        f"data date {data_date}, {time.time() - t0:.0f}s -> {a.out}")
+        f"data date {data_date}, checked through {meta['checked_through']}, {time.time() - t0:.0f}s -> {a.out}")
 
 
 def main(argv=None) -> None:
@@ -548,7 +655,11 @@ def main(argv=None) -> None:
         ap = argparse.ArgumentParser(prog="build_assistance.py apply")
         ap.add_argument("--db", required=True, help="the live copy (read, never changed)")
         ap.add_argument("--out", required=True, help="the new copy to write")
-        ap.add_argument("--zip", nargs="+", required=True, help="assistance Delta file(s)")
+        ap.add_argument("--zip", nargs="+", help="assistance Delta file(s)")
+        ap.add_argument("--export", nargs="+", help="custom export zip(s) of assistance transactions by "
+                                                    "last_modified_date")
+        ap.add_argument("--since", help="with --export: the first last_modified_date day it covers")
+        ap.add_argument("--checked-through", help="with --export: the last day it covers")
         ap.add_argument("--scratch", help="temp folder (default: beside --out)")
         ap.add_argument("--threads", type=int, default=2)
         ap.add_argument("--memory", default="3GB")
@@ -564,6 +675,8 @@ def main(argv=None) -> None:
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--memory", default="20GB")
     ap.add_argument("--data-date", help="default: the day before the oldest full file's date")
+    ap.add_argument("--last-full-fy", type=int, help="the last fiscal year USAspending published a full file for "
+                                                     "(default: the newest year in PARQUET_DIR)")
     build(ap.parse_args(argv))
 
 
