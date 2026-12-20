@@ -1973,7 +1973,10 @@ def _subagency_names() -> dict[str, dict[str, Any]] | None:
     snapshot that carries verified top-tier table ids (toptier_ids_verified; older files lack it: fail closed).
     A code is named only when it is proven: one agency row has it, that row's sub-tier name has no other known code
     (live's autocomplete rows merge same-named sub-tiers of a top tier, so a shared name would leave id and
-    abbreviation unproven), the names are present and the top tier's table id is known."""
+    abbreviation unproven), the names are present and the top tier's table id is known. "Other known code" is
+    judged within the row's top tier (subtier_codes_by_toptier: live merges same-named sub-tiers only within a top
+    tier) when the file carries that map, otherwise across every top tier (subtier_code_by_name, older files).
+    ref_snapshot.subtier_coverage counts codes by the same rules."""
     meta = SNAP.ref_meta.get("agencies") or {}
     if "subagency" not in _ref_tables:
         out: dict[str, dict[str, Any]] | None = None
@@ -1981,6 +1984,7 @@ def _subagency_names() -> dict[str, dict[str, Any]] | None:
             out = {}
             rows = {r.get("id"): r for r in SNAP.ref.get("agencies") or () if r.get("id") is not None}
             codes_by_name = meta.get("subtier_code_by_name") or {}
+            by_top = meta.get("subtier_codes_by_toptier")
             same_name: dict[tuple[Any, str], int] = {}
             for r in rows.values():
                 k = (r.get("toptier_code"), str(r.get("subtier_name") or "").upper())
@@ -1992,7 +1996,11 @@ def _subagency_names() -> dict[str, dict[str, Any]] | None:
                 sub, top, tid = r.get("subtier_name"), r.get("toptier_name"), r.get("toptier_agency_id")
                 if not sub or not top or not isinstance(tid, int) or isinstance(tid, bool):
                     continue
-                if codes_by_name.get(sub) != [code] or same_name[(r.get("toptier_code"), sub.upper())] != 1:
+                if isinstance(by_top, dict):
+                    known = (by_top.get(r.get("toptier_code")) or {}).get(sub.upper())
+                else:
+                    known = codes_by_name.get(sub)
+                if known != [code] or same_name[(r.get("toptier_code"), sub.upper())] != 1:
                     continue
                 out[code] = {"id": rid, "code": r.get("subtier_abbreviation"), "name": sub, "agency_id": tid,
                              "agency_abbreviation": r.get("toptier_abbreviation"), "agency_name": top,

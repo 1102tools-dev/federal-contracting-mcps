@@ -452,6 +452,28 @@ def test_title_sweep_closes_the_open_regions(monkeypatch, tmp_path):
     assert not capped["titles_complete"] and capped["open_nodes"] and any("title sweep stopped" in g for g in gaps)
 
 
+# Live's agency-office view: (top code, top name, top abbreviation, sub-tier name, sub-tier code, abbreviation, kinds)
+OFFICE_VIEW = [("097", "Department of Defense", "DOD", "Department of Defense", "9700", "DOD", {"awarding", "funding"}),
+               ("097", "Department of Defense", "DOD", "Department of the Navy", "1700", "USN", {"awarding", "funding"})]
+
+
+def _office_answer(view, text, kind="awarding"):
+    """Live's agency-office autocomplete (upstream agency_office_autocomplete): top tiers whose name or abbreviation
+    holds the text, with all their sub-tiers; sub-tiers whose name or abbreviation holds it, with their top tier."""
+    t = text.strip().upper()
+    view = [v for v in view if kind in v[6]]
+    tops, subs = {}, {}
+    for tc, tn, ta, sn, sc, sa, _k in view:
+        top = {"abbreviation": ta, "code": tc, "name": tn}
+        if t in tn.upper() or t in ta.upper():
+            tops.setdefault(tc, dict(top, subtier_agencies=[], offices=[]))["subtier_agencies"].append(
+                {"abbreviation": sa, "code": sc, "name": sn})
+        if t in sn.upper() or t in (sa or "").upper():
+            subs[(sa, sc, sn)] = {"abbreviation": sa, "code": sc, "name": sn, "toptier_agency": top, "offices": []}
+    return {"results": {"toptier_agency": list(tops.values()), "subtier_agency": list(subs.values()), "office": []},
+            "messages": []}
+
+
 class AgencyHttp:
     """Fake live answers for snap_agencies: two agency rows, their sub-tier codes from the office autocomplete, and
     the top-tier table ids from bulk_download/list_agencies (live's shape: cfo_agencies / other_agencies)."""
@@ -469,8 +491,7 @@ class AgencyHttp:
         if "list_agencies" in path:
             return {"sub_agencies": []} if "agency" in body else self.lists.get(body["type"])
         if "agency_office" in path:
-            return {"results": {"subtier_agency": [{"name": "Department of the Navy", "code": "1700"},
-                                                   {"name": "Department of Defense", "code": "9700"}]}}
+            return _office_answer(OFFICE_VIEW, body["search_text"])
         text = body["search_text"].strip().upper()
         return {"results": [r for r in self.view if text in r["subtier_agency"]["name"].upper()]}
 
@@ -516,3 +537,128 @@ def test_agency_snapshot_keeps_the_top_tier_table_ids():
     snap = rs.snap_agencies(AgencyHttp(bad), toptier, [2026], [], gaps)
     assert "097" not in snap["toptier_agency_ids"] and snap["toptier_ids_verified"] is False
     assert any("097 has two different ids" in g for g in gaps)
+
+
+def test_agency_snapshot_never_asks_list_agencies_per_agency():
+    # Upstream download_list_agencies.py: with an agency it lists sub-tier names only (no codes) and wants the top
+    # tier's own table id; the toptier list's agency_id (1173) is the wrong id. The names come from sub_agency.
+    import ref_snapshot as rs
+    toptier = [{"agency_id": 1173, "toptier_code": "097", "agency_name": "Department of Defense", "abbreviation": "DOD"}]
+    http = AgencyHttp(_lists())
+    rs.snap_agencies(http, toptier, [2026], [], [])
+    assert not [b for p, b in http.asked if "list_agencies" in p and "agency" in b]
+
+
+def test_dod_office_codes_are_asked_by_sub_tier_name():
+    # DoD's answer to its own name lists every DoD office (about 4 MB, cut off on every try on 2026-12-19). It is
+    # asked by each sub-tier name instead; the sub-tier named like the top tier is not asked (a gap).
+    import ref_snapshot as rs
+    toptier = [{"agency_id": 1173, "toptier_code": "097", "agency_name": "Department of Defense", "abbreviation": "DOD"}]
+    http = AgencyHttp(_lists())
+    gaps = []
+    snap = rs.snap_agencies(http, toptier, [2026], [], gaps)
+    office = [b["search_text"] for p, b in http.asked if "agency_office" in p]
+    assert office == ["Department of the Navy"]
+    rows = {r["id"]: r for r in snap["rows"]}
+    assert rows[1174]["subtier_code"] == "1700" and rows[1173]["subtier_code"] is None
+    assert snap["subtier_codes_by_toptier"] == {"097": {"DEPARTMENT OF THE NAVY": ["1700"]}}
+    assert any("'Department of Defense' not asked" in g for g in gaps)
+
+
+def _view_http(view, office_view, fail=()):
+    """A fake live over agency rows `view` [(id, top code, top name, top abbr, sub name, sub abbr, kinds)] and the
+    agency-office view `office_view`; office requests whose text is in `fail` fail every try."""
+    class H:
+        def __init__(self):
+            self.asked = []
+
+        def post(self, path, body):
+            self.asked.append((path, body))
+            if "list_agencies" in path:
+                return _lists().get(body["type"])
+            if "agency_office" in path:
+                if body["search_text"] in fail:
+                    raise RuntimeError("gave up after 3 tries: IncompleteRead")
+                return _office_answer(office_view, body["search_text"], "funding" if "funding" in path else "awarding")
+            kind = "funding" if "funding" in path else "awarding"
+            t = body["search_text"].strip().upper()
+            return {"results": [{"id": i, "toptier_flag": False,
+                                 "toptier_agency": {"toptier_code": tc, "abbreviation": ta, "name": tn},
+                                 "subtier_agency": {"abbreviation": sa, "name": sn}}
+                                for i, tc, tn, ta, sn, sa, k in view if kind in k and (t in sn.upper()
+                                                                                    or t in (sa or "").upper())]}
+
+        def get(self, path):
+            return {"results": [], "page_metadata": {"hasNext": False}}
+    return H()
+
+
+AW, FU, BOTH = {"awarding"}, {"funding"}, {"awarding", "funding"}
+
+
+def test_sub_tier_codes_are_kept_per_top_tier():
+    import ref_snapshot as rs
+    view = [(10, "012", "Department of Agriculture", "USDA", "Office of Inspector General", "OIG", AW),
+            (20, "036", "Department of Veterans Affairs", "VA", "Office of Inspector General", "OIG", AW),
+            (30, "036", "Department of Veterans Affairs", "VA", "Veterans Health Administration", "VHA", AW),
+            (40, "036", "Department of Veterans Affairs", "VA", "Twin Office", "TW", AW),
+            (50, "036", "Department of Veterans Affairs", "VA", "Abbrev Office", "ABO", AW),
+            (60, "036", "Department of Veterans Affairs", "VA", "Funding Only Office", "FOO", FU)]
+    office = [("012", "Department of Agriculture", "USDA", "Office of Inspector General", "12C2", "OIG", AW),
+              ("036", "Department of Veterans Affairs", "VA", "Office of Inspector General", "3653", "OIG", AW),
+              ("036", "Department of Veterans Affairs", "VA", "Veterans Health Administration", "3600", "VHA", AW),
+              ("036", "Department of Veterans Affairs", "VA", "Twin Office", "3611", "TW", AW),
+              ("036", "Department of Veterans Affairs", "VA", "TWIN OFFICE", "3612", "TW", AW),
+              ("036", "Department of Veterans Affairs", "VA", "Abbrev Office", "3620", "XYZ", AW),
+              ("036", "Department of Veterans Affairs", "VA", "Funding Only Office", "3630", "FOO", FU)]
+    toptier = [{"agency_id": 1, "toptier_code": "012", "agency_name": "Department of Agriculture", "abbreviation": "USDA"},
+               {"agency_id": 561, "toptier_code": "036", "agency_name": "Department of Veterans Affairs",
+                "abbreviation": "VA"}]
+    http = _view_http(view, office)
+    gaps = []
+    snap = rs.snap_agencies(http, toptier, [2026], [], gaps)
+    code = {r["id"]: r["subtier_code"] for r in snap["rows"]}
+    # A name two top tiers share gets each top tier's code (it used to have two codes and get none).
+    assert code[10] == "12C2" and code[20] == "3653" and code[30] == "3600"
+    # Two codes for one name within a top tier (live merges them): no code. Another abbreviation: no code.
+    assert code[40] is None and snap["ambiguous_codes"] == {"036 Twin Office": ["3611", "3612"]}
+    assert code[50] is None and "036 Abbrev Office" in snap["abbreviation_clash"]
+    # Funding-only sub-tiers are not in the awarding view: the funding office autocomplete is asked for that top
+    # tier only.
+    assert code[60] == "3630"
+    funding = [b["search_text"] for p, b in http.asked if "funding_agency_office" in p]
+    assert funding == ["Department of Veterans Affairs"]
+    cov = rs.subtier_coverage(snap)
+    # USDA (012) has no top-tier table id in the fake lists: its code is known but not named.
+    assert cov["codes_named"] == 3 and cov["codes_known"] == 4
+    assert cov["unnamed_codes"] == {"12C2": "name or top-tier table id missing"}
+
+
+def test_an_office_answer_that_fails_is_asked_by_sub_tier_name():
+    import ref_snapshot as rs
+    view = [(30, "036", "Department of Veterans Affairs", "VA", "Veterans Health Administration", "VHA", AW),
+            (31, "036", "Department of Veterans Affairs", "VA", "Veterans Benefits Administration", "VBA", AW)]
+    office = [("036", "Department of Veterans Affairs", "VA", "Veterans Health Administration", "3600", "VHA", AW),
+              ("036", "Department of Veterans Affairs", "VA", "Veterans Benefits Administration", "3620", "VBA", AW)]
+    toptier = [{"agency_id": 561, "toptier_code": "036", "agency_name": "Department of Veterans Affairs",
+                "abbreviation": "VA"}]
+    http = _view_http(view, office, fail={"Department of Veterans Affairs"})
+    snap = rs.snap_agencies(http, toptier, [2026], [], [])
+    assert {r["id"]: r["subtier_code"] for r in snap["rows"]} == {30: "3600", 31: "3620"}
+    assert [b["search_text"] for p, b in http.asked if "agency_office" in p] == [
+        "Department of Veterans Affairs", "Veterans Benefits Administration", "Veterans Health Administration"]
+
+
+def test_coverage_counts_why_codes_are_not_named():
+    import ref_snapshot as rs
+    row = {"id": 1, "toptier_code": "036", "toptier_name": "VA", "subtier_name": "VHA", "subtier_code": "3600",
+           "toptier_agency_id": 37}
+    snap = {"complete": True, "toptier_ids_verified": True, "rows": [row, dict(row, id=2, subtier_name="X",
+                                                                                subtier_code="3601",
+                                                                                toptier_agency_id=None)],
+            "id_by_subtier_code": {"3600": 1, "3601": 2, "3602": [3, 4]},
+            "subtier_codes_by_toptier": {"036": {"VHA": ["3600"], "X": ["3601"]}}}
+    cov = rs.subtier_coverage(snap)
+    assert cov["codes_named"] == 1 and cov["codes_known"] == 3
+    assert cov["unnamed_codes"] == {"3601": "name or top-tier table id missing", "3602": "more than one row has the code"}
+    assert rs.subtier_coverage(dict(snap, toptier_ids_verified=False))["codes_named"] == 0

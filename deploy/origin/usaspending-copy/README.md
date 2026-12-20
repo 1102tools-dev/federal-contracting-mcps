@@ -98,13 +98,19 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   fields from `agencies.json`: `ref_snapshot.py` keeps each top tier's table id (`toptier_agency_id`, from
   `bulk_download/list_agencies` without an agency: two requests) and checks DoD 126 and VA 37
   (`toptier_ids_verified`). Passes: no such file, or the check missing or failed (`no_subagency_reference`, so older
-  files fail closed); a code with no single agency row, whose name has another known code (live's autocomplete rows
-  merge same-named sub-tiers, so id and abbreviation are not proven) or whose top tier has no table id
+  files fail closed); a code with no single agency row, whose name has another known code in its top tier (live's
+  autocomplete rows merge same-named sub-tiers of a top tier, so id and abbreviation are not proven) or whose top
+  tier has no table id
   (`category_subagency_unknown_code`); transactions whose sub-tier name or top-tier code differ from the reference's
   (`category_subagency_names`); equal amounts in the page or at either edge (`category_subagency_ties`; live has no
   tie-breaker). Assistance still passes them (every type together is answered contracts-only, said in messages).
   Before 2026-12-20 the copy grouped on the name and returned `code` null with no ids or slugs. `compare_live.py`
   asks five sub-agency questions (one with keywords) and compares every field of each category row.
+  Sub-tier codes come from the agency-office autocompletes, kept per top tier (`subtier_codes_by_toptier`) and
+  attached to a row only when its top tier gives its name one code with the row's abbreviation. Live's answer to a
+  top-tier name lists every office of that top tier (DoD's, about 4 MB, was cut off on every try), so DoD, and any
+  top tier whose answer fails, is asked by each sub-tier name instead. `snapshot.json` `subtier_code_coverage`
+  (and the log) gives how many codes the copy can name and why the others are not named.
 - No bulk source has USAspending's internal numeric ids (`internal_id`, award `id`, IDV children's
   `award_id`, `last_record_unique_id`). Copy answers return them as null; a numeric id as input passes
   through.
@@ -221,9 +227,12 @@ the 2 s pace); then `--only toptier` daily. CFDA and glossary, once by hand in a
 Check `snapshot.json`: status `complete` and both `known_fact_checks` ok (`verified`). Then
 `compare_live.py --only autocomplete_cfda,autocomplete_glossary` before adding the tools.
 
-The sub-agency categories need an agencies run from 2026-12-20 on (`--only toptier,agencies`: with the earlier
-run's `_cache` kept, three new requests: the top-tier list and two `list_agencies`); then check `agencies.json`
-`toptier_ids_verified` and run `compare_live.py --only spending_by_category`.
+The sub-agency categories need an agencies run from 2026-12-20 on (`--only toptier,agencies`); with the earlier
+run's `_cache` kept, a rerun asks only what is new: the top-tier list, the DoD sub-tier names on the awarding office
+autocomplete, the funding office autocomplete for top tiers with funding-only sub-tiers, and the few sub_agency
+pages that the old per-agency `list_agencies` call used to skip (an estimated 100-250 requests). Then check
+`agencies.json` `toptier_ids_verified`, `snapshot.json` `counts.subtier_codes_named`, and run
+`compare_live.py --only spending_by_category`.
 
 ## Passes by design (contracts copy)
 
