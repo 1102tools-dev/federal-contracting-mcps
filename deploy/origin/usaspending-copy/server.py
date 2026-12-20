@@ -86,6 +86,9 @@ import filec as fc  # noqa: E402  (File C account rows; off unless USASPENDING_F
 
 fc.Pass = Pass
 fc.REF_DIR = os.path.join(DATA_DIR, "ref")
+import recipients as rc  # noqa: E402  (recipient tables; off unless USASPENDING_RECIPIENTS_DB)
+
+rc.Pass = Pass
 import ref_answers as ra  # noqa: E402  (CFDA and glossary autocompletes from ref/cfda.json and ref/glossary.json)
 
 ra.Pass = Pass
@@ -301,6 +304,31 @@ def _hot_check(db: Any, base_name: str) -> None:
 def _hot(table: str) -> bool:
     """True when this thread's connection has the hot file attached with `table` in it."""
     return bool(USE_HOT and getattr(_TLS, "hot", False) and table in getattr(_TLS, "hot_tables", ()))
+
+
+def _tx_columns() -> set[str]:
+    """The copy's tx column names (this thread's connection)."""
+    db, _ = _connections()
+    if getattr(_TLS, "tx_cols_base", None) != _TLS.base:
+        _TLS.tx_cols = {r[0] for r in db.execute("SELECT column_name FROM (DESCRIBE tx)").fetchall()}
+        _TLS.tx_cols_base = _TLS.base
+    return _TLS.tx_cols
+
+
+def _rc_assistance(where: str, args: list[Any]) -> list[dict[str, Any]]:
+    """Assistance recipients (arcp: the distinct recipient columns of every assistance transaction) matching `where`,
+    at most rc.MAX_ASSISTANCE_ROWS + 1; Pass when the assistance copy is off or not current (a recipient's grants
+    cannot be ruled out)."""
+    db, _ = _connections()
+    meta = asst.ready(db)
+    return _rows(db, f"SELECT {', '.join(rc.RCP_COLS)} FROM {meta['alias']}.arcp WHERE {where} LIMIT ?",
+                 [*args, rc.MAX_ASSISTANCE_ROWS + 1])
+
+
+rc.COPY.db = lambda: _connections()[0]
+rc.COPY.hot = lambda table: _hot(table)
+rc.COPY.tx_columns = _tx_columns
+rc.COPY.assistance = _rc_assistance
 
 
 def _hot_columns(db: Any, table: str) -> set[str]:
@@ -2982,7 +3010,11 @@ def search_recipients(body: dict[str, Any]) -> dict[str, Any]:
     """Live reads rpt.recipient_profile (restock_recipient_profile.sql): one row per recipient hash and level from
     rpt.recipient_lookup, whose names are SAM's legal business names (upper-cased) before transaction names; C / R
     levels and P rows follow the transaction's parent UEI only; amount ties have no tie-breaker. The copy has no
-    SAM names: it passes (INEXACT "recipients" answers from transaction names)."""
+    SAM names: it passes (INEXACT "recipients" answers from transaction names). With USASPENDING_RECIPIENTS_DB
+    (build_recipients.py's file of those tables) recipients.py answers what it can exactly."""
+    if rc.enabled():
+        import datetime as _dt
+        return rc.search(body, _dt.date.fromisoformat(str(SNAP.manifest.get("data_date"))))
     if "recipients" not in INEXACT:
         raise Pass(RECIPIENT_PASS)
     if set(body) - {"keyword", "award_type", "sort", "order", "limit", "page"}:
@@ -3056,7 +3088,10 @@ def autocomplete_recipient(body: dict[str, Any]) -> dict[str, Any]:
     """Recipient names, matched and ranked the way live's recipient autocomplete does (USAspending's recipient
     index: a phrase whose last word may be partial, or all words in any order; names with more recipients first,
     then by name). The copy holds contract recipients only, so it answers only when it finds a full page of names:
-    with fewer, live may hold more (grant, loan and other assistance recipients) and the call passes through."""
+    with fewer, live may hold more (grant, loan and other assistance recipients) and the call passes through. With
+    USASPENDING_RECIPIENTS_DB, recipients.py answers from live's own index rows (recipient_profile)."""
+    if rc.enabled():
+        return rc.autocomplete(body)
     if "recipients" not in INEXACT:
         raise Pass(RECIPIENT_PASS)  # live's recipient index holds recipient_profile rows (SAM names, one per level)
     text, limit = _ac_args(body)
@@ -3127,6 +3162,8 @@ def _find_recipient(rid: str) -> tuple:
 
 
 def recipient_profile(rid: str, params: Any) -> dict[str, Any]:
+    if rc.enabled():
+        return rc.profile(rid, params)
     if "recipients" not in INEXACT:
         raise Pass(RECIPIENT_PASS)
     m = _RECIPIENT_ID.match(rid)
@@ -3177,6 +3214,8 @@ def recipient_profile(rid: str, params: Any) -> dict[str, Any]:
 def recipient_children(ident: str, params: Any) -> list[dict[str, Any]]:
     """Live answers a JSON list: one row per child recipient (-C) of the parent UEI / DUNS, with the year's amount
     and the child's state."""
+    if rc.enabled():
+        return rc.children(ident, params)
     if "recipients" not in INEXACT:
         raise Pass(RECIPIENT_PASS)
     if not _UEI_OR_DUNS.match(ident):
@@ -3497,8 +3536,8 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     arg = body if method == "POST" else params
     asst.begin()
     try:
-        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), fc.version(), str(SNAP.mtime),
-               method, path,
+        key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), fc.version(), rc.version(),
+               str(SNAP.mtime), method, path,
                json.dumps(arg, sort_keys=True, default=str))
     except (TypeError, ValueError):
         key = None
@@ -3521,7 +3560,7 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     result = {"answer": answer, "data_date": data_date}
     if key is not None:
         with _CACHE_LOCK:
-            if _CACHE and next(iter(_CACHE))[:5] != key[:5]:
+            if _CACHE and next(iter(_CACHE))[:6] != key[:6]:
                 _CACHE.clear()  # a new copy (or data date): older answers are retired
             _CACHE[key] = result
             while len(_CACHE) > CACHE_ENTRIES:
@@ -3672,7 +3711,8 @@ async def health(_request: Request) -> JSONResponse:
                          "hot_tables": list(_HOT["tables"]) if _HOT["base"] == m.get("base") else [],
                          "hot_error": _HOT["error"], "warm": _warm_status(), "stats": stats_snapshot(),
                          **({"assistance": asst.health()} if asst.enabled() else {}),
-                         **({"filec": fc.health()} if fc.enabled() else {})})
+                         **({"filec": fc.health()} if fc.enabled() else {}),
+                         **({"recipients": rc.health()} if rc.enabled() else {})})
 
 
 async def stats(_request: Request) -> JSONResponse:

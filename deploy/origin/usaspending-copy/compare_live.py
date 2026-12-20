@@ -314,7 +314,37 @@ def queries(today: dt.date | None = None) -> list[dict]:
             f"get_recipient_children {who}")
         q[-1]["resolve"] = {"keyword": keyword, "level": "P", "award_type": "contracts"}
 
+    # The exact answers (USASPENDING_RECIPIENTS_DB: recipients.py over USAspending's recipient tables), every field:
+    # search by keyword and amount (every type and contracts, pages), profiles for each level and year form, children
+    # for "all" and a fiscal year, and autocomplete texts of two or more words (one word can sit inside a UEI, which
+    # passes).
+    for body, name in (({"keyword": "booz allen hamilton"}, "booz allen hamilton, every type"),
+                       ({"keyword": "booz allen hamilton", "award_type": "contracts"},
+                        "booz allen hamilton, contracts"),
+                       ({"keyword": "leidos", "award_type": "contracts", "page": 2, "limit": 5}, "leidos page 2"),
+                       ({"keyword": "science applications"}, "science applications, every type"),
+                       ({"keyword": "deloitte consulting", "award_type": "contracts"}, "deloitte consulting"),
+                       ({"keyword": "huntington ingalls", "order": "asc"}, "huntington ingalls, smallest first"),
+                       ({"keyword": PARENT_UEI, "award_type": "contracts"}, "a parent UEI, contracts")):
+        add("search_recipients", "exact", "POST", rcp, {"limit": 10, "page": 1, "order": "desc", "sort": "amount",
+            "award_type": "all", **body}, f"search_recipients exact: {name}")
+    for keyword, level, award_type, year, who in (("booz allen hamilton", "C", "contracts", "2025", "a child, FY2025"),
+                                                  ("leidos", "P", "contracts", "all", "a parent, all years"),
+                                                  ("huntington ingalls", "R", "contracts", None, "a recipient (R)"),
+                                                  ("deloitte consulting", "C", "contracts", "2024", "a child, FY2024")):
+        add("get_recipient_profile", "exact", "GET", "/api/v2/recipient/{id}/" + (f"?year={year}" if year else ""),
+            None, f"get_recipient_profile exact: {who}")
+        q[-1]["resolve"] = {"keyword": keyword, "level": level, "award_type": award_type}
+    for keyword, year, who in (("leidos", "all", "Leidos, all years"), ("leidos", "2025", "Leidos, FY2025"),
+                               ("huntington ingalls", "all", "Huntington Ingalls, all years")):
+        add("get_recipient_children", "exact", "GET", "/api/v2/recipient/children/{uei}/?year=" + year, None,
+            f"get_recipient_children exact: {who}")
+        q[-1]["resolve"] = {"keyword": keyword, "level": "P", "award_type": "contracts"}
     ac = "/api/v2/autocomplete/"
+    for text, limit in (("booz allen", 10), ("general dynamics information", 10), ("johns hopkins university", 5),
+                        ("science applications international", 10), ("lockheed martin", 25), ("ad hoc llc", 10)):
+        add("autocomplete_recipient", "exact", "POST", ac + "recipient/", {"search_text": text, "limit": limit},
+            f"autocomplete_recipient exact: {text!r}, {limit}")
     for text in ("HAMILTON BOOZ ALLEN", "lockheed martin", "PENNSYLVANIA DEPARTMENT OF HUMAN SERVICES",
                  "university of michigan", "ad hoc", "leidos", PARENT_UEI):
         add("autocomplete_recipient", "ac_recipient", "POST", ac + "recipient/", {"search_text": text, "limit": 10},

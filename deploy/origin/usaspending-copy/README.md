@@ -42,40 +42,39 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   Live's own award search index can trail its award record (W52P1J20C0005 on 2026-12-19: search 922.96M,
   award detail 919.76M); the copy follows the award record.
 - Recipient tools (search_recipients, autocomplete_recipient, get_recipient_profile, get_recipient_children) pass
-  by design (reason `recipient_names_from_sam`). How live builds them (usaspending-api `recipient/` views and
-  `restock_recipient_lookup.sql` / `restock_recipient_profile.sql`; from the public source, not checked line by
-  line against today's master):
+  (reason `recipient_names_from_sam`) unless `USASPENDING_RECIPIENTS_DB` names `build_recipients.py`'s file of
+  USAspending's own recipient tables (see "Recipient tables" below); then `recipients.py` answers what it can prove.
+  How live builds them (usaspending-api `recipient/v2/views/recipients.py`, `list_recipients.py`,
+  `references/v2/views/recipients.py`, `restock_recipient_profile.sql`, `recipient_lookup/*.sql`, master 2026-12-17):
   - Id: `MD5(UPPER('uei-' || uei))`, else `'duns-' || duns`, else `'name-' || name`, as a UUID, plus the level:
     `-P` for a UEI that is some recipient's ultimate parent, `-C` for a recipient with a parent, `-R` without one
-    (one recipient can have both C and R rows). The copy computes these exactly (`_recipient_hash`).
+    (one recipient can have both C and R rows). The copy computes these exactly (`_recipient_hash`, `rc.hash_of`).
   - Name, parent, address, business types: `rpt.recipient_lookup` takes SAM's record first (legal business name,
-    upper-cased; SAM's ultimate parent UEI and name; SAM's address and business type codes; any registration,
-    current or expired), and the latest FPDS / FABS transaction's values only for a UEI SAM never had. Alternate
-    names are every other name seen. The copy has each transaction's own name, parent, address and business flags
-    (FPDS fills them from SAM on the action date), so its latest name differs from live whenever the firm's SAM
-    record changed after its last action here, or its last action was a grant.
-  - Amounts: search_recipients reads `rpt.recipient_profile`: `last_12_months` and `last_12_contracts` /
-    `_grants` / `_direct_payments` / `_loans` / `_other`, sums of `generated_pragmatic_obligation` (contracts:
-    `federal_action_obligation`; loans: `original_loan_subsidy_cost`) for action dates in the year before the
-    nightly restock ran (its clock, not the data date), every award type for "all" (the copy has contracts, plus
-    grants and the rest only with the assistance copy). `award_type` keeps rows whose `award_types` (every
-    category the recipient ever had, FY2001 on; the copy starts at FY2007) includes it; a few placeholder names
-    (MULTIPLE RECIPIENTS, REDACTED DUE TO PII, ...) are left out; ties on amount have no tie-breaker. The profile's
-    totals (`total_transaction_amount`, `total_transactions`, loan face value) come from the transaction index for
-    `year`: latest (trailing 12 months), all (FY2008 on) or a fiscal year. Children are the C rows whose SAM parent
-    is the UEI, each with the year's amount and the lookup's state.
-  - Autocomplete: an Elasticsearch index of profile rows (P, C and R count separately; ngram, any substring; UEI
-    and DUNS too), names ranked by row count.
-  What would make them exact: USAspending's own `rpt.recipient_lookup` and `rpt.recipient_profile`, which no
-  award download carries. Their only public source is USAspending's monthly database download (the full Postgres
-  dump on files.usaspending.gov, `database_download/`; `pg_restore -t` can take just those tables), still a
-  month behind live's nightly restock. SAM's own entity extract is the upstream of the names, but not reachable
-  from the copy and would not reproduce USAspending's precedence and history. Not built.
-  `USASPENDING_COPY_INEXACT=recipients` answers all four from contract transactions for side-by-side checks only
-  (`compare_live.py`): search and autocomplete as before; profile (latest transaction's name, parent, address and
-  business flags; other names as alternate names; contract obligations and transaction count for `year`) and
-  children (transactions whose parent UEI / DUNS is the id, grouped by recipient, by count) for recipients with a
-  contract action in the last 12 months.
+    upper-cased; SAM's ultimate parent UEI and name; SAM's address and business type codes), and the latest FPDS /
+    FABS transaction's values only for a UEI SAM never had. Alternate names are every other (upper-cased, raw) name on
+    its transactions since FY2008, own and as a parent. The download's `recipient_name` is that lookup name, not the
+    transaction's own (`recipient_name_raw`).
+  - search_recipients reads `rpt.recipient_profile` (one row per hash and level): keyword = upper-cased text inside
+    the name, or the raw text inside the DUNS or UEI; placeholder names (MULTIPLE RECIPIENTS, ...) left out; amount
+    `last_12_months` (`last_12_contracts` with `award_type` contracts, which keeps rows whose `award_types` has
+    'contract'); ORDER BY the amount alone (no tie-breaker). The nightly restock sums `generated_pragmatic_obligation`
+    (loans: subsidy cost) for action dates from its own run time minus a year, no upper bound: C / R rows by the
+    transaction's hash and whether it has a parent UEI, P rows by parent UEI. `award_types` holds only the categories
+    with a transaction in that year (not every category ever, as this file said before 2026-12-20).
+  - The profile's totals come from the transaction index for `year` (latest: today minus a year to today; all:
+    2007-10-01 to today; a fiscal year): P = transactions whose parent hash is the id; C = transactions with the
+    recipient's hash, parent or not; R = the recipient's hash and no parent UEI; every award type. Business types:
+    SAM's codes (int.duns, latest record with that name and UEI) mapped to FPDS flags, plus the latest transaction's
+    categories. Parents of a C row: every parent UEI on the UEI's transactions, each named from the lookup.
+  - Children: the transaction index's buckets (count, then key) of transactions under the parent's hash, named from
+    the lookup, plus (year other than all) the parent's other child UEIs with no transaction in the year, amount 0, in
+    the database's own row order.
+  - Autocomplete: an OpenSearch index of recipient_profile rows (P, C and R separately); names match as an upper-cased
+    substring (the "contains" field: 1-2 character ngrams), as a phrase whose last word is a prefix, or with every
+    word; one bucket per exact name, most rows first, then by name; UEI and DUNS matches add buckets named from a top
+    hit.
+  Without the file, `USASPENDING_COPY_INEXACT=recipients` still answers all four from contract transactions, for
+  side-by-side checks only (`compare_live.py`).
 - Transaction-level keywords (spending_by_transaction, spending_by_category) match each transaction on
   its own fields, not its award's: the award's name and code fields match every transaction of it, the
   transaction description (stemmed singular, Lucene `minimal_english`) only the transactions that say
@@ -646,6 +645,43 @@ exists. Do not run the agency downloader for the same years while the refresh ru
 
 To turn it on: mount the file's folder read-only into the query service, set `USASPENDING_FILEC_DB`, refresh the
 snapshot daily, run `compare_live.py --only get_award_funding`, then add the tool.
+
+## Recipient tables (`build_recipients.py`, `recipients.py`; off unless `USASPENDING_RECIPIENTS_DB`)
+
+USAspending's recipient tables are in no award download. Their one public source is the monthly database download:
+the whole Postgres database as a pg_dump archive in a zip (`usaspending-db_YYYYMMDD.zip`, about 190 GB; the name from
+`GET /api/v2/bulk_download/list_database_downloads/`; files.usaspending.gov answers `accept-ranges: none`, so the zip
+comes down whole). `build_recipients.py` takes four tables out of it (rpt.recipient_lookup, rpt.recipient_profile,
+int.duns, public.ref_country_code): only their members are copied out of the zip (directory-format archive) or the
+dump is streamed (custom format); `pg_restore -L` restores just those tables' definitions and data into a throwaway
+Postgres container; each is exported as CSV (arrays as JSON) and loaded into one DuckDB file, checked (columns, row
+counts against Postgres, unique hashes and hash-level pairs) and renamed over the old one. Steps are recorded in
+`WORK/state.json`, so a run resumes; nothing downloaded is deleted.
+
+    build_recipients.py fetch   --dir DUMPS                                    the zip (part file resumed only if
+                                                                               the server takes ranges)
+    build_recipients.py extract --dir DUMPS --name usaspending-db_YYYYMMDD.zip --work WORK --out DIR/recipients.duckdb
+    build_recipients.py run     --dir DUMPS --work WORK --out DIR/recipients.duckdb      both
+    build_recipients.py verify  DIR/recipients.duckdb
+
+Disk: the zip, about 40 GB in WORK (members, the scratch database, CSV), a few GB for the file. Time: the download
+(2.6 MB/s seen: about 20 h), then about an hour.
+
+`recipients.py` (with `USASPENDING_RECIPIENTS_DB` naming the file, mounted read-only) answers from it plus the copy's
+contract transactions (hot.recipient_month by month, tx for part months, sums as live's transaction index makes them)
+and the assistance copy (only to rule out grants: a recipient with any assistance transaction passes). It passes when
+the file is older than `USASPENDING_RECIPIENTS_MAX_AGE_DAYS` (45) after its dump date, and on everything it cannot
+prove: a recipient (or child, or keyword match) new since the dump, a recipient keyed by name, rows in an order live
+leaves open (equal amounts; more than one child with nothing in the year), a recent contract action under a name the
+file lacks, search sorted other than by amount or without a keyword or for an award type other than all / contracts
+or matching over 2,000 rows, autocomplete text with characters other than letters, digits and spaces or found inside a
+UEI / DUNS, names outside ASCII. What stays a month old: names, SAM parents, addresses, SAM business types, recipient
+levels and the autocomplete's rows (live restocks them nightly). `compare_live.py` asks each tool several questions
+whose answers are compared field by field.
+
+To turn it on: run `build_recipients.py run`, mount the file's folder read-only into the query service, set
+`USASPENDING_RECIPIENTS_DB`, run `compare_live.py --only search_recipients,get_recipient_profile,get_recipient_children,autocomplete_recipient`,
+then add the tools that match.
 
 ## Subaward downloads (fetch only)
 
