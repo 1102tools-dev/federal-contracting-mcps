@@ -8,6 +8,7 @@ import datetime as dt
 import importlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -120,13 +121,13 @@ def _rows():
     return rows
 
 
-def _build(tmp, server):
+def _build(tmp, server, rows=None):
     base = tmp / "base-test"
     base.mkdir()
     cols = _columns(server)
     con = duckdb.connect(str(base / "copy.duckdb"))
     con.execute("CREATE TABLE tx (" + ", ".join(f'"{c}" {_type(c)}' for c in cols) + ")")
-    for r in _rows():
+    for r in rows or _rows():
         con.execute(f"INSERT INTO tx ({', '.join(chr(34) + c + chr(34) for c in r)}) VALUES "
                     f"({', '.join('?' * len(r))})", list(r.values()))
     con.execute("""CREATE TABLE awards AS
@@ -336,6 +337,50 @@ def test_autocompletes(srv):
     assert ac("naics", "5415", 0) == {"pass": "limit"} and ac("naics", "5415", 501) == {"pass": "limit"}
     assert ac("naics", "  ") == {"pass": "search_text"} and ac("naics", "caf\u00e9") == {"pass": "non_ascii_text"}
     assert ac("naics", "5415", None)["answer"]["results"]  # limit defaults to 10
+
+
+def test_psc_autocomplete_from_the_table(srv, monkeypatch, tmp_path):
+    # psc.json with "table" (ref_snapshot.snap_psc, here against tests/fake_psc_live.py): description searches
+    # answer as live, exactly or not at all; a stale or unverified table passes them (codes in the tree still answer).
+    import datetime as _dt
+    import random
+    import fake_psc_live as F
+    import ref_snapshot as rs
+    rows = F.sample_table()
+    random.Random(4).shuffle(rows)
+    live = F.FakePSC(rows)
+
+    class Http(rs.Http):
+        def call(self, method, path, body):
+            self.requests += 1
+            return live(method, path, body)
+    psc = rs.snap_psc(Http(str(tmp_path / "_cache")), str(tmp_path), [])
+
+    def use(table_changes=None):
+        meta = dict(psc, table={**psc["table"], **(table_changes or {})})
+        monkeypatch.setitem(srv.SNAP.ref, "psc", meta["rows"])
+        monkeypatch.setitem(srv.SNAP.ref_meta, "psc", meta)
+        monkeypatch.setattr(srv.SNAP, "loaded_at", time.monotonic() + 3600)  # no reload during the test
+        srv._ref_tables.pop("psc4", None)
+        srv._CACHE.clear()
+
+    def ac(text, limit=10):
+        return srv._answer_sync("POST", "/api/v2/autocomplete/psc/", {}, {"search_text": text, "limit": limit})
+    use()
+    for text in ("medical", "IT", "software", "D3", "construction", "fuel", "furniture", "research", "AJ"):
+        assert ac(text) == {"answer": live.autocomplete(text, 10), "data_date": str(TODAY)}, text
+    assert ac("7030")["answer"] == live.autocomplete("7030", 10)  # a product code (the old snapshot had none)
+    assert ac("AU10")["answer"] == live.autocomplete("AU10", 10)  # a row no tree answer lists
+    assert ac("zzqx")["answer"] == {"results": []}
+    assert ac("office") == {"pass": "order_unknown"}
+    old = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=srv.PSC_MAX_HOURS + 1)).isoformat()
+    use({"checked_at": old})
+    assert ac("medical") == {"pass": "psc_table_old"}
+    assert ac("R425")["answer"]["results"][0]["product_or_service_code"] == "R425"  # from the tree
+    use({"verified": False})
+    assert ac("medical") == {"pass": "psc_table_unverified"}
+    use({"rows": None})
+    assert ac("medical") == {"pass": "psc_table_format"}
 
 
 def test_reference_autocompletes_need_the_reference_files(srv, monkeypatch):
@@ -990,6 +1035,128 @@ def test_transaction_keywords_same_with_hot(hot, monkeypatch, block, path):
     assert any(u is not None for u in used)  # the hot path answered, not the tx fallback
 
 
+# Keyword transaction searches on hot.tx_kw: the walk down the sort order, the short award lists and the full
+# award lists give the same rows (the walk with or without hot.tx_kw_text, in blocks of any size).
+TX_KW_BODIES = [
+    {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": w}, "sort": sort, "order": order, "limit": limit,
+     "page": page}
+    for w in (["computer systems"], ["acme holdings"], ["veterans affairs"], ["sonar arrays"], ["body armor"],
+              ["beta", "sonar"], ["zzzunmatched"], ["army"], ["acme"])
+    for sort, order, limit, page in (("Transaction Amount", "desc", 10, 1), ("Transaction Amount", "asc", 1, 2),
+                                     ("Action Date", "desc", 1, 1), ("Action Date", "asc", 2, 2),
+                                     ("Transaction Amount", "desc", 1, 3))]
+
+
+def _tx_kw_modes(srv, monkeypatch, mode):
+    """Force one way of the keyword transaction search."""
+    if mode == "sets":
+        monkeypatch.setattr(srv, "_tx_kw_fast", lambda *a: None)
+    if mode.startswith("walk"):
+        monkeypatch.setattr(srv, "_tx_kw_lists", lambda *a: None)
+        monkeypatch.setattr(srv, "TX_WALK_ROWS", 10_000)
+    if mode == "walk-small":  # blocks and decided chunks of one or two rows (ties on the sort value cross them)
+        monkeypatch.setattr(srv, "TX_WALK_STEPS", (1, 2))
+        monkeypatch.setattr(srv, "TX_WALK_FIRST", 1)
+        monkeypatch.setattr(srv, "TX_WALK_CHUNK", 2)
+    if mode == "walk-display":  # a hot file without tx_kw_text: award fields from award_display
+        monkeypatch.setattr(srv, "_kw_text", lambda db: False)
+    if mode == "lists":
+        monkeypatch.setattr(srv, "TX_FTS_FIRST_SECONDS", 60.0)
+
+
+@pytest.mark.parametrize("mode", ["walk", "walk-small", "walk-display", "lists"])
+def test_transaction_keywords_fast_ways_same_rows(hot, monkeypatch, mode):
+    path = "/api/v2/search/spending_by_transaction/"
+    with monkeypatch.context() as m:
+        _tx_kw_modes(hot, m, "sets")
+        hot._CACHE.clear()
+        want = [ask(hot, "POST", path, b) for b in TX_KW_BODIES]
+    assert sum("answer" in w and bool(w["answer"]["results"]) for w in want) > 20
+    fast = []
+    real = hot._tx_kw_fast
+    monkeypatch.setattr(hot, "_tx_kw_fast", lambda *a: fast.append(real(*a)) or fast[-1])
+    _tx_kw_modes(hot, monkeypatch, mode)
+    hot._AWARD_TEXT.clear()
+    hot._CACHE.clear()
+    got = [ask(hot, "POST", path, b) for b in TX_KW_BODIES]
+    for b, g, w in zip(TX_KW_BODIES, got, want):
+        assert g == w, (mode, b)
+    assert fast and all(f is not None for f in fast)  # every search was settled by the forced way
+
+
+def test_transaction_keywords_hot_text_lines_up(hot):
+    """hot.tx_kw_text holds, row for row with tx_kw, the award fields the keyword index holds for the row's award."""
+    hot._connections()
+    db = hot._TLS.db
+    assert hot._kw_text(db)
+    rows = db.execute("SELECT k.award_rowid, t.award_rowid, t.aw_recipient_name, t.aw_naics_description, "
+                      "t.aw_psc_code, t.aw_recipient_ids FROM (SELECT award_rowid FROM hot.tx_kw) k POSITIONAL JOIN "
+                      "(SELECT * FROM hot.tx_kw_text) t").fetchall()
+    assert rows and all(r[0] == r[1] for r in rows)
+    disp = {r[0]: r[1:] for r in db.execute("SELECT award_rowid, recipient_name, naics_description, "
+                                             "product_or_service_code, concat_ws(' ', recipient_uei, recipient_duns, "
+                                             "recipient_parent_uei, recipient_parent_duns) FROM hot.award_display").fetchall()}
+    assert all(tuple(r[2:]) == disp[r[0]] for r in rows)
+
+
+def test_transaction_keywords_walk_defers_unsure_descriptions(hot, monkeypatch):
+    """A description the pattern matches but the index's query on it alone does not (here a letter the pattern
+    does not count as one sits before the word) is not decided by the walk: only the award's other descriptions
+    could tell, so the full lists answer."""
+    hot._connections()
+    judge = hot._TxKwJudge(hot._TLS.db, hot._TLS.fts, hot._tx_kw_words(hot._TLS.db, ["body armor"], {}),
+                           hot._desc_rule("body armor")[1], set())
+    monkeypatch.setattr(hot, "_award_text", lambda db, rows: {aw: ("X", None, None, None, "") for aw in rows})
+    for text, want in (("BODY ARMOR VESTS", True), ("ÉBODY ARMOR VESTS", None), ("ARMOR", False)):
+        monkeypatch.setattr(hot, "_pattern_rows", lambda db, rids, pat, with_text=False, t=text: [
+            (r, t) for r in rids if re.search(pat, t.lower())])
+        judge.not_whole.clear()
+        assert judge.decide([(1, 7, False)]) == [want], text
+    # A row the walk cannot decide hands the search to the full lists, which still answer.
+    monkeypatch.setattr(hot._TxKwJudge, "decide", lambda self, rows: [None] * len(rows))
+    monkeypatch.setattr(hot, "_tx_kw_lists", lambda *a: None)
+    hot._CACHE.clear()
+    got = ask(hot, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)
+    assert [r["Transaction Amount"] for r in got["answer"]["results"]] == [100.0, 50.0]
+
+
+def test_rekey_guard_reads_kept_rows(srv, monkeypatch):
+    """The re-report guard runs on the kept copy of the re-reported awards' rows when it holds every column the
+    conditions name, and on tx otherwise; both give the same verdicts."""
+    srv._connections()
+    db = srv._TLS.db
+    monkeypatch.setattr(srv, "_rekeyed", lambda: {"keys": ("CONT_AWD_TO1_4732_GS00Q14_4732",),
+                                                 "rowids": (1, 2), "rows": (
+        ("rid", "contract_award_unique_key", "action_date", "federal_action_obligation", "transaction_description"),
+        tuple(db.execute("SELECT rowid, contract_award_unique_key, action_date, federal_action_obligation, "
+                         "transaction_description FROM tx WHERE rowid IN (1, 2) ORDER BY rowid").fetchall()))})
+    srv._TLS.rekey_table = None
+    sqls = []
+    real = db.execute
+
+    class Spy:
+        def execute(self, sql, args=None):
+            sqls.append(sql)
+            return real(sql, args) if args is not None else real(sql)
+
+        def __getattr__(self, n):
+            return getattr(db, n)
+    for where, args, want in ((["a.federal_action_obligation >= ?"], [60], True),
+                              (["a.federal_action_obligation >= ?"], [101], False),
+                              (["a.action_date BETWEEN ? AND ?"], ["2003-01-01", "2003-12-31"], True),
+                              (["regexp_matches(lower(coalesce(a.transaction_description, '')), ?)"], ["sonar"], True),
+                              (["a.award_type_code = ?"], ["C"], True), (["a.award_type_code = ?"], ["A"], False)):
+        sqls.clear()
+        assert srv._rekey_hit(Spy(), where, args) is want, where
+        kept = any("FROM rekey_rows" in q for q in sqls)
+        assert kept is (where[0] != "a.award_type_code = ?"), where  # not a kept column: read from tx
+
+
+def test_stats_keep_the_copys_own_sort_reason(srv):
+    assert srv._outcome({"pass": "sort_ties_at_edge"}) == "sort_ties_at_edge"
+    assert srv._outcome({"pass": "sort_Some Field"}) == "sort_*"
+
+
 def test_transaction_amounts_bound_the_transaction(srv):
     body = {**TX_BODY, "filters": {"award_type_codes": ["A", "B", "C", "D"], "award_amounts": [{"lower_bound": 40}],
                                    "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
@@ -1613,6 +1780,68 @@ def test_sub_agency_rows_that_cannot_be_proven_pass(sub_srv, monkeypatch):
             ("4732", Decimal(5), "Federal Acquisition Service", "Federal Acquisition Service", "047", "047")]
     monkeypatch.setattr(srv, "_category_rows", lambda *a, **k: rows)
     assert ask(srv, "POST", path, {**body, "limit": 1}) == {"pass": "category_subagency_ties"}
+
+
+FAS_SHARED = {"subtier_codes_by_toptier": {"097": {"DEPARTMENT OF THE ARMY": ["2100"]},
+                                           "047": {"FEDERAL ACQUISITION SERVICE": ["4730", "4732", "4735"]}},
+              "id_by_subtier_code": {"2100": 1188}}
+FAS_PROOF = {"id": 634, "subtier_name": "Federal Acquisition Service", "subtier_abbreviation": "FAS",
+             "toptier_code": "047", "toptier_name": "General Services Administration", "toptier_abbreviation": "GSA",
+             "toptier_agency_id": 140, "award": "CONT_AWD_X", "source": "award detail"}
+
+
+def test_shared_name_codes_are_named_from_their_award_detail_proof(sub_srv, monkeypatch):
+    # PR #495: ref_snapshot.py proves each shared-name code's agency row from one award detail (agencies.json
+    # shared_name_codes). The fixture's 4732 rows then answer with the proof's id; any doubt about a proof passes.
+    import ref_snapshot as rs
+    srv = sub_srv
+    path = "/api/v2/search/spending_by_category/awarding_subagency/"
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"],
+                        "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}, "limit": 10}
+    fas_row = {**_agency_row(633, "General Services Administration", "047", "GSA", "Federal Acquisition Service",
+                             "FAS", False, ["awarding"]), "toptier_agency_id": 140}  # live's merged row: no code
+    rows = [{**_agency_row(1188, "Department of Defense", "097", "DOD", "Department of the Army", "USA", False,
+                           ["awarding"]), "subtier_code": "2100", "toptier_agency_id": 126}, fas_row]
+
+    def asks(proofs, extra_rows=(), **meta):
+        _sub_ref(srv, monkeypatch, {**FAS_SHARED, "shared_name_codes": proofs, **meta}, rows=rows + list(extra_rows))
+        srv._CACHE.clear()  # the reference changed without a new file time
+        return ask(srv, "POST", path, body)
+
+    a = asks({"4732": FAS_PROOF})["answer"]
+    fas = {"id": 634, "code": "FAS", "name": "Federal Acquisition Service", "agency_id": 140,
+           "agency_abbreviation": "GSA", "agency_name": "General Services Administration",
+           "agency_slug": "general-services-administration", "subagency_slug": "federal-acquisition-service",
+           "amount": 85.0, "total_outlays": None}
+    assert a["results"] == [ARMY, fas]
+    assert list(a["results"][1]) == list(ARMY)
+    meta = srv.SNAP.ref_meta["agencies"]
+    assert sorted(srv._subagency_names()) == ["2100", "4732"]
+    assert rs.subtier_coverage(meta)["codes_named"] == 2
+    # The proof's id may be the merged row's own (633, no code): still one-to-one.
+    assert asks({"4732": dict(FAS_PROOF, id=633)})["answer"]["results"][1]["id"] == 633
+    # No proof, or one that does not hold up: the code passes as a shared name, as before.
+    shared = {"pass": "category_subagency_shared_name"}
+    assert asks({}) == shared
+    assert asks({"4730": FAS_PROOF}) == shared                                   # another code's proof
+    assert asks({"4732": dict(FAS_PROOF, toptier_agency_id=141)}) == shared      # top-tier table id differs
+    assert asks({"4732": dict(FAS_PROOF, toptier_agency_id=True)}) == shared
+    assert asks({"4732": dict(FAS_PROOF, id="634")}) == shared                    # not an integer id
+    assert asks({"4732": dict(FAS_PROOF, id=1188)}) == shared                     # the Army's row (code 2100)
+    assert asks({"4732": dict(FAS_PROOF, subtier_name="")}) == shared
+    assert asks({"4732": dict(FAS_PROOF, toptier_name=None)}) == shared
+    assert asks({"4732": dict(FAS_PROOF, toptier_code="097")}) == shared         # not a shared name there
+    assert asks({"4732": dict(FAS_PROOF, subtier_name="Public Buildings Service")}) == shared
+    assert asks({"4732": FAS_PROOF, "4735": dict(FAS_PROOF, award="CONT_AWD_Y")}) == shared  # one id, two codes
+    assert asks({"4732": FAS_PROOF}, subtier_codes_by_toptier={
+        "097": {"DEPARTMENT OF THE ARMY": ["2100"]}, "047": {"FEDERAL ACQUISITION SERVICE": ["4732"]}}) == {
+        "pass": "category_subagency_unknown_code"}                                # the name has one code only
+    # The id is a known row of another top tier or name.
+    other = {**_agency_row(634, "General Services Administration", "047", "GSA", "Public Buildings Service", "PBS",
+                           False, ["awarding"]), "toptier_agency_id": 140}
+    assert asks({"4732": FAS_PROOF}, extra_rows=[other]) == shared
+    # The file's own checks failed: nothing is named, proofs included.
+    assert asks({"4732": FAS_PROOF}, toptier_ids_verified=False) == {"pass": "no_subagency_reference"}
 
 
 def test_sub_agency_names_judge_other_codes_within_the_top_tier(sub_srv, monkeypatch):

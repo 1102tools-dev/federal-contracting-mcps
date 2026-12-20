@@ -27,6 +27,10 @@ Reads <src>/<base>/copy.duckdb read-only and writes <out>/<base>/hot.duckdb (bui
                    reads only its own row groups; a keyword's matched award rowids, description pattern and name
                    values then filter, sort and page in one pass
   tx_names         (col, value): the distinct values of tx_kw's name columns, the text a keyword is matched against
+  tx_kw_text       row for row with tx_kw (rowid i is tx_kw's rowid i): the award_rowid and the keyword index's
+                   award fields of the row's award (load.FTS_ROWS_SQL: recipient name, NAICS and PSC descriptions,
+                   PSC code, recipient ids), so the keyword search reads them with the row instead of looking each
+                   award up in award_display (about 0.6 ms an award); built in TX_TEXT_PASSES slices of tx_kw
   meta             base name, build time, source and built row counts, recipient_12m_end
 
 Usage: python build_hot.py --src DIR --out DIR --base NAME [--data-date YYYY-MM-DD] [--threads 2] [--memory 3GB]
@@ -109,6 +113,44 @@ def build_tx_kw(con: duckdb.DuckDBPyConnection, timings: dict) -> tuple[int, int
     rows, orphans = con.execute("SELECT count(*), count(*) FILTER (award_rowid IS NULL) FROM tx_kw").fetchone()
     log(f"tx_kw: {rows:,} rows, {orphans:,} without an award, {misaligned:,} misaligned")
     return rows, orphans, misaligned
+
+
+# tx_kw_text: per tx_kw row, its award's fields as the keyword index holds them (load.FTS_ROWS_SQL), in tx_kw's
+# order. Each slice of tx_kw rowids joins its award rowids to award_display and is inserted in rowid order; the
+# line-up is then checked row by row on award_rowid.
+TX_TEXT_PASSES = 16
+TX_KW_TEXT_COLS = ("aw_recipient_name", "aw_naics_description", "aw_psc_description", "aw_psc_code", "aw_recipient_ids")
+TX_TEXT_SRC = ("recipient_name", "naics_description", "product_or_service_code_description", "product_or_service_code",
+               "recipient_uei", "recipient_duns", "recipient_parent_uei", "recipient_parent_duns")
+TX_KW_TEXT_CHECK = ("SELECT count(*) FILTER (WHERE k.award_rowid IS DISTINCT FROM t.award_rowid), count(*) FROM "
+                    "(SELECT award_rowid FROM tx_kw) k POSITIONAL JOIN (SELECT award_rowid FROM tx_kw_text) t")
+
+
+def build_tx_kw_text(con: duckdb.DuckDBPyConnection, timings: dict) -> tuple[int, int] | None:
+    """Create tx_kw_text (see TX_KW_TEXT_COLS). Returns (rows, rows whose line-up check failed); None when
+    award_display lacks a field (nothing is built; the search then reads award_display)."""
+    have = {r[0] for r in con.execute("SELECT column_name FROM duckdb_columns() WHERE database_name = "
+                                      "current_database() AND table_name = 'award_display'").fetchall()}
+    if set(TX_TEXT_SRC) - have:
+        log(f"tx_kw_text: award_display lacks {sorted(set(TX_TEXT_SRC) - have)}, not built")
+        return None
+    t = time.time()
+    con.execute("CREATE TABLE tx_kw_text (award_rowid BIGINT, " + ", ".join(f"{c} VARCHAR" for c in TX_KW_TEXT_COLS) + ")")
+    n = con.execute("SELECT count(*) FROM tx_kw").fetchone()[0]
+    edges = [round(i * n / TX_TEXT_PASSES) for i in range(TX_TEXT_PASSES + 1)]
+    for lo, hi in zip(edges, edges[1:]):
+        con.execute("INSERT INTO tx_kw_text SELECT k.award_rowid, d.recipient_name, d.naics_description, "
+                    "d.product_or_service_code_description, d.product_or_service_code, concat_ws(' ', d.recipient_uei, "
+                    "d.recipient_duns, d.recipient_parent_uei, d.recipient_parent_duns) FROM (SELECT rowid AS r, "
+                    "award_rowid FROM tx_kw WHERE rowid >= ? AND rowid < ?) k LEFT JOIN award_display d "
+                    "USING (award_rowid) ORDER BY k.r", [lo, hi])
+    timings["tx_kw_text"] = time.time() - t
+    misaligned, rows = con.execute(TX_KW_TEXT_CHECK).fetchone()
+    con.execute("CHECKPOINT")
+    log(f"tx_kw_text: {rows:,} rows, {misaligned:,} misaligned, {timings['tx_kw_text']:.1f}s")
+    return rows, misaligned
+
+
 TX_NAMES = ("CREATE TABLE tx_names AS " + " UNION ALL ".join(
     f"SELECT '{c}' AS col, {c} AS value FROM tx_kw WHERE {c} IS NOT NULL GROUP BY ALL" for c in TX_KW_NAMES) +
     " ORDER BY col, value")
@@ -314,6 +356,10 @@ def verify(src: str, final: str, base: str, end: dt.date | None, max_skew_days: 
             odd = [r[0] for r in con.execute("SELECT DISTINCT col FROM tx_names").fetchall() if r[0] not in TX_KW_NAMES]
             if odd:
                 problems.append(f"tx_names holds unknown columns {odd}")
+            if "tx_kw_text" in tables:  # optional (older files lack it), but when there it must line up with tx_kw
+                bad, n = con.execute(TX_KW_TEXT_CHECK).fetchone()
+                if n != got["tx_kw"] or bad:
+                    problems.append(f"tx_kw_text: {n} rows, {bad} not lined up with tx_kw")
         if "award_display" in got and got["award_display"] != src_awards:
             problems.append(f"award_display {got['award_display']} != source awards {src_awards}")
         if end is not None:
@@ -423,11 +469,12 @@ def main() -> int:
         con.execute("CHECKPOINT")
         got_display = con.execute("SELECT count(*) FROM award_display").fetchone()[0]
 
-    got_kw = kw_orphans = kw_misaligned = None
+    got_kw = kw_orphans = kw_misaligned = text = None
     if a.display != "none":  # award rowids come from award_key
         got_kw, kw_orphans, kw_misaligned = build_tx_kw(con, timings)
         timings["tx_names"] = step(con, "tx_names", TX_NAMES)
         con.execute("CHECKPOINT")
+        text = build_tx_kw_text(con, timings)
 
     indexes = []
     if not a.no_index:
@@ -446,6 +493,9 @@ def main() -> int:
     sum_src = con.execute("SELECT sum(federal_action_obligation) FROM src.tx WHERE action_date IS NOT NULL").fetchone()[0]
     sum_rm = con.execute("SELECT sum(obligation) FROM recipient_month").fetchone()[0]
     kw_ok = got_kw is None or (got_kw == src_tx and not kw_orphans and not kw_misaligned)
+    if got_kw is not None and text is not None and (text[0] != got_kw or text[1]):
+        log(f"tx_kw_text: {text[0]:,} rows, {text[1]:,} misaligned against tx_kw {got_kw:,}")
+        kw_ok = False
     ok = kw_ok and got_tx == src_tx and got_kids == src_kids and got_display in (None, src_awards) and abs(float(sum_src or 0) - float(sum_rm or 0)) < 1
     con.execute("DETACH src")
     con.execute("CREATE TABLE meta AS SELECT ?::VARCHAR AS base, ?::TIMESTAMP AS built_at, ?::BIGINT AS src_tx_rows, "

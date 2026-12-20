@@ -355,10 +355,18 @@ def queries(today: dt.date | None = None) -> list[dict]:
                         ("outlay", 10), ("contract", 5), ("o", 500), ("federal", 500)):
         add("autocomplete_glossary", "exact", "POST", ac + "glossary/", {"search_text": text, "limit": limit},
             f"autocomplete_glossary {text!r} limit {limit}")
-    # PSC: exact 4-character codes are answered; description searches pass (live: table order, hidden rows).
-    for text in ("R499", "d302", "AJ11", "AC10", "7030", "r425", "software", "cyber"):
+    # PSC: from ref/psc.json "table" (live's whole PSC table, its order as live's answers prove it, and live's
+    # answers to the sweep's texts): exact 4-character codes, then every term of the 30-minute speed check at its
+    # limit (10), then a few texts outside the sweep (answered only when the table is complete and the order of
+    # their rows is proven; otherwise they pass).
+    psc_speed = ("IT", "R425", "professional", "D3", "medical", "construction", "R4", "guard", "software", "Y1",
+                 "maintenance", "7030", "engineering", "J0", "aircraft", "training", "S2", "fuel", "research", "AJ",
+                 "telecommunications", "6515", "furniture", "consulting")
+    for text in ("R499", "d302", "AJ11", "AC10", "r425") + psc_speed + ("cyber", "medical equipment", "zzqx"):
         add("autocomplete_psc", "ac_psc", "POST", ac + "psc/", {"search_text": text, "limit": 10},
             f"autocomplete_psc {text!r}")
+    add("autocomplete_psc", "ac_psc", "POST", ac + "psc/", {"search_text": "IT", "limit": 100},
+        "autocomplete_psc 'IT' limit 100")
     # NAICS: the tool asks for 500 rows (it drops retired codes itself) unless exclude_retired=False, then its own
     # limit. No ORDER BY upstream: the copy answers only when every match fits the limit (else passes), and the rows
     # are compared as a set (cmp_ac_naics). Codes and words, short and long; "research" at 10 is cut (passes).

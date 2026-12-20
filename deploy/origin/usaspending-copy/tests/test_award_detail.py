@@ -310,6 +310,32 @@ def test_parts_that_pass(on, monkeypatch):
     assert ask(on, C2) == {"pass": "naics_reference_incomplete"}  # sector 62 lists one of its two 6-digit codes
 
 
+def test_research_psc_parents_from_the_whole_table(on, monkeypatch, tmp_path):
+    # R&D codes need the "A" and 3-character rows, which no filter tree answer lists: psc.json "table" has them once
+    # R&D's count is matched (ref_snapshot.snap_psc, here against tests/fake_psc_live.py); the rows then answer
+    # fetch_psc_hierarchy exactly, and a row the table lacks is proven absent.
+    import fake_psc_live as F
+    import ref_snapshot as rs
+    live = F.FakePSC(F.sample_table())
+
+    class Http(rs.Http):
+        def call(self, method, path, body):
+            self.requests += 1
+            return live(method, path, body)
+    psc = rs.snap_psc(Http(str(tmp_path / "_cache")), str(tmp_path), [])
+    monkeypatch.setitem(on.SNAP.ref_meta, "psc", psc)
+    node = lambda c: {"code": c, "description": dict(F.sample_table())[c]}  # noqa: E731
+    assert on.ad.psc_hierarchy("AJ11") == {"toptier_code": node("A"), "midtier_code": node("AJ"),
+                                           "subtier_code": node("AJ1"), "base_code": node("AJ11")}
+    # AU skips the 3-character level: no AU1 row, so no subtier.
+    assert on.ad.psc_hierarchy("AU11")["subtier_code"] == {}
+    incomplete = dict(psc, table=dict(psc["table"], groups=dict(
+        psc["table"]["groups"], **{"Research and Development": {"count": 19, "known": 18, "complete": False}})))
+    monkeypatch.setitem(on.SNAP.ref_meta, "psc", incomplete)
+    with pytest.raises(on.Pass, match="psc_research_parents"):
+        on.ad.psc_hierarchy("AJ11")
+
+
 def test_needs_both_copies(srv, monkeypatch):
     monkeypatch.setattr(srv.fc, "enabled", lambda: False)
     monkeypatch.setattr(srv.sa, "enabled", lambda: False)

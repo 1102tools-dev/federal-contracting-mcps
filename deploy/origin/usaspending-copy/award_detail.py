@@ -564,8 +564,19 @@ def psc_hierarchy(psc: str) -> dict[str, Any]:
     if not re.fullmatch(r"[0-9A-Z]{1,4}", psc):
         raise Pass("psc_form")
     if psc[0] == "A":
-        # R&D: the 1- and 3-character rows (A, AJ1) are not in the filter tree (it shows AJ10's text as AJ1).
-        raise Pass("psc_research_parents")
+        # R&D: the 1- and 3-character rows (A, AJ1) are not in the filter tree (it shows AJ10's text as AJ1). They
+        # come from psc.json "table" (ref_snapshot.py finds them through the PSC autocomplete), used only when its
+        # rows match the group's count (every row starting with A is then known, so a missing one is proven absent).
+        t = (srv.SNAP.ref_meta.get("psc") or {}).get("table")
+        g = ((t.get("groups") if isinstance(t, dict) else None) or {}).get("Research and Development") or {}
+        if not isinstance(t, dict) or t.get("consistent") is not True or g.get("complete") is not True:
+            raise Pass("psc_research_parents")
+        known = {r.get("product_or_service_code"): r.get("psc_description") for r in t.get("rows") or ()}
+
+        def rd(c: str) -> dict[str, Any]:
+            return {"code": c, "description": known[c]} if c in known else {}
+        return {"toptier_code": rd(psc[0]), "midtier_code": rd(psc[:2]), "subtier_code": rd(psc[:3]),
+                "base_code": rd(psc)}
     t = _tree("psc")
     group = "Product" if psc[0].isdigit() else "Service"
     if group not in t["complete"]:

@@ -26,7 +26,13 @@ Writes, in DIR:
                          agencies when the copy is given: --copy-container, --copy-db or --shared-code-awards; one
                          request per code, cached)
   naics.json             the NAICS tree (2, 4 and 6 digit) with descriptions
-  psc.json               the PSC tree with ancestors and descriptions
+  psc.json               the PSC tree with ancestors and descriptions ("rows"), and "table": every row of live's PSC
+                         table the run found (the tree's rows plus the 1- and 3-character R&D rows no tree answer
+                         lists, found through the PSC autocomplete), each group's count (complete when every count
+                         is matched), the table order live's autocomplete answers prove, and those answers' rows
+                         (psc_answers.json keeps the answers). About 56 requests, plus up to about 300 searches while
+                         R&D's hidden rows are not all found; refresh weekly (--only psc): the copy answers PSC
+                         description searches while it is under USASPENDING_COPY_PSC_MAX_HOURS (192) old.
   filec_submissions.json  (--only filec) USAspending's revealed submission windows
                          (/api/v2/references/submission_periods/) and every agency's submission publication dates per
                          fiscal year from FY2017 (/api/v2/reporting/agencies/publish_dates/): the File C copy answers
@@ -1128,7 +1134,8 @@ def prove_shared_codes(http, agencies, picks, gaps):
 def subtier_coverage(agencies):
     """How many sub-tier codes the copy can name in the sub-agency categories, by the rules of server.py
     _subagency_names (a code is named when one row has it, the row's top tier knows no other code for its name, no
-    other row of that top tier has the same name, and the names and top-tier table id are present). Returns
+    other row of that top tier has the same name, and the names and top-tier table id are present; or when it is a
+    shared-name code whose award-detail proof holds up, ref_answers.shared_name_proofs). Returns
     {"codes_known", "codes_named", "not_named": {reason: count}, "unnamed_codes": {code: reason}}."""
     rows = {r.get("id"): r for r in agencies.get("rows") or () if r.get("id") is not None}
     by_top = agencies.get("subtier_codes_by_toptier") or {}
@@ -1137,7 +1144,7 @@ def subtier_coverage(agencies):
         k = (r.get("toptier_code"), str(r.get("subtier_name") or "").upper())
         same_name[k] = same_name.get(k, 0) + 1
     ready = agencies.get("complete") is True and agencies.get("toptier_ids_verified") is True
-    named, why = 0, {}
+    named, why, named_ids = 0, {}, {}
     for code, rid in sorted((agencies.get("id_by_subtier_code") or {}).items()):
         r = rows.get(rid) if isinstance(rid, int) and not isinstance(rid, bool) else None
         sub = (r or {}).get("subtier_name")
@@ -1154,6 +1161,7 @@ def subtier_coverage(agencies):
             why[code] = "another row of the top tier has the same name"
         else:
             named += 1
+            named_ids[code] = {"id": rid}
     # Codes the office autocompletes and award checks gave that no agency row carries: a name with several codes in
     # its top tier (live's agency rows merge them, so which row id and abbreviation live shows for each code is not
     # proven: FAS 4730 / 4732 / 4735), or an abbreviation that differs. Counted as known and not named, so the
@@ -1168,12 +1176,16 @@ def subtier_coverage(agencies):
                 known.add(code)
                 why.setdefault(code, "the name has several codes in its top tier" if len(codes) > 1
                                else "no agency row carries the code")
-    # Shared-name codes proven by award detail (shared_name_codes): counted apart, and named only once server.py
-    # reads that proof.
+    # Shared-name codes proven by award detail (shared_name_codes): named when the proof holds up, by the rule
+    # server.py uses (ref_answers.shared_name_proofs); a proof that does not is said as such.
     proven = set(agencies.get("shared_name_codes") or {})
-    for code in proven:
-        if why.get(code) == "the name has several codes in its top tier":
-            why[code] = "the name has several codes in its top tier (id proven by award detail)"
+    usable = set(_ref_answers().shared_name_proofs(agencies, rows, named_ids)) if ready else set()
+    for code in sorted(proven & known):
+        if code in usable:
+            why.pop(code, None)
+            named += 1
+        elif why.get(code) == "the name has several codes in its top tier":
+            why[code] = "the name has several codes in its top tier (award-detail proof not usable)"
     reasons = {}
     for w in why.values():
         reasons[w] = reasons.get(w, 0) + 1
@@ -1256,12 +1268,25 @@ def snap_naics(http, gaps):
 # --------------------------------------------------------------------------
 # PSC
 
-def snap_psc(http, gaps):
-    out = {}
+PSC_TREE = "/api/v2/references/filter_tree/psc/"
+PSC_AC_PATH = "/api/v2/autocomplete/psc/"
+RD = "Research and Development"
+# Description searches live answers during the run (500 rows each): the 30-minute speed check's PSC words (its
+# codes R425, 7030 and 6515 are code lookups) and compare_live.py's. Their answers give the table order the copy
+# needs to answer them, and the copy answers exactly these texts from them even while the table is incomplete.
+PSC_SWEEP = ("IT", "professional", "D3", "medical", "construction", "R4", "guard", "software", "Y1", "maintenance",
+             "engineering", "J0", "aircraft", "training", "S2", "fuel", "research", "AJ", "telecommunications",
+             "furniture", "consulting", "cyber")
+PSC_RD_TEXTS = ("RESEARCH AND DEVELOPMENT",)
+
+
+def _psc_walk(h, gaps, out, group):
+    """Add one top-level group's nodes to out (key -> tree row), asking each node with unlisted children again
+    (?depth=-1). Service comes whole in one answer; R&D lists its 2-character rows, each then asked (21)."""
 
     def path_for(ancestors, ident):
         parts = list(ancestors) + [ident]
-        return "/api/v2/references/filter_tree/psc/" + "".join(urllib.parse.quote(str(p), safe="") + "/" for p in parts)
+        return PSC_TREE + "".join(urllib.parse.quote(str(p), safe="") + "/" for p in parts)
 
     def visit(node, ancestors):
         ident = str(node.get("id"))
@@ -1270,7 +1295,7 @@ def snap_psc(http, gaps):
         children = node.get("children")
         count = node.get("count") or 0
         if children is None and count > 0:
-            data = http.get(path_for(anc, ident) + "?depth=-1")
+            data = h.get(path_for(anc, ident) + "?depth=-1")
             if data is None:
                 gaps.append("psc %s: no answer" % "/".join(anc + [ident]))
                 children = []
@@ -1282,25 +1307,285 @@ def snap_psc(http, gaps):
                 else:
                     children = res or []
         out_key = ident if ident not in out else "/".join(anc + [ident])
-        out[out_key] = {
-            "code": ident,
-            "description": node.get("description"),
-            "ancestors": anc,
-            "level": len(anc),
-            "is_leaf": not children,
-            "count": count,
-        }
+        out[out_key] = {"code": ident, "description": node.get("description"), "ancestors": anc, "level": len(anc),
+                        "is_leaf": not children, "count": count}
         for c in children or []:
             visit(c, anc + [ident])
 
-    top = http.get("/api/v2/references/filter_tree/psc/")
-    groups = (top or {}).get("results", []) or []
-    log("psc: %d top-level groups" % len(groups))
-    for g in groups:
-        visit(g, [])
-        log("psc: %s done, %d codes so far" % (g.get("id"), len(out)))
-    rows = sorted(out.values(), key=lambda r: (r["ancestors"], r["code"]))
-    return rows
+    visit(group, [])
+
+
+def _psc_products(h, gaps):
+    """The Product group's rows (2-digit groups and 4-digit codes). Its own answer is empty at any depth below the
+    group: psc_filter_tree.tier_1_search keeps only codes equal to a child's id minus its last character ("1" for
+    "10"), which no 2-digit group is. A whole-tree search (?depth=-1&filter=X) does list product codes containing X
+    under their groups (tier 3 -> tier 2 -> top level), and every product code contains its own first digit, so ten
+    searches (0-9) list them all; the group count checks it. Returns (rows, ok)."""
+    found, ok = {}, True
+    for d in "0123456789":
+        data = h.get(PSC_TREE + "?" + urllib.parse.urlencode({"depth": -1, "filter": d}))
+        res = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(res, list):
+            gaps.append("psc Product: search %r gave no answer" % d)
+            ok = False
+            continue
+        stack = list(res)
+        while stack:
+            n = stack.pop()
+            if not isinstance(n, dict):
+                continue
+            stack.extend(n.get("children") or [])
+            ident, anc = str(n.get("id")), n.get("ancestors")
+            if not (isinstance(anc, list) and anc[:1] == ["Product"] and ident.isascii() and ident.isdigit()):
+                continue
+            row = {"code": ident, "description": n.get("description"), "ancestors": list(anc), "level": len(anc),
+                   "count": n.get("count") or 0}
+            prev = found.get(ident)
+            if prev is not None and (prev["description"], prev["ancestors"]) != (row["description"], row["ancestors"]):
+                gaps.append("psc Product: %s answered two ways" % ident)
+                ok = False
+            found[ident] = row
+    for code, r in found.items():
+        r["is_leaf"] = len(code) == 4 or not any(len(c) == 4 and c.startswith(code) for c in found)
+    return sorted(found.values(), key=lambda r: r["code"]), ok
+
+
+def _psc_tree_table(rows):
+    """{code: description} of the table rows the tree shows. R&D's tier-2 nodes are its A??0 rows shown under their
+    first three characters (tier_2_search: id = code[:3]); every other node is its own row."""
+    table, clash = {}, []
+    for r in rows:
+        anc, code, desc = r.get("ancestors") or [], str(r.get("code")), r.get("description")
+        if not anc or not isinstance(desc, str):
+            continue
+        if anc[0] == RD and len(code) == 3:
+            code += "0"
+        if code in table and table[code] != desc:
+            clash.append(code)
+        table[code] = desc
+    return table, clash
+
+
+def _common_prefix(a, b):
+    n = 0
+    for x, y in zip(a.upper(), b.upper()):
+        if x != y:
+            break
+        n += 1
+    return a[:n].rstrip(" ;:,(-/&").strip()
+
+
+def _psc_rd_texts(table):
+    """Description searches that should list R&D's hidden rows ("A" and the 3-character rows): each 2-character
+    group's description, then per 3-character group the start its first two codes share (AJ11 / AJ12 -> "GENERAL
+    SCIENCE AND TECHNOLOGY R&D SERVICES; GENERAL SCIENCE AND TECHNOLOGY"), its A??0 row's description and its
+    first code's description up to the last ";", "(" or ":", then PSC_RD_TEXTS. Texts already asked are skipped. Each comes with the 3-character group it is for (None: any)."""
+    out = [(None, table[c]) for c in sorted(table) if len(c) == 2 and c[0] == "A"]
+    for g in sorted({c[:3] for c in table if len(c) == 4 and c[0] == "A"}):
+        if g + "1" in table and g + "2" in table:
+            p = _common_prefix(table[g + "1"], table[g + "2"])
+            if len(p) >= 6:
+                out.append((g, p))
+        if g + "0" in table:
+            out.append((g, table[g + "0"]))
+        first = next((table[g + s] for s in "123456789" if g + s in table), "")
+        cut = max(first.rfind(ch) for ch in ";(:")
+        if cut >= 6:
+            out.append((g, first[:cut].rstrip(" ;:,(-/&").strip()))
+    return out + [(None, t) for t in PSC_RD_TEXTS]
+
+
+def _psc_groups(table, counts):
+    """Per top-level group: its count, the rows known, and complete (equal). Codes no group counts are listed."""
+    ra = _ref_answers()
+    out = {g: {"count": counts.get(g), "known": 0} for g in ra.PSC_GROUPS}
+    ungrouped = sorted(c for c in table if ra.psc_group(c) is None)
+    for c in table:
+        g = ra.psc_group(c)
+        if g:
+            out[g]["known"] += 1
+    for g, v in out.items():
+        v["complete"] = isinstance(v["count"], int) and v["count"] == v["known"]
+    return out, ungrouped
+
+
+def _psc_order(table, answers, ra):
+    """(codes in an order every answer keeps, edges between their positions, consistent). Edges: rows consecutive in
+    an answer; and for an answer that filled its page (500), its last row before every other known row whose
+    description contains the text (live kept the first 500 matches of its scan, so the others come later)."""
+    succ, ok = {}, True
+    for text, res in answers.items():
+        seq = [r["product_or_service_code"] for r in res]
+        if len(set(seq)) != len(seq):
+            return sorted(table), [], False
+        pairs = list(zip(seq, seq[1:]))
+        if len(res) >= AC_LIMIT:
+            up, inside = text.upper(), set(seq)
+            for code, desc in table.items():
+                if code in inside:
+                    continue
+                try:
+                    if ra.icontains(up, desc):
+                        pairs.append((seq[-1], code))
+                except ra.Pass:
+                    pass  # case rules differ for this non-ASCII description: no edge
+        for a, b in pairs:
+            succ.setdefault(a, set()).add(b)
+    import heapq
+    indeg = {c: 0 for c in table}
+    for a, bs in succ.items():
+        for b in bs:
+            indeg[b] += 1
+    ready = [c for c, n in indeg.items() if n == 0]
+    heapq.heapify(ready)
+    order = []
+    while ready:
+        c = heapq.heappop(ready)
+        order.append(c)
+        for b in succ.get(c, ()):
+            indeg[b] -= 1
+            if indeg[b] == 0:
+                heapq.heappush(ready, b)
+    if len(order) != len(table):
+        return sorted(table), [], False
+    pos = {c: i for i, c in enumerate(order)}
+    edges = sorted([pos[a], pos[b]] for a, bs in succ.items() for b in bs)
+    return order, edges, ok
+
+
+def snap_psc(http, out, gaps):
+    """psc.json: the PSC filter tree ("rows", as before) and "table", live's whole PSC table as the autocomplete
+    sees it (server.py autocomplete_psc and award_detail.psc_hierarchy; ref_answers.psc_answer has the rules).
+
+    Requests: the tree's top level (1), Service whole (1), R&D (1) and its 2-character groups (21), the Product
+    group by ten whole-tree searches (10): 34. Then one autocomplete search per PSC_SWEEP text (22), and while R&D's
+    1- and 3-character rows (no tree answer lists them) are not all found, the searches of _psc_rd_texts (stopping
+    as soon as the group's count is matched; at most about 300). Asked anew each run (a one-day cache only lets a
+    stopped run resume); refresh weekly."""
+    ra = _ref_answers()
+    h = _dated_http(http, "psc")
+    try:
+        fetched_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        top = h.get(PSC_TREE)
+        groups = {str(g.get("id")): g for g in (top or {}).get("results", []) or [] if isinstance(g, dict)}
+        log("psc: %d top-level groups" % len(groups))
+        tree = {}
+        for gid in (RD, "Service"):
+            if gid in groups:
+                _psc_walk(h, gaps, tree, groups[gid])
+                log("psc: %s done, %d nodes so far" % (gid, len(tree)))
+            else:
+                gaps.append("psc: no %s group" % gid)
+        products_ok = False
+        if "Product" in groups:
+            g = groups["Product"]
+            prod, products_ok = _psc_products(h, gaps)
+            tree["Product"] = {"code": "Product", "description": g.get("description"), "ancestors": [], "level": 0,
+                               "is_leaf": not prod, "count": g.get("count") or 0}
+            for r in prod:
+                tree["Product/" + r["code"]] = r
+            log("psc: Product done, %d rows" % len(prod))
+        else:
+            gaps.append("psc: no Product group")
+        rows = sorted(tree.values(), key=lambda r: (r["ancestors"], r["code"]))
+        counts = {gid: g.get("count") for gid, g in groups.items()}
+
+        table, clash = _psc_tree_table(rows)
+        consistent = not clash
+        if clash:
+            gaps.append("psc: the tree shows %s with two descriptions" % ", ".join(clash[:10]))
+        tree_codes = set(table)
+        answers = {}
+
+        def ask(text):
+            data = h.post(PSC_AC_PATH, {"search_text": text, "limit": AC_LIMIT})
+            res = data.get("results") if isinstance(data, dict) else None
+            if not isinstance(res, list) or not all(
+                    isinstance(r, dict) and isinstance(r.get("product_or_service_code"), str)
+                    and isinstance(r.get("psc_description"), str) for r in res):
+                gaps.append("psc: autocomplete %r gave no answer" % text)
+                return False
+            res = [{"product_or_service_code": r["product_or_service_code"], "psc_description": r["psc_description"]}
+                   for r in res]
+            answers[text] = res
+            clash = False
+            for r in res:
+                code, desc = r["product_or_service_code"], r["psc_description"]
+                if code in table and table[code] != desc:
+                    gaps.append("psc: %s is %r in the tree, %r in the autocomplete" % (code, table[code], desc))
+                    clash = True
+                else:
+                    table[code] = desc
+            return None if clash else True
+
+        for text in PSC_SWEEP:
+            if ask(text) is None:
+                consistent = False
+        info, _ = _psc_groups(table, counts)
+        if info[RD]["count"] and not info[RD]["complete"] and consistent:
+            asked = set(t.upper() for t in answers)
+            for group, text in _psc_rd_texts(table):
+                info, _ = _psc_groups(table, counts)
+                if info[RD]["complete"] or info[RD]["known"] > (info[RD]["count"] or 0):
+                    break
+                text = text.strip()
+                if not text or not text.isascii() or text.upper() in asked or (group and group in table):
+                    continue
+                asked.add(text.upper())
+                if ask(text) is None:
+                    consistent = False
+                    break
+        info, ungrouped = _psc_groups(table, counts)
+        for g, v in info.items():
+            if isinstance(v["count"], int) and v["known"] > v["count"]:
+                consistent = False
+                gaps.append("psc: %s lists %d rows, more than its count %d" % (g, v["known"], v["count"]))
+            elif not v["complete"]:
+                gaps.append("psc: %s: %s of %s rows found%s" % (
+                    g, v["known"], v["count"], " (its 1- and 3-character rows are in no tree answer)" if g == RD
+                    else ""))
+        if ungrouped:
+            gaps.append("psc: rows no group counts: %s" % ", ".join(ungrouped[:10]))
+        complete = all(v["complete"] for v in info.values()) and not ungrouped and products_ok
+
+        order, edges, ordered = _psc_order(table, answers, ra)
+        consistent = consistent and ordered
+        if not ordered:
+            gaps.append("psc: live's answers fit no single table order (the table changed during the run?)")
+        pos = {c: i for i, c in enumerate(order)}
+        index = {}
+        for text, res in answers.items():
+            entry = {"rows": [pos[r["product_or_service_code"]] for r in res], "cut": len(res) >= AC_LIMIT}
+            if index.setdefault(text.upper(), entry) != entry:
+                consistent = False
+                gaps.append("psc: two answers for %r differ" % text)
+        snap = {"checked_at": fetched_at, "complete": complete, "consistent": consistent, "groups": info,
+                "hidden_rows": sorted(set(table) - tree_codes),
+                "rows": [{"product_or_service_code": c, "psc_description": table[c]} for c in order],
+                "edges": edges, "answers": index}
+        # Every live answer recomputed by the copy's own rule (no replay) must match it exactly.
+        checked, passed, wrong = 0, 0, []
+        if complete and consistent:
+            test = dict(snap)
+            for text, res in answers.items():
+                try:
+                    got = ra.psc_answer(test, text, AC_LIMIT, replay=False)["results"]
+                except ra.Pass:
+                    passed += 1
+                    continue
+                checked += 1
+                if got != res:
+                    wrong.append(text)
+                    gaps.append("psc: the copy's rule differs from live's answer for %r" % text)
+        snap.update(verified=consistent and not wrong and bool(answers) and (checked > 0 or not complete),
+                    answers_checked=checked, answers_passed=passed, answers_wrong=wrong)
+        log("psc: %d table rows (%s), %d order edges, %d answers%s" % (
+            len(order), ", ".join("%s %s/%s" % (g, v["known"], v["count"]) for g, v in info.items()), len(edges),
+            len(answers), "; %d recomputed (%d differ)" % (checked, len(wrong)) if complete else ""))
+        write_json(out, "psc_answers.json", answers)  # live's answers (the server never reads it)
+        return {"fetched_at": fetched_at, "rows": rows, "table": snap, "requests": h.requests}
+    finally:
+        _done(http, h)
 
 
 # --------------------------------------------------------------------------
@@ -1398,10 +1683,20 @@ def main(argv=None):
             counts["naics_retired"] = sum(1 for r in naics if r["year_retired"])
         if "psc" in parts:
             log("psc")
-            psc = snap_psc(http, gaps)
+            psc = snap_psc(http, out, gaps)
             files["psc"] = write_json(out, "psc.json", psc)
-            counts["psc_nodes"] = len(psc)
-            counts["psc_leaves"] = sum(1 for r in psc if r["is_leaf"])
+            counts["psc_nodes"] = len(psc["rows"])
+            counts["psc_leaves"] = sum(1 for r in psc["rows"] if r["is_leaf"])
+            t = psc["table"]
+            counts["psc_table_rows"] = len(t["rows"])
+            counts["psc_requests"] = psc["requests"]
+            checks.append({"fact": "psc table consistent and every live answer matched (complete: every group's "
+                                   "count matched)", "ok": bool(t["verified"]),
+                           "found": {**{k: t.get(k) for k in ("complete", "consistent", "answers_checked",
+                                                               "answers_wrong")},
+                                     "groups": {g: "%s/%s" % (v["known"], v["count"]) for g, v in t["groups"].items()}}})
+            if not t["consistent"]:
+                status = "failed: psc table not consistent (the copy passes PSC description searches)"
         if "filec" in parts:
             log("filec submissions")
             fsnap = snap_filec(http, out, cur_fy, gaps)
