@@ -170,7 +170,9 @@ def cfda_answer(snap: dict[str, Any], text: str, limit: int) -> dict[str, Any]:
         hits = [i for i, r in enumerate(rows)
                 if icontains(up, r.get("program_title")) or icontains(up, r.get("popular_name"))]
     _ordered(snap, hits)
-    return {**(snap.get("envelope") or {}), "results": [rows[i] for i in hits[:limit]]}
+    cap = snap.get("page_cap")  # live returns at most this many rows whatever the limit (ref_snapshot.py measures it)
+    n = min(limit, cap) if isinstance(cap, int) and cap > 0 else limit
+    return {**(snap.get("envelope") or {}), "results": [rows[i] for i in hits[:n]]}
 
 
 def _collation_keys(term: str) -> tuple[str, str, str]:

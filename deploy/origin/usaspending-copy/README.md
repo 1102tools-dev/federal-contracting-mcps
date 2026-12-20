@@ -125,8 +125,14 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
   opportunity counts per program, no titles or popular names) and over SAM.gov's Assistance Listings CSV
   (USAspending loads its CFDA table from SAM's listings, but on its own schedule and with its own cleanup, and the
   table's row order, which live returns, is in no file): the autocomplete's own rows match live by definition.
-  Every program number has a digit, so asking each digit and, while a page is full (500 rows), each longer text
-  finds every row; each letter is asked once more for order evidence and as a check that nothing was missed.
+  Live caps each answer below the 500 rows asked (seen on the origin server 2026-12-20: every single digit came
+  back short of 500 though each matches most of the 2,365 rows), so the sweep first asks the ten digits and takes
+  their common page size as the cap (`page_cap`; the copy's answers are cut there too). It then asks every
+  program-number prefix `00.` to `99.` (numbers are NN.NNN), and each next digit while an answer is a full page,
+  so every row of that form is in an answer that is not cut; each letter is asked once more for order evidence
+  across agencies and as a check that nothing was missed (a row only a letter found makes the file incomplete,
+  named in the gaps). The run logs how many adjacent rows' order it proved and whether every answer was in
+  program-number order.
 - autocomplete_glossary: live's rule (`GlossaryAutocompleteViewSet`): `term` containing the text. Answer
   `{"search_text", "results", "count", "matched_terms"}`: `matched_terms` are the matching rows in table order (no
   ORDER BY), cut at the limit; `results` are all matching terms sorted by term, then cut at the limit, so usually
@@ -149,7 +155,9 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
 - Freshness: the CFDA table may be reloaded by USAspending's nightly jobs, which can change its order, so
   `usaspending-ref-cfda.timer` runs daily: within 7 days of the last full sweep it re-asks the single digits and
   about 10 other saved texts (about 20 requests) and moves `checked_at` on when every answer is unchanged; any
-  change, or a week, means a full sweep (an estimated 150-400 requests at the 2 s pace). The copy answers while
+  change, a week, or no verified file means a full sweep (an estimated 150-250 requests at the 2 s pace, five to
+  nine minutes; about 136 plus 10 for each prefix that fills a page). A full sweep never reuses that day's cached
+  answers unless `--cfda-resume` (to finish a run stopped by a 403). The copy answers while
   `checked_at` is under `USASPENDING_COPY_CFDA_MAX_HOURS` (30) old. The glossary changes rarely:
   `usaspending-ref-glossary.timer` refreshes it weekly, answered while under `USASPENDING_COPY_GLOSSARY_MAX_HOURS`
   (192) old.

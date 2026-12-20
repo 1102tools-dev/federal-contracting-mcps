@@ -26,8 +26,10 @@ Writes, in DIR:
                          refresh daily)
   cfda.json              (--only cfda) every row of live's CFDA table as the CFDA autocomplete returns it, in
                          table order, with the order edges that prove it (see ref_answers.py); cfda_answers.json
-                         keeps live's answers. A full sweep asks every digit, longer texts while a page is full,
-                         and every letter (an estimated 150-400 requests); within 7 days of it a run only
+                         keeps live's answers. A full sweep asks every digit (to learn live's page cap), every
+                         program-number prefix 00. to 99. (longer while a page is full) and every letter (an
+                         estimated 150-250 requests), never from that day's cache unless --cfda-resume. With no
+                         verified file a run always sweeps in full; within 7 days of a full sweep a run only
                          spot-checks about 20 saved answers and keeps the file when none changed. Run daily: the
                          copy answers only while checked_at is under USASPENDING_COPY_CFDA_MAX_HOURS (30) old.
   glossary.json          (--only glossary) live's whole glossary (/api/v2/references/glossary/, every page) and
@@ -327,13 +329,30 @@ def _order_and_verify(snap, answers, kind, gaps):
     return snap
 
 
-def snap_cfda(http, out, gaps, full=False):
+def _order_report(snap, answers):
+    """Log how much of the table order the answers prove, and whether every answer was in program-number order
+    (a hint for the next step when too little is proven; the copy never assumes it)."""
+    ra = _ref_answers()
+    rows = snap["rows"]
+    order = ra.Order(len(rows), snap.get("edges") or [])
+    proven = sum(1 for i in range(len(rows) - 1) if order.before(i, i + 1))
+    by_number = all([r.get("program_number") for r in a.get("results") or []] ==
+                    sorted(r.get("program_number") for r in a.get("results") or []) for a in answers.values())
+    snap.update(adjacent_pairs_proven=proven, adjacent_pairs=max(0, len(rows) - 1), answers_in_number_order=by_number)
+    log("cfda: order of %d of %d adjacent rows proven; every answer in program-number order: %s"
+        % (proven, max(0, len(rows) - 1), "yes" if by_number else "no"))
+
+
+def snap_cfda(http, out, gaps, full=False, resume=False):
     """cfda.json: every row of live's CFDA table, as the CFDA autocomplete returns it, in table order.
 
-    Every program number has a digit: each digit is asked (500 rows, the largest page) and a text that fills the
-    page is asked again with each next digit or a dot, until no page is full, so the rows found are all of them.
-    Each letter is asked once too (title search; more order edges, and a check that the digit sweep missed
-    nothing). Live's answers are kept and checked against ref_answers.cfda_answer before the file is written.
+    Each digit is asked first (limit 500); live caps the page below that, and the digits' common page size is taken
+    as the cap. Then each program-number prefix "00." to "99." (a full page is asked again with each next digit,
+    until no page is full), so every row of the NN.NNN form is found; each letter is asked once (title search: order
+    evidence across agencies, and a check that the prefix sweep missed nothing). About 110 + 10 per full prefix + 26
+    requests (an estimated 150-250 at the 2 s pace, five to nine minutes). Live's answers are kept and checked
+    against ref_answers.cfda_answer before the file is written. A full sweep never reuses that day's cached
+    answers unless `resume` (after a stopped run).
 
     Within CFDA_FULL_DAYS of the last full sweep (and unless `full`), only a spot check runs: the single digits
     and a few other saved texts asked again; when every answer is unchanged, checked_at moves on; when any differs,
@@ -372,39 +391,57 @@ def snap_cfda(http, out, gaps, full=False):
                     log("cfda: spot check of %d texts unchanged; snapshot kept" % len(texts))
                     return old
                 log("cfda: spot check found %d changed answers (%s); full sweep" % (len(changed), changed[:5]))
-                import shutil
-                shutil.rmtree(h.cache_dir, ignore_errors=True)  # today's earlier answers are from the old table
-                os.makedirs(h.cache_dir, exist_ok=True)
+                resume = False  # today's earlier answers are from the old table
+        if not resume:  # a full sweep asks live anew: never today's earlier answers (2026-12-20: 36 cache hits)
+            import shutil
+            shutil.rmtree(h.cache_dir, ignore_errors=True)
+            os.makedirs(h.cache_dir, exist_ok=True)
         fetched_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
         answers, complete, envelopes = {}, True, set()
-        todo = list(CFDA_START)
+
+        def ask(text):
+            data = h.post(CFDA_PATH, {"search_text": text, "limit": AC_LIMIT})
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                gaps.append("cfda: %r gave no answer" % text)
+                return None
+            answers[text] = data
+            envelopes.add(json.dumps({k: v for k, v in data.items() if k != "results"}, sort_keys=True))
+            return data["results"]
+
+        # 1. Single digits: their page size shows live's page cap. Live returned fewer than 500 rows for every digit
+        # on 2026-12-20 although each digit matches most of the 2,365 rows: it caps the page below the limit asked.
+        lens = [len(r) for r in (ask(t) for t in CFDA_START) if r is not None]
+        top = max(lens) if lens else 0
+        cap = top if top and (top >= AC_LIMIT or lens.count(top) >= 3) else AC_LIMIT
+        if lens and cap < AC_LIMIT:
+            log("cfda: live returns at most %d rows per answer (asked for %d); sweeping by program-number prefix"
+                % (cap, AC_LIMIT))
+        # 2. Program numbers are NN.NNN: "NN." matches exactly the numbers that start with NN. A text whose answer
+        # is a full page (cap rows) is asked again with each next digit, until no page is full: then every row with
+        # a program number of that form is in some answer that is not cut.
+        todo = ["%02d." % n for n in range(100)]
         while todo:
             text = todo.pop(0)
-            data = h.post(CFDA_PATH, {"search_text": text, "limit": AC_LIMIT})
-            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            got = ask(text)
+            if got is None:
                 complete = False
-                gaps.append("cfda: %r gave no answer" % text)
                 continue
-            answers[text] = data
-            envelopes.add(json.dumps({k: v for k, v in data.items() if k != "results"}, sort_keys=True))
-            if len(data["results"]) >= AC_LIMIT:
+            if len(got) >= cap:
                 if len(text) >= CFDA_SWEEP_MAX_LEN:
                     complete = False
-                    gaps.append("cfda: %r still fills a page" % text)
+                    gaps.append("cfda: %r still fills a page of %d" % (text, cap))
                     continue
-                todo.extend(text + c for c in CFDA_EXTEND if not (c == "." and text.endswith(".")))
+                todo.extend(text + c for c in "0123456789")
         swept = {json.dumps(r, sort_keys=True) for a in answers.values() for r in a["results"]}
-        for text in CFDA_LETTERS:
-            data = h.post(CFDA_PATH, {"search_text": text, "limit": AC_LIMIT})
-            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-                gaps.append("cfda: %r gave no answer" % text)
+        for text in CFDA_LETTERS:  # title search, asked once each: order evidence across agencies and a check
+            got = ask(text)
+            if got is None:
                 continue
-            answers[text] = data
-            envelopes.add(json.dumps({k: v for k, v in data.items() if k != "results"}, sort_keys=True))
-            extra = [r for r in data["results"] if json.dumps(r, sort_keys=True) not in swept]
+            extra = [r for r in got if json.dumps(r, sort_keys=True) not in swept]
             if extra:
                 complete = False
-                gaps.append("cfda: %r found %d rows the digit sweep missed (e.g. %r)" % (text, len(extra), extra[0]))
+                gaps.append("cfda: %r found %d rows the program-number sweep missed (e.g. %r)"
+                            % (text, len(extra), extra[0]))
         numbers = {}
         for a in answers.values():
             for r in a["results"]:
@@ -419,8 +456,9 @@ def snap_cfda(http, out, gaps, full=False):
             gaps.append("cfda: answers carry different keys besides results")
         snap = {"fetched_at": fetched_at, "checked_at": fetched_at, "path": CFDA_PATH, "complete": complete,
                 "envelope": json.loads(next(iter(envelopes))) if len(envelopes) == 1 else {},
-                "requests": h.requests}
+                "page_cap": cap, "requests": h.requests}
         _order_and_verify(snap, answers, "cfda", gaps)
+        _order_report(snap, answers)
         write_json(out, "cfda_answers.json", answers)  # live's answers, for the spot check (the server never reads it)
         write_json(out, "cfda.json", snap)
         return snap
@@ -877,6 +915,9 @@ def main(argv=None):
                     help="generated award ids to read for subtier code checks (comma list)")
     ap.add_argument("--only", default="toptier,agencies,naics,psc",
                     help="parts to run (comma list of toptier,agencies,naics,psc,filec,cfda,glossary)")
+    ap.add_argument("--cfda-resume", action="store_true",
+                    help="with --only cfda: a full sweep reuses today's cached answers (to finish a run that stopped "
+                         "on a 403); by default a full sweep asks everything anew")
     ap.add_argument("--cfda-full", action="store_true",
                     help="with --only cfda: always sweep in full (default: a spot check within %d days of the last "
                          "full sweep)" % CFDA_FULL_DAYS)
@@ -933,7 +974,7 @@ def main(argv=None):
                 files["filec"] = os.path.join(out, "filec_submissions.json")
                 counts["filec_windows"] = len(fsnap["windows"])
                 counts["filec_fiscal_years"] = len(fsnap["publish_dates"])
-        for part, fn in (("cfda", lambda: snap_cfda(http, out, gaps, args.cfda_full)),
+        for part, fn in (("cfda", lambda: snap_cfda(http, out, gaps, args.cfda_full, args.cfda_resume)),
                          ("glossary", lambda: snap_glossary(http, out, gaps))):
             if part in parts:
                 log(part)
@@ -947,6 +988,13 @@ def main(argv=None):
                                                                   "answers_passed", "answers_wrong")}})
                 if not ref.get("verified"):
                     status = "failed: %s snapshot not verified (the copy passes every %s call)" % (part, part)
+                    for g in gaps:
+                        if g.startswith(part + ":"):
+                            log("  why: " + g[:400])
+                    if not ref.get("complete"):
+                        log("  why: %s.json complete is false (see the gaps above)" % part)
+                    elif not ref.get("answers_checked"):
+                        log("  why: no live answer could be recomputed (order unproven for all of them)")
     except Blocked as e:
         status = "stopped: " + str(e)
         print("STOPPED: " + str(e), file=sys.stderr)
