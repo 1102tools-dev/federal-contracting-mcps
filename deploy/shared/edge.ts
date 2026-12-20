@@ -558,6 +558,13 @@ function isJson(response: Response): boolean {
 // Answers from the tunnel, gateway or Cloudflare rather than the MCP server:
 // HTML or text 403 (secret mismatch), 404 (unknown host), 500/502-504 (server or
 // gateway down) and 52x (tunnel down). The MCP server answers JSON.
+/** True when a tool answer from the Origin says the government source refused the Origin's
+ * address outright (an edge block such as "HTTP 403: Access Denied"), as opposed to a normal
+ * tool error. Those calls can still succeed from the fallback, which uses other addresses. */
+export function upstreamBlocked(text: string): boolean {
+  return /"isError"\s*:\s*true/.test(text) && /HTTP 403[^"\n]{0,40}Access Denied/i.test(text);
+}
+
 export function isOriginFailure(response: Response): boolean {
   if (isJson(response)) return false;
   return [403, 404, 500, 502, 503, 504].includes(response.status) || response.status >= 520;
@@ -742,6 +749,12 @@ export async function originFirst(
             // Remembered: later calls skip the Origin until /health reports this release.
             originReleaseSeen.set(base, {sha: reported, at: now()});
             reason = "release_mismatch";
+            await response.body?.cancel();
+          } else if (toolCall && isJson(response)
+            && upstreamBlocked(await (response = new Response(await response.text(), response)).clone().text())) {
+            // The government source refused the Origin's own address (a block on its
+            // network, not on the user): answer from the fallback, whose address differs.
+            reason = "origin_upstream_blocked";
             await response.body?.cancel();
           } else {
             originBrokenUntil.delete(base);
