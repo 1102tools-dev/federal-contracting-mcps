@@ -1,6 +1,6 @@
 # eCFR MCP: Testing
 
-547 regression tests: 429 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 36 hosted Worker unit tests in `deploy/ecfr` and 31 loader tests in `tests/test_ecfr_loader.py`).
+547 regression tests: 429 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 55 hosted Worker unit tests in `deploy/ecfr` and 36 loader tests in `tests/test_ecfr_loader.py`).
 
 ## What is tested
 
@@ -35,12 +35,19 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 - **Definition fallback is bounded.** When FAR 2.101 does not define a term, `find_far_definition` reads only the first three candidate sections and marks the rest as unread.
 - **Images stay links.** Formulas, forms and other graphics appear as `[Image: <link>]` with a warning; they are not turned into text.
 - **Large answers are paged.** Each page stays under 64,000 characters as sent. Comparisons too long to send whole keep the changes and leave out the full texts, and say how to read the dated text.
+- **Hosted recent changes and corrections can be a day old.** The hosted server answers `find_recent_changes` and `get_corrections` from eCFR's lists saved at least daily. A list over 26 hours old, a `find_recent_changes` question older than the last 365 days, a version eCFR issued after the list was saved, or a chapter filter outside title 48 goes to eCFR live instead. A correction eCFR adds during the day can be missing until the next save.
 - **Search limits.** eCFR search stops at 10,000 results. Search counts reflect version hits; `current_check` explains which hits were dropped as superseded or removed.
 - **Rate limits.** eCFR does not publish numeric limits. The server paces its own requests (a shared budget of 500 per rolling five minutes, at least 0.6 seconds between starts, two in flight, and a three-second gap for uncached XML) and honors `Retry-After` without automatic retries.
 - **Reserved titles.** The server's reserved-title check can lag if eCFR reactivates a title.
 - **Not a legal edition.** eCFR is not the official annual CFR. Pending amendment links and editorial notes do not by themselves establish legal effect, and codified text does not establish whether a rule or agency deviation applies to a particular procurement.
 
 ## History
+
+### 2026-12-20 Recent Changes and Corrections Without a Live Call
+
+- **Live load:** every hosted `find_recent_changes` and `get_corrections` call read ecfr.gov live. Both now answer from eCFR's version lists (the last 365 days per title) and corrections, saved after each hourly copy refresh and fetched again whenever a title's latest issue date moves or a list is 20 hours old. The answers are the live tool's own (same checks, filters, order, counts, paging, notes and errors). A list over 26 hours old, a `since_date` before the saved window, a version eCFR issued after the list was saved, a chapter filter outside title 48, a reserved or unsaved title, or the outage path goes to eCFR live as before.
+- **Search stays live:** `search_cfr` results carry eCFR's own relevance scores, highlighted excerpts and counts, and include past versions unless `current_only` is set, so no local search of the copy can return the same answer. It is not changed. `get_version_history` and `compare_versions` stay live too.
+- **Tests:** 7 new Worker tests (`test/lists.test.ts`: answers from the saved file equal the live code byte for byte across 46 argument shapes, 1,000-version paging and the 25,000-version cap; every case the lists can't answer passes to live), 5 new loader tests; Worker **55 passed**; loader **36 passed**; offline Python **437 passed, 118 skipped, 0 failed**; parity with the Python server: 164 fixture cases, 0 unexpected differences. `deploy/ecfr/scripts/compare-lists.ts` checks 38 cases (`test/lists-cases.json`) against ecfr.gov on demand.
 
 ### 2026-12-20 Outage Pace and Government Pushback
 
