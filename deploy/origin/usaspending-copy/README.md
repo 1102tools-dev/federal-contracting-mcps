@@ -593,7 +593,7 @@ its zips exist; `build` needs every year from FY2017 contiguous.)
 Monthly refresh (`filec_refresh.py`, unit `usaspending-copy-filec.service` and its timer, the 20th at 14:00 UTC;
 off by default). Each run asks for the current and the previous fiscal year once per agency in `agency_ids.txt`
 (about 220 downloads), downloads each zip into `zips-agency/FY{N}/` beside the older one and checks it, then stages
-each year that got a new zip, builds with the agency check, and only then deletes the superseded zips. The new file
+each year that got a new zip, builds with the agency check, and only then moves the superseded zips to `zips-superseded/FY<year>/` (kept, never deleted, and outside the build's folder). The new file
 replaces the live one by rename (the service opens it within 5 s); a stage or build failure keeps the live file
 (exit 6). Pacing: one request at a time, at least 3 s apart (`--gap`, never under 2) including status polls and
 downloads; a 403, a 429 or "Access Denied" stops the run at once (exit 2); before every request it waits while the

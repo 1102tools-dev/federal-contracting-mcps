@@ -20,7 +20,7 @@ that agency), poll its status until finished, download the zip, check it (zipfil
 older one (stage keeps the newest per agency). An agency whose download fails keeps its older zip and the run
 carries on (exit 5 at the end). Then, for each year with a new zip, build_filec.py stage on its folder, and one
 build_filec.py build (which runs verify with the agency list: a listed agency missing from a year stops it and the
-live file stays). Only after a good build are the older zips of the refreshed agencies deleted.
+live file stays). Only after a good build do the older zips of the refreshed agencies move to zips-superseded/FY<year>/ (kept, never deleted).
 
 Pacing (USAspending's rules for this client): one request at a time, never parallel; at least --gap seconds (2 at
 the least, 3 by default) between any two requests, polls and downloads included; polls 5 s apart for the first
@@ -361,9 +361,12 @@ def main(argv: list[str] | None = None, client: Client | None = None, today: dt.
         return 6
     for fy in build_years:
         folder = os.path.join(args.dir, "zips-agency", f"FY{fy}")
+        keep = os.path.join(args.dir, "zips-superseded", f"FY{fy}")
         for name in superseded(folder) if os.path.isdir(folder) else []:
-            os.remove(os.path.join(folder, name))
-            log(f"deleted superseded {name}")
+            # Downloaded data is kept, never deleted: an older zip moves out of the build's folder.
+            os.makedirs(keep, exist_ok=True)
+            os.replace(os.path.join(folder, name), os.path.join(keep, name))
+            log(f"moved superseded {name} to zips-superseded/FY{fy}")
     if failed:
         log(f"ALERT {len(failed)} downloads failed (older zips used): {', '.join(failed)}")
         return 5

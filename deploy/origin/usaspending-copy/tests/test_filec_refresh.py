@@ -102,7 +102,7 @@ def run(d, client, *extra):
 
 def test_refresh_fetches_each_agency_paced_then_builds(env):
     d, make = env
-    # An older 047 zip is replaced by the new one once the build is good.
+    # An older 047 zip is replaced by the new one once the build is good (and moved aside, not deleted).
     old = agency_zip(d / "zips-agency" / "FY2026", 2026, "047", {"Contracts": os.path.join(str(d), "..", "src", "g.csv")},
                      "2026-11-20_H01M00S00000000")
     api, client = make({"1": "rows", "2": "rows"})
@@ -113,6 +113,8 @@ def test_refresh_fetches_each_agency_paced_then_builds(env):
     res = build_filec.verify(str(d / "filec.duckdb"), str(d / "agency_ids.txt"))
     assert res["ok"] and res["agencies_by_fy"] == {"2026": ["036", "047"]} and res["rows"] == 3
     assert not os.path.exists(old) and len(os.listdir(d / "zips-agency" / "FY2026")) == 2
+    # The older zip is kept, outside the build's folder, never deleted.
+    assert os.path.exists(d / "zips-superseded" / "FY2026" / os.path.basename(old))
     log = (d / "refresh_done.log").read_text().splitlines()
     assert [ln.split()[:3] for ln in log] == [["FY2026", "047", "2026-12"], ["FY2026", "036", "2026-12"]]
     api2, client2 = make({"1": "rows", "2": "rows"})
