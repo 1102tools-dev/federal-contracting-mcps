@@ -31,6 +31,7 @@ import asyncio
 import collections
 import concurrent.futures
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -585,10 +586,21 @@ def _rekey_guard(db: Any, where: list[str], args: list[Any]) -> None:
 
 
 def _rekey_hit(db: Any, where: list[str], args: list[Any]) -> bool:
-    """Whether a transaction of a re-reported award meets these conditions over tx (alias a)."""
-    ids = _rekeyed()["rowids"]
+    """Whether a transaction of a re-reported award meets these conditions over tx (alias a). Read from the kept
+    copy of those rows (rekey_rows) when it holds every column the conditions name: about 1 ms, against 0.1-0.2 s
+    for reading them from tx by rowid with text conditions (measured 2026-12-20, 245 rows)."""
+    got = _rekeyed()
+    ids = got["rowids"]
     if not ids:
         return False
+    rows = got.get("rows")
+    if rows is not None and _where_columns(where) <= set(rows[0][1:]):
+        try:
+            _rekey_table(db)
+            return db.execute("SELECT 1 FROM rekey_rows a WHERE " + " AND ".join(where or ["TRUE"]) + " LIMIT 1",
+                              args).fetchone() is not None
+        except duckdb.Error:  # a condition on a column it lacks without the a. prefix: read tx
+            pass
     return db.execute(f"SELECT 1 FROM tx a WHERE a.rowid IN ({','.join('?' * len(ids))}) AND "
                       + " AND ".join(where or ["TRUE"]) + " LIMIT 1", [*ids, *args]).fetchone() is not None
 
@@ -635,8 +647,10 @@ def _rekey_table(db: Any) -> None:
         return
     db.execute(f"CREATE OR REPLACE TEMP TABLE rekey_rows AS SELECT rowid AS rid, {', '.join(names[1:])} FROM tx "
                "LIMIT 0")
-    if data:
-        db.executemany(f"INSERT INTO rekey_rows VALUES ({','.join('?' * len(names))})", [list(r) for r in data])
+    one = "(" + ",".join("?" * len(names)) + ")"
+    for i in range(0, len(data), 200):  # many rows per statement (executemany costs about 1 ms a row)
+        part = data[i:i + 200]
+        db.execute("INSERT INTO rekey_rows VALUES " + ",".join([one] * len(part)), [v for r in part for v in r])
     _TLS.rekey_table = (id(db), tag)
 
 
@@ -1821,10 +1835,11 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     else:
         rows = db.execute(f"SELECT {show_sql} FROM tx a WHERE " + " AND ".join(where or ["TRUE"]) +
                           f" ORDER BY {order_by} LIMIT ? OFFSET ?", [*args, want, lo]).fetchall()
-    # After the answer, so the keywords are checked (and pass on their own terms) first. A matched transaction of
-    # a re-reported award anywhere in the result can be a deleted row on the page or move the page: pass.
-    _rekey_tx_guard(db, fts, filters, more, more_args, words)
+    # The page first (a tie at its edge passes without the guard's work), then the guard: after the answer, so
+    # the keywords are checked (and pass on their own terms) first. A matched transaction of a re-reported award
+    # anywhere in the result can be a deleted row on the page or move the page: pass.
     rows, has_next = _tx_page_rows(rows, show.index(col), limit, bool(offset), col in TX_ORDERED_COLS)
+    _rekey_tx_guard(db, fts, filters, more, more_args, words)
     names = show
     out = []
     for r in rows:
@@ -1985,13 +2000,403 @@ def _tx_keyword_rows_hot(db: Any, fts: sqlite3.Connection, words: Any, where: li
     return [tuple(r.get(c) for c in show) for r in rows]
 
 
+# Fast keyword transaction search on hot.tx_kw (_tx_kw_fast). The page is the first rows in sort order that match,
+# found one of two ways, each giving exactly the rows the full award lists would (_tx_keyword_rows_kw_sets):
+#   walk   read the window's rows in sort order, a block at a time, and decide each row itself: its name values,
+#          then its own description (the pattern, then the description index's own query run on that description
+#          alone, in memory), then its award's name / code fields (the index's query run in memory on the values
+#          the index holds for the award: from hot.tx_kw_text, read in row order beside tx_kw, or from
+#          hot.award_display in hot files built before it), until the page and the row after it are found.
+#          Cheap when matches are dense (a common word), dear when they are rare.
+#   lists  list the keyword's name / code awards and description awards from the index (when it can within
+#          TX_FTS_SECONDS and TX_LIST_AWARDS): then the first rows of the name / code awards and the first rows
+#          with a matched name are read in sort order, and only the description awards' rows sorting before the
+#          page's last row are tried against the pattern. Cheap when the lists are short.
+# The lists are tried for TX_FTS_FIRST_SECONDS, then the walk decides TX_WALK_FIRST rows, then the lists are tried
+# for TX_FTS_SECONDS, then the walk goes on to TX_WALK_ROWS rows or TX_WALK_SECONDS.
+# A description the pattern matches that the index's query alone does not match (only the award's other
+# descriptions could tell) stops the walk, and the full lists answer when neither way settles it, as before.
+TX_FTS_FIRST_SECONDS = 0.05  # the brief first try of the lists
+TX_FTS_SECONDS = float(os.environ.get("USASPENDING_COPY_TX_FTS_SECONDS", "0.5"))
+TX_LIST_AWARDS = int(os.environ.get("USASPENDING_COPY_TX_LIST_AWARDS", "250000"))
+TX_LIST_DECIDE = 65_536  # description-award rows the lists way may try before the full lists take over
+TX_WALK_FIRST = 256  # rows the walk decides before the lists are tried
+TX_WALK_CHUNK = 4096  # rows decided at a time after the first
+TX_WALK_ROWS = int(os.environ.get("USASPENDING_COPY_TX_WALK_ROWS", "12288"))
+TX_WALK_SECONDS = float(os.environ.get("USASPENDING_COPY_TX_WALK_SECONDS", "1.2"))
+TX_WALK_STEPS = (256, 4096)  # rows per block of the walk (each block ends on a whole sort value), then the last
+# The award fields of the keyword index (load.FTS_ROWS_SQL): index column -> award columns, joined by a space.
+AWARD_TEXT = (("recipient_name", ("recipient_name",)), ("naics_description", ("naics_description",)),
+              ("psc_description", ("product_or_service_code_description",)),
+              ("psc_code", ("product_or_service_code",)),
+              ("recipient_ids", ("recipient_uei", "recipient_duns", "recipient_parent_uei", "recipient_parent_duns")))
+FTS_COLUMNS = ("recipient_name, naics_description, psc_description, psc_code, description, tx_descriptions, "
+               "recipient_ids")
+AWARD_TEXT_CACHE = 200_000  # awards whose index values are kept in memory (per hot file)
+_AWARD_TEXT: dict[Any, tuple] = {}
+_AWARD_TEXT_LOCK = threading.Lock()
+
+
+class _WalkStop(Exception):
+    """This fast way cannot settle the search."""
+
+
+class _TooMany(Exception):
+    """More awards match than the lists way takes."""
+
+
+def _fts_tokenize(fts: sqlite3.Connection) -> str:
+    """The keyword index's tokenizer (FTS5's default, unicode61, when it names none)."""
+    sql = (fts.execute("SELECT sql FROM sqlite_master WHERE name = 'award_text'").fetchone() or [""])[0]
+    m = re.search(r"tokenize\s*=\s*'([^']*)'", sql or "")
+    return m[1] if m else "unicode61"
+
+
+def _tx_kw_words(db: Any, words: Any, names: dict[str, set[str]]) -> list[tuple[list[str], tuple[str, str]]]:
+    """Per keyword (its tokens, _desc_rule), after the checks _tx_keyword_match makes; the matched name values
+    per column go into `names`."""
+    if not isinstance(words, list):
+        raise Pass("keywords_shape")
+    out = []
+    for w in map(str, words):
+        tokens = re.findall(r"[0-9A-Za-z]+", w)
+        rule = _desc_rule(w)
+        if not tokens or not rule:
+            raise Pass("keyword_no_tokens")
+        if any(re.search(r"[0-9]", t) for t in tokens) and not _piid_like(w):
+            raise Pass("tx_keyword_code")
+        for c, hits in _tx_search_names(db, w, "hot.tx_names").items():
+            names.setdefault(c, set()).update(hits)
+        out.append((tokens, rule))
+    return out
+
+
+def _whole_query(tokens: list[str]) -> str:
+    return KW_AWARD_COLS + ' : "' + " ".join(tokens) + '"*'
+
+
+def _fts_list(fts: sqlite3.Connection, q: str, cap: int, deadline: float) -> list[int] | None:
+    """Rowids matching q, or None when the deadline passes first; _TooMany when more than cap match."""
+    late: list[bool] = []
+
+    def tick() -> int:
+        if time.monotonic() > deadline:
+            late.append(True)
+            return 1
+        return 0
+    fts.set_progress_handler(tick, 1000)
+    try:
+        rows = fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
+                           (q, max(cap, 0) + 1)).fetchall()
+    except sqlite3.OperationalError:
+        if late and not (getattr(_TLS, "holder", None) or {}).get("cancelled"):
+            return None
+        raise
+    finally:
+        fts.set_progress_handler(None, 0)
+    if len(rows) > cap:
+        raise _TooMany()
+    return [r[0] for r in rows]
+
+
+def _name_parts(db: Any, names: dict[str, set[str]]) -> list[str]:
+    """SQL over alias a, one per column: the transaction has one of the column's matched name values (a constant
+    IN list; past MAX_NAME_LITERALS values a temp table). OR them for "has a matched name"; alone, each is a
+    filter on one column that the scan applies itself (about 15 ms on a fiscal year, against 0.1-0.25 s ORed)."""
+    parts = []
+    for i, (c, hits) in enumerate(sorted(names.items())):
+        if len(hits) <= MAX_NAME_LITERALS:
+            parts.append(f"a.{c} IN (" + ", ".join("'" + v.replace("'", "''") + "'" for v in sorted(hits)) + ")")
+        else:
+            db.execute(f"CREATE OR REPLACE TEMP TABLE txkw_nm{i} AS SELECT unnest(?::VARCHAR[]) AS v", [sorted(hits)])
+            parts.append(f"a.{c} IN (SELECT v FROM txkw_nm{i})")
+    return parts
+
+
+def _pattern_rows(db: Any, rids: list[int], pat: str, with_text: bool = False) -> list[tuple]:
+    """Those hot.tx_kw rows whose lowercased description matches the pattern: (rowid[, description])."""
+    return db.execute(f"SELECT a.rowid{', a.transaction_description' if with_text else ''} FROM hot.tx_kw a WHERE "
+                      "a.rowid IN (SELECT unnest(?::BIGINT[])) AND regexp_matches(lower(coalesce("
+                      "a.transaction_description, '')), ?)", [rids, pat]).fetchall()
+
+
+TX_KW_TEXT_COLS = ("aw_recipient_name", "aw_naics_description", "aw_psc_description", "aw_psc_code", "aw_recipient_ids")
+
+
+def _kw_text(db: Any) -> bool:
+    """True when hot.tx_kw_text (build_hot.py) is attached with every column and as many rows as tx_kw."""
+    cache = _TLS.hot_cols
+    if "\0kw_text" not in cache:
+        cache["\0kw_text"] = bool(
+            _hot("tx_kw_text") and {"award_rowid", *TX_KW_TEXT_COLS} <= _hot_columns(db, "tx_kw_text")
+            and db.execute("SELECT (SELECT count(*) FROM hot.tx_kw_text) = (SELECT count(*) FROM hot.tx_kw)").fetchone()[0])
+    return cache["\0kw_text"]
+
+
+def _award_text(db: Any, rows: dict[int, int]) -> dict[int, tuple]:
+    """award_rowid -> the keyword index's award field values (AWARD_TEXT order) for these awards (award_rowid ->
+    one of its hot.tx_kw rowids): read with the rows from hot.tx_kw_text when the hot file has it, else from
+    hot.award_display (kept in memory, AWARD_TEXT_CACHE awards per hot file)."""
+    path = db.execute("SELECT path FROM duckdb_databases() WHERE database_name = 'hot'").fetchone()[0]
+    out: dict[int, tuple] = {}
+    with _AWARD_TEXT_LOCK:
+        if _AWARD_TEXT.get("\0path") != path:
+            _AWARD_TEXT.clear()
+            _AWARD_TEXT["\0path"] = path
+        for r in rows:
+            if r in _AWARD_TEXT:
+                out[r] = _AWARD_TEXT[r]
+    ask = [r for r in rows if r not in out]
+    if ask and _kw_text(db):
+        got = db.execute(f"SELECT award_rowid, {', '.join(TX_KW_TEXT_COLS)} FROM hot.tx_kw_text WHERE rowid IN "
+                         "(SELECT unnest(?::BIGINT[]))", [sorted(rows[r] for r in ask)]).fetchall()
+        out.update((g[0], tuple(g[1:])) for g in got if g[0] in rows)
+    elif ask:
+        cols = [c for _, src in AWARD_TEXT for c in src]
+        got, names = _display_by_rowid(db, ", ".join(cols), ask)
+        for r in got:
+            d = dict(zip(names, r))
+            out[d["award_rowid"]] = tuple(" ".join(str(d[c]) for c in src if d[c] is not None) if len(src) > 1
+                                          else d[src[0]] for _, src in AWARD_TEXT)
+    if ask:
+        with _AWARD_TEXT_LOCK:
+            if len(_AWARD_TEXT) + len(ask) > AWARD_TEXT_CACHE:
+                _AWARD_TEXT.clear()
+                _AWARD_TEXT["\0path"] = path
+            _AWARD_TEXT.update((r, out[r]) for r in ask if r in out)
+    if len(out) != len(rows):
+        raise _WalkStop()
+    return out
+
+
+class _TxKwJudge:
+    """Decides rows of hot.tx_kw (rowid, award_rowid, name_hit) for one keyword search on the walk: True (it
+    matches), False, or None (only the full lists can tell)."""
+
+    def __init__(self, db: Any, fts: sqlite3.Connection, plan: list, pat: str, whole: set[int]) -> None:
+        self.db, self.fts, self.plan, self.pat = db, fts, plan, pat
+        self.whole, self.not_whole = set(whole), set()
+        self.mem = sqlite3.connect(":memory:")
+        tok = _fts_tokenize(fts).replace("'", "''")
+        for t in ("aw", "ds"):
+            self.mem.execute(f"CREATE VIRTUAL TABLE {t} USING fts5({FTS_COLUMNS}, tokenize='{tok}', detail=full)")
+
+    def _awards(self, rows: dict[int, int]) -> None:
+        """Sort awards (award_rowid -> one of its rowids) into whole / not_whole by the index's name / code query
+        run on their indexed values."""
+        text = _award_text(self.db, rows)
+        self.mem.execute("DELETE FROM aw")
+        self.mem.executemany(f"INSERT INTO aw(rowid, {', '.join(c for c, _ in AWARD_TEXT)}) VALUES (?,?,?,?,?,?)",
+                             [(r, *v) for r, v in text.items()])
+        hit: set[int] = set()
+        for tokens, _rule in self.plan:
+            hit |= {r[0] for r in self.mem.execute("SELECT rowid FROM aw WHERE aw MATCH ?", (_whole_query(tokens),))}
+        self.whole |= hit
+        self.not_whole |= set(rows) - hit
+
+    def decide(self, rows: list[tuple]) -> list[Any]:
+        out: dict[int, Any] = {}
+        rest = [(rid, aw) for rid, aw, nm in rows if not (nm or aw in self.whole)]
+        if rest:
+            got = _pattern_rows(self.db, [r[0] for r in rest], self.pat, with_text=True)
+            if got:  # the description index lists the award when its query matches this description alone
+                self.mem.execute("DELETE FROM ds")
+                self.mem.executemany("INSERT INTO ds(rowid, tx_descriptions) VALUES (?, ?)", got)
+                ok: set[int] = set()
+                for _tokens, rule in self.plan:
+                    ok |= {r[0] for r in self.mem.execute("SELECT rowid FROM ds WHERE ds MATCH ?", (rule[0],))}
+                out.update((rid, True if rid in ok else None) for rid, _d in got)
+            ask = {aw: rid for rid, aw in rest if out.get(rid) is not True and aw not in self.whole
+                   and aw not in self.not_whole}
+            if ask:
+                self._awards(ask)
+        return [True if nm or aw in self.whole or out.get(rid) is True else out.get(rid, False)
+                for rid, aw, nm in rows]
+
+
+def _tx_kw_walk_blocks(db: Any, nm: str, w: str, args: list[Any], col: str, desc: bool, order_by: str) -> Any:
+    """The window's rows (rowid, award_rowid, name_hit) in sort order, block by block: TX_WALK_STEPS rows each
+    and every row with the block's last sort value too (a block never splits a tie); the last block holds the
+    rest of the window."""
+    c = f'a."{col}"'
+    prev = None
+    for step in itertools.chain(TX_WALK_STEPS, itertools.repeat(TX_WALK_STEPS[-1])):
+        beyond, bargs = ("TRUE", []) if prev is None else (f"({c} {'<' if desc else '>'} ? OR {c} IS NULL)", [prev])
+        got = db.execute(f"SELECT {c} FROM hot.tx_kw a WHERE {w} AND {beyond} ORDER BY {c} "
+                         f"{'DESC' if desc else 'ASC'} NULLS LAST LIMIT 1 OFFSET ?", [*args, *bargs, step - 1]).fetchone()
+        edge = got[0] if got else None
+        if edge is None:  # the rest of the window: fewer rows than the step, or only NULLs past it
+            n = db.execute(f"SELECT count(*) FROM hot.tx_kw a WHERE {w} AND {beyond}", [*args, *bargs]).fetchone()[0]
+            if n > 4 * TX_WALK_ROWS:
+                raise _WalkStop()
+            cond, cargs = beyond, bargs
+        else:
+            cond, cargs = f"{beyond} AND {c} {'>=' if desc else '<='} ?", [*bargs, edge]
+        yield db.execute(f"SELECT a.rowid, a.award_rowid, {nm} FROM hot.tx_kw a WHERE {w} AND {cond} "
+                         f"ORDER BY {order_by}", [*args, *cargs]).fetchall()
+        if edge is None:
+            return
+        prev = edge
+
+
+class _TxKwWalk:
+    """The walk (see the note above TX_FTS_SECONDS), resumable: run(most) decides rows until `most` are decided
+    in all; True when it is settled (got holds the first `need` matches, or every match when fewer)."""
+
+    def __init__(self, judge: _TxKwJudge, blocks: Any, need: int) -> None:
+        self.judge, self.blocks, self.need = judge, blocks, need
+        self.block: list[tuple] = []
+        self.i = self.done = 0
+        self.got: list[int] = []
+
+    def run(self, most: int, deadline: float | None = None) -> bool:
+        while len(self.got) < self.need:
+            if self.i >= len(self.block):
+                nxt = next(self.blocks, None)
+                if nxt is None:
+                    return True
+                self.block, self.i = nxt, 0
+                continue
+            if self.done >= most or (deadline is not None and time.monotonic() > deadline):
+                return False
+            size = min(TX_WALK_FIRST if self.done < TX_WALK_FIRST else TX_WALK_CHUNK, most - self.done)
+            part = self.block[self.i:self.i + size]
+            self.i += len(part)
+            self.done += len(part)
+            for row, ok in zip(part, self.judge.decide(part)):
+                if ok is None:
+                    raise _WalkStop()
+                if ok:
+                    self.got.append(row[0])
+                    if len(self.got) == self.need:
+                        break
+        return True
+
+
+def _tx_kw_lists(fts: sqlite3.Connection, plan: list, seconds: float) -> tuple[set[int], set[int]] | None:
+    """(name / code awards, description awards) of the keywords when the index lists them all within `seconds`;
+    else None. _TooMany past TX_LIST_AWARDS awards in all."""
+    deadline = time.monotonic() + seconds
+    whole: set[int] = set()
+    desc: set[int] = set()
+    for tokens, rule in plan:
+        for q, into in ((_whole_query(tokens), whole), (rule[0], desc)):
+            got = _fts_list(fts, q, TX_LIST_AWARDS - len(whole) - len(desc), deadline)
+            if got is None:
+                return None
+            into.update(got)
+    return whole, desc
+
+
+def _at_or_before(col: str, desc: bool, value: Any, key: Any) -> tuple[str, list[Any]]:
+    """SQL over alias a: the row sorts at or before (value, key) in the search's order (the sort column with
+    NULLS LAST, then contract_transaction_unique_key the same way)."""
+    if key is None:
+        raise _WalkStop()
+    c, k, op = f'a."{col}"', "a.contract_transaction_unique_key", ">" if desc else "<"
+    if value is None:
+        return f"({c} IS NOT NULL OR {k} {op}= ?)", [key]
+    return f"({c} {op} ? OR ({c} = ? AND {k} {op}= ?))", [value, value, key]
+
+
+def _tx_kw_by_lists(db: Any, whole: set[int], desc: set[int], pat: str, name_parts: list[str], w: str,
+                    args: list[Any], col: str, desc_order: bool, order_by: str, need: int) -> list[int]:
+    """The lists way: rowids of the first `need` matching rows (see the note above TX_FTS_SECONDS)."""
+    rid_sql = "SELECT a.rowid FROM hot.tx_kw a WHERE a.rowid IN (SELECT unnest(?::BIGINT[])) ORDER BY " + order_by
+    cand: set[int] = set()
+    if whole:
+        db.execute("CREATE OR REPLACE TEMP TABLE txkw_w AS SELECT unnest(?::BIGINT[]) AS award_rowid", [sorted(whole)])
+        cand |= {r[0] for r in db.execute(f"SELECT a.rowid FROM hot.tx_kw a JOIN txkw_w USING (award_rowid) WHERE {w} "
+                                          f"ORDER BY {order_by} LIMIT ?", [*args, need]).fetchall()}
+    for part in name_parts:
+        cand |= {r[0] for r in db.execute(f"SELECT a.rowid FROM hot.tx_kw a WHERE {w} AND {part} ORDER BY {order_by} "
+                                          "LIMIT ?", [*args, need]).fetchall()}
+    desc = desc - whole
+    if desc:
+        before, bargs = "TRUE", []
+        if len(cand) >= need:  # only description rows sorting before the need-th of these can be on the page
+            edge = db.execute(f"SELECT a.\"{col}\", a.contract_transaction_unique_key FROM hot.tx_kw a WHERE a.rowid IN "
+                              f"(SELECT unnest(?::BIGINT[])) ORDER BY {order_by} LIMIT 1 OFFSET ?",
+                              [sorted(cand), need - 1]).fetchone()
+            before, bargs = _at_or_before(col, desc_order, edge[0], edge[1])
+        db.execute("CREATE OR REPLACE TEMP TABLE txkw_d AS SELECT unnest(?::BIGINT[]) AS award_rowid", [sorted(desc)])
+        rows = [r[0] for r in db.execute(f"SELECT a.rowid FROM hot.tx_kw a JOIN txkw_d USING (award_rowid) WHERE {w} "
+                                         f"AND {before} ORDER BY {order_by} LIMIT ?",
+                                         [*args, *bargs, TX_LIST_DECIDE + 1]).fetchall()]
+        if len(rows) > TX_LIST_DECIDE:
+            raise _WalkStop()
+        found = 0
+        for i in range(0, len(rows), TX_WALK_CHUNK):  # in sort order: past `need` matches the rest cannot count
+            hit = _pattern_rows(db, rows[i:i + TX_WALK_CHUNK], pat)
+            cand |= {r[0] for r in hit}
+            found += len(hit)
+            if found >= need:
+                break
+    if not cand:
+        return []
+    return [r[0] for r in db.execute(rid_sql + " LIMIT ?", [sorted(cand), need]).fetchall()]
+
+
+def _tx_kw_fast(db: Any, fts: sqlite3.Connection, words: Any, where: list[str], args: list[Any], col: str,
+                order_by: str, limit: int, offset: int) -> list[int] | None:
+    """rowids of hot.tx_kw rows `limit` from `offset` of the keyword search in order_by order, or None when the
+    fast ways cannot tell (see the note above TX_FTS_SECONDS)."""
+    names: dict[str, set[str]] = {}
+    plan = _tx_kw_words(db, words, names)
+    pat = "|".join(rule[1] for _tokens, rule in plan)
+    piid = _piid_like_rowids(db, words)
+    name_parts = _name_parts(db, names)
+    nm = "(" + " OR ".join(name_parts) + ")" if name_parts else "FALSE"
+    w = " AND ".join(where or ["TRUE"])
+    desc = f'a."{col}" DESC' in order_by
+    need = offset + limit
+    start = time.monotonic()
+    lists_ok = [True]  # False once the lists are known to be too long or the lists way cannot settle the search
+
+    def by_lists(seconds: float) -> list[int] | None:
+        if not lists_ok[0]:
+            return None
+        try:
+            lists = _tx_kw_lists(fts, plan, seconds)
+            if lists is None:
+                return None
+            return _tx_kw_by_lists(db, lists[0] | piid, lists[1], pat, name_parts, w, args, col, desc, order_by, need)
+        except (_TooMany, _WalkStop):
+            lists_ok[0] = False
+            return None
+    # A rare keyword's lists come back in milliseconds: try them briefly first. Then the walk's first rows (a
+    # common keyword matches near the top), the lists with the full time, and the rest of the walk (until
+    # TX_WALK_SECONDS from the start: past that the full lists rarely finish within the answer's time either).
+    got = by_lists(TX_FTS_FIRST_SECONDS)
+    if got is not None:
+        return got[offset:]
+    walk: _TxKwWalk | None = _TxKwWalk(_TxKwJudge(db, fts, plan, pat, piid),
+                                       _tx_kw_walk_blocks(db, nm, w, args, col, desc, order_by), need)
+    try:
+        if walk.run(TX_WALK_FIRST):
+            return walk.got[offset:]
+    except _WalkStop:
+        walk = None
+    got = by_lists(TX_FTS_SECONDS)
+    if got is not None:
+        return got[offset:]
+    try:
+        if walk is not None and walk.run(TX_WALK_ROWS, start + TX_WALK_SECONDS):
+            return walk.got[offset:]
+    except _WalkStop:
+        pass
+    return None
+
+
 def _tx_keyword_rows_kw(db: Any, fts: sqlite3.Connection, words: Any, where: list[str], args: list[Any], col: str,
                         order_by: str, show: list[str], limit: int, offset: int) -> list[tuple] | None:
     """The tx_kw path (build_hot.py): hot.tx_kw holds each transaction's award_rowid, filter, sort, page and name
-    columns in action_date order, so a date window reads only its own row groups. Matched award rowids (every
-    transaction of a name / code match, the description pattern for the rest) and the matched agency, parent and
-    place names of the transaction itself pick the rows; then they are sorted and paged; the page's award-level
-    columns come from hot.award_display by award_rowid. None when a column needed is not there (the older paths
+    columns in action_date order, so a date window reads only its own row groups. A transaction matches when its
+    award's name / code fields match (every transaction of that award), its own agency, parent or place name
+    does, or its own description does (the description pattern, on an award the description index lists). The
+    rows are found in sort order (_tx_kw_fast: a short award list, else a walk down the sort order) and the page's
+    award-level columns come from hot.award_display by award_rowid; when neither fast way settles it, the award
+    lists are read in full (_tx_keyword_rows_kw_sets). None when a column needed is not there (the older paths
     answer)."""
     kw_cols = _hot_columns(db, "tx_kw")
     need = _where_columns(where) | {col, "contract_transaction_unique_key", "award_rowid", "transaction_description",
@@ -2000,6 +2405,34 @@ def _tx_keyword_rows_kw(db: Any, fts: sqlite3.Connection, words: Any, where: lis
     if not (need <= kw_cols and set(award_cols) <= {*TX_AWARD_COLS, "contract_award_unique_key"}
             and (not award_cols or _display(db, award_cols))):
         return None
+    rids = _tx_kw_fast(db, fts, words, where, args, col, order_by, limit, offset)
+    if rids is None:
+        return _tx_keyword_rows_kw_sets(db, fts, words, where, args, order_by, show, limit, offset, kw_cols,
+                                        award_cols)
+    return _tx_kw_show(db, rids, show, kw_cols, award_cols)
+
+
+def _tx_kw_show(db: Any, rids: list[int], show: list[str], kw_cols: set[str], award_cols: list[str]) -> list[tuple]:
+    """The `show` columns of these hot.tx_kw rows, in this order (award-level columns from hot.award_display)."""
+    tx_show = [c for c in show if c in kw_cols]
+    names_out = list(dict.fromkeys([*tx_show, "award_rowid"]))
+    sel = ", ".join(f'a."{c}"' for c in names_out)
+    got = {r[0]: dict(zip(names_out, r[1:])) for r in db.execute(
+        f"SELECT a.rowid, {sel} FROM hot.tx_kw a WHERE a.rowid IN (SELECT unnest(?::BIGINT[]))", [rids]).fetchall()}
+    rows = [got[r] for r in rids]
+    if award_cols and rows:
+        disp, dnames = _display_by_rowid(db, ", ".join(award_cols), sorted({r["award_rowid"] for r in rows}))
+        by_rowid = {d[0]: dict(zip(dnames, d)) for d in disp}
+        for r in rows:
+            r.update({c: by_rowid.get(r["award_rowid"], {}).get(c) for c in award_cols})
+    return [tuple(r.get(c) for c in show) for r in rows]
+
+
+def _tx_keyword_rows_kw_sets(db: Any, fts: sqlite3.Connection, words: Any, where: list[str], args: list[Any],
+                             order_by: str, show: list[str], limit: int, offset: int, kw_cols: set[str],
+                             award_cols: list[str]) -> list[tuple]:
+    """Every matched award listed from the keyword index (MAX_TX_KEYWORD_AWARDS at most), then two passes over
+    the window: rows of those awards or with a matched name, then the description pattern, sort and page."""
     names: dict[str, set[str]] = {}
     whole, some, pat = _tx_keyword_match(db, fts, words, wide=True, names=names)
     if not (whole or some or names):
@@ -3668,9 +4101,13 @@ def _outcome(result: dict[str, Any]) -> str:
     reason = str(result.get("pass", "unknown"))
     if reason.startswith("error_"):
         return "error"
-    # Reasons that embed a caller's field, sort or filter name keep only their kind.
+    # Reasons that embed a caller's field, sort or filter name keep only their kind; the copy's own reasons that
+    # share a prefix stay whole (sort_ties_at_edge was counted as "sort_*", hiding why keyword searches passed).
     m = re.match(r"(field|sort|filter|category)_", reason)
-    return m.group(1) + "_*" if m else reason[:60]
+    return m.group(1) + "_*" if m and reason not in OWN_REASONS else reason[:60]
+
+
+OWN_REASONS = {"sort_ties_at_edge"}
 
 
 def _record(pattern: str, outcome: str, seconds: float) -> None:
