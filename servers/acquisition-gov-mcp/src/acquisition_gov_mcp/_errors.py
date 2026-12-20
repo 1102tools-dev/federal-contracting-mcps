@@ -73,6 +73,19 @@ def plain_warning(text: str) -> str:
     return text
 
 
+def plain_warnings(warnings: list[str]) -> list[str]:
+    """PDF warnings in plain words; a page's generic "couldn't be read" is left out when a
+    more specific warning names the same page (e.g. "Page 1 has unreadable font encoding")."""
+    plain = [plain_warning(warning) for warning in warnings]
+    kept = []
+    for warning in plain:
+        m = _re.fullmatch(r"Page (\d+) couldn't be read; consult the official PDF for its text\.", warning)
+        if m and any(other != warning and other.startswith(f"Page {m.group(1)} ") for other in plain):
+            continue
+        kept.append(warning)
+    return kept
+
+
 def translate_error(exc: BaseException) -> str | None:
     """For _tool_errors.install: reword source failures; deliberate input errors keep their text."""
     if isinstance(exc, UserInputError):
