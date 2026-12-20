@@ -122,9 +122,12 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
   which hides 1- and 3-character rows and lists research and development codes ending in 0 under their first three
   characters (`AC1` = row `AC10`). The copy answers exact 4-character codes and passes description searches.
 - autocomplete_naics: digits match inside six-digit codes, other text inside descriptions (never both). No ORDER
-  BY upstream; live's answers come back in code order with retired codes in place
-  (`servers/usaspending-gov-mcp/tests/fixtures/naics_current_retired_1021.json`: "construction", "5417"), so the
-  copy answers in code order from `naics.json`. The compare questions check this ordering on more texts.
+  BY upstream, so live fixes neither the row order nor, when more rows match than the limit, which rows it keeps
+  (its answers have come back in code order with retired codes in place:
+  `servers/usaspending-gov-mcp/tests/fixtures/naics_current_retired_1021.json`, "construction", "5417"). The copy
+  answers only when every match fits within the limit, in code order from `naics.json`; more matches than the
+  limit pass (`naics_cut`). The tool asks for 500 rows (it drops retired codes itself), so nearly every search
+  fits. `compare_live.py` compares these answers as sets of rows, every field.
 - autocomplete_awarding_agency (and funding): `AgencyAutocompleteMatview` rows cited as awarding (funding)
   agencies, sub-agency name or abbreviation containing the text, ordered FEMA last, top tiers first, then
   `UPPER(toptier_name)`, `UPPER(subtier_name)`. From `agencies.json` only when it says `complete: true` for that
@@ -232,8 +235,14 @@ run's `_cache` kept, three new requests: the top-tier list and two `list_agencie
   below, which supplies the account sums), subaward files (`bulk_download/awards/` with `sub_award_types`), the
   PSC manual file USAspending loads (`load_psc.py`), and the business-category rules of `business_categories`.
 - spending_by_transaction sorts its index on the one requested field with no tie-breaker (Elasticsearch keeps its
-  own document order for ties), so a page where the sort value ties on or beside the page passes. The tool's
-  default sort, Action Date, almost always ties; Transaction Amount rarely does. Keyword searches stop at 3 s
+  own document order for ties), so tied rows come back in no fixed order. Which rows are on the page is still fixed
+  unless a tie crosses a page edge: the copy reads one row before and one after the page and passes when the row
+  before ties the page's first row or the row after ties its last (`sort_ties_at_edge`). Ties inside the page are
+  answered in the copy's order (transaction key), and the whole result on one page always answers. A cut page
+  sorted on text (PIID, modification, names) passes (`tx_text_sort_cut`: collation could pick other rows); pages
+  reaching past 10,000 rows pass (`tx_past_window`). The tool's default sort, Action Date, usually ties at the edge
+  of a cut page; narrow searches that fit one page, and Transaction Amount, answer. `compare_live.py` compares
+  these answers as sets of rows, every field. Keyword searches stop at 3 s
   (`USASPENDING_COPY_PATH_SECONDS`), then live answers and the hosted server remembers the request as slow.
 
 ## Layout

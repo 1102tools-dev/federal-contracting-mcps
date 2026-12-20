@@ -304,8 +304,12 @@ def test_autocompletes(srv):
     assert ac("psc", "AC1") == {"pass": "psc_description_search"}
     # NAICS: digits inside six-digit codes, other text inside descriptions; code order, retired codes in place.
     assert [r["naics"] for r in ac("naics", "5415")["answer"]["results"]] == ["541510", "541511", "541512"]
-    assert ac("naics", "5415", 1)["answer"] == {"results": [{
-        "naics": "541510", "naics_description": "Computer Systems Design and Related Services", "year_retired": 2002}]}
+    assert ac("naics", "5415", 3)["answer"]["results"][0] == {
+        "naics": "541510", "naics_description": "Computer Systems Design and Related Services", "year_retired": 2002}
+    # No ORDER BY upstream: more matches than the limit leaves which rows live keeps open, so it passes.
+    assert ac("naics", "5415", 2) == {"pass": "naics_cut"} and ac("naics", "54", 4) == {"pass": "naics_cut"}
+    assert len(ac("naics", "54", 5)["answer"]["results"]) == 5
+    assert ac("naics", "computer", 2) == {"pass": "naics_cut"}
     assert [r["naics"] for r in ac("naics", "research and")["answer"]["results"]] == ["541710", "541713"]
     assert ac("naics", "54")["answer"]["results"][0]["naics"] == "541510"  # 2- and 4-digit rows never
     assert ac("naics", "professional")["answer"] == {"results": []}  # only the 2-digit row says it
@@ -1241,19 +1245,73 @@ def test_inexact_endpoints_pass_by_default(srv, monkeypatch):
     assert ask(srv, "GET", "/api/v2/recipient/state/") == {"pass": "endpoint"}
 
 
-def test_transaction_search_passes_on_sort_ties(srv):
-    """Live sorts on the one field with no tie-breaker: tied rows on or beside the page pass."""
+def test_transaction_search_passes_on_sort_ties_at_a_page_edge(srv):
+    """Live sorts on the one field with no tie-breaker: ties inside the page are answered (which rows is fixed, only
+    their order is not), a tie across a page edge passes (which rows would be on the page is not fixed)."""
     tx = "/api/v2/search/spending_by_transaction/"
     body = {**TX_BODY, "filters": {"award_type_codes": ["A", "B", "C", "D"],
                                    "time_period": [{"start_date": str(RECENT), "end_date": str(RECENT)}]}}
-    # Four contract transactions share RECENT's action date.
-    assert ask(srv, "POST", tx, {**body, "sort": "Action Date"}) == {"pass": "sort_ties"}
+    # Four contract transactions share RECENT's action date: all four on one page is the whole result.
+    whole = ask(srv, "POST", tx, {**body, "sort": "Action Date"})["answer"]
+    assert sorted(r["Transaction Amount"] for r in whole["results"]) == [10.0, 25.0, 50.0, 999.0]
+    assert whole["page_metadata"]["hasNext"] is False
+    assert ask(srv, "POST", tx, {**body, "sort": "Action Date", "limit": 4})["answer"]["results"] == whole["results"]
+    assert ask(srv, "POST", tx, {**body, "sort": "Action Date", "limit": 3}) == {"pass": "sort_ties_at_edge"}
+    assert ask(srv, "POST", tx, {**body, "sort": "Action Date", "limit": 2, "page": 2}) == {
+        "pass": "sort_ties_at_edge"}
     amounts = ask(srv, "POST", tx, {**body, "sort": "Transaction Amount", "limit": 2})["answer"]
     assert [r["Transaction Amount"] for r in amounts["results"]] == [999.0, 50.0]
     assert amounts["page_metadata"]["hasNext"] is True
     # Page 2 reads the row before it as well: still no tie, same rows as one long page.
     p2 = ask(srv, "POST", tx, {**body, "sort": "Transaction Amount", "limit": 2, "page": 2})["answer"]
     assert [r["Transaction Amount"] for r in p2["results"]] == [25.0, 10.0] and p2["page_metadata"]["hasNext"] is False
+
+
+def test_transaction_page_rows_pass_only_ties_across_a_page_edge(srv):
+    """_tx_page_rows on rows read with one extra row after the page (and one before it past page 1); column 0 is
+    the sort value."""
+    f = srv._tx_page_rows
+    rows = [(5,), (4,), (4,), (3,), (2,)]
+    assert f(rows[:3], 0, 3, False, True) == (rows[:3], False)  # the whole result, ties and all
+    assert f(rows[:4], 0, 3, False, True) == (rows[:3], True)  # tie inside the page, 3 vs 3 after: fine
+    assert f(rows[1:5], 0, 3, False, True) == (rows[1:4], True)
+    for args in ((rows[1:3], 0, 1, False, True),  # 4 on the page, 4 after it
+                 (rows[:3], 0, 1, True, True),  # page 2 of 1: 5 before, 4 on the page, 4 after it
+                 (rows[1:4], 0, 2, True, True)):  # 4 before the page, 4 first on it
+        try:
+            f(*args)
+        except srv.Pass as e:
+            assert str(e) == "sort_ties_at_edge", args
+        else:
+            raise AssertionError(args)
+    assert f([(5,), (4,), (3,)], 0, 1, True, True) == ([(4,)], True)  # page 2 of 1: no tie either side
+    assert f([(None,), (1,)], 0, 2, True, True) == ([(1,)], False)
+    try:
+        f([(1,), (None,), (None,)], 0, 1, True, True)
+    except srv.Pass as e:
+        assert str(e) == "sort_ties_at_edge"
+    else:
+        raise AssertionError("null ties")
+    # Text sorts: a cut page passes (collation could pick other rows); the whole result answers.
+    assert f([("b",), ("a",)], 0, 5, False, False) == ([("b",), ("a",)], False)
+    for args in (([("b",), ("a",)], 0, 1, False, False), ([("c",), ("b",)], 0, 1, True, False)):
+        try:
+            f(*args)
+        except srv.Pass as e:
+            assert str(e) == "tx_text_sort_cut", args
+        else:
+            raise AssertionError(args)
+
+
+def test_transaction_search_text_sorts_and_deep_pages(srv):
+    tx = "/api/v2/search/spending_by_transaction/"
+    body = {**TX_BODY, "filters": {"award_type_codes": ["A", "B", "C", "D"],
+                                   "time_period": [{"start_date": str(RECENT), "end_date": str(RECENT)}]},
+            "sort": "Mod", "order": "asc"}
+    assert len(ask(srv, "POST", tx, body)["answer"]["results"]) == 4  # the whole result: any sort answers
+    assert ask(srv, "POST", tx, {**body, "limit": 2}) == {"pass": "tx_text_sort_cut"}
+    assert ask(srv, "POST", tx, {**body, "limit": 100, "page": 101}) == {"pass": "tx_past_window"}
+    assert "answer" in ask(srv, "POST", tx, {**body, "sort": "Transaction Amount", "limit": 100, "page": 100})
 
 
 def test_transaction_search_has_a_shorter_query_limit(srv, monkeypatch):

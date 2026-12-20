@@ -10,7 +10,8 @@
 About 110 realistic requests, the ones the MCP tools send, across every tool the copy answers (grants and loans
 included: those are copy passes unless the assistance copy is on). Each goes to the
 copy's /answer and to https://api.usaspending.gov (at least 2 s between live calls). Key fields are compared:
-counts, totals, top results in order, award amounts (money to the cent). A copy "pass" (the copy declines and the
+counts, totals, top results in order, award amounts (money to the cent). Where live fixes which rows come back but
+not their order (autocomplete_naics, spending_by_transaction) the rows are compared as sets, every field. A copy "pass" (the copy declines and the
 tool asks live itself) is not a difference: it is listed and counted.
 
 Live's search index trails live's own award records (audit 2026-12-19: every one of 90 "missing" awards and every
@@ -28,6 +29,7 @@ every audit wave.
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
 import itertools
 import json
@@ -244,28 +246,36 @@ def queries(today: dt.date | None = None) -> list[dict]:
 
     sbt = "/api/v2/search/spending_by_transaction/"
 
-    def tx_search(filters, sort="Transaction Amount", limit=10, page=1, order="desc"):
-        return {"filters": {"award_type_codes": CONTRACTS, **filters}, "fields": TX_FIELDS, "sort": sort,
+    # Live sorts on the one field with no tie-breaker, so the copy answers only when no tie crosses a page edge (the
+    # whole result on one page always qualifies) and the rows are compared as a set (cmp_tx_search). Mostly the tool's
+    # own request (TX_FIELDS, Action Date, newest first, 25 rows); narrow ones fit on one page.
+    def tx_search(filters, sort="Action Date", limit=25, page=1, order="desc", types=CONTRACTS):
+        return {"filters": {"award_type_codes": types, **filters}, "fields": TX_FIELDS, "sort": sort,
                 "order": order, "limit": limit, "page": page}
-    add("spending_by_transaction", "transactions_search", "POST", sbt,
-        tx_search({"keywords": ["cybersecurity"], "time_period": qtr}), "spending_by_transaction keyword, quarter")
-    add("spending_by_transaction", "transactions_search", "POST", sbt,
-        tx_search({"agencies": [va], "time_period": qtr}, limit=25), "spending_by_transaction VA, quarter, top 25")
-    add("spending_by_transaction", "transactions_search", "POST", sbt,
-        tx_search({"naics_codes": ["541512"], "time_period": qtr}, page=2),
-        "spending_by_transaction NAICS 541512, quarter, page 2")
-    add("spending_by_transaction", "transactions_search", "POST", sbt,
-        tx_search({"recipient_search_text": ["BOOZ ALLEN HAMILTON"], "time_period": fy}),
-        "spending_by_transaction recipient, FY")
-    add("spending_by_transaction", "transactions_search", "POST", sbt,
-        tx_search({"keywords": ["body armor"], "time_period": fy}), "spending_by_transaction keyword phrase, FY")
-    add("spending_by_transaction", "transactions_search", "POST", sbt,
-        tx_search({"psc_codes": ["R425"], "agencies": [dod], "time_period": qtr}, order="asc"),
-        "spending_by_transaction DoD + PSC R425, quarter, smallest first")
-    # The tool's default sort: action dates tie (live keeps its index order), so the copy usually passes.
-    add("spending_by_transaction", "transactions_search", "POST", sbt,
-        tx_search({"agencies": [va], "time_period": qtr}, sort="Action Date", limit=25),
-        "spending_by_transaction VA, quarter, by action date (ties pass)")
+    for filters, extra, name in (
+            ({"keywords": ["cybersecurity"], "time_period": qtr}, {"sort": "Transaction Amount", "limit": 10},
+             "keyword, quarter, by amount"),
+            ({"keywords": ["body armor"], "time_period": fy}, {"sort": "Transaction Amount"}, "keyword phrase, FY, "
+             "by amount"),
+            ({"keywords": ["sonar dome"], "time_period": fy}, {"limit": 100}, "rare keyword, FY, 100 rows"),
+            ({"agencies": [va], "time_period": qtr}, {"sort": "Transaction Amount"}, "VA, quarter, by amount"),
+            ({"agencies": [va], "time_period": qtr}, {}, "VA, quarter (action dates tie at the edge: passes)"),
+            ({"naics_codes": ["541512"], "time_period": qtr}, {"sort": "Transaction Amount", "page": 2},
+             "NAICS 541512, quarter, by amount, page 2"),
+            ({"naics_codes": ["336411"], "agencies": [va], "time_period": fy}, {"limit": 100},
+             "NAICS 336411 + VA, FY, 100 rows"),
+            ({"recipient_search_text": ["BOOZ ALLEN HAMILTON"], "time_period": fy}, {"sort": "Transaction Amount"},
+             "recipient, FY, by amount"),
+            ({"recipient_search_text": ["ZFN2JJXBLZT3"], "time_period": [{"start_date": "2009-10-01",
+                                                                          "end_date": "2015-09-30"}]},
+             {"limit": 100}, "recipient UEI, FY2010-FY2015, 100 rows"),
+            ({"psc_codes": ["R425"], "agencies": [dod], "time_period": qtr}, {"sort": "Transaction Amount",
+                                                                               "order": "asc"},
+             "DoD + PSC R425, quarter, smallest first"),
+            ({"keywords": ["body armor"], "time_period": fy}, {"order": "asc", "limit": 100},
+             "keyword phrase, FY, oldest first, 100 rows")):
+        add("spending_by_transaction", "transactions_search", "POST", sbt, tx_search(filters, **extra),
+            f"spending_by_transaction {name}")
 
     # Recipients pass by design (names, levels and locations come from USAspending's SAM-based recipient table);
     # these check the approximate answers (USASPENDING_COPY_INEXACT=recipients) or any future exact ones. Big
@@ -323,9 +333,12 @@ def queries(today: dt.date | None = None) -> list[dict]:
     for text in ("R499", "d302", "AJ11", "AC10", "7030", "r425", "software", "cyber"):
         add("autocomplete_psc", "ac_psc", "POST", ac + "psc/", {"search_text": text, "limit": 10},
             f"autocomplete_psc {text!r}")
-    # NAICS: the tool asks for 500 rows (it drops retired codes itself) unless exclude_retired=False.
-    for text, limit in (("541512", 500), ("5415", 500), ("54151", 10), ("236", 500), ("engineering", 500),
-                        ("software", 500), ("construction", 15), ("5417", 15), ("research", 10)):
+    # NAICS: the tool asks for 500 rows (it drops retired codes itself) unless exclude_retired=False, then its own
+    # limit. No ORDER BY upstream: the copy answers only when every match fits the limit (else passes), and the rows
+    # are compared as a set (cmp_ac_naics). Codes and words, short and long; "research" at 10 is cut (passes).
+    for text, limit in (("541512", 500), ("5415", 500), ("54151", 10), ("236", 500), ("92", 500), ("5417", 15),
+                        ("engineering", 500), ("software", 500), ("construction", 500), ("oil", 500),
+                        ("computer systems design services", 500), ("research", 10)):
         add("autocomplete_naics", "ac_naics", "POST", ac + "naics/", {"search_text": text, "limit": limit},
             f"autocomplete_naics {text!r} limit {limit}")
     # Both agency autocompletes run the same query on the same view; only the flag differs (has_awarding_data /
@@ -658,14 +671,51 @@ def cmp_day_total(live: dict, copy: dict) -> list[str]:
     return [f"total: live {la:.2f} copy {ca:.2f} (more than {DAY_MISSING:.0%} apart: data missing or extra)"]
 
 
-def cmp_tx_search(live: dict, copy: dict) -> list[str]:
-    lr, cr = _rows(live, copy)
+def _row_key(row) -> str:
+    """One result row as a comparable string: every field, numbers to the cent, numeric internal ids the copy leaves
+    null dropped (unless --strict-ids)."""
+    if not isinstance(row, dict):
+        return json.dumps(row, sort_keys=True, default=str)
+    out = {}
+    for k, v in row.items():
+        if not STRICT_IDS and k in NUMERIC_IDS and (v is None or isinstance(v, int)) and not isinstance(v, bool):
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            v = round(float(v), 2)
+        out[k] = v
+    return json.dumps(out, sort_keys=True, default=str)
 
-    def key(r):
-        return (r.get("generated_internal_id"), r.get("Action Date"), r.get("Mod"),
-                round(float(r.get("Transaction Amount") or 0), 2))
-    lk, ck = [key(r) for r in lr], [key(r) for r in cr]
-    return [] if lk == ck else [f"results: live {lk} copy {ck}"]
+
+def cmp_rows_unordered(live: dict, copy: dict) -> list[str]:
+    """The answers' result rows as multisets (every field of every row, any order; see _row_key), then every other
+    field of the answers (page metadata, messages, limit) exactly. For endpoints whose row order live does not fix:
+    autocomplete_naics (no ORDER BY) and spending_by_transaction (no tie-breaker on the sort value)."""
+    lr, cr = _rows(live, copy)
+    lc = collections.Counter(_row_key(r) for r in lr)
+    cc = collections.Counter(_row_key(r) for r in cr)
+    out = [] if len(lr) == len(cr) else [f"results: live {len(lr)} rows copy {len(cr)}"]
+    only_live = list((lc - cc).elements())
+    only_copy = list((cc - lc).elements())
+    if only_live:
+        out.append(f"results only live ({len(only_live)}): {'; '.join(only_live[:5])}")
+    if only_copy:
+        out.append(f"results only copy ({len(only_copy)}): {'; '.join(only_copy[:5])}")
+    out += deep_diff({k: v for k, v in live.items() if k != "results"},
+                     {k: v for k, v in copy.items() if k != "results"})
+    return out
+
+
+def cmp_tx_search(live: dict, copy: dict) -> list[str]:
+    """spending_by_transaction: live sorts on the one field with no tie-breaker, so rows with equal sort values come
+    in no fixed order (the copy answers only when the set of rows on the page is fixed). Rows compared as a set, every
+    field; page metadata and messages exactly."""
+    return cmp_rows_unordered(live, copy)
+
+
+def cmp_ac_naics(live: dict, copy: dict) -> list[str]:
+    """NAICS autocomplete: no ORDER BY upstream (the copy answers only when every match fits the limit). Rows
+    compared as a set, every field (code, description, year_retired)."""
+    return cmp_rows_unordered(live, copy)
 
 
 def cmp_recipients(live: dict, copy: dict) -> list[str]:
@@ -700,7 +750,7 @@ def cmp_names(field: str):
 
 
 def cmp_ac_code(live: dict, copy: dict) -> list[str]:
-    """PSC / NAICS autocomplete: every row in order, retired years and all."""
+    """PSC autocomplete: every row in order. (NAICS: cmp_ac_naics.)"""
     return deep_diff(live, copy)
 
 
@@ -723,7 +773,7 @@ COMPARE = {"awards": cmp_awards, "count": cmp_count, "detail": cmp_detail, "tran
            "idv_children": cmp_idv_children, "idv_activity": cmp_idv_activity, "idv_amounts": cmp_idv_amounts,
            "category": cmp_category, "over_time": cmp_over_time, "day_total": cmp_day_total, "transactions_search": cmp_tx_search,
            "recipients": cmp_recipients, "ac_recipient": cmp_names("recipient_name"), "ac_psc": cmp_ac_code,
-           "ac_naics": cmp_ac_code, "ac_agency": cmp_ac_agency, "last_updated": cmp_last_updated,
+           "ac_naics": cmp_ac_naics, "ac_agency": cmp_ac_agency, "last_updated": cmp_last_updated,
            "exact": cmp_exact, "funding": cmp_funding}
 
 

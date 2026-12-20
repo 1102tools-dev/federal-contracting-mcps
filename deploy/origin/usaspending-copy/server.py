@@ -1478,9 +1478,14 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     show = sorted({TX_FIELDS[f][0] for f in fields if f in TX_FIELDS} | {col, "contract_transaction_unique_key"})
     show_sql = ", ".join(f'a."{c}"' for c in show)
     # Live sorts its transaction index on the one field with no tie-breaker (Elasticsearch then keeps its own
-    # document order), so equal values on or next to the page cannot be ordered as live orders them: read one row
-    # before the page and one after it, and pass on any tie among them.
+    # document order), so rows with equal sort values come back in no fixed order. Which rows are on the page is
+    # still fixed unless a tie crosses a page edge: read one row before the page and one after it, and pass when
+    # the row before ties the first row of the page or the row after ties the last (see _tx_page_rows). Ties inside
+    # the page are answered in the copy's order (contract_transaction_unique_key); live's order among them is not
+    # defined, so compare_live.py compares these answers as sets of rows.
     offset = (page - 1) * limit
+    if offset + limit > TX_MAX_WINDOW:
+        raise Pass("tx_past_window")
     lo = offset - 1 if offset else 0
     want = limit + 1 + (1 if offset else 0)
     if words:
@@ -1488,15 +1493,10 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     else:
         rows = db.execute(f"SELECT {show_sql} FROM tx a WHERE " + " AND ".join(where or ["TRUE"]) +
                           f" ORDER BY {order_by} LIMIT ? OFFSET ?", [*args, want, lo]).fetchall()
-    i = show.index(col)
-    if any(a[i] == b[i] or (a[i] is None and b[i] is None) for a, b in zip(rows, rows[1:])):
-        raise Pass("sort_ties")
-    if offset:
-        rows = rows[1:]
+    rows, has_next = _tx_page_rows(rows, show.index(col), limit, bool(offset), col in TX_ORDERED_COLS)
     names = show
-    has_next = len(rows) > limit
     out = []
-    for r in rows[:limit]:
+    for r in rows:
         t = dict(zip(names, r))
         row: dict[str, Any] = {}
         for f in fields:
@@ -1513,6 +1513,32 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
                           "previous": page - 1 if page > 1 else None, "hasNext": has_next, "hasPrevious": page > 1},
         "messages": [SEARCH_MESSAGE],
     }
+
+
+# Sort columns whose order the copy and live's index agree on whatever the collation: dates and money. A text
+# sort (PIID, modification number, names) on a cut page could pick other rows than live's keyword sort does.
+TX_ORDERED_COLS = {"action_date", "federal_action_obligation"}
+TX_MAX_WINDOW = 10_000  # Elasticsearch's result window: pages reaching past it pass
+
+
+def _tx_page_rows(rows: list[tuple], i: int, limit: int, before: bool, ordered: bool) -> tuple[list[tuple], bool]:
+    """(the page's rows, whether more follow) from rows read with one extra row after the page and, when `before`,
+    one before it. Column i is the sort value. Live has no tie-breaker, so which rows are on the page is fixed only
+    when no tie crosses a page edge: pass (sort_ties_at_edge) when the row before the page ties the page's first row
+    or the row after ties its last. Ties inside the page are fine. A whole result on one page (nothing before,
+    nothing after) is always fixed; a cut page sorted on text passes (tx_text_sort_cut), see TX_ORDERED_COLS."""
+    def tie(a: tuple, b: tuple) -> bool:
+        return a[i] == b[i] or (a[i] is None and b[i] is None)
+    page = rows[1:] if before else rows
+    has_next = len(page) > limit
+    cut = has_next or (before and len(rows) > len(page))
+    if cut and not ordered:
+        raise Pass("tx_text_sort_cut")
+    if before and len(rows) > 1 and tie(rows[0], rows[1]):
+        raise Pass("sort_ties_at_edge")
+    if has_next and tie(page[limit - 1], page[limit]):
+        raise Pass("sort_ties_at_edge")
+    return page[:limit], has_next
 
 
 def _tx_keyword_rows(db: Any, fts: sqlite3.Connection, words: Any, where: list[str], args: list[Any], col: str,
@@ -3096,8 +3122,10 @@ def _naics6() -> list[tuple[str, Any, Any]] | None:
 
 def autocomplete_naics(body: dict[str, Any]) -> dict[str, Any]:
     """Live: digits match inside six-digit codes, other text inside descriptions (never both). The query has no
-    ORDER BY; live's answers come back in code order, retired codes in place (2026 answers kept in
-    servers/usaspending-gov-mcp/tests/fixtures/naics_current_retired_1021.json), so the copy uses code order."""
+    ORDER BY, so live's row order is not defined (its answers have come back in code order, retired codes in place:
+    servers/usaspending-gov-mcp/tests/fixtures/naics_current_retired_1021.json) and, when more rows match than the
+    limit, neither is which rows it keeps. The copy answers only when every match fits within the limit (the set of
+    rows is then fixed), in code order; otherwise it passes (naics_cut). compare_live.py compares the rows as a set."""
     text, limit = _ac_text(body)
     rows = _naics6()
     if rows is None:
@@ -3107,6 +3135,8 @@ def autocomplete_naics(body: dict[str, Any]) -> dict[str, Any]:
         hits = [r for r in rows if text in r[0]]
     else:
         hits = [r for r in rows if _icontains(up, r[1])]
+    if len(hits) > limit:
+        raise Pass("naics_cut")
     return {"results": [{"naics": c, "naics_description": d, "year_retired": y} for c, d, y in hits[:limit]]}
 
 
