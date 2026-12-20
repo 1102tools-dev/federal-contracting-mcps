@@ -450,3 +450,69 @@ def test_title_sweep_closes_the_open_regions(monkeypatch, tmp_path):
     http.max_requests = plain["requests"] + 20  # room for the number sweep and a few title texts
     capped = rs.snap_cfda(http, str(tmp_path / "capped"), gaps, titles=True)
     assert not capped["titles_complete"] and capped["open_nodes"] and any("title sweep stopped" in g for g in gaps)
+
+
+class AgencyHttp:
+    """Fake live answers for snap_agencies: two agency rows, their sub-tier codes from the office autocomplete, and
+    the top-tier table ids from bulk_download/list_agencies (live's shape: cfo_agencies / other_agencies)."""
+    def __init__(self, lists):
+        self.lists, self.asked = lists, []
+        self.view = [{"id": 1173, "toptier_flag": True, "toptier_agency": {"toptier_code": "097", "abbreviation": "DOD",
+                                                                           "name": "Department of Defense"},
+                      "subtier_agency": {"abbreviation": "DOD", "name": "Department of Defense"}},
+                     {"id": 1174, "toptier_flag": False, "toptier_agency": {"toptier_code": "097", "abbreviation": "DOD",
+                                                                            "name": "Department of Defense"},
+                      "subtier_agency": {"abbreviation": "USN", "name": "Department of the Navy"}}]
+
+    def post(self, path, body):
+        self.asked.append((path, body))
+        if "list_agencies" in path:
+            return {"sub_agencies": []} if "agency" in body else self.lists.get(body["type"])
+        if "agency_office" in path:
+            return {"results": {"subtier_agency": [{"name": "Department of the Navy", "code": "1700"},
+                                                   {"name": "Department of Defense", "code": "9700"}]}}
+        text = body["search_text"].strip().upper()
+        return {"results": [r for r in self.view if text in r["subtier_agency"]["name"].upper()]}
+
+    def get(self, path):
+        return {"results": [], "page_metadata": {"hasNext": False}}
+
+
+def _lists(dod_id=126):
+    dod = {"name": "Department of Defense", "toptier_agency_id": dod_id, "toptier_code": "097"}
+    va = {"name": "Department of Veterans Affairs", "toptier_agency_id": 37, "toptier_code": "036"}
+    return {"award_agencies": {"agencies": {"cfo_agencies": [dod, va], "other_agencies": []}},
+            "account_agencies": {"agencies": {"cfo_agencies": [va], "other_agencies": [dod]}}}
+
+
+def test_agency_snapshot_keeps_the_top_tier_table_ids():
+    # Live's sub-agency category rows carry the top-tier agency's own table id (DoD 126, not 1173); list_agencies
+    # without an agency lists it for every top tier (two requests). The server answers those categories only while
+    # toptier_ids_verified is true.
+    import ref_snapshot as rs
+    toptier = [{"agency_id": 1173, "toptier_code": "097", "agency_name": "Department of Defense", "abbreviation": "DOD"}]
+    http = AgencyHttp(_lists())
+    snap = rs.snap_agencies(http, toptier, [2026], [], [])
+    assert snap["toptier_ids_verified"] is True and snap["toptier_agency_ids"] == {"036": 37, "097": 126}
+    rows = {r["id"]: r for r in snap["rows"]}
+    assert rows[1174]["toptier_agency_id"] == 126 and rows[1174]["subtier_code"] == "1700"
+    assert [b for p, b in http.asked if "list_agencies" in p and "agency" not in b] == [
+        {"type": "award_agencies"}, {"type": "account_agencies"}]
+    checks = {c["fact"]: c["ok"] for c in rs.verify_agencies(snap)}
+    assert checks["Department of Defense (097) -> top-tier table id 126"] is True
+
+    # A known id that does not match, or the lists missing: not verified (the copy passes those categories).
+    snap = rs.snap_agencies(AgencyHttp(_lists(dod_id=1173)), toptier, [2026], [], [])
+    assert snap["toptier_ids_verified"] is False
+    gaps = []
+    snap = rs.snap_agencies(AgencyHttp({}), toptier, [2026], [], gaps)
+    assert snap["toptier_ids_verified"] is False and all(r["toptier_agency_id"] is None for r in snap["rows"])
+    assert any("list_agencies award_agencies gave no agency list" in g for g in gaps)
+    # The two lists disagree on a code: that code is left out.
+    bad = _lists()
+    bad["account_agencies"]["agencies"]["other_agencies"] = [{"name": "Department of Defense",
+                                                              "toptier_agency_id": 999, "toptier_code": "097"}]
+    gaps = []
+    snap = rs.snap_agencies(AgencyHttp(bad), toptier, [2026], [], gaps)
+    assert "097" not in snap["toptier_agency_ids"] and snap["toptier_ids_verified"] is False
+    assert any("097 has two different ids" in g for g in gaps)

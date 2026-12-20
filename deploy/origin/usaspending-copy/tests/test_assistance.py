@@ -404,13 +404,13 @@ def test_categories(srv):
                                                      "limit": 10, "page": 1})["answer"]
     assert [(r["name"], r["amount"]) for r in a["results"]] == [(HHS[0], 300.0), (ED[0], 210.0)]
     # Sub-agency rows: live's code is the sub-tier abbreviation (RUS, SBA, FEMA ...) from its agency tables, with ids
-    # and slugs the copy cannot supply; the copy answered code None (compare_live 2026-12-20). They pass for
-    # assistance, contracts and both together.
+    # and slugs; the copy answered code None (compare_live 2026-12-20). The assistance copy still passes them; every
+    # type together is then answered as contracts only (said in messages), here passing on the fixture's reference,
+    # which has no verified top-tier table ids.
     for sub in ("awarding_subagency", "funding_subagency"):
-        for codes in (GRANTS, None):
+        for codes, why in ((GRANTS, "assistance_category_" + sub), (None, "no_subagency_reference")):
             f = {"time_period": period, **({"award_type_codes": codes} if codes else {})}
-            assert ask(srv, "POST", CAT + sub + "/", {"filters": f, "limit": 1, "page": 1}) == {
-                "pass": "category_" + sub}
+            assert ask(srv, "POST", CAT + sub + "/", {"filters": f, "limit": 1, "page": 1}) == {"pass": why}
     # Everything: contracts and assistance together, one list, no contracts-only note.
     allr = ask(srv, "POST", CAT + "awarding_agency/", {"filters": {"time_period": period}})["answer"]
     names = [r["name"] for r in allr["results"]]

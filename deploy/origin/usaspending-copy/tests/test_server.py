@@ -1080,10 +1080,10 @@ def test_more_categories(srv):
     psc_kw = {**body, "filters": {**body["filters"], "keywords": ["beta"]}}
     assert ask(srv, "POST", "/api/v2/search/spending_by_category/psc/", psc_kw) == {"pass": "category_psc_keywords"}
     assert cat("psc")["results"]  # without keywords the copy still answers
-    # Sub-agency rows pass: live's carry the top-tier agency's own table id (DoD 126), which the copy's reference
-    # lacks; the copy had answered code None with no ids or slugs (review 2026-12-20).
+    # Sub-agency rows carry the top-tier agency's own table id (DoD 126): an agencies.json without verified top-tier
+    # table ids (this fixture's, like every file before 2026-12-20) passes them (fail closed).
     for sub in ("awarding_subagency", "funding_subagency"):
-        assert ask(srv, "POST", f"/api/v2/search/spending_by_category/{sub}/", body) == {"pass": "category_" + sub}
+        assert ask(srv, "POST", f"/api/v2/search/spending_by_category/{sub}/", body) == {"pass": "no_subagency_reference"}
     kw = cat("naics", {**body, "filters": {**body["filters"], "keywords": ["beta"]}})
     assert [r["code"] for r in kw["results"]] == ["541511"]
     # Per transaction: only TO1's modification mentions sonar; category keywords do not read parent names.
@@ -1439,3 +1439,116 @@ def test_glossary_term_order_passes_when_collations_disagree(srv):
         raise AssertionError("should pass")
     except ra.Pass:
         pass
+
+
+SUB_META = {"complete": True, "complete_kinds": ["awarding", "funding"], "toptier_ids_verified": True,
+            "toptier_agency_ids": {"097": 126, "047": 140},
+            "id_by_subtier_code": {"2100": 1188, "4732": 633},
+            "subtier_code_by_name": {"Department of the Army": ["2100"], "Federal Acquisition Service": ["4732"]}}
+
+
+def _sub_ref(srv, monkeypatch, meta=None, rows=None):
+    rows = rows if rows is not None else [
+        {**_agency_row(1188, "Department of Defense", "097", "DOD", "Department of the Army", "USA", False,
+                       ["awarding"]), "subtier_code": "2100", "toptier_agency_id": 126},
+        {**_agency_row(633, "General Services Administration", "047", "GSA", "Federal Acquisition Service", "FAS",
+                       False, ["awarding"]), "subtier_code": "4732", "toptier_agency_id": 140}]
+    meta = {**SUB_META, **(meta or {})}
+    monkeypatch.setitem(srv.SNAP.ref, "agencies", rows)
+    monkeypatch.setitem(srv.SNAP.ref_meta, "agencies", {**meta, "rows": rows})
+    srv._ref_tables.pop("subagency", None)
+
+
+ARMY = {"id": 1188, "code": "USA", "name": "Department of the Army", "agency_id": 126, "agency_abbreviation": "DOD",
+        "agency_name": "Department of Defense", "agency_slug": "department-of-defense",
+        "subagency_slug": "department-of-the-army", "amount": 999.0, "total_outlays": None}
+
+
+@pytest.fixture
+def sub_srv(srv, monkeypatch):
+    _sub_ref(srv, monkeypatch)
+    yield srv
+    srv._ref_tables.pop("subagency", None)
+
+
+def test_sub_agency_categories_from_the_reference(sub_srv, monkeypatch):
+    # Live groups on the sub-tier code and names each row from its agency tables, agency_id being the top-tier
+    # agency's own table id (DoD 126) from bulk_download/list_agencies (ref_snapshot.py, 2026-12-20).
+    srv = sub_srv
+    path = "/api/v2/search/spending_by_category/awarding_subagency/"
+    period = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "time_period": period}, "limit": 10, "page": 1}
+    a = ask(srv, "POST", path, body)["answer"]
+    fas = {"id": 633, "code": "FAS", "name": "Federal Acquisition Service", "agency_id": 140,
+           "agency_abbreviation": "GSA", "agency_name": "General Services Administration",
+           "agency_slug": "general-services-administration", "subagency_slug": "federal-acquisition-service",
+           "amount": 85.0, "total_outlays": None}
+    assert a["results"] == [ARMY, fas] and a["category"] == "awarding_subagency"
+    assert list(a["results"][0]) == list(ARMY)
+    assert a["page_metadata"]["hasNext"] is False
+    # Paging: page 2 of 1 is FAS; page 1 has a next page.
+    p1 = ask(srv, "POST", path, {**body, "limit": 1})["answer"]
+    assert p1["results"] == [ARMY] and p1["page_metadata"]["hasNext"] is True
+    p2 = ask(srv, "POST", path, {**body, "limit": 1, "page": 2})["answer"]
+    assert p2["results"] == [fas] and p2["page_metadata"]["hasPrevious"] is True and not p2["page_metadata"]["hasNext"]
+    # Keywords: per transaction, as the other categories.
+    kw = ask(srv, "POST", path, {**body, "filters": {**body["filters"], "keywords": ["sonar"]}})["answer"]
+    assert kw["results"] == [{**fas, "amount": 50.0}]
+    # The fixture's funding rows have no sub-tier code: no bucket (live's terms aggregation skips missing keys).
+    f = ask(srv, "POST", "/api/v2/search/spending_by_category/funding_subagency/", body)["answer"]
+    assert f["results"] == [] and f["category"] == "funding_subagency"
+
+
+def test_sub_agency_rows_that_cannot_be_proven_pass(sub_srv, monkeypatch):
+    srv = sub_srv
+    path = "/api/v2/search/spending_by_category/awarding_subagency/"
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"],
+                        "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}, "limit": 10}
+
+    def asks(**meta):
+        _sub_ref(srv, monkeypatch, meta)
+        return ask(srv, "POST", path, body)
+
+    # The self-check failed or the field is missing: every sub-agency category passes.
+    assert asks(toptier_ids_verified=False) == {"pass": "no_subagency_reference"}
+    _sub_ref(srv, monkeypatch)
+    del srv.SNAP.ref_meta["agencies"]["toptier_ids_verified"]
+    srv._ref_tables.pop("subagency", None)
+    assert ask(srv, "POST", path, body) == {"pass": "no_subagency_reference"}
+    # A code the reference lacks, or a name with two known codes (live's autocomplete merges same-named sub-tiers,
+    # so the id is not proven).
+    assert asks(id_by_subtier_code={"2100": 1188}) == {"pass": "category_subagency_unknown_code"}
+    assert asks(subtier_code_by_name={"Department of the Army": ["2100"],
+                                      "Federal Acquisition Service": ["4732", "4740"]}) == {
+        "pass": "category_subagency_unknown_code"}
+    # A row without its top-tier table id.
+    _sub_ref(srv, monkeypatch, rows=[
+        {**_agency_row(1188, "Department of Defense", "097", "DOD", "Department of the Army", "USA", False,
+                       ["awarding"]), "subtier_code": "2100", "toptier_agency_id": 126},
+        {**_agency_row(633, "General Services Administration", "047", "GSA", "Federal Acquisition Service", "FAS",
+                       False, ["awarding"]), "subtier_code": "4732"}])
+    assert ask(srv, "POST", path, body) == {"pass": "category_subagency_unknown_code"}
+    # The transactions' sub-tier name differs from the reference's (renamed): not proven.
+    _sub_ref(srv, monkeypatch, rows=[
+        {**_agency_row(1188, "Department of Defense", "097", "DOD", "Department of the Army", "USA", False,
+                       ["awarding"]), "subtier_code": "2100", "toptier_agency_id": 126},
+        {**_agency_row(633, "General Services Administration", "047", "GSA", "Federal Acquisition Svc", "FAS",
+                       False, ["awarding"]), "subtier_code": "4732", "toptier_agency_id": 140}],
+             meta={"subtier_code_by_name": {"Department of the Army": ["2100"], "Federal Acquisition Svc": ["4732"]}})
+    assert ask(srv, "POST", path, body) == {"pass": "category_subagency_names"}
+    # Equal amounts in or at the edge of the page: live's order among them is not known.
+    _sub_ref(srv, monkeypatch)
+    from decimal import Decimal
+    rows = [("2100", Decimal(5), "Department of the Army", "Department of the Army", "097", "097"),
+            ("4732", Decimal(5), "Federal Acquisition Service", "Federal Acquisition Service", "047", "047")]
+    monkeypatch.setattr(srv, "_category_rows", lambda *a, **k: rows)
+    assert ask(srv, "POST", path, {**body, "limit": 1}) == {"pass": "category_subagency_ties"}
+
+
+def test_slugify_matches_django():
+    import server
+    assert server._slugify("Federal Prison System / Bureau of Prisons") == "federal-prison-system-bureau-of-prisons"
+    assert server._slugify("Bureau of Alcohol, Tobacco, Firearms and Explosives") == \
+        "bureau-of-alcohol-tobacco-firearms-and-explosives"
+    assert server._slugify("U.S. Marshals Service") == "us-marshals-service"
+    assert server._slugify("Office of the Secretary - Café") == "office-of-the-secretary-cafe"
