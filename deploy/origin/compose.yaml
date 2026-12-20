@@ -166,8 +166,13 @@ services:
       USASPENDING_COPY_MEMORY: 3GB
       USASPENDING_COPY_FTS_CACHE_KIB: "131072"
       USASPENDING_ASSISTANCE_DB: /asst/assistance.duckdb
+      # When every worker is busy, wait up to 3 s before going live: in a burst the live calls queue behind the
+      # USAspending rate limit, so the copy is still the faster answer (burst test 2026-12-20).
+      USASPENDING_COPY_BUSY_SECONDS: "3"
     mem_limit: 6g
-    cpus: 3.0
+    # 5 of 6 cores (burst test 2026-12-20: 30 different award searches at once, 3 cores answered 9 of 60, 5 cores 27).
+    # cpu_shares stays low, so the other services still win the CPU whenever they need it.
+    cpus: 5.0
     cpu_shares: 256
     pids_limit: 96
     healthcheck:
