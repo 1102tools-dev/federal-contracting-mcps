@@ -42,6 +42,12 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 
 ## History
 
+### 2026-12-19 Night: Plain-Words Errors (#447)
+
+- **Raw errors P1:** a missing section showed "HTTP 404: Resource not found", six generic causes, the raw API response and the request path. It now names the section, title and date and what to check; argument problems, impossible dates, refusals, unexpected failures and unknown tools read as plain words, with no codes (released 1.1.26).
+- **Origin crash:** a crash on the origin server now falls back instead of reaching users.
+- **Tests:** 8 new Python (`test_plain_errors.py`) and 2 new Worker tests; offline Python **437 passed, 118 skipped, 0 failed**; Worker **45 passed**; parity with the Python server: 164 fixture cases, 0 unexpected differences (with and without the answer cache).
+
 ### 2026-12-19 Evening: Classroom Line, Own-Call Labeling (#430, #443)
 
 - **Classroom bursts:** many users from one network now wait in line instead of being refused (#430, released 1.1.24).

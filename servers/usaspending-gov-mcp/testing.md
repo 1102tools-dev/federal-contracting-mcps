@@ -46,6 +46,12 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-19 Night: Plain-Words Errors (#447)
+
+- **Raw errors P1:** users saw "HTTP 404 ... API response: ...", pydantic validation dumps, "HTTP 403: Access Denied" and internal exception text. Errors now say what happened and what to do: a wrong argument names the setting and what the tool accepts; a missing award points to search_awards or lookup_piid; any other refusal says it is on the government's side; unexpected failures never show their text; unknown tools read plainly (released 1.0.46).
+- **Fallback kept:** the government's status now reaches the Worker in a header instead of the text, so a 403 on the origin server's address still falls back and a 404 or 400 never does.
+- **Tests:** 15 new (`test_plain_errors.py`); offline Python **2,153 passed, 415 skipped, 0 failed**; Worker 12 passed; shared edge **70 passed**.
+
 ### 2026-12-19 Evening: Classroom Line, Copy Tool List, Own-Call Labeling, Government Block Fallback (#429, #430, #433, #441, #443, #444)
 
 - **Agency snapshot:** one agency page that always failed stopped the whole reference snapshot; it is now skipped and reported (#429).

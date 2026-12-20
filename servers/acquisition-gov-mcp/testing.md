@@ -40,6 +40,11 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 
 ## History
 
+### 2026-12-19 Night: Plain-Words Errors (#447)
+
+- **Raw errors P2:** stored fetch errors (for example "Acquisition.gov returned HTTP 404: <!DOCTYPE html>...") and PDF warnings naming Python error types were shown as is. They are now reworded when shown (moved, refused, limited, down or unreadable); argument problems, impossible dates and unknown tools read as plain words (released 1.0.28).
+- **Tests:** 6 new Python (`test_plain_errors.py`) and 1 new Worker test; offline Python **398 passed, 3 skipped, 0 failed**; Worker **34 passed**; parity with the Python server: 179 fixture cases, 0 unexpected differences.
+
 ### 2026-12-19 Evening: Keep Last Good Copy, OCR for Scanned PDFs (#438, #441, #442, #443)
 
 - **Outage overwrite P1:** a passing fetch error (not a 404 or 410) replaced a part's good text with an error; the loader now keeps the last good copy and counts the failure (#438). Test added.

@@ -46,6 +46,11 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-19 Night: Plain-Words Errors (#447)
+
+- **Per-minute limit P2:** past the hosted limit, a call got a protocol error with no request id; it now gets the plain limit message as a tool error for that call. Unknown tool names read plainly (released hosted 1.3.25).
+- **Tests:** Worker **241 passed, 0 failed**.
+
 ### 2026-12-19 Evening: Stale Warning, Small-Business Flag, Own-Call Labeling (#432, #434, #437, #443)
 
 - **False stale warning:** every answer carried a "stale data" warning once a day though the data was current; fixed (#432).

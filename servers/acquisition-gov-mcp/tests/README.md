@@ -1,6 +1,6 @@
 # Acquisition.gov tests
 
-377 collected tests (374 offline, 3 opt-in live-gated), organized into 7 topic-based modules. Offline tests use captured HTML, generated PDFs and mocked transports; they do not call government services.
+401 collected tests (398 offline, 3 opt-in live-gated), organized into 10 topic-based modules. Offline tests use captured HTML, generated PDFs and mocked transports; they do not call government services.
 
 | File | Topic and historical coverage | Tests | Live |
 |---|---|---|---|
@@ -10,6 +10,9 @@
 | `test_pdf_and_dates.py` | PDF extraction, font/encoding/revision handling, letterhead issuance & effective-date parsing (including saved DOE/HHS/NASA content-round PDFs) | 49 | offline |
 | `test_audit_regressions.py` | 2026-12-14 silent-error & speed-optimization audit regressions (index/guidance fail-closed checks, PDF outlined-text/date edges, bounded gzip/zip-bomb caps, mixed-case acronyms, curl cooldown, TTL caching, Python 3.10 timeouts) | 25 | offline |
 | `test_hardening_and_http.py` | Hosted HTTP transport, admission, and security/resource hardening | 15 | offline |
+| `test_pdf_ocr.py` | Page-image OCR for PDFs without a usable text layer | 12 | offline |
+| `test_concurrent_pacing.py` | Slow calls overlap while call starts stay spaced | 6 | offline |
+| `test_plain_errors.py` | Plain-words errors (2026-12-19): argument problems, source failures, PDF warnings | 6 | offline |
 | `test_live.py` | Opt-in serialized live official-source checks (`ACQUISITION_GOV_LIVE_TESTS=1`) | 3 | 3 live |
 
 Run from the repository root:

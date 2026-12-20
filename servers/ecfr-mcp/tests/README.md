@@ -1,7 +1,7 @@
 # Test suite map
 
-547 tests (429 offline, 118 live-gated), counted by pytest collection
-including parametrized cases. Organized into 7 topic-based modules; section
+555 tests (437 offline, 118 live-gated), counted by pytest collection
+including parametrized cases. Organized into 8 topic-based modules; section
 headers inside each module preserve the origin of every historical audit round
 and fix release. [../testing.md](../testing.md) explains how to run them.
 
@@ -13,6 +13,7 @@ and fix release. [../testing.md](../testing.md) explains how to run them.
 | `test_definitions_and_content.py` | FAR/DFARS/COTS/COR & numbered 2.101 subtype definitions, Section 508 timelines, 2016 snapshot comparisons, missing-source guidance, and content research regressions (rounds 2–5, Oct 10 e2e) | 37 | offline |
 | `test_xml_and_fixtures.py` | Real eCFR XML fixtures (`fixtures/ecfr_xml/`): lossless text/table/footnote/scientific-notation parsing, pagination reassembly, and all 253 FAR 2.101 definitions (rounds 1.1.0 & 1.1.8) | 35 | offline |
 | `test_hosted_runtime.py` | Hosted HTTP transport, response cache, XML cache, and shared pacing/throughput budgets | 32 | offline |
+| `test_plain_errors.py` | Plain-words errors (2026-12-19): missing-section guidance, refusals, no codes or request echoes, argument problems | 8 | offline |
 | `test_live_smoke.py` | Minimal one-call-per-test live contract anchors (`pytest -m live_smoke`, Round 7) | 5 | 5 live_smoke |
 
 Live tests need `ECFR_LIVE_TESTS=1` or `MCP_LIVE_TESTS=1` (no API key), are paced automatically by `conftest.py` (which
