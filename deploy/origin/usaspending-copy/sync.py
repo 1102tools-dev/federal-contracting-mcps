@@ -41,10 +41,12 @@ holds the lock; 4 the gap is too long to fetch; 5 an export failed; 6 an export 
 (nothing applied); 7 applied, but the delete list (--apply-deletes) failed; 8 the assistance copy's update
 (--assistance DIR) failed and it stays as it was.
 
-  sync.py --assistance DIR             after the contracts run, apply new assistance Delta files (see sync_assistance)
+  sync.py --assistance DIR             after the contracts run: apply new assistance Delta files, then the daily
+                                       check of changed assistance transactions (see sync_assistance)
   sync.py --assistance DIR --assistance-only   the assistance step alone
 
-Stdlib only. Never logs arguments beyond file names; makes at most two export requests per run, polls their
+Stdlib only. Never logs arguments beyond file names; makes at most two contract export requests per run (plus any
+re-fetch days) and one assistance export request, polls their
 status no faster than every 30 s, and stops polling on a 4xx answer (a block is not retried).
 """
 from __future__ import annotations
@@ -127,10 +129,10 @@ def check_rows(label: str, rows, window: tuple, min_per_day: int) -> None:
                                f"expected at least {min_per_day * days:,} ({min_per_day}/day)")
 
 
-def request_export(date_type: str, start: dt.date, end: dt.date, agency: dict = ALL) -> str:
+def request_export(date_type: str, start: dt.date, end: dt.date, agency: dict = ALL, types: list[str] = TYPES) -> str:
     body = {
         "filters": {
-            "prime_award_types": TYPES,
+            "prime_award_types": types,
             "date_type": date_type,
             "date_range": {"start_date": str(start), "end_date": str(end)},
             "agencies": [agency],
@@ -346,16 +348,28 @@ def fetch_deletes(data: str, manifest: dict, today: dt.date) -> tuple[list[str],
 
 
 # Assistance copy (grants, loans, direct payments, other; build_assistance.py), off unless --assistance DIR.
-# DIR holds assistance.duckdb (the file the query service reads, USASPENDING_ASSISTANCE_DB), assistance-state.json
-# (which Delta files are in it) and changes/. USAspending publishes assistance changes as Delta files
-# (FY(All)_All_Assistance_Delta_YYYYMMDD.zip, listed by list_monthly_files type "assistance"): new and corrected
-# transactions plus deletions flagged 'D'. Each one not applied yet is applied in date order: a new file is built
-# from the live one (never edited), checked, then renamed over it; the previous file stays as assistance.prev.duckdb
-# (a hard link, no copy) for a rollback by hand. Any failure leaves the live file as it was.
+# DIR holds assistance.duckdb (the file the query service reads, USASPENDING_ASSISTANCE_DB), assistance.checked.json
+# (the daily check record the query service reads), assistance-state.json (which Delta files are in it) and changes/.
+# Each run, under its own lock:
+#  1. Monthly Delta files (FY(All)_All_Assistance_Delta_YYYYMMDD.zip, list_monthly_files type "assistance"): new and
+#     corrected transactions plus deletions flagged 'D' (the only source of deletions). Each one dated after the
+#     copy's data date and not applied yet is applied in date order.
+#  2. Daily check: one custom export of every assistance transaction whose last_modified_date is from the copy's
+#     checked_through less ASSIST_OVERLAP_DAYS to today. No rows: checked_through = today, recorded in
+#     assistance.checked.json (bound to the live file's copy_id), no rebuild. Rows: applied as changes.
+# A change is applied by building a new file from the live one (never edited), checking it, then renaming it over the
+# live one; the previous file stays as assistance.prev.duckdb (a hard link, no copy) for a rollback by hand. Neither
+# step can roll a transaction back (build_assistance.py apply skips rows older than the copy's). Any failure leaves
+# the live file and checked_through as they were: once checked_through is more than the query service's
+# USASPENDING_ASSISTANCE_MAX_AGE_DAYS old, assistance answers pass to live.
 ASSIST_DELTA_RE = re.compile(r"_Assistance_Delta_(\d{8})\.zip$")
 ASSIST_DB, ASSIST_NEXT, ASSIST_PREV = "assistance.duckdb", "assistance.next.duckdb", "assistance.prev.duckdb"
 ASSIST_STATE = "assistance-state.json"
+ASSIST_CHECKED = "assistance.checked.json"  # = USASPENDING_ASSISTANCE_DB without .duckdb, plus .checked.json
 ASSIST_DUCKDB_MEMORY = "3GB"
+# Every assistance award type code (bulk download's prime_award_types; "-1" is Not Specified).
+ASSIST_TYPES = ["02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "-1"]
+ASSIST_OVERLAP_DAYS = 2  # re-checked before checked_through: a day's changes can load over more than one night
 
 
 class AssistanceError(Exception):
@@ -391,6 +405,16 @@ def write_assistance_state(asst: str, state: dict) -> None:
     os.replace(tmp, os.path.join(asst, ASSIST_STATE))
 
 
+def write_assistance_checked(asst: str, copy_id: str, checked_through: dt.date, **extra) -> None:
+    """Record a clean daily check for the live file (the query service reads it; readable by its user)."""
+    tmp = os.path.join(asst, "." + ASSIST_CHECKED + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump({"copy_id": copy_id, "checked_through": str(checked_through),
+                   "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **extra}, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, os.path.join(asst, ASSIST_CHECKED))
+
+
 def assistance_cmd(asst: str, image: str, args: list[str], memory: str, local: bool) -> list[str]:
     """build_assistance.py inside the copy's image (DIR mounted at /asst, no network), or with this Python (--local)."""
     if local:
@@ -404,7 +428,8 @@ def assistance_cmd(asst: str, image: str, args: list[str], memory: str, local: b
 
 
 def verify_assistance(asst: str, image: str, name: str, local: bool) -> dict:
-    """build_assistance.py verify on DIR/name: {"ok", "problems", "data_date", ...} ({"ok": False} if unreadable)."""
+    """build_assistance.py verify on DIR/name: {"ok", "problems", "data_date", "checked_through", "copy_id", ...}
+    ({"ok": False} if unreadable)."""
     v = subprocess.run(assistance_cmd(asst, image, ["verify", f"/asst/{name}"], "2g", local),
                        stdout=subprocess.PIPE, text=True)
     for line in reversed((v.stdout or "").strip().splitlines()):
@@ -416,25 +441,47 @@ def verify_assistance(asst: str, image: str, name: str, local: bool) -> dict:
     return {"ok": False, "problems": [f"verify exit {v.returncode}"]}
 
 
-def sync_assistance(asst: str, image: str, today: dt.date, memory: str, local: bool,
-                    zips: list[str] | None = None) -> str:
+def _assistance_live_meta(asst: str, image: str, local: bool) -> dict:
+    """The live file's verify report (its checked_through includes the daily check record beside it)."""
+    meta = verify_assistance(asst, image, ASSIST_DB, local)
+    if not meta.get("ok"):
+        raise AssistanceError(f"the live {ASSIST_DB} fails its check ({meta.get('problems')}); not updated")
+    return meta
+
+
+def _apply_assistance(asst: str, image: str, memory: str, local: bool, change_args: list[str], label: str) -> dict:
+    """build_assistance.py apply live + change files -> next, check it, rename it over the live file; returns the
+    new file's verify report. Raises AssistanceError (the live file unchanged) on any failure."""
+    log(f"assistance: applying {label}")
+    r = subprocess.run(assistance_cmd(asst, image, ["apply", "--db", f"/asst/{ASSIST_DB}", "--out",
+                                                    f"/asst/{ASSIST_NEXT}", *change_args,
+                                                    "--scratch", "/asst", "--memory", ASSIST_DUCKDB_MEMORY,
+                                                    "--threads", "2"], memory, local))
+    nxt = os.path.join(asst, ASSIST_NEXT)
+    if r.returncode != 0 or not os.path.isfile(nxt):
+        if os.path.exists(nxt):
+            os.remove(nxt)
+        raise AssistanceError(f"build_assistance.py apply failed for {label} (exit {r.returncode}); "
+                              f"{ASSIST_DB} unchanged")
+    report = verify_assistance(asst, image, ASSIST_NEXT, local)
+    if not report.get("ok"):
+        os.remove(nxt)
+        raise AssistanceError(f"the new assistance copy ({label}) failed its check ({(report or {}).get('problems')}); "
+                              f"{ASSIST_DB} unchanged")
+    live, prev = os.path.join(asst, ASSIST_DB), os.path.join(asst, ASSIST_PREV)
+    if os.path.exists(prev):
+        os.remove(prev)
+    os.link(live, prev)
+    os.replace(nxt, live)  # the query service picks the new file up within seconds; running queries finish on the old
+    return report
+
+
+def assistance_deltas(asst: str, image: str, today: dt.date, memory: str, local: bool, live_meta: dict,
+                      zips: list[str] | None = None) -> str:
     """Apply every assistance Delta file newer than the copy (or the given zips). Returns a one-line summary;
     raises AssistanceError when something failed (the live file is then unchanged)."""
-    live = os.path.join(asst, ASSIST_DB)
-    if not os.path.isfile(live):
-        raise AssistanceError(f"no {ASSIST_DB} in the assistance folder; build one from full files first")
     state = read_assistance_state(asst)
-    live_meta = verify_assistance(asst, image, ASSIST_DB, local)
-    if not live_meta.get("ok"):
-        raise AssistanceError(f"the live {ASSIST_DB} fails its check ({live_meta.get('problems')}); not updated")
     changes = os.path.join(asst, "changes")
-    os.makedirs(changes, exist_ok=True)
-    for f in os.listdir(changes):
-        if f.endswith(".part"):
-            os.remove(os.path.join(changes, f))
-    for p in (ASSIST_NEXT, ASSIST_NEXT + ".tmp", ASSIST_NEXT + ".tmp.wal"):
-        if os.path.exists(os.path.join(asst, p)):
-            os.remove(os.path.join(asst, p))
     if zips:
         todo = []
         for z in zips:
@@ -451,45 +498,129 @@ def sync_assistance(asst: str, image: str, today: dt.date, memory: str, local: b
             listed = assistance_delta_files(today)
         except (OSError, ValueError, KeyError) as e:
             raise AssistanceError(f"listing assistance Delta files failed ({type(e).__name__}: {e})")
-        # The copy holds changes through its data date (a Delta file dated D holds those before D): every listed
-        # file dated after that day, oldest first.
+        # The copy holds Delta changes through its data date (a Delta file dated D holds those before D): every
+        # listed file dated after that day, oldest first.
         held = dt.date.fromisoformat(str(live_meta["data_date"]))
         applied = set(state.get("applied") or [])
         todo = [f for f in listed if f["date"] > held and f["name"] not in applied]
         if not todo:
-            return f"assistance: nothing new ({len(listed)} Delta files listed; copy holds data through {held})"
-        for f in todo:
-            log(f"assistance: downloading {f['name']}")
-            download(f["url"], os.path.join(changes, f["name"]))
+            return f"assistance: no new Delta file ({len(listed)} listed; copy holds Delta data through {held})"
+        try:
+            for f in todo:
+                log(f"assistance: downloading {f['name']}")
+                download(f["url"], os.path.join(changes, f["name"]))
+        except (OSError, ValueError) as e:
+            raise AssistanceError(f"downloading assistance Delta files failed ({type(e).__name__}: {e})")
     names = [f["name"] for f in todo]
-    log(f"assistance: applying {', '.join(names)}")
-    r = subprocess.run(assistance_cmd(asst, image, ["apply", "--db", f"/asst/{ASSIST_DB}", "--out",
-                                                    f"/asst/{ASSIST_NEXT}", "--zip",
-                                                    *(f"/asst/changes/{n}" for n in names),
-                                                    "--scratch", "/asst", "--memory", ASSIST_DUCKDB_MEMORY,
-                                                    "--threads", "2"], memory, local))
-    nxt = os.path.join(asst, ASSIST_NEXT)
-    if r.returncode != 0 or not os.path.isfile(nxt):
-        raise AssistanceError(f"build_assistance.py apply failed (exit {r.returncode}); {ASSIST_DB} unchanged")
-    report = verify_assistance(asst, image, ASSIST_NEXT, local)
-    if not report.get("ok"):
-        os.remove(nxt)
-        raise AssistanceError(f"the new assistance copy failed its check ({(report or {}).get('problems')}); "
-                              f"{ASSIST_DB} unchanged")
-    prev = os.path.join(asst, ASSIST_PREV)
-    if os.path.exists(prev):
-        os.remove(prev)
-    os.link(live, prev)
-    os.replace(nxt, live)  # the query service picks the new file up within seconds; running queries finish on the old
+    _apply_assistance(asst, image, memory, local, ["--zip", *(f"/asst/changes/{n}" for n in names)], ", ".join(names))
     through = max(f["date"] for f in todo)
+    state = read_assistance_state(asst)
     state.update({"through": str(through), "applied": sorted(set(state.get("applied") or []) | set(names))[-50:],
                   "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     write_assistance_state(asst, state)
+    for n in names:
+        if os.path.exists(os.path.join(changes, n)):
+            os.remove(os.path.join(changes, n))
+    return f"assistance: applied {', '.join(names)}; Delta data through {through - dt.timedelta(days=1)}"
+
+
+def assistance_daily(asst: str, image: str, today: dt.date, memory: str, local: bool, live_meta: dict,
+                     wait_minutes: int, max_gap_days: int) -> str:
+    """The daily check: one export of assistance transactions modified since the copy's checked_through (less the
+    overlap). Returns a one-line summary; raises AssistanceError (nothing changed) on any failure."""
+    held = dt.date.fromisoformat(str(live_meta.get("checked_through") or live_meta["data_date"]))
+    start = held - dt.timedelta(days=ASSIST_OVERLAP_DAYS)
+    if (today - start).days > max_gap_days:
+        raise AssistanceError(f"the assistance copy is checked only through {held}; fetching {(today - start).days} "
+                              f"days of changes exceeds --assistance-max-gap-days {max_gap_days}. Rebuild from full "
+                              f"files, or raise the limit for one run")
+    window = (start, today + dt.timedelta(days=1))
+    checked_at = dt.datetime.now(dt.timezone.utc)
+    try:
+        status_url = request_export("last_modified_date", window[0], window[1], ALL, ASSIST_TYPES)
+        log(f"assistance: export requested (last_modified_date {window[0]} to {window[1]})")
+        s = wait_for(status_url, wait_minutes)
+    except (SystemExit, OSError, ValueError, KeyError) as e:  # URLError/HTTPError are OSErrors
+        raise AssistanceError(f"assistance change export failed ({e}); checked_through stays {held}")
+    name = str(s.get("file_url") or "").rsplit("/", 1)[-1]
+    # Through today, unless USAspending handed back a file it made earlier (it may predate today's load).
+    claim = today
+    stale = stale_export_cap([name], checked_at) if name else None
+    if stale is not None and stale < claim:
+        claim = stale
+        log(f"assistance: export file made before this run (reused); checked through {stale} only")
+    try:
+        rows = int(s.get("total_rows"))
+    except (TypeError, ValueError):
+        rows = None  # unknown: download it and let apply read what is there
+    state = read_assistance_state(asst)
+    if rows == 0:
+        if claim > held:
+            write_assistance_checked(asst, live_meta["copy_id"], claim, export=name, rows=0)
+        state.update({"checked_through": str(max(claim, held)), "checked_at": checked_at.isoformat(timespec="seconds")})
+        write_assistance_state(asst, state)
+        return f"assistance: no changed transactions {window[0]} to {window[1]}; checked through {max(claim, held)}"
+    if not name or not str(s.get("file_url")).startswith("https://files.usaspending.gov/"):
+        raise AssistanceError(f"assistance export finished without a file to download; checked_through stays {held}")
+    changes = os.path.join(asst, "changes")
+    dest = os.path.join(changes, name)
+    try:
+        log(f"assistance: export finished, {rows if rows is not None else 'unknown'} rows; downloading {name}")
+        download(s["file_url"], dest)
+    except (OSError, ValueError) as e:
+        raise AssistanceError(f"downloading the assistance export failed ({type(e).__name__}: {e}); "
+                              f"checked_through stays {held}")
+    try:
+        report = _apply_assistance(asst, image, memory, local,
+                                   ["--export", f"/asst/changes/{name}", "--since", str(start),
+                                    "--checked-through", str(max(claim, held))], name)
+    finally:
+        if os.path.exists(dest):
+            os.remove(dest)
+    write_assistance_checked(asst, report["copy_id"], dt.date.fromisoformat(str(report["checked_through"])),
+                             export=name, rows=rows)
+    state.update({"checked_through": str(report["checked_through"]),
+                  "checked_at": checked_at.isoformat(timespec="seconds")})
+    write_assistance_state(asst, state)
+    n = rows if rows is not None else "the"
+    return f"assistance: applied {n} changed transactions ({name}); checked through {report['checked_through']}"
+
+
+def sync_assistance(asst: str, image: str, today: dt.date, memory: str, local: bool,
+                    zips: list[str] | None = None, daily: bool = True, wait_minutes: int = 90,
+                    max_gap_days: int = 30) -> str:
+    """Delta files (new ones, or the given zips), then the daily check (unless zips are given or daily is off).
+    Each step runs even when the other failed. Returns the summary lines; raises AssistanceError naming every step
+    that failed (each failed step left the copy as it was)."""
+    live = os.path.join(asst, ASSIST_DB)
+    if not os.path.isfile(live):
+        raise AssistanceError(f"no {ASSIST_DB} in the assistance folder; build one from full files first")
+    live_meta = _assistance_live_meta(asst, image, local)
+    changes = os.path.join(asst, "changes")
+    os.makedirs(changes, exist_ok=True)
     for f in os.listdir(changes):
         path = os.path.join(changes, f)
-        if f in names or time.time() - os.path.getmtime(path) > 14 * 86400:
+        if f.endswith(".part") or time.time() - os.path.getmtime(path) > 14 * 86400:
             os.remove(path)
-    return f"assistance: applied {', '.join(names)}; data through {through - dt.timedelta(days=1)}"
+    for p in (ASSIST_NEXT, ASSIST_NEXT + ".tmp", ASSIST_NEXT + ".tmp.wal"):
+        if os.path.exists(os.path.join(asst, p)):
+            os.remove(os.path.join(asst, p))
+    done, failed = [], []
+    try:
+        done.append(assistance_deltas(asst, image, today, memory, local, live_meta, zips))
+        live_meta = _assistance_live_meta(asst, image, local)
+    except AssistanceError as e:
+        failed.append(str(e))
+    if daily and not zips:
+        try:
+            done.append(assistance_daily(asst, image, today, memory, local, live_meta, wait_minutes, max_gap_days))
+        except AssistanceError as e:
+            failed.append(str(e))
+    for line in done:
+        log(line)
+    if failed:
+        raise AssistanceError("; ".join(failed))
+    return "assistance: up to date"
 
 
 def write_manifest(data: str, manifest: dict) -> None:
@@ -789,12 +920,17 @@ def main(argv: list[str] | None = None, runner=None) -> int:
     p.add_argument("--slim-memory", default="2g", help="memory cap for the slim index build")
     p.add_argument("--local", action="store_true", help="run builders with this Python instead of the image")
     p.add_argument("--assistance", metavar="DIR",
-                   help="also bring the assistance copy in DIR up to date from USAspending's assistance Delta files "
-                        "(after the contracts run; a failure there exits 8 and leaves it unchanged)")
+                   help="also bring the assistance copy in DIR up to date: new assistance Delta files, then a daily "
+                        "export of changed assistance transactions (after the contracts run; a failure there exits 8 "
+                        "and leaves it unchanged)")
     p.add_argument("--assistance-only", action="store_true", help="with --assistance: skip the contracts run")
     p.add_argument("--assistance-zip", nargs="+", help="with --assistance: apply these Delta files instead of "
                                                        "listing USAspending's")
     p.add_argument("--assistance-memory", default="5g", help="memory cap for the assistance apply (DuckDB: 3GB)")
+    p.add_argument("--assistance-max-gap-days", type=int, default=30,
+                   help="refuse (exit 8) a daily assistance check reaching back further than this")
+    p.add_argument("--assistance-no-daily", action="store_true",
+                   help="with --assistance: Delta files only, no daily export check")
     args = p.parse_args(argv)
     data = os.path.realpath(args.data)
     hot = os.path.realpath(args.hot)
@@ -824,7 +960,8 @@ def run_assistance(args) -> int:
         return 3
     try:
         log(sync_assistance(asst, args.image, dt.date.today(), args.assistance_memory, args.local,
-                            args.assistance_zip))
+                            args.assistance_zip, daily=not args.assistance_no_daily, wait_minutes=args.wait_minutes,
+                            max_gap_days=args.assistance_max_gap_days))
     except AssistanceError as e:
         alert(str(e))
         return 8

@@ -5,6 +5,11 @@ the contracts copy behaves as before. The file is attached read-only to the quer
 name that changes whenever the file is replaced (sync.py swaps a new one in with a rename), so a query already
 running keeps reading the old file.
 
+Freshness: the copy counts as current through `checked_through`, the last day sync.py's daily export of changed
+assistance transactions came back clean. A clean day with no changes rewrites no copy: sync.py records it in
+<file without .duckdb>.checked.json next to the copy ({"copy_id", "checked_through", "complete", "coverage_end"}),
+which counts only while its copy_id is the attached file's. Older than MAX_AGE_DAYS: answers pass to live.
+
 Rule: answer only what USAspending would return exactly (its usaspending-api source is the reference; the README
 lists each rule), otherwise raise Pass and the caller asks USAspending.
 """
@@ -21,7 +26,10 @@ from typing import Any
 
 import duckdb
 
+import build_assistance
+
 DB_PATH = os.environ.get("USASPENDING_ASSISTANCE_DB") or ""
+CHECKED_PATH = os.path.splitext(DB_PATH)[0] + ".checked.json" if DB_PATH else ""
 MAX_AGE_DAYS = int(os.environ.get("USASPENDING_ASSISTANCE_MAX_AGE_DAYS", "3"))
 # "file": answer Total Outlays from the bulk files' total_outlayed_amount_for_overall_award, as the contracts copy
 # does. USAspending's search index computes it differently (see README), so by default a page asking for it passes.
@@ -58,7 +66,7 @@ AWARD_FILTERS = TX_FILTERS | {"award_ids", "award_amounts"}
 
 _LOCK = threading.Lock()
 _STATE: dict[str, Any] = {"checked": 0.0, "stat": None, "alias": None, "n": 0, "retired": {}, "error": None,
-                          "meta": None}
+                          "meta": None, "side_stat": None, "side": None}
 _TLS = threading.local()
 
 
@@ -83,10 +91,15 @@ def _stat() -> tuple | None:
 
 
 def version() -> Any:
-    """What a cached answer that used the assistance copy depends on (the file's identity), None when not in use."""
+    """What a cached answer that used the assistance copy depends on (the file's and the daily check record's
+    identity, and the day: an answer cached yesterday is not served once the copy has gone stale), None when not in
+    use."""
     if not DB_PATH:
         return None
-    return _current()[1]
+    _sidecar()
+    with _LOCK:
+        side = _STATE["side_stat"]
+    return (_current()[1], side, dt.date.today().toordinal())
 
 
 def _current() -> tuple[str | None, tuple | None]:
@@ -104,6 +117,43 @@ def _current() -> tuple[str | None, tuple | None]:
                 _STATE["alias"] = f"asst_{os.getpid()}_{_STATE['n']}" if st else None
                 _STATE["meta"] = None
         return _STATE["alias"], _STATE["stat"]
+
+
+def _sidecar() -> dict[str, Any]:
+    """The daily check record (re-read when the file changes; {} when missing or unreadable)."""
+    try:
+        st = os.stat(CHECKED_PATH)
+        key = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    with _LOCK:
+        if _STATE["side_stat"] == key:
+            return _STATE["side"] or {}
+    try:
+        with open(CHECKED_PATH) as f:
+            side = json.load(f)
+        if not isinstance(side, dict):
+            side = {}
+    except (OSError, ValueError):
+        side = {}
+    with _LOCK:
+        _STATE["side_stat"], _STATE["side"] = key, side
+    return side
+
+
+def effective(meta: dict[str, Any]) -> dict[str, Any]:
+    """The file's ameta with the daily check record applied when it belongs to this file (checked_through moves
+    with it, never back), and coverage and completeness worked out from them by build_assistance.coverage."""
+    checked = str(meta.get("checked_through") or meta.get("data_date"))
+    side = _sidecar()
+    if side.get("copy_id") == build_assistance.copy_id(meta) and str(side.get("checked_through") or "") > checked:
+        checked = str(side["checked_through"])
+    try:
+        cov = build_assistance.coverage(list(meta.get("fiscal_years") or []), str(meta.get("data_date")), checked,
+                                        meta.get("full_fys_through"))
+    except (TypeError, ValueError):
+        return {**meta, "checked_through": checked}
+    return {**meta, **cov}
 
 
 def ready(db: Any) -> dict[str, Any]:
@@ -137,18 +187,20 @@ def ready(db: Any) -> dict[str, Any]:
         raise Pass("assistance_unreadable")
     if meta.get("schema") != SCHEMA:
         raise Pass("assistance_schema")
+    meta = effective(meta)
     try:
-        age = (dt.date.today() - dt.date.fromisoformat(str(meta.get("data_date")))).days
+        age = (dt.date.today() - dt.date.fromisoformat(meta["checked_through"])).days
     except ValueError:
         raise Pass("assistance_stale")
     if age > MAX_AGE_DAYS:
         raise Pass("assistance_stale")
-    _TLS.data_date = meta.get("data_date")
+    _TLS.data_date = meta["checked_through"]
     return {**meta, "alias": alias}
 
 
 def used_data_date() -> str | None:
-    """The data date of the assistance copy if this thread's current answer used it (reset by begin())."""
+    """The day the assistance copy is current through (checked_through) if this thread's current answer used it
+    (reset by begin())."""
     return getattr(_TLS, "data_date", None)
 
 
@@ -161,10 +213,12 @@ def health() -> dict[str, Any]:
         return {"enabled": False}
     _current()
     with _LOCK:
-        meta = _STATE["meta"] or {}
-        return {"enabled": True, "present": _STATE["stat"] is not None, "error": _STATE["error"],
-                "data_date": meta.get("data_date"), "coverage_start": meta.get("coverage_start"),
-                "coverage_end": meta.get("coverage_end"), "complete": meta.get("complete")}
+        meta, present, error = _STATE["meta"], _STATE["stat"] is not None, _STATE["error"]
+    meta = effective(meta) if meta else {}
+    return {"enabled": True, "present": present, "error": error,
+            "data_date": meta.get("data_date"), "checked_through": meta.get("checked_through"),
+            "coverage_start": meta.get("coverage_start"), "coverage_end": meta.get("coverage_end"),
+            "complete": meta.get("complete")}
 
 
 def check_tx_window(meta: dict[str, Any], start: str, end: str) -> None:

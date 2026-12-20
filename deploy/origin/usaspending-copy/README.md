@@ -211,24 +211,53 @@ list failed; 8 the assistance update failed (the assistance copy stays as it was
 With `USASPENDING_ASSISTANCE_DB` naming the assistance DuckDB file, the query service also answers assistance award
 types (grants 02-05/F001/F002, direct payments 06/10/F006/F007, loans 07/08/F003/F004, other 09/11/-1/F005/F008-F010)
 and questions over every type, from `assistance.py`. Without the variable nothing changes. When the file is missing,
-unreadable, from another schema or older than `USASPENDING_ASSISTANCE_MAX_AGE_DAYS` (default 3), assistance-only
-questions pass and every-type questions are answered as before (contracts only, said in `messages`).
+unreadable, from another schema, or its `checked_through` (the last day a daily check came back clean, below) is
+older than `USASPENDING_ASSISTANCE_MAX_AGE_DAYS` (default 3), assistance-only questions pass and every-type questions
+are answered as before (contracts only, said in `messages`). Answers that read the copy carry `checked_through` as
+their data date (the older of it and the contracts copy's).
 
 Source files: `FY{YYYY}_All_Assistance_Full_{YYYYMMDD}.zip` (116 columns, one Parquet per year for
 `build_assistance.py`; FY2008 on, as USAspending's searches start 2007-10-01) and the change file
 `FY(All)_All_Assistance_Delta_{YYYYMMDD}.zip` (`list_monthly_files` with `"type": "assistance"`). The Delta file's
 first column is `correction_delete_indicator` (`D` = delete; the older layout called it `correction_delete_ind`;
-deletion rows carry only the upper-cased transaction key and a date).
+deletion rows carry only the upper-cased transaction key and a date). Daily changes come from a custom export
+(`POST /api/v2/bulk_download/awards/`, `prime_award_types` `02`-`11` and `-1`, `date_type` `last_modified_date`):
+`All_Assistance_PrimeTransactions_<stamp>_1.csv` (more numbered files when large), the same 116 columns as the full
+files. It has no delete flag (its `correction_delete_indicator_code` is data, not a deletion): an export only adds
+and corrects.
 
-    build_assistance.py PARQUET_DIR OUT.duckdb [--threads N --memory 20GB]     full build (big machine)
+    build_assistance.py PARQUET_DIR OUT.duckdb [--threads N --memory 20GB] [--last-full-fy YYYY]   full build
     build_assistance.py apply --db LIVE --out NEW --zip DELTA.zip...           new file = live + Delta files
+    build_assistance.py apply --db LIVE --out NEW --export EXPORT.zip --since D --checked-through D
+                                                                               new file = live + daily export
     build_assistance.py verify FILE                                            read-only check (JSON)
+
+`--last-full-fy`: the last fiscal year USAspending had published a full file for when the files were fetched
+(default: the newest year in the folder).
 
 Tables: `atx` (every transaction, typed; `award_type_code` = its award's type), `aawards` (one row per award: its
 latest transaction plus award values), `agap` (awards whose history starts before FY2008), `aaw_id` (displayed award
 id, hash-sorted), `aaw_cfda` (every award's assistance listings), `aday` / `arday` (obligations per day, transaction type, award type, agencies, place country and
 assistance listing; `arday` also per recipient), `arcp` / `arcpa` (distinct transaction / award recipients), `ameta`
-(data date, coverage, files and Delta files applied). No ART indexes: an update never rebuilds one.
+(data date, `checked_through`, `copy_id`, coverage, files, Delta files and exports applied). No ART indexes: an update
+never rebuilds one.
+
+Freshness and completeness:
+
+- `data_date`: what the full and Delta files hold (a Delta file dated D moves it to D - 1, never back).
+- `checked_through`: every transaction modified up to this day is in the copy. It starts at the data date and moves
+  only with a clean daily check whose window reaches back to it (or a Delta file), so it never skips a day. A clean
+  check with no rows moves it in `assistance.checked.json` beside the file (`{"copy_id", "checked_through"}`; it
+  counts only while `copy_id` names the attached file); one with rows makes a new file carrying it in `ameta`.
+- Complete (award-level answers): the copy holds the full file of every fiscal year from FY2008 through the last
+  one USAspending published a full file for (at least the year before the data date's), and `checked_through`
+  reaches back to the data date. A later fiscal year with no full file (FY2027 when the copy was built: no action is
+  dated after 2026-09-30 yet) is fine: any action there gets a fresh `last_modified_date`, so a daily check brings it
+  in. `coverage_end` = `checked_through`. A missed check beyond the staleness window makes answers pass to live.
+- Never rolled back: a changed row older (`last_modified_date`) than the copy's row for its transaction is skipped,
+  and so is a deletion of a row modified after it (after the Delta file's date when the deletion row has no date).
+  So a monthly Delta file made before changes a daily export already brought in cannot undo them; its deletions of
+  rows not touched since still apply.
 
 Matching USAspending (usaspending-api master, 2026-12-17):
 
@@ -273,12 +302,23 @@ Matching USAspending (usaspending-api master, 2026-12-17):
   award detail; date types other than `action_date`.
 
 Nightly: `sync.py --assistance DIR` (after the contracts run, or alone with `--assistance-only`). DIR holds
-`assistance.duckdb`, `assistance-state.json` and `changes/`. Every Delta file listed after the copy's data date is
-downloaded and applied in date order (`build_assistance.py apply` in the copy's image, no network, 5 GB cap, DuckDB
-3 GB), checked (`verify`), and renamed over `assistance.duckdb`; the previous file stays as
-`assistance.prev.duckdb` (a hard link) for a rollback by hand. The query service sees the new file within 5 s and
-keeps running queries on the old one. Any failure leaves the live file unchanged and exits 8 (`ALERT`). Delta rows
-dated before FY2008 are left out, as in the full files.
+`assistance.duckdb`, `assistance.checked.json`, `assistance-state.json` and `changes/`. Two steps, each run even if
+the other failed:
+
+1. Delta files: every one listed after the copy's data date is downloaded and applied in date order (the source of
+   deletions).
+2. Daily check: one export of assistance transactions modified from `checked_through` less 2 days to tomorrow. No
+   rows: `checked_through` = today in `assistance.checked.json` (no rebuild; a file USAspending made before this run
+   and handed back caps it at the day before that file was made). Rows: applied as changes (upsert by
+   `assistance_transaction_unique_key`, touched awards rebuilt), then `checked_through` = today. A check reaching
+   back more than `--assistance-max-gap-days` (30) is refused. `--assistance-no-daily` skips it.
+
+Changes are applied with `build_assistance.py apply` in the copy's image (no network, 5 GB cap, DuckDB 3 GB),
+checked (`verify`), and renamed over `assistance.duckdb`; the previous file stays as `assistance.prev.duckdb` (a hard
+link) for a rollback by hand. The query service sees the new file (and a new `assistance.checked.json`) within 5 s
+and keeps running queries on the old one. Any failure leaves the live file and `checked_through` unchanged and exits
+8 (`ALERT`); once `checked_through` is older than the staleness window, assistance answers pass to live. Rows dated
+before FY2008 are left out, as in the full files.
 
 To turn it on (after a live compare): build the file from full files on a big machine, copy it to the Origin, mount
 its folder read-only into the query service and set `USASPENDING_ASSISTANCE_DB`, add `--assistance DIR` to the sync
