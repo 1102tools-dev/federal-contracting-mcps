@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.49 — 2026-12-20
+
+- Hosted: grants, loans, direct payments and other assistance answer from the 1102tools copy in the tools already served from it (award counts, spending over time and by category, award search), refreshed daily; the copy's grants answers matched live USAspending in a side-by-side check.
+- Hosted: autocomplete_glossary and autocomplete_funding_agency answer from the copy; anything whose order the copy cannot prove still goes to USAspending live.
+- Hosted: sub-agency breakdowns in spending_by_category now always come from USAspending live (the copy had been returning them without codes and ids).
+
 ## 1.0.48 — 2026-12-20
 
 - Hosted: while the 1102tools copy is down, answers that come straight from USAspending are paced for all users together (30 a minute), and a refusal from USAspending pauses them briefly with a plain message instead of retrying.

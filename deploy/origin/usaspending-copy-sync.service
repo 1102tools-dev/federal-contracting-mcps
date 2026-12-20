@@ -15,7 +15,7 @@ Type=oneshot
 # Deletions (sync.py --apply-deletes) are off here until run once by hand on a real Delta file (see README).
 User=origin
 WorkingDirectory=/opt/mcp-origin/usaspending-copy
-ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy --hot /var/lib/usaspending-copy-hot
+ExecStart=/usr/bin/python3 /opt/mcp-origin/usaspending-copy/sync.py --data /var/lib/usaspending-copy --hot /var/lib/usaspending-copy-hot --assistance /var/lib/usaspending-assistance --assistance-memory 9GB
 # The builders run in their own containers; a stop or the timeout must not leave one running (still writing to
 # the fast disk and holding up to 5 GB). They run with --init so the stop signal reaches them; this is the backstop.
 ExecStopPost=-/bin/sh -c 'docker ps -q --filter label=mcp-origin.job=usaspending-copy-sync | xargs -r docker kill'
