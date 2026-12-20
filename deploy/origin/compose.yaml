@@ -170,9 +170,9 @@ services:
       # USAspending rate limit, so the copy is still the faster answer (burst test 2026-12-20).
       USASPENDING_COPY_BUSY_SECONDS: "3"
     mem_limit: 6g
-    # 5 of 6 cores (burst test 2026-12-20: 30 different award searches at once, 3 cores answered 9 of 60, 5 cores 27).
+    # Every core (burst test 2026-12-20: 30 different award searches at once, 3 cores answered 9 of 60, 5 cores 27).
     # cpu_shares stays low, so the other services still win the CPU whenever they need it.
-    cpus: 5.0
+    cpus: 6.0
     cpu_shares: 256
     pids_limit: 96
     healthcheck:
