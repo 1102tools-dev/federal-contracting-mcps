@@ -89,13 +89,21 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
 - `awarding_agency_id` / `agency_slug` in search results are the top-tier agency's id and slug from
   `/api/v2/references/toptier_agencies/` (VA 561, GSA 614, DoD 1173). Sub-agency ids come from the
   agency autocomplete.
-- spending_by_category awarding_subagency / funding_subagency pass (`category_awarding_subagency`,
-  `category_funding_subagency`), for contracts, assistance and both. Live (`spending_by_agency_types.py`) groups on
-  the sub-tier code and names each row from its agency tables: `id` (the sub-tier's agency id), `code` (the sub-tier
-  abbreviation: USN, DLA, FEMA), `name`, `agency_id` (the top-tier agency's own table id: DoD 126, VA 37, not the
-  1173 / 561 above), `agency_abbreviation`, `agency_name`, `agency_slug`, `subagency_slug`. `ref/` has no top-tier
-  table id, so those rows cannot match; the copy had returned `code` null with no ids or slugs. `compare_live.py`
-  asks four sub-agency questions and compares every field of each category row.
+- spending_by_category awarding_subagency / funding_subagency (contracts). Live (`spending_by_agency_types.py`)
+  groups transactions on the sub-tier code and names each row from its agency tables: `id` (the sub-tier's agency
+  id), `code` (the sub-tier abbreviation: USN, DLA, FEMA), `name`, `agency_id` (the top-tier agency's own table id:
+  DoD 126, VA 37, not the 1173 / 561 above), `agency_abbreviation`, `agency_name`, `agency_slug`, `subagency_slug`
+  (Django `slugify` of the two names), ordered on the amount alone. The copy groups on the same code and takes the
+  fields from `agencies.json`: `ref_snapshot.py` keeps each top tier's table id (`toptier_agency_id`, from
+  `bulk_download/list_agencies` without an agency: two requests) and checks DoD 126 and VA 37
+  (`toptier_ids_verified`). Passes: no such file, or the check missing or failed (`no_subagency_reference`, so older
+  files fail closed); a code with no single agency row, whose name has another known code (live's autocomplete rows
+  merge same-named sub-tiers, so id and abbreviation are not proven) or whose top tier has no table id
+  (`category_subagency_unknown_code`); transactions whose sub-tier name or top-tier code differ from the reference's
+  (`category_subagency_names`); equal amounts in the page or at either edge (`category_subagency_ties`; live has no
+  tie-breaker). Assistance still passes them (every type together is answered contracts-only, said in messages).
+  Before 2026-12-20 the copy grouped on the name and returned `code` null with no ids or slugs. `compare_live.py`
+  asks five sub-agency questions (one with keywords) and compares every field of each category row.
 - No bulk source has USAspending's internal numeric ids (`internal_id`, award `id`, IDV children's
   `award_id`, `last_record_unique_id`). Copy answers return them as null; a numeric id as input passes
   through.
@@ -208,6 +216,10 @@ the 2 s pace); then `--only toptier` daily. CFDA and glossary, once by hand in a
 
 Check `snapshot.json`: status `complete` and both `known_fact_checks` ok (`verified`). Then
 `compare_live.py --only autocomplete_cfda,autocomplete_glossary` before adding the tools.
+
+The sub-agency categories need an agencies run from 2026-12-20 on (`--only toptier,agencies`: with the earlier
+run's `_cache` kept, three new requests: the top-tier list and two `list_agencies`); then check `agencies.json`
+`toptier_ids_verified` and run `compare_live.py --only spending_by_category`.
 
 ## Passes by design (contracts copy)
 
@@ -402,9 +414,9 @@ Matching USAspending (usaspending-api master, 2026-12-17):
   type (`transaction_search`'s `award_category` vs `type`). Daily rollups make any window exact.
 - spending_by_category: awarding / funding agency for assistance (same sum); PSC and NAICS add nothing for
   assistance (no codes). Recipient, country, state, CFDA and the other categories pass when assistance is asked
-  for (live names them from reference tables the files do not carry). Sub-agency categories pass for contracts
-  too (see above: a sub-agency row's `code` is the sub-tier abbreviation, such as RUS, SBA or FEMA, with ids, its
-  top-tier agency and slugs).
+  for (live names them from reference tables the files do not carry). Sub-agency categories pass for assistance
+  (see above: a sub-agency row's `code` is the sub-tier abbreviation, such as RUS, SBA or FEMA, with ids, its
+  top-tier agency and slugs; the contracts copy answers them from `agencies.json`).
 - spending_by_award_count buckets by award type; its window ignores `date_type` (live passes no time period object
   there, so the default rule applies).
 - Filters: award types (one group per award search; a mix passes), agencies (exact names; awarding values OR'd,

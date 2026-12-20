@@ -215,7 +215,8 @@ def queries(today: dt.date | None = None) -> list[dict]:
         "award_type_codes": CONTRACTS, "keywords": ["cybersecurity"], "time_period": qtr}, "limit": 10, "page": 1},
         "spending_by_category naics, keyword, quarter")
     # Sub-agency rows carry live's agency-table fields (sub-tier abbreviation as code, ids, top-tier name, slugs);
-    # cmp_category compares every field. The copy passes these (server.py CATEGORY_KEYS).
+    # cmp_category compares every field. The copy answers these from agencies.json when it can name every row
+    # exactly (server.py _subagency_names), else passes.
     add("spending_by_category", "category", "POST", cat + "awarding_subagency/", {"filters": {
         "award_type_codes": CONTRACTS, "agencies": [dod], "time_period": fy}, "limit": 10, "page": 1},
         "spending_by_category awarding_subagency, DoD, FY")
@@ -228,6 +229,9 @@ def queries(today: dt.date | None = None) -> list[dict]:
     add("spending_by_category", "category", "POST", cat + "funding_subagency/", {"filters": {
         "award_type_codes": CONTRACTS, "psc_codes": ["D302"], "time_period": qtr}, "limit": 10, "page": 1},
         "spending_by_category funding_subagency, PSC D302, quarter")
+    add("spending_by_category", "category", "POST", cat + "awarding_subagency/", {"filters": {
+        "award_type_codes": CONTRACTS, "keywords": ["cybersecurity"], "time_period": qtr}, "limit": 10, "page": 1},
+        "spending_by_category awarding_subagency, keyword, quarter")
 
     sot = "/api/v2/search/spending_over_time/"
     add("spending_over_time", "over_time", "POST", sot, {"group": "fiscal_year", "filters": {

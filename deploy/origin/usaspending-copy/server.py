@@ -36,6 +36,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from typing import Any
 
 import duckdb
@@ -1910,19 +1911,79 @@ CATEGORY_MESSAGES = ['For searches, time period start and end dates are currentl
 
 # Categories the copy answers: (group-by column, name column) for the code-and-name ones, None for the rest.
 # state_territory and country group on the place of performance.
-# awarding_subagency / funding_subagency pass (category_<name>). Live (spending_by_agency_types.py) groups on the
-# sub-tier code and names each row from its agency tables: id (the sub-tier's agency id), code (the sub-tier
-# abbreviation: USN, DLA, FEMA ...), name, agency_id (the top-tier agency's own table id, e.g. DoD 126, VA 37, not the
-# 1173 / 561 of /references/toptier_agencies/), agency_abbreviation, agency_name, agency_slug and subagency_slug. The
-# copy's reference has no top-tier table id (ref_snapshot.py keeps the agency ids only), so it cannot answer those
-# rows exactly; it returned code None and no ids or slugs (review 2026-12-20).
 CATEGORY_KEYS: dict[str, tuple[str, str] | None] = {
     "psc": ("product_or_service_code", "product_or_service_code_description"),
     "naics": ("naics_code", "naics_description"),
     "state_territory": ("primary_place_of_performance_state_code", "primary_place_of_performance_state_name"),
     "country": ("primary_place_of_performance_country_code", "primary_place_of_performance_country_name"),
     "recipient": None, "awarding_agency": None, "funding_agency": None,
+    "awarding_subagency": None, "funding_subagency": None,
 }
+# Live (spending_by_agency_types.py) groups transactions on the sub-tier code and names each row from its agency
+# tables: id (the sub-tier's agency id), code (the sub-tier abbreviation: USN, DLA ...), name, agency_id (the top-tier
+# agency's own table id, DoD 126, VA 37, not the 1173 / 561 of /references/toptier_agencies/), agency_abbreviation,
+# agency_name, agency_slug and subagency_slug (Django slugify of the two names). Before 2026-12-20 the copy grouped on
+# the name and answered code None with no ids or slugs; then these passed. The copy answers them from agencies.json
+# (ref_snapshot.py) only for a code it can name exactly (_subagency_names); any other row passes.
+SUBAGENCY_PREFIX = {"awarding_subagency": "awarding", "funding_subagency": "funding"}
+
+
+def _slugify(value: str) -> str:
+    """Django's slugify (allow_unicode=False), as live makes agency_slug and subagency_slug."""
+    value = unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode("ascii")
+    value = re.sub(r"[^\w\s-]", "", value.lower())
+    return re.sub(r"[-\s]+", "-", value).strip("-_")
+
+
+def _subagency_names() -> dict[str, dict[str, Any]] | None:
+    """sub-tier code -> live's row fields (and the top-tier code, "_top"), from agencies.json. None without a
+    snapshot that carries verified top-tier table ids (toptier_ids_verified; older files lack it: fail closed).
+    A code is named only when it is proven: one agency row has it, that row's sub-tier name has no other known code
+    (live's autocomplete rows merge same-named sub-tiers of a top tier, so a shared name would leave id and
+    abbreviation unproven), the names are present and the top tier's table id is known."""
+    meta = SNAP.ref_meta.get("agencies") or {}
+    if "subagency" not in _ref_tables:
+        out: dict[str, dict[str, Any]] | None = None
+        if meta.get("complete") is True and meta.get("toptier_ids_verified") is True:
+            out = {}
+            rows = {r.get("id"): r for r in SNAP.ref.get("agencies") or () if r.get("id") is not None}
+            codes_by_name = meta.get("subtier_code_by_name") or {}
+            same_name: dict[tuple[Any, str], int] = {}
+            for r in rows.values():
+                k = (r.get("toptier_code"), str(r.get("subtier_name") or "").upper())
+                same_name[k] = same_name.get(k, 0) + 1
+            for code, rid in (meta.get("id_by_subtier_code") or {}).items():
+                r = rows.get(rid) if isinstance(rid, int) and not isinstance(rid, bool) else None
+                if r is None or r.get("subtier_code") != code:
+                    continue
+                sub, top, tid = r.get("subtier_name"), r.get("toptier_name"), r.get("toptier_agency_id")
+                if not sub or not top or not isinstance(tid, int) or isinstance(tid, bool):
+                    continue
+                if codes_by_name.get(sub) != [code] or same_name[(r.get("toptier_code"), sub.upper())] != 1:
+                    continue
+                out[code] = {"id": rid, "code": r.get("subtier_abbreviation"), "name": sub, "agency_id": tid,
+                             "agency_abbreviation": r.get("toptier_abbreviation"), "agency_name": top,
+                             "agency_slug": _slugify(top), "subagency_slug": _slugify(sub),
+                             "_top": r.get("toptier_code")}
+        _ref_tables["subagency"] = out
+    return _ref_tables["subagency"]
+
+
+def _subagency_row(r: tuple, amt: float | None) -> dict[str, Any]:
+    """Live's row for one sub-tier code bucket r = (code, amount, min name, max name, min top-tier code, max
+    top-tier code). Passes unless the copy's transactions agree with the reference: one sub-tier name, the
+    reference's, and one top-tier code, the reference's (a renamed or moved sub-tier is not proven)."""
+    if amt is None:  # every obligation blank: live's sum is 0, not null
+        raise Pass("category_amount_null")
+    names = _subagency_names()
+    if names is None:
+        raise Pass("no_subagency_reference")
+    ref = names.get(str(r[0]))
+    if ref is None:
+        raise Pass("category_subagency_unknown_code")
+    if not (r[2] == r[3] == ref["name"]) or not (r[4] == r[5] == ref["_top"]):
+        raise Pass("category_subagency_names")
+    return {**{k: v for k, v in ref.items() if k != "_top"}, "amount": amt, "total_outlays": None}
 
 
 _NAICS_NAMES: dict[str, Any] = {"src": None, "map": {}}
@@ -1969,6 +2030,17 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
     if not codes:
         filters["award_type_codes"] = ["*ALL*"]
     db, fts = _connections()
+    if category in SUBAGENCY_PREFIX:
+        if _subagency_names() is None:
+            raise Pass("no_subagency_reference")
+        # Live orders the buckets on the amount alone (Elasticsearch bucket_sort, no tie-breaker): equal amounts in
+        # the page, or at either edge of it, could come in another order, so they pass.
+        off = (page - 1) * limit
+        before = 1 if off else 0
+        rows = _category_rows(db, fts, category, filters, words, periods, limit + 1 + before, off - before)
+        if any(x[1] == y[1] for x, y in zip(rows, rows[1:])):
+            raise Pass("category_subagency_ties")
+        return _category_answer(category, rows[before:], limit, page, note)
     rows = _category_rows(db, fts, category, filters, words, periods, limit + 1, (page - 1) * limit)
     return _category_answer(category, rows, limit, page, note)
 
@@ -1991,6 +2063,11 @@ def _category_rows(db: Any, fts: sqlite3.Connection, category: str, filters: dic
     if CATEGORY_KEYS[category]:
         code, desc = CATEGORY_KEYS[category]
         key, extra = f"a.{code}", f"arg_max(a.{desc}, a.action_date)"
+    elif category in SUBAGENCY_PREFIX:
+        p = SUBAGENCY_PREFIX[category]
+        key = f"a.{p}_sub_agency_code"
+        extra = (f"min(a.{p}_sub_agency_name), max(a.{p}_sub_agency_name), min(a.{p}_agency_code), "
+                 f"max(a.{p}_agency_code)")
     elif category == "recipient":
         key = "coalesce(a.recipient_uei, a.recipient_duns, a.recipient_name)"
         extra = ("arg_max(a.recipient_name, a.action_date), arg_max(a.recipient_uei, a.action_date), "
@@ -2067,6 +2144,8 @@ def _category_answer(category: str, rows: list[tuple], limit: int, page: int, no
                         "total_outlays": None})
         elif CATEGORY_KEYS[category]:
             out.append({"id": None, "code": r[0], "name": r[2], "amount": amt, "total_outlays": None})
+        elif category in SUBAGENCY_PREFIX:
+            out.append(_subagency_row(r, amt))
         elif category == "recipient":
             name, uei, duns, has_parent = r[2], r[3], r[4], r[5]
             out.append({"amount": amt, "recipient_id": _recipient_hash(uei, duns, bool(has_parent)), "name": name,

@@ -13,7 +13,9 @@ Writes, in DIR:
   toptier_agencies_api.json  live's whole answer to GET /api/v2/references/toptier_agencies/ and when it was
                          fetched (list_toptier_agencies; the copy returns it while under a day old, so refresh
                          it daily: --only toptier, one request)
-  agencies.json          every awarding/funding agency row with its numeric id,
+  agencies.json          every awarding/funding agency row with its numeric id and its top-tier agency's own
+                         table id (toptier_agency_id, from two bulk_download/list_agencies requests; checked
+                         against known ids: toptier_ids_verified),
                          plus lookup maps by subtier name and subtier code; "complete" when a
                          sweep of both agency autocompletes found every row (an estimated
                          1,000-2,000 requests: one to two hours at the 2 s pace)
@@ -77,6 +79,11 @@ KNOWN_IDS = [
     ("General Services Administration", "047", True, 614),
 ]
 DEFAULT_AWARD_IDS = ["CONT_AWD_W912DY23C0003_9700_-NONE-_-NONE-"]
+# The top-tier agency's own table id (ToptierAgency's key; spending_by_category sub-agency rows show it as
+# agency_id), which differs from the agency id of /references/toptier_agencies/ (DoD 1173, VA 561). From live
+# sub-agency category rows (2026-12-20); the run checks them.
+KNOWN_TOPTIER_TABLE_IDS = [("097", "Department of Defense", 126), ("036", "Department of Veterans Affairs", 37)]
+LIST_AGENCIES_PATH = "/api/v2/bulk_download/list_agencies/"
 
 
 class Blocked(Exception):
@@ -699,6 +706,32 @@ def _subtier_names_from_list_agencies(http, toptier_agency_id):
     return out
 
 
+def toptier_table_ids(http, gaps):
+    """{toptier_code: (toptier_agency_id, name)} from bulk_download/list_agencies without an agency (two requests:
+    award_agencies and account_agencies). Live's answer lists each top-tier agency with its own table id
+    (ToptierAgency's key), the agency_id of live's sub-agency category rows. A code the two lists give different
+    ids is left out (a gap)."""
+    out, bad = {}, set()
+    for kind in ("award_agencies", "account_agencies"):
+        data = http.post(LIST_AGENCIES_PATH, {"type": kind})
+        groups = (data or {}).get("agencies")
+        if not isinstance(groups, dict):
+            gaps.append("list_agencies %s gave no agency list" % kind)
+            continue
+        for group in ("cfo_agencies", "other_agencies"):
+            for a in groups.get(group) or []:
+                code, tid = a.get("toptier_code"), a.get("toptier_agency_id")
+                if not code or not isinstance(tid, int) or isinstance(tid, bool):
+                    continue
+                if code in out and out[code] != (tid, a.get("name")):
+                    bad.add(code)
+                out.setdefault(code, (tid, a.get("name")))
+    for code in sorted(bad):
+        gaps.append("list_agencies: toptier code %s has two different ids or names; left out" % code)
+        out.pop(code, None)
+    return out
+
+
 def _subtier_names_from_sub_agency(http, toptier_code, fy):
     names = []
     page = 1
@@ -828,11 +861,21 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
         elif codes:
             ambiguous_codes[r["subtier_name"]] = sorted(codes)
 
+    log("agencies: top-tier table ids from bulk_download/list_agencies")
+    table_ids = toptier_table_ids(http, gaps)
+    name_clash = sorted(c for c, (_tid, n) in table_ids.items()
+                        if any(r["toptier_code"] == c and r["toptier_name"] != n for r in rows.values()))
+    for c in name_clash:  # the lists and the autocomplete disagree on the name: the id is not proven for these rows
+        gaps.append("list_agencies: toptier code %s named %r there, otherwise in the autocomplete" % (c, table_ids[c][1]))
+        table_ids.pop(c)
+
     out_rows = []
     for aid in sorted(rows):
         r = dict(rows[aid])
+        r["toptier_agency_id"] = (table_ids.get(r["toptier_code"]) or (None,))[0]
         r["seen_as"] = sorted(seen_as.get(aid, ()))
         out_rows.append(r)
+    id_checks = [table_ids.get(code, (None,))[0] == want for code, _name, want in KNOWN_TOPTIER_TABLE_IDS]
 
     by_name, by_code = {}, {}
     for r in out_rows:
@@ -860,6 +903,10 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
         # The copy answers the agency autocompletes only from a complete sweep of that kind (server.py).
         "complete": bool(complete_kinds),
         "complete_kinds": complete_kinds,
+        # The server answers the sub-agency categories only while this is true: every known top-tier table id
+        # matched (KNOWN_TOPTIER_TABLE_IDS). Missing or false (an older file): those categories pass.
+        "toptier_ids_verified": bool(table_ids) and all(id_checks),
+        "toptier_agency_ids": {c: tid for c, (tid, _n) in sorted(table_ids.items())},
         "rows": out_rows,
         "id_by_subtier_name": {n: ids[0] if len(ids) == 1 else ids for n, ids in sorted(by_name.items())},
         "id_by_subtier_code": {c: ids[0] if len(ids) == 1 else ids for c, ids in sorted(by_code.items())},
@@ -882,6 +929,10 @@ def verify_agencies(agencies):
             and (bool(r["toptier_flag"]) == is_top)
         results.append({"fact": "%s -> id %d (toptier %s%s)" % (name, want, top_code, ", toptier row" if is_top else ""),
                         "ok": ok, "found": r})
+    ids = agencies.get("toptier_agency_ids") or {}
+    for code, name, want in KNOWN_TOPTIER_TABLE_IDS:
+        results.append({"fact": "%s (%s) -> top-tier table id %d" % (name, code, want), "ok": ids.get(code) == want,
+                        "found": ids.get(code)})
     for chk in agencies["award_checks"]:
         a = chk.get("awarding_agency") or {}
         if chk["generated_award_id"] == DEFAULT_AWARD_IDS[0]:
@@ -1038,6 +1089,7 @@ def main(argv=None):
             files["agencies"] = write_json(out, "agencies.json", agencies)
             counts["agencies"] = len(agencies["rows"])
             counts["agencies_with_subtier_code"] = sum(1 for r in agencies["rows"] if r["subtier_code"])
+            counts["agencies_with_toptier_agency_id"] = sum(1 for r in agencies["rows"] if r["toptier_agency_id"])
             checks = verify_agencies(agencies)
             for c in checks:
                 log("check %s: %s" % ("OK  " if c["ok"] else "FAIL", c["fact"]))
