@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.33 — 2026-12-20
+
+- Hosted privacy notice says what the local version trades off.
+
 ## 1.0.32 — 2026-12-20
 
 - Hosted: privacy notice says Cloudflare keeps a list of public Acquisition.gov document links (refreshed every 6 hours, no searches) to link the right PDF while the 1102tools server is down.
