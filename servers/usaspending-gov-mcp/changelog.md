@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.50 — 2026-12-20
+
+- Hosted: autocomplete_cfda answers from the 1102tools copy, using USAspending's own assistance listing rows saved and checked against live (118 answers checked, 0 differ); searches whose order the copy cannot prove still go to USAspending live.
+
 ## 1.0.49 — 2026-12-20
 
 - Hosted: grants, loans, direct payments and other assistance answer from the 1102tools copy in the tools already served from it (award counts, spending over time and by category, award search), refreshed daily; the copy's grants answers matched live USAspending in a side-by-side check.
