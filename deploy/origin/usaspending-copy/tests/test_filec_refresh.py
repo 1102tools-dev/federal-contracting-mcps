@@ -266,6 +266,10 @@ def test_subawards_by_quarter_falls_back_to_months_and_resumes(subenv):
     assert len(times) > 10 and all(b - a >= 3 for a, b in zip(times, times[1:]))  # paced, one at a time
     n = len(calls())
     assert go({}) == 0 and len(calls()) == n  # every window done: nothing asked again
+    assert go({}, YEARS="2012") == 0 and len(calls()) > n
+    m = len(calls())
+    (d / "done.log").write_text("done FY2013 40000 rows FY2013_x.zip 9 MB\n")  # the old script's whole-year line
+    assert go({}, YEARS="2013") == 0 and len(calls()) == m
 
 
 def test_subawards_month_windows_and_failures(subenv):

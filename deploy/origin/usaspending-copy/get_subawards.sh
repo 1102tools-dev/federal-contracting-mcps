@@ -7,7 +7,8 @@
 #   WINDOW=month get_subawards.sh DIR        month windows from the start
 #
 # DIR/zips/  FY2011Q1_<USAspending's file name>.zip (FY2011P01_... for month windows; P01 = October)
-# DIR/done.log  "done LABEL ROWS rows FILE MB" or "empty LABEL": a window listed there is never asked again
+# DIR/done.log  "done LABEL ROWS rows FILE MB" or "empty LABEL": a window listed there is never asked again (a
+#               "done FY{N} ..." line from the old whole-year script skips that whole year)
 # DIR/run.log   requests, failures, the stop reason
 #
 # Rules: one request at a time, never parallel; at least GAP seconds (default 3, never under 2) between any two
@@ -119,6 +120,8 @@ fetch() {
 cur=$(python3 -c "import datetime as d,sys; t=d.date.fromisoformat(sys.argv[1]); print(t.year + (t.month >= 10))" "$TODAY")
 YEARS=${YEARS:-$(seq 2011 "$cur")}
 for fy in $YEARS; do
+  # A whole year fetched earlier in one piece (done.log "done FY2012 ...") needs no windows.
+  done_already "FY$fy" && continue
   while read -r -u 3 label s e; do
     [ -n "$label" ] || continue
     done_already "$label" && continue
