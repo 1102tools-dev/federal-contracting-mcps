@@ -10,6 +10,19 @@
 #                                            allows), so subawards dated this quarter, or later, are in a file too.
 #                                            Labelled TAIL{start}_{end}_{today}: asked once a day, never "done" for
 #                                            good; build_subawards.py uses the newest.
+#   REFRESH=1 get_subawards.sh DIR           the tiered refresh (usaspending-copy-subawards.timer, daily): after the
+#                                            ordinary pass (windows that ended and were never asked), asks again the
+#                                            windows build_subawards.py plan says are due: the tail and windows that
+#                                            ended within 183 days every 2 days, within two years weekly, older every
+#                                            28 days (at most MAX_PER_RUN, default 12, warm and cold ones a run). A
+#                                            window asked again gets a new done.log line and zip; the build uses only
+#                                            the newest, so a window is replaced whole. A refreshed window that fails
+#                                            keeps its older zip (no split into months: they would overlap it).
+#   BUILD=1 (with REFRESH=1 or not)          then, when done.log is newer than OUT (default subawards.duckdb in
+#                                            DIR): build_subawards.py build in the copy's image (IMAGE, no network;
+#                                            BUILD_LOCAL=1: with this python3), and after a good build
+#                                            build_subawards.py prune (replaced zips to zips-superseded/, one kept
+#                                            per window). The live file changes only by the build's rename.
 #
 # DIR/zips/  FY2011Q1_<USAspending's file name>.zip (FY2011P01_... for month windows; P01 = October)
 # DIR/done.log  "done LABEL ROWS rows FILE MB" or "empty LABEL": a window listed there is never asked again (a
@@ -22,10 +35,20 @@
 # file exists. Only windows that ended before today are asked (a partial window would be marked done). A quarter
 # whose generation fails is asked again as its three months; a month that fails is logged and skipped (exit 1 at
 # the end; the next run asks it again). Each zip is checked (zipfile.testzip, holds a CSV) before it counts.
+# MAX_WAIT_MIN: stop (exit 4) after waiting that many minutes in all for other jobs (default: no limit).
+#
+# Exit: 0 done; 1 some windows failed (built anyway with BUILD=1, their older zips used); 2 blocked; 3 another run
+# holds DIR's lock; 4 waited too long; 6 build failed (the live file stays).
 set -u
 DIR=${1:?usage: get_subawards.sh DIR}
+SCRIPTS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+PY=${PYTHON:-python3}
 cd "$DIR" || exit 1
 mkdir -p zips
+if command -v flock >/dev/null 2>&1; then
+  exec 9>.get_subawards.lock
+  flock -n 9 || { echo "another get_subawards.sh run holds $DIR"; exit 3; }
+fi
 UA="1102tools-audit/1"
 API=${USASPENDING_API:-https://api.usaspending.gov}
 GAP=${GAP:-3}
@@ -35,6 +58,7 @@ PAUSE=${PAUSE_FILE:-/run/usaspending-pause}
 TODAY=${TODAY:-$(date -u +%F)}
 last=0
 failed=0
+waited=0
 
 busy() {
   [ -e "$PAUSE" ] && return 0
@@ -43,7 +67,7 @@ busy() {
   done
   return 1
 }
-note() { echo "$(date +%T) $*" >> run.log; }
+note() { echo "$(date +%T) $*" | tee -a run.log; }
 jget() { python3 -c "import json,sys
 try:
     d=json.load(sys.stdin)
@@ -52,7 +76,13 @@ except Exception:
 print($1)"; }
 # pace: wait for other jobs, then until GAP seconds have passed since the last request.
 pace() {
-  while busy; do sleep 60; done
+  while busy; do
+    if [ -n "${MAX_WAIT_MIN:-}" ] && [ "$waited" -ge $((MAX_WAIT_MIN * 60)) ]; then
+      note "other USAspending jobs stayed active past MAX_WAIT_MIN ($MAX_WAIT_MIN); stopping (the next run resumes)"
+      exit 4
+    fi
+    sleep 60; waited=$((waited + 60))
+  done
   local now; now=$(date +%s)
   if [ $((now - last)) -lt "$GAP" ]; then sleep $((GAP - (now - last))); fi
   last=$(date +%s)
@@ -106,7 +136,7 @@ fetch() {
     esac
   done
   set -- $s2; rows=$2; url=$3
-  if [ "$rows" = "0" ]; then echo "empty $label" >> done.log; note "$label empty"; return 0; fi
+  if [ "$rows" = "0" ]; then echo "empty $label $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> done.log; note "$label empty"; return 0; fi
   f="zips/${label}_$(basename "$url")"
   pace
   if curl -s -f -A "$UA" -o "$f.part" "$url" && ! grep -q "Access Denied" "$f.part" \
@@ -166,10 +196,44 @@ for fy in $YEARS; do
   done 3< <(windows "$fy" "$WINDOW")
   note "FY$fy pass finished"
 done
-if [ "${TAIL:-0}" = 1 ]; then
+if [ "${REFRESH:-0}" = 1 ]; then
+  # The windows due today by their tier (build_subawards.py plan; stdlib only, reads done.log, asks nothing).
+  if ! plan=$("$PY" -I "$SCRIPTS/build_subawards.py" plan . --today "$TODAY" --max "${MAX_PER_RUN:-12}" --window "$WINDOW" 2>plan.err); then
+    note "plan failed: $(head -c 300 plan.err)"; exit 1
+  fi
+  note "refresh: $(grep -c . <<<"$plan") windows due; $(tail -c 600 plan.err)"
+  while read -r -u 5 label s e; do
+    [ -n "$label" ] || continue
+    if [ "$label" = TAIL ]; then
+      label="TAIL${s}_${e}_${TODAY}"
+      done_already "$label" && continue
+    fi
+    fetch "$label" "$s" "$e" || failed=$((failed+1))
+  done 5<<<"$plan"
+elif [ "${TAIL:-0}" = 1 ]; then
   read -r ts te < <(tail_window)
   label="TAIL${ts}_${te}_${TODAY}"
   done_already "$label" || fetch "$label" "$ts" "$te" || failed=$((failed+1))
+fi
+if [ "${BUILD:-0}" = 1 ]; then
+  OUT=${OUT:-subawards.duckdb}
+  if [ -e "$OUT" ] && [ ! done.log -nt "$OUT" ]; then
+    note "nothing new since $OUT was built"
+  else
+    note "building $OUT"
+    if [ "${BUILD_LOCAL:-0}" = 1 ]; then
+      "$PY" "$SCRIPTS/build_subawards.py" build . stage "$OUT" --allow-empty
+    else
+      docker run --rm --init --label mcp-origin.job=usaspending-copy-subawards --user "$(id -u):$(id -g)" \
+        --network none --memory "${MEMORY_CAP:-6g}" --memory-swap "${MEMORY_CAP:-6g}" --cpus 2 --cpu-shares 256 \
+        -e TMPDIR=/sub/stage -v "$PWD:/sub" -v "$SCRIPTS:/scripts:ro" --entrypoint nice \
+        "${IMAGE:-mcp-origin/usaspending-copy:live}" -n 15 ionice -c3 \
+        python /scripts/build_subawards.py build /sub /sub/stage "/sub/$OUT" --allow-empty
+    fi
+    rc=$?
+    if [ "$rc" != 0 ]; then note "ALERT build failed (exit $rc); the live file stays"; exit 6; fi
+    note "built: $("$PY" -I "$SCRIPTS/build_subawards.py" prune . --stage stage)"
+  fi
 fi
 if [ "$failed" -gt 0 ]; then note "$failed windows failed; run again to retry them"; exit 1; fi
 note "all done"

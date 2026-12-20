@@ -229,6 +229,124 @@ def test_tail_rows_covered_by_a_later_quarter_are_dropped(tmp_path):
     assert bs.verify_file(out, str(tmp_path), recount=True)["ok"]
 
 
+def _stamp(day: dt.date) -> str:
+    return f"{day}_H01M02S03123456"
+
+
+def test_a_window_asked_again_is_replaced_whole(tmp_path):
+    """The tiered refresh asks FY2026Q1 again: the build reads only the newest zip of the label (no row of the older
+    download survives, even one the newer download no longer has), verify holds, and prune moves the older zip out."""
+    old = dt.date(2026, 11, 1)
+    add_window(tmp_path, "FY2016", [sub(IDV, "S-1", "5.00", "2016-03-01", base="2015-01-05")], stamp=_stamp(old))
+    add_window(tmp_path, "FY2026Q1", [sub(TO2, "Q-1", "1.00", "2025-10-05"), sub(TO2, "GONE", "9.00", "2025-11-05")],
+               stamp=_stamp(old))
+    ns = SimpleNamespace(dir=str(tmp_path), stage_dir=os.path.join(tmp_path, "stage"),
+                         out=os.path.join(tmp_path, "s.duckdb"), allow_empty=False, threads=1, memory="256MB")
+    bs.build(ns)
+    add_window(tmp_path, "FY2026Q1", [sub(TO2, "Q-1", "1.50", "2025-10-05"), sub(TO2, "NEW", "2.00", "2025-12-01")],
+               stamp=_stamp(dt.date(2026, 12, 18)))
+    bs.build(ns)
+    con = duckdb.connect(ns.out, read_only=True)
+    rows = con.execute("SELECT sa_window, subaward_number, sa_amount::VARCHAR FROM sub_contract ORDER BY 1, 2").fetchall()
+    gen = dict(con.execute("SELECT label, generated::DATE FROM sub_window").fetchall())
+    con.close()
+    assert rows == [("FY2016", "S-1", "5.00"), ("FY2026Q1", "NEW", "2.00"), ("FY2026Q1", "Q-1", "1.50")]
+    assert gen == {"FY2016": old, "FY2026Q1": dt.date(2026, 12, 18)}
+    assert bs.verify_file(ns.out, str(tmp_path), recount=True)["ok"]
+    did = bs.prune(str(tmp_path), ns.stage_dir)
+    assert did["moved"] == [f"FY2026Q1_All_Subawards_{_stamp(old)}.zip"] and did["deleted"] == []
+    assert sorted(os.listdir(tmp_path / "zips")) == [f"FY2016_All_Subawards_{_stamp(old)}.zip",
+                                                     f"FY2026Q1_All_Subawards_{_stamp(dt.date(2026, 12, 18))}.zip"]
+    # A third download: the second moves out, the first (now two back) is deleted; the build still verifies.
+    add_window(tmp_path, "FY2026Q1", [sub(TO2, "Q-1", "1.50", "2025-10-05")], stamp=_stamp(dt.date(2026, 12, 20)))
+    bs.build(ns)
+    did = bs.prune(str(tmp_path), ns.stage_dir)
+    assert did["moved"] == [f"FY2026Q1_All_Subawards_{_stamp(dt.date(2026, 12, 18))}.zip"]
+    assert did["deleted"] == [f"FY2026Q1_All_Subawards_{_stamp(old)}.zip"]
+    assert bs.verify_file(ns.out, str(tmp_path))["ok"]
+
+
+def test_empty_windows_carry_the_time_asked(tmp_path):
+    add_window(tmp_path, "FY2016", [sub(IDV, "S-1", "5.00", "2016-03-01", base="2015-01-05")])
+    with open(tmp_path / "done.log", "a") as f:
+        f.write("empty FY2017 2026-12-19T16:31:05Z\n")
+    ns = SimpleNamespace(dir=str(tmp_path), stage_dir=os.path.join(tmp_path, "stage"),
+                         out=os.path.join(tmp_path, "s.duckdb"), allow_empty=False, threads=1, memory="256MB")
+    bs.build(ns)  # no --allow-empty needed: the window's day is known
+    con = duckdb.connect(ns.out, read_only=True)
+    assert con.execute("SELECT generated::VARCHAR FROM sub_window WHERE label = 'FY2017'").fetchone()[0] == \
+        "2026-12-19 16:31:05"
+    con.close()
+    assert bs.generated_day(bs.read_done(str(tmp_path))["FY2017"]) == dt.date(2026, 12, 19)
+
+
+def test_tiers():
+    today = dt.date(2026, 12, 20)
+    assert bs.tier(dt.date(2026, 9, 30), "fy", today)[0] == "hot"
+    assert bs.tier(dt.date(2026, 6, 30), "fy", today)[0] == "hot"  # 173 days ago
+    assert bs.tier(dt.date(2026, 3, 31), "fy", today)[0] == "warm"
+    assert bs.tier(dt.date(2024, 12, 31), "fy", today)[0] == "warm"  # 719 days
+    assert bs.tier(dt.date(2024, 9, 30), "fy", today)[0] == "cold"
+    assert bs.tier(dt.date(2027, 10, 2), "tail", today)[0] == "hot"
+    for _name, _within, refresh, max_age in bs.TIERS:
+        assert refresh < max_age  # a day to spare at least, so a missed run does not stale the window
+
+
+def _done_log(folder, lines):
+    os.makedirs(os.path.join(folder, "zips"), exist_ok=True)
+    with open(os.path.join(folder, "done.log"), "w") as f:
+        for label, day in lines:
+            f.write(f"done {label} 3 rows zips/{label}_All_Subawards_{_stamp(day)}.zip 1 MB\n" if day else
+                    f"empty {label}\n")
+
+
+def test_plan_asks_by_tier(tmp_path):
+    today = dt.date(2026, 12, 20)
+
+    def d(days):
+        return today - dt.timedelta(days=days)
+    _done_log(tmp_path, [("FY2026Q4", d(days=2)), ("FY2026Q3", d(days=1)),        # hot: one due
+                         ("FY2026Q2", d(days=7)), ("FY2026Q1", d(days=3)),        # warm: one due
+                         ("FY2016Q1", d(days=28)), ("FY2016Q2", d(days=20)), ("FY2016Q3", d(days=5)),  # cold
+                         ("FY2015Q1", None),                                      # unknown age: due first
+                         ("TAIL2026-10-01_2027-10-02_2026-12-19", today)])
+    todo, rep = bs.plan(bs.read_done(str(tmp_path)), today)
+    labels = [t[0] for t in todo]
+    assert "TAIL" not in labels and rep["tail"] is None  # asked yesterday
+    assert labels[0] == "FY2026Q4" and rep["hot"] == ["FY2026Q4"]
+    assert rep["due"] == ["FY2015Q1", "FY2016Q1", "FY2026Q2"] and rep["unknown_age"] == ["FY2015Q1"]
+    # Past half its interval, FY2016Q2 would top the run up to a day's share (1 here), but three are due already.
+    assert rep["early"] == [] and len(labels) == 4
+    assert ("FY2026Q2", dt.date(2026, 1, 1), dt.date(2026, 3, 31)) in todo
+    # Two days on, the tail is due again; and a cap holds warm and cold windows back (never hot ones).
+    todo, rep = bs.plan(bs.read_done(str(tmp_path)), today + dt.timedelta(days=2), max_per_run=1)
+    assert todo[0] == ("TAIL", dt.date(2026, 10, 1), dt.date(2027, 10, 2))
+    assert rep["hot"] == ["FY2026Q3", "FY2026Q4"] and rep["due"] == ["FY2015Q1"] and "FY2016Q1" in rep["held"]
+    # A new quarter: the tail moves on at once.
+    todo, rep = bs.plan(bs.read_done(str(tmp_path)), dt.date(2027, 1, 1))
+    assert todo[0] == ("TAIL", dt.date(2027, 1, 1), dt.date(2028, 1, 2)) and rep["tail"].startswith("a new window")
+
+
+def test_plan_spreads_windows_downloaded_together(tmp_path):
+    """64 quarters downloaded on one day, refreshed by a daily run: no run asks more than the cap, and once spread
+    every warm and cold window stays under its tier's limit."""
+    start = dt.date(2026, 12, 20)
+    gen = {f"FY{fy}Q{q}": start for fy in range(2011, 2027) for q in range(1, 5)}
+    worst, most = 0, 0
+    for n in range(1, 120):
+        today = start + dt.timedelta(days=n)
+        _done_log(tmp_path, sorted(gen.items()))
+        todo, _rep = bs.plan(bs.read_done(str(tmp_path)), today)
+        fiscal = [t[0] for t in todo if t[0] != "TAIL" and bs.tier(t[2], "fy", today)[0] != "hot"]
+        most = max(most, len(fiscal))
+        for label in [t[0] for t in todo if t[0] != "TAIL"]:
+            gen[label] = today
+        if n > 40:
+            worst = max(worst, max((today - g).days - bs.tier(bs.window_dates(lb)[1], "fy", today)[2]
+                                   for lb, g in gen.items()))
+    assert most <= bs.MAX_PER_RUN and worst <= 0
+
+
 def test_verify_finds_a_broken_file(tmp_path):
     out = build_fixture(tmp_path)
     con = duckdb.connect(out)
@@ -384,6 +502,44 @@ def test_freshness_and_coverage(srv, monkeypatch):
     assert key is not None
 
 
+def test_each_answer_is_as_fresh_as_its_windows(srv):
+    """Tiered refresh: an answer reads every window from its award's first day through the tail, each within its
+    tier's limit; the answer's data date is the oldest of those windows' days."""
+    count = "/api/v2/awards/count/subaward/{}/"
+    meta = dict(srv.sa.ready()[1])
+    today = dt.date.today()
+
+    def aged(**days):  # label prefix -> age in days (FY2016 is cold: it ended in 2016)
+        return [(lb, k, eff, end, today - dt.timedelta(days=next((v for p, v in days.items() if lb.startswith(p)),
+                                                                    gen and (today - gen).days)))
+                for lb, k, eff, end, gen in meta["windows"]]
+    try:
+        srv.sa._STATE["meta"] = {**meta, "windows": aged(FY2016=30)}
+        got = ask(srv, "GET", count.format(IDV))
+        assert got["answer"] == {"subawards": 2} and got["data_date"] == str(today - dt.timedelta(days=30))
+        assert ask(srv, "GET", count.format(TO2))["data_date"] == STAMP[:10]  # FY2016 is not in its life
+        srv.sa._STATE["meta"] = {**meta, "windows": aged(FY2016=36)}  # past the cold limit (35)
+        assert ask(srv, "GET", count.format(IDV)) == {"pass": "subaward_window_stale"}
+        assert ask(srv, "GET", count.format(TO2))["answer"] == {"subawards": 6}
+        # A recent (hot) window past 3 days: every award whose life reaches it passes.
+        recent = next(lb for lb, k, eff, end, _g in meta["windows"] if k == "fy" and eff <= RECENT <= end) \
+            if any(k == "fy" and eff <= RECENT <= end for _lb, k, eff, end, _g in meta["windows"]) else "TAIL"
+        srv.sa._STATE["meta"] = {**meta, "windows": aged(**{recent: 4})}
+        if recent == "TAIL":
+            srv.sa._STATE["meta"]["tail_day"] = today - dt.timedelta(days=4)
+            assert ask(srv, "GET", count.format(TO2)) == {"pass": "subawards_stale"}
+        else:
+            assert ask(srv, "GET", count.format(TO2)) == {"pass": "subaward_window_stale"}
+        # A window of unknown age (an older empty line): fails closed.
+        srv.sa._STATE["meta"] = {**meta, "windows": [(lb, k, eff, end, None if lb == "FY2016" else g)
+                                                     for lb, k, eff, end, g in meta["windows"]]}
+        assert ask(srv, "GET", count.format(IDV)) == {"pass": "subaward_window_stale"}
+        h = srv.sa.health()
+        assert h["windows_over_max_age"] == ["FY2016"] and sum(h["windows_by_tier"].values()) == len(meta["windows"])
+    finally:
+        srv.sa._STATE.update(meta=None, key=None)
+
+
 def test_health_reports_subawards(srv):
     from starlette.testclient import TestClient
     h = TestClient(srv.app).get("/health").json()
@@ -483,3 +639,100 @@ def test_get_subawards_tail_window(tmp_path):
     done = (run / "done.log").read_text().splitlines()[-1]
     assert done.startswith(f"done {label} 1 rows zips/{label}_All_Subawards_")
     assert bs.read_done(str(run))[label]["kind"] == "tail"
+
+
+# ---------------------------------------------------------------------------
+# get_subawards.sh REFRESH=1 BUILD=1: the tiered refresh end to end against a local stand-in (no request leaves
+# this machine; sleep is a no-op on PATH so the test does not wait out the pacing)
+# ---------------------------------------------------------------------------
+
+def _zip_bytes(rows: list[dict], stamp: str) -> bytes:
+    import io
+    import tempfile
+    buf = io.BytesIO()
+    with tempfile.TemporaryDirectory() as t:
+        p = os.path.join(t, "c.csv")
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            write_csv(p, C_HEADER, rows)
+            z.write(p, f"All_Contracts_Subawards_{stamp[:20]}_1.csv")
+            write_csv(p, A_HEADER, [])
+            z.write(p, f"All_Assistance_Subawards_{stamp[:20]}_1.csv")
+    return buf.getvalue()
+
+
+class _RangeStub(http.server.BaseHTTPRequestHandler):
+    """Each bulk request's window gets one subaward dated on its first day, in a zip stamped today."""
+    ranges: list = []
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, data: bytes, ctype="application/json"):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        r = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))["filters"]["date_range"]
+        _RangeStub.ranges.append((r["start_date"], r["end_date"]))
+        self._send(json.dumps({"status_url": f"http://127.0.0.1:{self.server.server_port}/status?"
+                                             f"w={r['start_date']}_{r['end_date']}"}).encode())
+
+    def do_GET(self):
+        port = self.server.server_port
+        if self.path.startswith("/status"):
+            w = self.path.split("=", 1)[1]
+            self._send(json.dumps({"status": "finished", "total_rows": 1, "file_url": f"http://127.0.0.1:{port}/f/{w}/"
+                                   f"All_Subawards_{_stamp(dt.date.today())}.zip"}).encode())
+            return
+        start = self.path.split("/")[2].split("_")[0]
+        self._send(_zip_bytes([sub(TO2, f"R-{start}", "7.00", start)], _stamp(dt.date.today())), "application/zip")
+
+
+@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("curl")), reason="needs bash and curl")
+def test_get_subawards_refresh_and_build(tmp_path):
+    today = dt.date.today()
+    ts, te = bs.tail_window(today)
+    prev_end = ts - dt.timedelta(days=1)
+    prev = f"FY{_fy(prev_end)}Q{((prev_end.month - 10) % 12) // 3 + 1}"
+    assert bs.window_dates(prev)[1] == prev_end
+    run = tmp_path / "run"
+    d3 = today - dt.timedelta(days=3)
+    # The ordinary pass has nothing to ask (YEARS=2016 is done); the hot quarter and the tail are 3 days old (due,
+    # every 2 days), FY2016 (cold, every 28 days) is not.
+    add_window(run, "FY2016", [sub(IDV, "S-100", "1000.00", "2016-03-01", base="2015-01-05")], stamp=_stamp(d3))
+    add_window(run, prev, [sub(TO2, "OLD-Q", "1.00", bs.window_dates(prev)[0])], stamp=_stamp(d3))
+    add_window(run, f"TAIL{ts}_{te}_{d3}", [sub(TO2, "OLD-T", "1.00", ts)], stamp=_stamp(d3))
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (bin_ / "sleep").chmod(0o755)
+    _RangeStub.ranges = []
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeStub)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "USASPENDING_API": f"http://127.0.0.1:{httpd.server_port}",
+           "YEARS": "2016", "REFRESH": "1", "BUILD": "1", "BUILD_LOCAL": "1", "PYTHON": sys.executable,
+           "TODAY": str(today), "GAP": "2", "PAUSE_FILE": str(tmp_path / "no-pause")}
+    script = os.path.join(os.path.dirname(HERE), "get_subawards.sh")
+    try:
+        r = subprocess.run(["bash", script, str(run)], env=env, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, (r.stdout, r.stderr, (run / "run.log").read_text())
+        assert sorted(_RangeStub.ranges) == sorted([(str(ts), str(te)), tuple(map(str, bs.window_dates(prev)[:2]))])
+        con = duckdb.connect(str(run / "subawards.duckdb"), read_only=True)
+        nums = sorted(x[0] for x in con.execute("SELECT subaward_number FROM sub_contract").fetchall())
+        con.close()
+        # The refreshed windows hold only their new rows; FY2016 is untouched.
+        assert nums == sorted(["S-100", f"R-{bs.window_dates(prev)[0]}", f"R-{ts}"])
+        assert bs.verify_file(str(run / "subawards.duckdb"), str(run), recount=True)["ok"]
+        assert sorted(os.listdir(run / "zips-superseded")) == sorted(
+            [f"{prev}_All_Subawards_{_stamp(d3)}.zip", f"TAIL{ts}_{te}_{d3}_All_Subawards_{_stamp(d3)}.zip"])
+        assert not (run / "stage" / f"TAIL{ts}_{te}_{d3}.json").exists()
+        # Run again the same day: nothing is due, nothing is asked, nothing is rebuilt.
+        n, mtime = len(_RangeStub.ranges), os.path.getmtime(run / "subawards.duckdb")
+        r = subprocess.run(["bash", script, str(run)], env=env, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and len(_RangeStub.ranges) == n
+        assert os.path.getmtime(run / "subawards.duckdb") == mtime and "nothing new" in r.stdout
+    finally:
+        httpd.shutdown()
