@@ -671,3 +671,109 @@ def test_coverage_counts_why_codes_are_not_named():
     assert cov["codes_named"] == 1 and cov["codes_known"] == 3
     assert cov["unnamed_codes"] == {"3601": "name or top-tier table id missing", "3602": "more than one row has the code"}
     assert rs.subtier_coverage(dict(snap, toptier_ids_verified=False))["codes_named"] == 0
+
+
+# Shared-name sub-tier codes (FAS 4730 / 4732 / 4735): one award detail lookup per code proves its agency row.
+
+def _fas_snapshot():
+    fas = {"id": 633, "toptier_flag": False, "toptier_code": "047", "toptier_abbreviation": "GSA",
+           "toptier_name": "General Services Administration", "subtier_name": "Federal Acquisition Service",
+           "subtier_abbreviation": "FAS", "subtier_code": None, "toptier_agency_id": 614}
+    pbs = dict(fas, id=640, subtier_name="Public Buildings Service", subtier_abbreviation="PBS", subtier_code="4740")
+    return {"complete": True, "toptier_ids_verified": True, "toptier_agency_ids": {"047": 614}, "rows": [fas, pbs],
+            "id_by_subtier_code": {"4740": 640}, "award_checks": [],
+            "subtier_codes_by_toptier": {"047": {"FEDERAL ACQUISITION SERVICE": ["4730", "4732", "4735"],
+                                                 "PUBLIC BUILDINGS SERVICE": ["4740"],
+                                                 "OFFICE OF SMALL BUSINESS UTILIZATION": ["4728", "4772"]}}}
+
+
+def _detail(rid, code, name="Federal Acquisition Service", abbr="FAS", top="047"):
+    return {"id": 1, "awarding_agency": {"id": rid, "has_agency_page": True, "office_agency_name": "X",
+                                         "toptier_agency": {"name": "General Services Administration", "code": top,
+                                                            "abbreviation": "GSA", "slug": "x"},
+                                         "subtier_agency": {"name": name, "code": code, "abbreviation": abbr}}}
+
+
+def test_shared_name_codes_are_proven_one_award_each(tmp_path):
+    import ref_snapshot as rs
+    snap = _fas_snapshot()
+    answers = {"A30": _detail(633, "4730"), "A32": _detail(634, "4732", abbr="FAS-ITC"),
+               "A35": _detail(634, "4735"),          # the same id as 4732: neither is proven
+               "A28": _detail(640, "4728", name="Office of Small Business Utilization"),  # 4740's row
+               "A72": _detail(700, "4730", name="Office of Small Business Utilization")}  # another code's award
+    asked = []
+
+    def live(method, path, body):
+        asked.append(path)
+        return answers[path.rsplit("/", 2)[1]]
+    http = _fake_http(tmp_path, live)
+    picks = {"4730": "A30", "4732": "A32", "4735": "A35", "4728": "A28", "4772": "A72"}
+    gaps = []
+    assert sorted(rs.shared_name_codes(snap)) == ["4728", "4730", "4732", "4735", "4772"]
+    assert rs.prove_shared_codes(http, snap, picks, gaps) == 5 and len(asked) == 5
+    assert snap["shared_name_codes"] == {"4730": {
+        "id": 633, "subtier_name": "Federal Acquisition Service", "subtier_abbreviation": "FAS", "toptier_code": "047",
+        "toptier_name": "General Services Administration", "toptier_abbreviation": "GSA", "toptier_agency_id": 614,
+        "award": "A30", "source": "award detail"}}
+    why = snap["shared_name_unproven"]
+    assert why["4732"].startswith("id 634 came out for codes 4732, 4735") and why["4735"] == why["4732"]
+    assert "agency row of code 4740" in why["4728"] and "awarding sub-tier 4730" in why["4772"]
+    assert any("4 of 5 shared-name" in g for g in gaps)
+    # Cached: asking again sends nothing; a code without an award in the copy is not asked at all.
+    asked.clear()
+    rs.prove_shared_codes(http, snap, {"4730": "A30"}, [])
+    assert asked == [] and snap["shared_name_unproven"]["4732"].startswith("no award in the copy")
+    cov = rs.subtier_coverage(snap)
+    assert cov["codes_proven_shared_name"] == 1 and cov["codes_named"] == 1  # 4740 only: server.py names it
+    assert cov["unnamed_codes"]["4730"].endswith("(id proven by award detail)")
+
+
+def test_shared_code_awards_come_from_the_copy(tmp_path):
+    import duckdb
+    import ref_snapshot as rs
+    db = str(tmp_path / "copy.duckdb")
+    con = duckdb.connect(db)
+    con.execute("CREATE TABLE awards (contract_award_unique_key VARCHAR, awarding_sub_agency_code VARCHAR, "
+                "action_date DATE)")
+    con.execute("INSERT INTO awards VALUES ('CONT_AWD_OLD_4732', '4732', '2020-01-01'), "
+                "('CONT_AWD_NEW_4732', '4732', '2026-12-01'), ('CONT_AWD_X_4730', '4730', '2026-11-01'), "
+                "('CONT_AWD_Y_4740', '4740', '2026-12-10')")
+    con.close()
+    assert rs.pick_shared_awards({"4732", "4730", "4735"}, copy_db=db) == {"4732": "CONT_AWD_NEW_4732",
+                                                                           "4730": "CONT_AWD_X_4730"}
+    f = tmp_path / "picks.json"
+    f.write_text(json.dumps({"4732": "CONT_AWD_A", "9999": "CONT_AWD_B"}))
+    assert rs.pick_shared_awards({"4732"}, awards_file=str(f)) == {"4732": "CONT_AWD_A"}
+    # The container script runs the same query (docker exec); here it runs with this Python against the file.
+    import subprocess
+    import sys
+    env = {**os.environ, "USASPENDING_COPY_DIR": str(tmp_path)}
+    (tmp_path / "manifest.json").write_text(json.dumps({"base": "."}))
+    r = subprocess.run([sys.executable, "-c", rs._PICK_SCRIPT % rs.SHARED_PICK_SQL], input=b'["4732"]',
+                       capture_output=True, env=env)
+    assert json.loads(r.stdout) == {"4732": "CONT_AWD_NEW_4732"}, r.stderr
+
+
+def test_main_shared_codes_part_updates_agencies_json(monkeypatch, tmp_path):
+    import ref_snapshot as rs
+    (tmp_path / "agencies.json").write_text(json.dumps(_fas_snapshot()))
+    picks = tmp_path / "picks.json"
+    picks.write_text(json.dumps({"4732": "A32"}))
+    calls = []
+
+    class Http(rs.Http):
+        def call(self, method, path, body):
+            calls.append(path)
+            return _detail(634, "4732", abbr="FAS")
+    monkeypatch.setattr(rs, "Http", Http)
+    assert rs.main(["--out", str(tmp_path), "--only", "shared_codes", "--shared-code-awards", str(picks)]) == 0
+    a = json.loads((tmp_path / "agencies.json").read_text())
+    assert calls == ["/api/v2/awards/A32/"] and a["shared_name_codes"]["4732"]["id"] == 634
+    assert a["rows"] == _fas_snapshot()["rows"]  # the autocomplete rows (and so its answers) are unchanged
+    snap = json.loads((tmp_path / "snapshot.json").read_text())
+    assert snap["counts"]["subtier_codes_proven_shared_name"] == 1
+    # Without a copy to pick from, nothing is asked and the gap says why.
+    calls.clear()
+    assert rs.main(["--out", str(tmp_path), "--only", "shared_codes"]) == 0
+    assert calls == [] and any("give --copy-container" in g for g in json.loads(
+        (tmp_path / "snapshot.json").read_text())["gaps"])

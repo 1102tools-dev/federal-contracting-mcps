@@ -242,6 +242,24 @@ pages that the old per-agency `list_agencies` call used to skip (an estimated 10
 `agencies.json` `toptier_ids_verified`, `snapshot.json` `counts.subtier_codes_named`, and run
 `compare_live.py --only spending_by_category`.
 
+Shared-name sub-tier codes. Where one name has several codes in its top tier (FAS 4730 / 4732 / 4735; 21 codes under
+10 names in the 2026-12-20 snapshot), live's agency autocomplete merges them into one row with no code, so the sweep
+cannot say which agency id and abbreviation each code has, and their category rows pass
+(`category_subagency_shared_name`). Live keeps them apart (`Agency.subtier_agency` is one-to-one), and award detail
+shows the same agency row the category does. So `ref_snapshot.py` picks one recent award per such code from the copy
+(the awards table's latest awarding sub-tier code; nothing asked live), asks `/api/v2/awards/{id}/` once per code
+(cached in `_cache`), and records `awarding_agency.id` and the sub-tier name and abbreviation in `agencies.json`
+`shared_name_codes` when the answer shows that code under the expected top tier and name; `shared_name_unproven` says
+why for the rest (no award in the copy, another code in the answer, two codes with one id). With the agencies run, or
+alone on the existing file:
+
+    python3 -I ref_snapshot.py --out /var/lib/usaspending-copy/ref --only shared_codes \
+        --copy-container mcp-origin-usaspending-copy-1          (about 21 requests; --copy-db FILE in the image,
+                                                                 or --shared-code-awards picks.json)
+
+`snapshot.json` `counts.subtier_codes_proven_shared_name` counts them. server.py does not read `shared_name_codes`
+yet, so these codes still pass until it does.
+
 ## Passes by design (contracts copy)
 
 - FPDS deletions between full files. The daily changes carry new and changed transactions only; deletions arrive
@@ -700,8 +718,17 @@ live's order among equal sort values is unknown.
 
 Answered only for contract and IDV ids the contracts copy holds, otherwise passed:
 
-- the file is younger than `USASPENDING_SUBAWARDS_MAX_AGE_DAYS` (3) by its data date, the oldest window's
-  generation day (`subawards_stale`): reports filed or corrected since are not in it, so refresh it as below;
+- the tail window is at most `USASPENDING_SUBAWARDS_MAX_AGE_DAYS` (3) days old by its generation day
+  (`subawards_stale`; every answer reads the tail), and every window holding a day from the award's first day
+  through the tail's end is no older than its tier allows (`subaward_window_stale`): 3 days for windows that ended
+  within 183 days, `USASPENDING_SUBAWARDS_WARM_MAX_AGE_DAYS` (10) within two years,
+  `USASPENDING_SUBAWARDS_COLD_MAX_AGE_DAYS` (35) before; a window of unknown age (an empty window from an older
+  `done.log` line) fails closed. The answer's `data_date` is the oldest generation day among those windows. Why
+  every window of the award's life: a row sits in the window of its own `sub_action_date` (the bulk download's
+  `action_date` filter maps to `sub_action_date`, `SubawardSearchTimePeriod`), which can be any day of the prime
+  award's life, and a late or corrected report can land in any of them. Nothing in a row says which windows changed:
+  `action_date` is the prime award's earliest action and `last_modified_date` is the prime award's
+  (`subaward_search.py`), so the bulk download's `last_modified_date` filter cannot find changed subawards;
 - the prime award's base action date is on or after 2007-10-01: its rows carry it (one value, else
   `subaward_base_dates`), or with no rows the copy's earliest action of the award is its base (modification 0) and on
   or after that day (`subaward_award_before_index`);
@@ -728,8 +755,53 @@ Tables: `sub_contract`, `sub_assistance`, `sub_award` (rows and amount per prime
 
 To turn it on: mount the file's folder read-only into the query service and set `USASPENDING_SUBAWARDS_DB`, run
 `compare_live.py --only search_subawards,get_award_subaward_count`, then add the two tools to `USASPENDING_COPY_TOOLS`.
-To refresh: run `get_subawards.sh` into a new folder (a fresh `done.log`; YEARS from 2008 if the first run had them),
-build there, and move the new file over the live one (the service reopens it within seconds).
+
+### Tiered refresh (usaspending-copy-subawards.timer, off by default)
+
+Asking all ~65 windows again every 3 days would be about 150 bulk generations a week. Most changes land in recent
+windows (subawards are reported by the end of the month after the subaward, many later, and corrected or deleted at
+any time), so each window is asked again by how long ago it ended (`build_subawards.TIERS`):
+
+| tier | windows | asked again every | answers use it while at most |
+|---|---|---|---|
+| hot | the tail, and windows that ended within 183 days (2 to 3 quarters) | 2 days | 3 days old |
+| warm | ended within two years (about 6 quarters) | 7 days | 10 days |
+| cold | older (about 56 quarters from FY2011) | 28 days | 35 days |
+
+`get_subawards.sh` with `REFRESH=1` runs the ordinary pass (windows that ended and were never asked, such as the
+quarter just ended), then asks the windows `build_subawards.py plan DIR` says are due: every due hot window and the
+tail, and warm and cold windows most overdue first, at most `MAX_PER_RUN` (12) a run, topped up with windows past
+half their interval up to a day's average share, so windows downloaded together spread out over the first cycle
+(a simulated year of daily runs from 64 quarters downloaded on one day: no run past the cap, no window past its
+limit). A window asked again gets a new `done.log` line and zip; the build reads only a label's newest line, so a
+window's rows are replaced whole and never mixed with an older download of it. A refreshed quarter that fails keeps
+its older zip (it is not split into months, which would overlap it) and ages until the next run asks it. With
+`BUILD=1` it then builds when `done.log` is newer than `subawards.duckdb` (in the copy's image, no network; the live
+file changes only by the build's rename after verify), and `build_subawards.py prune` moves replaced zips to
+`zips-superseded/`, keeping one previous zip per window and deleting older ones (older tails count as one window).
+Empty windows are now recorded with the time asked (`empty LABEL 2026-12-20T16:31:05Z`), which is their date.
+
+Request volume, with ~65 quarters: about 10 hot fetches (the tail and two quarters every 2 days), 6 warm and 14 cold
+a week, so about 30 bulk generations a week against ~150 for everything every 3 days. Each is one POST, the status
+polls (5 s apart for the first half minute, then 30 s; about 10-25 for a quarter that takes 5-10 minutes to
+generate) and one download: roughly 400-800 requests a week, one at a time, at least `GAP` (3) seconds apart. The
+same rules as every USAspending job here: a 403, 429 or "Access Denied" stops the run (exit 2); it waits while the
+contracts sync, compare, File C refresh or a reference refresh is active or `/run/usaspending-pause` exists (exit 4
+after `MAX_WAIT_MIN`, 720 in the unit). Exit 1: built, but some windows failed (their older zips used); exit 6: the
+build failed and the live file stayed; exit 3: another run holds the folder.
+
+Run steps (on the Origin):
+
+1. Download every window once into the folder the unit uses (or link it there), owned by the account that runs the
+   origin server: `TAIL=1 ./get_subawards.sh /var/lib/usaspending-subawards` (and `YEARS="2008 2009 2010"` for
+   awards begun in FY2008-FY2010). Build and verify once by hand as above.
+2. Mount `/var/lib/usaspending-subawards` read-only into the query service and set `USASPENDING_SUBAWARDS_DB` to its
+   `subawards.duckdb`.
+3. Dry look at what a run would ask: `python3 -I build_subawards.py plan /var/lib/usaspending-subawards` (asks
+   nothing).
+4. Turn the refresh on: `touch /var/lib/usaspending-subawards/refresh-enabled` (the timer runs daily at 16:30 UTC;
+   `rm` the file to turn it off again). Watch `journalctl -u usaspending-copy-subawards` and the folder's `run.log`;
+   `/health`'s `subawards.windows_over_max_age` lists windows that answers currently pass on.
 
 ## compare_live.py
 

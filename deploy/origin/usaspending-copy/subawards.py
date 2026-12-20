@@ -22,7 +22,15 @@ file carries broker_subaward_id: id is null, as every internal id in the copy, a
 
 An award is answered only when all hold, otherwise Pass:
   - a contract or IDV generated id (CONT_AWD_ / CONT_IDV_) the contracts copy holds;
-  - the file is younger than MAX_AGE_DAYS (its data date: the oldest window's generation day);
+  - the tail window is at most MAX_AGE_DAYS old (its generation day; with no tail, the file's data date, the oldest
+    window's generation day), and every window from the award's first day through the tail's end is no older than
+    its tier allows (build_subawards.TIERS: MAX_AGE_DAYS for the tail and windows that ended within 183 days,
+    WARM_MAX_AGE_DAYS within two years, COLD_MAX_AGE_DAYS before). The windows are refreshed on the same tiers
+    (get_subawards.sh REFRESH=1), and the answer's data date is the oldest of those windows' generation days. Why
+    every window of the award's life: a subaward row sits in the window of its own sub_action_date (the bulk
+    download's action_date filter, SubawardSearchTimePeriod), which can be any day of the prime award's life, and a
+    late or corrected report can land in any of them; neither action_date (the prime's earliest action) nor
+    last_modified_date (the prime award's, subaward_search.py) says which windows changed;
   - its prime base action date is on or after 2007-10-01: its rows in the file carry it (one value), or, with no rows,
     the contracts copy's earliest action of the award is its base (modification 0) and on or after that day;
   - the downloaded windows cover every day from the award's first action date through the newest TAIL window's end
@@ -46,7 +54,9 @@ import build_subawards
 from filec import collation_safe
 
 DB_PATH = os.environ.get("USASPENDING_SUBAWARDS_DB") or ""
-MAX_AGE_DAYS = float(os.environ.get("USASPENDING_SUBAWARDS_MAX_AGE_DAYS", "3"))
+MAX_AGE_DAYS = float(os.environ.get("USASPENDING_SUBAWARDS_MAX_AGE_DAYS", "3"))  # the tail and hot windows
+WARM_MAX_AGE_DAYS = float(os.environ.get("USASPENDING_SUBAWARDS_WARM_MAX_AGE_DAYS", "10"))
+COLD_MAX_AGE_DAYS = float(os.environ.get("USASPENDING_SUBAWARDS_COLD_MAX_AGE_DAYS", "35"))
 INDEX_START = dt.date(2007, 10, 1)  # subaward_es_view.sql: the bulk download's subawards (prime base action date)
 MAX_ROWS = 20_000
 KEY_RE = re.compile(r"CONT_(?:AWD|IDV)_\S+")
@@ -123,6 +133,12 @@ def ready() -> tuple[Any, dict[str, Any]]:
             tail = meta.get("tail")
             meta["tail_end"] = dt.date.fromisoformat(tail["end"]) if tail else None
             meta["day"] = dt.date.fromisoformat(meta["data_date"]) if meta.get("data_date") else None
+            # (label, kind, first day used, end, generation day or None) per window loaded, by first day
+            meta["windows"] = [(label, kind, eff, end, gen.date() if isinstance(gen, dt.datetime) else gen)
+                               for label, kind, eff, end, gen in con.execute(
+                                   "SELECT label, kind, eff_start, end_date, generated FROM sub_window "
+                                   "ORDER BY eff_start").fetchall()]
+            meta["tail_day"] = next((w[4] for w in meta["windows"] if tail and w[0] == tail["label"]), None)
         except (duckdb.Error, ValueError, KeyError, TypeError) as e:
             with _LOCK:
                 _STATE["error"] = type(e).__name__
@@ -131,10 +147,32 @@ def ready() -> tuple[Any, dict[str, Any]]:
             _STATE.update(key=_TLS.stat, meta=meta, error=None)
     if meta["day"] is None:
         raise Pass("subawards_no_data_date")
-    age = (dt.date.today() - meta["day"]).days
-    if not 0 <= age <= MAX_AGE_DAYS:
+    # Every answer reads the tail (an award's windows run through its end): a stale tail is stale for all. Older
+    # windows are judged per answer (window_ages).
+    day = meta["tail_day"] if meta.get("tail_end") else meta["day"]
+    if day is None or not 0 <= (dt.date.today() - day).days <= MAX_AGE_DAYS:
         raise Pass("subawards_stale")
     return con, meta
+
+
+def max_age(end: dt.date, kind: str, today: dt.date) -> float:
+    """The oldest a window may be for an answer to use it, by its tier (build_subawards.TIERS)."""
+    name = build_subawards.tier(end, kind, today)[0]
+    return {"hot": MAX_AGE_DAYS, "warm": WARM_MAX_AGE_DAYS, "cold": COLD_MAX_AGE_DAYS}[name]
+
+
+def stale_windows(meta: dict[str, Any], start: dt.date, end: dt.date, today: dt.date) -> tuple[list[str], Any]:
+    """(labels of the windows holding any day from start through end that are older than their tier allows or of
+    unknown age, the oldest generation day among those windows)."""
+    bad, oldest = [], None
+    for label, kind, eff, w_end, gen in meta["windows"]:
+        if w_end < start or eff > end:
+            continue
+        if gen is None or not 0 <= (today - gen).days <= max_age(w_end, kind, today):
+            bad.append(label)
+        if gen is not None and (oldest is None or gen < oldest):
+            oldest = gen
+    return bad, oldest
 
 
 def health() -> dict[str, Any]:
@@ -150,6 +188,17 @@ def health() -> dict[str, Any]:
         meta = _STATE["meta"] or {}
         out.update(error=_STATE["error"], data_date=meta.get("data_date"), coverage=meta.get("coverage"),
                    tail=meta.get("tail"), built_at=meta.get("built_at"))
+    today = dt.date.today()
+    tiers: dict[str, int] = {}
+    over = []
+    for label, kind, _eff, end, gen in meta.get("windows") or ():
+        name = build_subawards.tier(end, kind, today)[0]
+        tiers[name] = tiers.get(name, 0) + 1
+        if gen is None or not 0 <= (today - gen).days <= max_age(end, kind, today):
+            over.append(label)
+    if meta.get("windows"):
+        # Answers whose award's life touches one of these pass (subaward_window_stale) until the refresh asks it.
+        out.update(windows_by_tier=tiers, windows_over_max_age=over)
     return out
 
 
@@ -185,7 +234,10 @@ def award_totals(award_id: str, award_info: Callable[[str], dict[str, Any]]) -> 
         raise Pass("subawards_no_tail")
     if not covered(meta["ranges"], start, meta["tail_end"]):
         raise Pass("subaward_window_missing")
-    _TLS.data_date = meta["data_date"]
+    stale, oldest = stale_windows(meta, start, meta["tail_end"], dt.date.today())
+    if stale or oldest is None:
+        raise Pass("subaward_window_stale")
+    _TLS.data_date = oldest.isoformat()
     return int(n), (total if n else None)
 
 

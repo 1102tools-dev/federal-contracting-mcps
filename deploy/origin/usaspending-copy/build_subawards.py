@@ -5,6 +5,13 @@
                                                  stages what is missing, then every window -> one DuckDB file
     build_subawards.py verify OUT.duckdb [--dir DIR] [--recount]
                                                  read-only check (JSON; exit 1 on a problem)
+    build_subawards.py plan DIR [--today D] [--max N] [--window quarter|month]
+                                                 the windows a tiered refresh asks again today ("LABEL START END"
+                                                 lines; get_subawards.sh REFRESH=1); stdlib only, no file written
+    build_subawards.py prune DIR [--stage STAGE_DIR] [--keep N]
+                                                 after a good build: zips that a newer download of the same window
+                                                 replaced move to DIR/zips-superseded/ (the newest N kept there, the
+                                                 older deleted); older TAIL windows' staged files are removed
 
 DIR is get_subawards.sh's folder: done.log ("done LABEL ROWS rows FILE MB" / "empty LABEL") names each window and its
 zip (DIR/FILE). Labels: FY2011Q1 (fiscal quarter), FY2011P01 (fiscal month, P01 = October), FY2011 (a whole year from
@@ -19,6 +26,15 @@ after 2007-10-01), the rows from rpt.subaward_search, filtered on sub_action_dat
 (search/filters/time_period/query_types.py SubawardSearchTimePeriod). Each zip holds
 *_Contracts_Subawards_*_1.csv (d1: prime awards from FPDS) and *_Assistance_Subawards_*_1.csv (d2), numbered _2, ...
 past a million rows; column lists in download/v2/download_column_historical_lookups.py ("subaward_search").
+
+Refresh tiers (TIERS). A window can change after it was downloaded: subawards are reported late (FAR 52.204-10 asks
+for the end of the month after the subaward; many come later) and reports are corrected or deleted, so a window's rows
+are only as fresh as its zip. Most changes land in the newest windows, so get_subawards.sh REFRESH=1 asks a window
+again by how long ago it ended: the tail and windows that ended within 183 days every 2 days, those that ended within
+two years weekly, older ones every 28 days (plan()). A window asked again is replaced whole: done.log's newest line
+for a label names the zip that is staged and built, never rows of two downloads of one window. subawards.py checks
+each answer against the same tiers: every window from the award's first day through the tail must be younger than
+its tier's limit (3, 10 and 35 days by default).
 
 Every column is kept as published (text). Typed beside them: sa_key (prime_award_unique_key), sa_amount
 (subaward_amount), sa_action_date (subaward_action_date), sa_base_date (prime_award_base_action_date). Each CSV is
@@ -41,6 +57,7 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -50,13 +67,17 @@ import time
 import zipfile
 from decimal import Decimal, InvalidOperation
 
-import duckdb
+try:
+    import duckdb
+except ImportError:  # plan and prune run with the host's Python (get_subawards.sh), which has no DuckDB
+    duckdb = None
 
 SCHEMA = 1
 LABEL_RE = re.compile(r"^FY(\d{4})(?:Q([1-4])|P(\d{2}))?$")
 TAIL_RE = re.compile(r"^TAIL(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})$")
 DONE_RE = re.compile(r"^done (\S+) (\d+) rows (\S+)")
-EMPTY_RE = re.compile(r"^empty (\S+)$")
+# "empty LABEL" (older lines) or "empty LABEL 2026-12-20T16:31:05Z" (when it was asked: the window's date)
+EMPTY_RE = re.compile(r"^empty (\S+)(?: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z?)?$")
 STAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_H(\d{2})M(\d{2})S(\d+)")
 CATEGORY_RE = re.compile(r"(Contracts|Assistance)_Subawards")
 CATEGORIES = {"Contracts": "c", "Assistance": "a"}
@@ -64,6 +85,19 @@ REQUIRED = {"c": ["prime_award_unique_key", "prime_award_base_action_date", "sub
                   "subaward_action_date", "subawardee_name", "subaward_description"],
             "a": ["prime_award_unique_key", "subaward_amount", "subaward_action_date"]}
 TABLES = {"c": "sub_contract", "a": "sub_assistance"}
+# (tier, the window ended within this many days (None: any older), ask it again every N days, an answer may use it
+# while it is at most N days old). The ages are the defaults; subawards.py reads its limits from the environment.
+TIERS = (("hot", 183, 2, 3), ("warm", 730, 7, 10), ("cold", None, 28, 35))
+MAX_PER_RUN = 12  # warm and cold windows asked in one run at most (hot ones and the tail are never held back)
+
+
+def tier(end: dt.date, kind: str, today: dt.date) -> tuple[str, int, int]:
+    """(tier name, refresh days, default max age days) of a window that ends on `end`; the tail is always hot."""
+    ago = (today - end).days
+    for name, within, refresh, max_age in TIERS:
+        if kind == "tail" or within is None or ago <= within:
+            return name, refresh, max_age
+    raise AssertionError("TIERS must end with an open tier")
 
 
 def log(msg: str) -> None:
@@ -123,7 +157,8 @@ def read_done(folder: str) -> dict[str, dict]:
                 sys.exit(f"done.log line {n}: {err}")
             out[label] = {"label": label, "rows": int(d.group(2)) if d else None,
                           "file": os.path.join(folder, d.group(3)) if d else None,
-                          "start": start, "end": end, "kind": kind, "asked": asked}
+                          "start": start, "end": end, "kind": kind, "asked": asked,
+                          "empty_at": e.group(2) if e else None}
     return out
 
 
@@ -197,8 +232,9 @@ def stage_window(w: dict, stage_dir: str, threads: int = 1, memory: str = "1GB")
     label = w["label"]
     meta_path = os.path.join(stage_dir, label + ".json")
     if w["rows"] is None:
-        info = {"label": label, "zip": None, "rows": {"c": 0, "a": 0}, "done_rows": 0, "generated": None,
-                "files": []}
+        _unstage(stage_dir, label)
+        info = {"label": label, "zip": None, "rows": {"c": 0, "a": 0}, "done_rows": 0,
+                "generated": w.get("empty_at"), "files": []}
         with open(meta_path, "w") as f:
             json.dump(info, f)
         return info
@@ -211,6 +247,9 @@ def stage_window(w: dict, stage_dir: str, threads: int = 1, memory: str = "1GB")
             old = json.load(f)
         if old.get("zip") == os.path.basename(z) and old.get("zip_size") == size and old.get("schema") == SCHEMA:
             return old
+    # Another zip of this window (asked again): its older staged files go first, so nothing of the older download
+    # can be read with the newer one (the .json, written last, is what says a stage is done).
+    _unstage(stage_dir, label)
     scratch = tempfile.mkdtemp(prefix="sub-", dir=stage_dir)
     con = duckdb.connect()
     con.execute(f"SET threads={threads}; SET memory_limit='{memory}'; SET preserve_insertion_order=false; "
@@ -283,15 +322,23 @@ def stage_window(w: dict, stage_dir: str, threads: int = 1, memory: str = "1GB")
     return info
 
 
+def _unstage(stage_dir: str, label: str) -> None:
+    for suffix in (".json", ".c.parquet", ".a.parquet"):
+        p = os.path.join(stage_dir, label + suffix)
+        if os.path.exists(p):
+            os.remove(p)
+
+
 def stage(a) -> list[dict]:
     done = read_done(a.dir)
     use, skipped = pick_windows(done)
     for s in skipped:
         log(f"left out {s['label']} ({s['reason']})")
     os.makedirs(a.stage_dir, exist_ok=True)
-    empty = [w["label"] for w in use if w["rows"] is None]
+    empty = [w["label"] for w in use if w["rows"] is None and not w.get("empty_at")]
     if empty and not getattr(a, "allow_empty", False):
-        sys.exit(f"empty windows {empty}: their day is unknown (no zip); fetch them again or pass --allow-empty")
+        sys.exit(f"empty windows {empty}: their day is unknown (no zip, an older done.log line without the time "
+                 "asked); fetch them again or pass --allow-empty (answers that need them then pass)")
     infos = []
     for w in use:
         info = stage_window(w, a.stage_dir, getattr(a, "threads", 1), getattr(a, "memory", "1GB"))
@@ -467,6 +514,141 @@ def verify(a) -> int:
     return 0 if report["ok"] else 1
 
 
+# ---------------------------------------------------------------------------
+# Tiered refresh (get_subawards.sh REFRESH=1): which windows to ask again, and the zips they replace
+# ---------------------------------------------------------------------------
+
+def generated_day(w: dict) -> dt.date | None:
+    """The day a done.log window was generated: its zip's stamp (USAspending's file name), else the zip's file time,
+    or for an empty window the time it was asked; None when unknown (an older "empty LABEL" line)."""
+    if w["rows"] is None:
+        return dt.date.fromisoformat(w["empty_at"][:10]) if w.get("empty_at") else None
+    m = STAMP_RE.search(os.path.basename(w["file"]))
+    if m:
+        return dt.date.fromisoformat(m.group(1))
+    if os.path.exists(w["file"]):
+        return dt.datetime.fromtimestamp(os.path.getmtime(w["file"]), dt.timezone.utc).date()
+    return None
+
+
+def tail_window(today: dt.date, window: str = "quarter") -> tuple[dt.date, dt.date]:
+    """(start, end) of the window not yet ended, as get_subawards.sh asks it: from the start of the current fiscal
+    quarter (month) through 366 days later, the most one request may span."""
+    if window == "quarter":
+        start = dt.date(today.year, today.month - (today.month - 10) % 3, 1)
+    else:
+        start = today.replace(day=1)
+    return start, start + dt.timedelta(days=366)
+
+
+def plan(done: dict[str, dict], today: dt.date, max_per_run: int = MAX_PER_RUN,
+         window: str = "quarter") -> tuple[list[tuple[str, dt.date, dt.date]], dict]:
+    """([(label, start, end)] to ask again today, report). Windows that ended and are not in done.log are not here:
+    get_subawards.sh's ordinary pass asks them first. The tail ("TAIL"; get_subawards.sh adds the day) is due when
+    none was asked, a new quarter (month) began, or the newest is as old as the hot tier's refresh interval. A fiscal
+    window is due when its age reaches its tier's interval. Hot windows are never held back; warm and cold ones are
+    asked most overdue first, at most max_per_run in a run, and topped up with windows past half their interval up to
+    a day's average share (the sum of 1/interval, rounded up), so windows downloaded together drift apart
+    and later runs stay small. Meant to run daily."""
+    use, _skipped = pick_windows(done)
+    hot_refresh = TIERS[0][2]
+    out: list[tuple[str, dt.date, dt.date]] = []
+    report: dict = {"tail": None, "hot": [], "due": [], "early": [], "held": [], "unknown_age": [],
+                    "over_max_age": []}
+    ts, te = tail_window(today, window)
+    tails = sorted((w for w in done.values() if w["kind"] == "tail"), key=lambda w: (w["asked"], w["label"]))
+    newest = tails[-1] if tails else None
+    if newest is None:
+        report["tail"] = "none asked yet"
+    elif newest["start"] != ts:
+        report["tail"] = f"a new window began ({ts})"
+    elif (today - dt.date.fromisoformat(newest["asked"])).days >= hot_refresh:
+        report["tail"] = f"asked {newest['asked']}"
+    if report["tail"]:
+        out.append(("TAIL", ts, te))
+    rest = []
+    for w in use:
+        if w["kind"] != "fy":
+            continue
+        name, refresh, max_age = tier(w["end"], w["kind"], today)
+        g = generated_day(w)
+        age = None if g is None else (today - g).days
+        if age is None:
+            report["unknown_age"].append(w["label"])
+        elif age > max_age:
+            report["over_max_age"].append(w["label"])
+        ratio = float("inf") if age is None else age / refresh
+        if name == "hot":
+            if ratio >= 1:
+                out.append((w["label"], w["start"], w["end"]))
+                report["hot"].append(w["label"])
+        else:
+            rest.append((ratio, w, refresh))
+    rest.sort(key=lambda x: (-x[0], x[1]["start"]))
+    share = math.ceil(sum(1 / r for _x, _w, r in rest))  # a day's average share
+    budget = min(max_per_run, share)
+    taken = 0
+    for ratio, w, _refresh in rest:
+        if ratio >= 1 and taken < max_per_run:
+            report["due"].append(w["label"])
+        elif ratio >= 1:
+            report["held"].append(w["label"])
+            continue
+        elif ratio >= 0.5 and taken < budget:
+            report["early"].append(w["label"])
+        else:
+            continue
+        out.append((w["label"], w["start"], w["end"]))
+        taken += 1
+    return out, report
+
+
+def _done_history(folder: str) -> dict[str, list[str]]:
+    """{label: [zip paths, oldest first]} from every done.log line (read_done keeps only the newest)."""
+    out: dict[str, list[str]] = {}
+    with open(os.path.join(folder, "done.log")) as f:
+        for line in f:
+            d = DONE_RE.match(line.strip())
+            if d:
+                out.setdefault(d.group(1), []).append(os.path.join(folder, d.group(3)))
+    return out
+
+
+def prune(folder: str, stage_dir: str | None = None, keep: int = 1) -> dict:
+    """After a good build: every zip that a newer download of the same window replaced (and every zip of a TAIL
+    window older than the newest) moves to DIR/zips-superseded/; of those, the newest `keep` per window (all TAILs
+    count as one window) stay there and older ones are deleted. A zip the build uses (the newest line of a label it
+    loads) is never touched. Older TAIL windows' staged files in stage_dir are removed. Returns what it did."""
+    done = read_done(folder)
+    use, skipped = pick_windows(done)
+    current = {w["file"] for w in use if w["file"]}
+    keep_dir = os.path.join(folder, "zips-superseded")
+    moved, deleted = [], []
+    groups: dict[str, list[str]] = {}
+    for label, files in _done_history(folder).items():
+        groups.setdefault("TAIL" if TAIL_RE.match(label) else label, []).extend(files)
+    for _group, files in groups.items():
+        old = [f for f in files if f not in current]
+        stay = set(old[-keep:]) if keep > 0 else set()
+        for f in old:
+            here = [p for p in (f, os.path.join(keep_dir, os.path.basename(f))) if os.path.exists(p)]
+            for p in here:
+                if f in stay and os.path.dirname(p) != keep_dir:
+                    os.makedirs(keep_dir, exist_ok=True)
+                    os.replace(p, os.path.join(keep_dir, os.path.basename(p)))
+                    moved.append(os.path.basename(p))
+                elif f not in stay:
+                    os.remove(p)
+                    deleted.append(os.path.basename(p))
+    unstaged = []
+    if stage_dir and os.path.isdir(stage_dir):
+        for s in skipped:
+            if TAIL_RE.match(s["label"]) and os.path.exists(os.path.join(stage_dir, s["label"] + ".json")):
+                _unstage(stage_dir, s["label"])
+                unstaged.append(s["label"])
+    return {"moved": moved, "deleted": deleted, "unstaged": unstaged}
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -487,7 +669,28 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("out")
     v.add_argument("--dir")
     v.add_argument("--recount", action="store_true", help="read every zip again (slow)")
+    pl = sub.add_parser("plan")
+    pl.add_argument("dir")
+    pl.add_argument("--today", type=dt.date.fromisoformat, default=None, help="default: today (UTC)")
+    pl.add_argument("--max", type=int, default=MAX_PER_RUN, help="warm and cold windows asked in one run at most")
+    pl.add_argument("--window", choices=("quarter", "month"), default="quarter", help="the tail's start")
+    pr = sub.add_parser("prune")
+    pr.add_argument("dir")
+    pr.add_argument("--stage")
+    pr.add_argument("--keep", type=int, default=1, help="superseded zips kept per window (default 1)")
     a = p.parse_args(argv)
+    if a.cmd == "plan":
+        today = a.today or dt.datetime.now(dt.timezone.utc).date()
+        todo, report = plan(read_done(a.dir), today, a.max, a.window)
+        for label, start, end in todo:
+            print(label, start, end)
+        print("plan " + json.dumps(report, default=str), file=sys.stderr)
+        return 0
+    if a.cmd == "prune":
+        print(json.dumps(prune(a.dir, a.stage, a.keep)))
+        return 0
+    if duckdb is None:
+        sys.exit("this needs DuckDB: run it in the copy's image")
     if a.cmd == "stage":
         stage(a)
         return 0

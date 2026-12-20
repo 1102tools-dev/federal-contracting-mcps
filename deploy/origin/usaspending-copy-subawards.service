@@ -1,0 +1,34 @@
+[Unit]
+Description=Tiered subaward refresh for the USAspending copy (asks again only the windows due, then builds)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+# Off until the operator enables it: touch this file (rm it to turn the refresh off again). See the README's
+# Subawards section. Without it the timer still fires, and the run is skipped.
+ConditionPathExists=/var/lib/usaspending-subawards/refresh-enabled
+
+[Service]
+Type=oneshot
+# get_subawards.sh REFRESH=1 BUILD=1: windows never asked, then the windows due by their tier (the tail and windows
+# that ended within 183 days every 2 days, within two years weekly, older every 28 days, at most MAX_PER_RUN warm
+# and cold ones a run), one request at a time at least 3 s apart; stops on a 403, 429 or Access Denied (exit 2);
+# waits while the contracts sync, the compare, the File C refresh or a reference refresh is active or
+# /run/usaspending-pause exists (exit 4 after MAX_WAIT_MIN). Then build_subawards.py build in the copy's image (no
+# network) when anything is new, and prune. Exit 1 = built, but some windows failed (their older zips were used);
+# exit 6 = build failed and the live file stayed. The name matches copy-health.py's *copy* pattern, so a failed run
+# is mailed like the other copy units. install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+User=origin
+SupplementaryGroups=docker
+Environment=REFRESH=1 BUILD=1 MAX_WAIT_MIN=720 MAX_PER_RUN=12 GAP=3
+ExecStart=/bin/bash /opt/mcp-origin/usaspending-copy/get_subawards.sh /var/lib/usaspending-subawards
+ExecStopPost=-/bin/sh -c 'docker ps -q --filter label=mcp-origin.job=usaspending-copy-subawards | xargs -r docker kill'
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=usaspending-copy-subawards
+# A typical run: the tail and two or three other windows, a few minutes of generation each, and the build.
+TimeoutStartSec=20h
+TimeoutStopSec=2min
+Nice=10
+IOSchedulingClass=idle
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true

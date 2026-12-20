@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily tiered subaward refresh for the USAspending copy (runs only once refresh-enabled exists; see the service)
+
+[Timer]
+# After the nightly contracts sync has usually finished; a run waits for it (and the File C refresh) if still going.
+# Daily, so the tail and recent windows (asked every 2 days, answered while at most 3 days old) have a day to spare.
+OnCalendar=*-*-* 16:30:00 UTC
+Persistent=true
+RandomizedDelaySec=30m
+Unit=usaspending-copy-subawards.service
+
+[Install]
+WantedBy=timers.target

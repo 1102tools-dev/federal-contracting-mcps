@@ -21,6 +21,10 @@ Writes, in DIR:
                          can name); "complete" when a
                          sweep of both agency autocompletes found every row (an estimated
                          1,000-2,000 requests: one to two hours at the 2 s pace)
+                         shared_name_codes: sub-tier codes whose name has several codes in its top tier (FAS
+                         4730 / 4732 / 4735), each proven from one award detail lookup (--only shared_codes, or with
+                         agencies when the copy is given: --copy-container, --copy-db or --shared-code-awards; one
+                         request per code, cached)
   naics.json             the NAICS tree (2, 4 and 6 digit) with descriptions
   psc.json               the PSC tree with ancestors and descriptions
   filec_submissions.json  (--only filec) USAspending's revealed submission windows
@@ -59,6 +63,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -992,6 +997,134 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
     }
 
 
+# --------------------------------------------------------------------------
+# Sub-tier codes that share a name in their top tier (FAS 4730 / 4732 / 4735)
+#
+# Live's agency autocomplete merges same-named sub-tiers of a top tier into one row (mv_agency_autocomplete groups by
+# upper(subtier_name)), so the sweep cannot say which agency id and abbreviation live shows for each such code. Live
+# itself keeps them apart: references Agency.subtier_agency is a one-to-one key to SubtierAgency, so every sub-tier
+# code has its own agency row. The sub-agency categories (spending_by_agency_types.py) name a code from that row
+# (id = the code's Agency id, code = SubtierAgency.abbreviation, name = SubtierAgency.name, agency_id =
+# Agency.toptier_agency_id), and award detail (awards/v2/data_layer/orm.py fetch_agency_details) shows the same row for
+# an award's awarding agency: id, toptier_agency {name, code, abbreviation} and subtier_agency {name, code,
+# abbreviation}. So one award whose awarding sub-tier code is the code proves its id, name and abbreviation; the
+# top tier's table id comes from list_agencies (toptier_agency_ids). The same row names the code as a funding
+# sub-agency too.
+
+# One recent award per code from the copy: the awards table holds each award's latest transaction (load.py), whose
+# awarding sub-tier is the award's awarding agency in live too.
+SHARED_PICK_SQL = ("SELECT awarding_sub_agency_code, arg_max(contract_award_unique_key, "
+                   "(action_date, contract_award_unique_key)) FROM awards WHERE awarding_sub_agency_code IN ({}) "
+                   "AND contract_award_unique_key IS NOT NULL GROUP BY 1")
+# Run in the copy's container (docker exec): its DuckDB, its data folder, read-only. Codes on stdin, JSON out.
+_PICK_SCRIPT = ("import json,os,sys,duckdb\n"
+                "codes=json.load(sys.stdin)\n"
+                "d=os.environ.get('USASPENDING_COPY_DIR','/data')\n"
+                "m=json.load(open(os.path.join(d,'manifest.json')))\n"
+                "con=duckdb.connect(os.path.join(d,m['base'],'copy.duckdb'),read_only=True,"
+                "config={'threads':1,'memory_limit':'1GB'})\n"
+                "sql=%r\n"
+                "print(json.dumps(dict(con.execute(sql.format(','.join('?'*len(codes))),codes).fetchall())))\n")
+
+
+def shared_name_codes(agencies):
+    """{code: (toptier code, upper-case sub-tier name)} for every code whose name has several codes in its top tier
+    (subtier_codes_by_toptier)."""
+    out = {}
+    for tc, names in sorted((agencies.get("subtier_codes_by_toptier") or {}).items()):
+        for name, codes in sorted((names or {}).items()):
+            if isinstance(codes, list) and len(codes) > 1:
+                for c in codes:
+                    out[str(c)] = (tc, name)
+    return out
+
+
+def pick_shared_awards(codes, copy_db=None, container=None, awards_file=None):
+    """{code: generated award id} of a recent award per code whose awarding sub-tier code it is, from the copy: its
+    DuckDB file (copy_db; needs the duckdb module, so run in the copy's image), the running copy container (docker
+    exec into it), or a JSON file {code: award id}. Asks nothing of USAspending. RuntimeError when it cannot read."""
+    codes = sorted(codes)
+    if awards_file:
+        with open(awards_file) as f:
+            got = json.load(f)
+        return {str(c): str(a) for c, a in got.items() if str(c) in codes and a}
+    if not codes:
+        return {}
+    if copy_db:
+        import duckdb  # only here: the rest of this script is stdlib only
+        con = duckdb.connect(copy_db, read_only=True, config={"threads": 1, "memory_limit": "1GB"})
+        try:
+            rows = con.execute(SHARED_PICK_SQL.format(",".join("?" * len(codes))), codes).fetchall()
+        finally:
+            con.close()
+        return {str(c): a for c, a in rows if a}
+    if container:
+        r = subprocess.run(["docker", "exec", "-i", container, "python3", "-c", _PICK_SCRIPT % SHARED_PICK_SQL],
+                           input=json.dumps(codes).encode(), capture_output=True, timeout=1800)
+        if r.returncode != 0:
+            raise RuntimeError("docker exec into %s failed (exit %d): %s"
+                               % (container, r.returncode, r.stderr.decode("utf-8", "replace")[-300:]))
+        return {str(c): a for c, a in json.loads(r.stdout).items() if a}
+    raise RuntimeError("no copy given")
+
+
+def prove_shared_codes(http, agencies, picks, gaps):
+    """Add agencies["shared_name_codes"] {code: {id, subtier_name, subtier_abbreviation, toptier_code, toptier_name,
+    toptier_abbreviation, toptier_agency_id, award, source}} for each shared-name code whose award detail (one GET per
+    code, cached in _cache) shows that code as the award's awarding sub-tier, under the expected top tier and name,
+    with an integer id; and agencies["shared_name_unproven"] {code: why} for the rest. A code is left unproven when
+    two codes come out with one id (live's one-to-one key says that cannot be right), or the id is another code's
+    agency row, or the top tier's table id is unknown. Returns the number of requests' worth of codes asked."""
+    shared = shared_name_codes(agencies)
+    table_ids = agencies.get("toptier_agency_ids") or {}
+    row_code = {r.get("id"): r.get("subtier_code") for r in agencies.get("rows") or () if r.get("id") is not None}
+    proven, why, asked = {}, {}, 0
+    for code, (tc, name) in sorted(shared.items()):
+        aid = picks.get(code)
+        if not aid:
+            why[code] = "no award in the copy has this awarding sub-tier code"
+            continue
+        asked += 1
+        data = http.get("/api/v2/awards/%s/" % urllib.parse.quote(aid, safe=""))
+        a = (data or {}).get("awarding_agency") or {}
+        sub, top = a.get("subtier_agency") or {}, a.get("toptier_agency") or {}
+        rid, tid = a.get("id"), table_ids.get(tc)
+        if not data:
+            why[code] = "award %s: no answer" % aid
+        elif str(sub.get("code")) != code or str(top.get("code")) != tc:
+            why[code] = "award %s: awarding sub-tier %s of top tier %s, not %s of %s" % (
+                aid, sub.get("code"), top.get("code"), code, tc)
+        elif str(sub.get("name") or "").upper() != name or not top.get("name"):
+            why[code] = "award %s: sub-tier name %r, not %r" % (aid, sub.get("name"), name)
+        elif not isinstance(rid, int) or isinstance(rid, bool):
+            why[code] = "award %s: no agency id" % aid
+        elif not isinstance(tid, int) or isinstance(tid, bool):
+            why[code] = "top tier %s: table id unknown (list_agencies)" % tc
+        elif row_code.get(rid) not in (None, code):
+            why[code] = "award %s: id %d is the agency row of code %s" % (aid, rid, row_code.get(rid))
+        else:
+            proven[code] = {"id": rid, "subtier_name": sub.get("name"), "subtier_abbreviation": sub.get("abbreviation"),
+                            "toptier_code": tc, "toptier_name": top.get("name"),
+                            "toptier_abbreviation": top.get("abbreviation"), "toptier_agency_id": tid,
+                            "award": aid, "source": "award detail"}
+    by_id = {}
+    for code, p in proven.items():
+        by_id.setdefault(p["id"], []).append(code)
+    for rid, codes in by_id.items():
+        if len(codes) > 1:
+            for c in codes:
+                why[c] = "id %d came out for codes %s" % (rid, ", ".join(sorted(codes)))
+                proven.pop(c)
+    agencies["shared_name_codes"] = dict(sorted(proven.items()))
+    agencies["shared_name_unproven"] = dict(sorted(why.items()))
+    if why:
+        gaps.append("%d of %d shared-name sub-tier codes not proven (see agencies.json shared_name_unproven)"
+                    % (len(why), len(shared)))
+    log("agencies: %d of %d shared-name sub-tier codes proven by award detail (%d asked)"
+        % (len(proven), len(shared), asked))
+    return asked
+
+
 def subtier_coverage(agencies):
     """How many sub-tier codes the copy can name in the sub-agency categories, by the rules of server.py
     _subagency_names (a code is named when one row has it, the row's top tier knows no other code for its name, no
@@ -1035,10 +1168,16 @@ def subtier_coverage(agencies):
                 known.add(code)
                 why.setdefault(code, "the name has several codes in its top tier" if len(codes) > 1
                                else "no agency row carries the code")
+    # Shared-name codes proven by award detail (shared_name_codes): counted apart, and named only once server.py
+    # reads that proof.
+    proven = set(agencies.get("shared_name_codes") or {})
+    for code in proven:
+        if why.get(code) == "the name has several codes in its top tier":
+            why[code] = "the name has several codes in its top tier (id proven by award detail)"
     reasons = {}
     for w in why.values():
         reasons[w] = reasons.get(w, 0) + 1
-    return {"codes_known": len(known), "codes_named": named,
+    return {"codes_known": len(known), "codes_named": named, "codes_proven_shared_name": len(proven & known),
             "not_named": dict(sorted(reasons.items())), "unnamed_codes": why}
 
 
@@ -1174,7 +1313,8 @@ def main(argv=None):
     ap.add_argument("--award-ids", default=",".join(DEFAULT_AWARD_IDS),
                     help="generated award ids to read for subtier code checks (comma list)")
     ap.add_argument("--only", default="toptier,agencies,naics,psc",
-                    help="parts to run (comma list of toptier,agencies,naics,psc,filec,cfda,glossary)")
+                    help="parts to run (comma list of toptier,agencies,shared_codes,naics,psc,filec,cfda,glossary; "
+                 "shared_codes proves the shared-name sub-tier codes of the agencies.json already in --out)")
     ap.add_argument("--cfda-resume", action="store_true",
                     help="with --only cfda: a full sweep reuses today's cached answers (to finish a run that stopped "
                          "on a 403); by default a full sweep asks everything anew")
@@ -1185,6 +1325,10 @@ def main(argv=None):
                     help="with --only cfda: always sweep in full (default: a spot check within %d days of the last "
                          "full sweep)" % CFDA_FULL_DAYS)
     ap.add_argument("--max-requests", type=int, default=None, help="stop after this many network requests")
+    ap.add_argument("--copy-container", help="shared-name codes: pick each code's award from the running copy "
+                                             "(docker exec into this container; reads its DuckDB, asks nothing live)")
+    ap.add_argument("--copy-db", help="shared-name codes: pick awards from this copy.duckdb (needs the duckdb module)")
+    ap.add_argument("--shared-code-awards", help="shared-name codes: a JSON file {code: generated award id}")
     args = ap.parse_args(argv)
 
     out = os.path.abspath(args.out)
@@ -1207,8 +1351,28 @@ def main(argv=None):
             toptier = snap_toptier(http, out)
             files["toptier_agencies"] = write_json(out, "toptier_agencies.json", toptier)
             counts["toptier_agencies"] = len(toptier)
+        agencies = None
         if "agencies" in parts:
             agencies = snap_agencies(http, toptier, fys, award_ids, gaps)
+        elif "shared_codes" in parts:
+            with open(os.path.join(out, "agencies.json")) as f:
+                agencies = json.load(f)
+        copy_given = args.copy_container or args.copy_db or args.shared_code_awards
+        if agencies is not None:
+            codes = shared_name_codes(agencies)
+            if not codes:
+                pass
+            elif not copy_given:
+                gaps.append("%d shared-name sub-tier codes not proven: give --copy-container, --copy-db or "
+                            "--shared-code-awards" % len(codes))
+            else:
+                try:
+                    picks = pick_shared_awards(codes, args.copy_db, args.copy_container, args.shared_code_awards)
+                except (RuntimeError, OSError, ValueError) as e:
+                    gaps.append("shared-name sub-tier codes not proven: the copy could not be read (%s)" % e)
+                else:
+                    prove_shared_codes(http, agencies, picks, gaps)
+        if agencies is not None:
             files["agencies"] = write_json(out, "agencies.json", agencies)
             counts["agencies"] = len(agencies["rows"])
             counts["agencies_with_subtier_code"] = sum(1 for r in agencies["rows"] if r["subtier_code"])
@@ -1216,6 +1380,7 @@ def main(argv=None):
             cov = subtier_coverage(agencies)
             counts["subtier_codes_known"] = cov["codes_known"]
             counts["subtier_codes_named"] = cov["codes_named"]
+            counts["subtier_codes_proven_shared_name"] = cov["codes_proven_shared_name"]
             subtier_cov = cov
             log("agencies: %d sub-tier codes named for the sub-agency categories, of %d codes on %d of %d rows%s"
                 % (cov["codes_named"], cov["codes_known"], counts["agencies_with_subtier_code"], counts["agencies"],
