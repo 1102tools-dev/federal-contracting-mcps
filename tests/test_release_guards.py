@@ -411,7 +411,7 @@ def test_monitor_reads_why_each_worker_is_off_its_origin(monkeypatch):
     assert hc.check_origins(list(services), services) == {}
 
     answers = {
-        'acquisition-gov': (503, 'pass-through', {'status': 'error', 'reason': 'origin_down', 'release_sha': 'n' * 40,
+        'acquisition-gov': (200, 'pass-through', {'status': 'ok', 'mode': 'pass_through', 'release_sha': 'n' * 40,
                                            'worker_release_sha': 'n' * 40, 'origin': {'reason': 'origin_unreachable'}}),
         'ecfr': (200, 'pass-through', {'status': 'ok', 'release_sha': 'n' * 40, 'worker_release_sha': 'n' * 40,
                                        'origin': {'reason': 'release_mismatch', 'release_sha': 'o' * 40}}),
@@ -420,7 +420,7 @@ def test_monitor_reads_why_each_worker_is_off_its_origin(monkeypatch):
     }
     monkeypatch.setattr(hc, 'worker_health', lambda url: answers[url.split('//')[1].split('.')[0]])
     problems = hc.check_origins(list(services), services)
-    assert problems['acquisition-gov'] == {'kind': 'unavailable', 'users': 'users get "temporarily unavailable"',
+    assert problems['acquisition-gov'] == {'kind': 'pass-through', 'users': 'the Worker asks the government API itself',
                                     'why': 'Origin unreachable'}
     assert problems['ecfr']['kind'] == 'pass-through'
     assert problems['ecfr']['why'].startswith('Origin release ooooooo vs Worker release nnnnnnn')
@@ -443,14 +443,14 @@ def test_origin_fallback_fails_at_once_without_backup_and_after_the_grace_otherw
     hc = _health_check()
     t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
     problem = lambda kind: {'kind': kind, 'users': 'u', 'why': 'w'}
-    problems = {'acquisition-gov': problem('unavailable'), 'ecfr': problem('pass-through'),
+    problems = {'no-backup': problem('unavailable'), 'ecfr': problem('pass-through'),
                 'usaspending': problem('container'), 'other': problem('previous')}
     state = {}
     failures, warnings = hc.judge_origins(problems, state, now=t0)
-    assert set(failures) == {'acquisition-gov'}
+    assert set(failures) == {'no-backup'}
     assert set(warnings) == {'ecfr', 'usaspending', 'other'}
     failures, warnings = hc.judge_origins(problems, state, now=t0 + timedelta(minutes=30))
-    assert set(failures) == {'acquisition-gov'}
+    assert set(failures) == {'no-backup'}
     failures, warnings = hc.judge_origins(problems, state, now=t0 + timedelta(hours=1))
     assert set(failures) == set(problems) and not warnings
     assert 'for 1.0h' in failures['ecfr']

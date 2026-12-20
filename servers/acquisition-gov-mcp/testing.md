@@ -35,10 +35,16 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 ## Known limits
 
 - **Daily D1 snapshot (hosted):** Hosted Acquisition.gov serves a daily D1 snapshot of RFO model parts, guidance pages, and agency class deviation PDFs. Freshness is reported in each response.
+- **During an outage of the 1102tools server (hosted):** answers are read live from acquisition.gov and say so; PDF text isn't available then, and the answer links the official PDF.
 - **Agency PDF formatting varies:** Some agency deviation PDFs contain outlined/scanned pages or irregular letterhead layouts; unextractable pages are flagged explicitly rather than silently omitted.
 - **Model text vs binding regulation:** RFO model text and agency class deviations are informational references; check your solicitation and agency supplement for binding contract clauses.
 
 ## History
+
+### 2026-12-19 Night: Answers During an Outage (`1.0.30`)
+
+- **Outage P1:** with the 1102tools server down, every hosted tool call answered "Acquisition.gov data is temporarily unavailable." The hosted server now reads acquisition.gov live and answers all five tools, with a note that the answer was read live. Agency deviation PDFs and the deviation guidance PDF aren't read then: the answer gives the document's details and says "This document's text isn't available right now. Read the official PDF on Acquisition.gov:" with the link. /health reports the outage as degraded, not down (released 1.0.30).
+- **Tests:** 9 new Worker tests (`test/live.test.ts`) and the outage test rewritten (`test/origin.test.ts`). Saved acquisition.gov pages (the index, parts 1, 15 and 52, FAQ, policy and guidance) read live match the copy's reading exactly; all 98 fixture tool cases answered live match the copy's answers (PDF cases give the plain note and link); timeouts, refusals, limits, moved pages, off-site redirects and oversized pages give plain errors. Worker **44 passed**; shared edge **70 passed**; release guards **90 passed**; parity with the Python server: 179 fixture cases, 0 unexpected differences. A simulated origin outage answered from acquisition.gov; the origin server was not taken down.
 
 ### 2026-12-19 Night: Plain-Words Errors (#447)
 

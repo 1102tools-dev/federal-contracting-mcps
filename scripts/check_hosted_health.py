@@ -11,10 +11,11 @@ Services with an "origin" run on the Origin server (deploy/origin). The Worker
 uses it when it runs the Worker's release or the one before it (so a release
 does not fall back while the Origin rebuilds), and otherwise falls back per
 FALLBACK, which decides how bad that is:
-  - "unavailable" (Acquisition.gov): no fallback, every tool call is answered
-    "temporarily unavailable", so the run fails at once.
-  - "pass-through" (eCFR): the Worker asks the government API itself;
-    degraded, so it warns, and fails once it lasts ORIGIN_GRACE_HOURS.
+  - "unavailable" (none today; deploy/shared/origin-front.ts backup: false):
+    no fallback, every tool call is answered "temporarily unavailable", so the
+    run fails at once.
+  - "pass-through" (eCFR, Acquisition.gov): the Worker asks the government
+    source itself; degraded, so it warns, and fails once it lasts ORIGIN_GRACE_HOURS.
   - "container" (USAspending): a paid Cloudflare container serves; warns, and
     fails once it lasts ORIGIN_GRACE_HOURS.
 An Origin still on the previous release also warns and fails after the grace
@@ -96,7 +97,7 @@ ECFR_MAX_AGE_DAYS = 10
 USAGE_MAX_AGE_HOURS = 36
 # What users get when a service's Worker does not use its Origin (deploy/shared/origin-front.ts
 # backup: false, and the Workers' own pass-through); every other Origin service falls back to a container.
-FALLBACK = {"acquisition-gov": "unavailable", "ecfr": "pass-through"}
+FALLBACK = {"acquisition-gov": "pass-through", "ecfr": "pass-through"}
 FALLBACK_TEXT = {"unavailable": "users get \"temporarily unavailable\"",
                  "pass-through": "the Worker asks the government API itself",
                  "container": "a paid container serves"}

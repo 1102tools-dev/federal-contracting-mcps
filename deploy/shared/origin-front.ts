@@ -11,8 +11,9 @@
 // X-1102tools-Backend: pass-through, and the edge keeps them only briefly
 // (FALLBACK_EDGE_TTL), so they never stand in for the origin server's answers.
 // /health then also says why (origin.reason, origin.release_sha), which
-// scripts/check_hosted_health.py reads: with backup: false users get
-// "temporarily unavailable", so that service's check fails at once.
+// scripts/check_hosted_health.py reads: a service with a pass-through reports
+// status ok, mode pass_through; with backup: false (no pass-through) users get
+// "temporarily unavailable", so /health answers 503 and the check fails at once.
 import {
   MAX_BODY_BYTES, listenAtEdge, originFirst, rateLimited, readBounded, tooLarge,
   withEdgeCache, withinExactLimit, withinLocalLimit, type OriginEnv,

@@ -106,6 +106,7 @@ function chunkResult(content: string, [start, end]: [number, number], length: nu
 }
 
 // ---------- the current snapshot in D1 ----------
+// (Exported for the pass-through's D1-shaped reader, src/live.ts.)
 
 const CURRENT = "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'current')";
 const SOURCE = "SELECT s.final_url, s.source_id, s.retrieved_at, s.content_sha256, s.error, s.doc, d.info FROM sources s "
@@ -114,6 +115,7 @@ const SOURCE = "SELECT s.final_url, s.source_id, s.retrieved_at, s.content_sha25
 const DOC_OF = `(SELECT doc FROM sources WHERE snapshot = ${CURRENT} AND key = ?)`;
 /** The source key of an indexed deviation's PDF (two bound parameters: 'index', source_id). */
 const PDF_KEY = `('pdf:' || (SELECT url FROM index_deviations WHERE doc = ${DOC_OF} AND source_id = ? ORDER BY seq LIMIT 1))`;
+export {CURRENT as CURRENT_SQL, SOURCE as SOURCE_SQL, DOC_OF as DOC_OF_SQL, PDF_KEY as PDF_KEY_SQL};
 
 // ---------- plain words for stored source errors and PDF warnings ----------
 //
@@ -180,6 +182,16 @@ interface Source {
   retrieved_at: string;
   content_sha256: string;
   info: Record<string, any>;
+}
+
+/** The index source row: its fetch or parse error in plain words (the pass-through can see
+ * either; the copy never switches to a snapshot with one), or DataMissing without it. */
+function indexRow(row: Row | undefined): Row {
+  if (row?.error) throw new StoredSourceError(row.error);
+  if (!row || row.info === null) throw new DataMissing("no index in the current snapshot");
+  const error = JSON.parse(row.info).error;
+  if (error) throw new StoredSourceError(error);
+  return row;
 }
 
 /** A fetched source as the tool saw it, or the error its fetch raised. */
@@ -264,8 +276,7 @@ async function loadIndex(db: Database): Promise<Index> {
     db.prepare(SOURCE + "'index'"),
     db.prepare(`SELECT ordinal, part, deviations, item FROM index_parts WHERE doc = ${DOC_OF} ORDER BY ordinal`).bind("index"),
   ]);
-  const row = source.results[0];
-  if (!row || row.info === null) throw new DataMissing("no index in the current snapshot");
+  const row = indexRow(source.results[0]);
   let first = 0;
   const cards = parts.results.map(r => {
     const card = {ordinal: r.ordinal, part: r.part, deviations: r.deviations, first, item: JSON.parse(r.item)};
@@ -393,8 +404,7 @@ async function listRfoAgencyDeviations(db: Database, args: Args): Promise<Py> {
       db.prepare(`SELECT agency, source_id, part FROM index_deviations WHERE doc = ${DOC_OF} AND part = ? ORDER BY seq`).bind("index", wanted),
       db.prepare(`SELECT item FROM index_deviations WHERE doc = ${DOC_OF} AND part = ? ORDER BY seq LIMIT ?`).bind("index", wanted, limit),
     ]);
-    const row = source.results[0];
-    if (!row || row.info === null) throw new DataMissing("no index in the current snapshot");
+    const row = indexRow(source.results[0]);
     sourceUrl = row.final_url;
     retrievedAt = row.retrieved_at;
     contentSha256 = row.content_sha256;
@@ -566,8 +576,7 @@ async function getRfoAgencyDeviation(db: Database, args: Args): Promise<Py> {
       + `(SELECT doc FROM sources WHERE snapshot = ${CURRENT} AND key = ${PDF_KEY}) AND page >= ? AND page <= ? ORDER BY page, seq`)
       .bind("index", sourceId, bound(pageStart), bound(last)),
   ]);
-  const indexRow = index.results[0];
-  if (!indexRow) throw new DataMissing("no index in the current snapshot");
+  const indexSource = indexRow(index.results[0]);
   if (!discovered.results.length) throw new ToolError("source_id is not present in the current official RFO index.");
   const entries = discovered.results.map(r => JSON.parse(r.item));
   const parts = [...new Set(entries.flatMap(e => e.far_parts as number[]))].sort((x, y) => x - y);
@@ -587,7 +596,7 @@ async function getRfoAgencyDeviation(db: Database, args: Args): Promise<Py> {
     warnings.push(`The same source appears ${entries.length} times in the official index; duplicate metadata was preserved.`);
   }
   return {
-    ...target, ...fields, source_url: src.final_url, retrieved_at: src.retrieved_at, index_retrieved_at: indexRow.retrieved_at,
+    ...target, ...fields, source_url: src.final_url, retrieved_at: src.retrieved_at, index_retrieved_at: indexSource.retrieved_at,
     content_sha256: src.content_sha256, text_extraction_status: status, warnings: plainWarnings(warnings), total_pages: total, page_start: a.page_start,
     page_end: end, page_numbered_text: text, returned_characters: cpLen(text), total_extracted_characters: totalExtracted,
     text_truncated: truncated, duplicate_index_entries: entries.slice(1),

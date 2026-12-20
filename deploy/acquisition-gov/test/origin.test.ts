@@ -1,5 +1,5 @@
 // Production: every call goes to the origin server; with it down there is no
-// Cloudflare copy, and tool calls say plainly that the data is unavailable.
+// Cloudflare copy, and tool calls read acquisition.gov live (test/live.test.ts).
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import index from "../src/index.ts";
@@ -34,14 +34,21 @@ test("with the origin server up, tool calls are answered there", async () => {
   assert.ok(seen[0].endsWith("/mcp s3cret"));
 });
 
-test("with the origin server down, a tool call says the data is temporarily unavailable", async () => {
-  const res = await withFetch((async () => { throw new TypeError("fetch failed"); }) as typeof fetch,
+test("with the origin server and acquisition.gov both down, a tool call says acquisition.gov isn't responding", async () => {
+  const seen: string[] = [];
+  const res = await withFetch((async (url: string) => { seen.push(String(url)); throw new TypeError("fetch failed"); }) as typeof fetch,
     () => index.fetch(call("list_rfo_parts"), env()));
   const body = JSON.parse(await res.text());
+  assert.equal(res.headers.get("X-1102tools-Backend"), "pass-through");
   assert.equal(body.result.isError, true);
-  assert.match(body.result.content[0].text, /Acquisition.gov data is temporarily unavailable/);
+  assert.equal(body.result.content[0].text, "Error executing tool list_rfo_parts: Acquisition.gov isn't responding right now. "
+    + "This is on the government's side; try again in a few minutes.");
+  assert.ok(seen.some(url => url.startsWith("https://www.acquisition.gov/far-overhaul/far-part-deviation-guide")));
+  // A fallback-capable server: /health says it answers as a pass-through, not that it is down.
   const health = await withFetch((async () => { throw new TypeError("fetch failed"); }) as typeof fetch,
     () => index.fetch(new Request("https://acquisition-gov.1102tools.com/health"), env()));
-  assert.equal(health.status, 503);
-  assert.equal(JSON.parse(await health.text()).reason, "origin_down");
+  assert.equal(health.status, 200);
+  const status = JSON.parse(await health.text());
+  assert.equal(status.mode, "pass_through");
+  assert.equal(status.origin.reason, "origin_unreachable");
 });

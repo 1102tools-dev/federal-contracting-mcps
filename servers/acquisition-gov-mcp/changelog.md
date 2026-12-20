@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.30 — 2026-12-19
+
+- Hosted only (the PyPI package and local installs are unchanged; tools unchanged): when the 1102tools server is down, the hosted server no longer answers "temporarily unavailable". It reads acquisition.gov live and answers every tool the way the copy does, with a note that the answer was read live. The index, part pages and guidance pages are read and parsed exactly as the copy parses them. PDFs (agency deviations and the deviation guidance) aren't read then: the answer gives the document's details and says its text isn't available right now, with the official PDF link.
+
 ## 1.0.29 — 2026-12-19
 
 - Releases the 1.0.28 changes below (1.0.28 stopped at its release check and was never published). When a PDF page has both a generic "couldn't be read" warning and a more specific one for the same page, only the specific one is shown.
