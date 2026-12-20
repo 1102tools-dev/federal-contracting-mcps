@@ -1605,6 +1605,29 @@ def test_sub_agency_rows_that_cannot_be_proven_pass(sub_srv, monkeypatch):
     assert ask(srv, "POST", path, {**body, "limit": 1}) == {"pass": "category_subagency_ties"}
 
 
+def test_sub_agency_names_judge_other_codes_within_the_top_tier(sub_srv, monkeypatch):
+    # Live merges same-named sub-tiers only within a top tier (mv_agency_autocomplete groups by top tier and
+    # upper(name)), so a name another top tier also uses (with its own code) does not make a code unproven when the
+    # file has subtier_codes_by_toptier. Without that map (older files) any other code for the name still passes.
+    import ref_snapshot as rs
+    srv = sub_srv
+    shared = {"Department of the Army": ["2100", "9999"], "Federal Acquisition Service": ["4732"]}
+    _sub_ref(srv, monkeypatch, {"subtier_code_by_name": shared})
+    assert sorted(srv._subagency_names()) == ["4732"]
+    by_top = {"097": {"DEPARTMENT OF THE ARMY": ["2100"]}, "047": {"FEDERAL ACQUISITION SERVICE": ["4732"]}}
+    _sub_ref(srv, monkeypatch, {"subtier_code_by_name": shared, "subtier_codes_by_toptier": by_top})
+    assert sorted(srv._subagency_names()) == ["2100", "4732"]
+    meta = srv.SNAP.ref_meta["agencies"]
+    assert rs.subtier_coverage(meta)["codes_named"] == len(srv._subagency_names())
+    # Two codes for the name within its own top tier: not proven.
+    _sub_ref(srv, monkeypatch, {"subtier_codes_by_toptier": {**by_top, "097": {"DEPARTMENT OF THE ARMY": ["2100",
+                                                                                                         "2101"]}}})
+    assert sorted(srv._subagency_names()) == ["4732"]
+    meta = srv.SNAP.ref_meta["agencies"]
+    cov = rs.subtier_coverage(meta)
+    assert cov["codes_named"] == 1 and cov["unnamed_codes"] == {"2100": "the name has another code in its top tier"}
+
+
 def test_slugify_matches_django():
     import server
     assert server._slugify("Federal Prison System / Bureau of Prisons") == "federal-prison-system-bureau-of-prisons"

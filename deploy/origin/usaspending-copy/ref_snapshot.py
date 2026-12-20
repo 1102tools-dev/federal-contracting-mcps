@@ -16,7 +16,9 @@ Writes, in DIR:
   agencies.json          every awarding/funding agency row with its numeric id and its top-tier agency's own
                          table id (toptier_agency_id, from two bulk_download/list_agencies requests; checked
                          against known ids: toptier_ids_verified),
-                         plus lookup maps by subtier name and subtier code; "complete" when a
+                         plus lookup maps by subtier name and subtier code (codes from the agency-office
+                         autocompletes, per top tier; snapshot.json subtier_code_coverage counts the codes the copy
+                         can name); "complete" when a
                          sweep of both agency autocompletes found every row (an estimated
                          1,000-2,000 requests: one to two hours at the 2 s pace)
   naics.json             the NAICS tree (2, 4 and 6 digit) with descriptions
@@ -695,17 +697,6 @@ def _merge_agency_rows(results, kind, rows, seen_as):
     return n
 
 
-def _subtier_names_from_list_agencies(http, toptier_agency_id):
-    data = http.post("/api/v2/bulk_download/list_agencies/", {"type": "award_agencies", "agency": toptier_agency_id})
-    out = []  # (name, code_or_None)
-    for s in (data or {}).get("sub_agencies", []) or []:
-        name = s.get("subtier_agency_name") or s.get("name")
-        code = s.get("subtier_agency_code") or s.get("subtier_code") or s.get("code")
-        if name:
-            out.append((name, code))
-    return out
-
-
 def toptier_table_ids(http, gaps):
     """{toptier_code: (toptier_agency_id, name)} from bulk_download/list_agencies without an agency (two requests:
     award_agencies and account_agencies). Live's answer lists each top-tier agency with its own table id
@@ -749,19 +740,75 @@ def _subtier_names_from_sub_agency(http, toptier_code, fy):
     return names
 
 
-def _walk_subtier_codes(obj, found):
-    """Collect (subtier name -> code) from any 'subtier_agency' dicts in obj."""
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k in ("subtier_agency", "subtier_agencies"):
-                items = v if isinstance(v, list) else [v]
-                for s in items:
-                    if isinstance(s, dict) and s.get("name") and (s.get("code") or s.get("subtier_code")):
-                        found.setdefault(s["name"], set()).add(s.get("code") or s.get("subtier_code"))
-            _walk_subtier_codes(v, found)
-    elif isinstance(obj, list):
-        for v in obj:
-            _walk_subtier_codes(v, found)
+OFFICE_PATH = "/api/v2/autocomplete/%s_agency_office/"
+# Top tiers whose agency-office answer is too big to fetch whole. Live's answer to a top-tier name lists that top tier
+# with every one of its offices (the limit caps the number of agencies, not the offices), and DoD's (about 4 MB) was
+# cut off mid-body on every try (2026-12-19), so its sub-tier codes were lost. These, and any top tier whose answer
+# fails every try, are asked by each sub-tier name instead (a few hundred offices each).
+OFFICE_SPLIT_TOPTIERS = ("097",)
+
+
+def _office_subtiers(data):
+    """[(toptier code, sub-tier name, sub-tier code, sub-tier abbreviation)] from an agency-office autocomplete
+    answer (upstream agency_office_autocomplete): each matching top tier lists its sub-tiers, each matching sub-tier
+    and office names its top tier and sub-tier. Every pair comes from one row of live's agency-office view."""
+    res = (data or {}).get("results")
+    if not isinstance(res, dict):
+        return []
+    out = []
+    for t in res.get("toptier_agency") or []:
+        for s in (t or {}).get("subtier_agencies") or []:
+            out.append((t.get("code"), (s or {}).get("name"), (s or {}).get("code"), (s or {}).get("abbreviation")))
+    for s in res.get("subtier_agency") or []:
+        s = s or {}
+        out.append(((s.get("toptier_agency") or {}).get("code"), s.get("name"), s.get("code"), s.get("abbreviation")))
+    for o in res.get("office") or []:
+        s = (o or {}).get("subtier_agency") or {}
+        out.append((((o or {}).get("toptier_agency") or {}).get("code"), s.get("name"), s.get("code"),
+                    s.get("abbreviation")))
+    return [(str(t), n, str(c), a) for t, n, c, a in out if t and n and c]
+
+
+def office_codes(http, kind, toptier, rows, seen_as, found, gaps, only=None):
+    """Add (toptier code, sub-tier name, code, abbreviation) tuples to `found` from the `kind` agency-office
+    autocomplete, one request per top-tier name (the same requests as before, so a warm cache answers them). A top
+    tier in OFFICE_SPLIT_TOPTIERS, or whose answer fails every try, is asked by the name of each of its sub-tiers
+    seen as `kind` (rows from the agency sweep) that `found` does not name yet; a name that the top tier's own name
+    or abbreviation contains is skipped (it would bring back the whole top tier). `only`: top-tier codes to ask."""
+    path = OFFICE_PATH % kind
+    for t in toptier:
+        code = t.get("toptier_code")
+        if only is not None and code not in only:
+            continue
+        if code not in OFFICE_SPLIT_TOPTIERS:
+            try:
+                data = http.post(path, {"search_text": t["agency_name"], "limit": AC_LIMIT})
+                found += _office_subtiers(data)
+                continue
+            except RuntimeError as e:  # a multi-MB answer cut off every try: ask by sub-tier instead
+                log("  %s office answer for %s failed (%s); asking by sub-tier name" % (kind, t["agency_name"], e))
+        have = {n.upper() for tc, n, _c, _a in found if tc == code}
+        big = [str(x).lower() for x in (t.get("agency_name"), t.get("abbreviation")) if x]
+        names, skipped = {}, []
+        for aid, r in rows.items():
+            n = r.get("subtier_name")
+            if r.get("toptier_code") != code or not n or kind not in seen_as.get(aid, ()) or n.upper() in have:
+                continue
+            if any(n.lower() in b for b in big):
+                skipped.append(n)
+                continue
+            names.setdefault(n.lower(), n)
+        asked = 0
+        for _k, n in sorted(names.items()):
+            try:
+                found += _office_subtiers(http.post(path, {"search_text": n, "limit": AC_LIMIT}))
+                asked += 1
+            except RuntimeError as e:
+                gaps.append("%s_agency_office for sub-tier %r skipped: %s" % (kind, n, e))
+        log("  %s office codes for %s by %d sub-tier names" % (kind, t["agency_name"], asked))
+        for n in sorted(set(skipped)):
+            gaps.append("%s office codes for %s: sub-tier %r not asked (the top tier's name contains it, whose "
+                        "answer is too big)" % (kind, t["agency_name"], n))
 
 
 def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
@@ -780,25 +827,24 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
     for t in toptier:
         query(t["agency_name"])
 
-    log("agencies: subtier names from bulk_download/list_agencies")
-    subtier_names = {}  # name -> set(codes)
-    code_sources = {}
+    # Sub-tier names live's transactions use, per top tier, for the last fiscal years (/agency/<code>/sub_agency/:
+    # names and abbreviations, no codes). bulk_download/list_agencies with an agency gives only names too (upstream
+    # download_list_agencies.py: subtier_agency_name), and it wants the top tier's own table id: asked with the
+    # agency_id of /references/toptier_agencies/ it failed ("Agency ID not found") or, where that number is another
+    # top tier's table id, listed that one's sub-tiers. So it is no longer asked; sub_agency is.
+    log("agencies: subtier names from agency/<code>/sub_agency")
+    subtier_names = set()
     for t in toptier:
-        if t.get("agency_id") is None:
+        if not t.get("toptier_code"):
             continue
-        got = _subtier_names_from_list_agencies(http, t["agency_id"])
-        if not got and t.get("toptier_code"):
-            for fy in fiscal_years:
-                try:
-                    got += _subtier_names_from_sub_agency(http, t["toptier_code"], fy)
-                except RuntimeError as e:  # one agency's page failing every try (seen 2026-12-19: 247, FY2026)
-                    gaps.append("agency %s sub_agency FY%d skipped: %s" % (t["toptier_code"], fy, e))
-                    log("  skipped agency %s FY%d: %s" % (t["toptier_code"], fy, e))
-        for name, code in got:
-            subtier_names.setdefault(name, set())
-            if code:
-                subtier_names[name].add(str(code))
-                code_sources.setdefault(name, set()).add("list_agencies/sub_agency")
+        for fy in fiscal_years:
+            try:
+                got = _subtier_names_from_sub_agency(http, t["toptier_code"], fy)
+            except RuntimeError as e:  # one agency's page failing every try (seen 2026-12-19: 247, FY2026)
+                gaps.append("agency %s sub_agency FY%d skipped: %s" % (t["toptier_code"], fy, e))
+                log("  skipped agency %s FY%d: %s" % (t["toptier_code"], fy, e))
+                continue
+            subtier_names.update(name for name, _code in got)
 
     log("agencies: sweep of both agency autocompletes (every agency the view holds)")
     complete_kinds = sweep_agencies(http, rows, seen_as, gaps)
@@ -809,27 +855,29 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
     for n in missing:
         query(n)
 
-    # Subtier codes. The autocomplete rows have no code; the office autocomplete does.
+    # Sub-tier codes. The agency autocomplete rows have no code; the agency-office autocompletes do, with the top
+    # tier. Codes are kept per (top-tier code, upper-case sub-tier name): live's agency autocomplete merges sub-tiers
+    # of one top tier whose names differ only in case (upstream mv_agency_autocomplete: group by upper(subtier_name)),
+    # but never across top tiers, so a name two top tiers share (an Office of Inspector General) is no reason to
+    # leave a row without its code.
     log("agencies: subtier codes from autocomplete/awarding_agency_office")
-    code_by_name = {n: set(c) for n, c in subtier_names.items() if c}
-    office_ok = False
-    for t in toptier:
-        try:
-            data = http.post("/api/v2/autocomplete/awarding_agency_office/", {"search_text": t["agency_name"], "limit": 500})
-        except RuntimeError as e:  # e.g. a multi-MB answer cut off every try; other sources still give codes
-            gaps.append("awarding_agency_office for %s skipped: %s" % (t["agency_name"], e))
-            log("  skipped office codes for %s: %s" % (t["agency_name"], e))
-            continue
-        if data is None:
-            continue
-        office_ok = True
-        found = {}
-        _walk_subtier_codes(data, found)
-        for n, codes in found.items():
-            code_by_name.setdefault(n, set()).update(str(c) for c in codes)
-            code_sources.setdefault(n, set()).add("awarding_agency_office")
-    if not office_ok:
-        gaps.append("autocomplete/awarding_agency_office gave no answers; subtier codes rely on other sources")
+    found = []  # (toptier code, sub-tier name, sub-tier code, abbreviation)
+    office_codes(http, "awarding", toptier, rows, seen_as, found, gaps)
+    named = {(tc, n.upper()) for tc, n, _c, _a in found}
+    funding_only = sorted({r["toptier_code"] for aid, r in rows.items() if r.get("subtier_name")
+                           and (r["toptier_code"], r["subtier_name"].upper()) not in named
+                           and "funding" in seen_as.get(aid, ())})
+    if funding_only:  # sub-tiers cited only as funding agencies are not in the awarding view
+        log("agencies: subtier codes from autocomplete/funding_agency_office for %d top tiers" % len(funding_only))
+        office_codes(http, "funding", toptier, rows, seen_as, found, gaps, only=set(funding_only))
+    if not found:
+        gaps.append("the agency-office autocompletes gave no sub-tier codes")
+    codes_by_top, abbrs, code_by_name, code_sources = {}, {}, {}, {}
+    for tc, n, c, ab in found:
+        codes_by_top.setdefault(tc, {}).setdefault(n.upper(), set()).add(c)
+        abbrs.setdefault((tc, n.upper(), c), set()).add(ab)
+        code_by_name.setdefault(n, set()).add(c)
+        code_sources.setdefault(n, set()).add("agency_office autocomplete")
 
     log("agencies: %d award detail lookups to confirm code<->id" % len(award_ids))
     award_checks = []
@@ -845,21 +893,31 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
             top = a.get("toptier_agency") or {}
             chk[role] = {"id": a.get("id"), "toptier_code": top.get("code"), "toptier_name": top.get("name"),
                          "subtier_code": sub.get("code"), "subtier_name": sub.get("name")}
-            if sub.get("name") and sub.get("code"):
+            if sub.get("name") and sub.get("code") and top.get("code"):
+                codes_by_top.setdefault(str(top["code"]), {}).setdefault(sub["name"].upper(), set()).add(
+                    str(sub["code"]))
                 code_by_name.setdefault(sub["name"], set()).add(str(sub["code"]))
                 code_sources.setdefault(sub["name"], set()).add("award detail")
         award_checks.append(chk)
 
-    # Attach codes to rows by subtier name (only where one code is known).
-    ambiguous_codes = {}
+    # Attach a code to a row only when its top tier knows exactly one code for the row's name and every
+    # abbreviation the office answers gave for it is the row's (live shows the abbreviation as the row's code).
+    ambiguous_codes, abbreviation_clash = {}, {}
     for r in rows.values():
-        if r.get("subtier_code"):
+        if r.get("subtier_code") or not r.get("subtier_name"):
             continue
-        codes = code_by_name.get(r["subtier_name"] or "")
+        codes = codes_by_top.get(r["toptier_code"], {}).get(r["subtier_name"].upper())
+        label = "%s %s" % (r["toptier_code"], r["subtier_name"])
         if codes and len(codes) == 1:
-            r["subtier_code"] = next(iter(codes))
+            c = next(iter(codes))
+            seen = abbrs.get((r["toptier_code"], r["subtier_name"].upper(), c), set())
+            if seen and seen != {r.get("subtier_abbreviation")}:
+                abbreviation_clash[label] = {"code": c, "row": r.get("subtier_abbreviation"),
+                                             "office_autocomplete": sorted(str(x) for x in seen)}
+                continue
+            r["subtier_code"] = c
         elif codes:
-            ambiguous_codes[r["subtier_name"]] = sorted(codes)
+            ambiguous_codes[label] = sorted(codes)
 
     log("agencies: top-tier table ids from bulk_download/list_agencies")
     table_ids = toptier_table_ids(http, gaps)
@@ -887,17 +945,21 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
     dup_codes = {c: ids for c, ids in by_code.items() if len(ids) > 1}
 
     without_code = [r["id"] for r in out_rows if not r["subtier_code"]]
-    unmatched = sorted(n for n in subtier_names if n not in by_name)
+    unmatched = sorted(n for n in subtier_names if n not in by_name)  # names from sub_agency
     if without_code:
         gaps.append("%d of %d agency rows have no subtier code; match bulk rows to ids by subtier name"
                     % (len(without_code), len(out_rows)))
     if unmatched:
-        gaps.append("%d subtier names from list_agencies/sub_agency have no autocomplete id: %s"
+        gaps.append("%d subtier names from agency/<code>/sub_agency have no autocomplete id: %s"
                     % (len(unmatched), "; ".join(unmatched[:40]) + (" ..." if len(unmatched) > 40 else "")))
     if dup_names:
         gaps.append("%d subtier names map to more than one id (see agencies.json duplicate_names)" % len(dup_names))
     if ambiguous_codes:
-        gaps.append("%d subtier names have several candidate codes (see ambiguous_codes)" % len(ambiguous_codes))
+        gaps.append("%d subtier names have several candidate codes in their top tier (see ambiguous_codes)"
+                    % len(ambiguous_codes))
+    if abbreviation_clash:
+        gaps.append("%d subtier rows left without a code: the office autocomplete gives another abbreviation (see "
+                    "abbreviation_clash)" % len(abbreviation_clash))
 
     return {
         # The copy answers the agency autocompletes only from a complete sweep of that kind (server.py).
@@ -910,14 +972,55 @@ def snap_agencies(http, toptier, fiscal_years, award_ids, gaps):
         "rows": out_rows,
         "id_by_subtier_name": {n: ids[0] if len(ids) == 1 else ids for n, ids in sorted(by_name.items())},
         "id_by_subtier_code": {c: ids[0] if len(ids) == 1 else ids for c, ids in sorted(by_code.items())},
+        # Every code known for a name in any top tier (older servers read this) and, per top-tier code, the codes
+        # known for each upper-case sub-tier name (the server's proof that a row's name has one code).
         "subtier_code_by_name": {n: sorted(c) for n, c in sorted(code_by_name.items())},
+        "subtier_codes_by_toptier": {tc: {n: sorted(c) for n, c in sorted(m.items())}
+                                     for tc, m in sorted(codes_by_top.items())},
         "subtier_code_sources": {n: sorted(s) for n, s in sorted(code_sources.items())},
         "duplicate_names": dup_names,
         "duplicate_codes": dup_codes,
         "ambiguous_codes": ambiguous_codes,
+        "abbreviation_clash": abbreviation_clash,
         "unmatched_subtier_names": unmatched,
         "award_checks": award_checks,
     }
+
+
+def subtier_coverage(agencies):
+    """How many sub-tier codes the copy can name in the sub-agency categories, by the rules of server.py
+    _subagency_names (a code is named when one row has it, the row's top tier knows no other code for its name, no
+    other row of that top tier has the same name, and the names and top-tier table id are present). Returns
+    {"codes_known", "codes_named", "not_named": {reason: count}, "unnamed_codes": {code: reason}}."""
+    rows = {r.get("id"): r for r in agencies.get("rows") or () if r.get("id") is not None}
+    by_top = agencies.get("subtier_codes_by_toptier") or {}
+    same_name = {}
+    for r in rows.values():
+        k = (r.get("toptier_code"), str(r.get("subtier_name") or "").upper())
+        same_name[k] = same_name.get(k, 0) + 1
+    ready = agencies.get("complete") is True and agencies.get("toptier_ids_verified") is True
+    named, why = 0, {}
+    for code, rid in sorted((agencies.get("id_by_subtier_code") or {}).items()):
+        r = rows.get(rid) if isinstance(rid, int) and not isinstance(rid, bool) else None
+        sub = (r or {}).get("subtier_name")
+        tid = (r or {}).get("toptier_agency_id")
+        if not ready:
+            why[code] = "snapshot not complete or top-tier ids not verified"
+        elif r is None or r.get("subtier_code") != code:
+            why[code] = "more than one row has the code"
+        elif not sub or not r.get("toptier_name") or not isinstance(tid, int) or isinstance(tid, bool):
+            why[code] = "name or top-tier table id missing"
+        elif (by_top.get(r.get("toptier_code")) or {}).get(sub.upper()) != [code]:
+            why[code] = "the name has another code in its top tier"
+        elif same_name[(r.get("toptier_code"), sub.upper())] != 1:
+            why[code] = "another row of the top tier has the same name"
+        else:
+            named += 1
+    reasons = {}
+    for w in why.values():
+        reasons[w] = reasons.get(w, 0) + 1
+    return {"codes_known": len(agencies.get("id_by_subtier_code") or {}), "codes_named": named,
+            "not_named": dict(sorted(reasons.items())), "unnamed_codes": why}
 
 
 def verify_agencies(agencies):
@@ -1076,6 +1179,7 @@ def main(argv=None):
 
     started = dt.datetime.now(dt.timezone.utc)
     gaps, counts, checks, files = [], {}, [], {}
+    subtier_cov = None
     status = "complete"
     try:
         toptier = None
@@ -1090,6 +1194,13 @@ def main(argv=None):
             counts["agencies"] = len(agencies["rows"])
             counts["agencies_with_subtier_code"] = sum(1 for r in agencies["rows"] if r["subtier_code"])
             counts["agencies_with_toptier_agency_id"] = sum(1 for r in agencies["rows"] if r["toptier_agency_id"])
+            cov = subtier_coverage(agencies)
+            counts["subtier_codes_known"] = cov["codes_known"]
+            counts["subtier_codes_named"] = cov["codes_named"]
+            subtier_cov = cov
+            log("agencies: %d sub-tier codes named for the sub-agency categories, of %d codes on %d of %d rows%s"
+                % (cov["codes_named"], cov["codes_known"], counts["agencies_with_subtier_code"], counts["agencies"],
+                   "".join("; %d: %s" % (n, w) for w, n in cov["not_named"].items())))
             checks = verify_agencies(agencies)
             for c in checks:
                 log("check %s: %s" % ("OK  " if c["ok"] else "FAIL", c["fact"]))
@@ -1157,6 +1268,9 @@ def main(argv=None):
         "cache_hits": http.cache_hits,
         "counts": counts,
         "known_fact_checks": checks,
+        # Sub-tier codes the copy can name (server.py _subagency_names), and why the others are not; a code missing
+        # here entirely (live's transactions use it, no row has it) makes its rows pass as unknown codes.
+        "subtier_code_coverage": subtier_cov,
         "gaps": gaps,
         "files": {k: os.path.basename(v) for k, v in files.items()},
     }
