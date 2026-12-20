@@ -368,7 +368,17 @@ def build(a) -> None:
     make_gap(con, "atx0")
     # Sorted by award_rowid: a result page reads its awards' row groups only. An update appends the awards it
     # rebuilds (keeping their award_rowid) at the end, a few row groups every lookup also checks.
-    con.execute(f"CREATE TABLE aawards AS {AWARDS_SELECT.format(src='atx0')} ORDER BY p.award_rowid")
+    # Built in award_rowid chunks: one sort of every wide award row spilled ~90 GB for 19 years.
+    sel = AWARDS_SELECT.format(src='atx0')
+    total = con.execute("SELECT count(*) FROM apick").fetchone()[0]
+    step = max(1, -(-total // 12))
+    for lo in range(1, total + 1, step):
+        hi = lo + step - 1
+        if lo == 1:
+            con.execute(f"CREATE TABLE aawards AS {sel} WHERE p.award_rowid BETWEEN {lo} AND {hi} ORDER BY p.award_rowid")
+        else:
+            con.execute(f"INSERT INTO aawards {sel} WHERE p.award_rowid BETWEEN {lo} AND {hi} ORDER BY p.award_rowid")
+        log(f"aawards rows to {min(hi, total):,} of {total:,}")
     con.execute("DROP TABLE apick")
     con.execute("CHECKPOINT")
     con.execute(f"""CREATE TABLE atx AS SELECT t.* REPLACE (a.award_type AS award_type_code) FROM atx0 t
