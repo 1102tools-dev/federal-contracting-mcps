@@ -172,9 +172,9 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
   `usaspending-ref-cfda.timer` runs daily: within 7 days of the last full sweep it re-asks the single digits and
   about 10 other saved texts (about 20 requests) and moves `checked_at` on when every answer is unchanged; any
   change, a week, or no verified file means a full sweep (about 136 requests plus 10 for each number text that
-  fills a page: 156 on 2026-12-20, five minutes at the 2 s pace; the daily unit never runs the title sweep). A full sweep never reuses that day's cached
-  answers unless `--cfda-resume` (to finish a run stopped by a 403). The copy answers while
-  `checked_at` is under `USASPENDING_COPY_CFDA_MAX_HOURS` (30) old. The glossary changes rarely:
+  fills a page: 156 on 2026-12-20, five minutes at the 2 s pace; the daily unit never runs the title sweep). A
+  full sweep never reuses that day's cached answers unless `--cfda-resume` (to finish a run stopped by a 403).
+  The copy answers while `checked_at` is under `USASPENDING_COPY_CFDA_MAX_HOURS` (30) old. The glossary changes rarely:
   `usaspending-ref-glossary.timer` refreshes it weekly, answered while under `USASPENDING_COPY_GLOSSARY_MAX_HOURS`
   (192) old.
 

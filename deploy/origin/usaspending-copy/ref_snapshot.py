@@ -1057,7 +1057,8 @@ def main(argv=None):
                 files["filec"] = os.path.join(out, "filec_submissions.json")
                 counts["filec_windows"] = len(fsnap["windows"])
                 counts["filec_fiscal_years"] = len(fsnap["publish_dates"])
-        for part, fn in (("cfda", lambda: snap_cfda(http, out, gaps, args.cfda_full, args.cfda_resume, args.cfda_titles)),
+        for part, fn in (("cfda", lambda: snap_cfda(http, out, gaps, args.cfda_full, args.cfda_resume,
+                                                    args.cfda_titles)),
                          ("glossary", lambda: snap_glossary(http, out, gaps))):
             if part in parts:
                 log(part)

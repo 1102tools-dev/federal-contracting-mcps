@@ -395,7 +395,8 @@ def test_numbers_with_letters_make_an_open_region_not_a_failure(monkeypatch, tmp
 def test_a_row_outside_every_number_region_is_a_gap(monkeypatch, tmp_path):
     import ref_snapshot as rs
     for odd, why in (("UAA", "outside every swept program-number region"), ("U01", "do not start with two digits")):
-        rows = _cfda_rows(40) + [{"program_number": odd, "program_title": "Jobs without a prefix", "popular_name": None}]
+        rows = _cfda_rows(40) + [{"program_number": odd, "program_title": "Jobs without a prefix",
+                                  "popular_name": None}]
         gaps = []
         snap = rs.snap_cfda(_fake_http(tmp_path / odd, FakeLive(rows, limit=5)), str(tmp_path / odd), gaps)
         assert not snap["complete"] and any(why in g for g in gaps), (odd, gaps)
