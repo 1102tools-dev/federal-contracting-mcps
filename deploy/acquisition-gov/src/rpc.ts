@@ -24,7 +24,12 @@ export interface Env {
   ORIGIN_URL?: string;
   ORIGIN_SECRET?: string;
   MONITOR_SECRET?: string;
+  // Set when the origin server is down: DB reads acquisition.gov live (src/live.ts).
+  PASS_THROUGH?: boolean;
 }
+
+/** The note a pass-through answer carries (src/live.ts), kept here so the origin server never loads live.ts. */
+export const LIVE_NOTE = "The 1102tools copy of Acquisition.gov is unavailable right now, so this was read live from acquisition.gov.";
 
 // A JSON object (parseJson turns floats into PyFloat objects, which are not).
 export const isObject = (value: unknown): value is Record<string, any> =>
@@ -47,6 +52,8 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
   for (let attempt = 1; ; attempt++) {
     try {
       const data = await handler(db, args);
+      const warnings = isObject(data) ? (data as Record<string, unknown>).warnings : undefined;
+      if (env.PASS_THROUGH && Array.isArray(warnings)) warnings.push(LIVE_NOTE);
       return {content: [{text: dumps(data, 2), type: "text"}], isError: false, structuredContent: data};
     } catch (error) {
       if (error instanceof ToolError) {
@@ -55,6 +62,10 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
       }
       if (attempt < 2 && !(error instanceof DataMissing)) continue;
       // A category only: error text can carry arguments or SQL.
+      if (env.PASS_THROUGH) {
+        console.log(JSON.stringify({event: "tool_failed", tool: name, reason: failureReason(error), backend: "pass-through"}));
+        return textResult(`Error executing tool ${name}: Something went wrong reading acquisition.gov live. Try again in a minute, or read the page on acquisition.gov.`, true);
+      }
       console.log(JSON.stringify({event: "tool_failed", tool: name, reason: failureReason(error)}));
       return textResult(`Error executing tool ${name}: Acquisition.gov data is temporarily unavailable. Try again in a minute.`, true);
     }

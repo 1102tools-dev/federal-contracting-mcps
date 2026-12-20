@@ -7,7 +7,9 @@ name: Acquisition.gov hosted tests
 # byte for byte, over a small recording of the site (the package's fixtures
 # plus generated PDFs that reach the 200,000-character extraction cap). The
 # full-site parity run (test/parity-cases.json) needs the 0.5 GB recording and
-# runs locally; see deploy/acquisition-gov/PORT_PROGRESS.md.
+# runs locally; see deploy/acquisition-gov/PORT_PROGRESS.md. The Worker's
+# pass-through (used when the origin server is down) is checked against the
+# loader's own parsing of saved pages and against the copy over that recording.
 
 on:
   pull_request:
@@ -76,6 +78,8 @@ jobs:
         working-directory: deploy/acquisition-gov
         env:
           ACQ_TEST_DB: ${{ runner.temp }}/d1.sqlite
+          # The pass-through's tool parity (test/live.test.ts) reads the same recording live.
+          ACQ_TEST_REC: ${{ runner.temp }}/rec
         run: |
           npm ci --ignore-scripts
           npm run check

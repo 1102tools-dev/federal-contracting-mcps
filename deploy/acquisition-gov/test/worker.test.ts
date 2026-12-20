@@ -3,10 +3,7 @@
 // read through a D1-shaped adapter. Tool-by-tool parity with the Python server
 // is scripts/parity.py; this covers the contract, snapshot handling, D1 use,
 // failures, the HTTP edge and the Python string helpers.
-//
-// ACQ_TEST_DB names a database built that way (the hosted tests workflow builds
-// it); otherwise the test builds one with ACQ_PYTHON, the package's .venv, or
-// `uv run` in the package's project (as the release workflow runs npm test).
+// The fixture copy is built (or named) by test/fixture.ts.
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {copyFileSync, existsSync, mkdtempSync, readFileSync} from "node:fs";
@@ -22,27 +19,13 @@ import {dumps} from "../src/pyjson.ts";
 import {cpLen, cpSlice, pySorted, splitlines, squash, strip} from "../src/text.ts";
 import {TOOLS, plainSourceError, plainWarning, plainWarnings} from "../src/tools.ts";
 import {d1} from "./d1.ts";
+import {fixtureDatabase} from "./fixture.ts";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const SERVER = JSON.parse(read("../../../servers/acquisition-gov-mcp/server.json"));
 const FETCHED_AT = "2026-10-01T12:00:00+00:00";
 const UPLOADS = "https://www.acquisition.gov/sites/default/files/page_file_uploads";
-
-function fixtureDatabase(): string {
-  if (process.env.ACQ_TEST_DB) return process.env.ACQ_TEST_DB;
-  const project = join(ROOT, "servers/acquisition-gov-mcp");
-  const venv = join(project, ".venv/bin/python");
-  // The loader parses with the package, so it needs the package's dependencies.
-  const [python, ...prefix] = process.env.ACQ_PYTHON ? [process.env.ACQ_PYTHON]
-    : existsSync(venv) ? [venv] : ["uv", "run", "--frozen", "--python", "3.12", "--project", project, "python"];
-  const dir = mkdtempSync(join(tmpdir(), "acquisition-gov-"));
-  // Loaded without OCR, as CI loads it: scripts/parity.py compares with the Python server, which never OCRs.
-  const options = {stdio: ["ignore", "ignore", "inherit"] as any, env: {...process.env, PYTHONPATH: join(project, "src"), ACQUISITION_GOV_PDF_OCR: "0"}};
-  execFileSync(python, [...prefix, join(ROOT, "deploy/acquisition-gov/test/fixture_recording.py"), join(dir, "rec")], options);
-  execFileSync(python, [...prefix, join(ROOT, "scripts/load_acquisition_gov.py"), "--local", join(dir, "d1.sqlite"), "--replay", join(dir, "rec")], options);
-  return join(dir, "d1.sqlite");
-}
 
 const FIXTURE = fixtureDatabase();
 /** A private copy of the fixture database, so tests can change it. */
