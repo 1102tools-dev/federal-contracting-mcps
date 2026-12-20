@@ -53,7 +53,7 @@ API = "https://api.usaspending.gov"
 UA = "1102tools-filec-refresh/1.0"
 MIN_GAP = 2.0
 BUSY_UNITS = ["usaspending-copy-sync", "usaspending-copy-compare", "usaspending-ref-toptier", "usaspending-ref-cfda",
-              "usaspending-ref-glossary"]
+              "usaspending-ref-glossary", "usaspending-copy-subawards"]
 PAUSE_FILE = "/run/usaspending-pause"
 LABEL = "mcp-origin.job=usaspending-copy-filec"
 SCRIPTS = os.path.dirname(os.path.realpath(__file__))
