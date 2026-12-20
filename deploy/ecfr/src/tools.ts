@@ -5,8 +5,9 @@
 // question about any other date, raw XML, or anything the copy can't rebuild
 // exactly throws Forward and the Python server answers it (get_cfr_content and
 // lookup_far_clause read a date past the latest as the latest, as Python does).
-// The five tools that need eCFR's history or search are always forwarded
-// (LIVE_TOOLS).
+// The five tools that need eCFR's history or search are forwarded
+// (LIVE_TOOLS), except that on the origin server find_recent_changes and
+// get_corrections answer from saved lists while those are fresh (src/lists.ts).
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {Forward, ToolError, validateArgs} from "./args.ts";
 import {paginate, parse, type Content} from "./assemble.ts";
@@ -28,7 +29,8 @@ export {Forward, ToolError, type Database};
 /** The reviewed tool definitions, sorted by name. */
 export const TOOLS = [...CONTRACT].sort((a, b) => (a.name < b.name ? -1 : 1));
 
-/** Tools that read eCFR's version history or search: always answered live. */
+/** Tools that read eCFR's version history, search or corrections: answered
+ * live, but for LIST_TOOLS answered from the saved lists (src/lists.ts). */
 export const LIVE_TOOLS = new Set(["compare_versions", "get_version_history", "get_corrections", "find_recent_changes", "search_cfr"]);
 
 // Content over this many bytes of XML (the structure's size) is left to the Python server.

@@ -3,6 +3,7 @@
 import SERVER from "../../../servers/ecfr-mcp/server.json" with {type: "json"};
 import {Forward, ToolError, unknownToolMessage, validateArgs} from "./args.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
+import {LIST_TOOLS, answerFromLists, type SavedLists} from "./lists.ts";
 import {HANDLERS, LIVE_TOOLS, type Database} from "./tools.ts";
 
 // The package version (server.json is kept equal to pyproject.toml by
@@ -58,6 +59,9 @@ export interface Env {
   MONITOR_SECRET?: string;
   // Set on the Worker's failover path: every tool goes to ecfr.gov, never D1.
   PASS_THROUGH?: boolean;
+  // The origin server only: the saved lists find_recent_changes and
+  // get_corrections answer from (src/lists.ts); without it both go to ecfr.gov.
+  LISTS?: () => SavedLists | null;
   ANSWER_CACHE?: AnswerCache; // tests only; deployed Workers use caches.default
   LIVE_FETCH?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>; // tests only
 }
@@ -100,17 +104,24 @@ function versioned(db: Database): {db: Database; versions: (string | null)[]} {
 const result = (text: string, data: Py) => ({content: [{text, type: "text"}], isError: false, structuredContent: data});
 
 /** tools/call result, shaped like the Python SDK's CallToolResult. Throws
- * Forward when the Python server must answer: a live tool, a question the
- * copy can't answer exactly, or any failure reading it. */
+ * Forward when the Python server must answer: a live tool (unless the saved
+ * lists answer it), a question the copy can't answer exactly, or any failure
+ * reading it. */
 export async function callTool(name: string, args: Record<string, unknown>, env: Env, trace: Trace = {}): Promise<{[key: string]: Py}> {
   if (LIVE_TOOLS.has(name) || (env.PASS_THROUGH && Object.hasOwn(HANDLERS, name))) {
+    let reason = LIVE_TOOLS.has(name) ? "live" : "pass_through";
+    if (!env.PASS_THROUGH && env.LISTS && LIST_TOOLS.has(name)) {
+      const saved = await answerFromLists(name, args, env);
+      if ("result" in saved) return saved.result;
+      reason = saved.reason;
+    }
     try {
       validateArgs(name, args);
     } catch (error) {
       if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);
       throw error;
     }
-    throw new Forward(LIVE_TOOLS.has(name) ? "live" : "pass_through");
+    throw new Forward(reason);
   }
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return textResult(unknownToolMessage(name), true);

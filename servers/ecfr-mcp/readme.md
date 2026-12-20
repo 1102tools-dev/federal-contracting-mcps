@@ -30,6 +30,10 @@ Look up exact FAR, DFARS, agency FAR supplement, and Title 1–50 CFR text, defi
 - **FAR & clause workflows (5):** `lookup_far_clause`, `find_far_definition`, `list_sections_in_part`, `compare_versions`, `find_recent_changes`
 - **Core CFR lookup & search (8):** `get_cfr_content`, `get_cfr_structure`, `search_cfr`, `get_version_history`, `get_ancestry`, `list_agencies`, `get_corrections`, `get_latest_date`
 
+### Hosted answers
+
+The hosted server answers current regulation text, structure, ancestry, definitions, agencies and latest dates from a copy of the eCFR kept up to date hourly, and reads ecfr.gov live for anything the copy can't answer exactly (past dates, raw XML). `find_recent_changes` and `get_corrections` answer from eCFR's version lists (the last 365 days) and corrections, saved at least daily; an older question, a list over 26 hours old or a version issued since the list was saved goes to ecfr.gov live. `search_cfr`, `get_version_history` and `compare_versions` always read ecfr.gov live: eCFR's search ranks, scores and excerpts results its own way, which a search of the copy can't reproduce.
+
 ## Installation
 
 Run locally on your computer via [`uv`](https://docs.astral.sh/uv/getting-started/installation/) with no API key.

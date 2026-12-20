@@ -37,6 +37,14 @@ from the whole-title XML (deploy/ecfr/scripts/derive_parts.py). Titles in order,
 48 only when named; a cursor in meta (audit_cursor) lets each run resume where
 the last stopped, and a run stops cleanly after --minutes (default 300).
 
+lists: the saved lists the hosted server answers find_recent_changes and
+get_corrections from, in one JSON file (--out): per title, every version issued
+in the last 365 days (--days) and eCFR's corrections answer, each with the time
+it was fetched. Run after each refresh; a title's versions are fetched again
+when its latest_issue_date moves, and anything 20 hours old is fetched again,
+so every list is re-read at least daily. Nothing is fetched while eCFR is
+importing. No database target.
+
 Targets: --local PATH (a sqlite file with schema.sql) or --remote (the D1 HTTP
 API with CLOUDFLARE_D1_TOKEN, CLOUDFLARE_ACCOUNT_ID, and the database id from
 --database-id, ECFR_D1_DATABASE_ID or deploy/ecfr/wrangler.jsonc
@@ -60,7 +68,7 @@ import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date as Date, datetime, timezone
+from datetime import date as Date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1350,6 +1358,124 @@ def audit(db: Target, fetcher: Fetcher, titles: list[int] | None = None, minutes
     return stats
 
 
+# ---------- saved lists: find_recent_changes and get_corrections ----------
+
+LISTS_FORMAT = 1
+LISTS_DAYS = 365          # versions issued in the last LISTS_DAYS days are saved
+LISTS_REFETCH_HOURS = 20  # each list is fetched again at least this often; the server answers from one under 26 hours old
+
+
+def hours_since(stamp: Any, at: datetime) -> float:
+    try:
+        return (at - datetime.fromisoformat(str(stamp))).total_seconds() / 3600
+    except ValueError:
+        return float("inf")
+
+
+def title_versions(fetcher: Fetcher, number: int, since: str) -> list[Any] | None:
+    """Every version eCFR lists for a title issued on or after since, all pages, as
+    find_recent_changes asks for them (no .json, issue_date[gte]); None on a 404."""
+    path = f"{V}/versions/title-{number}"
+    params = {"issue_date[gte]": since}
+    status, body, _ = fetcher.get(path, params, xml=False)
+    if status == 404:
+        return None
+    try:
+        first = json.loads(body)
+    except ValueError:
+        raise Stop(f"{path} {params} sent an unreadable response") from None
+    versions = list(first.get("content_versions") or [])
+    pages = int((first.get("meta") or {}).get("total_pages") or 1)
+    for page in range(2, pages + 1):
+        versions += fetcher.json(path, {**params, "page": str(page)}).get("content_versions") or []
+    return versions
+
+
+def save_lists(out: Path, fetcher: Fetcher, titles: list[int] | None = None, days: int = LISTS_DAYS,
+               refetch_hours: float = LISTS_REFETCH_HOURS, log: Callable[[str], None] = print,
+               clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> dict[str, Any]:
+    """Save eCFR's version lists and corrections per title for the hosted server.
+
+    Per title: every version issued in the last `days` days (the raw
+    content_versions, in eCFR's order, with eCFR's latest_issue_date for the
+    title when fetched) and the raw corrections answer, each with its
+    fetched_at. A title's versions are fetched again when its latest_issue_date
+    moves or the saved list is `refetch_hours` old; its corrections when they
+    are that old. Nothing is fetched while eCFR is importing. The file is
+    replaced whole (written beside it, then renamed), and only when it changed.
+    """
+    started = clock()
+    stamp = lambda: clock().isoformat(timespec="seconds")  # noqa: E731
+    saved: dict[str, Any] = {}
+    if out.exists():
+        try:
+            saved = json.loads(out.read_text())
+        except ValueError:
+            saved = {}
+    if not isinstance(saved, dict) or saved.get("format") != LISTS_FORMAT:
+        saved = {}
+    versions: dict[str, Any] = dict(saved.get("versions") or {})
+    corrections: dict[str, Any] = dict(saved.get("corrections") or {})
+    stats: dict[str, Any] = {"versions_fetched": [], "corrections_fetched": [], "dropped": []}
+    doc = fetcher.json(f"{V}/titles.json")
+    if (doc.get("meta") or {}).get("import_in_progress"):
+        log("eCFR is importing (meta.import_in_progress); lists left as they are")
+        return {"skipped": "import_in_progress", "requests": fetcher.requests}
+    listed = {str(row["number"]): row for row in doc.get("titles") or []
+              if row.get("number") is not None and not row.get("reserved") and row.get("up_to_date_as_of")}
+    if not titles:
+        for key in sorted((versions.keys() | corrections.keys()) - listed.keys()):
+            versions.pop(key, None)
+            corrections.pop(key, None)
+            stats["dropped"].append(int(key))
+    since = (started.date() - timedelta(days=days)).isoformat()
+    try:
+        for key in sorted(listed, key=int):
+            if titles and int(key) not in titles:
+                continue
+            row = listed[key]
+            old = versions.get(key)
+            if (old is None or old.get("latest_issue_date") != row.get("latest_issue_date")
+                    or hours_since(old.get("fetched_at"), started) >= refetch_hours):
+                fetched_at = stamp()
+                got = title_versions(fetcher, int(key), since)
+                if got is None:
+                    versions.pop(key, None)
+                else:
+                    versions[key] = {"fetched_at": fetched_at, "since": since,
+                                     "latest_issue_date": row.get("latest_issue_date"), "content_versions": got}
+                stats["versions_fetched"].append(int(key))
+            old = corrections.get(key)
+            if old is None or hours_since(old.get("fetched_at"), started) >= refetch_hours:
+                fetched_at = stamp()
+                status, body, _ = fetcher.get("/api/admin/v1/corrections.json", {"title": key}, xml=False)
+                if status == 404:
+                    corrections.pop(key, None)
+                else:
+                    try:
+                        corrections[key] = {"fetched_at": fetched_at, "response": json.loads(body)}
+                    except ValueError:
+                        raise Stop(f"corrections for title {key} sent an unreadable response") from None
+                stats["corrections_fetched"].append(int(key))
+    except Stop as exc:  # what was fetched before is still saved
+        stats["stopped"] = str(exc)
+    # ASCII (every other character escaped), so any string eCFR sends is written and read back as sent.
+    text = json.dumps({"format": LISTS_FORMAT, "versions": versions, "corrections": corrections}, separators=(",", ":"))
+    before = out.read_text() if out.exists() else None
+    stats["written"] = text != before
+    if stats["written"]:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_text(text)
+        tmp.replace(out)
+    stats.update(titles_saved=len(versions), version_entries=sum(len(v["content_versions"]) for v in versions.values()),
+                 corrections_saved=len(corrections), bytes=len(text.encode("utf-8")), requests=fetcher.requests)
+    log(f"lists: versions fetched for {len(stats['versions_fetched'])} titles, corrections for "
+        f"{len(stats['corrections_fetched'])}; {stats['version_entries']:,} versions saved"
+        + (" (file unchanged)" if not stats["written"] else ""))
+    return stats
+
+
 def target(args: argparse.Namespace) -> Target:
     if args.remote:
         token = os.environ.get("CLOUDFLARE_D1_TOKEN") or os.environ.get("CLOUDFLARE_API_TOKEN")
@@ -1372,6 +1498,11 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--date", required=True)
     rec.add_argument("--out", required=True, type=Path)
     rec.add_argument("--titles", type=int, nargs="*")
+    lists = sub.add_parser("lists", help="save eCFR's recent versions and corrections per title for the hosted server")
+    lists.add_argument("--out", required=True, type=Path, help="the saved-lists JSON file to update")
+    lists.add_argument("--titles", type=int, nargs="*")
+    lists.add_argument("--days", type=int, default=LISTS_DAYS, help=f"save versions issued in this many days (default {LISTS_DAYS})")
+    lists.add_argument("--json", type=Path, help="also write the run's stats here")
     for name, text in (("build", "recording -> database, change-only"),
                        ("refresh", "live eCFR -> database, change-only"),
                        ("verify", "today's safety-net slice: whole-title XML vs stored hashes"),
@@ -1401,6 +1532,18 @@ def main(argv: list[str] | None = None) -> int:
 
     def log(message: str) -> None:
         print(message, file=sys.stderr, flush=True)
+
+    if args.command == "lists":
+        try:
+            stats = save_lists(args.out, Fetcher(), args.titles, args.days, log=log)
+        except Stop as exc:
+            log(f"stopped: {exc}")
+            stats = {"stopped": str(exc)}
+        text = json.dumps(stats, indent=2, default=str)
+        print(text)
+        if args.json:
+            args.json.write_text(text + "\n")
+        return 2 if stats.get("stopped") else 0
 
     db = target(args)
     report: dict[str, Any] = {}

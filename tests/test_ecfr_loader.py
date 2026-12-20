@@ -876,3 +876,148 @@ def test_ecfr4_fetcher_rejects_empty_and_html_bodies_on_xml():
     f2 = loader.Fetcher(html_client, sleep=lambda s: None)
     with pytest.raises(loader.Stop, match="empty or HTML body"):
         f2.get("/api/versioner/v1/full/2026-10-29/title-48.xml", {"part": "1"}, xml=True)
+
+
+# ---------- saved lists (find_recent_changes, get_corrections) ----------
+
+LISTS_API = json.loads((ROOT / "deploy/ecfr/test/lists-api.json").read_text())
+LISTS_SAVED = ROOT / "deploy/ecfr/test/lists-saved.json"
+
+
+class FakeLists:
+    """eCFR's titles, versions and corrections answers over deploy/ecfr/test/lists-api.json,
+    paging versions `page_size` at a time; every request is logged."""
+
+    def __init__(self, api, page_size=1000):
+        self.api = copy.deepcopy(api)
+        self.page_size = page_size
+        self.requests: list[str] = []
+        self.missing: set[str] = set()
+        self.importing = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path, params = request.url.path, dict(request.url.params)
+        self.requests.append(f"{path}?{request.url.query.decode()}" if request.url.query else path)
+        if path == "/api/versioner/v1/titles.json":
+            return httpx.Response(200, json={"titles": self.api["titles"], "meta": {"import_in_progress": self.importing}})
+        if path.startswith("/api/versioner/v1/versions/title-"):
+            number = path.rsplit("-", 1)[1]
+            if number in self.missing or number not in self.api["versions"]:
+                return httpx.Response(404, json={"error": "not found"})
+            rows = [v for v in self.api["versions"][number] if v["issue_date"] >= params["issue_date[gte]"]]
+            pages = max(1, -(-len(rows) // self.page_size))
+            page = int(params.get("page", "1"))
+            return httpx.Response(200, json={"content_versions": rows[(page - 1) * self.page_size:page * self.page_size],
+                                             "meta": {"total_count": len(rows), "total_pages": pages}})
+        if path == "/api/admin/v1/corrections.json":
+            number = params["title"]
+            if number in self.missing or number not in self.api["corrections"]:
+                return httpx.Response(404, json={"error": "not found"})
+            return httpx.Response(200, json=self.api["corrections"][number])
+        return httpx.Response(404, text="unknown")
+
+
+def lists_run(fake, out, at, **kwargs):
+    client = httpx.Client(transport=httpx.MockTransport(fake), base_url=loader.BASE)
+    fake.requests.clear()
+    return loader.save_lists(out, loader.Fetcher(client, sleep=lambda s: None), clock=lambda: at, log=quiet, **kwargs)
+
+
+LISTS_T0 = loader.datetime(2026, 12, 20, 6, 0, tzinfo=loader.timezone.utc)
+
+
+def test_lists_saves_the_file_the_worker_reads(tmp_path):
+    """The first run saves each title's versions of the last 365 days in eCFR's order and its
+    corrections answer, exactly as deploy/ecfr/test/lists-saved.json (which the Worker's tests read)."""
+    fake, out = FakeLists(LISTS_API), tmp_path / "ecfr-lists.json"
+    stats = lists_run(fake, out, LISTS_T0)
+    assert fake.requests == [
+        "/api/versioner/v1/titles.json",
+        "/api/versioner/v1/versions/title-2?issue_date%5Bgte%5D=2025-12-20",
+        "/api/admin/v1/corrections.json?title=2",
+        "/api/versioner/v1/versions/title-48?issue_date%5Bgte%5D=2025-12-20",
+        "/api/admin/v1/corrections.json?title=48",
+    ]
+    assert stats["written"] and stats["versions_fetched"] == [2, 48] and stats["corrections_fetched"] == [2, 48]
+    assert out.read_text() == LISTS_SAVED.read_text().rstrip("\n")
+    saved = json.loads(out.read_text())
+    assert [v["issue_date"] for v in saved["versions"]["48"]["content_versions"]] == [
+        v["issue_date"] for v in LISTS_API["versions"]["48"] if v["issue_date"] >= "2025-12-20"]
+    assert saved["versions"]["48"]["latest_issue_date"] == "2026-12-18"
+    assert saved["versions"]["48"]["fetched_at"] == "2026-12-20T06:00:00+00:00"
+    assert "35" not in saved["versions"], "reserved titles are not saved"
+    assert out.read_text().isascii()
+
+
+def test_lists_fetch_only_what_moved_or_aged(tmp_path):
+    fake, out = FakeLists(LISTS_API), tmp_path / "ecfr-lists.json"
+    lists_run(fake, out, LISTS_T0)
+    first = out.read_text()
+
+    stats = lists_run(fake, out, LISTS_T0 + loader.timedelta(hours=1))
+    assert fake.requests == ["/api/versioner/v1/titles.json"] and not stats["written"] and out.read_text() == first
+
+    fake.api["titles"][2]["latest_issue_date"] = "2026-12-19"
+    fake.api["versions"]["48"].append({**fake.api["versions"]["48"][-1], "identifier": "1.103", "issue_date": "2026-12-19"})
+    stats = lists_run(fake, out, LISTS_T0 + loader.timedelta(hours=2))
+    assert fake.requests == ["/api/versioner/v1/titles.json", "/api/versioner/v1/versions/title-48?issue_date%5Bgte%5D=2025-12-20"]
+    saved = json.loads(out.read_text())
+    assert saved["versions"]["48"]["latest_issue_date"] == "2026-12-19"
+    assert saved["versions"]["48"]["content_versions"][-1]["identifier"] == "1.103"
+    assert saved["versions"]["48"]["fetched_at"] == "2026-12-20T08:00:00+00:00"
+    assert saved["versions"]["2"]["fetched_at"] == "2026-12-20T06:00:00+00:00"
+
+    stats = lists_run(fake, out, LISTS_T0 + loader.timedelta(hours=21))
+    assert stats["versions_fetched"] == [2] and stats["corrections_fetched"] == [2, 48]
+    stats = lists_run(fake, out, LISTS_T0 + loader.timedelta(hours=23))
+    assert stats["versions_fetched"] == [48] and stats["corrections_fetched"] == []
+
+
+def test_lists_read_every_page_and_drop_what_eCFR_no_longer_has(tmp_path):
+    fake, out = FakeLists(LISTS_API, page_size=4), tmp_path / "ecfr-lists.json"
+    lists_run(fake, out, LISTS_T0)
+    pages = [r for r in fake.requests if "title-48" in r]
+    assert len(pages) == 4 and pages[1].endswith("&page=2") and pages[3].endswith("&page=4")
+    assert out.read_text() == LISTS_SAVED.read_text().rstrip("\n"), "pages are joined in eCFR's order"
+
+    fake.missing.add("2")
+    lists_run(fake, out, LISTS_T0 + loader.timedelta(hours=21))
+    saved = json.loads(out.read_text())
+    assert "2" not in saved["versions"] and "2" not in saved["corrections"], "a 404 leaves the title to eCFR live"
+
+    fake.api["titles"] = [t for t in fake.api["titles"] if t["number"] != 48]
+    stats = lists_run(fake, out, LISTS_T0 + loader.timedelta(hours=22))
+    assert stats["dropped"] == [48] and json.loads(out.read_text())["versions"] == {}
+
+
+def test_lists_wait_out_an_import_and_keep_what_they_have_on_a_stop(tmp_path):
+    fake, out = FakeLists(LISTS_API), tmp_path / "ecfr-lists.json"
+    fake.importing = True
+    stats = lists_run(fake, out, LISTS_T0)
+    assert stats["skipped"] == "import_in_progress" and not out.exists() and fake.requests == ["/api/versioner/v1/titles.json"]
+
+    fake.importing = False
+    real = fake.__call__
+
+    def refusing(request):
+        if request.url.path == "/api/admin/v1/corrections.json" and request.url.params.get("title") == "48":
+            return httpx.Response(403, text="blocked")
+        return real(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(refusing), base_url=loader.BASE)
+    stats = loader.save_lists(out, loader.Fetcher(client, sleep=lambda s: None), clock=lambda: LISTS_T0, log=quiet)
+    assert "403" in stats["stopped"]
+    saved = json.loads(out.read_text())
+    assert set(saved["versions"]) == {"2", "48"} and set(saved["corrections"]) == {"2"}
+
+
+def test_lists_command_line(tmp_path, monkeypatch):
+    fake = FakeLists(LISTS_API)
+    client = httpx.Client(transport=httpx.MockTransport(fake), base_url=loader.BASE)
+    real_init = loader.Fetcher.__init__
+    monkeypatch.setattr(loader, "Fetcher", type("F", (loader.Fetcher,), {
+        "__init__": lambda self: real_init(self, client, sleep=lambda s: None)}))
+    out, stats = tmp_path / "lists.json", tmp_path / "stats.json"
+    assert loader.main(["lists", "--out", str(out), "--json", str(stats), "--titles", "48"]) == 0
+    assert set(json.loads(out.read_text())["versions"]) == {"48"}
+    assert json.loads(stats.read_text())["versions_fetched"] == [48]
