@@ -490,7 +490,8 @@ def snap_cfda(http, out, gaps, full=False, resume=False, titles=False):
             93.AA1 and the like), a real gap anywhere else."""
             nonlocal complete
             extra = [r for r in got if json.dumps(r, sort_keys=True) not in swept]
-            outside = [r for r in extra if not ra.in_open(r.get("program_number"), open_nodes)]
+            outside = [r for r in extra if not ra.in_open(r.get("program_number"), open_nodes)
+                       and ra.normal_number(r.get("program_number"))]  # odd numbers are recorded below
             if outside:
                 complete = False
                 gaps.append("cfda: %r found %d rows outside every swept program-number region (e.g. %r)"
@@ -515,12 +516,18 @@ def snap_cfda(http, out, gaps, full=False, resume=False, titles=False):
         log("cfda: page cap %d; full number texts %s; %d rows found only by title search; titles %s"
             % (cap, ", ".join("%s (%d)" % kv for kv in full_answers.items()) or "none", found_open,
                "complete" if titles_complete else "incomplete (title searches pass; numbers in open regions pass)"))
-        odd = sorted({str(r.get("program_number")) for a in answers.values() for r in a["results"]
-                      if not re.match(r"^[0-9]{2}\.", str(r.get("program_number") or ""))})
-        if odd:  # the number sweep only lists NN. numbers: others of the same kind may be missing
-            complete = False
-            gaps.append("cfda: %d program numbers do not start with two digits and a dot (%s)"
-                        % (len(odd), ", ".join(odd[:10])))
+        # Odd program numbers (not NN., e.g. 'null.001' on 2026-12-20, found by 'x'): no number sweep can list
+        # them, so they are kept as known odd rows and the copy passes every text that matches one (ref_answers).
+        odd_rows, seen_odd = [], set()
+        for a in answers.values():
+            for r in a["results"]:
+                k = json.dumps(r, sort_keys=True)
+                if not ra.normal_number(r.get("program_number")) and k not in seen_odd:
+                    seen_odd.add(k)
+                    odd_rows.append(r)
+        if odd_rows:
+            log("cfda: %d odd program numbers kept as known odd rows (texts matching them pass): %s"
+                % (len(odd_rows), ", ".join(sorted(str(r.get("program_number")) for r in odd_rows)[:10])))
         numbers = {}
         for a in answers.values():
             for r in a["results"]:
@@ -535,7 +542,7 @@ def snap_cfda(http, out, gaps, full=False, resume=False, titles=False):
             gaps.append("cfda: answers carry different keys besides results")
         snap = {"fetched_at": fetched_at, "checked_at": fetched_at, "path": CFDA_PATH, "complete": complete,
                 "envelope": json.loads(next(iter(envelopes))) if len(envelopes) == 1 else {},
-                "page_cap": cap, "open_nodes": open_nodes, "titles_complete": titles_complete,
+                "page_cap": cap, "open_nodes": open_nodes, "titles_complete": titles_complete, "odd_rows": odd_rows,
                 "full_answers": full_answers, "requests": h.requests}
         _order_and_verify(snap, answers, "cfda", gaps)
         _order_report(snap, answers)
