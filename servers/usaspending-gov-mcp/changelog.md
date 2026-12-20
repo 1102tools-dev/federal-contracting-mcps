@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.57 — 2026-12-20
+
+- Hosted: search_awards answers from the copy (12 of 12 compared answers matched live). When the copy is already busy, a question goes live after 1 second instead of waiting the full limit.
+
 ## 1.0.56 — 2026-12-20
 
 - Hosted privacy notice says what the local version trades off.
