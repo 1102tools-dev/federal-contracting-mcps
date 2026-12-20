@@ -140,8 +140,10 @@ def _accepted(mcp: Any, name: str) -> list[str]:
 def _inner(name: str, exc: BaseException) -> BaseException:
     """The exception the tool itself raised, under the SDK's 'Error executing tool' wrapper."""
     inner = exc
-    while (type(inner) is ToolError and inner.__cause__ is not None
-           and str(inner).startswith(f"{_PREFIX}{name}")):
+    # mcp 2.4+ wraps a crash in UnexpectedToolError("Error executing tool X"),
+    # a ToolError subclass; older releases use ToolError for both.
+    while (type(inner).__name__ in ("ToolError", "UnexpectedToolError") and isinstance(inner, ToolError)
+           and inner.__cause__ is not None and str(inner).startswith(f"{_PREFIX}{name}")):
         inner = inner.__cause__
     return inner
 
