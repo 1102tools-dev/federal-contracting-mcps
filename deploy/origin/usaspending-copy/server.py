@@ -2033,14 +2033,13 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
         raise Pass("category_" + category)
     filters = dict(body.get("filters") or {})
     words = filters.pop("keywords", None)
-    if words and category == "psc":
-        # compare_live 2026-12-20: the cybersecurity quarter's top 10 PSC rows differed from live's (same code and
-        # data as the 2026-12-19 run that matched; the log cut the copy's list, so which rows moved is not known).
-        # The known gap on this shape: live matches each transaction on its own PSC code and description and groups
-        # by that transaction's PSC, while the copy matches the award's latest PSC, NAICS and recipient text
-        # (KW_AWARD_COLS), so an award whose PSC changed between modifications can land in other rows. Not
-        # provable offline, so this shape goes to live.
-        raise Pass("category_psc_keywords")
+    if words:
+        # compare_live 2026-12-20: the cybersecurity quarter's top 10 PSC rows differed from live's, and in a second
+        # run NAICS rows did too (541990: live $27.4M, copy $43.0M). The cause applies to every category: live
+        # matches each transaction on its own PSC, NAICS and recipient text, while the copy matches an award's
+        # latest text (KW_AWARD_COLS) and brings in all its transactions. Every category with keywords goes to live
+        # until the copy matches per transaction.
+        raise Pass("category_keywords")
     periods = filters.pop("time_period", None) or []
     if len(periods) > 1 or (periods and periods[0].get("date_type") not in (None, "action_date")):
         raise Pass("category_period")

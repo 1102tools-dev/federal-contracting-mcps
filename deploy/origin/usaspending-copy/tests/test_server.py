@@ -1080,21 +1080,18 @@ def test_more_categories(srv):
     assert [(r["code"], r["amount"]) for r in cat("country")["results"]] == [("USA", 75.0)]
     assert [(r["code"], r["name"]) for r in cat("naics")["results"]] == [
         ("541512", "Computer Systems Design Services"), ("541511", "Custom Computer Programming Services")]
-    # compare_live 2026-12-20: PSC rows with keywords differed from live's top 10; that shape goes to live.
+    # compare_live 2026-12-20: PSC and NAICS rows with keywords differed from live's; every category with keywords goes to live.
     psc_kw = {**body, "filters": {**body["filters"], "keywords": ["beta"]}}
-    assert ask(srv, "POST", "/api/v2/search/spending_by_category/psc/", psc_kw) == {"pass": "category_psc_keywords"}
+    for name in ("psc", "naics", "recipient", "awarding_agency", "state_territory"):
+        assert ask(srv, "POST", f"/api/v2/search/spending_by_category/{name}/", psc_kw) == {"pass": "category_keywords"}
     assert cat("psc")["results"]  # without keywords the copy still answers
     # Sub-agency rows carry the top-tier agency's own table id (DoD 126): an agencies.json without verified top-tier
     # table ids (this fixture's, like every file before 2026-12-20) passes them (fail closed).
     for sub in ("awarding_subagency", "funding_subagency"):
         assert ask(srv, "POST", f"/api/v2/search/spending_by_category/{sub}/", body) == {"pass": "no_subagency_reference"}
-    kw = cat("naics", {**body, "filters": {**body["filters"], "keywords": ["beta"]}})
-    assert [r["code"] for r in kw["results"]] == ["541511"]
-    # Per transaction: only TO1's modification mentions sonar; category keywords do not read parent names.
-    kw = cat("naics", {**body, "filters": {**body["filters"], "keywords": ["sonar"]}})
-    assert [(r["code"], r["amount"]) for r in kw["results"]] == [("541512", 50.0)]
-    kw = cat("recipient", {**body, "filters": {**body["filters"], "keywords": ["acme"]}})
-    assert [r["name"] for r in kw["results"]] == ["ACME CORP"]
+    for name, word in (("naics", "beta"), ("naics", "sonar"), ("recipient", "acme")):
+        kw_body = {**body, "filters": {**body["filters"], "keywords": [word]}}
+        assert ask(srv, "POST", f"/api/v2/search/spending_by_category/{name}/", kw_body) == {"pass": "category_keywords"}
     assert ask(srv, "POST", "/api/v2/search/spending_by_category/cfda/", body) == {"pass": "category_cfda"}
 
 
@@ -1549,9 +1546,9 @@ def test_sub_agency_categories_from_the_reference(sub_srv, monkeypatch):
     assert p1["results"] == [ARMY] and p1["page_metadata"]["hasNext"] is True
     p2 = ask(srv, "POST", path, {**body, "limit": 1, "page": 2})["answer"]
     assert p2["results"] == [fas] and p2["page_metadata"]["hasPrevious"] is True and not p2["page_metadata"]["hasNext"]
-    # Keywords: per transaction, as the other categories.
-    kw = ask(srv, "POST", path, {**body, "filters": {**body["filters"], "keywords": ["sonar"]}})["answer"]
-    assert kw["results"] == [{**fas, "amount": 50.0}]
+    # Keywords go to live, as for every category.
+    kw = ask(srv, "POST", path, {**body, "filters": {**body["filters"], "keywords": ["sonar"]}})
+    assert kw == {"pass": "category_keywords"}
     # The fixture's funding rows have no sub-tier code: no bucket (live's terms aggregation skips missing keys).
     f = ask(srv, "POST", "/api/v2/search/spending_by_category/funding_subagency/", body)["answer"]
     assert f["results"] == [] and f["category"] == "funding_subagency"
