@@ -89,7 +89,7 @@ Pacing identities incorporate the API bucket and credential where applicable. GS
 
 ### Acquisition.gov hosted limits
 
-The Acquisition.gov hosted endpoint answers from a daily copy of Acquisition.gov stored in Cloudflare D1, so hosted requests make no upstream call and share no upstream gate. Its entrance limit is **600 HTTP requests per 60 seconds** for Claude and ChatGPT addresses and **120** for every other address (it has no shared upstream budget to protect), per incoming IP and Cloudflare location. The local package still calls Acquisition.gov one request at a time, with a three-second completion delay. Its hosted HTTP backend uses the same admission line as the other services: 16 processing slots plus 200 FIFO waiting slots, with the same 55-second deadline.
+The Acquisition.gov hosted endpoint answers from a daily copy of Acquisition.gov on the 1102tools origin server, so normally hosted requests make no call to acquisition.gov. When the origin server is down it reads acquisition.gov live, under the failover pace below. Its entrance limit is **600 HTTP requests per 60 seconds** for Claude and ChatGPT addresses and **120** for every other address (the copy has no shared upstream budget to protect), per incoming IP and Cloudflare location. The local package still calls Acquisition.gov one request at a time, with a three-second completion delay. Its hosted HTTP backend uses the same admission line as the other services: 16 processing slots plus 200 FIFO waiting slots, with the same 55-second deadline.
 
 ## Hosted failover pace (origin server down)
 
