@@ -46,3 +46,13 @@ def test_source_failures_are_reworded_and_input_errors_kept():
 ])
 def test_pdf_warnings(raw, plain):
     assert _errors.plain_warning(raw) == plain
+
+
+def test_generic_page_warning_gives_way_to_a_specific_one():
+    raw = ["Page 1 extraction failed: UnreadableFontEncoding.",
+           "Page 1 has unreadable font encoding; consult the official PDF for its text.",
+           "Page 2 extraction failed: KeyError."]
+    assert _errors.plain_warnings(raw) == [
+        "Page 1 has unreadable font encoding; consult the official PDF for its text.",
+        "Page 2 couldn't be read; consult the official PDF for its text.",
+    ]

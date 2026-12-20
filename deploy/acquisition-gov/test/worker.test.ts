@@ -20,7 +20,7 @@ import worker, {callTool, handleMessage} from "../src/worker.ts";
 import {casefold} from "../src/casefold.ts";
 import {dumps} from "../src/pyjson.ts";
 import {cpLen, cpSlice, pySorted, splitlines, squash, strip} from "../src/text.ts";
-import {TOOLS, plainSourceError, plainWarning} from "../src/tools.ts";
+import {TOOLS, plainSourceError, plainWarning, plainWarnings} from "../src/tools.ts";
 import {d1} from "./d1.ts";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -617,4 +617,15 @@ test("HTTP edge polish: HEAD publicDocs and Allow: GET on /health 405", async ()
   const postHealth = await worker.fetch(new Request("https://acquisition-gov.1102tools.com/health", {method: "POST"}), env());
   assert.equal(postHealth.status, 405);
   assert.equal(postHealth.headers.get("Allow"), "GET");
+});
+
+test("a page's generic warning gives way to a specific one for the same page", () => {
+  assert.deepEqual(plainWarnings([
+    "Page 1 extraction failed: UnreadableFontEncoding.",
+    "Page 1 has unreadable font encoding; consult the official PDF for its text.",
+    "Page 2 extraction failed: KeyError.",
+  ]), [
+    "Page 1 has unreadable font encoding; consult the official PDF for its text.",
+    "Page 2 couldn't be read; consult the official PDF for its text.",
+  ]);
 });

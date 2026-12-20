@@ -163,6 +163,16 @@ export function plainWarning(text: string): string {
   return text;
 }
 
+/** PDF warnings in plain words; a page's generic "couldn't be read" is left out when a
+ * more specific warning names the same page (e.g. "Page 1 has unreadable font encoding"). */
+export function plainWarnings(warnings: string[]): string[] {
+  const plain = warnings.map(plainWarning);
+  return plain.filter(w => {
+    const m = /^Page (\d+) couldn't be read; consult the official PDF for its text\.$/.exec(w);
+    return !m || !plain.some(other => other !== w && other.startsWith(`Page ${m[1]} `));
+  });
+}
+
 interface Source {
   doc: string;
   final_url: string;
@@ -578,7 +588,7 @@ async function getRfoAgencyDeviation(db: Database, args: Args): Promise<Py> {
   }
   return {
     ...target, ...fields, source_url: src.final_url, retrieved_at: src.retrieved_at, index_retrieved_at: indexRow.retrieved_at,
-    content_sha256: src.content_sha256, text_extraction_status: status, warnings: warnings.map(plainWarning), total_pages: total, page_start: a.page_start,
+    content_sha256: src.content_sha256, text_extraction_status: status, warnings: plainWarnings(warnings), total_pages: total, page_start: a.page_start,
     page_end: end, page_numbered_text: text, returned_characters: cpLen(text), total_extracted_characters: totalExtracted,
     text_truncated: truncated, duplicate_index_entries: entries.slice(1),
   };
@@ -621,7 +631,7 @@ async function getRfoGuidance(db: Database, args: Args): Promise<Py> {
       source_id: src.source_id, source_kind: "nonregulatory_guidance", agency: "FAR Council", far_parts: [],
       source_url: src.final_url, updated_date: null, ...src.info.fields, retrieved_at: src.retrieved_at,
       content_sha256: src.content_sha256, text_extraction_status: src.info.status,
-      warnings: [...src.info.warnings.map(plainWarning), "Guidance is not codified regulatory text."], total_pages: src.info.total_pages,
+      warnings: [...plainWarnings(src.info.warnings), "Guidance is not codified regulatory text."], total_pages: src.info.total_pages,
       heading, ...page,
     };
   }

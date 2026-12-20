@@ -1,6 +1,10 @@
 # Changelog
 
-## 1.0.28 — 2026-12-19
+## 1.0.29 — 2026-12-19
+
+- Releases the 1.0.28 changes below (1.0.28 stopped at its release check and was never published). When a PDF page has both a generic "couldn't be read" warning and a more specific one for the same page, only the specific one is shown.
+
+## 1.0.28 — 2026-12-19 (not published)
 
 - Errors read as plain words with a next step: a wrong or missing argument says which setting and what it accepts; a page Acquisition.gov refused, removed or sent in an unreadable form is described plainly (never with an HTTP code, raw page or parser detail); PDF page warnings no longer name internal error types; an impossible date says so; an unknown tool name says so plainly.
 

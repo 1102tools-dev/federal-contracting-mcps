@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 from mcp.server import MCPServer
 
-from ._errors import GovernmentApiError, UserInputError, plain_warning, translate_error
+from ._errors import GovernmentApiError, UserInputError, plain_warnings, translate_error
 from ._html import (
     _source_id, _validated_url, _validate_html_body, _main_content, _text_lines, _validate_heading, _section_number, _validate_chunk_inputs, _extract_section, _chunk, _part_from_card, _agency_name, _parse_index, _parse_html_document
 )
@@ -808,7 +808,7 @@ async def get_rfo_agency_deviation(
         "index_retrieved_at": index_retrieved,
         "content_sha256": _sha(body),
         "text_extraction_status": status,
-        "warnings": [plain_warning(warning) for warning in warnings],
+        "warnings": plain_warnings(warnings),
         "total_pages": total_pages,
         "page_start": page_start,
         "page_end": selected_end,
@@ -858,7 +858,7 @@ async def get_rfo_guidance(
             "retrieved_at": _now(),
             "content_sha256": _sha(body),
             "text_extraction_status": status,
-            "warnings": [plain_warning(warning) for warning in warnings] + ["Guidance is not codified regulatory text."],
+            "warnings": plain_warnings(warnings) + ["Guidance is not codified regulatory text."],
             "total_pages": total_pages,
             "heading": heading,
             **page,
