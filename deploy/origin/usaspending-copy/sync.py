@@ -221,7 +221,7 @@ REFETCH_FILE = "refetch_days.json"  # in DATA; compare_live.py adds days whose t
 MAX_REFETCH_RANGES = 6
 
 
-def refetch_ranges(data: str) -> tuple[list[str], list[tuple[dt.date, dt.date]]]:
+def refetch_ranges(data: str, cap: int = MAX_REFETCH_RANGES) -> tuple[list[str], list[tuple[dt.date, dt.date]]]:
     """(the days listed in DATA/refetch_days.json, those days as at most MAX_REFETCH_RANGES (first, last) runs of
     consecutive days, oldest first). A missing or unreadable file is no days."""
     try:
@@ -235,7 +235,7 @@ def refetch_ranges(data: str) -> tuple[list[str], list[tuple[dt.date, dt.date]]]
             ranges[-1][1] = d
         else:
             ranges.append([d, d])
-    return [str(d) for d in days], [(a, b) for a, b in ranges[:MAX_REFETCH_RANGES]]
+    return [str(d) for d in days], [(a, b) for a, b in ranges[:cap]]
 
 
 def clear_refetch(data: str, done: list[tuple[dt.date, dt.date]]) -> None:
@@ -908,6 +908,8 @@ def main(argv: list[str] | None = None, runner=None) -> int:
     p.add_argument("--since", type=dt.date.fromisoformat, metavar="YYYY-MM-DD",
                    help="fetch changes from this day instead of the last good run's (no gap limit)")
     p.add_argument("--wait-minutes", type=int, default=90, help="per export")
+    p.add_argument("--max-refetch-ranges", type=int, default=MAX_REFETCH_RANGES,
+                   help="re-fetch at most this many runs of listed days this run (one export each; for a catch-up run)")
     p.add_argument("--min-rows-per-day", type=int, default=MIN_ROWS_PER_DAY,
                    help="refuse (exit 6) a changed-records export with fewer rows per day of its window")
     p.add_argument("--zip", help="apply this already-downloaded change file instead of requesting one")
@@ -1027,7 +1029,7 @@ def run_contracts(args, data: str, hot: str, runner) -> int:
                                       args.wait_minutes, args.min_rows_per_day),
                          fetch_export(data, "DoD released records", "action_date", win["dod_actions"], DOD,
                                       args.wait_minutes, 1)]
-                for a, b in refetch_ranges(data)[1]:
+                for a, b in refetch_ranges(data, args.max_refetch_ranges)[1]:
                     # Days whose totals were off from live: re-fetch them whole (rows replace by transaction key).
                     try:
                         names.append(fetch_export(data, f"re-fetch {a} to {b}", "action_date", (a, b), ALL,
