@@ -40,6 +40,13 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 
 ## History
 
+### 2026-12-19 Evening: Keep Last Good Copy, OCR for Scanned PDFs (#438, #441, #442, #443)
+
+- **Outage overwrite P1:** a passing fetch error (not a 404 or 410) replaced a part's good text with an error; the loader now keeps the last good copy and counts the failure (#438). Test added.
+- **Scanned PDFs:** pages that are images now go through OCR on every load; about 400 pages that had no text now do (for example DOE Part 15 and ED Part 15) (#441, released 1.0.26).
+- **Usage counts:** our own test calls are kept out of usage counts (#443, released 1.0.27).
+- **Unknown tool report:** a user report of "Unknown tool" was not reproduced in 70 calls.
+
 ### 2026-12-19 Overnight Audit and Releases (`1.0.24`, `1.0.25`)
 
 - **Stale re-parse P1:** the parser version followed the package version, so an edge-only release forced a full re-parse from old raw files. It now follows a digest of the parsing code (#411). The 09:40 run kept parser `5:7d48cbd37f90` and carried 1,323 PDFs forward.

@@ -46,6 +46,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-19 Evening: Stale Warning, Small-Business Flag, Own-Call Labeling (#432, #434, #437, #443)
+
+- **False stale warning:** every answer carried a "stale data" warning once a day though the data was current; fixed (#432).
+- **Small-business flag:** entities with a NAICS size exception showed no small-business flag; now shown (#434). Verified on a reloaded entity: flag Y with the exception noted.
+- **Typo deadlines:** notices with an impossible response deadline were treated as closed and hidden from open searches; they now stay visible (#434, released 1.3.23).
+- **Entity reload:** the public load gained a forced entity reload option (#437); full reload run and verified.
+- **Usage counts:** our own test calls are kept out of usage counts (#443, released 1.3.24).
+
 ### 2026-12-19 Overnight Audit: Attachments, Archive Completeness, Monitoring
 
 - **Attachments stall P0:** S3 presigned URLs began refusing HEAD (403) while GET works, so no attachment text was saved from 12-17 while the status said ok. The job now GETs on a refused HEAD and lives in the repo under systemd (every 4 h, alarm on zero uploads or posted lag over a day) (#414). Verified: systemd run with newest posted date 12-19.
