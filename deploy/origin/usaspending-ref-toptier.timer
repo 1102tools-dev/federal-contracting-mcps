@@ -1,0 +1,11 @@
+[Unit]
+Description=Twice-daily refresh of the toptier agency list for the USAspending copy
+
+[Timer]
+OnCalendar=*-*-* 04,16:10:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=usaspending-ref-toptier.service
+
+[Install]
+WantedBy=timers.target

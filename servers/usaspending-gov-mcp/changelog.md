@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.47 — 2026-12-20
+
+- Hosted: agency lookup (autocomplete_awarding_agency), PSC lookup by code (autocomplete_psc) and the agency list (list_toptier_agencies) answer from the 1102tools copy of USAspending, after matching live answers. PSC description searches still read USAspending live.
+
 ## 1.0.46 — 2026-12-19
 
 - Errors read as plain words with a next step, without HTTP codes, raw API responses or Python details: a wrong or missing argument says which setting and what it accepts; a missing award says to find it with search_awards or lookup_piid; a refusal from USAspending says it is on the government's side; an unexpected failure no longer shows its internal text; an unknown tool name says so plainly.
