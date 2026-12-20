@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.27 — 2026-12-19
+
+- Hosted: calls from the maintainer's own tests and tools are left out of usage counts by a shared secret, not by app name.
+
 ## 1.0.26
 
 PDF pages without a usable text layer are no longer reported as complete. The hosted copy reads them from the page image with OCR (pypdfium2 renders, tesseract reads): scans, letters drawn as vector outlines, Type3 fonts with no character map, and print-to-PDF memos whose text layer drops phrases drawn as shapes. OCR'd text is labeled with a parser notice, and the status is partial. The copy's origin server requires OCR and fails the load without it. The PyPI package does not OCR; it reports a page that draws 100 or more letters as shapes as partial, with a warning, instead of complete.

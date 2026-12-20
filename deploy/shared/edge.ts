@@ -256,7 +256,7 @@ const CLIENT_HEADERS = [
   "x-real-ip", "forwarded", "cf-ipcountry", "cf-ipcity", "cf-ipcontinent", "cf-iplatitude",
   "cf-iplongitude", "cf-postal-code", "cf-region", "cf-region-code", "cf-metro-code", "cf-timezone",
   "cf-ray", "cf-visitor", "cf-worker", "cdn-loop", "user-agent", "referer", "host",
-  "x-1102tools-monitor", "x-1102tools-monitor-secret", "x-origin-auth", "x-1102tools-request-id",
+  "x-1102tools-monitor", "x-1102tools-monitor-secret", "x-origin-auth", "x-1102tools-request-id", "x-1102tools-own",
 ];
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -266,6 +266,21 @@ function timingSafeEqual(a: string, b: string): boolean {
   let diff = 0;
   for (let i = 0; i < ab.byteLength; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
+}
+
+/** Our own calls (tests, audits, the owner's Claude Code) carry X-1102tools-Own: <OWN_CALLS_SECRET>.
+ * markOwnCall relabels such a request's User-Agent as "1102tools-own/1", so clientApp counts it as
+ * "1102tools" and it stays out of usage counts whatever app made it. The header is always removed,
+ * so it never travels further; a wrong or missing secret changes nothing else. */
+export const OWN_CALL_HEADER = "X-1102tools-Own";
+export function markOwnCall(request: Request, env?: unknown): Request {
+  const presented = request.headers.get(OWN_CALL_HEADER);
+  if (presented === null) return request;
+  const secret = (env as {OWN_CALLS_SECRET?: string} | undefined)?.OWN_CALLS_SECRET;
+  const headers = new Headers(request.headers);
+  headers.delete(OWN_CALL_HEADER);
+  if (secret && timingSafeEqual(presented, secret)) headers.set("User-Agent", "1102tools-own/1");
+  return new Request(request, {headers});
 }
 
 /** True only when the request carries X-1102tools-Monitor: 1 and a valid X-1102tools-Monitor-Secret matching env.MONITOR_SECRET. */
@@ -1419,6 +1434,7 @@ export function withToolCallLog<E, C = unknown>(
   onRecord?: (record: ToolCallRecord, env: E) => void,
 ) {
   return async (request: Request, env: E, ctx?: C): Promise<Response> => {
+    request = markOwnCall(request, env);
     if (request.method !== "POST") return handler(request, env, ctx);
     // The body is read once here and handed on; a tee'd clone would stall the
     // handler's cancel of an oversized body.
