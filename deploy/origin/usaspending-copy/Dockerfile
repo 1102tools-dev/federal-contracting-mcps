@@ -6,8 +6,8 @@ ENV RELEASE_SHA=$RELEASE_SHA \
     USASPENDING_COPY_DIR=/data
 WORKDIR /app
 # One image builds the copy (load.py, build_assistance.py and build_filec.py) and serves it (server.py with
-# assistance.py and filec.py, read-only).
+# assistance.py, filec.py and ref_answers.py, read-only).
 RUN pip install --no-cache-dir 'duckdb==2.0.1' 'starlette>=0.45,<1' 'uvicorn>=0.34,<1'
-COPY load.py server.py assistance.py build_assistance.py filec.py build_filec.py ./
+COPY load.py server.py assistance.py build_assistance.py filec.py build_filec.py ref_answers.py ./
 EXPOSE 8080
 CMD ["python", "-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log", "--timeout-keep-alive", "30"]

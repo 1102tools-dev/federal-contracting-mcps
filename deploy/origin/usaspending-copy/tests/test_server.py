@@ -1217,9 +1217,11 @@ def test_inexact_endpoints_pass_by_default(srv, monkeypatch):
     assert ask(srv, "POST", "/api/v2/recipient/", {"award_type": "contracts"}) == {"pass": "recipient_names_from_sam"}
     assert ask(srv, "POST", "/api/v2/autocomplete/recipient/", {"search_text": "acme", "limit": 1}) == {
         "pass": "recipient_names_from_sam"}
-    for path in ("/api/v2/recipient/0b6a0ca8-1c2c-4f1e-0d3a-6f2a3c0f9e1d-P/", "/api/v2/recipient/children/UEIPARENT001/",
-                 "/api/v2/awards/ASST_NON_X_123/"):
-        assert ask(srv, "GET", path) == {"pass": "endpoint"}, path
+    for path in ("/api/v2/recipient/0b6a0ca8-1c2c-4f1e-0d3a-6f2a3c0f9e1d-P/",
+                 "/api/v2/recipient/children/UEIPARENT001/"):
+        assert ask(srv, "GET", path) == {"pass": "recipient_names_from_sam"}, path
+    assert ask(srv, "GET", "/api/v2/awards/ASST_NON_X_123/") == {"pass": "endpoint"}
+    assert ask(srv, "GET", "/api/v2/recipient/state/") == {"pass": "endpoint"}
 
 
 def test_transaction_search_passes_on_sort_ties(srv):
@@ -1248,3 +1250,113 @@ def test_transaction_search_has_a_shorter_query_limit(srv, monkeypatch):
     r = client.post("/answer", json={"method": "POST", "path": "/api/v2/search/spending_by_transaction/",
                                      "body": {}, "seconds": 6}).json()
     assert r == {"pass": "timeout"} and time.monotonic() - t < 1.4
+
+
+# ---------------------------------------------------------------------------
+# Recipient profile and children (approximate, INEXACT only) and the CFDA / glossary autocompletes
+# ---------------------------------------------------------------------------
+
+def test_recipient_profile_and_children_from_transactions(srv):
+    warm(srv)
+    acme = srv._recipient_hash("UEIACME00001", None, True)
+    parent = srv._recipient_hash("UEIPARENT001", None, True)[:-2] + "-P"
+    p = ask(srv, "GET", f"/api/v2/recipient/{acme}/")["answer"]
+    assert (p["name"], p["recipient_level"], p["uei"], p["parent_uei"], p["parent_id"]) == (
+        "ACME CORP", "C", "UEIACME00001", "UEIPARENT001", parent)
+    # Latest (12 months): the recent modification only; "all" adds the 2003 action and the IDV's base (0).
+    assert (p["total_transaction_amount"], p["total_transactions"]) == (50.0, 1)
+    a = ask(srv, "GET", f"/api/v2/recipient/{acme}/", params={"year": "all"})["answer"]
+    assert a["total_transactions"] == 2  # the 2003 action is before FY2008, as live's "all"
+    assert set(p["location"]) == {"address_line1", "address_line2", "address_line3", "foreign_province", "city_name",
+                                  "county_name", "state_code", "zip", "zip4", "country_name", "country_code",
+                                  "congressional_code"}
+    pp = ask(srv, "GET", f"/api/v2/recipient/{parent}/")["answer"]
+    assert pp["recipient_level"] == "P" and pp["parents"][0]["parent_id"] == parent and pp["total_transactions"] == 1
+    kids = ask(srv, "GET", "/api/v2/recipient/children/UEIPARENT001/")["answer"]
+    assert kids == [{"recipient_id": acme, "name": "ACME CORP", "duns": None, "uei": "UEIACME00001", "amount": 50.0,
+                     "state_province": None}]
+    assert ask(srv, "GET", "/api/v2/recipient/children/UEINOBODY001/") == {"pass": "recipient_children_none"}
+    assert ask(srv, "GET", f"/api/v2/recipient/{acme}/", params={"year": "1999x"}) == {"pass": "recipient_year"}
+    gone = srv._recipient_hash("UEINOBODY001", None, False)
+    assert ask(srv, "GET", f"/api/v2/recipient/{gone}/") == {"pass": "recipient_not_recent"}
+    assert srv._path_pattern("GET", f"/api/v2/recipient/{acme}/") == "/api/v2/recipient/{id}/"
+
+
+def _ref_table(ra, rows, texts, match, key):
+    """A snapshot as ref_snapshot.py writes it, from a fake live table in its own (physical) order."""
+    answers = {t: [r for r in rows if match(t, r)][:500] for t in texts}
+    out, edges, ok = ra.merge_order(list(answers.values()))
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    return {"fetched_at": now, "checked_at": now, "complete": True, "verified": True, "consistent": ok,
+            "rows": out, "edges": edges, "envelope": {}}
+
+
+CFDA_ROWS = [  # table order on purpose not by number
+    {"program_number": "93.778", "program_title": "Medical Assistance Program", "popular_name": "Medicaid"},
+    {"program_number": "10.555", "program_title": "National School Lunch Program", "popular_name": None},
+    {"program_number": "84.063", "program_title": "Federal Pell Grant Program", "popular_name": "Pell"},
+    {"program_number": "20.205", "program_title": "Highway Planning and Construction", "popular_name": None},
+    {"program_number": "10.551", "program_title": "Supplemental Nutrition Assistance Program", "popular_name": "SNAP"},
+]
+GLOSSARY_ROWS = [{"term": t, "slug": t.lower().replace(" ", "-"), "data_act_term": None, "plain": "p " + t,
+                  "official": None, "resources": None}
+                 for t in ("Obligation", "Award", "Outlay", "Program Activity", "Budget Authority")]
+
+
+def _cfda_match(t, r):
+    up = t.upper()
+    if t.replace(".", "").isnumeric():
+        return up in r["program_number"]
+    return up in r["program_title"].upper() or up in (r["popular_name"] or "").upper()
+
+
+def test_cfda_autocomplete_from_the_snapshot(srv, monkeypatch):
+    ra = srv.ra
+    texts = list("0123456789") + list("abcdefghijklmnopqrstuvwxyz")
+    snap = _ref_table(ra, CFDA_ROWS, texts, _cfda_match, "program_number")
+    monkeypatch.setattr(srv.SNAP, "loaded_at", time.monotonic() + 3600)
+    monkeypatch.setitem(srv.SNAP.answers_ref, "cfda", snap)
+
+    def ac(text, limit=10):
+        srv._CACHE.clear()
+        return srv._answer_sync("POST", "/api/v2/autocomplete/cfda/", {}, {"search_text": text, "limit": limit})
+    # Digits (and dots) search program numbers only; other text titles and popular names, in table order.
+    assert ac("10.55")["answer"] == {"results": [CFDA_ROWS[1], CFDA_ROWS[4]]}
+    assert ac("10.55", 1)["answer"] == {"results": [CFDA_ROWS[1]]}
+    assert ac("program")["answer"]["results"] == [CFDA_ROWS[0], CFDA_ROWS[1], CFDA_ROWS[2], CFDA_ROWS[4]]
+    assert ac("snap")["answer"] == {"results": [CFDA_ROWS[4]]}  # popular name
+    assert ac("medicaid")["answer"]["results"][0]["program_number"] == "93.778"
+    assert ac("zzz")["answer"] == {"results": []}
+    # Old, unverified or missing snapshots pass; so does an order the snapshot never saw.
+    monkeypatch.setitem(srv.SNAP.answers_ref, "cfda", {**snap, "checked_at": "2020-01-01T00:00:00+00:00"})
+    assert ac("snap") == {"pass": "cfda_snapshot_old"}
+    monkeypatch.setitem(srv.SNAP.answers_ref, "cfda", {**snap, "verified": False})
+    assert ac("snap") == {"pass": "cfda_snapshot_unverified"}
+    monkeypatch.setitem(srv.SNAP.answers_ref, "cfda", {**snap, "edges": []})
+    assert ac("snap")["answer"]["results"] == [CFDA_ROWS[4]]  # one row: no order to prove
+    assert ac("10.55") == {"pass": "order_unknown"}
+    monkeypatch.delitem(srv.SNAP.answers_ref, "cfda")
+    assert ac("snap") == {"pass": "no_cfda_snapshot"}
+    assert srv._path_pattern("POST", "/api/v2/autocomplete/cfda/") == "/api/v2/autocomplete/cfda/"
+
+
+def test_glossary_autocomplete_from_the_snapshot(srv, monkeypatch):
+    ra = srv.ra
+    snap = _ref_table(ra, GLOSSARY_ROWS, list("abcdefghijklmnopqrstuvwxyz0123456789"),
+                      lambda t, r: t.upper() in r["term"].upper(), "term")
+    monkeypatch.setattr(srv.SNAP, "loaded_at", time.monotonic() + 3600)
+    monkeypatch.setitem(srv.SNAP.answers_ref, "glossary", snap)
+
+    def ac(text, limit=10):
+        srv._CACHE.clear()
+        return srv._answer_sync("POST", "/api/v2/autocomplete/glossary/", {}, {"search_text": text, "limit": limit})
+    a = ac("ou")["answer"]
+    assert a == {"search_text": "ou", "results": ["Outlay"], "count": 1, "matched_terms": [GLOSSARY_ROWS[2]]}
+    a = ac("o", 2)["answer"]
+    assert a["results"] == ["Obligation", "Outlay"] and a["count"] == 2  # table order, cut at the limit
+    assert ac("BUDGET")["answer"]["results"] == ["Budget Authority"]
+    assert ac("nothing")["answer"] == {"search_text": "nothing", "results": [], "count": 0, "matched_terms": []}
+    assert ac("o", 0) == {"pass": "limit"}
+    old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=9)).isoformat()
+    monkeypatch.setitem(srv.SNAP.answers_ref, "glossary", {**snap, "checked_at": old})
+    assert ac("ou") == {"pass": "glossary_snapshot_old"}

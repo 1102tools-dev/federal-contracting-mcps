@@ -42,23 +42,46 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   Live's own award search index can trail its award record (W52P1J20C0005 on 2026-12-19: search 922.96M,
   award detail 919.76M); the copy follows the award record.
 - Recipient tools (search_recipients, autocomplete_recipient, get_recipient_profile, get_recipient_children) pass
-  by design. Live reads `rpt.recipient_profile` / `rpt.recipient_lookup` (`restock_recipient_profile.sql`,
-  `recipient_lookup/010_sam_primary.sql`): names are SAM's legal business names, upper-cased, before any
-  transaction name; levels C / R and P rows follow the transaction's parent UEI only (a DUNS-only parent makes
-  no P row); the autocomplete's index holds one document per profile row (P, C and R count separately) and
-  matches any substring (ngram); profiles add SAM addresses, business types and alternate names; children are
-  ordered by transaction count. The copy has transaction names only. `USASPENDING_COPY_INEXACT=recipients`
-  turns the old approximate answers back on, for side-by-side checks only. To answer exactly the copy would need
-  USAspending's recipient lookup data (SAM entity names, parents, addresses, business types, with history), which
-  no award download carries.
+  by design (reason `recipient_names_from_sam`). How live builds them (usaspending-api `recipient/` views and
+  `restock_recipient_lookup.sql` / `restock_recipient_profile.sql`; from the public source, not checked line by
+  line against today's master):
+  - Id: `MD5(UPPER('uei-' || uei))`, else `'duns-' || duns`, else `'name-' || name`, as a UUID, plus the level:
+    `-P` for a UEI that is some recipient's ultimate parent, `-C` for a recipient with a parent, `-R` without one
+    (one recipient can have both C and R rows). The copy computes these exactly (`_recipient_hash`).
+  - Name, parent, address, business types: `rpt.recipient_lookup` takes SAM's record first (legal business name,
+    upper-cased; SAM's ultimate parent UEI and name; SAM's address and business type codes; any registration,
+    current or expired), and the latest FPDS / FABS transaction's values only for a UEI SAM never had. Alternate
+    names are every other name seen. The copy has each transaction's own name, parent, address and business flags
+    (FPDS fills them from SAM on the action date), so its latest name differs from live whenever the firm's SAM
+    record changed after its last action here, or its last action was a grant.
+  - Amounts: search_recipients reads `rpt.recipient_profile`: `last_12_months` and `last_12_contracts` /
+    `_grants` / `_direct_payments` / `_loans` / `_other`, sums of `generated_pragmatic_obligation` (contracts:
+    `federal_action_obligation`; loans: `original_loan_subsidy_cost`) for action dates in the year before the
+    nightly restock ran (its clock, not the data date), every award type for "all" (the copy has contracts, plus
+    grants and the rest only with the assistance copy). `award_type` keeps rows whose `award_types` (every
+    category the recipient ever had, FY2001 on; the copy starts at FY2007) includes it; a few placeholder names
+    (MULTIPLE RECIPIENTS, REDACTED DUE TO PII, ...) are left out; ties on amount have no tie-breaker. The profile's
+    totals (`total_transaction_amount`, `total_transactions`, loan face value) come from the transaction index for
+    `year`: latest (trailing 12 months), all (FY2008 on) or a fiscal year. Children are the C rows whose SAM parent
+    is the UEI, each with the year's amount and the lookup's state.
+  - Autocomplete: an Elasticsearch index of profile rows (P, C and R count separately; ngram, any substring; UEI
+    and DUNS too), names ranked by row count.
+  What would make them exact: USAspending's own `rpt.recipient_lookup` and `rpt.recipient_profile`, which no
+  award download carries. Their only public source is USAspending's monthly database download (the full Postgres
+  dump on files.usaspending.gov, `database_download/`; `pg_restore -t` can take just those tables), still a
+  month behind live's nightly restock. SAM's own entity extract is the upstream of the names, but not reachable
+  from the copy and would not reproduce USAspending's precedence and history. Not built.
+  `USASPENDING_COPY_INEXACT=recipients` answers all four from contract transactions for side-by-side checks only
+  (`compare_live.py`): search and autocomplete as before; profile (latest transaction's name, parent, address and
+  business flags; other names as alternate names; contract obligations and transaction count for `year`) and
+  children (transactions whose parent UEI / DUNS is the id, grouped by recipient, by count) for recipients with a
+  contract action in the last 12 months.
 - Transaction-level keywords (spending_by_transaction, spending_by_category) match each transaction on
   its own fields, not its award's: the award's name and code fields match every transaction of it, the
   transaction description (stemmed singular, Lucene `minimal_english`) only the transactions that say
   so; the award description is not a field. spending_by_transaction (`keyword_search` upstream) also
   reads agency, parent recipient, place and award type names and exact code terms: name matches add
   every transaction of those awards, award type names and code-like terms are passed on.
-- Recipient id: `MD5(UPPER('uei-' || uei))`, or `'duns-' || duns` without a UEI, formatted as a UUID,
-  plus `-P` / `-C` / `-R` for the recipient level.
 - `awarding_agency_id` / `agency_slug` in search results are the top-tier agency's id and slug from
   `/api/v2/references/toptier_agencies/` (VA 561, GSA 614, DoD 1173). Sub-agency ids come from the
   agency autocomplete.
@@ -95,12 +118,49 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
   returns it while it is under `USASPENDING_COPY_TOPTIER_MAX_HOURS` (24) old. Live changes it when a submission
   window is revealed, so the file must be refreshed daily (`ref_snapshot.py --only toptier`, one request).
 
+- autocomplete_cfda: live's rule (usaspending-api `CFDAAutocompleteViewSet`): text that is digits once its dots are
+  removed matches inside `program_number`; any other text inside `program_title` or `popular_name`; rows
+  `program_number`, `program_title`, `popular_name`; no ORDER BY. Source: live's own answers, saved by
+  `ref_snapshot.py --only cfda` into `ref/cfda.json`. Chosen over `/api/v2/references/cfda/totals/` (Grants.gov
+  opportunity counts per program, no titles or popular names) and over SAM.gov's Assistance Listings CSV
+  (USAspending loads its CFDA table from SAM's listings, but on its own schedule and with its own cleanup, and the
+  table's row order, which live returns, is in no file): the autocomplete's own rows match live by definition.
+  Every program number has a digit, so asking each digit and, while a page is full (500 rows), each longer text
+  finds every row; each letter is asked once more for order evidence and as a check that nothing was missed.
+- autocomplete_glossary: live's rule (`GlossaryAutocompleteViewSet`): `term` containing the text, no ORDER BY;
+  answer `{"search_text", "results": [terms], "count", "matched_terms": [rows]}`, count being the rows returned.
+  Source: `ref_snapshot.py --only glossary` (about 40 requests): live's whole glossary from
+  `/api/v2/references/glossary/` (every page, for completeness) and the glossary autocomplete's answer for every
+  letter and digit (its rows are what the copy returns).
+- Order without an ORDER BY: live returns rows in its table's order, which no response shows whole. Within one live
+  answer consecutive rows are in table order, so each saved answer gives order edges; the snapshot keeps its rows
+  in one order that fits every edge, and the edges (`ref_answers.py`). An answer with two or more rows is given
+  only when each consecutive pair is ordered by a chain of edges; otherwise it passes (`order_unknown`).
+- Self-check: before writing either file, `ref_snapshot.py` recomputes every saved live answer with
+  `ref_answers.py` and compares whole answers. A file with any difference, a sweep that missed rows, or answers
+  that fit no single order is written with `verified: false` and the copy passes every call of that tool; the run
+  exits 2 and `snapshot.json` lists the texts that differed. This catches a wrong guess about live's match rule,
+  response shape or ordering before anything is answered.
+- Freshness: the CFDA table may be reloaded by USAspending's nightly jobs, which can change its order, so
+  `usaspending-ref-cfda.timer` runs daily: within 7 days of the last full sweep it re-asks the single digits and
+  about 10 other saved texts (about 20 requests) and moves `checked_at` on when every answer is unchanged; any
+  change, or a week, means a full sweep (an estimated 150-400 requests at the 2 s pace). The copy answers while
+  `checked_at` is under `USASPENDING_COPY_CFDA_MAX_HOURS` (30) old. The glossary changes rarely:
+  `usaspending-ref-glossary.timer` refreshes it weekly, answered while under `USASPENDING_COPY_GLOSSARY_MAX_HOURS`
+  (192) old.
+
 Expected speed: in-memory lists of about 3,000 PSC nodes, 2,000 NAICS codes and 1,000 agencies, built once per
 file change; a few milliseconds per call. No hot rebuild.
 
 Getting the files onto the Origin (none of this has been run yet): promote the finished `psc.json`; run
 `ref_snapshot.py --only toptier,agencies` once in a quiet window (the sweep is an estimated 1,000-2,000 requests at
-the 2 s pace); then `--only toptier` daily.
+the 2 s pace); then `--only toptier` daily. CFDA and glossary, once by hand in a quiet window, then by their timers:
+
+    python3 -I ref_snapshot.py --out /var/lib/usaspending-copy/ref --only glossary
+    python3 -I ref_snapshot.py --out /var/lib/usaspending-copy/ref --only cfda --cfda-full
+
+Check `snapshot.json`: status `complete` and both `known_fact_checks` ok (`verified`). Then
+`compare_live.py --only autocomplete_cfda,autocomplete_glossary` before adding the tools.
 
 ## Passes by design (contracts copy)
 
@@ -126,7 +186,9 @@ the 2 s pace); then `--only toptier` daily.
       manifest.json                names the live base and overlay; replaced in one step
       DISABLED                     kill switch: every call passes through
       ref/                         reference snapshots (ref_snapshot.py): toptier_agencies.json, psc.json,
-                                   naics.json, agencies.json, toptier_agencies_api.json; reread when they change
+                                   naics.json, agencies.json, toptier_agencies_api.json, cfda.json,
+                                   glossary.json (cfda_answers.json and glossary_answers.json are live's saved
+                                   answers, for the snapshot's own checks); reread when they change
 
 `load.py base` builds a new base folder from the full files; it never changes a live one.
 
@@ -418,6 +480,11 @@ snapshot daily, run `compare_live.py --only get_award_funding`, then add the too
     python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1            on the Origin
     python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1 --ssh HOST from another machine
     python3 compare_live.py --copy-url http://127.0.0.1:8080 --only search_awards,get_award_detail
+
+Recipient questions whose path holds `{id}` or `{uei}` take them from live's own recipient search first (one live
+call per keyword), so profiles and children of a child (Booz Allen), parents (Lockheed Martin, Leidos, General
+Dynamics), a university and a small business are compared without known hashes. A `?year=` in a question's path is
+sent to the copy as a parameter.
 
 About 110 requests across every tool the copy answers or may answer (`get_award_funding` passes until the File C copy is on; the `assistance:` ones until the assistance copy
 is on; a contracts-only answer's assistance figures are not compared), each sent to the copy and to api.usaspending.gov (2 s apart);

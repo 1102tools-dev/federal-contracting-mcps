@@ -36,6 +36,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 LIVE = "https://api.usaspending.gov"
@@ -239,21 +240,58 @@ def queries(today: dt.date | None = None) -> list[dict]:
         tx_search({"agencies": [va], "time_period": qtr}, sort="Action Date", limit=25),
         "spending_by_transaction VA, quarter, by action date (ties pass)")
 
-    # Recipients pass by design (names, levels and locations come from USAspending's SAM-based recipient table).
+    # Recipients pass by design (names, levels and locations come from USAspending's SAM-based recipient table);
+    # these check the approximate answers (USASPENDING_COPY_INEXACT=recipients) or any future exact ones. Big
+    # contractors, a university, a small business, a parent with children; "{id}" / "{uei}" in a path is filled in
+    # from live's own recipient search first (see resolve_query), so no hash has to be known in advance.
     rcp = "/api/v2/recipient/"
     for body, name in (({"keyword": "booz allen"}, "booz allen"), ({}, "top contract recipients"),
-                       ({"keyword": "lockheed", "sort": "name", "order": "asc"}, "lockheed by name")):
+                       ({"keyword": "lockheed", "sort": "name", "order": "asc"}, "lockheed by name"),
+                       ({"keyword": "leidos"}, "leidos"), ({"keyword": PARENT_UEI}, "a UEI"),
+                       ({"keyword": "university of michigan", "award_type": "all"}, "university, all types"),
+                       ({"keyword": "ad hoc", "award_type": "all"}, "small business, all types"),
+                       ({"keyword": "general dynamics", "sort": "uei", "order": "asc", "limit": 25}, "by UEI"),
+                       ({"page": 2, "limit": 25}, "top contract recipients page 2")):
         add("search_recipients", "recipients", "POST", rcp, {"limit": 10, "page": 1, "order": "desc", "sort": "amount",
             "award_type": "contracts", **body}, f"search_recipients {name}")
     add("get_recipient_profile", "exact", "GET", f"/api/v2/recipient/{PARENT_HASH}-P/", None,
         "get_recipient_profile parent (Lockheed Martin)")
+    for year in ("all", "2025"):
+        add("get_recipient_profile", "exact", "GET", f"/api/v2/recipient/{PARENT_HASH}-P/?year={year}", None,
+            f"get_recipient_profile parent (Lockheed Martin), year {year}")
+    for keyword, level, award_type, who in (("booz allen hamilton", "C", "contracts", "a child (Booz Allen)"),
+                                            ("leidos", "P", "contracts", "a parent (Leidos)"),
+                                            ("university of michigan", None, "all", "a university"),
+                                            ("ad hoc", None, "all", "a small business"),
+                                            ("johns hopkins", None, "all", "a university and contractor")):
+        add("get_recipient_profile", "exact", "GET", "/api/v2/recipient/{id}/", None,
+            f"get_recipient_profile {who}")
+        q[-1]["resolve"] = {"keyword": keyword, "level": level, "award_type": award_type}
     add("get_recipient_children", "exact", "GET", f"/api/v2/recipient/children/{PARENT_UEI}/", None,
         "get_recipient_children Lockheed Martin")
+    add("get_recipient_children", "exact", "GET", f"/api/v2/recipient/children/{PARENT_UEI}/?year=all", None,
+        "get_recipient_children Lockheed Martin, year all")
+    for keyword, who in (("leidos", "Leidos"), ("booz allen hamilton", "Booz Allen"),
+                         ("general dynamics", "General Dynamics")):
+        add("get_recipient_children", "exact", "GET", "/api/v2/recipient/children/{uei}/", None,
+            f"get_recipient_children {who}")
+        q[-1]["resolve"] = {"keyword": keyword, "level": "P", "award_type": "contracts"}
 
     ac = "/api/v2/autocomplete/"
-    for text in ("HAMILTON BOOZ ALLEN", "lockheed martin", "PENNSYLVANIA DEPARTMENT OF HUMAN SERVICES"):
+    for text in ("HAMILTON BOOZ ALLEN", "lockheed martin", "PENNSYLVANIA DEPARTMENT OF HUMAN SERVICES",
+                 "university of michigan", "ad hoc", "leidos", PARENT_UEI):
         add("autocomplete_recipient", "ac_recipient", "POST", ac + "recipient/", {"search_text": text, "limit": 10},
             f"autocomplete_recipient {text!r}")
+    # CFDA and glossary: from ref/cfda.json and ref/glossary.json (live's own rows), every field in order.
+    for text, limit in (("10.555", 10), ("93.", 10), ("84.063", 10), ("school lunch", 10), ("medicaid", 10),
+                        ("highway", 10), ("snap", 10), ("pell", 10), ("disaster", 25), ("education", 500),
+                        ("research", 10), ("10.", 500)):
+        add("autocomplete_cfda", "exact", "POST", ac + "cfda/", {"search_text": text, "limit": limit},
+            f"autocomplete_cfda {text!r} limit {limit}")
+    for text, limit in (("obligation", 10), ("award", 10), ("account", 10), ("uei", 10), ("tas", 10),
+                        ("outlay", 10), ("contract", 5), ("o", 500), ("federal", 500)):
+        add("autocomplete_glossary", "exact", "POST", ac + "glossary/", {"search_text": text, "limit": limit},
+            f"autocomplete_glossary {text!r} limit {limit}")
     # PSC: exact 4-character codes are answered; description searches pass (live: table order, hidden rows).
     for text in ("R499", "d302", "AJ11", "AC10", "7030", "r425", "software", "cyber"):
         add("autocomplete_psc", "ac_psc", "POST", ac + "psc/", {"search_text": text, "limit": 10},
@@ -679,7 +717,9 @@ class Copy:
         self.url, self.container, self.seconds, self.ssh = url, container, seconds, ssh
 
     def __call__(self, method: str, path: str, body) -> dict:
-        req = {"method": method, "path": path, "params": {} if method == "GET" else None,
+        path, _, query = path.partition("?")  # the copy takes query parameters apart from the path
+        params = dict(urllib.parse.parse_qsl(query)) if method == "GET" else None
+        req = {"method": method, "path": path, "params": params,
                "body": body if method == "POST" else None, "seconds": self.seconds}
         payload = json.dumps(req).encode()
         if self.container:
@@ -736,10 +776,38 @@ def add_refetch_days(path: str, days: list[str]) -> list[str]:
     return merged
 
 
+def resolve_query(q: dict, live, found: dict) -> dict | None:
+    """Fill "{id}" / "{uei}" in a recipient question from live's own recipient search (one live call per keyword,
+    kept in `found`): the first row of the wanted level (any level when None). None when live lists no such row."""
+    r = q.get("resolve")
+    if not r:
+        return q
+    key = (r["keyword"], r.get("award_type") or "all")
+    if key not in found:
+        found[key] = live("POST", "/api/v2/recipient/", {"keyword": r["keyword"], "award_type": key[1], "limit": 25,
+                                                         "page": 1, "sort": "amount", "order": "desc"})
+    rows = [x for x in found[key].get("results") or [] if r.get("level") in (None, x.get("recipient_level"))]
+    if not rows or not rows[0].get("id") or not (rows[0].get("uei") or rows[0].get("duns")):
+        return None
+    path = q["path"].replace("{id}", rows[0]["id"]).replace("{uei}", rows[0].get("uei") or rows[0].get("duns"))
+    return {**q, "path": path, "name": f"{q['name']} ({rows[0].get('name')}, {rows[0]['id']})"}
+
+
 def run(qs: list[dict], copy, live, out=print) -> dict:
     tally = {"compared": 0, "matched": 0, "mismatched": 0, "passed": 0, "copy_errors": 0, "live_errors": 0,
              "off_days": []}
+    found: dict = {}
     for q in qs:
+        try:
+            q = resolve_query(q, live, found)
+        except Exception as e:  # noqa: BLE001
+            tally["live_errors"] += 1
+            out(f"LIVE-ERROR {q['name']}: recipient lookup {type(e).__name__} {getattr(e, 'code', '')}".rstrip())
+            continue
+        if q is None:
+            tally["live_errors"] += 1
+            out("LIVE-ERROR recipient lookup found no matching row; question skipped")
+            continue
         try:
             got = copy(q["method"], q["path"], q["body"])
         except Exception as e:  # noqa: BLE001 - reported, counted
@@ -824,7 +892,7 @@ def main(argv: list[str] | None = None) -> int:
         qs = [q for q in qs if q["tool"] in want]
     if args.list:
         for q in qs:
-            print(json.dumps({k: q[k] for k in ("name", "method", "path", "body")}))
+            print(json.dumps({k: q[k] for k in ("name", "method", "path", "body", "resolve") if k in q}))
         return 0
     copy = Copy(args.copy_url or (None if args.copy_container else "http://127.0.0.1:8080"), args.copy_container,
                 args.copy_seconds, args.ssh)

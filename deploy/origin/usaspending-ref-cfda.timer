@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check of the CFDA rows for the USAspending copy
+
+[Timer]
+OnCalendar=*-*-* 05:20:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=usaspending-ref-cfda.service
+
+[Install]
+WantedBy=timers.target
