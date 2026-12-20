@@ -46,7 +46,6 @@
       ]
     }
   ],
-  // Every six hours: fetch the link index from the origin server (src/link-index.ts).
   "triggers": {
     "crons": [
       "25 */6 * * *"
