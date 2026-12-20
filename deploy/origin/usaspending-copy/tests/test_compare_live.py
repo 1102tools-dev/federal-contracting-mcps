@@ -187,3 +187,56 @@ def test_exact_comparisons_see_every_field():
                          {"id": None, "subaward_count": None, "total_obligation": 1.0}) == [
         "subaward_count: live 3 copy None"]
     assert cl.cmp_exact({"a": 1}, {"a": 1, "b": 2}) == ["b: only copy"]
+
+
+def test_recipient_cfda_and_glossary_questions():
+    qs = cl.queries(dt.date(2026, 12, 19))
+    count = {t: sum(1 for q in qs if q["tool"] == t) for t in (
+        "search_recipients", "get_recipient_profile", "get_recipient_children", "autocomplete_recipient",
+        "autocomplete_cfda", "autocomplete_glossary")}
+    assert min(count.values()) >= 5, count
+    # Program-number and title texts, and a page of 500.
+    cfda = [q["body"] for q in qs if q["tool"] == "autocomplete_cfda"]
+    assert any(b["search_text"][0].isdigit() for b in cfda) and any(b["search_text"].isalpha() for b in cfda)
+    assert any(b["limit"] == 500 for b in cfda)
+    assert all(q["kind"] == "exact" for q in qs if q["tool"] in ("autocomplete_cfda", "autocomplete_glossary",
+                                                                 "get_recipient_profile", "get_recipient_children"))
+
+
+def test_recipient_questions_resolve_ids_from_live_search():
+    q = {"tool": "get_recipient_profile", "kind": "exact", "method": "GET", "path": "/api/v2/recipient/{id}/",
+         "body": None, "name": "profile", "resolve": {"keyword": "leidos", "level": "P", "award_type": "contracts"}}
+    asked = []
+
+    def live(method, path, body):
+        asked.append(body)
+        return {"results": [{"id": "h1-C", "uei": "U1", "name": "LEIDOS INC", "recipient_level": "C"},
+                            {"id": "h2-P", "uei": "U2", "name": "LEIDOS HOLDINGS", "recipient_level": "P"}]}
+    found = {}
+    got = cl.resolve_query(q, live, found)
+    assert got["path"] == "/api/v2/recipient/h2-P/" and "LEIDOS HOLDINGS" in got["name"]
+    kids = cl.resolve_query({**q, "path": "/api/v2/recipient/children/{uei}/"}, live, found)
+    assert kids["path"] == "/api/v2/recipient/children/U2/" and len(asked) == 1  # one live call per keyword
+    assert cl.resolve_query({**q, "resolve": {**q["resolve"], "level": "R"}}, live, found) is None
+    plain = {k: v for k, v in q.items() if k != "resolve"}
+    assert cl.resolve_query(plain, live, found) is plain
+
+
+def test_copy_gets_query_parameters_apart_from_the_path(monkeypatch):
+    import io
+    import json
+    sent = {}
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=None):
+        sent.update(json.loads(req.data))
+        return Resp(b'{"pass": "x"}')
+    monkeypatch.setattr(cl.urllib.request, "urlopen", urlopen)
+    cl.Copy("http://127.0.0.1:1")("GET", "/api/v2/recipient/abc-P/?year=all", None)
+    assert sent["path"] == "/api/v2/recipient/abc-P/" and sent["params"] == {"year": "all"}

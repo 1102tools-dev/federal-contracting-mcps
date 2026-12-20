@@ -124,3 +124,175 @@ def test_toptier_snapshot_keeps_live_answer_with_its_time(tmp_path):
                                                                          "agency_name", "agency_slug"}
     saved = json.loads((tmp_path / "toptier_agencies_api.json").read_text())
     assert saved["response"] == answer and saved["path"] == rs.TOPTIER_PATH and saved["fetched_at"]
+
+
+# ---------------------------------------------------------------------------
+# CFDA and glossary snapshots: a fake live that answers by upstream's rules from a table in its own order
+# ---------------------------------------------------------------------------
+
+def _cfda_rows(n=40):
+    rows = []
+    for i in range(n):  # table order scrambled against program number
+        num = "%02d.%03d" % (10 + (i * 7) % 30, (i * 37) % 1000)
+        rows.append({"program_number": num, "program_title": "Program %s grant" % chr(97 + i % 26),
+                     "popular_name": None if i % 3 else "Pop%d" % i})
+    return rows
+
+
+class FakeLive:
+    """Http stand-in: CFDA and glossary autocompletes and the glossary list, by upstream's rules."""
+
+    def __init__(self, rows, glossary=None, limit=500, order=None):
+        self.rows, self.glossary, self.limit, self.order = rows, glossary or [], limit, order
+        self.asked = []
+
+    def __call__(self, method, path, body):
+        import ref_snapshot as rs
+        self.asked.append((path, (body or {}).get("search_text")))
+        if path == rs.CFDA_PATH:
+            t = body["search_text"]
+            up = t.upper()
+            if t.replace(".", "").isnumeric():
+                hits = [r for r in self.rows if up in r["program_number"]]
+            else:
+                hits = [r for r in self.rows if up in r["program_title"].upper()
+                        or up in (r["popular_name"] or "").upper()]
+            if self.order:
+                hits = sorted(hits, key=self.order(t))
+            return {"results": hits[:min(self.limit, body["limit"])]}
+        if path == rs.GLOSSARY_AC_PATH:
+            t = body["search_text"]
+            hits = [r for r in self.glossary if t.upper() in r["term"].upper()]
+            if self.order:
+                hits = sorted(hits, key=self.order(t))
+            hits = hits[:body["limit"]]
+            return {"search_text": t, "results": [r["term"] for r in hits], "count": len(hits), "matched_terms": hits}
+        if path.startswith(rs.GLOSSARY_PATH):
+            import urllib.parse
+            q = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))
+            page, lim = int(q["page"]), int(q["limit"])
+            part = self.glossary[(page - 1) * lim:page * lim]
+            return {"page_metadata": {"page": page, "hasNext": page * lim < len(self.glossary)}, "results": part}
+        raise AssertionError(path)
+
+
+def _fake_http(tmp_path, live):
+    import ref_snapshot as rs
+
+    class Http(rs.Http):
+        def call(self, method, path, body):
+            key = self._key(method, path, body)
+            if os.path.exists(key):
+                self.cache_hits += 1
+                return json.load(open(key))["data"]
+            self.requests += 1
+            data = live(method, path, body)
+            self._store(key, 200, data)
+            return data
+    return Http(str(tmp_path / "_cache"))
+
+
+import json  # noqa: E402
+import os  # noqa: E402
+
+
+def test_cfda_sweep_finds_every_row_and_proves_the_order(monkeypatch, tmp_path):
+    import ref_snapshot as rs
+    import ref_answers as ra
+    monkeypatch.setattr(rs, "AC_LIMIT", 6)
+    rows = _cfda_rows()
+    live = FakeLive(rows, limit=6)
+    gaps = []
+    snap = rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), gaps)
+    assert snap["complete"] and snap["consistent"] and snap["verified"], gaps
+    assert sorted(map(ra.row_key, snap["rows"])) == sorted(map(ra.row_key, rows))
+    saved = json.loads((tmp_path / "cfda.json").read_text())
+    assert "answers" not in saved and json.loads((tmp_path / "cfda_answers.json").read_text())
+    # Every answer the copy gives from the file is live's answer.
+    for t in ("10", "1", "0.1", "grant", "program a", "pop1", "zz", "3"):
+        try:
+            got = ra.cfda_answer(saved, t, 6)
+        except ra.Pass:
+            continue
+        assert got == live("POST", rs.CFDA_PATH, {"search_text": t, "limit": 6}), t
+    # A second run within a week only spot-checks: single digits plus a few saved texts.
+    live2 = FakeLive(rows, limit=6)
+    again = rs.snap_cfda(_fake_http(tmp_path, live2), str(tmp_path), [])
+    assert again["verified"] and len(live2.asked) <= 10 + rs.CFDA_SPOT_EXTRA
+    # A changed table makes the spot check fall back to a full sweep.
+    rows2 = rows[1:] + rows[:1]
+    live3 = FakeLive(rows2, limit=6)
+    third = rs.snap_cfda(_fake_http(tmp_path, live3), str(tmp_path), [])
+    assert len(live3.asked) > 10 + rs.CFDA_SPOT_EXTRA and third["verified"]
+    assert third["rows"][-1] == rows[0] or ra.row_key(rows[0]) in map(ra.row_key, third["rows"])
+
+
+def test_cfda_answers_with_a_rule_the_copy_does_not_know_are_unverified(monkeypatch, tmp_path):
+    import ref_snapshot as rs
+    monkeypatch.setattr(rs, "AC_LIMIT", 500)
+    rows = _cfda_rows(12)
+    # Live ordering each answer by title for letters and by number for digits: no single table order fits.
+    live = FakeLive(rows, order=lambda t: (lambda r: r["program_number"]) if t.isdigit()
+                    else (lambda r: r["program_title"][::-1]))
+    gaps = []
+    snap = rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), gaps, full=True)
+    assert not snap["verified"] and gaps
+
+
+def test_glossary_snapshot_pages_the_list_and_checks_every_answer(monkeypatch, tmp_path):
+    import ref_snapshot as rs
+    import ref_answers as ra
+    monkeypatch.setattr(rs, "GLOSSARY_PAGE", 3)
+    terms = ["Obligation", "Award", "Outlay", "Program Activity", "Budget Authority", "Federal Account", "UEI",
+             "Treasury Account Symbol (TAS)"]
+    gl = [{"term": t, "slug": t.lower(), "data_act_term": None, "plain": "x", "official": None, "resources": None}
+          for t in terms]
+    live = FakeLive([], glossary=gl)
+    gaps = []
+    snap = rs.snap_glossary(_fake_http(tmp_path, live), str(tmp_path), gaps)
+    assert snap["verified"] and snap["list_terms"] == len(terms), gaps
+    assert sum(1 for p, _ in live.asked if p.startswith(rs.GLOSSARY_PATH)) == 3
+    saved = json.loads((tmp_path / "glossary.json").read_text())
+    for t in ("o", "account", "UEI", "(tas)", "nothing", "a"):
+        assert ra.glossary_answer(saved, t, 500) == live("POST", rs.GLOSSARY_AC_PATH,
+                                                         {"search_text": t, "limit": 500}), t
+    # Live ranking each answer by similarity (not table order): the file is marked unverified.
+    ranked = FakeLive([], glossary=gl, order=lambda t: (lambda r: (-r["term"].upper().count(t.upper()), r["term"])))
+    gaps = []
+    bad = rs.snap_glossary(_fake_http(tmp_path / "x", ranked), str(tmp_path / "x"), gaps)
+    assert not bad["verified"] and gaps
+
+
+def test_merge_order_and_proofs():
+    import ref_answers as ra
+    rows, edges, ok = ra.merge_order([["a", "b", "d"], ["b", "c", "d"], ["a", "c"]])
+    assert ok and rows == ["a", "b", "c", "d"]
+    o = ra.Order(len(rows), edges)
+    assert o.before(0, 3) and o.before(1, 2) and o.before(0, 2)
+    rows, edges, ok = ra.merge_order([["a", "b"], ["b", "a"]])
+    assert not ok and edges == []
+    rows, edges, ok = ra.merge_order([["a", "c"], ["b", "c"]])
+    assert ok and not ra.Order(len(rows), edges).before(0, 1)  # a and b never seen together
+    try:
+        ra.icontains("SS", "Stra\u00dfe")  # Python upper-cases the sharp s to SS, Postgres does not
+        raise AssertionError("should pass")
+    except ra.Pass:
+        pass
+    assert ra.icontains("ABC", "xabcx") and not ra.icontains("ABC", None)
+
+
+def test_main_runs_the_cfda_and_glossary_parts(monkeypatch, tmp_path):
+    import ref_snapshot as rs
+    gl = [{"term": t, "slug": t.lower(), "data_act_term": None, "plain": "x", "official": None, "resources": None}
+          for t in ("Award", "Outlay", "Obligation")]
+    live = FakeLive(_cfda_rows(10), glossary=gl)
+    real = rs.Http
+
+    class Http(real):
+        def call(self, method, path, body):
+            return live(method, path, body)
+    monkeypatch.setattr(rs, "Http", Http)
+    assert rs.main(["--out", str(tmp_path), "--only", "cfda,glossary"]) == 0
+    snap = json.loads((tmp_path / "snapshot.json").read_text())
+    assert snap["counts"]["cfda"] == 10 and snap["counts"]["glossary"] == 3
+    assert all(c["ok"] for c in snap["known_fact_checks"]) and snap["files"]["cfda"] == "cfda.json"

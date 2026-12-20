@@ -15,6 +15,7 @@ Data (mounted read-only at USASPENDING_COPY_DIR):
                            (a slim contentless copy at <hot>/<base>/fts-slim.sqlite is preferred, see _fts_path)
     ref/toptier_agencies.json
     ref/filec_submissions.json  USAspending's submission windows and publication dates (filec.py freshness)
+    ref/cfda.json, ref/glossary.json  live's CFDA and glossary rows in table order (ref_answers.py)
     DISABLED               if present, every request passes through
 File C (optional, USASPENDING_FILEC_DB): build_filec.py's DuckDB file, read by filec.py for /awards/funding/ and
 award detail's account sums.
@@ -84,13 +85,17 @@ import filec as fc  # noqa: E402  (File C account rows; off unless USASPENDING_F
 
 fc.Pass = Pass
 fc.REF_DIR = os.path.join(DATA_DIR, "ref")
+import ref_answers as ra  # noqa: E402  (CFDA and glossary autocompletes from ref/cfda.json and ref/glossary.json)
+
+ra.Pass = Pass
 
 
 # ---------------------------------------------------------------------------
 # Data files
 # ---------------------------------------------------------------------------
 
-REF_FILES = ("toptier_agencies.json", "psc.json", "naics.json", "agencies.json", "toptier_agencies_api.json")
+REF_FILES = ("toptier_agencies.json", "psc.json", "naics.json", "agencies.json", "toptier_agencies_api.json",
+             "cfda.json", "glossary.json")
 _ref_tables: dict[str, Any] = {}  # tables derived from the reference files, rebuilt when they change
 
 
@@ -103,6 +108,7 @@ class Snapshot:
         self.ref: dict[str, list[dict[str, Any]]] = {}
         self.ref_meta: dict[str, dict[str, Any]] = {}
         self.toptier_api: dict[str, Any] | None = None
+        self.answers_ref: dict[str, dict[str, Any]] = {}  # cfda.json, glossary.json (ref_answers.py)
 
     def refresh(self) -> None:
         path = os.path.join(DATA_DIR, "manifest.json")
@@ -152,6 +158,13 @@ class Snapshot:
                 self.toptier_api = json.load(f)
         except (OSError, ValueError):
             self.toptier_api = None
+        self.answers_ref = {}
+        for name in ("cfda", "glossary"):
+            try:
+                with open(os.path.join(DATA_DIR, "ref", name + ".json")) as f:
+                    self.answers_ref[name] = json.load(f)
+            except (OSError, ValueError):
+                pass
 
     def disabled(self) -> bool:
         return os.path.exists(os.path.join(DATA_DIR, "DISABLED"))
@@ -2792,6 +2805,115 @@ def autocomplete_recipient(body: dict[str, Any]) -> dict[str, Any]:
             "messages": list(RECIPIENT_AC_MESSAGES)}
 
 
+# Recipient profile (/recipient/{id}/) and children (/recipient/children/{uei or duns}/). Live answers both from
+# rpt.recipient_lookup (SAM legal names, SAM parents, SAM addresses and business types, alternate names) and its
+# transaction index (amounts and counts for all award types, by recipient hash and level). The copy has the
+# transactions' own names, parents and addresses only, so both pass; USASPENDING_COPY_INEXACT=recipients answers
+# them from the contract transactions, for side-by-side checks with compare_live.py only.
+
+_RECIPIENT_ID = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-([PCR])$")
+_FY = re.compile(r"^(20[0-9]{2})$")
+RECIPIENT_YEAR_START = "2007-10-01"  # live's "all" starts at FY2008; the copy's full files start at FY2007
+
+
+def _recipient_year(params: Any, data_date: str) -> tuple[Any, Any]:
+    """(start exclusive or None, end inclusive) for live's year parameter: latest (trailing 12 months, the
+    default), all, or a fiscal year."""
+    import datetime as _dt
+    params = params or {}
+    if set(params) - {"year"}:
+        raise Pass("params")
+    year = str(params.get("year") or "latest").strip().lower()
+    if year == "latest":
+        return _recipient_window(data_date)
+    if year == "all":
+        return _dt.date.fromisoformat(RECIPIENT_YEAR_START) - _dt.timedelta(days=1), _dt.date.fromisoformat(data_date)
+    m = _FY.match(year)
+    if not m:
+        raise Pass("recipient_year")
+    fy = int(m.group(1))
+    return _dt.date(fy - 1, 9, 30), _dt.date(fy, 9, 30)
+
+
+def _find_recipient(rid: str) -> tuple:
+    """(id, duns, uei, name, level, ...) from the 12-month recipient list; a recipient with no contract action in
+    the last 12 months is not in it (passes)."""
+    for r in _warm_get("recipients"):
+        if r[0] == rid:
+            return r
+    raise Pass("recipient_not_recent")
+
+
+def recipient_profile(rid: str, params: Any) -> dict[str, Any]:
+    if "recipients" not in INEXACT:
+        raise Pass(RECIPIENT_PASS)
+    m = _RECIPIENT_ID.match(rid)
+    if not m:
+        raise Pass("recipient_id")
+    start, end = _recipient_year(params, str(SNAP.manifest.get("data_date")))
+    row = _find_recipient(rid)
+    _, duns, uei, name, level = row[:5]
+    db, _ = _connections()
+    if level == "P":
+        who, arg = ("recipient_parent_uei = ?", uei) if uei else ("recipient_parent_duns = ?", duns)
+    else:
+        who, arg = ("recipient_uei = ?", uei) if uei else ("recipient_duns = ?", duns)
+    amount, count = db.execute(f"SELECT coalesce(sum(federal_action_obligation), 0), count(*) FROM tx WHERE {who} "
+                               "AND action_date > ? AND action_date <= ?", [arg, start, end]).fetchone()
+    have = {r[0] for r in db.execute("SELECT column_name FROM (DESCRIBE tx)").fetchall()}
+    cols = [c for c in AWARD_DETAIL_COLS if c in have]
+    latest = _rows(db, f"SELECT {', '.join(cols)} FROM tx WHERE {who} ORDER BY action_date DESC LIMIT 1", [arg])
+    a = latest[0] if latest else {c: None for c in cols}
+    names = [r[0] for r in db.execute(f"SELECT DISTINCT recipient_name FROM tx WHERE {who} AND recipient_name IS NOT "
+                                      "NULL ORDER BY 1", [arg]).fetchall()]
+    parents = []
+    pid = pname = pduns = puei = None
+    if level == "C":
+        puei, pduns = a.get("recipient_parent_uei"), a.get("recipient_parent_duns")
+        pname = a.get("recipient_parent_name")
+        h = _recipient_hash(puei, pduns, True)
+        pid = h[:-2] + "-P" if h else None
+        parents = [{"parent_id": pid, "parent_duns": pduns, "parent_uei": puei, "parent_name": pname}]
+    elif level == "P":
+        parents = [{"parent_id": rid, "parent_duns": duns, "parent_uei": uei, "parent_name": name}]
+    zipc = (a.get("recipient_zip_4_code") or "").strip()
+    cd = a.get("prime_award_transaction_recipient_cd_current")
+    location = {"address_line1": a.get("recipient_address_line_1"), "address_line2": a.get("recipient_address_line_2"),
+                "address_line3": None, "foreign_province": None, "city_name": a.get("recipient_city_name"),
+                "county_name": a.get("recipient_county_name"), "state_code": a.get("recipient_state_code"),
+                "zip": zipc[:5] or None, "zip4": zipc[5:9] or None, "country_name": a.get("recipient_country_name"),
+                "country_code": a.get("recipient_country_code"),
+                "congressional_code": cd.split("-")[-1] if cd else None}
+    return {"name": name, "alternate_names": [n for n in names if n != name], "duns": duns, "uei": uei,
+            "recipient_id": rid, "recipient_level": level, "parent_id": pid, "parent_name": pname,
+            "parent_duns": pduns, "parent_uei": puei, "parents": parents,
+            "business_types": _biz_categories(a) if latest else [], "location": location,
+            "total_transaction_amount": round(float(amount), 2), "total_transactions": int(count),
+            "total_face_value_loan_amount": 0, "total_face_value_loan_transactions": 0}
+
+
+def recipient_children(ident: str, params: Any) -> list[dict[str, Any]]:
+    """Live answers a JSON list: one row per child recipient (-C) of the parent UEI / DUNS, with the year's amount
+    and the child's state."""
+    if "recipients" not in INEXACT:
+        raise Pass(RECIPIENT_PASS)
+    if not _UEI_OR_DUNS.match(ident):
+        raise Pass("recipient_children_id")
+    start, end = _recipient_year(params, str(SNAP.manifest.get("data_date")))
+    col = "recipient_parent_duns" if ident.isdigit() and len(ident) == 9 else "recipient_parent_uei"
+    db, _ = _connections()
+    rows = db.execute(
+        "SELECT arg_max(recipient_uei, action_date), arg_max(recipient_duns, action_date), "
+        "arg_max(recipient_name, action_date), sum(federal_action_obligation), arg_max(recipient_state_code, "
+        f"action_date), count(*) FROM tx WHERE {col} = ? AND action_date > ? AND action_date <= ? "
+        "GROUP BY coalesce('uei-' || recipient_uei, 'duns-' || recipient_duns, 'name-' || recipient_name) "
+        "ORDER BY 6 DESC, 3", [ident, start, end]).fetchall()
+    if not rows:
+        raise Pass("recipient_children_none")  # live may know children from SAM that had no contract here
+    return [{"recipient_id": _recipient_hash(u, d, True, n), "name": n, "duns": d, "uei": u,
+             "amount": round(float(amt or 0), 2), "state_province": st} for u, d, n, amt, st, _c in rows]
+
+
 # ---------------------------------------------------------------------------
 # Reference autocompletes and the top-tier agency list: from the reference snapshots (ref_snapshot.py), never from
 # the copy's own distinct values (those lack USAspending's numeric ids, retired years and codes no award uses).
@@ -2966,6 +3088,42 @@ def toptier_agencies(params: dict[str, Any] | None) -> dict[str, Any]:
     return snap["response"]
 
 
+CFDA_MAX_HOURS = float(os.environ.get("USASPENDING_COPY_CFDA_MAX_HOURS", "30"))
+GLOSSARY_MAX_HOURS = float(os.environ.get("USASPENDING_COPY_GLOSSARY_MAX_HOURS", "192"))
+
+
+def _answers_ref(kind: str, max_hours: float) -> dict[str, Any]:
+    """ref/<kind>.json when ref_snapshot.py found it complete, consistent and verified, and last checked it
+    (checked_at) under max_hours ago."""
+    import datetime as _dt
+    snap = ra.usable(SNAP.answers_ref.get(kind), kind)
+    try:
+        checked = _dt.datetime.fromisoformat(str(snap.get("checked_at")))
+    except ValueError:
+        raise Pass(f"no_{kind}_snapshot") from None
+    if checked.tzinfo is None:
+        checked = checked.replace(tzinfo=_dt.timezone.utc)
+    age = (_dt.datetime.now(_dt.timezone.utc) - checked).total_seconds() / 3600
+    if not 0 <= age <= max_hours:
+        raise Pass(f"{kind}_snapshot_old")
+    return snap
+
+
+def autocomplete_cfda(body: dict[str, Any]) -> dict[str, Any]:
+    """POST /api/v2/autocomplete/cfda/: live's own CFDA rows (ref_snapshot.py --only cfda), matched with live's rule
+    (ref_answers.cfda_answer: program number for digit-and-dot text, else title or popular name); an order the
+    snapshot cannot prove passes."""
+    text, limit = _ac_text(body)
+    return ra.cfda_answer(_answers_ref("cfda", CFDA_MAX_HOURS), text, limit)
+
+
+def autocomplete_glossary(body: dict[str, Any]) -> dict[str, Any]:
+    """POST /api/v2/autocomplete/glossary/: live's glossary rows (ref_snapshot.py --only glossary), term containing
+    the text, in live's table order (ref_answers.glossary_answer)."""
+    text, limit = _ac_text(body)
+    return ra.glossary_answer(_answers_ref("glossary", GLOSSARY_MAX_HOURS), text, limit)
+
+
 ROUTES = {
     ("POST", "/api/v2/search/spending_by_award/"): spending_by_award,
     ("POST", "/api/v2/search/spending_by_award_count/"): spending_by_award_count,
@@ -2981,6 +3139,8 @@ ROUTES = {
     ("POST", "/api/v2/autocomplete/naics/"): autocomplete_naics,
     ("POST", "/api/v2/autocomplete/awarding_agency/"): lambda b: _autocomplete_agency(b, "awarding"),
     ("POST", "/api/v2/autocomplete/funding_agency/"): lambda b: _autocomplete_agency(b, "funding"),
+    ("POST", "/api/v2/autocomplete/cfda/"): autocomplete_cfda,
+    ("POST", "/api/v2/autocomplete/glossary/"): autocomplete_glossary,
     ("GET", "/api/v2/references/toptier_agencies/"): toptier_agencies,
     ("POST", "/api/v2/awards/funding/"): award_funding,
 }
@@ -2992,6 +3152,10 @@ ID_ROUTES = (
      lambda aid: (lambda _p: award_detail(aid)), "/api/v2/awards/{id}/"),
     (None, re.compile(r"/api/v2/idvs/amounts/([^/]+)/"),
      lambda aid: (lambda _p: idv_amounts(aid)), "/api/v2/idvs/amounts/{id}/"),
+    ("GET", re.compile(r"/api/v2/recipient/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[PCR])/"),
+     lambda rid: (lambda p: recipient_profile(rid, p)), "/api/v2/recipient/{id}/"),
+    ("GET", re.compile(r"/api/v2/recipient/children/([^/]+)/"),
+     lambda ident: (lambda p: recipient_children(ident, p)), "/api/v2/recipient/children/{id}/"),
 )
 CATEGORIES = {"awarding_agency", "awarding_subagency", "funding_agency", "funding_subagency", "recipient",
               "recipient_duns", "cfda", "psc", "naics", "country", "county", "district", "state_territory",

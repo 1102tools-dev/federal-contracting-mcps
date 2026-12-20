@@ -1,0 +1,19 @@
+[Unit]
+Description=Refresh live USAspending's CFDA rows for the copy (a spot check of about 20 requests; a full sweep of an estimated 150-400 requests weekly or when an answer changed)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/usaspending-copy/ref
+
+[Service]
+Type=oneshot
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+# A failure leaves the old file; once its checked_at is 30 hours old the copy passes autocomplete_cfda to live.
+User=origin
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/usaspending-copy/ref_snapshot.py --out /var/lib/usaspending-copy/ref --only cfda
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=usaspending-ref-cfda
+TimeoutStartSec=90min
+Nice=10
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
