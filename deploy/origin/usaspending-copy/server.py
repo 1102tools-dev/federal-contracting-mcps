@@ -2980,9 +2980,45 @@ def _warm_build(key: tuple[str, str]) -> None:
             if _WARM["key"] == key:
                 _WARM.update(state="failed", error=type(e).__name__)
         return
+    _prime()
     with _WARM_LOCK:
         if _WARM["key"] == key:
             _WARM.update(state="ready", seconds=round(time.monotonic() - t, 1))
+
+
+# Questions run once after a restart, before the copy takes questions, so the first real ones don't pay for a cold
+# start (2026-12-20: right after a restart, keyword award searches took 2-5 s and went live). Errors are ignored.
+_PRIME_FY = [{"start_date": "2025-10-01", "end_date": "2026-09-30"}]
+_PRIME_FIELDS = ["Award ID", "Recipient Name", "Award Amount", "Start Date", "End Date", "Awarding Agency",
+                 "Awarding Sub Agency", "Description"]
+_PRIME = [
+    ("POST", "/api/v2/search/spending_by_award/", {"filters": {"award_type_codes": ["A", "B", "C", "D"],
+     "keywords": ["services"], "time_period": _PRIME_FY}, "fields": _PRIME_FIELDS, "sort": "Award Amount",
+     "order": "desc", "limit": 10, "page": 1, "subawards": False}),
+    ("POST", "/api/v2/search/spending_by_award/", {"filters": {"award_type_codes": ["A", "B", "C", "D"],
+     "naics_codes": ["541512"], "time_period": _PRIME_FY}, "fields": _PRIME_FIELDS, "sort": "Award Amount",
+     "order": "desc", "limit": 10, "page": 1, "subawards": False}),
+    ("POST", "/api/v2/search/spending_over_time/", {"group": "fiscal_year", "filters": {
+     "award_type_codes": ["A", "B", "C", "D"], "naics_codes": ["541512"], "time_period": _PRIME_FY}}),
+    ("POST", "/api/v2/search/spending_by_category/naics/", {"filters": {"award_type_codes": ["A", "B", "C", "D"],
+     "time_period": _PRIME_FY}, "limit": 10, "page": 1}),
+]
+
+
+def _prime() -> None:
+    for method, path, body in _PRIME:
+        try:
+            _answer_sync(method, path, None, body)
+        except Exception:  # noqa: BLE001 - priming is best effort
+            pass
+
+
+def _warming() -> bool:
+    """True while the start-up warm build runs: questions go live at once instead of waiting on a cold copy."""
+    if not WARM_AT_START:
+        return False
+    with _WARM_LOCK:
+        return _WARM["state"] == "building"
 
 
 # ---------------------------------------------------------------------------
@@ -3668,6 +3704,9 @@ async def answer(request: Request) -> JSONResponse:
         _record("other", "bad_json", time.monotonic() - t0)
         return JSONResponse({"pass": "bad_json"})
     method, path = str(req.get("method", "")).upper(), req.get("path")
+    if _warming():
+        _record(_path_pattern(method, path) if isinstance(path, str) else "other", "warming", time.monotonic() - t0)
+        return JSONResponse({"pass": "warming"})
     loop = asyncio.get_running_loop()
     holder: dict[str, Any] = {}
     global _IN_FLIGHT
