@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.29 — 2026-12-20
+
+- Hosted: privacy notice says corrections and recent changes come from lists the 1102tools server saves from eCFR hourly.
+
 ## 1.1.28 — 2026-12-20
 
 - Hosted: find_recent_changes and get_corrections answer from lists the 1102tools copy saves from eCFR (refreshed hourly, used while under 26 hours old and while eCFR has issued nothing newer), so they no longer call ecfr.gov on every request; anything outside the saved lists still reads eCFR live.

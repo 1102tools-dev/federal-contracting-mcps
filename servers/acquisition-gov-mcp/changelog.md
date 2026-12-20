@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.32 — 2026-12-20
+
+- Hosted: privacy notice says Cloudflare keeps a list of public Acquisition.gov document links (refreshed every 6 hours, no searches) to link the right PDF while the 1102tools server is down.
+
 ## 1.0.31 — 2026-12-20
 
 - Hosted: while the 1102tools copy is down, lists, deviation links and lookups answer from a saved index of titles and links (refreshed every six hours) without contacting acquisition.gov; only reading a page's text goes live, paced for all users together (30 a minute), with a brief pause if acquisition.gov refuses.
