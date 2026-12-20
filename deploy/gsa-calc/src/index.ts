@@ -1,7 +1,7 @@
 import { HourlyBudget, budgetMessage, readBoundedBody, BodyTimeoutError, toolBudgetCost, waitInLine, type BudgetResult } from "./hourly-budget";
 import { publicDocs } from "./public-docs";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, WALL_HEADER, fetchWithRetry, isContainerFailure, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, markOwnCall, TURNED_AWAY_HEADER, WALL_HEADER, fetchWithRetry, isContainerFailure, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 
 const BUDGET_KEY_HEADER = "X-1102tools-Budget-Key";
@@ -112,6 +112,7 @@ export class GSACalc extends Container {
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    request = markOwnCall(request, env);
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
     const url = new URL(request.url);
     if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {

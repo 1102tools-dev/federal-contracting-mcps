@@ -1,7 +1,7 @@
 import { publicDocs } from "./public-docs";
 import { HourlyBudget, budgetMessage, toolBudgetCost, waitInLine, type BudgetResult } from "./hourly-budget";
 import { Container, getContainer } from "@cloudflare/containers";
-import { MAX_BODY_BYTES, TURNED_AWAY_HEADER, WALL_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, toolName, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
+import { MAX_BODY_BYTES, markOwnCall, TURNED_AWAY_HEADER, WALL_HEADER, fetchWithRetry, listenAtEdge, logToolCall, originFirst, readBounded, sanitizeForwardHeaders, toolName, tooLarge, withinExactLimit, withinLocalLimit, rateLimited, explainCapacity, explainUnavailable, withEdgeCache } from "../../shared/edge";
 export { RateCounter } from "../../shared/rate-counter";
 
 const PROVIDER_RETRY_AFTER_HEADER = "X-1102tools-Provider-Retry-After";
@@ -68,6 +68,7 @@ function sanitizeErrorDetail(error: unknown, env: Env): {error_name: string; err
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    request = markOwnCall(request, env);
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
     const url = new URL(request.url);
     if (publicDocs[url.pathname] && (request.method === "GET" || request.method === "HEAD")) {

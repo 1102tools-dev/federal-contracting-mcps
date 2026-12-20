@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
-import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache} from "./edge.ts";
+import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -1947,4 +1947,20 @@ test("withEdgeCache does not serve an answer read from a copy older than the new
     {headers: {"Content-Type": "application/json", "X-1102tools-Backend": "origin"}});
   await withEdgeCache(toolBody(), {service: "dv2", ttl: 3600, cache: plain.cache}, noVersion);
   assert.equal((await withEdgeCache(toolBody(), {service: "dv2", ttl: 3600, cache: plain.cache}, noVersion)).headers.get("X-1102tools-Cache"), "hit");
+});
+
+test("markOwnCall relabels only a request with the right secret, and always drops the header", () => {
+  const env = {OWN_CALLS_SECRET: "s3cret-value"};
+  const mk = (h: Record<string, string>) => new Request("https://x.test/mcp", {method: "POST", headers: {"User-Agent": "claude-code/2.1 (cli)", ...h}});
+  const good = markOwnCall(mk({"X-1102tools-Own": "s3cret-value"}), env);
+  assert.equal(good.headers.get("User-Agent"), "1102tools-own/1");
+  assert.equal(good.headers.get("X-1102tools-Own"), null);
+  assert.equal(clientApp(good.headers.get("User-Agent")), "1102tools");
+  const bad = markOwnCall(mk({"X-1102tools-Own": "wrong"}), env);
+  assert.equal(bad.headers.get("User-Agent"), "claude-code/2.1 (cli)");
+  assert.equal(bad.headers.get("X-1102tools-Own"), null);
+  const unset = markOwnCall(mk({"X-1102tools-Own": "s3cret-value"}), {});
+  assert.equal(unset.headers.get("User-Agent"), "claude-code/2.1 (cli)");
+  const none = mk({});
+  assert.equal(markOwnCall(none, env), none);
 });
