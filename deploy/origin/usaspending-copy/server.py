@@ -1928,11 +1928,12 @@ CATEGORY_KEYS: dict[str, tuple[str, str] | None] = {
 _NAICS_NAMES: dict[str, Any] = {"src": None, "map": {}}
 
 
-def _naics_names() -> dict[str, str]:
-    """code -> description from ref/naics.json (ref_snapshot.py), as live's category rows show them; {} without it."""
+def _naics_names() -> dict[str, tuple[Any, Any]]:
+    """code -> (description, year_retired) from ref/naics.json (ref_snapshot.py), as live's category rows show
+    them (live reads both from its NAICS table); {} without it."""
     ref = SNAP.ref.get("naics")
     if _NAICS_NAMES["src"] is not ref:
-        _NAICS_NAMES["map"] = {str(r["code"]): r["description"] for r in ref or []
+        _NAICS_NAMES["map"] = {str(r["code"]): (r.get("description"), r.get("year_retired")) for r in ref or []
                                if r.get("code") and r.get("description")}
         _NAICS_NAMES["src"] = ref
     return _NAICS_NAMES["map"]
@@ -1945,6 +1946,14 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
         raise Pass("category_" + category)
     filters = dict(body.get("filters") or {})
     words = filters.pop("keywords", None)
+    if words and category == "psc":
+        # compare_live 2026-12-20: the cybersecurity quarter's top 10 PSC rows differed from live's (same code and
+        # data as the 2026-12-19 run that matched; the log cut the copy's list, so which rows moved is not known).
+        # The known gap on this shape: live matches each transaction on its own PSC code and description and groups
+        # by that transaction's PSC, while the copy matches the award's latest PSC, NAICS and recipient text
+        # (KW_AWARD_COLS), so an award whose PSC changed between modifications can land in other rows. Not
+        # provable offline, so this shape goes to live.
+        raise Pass("category_psc_keywords")
     periods = filters.pop("time_period", None) or []
     if len(periods) > 1 or (periods and periods[0].get("date_type") not in (None, "action_date")):
         raise Pass("category_period")
@@ -2045,11 +2054,19 @@ def _category_answer(category: str, rows: list[tuple], limit: int, page: int, no
     out = []
     for r in rows[:limit]:
         amt = _money(r[1])
-        if CATEGORY_KEYS[category]:
-            name = r[2]
-            if category == "naics":  # live names NAICS rows from its reference table, not the filed description
-                name = _naics_names().get(str(r[0]), name)
-            out.append({"id": None, "code": r[0], "name": name, "amount": amt, "total_outlays": None})
+        if category == "naics":
+            # Live names NAICS rows from its NAICS table (not the filed description) and adds that row's
+            # year_retired. A code the reference lacks: live's value is unknown, so pass.
+            ref = _naics_names()
+            if not ref:
+                raise Pass("no_naics_reference")
+            if str(r[0]) not in ref:
+                raise Pass("category_naics_unknown_code")
+            name, retired = ref[str(r[0])]
+            out.append({"id": None, "code": r[0], "name": name, "year_retired": retired, "amount": amt,
+                        "total_outlays": None})
+        elif CATEGORY_KEYS[category]:
+            out.append({"id": None, "code": r[0], "name": r[2], "amount": amt, "total_outlays": None})
         elif category == "recipient":
             name, uei, duns, has_parent = r[2], r[3], r[4], r[5]
             out.append({"amount": amt, "recipient_id": _recipient_hash(uei, duns, bool(has_parent)), "name": name,

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import itertools
 import json
 import os
 import shlex
@@ -209,7 +210,10 @@ def queries(today: dt.date | None = None) -> list[dict]:
         "spending_by_category naics, VA, FY")
     add("spending_by_category", "category", "POST", cat + "psc/", {"filters": {
         "award_type_codes": CONTRACTS, "keywords": ["cybersecurity"], "time_period": qtr}, "limit": 10, "page": 1},
-        "spending_by_category psc, keyword, quarter")
+        "spending_by_category psc, keyword, quarter")  # the copy passes this shape (server.py)
+    add("spending_by_category", "category", "POST", cat + "naics/", {"filters": {
+        "award_type_codes": CONTRACTS, "keywords": ["cybersecurity"], "time_period": qtr}, "limit": 10, "page": 1},
+        "spending_by_category naics, keyword, quarter")
     # Sub-agency rows carry live's agency-table fields (sub-tier abbreviation as code, ids, top-tier name, slugs);
     # cmp_category compares every field. The copy passes these (server.py CATEGORY_KEYS).
     add("spending_by_category", "category", "POST", cat + "awarding_subagency/", {"filters": {
@@ -584,6 +588,12 @@ def cmp_category(live: dict, copy: dict) -> list[str]:
     lk = [(r.get("code"), r.get("name")) for r in lr]
     ck = [(r.get("code"), r.get("name")) for r in cr]
     if lk != ck:
+        # The differing rows with amounts first: a long line gets cut in the log, and the full lists alone did not
+        # show which rows moved (2026-12-20).
+        diff = [f"#{i + 1} live {r and (r.get('code'), r.get('amount'))} copy {c and (c.get('code'), c.get('amount'))}"
+                for i, (r, c) in enumerate(itertools.zip_longest(lr, cr))
+                if (r and (r.get("code"), r.get("name"))) != (c and (c.get("code"), c.get("name")))]
+        out.append(f"results differ at {'; '.join(diff)}")
         out.append(f"results: live {lk} copy {ck}")
     for a, b in zip(lr, cr):
         if (a.get("code"), a.get("name")) != (b.get("code"), b.get("name")):
@@ -660,6 +670,12 @@ def cmp_recipients(live: dict, copy: dict) -> list[str]:
     lk = [(r.get("name"), r.get("recipient_level")) for r in lr]
     ck = [(r.get("name"), r.get("recipient_level")) for r in cr]
     if lk != ck:
+        # The differing rows with amounts first: a long line gets cut in the log, and the full lists alone did not
+        # show which rows moved (2026-12-20).
+        diff = [f"#{i + 1} live {r and (r.get('code'), r.get('amount'))} copy {c and (c.get('code'), c.get('amount'))}"
+                for i, (r, c) in enumerate(itertools.zip_longest(lr, cr))
+                if (r and (r.get("code"), r.get("name"))) != (c and (c.get("code"), c.get("name")))]
+        out.append(f"results differ at {'; '.join(diff)}")
         out.append(f"results: live {lk} copy {ck}")
     for a, b in zip(lr, cr):
         la, ca = a.get("amount"), b.get("amount")

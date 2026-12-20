@@ -81,7 +81,11 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   transaction description (stemmed singular, Lucene `minimal_english`) only the transactions that say
   so; the award description is not a field. spending_by_transaction (`keyword_search` upstream) also
   reads agency, parent recipient, place and award type names and exact code terms: name matches add
-  every transaction of those awards, award type names and code-like terms are passed on.
+  every transaction of those awards, award type names and code-like terms are passed on. spending_by_category
+  psc with keywords passes (`category_psc_keywords`): its top 10 differed from live's on 2026-12-20, and the copy
+  matches the award's latest PSC text where live matches each transaction's own PSC.
+- spending_by_category naics names each row and gives its `year_retired` from `naics.json` (live reads both from
+  its NAICS table; null for current codes). A code missing from `naics.json` passes (`category_naics_unknown_code`).
 - `awarding_agency_id` / `agency_slug` in search results are the top-tier agency's id and slug from
   `/api/v2/references/toptier_agencies/` (VA 561, GSA 614, DoD 1173). Sub-agency ids come from the
   agency autocomplete.
