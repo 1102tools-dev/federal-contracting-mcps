@@ -8,6 +8,7 @@ import datetime as dt
 import importlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -120,13 +121,13 @@ def _rows():
     return rows
 
 
-def _build(tmp, server):
+def _build(tmp, server, rows=None):
     base = tmp / "base-test"
     base.mkdir()
     cols = _columns(server)
     con = duckdb.connect(str(base / "copy.duckdb"))
     con.execute("CREATE TABLE tx (" + ", ".join(f'"{c}" {_type(c)}' for c in cols) + ")")
-    for r in _rows():
+    for r in rows or _rows():
         con.execute(f"INSERT INTO tx ({', '.join(chr(34) + c + chr(34) for c in r)}) VALUES "
                     f"({', '.join('?' * len(r))})", list(r.values()))
     con.execute("""CREATE TABLE awards AS
@@ -988,6 +989,128 @@ def test_transaction_keywords_same_with_hot(hot, monkeypatch, block, path):
                {**TX_BODY, "filters": {**TX_BODY["filters"], "award_type_codes": ["*ALL*"], "keywords": ["beta"]}}
                )["answer"]["results"][0]["Award ID"] == "TO2"
     assert any(u is not None for u in used)  # the hot path answered, not the tx fallback
+
+
+# Keyword transaction searches on hot.tx_kw: the walk down the sort order, the short award lists and the full
+# award lists give the same rows (the walk with or without hot.tx_kw_text, in blocks of any size).
+TX_KW_BODIES = [
+    {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": w}, "sort": sort, "order": order, "limit": limit,
+     "page": page}
+    for w in (["computer systems"], ["acme holdings"], ["veterans affairs"], ["sonar arrays"], ["body armor"],
+              ["beta", "sonar"], ["zzzunmatched"], ["army"], ["acme"])
+    for sort, order, limit, page in (("Transaction Amount", "desc", 10, 1), ("Transaction Amount", "asc", 1, 2),
+                                     ("Action Date", "desc", 1, 1), ("Action Date", "asc", 2, 2),
+                                     ("Transaction Amount", "desc", 1, 3))]
+
+
+def _tx_kw_modes(srv, monkeypatch, mode):
+    """Force one way of the keyword transaction search."""
+    if mode == "sets":
+        monkeypatch.setattr(srv, "_tx_kw_fast", lambda *a: None)
+    if mode.startswith("walk"):
+        monkeypatch.setattr(srv, "_tx_kw_lists", lambda *a: None)
+        monkeypatch.setattr(srv, "TX_WALK_ROWS", 10_000)
+    if mode == "walk-small":  # blocks and decided chunks of one or two rows (ties on the sort value cross them)
+        monkeypatch.setattr(srv, "TX_WALK_STEPS", (1, 2))
+        monkeypatch.setattr(srv, "TX_WALK_FIRST", 1)
+        monkeypatch.setattr(srv, "TX_WALK_CHUNK", 2)
+    if mode == "walk-display":  # a hot file without tx_kw_text: award fields from award_display
+        monkeypatch.setattr(srv, "_kw_text", lambda db: False)
+    if mode == "lists":
+        monkeypatch.setattr(srv, "TX_FTS_FIRST_SECONDS", 60.0)
+
+
+@pytest.mark.parametrize("mode", ["walk", "walk-small", "walk-display", "lists"])
+def test_transaction_keywords_fast_ways_same_rows(hot, monkeypatch, mode):
+    path = "/api/v2/search/spending_by_transaction/"
+    with monkeypatch.context() as m:
+        _tx_kw_modes(hot, m, "sets")
+        hot._CACHE.clear()
+        want = [ask(hot, "POST", path, b) for b in TX_KW_BODIES]
+    assert sum("answer" in w and bool(w["answer"]["results"]) for w in want) > 20
+    fast = []
+    real = hot._tx_kw_fast
+    monkeypatch.setattr(hot, "_tx_kw_fast", lambda *a: fast.append(real(*a)) or fast[-1])
+    _tx_kw_modes(hot, monkeypatch, mode)
+    hot._AWARD_TEXT.clear()
+    hot._CACHE.clear()
+    got = [ask(hot, "POST", path, b) for b in TX_KW_BODIES]
+    for b, g, w in zip(TX_KW_BODIES, got, want):
+        assert g == w, (mode, b)
+    assert fast and all(f is not None for f in fast)  # every search was settled by the forced way
+
+
+def test_transaction_keywords_hot_text_lines_up(hot):
+    """hot.tx_kw_text holds, row for row with tx_kw, the award fields the keyword index holds for the row's award."""
+    hot._connections()
+    db = hot._TLS.db
+    assert hot._kw_text(db)
+    rows = db.execute("SELECT k.award_rowid, t.award_rowid, t.aw_recipient_name, t.aw_naics_description, "
+                      "t.aw_psc_code, t.aw_recipient_ids FROM (SELECT award_rowid FROM hot.tx_kw) k POSITIONAL JOIN "
+                      "(SELECT * FROM hot.tx_kw_text) t").fetchall()
+    assert rows and all(r[0] == r[1] for r in rows)
+    disp = {r[0]: r[1:] for r in db.execute("SELECT award_rowid, recipient_name, naics_description, "
+                                             "product_or_service_code, concat_ws(' ', recipient_uei, recipient_duns, "
+                                             "recipient_parent_uei, recipient_parent_duns) FROM hot.award_display").fetchall()}
+    assert all(tuple(r[2:]) == disp[r[0]] for r in rows)
+
+
+def test_transaction_keywords_walk_defers_unsure_descriptions(hot, monkeypatch):
+    """A description the pattern matches but the index's query on it alone does not (here a letter the pattern
+    does not count as one sits before the word) is not decided by the walk: only the award's other descriptions
+    could tell, so the full lists answer."""
+    hot._connections()
+    judge = hot._TxKwJudge(hot._TLS.db, hot._TLS.fts, hot._tx_kw_words(hot._TLS.db, ["body armor"], {}),
+                           hot._desc_rule("body armor")[1], set())
+    monkeypatch.setattr(hot, "_award_text", lambda db, rows: {aw: ("X", None, None, None, "") for aw in rows})
+    for text, want in (("BODY ARMOR VESTS", True), ("ÉBODY ARMOR VESTS", None), ("ARMOR", False)):
+        monkeypatch.setattr(hot, "_pattern_rows", lambda db, rids, pat, with_text=False, t=text: [
+            (r, t) for r in rids if re.search(pat, t.lower())])
+        judge.not_whole.clear()
+        assert judge.decide([(1, 7, False)]) == [want], text
+    # A row the walk cannot decide hands the search to the full lists, which still answer.
+    monkeypatch.setattr(hot._TxKwJudge, "decide", lambda self, rows: [None] * len(rows))
+    monkeypatch.setattr(hot, "_tx_kw_lists", lambda *a: None)
+    hot._CACHE.clear()
+    got = ask(hot, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)
+    assert [r["Transaction Amount"] for r in got["answer"]["results"]] == [100.0, 50.0]
+
+
+def test_rekey_guard_reads_kept_rows(srv, monkeypatch):
+    """The re-report guard runs on the kept copy of the re-reported awards' rows when it holds every column the
+    conditions name, and on tx otherwise; both give the same verdicts."""
+    srv._connections()
+    db = srv._TLS.db
+    monkeypatch.setattr(srv, "_rekeyed", lambda: {"keys": ("CONT_AWD_TO1_4732_GS00Q14_4732",),
+                                                 "rowids": (1, 2), "rows": (
+        ("rid", "contract_award_unique_key", "action_date", "federal_action_obligation", "transaction_description"),
+        tuple(db.execute("SELECT rowid, contract_award_unique_key, action_date, federal_action_obligation, "
+                         "transaction_description FROM tx WHERE rowid IN (1, 2) ORDER BY rowid").fetchall()))})
+    srv._TLS.rekey_table = None
+    sqls = []
+    real = db.execute
+
+    class Spy:
+        def execute(self, sql, args=None):
+            sqls.append(sql)
+            return real(sql, args) if args is not None else real(sql)
+
+        def __getattr__(self, n):
+            return getattr(db, n)
+    for where, args, want in ((["a.federal_action_obligation >= ?"], [60], True),
+                              (["a.federal_action_obligation >= ?"], [101], False),
+                              (["a.action_date BETWEEN ? AND ?"], ["2003-01-01", "2003-12-31"], True),
+                              (["regexp_matches(lower(coalesce(a.transaction_description, '')), ?)"], ["sonar"], True),
+                              (["a.award_type_code = ?"], ["C"], True), (["a.award_type_code = ?"], ["A"], False)):
+        sqls.clear()
+        assert srv._rekey_hit(Spy(), where, args) is want, where
+        kept = any("FROM rekey_rows" in q for q in sqls)
+        assert kept is (where[0] != "a.award_type_code = ?"), where  # not a kept column: read from tx
+
+
+def test_stats_keep_the_copys_own_sort_reason(srv):
+    assert srv._outcome({"pass": "sort_ties_at_edge"}) == "sort_ties_at_edge"
+    assert srv._outcome({"pass": "sort_Some Field"}) == "sort_*"
 
 
 def test_transaction_amounts_bound_the_transaction(srv):
