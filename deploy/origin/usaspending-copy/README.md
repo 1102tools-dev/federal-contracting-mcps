@@ -146,8 +146,13 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
   a title search (`replace(".", "").isnumeric()`), so `93.A` lists titles containing "93.A", not numbers. The
   full texts are therefore open regions (`open_nodes`; their lengths in `full_answers`). Each letter is asked
   once more: order evidence across agencies, rows of the open regions, and a check that no row lies outside every
-  region (a number not starting with two digits and a dot, or a row outside the regions, makes the file
-  incomplete, named in the gaps). The copy then passes, rather than guess:
+  region (a row of the normal NN. shape outside the regions makes the file incomplete, named in the gaps). Odd
+  numbers a title probe finds (`null.001`, "Intelligence Community Centers for Academic Excellence", on
+  2026-12-20) cannot be listed by any number search: they are kept as known odd rows (`odd_rows`) and do not block
+  verification. The copy then passes, rather than guess:
+  - any text whose matches include an odd row (`cfda_odd_row`): a number text inside its number (`.001`, `001`)
+    or a title text in its title or popular name (`intelligence`, `ic cae`). `null` itself is a title search
+    under live's rule and matches neither, so it is answered like any other title text;
   - a program-number text that could match a row in an open region (`cfda_numbers_incomplete`): the text lies
     inside the full text (`93`, `3.`) or is a digit run short enough to follow the letter (`1`, `01`);
     `93.778` or `10.555` answer;

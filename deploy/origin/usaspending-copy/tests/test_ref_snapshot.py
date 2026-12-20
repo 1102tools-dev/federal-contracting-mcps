@@ -394,12 +394,41 @@ def test_numbers_with_letters_make_an_open_region_not_a_failure(monkeypatch, tmp
 
 def test_a_row_outside_every_number_region_is_a_gap(monkeypatch, tmp_path):
     import ref_snapshot as rs
-    for odd, why in (("UAA", "outside every swept program-number region"), ("U01", "do not start with two digits")):
-        rows = _cfda_rows(40) + [{"program_number": odd, "program_title": "Jobs without a prefix",
-                                  "popular_name": None}]
-        gaps = []
-        snap = rs.snap_cfda(_fake_http(tmp_path / odd, FakeLive(rows, limit=5)), str(tmp_path / odd), gaps)
-        assert not snap["complete"] and any(why in g for g in gaps), (odd, gaps)
+    # A normal NN. number that no number search listed is a real gap (here live hides it from number searches).
+    rows = _cfda_rows(40) + [{"program_number": "77.001", "program_title": "Jobs hidden", "popular_name": None}]
+
+    class Hiding(FakeLive):
+        def __call__(self, method, path, body):
+            out = super().__call__(method, path, body)
+            if body["search_text"].replace(".", "").isnumeric():
+                out = {"results": [r for r in out["results"] if r["program_number"] != "77.001"]}
+            return out
+    gaps = []
+    snap = rs.snap_cfda(_fake_http(tmp_path, Hiding(rows, limit=5)), str(tmp_path), gaps)
+    assert not snap["complete"] and any("outside every swept program-number region" in g for g in gaps), gaps
+
+
+def test_odd_program_numbers_are_known_rows_and_texts_matching_them_pass(tmp_path):
+    """Origin 2026-12-20: live holds {'program_number': 'null.001', ...}, found only by the 'x' probe."""
+    import ref_snapshot as rs
+    import ref_answers as ra
+    odd = {"program_number": "null.001", "program_title": "Intelligence Community Centers for Academic Excellence",
+           "popular_name": "IC CAE Program"}
+    rows = _cfda_rows(40) + [odd]
+    live = FakeLive(rows, limit=5)
+    gaps = []
+    snap = rs.snap_cfda(_fake_http(tmp_path, live), str(tmp_path), gaps)
+    assert snap["complete"] and snap["verified"] and snap["odd_rows"] == [odd], gaps
+    saved = json.loads((tmp_path / "cfda.json").read_text())
+    for text in ("intelligence", "ic cae", "excellence", ".001", "001"):
+        try:
+            ra.cfda_answer(saved, text, 10)
+            raise AssertionError(text)
+        except ra.Pass as e:
+            assert str(e) == "cfda_odd_row", (text, str(e))
+    assert ra.normal_number("10.555") and ra.normal_number("93.AA1") and not ra.normal_number("null.001")
+    got = ra.cfda_answer(saved, "grant b", 10)  # matches no odd row: answered
+    assert got == live("POST", rs.CFDA_PATH, {"search_text": "grant b", "limit": 10})
 
 
 def test_title_sweep_closes_the_open_regions(monkeypatch, tmp_path):

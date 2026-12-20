@@ -164,6 +164,12 @@ def cfda_numeric(text: str) -> bool:
 CFDA_NUMBER_MAX_LEN = 7  # program numbers are NN.XXX (6); one more for safety
 
 
+def normal_number(number: Any) -> bool:
+    """A program number of the NN. shape (two digits and a dot), the only kind the number sweep can list."""
+    n = str(number or "")
+    return len(n) >= 3 and n[:2].isdigit() and n[:2].isascii() and n[2] == "."
+
+
 def in_open(number: Any, open_nodes: list[str]) -> bool:
     """True when a program number lies in a region the number sweep could not list: it starts with a text whose
     answer was a full page and the next character is not a digit (the sweep can only go deeper with digits: live
@@ -201,6 +207,8 @@ def cfda_answer(snap: dict[str, Any], text: str, limit: int) -> dict[str, Any]:
             raise Pass("cfda_titles_incomplete")
         hits = [i for i, r in enumerate(rows)
                 if icontains(up, r.get("program_title")) or icontains(up, r.get("popular_name"))]
+    if any(not normal_number(rows[i].get("program_number")) for i in hits):
+        raise Pass("cfda_odd_row")  # a known odd row (null.001): the sweep cannot vouch for others like it
     cap = snap.get("page_cap")
     if isinstance(cap, int) and cap > 0 and len(hits) >= cap:
         raise Pass("cfda_cap_page")
