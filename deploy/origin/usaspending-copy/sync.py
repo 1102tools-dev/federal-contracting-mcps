@@ -453,6 +453,11 @@ def _apply_assistance(asst: str, image: str, memory: str, local: bool, change_ar
     """build_assistance.py apply live + change files -> next, check it, rename it over the live file; returns the
     new file's verify report. Raises AssistanceError (the live file unchanged) on any failure."""
     log(f"assistance: applying {label}")
+    # The previous file is only a fallback: drop it before writing the next one, so the disk never holds three
+    # full copies at once (live, previous and next).
+    prev = os.path.join(asst, ASSIST_PREV)
+    if os.path.exists(prev):
+        os.remove(prev)
     r = subprocess.run(assistance_cmd(asst, image, ["apply", "--db", f"/asst/{ASSIST_DB}", "--out",
                                                     f"/asst/{ASSIST_NEXT}", *change_args,
                                                     "--scratch", "/asst", "--memory", ASSIST_DUCKDB_MEMORY,
@@ -468,7 +473,7 @@ def _apply_assistance(asst: str, image: str, memory: str, local: bool, change_ar
         os.remove(nxt)
         raise AssistanceError(f"the new assistance copy ({label}) failed its check ({(report or {}).get('problems')}); "
                               f"{ASSIST_DB} unchanged")
-    live, prev = os.path.join(asst, ASSIST_DB), os.path.join(asst, ASSIST_PREV)
+    live = os.path.join(asst, ASSIST_DB)
     if os.path.exists(prev):
         os.remove(prev)
     os.link(live, prev)
