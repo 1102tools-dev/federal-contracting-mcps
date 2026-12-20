@@ -161,18 +161,51 @@ def cfda_numeric(text: str) -> bool:
     return text.replace(".", "").isnumeric()
 
 
+CFDA_NUMBER_MAX_LEN = 7  # program numbers are NN.XXX (6); one more for safety
+
+
+def in_open(number: Any, open_nodes: list[str]) -> bool:
+    """True when a program number lies in a region the number sweep could not list: it starts with a text whose
+    answer was a full page and the next character is not a digit (the sweep can only go deeper with digits: live
+    treats any text with a letter as a title search)."""
+    n = str(number or "")
+    return any(n.startswith(f) and (len(n) == len(f) or not n[len(f)].isdigit()) for f in open_nodes)
+
+
+def numbers_covered(text: str, open_nodes: list[str]) -> bool:
+    """True when no program number in an open region (F + a letter + up to CFDA_NUMBER_MAX_LEN chars) can contain
+    this digits-and-dots text: the text is not inside F, and it is not a digit run short enough to sit after the
+    letter."""
+    for f in open_nodes:
+        if text in f or (text.isdigit() and len(text) <= CFDA_NUMBER_MAX_LEN - len(f) - 1):
+            return False
+    return True
+
+
 def cfda_answer(snap: dict[str, Any], text: str, limit: int) -> dict[str, Any]:
+    """Passes (never guesses) when: the snapshot predates the coverage fields; a program-number text could match a
+    row the sweep could not list; a title text while any such row may exist (unless a title sweep closed them); or
+    the copy knows as many matches as live's page cap (live's answer is then cut by its cap, whose rule is not
+    proven: on 2026-12-20 the saved "10." answer differed exactly there)."""
+    if "open_nodes" not in snap:
+        raise Pass("cfda_snapshot_format")
+    open_nodes = snap.get("open_nodes") or []
     up = text.translate(_ASCII_UP)
     rows = snap["rows"]
     if cfda_numeric(text):
+        if not numbers_covered(up, open_nodes):
+            raise Pass("cfda_numbers_incomplete")
         hits = [i for i, r in enumerate(rows) if icontains(up, r.get("program_number"))]
     else:
+        if open_nodes and not snap.get("titles_complete"):
+            raise Pass("cfda_titles_incomplete")
         hits = [i for i, r in enumerate(rows)
                 if icontains(up, r.get("program_title")) or icontains(up, r.get("popular_name"))]
+    cap = snap.get("page_cap")
+    if isinstance(cap, int) and cap > 0 and len(hits) >= cap:
+        raise Pass("cfda_cap_page")
     _ordered(snap, hits)
-    cap = snap.get("page_cap")  # live returns at most this many rows whatever the limit (ref_snapshot.py measures it)
-    n = min(limit, cap) if isinstance(cap, int) and cap > 0 else limit
-    return {**(snap.get("envelope") or {}), "results": [rows[i] for i in hits[:n]]}
+    return {**(snap.get("envelope") or {}), "results": [rows[i] for i in hits[:limit]]}
 
 
 def _collation_keys(term: str) -> tuple[str, str, str]:

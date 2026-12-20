@@ -53,6 +53,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -343,16 +344,59 @@ def _order_report(snap, answers):
         % (proven, max(0, len(rows) - 1), "yes" if by_number else "no"))
 
 
-def snap_cfda(http, out, gaps, full=False, resume=False):
+CFDA_TITLE_MAX_LEN = 40
+CFDA_TITLE_EXTEND = "abcdefghijklmnopqrstuvwxyz0123456789 -,.&'()/:;"
+
+
+def _cfda_title_sweep(ask, answers, start, cap, check_extra, gaps):
+    """Title search, deepened: each letter whose answer is a full page is asked again with each next character
+    (letters, digits, common punctuation and every character seen in a saved title or popular name), until no page
+    is full. Every row's title (or popular name) has a first letter, and following it character by character
+    reaches an answer that is not cut, so every row is found, numbers with letters included. Texts ending in a
+    space are not sent (only extended). Returns True when it finished with no page left full."""
+    seen = {c for a in answers.values() for r in a["results"]
+            for c in (str(r.get("program_title") or "") + str(r.get("popular_name") or "")).lower()}
+    alphabet = "".join(dict.fromkeys(CFDA_TITLE_EXTEND + "".join(sorted(seen))))
+    todo, ok, asked = [t + c for t in start for c in alphabet], True, 0
+    try:
+        while todo:
+            text = todo.pop(0)
+            if text.endswith(" ") or text.strip() != text:
+                full = True
+            else:
+                got = answers[text]["results"] if text in answers else ask(text)
+                asked += 1
+                if got is None:
+                    ok = False
+                    continue
+                check_extra(text, got)
+                full = len(got) >= cap
+            if full:
+                if len(text) >= CFDA_TITLE_MAX_LEN:
+                    ok = False
+                    gaps.append("cfda: title text %r still fills a page" % text)
+                    continue
+                todo.extend(text + c for c in alphabet if not (c == " " and text.endswith(" ")))
+    except Blocked as e:
+        gaps.append("cfda: title sweep stopped after %d texts (%s); %d texts left; rerun the same day with "
+                    "--cfda-titles --cfda-resume to continue" % (asked, e, len(todo)))
+        return False
+    log("cfda: title sweep asked %d texts, %s" % (asked, "complete" if ok else "INCOMPLETE"))
+    return ok
+
+
+def snap_cfda(http, out, gaps, full=False, resume=False, titles=False):
     """cfda.json: every row of live's CFDA table, as the CFDA autocomplete returns it, in table order.
 
     Each digit is asked first (limit 500); live caps the page below that, and the digits' common page size is taken
-    as the cap. Then each program-number prefix "00." to "99." (a full page is asked again with each next digit,
-    until no page is full), so every row of the NN.NNN form is found; each letter is asked once (title search: order
-    evidence across agencies, and a check that the prefix sweep missed nothing). About 110 + 10 per full prefix + 26
-    requests (an estimated 150-250 at the 2 s pace, five to nine minutes). Live's answers are kept and checked
-    against ref_answers.cfda_answer before the file is written. A full sweep never reuses that day's cached
-    answers unless `resume` (after a stopped run).
+    as the cap. Then each program-number prefix "00." to "99.", and each next digit while an answer is a full page.
+    A full text cannot be deepened with a letter (live reads that as a title search), so numbers like 93.AA1 under
+    a full "93." are in an open region the number sweep cannot list. Each letter is asked once (title search: order
+    evidence across agencies, rows of the open regions, and a check that no row lies outside every region). That is
+    about 136 requests plus 10 per full number text (156 on 2026-12-20, five minutes at the 2 s pace). With open
+    regions, title searches and the numbers that could fall in them pass; `titles` (--cfda-titles) closes them with
+    a deep title sweep (thousands of requests). Live's answers are kept and checked against ref_answers.cfda_answer
+    before the file is written. A full sweep never reuses that day's cached answers unless `resume`.
 
     Within CFDA_FULL_DAYS of the last full sweep (and unless `full`), only a spot check runs: the single digits
     and a few other saved texts asked again; when every answer is unchanged, checked_at moves on; when any differs,
@@ -367,7 +411,8 @@ def snap_cfda(http, out, gaps, full=False, resume=False):
         old = None
     h = _dated_http(http, "cfda")
     try:
-        if not full and isinstance(old, dict) and old.get("verified") and isinstance(old.get("answers"), dict):
+        if not full and isinstance(old, dict) and old.get("verified") and isinstance(old.get("answers"), dict) \
+                and "open_nodes" in old and not (titles and not old.get("titles_complete")):
             try:
                 age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(old["fetched_at"])).days
             except (KeyError, TypeError, ValueError):
@@ -416,9 +461,12 @@ def snap_cfda(http, out, gaps, full=False, resume=False):
         if lens and cap < AC_LIMIT:
             log("cfda: live returns at most %d rows per answer (asked for %d); sweeping by program-number prefix"
                 % (cap, AC_LIMIT))
-        # 2. Program numbers are NN.NNN: "NN." matches exactly the numbers that start with NN. A text whose answer
-        # is a full page (cap rows) is asked again with each next digit, until no page is full: then every row with
-        # a program number of that form is in some answer that is not cut.
+        # 2. Every program number starts NN. (two digits and a dot): "NN." matches exactly the numbers starting
+        # with NN. A text whose answer is a full page (cap rows) is asked again with each next digit, until no page is
+        # full. A full text cannot be followed by a letter: live reads any text with a letter as a title search
+        # (upstream: search_text.replace(".", "").isnumeric()), so numbers like 93.AA1 under a full "93." cannot be
+        # listed by number. Those full texts are the open regions (open_nodes).
+        open_nodes, full_answers = [], {}
         todo = ["%02d." % n for n in range(100)]
         while todo:
             text = todo.pop(0)
@@ -427,21 +475,52 @@ def snap_cfda(http, out, gaps, full=False, resume=False):
                 complete = False
                 continue
             if len(got) >= cap:
+                full_answers[text] = len(got)
+                open_nodes.append(text)
                 if len(text) >= CFDA_SWEEP_MAX_LEN:
                     complete = False
                     gaps.append("cfda: %r still fills a page of %d" % (text, cap))
                     continue
                 todo.extend(text + c for c in "0123456789")
         swept = {json.dumps(r, sort_keys=True) for a in answers.values() for r in a["results"]}
-        for text in CFDA_LETTERS:  # title search, asked once each: order evidence across agencies and a check
+        ra = _ref_answers()
+
+        def check_extra(text, got):
+            """Rows a title search found that the number sweep did not: fine inside an open region (expected:
+            93.AA1 and the like), a real gap anywhere else."""
+            nonlocal complete
+            extra = [r for r in got if json.dumps(r, sort_keys=True) not in swept]
+            outside = [r for r in extra if not ra.in_open(r.get("program_number"), open_nodes)]
+            if outside:
+                complete = False
+                gaps.append("cfda: %r found %d rows outside every swept program-number region (e.g. %r)"
+                            % (text, len(outside), outside[0]))
+            return extra
+
+        # 3. Each letter once (title search): order evidence across agencies, rows of the open regions, and a check.
+        found_open = 0
+        letter_full = []
+        for text in CFDA_LETTERS:
             got = ask(text)
             if got is None:
                 continue
-            extra = [r for r in got if json.dumps(r, sort_keys=True) not in swept]
-            if extra:
-                complete = False
-                gaps.append("cfda: %r found %d rows the program-number sweep missed (e.g. %r)"
-                            % (text, len(extra), extra[0]))
+            found_open += len(check_extra(text, got))
+            if len(got) >= cap:
+                letter_full.append(text)
+        titles_complete = not open_nodes
+        if titles and open_nodes:
+            titles_complete = _cfda_title_sweep(ask, answers, letter_full, cap, check_extra, gaps)
+        if titles_complete:
+            open_nodes = []  # every row is known: no region is open any more
+        log("cfda: page cap %d; full number texts %s; %d rows found only by title search; titles %s"
+            % (cap, ", ".join("%s (%d)" % kv for kv in full_answers.items()) or "none", found_open,
+               "complete" if titles_complete else "incomplete (title searches pass; numbers in open regions pass)"))
+        odd = sorted({str(r.get("program_number")) for a in answers.values() for r in a["results"]
+                      if not re.match(r"^[0-9]{2}\.", str(r.get("program_number") or ""))})
+        if odd:  # the number sweep only lists NN. numbers: others of the same kind may be missing
+            complete = False
+            gaps.append("cfda: %d program numbers do not start with two digits and a dot (%s)"
+                        % (len(odd), ", ".join(odd[:10])))
         numbers = {}
         for a in answers.values():
             for r in a["results"]:
@@ -456,7 +535,8 @@ def snap_cfda(http, out, gaps, full=False, resume=False):
             gaps.append("cfda: answers carry different keys besides results")
         snap = {"fetched_at": fetched_at, "checked_at": fetched_at, "path": CFDA_PATH, "complete": complete,
                 "envelope": json.loads(next(iter(envelopes))) if len(envelopes) == 1 else {},
-                "page_cap": cap, "requests": h.requests}
+                "page_cap": cap, "open_nodes": open_nodes, "titles_complete": titles_complete,
+                "full_answers": full_answers, "requests": h.requests}
         _order_and_verify(snap, answers, "cfda", gaps)
         _order_report(snap, answers)
         write_json(out, "cfda_answers.json", answers)  # live's answers, for the spot check (the server never reads it)
@@ -918,6 +998,9 @@ def main(argv=None):
     ap.add_argument("--cfda-resume", action="store_true",
                     help="with --only cfda: a full sweep reuses today's cached answers (to finish a run that stopped "
                          "on a 403); by default a full sweep asks everything anew")
+    ap.add_argument("--cfda-titles", action="store_true",
+                    help="with --only cfda: also sweep title searches in depth, to find program numbers with letters "
+                         "(93.AA1) that no number search can list; thousands of requests (see the README)")
     ap.add_argument("--cfda-full", action="store_true",
                     help="with --only cfda: always sweep in full (default: a spot check within %d days of the last "
                          "full sweep)" % CFDA_FULL_DAYS)
@@ -974,7 +1057,7 @@ def main(argv=None):
                 files["filec"] = os.path.join(out, "filec_submissions.json")
                 counts["filec_windows"] = len(fsnap["windows"])
                 counts["filec_fiscal_years"] = len(fsnap["publish_dates"])
-        for part, fn in (("cfda", lambda: snap_cfda(http, out, gaps, args.cfda_full, args.cfda_resume)),
+        for part, fn in (("cfda", lambda: snap_cfda(http, out, gaps, args.cfda_full, args.cfda_resume, args.cfda_titles)),
                          ("glossary", lambda: snap_glossary(http, out, gaps))):
             if part in parts:
                 log(part)

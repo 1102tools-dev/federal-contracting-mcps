@@ -126,13 +126,29 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
   (USAspending loads its CFDA table from SAM's listings, but on its own schedule and with its own cleanup, and the
   table's row order, which live returns, is in no file): the autocomplete's own rows match live by definition.
   Live caps each answer below the 500 rows asked (seen on the origin server 2026-12-20: every single digit came
-  back short of 500 though each matches most of the 2,365 rows), so the sweep first asks the ten digits and takes
-  their common page size as the cap (`page_cap`; the copy's answers are cut there too). It then asks every
-  program-number prefix `00.` to `99.` (numbers are NN.NNN), and each next digit while an answer is a full page,
-  so every row of that form is in an answer that is not cut; each letter is asked once more for order evidence
-  across agencies and as a check that nothing was missed (a row only a letter found makes the file incomplete,
-  named in the gaps). The run logs how many adjacent rows' order it proved and whether every answer was in
-  program-number order.
+  back short of 500 though each matches most of the rows), so the sweep first asks the ten digits and takes their
+  common page size as the cap (`page_cap`). It then asks every program-number prefix `00.` to `99.`, and each next
+  digit while an answer is a full page. Program numbers can have letters after the dot (93.AA1, 93.AR1, 93.CN1,
+  93.SR0 on 2026-12-20), and a full text cannot be deepened with a letter: live reads any text with a letter as
+  a title search (`replace(".", "").isnumeric()`), so `93.A` lists titles containing "93.A", not numbers. The
+  full texts are therefore open regions (`open_nodes`; their lengths in `full_answers`). Each letter is asked
+  once more: order evidence across agencies, rows of the open regions, and a check that no row lies outside every
+  region (a number not starting with two digits and a dot, or a row outside the regions, makes the file
+  incomplete, named in the gaps). The copy then passes, rather than guess:
+  - a program-number text that could match a row in an open region (`cfda_numbers_incomplete`): the text lies
+    inside the full text (`93`, `3.`) or is a digit run short enough to follow the letter (`1`, `01`);
+    `93.778` or `10.555` answer;
+  - every title search while any region is open (`cfda_titles_incomplete`);
+  - any text with as many known matches as the cap (`cfda_cap_page`): live's own cut at its cap is not proven,
+    and on 2026-12-20 the one saved live answer that differed from the copy was `10.`, a full page the copy had
+    cut at the digits' page size.
+  `--cfda-titles` closes the open regions with a deep title sweep: each letter whose answer is a full page is asked
+  again with each next character (letters, digits, punctuation and every character seen in a title), until no page
+  is full; every row's title has a first letter, so every row is found. Its cost depends on how many title texts
+  fill a page and has not been measured: likely thousands of requests (estimate 2,000-8,000, one to four and a
+  half hours at the 2 s pace). Bound it with `--max-requests`; a stopped sweep still writes the number snapshot and
+  a same-day rerun with `--cfda-titles --cfda-resume` continues. The run logs how many adjacent rows' order it
+  proved and whether every answer was in program-number order.
 - autocomplete_glossary: live's rule (`GlossaryAutocompleteViewSet`): `term` containing the text. Answer
   `{"search_text", "results", "count", "matched_terms"}`: `matched_terms` are the matching rows in table order (no
   ORDER BY), cut at the limit; `results` are all matching terms sorted by term, then cut at the limit, so usually
@@ -155,8 +171,8 @@ Source: usaspending-api `references/v2/views/autocomplete.py`, `toptier_agencies
 - Freshness: the CFDA table may be reloaded by USAspending's nightly jobs, which can change its order, so
   `usaspending-ref-cfda.timer` runs daily: within 7 days of the last full sweep it re-asks the single digits and
   about 10 other saved texts (about 20 requests) and moves `checked_at` on when every answer is unchanged; any
-  change, a week, or no verified file means a full sweep (an estimated 150-250 requests at the 2 s pace, five to
-  nine minutes; about 136 plus 10 for each prefix that fills a page). A full sweep never reuses that day's cached
+  change, a week, or no verified file means a full sweep (about 136 requests plus 10 for each number text that
+  fills a page: 156 on 2026-12-20, five minutes at the 2 s pace; the daily unit never runs the title sweep). A full sweep never reuses that day's cached
   answers unless `--cfda-resume` (to finish a run stopped by a 403). The copy answers while
   `checked_at` is under `USASPENDING_COPY_CFDA_MAX_HOURS` (30) old. The glossary changes rarely:
   `usaspending-ref-glossary.timer` refreshes it weekly, answered while under `USASPENDING_COPY_GLOSSARY_MAX_HOURS`
