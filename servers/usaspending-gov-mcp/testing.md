@@ -46,6 +46,15 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-20 Overnight: Full Day Audit, Missing Actions, Three More Tools on the Copy (#452, #453)
+
+- **Full day audit (one time):** every day from 2007-10-01 to 2026-06-30 (6,848 days) checked against live for contracts and IDVs. No missing days. Where copy and live differ, FPDS settled it: on six of seven days checked the copy matched FPDS and live was off.
+- **Missing actions P1:** the copy lacked a $89.9M Navy modification from 2020-11-02 that FPDS and live both have. All 30 days where the copy was short are queued to be fetched again by the nightly sync.
+- **Grants copy freshness P1:** the grants copy could only update monthly and called itself incomplete because FY2027 has no grants yet. It now checks for changed grants daily and counts as complete once the daily checks are continuous (#452). It stays off until proven against live.
+- **Agency snapshot failure P2:** one agency's 4 MB office answer was cut off on every try and failed the whole run; that step now skips and notes the gap (#453).
+- **Copy compare:** agency lookup 7 of 8 matched, 1 handed to live by design; PSC exact codes 5 of 5 matched, description searches handed to live; agency list matched. All three now answer from the copy (released 1.0.47). NAICS lookup stays live: live returns rows in no fixed order.
+- **Tests:** copy suite **145 passed**.
+
 ### 2026-12-19 Night: Plain-Words Errors (#447)
 
 - **Raw errors P1:** users saw "HTTP 404 ... API response: ...", pydantic validation dumps, "HTTP 403: Access Denied" and internal exception text. Errors now say what happened and what to do: a wrong argument names the setting and what the tool accepts; a missing award points to search_awards or lookup_piid; any other refusal says it is on the government's side; unexpected failures never show their text; unknown tools read plainly (released 1.0.46).

@@ -1,0 +1,19 @@
+[Unit]
+Description=Refresh live USAspending's toptier agency list for the copy (one request; list_toptier_agencies answers from it while under a day old)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/usaspending-copy/ref
+
+[Service]
+Type=oneshot
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+# A failure leaves the old file; once it is a day old the copy passes list_toptier_agencies to live.
+User=origin
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/usaspending-copy/ref_snapshot.py --out /var/lib/usaspending-copy/ref --only toptier
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=usaspending-ref-toptier
+TimeoutStartSec=10min
+Nice=10
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
