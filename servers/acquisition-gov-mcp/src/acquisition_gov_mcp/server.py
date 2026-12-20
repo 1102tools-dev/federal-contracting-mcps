@@ -21,12 +21,12 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 from mcp.server import MCPServer
 
-from ._errors import GovernmentApiError, UserInputError
+from ._errors import GovernmentApiError, UserInputError, plain_warning, translate_error
 from ._html import (
     _source_id, _validated_url, _validate_html_body, _main_content, _text_lines, _validate_heading, _section_number, _validate_chunk_inputs, _extract_section, _chunk, _part_from_card, _agency_name, _parse_index, _parse_html_document
 )
 from ._pdf import _normalize_date, _labeled_date, _extract_document_fields, _read_pdf
-from . import __version__
+from . import __version__, _tool_errors
 from ._throughput import AcquisitionGovPacer
 from ._pacing import (
     FederalApiPacer,
@@ -165,7 +165,10 @@ def _validate_date(value: str | None, field: str) -> str | None:
     try:
         date.fromisoformat(value.strip())
     except ValueError as exc:
-        raise UserInputError(f"{field} is not a valid calendar date: {value!r}.") from exc
+        raise UserInputError(
+            f"{field}={value!r} isn't a real calendar date. "
+            "Check the month and day (YYYY-MM-DD, e.g. '2026-04-16')."
+        ) from exc
     return value.strip()
 
 
@@ -805,7 +808,7 @@ async def get_rfo_agency_deviation(
         "index_retrieved_at": index_retrieved,
         "content_sha256": _sha(body),
         "text_extraction_status": status,
-        "warnings": warnings,
+        "warnings": [plain_warning(warning) for warning in warnings],
         "total_pages": total_pages,
         "page_start": page_start,
         "page_end": selected_end,
@@ -855,7 +858,7 @@ async def get_rfo_guidance(
             "retrieved_at": _now(),
             "content_sha256": _sha(body),
             "text_extraction_status": status,
-            "warnings": warnings + ["Guidance is not codified regulatory text."],
+            "warnings": [plain_warning(warning) for warning in warnings] + ["Guidance is not codified regulatory text."],
             "total_pages": total_pages,
             "heading": heading,
             **page,
@@ -891,6 +894,10 @@ def _forbid_extra_params_on_all_tools() -> None:
 
 
 _forbid_extra_params_on_all_tools()
+
+# Plain words for argument problems, unknown tools, source failures and
+# unexpected errors (the hosted Worker words them the same way).
+_tool_errors.install(mcp, source=_SERVICE, site="acquisition.gov", translate=translate_error)
 
 
 def main() -> None:

@@ -156,7 +156,7 @@ def test_get_cfr_content_rejects_date_current():
 
 def test_get_cfr_content_rejects_invalid_calendar_date():
     asyncio.run(_call_expect_error(
-        "get_cfr_content", "not a valid calendar date",
+        "get_cfr_content", "isn't a real calendar date",
         title_number=48, date="2026-02-30", section="15.305",
     ))
 
@@ -696,7 +696,7 @@ def test_get_json_handles_timeout():
 def test_format_error_handles_bytes():
     msg = srv._format_error(500, b"<html>error</html>")
     assert msg == (
-        "The government's eCFR API isn't responding right now (error 500). "
+        "The government's eCFR API isn't responding right now (it answered with an error). "
         "This is on the government's side; try again in a few minutes."
     )
     assert "<html>" not in msg
@@ -704,7 +704,7 @@ def test_format_error_handles_bytes():
 
 def test_format_error_handles_none():
     msg = srv._format_error(400, None)
-    assert "HTTP 400" in msg
+    assert msg == "eCFR couldn't use this request. Check the values, then try again."
 
 
 def test_clean_error_body_strips_html():
@@ -842,7 +842,7 @@ def test_unknown_param_rejected():
                 "search_cfr", {"query": "audit", "bogus_typo": "x"}
             )
         except Exception as e:
-            assert "extra inputs are not permitted" in str(e).lower()
+            assert "search_cfr doesn't take a setting called 'bogus_typo'. It accepts: " in str(e)
             return
         raise AssertionError("expected extra-param rejection")
     asyncio.run(_run())
@@ -1009,7 +1009,7 @@ def test_raw_xml_says_which_date_it_is(ecfr):
 
 
 @pytest.mark.parametrize("date,message", [
-    ("2026-11-31", "not a valid calendar date"),
+    ("2026-11-31", "isn't a real calendar date"),
     ("11/03/2026", "YYYY-MM-DD"),
     ("2026-11-03T00:00:00", "YYYY-MM-DD"),
     ("today", "YYYY-MM-DD"),
@@ -1261,7 +1261,7 @@ def test_connect_failure(monkeypatch, kind):
 @pytest.mark.parametrize("status", [500, 502, 503, 504])
 def test_server_error(monkeypatch, kind, status):
     msg = _fail(monkeypatch, (status, RAW.encode(), {}), kind)
-    assert msg == _down(f"error {status}")
+    assert msg == _down("it answered with an error")
 
 
 @pytest.mark.parametrize("body", [
@@ -1302,22 +1302,23 @@ def test_rate_limited_without_retry_after(monkeypatch, kind):
 
 
 @pytest.mark.parametrize("kind", ["xml", "json"])
-def test_404_keeps_http_404_prefix(monkeypatch, kind):
-    """404 is a request problem, not an outage: callers rely on the prefix."""
+def test_404_is_plain_not_found(monkeypatch, kind):
+    """404 is a request problem, not an outage: callers rely on SourceNotFoundError."""
     _use(monkeypatch, (404, b'{"error":"No matching content found."}', {}))
     with pytest.raises(srv.SourceNotFoundError) as caught:
         if kind == "xml":
             asyncio.run(srv._get_xml_uncached(XML_PATH, {}))
         else:
             asyncio.run(srv._fetch_json("/x", None, 1))
-    assert str(caught.value).startswith("HTTP 404")
+    assert str(caught.value).startswith("eCFR has nothing matching this request")
+    assert "HTTP 404" not in str(caught.value) and "No matching content" not in str(caught.value)
 
 
 def test_visible_through_the_tool(monkeypatch):
     _use(monkeypatch, (503, RAW.encode(), {}))
     with pytest.raises(ToolError) as caught:
         asyncio.run(srv.mcp.call_tool("list_agencies", {}))
-    assert _down("error 503") in str(caught.value)
+    assert _down("it answered with an error") in str(caught.value)
     assert RAW not in str(caught.value)
 
 

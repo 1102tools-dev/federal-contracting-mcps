@@ -1,7 +1,7 @@
 // Pieces both protocol eras share: the Worker environment, tools/call, and
 // small JSON-RPC helpers.
 import SERVER from "../../../servers/ecfr-mcp/server.json" with {type: "json"};
-import {Forward, ToolError, validateArgs} from "./args.ts";
+import {Forward, ToolError, unknownToolMessage, validateArgs} from "./args.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
 import {HANDLERS, LIVE_TOOLS, type Database} from "./tools.ts";
 
@@ -113,7 +113,7 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
     throw new Forward(LIVE_TOOLS.has(name) ? "live" : "pass_through");
   }
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
-  if (!handler) return textResult(`Unknown tool: ${name}`, true);
+  if (!handler) return textResult(unknownToolMessage(name), true);
   const db = readSession(env.DB);
   const cache = env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default;
   try {

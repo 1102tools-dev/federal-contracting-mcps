@@ -10,7 +10,7 @@ import {createRemoteHistoryDb, HistoryOriginError} from "./remote-sqlite.ts";
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.24";
+const SERVER_VERSION = "1.3.25";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -379,7 +379,7 @@ export async function handleMessage(
       const name = params?.name;
       const args = params?.arguments ?? {};
       const handler = typeof name === "string" && Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
-      if (!handler) return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: `Unknown tool: ${name}`}], isError: true}};
+      if (!handler) return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: `There's no tool named '${name}' on this server. Check the tool list for the right name.`}], isError: true}};
       if (typeof args !== "object" || Array.isArray(args)) {
         return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: "arguments must be an object."}], isError: true}};
       }
@@ -581,7 +581,8 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     ? () => withinExactLimit(request, bodyBuf, env, 120, waitUntil)
     : undefined;
   const response = await handleMessage(message as Message, env, trace, waitUntil, onCacheMiss);
-  if (trace.rateLimited) return rateLimited(request, "SAM.gov", 120);
+  // The body was already read: hand it over, so the answer is a tool error with this request's id.
+  if (trace.rateLimited) return rateLimited(request, "SAM.gov", 120, waitUntil, new TextEncoder().encode(body).buffer as ArrayBuffer);
   if (!response) return new Response(null, {status: 202});
   const out = json(response);
   if (trace.cache) out.headers.set("X-1102tools-Cache", trace.cache);

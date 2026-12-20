@@ -241,7 +241,9 @@ export function serveOrigin(host: string, handler: Handler, options: OriginOptio
   const server = createServer((req, res) => {
     handle(handler, host, release, req, res, options).catch(error => {
       console.log(JSON.stringify({event: "origin_error", reason: error instanceof Error ? error.name : "Error"}));
-      if (!res.headersSent) res.writeHead(500, {"content-type": "application/json"}).end('{"status":"error"}');
+      // Marked as this server's own failure, so the Worker answers from its fallback
+      // instead of passing this on (shared/edge.ts isOriginFailure).
+      if (!res.headersSent) res.writeHead(500, {"content-type": "application/json", "x-1102tools-origin-failure": "1"}).end('{"status":"error"}');
       else res.destroy();
     });
   });

@@ -98,9 +98,9 @@ export function validateDate(value: string | null, field: string): string | null
   if (s.toLowerCase() === "current") fail(`${field}='current' is not accepted. Use a specific YYYY-MM-DD date, or omit ${field} to auto-resolve to the latest available.`);
   if (!YMD.test(s)) fail(`${field} must be YYYY-MM-DD (e.g. '2026-04-16'). Got ${repr(value)}.`);
   const [year, month, day] = s.split("-").map(part => Number(pyInt(part)));
-  const problem = year < 1 ? `year ${year} is out of range` : month < 1 || month > 12 ? "month must be in 1..12"
-    : day < 1 || day > daysIn(year, month) ? "day is out of range for month" : null;
-  if (problem) fail(`${field}=${repr(value)} is not a valid calendar date: ${problem}`);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > daysIn(year, month)) {
+    fail(`${field}=${repr(value)} isn't a real calendar date. Check the month and day (YYYY-MM-DD, e.g. '2026-04-16').`);
+  }
   return s;
 }
 

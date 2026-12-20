@@ -52,7 +52,7 @@ function validateDate(value: string | null, field: string): string | null {
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const valid = /^[0-9-]+$/.test(text) && year >= 1 && month >= 1 && month <= 12
     && day >= 1 && day <= (month === 2 && leap ? 29 : DAYS[month - 1]);
-  if (!valid) throw new ToolError(`${field} is not a valid calendar date: ${repr(value)}.`);
+  if (!valid) throw new ToolError(`${field}=${repr(value)} isn't a real calendar date. Check the month and day (YYYY-MM-DD, e.g. '2026-04-16').`);
   return text;
 }
 
@@ -115,6 +115,54 @@ const DOC_OF = `(SELECT doc FROM sources WHERE snapshot = ${CURRENT} AND key = ?
 /** The source key of an indexed deviation's PDF (two bound parameters: 'index', source_id). */
 const PDF_KEY = `('pdf:' || (SELECT url FROM index_deviations WHERE doc = ${DOC_OF} AND source_id = ? ORDER BY seq LIMIT 1))`;
 
+// ---------- plain words for stored source errors and PDF warnings ----------
+//
+// The snapshot keeps the loader's own error text (it and the Python server read
+// it, e.g. "Acquisition.gov returned HTTP 404"), so it is reworded only when shown.
+// The Python server words them the same way (acquisition_gov_mcp/_errors.py).
+
+/** An error the snapshot stored for a source: raw text inside, plain words when shown. */
+export class StoredSourceError extends ToolError {}
+
+const SOURCE_MOVED = "Acquisition.gov doesn't have this page right now; it may have moved. Check acquisition.gov directly.";
+const SOURCE_REFUSED = "Acquisition.gov refused this request right now. This is on the government's side; "
+  + "try again later, or read the page on acquisition.gov.";
+const SOURCE_LIMITED = "Acquisition.gov is limiting requests right now. This is on the government's side; "
+  + "wait a few minutes before trying again.";
+const SOURCE_DOWN = "Acquisition.gov isn't responding right now. This is on the government's side; try again in a few minutes.";
+const SOURCE_INDEX = "Acquisition.gov's index page has changed in a way this server can't read yet, so no results can be confirmed. "
+  + "Read the index on acquisition.gov.";
+const SOURCE_UNREADABLE = "Acquisition.gov sent this page in a form that couldn't be read. Try again later, or read it on acquisition.gov.";
+
+/** A stored or raised source error in plain words: what happened and what to do, no codes or internals. */
+export function plainSourceError(text: string): string {
+  if (text.startsWith("The government's ")) return text.replace(/ \((?:error|HTTP) \d{3}\)/g, " (it answered with an error)");
+  const status = /^Acquisition\.gov returned HTTP (\d{3})(?!\d)/.exec(text);
+  if (status) {
+    const code = Number(status[1]);
+    return code === 404 || code === 410 ? SOURCE_MOVED : code === 429 ? SOURCE_LIMITED : code >= 500 ? SOURCE_DOWN : SOURCE_REFUSED;
+  }
+  if (text.startsWith("Network error calling") || text.startsWith("System curl") || text.includes("timed out")
+    || text.includes("could not connect")) return SOURCE_DOWN;
+  if (text.includes("index structure was not recognized")) return SOURCE_INDEX;
+  return SOURCE_UNREADABLE;
+}
+
+/** A PDF warning in plain words (page failures name no exception classes). */
+export function plainWarning(text: string): string {
+  let m: RegExpExecArray | null;
+  if ((m = /^Page (\d+) extraction failed: \w+\.$/.exec(text))) return `Page ${m[1]} couldn't be read; consult the official PDF for its text.`;
+  if ((m = /^Page (\d+) OCR failed: \w+\.$/.exec(text))) return `Page ${m[1]} couldn't be read from its image either; consult the official PDF for its text.`;
+  if ((m = /^Page (\d+) outlined-text check failed: \w+\.$/.exec(text))) {
+    return `Page ${m[1]} couldn't be fully checked for missing words; consult the official PDF before relying on exact wording.`;
+  }
+  if (text.startsWith("PDF parsing failed") || text === "PDF parser returned an invalid result.") {
+    return "The PDF couldn't be read. Consult the official PDF on acquisition.gov.";
+  }
+  if (text.startsWith("PDF parsing exceeded its time budget")) return "The PDF took too long to read. Request fewer pages, or consult the official PDF.";
+  return text;
+}
+
 interface Source {
   doc: string;
   final_url: string;
@@ -128,7 +176,7 @@ interface Source {
 function fetched(rows: Row[], key: string): Source {
   const row = rows[0];
   if (!row) throw new DataMissing(`no ${key} source in the current snapshot`);
-  if (row.error !== null) throw new ToolError(row.error);
+  if (row.error !== null) throw new StoredSourceError(row.error);
   if (row.info === null) throw new DataMissing(`${key} has no stored content`);
   return {...row, info: JSON.parse(row.info)} as Source;
 }
@@ -161,8 +209,8 @@ async function htmlDocument(db: Database, key: string, heading: string | null, c
     ]);
     const src = fetched(source.results, key);
     const info = src.info;
-    if (info.error) throw new ToolError(info.error);
-    if (info.text_error) throw new ToolError(info.text_error);
+    if (info.error) throw new StoredSourceError(info.error);
+    if (info.text_error) throw new StoredSourceError(info.text_error);
     const length = end.results[0]?.total ?? 0;
     const window = chunkWindow(length, cursor, maximum);
     const content = streamText(rows.results, window[0], window[1]);
@@ -174,7 +222,7 @@ async function htmlDocument(db: Database, key: string, heading: string | null, c
   ]);
   const src = fetched(source.results, key);
   const info = src.info;
-  if (info.error) throw new ToolError(info.error);
+  if (info.error) throw new StoredSourceError(info.error);
   // Only a complete section citation is reduced to its section number.
   const number = sectionNumber(heading);
   const searched = number !== null && number !== casefold(heading) ? ` (searched for section ${number})` : "";
@@ -530,7 +578,7 @@ async function getRfoAgencyDeviation(db: Database, args: Args): Promise<Py> {
   }
   return {
     ...target, ...fields, source_url: src.final_url, retrieved_at: src.retrieved_at, index_retrieved_at: indexRow.retrieved_at,
-    content_sha256: src.content_sha256, text_extraction_status: status, warnings, total_pages: total, page_start: a.page_start,
+    content_sha256: src.content_sha256, text_extraction_status: status, warnings: warnings.map(plainWarning), total_pages: total, page_start: a.page_start,
     page_end: end, page_numbered_text: text, returned_characters: cpLen(text), total_extracted_characters: totalExtracted,
     text_truncated: truncated, duplicate_index_entries: entries.slice(1),
   };
@@ -573,7 +621,7 @@ async function getRfoGuidance(db: Database, args: Args): Promise<Py> {
       source_id: src.source_id, source_kind: "nonregulatory_guidance", agency: "FAR Council", far_parts: [],
       source_url: src.final_url, updated_date: null, ...src.info.fields, retrieved_at: src.retrieved_at,
       content_sha256: src.content_sha256, text_extraction_status: src.info.status,
-      warnings: [...src.info.warnings, "Guidance is not codified regulatory text."], total_pages: src.info.total_pages,
+      warnings: [...src.info.warnings.map(plainWarning), "Guidance is not codified regulatory text."], total_pages: src.info.total_pages,
       heading, ...page,
     };
   }

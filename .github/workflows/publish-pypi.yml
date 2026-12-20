@@ -78,6 +78,9 @@ jobs:
       - name: Verify synchronized response caches
         run: python scripts/sync_response_cache.py --check
 
+      - name: Verify synchronized plain-words tool error helpers
+        run: python scripts/sync_tool_errors.py --check
+
       - name: Run shared offline safety tests
         run: >-
           uv run --with pytest --with pytest-asyncio --with httpx

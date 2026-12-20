@@ -353,7 +353,7 @@ def test_unknown_param_rejected():
                 "search_awards", {"search_text": "cyber", "bogus_typo": "x"}
             )
         except Exception as e:
-            assert "extra inputs are not permitted" in str(e).lower()
+            assert "doesn't take settings called 'bogus_typo', 'search_text'" in str(e)
             return
         raise AssertionError("expected extra-param rejection")
     asyncio.run(_run())

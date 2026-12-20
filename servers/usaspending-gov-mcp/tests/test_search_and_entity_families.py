@@ -604,13 +604,13 @@ def test_psc_filter_tree_rejects_traversal(bad_path):
 
 def test_idv_activity_rejects_sort_param():
     asyncio.run(_call_expect_error_s2(
-        "get_idv_activity", "input", award_id=IDV_ID, sort="obligated_amount",
+        "get_idv_activity", "doesn't take", award_id=IDV_ID, sort="obligated_amount",
     ))
 
 
 def test_idv_activity_rejects_order_param():
     asyncio.run(_call_expect_error_s2(
-        "get_idv_activity", "input", award_id=IDV_ID, order="asc",
+        "get_idv_activity", "doesn't take", award_id=IDV_ID, order="asc",
     ))
 
 
@@ -748,7 +748,7 @@ def test_children_http_error_translated(monkeypatch):
         asyncio.run(_call_s2("get_recipient_children", uei_or_duns=LOCKHEED_UEI_s2))
     except Exception as e:
         msg = unexpected_source_error_text(e, 'get_recipient_children')
-        assert "404" in msg
+        assert "has no record" in msg and "404" not in msg
         # Path-conditioned hint: recipient endpoints must not get award advice
         assert "generated_internal_id" not in msg
         return
@@ -783,7 +783,8 @@ def test_404_hint_idv_paths():
 def test_404_hint_generic_for_non_award_paths(path):
     msg = srv._format_http_error(_status_error(path))
     assert "generated_internal_id" not in msg
-    assert "resource not found" in msg
+    assert "has no record for that identifier" in msg
+    assert "HTTP 404" not in msg and "API response" not in msg
 
 
 # --- finding 2: idv_activity wire payload ---

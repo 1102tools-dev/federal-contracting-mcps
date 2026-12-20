@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
-import {WALL_HEADER, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache} from "./edge.ts";
+import {WALL_HEADER, UPSTREAM_STATUS_HEADER, ORIGIN_FAILURE_HEADER, upstreamBlocked, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -251,6 +251,11 @@ test("treats only non-JSON gateway and tunnel answers as origin failures", () =>
   for (const status of [403, 404, 500, 502, 503, 504, 520, 530]) assert.ok(isOriginFailure(text(status)), String(status));
   for (const status of [200, 400, 405, 406, 413, 429]) assert.ok(!isOriginFailure(text(status)), String(status));
   assert.ok(!isOriginFailure(json({}, 503)));
+  // An origin server's own crash answers JSON, marked as its failure: the fallback answers.
+  const crash = new Response('{"status":"error"}', {status: 500, headers: {"Content-Type": "application/json", [ORIGIN_FAILURE_HEADER]: "1"}});
+  assert.ok(isOriginFailure(crash));
+  // A normal JSON tool error (HTTP 200, isError) never is.
+  assert.ok(!isOriginFailure(json({jsonrpc: "2.0", id: 1, result: {isError: true, content: [{type: "text", text: "x"}]}})));
 });
 
 test("on /health, remembers a release_sha mismatch and serves matching origin in one fetch", async () => {
@@ -1996,4 +2001,57 @@ test("an ordinary tool error from the Origin is still the Origin's answer", asyn
   } finally {
     mock.restore();
   }
+});
+
+const toolError = (text: string) => JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text}], isError: true}});
+const REFUSED = "Error executing tool get_award_detail: The government's USAspending API refused this request right now. "
+  + "This is on the government's side; try again in a few minutes, or check usaspending.gov.";
+
+test("upstreamBlocked: a 403 from the government source falls back; a 404, 400 or other refusal never does", () => {
+  assert.ok(upstreamBlocked(toolError(REFUSED), 403));
+  assert.ok(upstreamBlocked(toolError("anything at all"), 403));
+  assert.ok(!upstreamBlocked(toolError("USAspending has no award with that ID."), 404));
+  assert.ok(!upstreamBlocked(toolError("USAspending couldn't use this request."), 400));
+  // Refused for another reason (a 413, say): the fallback would be refused too.
+  assert.ok(!upstreamBlocked(toolError(REFUSED), 413));
+  // Without the header (an older release): the refused wording or the older text decides.
+  assert.ok(upstreamBlocked(toolError(REFUSED)));
+  assert.ok(upstreamBlocked(toolError("Error executing tool autocomplete_naics: HTTP 403: Access Denied")));
+  assert.ok(!upstreamBlocked(toolError("USAspending has no award with that ID.")));
+  // Never a successful answer.
+  assert.ok(!upstreamBlocked(JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [{type: "text", text: REFUSED}], isError: false}}), 403));
+});
+
+test("falls back when the Origin reports a 403 behind a plain-words refusal, and not on a 404", async () => {
+  const call = () => ({method: "POST", headers: containerHeaders(),
+    body: new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_award_detail", arguments: {}}})).buffer as ArrayBuffer});
+  for (const [status, words, backend] of [[403, REFUSED, "container"], [404, "USAspending has no award with that ID.", "origin"]] as const) {
+    resetOriginProbes();
+    const mock = withFetch(() => new Response(toolError(words), {headers: {"Content-Type": "application/json", [UPSTREAM_STATUS_HEADER]: String(status)}}));
+    try {
+      const res = await originFirst(ORIGIN, "/mcp", call(), async () => json({result: "container"}));
+      assert.equal(res.headers.get("X-1102tools-Backend"), backend, String(status));
+    } finally {
+      mock.restore();
+    }
+  }
+});
+
+test("callResult takes the upstream status from the header when the words carry no code", () => {
+  assert.deepEqual(callResult(toolError(REFUSED), 403), {result: "upstream_error", upstream: 403});
+  assert.deepEqual(callResult(toolError(REFUSED)), {result: "upstream_error", upstream: null});
+  assert.deepEqual(callResult(toolError("Error executing tool get_award_detail: USAspending has no award with that ID. Find it with search_awards."), 404),
+    {result: "not_found", upstream: 404});
+  assert.equal(callResult(toolError("Error executing tool get_cfr_content: eCFR has no section 52.999-99 in Title 48 as of 2026-12-17.")).result, "not_found");
+  assert.deepEqual(callResult(toolError("Error executing tool x: USAspending couldn't use this request. Check the filters and values, then try again."), 400),
+    {result: "bad_input", upstream: 400});
+  for (const words of [
+    "Error executing tool lookup_piid: lookup_piid doesn't take a setting called 'bogus'. It accepts: piid.",
+    "Error executing tool lookup_piid: 'piid' is required.",
+    "Error executing tool get_rfo_part: 'part' must be a whole number (got 'fifteen').",
+    "Error executing tool get_cfr_content: 'section' must be text (got 5).",
+    "Error executing tool get_cfr_content: date='2026-02-30' isn't a real calendar date. Check the month and day.",
+    "There's no tool named 'nope' on this server. Check the tool list for the right name.",
+  ]) assert.equal(callResult(toolError(words)).result, "bad_input", words);
+  assert.deepEqual(callResult(toolError("Error executing tool x: Something went wrong reading eCFR's answer. Try again.")), {result: "tool_error", upstream: null});
 });

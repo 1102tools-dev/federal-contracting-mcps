@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.28 — 2026-12-19
+
+- Errors read as plain words with a next step: a wrong or missing argument says which setting and what it accepts; a page Acquisition.gov refused, removed or sent in an unreadable form is described plainly (never with an HTTP code, raw page or parser detail); PDF page warnings no longer name internal error types; an impossible date says so; an unknown tool name says so plainly.
+
 ## 1.0.27 — 2026-12-19
 
 - Hosted: calls from the maintainer's own tests and tools are left out of usage counts by a shared secret, not by app name.

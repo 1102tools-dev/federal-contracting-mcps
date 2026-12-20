@@ -31,6 +31,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
+from . import _tool_errors
 from ._pacing import government_limited_message, government_unavailable_message
 from ._throughput import USASpendingPacer
 from ._response_cache import DAY, HOUR, MINUTE, ResponseCache, cache_key
@@ -162,8 +163,44 @@ def _clean_error_body(text: str) -> str:
     return text[:500]
 
 
+REFUSED_MESSAGE = (
+    "The government's USAspending API refused this request right now. "
+    "This is on the government's side; try again in a few minutes, or check usaspending.gov."
+)
+
+# The government source's HTTP status behind this request's error, for the
+# hosted server's X-1102tools-Upstream-Status header (http.py): the Worker logs
+# it and falls back when the origin server's address was refused (403). Error
+# text itself stays plain words, with no codes.
+_upstream_status: ContextVar[list[int] | None] = ContextVar("usaspending_upstream_status", default=None)
+
+
+def _note_upstream_status(status: int) -> None:
+    holder = _upstream_status.get()
+    if holder is not None:
+        holder.append(status)
+
+
+def _detail_text(detail: Any) -> str:
+    """USAspending's own explanation as one short line of text (no dict or list reprs)."""
+    if isinstance(detail, dict):
+        detail = detail.get("detail") or detail.get("message") or detail.get("messages") or ""
+    if isinstance(detail, (list, tuple)):
+        detail = "; ".join(str(item) for item in detail if item)
+    text = " ".join(str(detail or "").split())
+    if not text or "<" in text and ">" in text:
+        return ""
+    return text[:300]
+
+
 def _format_http_error(e: httpx.HTTPStatusError) -> str:
-    """Translate common USASpending API errors into actionable messages."""
+    """Translate a USAspending 4xx answer into plain words with a next step.
+
+    400/422 are a problem with the request (with USAspending's own short
+    explanation when it gave one); 404 is "not found"; anything else (401, 403,
+    405, 408, 410, 413, 451, an HTML page ...) is the government's side
+    refusing, worded as REFUSED_MESSAGE. No status codes or raw bodies.
+    """
     status = e.response.status_code
     try:
         body = e.response.json()
@@ -180,43 +217,44 @@ def _format_http_error(e: httpx.HTTPStatusError) -> str:
     # Known error patterns with actionable guidance
     if status == 422 and "award_type_codes" in detail_str and "one group" in detail_str:
         return (
-            "HTTP 422: award_type_codes mixed across groups. "
+            "award_type_codes mixes award groups. "
             "Contracts [A,B,C,D], IDVs [IDV_*], Grants [02-05], "
             "Loans [07,08], Direct Payments [06,10], Other [09,11,-1] "
-            "must each be used in separate requests. "
-            f"API response: {detail}"
+            "must each be asked for in separate requests."
         )
     if status == 422 and "psc_codes" in detail_str:
         return (
-            "HTTP 422: psc_codes filter malformed. "
-            "Use a simple list like ['R499','D399']. "
-            "Do not include an empty 'exclude' key. "
-            f"API response: {detail}"
+            "The psc_codes filter isn't in a form USAspending accepts. "
+            "Use a simple list like ['R499','D399'], "
+            "and don't include an empty 'exclude' key."
         )
     if status == 422 and "limit" in detail_str:
         return (
-            "HTTP 422: limit exceeds maximum. "
-            "Search endpoints max 100; transactions endpoint max 5000. "
-            "Paginate with the 'page' parameter. "
-            f"API response: {detail}"
+            "limit is over USAspending's maximum. "
+            "Search endpoints allow up to 100 rows; the transactions endpoint up to 5000. "
+            "Page through results with the 'page' parameter."
         )
     if status == 400 and "Sort value not found in requested fields" in detail_str:
         return (
-            "HTTP 400: sort field not present in fields list. "
-            "The field you're sorting by must also appear in the fields array. "
-            f"API response: {detail}"
+            "The sort field isn't in the fields list. "
+            "The field you sort by must also appear in the fields array."
         )
     if status == 400 and "keywords" in detail_str:
         return (
-            "HTTP 400: empty keywords array. "
-            "Omit the 'keywords' filter entirely rather than passing an empty list. "
-            f"API response: {detail}"
+            "The keywords list is empty. "
+            "Leave the 'keywords' filter out entirely rather than passing an empty list."
         )
     if status == 400 and "Loan Award mappings" in detail_str:
         return (
-            "HTTP 400: loan search used 'Award Amount' field. "
-            "For loans (codes 07, 08) use 'Loan Value' instead. "
-            f"API response: {detail}"
+            "Loan searches can't use the 'Award Amount' field. "
+            "For loans (codes 07, 08) use 'Loan Value' instead."
+        )
+    if status in (400, 422):
+        explained = _detail_text(detail)
+        return (
+            "USAspending couldn't use this request"
+            + (f": {explained.rstrip('.')}." if explained else ".")
+            + " Check the filters and values, then try again."
         )
     if status == 404:
         # Tailor the hint to the endpoint family. The award-specific hint used
@@ -227,20 +265,17 @@ def _format_http_error(e: httpx.HTTPStatusError) -> str:
         except Exception:
             req_path = ""
         if "/awards/" in req_path or "/idvs/" in req_path:
-            hint = (
-                "Verify the generated_internal_id is correct "
-                "(find it via search_awards)."
+            return (
+                "USAspending has no award with that ID. Find it with search_awards or "
+                "lookup_piid, then pass the generated_internal_id they return."
             )
-        else:
-            hint = (
-                "Verify the identifier in the request exists (agency code, "
-                "federal account number, recipient id, FIPS code, etc.)."
-            )
-        return f"HTTP 404: resource not found. {hint} API response: {detail}"
+        return (
+            "USAspending has no record for that identifier. Check the agency code, "
+            "federal account number, recipient ID or other ID you passed."
+        )
     if status == 429:
         return government_limited_message(_SERVICE)
-
-    return f"HTTP {status}: {detail}"
+    return REFUSED_MESSAGE
 
 
 def _ensure_dict_response(data: Any, *, path: str) -> dict[str, Any]:
@@ -333,11 +368,15 @@ async def _live(method: str, path: str, parse, *, params=None, body=None):
         )
     except httpx.HTTPStatusError as e:
         status = e.response.status_code
+        _note_upstream_status(status)
         if status == 429:
             raise GovernmentApiError(government_limited_message(_SERVICE)) from e
         if status >= 500:
-            raise _unavailable(f"error {status}") from e
-        raise UpstreamValidationError(_format_http_error(e)) from e
+            raise _unavailable("it answered with an error") from e
+        if status in (400, 404, 422):
+            raise UpstreamValidationError(_format_http_error(e)) from e
+        # 401, 403, 405, 408, 410, 413, 451 ...: the government's side refused.
+        raise GovernmentApiError(_format_http_error(e)) from e
     except httpx.TimeoutException as e:
         raise _unavailable("timed out") from e
     except httpx.RequestError as e:
@@ -345,7 +384,8 @@ async def _live(method: str, path: str, parse, *, params=None, body=None):
     except RuntimeError as e:
         if isinstance(e, ToolError):
             raise
-        raise ToolError(str(e)) from e
+        # Never echo internal exception text.
+        raise ToolError(_tool_errors.unexpected_message(_SERVICE, "usaspending.gov")) from e
 
 
 # ---------------------------------------------------------------------------
@@ -815,7 +855,10 @@ def _validate_date(value: str, field_name: str) -> str:
     try:
         date.fromisoformat(s)
     except ValueError as exc:
-        raise UserInputError(f"{field_name}={value!r} is not a valid calendar date: {exc}") from exc
+        raise UserInputError(
+            f"{field_name}={value!r} isn't a real calendar date. "
+            "Check the month and day (YYYY-MM-DD, e.g. '2026-01-15')."
+        ) from exc
     return s
 
 
@@ -3576,9 +3619,10 @@ async def list_federal_accounts(
                 available = re.findall(r"'(\d{4})'", detail)
                 if fy not in available:
                     raise ToolError(
-                        f"{exc}. Requested fiscal year {fy} is not available from the source. "
-                        "Omit fiscal_year to retrieve the source's latest available year, "
-                        "and check the returned fy before interpreting its resource values."
+                        f"USAspending has no federal account data for fiscal year {fy}; "
+                        f"it has {', '.join(available)}. "
+                        "Omit fiscal_year to get the latest year it has, "
+                        "and check the returned fy before reading its resource values."
                     ) from exc
         raise
 
@@ -3926,6 +3970,9 @@ def set_hosted_edition(on: bool = True):
 def reset_hosted_edition(token) -> None:
     _hosted_edition.reset(token)
 
+
+# Plain words for argument problems, unknown tools and unexpected failures.
+_tool_errors.install(mcp, source=_SERVICE, site="usaspending.gov")
 
 _full_list_tools = mcp.list_tools
 _full_call_tool = mcp.call_tool

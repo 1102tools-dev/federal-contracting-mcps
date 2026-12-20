@@ -63,11 +63,6 @@ DOCUMENTED = {
         "answers with a parse error (HTTP 400, -32700).",
         lambda py, ts: ts["status"] == 400 and error_code(ts) == -32700,
     ),
-    "numeric-looking extra argument names": (
-        "JavaScript objects list integer-like keys first, so pydantic's extra-argument errors "
-        "for keys such as \"10\" come in a different order. Same errors otherwise.",
-        lambda py, ts: py["status"] == ts["status"] and error_blocks(py) == error_blocks(ts),
-    ),
     "content-type uppercase": (
         "Media types are case-insensitive (RFC 9110). The Python MCP SDK checks Content-Type "
         "case-sensitively (HTTP 415); the Worker accepts Application/JSON (HTTP 200).",
@@ -78,12 +73,6 @@ DOCUMENTED = {
 
 def error_code(answer):
     return json.loads(answer["body"])["error"]["code"]
-
-
-def error_blocks(answer):
-    """A tool's validation error text as its header plus the set of per-field errors."""
-    head, *lines = json.loads(answer["body"])["result"]["content"][0]["text"].split("\n")
-    return head, sorted("\n".join(lines[i:i + 3]) for i in range(0, len(lines), 3))
 
 
 def same_except_tool_order(py, ts):

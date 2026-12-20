@@ -76,7 +76,7 @@ test("inherited object names cannot masquerade as tools or grouping fields", asy
   for (const name of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
     const result: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name, arguments: {}}}, {DB: db} as any);
     assert.equal(result.result.isError, true);
-    assert.match(result.result.content[0].text, /Unknown tool/);
+    assert.match(result.result.content[0].text, /There's no tool named/);
     await assert.rejects(summarizeOpportunities(db, {group_by: name}, NOW), {name: "Error", message: /group_by must be one of/});
   }
 });

@@ -2,7 +2,8 @@
 // small JSON-RPC helpers.
 import SERVER from "../../../servers/acquisition-gov-mcp/server.json" with {type: "json"};
 import {dumps, type Py} from "./pyjson.ts";
-import {DataMissing, HANDLERS, ToolError, type Database} from "./tools.ts";
+import {DataMissing, HANDLERS, StoredSourceError, ToolError, plainSourceError, type Database} from "./tools.ts";
+import {unknownToolMessage} from "./args.ts";
 
 // The package version (server.json is kept equal to pyproject.toml by
 // scripts/validate_versions.py), reported as serverInfo.version.
@@ -39,7 +40,7 @@ const textResult = (text: string, isError: boolean) => ({content: [{text, type: 
 /** tools/call result, shaped like the Python SDK's CallToolResult. */
 export async function callTool(name: string, args: Record<string, unknown>, env: Env): Promise<{[key: string]: Py}> {
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
-  if (!handler) return textResult(`Unknown tool: ${name}`, true);
+  if (!handler) return textResult(unknownToolMessage(name), true);
   const db = readSession(env.DB);
   // An unexpected failure (a D1 hiccup) gets one quiet retry; missing data and
   // deliberate tool errors don't, since the same read gives the same answer.
@@ -48,7 +49,10 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
       const data = await handler(db, args);
       return {content: [{text: dumps(data, 2), type: "text"}], isError: false, structuredContent: data};
     } catch (error) {
-      if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);
+      if (error instanceof ToolError) {
+        const text = error instanceof StoredSourceError ? plainSourceError(error.message) : error.message;
+        return textResult(`Error executing tool ${name}: ${text}`, true);
+      }
       if (attempt < 2 && !(error instanceof DataMissing)) continue;
       // A category only: error text can carry arguments or SQL.
       console.log(JSON.stringify({event: "tool_failed", tool: name, reason: failureReason(error)}));

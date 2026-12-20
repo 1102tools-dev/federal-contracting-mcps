@@ -57,6 +57,9 @@ class AdmissionControl(AdmissionQueue):
         answer_token = server._answer_sources.set(answer_sources)
         copy_trace = {"ms": 0.0, "failed": False}
         copy_token = server._copy_trace.set(copy_trace)
+        # The government source's status behind an error, if any (never in the error text).
+        upstream_statuses: list[int] = []
+        upstream_token = server._upstream_status.set(upstream_statuses)
         if scope["type"] == "http":
             release_header = (
                 (b"x-1102tools-release", release.encode("latin-1")) if release else None
@@ -100,6 +103,10 @@ class AdmissionControl(AdmissionQueue):
                         ):
                             # Never kept at the edge, so a restored tool answers at once.
                             headers.append((b"x-1102tools-no-edge-cache", b"1"))
+                    if upstream_statuses and not any(
+                        k.lower() == b"x-1102tools-upstream-status" for k, _ in headers
+                    ):
+                        headers.append((b"x-1102tools-upstream-status", str(upstream_statuses[-1]).encode("ascii")))
                     if copy_trace["ms"] and not any(
                         k.lower() == b"x-1102tools-copy-ms" for k, _ in headers
                     ):
@@ -122,6 +129,7 @@ class AdmissionControl(AdmissionQueue):
             server._provider_retry_after.reset(retry_token)
             server._answer_sources.reset(answer_token)
             server._copy_trace.reset(copy_token)
+            server._upstream_status.reset(upstream_token)
 
 
 def main():

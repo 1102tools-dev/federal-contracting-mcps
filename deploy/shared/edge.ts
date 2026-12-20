@@ -558,14 +558,34 @@ function isJson(response: Response): boolean {
 // Answers from the tunnel, gateway or Cloudflare rather than the MCP server:
 // HTML or text 403 (secret mismatch), 404 (unknown host), 500/502-504 (server or
 // gateway down) and 52x (tunnel down). The MCP server answers JSON.
+/** The government source's HTTP status behind a tool error, set by the server that
+ * asked it (Python origin servers and the eCFR Worker). Error text stays plain words. */
+export const UPSTREAM_STATUS_HEADER = "X-1102tools-Upstream-Status";
+/** Set on an origin server's own failure answer (a crash), which is JSON but not an MCP answer. */
+export const ORIGIN_FAILURE_HEADER = "X-1102tools-Origin-Failure";
+/** The stable phrase of a tool error saying the government source refused the request. */
+const REFUSED = /refused this request/i;
+
+/** The upstream status a server reported for this answer, or null. */
+export function upstreamStatus(headers: Headers | null | undefined): number | null {
+  const raw = headers?.get(UPSTREAM_STATUS_HEADER) ?? null;
+  return raw !== null && /^[1-5]\d\d$/.test(raw.trim()) ? Number(raw.trim()) : null;
+}
+
 /** True when a tool answer from the Origin says the government source refused the Origin's
- * address outright (an edge block such as "HTTP 403: Access Denied"), as opposed to a normal
- * tool error. Those calls can still succeed from the fallback, which uses other addresses. */
-export function upstreamBlocked(text: string): boolean {
-  return /"isError"\s*:\s*true/.test(text) && /HTTP 403[^"\n]{0,40}Access Denied/i.test(text);
+ * address outright (an edge block, HTTP 403), as opposed to a normal tool error. Those calls
+ * can still succeed from the fallback, which uses other addresses. A 404 or 400 never is.
+ * `status` is the answer's X-1102tools-Upstream-Status: 403 decides; another status
+ * means a different refusal (a 413, say) that the fallback would get too. Without it, the
+ * refused wording or the older "HTTP 403 ... Access Denied" text decides. */
+export function upstreamBlocked(text: string, status: number | null = null): boolean {
+  if (!/"isError"\s*:\s*true/.test(text)) return false;
+  if (status !== null) return status === 403;
+  return /HTTP 403[^"\n]{0,40}Access Denied/i.test(text) || REFUSED.test(text);
 }
 
 export function isOriginFailure(response: Response): boolean {
+  if (response.headers.get(ORIGIN_FAILURE_HEADER) === "1") return true;
   if (isJson(response)) return false;
   return [403, 404, 500, 502, 503, 504].includes(response.status) || response.status >= 520;
 }
@@ -751,7 +771,8 @@ export async function originFirst(
             reason = "release_mismatch";
             await response.body?.cancel();
           } else if (toolCall && isJson(response)
-            && upstreamBlocked(await (response = new Response(await response.text(), response)).clone().text())) {
+            && upstreamBlocked(await (response = new Response(await response.text(), response)).clone().text(),
+              upstreamStatus(response.headers))) {
             // The government source refused the Origin's own address (a block on its
             // network, not on the user): answer from the fallback, whose address differs.
             reason = "origin_upstream_blocked";
@@ -944,9 +965,9 @@ const LIST_KEYS = ["results", "data", "items", "records", "hits", "matches", "do
 const EMPTY_STATUS = new Set(["unresolved", "not_found", "no_match", "no_matches", "none", "no_data"]);
 const NO_MATCH_TEXT = /^(no (record|result|match|data|document|entit|opportunit|award|comment|docket)s?\b|nothing (matched|found))/i;
 // The tool rejected the request itself: a missing filter, a wrong value or type.
-const BAD_INPUT = /validation error|input should be|requires at least one|require(s)? attachment_index|is required|are required|must be (one of|between|a |an |the |at least|at most|on or before|true or false|deadline\b|\d)|must (include|provide|supply|specify|use|contain a meaningful)|invalid |not a valid|is not a |unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|is longer than \d+ characters|accepts at most \d+ values|out of range|not supported|unsupported|supports only |use one of|pass (either |notice_id|it as )|did you mean|cannot be empty|contains (a )?control character|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid|predates the federal register|yyyy-mm-dd format|is silently ignored|contains only empty|cannot be combined with|50-page limit|cfr_part requires|max 20 documents|cannot contain|colon|has no searchable words|needs keywords/i;
-const NOT_FOUND = /\bnot found\b|could not be found|couldn't be found|does not exist|doesn't exist|no such |no (document|docket|comment|award|record|entity|section|part|opportunity|notice|extracted attachment) (with|for|matching|matches|found)/i;
-const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error)|isn't responding right now/i;
+const BAD_INPUT = /validation error|input should be|requires at least one|require(s)? attachment_index|is required|are required|must be (one of|between|a |an |the |at least|at most|on or before|true or false|deadline\b|\d)|must (include|provide|supply|specify|use|contain a meaningful)|invalid |not a valid|is not a |unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|is longer than \d+ characters|accepts at most \d+ values|out of range|not supported|unsupported|supports only |use one of|pass (either |notice_id|it as )|did you mean|cannot be empty|contains (a )?control character|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid|predates the federal register|yyyy-mm-dd format|is silently ignored|contains only empty|cannot be combined with|50-page limit|cfr_part requires|max 20 documents|cannot contain|colon|has no searchable words|needs keywords|doesn't take (a setting|settings) called|isn't a real calendar date|must be text\b|there's no tool named/i;
+const NOT_FOUND = /\bnot found\b|\bhas no (award|section|part|record|subpart|appendix) |could not be found|couldn't be found|does not exist|doesn't exist|no such |no (document|docket|comment|award|record|entity|section|part|opportunity|notice|extracted attachment) (with|for|matching|matches|found)/i;
+const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error|refused this request)|isn't responding right now|refused this request/i;
 
 function countIn(value: Record<string, unknown>): number | null {
   for (const key of COUNT_KEYS) {
@@ -999,8 +1020,10 @@ function rpcAnswer(text: string): unknown {
   }
 }
 
-/** How a tools/call turned out, from the answer text. */
-export function callResult(text: string): CallResult {
+/** How a tools/call turned out, from the answer text. `status` is the government
+ * source's status the server reported (X-1102tools-Upstream-Status), used when the
+ * plain-words error text carries no code. */
+export function callResult(text: string, status: number | null = null): CallResult {
   const message = rpcAnswer(text);
   if (!isObject(message)) return {result: "unknown", upstream: null};
   if (isObject(message.error)) {
@@ -1014,7 +1037,7 @@ export function callResult(text: string): CallResult {
   const words = first?.text ?? "";
   if (result.isError === true) {
     const code = words.match(/\b(?:HTTP |error )(\d{3})\b/i);
-    const upstream = code ? Number(code[1]) : null;
+    const upstream = code ? Number(code[1]) : status;
     if (GOVERNMENT_DOWN.test(words) || (upstream !== null && (upstream === 429 || upstream >= 500))) {
       return {result: "upstream_error", upstream: upstream ?? (/limit/i.test(words) ? 429 : null)};
     }
@@ -1372,7 +1395,7 @@ export async function logToolCall(
     const bounded = await readResponseBounded(response);
     answer = bounded.response;
     if (bounded.text !== null) {
-      outcome = callResult(bounded.text);
+      outcome = callResult(bounded.text, upstreamStatus(response.headers));
     }
   } else if (response.status >= 400) {
     outcome = {result: "tool_error", upstream: null};

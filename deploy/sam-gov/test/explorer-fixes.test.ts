@@ -909,11 +909,17 @@ test("Wave 7: /mcp skips RATE_COUNTER DO RPC on L1 cache hits and enforces it on
   assert.equal(r2.headers.get("X-1102tools-Cache"), "hit");
   assert.equal(doHits, 1, "cache hit must skip RATE_COUNTER DO");
 
-  // New uncached call when RATE_COUNTER returns 429 -> HTTP 429
+  // New uncached call when RATE_COUNTER returns 429 -> turned away. The body was
+  // already read, and is handed over: the answer is a tool error for this request's id.
   denyNext = true;
   const r3 = await call("541511");
-  assert.equal(r3.status, 429);
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("X-1102tools-Turned-Away"), "1");
   assert.equal(doHits, 2);
+  const j3: any = await r3.json();
+  assert.equal(j3.id, 1);
+  assert.equal(j3.result?.isError, true);
+  assert.match(j3.result.content[0].text, /hosted SAM\.gov limit of 120 calls per minute/);
 });
 
 test("Wave 8: /changes slims description_diff by default (opt-in ?include_diffs=1), uses chg_subtier_detected, and Explorer routes new covering archive indexes + narrows FTS CTE", async () => {

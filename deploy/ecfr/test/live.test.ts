@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {callResult} from "../../shared/edge.ts";
-import {callLiveTool, configureLiveGate, makeLiveBackend, type FetchFn} from "../src/live.ts";
+import {callLiveTool, configureLiveGate, makeLiveBackend, upstreamStatusOf, type FetchFn} from "../src/live.ts";
 import {find as findDefinitions} from "../src/definitions.ts";
 import {makeWorker} from "../src/worker.ts";
 import {parseXmlToText, unescapeHtml} from "../src/xml.ts";
@@ -210,16 +210,19 @@ test("429 with Retry-After, 5xx, timeout, and empty XML classify as upstream_err
   const fetch429: FetchFn = async () => new Response("rate limited", {status: 429, headers: {"Retry-After": "120"}});
   const res429 = await callLiveTool("get_corrections", {section: "15.305"}, fetch429) as any;
   assert.equal(res429.isError, true);
-  assert.match(res429.content[0].text, /The government's eCFR API is limiting requests right now \(HTTP 429\)/);
+  assert.match(res429.content[0].text, /The government's eCFR API is limiting requests right now\. This is on the government's side\./);
   assert.match(res429.content[0].text, /Try again in about 2 minutes\./);
+  assert.doesNotMatch(res429.content[0].text, /429/);
+  assert.equal(upstreamStatusOf.get(res429), 429);
   assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: res429})), {result: "upstream_error", upstream: 429});
 
   // 503
   const fetch503: FetchFn = async () => new Response("down", {status: 503});
   const res503 = await callLiveTool("get_corrections", {section: "15.305"}, fetch503) as any;
   assert.equal(res503.isError, true);
-  assert.match(res503.content[0].text, /The government's eCFR API isn't responding right now \(HTTP 503\)/);
-  assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: res503})), {result: "upstream_error", upstream: 503});
+  assert.match(res503.content[0].text, /The government's eCFR API isn't responding right now \(it answered with an error\)/);
+  assert.doesNotMatch(res503.content[0].text, /503/);
+  assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: res503}), upstreamStatusOf.get(res503)), {result: "upstream_error", upstream: 503});
 
   // Timeout
   const fetchTimeout: FetchFn = async () => {
@@ -246,7 +249,7 @@ test("429 with Retry-After, 5xx, timeout, and empty XML classify as upstream_err
   const fetchBug: FetchFn = async () => ({status: 200, text: async () => { throw new TypeError("boom"); }} as any);
   const resBug = await callLiveTool("get_corrections", {section: "15.305"}, fetchBug) as any;
   assert.equal(resBug.isError, true);
-  assert.match(resBug.content[0].text, /internal error while processing the eCFR response \(TypeError\)/);
+  assert.equal(resBug.content[0].text, "Error executing tool get_corrections: Something went wrong reading eCFR's answer. Try again; if it keeps happening, check ecfr.gov directly.");
   assert.deepEqual(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result: resBug})), {result: "tool_error", upstream: null});
 });
 
@@ -269,7 +272,7 @@ test("find_far_definition fallback propagates 429/503 and notes genuine 404s", a
   // 429 must propagate as an error, not silently return no definition
   const res429 = await callLiveTool("find_far_definition", {term: "widget"}, baseFetch(429)) as any;
   assert.equal(res429.isError, true);
-  assert.match(res429.content[0].text, /HTTP 429/);
+  assert.match(res429.content[0].text, /limiting requests right now/);
 
   // 404 is tolerated with explicit note
   const res404 = await callLiveTool("find_far_definition", {term: "widget"}, baseFetch(404)) as any;
@@ -476,4 +479,50 @@ test("ECFR-5 & ECFR-6: punctuation-only definitions and search_cfr cited-title +
   const conflict = await callLiveTool("search_cfr", {query: "x", title: 48, chapter: "1", part: "15", section: "252.204-7012"}, unusedFetch) as any;
   assert.equal(conflict.isError, true);
   assert.match(conflict.content[0].text, /252\.204-7012 is in Title 48 chapter 2/);
+});
+
+test("errors read as plain words; eCFR's status rides in X-1102tools-Upstream-Status", async () => {
+  const titles = jsonResp({titles: [{number: 48, up_to_date_as_of: "2026-12-17", reserved: false}]});
+  // A missing section names what, where and when, with what to check; no code, body or request echo.
+  const missing: FetchFn = async (input) => String(input).includes("titles.json") ? titles.clone()
+    : new Response('{"error":"No matching content found."}', {status: 404});
+  const res404 = await callLiveTool("lookup_far_clause", {section_id: "52.999-99"}, missing) as any;
+  assert.equal(res404.isError, true);
+  assert.match(res404.content[0].text, /^Error executing tool lookup_far_clause: eCFR has no section 52\.999-99 in Title 48 as of 2026-12-17\. Check the number/);
+  assert.doesNotMatch(res404.content[0].text, /HTTP|API response|Request sent|No matching content/);
+  assert.equal(upstreamStatusOf.get(res404), 404);
+  // A block page is the government's side refusing; the 403 goes in the header, which the edge falls back on.
+  const blocked: FetchFn = async () => new Response("<html><title>Access Denied</title></html>", {status: 403, headers: {"Content-Type": "text/html"}});
+  const backend = makeLiveBackend(blocked);
+  const body = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 7, method: "tools/call", params: {name: "get_corrections", arguments: {section: "15.305"}}})).buffer as ArrayBuffer;
+  const resp = await backend(new Request("https://ecfr.1102tools.com/mcp", {method: "POST"}), body, {});
+  assert.equal(resp.headers.get("X-1102tools-Upstream-Status"), "403");
+  const answer = await resp.json() as any;
+  assert.equal(answer.result.content[0].text, "Error executing tool get_corrections: The government's eCFR API refused this request right now. "
+    + "This is on the government's side; try again in a few minutes, or check ecfr.gov.");
+  assert.deepEqual(callResult(JSON.stringify(answer), 403), {result: "upstream_error", upstream: 403});
+  // A normal answer carries no status header.
+  const fine = await makeLiveBackend(async () => jsonResp({ecfr_corrections: []}))(new Request("https://ecfr.1102tools.com/mcp", {method: "POST"}), body, {});
+  assert.equal(fine.headers.get("X-1102tools-Upstream-Status"), null);
+});
+
+test("argument problems read as plain words, as the Python server words them", async () => {
+  const {validationMessage, unknownToolMessage} = await import("../src/args.ts");
+  const call = async (name: string, args: Record<string, unknown>) => (await callLiveTool(name, args, async () => jsonResp({})) as any).content[0].text;
+  assert.equal(await call("lookup_far_clause", {section_id: "15.305", bogus: 1}),
+    "Error executing tool lookup_far_clause: lookup_far_clause doesn't take a setting called 'bogus'. It accepts: chapter, date, page, section_id.");
+  assert.equal(await call("compare_versions", {section_id: "15.305"}),
+    "Error executing tool compare_versions: 'date_before' is required. 'date_after' is required.");
+  assert.equal(await call("get_cfr_content", {title_number: "abc", section: "15.305"}),
+    "Error executing tool get_cfr_content: 'title_number' must be a whole number (got 'abc').");
+  assert.equal(unknownToolMessage("nope"), "There's no tool named 'nope' on this server. Check the tool list for the right name.");
+  assert.equal(validationMessage("tool_x", [
+    {loc: "part", type: "missing", msg: "Field required", input: {}},
+    {loc: "section.str", type: "string_type", msg: "Input should be a valid string", input: 1},
+    {loc: "section.int", type: "int_type", msg: "Input should be a valid integer", input: 1},
+    {loc: "slugs.1", type: "string_type", msg: "Input should be a valid string", input: 5},
+    {loc: "zeta", type: "extra_forbidden", msg: "Extra inputs are not permitted", input: 1},
+    {loc: "10", type: "extra_forbidden", msg: "Extra inputs are not permitted", input: 1},
+  ], ["section", "part"]), "'part' is required. 'section' must be text or a whole number (got 1). 'slugs' entry 2 must be text (got 5). "
+    + "tool_x doesn't take settings called '10', 'zeta'. It accepts: part, section.");
 });

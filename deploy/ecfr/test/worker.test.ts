@@ -114,7 +114,7 @@ test("initialize matches the Python server", async () => {
   const init = await handleMessage({jsonrpc: "2.0", id: 1, method: "initialize", params: {protocolVersion: "2025-11-25", capabilities: {}, clientInfo: {name: "t", version: "1"}}}, env());
   assert.equal(dumps(init), `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{},"prompts":{"listChanged":false},"resources":{"listChanged":false,"subscribe":false},"tools":{"listChanged":false}},"protocolVersion":"2025-11-25","serverInfo":{"name":"ecfr","version":"${SERVER.version}"}}}`);
   const unknown = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "nope", arguments: {}}}, env()) as any;
-  assert.equal(dumps(unknown.result), `{"content":[{"text":"Unknown tool: nope","type":"text"}],"isError":true}`);
+  assert.equal(dumps(unknown.result), `{"content":[{"text":"There's no tool named 'nope' on this server. Check the tool list for the right name.","type":"text"}],"isError":true}`);
 });
 
 // ---------- answers from the copy ----------
@@ -216,7 +216,7 @@ test("explicit newer dates forward live; clause alternates are answered from the
   }
   // An earlier date is still asked live, a bad date is still an error, and a reserved title has no latest date.
   await forwards("lookup_far_clause", {section_id: "52.219-9 Alt I", date: "2026-10-28"});
-  assert.match(await errorText("get_cfr_content", {section: "52.219-9", date: "2026-11-31"}), /date='2026-11-31' is not a valid calendar date: day is out of range for month/);
+  assert.match(await errorText("get_cfr_content", {section: "52.219-9", date: "2026-11-31"}), /date='2026-11-31' isn't a real calendar date\. Check the month and day/);
   assert.match(await errorText("lookup_far_clause", {section_id: "52.219-9", date: "11/03/2026"}), /date must be YYYY-MM-DD/);
   assert.match(await errorText("get_cfr_content", {title_number: 35, section: "1.1", date: "2026-11-03"}), /Cannot resolve a date for title 35/);
   // find_far_definition is unchanged: live backend asks eCFR for any other date.
@@ -370,8 +370,8 @@ test("identifiers, dates and sizes are read the way the Python server reads them
   assert.equal(checkTitle48Chapter(null, "1852.215-84"), "18");
   assert.throws(() => checkTitle48Chapter("1", "552.238-81"), /552\.238-81 is in Title 48 chapter 5 \(GSAR \(Parts 500-599\)\), not chapter 1\./);
   assert.equal(validateDate(" 2026-10-29 ", "date"), "2026-10-29");
-  assert.throws(() => validateDate("2026-02-30", "date"), /date='2026-02-30' is not a valid calendar date: day is out of range for month/);
-  assert.throws(() => validateDate("0000-01-01", "date"), /year 0 is out of range/);
+  assert.throws(() => validateDate("2026-02-30", "date"), /date='2026-02-30' isn't a real calendar date\. Check the month and day/);
+  assert.throws(() => validateDate("0000-01-01", "date"), /date='0000-01-01' isn't a real calendar date/);
   assert.equal(pyInt(" ٥٢ "), 52);
   assert.equal(pyInt("1_000"), 1000);
   assert.equal(pyInt("1__0"), null);
@@ -429,7 +429,7 @@ test("errors, forwarded calls, a copy without a version and answers read across 
   const cache = memoryCache();
   const trace: {cache?: string} = {};
   const withCache = env(true, local, {ANSWER_CACHE: cache});
-  assert.match((await callTool("get_cfr_content", {section: "15.305", page: "x"}, withCache, trace as any) as any).content[0].text, /1 validation error/);
+  assert.match((await callTool("get_cfr_content", {section: "15.305", page: "x"}, withCache, trace as any) as any).content[0].text, /'page' must be a whole number \(got 'x'\)\./);
   assert.equal(trace.cache, undefined, "arguments pydantic rejects never reach D1 or the cache");
   assert.match((await callTool("get_cfr_content", {section: "15.305", page: 0}, withCache) as any).content[0].text, /page must be >= 1/);
   assert.equal((await callTool("get_cfr_content", {section: "15.305", page: 9}, withCache) as any).isError, true);
