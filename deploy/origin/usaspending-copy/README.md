@@ -101,7 +101,9 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   files fail closed); a code with no single agency row, whose name has another known code in its top tier (live's
   autocomplete rows merge same-named sub-tiers of a top tier, so id and abbreviation are not proven) or whose top
   tier has no table id
-  (`category_subagency_unknown_code`); transactions whose sub-tier name or top-tier code differ from the reference's
+  (`category_subagency_unknown_code`; `category_subagency_shared_name` when the code's name has several codes in
+  its top tier: FAS 4730 / 4732 / 4735, USDA OCFO, FERC and IMLS on 2026-12-20, so NAICS 541512 FY2026, where FAS
+  is the largest row, passes); transactions whose sub-tier name or top-tier code differ from the reference's
   (`category_subagency_names`); equal amounts in the page or at either edge (`category_subagency_ties`; live has no
   tie-breaker). Assistance still passes them (every type together is answered contracts-only, said in messages).
   Before 2026-12-20 the copy grouped on the name and returned `code` null with no ids or slugs. `compare_live.py`
@@ -113,7 +115,9 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   every sub-tier), so every sub-tier still without a code is asked by its own name, and DoD only by sub-tier name.
   Before 2026-12-20 only DoD was: 173 of 561 rows had a code ("173 of 173 named" counted only the codes known), and
   FAS, CMS, FEMA, FAA and other big sub-tiers passed (`category_subagency_unknown_code`). `snapshot.json`
-  `subtier_code_coverage` (and the log) gives how many codes the copy can name and why the others are not named;
+  `subtier_code_coverage` (and the log) gives how many codes the copy can name and why the others are not named
+  (codes the autocompletes gave that no agency row carries count as known: "502 of 502" on 2026-12-20 left out FAS's
+  three codes and the other shared names);
   `counts.agencies_with_subtier_code` against `counts.agencies` shows how many rows have none.
 - No bulk source has USAspending's internal numeric ids (`internal_id`, award `id`, IDV children's
   `award_id`, `last_record_unique_id`). Copy answers return them as null; a numeric id as input passes
@@ -246,11 +250,20 @@ pages that the old per-agency `list_agencies` call used to skip (an estimated 10
   (compare_live 2026-12-20: USN FY2026 +$156.4M, N0001923F2625 re-reported on 2026-12-17/18; the FPDS feed and live
   hold only the new records). The trace: an (award, modification) with a record first reported (`initial_report_date`)
   after the base's oldest source file less 7 days, beside one first reported more than 7 days earlier. Such awards
-  (4 on 2026-12-20) are found once per base in the background (about 6-8 s) and every answer that reads one passes
-  (`pending_fpds_deletes`): spending_by_category, spending_over_time, spending_by_transaction and spending_by_award
-  when a transaction or award of theirs meets the filters, and the award's transactions, detail, and its parent
-  IDV's amounts, children and activity. No dated source file in base.json, or no `initial_report_date` column:
-  those answers pass (`no_rekey_check`). More than 200 such awards: they all pass.
+  (4 on 2026-12-20) are found once per base in the background (about 12-14 s, their transactions' filter and text
+  columns kept in memory) and every answer that could read one passes (`pending_fpds_deletes`). Transaction answers
+  (spending_by_category, spending_over_time, spending_by_transaction) pass when one of the award's transactions
+  meets the answer's full filter: award types, keywords (the transaction search's own matching) and recipient text
+  included. Keywords and recipient text match through the award's text, which is its latest transaction's and may
+  be another of its transactions once the deletes arrive, so they match when any of its transactions' text would.
+  Award search and award counts try each of the award's transactions as the award row, with the filters on its
+  sums (award amounts, a signing-date window) left out: those sums are not known until the deletes arrive. A
+  contract-number count is answered (the PIID and award/IDV flag are on every transaction). The award's
+  transactions, detail, and its parent IDV's amounts, children and activity pass by award key. The copy does not
+  drop the older records and answer: FPDS deleted N0001923F2625's P00006 on as well, which were not entered again,
+  so which records are gone is not known until the deletion list arrives. No dated source file in base.json, or no
+  `initial_report_date` column: those answers pass (`no_rekey_check`). More than 200 such awards: they all pass;
+  more than 20,000 of their transactions: answers that need the kept columns pass.
 - Late USAspending loads. A transaction USAspending loads long after FPDS last modified it (MCP Computer Products
   orders H9240326FE026 and FE049 under USSOCOM, FPDS last modified 2026-10-26, live internal ids ~190M against
   ~140M for orders loaded on time) is in no daily export: the last-modified window has passed and the DoD window

@@ -1021,10 +1021,24 @@ def subtier_coverage(agencies):
             why[code] = "another row of the top tier has the same name"
         else:
             named += 1
+    # Codes the office autocompletes and award checks gave that no agency row carries: a name with several codes in
+    # its top tier (live's agency rows merge them, so which row id and abbreviation live shows for each code is not
+    # proven: FAS 4730 / 4732 / 4735), or an abbreviation that differs. Counted as known and not named, so the
+    # coverage figure does not read as complete while transactions carry such codes.
+    on_rows = set(agencies.get("id_by_subtier_code") or {})
+    known = set(on_rows)
+    for names in by_top.values():
+        for codes in (names or {}).values():
+            for code in codes or ():
+                if code in on_rows:
+                    continue
+                known.add(code)
+                why.setdefault(code, "the name has several codes in its top tier" if len(codes) > 1
+                               else "no agency row carries the code")
     reasons = {}
     for w in why.values():
         reasons[w] = reasons.get(w, 0) + 1
-    return {"codes_known": len(agencies.get("id_by_subtier_code") or {}), "codes_named": named,
+    return {"codes_known": len(known), "codes_named": named,
             "not_named": dict(sorted(reasons.items())), "unnamed_codes": why}
 
 
