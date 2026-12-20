@@ -12,7 +12,7 @@
 
 ## Hosted setup (no key, no install)
 
-Hosted runs on Cloudflare Workers, stays updated automatically, and works on web, desktop, and mobile.
+Hosted runs on Cloudflare Workers, stays updated automatically, and works on web, desktop, and mobile. If the 1102tools server is down, lists and lookups answer from a saved list of titles and links (the answer says so and gives its date), and only page text is read live from acquisition.gov.
 
 - **Claude:** [Add from the Claude directory](https://claude.ai/directory/acquisition-gov-by-1102tools)
 - **ChatGPT:** [Add from the ChatGPT directory](https://chatgpt.com/plugins/plugin_asdk_app_6ab2757102e08191887f75cc506c2333)

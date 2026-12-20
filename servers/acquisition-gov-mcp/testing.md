@@ -35,11 +35,16 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 ## Known limits
 
 - **Daily D1 snapshot (hosted):** Hosted Acquisition.gov serves a daily D1 snapshot of RFO model parts, guidance pages, and agency class deviation PDFs. Freshness is reported in each response.
-- **During an outage of the 1102tools server (hosted):** answers are read live from acquisition.gov and say so; PDF text isn't available then, and the answer links the official PDF.
+- **During an outage of the 1102tools server (hosted):** lists, lookups by part, section or deviation, and PDF links answer from a saved list of titles, numbers and links (kept on Cloudflare, refreshed from the copy every six hours, used only while under three days old) and say so with its date; only a page's text is read live from acquisition.gov. PDF text isn't available then, and the answer links the official PDF. With no recent saved list, every answer is read live as before.
 - **Agency PDF formatting varies:** Some agency deviation PDFs contain outlined/scanned pages or irregular letterhead layouts; unextractable pages are flagged explicitly rather than silently omitted.
 - **Model text vs binding regulation:** RFO model text and agency class deviations are informational references; check your solicitation and agency supplement for binding contract clauses.
 
 ## History
+
+### 2026-12-20: Outage Answers From a Saved Link Index
+
+- **Outage load P2:** with the 1102tools server down, every hosted call (lists, lookups, deviation links) read acquisition.gov live from Cloudflare's shared addresses. Lists, lookups by part, section title or deviation id, parts with no page, sections that aren't there and PDF links now answer from a saved list of titles, numbers and links, with no call to acquisition.gov, and say "The 1102tools copy of Acquisition.gov is unavailable right now, so this answer comes from its saved list of titles, numbers and links as of <date>; acquisition.gov was not contacted." Only reading a page's text (a part, a section, the FAQ or policy page) still goes live, and those calls take the RFO index from the saved list too. A saved list that is missing, unreadable or more than three days old is ignored, and calls are read live as before. Nothing changes while the 1102tools server is up. Not yet released.
+- **Tests:** 11 new Worker tests (`test/link-index.test.ts`). The list built from the fixture copy holds every part, card, deviation and section title and no page text; a full-size list from the saved acquisition.gov index (51 parts, 1,589 deviations) is about 1.6 MB. All 95 fixture tool cases answered during an outage match the copy's answers apart from the note (PDF cases give the official link); 80 answer from the list with nothing fetched, and the other 15 fetch only the one page whose text they read. Missing, stale, future-dated and unreadable lists fall back to live reads; refresh failures keep the stored list. Worker **55 passed**; shared edge **70 passed**; offline Python **399 passed, 3 skipped**; loader and update guards **125 passed, 1 skipped**; parity with the Python server: 179 fixture cases, 0 unexpected differences.
 
 ### 2026-12-20 Outage Pace and Government Pushback
 
