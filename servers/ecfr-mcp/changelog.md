@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.25 — 2026-12-19
+
+- Hosted: calls from the maintainer's own tests and tools are left out of usage counts by a shared secret, not by app name.
+
 ## 1.1.24
 
 Hosted only (tools, the PyPI package and local installs are unchanged): up to 60 lookups a minute per connection address can go to eCFR live (was 20); calls past that wait in line up to 30 seconds before any refusal.
