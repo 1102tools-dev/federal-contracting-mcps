@@ -54,6 +54,10 @@ QUERY_SECONDS = float(os.environ.get("USASPENDING_COPY_QUERY_SECONDS", "6"))
 THREADS = int(os.environ.get("USASPENDING_COPY_THREADS", "3"))
 MEMORY = os.environ.get("USASPENDING_COPY_MEMORY", "4GB")
 WORKERS = int(os.environ.get("USASPENDING_COPY_WORKERS", "6"))
+# When every worker is already busy, a new question waits at most this long before going live (a classroom burst
+# would otherwise queue each question for the full limit, then go live anyway).
+BUSY_SECONDS = float(os.environ.get("USASPENDING_COPY_BUSY_SECONDS", "1"))
+_IN_FLIGHT = 0  # questions handed to the executor and not finished (event-loop only)
 MAX_KEYWORD_MATCHES = 1_500_000
 FTS_MMAP_BYTES = int(os.environ.get("USASPENDING_COPY_FTS_MMAP_BYTES", str(8 * 1024 ** 3)))
 FTS_CACHE_KIB = -abs(int(os.environ.get("USASPENDING_COPY_FTS_CACHE_KIB", "262144")))  # negative = KiB
@@ -3879,9 +3883,15 @@ async def answer(request: Request) -> JSONResponse:
     method, path = str(req.get("method", "")).upper(), req.get("path")
     loop = asyncio.get_running_loop()
     holder: dict[str, Any] = {}
+    global _IN_FLIGHT
+    busy = _IN_FLIGHT >= WORKERS
+    _IN_FLIGHT += 1
     fut = loop.run_in_executor(_EXECUTOR, _run_tracked, holder, method, path, req.get("params"), req.get("body") or {})
+    fut.add_done_callback(_finished)
     # The caller may ask for a shorter limit (broad-search tools go live sooner); never a longer one.
     limit = min(QUERY_SECONDS, PATH_SECONDS.get(path, QUERY_SECONDS)) if isinstance(path, str) else QUERY_SECONDS
+    if busy:
+        limit = min(limit, BUSY_SECONDS)
     try:
         asked = float(req.get("seconds") or 0)
         if 0 < asked < limit:
@@ -3906,7 +3916,14 @@ async def answer(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+def _finished(_fut: Any) -> None:
+    global _IN_FLIGHT
+    _IN_FLIGHT -= 1
+
+
 def _run_tracked(holder: dict[str, Any], *args: Any) -> dict[str, Any]:
+    if holder.get("cancelled"):  # went live while queued: don't spend a worker on it
+        return {"pass": "timeout"}
     _TLS.holder = holder
     try:
         return _answer_sync(*args)
