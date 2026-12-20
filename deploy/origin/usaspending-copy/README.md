@@ -296,7 +296,10 @@ Source files: `FY{YYYY}_All_Assistance_Full_{YYYYMMDD}.zip` (116 columns, one Pa
 `FY(All)_All_Assistance_Delta_{YYYYMMDD}.zip` (`list_monthly_files` with `"type": "assistance"`). The Delta file's
 first column is `correction_delete_indicator` (`D` = delete; the older layout called it `correction_delete_ind`;
 deletion rows carry only the upper-cased transaction key and a date). Daily changes come from a custom export
-(`POST /api/v2/bulk_download/awards/`, `prime_award_types` `02`-`11` and `-1`, `date_type` `last_modified_date`):
+(`POST /api/v2/bulk_download/awards/`, `prime_award_types` every assistance code: `02`-`11`, `-1` and `F001`-`F010`,
+the same codes as `assistance.py`'s `GROUPS`; `date_type` `last_modified_date`). Until 2026-12-20 the request left the
+F codes out; most grant and loan transactions carry them, so the export came back empty and the copy missed every
+change after 2026-12-04 while claiming to be current. Export file:
 `All_Assistance_PrimeTransactions_<stamp>_1.csv` (more numbered files when large), the same 116 columns as the full
 files. It has no delete flag (its `correction_delete_indicator_code` is data, not a deletion): an export only adds
 and corrects.
@@ -319,11 +322,18 @@ never rebuilds one.
 
 Freshness and completeness:
 
-- `data_date`: what the full and Delta files hold (a Delta file dated D moves it to D - 1, never back).
+- `data_date`: what the full and Delta files hold, read from the data: the day of the newest `last_modified_date`
+  in them, never later than the day before the (oldest) file's date and never moved back. The file names alone
+  overstated it (2026-12: full files and a Delta file dated 12-15 whose rows ended on 12-04). `--data-date` on a
+  full build overrides it. `ameta` also keeps `newest_last_modified` (the newest timestamp the copy holds; `/health`
+  shows it, and `compare_live.py` checks it against live's last update).
 - `checked_through`: every transaction modified up to this day is in the copy. It starts at the data date and moves
-  only with a clean daily check whose window reaches back to it (or a Delta file), so it never skips a day. A clean
-  check with no rows moves it in `assistance.checked.json` beside the file (`{"copy_id", "checked_through"}`; it
-  counts only while `copy_id` names the attached file); one with rows makes a new file carrying it in `ameta`.
+  only with a daily check whose window reaches back to it, so it never skips a day; it becomes exactly the day the
+  export covers (never later than the cap for a reused file). A Delta file sets it to the new data date: a Delta file
+  proves nothing about later days, so the old file's `checked_through` is never carried past it (the next daily
+  check, in the same run, fetches from there). Only a one-day check with no rows may move it in
+  `assistance.checked.json` beside the file (`{"copy_id", "checked_through"}`; it counts only while `copy_id` names
+  the attached file); a longer window with no rows is a broken export.
 - Complete (award-level answers): the copy holds the full file of every fiscal year from FY2008 through the last
   one USAspending published a full file for (at least the year before the data date's), and `checked_through`
   reaches back to the data date. A later fiscal year with no full file (FY2027 when the copy was built: no action is
@@ -356,9 +366,10 @@ Matching USAspending (usaspending-api master, 2026-12-17):
   obligation) per fiscal period into the award category's bucket (the award's latest type: grant, direct payment,
   loans, insurance and other into Other; type -1 in no bucket). The award type filter reads each transaction's own
   type (`transaction_search`'s `award_category` vs `type`). Daily rollups make any window exact.
-- spending_by_category: awarding / funding agency and sub-agency for assistance (same sum); PSC and NAICS add
-  nothing for assistance (no codes). Recipient, country, state, CFDA and the other categories pass when assistance is
-  asked for (live names them from reference tables the files do not carry).
+- spending_by_category: awarding / funding agency for assistance (same sum); PSC and NAICS add nothing for
+  assistance (no codes). Sub-agency, recipient, country, state, CFDA and the other categories pass when assistance is
+  asked for (live names them from reference tables the files do not carry: a sub-agency row's `code` is the sub-tier
+  abbreviation, such as RUS, SBA or FEMA, with ids, its top-tier agency and slugs; the copy returned `code` None).
 - spending_by_award_count buckets by award type; its window ignores `date_type` (live passes no time period object
   there, so the default rule applies).
 - Filters: award types (one group per award search; a mix passes), agencies (exact names; awarding values OR'd,
@@ -382,11 +393,24 @@ the other failed:
 
 1. Delta files: every one listed after the copy's data date is downloaded and applied in date order (the source of
    deletions).
-2. Daily check: one export of assistance transactions modified from `checked_through` less 2 days to tomorrow. No
-   rows: `checked_through` = today in `assistance.checked.json` (no rebuild; a file USAspending made before this run
-   and handed back caps it at the day before that file was made). Rows: applied as changes (upsert by
-   `assistance_transaction_unique_key`, touched awards rebuilt), then `checked_through` = today. A check reaching
-   back more than `--assistance-max-gap-days` (30) is refused. `--assistance-no-daily` skips it.
+2. Daily check: one export of assistance transactions (every type, F codes included) modified from
+   `checked_through` less 2 days to tomorrow, applied as changes (upsert by `assistance_transaction_unique_key`,
+   touched awards rebuilt), then `checked_through` = today (a file USAspending made before this run and handed back
+   caps it at the day before that file was made, even below the old value). No rows over a window longer than one
+   day is a broken export, as for contracts: exit 8, nothing moves, the next run asks again. A check reaching back
+   more than `--assistance-max-gap-days` (30) is refused. `--assistance-no-daily` skips it.
+
+Repair (a copy whose `checked_through` claims more than it holds): one export from a given day through today, every
+type, applied as changes; `checked_through` then becomes exactly the day it covers, even when earlier than the copy
+claimed. The day must not be after the copy's current `checked_through` (apply refuses a gap) and must be within
+`--assistance-max-gap-days` (raise it for this one run if needed). Pick the day of the copy's real newest change,
+less a day (`build_assistance.py verify FILE` prints `newest_last_modified` once the file was made by this version;
+before that, `SELECT max(last_modified_date) FROM atx` on a copy of the file):
+
+    sync.py --assistance DIR --assistance-only --assistance-since YYYY-MM-DD --assistance-memory 9g
+
+Next rebuild from full files: also load `FY2027_All_Assistance_Full_*.zip` (the 2026-12 build stopped at FY2026, so
+FY2027 rows came only from the Delta file and daily exports), and pass `--last-full-fy` the newest year loaded.
 
 Changes are applied with `build_assistance.py apply` in the copy's image (no network, 5 GB cap, DuckDB 3 GB),
 checked (`verify`), and renamed over `assistance.duckdb`; the previous file stays as `assistance.prev.duckdb` (a hard
@@ -501,7 +525,10 @@ sent to the copy as a parameter.
 
 About 110 requests across every tool the copy answers or may answer (`get_award_funding` passes until the File C copy is on; the `assistance:` ones until the assistance copy
 is on; a contracts-only answer's assistance figures are not compared), each sent to the copy and to api.usaspending.gov (2 s apart);
-counts, totals, top results and award amounts are compared. Exit 1 on any mismatch. A copy pass is listed, not
+counts, totals, top results and award amounts are compared. Grant, loan and direct-payment questions ask for every
+code of the group, F codes included (`assistance.py`'s `GROUPS`). One copy-only question checks the assistance
+copy's freshness: its `newest_last_modified` (from the copy's `/health`) may trail live's awards `last_updated`
+(already asked; no extra live call) by at most 3 days. Exit 1 on any mismatch. A copy pass is listed, not
 counted. `internal_id` is null in copy answers (no bulk file has USAspending's internal ids); counted only with
 `--strict-ids`. Where live's award search amount differs from live's own award detail and the copy equals the award
 detail, it prints a note instead of a mismatch.

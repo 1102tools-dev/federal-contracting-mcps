@@ -64,9 +64,14 @@ SEARCH_FIELDS = ["Award ID", "Recipient Name", "Award Amount", "Total Outlays", 
                  "generated_internal_id", "Last Modified Date"]
 PIID_FIELDS = ["Award ID", "Recipient Name", "Description", "Award Amount", "Start Date", "End Date",
                "Awarding Agency", "Awarding Sub Agency", "generated_internal_id"]
-GRANTS = ["02", "03", "04", "05"]
-LOANS = ["07", "08"]
-DIRECT = ["06", "10"]
+# USAspending's award type groups, F codes included (the copy's assistance.py GROUPS; a test keeps them equal). Most
+# grant and loan transactions carry F001-F004 now: without them the grant questions missed most of the money.
+GRANTS = ["02", "03", "04", "05", "F001", "F002"]
+LOANS = ["07", "08", "F003", "F004"]
+DIRECT = ["06", "10", "F006", "F007"]
+# The assistance copy's newest last_modified_date (its /health) may trail live's awards last_updated by this many
+# days at most; more means the daily check has stopped picking up changes (2026-12-20: 16 days behind, unseen).
+ASSIST_FRESH_DAYS = 3
 # Grant fields the MCP tools ask for, minus Total Outlays (the copy passes it; see the README).
 GRANT_FIELDS = ["Award ID", "Recipient Name", "Recipient UEI", "Description", "Award Amount", "Award Type",
                 "Awarding Agency", "Awarding Sub Agency", "Funding Agency", "Start Date", "End Date", "CFDA Number",
@@ -348,6 +353,10 @@ def queries(today: dt.date | None = None) -> list[dict]:
         "assistance: spending_by_category awarding_subagency, loans, FY")
     add("spending_by_category", "category", "POST", cat + "funding_agency/", {"filters": {"time_period": fy},
         "limit": 10, "page": 1}, "assistance: spending_by_category funding_agency, every type, FY")
+    # Copy-only: the assistance copy's newest last_modified_date against live's last_updated (the awards_last_updated
+    # answer above; no extra live call unless that question was left out).
+    q.append({"tool": "search_awards", "kind": "freshness", "method": "GET", "path": "/health", "body": None,
+              "name": "assistance: freshness (newest last_modified_date vs live last_updated)"})
     for i in range(DAY_CHECK_LAG, DAY_CHECK_LAG + DAY_CHECK_DAYS):
         day = (today - dt.timedelta(days=i)).isoformat()
         add("spending_over_time", "day_total", "POST", sot, {"group": "fiscal_year", "filters": {
@@ -705,6 +714,8 @@ class Live:
         raise RuntimeError("unreachable")
 
 
+_HEALTH_SCRIPT = ("import sys,urllib.request\n"
+                  "sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=60).read().decode())\n")
 _EXEC_SCRIPT = ("import sys,urllib.request\n"
                 "r=urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/answer',data=sys.stdin.buffer"
                 ".read(),headers={'Content-Type':'application/json'}),timeout=120)\n"
@@ -734,6 +745,41 @@ class Copy:
                                       headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(http, timeout=self.seconds + 30) as r:
             return json.load(r)
+
+    def health(self) -> dict:
+        """The copy's GET /health."""
+        if self.container:
+            cmd = ["docker", "exec", "-i", self.container, "python3", "-c", _HEALTH_SCRIPT]
+            if self.ssh:
+                cmd = ["ssh", self.ssh, " ".join(shlex.quote(c) for c in cmd)]
+            r = subprocess.run(cmd, capture_output=True, timeout=120)
+            if r.returncode != 0:
+                raise RuntimeError(f"docker exec failed (exit {r.returncode})")
+            return json.loads(r.stdout)
+        with urllib.request.urlopen(self.url.rstrip("/") + "/health", timeout=60) as r:
+            return json.load(r)
+
+
+def cmp_freshness(live_last_updated: str, health: dict) -> list[str] | None:
+    """The assistance copy's newest last_modified_date against live's last_updated (MM/DD/YYYY). None: no
+    assistance copy to check (off, or a file from before newest_last_modified was recorded)."""
+    a = (health or {}).get("assistance") or {}
+    if not a.get("enabled") or not a.get("present"):
+        return None
+    newest = a.get("newest_last_modified")
+    if not newest:
+        return ["note: the assistance copy records no newest_last_modified yet (made before it was kept); not checked"]
+    try:
+        live_day = dt.datetime.strptime(str(live_last_updated), "%m/%d/%Y").date()
+        copy_day = dt.date.fromisoformat(str(newest)[:10])
+    except ValueError:
+        return [f"freshness: live last_updated {live_last_updated!r}, copy newest_last_modified {newest!r} unreadable"]
+    lag = (live_day - copy_day).days
+    if lag > ASSIST_FRESH_DAYS:
+        return [f"freshness: the assistance copy's newest change is {copy_day}, {lag} days before live's last update "
+                f"{live_day} (more than {ASSIST_FRESH_DAYS}; the copy claims checked through "
+                f"{a.get('checked_through')})"]
+    return []
 
 
 def _recheck_amounts(diffs: list[str], live_ans: dict, copy_ans: dict, live, out) -> list[str]:
@@ -798,6 +844,9 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
              "off_days": []}
     found: dict = {}
     for q in qs:
+        if q["kind"] == "freshness":
+            _freshness(q, copy, live, found, tally, out)
+            continue
         try:
             q = resolve_query(q, live, found)
         except Exception as e:  # noqa: BLE001
@@ -824,6 +873,8 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
             tally["live_errors"] += 1
             out(f"LIVE-ERROR {q['name']}: {type(e).__name__} {getattr(e, 'code', '')}".rstrip())
             continue
+        if q["kind"] == "last_updated":
+            found["last_updated"] = want.get("last_updated")
         tally["compared"] += 1
         diffs = COMPARE[q["kind"]](want, got["answer"])
         if q["kind"] == "awards" and diffs:
@@ -847,6 +898,51 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
         for d in notes[:4]:
             out(f"    {d[:600]}")
     return tally
+
+
+def _freshness(q: dict, copy, live, found: dict, tally: dict, out) -> None:
+    """The copy-only freshness question: live's last_updated from the awards_last_updated answer already fetched
+    (one live call only when that question was left out)."""
+    health = getattr(copy, "health", None)
+    if health is None:
+        tally["passed"] += 1
+        out(f"pass       {q['name']}: copy has no health check")
+        return
+    try:
+        h = health()
+    except Exception as e:  # noqa: BLE001
+        tally["copy_errors"] += 1
+        out(f"COPY-ERROR {q['name']}: {type(e).__name__}")
+        return
+    if not ((h or {}).get("assistance") or {}).get("enabled"):
+        tally["passed"] += 1
+        out(f"pass       {q['name']}: no assistance copy")
+        return
+    if found.get("last_updated") is None:
+        try:
+            found["last_updated"] = live("GET", "/api/v2/awards/last_updated/", None).get("last_updated")
+        except Exception as e:  # noqa: BLE001
+            tally["live_errors"] += 1
+            out(f"LIVE-ERROR {q['name']}: {type(e).__name__} {getattr(e, 'code', '')}".rstrip())
+            return
+    diffs = cmp_freshness(found["last_updated"], h)
+    if diffs is None:
+        tally["passed"] += 1
+        out(f"pass       {q['name']}: no assistance copy file")
+        return
+    tally["compared"] += 1
+    notes = [d for d in diffs if d.startswith("note: ")]
+    diffs = [d for d in diffs if not d.startswith("note: ")]
+    if diffs:
+        tally["mismatched"] += 1
+        out(f"MISMATCH   {q['name']}")
+        for d in diffs:
+            out(f"    {d}")
+    else:
+        tally["matched"] += 1
+        out(f"ok         {q['name']}")
+    for d in notes:
+        out(f"    {d}")
 
 
 def tools_from_env(paths: list[str]) -> list[str]:

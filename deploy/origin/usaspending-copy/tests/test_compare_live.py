@@ -145,7 +145,10 @@ def test_day_where_copy_has_more_than_live_is_a_note_but_a_doubled_day_is_a_mism
 
 def test_assistance_questions_and_comparisons():
     qs = [q for q in cl.queries(dt.date(2026, 12, 19)) if q["name"].startswith("assistance:")]
-    assert len(qs) >= 12 and {q["kind"] for q in qs} == {"awards", "count", "over_time", "category"}
+    assert len(qs) >= 12 and {q["kind"] for q in qs} == {"awards", "count", "over_time", "category", "freshness"}
+    # Every grant, loan and direct-payment question asks for the F codes too.
+    types = [c for q in qs for c in ((q["body"] or {}).get("filters") or {}).get("award_type_codes", [])]
+    assert {"F001", "F002", "F003", "F004", "F006", "F007"} <= set(types)
     assert all("Total Outlays" not in (q["body"] or {}).get("fields", []) for q in qs)
     note = {"messages": [cl.CONTRACTS_ONLY + ": contracts and IDVs only."]}
     live = {"results": {"contracts": 5, "idvs": 1, "grants": 9, "loans": 2, "direct_payments": 0, "other": 0}}
@@ -240,3 +243,48 @@ def test_copy_gets_query_parameters_apart_from_the_path(monkeypatch):
     monkeypatch.setattr(cl.urllib.request, "urlopen", urlopen)
     cl.Copy("http://127.0.0.1:1")("GET", "/api/v2/recipient/abc-P/?year=all", None)
     assert sent["path"] == "/api/v2/recipient/abc-P/" and sent["params"] == {"year": "all"}
+
+
+def test_assistance_freshness_against_live_last_updated():
+    """2026-12-20: the copy's newest change was 12-04 while live was updated 12-20, and nothing flagged it."""
+    h = {"assistance": {"enabled": True, "present": True, "newest_last_modified": "2026-12-04 15:31:00",
+                        "checked_through": "2026-12-20"}}
+    got = cl.cmp_freshness("12/20/2026", h)
+    assert len(got) == 1 and got[0].startswith("freshness:") and "16 days" in got[0]
+    fresh = {"assistance": {**h["assistance"], "newest_last_modified": "2026-12-19 23:00:00"}}
+    assert cl.cmp_freshness("12/20/2026", fresh) == []
+    assert cl.cmp_freshness("12/20/2026", {"assistance": {"enabled": False}}) is None
+    assert cl.cmp_freshness("12/20/2026", {}) is None
+    old = {"assistance": {"enabled": True, "present": True}}
+    assert cl.cmp_freshness("12/20/2026", old)[0].startswith("note: ")
+
+
+def test_freshness_question_uses_the_last_updated_answer_already_fetched():
+    qs = [q for q in cl.queries(dt.date(2026, 12, 19)) if q["kind"] in ("last_updated", "freshness")]
+    assert [q["kind"] for q in qs] == ["last_updated", "freshness"]
+    calls = []
+
+    class Copy:
+        def __call__(self, method, path, body):
+            return {"answer": {"last_updated": "12/20/2026"}, "data_date": "2026-12-20"}
+
+        def health(self):
+            return {"assistance": {"enabled": True, "present": True, "newest_last_modified": "2026-12-04 15:31:00"}}
+
+    def live(method, path, body):
+        calls.append(path)
+        return {"last_updated": "12/20/2026"}
+    lines = []
+    tally = cl.run(qs, Copy(), live, out=lines.append)
+    assert calls == ["/api/v2/awards/last_updated/"]  # once, for the awards_last_updated question only
+    assert tally["mismatched"] == 1 and any(x.startswith("MISMATCH   assistance: freshness") for x in lines)
+    # Left alone (--only), it asks live once itself; a copy without an assistance file is a pass.
+    calls.clear()
+    tally = cl.run(qs[1:], Copy(), live, out=lines.append)
+    assert calls == ["/api/v2/awards/last_updated/"] and tally["mismatched"] == 1
+
+    class Off(Copy):
+        def health(self):
+            return {"ok": True}
+    tally = cl.run(qs[1:], Off(), live, out=lines.append)
+    assert tally["passed"] == 1 and tally["mismatched"] == 0
