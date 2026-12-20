@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.30 — 2026-12-20
+
+- Hosted privacy notice says what the local version trades off.
+
 ## 1.1.29 — 2026-12-20
 
 - Hosted: privacy notice says corrections and recent changes come from lists the 1102tools server saves from eCFR hourly.
