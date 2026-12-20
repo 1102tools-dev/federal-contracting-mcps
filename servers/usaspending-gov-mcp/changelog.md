@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.54 — 2026-12-20
+
+- Hosted: autocomplete_naics answers from the copy when every match fits the limit (12 of 12 matched live side by side); otherwise it goes to live.
+
 ## 1.0.53 — 2026-12-20
 
 - Hosted: answers that asked USAspending carry X-1102tools-Source-Ms (USAspending's own time) and X-1102tools-Wait-Ms (the wait for a pacer turn), for the public speed card.
