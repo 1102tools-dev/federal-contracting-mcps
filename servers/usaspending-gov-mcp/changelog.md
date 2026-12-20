@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.51 — 2026-12-20
+
+- Hosted: privacy notice says most answers now come from the 1102tools copy of USAspending's public award records, so those searches are never sent to USAspending.
+
 ## 1.0.50 — 2026-12-20
 
 - Hosted: autocomplete_cfda answers from the 1102tools copy, using USAspending's own assistance listing rows saved and checked against live (118 answers checked, 0 differ); searches whose order the copy cannot prove still go to USAspending live.
