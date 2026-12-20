@@ -3817,7 +3817,7 @@ def _path_seconds(raw: str) -> dict[str, float]:
 # Shorter query limits for some paths ("path=seconds,..."): a keyword transaction search the copy has not finished
 # by then is sent to live (the caller remembers it as slow) instead of holding the call for the full limit.
 PATH_SECONDS = _path_seconds(os.environ.get("USASPENDING_COPY_PATH_SECONDS",
-                                            "/api/v2/search/spending_by_transaction/=3"))
+                                            "/api/v2/search/spending_by_transaction/=3,/api/v2/search/spending_by_award/=2.5"))
 
 LATENCY_BUCKETS = ((0.25, "<0.25"), (0.5, "<0.5"), (1.0, "<1"), (2.0, "<2"), (4.0, "<4"), (8.0, "<8"))
 _STATS: dict[str, dict[str, dict[str, int]]] = {}
