@@ -10,7 +10,8 @@
 # the container's /data/ecfr-lists.json): only what moved or is 20 hours old is
 # fetched, so each list is re-read at least daily. A failed lists run is logged
 # and leaves the refresh's result alone; the server sends both tools to eCFR
-# live once a saved list is 26 hours old.
+# live once a saved list is 26 hours old, and copy-health.py alarms when
+# last-ok-lists is that old.
 #
 # Every command writes the same ecfr.sqlite and stages the same $DATA/src and
 # $DATA/venv, so they take turns on $DATA/.sync.lock, held from staging to the

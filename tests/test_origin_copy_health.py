@@ -215,3 +215,20 @@ def test_updater_attention_file_is_reported(tmp_path):
     problems, warnings = ch.updater_problems(stamp, now)
     assert problems == ["mcp-origin-update needs a look: ecfr: waiting for the Worker to deploy 1234567"]
     assert warnings == []
+
+
+def test_ecfr_saved_lists_stamp(tmp_path: Path) -> None:
+    now = dt.datetime.now(dt.timezone.utc)
+    assert ch.ecfr_lists_problems(tmp_path, now) == ([], []), "no eCFR copy here: nothing to check"
+    (tmp_path / "ecfr-copy").mkdir()
+    assert ch.ecfr_lists_problems(tmp_path, now) == ([], ["ecfr saved lists: no successful lists run recorded yet"])
+    stamp = tmp_path / "ecfr-copy" / "last-ok-lists"
+    stamp.touch()
+    old = (now - dt.timedelta(hours=25)).timestamp()
+    os.utime(stamp, (old, old))
+    assert ch.ecfr_lists_problems(tmp_path, now) == ([], [])
+    old = (now - dt.timedelta(hours=27)).timestamp()
+    os.utime(stamp, (old, old))
+    problems, warnings = ch.ecfr_lists_problems(tmp_path, now)
+    assert warnings == [] and len(problems) == 1
+    assert "27 hours ago" in problems[0] and "going to eCFR live" in problems[0]

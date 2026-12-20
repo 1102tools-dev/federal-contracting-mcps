@@ -13,6 +13,10 @@ check runs on the origin server itself and looks for:
   the USAspending copy; the last successful refresh
   (last-ok stamp written by copy-sync.sh / ecfr-copy-sync.sh) for the eCFR
   and Acquisition.gov copies
+- eCFR saved lists (find_recent_changes, get_corrections): the last-ok-lists
+  stamp ecfr-copy-sync.sh writes after a successful lists run older than
+  ECFR_LISTS_MAX_AGE_HOURS, the age past which the server quietly sends both
+  tools to eCFR live (a missing stamp is a warning)
 - a DISABLED file in any copy's data directory (every request passes through)
 - USAspending copy: hot_error set, or its warm lists failed
 - SAM.gov archive: pin_error set, pinned_bytes 0, warmer error, or warmer or
@@ -75,6 +79,8 @@ STAMPED = {
     "acquisition-gov": ("acquisition-gov-copy", "last-ok", "last-refresh.json"),
 }
 DATA_DIRS = ("usaspending-copy", "ecfr-copy", "acquisition-gov-copy")
+# The eCFR server answers from saved lists younger than this (deploy/ecfr/src/lists.ts LISTS_MAX_AGE_HOURS).
+ECFR_LISTS_MAX_AGE_HOURS = 26
 
 
 def now_utc() -> dt.datetime:
@@ -286,6 +292,24 @@ def stamped_problems(var: Path, now: dt.datetime) -> list[str]:
     return out
 
 
+def ecfr_lists_problems(var: Path, now: dt.datetime) -> tuple[list[str], list[str]]:
+    """(problems, warnings) from the stamp a successful eCFR lists run writes."""
+    base = var / "ecfr-copy"
+    if not base.is_dir():
+        return [], []
+    try:
+        when = dt.datetime.fromtimestamp((base / "last-ok-lists").stat().st_mtime, dt.timezone.utc)
+    except FileNotFoundError:
+        return [], ["ecfr saved lists: no successful lists run recorded yet"]
+    except OSError as e:
+        return [f"ecfr saved lists: success stamp unreadable ({type(e).__name__})"], []
+    hours = (now - when).total_seconds() / 3600
+    if hours > ECFR_LISTS_MAX_AGE_HOURS:
+        return [f"ecfr saved lists: last successful lists run {when:%Y-%m-%d %H:%M}Z, {hours:.0f} hours ago "
+                "(find_recent_changes and get_corrections are going to eCFR live)"], []
+    return [], []
+
+
 def disabled_files(var: Path) -> list[str]:
     return [f"{d}: DISABLED file present" for d in DATA_DIRS if (var / d / "DISABLED").exists()]
 
@@ -337,7 +361,8 @@ def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict, list[str
         problems.append(f"usaspending: /health unreadable ({type(e).__name__}: {str(e)[:120]})")
     problems += stamped_problems(VAR, now)
     problems += disabled_files(VAR)
-    for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), updater_problems(UPDATE_STAMP, now)):
+    for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), updater_problems(UPDATE_STAMP, now),
+                          ecfr_lists_problems(VAR, now)):
         problems += found
         warnings += warned
     return problems, memory, warnings
