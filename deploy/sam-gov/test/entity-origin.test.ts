@@ -140,16 +140,13 @@ test("with ENTITY_ORIGIN on, search_entities reads the origin's daily copy at /e
   assert.ok(calls.length > 0 && calls.every(url => url === "https://sam-history-origin.example/entities/query"));
 });
 
-test("when the origin cannot answer, D1's monthly copy answers, labeled degraded and never cached", async () => {
-  const origin = entityDb(apiRecord), d1 = entityDb(monthlyRecord);
+test("when the origin cannot answer, the answer is a temporarily-unavailable error and D1 is not read (no fallback since 2026-12-21)", async () => {
+  const origin = entityDb(apiRecord);
   const calls: string[] = [], cache = memoryCache();
-  const env = {DB: d1.db, ENTITY_DB: d1.db, ...ORIGIN, ENTITY_ORIGIN: "on", ENTITY_ORIGIN_FETCH: originFetch(origin.sqlite, calls, true), ANSWER_CACHE: cache} as any;
+  const env = {DB: origin.db, ...ORIGIN, ENTITY_ORIGIN: "on", ENTITY_ORIGIN_FETCH: originFetch(origin.sqlite, calls, true), ANSWER_CACHE: cache} as any;
   const response: any = await handleMessage(call({uei: UEI}), env);
-  const data = response.result.structuredContent;
-  assert.equal(response.result.isError, undefined);
-  assert.equal(data.degraded, true);
-  assert.equal(data.notes[0], ENTITY_ORIGIN_DEGRADED_NOTE);
-  assert.equal(data.entityData[0].entityRegistration.registrationDate, "2026-04-29");
+  assert.equal(response.result.isError, true);
+  assert.match(response.result.content[0].text, /temporarily unavailable/);
   assert.ok(calls.length > 0);
   assert.equal(cache.store.size, 0);
 });

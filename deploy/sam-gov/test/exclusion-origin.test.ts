@@ -187,37 +187,23 @@ test("each switch moves only its own dataset: EXCLUSION_ORIGIN alone, ENTITY_ORI
   assert.deepEqual(e.sent.map(s => s.params), [["entities", "exclusions"]]);
 });
 
-test("an unreachable origin: D1 answers labeled degraded (never cached) while the fallback stays; an error once it is removed", async () => {
+test("an unreachable origin is a temporarily-unavailable error and D1 is never read (no fallback since 2026-12-21)", async () => {
   const sent: Sent[] = [], urls: string[] = [], store = new Map<string, string>();
   const cache = {match: async (key: Request) => store.has(key.url) ? new Response(store.get(key.url)) : undefined,
     put: async (key: Request, response: Response) => { store.set(key.url, await response.text()); }};
   const {d1Env} = envs();
-  const env = {...d1Env, EXCLUSION_ORIGIN: "on", ENTITY_ORIGIN_FETCH: originFetch(sent, urls, true), ANSWER_CACHE: cache};
-  const fromD1 = answer(await handleMessage(call("search_exclusions", {entity_name: "Coronado"}), d1Env)) as any;
-  const degraded = answer(await handleMessage(call("search_exclusions", {entity_name: "Coronado"}), env)) as any;
+  const log: string[] = [];
+  const env = {...d1Env, EXCLUSION_ORIGIN: "on", ENTITY_ORIGIN_FETCH: originFetch(sent, urls, true), ANSWER_CACHE: cache,
+    ENTITY_DB: d1(d1Sqlite, log), NAME_INDEX_DB: d1(namesSqlite, log)};
+  assert.equal(D1_FALLBACK.exclusions, false);
+  const response: any = await handleMessage(call("search_exclusions", {entity_name: "Coronado"}), env);
   assert.ok(urls.length > 0);
-  assert.equal(degraded.degraded, true);
-  assert.deepEqual(degraded.notes, [EXCLUSION_ORIGIN_DEGRADED_NOTE, ...fromD1.notes]);
-  assert.ok(!degraded.notes.includes(ENTITY_ORIGIN_DEGRADED_NOTE));
-  assert.deepEqual(degraded.excludedEntity, fromD1.excludedEntity);
-  assert.equal(store.size, 0, "a degraded answer is not cached");
-  const status = answer(await handleMessage(call("get_data_status", {}), env)) as any;
-  assert.equal(status.degraded, true);
-  assert.equal(status.notes[0], EXCLUSION_ORIGIN_DEGRADED_NOTE);
-  // The later step (no D1 fallback): an unreachable origin is an error, and D1 is never read.
-  const saved = D1_FALLBACK.exclusions;
-  (D1_FALLBACK as Record<string, boolean>).exclusions = false;
-  try {
-    const log: string[] = [];
-    const noFallback = {...env, ENTITY_DB: d1(d1Sqlite, log), NAME_INDEX_DB: d1(namesSqlite, log)};
-    const response: any = await handleMessage(call("search_exclusions", {entity_name: "Coronado"}), noFallback);
-    assert.equal(response.result.isError, true);
-    assert.match(response.result.content[0].text, /temporarily unavailable/);
-    assert.deepEqual(log, []);
-  } finally {
-    (D1_FALLBACK as Record<string, boolean>).exclusions = saved;
-  }
+  assert.equal(response.result.isError, true);
+  assert.match(response.result.content[0].text, /temporarily unavailable/);
+  assert.deepEqual(log, []);
+  assert.equal(store.size, 0);
 });
+
 
 /** Keeps the fixture of every distinct statement the origin path sends (first parameters seen) current. */
 function writeOrCheckSqlFixture(sent: Sent[]) {
