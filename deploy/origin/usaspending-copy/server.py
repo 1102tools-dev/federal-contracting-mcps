@@ -1471,8 +1471,10 @@ def _assistance_counts(db: Any, filters: dict[str, Any]) -> dict[str, int] | Non
     try:
         meta = asst.ready(db)
         return asst.award_counts(db, meta, filters)
-    except Pass:
-        if filters.get("program_numbers"):
+    except Pass as p:
+        # The assistance copy missing part of the current fiscal year (asst.fy_gap_start): the whole count goes live,
+        # not a contracts-only answer showing 0 grants.
+        if filters.get("program_numbers") or str(p) == asst.GAP_REASON:
             raise
         return None
 
@@ -2017,6 +2019,28 @@ def _piid_like(word: str) -> bool:
     return bool(re.fullmatch(r"[0-9A-Z-]{9,}", w) and re.search(r"[0-9]", w) and re.search(r"[A-Z]", w))
 
 
+def _tx_piid_prefix_guard(db: Any, words: Any) -> None:
+    """Pass ("tx_keyword_piid_prefix") when a transaction-search keyword begins a longer contract number. Live's
+    transaction search (keyword_search) matches contract numbers only whole; the award search and counts match a
+    prefix (_piid_like_rowids), which the transaction search shares. Fifth-round sweep 2026-12-21: "70B04C25F0000013"
+    FY2025-FY2027, copy 5 transactions (70B04C25F00000133 to 139), live 0; "hhsn" in FY2027 Q1, copy 46, live 8."""
+    for w in words if isinstance(words, list) else []:
+        u = str(w).strip().upper()
+        if not u or not re.fullmatch(r"[0-9A-Z-]+", u):
+            continue  # no contract number holds a space or other character
+        if _hot("piid_prefix"):
+            # Sorted by PIID: strictly after u and before its successor means a longer PIID that starts with u.
+            hit = db.execute("SELECT 1 FROM hot.piid_prefix WHERE award_id_piid > ? AND award_id_piid < ? "
+                             "AND starts_with(award_id_piid, ?) LIMIT 1", [u, u[:-1] + chr(ord(u[-1]) + 1), u]).fetchone()
+        elif _hot("award_display"):
+            raise Pass("tx_keyword_piid_prefix")  # a hot file built before piid_prefix: as _piid_like_rowids
+        else:
+            hit = db.execute("SELECT 1 FROM awards WHERE starts_with(award_id_piid, ?) AND award_id_piid <> ? LIMIT 1",
+                             [u, u]).fetchone()
+        if hit:
+            raise Pass("tx_keyword_piid_prefix")
+
+
 def _tx_keyword_match(db: Any, fts: sqlite3.Connection, words: Any, wide: bool = False,
                       names: dict[str, set[str]] | None = None) -> tuple[set[int], set[int], str | None]:
     """(award rowids whose every transaction matches, award rowids where only some transaction descriptions
@@ -2126,6 +2150,7 @@ def spending_by_transaction(body: dict[str, Any]) -> dict[str, Any]:
     lo = offset - 1 if offset else 0
     want = limit + 1 + (1 if offset else 0)
     if words:
+        _tx_piid_prefix_guard(db, words)
         rows = _tx_keyword_rows(db, fts, words, where, args, col, order_by, show, want, lo)
     else:
         rows = db.execute(f"SELECT {show_sql} FROM tx a WHERE " + " AND ".join(where or ["TRUE"]) +
@@ -2874,7 +2899,9 @@ def _assistance_part(run: Any, codes: list[str] | None) -> Any:
     try:
         db, _fts = _connections()
         return run(db, asst.ready(db))
-    except Pass:
+    except Pass as p:
+        if str(p) == asst.GAP_REASON:  # part of the current fiscal year missing: live, not contracts-only
+            raise
         if codes and not set(codes) & (set(CONTRACT_CODES) | set(IDV_CODES)):
             raise
         return None
@@ -3233,8 +3260,13 @@ def _category_with_assistance(category: str, filters: dict[str, Any], words: Any
         if words:
             raise Pass("assistance_keywords")
         if category in ("psc", "naics"):
-            # Assistance transactions carry no PSC or NAICS code: they add no rows. Still check the filters.
-            asst.check_tx_window(meta, start, end)
+            # Assistance transactions carry no PSC or NAICS code: they add no rows. Still check the filters (a
+            # missing part of the current fiscal year changes no row here).
+            try:
+                asst.check_tx_window(meta, start, end)
+            except Pass as p:
+                if str(p) != asst.GAP_REASON:
+                    raise
             asst.tx_filters(meta, filters, codes, start, end)
             return {}
         if category not in asst.CATEGORY_COLS:

@@ -514,6 +514,50 @@ def test_stale_or_missing_copy(srv, monkeypatch):
     assert srv.CONTRACTS_ONLY_NOTE in mixed["messages"]
 
 
+def test_current_fiscal_year_without_its_full_file_goes_live(srv, monkeypatch):
+    # Fifth-round sweep 2026-12-21: the copy held full files for FY2008-FY2026 only, with data dated 2026-12-14
+    # (FY2027). FY2027 actions changed before the daily checks began (Oct 1 to mid-November) are in no file it read,
+    # yet it counted itself complete. Grants in October 2026: copy $62.4B, live $258.5B; NASA grants with an action
+    # in FY2027 Q1: copy 503, live 995; Johns Hopkins grants by action date in FY2026: copy 2,368, live 2,345 (their
+    # FY2027 action, missing, is their latest). Until that year's full file is in, the answers it can change go live.
+    import assistance
+    real = assistance.effective
+    held = build_assistance.fiscal_year(DATA_DATE) - 1
+    monkeypatch.setattr(assistance, "effective", lambda m: {**real(m), "full_fys_through": held})
+    srv._CACHE.clear()
+    gap = assistance.GAP_REASON
+    gap_start = f"{held}-10-01"
+    # Award-level answers read each award's latest action, from any year: every window goes live, whole.
+    for body in ({"filters": {"time_period": [{"start_date": "2019-10-01", "end_date": "2020-12-31"}]}},
+                 {"filters": {"time_period": [{"start_date": "2019-10-01", "end_date": "2020-12-31",
+                                               "date_type": "action_date"}]}},
+                 {"filters": {"award_ids": ["G-FAIN-1"]}}):
+        assert ask(srv, "POST", CNT, body) == {"pass": gap}, body
+    assert ask(srv, "POST", SBA, {"subawards": False, "limit": 2, "page": 1, "sort": "Award Amount", "order": "desc",
+                                  "filters": {"award_type_codes": GRANTS, "time_period": [
+                                      {"start_date": "2017-10-01", "end_date": str(TODAY)}]},
+                                  "fields": ["Award ID", "Award Amount"]}) == {"pass": gap}
+    # Transaction sums: a window reaching into that year goes live (with contracts asked for too, not contracts-only).
+    recent = [{"start_date": gap_start, "end_date": str(TODAY)}]
+    assert ask(srv, "POST", SOT, {"group": "fiscal_year", "filters": {"award_type_codes": GRANTS,
+                                                                      "time_period": recent}}) == {"pass": gap}
+    assert ask(srv, "POST", SOT, {"group": "fiscal_year", "filters": {"time_period": recent}}) == {"pass": gap}
+    assert ask(srv, "POST", CAT + "awarding_agency/", {"filters": {"time_period": recent}}) == {"pass": gap}
+    # A contracts-only filter counts no assistance award: still answered from the copy.
+    naics = ask(srv, "POST", CNT, {"filters": {"naics_codes": ["541512"]}})["answer"]["results"]
+    assert naics["grants"] == 0 and naics["contracts"] >= 1
+    # Spending by PSC or NAICS: assistance adds no rows, so the copy still answers.
+    assert ask(srv, "POST", CAT + "naics/", {"filters": {"time_period": recent}})["answer"]["results"]
+    # A window that ends before that year is still answered from the copy.
+    old = {"group": "fiscal_year", "filters": {"award_type_codes": GRANTS, "time_period": [
+        {"start_date": "2018-10-01", "end_date": "2019-09-30"}]}}
+    assert ask(srv, "POST", SOT, old)["answer"]["results"][0]["Grant_Obligations"] == 100
+    # With that year's full file held, nothing changes.
+    monkeypatch.setattr(assistance, "effective", real)
+    srv._CACHE.clear()
+    assert "answer" in ask(srv, "POST", CNT, {"filters": {"award_ids": ["G-FAIN-1"]}})
+
+
 def test_file_swap_is_picked_up(srv, tmp_path, monkeypatch):
     import assistance
     monkeypatch.setattr(assistance, "RECHECK_SECONDS", 0.0)
