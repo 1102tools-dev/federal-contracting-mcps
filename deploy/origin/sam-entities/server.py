@@ -5,7 +5,8 @@ Same contract as the sam-history server (POST /query with {sql, params} or
 it reads D1. Behind the nginx gateway, which checks X-Origin-Auth. Defense in depth:
   1. URI mode=ro + PRAGMA query_only + trusted_schema=OFF
   2. an authorizer that allows only SELECT and reads of the entity, exclusion,
-     name-index and status tables (no writes, DDL, PRAGMA, ATTACH, sqlite_master)
+     name-index and status tables, and no-column reads of the Worker's CTEs
+     (no writes, DDL, PRAGMA, ATTACH, sqlite_master)
   3. a per-request deadline (progress handler) and bounded batch, rows and response
   4. a concurrency limit
 A loader commit or a swapped-in rebuild changes the data version, which empties the
@@ -54,6 +55,10 @@ ALLOWED_TABLES = frozenset({
     *(f"entities_name_index{s}" for s in _FTS_SUFFIXES),
     *(f"exclusions_name_index{s}" for s in _FTS_SUFFIXES),
 })
+# The Worker's CTE names. SQLite asks to read a CTE (with an empty column name) when a query reads none of its
+# columns, as the entity name search's total count does (SELECT 1 FROM matched_keys); reading a CTE reads only
+# tables the authorizer already checked. Allowed only for that no-column read; none of these is a table here.
+WORKER_CTES = frozenset({"cand", "candidates", "counts", "matched_keys", "matched_names", "matches", "naics_hits", "sba_hits", "selected"})
 BLOCKED_FUNCTIONS = frozenset({"load_extension", "fts3_tokenizer", "sqlite_compileoption_used", "sqlite_compileoption_get", "readfile", "writefile"})
 
 _EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT, thread_name_prefix="sqlite")
@@ -79,7 +84,7 @@ def authorizer(action: int, arg1: str | None, arg2: str | None, _db: str | None,
     if action == sqlite3.SQLITE_SELECT:
         return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_READ:
-        return sqlite3.SQLITE_OK if arg1 in ALLOWED_TABLES else sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK if arg1 in ALLOWED_TABLES or (arg2 == "" and arg1 in WORKER_CTES) else sqlite3.SQLITE_DENY
     if action == sqlite3.SQLITE_FUNCTION:
         return sqlite3.SQLITE_DENY if arg2 and arg2.lower() in BLOCKED_FUNCTIONS else sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
