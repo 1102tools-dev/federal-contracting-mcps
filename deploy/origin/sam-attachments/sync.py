@@ -32,7 +32,9 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import zipfile
+import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -138,6 +140,58 @@ def is_transient_status(st: str | None) -> bool:
 def is_stale_empty_pdf_blob(ext: str | None, status: str | None, text_chars: int | None) -> bool:
     """A PDF cached as "ok" with no text: extracted before image-less pages went to OCR. Re-extract it."""
     return (ext or "").lower() == ".pdf" and status == "ok" and not text_chars
+
+
+# Characters a text layer uses to pad forms and draw lines; left out when judging whether text is readable.
+_FILL_CHARS = set("_.-\u2013\u2014=*|\u2022\u00b7")
+_PAGE_MARKER_RE = re.compile(r"^--- Page \d+ ---$", re.M)
+# Control and private-use characters: readable text (and OCR output) has none or a few.
+_SUSPECT_RE = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x9f\ue000-\uf8ff\ufffd]")
+
+
+def fix_symbol_font_text(text: str) -> str:
+    """Text set in a symbol-encoded font comes out as U+F020-U+F07E (U+F000 + ASCII): "SEE ADDENDUM" as
+    U+F053 U+F045 ... When most of a page is in that range, shift it back to ASCII."""
+    if not text:
+        return text
+    chars = [ch for ch in text if not ch.isspace()]
+    sym = sum(1 for ch in chars if 0xF020 <= ord(ch) <= 0xF07E)
+    if not chars or sym / len(chars) < 0.5:
+        return text
+    return "".join(chr(ord(ch) - 0xF000) if 0xF020 <= ord(ch) <= 0xF07E else ch for ch in text)
+
+
+def is_unreadable_text(text: str, codes_only: bool = False) -> bool:
+    """True when a text layer is glyph codes, not words: fonts with no character map come out as control
+    characters (December 2026: 509 wage determinations and forms served as status "ok" with ~45,000
+    characters of \\x01\\x02\\x03...). Readable pages have letters and digits in 85%+ of their characters
+    (a stray \\x03 used as a space stays under 3%); the unreadable ones fall well past these limits.
+    codes_only judges by control and private-use characters alone, for text that may include OCR output
+    (OCR of a drawing can be mostly symbols, but never control characters)."""
+    chars = [ch for ch in text if not ch.isspace() and ch not in _FILL_CHARS and not 0x2500 <= ord(ch) <= 0x257F]
+    if len(chars) < 20:
+        return False
+    n = len(chars)
+    ctrl = sum(1 for ch in chars if ch == "\ufffd" or unicodedata.category(ch) in ("Cc", "Cn"))
+    pua = sum(1 for ch in chars if unicodedata.category(ch) == "Co")
+    alnum = sum(1 for ch in chars if unicodedata.category(ch)[0] in "LN")
+    return ctrl / n >= 0.04 or pua / n >= 0.3 or (not codes_only and alnum / n < 0.5)
+
+
+def unreadable_page_count(text: str | None) -> int:
+    """Pages (or the whole text, when it has no page markers) of cached text that are glyph codes."""
+    if not text or not _SUSPECT_RE.search(text):
+        return 0
+    segments = _PAGE_MARKER_RE.split(text)
+    if len(segments) > 1:
+        segments = segments[1:]
+    return sum(1 for seg in segments if is_unreadable_text(fix_symbol_font_text(seg), codes_only=True))
+
+
+def is_stale_unreadable_blob(ext: str | None, status: str | None, text: str | None) -> bool:
+    """A PDF cached as "ok"/"ok_ocr" with pages of glyph codes: extracted before such pages went to OCR.
+    Re-extraction never stores glyph codes, so this cannot loop."""
+    return (ext or "").lower() == ".pdf" and (status or "").startswith("ok") and unreadable_page_count(text) > 0
 
 
 def strip_nul(text: str) -> str:
@@ -280,8 +334,14 @@ def _extract_pdf(data: bytes, q) -> None:
         pages = len(doc)
         page_texts: dict[int, str] = {}
         scanned_idx: list[int] = []
+        unreadable_idx: set[int] = set()
         for i, page in enumerate(doc):
-            t = (page.get_text("text") or "").strip()
+            t = fix_symbol_font_text((page.get_text("text") or "").strip())
+            if t and is_unreadable_text(t):
+                # Glyph codes from a font with no character map: never kept as text; OCR reads the page.
+                unreadable_idx.add(i)
+                scanned_idx.append(i)
+                continue
             # A page with (almost) no text layer goes to OCR whether or not it lists images: wage
             # determinations, conformed copies and scans placed inside form objects draw their text
             # as vector paths or nested images, so get_images() is empty and the page was kept as "ok"
@@ -292,6 +352,22 @@ def _extract_pdf(data: bytes, q) -> None:
                 page_texts[i] = t
         scanned = len(scanned_idx)
 
+        def unrecovered_note(notes: list[str]) -> list[str]:
+            lost = sorted(i + 1 for i in unreadable_idx if i not in page_texts)
+            if lost:
+                shown = ", ".join(str(n) for n in lost[:20]) + (f" and {len(lost) - 20} more" if len(lost) > 20 else "")
+                notes.append(f"--- [Unreadable text (a font with no character map) on page{'s' if len(lost) > 1 else ''} {shown} "
+                             f"was not recovered — open original on SAM.gov] ---")
+            return notes
+
+        def final_status(st: str) -> str:
+            if pages > 0 and not page_texts:
+                # Nothing came out of the text layer or OCR: never report an empty file as "ok".
+                return "needs_ocr"
+            if st in ("ok", "ok_ocr") and any(i not in page_texts for i in unreadable_idx):
+                return "partly_unreadable"
+            return st
+
         def assemble(notes: list[str]) -> str:
             parts = [f"--- Page {i+1} ---\n{page_texts[i]}" for i in sorted(page_texts)]
             parts.extend(notes)
@@ -299,7 +375,7 @@ def _extract_pdf(data: bytes, q) -> None:
 
         base_st = "needs_ocr" if (pages > 0 and (scanned >= pages or not page_texts)) else "ok"
         if not (OCR_AVAILABLE and scanned_idx):
-            q.put(("final", (assemble([]), pages, scanned, base_st)))
+            q.put(("final", (assemble(unrecovered_note([])), pages, scanned, final_status(base_st))))
             return
         q.put(("partial", (assemble([]), pages, scanned, base_st)))
 
@@ -343,10 +419,7 @@ def _extract_pdf(data: bytes, q) -> None:
             st = "ok_ocr_partial" if budget_hit else "ok_ocr"
         else:
             st = base_st
-        if pages > 0 and not page_texts:
-            # Nothing came out of the text layer or OCR: never report an empty file as "ok".
-            st = "needs_ocr"
-        q.put(("final", (assemble(notes), pages, scanned, st)))
+        q.put(("final", (assemble(unrecovered_note(notes)), pages, scanned, final_status(st))))
     finally:
         try:
             doc.close()
@@ -372,11 +445,16 @@ def _extract_text_inner(data: bytes, filename: str) -> tuple[str, int, int, str]
         try:
             doc = Document(io.BytesIO(data))
             parts = [p.text for p in doc.paragraphs if p.text.strip()]
+            seen = {p.strip() for p in parts}
             for tbl in doc.tables:
                 for row in tbl.rows:
                     cells = [c.text.strip() for c in row.cells if c.text.strip()]
                     if cells:
                         parts.append(" | ".join(cells))
+                        seen.update(line.strip() for c in cells for line in c.split("\n"))
+            extra = docx_uncovered_paragraphs(data, seen)
+            if extra:
+                parts.append("=== Text boxes, content controls and nested tables ===\n" + "\n".join(extra))
             return "\n".join(parts), 0, 0, "ok"
         except Exception as e:
             return "", 0, 0, f"docx_error:{type(e).__name__}"
@@ -412,6 +490,60 @@ def _extract_text_inner(data: bytes, filename: str) -> tuple[str, int, int, str]
         return "", 0, 0, f"legacy_office_skipped:{ext}"
     else:
         return "", 0, 0, f"unsupported_ext:{ext or 'none'}"
+
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+
+
+def docx_uncovered_paragraphs(data: bytes, seen: set[str]) -> list[str]:
+    """Paragraphs python-docx's paragraphs and tables leave out, in document order: text boxes (forms
+    converted from PDF keep all their text there; December 2026: an SF-30 amendment served as "ok" with
+    over half its words missing), content controls and nested tables. Skips each text box's legacy copy
+    (mc:Fallback) and paragraphs already in `seen`."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            root = ET.fromstring(zf.read("word/document.xml"))
+    except Exception:
+        return []
+    body = root.find(f"{_W}body")
+    if body is None:
+        return []
+    out: list[str] = []
+    emitted: set[str] = set()
+
+    def own_text(p) -> str:
+        # The paragraph's own runs; a text box anchored in it is its own paragraphs, read separately.
+        buf: list[str] = []
+
+        def walk(el) -> None:
+            for child in el:
+                if child.tag in (f"{_W}txbxContent", _MC_FALLBACK, f"{_W}p"):
+                    continue
+                if child.tag == f"{_W}t":
+                    buf.append(child.text or "")
+                elif child.tag == f"{_W}tab":
+                    buf.append("\t")
+                elif child.tag in (f"{_W}br", f"{_W}cr"):
+                    buf.append("\n")
+                walk(child)
+
+        walk(p)
+        return "".join(buf)
+
+    def visit(el) -> None:
+        for child in el:
+            if child.tag == _MC_FALLBACK:
+                continue
+            if child.tag == f"{_W}p":
+                t = own_text(child).strip()
+                if t and t not in seen and t not in emitted:
+                    emitted.add(t)
+                    out.append(t)
+            visit(child)
+
+    visit(body)
+    return out
 
 
 def unpack_recursive(data: bytes, filename: str, depth: int = 0) -> list[tuple[str, bytes]]:
@@ -889,6 +1021,11 @@ def run_sync(days: int):
                                 if row and is_stale_empty_pdf_blob(Path(item_name).suffix, row[3], row[0]):
                                     conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
                                     stats["empty_pdf_blob_evicted"] += 1
+                                    row = None
+                                if row and row[4] and is_stale_unreadable_blob(
+                                        Path(item_name).suffix, row[3], gzip.decompress(row[4]).decode("utf-8", "replace")):
+                                    conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
+                                    stats["unreadable_pdf_blob_evicted"] += 1
                                     row = None
                                 if row:
                                     stats["dedupe_hits"] += 1

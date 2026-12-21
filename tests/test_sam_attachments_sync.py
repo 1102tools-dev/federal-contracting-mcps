@@ -161,3 +161,87 @@ def test_cached_empty_ok_pdfs_are_re_extracted(monkeypatch, tmp_path: Path) -> N
     assert not sync.is_stale_empty_pdf_blob(".pdf", "ok", 3462)
     assert not sync.is_stale_empty_pdf_blob(".pdf", "needs_ocr", 0)  # already re-extracted: no loop
     assert not sync.is_stale_empty_pdf_blob(".docx", "ok", 0)
+
+
+# December 2026 sweep: 509 cached PDFs (mostly wage determinations) had a text layer of glyph codes from
+# fonts with no character map, about 45,000 characters of \x01\x02\x03..., served as status "ok".
+GLYPH_CODES = "\x00\x01\n\x02\x03\x04\x05\x06\x07\x03\x02\x00\x08\t\x00\x0b\x04\x03\x00\x0c\x03\x07\x03\x02\r\x05\x0e\x0b\x07" * 20
+WD_OCR = "REGISTER OF WAGE DETERMINATIONS UNDER THE SERVICE CONTRACT ACT. Wage Determination No.: 2015-5689"
+
+
+def test_unreadable_text_layer_goes_to_ocr(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    text, n_pages, scanned, status = _extract(sync, monkeypatch, [GLYPH_CODES, GLYPH_CODES], WD_OCR)
+    assert (n_pages, scanned, status) == (2, 2, "ok_ocr")
+    assert WD_OCR in text and "\x02" not in text and "\x03" not in text
+
+
+def test_unreadable_pages_are_never_kept_as_text(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    for ocr_available in (True, False):
+        # Every page unreadable and OCR got nothing: no text, never "ok".
+        text, _pages, _scanned, status = _extract(sync, monkeypatch, [GLYPH_CODES], "", ocr_available)
+        assert status == "needs_ocr" and "\x02" not in text
+        # One readable page, one unreadable one OCR could not read: the file says it is partial.
+        body = "SECTION C - PERFORMANCE WORK STATEMENT. The contractor shall provide all labor and materials."
+        text, _pages, _scanned, status = _extract(sync, monkeypatch, [body, GLYPH_CODES], "", ocr_available)
+        assert status == "partly_unreadable" and body in text and "\x02" not in text
+        assert "Unreadable text (a font with no character map) on page 2 was not recovered" in text
+
+
+def test_symbol_font_text_is_shifted_back_to_ascii(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    symbol = "".join(chr(0xF000 + ord(c)) if c != "\n" else c for c in "SEE ADDENDUM IS CHECKED\nPAYMENT WILL BE MADE BY CODE")
+    text, _pages, scanned, status = _extract(sync, monkeypatch, [symbol], "")
+    assert (scanned, status) == (0, "ok") and "SEE ADDENDUM IS CHECKED" in text
+    # A few symbol bullets or check boxes in ordinary text stay as they are.
+    assert sync.fix_symbol_font_text("\uf0b7 Item one is a long line of text") == "\uf0b7 Item one is a long line of text"
+
+
+def test_readable_text_with_stray_codes_stays_ok(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    # Some fonts map the space to glyph 3: a few \x03 in real words are not glyph codes.
+    page = ("4.\x03 Statutory Authority Permitting Other than Full and Open Competition: 41 U.S.C. 3304(a)(1). "
+            "The contractor shall provide all labor, materials and equipment. ____________ Signature ______")
+    text, _pages, scanned, status = _extract(sync, monkeypatch, [page], "")
+    assert (scanned, status) == (0, "ok") and "Statutory Authority" in text
+
+
+def test_cached_unreadable_pdfs_are_re_extracted(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    cached = f"--- Page 1 ---\n{WD_OCR}\n\n--- Page 2 ---\n{GLYPH_CODES}"
+    assert sync.is_stale_unreadable_blob(".pdf", "ok", cached)
+    assert sync.is_stale_unreadable_blob(".PDF", "ok_ocr", cached)
+    assert not sync.is_stale_unreadable_blob(".pdf", "ok_ocr", f"--- Page 1 ---\n{WD_OCR}")
+    # OCR of a drawing can be mostly symbols but has no control characters: not re-extracted (no loop).
+    assert not sync.is_stale_unreadable_blob(".pdf", "ok_ocr", "--- Page 1 ---\n| ae NR 18 2 Slo [Bly _\u2014 0 : yt | \u2014 | | | i & \u00a9 ale e")
+    assert not sync.is_stale_unreadable_blob(".pdf", "needs_ocr", cached)
+    assert not sync.is_stale_unreadable_blob(".docx", "ok", cached)
+
+
+def _docx_bytes(body_xml: str) -> bytes:
+    import io
+    import zipfile
+    doc = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+           'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>'
+           f'{body_xml}</w:body></w:document>')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", doc)
+    return buf.getvalue()
+
+
+def test_docx_text_boxes_are_extracted(monkeypatch, tmp_path: Path) -> None:
+    # December 2026 sweep: an SF-30 amendment converted from PDF keeps its text in text boxes; python-docx
+    # reads only body paragraphs and tables, so it was served as "ok" with over half its words missing.
+    sync = _load(monkeypatch, tmp_path)
+    box = ('<w:p><w:r><w:t>Body paragraph</w:t></w:r><w:r><mc:AlternateContent><mc:Choice><w:drawing><w:txbxContent>'
+           '<w:p><w:r><w:t>9A. AMENDMENT OF SOLICITATION NUMBER</w:t></w:r></w:p>'
+           '<w:p><w:r><w:t>W912DY-27-R-0003</w:t></w:r></w:p>'
+           '</w:txbxContent></w:drawing></mc:Choice><mc:Fallback><w:pict><w:txbxContent>'
+           '<w:p><w:r><w:t>9A. AMENDMENT OF SOLICITATION NUMBER</w:t></w:r></w:p>'
+           '</w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>'
+           '<w:sdt><w:sdtContent><w:p><w:r><w:t>Text in a content control</w:t></w:r></w:p></w:sdtContent></w:sdt>')
+    extra = sync.docx_uncovered_paragraphs(_docx_bytes(box), {"Body paragraph"})
+    assert extra == ["9A. AMENDMENT OF SOLICITATION NUMBER", "W912DY-27-R-0003", "Text in a content control"]
+    assert sync.docx_uncovered_paragraphs(b"not a zip", set()) == []

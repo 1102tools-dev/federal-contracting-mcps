@@ -46,6 +46,13 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Sweep Round 2: Unreadable Attachment Text Shown as OK
+
+- **Silent error:** 564 cached attachment PDFs had a text layer of glyph codes (fonts with no character map), about 45,000 control characters per file, served as status "ok": 296 on every page, the rest on some pages. Most were wage determinations; others were forms, checklists and equipment cut sheets. A few used a symbol-encoded font whose letters come out as U+F000 + ASCII.
+- **Silent error:** DOCX text in text boxes, content controls and nested tables was dropped while the file stayed "ok"; an SF-30 amendment converted from PDF lost over half its words.
+- **Fix:** the attachments job sends pages of glyph codes to OCR and never keeps them as text, shifts symbol-font text back to ASCII, marks a file whose unreadable pages OCR could not recover `partly_unreadable` and names the pages, re-extracts cached glyph-code PDFs when their notice is next processed, and extracts DOCX text boxes, content controls and nested tables. The hosted tool removes pages of glyph codes from bundles saved earlier, labels the file `no_text_extracted` (every page) or `partly_unreadable` (some pages, marked in the text), and adds a note naming the files with the sam.gov link.
+- **Tests:** `test_unreadable_text_layer_goes_to_ocr`, `test_unreadable_pages_are_never_kept_as_text`, `test_symbol_font_text_is_shifted_back_to_ascii`, `test_readable_text_with_stray_codes_stays_ok`, `test_cached_unreadable_pdfs_are_re_extracted`, `test_docx_text_boxes_are_extracted` (tests/test_sam_attachments_sync.py) and the Worker tests "get_opportunity labels attachment text that is glyph codes" and "cleanAttachmentText keeps readable text that has a few stray glyph codes or bullets". Worker **243 passed, 1 skipped**; SAM Python suites **204 passed**.
+
 ### 2026-12-21 Sweep: Attachments With No Text Shown as OK
 
 - **Silent error:** 534 attachment PDFs (3,702 pages) had no extracted text but status "ok"; `get_opportunity` listed them as `chars: 0, status: ok` with no note. Most were wage determinations; others were a QASP, amendments and conformed solicitations. Pages with no text layer went to OCR only when they listed an image, and these PDFs draw text as vector paths or nested images.
