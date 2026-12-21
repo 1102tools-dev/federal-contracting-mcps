@@ -168,11 +168,11 @@
         // "on": search_entities and get_data_status's entity part read the origin server's
         // daily-updated entity copy (HISTORY_ORIGIN_URL/entities), falling back to ENTITY_DB
         // (labeled degraded) while it is unreachable. Turn on once the copy is built and healthy.
-        "ENTITY_ORIGIN": "off",
+        "ENTITY_ORIGIN": "on",
         // "on": search_exclusions and get_data_status's exclusion part read the same origin copy's
         // exclusions (SAM.gov's daily public exclusions file), falling back to ENTITY_DB and
         // NAME_INDEX_DB (labeled degraded) while it is unreachable. Separate from ENTITY_ORIGIN.
-        "EXCLUSION_ORIGIN": "off"
+        "EXCLUSION_ORIGIN": "on"
       },
       "durable_objects": {
         "bindings": [
