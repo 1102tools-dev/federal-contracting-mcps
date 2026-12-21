@@ -44,6 +44,7 @@ from .constants import (
     SEARCH_MAX_TOTAL,
     SEARCH_ORDERS,
     TITLE_48_CHAPTERS,
+    TITLE_48_RESERVED_CHAPTERS,
     USER_AGENT,
 )
 
@@ -344,6 +345,11 @@ def _validate_chapter(value: Any, *, title_number: int | None = None) -> str | N
     # For title 48 we know every legitimate chapter.
     if title_number == 48 and s not in TITLE_48_CHAPTERS:
         listing = "; ".join(f"{k} = {v.split(' (')[0]}" for k, v in TITLE_48_CHAPTERS.items())
+        if s in TITLE_48_RESERVED_CHAPTERS:
+            raise UserInputError(
+                f"Title 48 chapter {s} ({TITLE_48_RESERVED_CHAPTERS[s]}) is reserved: the CFR keeps its number "
+                f"but it has no text. Title 48 chapters with text: {listing}."
+            )
         raise UserInputError(
             f"chapter={value!r} is not a valid Title 48 chapter. Title 48 chapters: {listing}. "
             f"For a section or part number, leave chapter out."
@@ -819,6 +825,100 @@ def _check_title48_chapter(chapter: str | None, identifier: str | None) -> str |
     return owner
 
 
+def _id_key(identifier: str) -> tuple[int, ...] | None:
+    """A section, subpart or part number as numbers for ordering: '752.226-2' -> (752, 226, 2)."""
+    pieces = re.split(r"[.-]", identifier)
+    if not all(p.isascii() and p.isdigit() for p in pieces):
+        return None
+    return tuple(int(p) for p in pieces)
+
+
+def _reserved_covers(node_id: str, identifier: str) -> bool:
+    """True if a reserved node's identifier ('752.7016-752.7024', '20-21', '14.202-2') takes in identifier."""
+    node_id = node_id.strip()
+    if node_id == identifier:
+        return True
+    want = _id_key(identifier)
+    if want is None:
+        return False
+    # A range is two numbers joined by a dash ('752.226-1 - 752.226-3'); numbers have dashes too, so try each.
+    for m in re.finditer(r"\s*-\s*", node_id):
+        low, high = _id_key(node_id[:m.start()]), _id_key(node_id[m.end():])
+        if not low or not high or not low <= want <= high:
+            continue
+        # Parts ('20-21') are plain numbers; sections and subparts stay inside one part.
+        if len(low) == len(high) == len(want) == 1 or low[0] == high[0] == want[0]:
+            return True
+    return False
+
+
+def _reserved_node(node: Any, kind: str, identifier: str) -> dict[str, Any] | None:
+    """The reserved node of this kind in a structure tree that covers identifier, if any."""
+    node = _safe_dict(node)
+    if (node.get("reserved") and node.get("type") == kind and isinstance(node.get("identifier"), str)
+            and _reserved_covers(node["identifier"], identifier)):
+        return node
+    for child in _as_list(node.get("children")):
+        found = _reserved_node(child, kind, identifier)
+        if found:
+            return found
+    return None
+
+
+async def _why_missing(
+    title_number: int, date: str, *, section: str | None, subpart: str | None, part: str | None
+) -> str | None:
+    """Why eCFR has no text for a section, subpart or part: removed, or reserved. None if it can't tell.
+
+    Only asked after eCFR answered "not found", so answers for text that exists never change.
+    """
+    kind, identifier = next(((k, v) for k, v in (("section", section), ("subpart", subpart), ("part", part)) if v),
+                            (None, None))
+    if not kind or not identifier:
+        return None
+    if title_number == 48:
+        owner = _title48_chapter(identifier)
+        if owner in TITLE_48_RESERVED_CHAPTERS:
+            return (
+                f"{kind.capitalize()} {identifier} would be in Title 48 chapter {owner} "
+                f"({TITLE_48_RESERVED_CHAPTERS[owner]}), which is reserved: the CFR keeps its number but it has no text."
+            )
+    removed: str | None = None
+    try:
+        if kind == "section":
+            versions, _, _ = await _all_versions(title_number, {"section": identifier})
+            mine = [v for v in versions if v.get("identifier") == identifier]
+            newest = _latest_versions(mine).get(identifier)
+            if newest and newest.get("removed") and str(newest.get("date") or "") <= date:
+                gone = str(newest["date"])
+                before = sorted(str(v.get("date") or "") for v in mine if not v.get("removed") and str(v.get("date") or "") < gone)
+                removed = f"Section {identifier} was removed from Title {title_number} on {gone} (eCFR's version history)."
+                last = (_date.fromisoformat(gone) - timedelta(days=1)).isoformat()
+                if before and last >= ECFR_EARLIEST_DATE:
+                    removed += f" Its last text, dated {before[-1]}, can still be read: pass date='{last}'."
+                elif before:
+                    removed += " It existed in earlier versions; get_version_history lists them."
+            elif mine:
+                return None
+        if kind == "part" and title_number != 48:
+            return None
+        scope = {"chapter": _title48_chapter(identifier)} if kind == "part" else {"part": identifier.split(".")[0]}
+        tree = await _get_json(f"/api/versioner/v1/structure/{date}/title-{title_number}.json", scope,
+                               timeout=DEFAULT_TIMEOUT_STRUCTURE)
+    except (RuntimeError, ValueError):
+        return removed
+    node = _reserved_node(tree, kind, identifier)
+    label = " ".join(str(node.get("label") or node.get("identifier")).split()) if node else ""
+    if removed:
+        return removed + (f" Its number is now reserved: eCFR lists '{label}'." if node else "")
+    if node is None:
+        return None
+    return (
+        f"{kind.capitalize()} {identifier} is reserved in Title {title_number}: eCFR lists it under "
+        f"'{label}', with no text, as of {date}."
+    )
+
+
 def _title48_chapter(part: Any) -> str | None:
     """Title 48 chapter that owns a part: FAR parts 1-99, then part // 100."""
     number = _safe_int(str(part).split(".")[0]) if part is not None else None
@@ -994,6 +1094,10 @@ async def _cfr_content(
                 f"(with part='200') or 'Appendix A to Chapter 2' (with chapter='2'); "
                 f"list_sections_in_part lists a part's appendices."
             ) from e
+        if isinstance(e, SourceNotFoundError):
+            why = await _why_missing(title_number, date, section=section, subpart=subpart, part=part)
+            if why:
+                raise SourceNotFoundError(why) from e
         raise
 
     if raw_xml:
@@ -1555,6 +1659,7 @@ async def _only_current(data: dict[str, Any]) -> dict[str, Any]:
     seen: set[tuple[str, str]] = set()
     duplicates = 0
     superseded: dict[tuple[str, str], dict[str, Any]] = {}
+    superseded_hits: dict[tuple[str, str], int] = {}
     removed: dict[tuple[str, str], dict[str, Any]] = {}
     unchecked = 0
     current_ids: set[tuple[str, str]] = set()
@@ -1583,6 +1688,7 @@ async def _only_current(data: dict[str, Any]) -> dict[str, Any]:
         if starts < (newest.get("date") or ""):
             superseded.setdefault(row_key, {"section": ident, "matched_text_from": starts,
                                             "current_version_from": newest.get("date")})
+            superseded_hits[row_key] = superseded_hits.get(row_key, 0) + 1
             continue
         if row_key in seen:
             duplicates += 1
@@ -1590,12 +1696,19 @@ async def _only_current(data: dict[str, Any]) -> dict[str, Any]:
         seen.add(row_key)
         current_ids.add(row_key)
         kept.append(row)
-    # A section whose current version is also in the results was only a duplicate.
+    # Older copies of a section whose current version is also in the results were only duplicates.
     replaced = [v for k, v in superseded.items() if k not in current_ids]
-    duplicates += len(superseded) - len(replaced)
+    duplicates += sum(n for k, n in superseded_hits.items() if k in current_ids)
 
     result = dict(data)
     result["results"] = kept
+    meta = _safe_dict(data.get("meta"))
+    if meta.get("total_count") is not None:
+        result["meta"] = {**meta, "total_count_note": (
+            "total_count and total_pages are eCFR's counts of matching hits before this server dropped "
+            "older copies and replaced or removed sections, so fewer results can come back; "
+            "current_check says what was dropped on this page."
+        )}
     check: dict[str, Any] = {
         "hits_on_page": len(rows),
         "kept": len(kept),
@@ -1610,12 +1723,12 @@ async def _only_current(data: dict[str, Any]) -> dict[str, Any]:
     notes = []
     if replaced:
         notes.append(
-            f"{len(replaced)} hit(s) matched text that has since been replaced; the current "
+            f"{len(replaced)} section(s) matched only in text that has since been replaced; the current "
             f"version (current_version_from) does not match this search. Read it with "
             f"get_cfr_content before relying on the old wording."
         )
     if removed:
-        notes.append(f"{len(removed)} hit(s) are sections that have been removed (removed_on).")
+        notes.append(f"{len(removed)} section(s) in the hits have been removed (removed_on).")
     if unchecked:
         notes.append(
             f"{unchecked} hit(s) could not be checked against the version history "
@@ -1850,7 +1963,15 @@ async def lookup_far_clause(
     15.305 (Proposal Evaluation), 19.502-2 (Small Business Set-Asides),
     52.212-4 (Commercial Terms), 52.212-5 (Required Commercial Terms).
     """
-    _check_cited_title(section_id, 48, "section_id")
+    cited = _cited_title(section_id)
+    if cited is not None and cited != 48:
+        # lookup_far_clause has no title_number: send other titles to get_cfr_content.
+        bare = _coerce_cfr_str(section_id, field="section_id", strip_prefixes=True, strip_cites=True)
+        raise UserInputError(
+            f"section_id={section_id!r} is in title {cited}, but lookup_far_clause reads Title 48 (the FAR and "
+            f"its supplements) only. Use get_cfr_content with title_number={cited}"
+            + (f" and section={bare!r}." if bare else ".")
+        )
     alternate = _alternate_named(section_id)
     section_id = _coerce_cfr_str(
         section_id, field="section_id", strip_prefixes=True, strip_cites=True, strip_alternates=True

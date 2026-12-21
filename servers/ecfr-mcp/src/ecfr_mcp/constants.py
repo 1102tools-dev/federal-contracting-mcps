@@ -66,6 +66,13 @@ TITLE_48_CHAPTERS: dict[str, str] = {
     "99": "CAS (Part 9900)",
 }
 
+# Title 48 chapters the CFR keeps as reserved placeholders (no text), named as
+# eCFR's title-48 structure names them.
+TITLE_48_RESERVED_CHAPTERS: dict[str, str] = {
+    "51": "Department of the Army Acquisition Regulations",
+    "53": "Department of the Air Force Federal Acquisition Regulation Supplement",
+}
+
 # Common FAR sections for quick reference in tool descriptions
 COMMON_FAR_SECTIONS: dict[str, str] = {
     "2.101": "Definitions",

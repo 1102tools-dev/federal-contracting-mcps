@@ -368,7 +368,7 @@ test("search_cfr current_only isolates titles, marks truncated histories and mis
 test("live validation catches cited titles, chapter conflicts, and inverted date ranges; xml.ts decodes full HTML4 entities", async () => {
   const unusedFetch: FetchFn = async () => { throw new Error("should not fetch"); };
   assert.match(((await callLiveTool("get_corrections", {section: "2 CFR 200.320"}, unusedFetch) as any).content[0].text), /is in title 2, but title_number is 48/);
-  assert.match(((await callLiveTool("lookup_far_clause", {section_id: "2 CFR 200.320"}, unusedFetch) as any).content[0].text), /is in title 2, but title_number is 48/);
+  assert.match(((await callLiveTool("lookup_far_clause", {section_id: "2 CFR 200.320"}, unusedFetch) as any).content[0].text), /is in title 2, but lookup_far_clause reads Title 48/);
   assert.match(((await callLiveTool("find_recent_changes", {since_date: "2026-01-01", chapter: "2", part: "15"}, unusedFetch) as any).content[0].text), /15 is in Title 48 chapter 1/);
   assert.match(((await callLiveTool("get_cfr_structure", {title_number: 48, chapter: "1", part: "252"}, unusedFetch) as any).content[0].text), /252 is in Title 48 chapter 2/);
   assert.match(((await callLiveTool("get_cfr_content", {title_number: 48, chapter: "1", part: "252", subpart: "A"}, unusedFetch) as any).content[0].text), /252 is in Title 48 chapter 2/);
@@ -402,7 +402,117 @@ test("ECFR-1: live.ts rejects chapter-only get_cfr_content and oversized raw_xml
   };
   const bigRes = await callLiveTool("get_cfr_content", {section: "15.305", raw_xml: true}, hugeFetch) as any;
   assert.equal(bigRes.isError, true);
-  assert.match(bigRes.content[0].text, /exceeds the hosted 4 MB size limit/);
+  // One section can't be narrowed: the message says so instead of "narrow with section=" (2026-12-21).
+  assert.match(bigRes.content[0].text, /Section 15\.305 of Title 48 is more than 4 MB of XML/);
+  assert.match(bigRes.content[0].text, /https:\/\/www\.ecfr\.gov\/current\/title-48\/section-15\.305/);
+  assert.doesNotMatch(bigRes.content[0].text, /Narrow the request to a specific section/);
+  const bigPart = await callLiveTool("get_cfr_content", {part: "15", raw_xml: true}, hugeFetch) as any;
+  assert.match(bigPart.content[0].text, /exceeds the hosted 4 MB size limit/);
+});
+
+// ---------- 2026-12-21: reserved and removed text, other-title clause cites, search counts ----------
+
+/** eCFR 404s every text request; JSON requests answer from `answers` (first URL substring that matches). */
+function missingFetch(answers: [string, unknown][]): {fetchFn: FetchFn; urls: string[]} {
+  const urls: string[] = [];
+  const fetchFn: FetchFn = async (input) => {
+    const url = decodeURIComponent(String(input));
+    urls.push(url);
+    if (url.includes("/titles.json")) return jsonResp({titles: [{number: 48, up_to_date_as_of: "2026-12-17", reserved: false}]});
+    if (url.includes("/full/")) return jsonResp({error: "No matching content found."}, 404);
+    for (const [needle, body] of answers) if (url.includes(needle)) return body instanceof Response ? body : jsonResp(body);
+    return jsonResp({});
+  };
+  return {fetchFn, urls};
+}
+
+const PART_752 = {type: "part", identifier: "752", children: [{type: "subpart", identifier: "752.70", children: [
+  {type: "section", identifier: "752.7015", reserved: false},
+  {type: "section", identifier: "752.7016-752.7024", label: "752.7016-752.7024 [Reserved]", reserved: true},
+  {type: "section", identifier: "752.226-1 - 752.226-3", label: "752.226-1--752.226-3 [Reserved]", reserved: true},
+]}]};
+const CHAPTER_1 = {type: "chapter", identifier: "1", children: [{type: "subchapter", identifier: "D", children: [
+  {type: "part", identifier: "19", reserved: false},
+  {type: "part", identifier: "20-21", label: "Parts 20-21 [Reserved]", reserved: true},
+]}]};
+
+test("reserved chapters, parts and section ranges say reserved instead of 'not valid' or 'check the number'", async () => {
+  const chapter = await callLiveTool("get_cfr_content", {chapter: "51", part: "5101"}, async () => { throw new Error("no fetch"); }) as any;
+  assert.match(chapter.content[0].text, /Title 48 chapter 51 \(Department of the Army Acquisition Regulations\) is reserved/);
+
+  const inChapter = missingFetch([]);
+  const part5101 = await callLiveTool("get_cfr_content", {part: "5101"}, inChapter.fetchFn) as any;
+  assert.equal(part5101.content[0].text, "Error executing tool get_cfr_content: Part 5101 would be in Title 48 chapter 51 "
+    + "(Department of the Army Acquisition Regulations), which is reserved: the CFR keeps its number but it has no text.");
+
+  const part = missingFetch([["/structure/2026-12-17/title-48.json?chapter=1", CHAPTER_1]]);
+  const part20 = await callLiveTool("get_cfr_content", {part: "20"}, part.fetchFn) as any;
+  assert.equal(part20.content[0].text, "Error executing tool get_cfr_content: Part 20 is reserved in Title 48: eCFR lists it under "
+    + "'Parts 20-21 [Reserved]', with no text, as of 2026-12-17.");
+  assert.equal(upstreamStatusOf.get(part20), 404);
+
+  for (const [section, label] of [["752.7020", "752.7016-752.7024 [Reserved]"], ["752.226-2", "752.226-1--752.226-3 [Reserved]"]]) {
+    const {fetchFn} = missingFetch([["/versions/title-48", {content_versions: [], meta: {total_pages: 1}}],
+      ["/structure/2026-12-17/title-48.json?part=752", PART_752]]);
+    const res = await callLiveTool("lookup_far_clause", {section_id: section}, fetchFn) as any;
+    assert.equal(res.content[0].text, `Error executing tool lookup_far_clause: Section ${section} is reserved in Title 48: eCFR lists it under `
+      + `'${label}', with no text, as of 2026-12-17.`);
+  }
+  const outside = missingFetch([["/versions/title-48", {content_versions: [], meta: {total_pages: 1}}],
+    ["/structure/2026-12-17/title-48.json?part=752", PART_752]]);
+  const res = await callLiveTool("lookup_far_clause", {section_id: "752.7030"}, outside.fetchFn) as any;
+  assert.match(res.content[0].text, /Check the number/);
+});
+
+test("a removed section says when it was removed and how to read its last text", async () => {
+  const history = {content_versions: [
+    {identifier: "9904.407", date: "2014-10-17", issue_date: "2017-01-01", removed: false},
+    {identifier: "9904.407", date: "2026-09-01", issue_date: "2026-09-01", removed: false},
+    {identifier: "9904.407", date: "2026-10-01", issue_date: "2026-10-01", removed: true},
+  ], meta: {total_pages: 1}};
+  const {fetchFn} = missingFetch([["/versions/title-48", history]]);
+  const res = await callLiveTool("lookup_far_clause", {section_id: "9904.407"}, fetchFn) as any;
+  assert.equal(res.content[0].text, "Error executing tool lookup_far_clause: Section 9904.407 was removed from Title 48 on 2026-10-01 "
+    + "(eCFR's version history). Its last text, dated 2026-09-01, can still be read: pass date='2026-09-30'.");
+
+  const both = missingFetch([["/versions/title-48", {content_versions: [
+    {identifier: "752.7020", date: "2016-12-16", issue_date: "2017-01-01", removed: false},
+    {identifier: "752.7020", date: "2024-05-22", issue_date: "2024-05-22", removed: true},
+  ], meta: {total_pages: 1}}], ["/structure/2026-12-17/title-48.json?part=752", PART_752]]);
+  const res2 = await callLiveTool("lookup_far_clause", {section_id: "752.7020"}, both.fetchFn) as any;
+  assert.equal(res2.content[0].text, "Error executing tool lookup_far_clause: Section 752.7020 was removed from Title 48 on 2024-05-22 "
+    + "(eCFR's version history). Its last text, dated 2016-12-16, can still be read: pass date='2024-05-21'. "
+    + "Its number is now reserved: eCFR lists '752.7016-752.7024 [Reserved]'.");
+
+  const down = missingFetch([["/versions/title-48", jsonResp({}, 503)]]);
+  const res3 = await callLiveTool("lookup_far_clause", {section_id: "9904.407"}, down.fetchFn) as any;
+  assert.match(res3.content[0].text, /Check the number/);
+});
+
+test("lookup_far_clause on another title's cite points to get_cfr_content", async () => {
+  const res = await callLiveTool("lookup_far_clause", {section_id: "2 CFR 200.331"}, async () => { throw new Error("no fetch"); }) as any;
+  assert.equal(res.content[0].text, "Error executing tool lookup_far_clause: section_id='2 CFR 200.331' is in title 2, but "
+    + "lookup_far_clause reads Title 48 (the FAR and its supplements) only. Use get_cfr_content with title_number=2 and section='200.331'.");
+});
+
+test("search counts say what they count: older copies are hits, total_count is labeled eCFR's", async () => {
+  const row = (starts: string) => ({hierarchy: {title: "48", part: "52", section: "52.212-5"}, starts_on: starts, ends_on: null});
+  const fetchFn: FetchFn = async (input) => {
+    const url = String(input);
+    if (url.includes("/api/search/v1/results")) {
+      return jsonResp({results: [row("2026-03-13"), row("2025-08-27"), row("2024-01-01")], meta: {total_count: 3, total_pages: 1}});
+    }
+    return jsonResp({content_versions: ["2024-01-01", "2025-08-27", "2026-03-13"].map(date =>
+      ({identifier: "52.212-5", part: "52", date, issue_date: date, removed: false})), meta: {total_pages: 1}});
+  };
+  const res = (await callLiveTool("search_cfr", {query: "anything", title: 48}, fetchFn) as any).structuredContent;
+  assert.equal(res.current_check.hits_on_page, 3);
+  assert.equal(res.current_check.kept, 1);
+  assert.equal(res.current_check.older_copies_dropped, 2);
+  assert.equal(res.meta.total_count, 3);
+  assert.match(res.meta.total_count_note, /eCFR's counts of matching hits before/);
+  const all = (await callLiveTool("search_cfr", {query: "anything", title: 48, current_only: false}, fetchFn) as any).structuredContent;
+  assert.equal(all.meta.total_count_note, undefined);
 });
 
 test("ECFR-2: onlyCurrent degrades per-part errors to not checked, caps subrequests, and honors 429 cooldown + pacing", async () => {

@@ -252,8 +252,9 @@ def test_stdio_legacy_reference_guidance_history_and_dated_recovery():
                 await session.initialize()
                 missing = await session.call_tool("get_cfr_content", {"title_number": 41, "section": "102-75.45"})
                 assert missing.is_error
-                assert "eCFR has no section 102-75.45 in Title 41" in missing.content[0].text
-                assert "get_version_history" in missing.content[0].text
+                # 2026-12-21: a removed section says when it was removed and how to read its last text.
+                assert "Section 102-75.45 was removed from Title 41 on 2025-12-16" in missing.content[0].text
+                assert "pass date='2025-12-15'" in missing.content[0].text
                 assert "HTTP 404" not in missing.content[0].text
                 missing_part = await session.call_tool("get_cfr_structure", {"title_number": 41, "part": "102-75"})
                 assert missing_part.is_error and "eCFR has no part 102-75 in Title 41" in missing_part.content[0].text

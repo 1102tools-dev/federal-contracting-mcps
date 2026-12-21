@@ -9,8 +9,9 @@ import {cleanQuery, closeMatches, definingBlock, find, key} from "./definitions.
 import {dumps, dumpsPython, group, parseJson, repr, str, type Py} from "./pyjson.ts";
 import {cpLen, pyInt, strip} from "./text.ts";
 import {
-  COMMON_FAR_SECTIONS, alternateNamed, checkCitedTitle, checkTitle48Chapter, citedTitle, clamp, clampStrLen,
-  coerceCfrStr, stripOrNone, title48Chapter, validateChapter, validateDate, validateTitle,
+  COMMON_FAR_SECTIONS, TITLE_48_RESERVED_CHAPTERS, alternateNamed, checkCitedTitle, checkFarClauseTitle, checkTitle48Chapter,
+  citedTitle, clamp, clampStrLen, coerceCfrStr, oneUnitTooLargeMessage, stripOrNone, title48Chapter, validateChapter,
+  validateDate, validateTitle,
 } from "./validate.ts";
 import {parseXmlToText, unescapeHtml} from "./xml.ts";
 
@@ -339,13 +340,10 @@ async function getJson(fetchFn: FetchFn, path: string, params?: Record<string, s
   return parsed as Obj;
 }
 
-async function getXml(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<string> {
+async function getXml(fetchFn: FetchFn, path: string, params?: Record<string, string | string[]>, timeoutMs = DEFAULT_TIMEOUT_MS,
+  tooLargeMessage = "This eCFR XML response exceeds the hosted 4 MB size limit. Narrow the request to a specific section, subpart, or smaller part (or omit raw_xml for paginated text)."): Promise<string> {
   const response = await ecfrFetch(fetchFn, path, params, timeoutMs);
-  const text = await readBoundedText(
-    response,
-    MAX_LIVE_XML_BYTES,
-    "This eCFR XML response exceeds the hosted 4 MB size limit. Narrow the request to a specific section, subpart, or smaller part (or omit raw_xml for paginated text)."
-  );
+  const text = await readBoundedText(response, MAX_LIVE_XML_BYTES, tooLargeMessage);
   if (!text.trim() || HTML_PAGE_RE.test(text)) {
     throw new ToolError(governmentUnavailableMessage("sent an unreadable response"));
   }
@@ -573,6 +571,7 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
   const seen = new Set<string>();
   let duplicates = 0;
   const superseded = new Map<string, Obj>();
+  const supersededHits = new Map<string, number>();
   const removed = new Map<string, Obj>();
   let unchecked = 0;
   const currentIds = new Set<string>();
@@ -609,6 +608,7 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
       if (!superseded.has(rowKey)) {
         superseded.set(rowKey, {section: ident, matched_text_from: starts, current_version_from: newest.date ?? null});
       }
+      supersededHits.set(rowKey, (supersededHits.get(rowKey) ?? 0) + 1);
       continue;
     }
     if (seen.has(rowKey)) {
@@ -619,10 +619,16 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
     currentIds.add(rowKey);
     kept.push(row);
   }
+  // Older copies of a section whose current version is also in the results were only duplicates.
   const replaced = [...superseded.entries()].filter(([k]) => !currentIds.has(k)).map(([, v]) => v);
-  duplicates += superseded.size - replaced.length;
+  for (const [k, n] of supersededHits) if (currentIds.has(k)) duplicates += n;
 
   const result: Obj = {...data, results: kept};
+  const meta = safeDict(data.meta);
+  if (meta.total_count !== undefined && meta.total_count !== null) {
+    result.meta = {...meta, total_count_note: "total_count and total_pages are eCFR's counts of matching hits before this server dropped "
+      + "older copies and replaced or removed sections, so fewer results can come back; current_check says what was dropped on this page."};
+  }
   const check: Obj = {
     hits_on_page: rows.length,
     kept: kept.length,
@@ -633,10 +639,10 @@ async function onlyCurrent(fetchFn: FetchFn, data: Obj): Promise<Obj> {
   if (unchecked) check.not_checked = unchecked;
   const notes: string[] = [];
   if (replaced.length) {
-    notes.push(`${replaced.length} hit(s) matched text that has since been replaced; the current version (current_version_from) does not match this search. Read it with get_cfr_content before relying on the old wording.`);
+    notes.push(`${replaced.length} section(s) matched only in text that has since been replaced; the current version (current_version_from) does not match this search. Read it with get_cfr_content before relying on the old wording.`);
   }
   if (removed.size) {
-    notes.push(`${removed.size} hit(s) are sections that have been removed (removed_on).`);
+    notes.push(`${removed.size} section(s) in the hits have been removed (removed_on).`);
   }
   if (unchecked) {
     notes.push(`${unchecked} hit(s) could not be checked against the version history (marked current_check='not checked'); narrow the search to check them.`);
@@ -1255,6 +1261,98 @@ function addNote(answer: Obj, ...notes: string[]): Obj {
   return answer;
 }
 
+/** _id_key: a section, subpart or part number as numbers for ordering ('752.226-2' -> [752, 226, 2]). */
+function idKey(identifier: string): number[] | null {
+  const pieces = identifier.split(/[.-]/);
+  if (!pieces.every(p => /^[0-9]+$/.test(p))) return null;
+  return pieces.map(Number);
+}
+
+function compareKeys(a: number[], b: number[]): number {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return a.length - b.length;
+}
+
+/** _reserved_covers: a reserved node's identifier ('752.7016-752.7024', '20-21', '14.202-2') takes in identifier. */
+function reservedCovers(nodeId: string, identifier: string): boolean {
+  nodeId = nodeId.trim();
+  if (nodeId === identifier) return true;
+  const want = idKey(identifier);
+  if (want === null) return false;
+  // A range is two numbers joined by a dash ('752.226-1 - 752.226-3'); numbers have dashes too, so try each.
+  for (const m of nodeId.matchAll(/\s*-\s*/g)) {
+    const low = idKey(nodeId.slice(0, m.index)), high = idKey(nodeId.slice(m.index! + m[0].length));
+    if (!low || !high || compareKeys(low, want) > 0 || compareKeys(want, high) > 0) continue;
+    // Parts ('20-21') are plain numbers; sections and subparts stay inside one part.
+    if ((low.length === 1 && high.length === 1 && want.length === 1) || (low[0] === high[0] && high[0] === want[0])) return true;
+  }
+  return false;
+}
+
+/** _reserved_node: the reserved node of this kind in a structure tree that covers identifier. */
+function reservedNode(node: unknown, kind: string, identifier: string): Obj | null {
+  const n = safeDict(node);
+  if (truthy(n.reserved ?? false) && n.type === kind && typeof n.identifier === "string" && reservedCovers(n.identifier, identifier)) return n;
+  for (const child of asList(n.children)) {
+    const found = reservedNode(child, kind, identifier);
+    if (found) return found;
+  }
+  return null;
+}
+
+function dayBefore(ymd: string): string {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+/** _why_missing: why eCFR has no text for a section, subpart or part (removed, or reserved); null if it can't tell.
+ * Only asked after eCFR answered "not found", so answers for text that exists never change. */
+async function whyMissing(fetchFn: FetchFn, title: number, date: string, section: string | null, subpart: string | null, part: string | null): Promise<string | null> {
+  const [kind, identifier] = section ? ["section", section] : subpart ? ["subpart", subpart] : part ? ["part", part] : [null, null];
+  if (!kind || !identifier) return null;
+  const Kind = kind[0].toUpperCase() + kind.slice(1);
+  if (title === 48) {
+    const owner = title48Chapter(identifier);
+    if (owner !== null && Object.hasOwn(TITLE_48_RESERVED_CHAPTERS, owner)) {
+      return `${Kind} ${identifier} would be in Title 48 chapter ${owner} (${TITLE_48_RESERVED_CHAPTERS[owner]}), which is reserved: the CFR keeps its number but it has no text.`;
+    }
+  }
+  let removed: string | null = null;
+  let tree: Obj;
+  try {
+    if (kind === "section") {
+      const {versions} = await allVersions(fetchFn, title, {section: identifier});
+      const mine = versions.filter(v => v.identifier === identifier);
+      const newest = latestVersions(mine).get(identifier);
+      if (newest && newest.removed && String(newest.date || "") <= date) {
+        const gone = String(newest.date);
+        const before = mine.filter(v => !v.removed && String(v.date || "") < gone).map(v => String(v.date || "")).sort();
+        removed = `Section ${identifier} was removed from Title ${title} on ${gone} (eCFR's version history).`;
+        const last = dayBefore(gone);
+        if (before.length && last >= ECFR_EARLIEST_DATE) {
+          removed += ` Its last text, dated ${before[before.length - 1]}, can still be read: pass date='${last}'.`;
+        } else if (before.length) {
+          removed += " It existed in earlier versions; get_version_history lists them.";
+        }
+      } else if (mine.length) {
+        return null;
+      }
+    }
+    if (kind === "part" && title !== 48) return null;
+    const scope: Record<string, string> = kind === "part" ? {chapter: title48Chapter(identifier)!} : {part: identifier.split(".")[0]};
+    tree = await getJson(fetchFn, `/api/versioner/v1/structure/${date}/title-${title}.json`, scope);
+  } catch (err) {
+    if (err instanceof ToolError) return removed;
+    throw err;
+  }
+  const node = reservedNode(tree, kind, identifier);
+  const label = node ? String(node.label || node.identifier).split(/\s+/).filter(Boolean).join(" ") : "";
+  if (removed) return removed + (node ? ` Its number is now reserved: eCFR lists '${label}'.` : "");
+  if (!node) return null;
+  return `${Kind} ${identifier} is reserved in Title ${title}: eCFR lists it under '${label}', with no text, as of ${date}.`;
+}
+
 async function cfrContentLive(fetchFn: FetchFn, a: Obj, alternateTaken: string | null = null): Promise<Py> {
   const title = validateTitle(a.title_number);
   let date = validateDate(a.date, "date");
@@ -1296,12 +1394,19 @@ async function cfrContentLive(fetchFn: FetchFn, a: Obj, alternateTaken: string |
   if (section) params.section = section;
   if (appendix) params.appendix = appendix;
 
+  // One section or appendix can't be narrowed: a too-large one says so, and where else to read it.
+  const tooLarge = section ? oneUnitTooLargeMessage(title, "section", section)
+    : appendix ? oneUnitTooLargeMessage(title, "appendix", appendix) : undefined;
   let xmlContent: string;
   try {
-    xmlContent = await getXml(fetchFn, path, params);
+    xmlContent = await getXml(fetchFn, path, params, DEFAULT_TIMEOUT_MS, tooLarge);
   } catch (err) {
     if (appendix && err instanceof NotFoundError) {
       throw new ToolError(`${err.message} Appendix names must be eCFR's full name, like 'Appendix II to Part 200' (with part='200') or 'Appendix A to Chapter 2' (with chapter='2'); list_sections_in_part lists a part's appendices.`);
+    }
+    if (err instanceof NotFoundError) {
+      const why = await whyMissing(fetchFn, title, date, section, subpart, part);
+      if (why) throw new NotFoundError(why);
     }
     throw err;
   }
@@ -1332,7 +1437,7 @@ async function getCfrContentLive(fetchFn: FetchFn, raw: Record<string, unknown>)
 
 async function lookupFarClauseLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
   const a = validateArgs("lookup_far_clause", raw);
-  checkCitedTitle(a.section_id, 48, "section_id");
+  checkFarClauseTitle(a.section_id);
   const alternate = alternateNamed(a.section_id);
   const section = coerceCfrStr(a.section_id, "section_id", {stripPrefixes: true, stripCites: true, stripAlternates: true});
   if (!section) {
