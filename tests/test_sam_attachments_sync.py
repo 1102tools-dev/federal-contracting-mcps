@@ -89,3 +89,75 @@ def test_status_json_reports_ok_false_with_every_problem(monkeypatch, tmp_path: 
                                      last_error="KeyError: 'SAM_API_KEY'", check_run=False)
     assert payload["ok"] is False and payload["last_error"] == "KeyError: 'SAM_API_KEY'"
     sqlite3.connect(":memory:").close()
+
+
+class _Page:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def get_text(self, _kind: str) -> str:
+        return self._text
+
+    def get_images(self, full: bool = False) -> list:
+        return []  # text drawn as vector paths or inside form objects: no page-level images
+
+    def get_pixmap(self, dpi: int = 200):
+        return types.SimpleNamespace(tobytes=lambda _fmt: b"png")
+
+
+class _Doc(list):
+    def close(self) -> None:
+        pass
+
+
+class _Queue:
+    def __init__(self) -> None:
+        self.items: list = []
+
+    def put(self, item) -> None:
+        self.items.append(item)
+
+
+def _extract(sync, monkeypatch, pages: list[str], ocr_text: str, ocr_available: bool = True):
+    monkeypatch.setattr(sync.pymupdf, "open", lambda **_kw: _Doc(_Page(t) for t in pages), raising=False)
+    monkeypatch.setattr(sync, "OCR_AVAILABLE", ocr_available)
+    monkeypatch.setattr(sync, "ocr_png_bytes", lambda _png, _timeout=20: ocr_text)
+    q = _Queue()
+    sync._extract_pdf(b"%PDF", q)
+    kind, (text, n_pages, scanned, status) = q.items[-1]
+    assert kind == "final"
+    return text, n_pages, scanned, status
+
+
+def test_image_less_pdf_with_no_text_layer_goes_to_ocr(monkeypatch, tmp_path: Path) -> None:
+    # December 2026: wage determinations and conformed copies came back status "ok" with 0 chars,
+    # because pages with no text layer were sent to OCR only when get_images() listed an image.
+    sync = _load(monkeypatch, tmp_path)
+    text, n_pages, scanned, status = _extract(sync, monkeypatch, ["", "", ""], "WAGE DETERMINATION NO. 2015-4547")
+    assert n_pages == 3 and scanned == 3
+    assert status == "ok_ocr"
+    assert "WAGE DETERMINATION NO. 2015-4547" in text
+
+
+def test_pdf_with_no_text_at_all_is_never_ok(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    for ocr_available in (True, False):
+        text, _pages, _scanned, status = _extract(sync, monkeypatch, ["", ""], "", ocr_available)
+        assert text == "" and status == "needs_ocr"
+
+
+def test_text_pdf_stays_ok_and_only_empty_pages_are_ocred(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    body = "SECTION C - PERFORMANCE WORK STATEMENT. The contractor shall provide all labor and materials."
+    text, n_pages, scanned, status = _extract(sync, monkeypatch, [body, ""], "")
+    assert (n_pages, scanned, status) == (2, 1, "ok")
+    assert body in text
+
+
+def test_cached_empty_ok_pdfs_are_re_extracted(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    assert sync.is_stale_empty_pdf_blob(".pdf", "ok", 0)
+    assert sync.is_stale_empty_pdf_blob(".PDF", "ok", None)
+    assert not sync.is_stale_empty_pdf_blob(".pdf", "ok", 3462)
+    assert not sync.is_stale_empty_pdf_blob(".pdf", "needs_ocr", 0)  # already re-extracted: no loop
+    assert not sync.is_stale_empty_pdf_blob(".docx", "ok", 0)

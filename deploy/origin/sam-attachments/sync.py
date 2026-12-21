@@ -135,6 +135,11 @@ def is_transient_status(st: str | None) -> bool:
     return bool(st) and str(st).startswith(TRANSIENT_STATUS_PREFIXES)
 
 
+def is_stale_empty_pdf_blob(ext: str | None, status: str | None, text_chars: int | None) -> bool:
+    """A PDF cached as "ok" with no text: extracted before image-less pages went to OCR. Re-extract it."""
+    return (ext or "").lower() == ".pdf" and status == "ok" and not text_chars
+
+
 def strip_nul(text: str) -> str:
     return text.replace("\x00", "") if text else (text or "")
 
@@ -277,7 +282,11 @@ def _extract_pdf(data: bytes, q) -> None:
         scanned_idx: list[int] = []
         for i, page in enumerate(doc):
             t = (page.get_text("text") or "").strip()
-            if len(t) < 50 and len(page.get_images()) > 0:
+            # A page with (almost) no text layer goes to OCR whether or not it lists images: wage
+            # determinations, conformed copies and scans placed inside form objects draw their text
+            # as vector paths or nested images, so get_images() is empty and the page was kept as "ok"
+            # with no text (December 2026: 534 PDFs, 3,702 pages, served as status "ok", 0 chars).
+            if len(t) < 50:
                 scanned_idx.append(i)
             if t:
                 page_texts[i] = t
@@ -288,7 +297,7 @@ def _extract_pdf(data: bytes, q) -> None:
             parts.extend(notes)
             return "\n\n".join(parts)
 
-        base_st = "needs_ocr" if (pages > 0 and scanned >= pages) else "ok"
+        base_st = "needs_ocr" if (pages > 0 and (scanned >= pages or not page_texts)) else "ok"
         if not (OCR_AVAILABLE and scanned_idx):
             q.put(("final", (assemble([]), pages, scanned, base_st)))
             return
@@ -334,6 +343,9 @@ def _extract_pdf(data: bytes, q) -> None:
             st = "ok_ocr_partial" if budget_hit else "ok_ocr"
         else:
             st = base_st
+        if pages > 0 and not page_texts:
+            # Nothing came out of the text layer or OCR: never report an empty file as "ok".
+            st = "needs_ocr"
         q.put(("final", (assemble(notes), pages, scanned, st)))
     finally:
         try:
@@ -873,6 +885,10 @@ def run_sync(days: int):
                                     # Legacy cached transient status: drop it and re-extract.
                                     conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
                                     stats["transient_blob_evicted"] += 1
+                                    row = None
+                                if row and is_stale_empty_pdf_blob(Path(item_name).suffix, row[3], row[0]):
+                                    conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
+                                    stats["empty_pdf_blob_evicted"] += 1
                                     row = None
                                 if row:
                                     stats["dedupe_hits"] += 1

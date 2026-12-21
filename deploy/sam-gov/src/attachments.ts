@@ -260,6 +260,15 @@ export async function fetchAttachmentBundle(
   return load;
 }
 
+/** Status shown for a file with no extracted text. The extractor marked some such files "ok" (image-less
+ *  scanned or vector-drawn PDFs, December 2026); an empty file is never reported as a clean extraction. */
+export const NO_TEXT_STATUS = "no_text_extracted";
+
+export function attachmentDisplayStatus(status: string | undefined, chars: number): string {
+  const st = status ?? "unknown";
+  return chars === 0 && (st === "ok" || st.startsWith("ok_")) ? NO_TEXT_STATUS : st;
+}
+
 /** Builds a lightweight manifest (no file text). */
 export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNoticeId?: string): AttachmentManifest {
   const files = Array.isArray(bundle.files) ? bundle.files : [];
@@ -271,14 +280,17 @@ export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNot
     extracted_at: bundle.extracted_at ?? null,
     total_files: files.length,
     total_links: typeof bundle.total_links === "number" ? bundle.total_links : files.length + skipped.length,
-    files: files.map((f, index) => ({
-      index,
-      filename: f.filename,
-      chars: f.text !== undefined ? getCleanedFileText(bundle, index, f.text).length : (typeof f.chars === "number" ? f.chars : 0),
-      pdf_pages: typeof f.pdf_pages === "number" ? f.pdf_pages : 0,
-      scanned_pages: typeof f.scanned_pages === "number" ? f.scanned_pages : 0,
-      status: f.status ?? "unknown",
-    })),
+    files: files.map((f, index) => {
+      const chars = f.text !== undefined ? getCleanedFileText(bundle, index, f.text).length : (typeof f.chars === "number" ? f.chars : 0);
+      return {
+        index,
+        filename: f.filename,
+        chars,
+        pdf_pages: typeof f.pdf_pages === "number" ? f.pdf_pages : 0,
+        scanned_pages: typeof f.scanned_pages === "number" ? f.scanned_pages : 0,
+        status: attachmentDisplayStatus(f.status, chars),
+      };
+    }),
     skipped,
   };
 }
@@ -327,7 +339,7 @@ export function extractAttachmentFileSlice(
   return {
     index,
     filename: file.filename,
-    status: file.status ?? "unknown",
+    status: attachmentDisplayStatus(file.status, getCleanedFileText(bundle, index, file.text).length),
     pdf_pages: typeof file.pdf_pages === "number" ? file.pdf_pages : 0,
     scanned_pages: typeof file.scanned_pages === "number" ? file.scanned_pages : 0,
     chars: totalChars,

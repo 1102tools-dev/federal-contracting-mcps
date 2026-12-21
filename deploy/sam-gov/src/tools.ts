@@ -8,6 +8,7 @@ import {
   extractAttachmentFileSlice,
   fetchAttachmentBundle,
   MAX_MCP_ATTACHMENT_MAX_CHARS,
+  NO_TEXT_STATUS,
   type AttachmentsBucket,
   type RawAttachmentBundle,
 } from "./attachments.ts";
@@ -1642,7 +1643,16 @@ function buildAttachmentNotes(
     ];
   }
   const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
-  if (hasExtractedFiles) return [...freshnessNotes];
+  if (hasExtractedFiles) {
+    const empty = (att.attachments?.files ?? []).filter(f => f.status === NO_TEXT_STATUS || (f.chars === 0 && f.status === "needs_ocr"));
+    if (!empty.length) return [...freshnessNotes];
+    const names = empty.slice(0, 5).map(f => f.filename).join("; ");
+    const more = empty.length > 5 ? ` and ${empty.length - 5} more` : "";
+    return [
+      `No text could be extracted from ${empty.length} of ${att.attachments!.total_files} attachment${att.attachments!.total_files === 1 ? "" : "s"} (likely scanned or image-only pages): ${names}${more}. Their content is not in this answer; open the sam.gov link to read them.`,
+      ...freshnessNotes,
+    ];
+  }
   if (att.hasBucket && att.attachments) {
     // A bundle exists but every file was skipped (login-restricted, oversized, unsupported, ...).
     const skippedCount = Array.isArray(att.attachments.skipped) ? att.attachments.skipped.length : 0;
