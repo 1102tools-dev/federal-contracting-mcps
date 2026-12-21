@@ -426,6 +426,9 @@ class ExclusionParityTests(unittest.TestCase):
         try:
             for item in statements:
                 with self.subTest(sql=item['sql'][:120]):
+                    # The size and shape checks a real request passes first ("Last, First" exclusion names once
+                    # exceeded the SQL length limit: HTTP 400 on every such search).
+                    self.server.validate_statement({'sql': item['sql'], 'params': item['params']})
                     [out] = self.server.run_statements(conn, [(item['sql'], item['params'])], item['batch'])
                     cursor = plain.execute(item['sql'], item['params'])
                     names = [d[0] for d in cursor.description]
@@ -445,6 +448,9 @@ class ExclusionParityTests(unittest.TestCase):
         try:
             for item in statements:
                 with self.subTest(sql=item['sql'][:120]):
+                    # The size and shape checks a real request passes first ("Last, First" exclusion names once
+                    # exceeded the SQL length limit: HTTP 400 on every such search).
+                    self.server.validate_statement({'sql': item['sql'], 'params': item['params']})
                     [out] = self.server.run_statements(conn, [(item['sql'], item['params'])], item['batch'])
                     cursor = plain.execute(item['sql'], item['params'])
                     names = [d[0] for d in cursor.description]
