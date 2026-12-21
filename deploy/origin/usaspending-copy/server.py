@@ -111,6 +111,10 @@ import award_detail as ad  # noqa: E402  (contract and IDV award detail: exact o
 
 ad.Pass = Pass
 ad.srv = sys.modules[__name__]
+import dumpdb as dd  # noqa: E402  (USAspending's database download; off unless USASPENDING_DUMP_DB)
+
+dd.Pass = Pass
+dd.REF_DIR = os.path.join(DATA_DIR, "ref")
 
 
 # ---------------------------------------------------------------------------
@@ -3425,6 +3429,63 @@ def subaward_count(award_id: str) -> dict[str, Any]:
     return sa.count(award_id, _sub_award)
 
 
+def _sub_files_rows(award_id: str) -> list[tuple]:
+    """The files-based subaward copy's rows for a contract or IDV award (dumpdb.py checks the download's against
+    them); Pass when that copy is off or cannot vouch for the award."""
+    if not sa.enabled():
+        raise Pass("subawards_off")
+    return sa.award_rows(award_id, _sub_award)
+
+
+# ---------------------------------------------------------------------------
+# USAspending's database download (dumpdb.py): the eight tools above answered from USAspending's own tables when
+# USASPENDING_DUMP_DB is set; the handlers above answer whatever it passes on.
+# ---------------------------------------------------------------------------
+
+def _dump_first(from_dump: Any, from_copy: Any) -> Any:
+    def run(*args: Any) -> Any:
+        if not dd.enabled():
+            return from_copy(*args)
+        try:
+            return from_dump(*args)
+        except Pass as first:
+            try:
+                return from_copy(*args)
+            except Pass:
+                raise first from None
+    return run
+
+
+def _dump_award_info(award_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The contracts (or assistance) copy's agencies for an award, when the copy holds it; for an award only the
+    download knows, no check (an empty dict)."""
+    try:
+        return _filec_award(award_id, rows)
+    except Pass:
+        return {}
+
+
+def dump_award_funding(body: dict[str, Any]) -> dict[str, Any]:
+    return dd.funding(body, _dump_award_info, _slug)
+
+
+def dump_subawards_search(body: dict[str, Any]) -> dict[str, Any]:
+    return dd.subawards_search(body, _sub_files_rows)
+
+
+def dump_subaward_count(award_id: str) -> dict[str, Any]:
+    return dd.subaward_count(award_id, _sub_files_rows)
+
+
+search_recipients_any = _dump_first(dd.search_recipients, lambda b: search_recipients(b))
+autocomplete_recipient_any = _dump_first(dd.autocomplete_recipient, lambda b: autocomplete_recipient(b))
+recipient_profile_any = _dump_first(dd.recipient_profile, lambda rid, p: recipient_profile(rid, p))
+recipient_children_any = _dump_first(dd.recipient_children, lambda ident, p: recipient_children(ident, p))
+award_funding_any = _dump_first(dump_award_funding, lambda b: award_funding(b))
+subawards_search_any = _dump_first(dump_subawards_search, lambda b: subawards_search(b))
+subaward_count_any = _dump_first(dump_subaward_count, lambda aid: subaward_count(aid))
+
+
 # ---------------------------------------------------------------------------
 # idvs/amounts/{generated id}: child and grandchild totals from the awards table (FPDS values)
 # ---------------------------------------------------------------------------
@@ -4240,8 +4301,8 @@ ROUTES = {
     ("POST", "/api/v2/search/spending_by_transaction/"): spending_by_transaction,
     ("POST", "/api/v2/search/spending_over_time/"): spending_over_time,
     ("GET", "/api/v2/awards/last_updated/"): last_updated,
-    ("POST", "/api/v2/recipient/"): search_recipients,
-    ("POST", "/api/v2/autocomplete/recipient/"): autocomplete_recipient,
+    ("POST", "/api/v2/recipient/"): lambda b: search_recipients_any(b),
+    ("POST", "/api/v2/autocomplete/recipient/"): lambda b: autocomplete_recipient_any(b),
     ("POST", "/api/v2/autocomplete/psc/"): autocomplete_psc,
     ("POST", "/api/v2/autocomplete/naics/"): autocomplete_naics,
     ("POST", "/api/v2/autocomplete/awarding_agency/"): lambda b: _autocomplete_agency(b, "awarding"),
@@ -4249,8 +4310,8 @@ ROUTES = {
     ("POST", "/api/v2/autocomplete/cfda/"): autocomplete_cfda,
     ("POST", "/api/v2/autocomplete/glossary/"): autocomplete_glossary,
     ("GET", "/api/v2/references/toptier_agencies/"): toptier_agencies,
-    ("POST", "/api/v2/awards/funding/"): award_funding,
-    ("POST", "/api/v2/subawards/"): subawards_search,
+    ("POST", "/api/v2/awards/funding/"): lambda b: award_funding_any(b),
+    ("POST", "/api/v2/subawards/"): lambda b: subawards_search_any(b),
 }
 # Paths that carry an id: (method or None for any, regex, handler taking the id, stats pattern).
 ID_ROUTES = (
@@ -4259,13 +4320,13 @@ ID_ROUTES = (
     ("GET", re.compile(r"/api/v2/awards/(CONT_(?:AWD|IDV)_[^/]+)/"),
      lambda aid: (lambda _p: award_detail(aid)), "/api/v2/awards/{id}/"),
     ("GET", re.compile(r"/api/v2/awards/count/subaward/([^/]+)/"),
-     lambda aid: (lambda _p: subaward_count(aid)), "/api/v2/awards/count/subaward/{id}/"),
+     lambda aid: (lambda _p: subaward_count_any(aid)), "/api/v2/awards/count/subaward/{id}/"),
     (None, re.compile(r"/api/v2/idvs/amounts/([^/]+)/"),
      lambda aid: (lambda _p: idv_amounts(aid)), "/api/v2/idvs/amounts/{id}/"),
     ("GET", re.compile(r"/api/v2/recipient/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[PCR])/"),
-     lambda rid: (lambda p: recipient_profile(rid, p)), "/api/v2/recipient/{id}/"),
+     lambda rid: (lambda p: recipient_profile_any(rid, p)), "/api/v2/recipient/{id}/"),
     ("GET", re.compile(r"/api/v2/recipient/children/([^/]+)/"),
-     lambda ident: (lambda p: recipient_children(ident, p)), "/api/v2/recipient/children/{id}/"),
+     lambda ident: (lambda p: recipient_children_any(ident, p)), "/api/v2/recipient/children/{id}/"),
 )
 CATEGORIES = {"awarding_agency", "awarding_subagency", "funding_agency", "funding_subagency", "recipient",
               "recipient_duns", "cfda", "psc", "naics", "country", "county", "district", "state_territory",
@@ -4321,10 +4382,11 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     arg = body if method == "POST" else params
     asst.begin()
     sa.begin()
+    dd.begin()
     _TLS.rcp_key = None  # the recipient ids _recipient_live keeps are for one question
     try:
         key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), fc.version(), sa.version(),
-               str(SNAP.mtime), method, path,
+               dd.version(), str(SNAP.mtime), method, path,
                json.dumps(arg, sort_keys=True, default=str))
     except (TypeError, ValueError):
         key = None
@@ -4346,10 +4408,12 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
         data_date = min(str(data_date), str(asst.used_data_date()))
     if sa.used_data_date():  # the subaward copy too
         data_date = min(str(data_date), str(sa.used_data_date()))
+    if dd.used_data_date():  # the database download (or its daily delta) too
+        data_date = min(str(data_date), str(dd.used_data_date()))
     result = {"answer": answer, "data_date": data_date}
     if key is not None:
         with _CACHE_LOCK:
-            if _CACHE and next(iter(_CACHE))[:6] != key[:6]:
+            if _CACHE and next(iter(_CACHE))[:7] != key[:7]:
                 _CACHE.clear()  # a new copy (or data date): older answers are retired
             _CACHE[key] = result
             while len(_CACHE) > CACHE_ENTRIES:
@@ -4535,7 +4599,8 @@ async def health(_request: Request) -> JSONResponse:
                          "hot_error": _HOT["error"], "warm": _warm_status(), "stats": stats_snapshot(),
                          **({"assistance": asst.health()} if asst.enabled() else {}),
                          **({"filec": fc.health()} if fc.enabled() else {}),
-                         **({"subawards": sa.health()} if sa.enabled() else {})})
+                         **({"subawards": sa.health()} if sa.enabled() else {}),
+                         **({"dump": dd.health()} if dd.enabled() else {})})
 
 
 async def stats(_request: Request) -> JSONResponse:

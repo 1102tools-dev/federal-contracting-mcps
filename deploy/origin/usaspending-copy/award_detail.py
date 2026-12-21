@@ -251,6 +251,12 @@ _REF: dict[str, Any] = {}
 def business_categories(row: dict[str, Any]) -> list[str]:
     """get_business_categories_fpds on the row's flags ('t' is True; the bulk files print every flag as t/f), then
     get_business_category_display_names over the sorted slugs."""
+    return [BIZ_NAMES[slug] for slug in business_category_slugs(row) if slug in BIZ_NAMES]
+
+
+def business_category_slugs(row: dict[str, Any]) -> list[str]:
+    """get_business_categories_fpds on the row's flags (bulk column names, BIZ_FLAGS values): the sorted slugs, as
+    USAspending stores them (transaction business_categories; the recipient profile's business_types)."""
     def on(name: str) -> bool:
         return str(row.get(BIZ_FLAGS[name]) or "").strip().lower() in ("t", "true")
 
@@ -377,7 +383,7 @@ def business_categories(row: dict[str, Any]) -> list[str]:
             "indian_native_american_tribal_government", "authorities_and_commissions", "interstate_entity",
             "council_of_governments"}:
         s.add("government")
-    return [BIZ_NAMES[slug] for slug in sorted(s) if slug in BIZ_NAMES]
+    return sorted(s)
 
 
 # ---------------------------------------------------------------------------
@@ -868,11 +874,40 @@ def _approx_account(a: dict[str, Any]) -> dict[str, Any]:
             "total_outlay": _money(outlay)}
 
 
+def _dump_on() -> bool:
+    dd = getattr(srv, "dd", None)
+    return bool(dd is not None and dd.enabled())
+
+
+def _dump_first(from_dump: Any, from_copy: Any, copy_on: bool) -> Any:
+    """The database download's answer when it can give one, else the files-based copy's (when that is on)."""
+    if _dump_on():
+        try:
+            return from_dump()
+        except Pass:
+            if not copy_on:
+                raise
+    return from_copy()
+
+
+def _account_fields(award_id: str) -> dict[str, Any]:
+    return _dump_first(lambda: srv.dd.account_details(award_id, srv._filec_award),
+                       lambda: srv.fc.account_details(award_id, srv._filec_award, srv._toptier_by_code()),
+                       srv.fc.enabled())
+
+
+def _subaward_fields(award_id: str) -> dict[str, Any]:
+    return _dump_first(lambda: srv.dd.subaward_detail_fields(award_id, srv._sub_files_rows),
+                       lambda: srv.sa.detail_fields(award_id, srv._sub_award), srv.sa.enabled())
+
+
 def answer(award_id: str, lenient: bool = False) -> dict[str, Any]:
     if not isinstance(award_id, str) or not re.fullmatch(r"CONT_(AWD|IDV)_.+", award_id):
         raise Pass("award_id_form")
     if not lenient:
-        missing = [x for x, on in (("file_c", srv.fc.enabled()), ("subawards", srv.sa.enabled())) if not on]
+        dump_on = _dump_on()
+        missing = [x for x, on in (("file_c", srv.fc.enabled() or dump_on), ("subawards", srv.sa.enabled() or dump_on))
+                   if not on]
         if missing:
             raise Pass("award_detail_needs_" + "_and_".join(missing))
 
@@ -904,10 +939,8 @@ def answer(award_id: str, lenient: bool = False) -> dict[str, Any]:
     officers = _officers(db, award_id, a, txs)
     g = a.get
 
-    account = part(lambda: srv.fc.account_details(award_id, srv._filec_award, srv._toptier_by_code()),
-                   lambda: _approx_account(a))
-    subs = part(lambda: srv.sa.detail_fields(award_id, srv._sub_award),
-                {"subaward_count": None, "total_subaward_amount": None})
+    account = part(lambda: _account_fields(award_id), lambda: _approx_account(a))
+    subs = part(lambda: _subaward_fields(award_id), {"subaward_count": None, "total_subaward_amount": None})
     parent = part(lambda: parent_award(db, award_id, is_idv, g("parent_award_id_piid"),
                                        g("parent_award_agency_id"), lenient), None)
     funding = part(lambda: agency(g("funding_sub_agency_code"), g("funding_office_name"), lenient), None)
