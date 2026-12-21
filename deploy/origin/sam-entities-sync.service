@@ -33,7 +33,7 @@ Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 # The job itself stays small (streams the extracts; SQLite on disk).
-MemoryMax=2G
+MemoryMax=5G
 UMask=0022
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
