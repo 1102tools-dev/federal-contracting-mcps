@@ -69,3 +69,19 @@ def test_recorded_guard_failure_is_not_an_offline_absence(tmp_path):
     with pytest.raises(loader.Abort):
         asyncio.run(offline.fetch(URL, loader.PDF))
     assert offline.requests == offline.downloads == 0
+
+
+def test_reparse_fetches_only_a_resource_the_cache_never_held(tmp_path):
+    import asyncio
+    cache = loader.Recorder(tmp_path)
+    offline = loader.Fetcher(raw_cache=cache, reparse=True)
+    calls = []
+    async def fake_fetch(url, kind):
+        calls.append(url)
+        import hashlib
+        body = b'%PDF-1.4 new'
+        return {'url': url, 'body': body, 'sha256': hashlib.sha256(body).hexdigest(), 'fetched_at': '2026-12-21T00:00:00Z'}
+    offline._fetch = fake_fetch
+    result = asyncio.run(offline.fetch(URL, loader.PDF))
+    assert calls == [URL] and result['body'] == b'%PDF-1.4 new'
+    assert URL in str(cache.entries)
