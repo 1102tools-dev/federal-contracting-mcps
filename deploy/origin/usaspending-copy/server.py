@@ -946,6 +946,9 @@ def _rcp_match_sql(terms: list[str], name_cols: tuple[str, ...], id_cols: tuple[
     return "(" + " OR ".join(ors) + ")", args
 
 
+_WHOLE_ID = re.compile(r"^(?=.*[0-9])(?:[0-9A-Z]{12}|[0-9]{9})$")  # a whole UEI or DUNS
+
+
 def _recipient_live(db: Any, terms: Any, table: str, a: str = "a.") -> tuple[str, list[Any]]:
     """The recipient text condition over alias a of `table` (awards, or tx and its per-transaction tables), or Pass:
     quoted or non-ASCII text, and a short one-word term that reaches a recipient through an id only (live expands an
@@ -955,6 +958,17 @@ def _recipient_live(db: Any, terms: Any, table: str, a: str = "a.") -> tuple[str
     # Award answers check against the recipient name alone: then every recipient whose id an id-like term starts is
     # also found by its name, and the award match below can leave the id columns out (they double its scan).
     seen = ("recipient_name",) if table == "awards" else TX_RCP_NAMES
+    if table == "awards" and all(_WHOLE_ID.match(t) for t in up):
+        # Whole UEIs / DUNS (what the tools send for a UEI): the keyword index's id column finds the awards that
+        # carry them (live's prefix on a whole id is that id); such a string never sits inside a name.
+        rows: set[int] = set()
+        for t in up:
+            rows.update(r[0] for r in _TLS.fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ?",
+                                                       ('{recipient_ids} : "' + t + '"*',)))
+        db.execute("CREATE OR REPLACE TEMP TABLE rcp_whole AS SELECT unnest(?::BIGINT[]) AS award_rowid",
+                   [sorted(rows)])
+        _TLS.rcp_key = None
+        return f"{a}award_rowid IN (SELECT award_rowid FROM rcp_whole)", []
     for t in up:
         if not asst._ID_TERM.match(t):
             continue

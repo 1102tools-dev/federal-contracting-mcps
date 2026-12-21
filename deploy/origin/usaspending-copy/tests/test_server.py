@@ -2573,6 +2573,7 @@ def _rcp_answers(srv):
     assert ask(srv, "POST", cnt, {"filters": {"recipient_search_text": ["UEIDELTA"]}}) == {
         "pass": "recipient_id_prefix"}
     assert count(["UEIDELTA0001"])["contracts"] == 1  # a whole UEI
+    assert ids(["UEIDELTA0001"]) == ["SUB1"] and ids(["UEIPARENT001"]) == ["TO1"]  # its own or its parent's
 
 
 def test_recipient_text_matches_as_live(rcp_srv):
