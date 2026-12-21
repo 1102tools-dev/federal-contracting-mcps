@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 
 import duckdb
@@ -833,7 +834,8 @@ def test_hot_same_spending_over_time(hot, monkeypatch):
 
     def spy(*a):
         r = real(*a)
-        used.append(r is not None)
+        if threading.current_thread() is threading.main_thread():  # not the warm-up's own questions
+            used.append(r is not None)
         return r
     monkeypatch.setattr(hot, "_over_time_hot", spy)
     # Recipient trends always sum from recipient_month when the hot file is attached: per-transaction recipient
@@ -849,7 +851,7 @@ def test_hot_same_spending_over_time(hot, monkeypatch):
     filters = [
         {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme"]},
         {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["beta"]},
-        {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ['"acme corp"']},
+        {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme corp"]},
         {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["UEIPARENT001"]},
         {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": ["acme", "gam"]},
         {"award_type_codes": ["C"], "recipient_search_text": ["beta"]},
@@ -927,7 +929,7 @@ def test_hot_over_time_agencies_same_answers(hot, monkeypatch):
 
 def test_hot_over_time_broad_recipient_scans_names(hot, monkeypatch):
     monkeypatch.setattr(hot, "MAX_KEYWORD_MATCHES", 0)  # every term "too broad": the name scan (parent names too)
-    for terms in (["acme holdings"], ["UEIACME"], ["beta"]):
+    for terms in (["acme holdings"], ["UEIACME00001"], ["beta"]):
         body = {"group": "quarter", "filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": terms,
                                                  "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}}
         cold, warm_ = _both(hot, monkeypatch, "POST", "/api/v2/search/spending_over_time/", body)
@@ -971,8 +973,8 @@ TX_BODY = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "keywords": ["c
 
 def test_transaction_keywords(srv, monkeypatch):
     a = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)["answer"]
-    assert [(r["Award ID"], r["Transaction Amount"], r["Mod"]) for r in a["results"]] == [
-        ("TO1", 100.0, "0"), ("TO1", 50.0, "P00001")]  # the IDV is not a contract award type
+    # The IDV is not a contract award type; TO1's base (2007-02-01) is before live's search start (SEARCH_START).
+    assert [(r["Award ID"], r["Transaction Amount"], r["Mod"]) for r in a["results"]] == [("TO1", 50.0, "P00001")]
     assert a["results"][0]["internal_id"] is None and a["page_metadata"]["hasNext"] is False
     assert a["results"][0]["generated_internal_id"] == "CONT_AWD_TO1_4732_GS00Q14_4732"
     # Live's two messages on a keyword search (the renamed keyword filter is listed as not used); one without.
@@ -980,16 +982,17 @@ def test_transaction_keywords(srv, monkeypatch):
     plain = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
                 {**TX_BODY, "filters": {"award_type_codes": ["A", "B", "C", "D"]}})["answer"]
     assert plain["messages"] == [srv.SEARCH_MESSAGE]
-    page = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", {**TX_BODY, "limit": 1, "page": 2,
-                                                                       "sort": "Action Date", "order": "asc"})["answer"]
-    assert [r["Mod"] for r in page["results"]] == ["P00001"] and page["page_metadata"]["hasPrevious"] is True
+    page = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
+               {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": ["veterans affairs"]}, "limit": 1, "page": 2,
+                "sort": "Transaction Amount", "order": "asc"})["answer"]
+    assert [r["Award ID"] for r in page["results"]] == ["TO2"] and page["page_metadata"]["hasPrevious"] is True
     # Upstream matches each transaction on its own description: only the modification that says so.
     for words in (["sonar"], ["body armor"], ["armored vest"], ["bodies armor"], ["sonar arrays"], ["repair"]):
         got = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
                   {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": words}})
         assert [r["Mod"] for r in got["answer"]["results"]] == ([] if words == ["armored vest"] else ["P00001"]), words
     # Agency, parent recipient and place names match every transaction of the award (upstream's wider field list).
-    for words, want in ((["acme holdings"], [100.0, 50.0]), (["veterans affairs"], [999.0, 100.0, 50.0, 25.0, 10.0])):
+    for words, want in ((["acme holdings"], [50.0]), (["veterans affairs"], [999.0, 50.0, 25.0, 10.0])):
         got = ask(srv, "POST", "/api/v2/search/spending_by_transaction/",
                   {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": words}})["answer"]
         assert [r["Transaction Amount"] for r in got["results"]] == want, words
@@ -1071,7 +1074,7 @@ def test_transaction_keywords_fast_ways_same_rows(hot, monkeypatch, mode):
         _tx_kw_modes(hot, m, "sets")
         hot._CACHE.clear()
         want = [ask(hot, "POST", path, b) for b in TX_KW_BODIES]
-    assert sum("answer" in w and bool(w["answer"]["results"]) for w in want) > 20
+    assert sum("answer" in w and bool(w["answer"]["results"]) for w in want) > 15
     fast = []
     real = hot._tx_kw_fast
     monkeypatch.setattr(hot, "_tx_kw_fast", lambda *a: fast.append(real(*a)) or fast[-1])
@@ -1117,7 +1120,7 @@ def test_transaction_keywords_walk_defers_unsure_descriptions(hot, monkeypatch):
     monkeypatch.setattr(hot, "_tx_kw_lists", lambda *a: None)
     hot._CACHE.clear()
     got = ask(hot, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY)
-    assert [r["Transaction Amount"] for r in got["answer"]["results"]] == [100.0, 50.0]
+    assert [r["Transaction Amount"] for r in got["answer"]["results"]] == [50.0]
 
 
 def test_rekey_guard_reads_kept_rows(srv, monkeypatch):
@@ -2395,3 +2398,202 @@ def test_idvs_with_history_before_the_copy_pass_hot(old_idv_srv, tmp_path, monke
         old_idv_srv._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
         old_idv_srv._hot_reset()
         old_idv_srv._CACHE.clear()
+
+
+# A search with no time window reads only what live's search indexes hold: awards last active on or after
+# 2007-10-01 and transactions dated on or after it (server.SEARCH_START). The contract files start at FY2007, so the
+# copy counted and summed a year live does not. Third-round sweep 2026-12-21: VA NAICS 325412 with no window, copy
+# 99,980 contracts, live 76,680; V765PPVFY07APRTOAUG (VA, $269M, all in 2007) found by contract number in the copy
+# only; spending by recipient, Cardinal Health copy $306.74M, live $304.23M (its FY2007 transactions).
+FY7_KEY = "CONT_AWD_FY7ONLY_3600_-NONE-_-NONE-"
+
+
+def _fy7_rows():
+    fy7 = dict(award_id_piid="FY7ONLY", award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER",
+               recipient_name="KAPPA PHARMA", recipient_uei="UEIKAPPA0001", naics_code="325412",
+               naics_description="Pharmaceutical Preparation Manufacturing")
+    return [_tx(FY7_KEY, "T-FY7-0", "2007-04-01", 5000, **fy7), _tx(FY7_KEY, "T-FY7-1", "2007-08-31", 700,
+                                                                   mod="P00001", **fy7)]
+
+
+@pytest.fixture
+def fy7_srv(srv, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_rows", lambda base=_rows: base() + _fy7_rows())
+    _build(tmp_path, srv)
+    os.rename(tmp_path / "base-test", tmp_path / "base-fy7")
+    m = json.loads((tmp_path / "manifest.json").read_text())
+    (tmp_path / "manifest.json").write_text(json.dumps({**m, "base": "base-fy7"}))
+    monkeypatch.setattr(srv, "DATA_DIR", str(tmp_path))
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
+    srv._CACHE.clear()
+    yield srv
+    monkeypatch.undo()
+    srv._CACHE.clear()
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
+
+
+def _fy7_answers(srv):
+    award = "/api/v2/search/spending_by_award/"
+    cnt = "/api/v2/search/spending_by_award_count/"
+    contracts = ["A", "B", "C", "D"]
+    fields = ["Award ID", "Award Amount", "Start Date"]
+    # Found by contract number, recipient or NAICS with no window: not in live's award index.
+    for f in ({"award_ids": ["FY7ONLY"]}, {"recipient_search_text": ["kappa"]}, {"naics_codes": ["325412"]}):
+        a = ask(srv, "POST", award, {"filters": {**f, "award_type_codes": contracts}, "fields": fields})
+        assert a["answer"]["results"] == [], f
+        assert ask(srv, "POST", cnt, {"filters": f})["answer"]["results"]["contracts"] == 0, f
+    # Awards last active on or after 2007-10-01 still count with no window (TO1 began 2007-02-01).
+    assert ask(srv, "POST", cnt, {"filters": {"award_ids": ["TO1"]}})["answer"]["results"]["contracts"] == 1
+    assert ask(srv, "POST", cnt, {"filters": {"naics_codes": ["5415"]}})["answer"]["results"]["contracts"] == 2
+    a = ask(srv, "POST", award, {"filters": {"award_type_codes": contracts, "award_ids": ["TO1"]}, "fields": fields})
+    assert [(r["Award ID"], r["Award Amount"]) for r in a["answer"]["results"]] == [("TO1", 150.0)]
+    # Transactions and sums with no window start at 2007-10-01: TO1's base (100 on 2007-02-01) and FY7ONLY are out.
+    tx = ask(srv, "POST", "/api/v2/search/spending_by_transaction/", {
+        "filters": {"award_type_codes": contracts, "naics_codes": ["325412", "541512"]},
+        "fields": ["Award ID", "Transaction Amount", "Mod"], "sort": "Transaction Amount", "order": "desc",
+        "limit": 10})["answer"]
+    assert [(r["Award ID"], r["Transaction Amount"]) for r in tx["results"]] == [("TO1", 50.0)]
+    cat = ask(srv, "POST", "/api/v2/search/spending_by_category/recipient/",
+              {"filters": {"award_type_codes": contracts}, "limit": 10})["answer"]
+    assert {r["name"]: r["amount"] for r in cat["results"]} == {"GAMMA INC": 999.0, "ACME CORP": 50.0,
+                                                                "BETA LLC": 35.0}
+    cat = ask(srv, "POST", "/api/v2/search/spending_by_category/naics/", {"filters": {}, "limit": 10})["answer"]
+    assert [(r["code"], r["amount"]) for r in cat["results"]] == [("541512", 50.0), ("541511", 25.0)]
+    # A window the caller gives is unchanged.
+    period = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+    assert ask(srv, "POST", cnt, {"filters": {"recipient_search_text": ["kappa"], "time_period": period}}
+               )["answer"]["results"]["contracts"] == 0
+
+
+def test_no_window_searches_start_where_live_does(fy7_srv):
+    _fy7_answers(fy7_srv)
+
+
+def test_no_window_searches_start_where_live_does_hot(fy7_srv, tmp_path, monkeypatch):
+    import build_hot
+    out = tmp_path / "hot"
+    monkeypatch.setattr(sys, "argv", ["build_hot.py", "--src", str(tmp_path), "--out", str(out), "--base", "base-fy7",
+                                      "--threads", "1", "--memory", "256MB"])
+    assert build_hot.main() == 0
+    monkeypatch.setattr(fy7_srv, "HOT_DIR", str(out))
+    fy7_srv._hot_reset()
+    fy7_srv._CACHE.clear()
+    try:
+        assert fy7_srv._keys_ok(fy7_srv._connections()[0])  # the contract-number count reads hot.piid_key
+        _fy7_answers(fy7_srv)
+    finally:
+        fy7_srv._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+        fy7_srv._hot_reset()
+        fy7_srv._CACHE.clear()
+
+
+# Recipient text as live matches it (server._recipient_live): the text anywhere in the name (not a word prefix),
+# award answers on the recipient name and raw parent name, transaction answers on each transaction's own recipient and
+# parent names. Third-round sweep 2026-12-21: "saic" in FY2025, copy 8 contracts and 5 IDVs, live 52 and 15 (MOSAIC
+# ATM and others); "booz allen" IDVs, live 13 more, exactly the awards whose raw parent name is Booz Allen's; NAICS
+# 541512 for "booz allen" in FY2025, copy $2,739.19M, live $2,749.24M (per-transaction names).
+def _rcp_rows():
+    sub = dict(award_id_piid="SUB1", award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER",
+               recipient_name="DELTA WORKS LLC", recipient_uei="UEIDELTA0001", recipient_parent_name="DELTA WORKS LLC",
+               recipient_parent_name_raw="ACME HOLDINGS", naics_code="541330", naics_description="Engineering Services")
+    ren = dict(award_id_piid="REN1", award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER",
+               recipient_uei="UEIOMEGA0001", naics_code="541330", naics_description="Engineering Services")
+    return [_tx("CONT_AWD_SUB1_4732_-NONE-_-NONE-", "T-SUB1-0", str(RECENT), 70, **sub),
+            _tx("CONT_AWD_REN1_4732_-NONE-_-NONE-", "T-REN1-0", "2015-03-01", 300, recipient_name="OMEGA OLD NAME",
+                **ren),
+            _tx("CONT_AWD_REN1_4732_-NONE-_-NONE-", "T-REN1-1", str(RECENT), 20, mod="P00001",
+                recipient_name="NEWCO SERVICES", **ren)]
+
+
+@pytest.fixture
+def rcp_srv(srv, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_rows", lambda base=_rows: base() + _rcp_rows())
+    _build(tmp_path, srv)
+    os.rename(tmp_path / "base-test", tmp_path / "base-rcp")
+    m = json.loads((tmp_path / "manifest.json").read_text())
+    (tmp_path / "manifest.json").write_text(json.dumps({**m, "base": "base-rcp"}))
+    monkeypatch.setattr(srv, "DATA_DIR", str(tmp_path))
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
+    srv._CACHE.clear()
+    yield srv
+    monkeypatch.undo()
+    srv._CACHE.clear()
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
+
+
+def _rcp_answers(srv):
+    award = "/api/v2/search/spending_by_award/"
+    cnt = "/api/v2/search/spending_by_award_count/"
+    contracts = ["A", "B", "C", "D"]
+    fields = ["Award ID", "Recipient Name"]
+    period = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+
+    def ids(terms, **more):
+        a = ask(srv, "POST", award, {"filters": {"award_type_codes": contracts, "recipient_search_text": terms,
+                                                 **more}, "fields": fields, "sort": "Award ID", "limit": 10})
+        return sorted(r["Award ID"] for r in a["answer"]["results"])
+
+    def count(terms):
+        return ask(srv, "POST", cnt, {"filters": {"recipient_search_text": terms}})["answer"]["results"]
+    # Anywhere in the name, not only at a word's start.
+    assert ids(["cme corp"]) == ["TO1"] and count(["cme corp"])["idvs"] == 1
+    assert ids(["lta works"]) == ["SUB1"]
+    assert ids(["acm_"]) == [] and ids(["acm%"]) == []  # LIKE wildcards are text
+    # Award answers: the raw parent name too (SUB1's parent as filed is ACME HOLDINGS); not the cleaned parent name
+    # (TO1's is ACME HOLDINGS, its raw parent name is empty).
+    assert ids(["acme holdings"]) == ["SUB1"] and count(["acme holdings"])["contracts"] == 1
+    assert ids(["acme"]) == ["SUB1", "TO1"]
+    # An award's latest recipient name (REN1 is NEWCO SERVICES now).
+    assert ids(["omega"]) == [] and ids(["newco"]) == ["REN1"]
+    # Transaction answers: each transaction's own recipient and parent names.
+    tx = "/api/v2/search/spending_by_transaction/"
+    body = {"fields": ["Award ID", "Transaction Amount"], "sort": "Transaction Amount", "order": "desc", "limit": 10}
+    got = ask(srv, "POST", tx, {**body, "filters": {"award_type_codes": contracts, "recipient_search_text": ["omega"],
+                                                    "time_period": period}})["answer"]
+    assert [(r["Award ID"], r["Transaction Amount"]) for r in got["results"]] == [("REN1", 300.0)]
+    got = ask(srv, "POST", tx, {**body, "filters": {"award_type_codes": contracts,
+                                                    "recipient_search_text": ["acme holdings"], "time_period": period}})
+    assert [(r["Award ID"], r["Transaction Amount"]) for r in got["answer"]["results"]] == [("TO1", 50.0)]
+    cat = ask(srv, "POST", "/api/v2/search/spending_by_category/recipient/",
+              {"filters": {"award_type_codes": contracts, "recipient_search_text": ["omega"], "time_period": period},
+               "limit": 10})["answer"]
+    assert [(r["name"], r["amount"]) for r in cat["results"]] == [("OMEGA OLD NAME", 300.0)]
+    for f in ({"award_type_codes": contracts, "recipient_search_text": ["omega"]},
+              {"award_type_codes": contracts, "recipient_search_text": ["omega"], "naics_codes": ["541330"]}):
+        ot = ask(srv, "POST", "/api/v2/search/spending_over_time/",
+                 {"group": "fiscal_year", "filters": {**f, "time_period": period}})["answer"]
+        assert sum(r["aggregated_amount"] for r in ot["results"]) == 300.0, f
+    # Quoted text, and a short one-word term that reaches a recipient through an id only, pass.
+    assert ask(srv, "POST", cnt, {"filters": {"recipient_search_text": ['"acme corp"']}}) == {
+        "pass": "recipient_quoted"}
+    assert ask(srv, "POST", cnt, {"filters": {"recipient_search_text": ["UEIDELTA"]}}) == {
+        "pass": "recipient_id_prefix"}
+    assert count(["UEIDELTA0001"])["contracts"] == 1  # a whole UEI
+    assert ids(["UEIDELTA0001"]) == ["SUB1"] and ids(["UEIPARENT001"]) == ["TO1"]  # its own or its parent's
+
+
+def test_recipient_text_matches_as_live(rcp_srv):
+    _rcp_answers(rcp_srv)
+
+
+def test_recipient_text_matches_as_live_hot(rcp_srv, tmp_path, monkeypatch):
+    import build_hot
+    out = tmp_path / "hot"
+    monkeypatch.setattr(sys, "argv", ["build_hot.py", "--src", str(tmp_path), "--out", str(out), "--base", "base-rcp",
+                                      "--threads", "1", "--memory", "256MB"])
+    assert build_hot.main() == 0
+    monkeypatch.setattr(rcp_srv, "HOT_DIR", str(out))
+    rcp_srv._hot_reset()
+    rcp_srv._CACHE.clear()
+    try:
+        rcp_srv._connections()
+        assert rcp_srv._hot("recipient_month")  # recipient trends sum from it
+        _rcp_answers(rcp_srv)
+    finally:
+        rcp_srv._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+        rcp_srv._hot_reset()
+        rcp_srv._CACHE.clear()

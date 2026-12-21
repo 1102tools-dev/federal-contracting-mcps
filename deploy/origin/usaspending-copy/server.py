@@ -454,6 +454,14 @@ OBLIGATION = "award_sum_obligation"
 # $11,108.67 and 2 transactions; live $131,839.81 and 3 (modification 4 of 2005-05-01 is not in the copy). Such an
 # award counts as short whenever its first action is before FILES_START (_early_base for the columns without dates).
 FILES_START = "2006-10-01"  # the contract files' first action date (FY2007)
+# A search with no time window still reads only what live's search indexes hold: awards whose latest action is on
+# or after SEARCH_START and transactions dated on or after it (live loads nothing earlier into them; its own messages
+# say searches start at 2007-10-01). The contract files start a year earlier (FILES_START), so without this the copy
+# counted and summed FY2007. Third-round sweep 2026-12-21: VA NAICS 325412 with no window, copy 99,980 contracts,
+# live 76,680 (exactly the copy's awards last active on or after 2007-10-01); spending by recipient, Cardinal Health
+# copy $306.74M, live $304.23M (its FY2007 transactions, $2.51M); V765PPVFY07APRTOAUG (VA, $269M, all of it in
+# 2007) found by contract number in the copy, not in live.
+SEARCH_START = "2007-10-01"
 HISTORY_COLS = frozenset({"award_has_base", "award_first_action_date"})
 INCOMPLETE_SQL = f"(a.award_has_base IS NOT TRUE OR a.award_first_action_date < DATE '{FILES_START}')"
 
@@ -683,7 +691,7 @@ REKEY_TEXT_COLS = ("recipient_name", "naics_description", "product_or_service_co
 # Every column the guards read from those rows (the text above and NAME_COLS, and what _where filters awards on).
 REKEY_COLS = ("contract_award_unique_key", "award_id_piid", "transaction_description", *REKEY_TEXT_COLS,
               "awarding_agency_name", "awarding_sub_agency_name", "funding_agency_name", "funding_sub_agency_name",
-              "recipient_parent_name", "primary_place_of_performance_city_name",
+              "recipient_parent_name", "recipient_parent_name_raw", "primary_place_of_performance_city_name",
               "primary_place_of_performance_county_name", "primary_place_of_performance_country_name",
               "recipient_city_name", "recipient_county_name", "recipient_country_name",
               "award_or_idv_flag", "award_type_code", "type_of_set_aside_code", "extent_competed_code",
@@ -769,7 +777,10 @@ def _rekey_text_conds(fts: sqlite3.Connection, terms: Any, words: Any,
             if not tokens:
                 raise Pass("recipient_no_tokens")
             hit |= keys('{recipient_name recipient_ids} : "' + " ".join(tokens) + '"' + ("" if exact else "*"))
-        like, more = _recipient_like(terms)
+        # The answers' own rule (_recipient_live) on the row, with every name either kind of answer reads.
+        like, more = _rcp_match_sql(asst.recipient_terms({"recipient_search_text": terms}),
+                                              tuple("a." + c for c in dict.fromkeys(AWARD_RCP_NAMES + TX_RCP_NAMES)),
+                                              tuple("a." + c for c in RCP_ID_COLS))
         where.append(f"(a.contract_award_unique_key IN (SELECT unnest(?::VARCHAR[])) OR {like})")
         args += [sorted(hit), *more]
     if words:
@@ -900,6 +911,105 @@ def _recipient_rowids(fts: sqlite3.Connection, terms: list[str]) -> set[int] | N
     return ids
 
 
+# Recipient text as live matches it (assistance.recipient_match_sql, the same rule the assistance copy uses): an unquoted
+# term is a phrase_prefix query on the names' ngram "contains" fields, so it matches when the upper-cased text occurs
+# anywhere in the upper-cased name, plus a prefix match on the UEI / DUNS fields for a one-word term. The names are the
+# award index's recipient name and raw parent name (recipient_parent_name_raw) for award answers, and the transaction
+# index's recipient and parent name for transaction answers (sums, categories, transaction search), each transaction
+# on its own names. Third-round sweep 2026-12-21: the copy matched the keyword index's recipient name by word prefix
+# and took every transaction of the matched awards. "saic" signed or active in FY2025: copy 8 contracts and 5 IDVs,
+# live 52 and 15 (MOSAIC ATM and others; the live rule on the copy gives 52 and 15). "booz allen" with no window: live
+# 1,043 IDVs, the copy 1,033; the 13 more are exactly the awards whose raw parent name is Booz Allen's (Riverside
+# Engineering, Liberty IT Solutions, Middle Bay Solutions II and others). NAICS 541512 for "booz allen" in FY2025:
+# copy $2,739.19M, live $2,749.24M (the live rule on the copy's transactions: $2,749,239,151.22, live's figure).
+AWARD_RCP_NAMES = ("recipient_name", "recipient_parent_name_raw")
+TX_RCP_NAMES = ("recipient_name", "recipient_parent_name")
+RCP_ID_COLS = ("recipient_uei", "recipient_duns", "recipient_parent_uei", "recipient_parent_duns")
+
+
+def _rcp_match_sql(terms: list[str], name_cols: tuple[str, ...], id_cols: tuple[str, ...]) -> tuple[str, list[Any]]:
+    """assistance.recipient_match_sql's rule (the upper-cased text anywhere in a name, an id-like one-word term as a
+    prefix of the ids) written as ILIKE: the terms are printable ASCII (recipient_terms), on which ILIKE and
+    contains(upper(name)) agree for every ASCII name, and ILIKE scans the 77M award names faster."""
+    ors, args = [], []
+    for t in terms:
+        if re.search(r"[%_\\]", t):  # a LIKE wildcard in the text: compare as text (an ESCAPE clause is slow)
+            part = [f"contains(upper({c}), ?)" for c in name_cols]
+            args += [t] * len(name_cols)
+        else:
+            part = [f"{c} ILIKE ?" for c in name_cols]
+            args += [f"%{t}%"] * len(name_cols)
+        if id_cols and asst._ID_TERM.match(t):
+            part += [f"starts_with({c}, ?)" for c in id_cols]
+            args += [t] * len(id_cols)
+        ors.append("(" + " OR ".join(part) + ")")
+    return "(" + " OR ".join(ors) + ")", args
+
+
+_WHOLE_ID = re.compile(r"^(?=.*[0-9])(?:[0-9A-Z]{12}|[0-9]{9})$")  # a whole UEI or DUNS
+
+
+def _recipient_live(db: Any, terms: Any, table: str, a: str = "a.") -> tuple[str, list[Any]]:
+    """The recipient text condition over alias a of `table` (awards, or tx and its per-transaction tables), or Pass:
+    quoted or non-ASCII text, and a short one-word term that reaches a recipient through an id only (live expands an
+    id prefix to at most 50 terms per index shard, so which of those recipients it finds is not known)."""
+    up = asst.recipient_terms({"recipient_search_text": terms})
+    names = AWARD_RCP_NAMES if table == "awards" else TX_RCP_NAMES
+    # Award answers check against the recipient name alone: then every recipient whose id an id-like term starts is
+    # also found by its name, and the award match below can leave the id columns out (they double its scan).
+    seen = ("recipient_name",) if table == "awards" else TX_RCP_NAMES
+    if table == "awards" and all(_WHOLE_ID.match(t) for t in up):
+        # Whole UEIs / DUNS (what the tools send for a UEI): the keyword index's id column finds the awards that
+        # carry them (live's prefix on a whole id is that id); such a string never sits inside a name.
+        rows: set[int] = set()
+        for t in up:
+            rows.update(r[0] for r in _TLS.fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ?",
+                                                       ('{recipient_ids} : "' + t + '"*',)))
+        db.execute("CREATE OR REPLACE TEMP TABLE rcp_whole AS SELECT unnest(?::BIGINT[]) AS award_rowid",
+                   [sorted(rows)])
+        _TLS.rcp_key = None
+        return f"{a}award_rowid IN (SELECT award_rowid FROM rcp_whole)", []
+    for t in up:
+        if not asst._ID_TERM.match(t):
+            continue
+        if len(t) >= 9 and table != "awards":
+            continue  # a whole DUNS or UEI: one term, as the copy matches it
+        # Every recipient id with its transactions' names (a narrow table when the hot copy is there).
+        src = "hot.recipient_month" if _hot("recipient_month") else "tx"
+        id_hit = " OR ".join(f"starts_with({c}, ?)" for c in RCP_ID_COLS)
+        name_hit = " OR ".join(f"contains(upper(coalesce({c}, '')), ?)" for c in seen)
+        if db.execute(f"SELECT 1 FROM {src} WHERE ({id_hit}) AND NOT ({name_hit}) LIMIT 1",
+                      [t] * (len(RCP_ID_COLS) + len(seen))).fetchone():
+            if len(t) < 9:
+                raise Pass("recipient_id_prefix")
+            break  # a whole id: the award match below reads the id columns too
+    else:
+        if table == "awards":
+            # No id reaches a recipient its name does not: names alone.
+            sql, args = _rcp_match_sql(up, tuple(a + c for c in names), ())
+            return _recipient_award_ids(db, up, sql, args, a)
+    sql, args = _rcp_match_sql(up, tuple(a + c for c in names), tuple(a + c for c in RCP_ID_COLS))
+    if table != "awards":
+        return sql, args
+    return _recipient_award_ids(db, up, sql, args, a)
+
+
+def _recipient_award_ids(db: Any, up: list[str], sql: str, args: list[Any], a: str) -> tuple[str, list[Any]]:
+    """Award answers: the matched award ids, found once per question (a count asks for contracts and IDVs, each with
+    the history check: one scan of the name columns instead of several). The hot copy's display table lacks the raw
+    parent name, so the scan reads the base table; the answers then read the hot copy by id."""
+    key = (id(db), getattr(_TLS, "base", None), tuple(up), sql)
+    if getattr(_TLS, "rcp_key", None) != key:
+        _TLS.rcp_key = None
+        db.execute("CREATE OR REPLACE TEMP TABLE rcp_ids AS SELECT a.award_rowid FROM awards a WHERE " + sql
+                   + " LIMIT ?", [*args, MAX_KEYWORD_MATCHES + 1])
+        _TLS.rcp_n = db.execute("SELECT count(*) FROM rcp_ids").fetchone()[0]
+        _TLS.rcp_key = key
+    if _TLS.rcp_n > MAX_KEYWORD_MATCHES:
+        return sql, args  # too many to list: the condition itself
+    return f"{a}award_rowid IN (SELECT award_rowid FROM rcp_ids)", []
+
+
 def _recipient_like(terms: list[Any], a: str = "a.") -> tuple[str, list[Any]]:
     """The scan form of the recipient match (used when a term matches too many awards to list)."""
     ors, args = [], []
@@ -974,23 +1084,11 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
 
     terms = filters.get("recipient_search_text")
     if terms:
-        if not isinstance(terms, list):
-            raise Pass("recipient_shape")
-        found = _recipient_rowids(fts, terms)
-        if found is not None:
-            # Indexed match on the award ids; transactions join through their award.
-            _TLS.db.execute("CREATE OR REPLACE TEMP TABLE rcp_ids AS SELECT unnest(?::BIGINT[]) AS award_rowid",
-                            [sorted(found)])
-            if table == "tx":
-                src = _awards_by_rowid(_TLS.db, {"contract_award_unique_key"})
-                where.append(f"a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM {src} "
-                             "WHERE award_rowid IN (SELECT award_rowid FROM rcp_ids))")
-            else:
-                where.append("a.award_rowid IN (SELECT award_rowid FROM rcp_ids)")
-        else:
-            sql, more = _recipient_like(terms)
-            where.append(sql)
-            args += more
+        # Live's rule (_recipient_live): the text anywhere in the name or the parent's name, not the keyword index's
+        # word-prefix match on the recipient name alone.
+        sql, more = _recipient_live(_TLS.db, terms, table)
+        where.append(sql)
+        args += more
 
     ids = filters.get("award_ids")
     if ids:
@@ -1021,6 +1119,11 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
         where.append("a.product_or_service_code IN (" + ",".join("?" * len(psc)) + ")")
         args += list(psc)
 
+    if not filters.get("time_period"):
+        # No window: only what live's search indexes hold (SEARCH_START). Callers that take the window out of the
+        # filters (transactions, categories, over time) add their own, which starts no earlier.
+        where.append("a.action_date >= ?")
+        args.append(SEARCH_START)
     for p in filters.get("time_period") or []:
         if len(filters["time_period"]) > 1:
             raise Pass("many_periods")
@@ -1283,14 +1386,17 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
     ids = filters.get("award_ids")
     if set(k for k, v in filters.items() if v) == {"award_ids"} and all(isinstance(v, str) and not v.startswith('"') for v in ids):
         # Contract-number lookup: one indexed equality per id (an IN list with a type filter skips the index).
+        # No window: only awards last active on or after SEARCH_START, as live's award index holds.
         counts = {"contracts": 0, "idvs": 0}
         for v in dict.fromkeys(x.upper() for x in ids):
-            if _keys_ok(db):
-                for _rid, flag in _piid_rows(db, v):
-                    counts["idvs" if flag == "IDV" else "contracts"] += 1
+            if _keys_ok(db) and _display(db, ("award_or_idv_flag", "action_date")):
+                got, _names = _display_by_rowid(db, "award_or_idv_flag, action_date", [r[0] for r in _piid_rows(db, v)])
+                for _rid, flag, day in got:
+                    if day is not None and str(day)[:10] >= SEARCH_START:
+                        counts["idvs" if flag == "IDV" else "contracts"] += 1
                 continue
             for flag, n in db.execute("SELECT award_or_idv_flag, count(*) FROM awards WHERE award_id_piid = ? "
-                                      "GROUP BY 1", [v]).fetchall():
+                                      "AND action_date >= ? GROUP BY 1", [v, SEARCH_START]).fetchall():
                 counts["idvs" if flag == "IDV" else "contracts"] += n
     if assisted is not None and filters.get("program_numbers"):  # contracts carry no assistance listing
         counts = {"contracts": 0, "idvs": 0}
@@ -2765,8 +2871,7 @@ def _over_time_hot(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], co
     used = set(k for k, v in filters.items() if v)
     if not _hot("recipient_month") or used - {"award_type_codes", "recipient_search_text", "agencies"}:
         return None
-    # Agencies only without recipient text: with it the full query matches recipients through the keyword index,
-    # and moving those answers to the name scan would change them.
+    # Agencies only without recipient text (agencies with it: the full query, under the same recipient rule).
     if {"agencies", "recipient_search_text"} <= used:
         return None
     ag_sql: list[str] = []
@@ -2804,12 +2909,9 @@ def _over_time_hot(db: Any, fts: sqlite3.Connection, filters: dict[str, Any], co
     terms = filters.get("recipient_search_text")
     rcp_sql, rcp_args = "TRUE", []
     if terms:
-        if not isinstance(terms, list):
-            raise Pass("recipient_shape")
-        # recipient_month holds each transaction's own recipient columns and is matched by name scan over its
-        # distinct recipients. That can differ slightly from the keyword-index match the full query uses, but it
-        # answers a 17-year vendor trend in well under a second instead of timing out (speed over parity).
-        rcp_sql, rcp_args = _recipient_like(terms, "")
+        # recipient_month holds each transaction's own recipient columns: live's transaction rule (_recipient_live)
+        # on them, as the full query applies it to each transaction.
+        rcp_sql, rcp_args = _recipient_live(db, terms, "tx", "")
 
     def fym(d: Any) -> tuple[int, int]:
         return (d.year + 1 if d.month >= 10 else d.year, (d.month - 10) % 12 + 1)
@@ -4172,6 +4274,7 @@ def _answer_sync(method: str, path: str, params: Any, body: Any) -> dict[str, An
     arg = body if method == "POST" else params
     asst.begin()
     sa.begin()
+    _TLS.rcp_key = None  # the recipient ids _recipient_live keeps are for one question
     try:
         key = (SNAP.manifest["base"], SNAP.manifest.get("data_date"), asst.version(), fc.version(), sa.version(),
                str(SNAP.mtime), method, path,

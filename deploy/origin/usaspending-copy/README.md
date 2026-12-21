@@ -33,6 +33,16 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   search returned awards live does not, 2026-12-19). Several keywords are OR'd.
 - Award time window with no `date_type`: the award's latest action date >= start and its signing date <= end
   (`AwardSearchTimePeriod`: `action_date` gte, `date_signed` lte); checked against live with PIID lookups.
+- No time window at all: live's search indexes hold only awards whose latest action is on or after 2007-10-01 and
+  transactions dated on or after it, so award search, counts, transaction search and categories read the same
+  (`SEARCH_START`); the contract files start a year earlier (VA NAICS 325412 with no window: copy 99,980 contracts
+  before, live and now 76,680).
+- Recipient text on contracts (`recipient_search_text`): live's rule, as the assistance copy applies it (the
+  upper-cased text anywhere in the name; a one-word id-like term also as a prefix of the UEI/DUNS fields). Award
+  answers match the recipient name and the raw parent name (`recipient_parent_name_raw`, the award's latest row);
+  transaction answers match each transaction's own recipient and parent names. Quoted text, and a short id-like
+  term that reaches a recipient only through an id, pass. The keyword index's word-prefix match on the recipient
+  name alone missed MOSAIC ATM for "saic" (FY2025: copy 8 contracts, live 52) and Booz Allen's subsidiaries.
 - Award amounts: an award's obligation and option values are the sums of its transactions
   (`federal_action_obligation`, `base_and_exercised_options_value`, `base_and_all_options_value`), as
   USAspending computes them. The bulk files' award-level columns (`total_dollars_obligated`,
