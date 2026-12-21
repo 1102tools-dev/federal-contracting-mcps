@@ -20,8 +20,15 @@ within COUNT_DRIFT, amounts within MONEY_DRIFT are printed as notes, not counted
 DAY_CHECK_DAYS days, each day's contract total) catches a missing or half-loaded day: a day off by more than
 DAY_MISSING is a mismatch.
 
-Exit 0: every answer the copy gave matched live. 1: at least one mismatch (each printed as MISMATCH lines).
-2: the copy could not be asked at all, or most live calls failed (nothing was compared).
+Exit 0: every answer the copy gave matched live and every check ran. 1: at least one mismatch (each printed as
+MISMATCH lines). 2: the copy could not be asked at all, or most live calls failed (nothing was compared). 3: no
+mismatch, but some checks could not run (copy errors left after asking them again): not a pass.
+
+A question the copy errors on (a deploy restarting the copy mid-run made 11 on 2026-12-20, and the run still
+exited 0) is asked again once at the end, after the copy's /health answers. With --copy-container the container's
+start time is read before and after, so a restart during the run is reported (copy_restarted). The result
+(mismatched questions by name, error counts, restart) goes to --result-file, which the origin server's alarm reads
+so each mismatch is its own problem and a new one alerts while known ones are still open.
 
 Stdlib only. Prints no secrets (it reads none). Run daily on the Origin after the copy sync as the alarm, and by
 every audit wave.
@@ -58,6 +65,9 @@ COPY_EXTRA_MAX = 0.5   # a day off by more than 1.5% is re-fetched (cheap) even 
 # REFETCH_FILE). USAspending can republish a day's records late with their old last-modified dates (2026-11-10:
 # 128 civilian transactions, $159M, after 12-18), which the changed-records export never picks up again.
 REFETCH_FILE = "/var/lib/usaspending-copy/refetch_days.json"
+# The run's result for the origin server's alarm (deploy/origin/copy-health.py reads it from the copy's data folder).
+RESULT_FILE = os.path.join(os.path.dirname(REFETCH_FILE), "compare-last.json")
+HEALTHY_WAIT_SECONDS = 300  # before asking errored questions again: how long to wait for the copy's /health
 # USAspending's internal numeric ids (internal_id, award id) are in no bulk file: the copy returns null. A known,
 # documented gap (callers use generated_internal_id), so not counted unless --strict-ids.
 STRICT_IDS = False
@@ -886,6 +896,19 @@ class Copy:
         with urllib.request.urlopen(self.url.rstrip("/") + "/health", timeout=60) as r:
             return json.load(r)
 
+    def started_at(self) -> str | None:
+        """The copy container's start time (docker inspect), or None without a container or when unreadable."""
+        if not self.container:
+            return None
+        cmd = ["docker", "inspect", "-f", "{{.State.StartedAt}}", self.container]
+        if self.ssh:
+            cmd = ["ssh", self.ssh, " ".join(shlex.quote(c) for c in cmd)]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return (r.stdout.strip() or None) if r.returncode == 0 else None
+
 
 def cmp_freshness(live_last_updated: str, health: dict) -> list[str] | None:
     """The assistance copy's newest last_modified_date against live's last_updated (MM/DD/YYYY). None: no
@@ -968,11 +991,17 @@ def resolve_query(q: dict, live, found: dict) -> dict | None:
 
 def run(qs: list[dict], copy, live, out=print) -> dict:
     tally = {"compared": 0, "matched": 0, "mismatched": 0, "passed": 0, "copy_errors": 0, "live_errors": 0,
-             "off_days": []}
+             "off_days": [], "mismatch_names": [], "errored": []}
     found: dict = {}
     for q in qs:
+        asked = q
         if q["kind"] == "freshness":
+            errors, mismatched = tally["copy_errors"], tally["mismatched"]
             _freshness(q, copy, live, found, tally, out)
+            if tally["copy_errors"] > errors:
+                tally["errored"].append(asked)
+            if tally["mismatched"] > mismatched:
+                tally["mismatch_names"].append(asked["name"])
             continue
         try:
             q = resolve_query(q, live, found)
@@ -988,6 +1017,7 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
             got = copy(q["method"], q["path"], q["body"])
         except Exception as e:  # noqa: BLE001 - reported, counted
             tally["copy_errors"] += 1
+            tally["errored"].append(asked)
             out(f"COPY-ERROR {q['name']}: {type(e).__name__}")
             continue
         if "answer" not in got:
@@ -1012,6 +1042,7 @@ def run(qs: list[dict], copy, live, out=print) -> dict:
         diffs = [d for d in diffs if not d.startswith("note: ")]
         if diffs:
             tally["mismatched"] += 1
+            tally["mismatch_names"].append(asked["name"])  # before resolve_query added live's ids: stable by day
             if q["kind"] == "day_total":
                 tally["off_days"].append(q["body"]["filters"]["time_period"][0]["start_date"])
             out(f"MISMATCH   {q['name']} (copy data date {got.get('data_date')})")
@@ -1072,6 +1103,67 @@ def _freshness(q: dict, copy, live, found: dict, tally: dict, out) -> None:
         out(f"    {d}")
 
 
+def wait_healthy(copy, seconds: float = HEALTHY_WAIT_SECONDS, sleep=time.sleep) -> bool:
+    """True once the copy's /health answers (polled every 10 s up to `seconds`); True when it has no health check."""
+    health = getattr(copy, "health", None)
+    if health is None:
+        return True
+    waited = 0.0
+    while True:
+        try:
+            health()
+            return True
+        except Exception:  # noqa: BLE001 - still starting
+            if waited >= seconds:
+                return False
+            sleep(10)
+            waited += 10
+
+
+def ask_errored_again(tally: dict, copy, live, out=print, sleep=time.sleep) -> dict:
+    """Ask the questions the copy errored on once more, after its /health answers; the tally then counts the
+    second answers instead (an error left is still an error)."""
+    errored = tally.get("errored") or []
+    if not errored:
+        return tally
+    out(f"asking the {len(errored)} errored questions again")
+    if not wait_healthy(copy, sleep=sleep):
+        out("the copy's /health did not answer; errored questions not asked again")
+        return tally
+    again = run(errored, copy, live, out)
+    merged = dict(tally)
+    merged["copy_errors"] = again["copy_errors"]
+    for key in ("compared", "matched", "mismatched", "passed", "live_errors"):
+        merged[key] = tally[key] + again[key]
+    merged["off_days"] = tally["off_days"] + again["off_days"]
+    merged["mismatch_names"] = tally["mismatch_names"] + again["mismatch_names"]
+    merged["errored"] = again["errored"]
+    return merged
+
+
+def write_result(path: str, tally: dict, code: int, restarted: bool, now: dt.datetime | None = None) -> None:
+    """compare-last.json for the origin server's alarm (atomic). Skipped when its folder does not exist."""
+    if not path or not os.path.isdir(os.path.dirname(path) or "."):
+        return
+    result = {"finished_at": (now or dt.datetime.now(dt.timezone.utc)).isoformat(timespec="seconds"), "exit": code,
+              "mismatches": sorted(set(tally["mismatch_names"])), "compared": tally["compared"],
+              "copy_errors": tally["copy_errors"], "live_errors": tally["live_errors"], "copy_restarted": restarted}
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(result, f)
+    os.replace(tmp, path)
+
+
+def exit_code(tally: dict, n_queries: int) -> int:
+    if tally["mismatched"]:
+        return 1
+    if tally["copy_errors"] == n_queries or (tally["compared"] == 0 and tally["live_errors"]):
+        return 2
+    if tally["copy_errors"]:
+        return 3  # checks that did not run are not a pass
+    return 0
+
+
 def tools_from_env(paths: list[str]) -> list[str]:
     value = ""
     for p in paths:
@@ -1100,6 +1192,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--copy-seconds", type=float, default=60, help="query limit asked of the copy")
     p.add_argument("--refetch-file", default=REFETCH_FILE,
                    help="add days off by more than DAY_MISSING here for the next sync to re-fetch ('' = off)")
+    p.add_argument("--result-file", default=RESULT_FILE,
+                   help="write the run's result (mismatched questions, errors, restart) here for the alarm ('' = off)")
     args = p.parse_args(argv)
     global STRICT_IDS
     STRICT_IDS = args.strict_ids
@@ -1120,7 +1214,14 @@ def main(argv: list[str] | None = None) -> int:
     copy = Copy(args.copy_url or (None if args.copy_container else "http://127.0.0.1:8080"), args.copy_container,
                 args.copy_seconds, args.ssh)
     t0 = time.time()
-    tally = run(qs, copy, Live())
+    started = copy.started_at()
+    live = Live()
+    tally = run(qs, copy, live)
+    tally = ask_errored_again(tally, copy, live)
+    ended = copy.started_at()
+    restarted = bool(started and ended and started != ended)
+    if restarted:
+        print(f"the copy restarted during the run (started {started}, now {ended})")
     print(f"summary: {len(qs)} queries, {tally['compared']} compared, {tally['matched']} matched, "
           f"{tally['mismatched']} MISMATCHED, {tally['passed']} passed to live, {tally['copy_errors']} copy errors, "
           f"{tally['live_errors']} live errors, {time.time() - t0:.0f}s")
@@ -1129,11 +1230,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"days for the next sync to re-fetch: {', '.join(add_refetch_days(args.refetch_file, tally['off_days']))}")
         except OSError as e:
             print(f"could not write {args.refetch_file}: {e}")
-    if tally["mismatched"]:
-        return 1
-    if tally["copy_errors"] == len(qs) or (tally["compared"] == 0 and tally["live_errors"]):
-        return 2
-    return 0
+    code = exit_code(tally, len(qs))
+    try:
+        write_result(args.result_file, tally, code, restarted)
+    except OSError as e:
+        print(f"could not write {args.result_file}: {e}")
+    return code
 
 
 if __name__ == "__main__":

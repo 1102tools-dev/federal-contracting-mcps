@@ -402,3 +402,81 @@ def test_run_counts_a_naics_answer_in_another_order_as_a_match():
                         "/p1": {"answer": {"results": [a]}, "data_date": "2026-12-18"}},
                        {"/p0": {"results": [b, a]}, "/p1": {"results": [a, b]}}, ("ac_naics", "ac_naics"))
     assert tally["matched"] == 1 and tally["mismatched"] == 1
+
+
+# --- Errors, restarts and the result file (owner-requested, 2026-12-21) ---------------
+
+
+def _errors_then(copy_answers, fail_paths, fail_times=1):
+    """A copy that raises for fail_paths the first fail_times times each (a restart mid-run), then answers."""
+    seen = {}
+
+    def copy(method, path, body):
+        if path in fail_paths and seen.get(path, 0) < fail_times:
+            seen[path] = seen.get(path, 0) + 1
+            raise RuntimeError("docker exec failed (exit 1)")
+        return copy_answers[path]
+    copy.health = lambda: {"ok": True}
+    return copy
+
+
+def test_checks_that_error_are_asked_again_and_errors_left_are_not_a_pass(tmp_path):
+    qs = [{"tool": "search_awards", "kind": "awards", "method": "POST", "path": f"/p{i}", "body": {}, "name": f"q{i}"}
+          for i in range(3)]
+    good = {"answer": search(133842079.27), "data_date": "2026-12-19"}
+    live_answer = {"results": [AWARD], "page_metadata": {"hasNext": False}}
+    lines = []
+    live = lambda method, path, body: live_answer  # noqa: E731
+    # A blip (the copy restarting): asked again once it answers, every check ran: a pass.
+    copy = _errors_then({f"/p{i}": good for i in range(3)}, {"/p1", "/p2"})
+    tally = cl.run(qs, copy, live, out=lines.append)
+    assert tally["copy_errors"] == 2 and cl.exit_code(tally, 3) == 3  # before: exit 0 with 2 errors
+    tally = cl.ask_errored_again(tally, copy, live, out=lines.append, sleep=lambda s: None)
+    assert tally["copy_errors"] == 0 and tally["matched"] == 3 and cl.exit_code(tally, 3) == 0
+    # Errors that stay: exit 3 (the unit fails, the alarm says checks could not run).
+    copy = _errors_then({f"/p{i}": good for i in range(3)}, {"/p1"}, fail_times=5)
+    tally = cl.ask_errored_again(cl.run(qs, copy, live, out=lines.append), copy, live, out=lines.append,
+                                 sleep=lambda s: None)
+    assert tally["copy_errors"] == 1 and cl.exit_code(tally, 3) == 3
+    # The result file names each mismatched question (as asked, before live's ids are filled in).
+    copy = _errors_then({"/p0": {"answer": search(1.0), "data_date": "2026-12-19"}, "/p1": good, "/p2": good}, set())
+    tally = cl.run(qs, copy, live, out=lines.append)
+    path = str(tmp_path / "compare-last.json")
+    cl.write_result(path, tally, cl.exit_code(tally, 3), restarted=True,
+                    now=dt.datetime(2026, 12, 21, 21, 10, tzinfo=dt.timezone.utc))
+    import json
+    result = json.load(open(path))
+    assert result == {"finished_at": "2026-12-21T21:10:00+00:00", "exit": 1, "mismatches": ["q0"], "compared": 3,
+                      "copy_errors": 0, "live_errors": 0, "copy_restarted": True}
+    cl.write_result(str(tmp_path / "missing-folder" / "x.json"), tally, 1, False)  # no folder: skipped quietly
+
+
+def test_a_copy_that_never_comes_back_is_not_asked_again():
+    qs = [{"tool": "search_awards", "kind": "awards", "method": "POST", "path": "/p0", "body": {}, "name": "q0"}]
+
+    def copy(method, path, body):
+        raise RuntimeError("down")
+
+    def health():
+        raise RuntimeError("down")
+    copy.health = health
+    sleeps = []
+    tally = cl.run(qs, copy, lambda *a: {}, out=lambda line: None)
+    tally = cl.ask_errored_again(tally, copy, lambda *a: {}, out=lambda line: None, sleep=sleeps.append)
+    assert tally["copy_errors"] == 1 and sum(sleeps) >= cl.HEALTHY_WAIT_SECONDS
+    assert cl.exit_code(tally, 1) == 2  # every question errored: nothing compared
+
+
+def test_a_restart_mid_run_is_seen_from_the_container_start_time(monkeypatch):
+    import subprocess
+    starts = iter(["2026-12-20T22:30:00Z\n", "2026-12-20T22:36:01Z\n"])
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=next(starts), stderr="")
+    monkeypatch.setattr(cl.subprocess, "run", fake_run)
+    copy = cl.Copy(container="mcp-copy")
+    assert copy.started_at() == "2026-12-20T22:30:00Z" and copy.started_at() == "2026-12-20T22:36:01Z"
+    assert calls[0] == ["docker", "inspect", "-f", "{{.State.StartedAt}}", "mcp-copy"]
+    assert cl.Copy(url="http://127.0.0.1:8080").started_at() is None
