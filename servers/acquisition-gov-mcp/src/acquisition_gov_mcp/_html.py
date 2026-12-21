@@ -16,10 +16,15 @@ _GUIDANCE_IDENTITY_RE = re.compile(
 # A section cited the way people write it, over squashed casefolded text:
 # "FAR 15.305", "48 CFR 52.212-4(c)", "§ 15.305(a)(2)". Group 1 is the bare
 # section number; trailing paragraph cites are dropped.
+# An alternate ("52.212-4 Alt I", "52.212-4, Alternate II") is group 2: the RFO
+# pages print alternates inside the base clause's text, not as headings.
 _SECTION_CITE_RE = re.compile(
     r"(?:(?:far|part|section|48 ?c\.?f\.?r\.?) ?|§ ?)*"
-    r"([0-9]{1,2}\.[0-9]{3,4}(?:-[0-9]+)?)(?: ?\([a-z0-9]{1,4}\))*\.?"
+    r"([0-9]{1,2}\.[0-9]{3,4}(?:-[0-9]+)?)(?: ?\([a-z0-9]{1,4}\))*"
+    r"(?:,? ?(?:alt\.?|alternate) ?(i{1,3}|iv|vi{0,3}|ix|x))?\.?"
 )
+# En and em dashes, non-breaking hyphens and minus signs, as people paste cites.
+_DASHES_RE = re.compile("[\u2010-\u2015\u2212]")
 
 def _source_id(kind: str, url: str) -> str:
     return f"{kind}-{hashlib.sha256(url.encode('utf-8')).hexdigest()[:20]}"
@@ -94,8 +99,18 @@ def _section_number(section: str | None) -> str | None:
     """The bare section number when the query is only a section citation."""
     if section is None:
         return None
-    match = _SECTION_CITE_RE.fullmatch(" ".join(section.split()).casefold())
+    match = _section_cite(section)
     return match.group(1) if match else None
+
+def _section_cite(section: str) -> re.Match[str] | None:
+    return _SECTION_CITE_RE.fullmatch(_DASHES_RE.sub("-", " ".join(section.split()).casefold()))
+
+def _section_alternate(section: str | None) -> str | None:
+    """The alternate a section citation names ("52.212-4 Alt I" -> "I"), if any."""
+    if section is None:
+        return None
+    match = _section_cite(section)
+    return match.group(2).upper() if match and match.group(2) else None
 
 def _validate_chunk_inputs(cursor: str | None, maximum: int) -> None:
     if not 1_000 <= maximum <= MAX_OUTPUT_CHARACTERS:
@@ -125,6 +140,13 @@ def _extract_section(node: Tag | BeautifulSoup, section: str | None) -> str:
     candidates = exact or [h for h in headings if matches(h)]
     if not candidates:
         raise UserInputError(f"section {section!r} was not found in the official source{searched}.")
+    if len(candidates) > 1 and number:
+        # A parent section number ("15.408") also matches its subsections
+        # ("15.408-1"); the parent's own heading is the section asked for.
+        parent = re.compile(r"(?<![\w.])" + re.escape(needle) + r"(?![\w.]|-[0-9])")
+        own = [h for h in candidates if parent.search(" ".join(h.get_text(" ", strip=True).split()).casefold())]
+        if len(own) == 1:
+            candidates = own
     if len(candidates) > 1:
         raise UserInputError(f"section {section!r} matches multiple headings; use a more specific heading.")
     heading = candidates[0]
@@ -203,6 +225,7 @@ def _parse_index(html: bytes, source_url: str) -> list[dict[str, Any]]:
         updated = _labeled_date(card_text, "Update") or _labeled_date(card_text, "Updated")
         deviations: list[dict[str, Any]] = []
         index_warnings: list[str] = []
+        skipped_agencies: list[str] = []
         details = card.select_one("details.agency-deviations") or card.select_one(".agency-deviations")
         for occurrence, link in enumerate(details.find_all("a") if details else [], start=1):
             href = link.get("href")
@@ -212,6 +235,7 @@ def _parse_index(html: bytes, source_url: str) -> list[dict[str, Any]]:
                 url = _validated_url(urljoin(source_url, href))
             except ValueError:
                 index_warnings.append("An agency-deviation link was skipped because it is outside permitted HTTPS Acquisition.gov sources; the deviation count excludes that link.")
+                skipped_agencies.append(_agency_name(link))
                 continue
             deviations.append(
                 {
@@ -244,6 +268,8 @@ def _parse_index(html: bytes, source_url: str) -> list[dict[str, Any]]:
                 "agency_deviations": deviations,
                 "index_ordinal": ordinal,
                 "warnings": index_warnings,
+                # Who posted each skipped link, so agency-filtered lists warn only when it's theirs.
+                **({"skipped_link_agencies": skipped_agencies} if skipped_agencies else {}),
             }
         )
     if (

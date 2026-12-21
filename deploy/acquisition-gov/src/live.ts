@@ -27,7 +27,7 @@ import {casefold} from "./casefold.ts";
 import {labeledDate} from "./dates.ts";
 import {Element, parseHtml, validateHtmlBody} from "./html.ts";
 import {linkIndexFresh, type LinkIndex} from "./link-index.ts";
-import {CURRENT_SQL, DOC_OF_SQL, PDF_KEY_SQL, SOURCE_SQL, type Database, type Statement} from "./tools.ts";
+import {CURRENT_SQL, DOC_OF_SQL, PDF_ERROR_SQL, PDF_KEY_SQL, SOURCE_SQL, type Database, type Statement} from "./tools.ts";
 import {cpLen, cpSlice, pySorted, splitlines, squash} from "./text.ts";
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
@@ -351,6 +351,7 @@ async function parseIndexCards(html: string, bytes: number, sourceUrl: string): 
     const updated = labeledDate(cardText, "Update") ?? labeledDate(cardText, "Updated");
     const deviations: Record<string, any>[] = [];
     const warnings: string[] = [];
+    const skipped: string[] = [];
     const details = card.find(e => e.name === "details" && e.classes.includes("agency-deviations"))
       ?? card.find(e => e.classes.includes("agency-deviations"));
     const links = details ? details.findAll(e => e.name === "a") : [];
@@ -362,6 +363,7 @@ async function parseIndexCards(html: string, bytes: number, sourceUrl: string): 
         url = validatedUrl(urljoin(sourceUrl, linkHref));
       } catch {
         warnings.push("An agency-deviation link was skipped because it is outside permitted HTTPS Acquisition.gov sources; the deviation count excludes that link.");
+        skipped.push(agencyName(link));
         continue;
       }
       deviations.push({
@@ -393,6 +395,8 @@ async function parseIndexCards(html: string, bytes: number, sourceUrl: string): 
       agency_deviations: deviations,
       index_ordinal: i + 1,
       warnings,
+      // Who posted each skipped link, so agency-filtered lists warn only when it's theirs.
+      ...(skipped.length ? {skipped_link_agencies: skipped} : {}),
     });
   }
   if (results.length && !results.some(r => r.agency_deviations.length) && !results.some(r => r.warnings.length)) {
@@ -684,6 +688,8 @@ function conditions(where: string, values: unknown[]): Condition[] {
 }
 
 async function run(store: LiveStore, rawSql: string, rawValues: unknown[]): Promise<Row[]> {
+  // Stored PDF fetch errors: the pass-through has none (it doesn't fetch the PDFs it lists).
+  rawSql = rawSql.replace(PDF_ERROR_SQL, "pdf_error");
   if (rawSql.startsWith(SOURCE_SQL)) {
     const rest = rawSql.slice(SOURCE_SQL.length);
     if (rest === "'index'") return [await store.source("index")].filter(Boolean) as Row[];
