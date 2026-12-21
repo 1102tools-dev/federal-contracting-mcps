@@ -62,9 +62,13 @@ MAX_REQUEST_BYTES = 128 * 1024
 CACHE_SIZE_KIB = -16384  # 16 MiB per worker thread; OS page cache holds the hot B-tree
 MMAP_SIZE_BYTES = int(os.environ.get("SAM_HISTORY_MMAP_BYTES", str(4 * 1024 * 1024 * 1024)))  # 4 GiB zero-copy reads
 
-ANSWER_CACHE_ENTRIES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_ENTRIES", "2048"))
-ANSWER_CACHE_BYTES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_BYTES", str(96 * 1024 * 1024)))
+# Sized by bytes: the 2,048-entry cap filled (2,048 of 2,048, 43% hits, December 2026) while most answers are a few
+# KB. Each entry is charged its request key, its answer and ANSWER_CACHE_ENTRY_OVERHEAD for the bookkeeping; the
+# entry cap only guards against a flood of tiny answers. 256 MiB sits well inside the container's memory limit.
+ANSWER_CACHE_ENTRIES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_ENTRIES", "500000"))
+ANSWER_CACHE_BYTES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_BYTES", str(256 * 1024 * 1024)))
 ANSWER_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+ANSWER_CACHE_ENTRY_OVERHEAD = 256
 WARM_SECONDS = float(os.environ.get("SAM_HISTORY_WARM_SECONDS", "300"))
 # B-trees every archived keyword search reads end to end; small enough to keep resident.
 WARM_OBJECTS = tuple(
@@ -241,18 +245,23 @@ class _AnswerCache:
         self.hits += 1
         return body
 
+    @staticmethod
+    def _cost(key: str, body: bytes) -> int:
+        return len(key) + len(body) + ANSWER_CACHE_ENTRY_OVERHEAD
+
     def put(self, version: Any, key: str, body: bytes) -> None:
-        if self.max_entries <= 0 or len(body) > min(ANSWER_CACHE_MAX_ENTRY_BYTES, self.max_bytes):
+        cost = self._cost(key, body)
+        if self.max_entries <= 0 or len(body) > ANSWER_CACHE_MAX_ENTRY_BYTES or cost > self.max_bytes:
             return
         self._check_version(version)
         old = self._d.pop(key, None)
         if old is not None:
-            self._bytes -= len(old)
+            self._bytes -= self._cost(key, old)
         self._d[key] = body
-        self._bytes += len(body)
+        self._bytes += cost
         while self._d and (len(self._d) > self.max_entries or self._bytes > self.max_bytes):
-            _k, ev = self._d.popitem(last=False)
-            self._bytes -= len(ev)
+            k, ev = self._d.popitem(last=False)
+            self._bytes -= self._cost(k, ev)
 
     def __len__(self) -> int:
         return len(self._d)
@@ -628,7 +637,8 @@ def _health_sync() -> dict[str, Any]:
         "loaded_at": meta.get("loaded_at"),
         "archived_notices": meta.get("archived_notices"),
         "latest_versions": meta.get("latest_versions"),
-        "answer_cache": {"entries": len(_ANSWERS), "hits": _ANSWERS.hits, "misses": _ANSWERS.misses},
+        "answer_cache": {"entries": len(_ANSWERS), "bytes": _ANSWERS._bytes, "max_bytes": _ANSWERS.max_bytes,
+                         "hits": _ANSWERS.hits, "misses": _ANSWERS.misses},
         "warmer": dict(_WARM_STATE),
         "pinned_bytes": _PIN_STATE["pinned_bytes"],
         "pinned_ranges": _PIN_STATE["pinned_ranges"],
@@ -650,7 +660,39 @@ async def health(_request: Request) -> Response:
         )
 
 
+_REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def log_request(request: Request, response: Response, started: float) -> None:
+    """One JSON line per /query to stdout (the container log), like the gateway's and the other servers':
+    the Worker's request id, status, time, answer cache, lane, statement count and answer size. No client
+    address, SQL, parameters or answer text (the gateway strips addresses before this server anyway)."""
+    rid = request.headers.get("x-1102tools-request-id", "")
+    line = {
+        "event": "query",
+        "rid": rid if _REQUEST_ID.fullmatch(rid) else "",
+        "status": response.status_code,
+        "ms": round((time.monotonic() - started) * 1000),
+        "answer_cache": response.headers.get("x-answer-cache", "-"),
+        "lane": getattr(request.state, "lane", "-"),
+        "statements": getattr(request.state, "statements", 0),
+        "bytes": len(response.body or b""),
+    }
+    try:
+        sys.stdout.write(json.dumps(line, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
 async def query(request: Request) -> Response:
+    started = time.monotonic()
+    response = await _query(request)
+    log_request(request, response, started)
+    return response
+
+
+async def _query(request: Request) -> Response:
     raw = await request.body()
     if len(raw) > MAX_REQUEST_BYTES:
         return JSONResponse({"error": "Request body too large."}, status_code=413)
@@ -673,6 +715,7 @@ async def query(request: Request) -> Response:
     except ClientQueryError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
+    request.state.statements = len(stmts)
     cache_key = json.dumps([is_batch, stmts], separators=(",", ":"))
     try:
         version: Any = _data_version()
@@ -685,6 +728,7 @@ async def query(request: Request) -> Response:
                             headers={"X-Answer-Cache": "hit"})
 
     fast = _is_fast_query(stmts)
+    request.state.lane = "fast" if fast else "heavy"
     sem = _FAST_SEMAPHORE if fast else _SEMAPHORE
     executor = _FAST_EXECUTOR if fast else _EXECUTOR
     try:

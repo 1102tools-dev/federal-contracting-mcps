@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **292 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **140 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **292 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **142 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -45,6 +45,18 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Origin Copy Reliability (bug cleanup wave 1)
+
+Six fixes to the origin server's entity and exclusion copy, the 6-year archive and the alarm, so the nightly updates keep running and keep adding good data.
+
+- **One bad record stopped vendor updates:** one bad UEI or unreadable record in a day's SAM.gov entity extract rolled the whole day back, and every later run retried the same day. Such a record is now skipped, counted (`quarantined` in each day's result and `entity_api_runs.quarantined_rows`) and listed in `entity_quarantine` (reason `entity_api_*`); the registration keeps its current row, and a later readable record clears the entry. More than a few bad records (over 1% of the extract, at least 5, at most 50 a day; 1,000 for the full backfill) still refuses the extract whole, so a broken extract alarms instead of loading.
+- **"Database is locked":** the copy used the rollback journal with a 5 s reader wait, and the daily exclusions swap is one long write. The loader now keeps the copy in WAL mode and never deletes its `-wal`/`-shm` files, which the read-only query server needs; a rebuild checkpoints both files and swaps in the new file's own. Readers wait up to 15 s for a lock. The answer cache keyed on the file header's change counter, which WAL commits do not change, so it now keys on `PRAGMA data_version`.
+- **API key expiry:** nothing warned before the SAM.gov API key expires. The origin alarm now reports it 30 days ahead (and once expired), naming both jobs it stops: entity updates and attachments. The date comes from `SAM_API_KEY_EXPIRES` beside the key, through each job's `status.json`.
+- **Archive answer cache full:** capped at 2,048 entries (2,048 of 2,048, 43% hits). It is now sized by bytes (256 MiB), and each entry's request key counts toward them.
+- **Archive request log:** the archive server logged nothing per request. It now writes one JSON line per query: request id, status, time, answer cache, lane, statement count and answer size; no address, SQL or answer text.
+- **Gateway:** entity query bodies over 16 KB were written to disk before being passed on; `/entities/query` now buffers up to 128 KB in memory.
+- **Tests:** each new test fails before its fix and passes after: `BadRecordTests` (one bad UEI applied around, an unreadable record skipped, a mostly-bad extract refused and rolled back), `WalReaderTests` (a read-only reader answers during a long write and sees the commit, the cache clears after a WAL commit, writers and rebuilds leave the WAL files) and `GatewayTests` in `tests/test_sam_entities_origin.py`; `test_sam_api_key_expiry_alarms_30_days_ahead` in `tests/test_origin_copy_health.py`; `test_server_answer_cache_is_sized_by_bytes_not_2048_entries` and `test_server_logs_one_line_per_query_without_addresses_or_sql` in `tests/test_sam_history_sync.py`. Origin suites 199 passed, 1 skipped.
 
 ### 2026-12-21 Entity Name Searches Refused by the Origin Copy (1.3.49)
 

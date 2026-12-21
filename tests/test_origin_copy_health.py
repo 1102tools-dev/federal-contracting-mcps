@@ -436,3 +436,39 @@ def test_ecfr_copy_titles_reads_the_copy_read_only(tmp_path: Path) -> None:
     con.commit()
     con.close()
     assert ch.ecfr_copy_titles(tmp_path) == {48: {"number": 48, "up_to_date_as_of": "2026-12-18"}}
+
+
+def test_sam_api_key_expiry_alarms_30_days_ahead(tmp_path: Path, monkeypatch) -> None:
+    # Wave 1 (group 9): the SAM.gov API key behind the entity (vendor) updates and the attachments job
+    # expires on a set date and nothing on the origin server warned ahead. The date comes from the jobs'
+    # status.json (key_expires, read from SAM_API_KEY_EXPIRES beside the key) or this check's environment.
+    attachments, entities = tmp_path / "attachments.json", tmp_path / "entities.json"
+    paths = (attachments, entities)
+    assert ch.sam_key_problems(paths, NOW, env={}) == ([], [])  # neither job set up: silent
+    attachments.write_text(json.dumps({"ok": True, "key_expires": None}))
+    problems, warnings = ch.sam_key_problems(paths, NOW, env={})
+    assert problems == [] and "expiry unknown" in warnings[0]
+    attachments.write_text(json.dumps({"ok": True, "key_expires": "2027-02-28"}))
+    assert ch.sam_key_problems(paths, NOW, env={}) == ([], [])  # 71 days left
+    jan29 = dt.datetime(2027, 1, 29, 12, 0, tzinfo=dt.timezone.utc)
+    [problem], _ = ch.sam_key_problems(paths, jan29, env={})
+    assert problem.startswith("SAM.gov API key expires 2027-02-28 (in 30 days): entity (vendor) updates and SAM attachments")
+    assert ch.sam_key_problems(paths, jan29 - dt.timedelta(days=1), env={}) == ([], [])
+    # One problem key while the days count down: it alerts once, then rides the reminders.
+    assert ch.problem_key(problem) == ch.problem_key(ch.sam_key_problems(paths, jan29 + dt.timedelta(days=10), env={})[0][0])
+    # The earliest date of the two jobs counts; the check's own environment overrides both.
+    entities.write_text(json.dumps({"ok": True, "key_expires": "2027-01-31"}))
+    assert "expires 2027-01-31 (in 2 days)" in ch.sam_key_problems(paths, jan29, env={})[0][0]
+    assert ch.sam_key_problems(paths, jan29, env={"SAM_API_KEY_EXPIRES": "2027-06-30"}) == ([], [])
+    [expired], _ = ch.sam_key_problems(paths, dt.datetime(2027, 3, 1, tzinfo=dt.timezone.utc), env={})
+    assert expired.startswith("SAM.gov API key expired 2027-01-31")
+    # collect() runs it.
+    monkeypatch.setattr(ch, "container_health", lambda service: {})
+    monkeypatch.setattr(ch, "run", lambda cmd: "")
+    monkeypatch.setattr(ch, "VAR", tmp_path / "var")
+    monkeypatch.setattr(ch, "ATTACHMENTS_STATUS", attachments)
+    monkeypatch.setattr(ch, "ENTITIES_STATUS", entities)
+    monkeypatch.setattr(ch, "UPDATE_STAMP", tmp_path / "last-ok-run")
+    monkeypatch.delenv("SAM_API_KEY_EXPIRES", raising=False)
+    problems, _, _ = ch.collect({}, jan29)
+    assert any(p.startswith("SAM.gov API key expires 2027-01-31") for p in problems), problems

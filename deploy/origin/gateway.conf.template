@@ -170,6 +170,9 @@ server {
     # the Worker then falls back to D1 at once (502).
     location = /entities/query {
         limit_except POST { deny all; }
+        # Keep request bodies (up to the server's 128k) in memory: the default 16k buffer wrote the Worker's
+        # larger exclusion-name SQL to a temp file on disk first.
+        client_body_buffer_size 128k;
         set $sam_entities http://sam-entities:8080;
         proxy_pass $sam_entities/query;
     }
