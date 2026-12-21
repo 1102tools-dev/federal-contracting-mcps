@@ -1,11 +1,11 @@
--- A copy of the current eCFR for the hosted eCFR Worker (D1 database "ecfr").
--- Written by scripts/load_ecfr.py; read by deploy/ecfr/src/tools.ts.
--- Row writes cost money past the plan's allowance, so every table is keyed for
--- change-only refreshes: a row is rewritten only when its hash changes.
+-- A copy of the current eCFR for the hosted eCFR server (a SQLite file on the
+-- origin server). Written by scripts/load_ecfr.py; read by deploy/ecfr/src/tools.ts.
+-- Every table is keyed for change-only refreshes: a row is rewritten only when
+-- its hash changes.
 
 -- eCFR's titles.json, one row per title, exactly as eCFR sent it (key order
 -- kept). Its up_to_date_as_of is the copy's date for that title: the Worker
--- answers from D1 only for that date and forwards every other date live.
+-- answers from the copy only for that date and forwards every other date live.
 CREATE TABLE IF NOT EXISTS titles (
   number INTEGER PRIMARY KEY,
   json TEXT NOT NULL,
@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 -- instead of 58 MB, for one extra index write per row.
 CREATE INDEX IF NOT EXISTS nodes_identifier ON nodes (title, identifier);
 
--- content longer than one D1 statement allows, in order.
+-- content longer than one SQL statement the loader writes (STATEMENT_BYTES), in order.
 CREATE TABLE IF NOT EXISTS chunks (
   title INTEGER NOT NULL,
   key TEXT NOT NULL,

@@ -9,9 +9,8 @@ import {RateCounter} from "../../shared/rate-counter.ts";
 import {makeWorker} from "../src/worker.ts";
 
 const untouchable = {
-  withSession() { return untouchable; },
-  prepare() { throw new Error("D1 must not be read"); },
-  async batch() { throw new Error("D1 must not be read"); },
+  prepare() { throw new Error("the copy must not be read"); },
+  async batch() { throw new Error("the copy must not be read"); },
 };
 
 /** A RATE_COUNTER namespace over real RateCounter objects, recording which object each call reached. */

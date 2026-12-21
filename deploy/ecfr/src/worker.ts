@@ -8,7 +8,7 @@ import {RateLimited, SERVER_INFO, accepts, callTool, isObject, validId, type Env
 import {LIVE_TOOLS, TOOLS} from "./tools.ts";
 
 // Edge L1 TTLs (seconds) for live eCFR API tools and historical/raw_xml fallbacks
-// (current text is served from D1 without reaching ecfr.gov).
+// (current text is served from the copy without reaching ecfr.gov).
 const ECFR_CACHE_TTL: Record<string, number> = {
   compare_versions: 21600,
   get_version_history: 21600,
@@ -28,7 +28,7 @@ export {callTool, type Env};
 // Stateless MCP over streamable HTTP with JSON responses, matching the Python
 // server (ecfr-mcp) in both protocol eras: initialize-handshake versions here,
 // 2026-07-28 in modern.ts. Eight of the thirteen tools are answered from a copy
-// of the eCFR (D1 here, SQLite on the origin server: src/origin.ts). A tool call
+// of the eCFR (SQLite on the origin server: src/origin.ts). A tool call
 // the copy can't answer exactly (Forward) goes, as sent, to the backend.
 
 /** Answers a forwarded tool call from eCFR's live API (src/live.ts). */
@@ -119,7 +119,8 @@ export async function handleMessage(message: Message, env: Env, trace: Trace = {
   }
 }
 
-/** Answered here: tagged for the tool-call log (deploy/shared/edge.ts), with the answer cache's hit or miss. */
+/** Answered here: tagged for the tool-call log (deploy/shared/edge.ts), with the answer cache's hit or miss.
+ * "d1" is the log's name for "answered by this code" (copy or pass-through), kept so usage history stays comparable. */
 function local(response: Response, trace: Trace): Response {
   response.headers.set("X-1102tools-Backend", "d1");
   if (trace.cache) response.headers.set("X-1102tools-Cache", trace.cache);
@@ -206,7 +207,7 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
 /** Production: the origin server (deploy/origin, the same code over a local
  * copy) answers every MCP POST. When it is down, unhealthy or on another
  * release, the Worker answers as a pure pass-through: the protocol here, and
- * every tool call straight to ecfr.gov (src/live.ts), never D1. */
+ * every tool call straight to ecfr.gov (src/live.ts), never the copy. */
 const viaOrigin = (env: Env) => Boolean(env.ORIGIN_URL && env.ORIGIN_SECRET);
 
 function forwardHeaders(request: Request): Headers {

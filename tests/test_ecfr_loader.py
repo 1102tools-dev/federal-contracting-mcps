@@ -14,7 +14,6 @@ import copy
 import html
 import importlib.util
 import json
-import sqlite3
 import sys
 from pathlib import Path
 
@@ -482,80 +481,21 @@ def test_verify_rotation_covers_every_title_each_week(built):
     assert len(plan["groups"]) == loader.VERIFY_GROUPS and sorted(n for g in plan["groups"] for n in g) == [48]
 
 
-# ---------- D1 limits, rows_written, the cap, resume ----------
-
-class FakeD1:
-    """The D1 /query endpoint over an in-memory sqlite: one result per request with meta."""
-
-    def __init__(self, fail_after: int | None = None, meta: bool = True):
-        self.db = sqlite3.connect(":memory:")
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript(loader.SCHEMA.read_text())
-        self.payloads: list[dict] = []
-        self.fail_after = fail_after
-        self.meta = meta
-
-    def __call__(self, payload: dict) -> dict:
-        self.payloads.append(payload)
-        if self.fail_after is not None and len(self.payloads) > self.fail_after:
-            raise RuntimeError("connection reset")
-        if "params" in payload:
-            rows = [dict(r) for r in self.db.execute(payload["sql"], payload["params"])]
-            return {"success": True, "result": [{"results": rows, "meta": {"rows_read": len(rows), "rows_written": 0}}]}
-        before = self.db.total_changes
-        self.db.executescript(payload["sql"])
-        meta = {"rows_written": self.db.total_changes - before} if self.meta else {}
-        return {"success": True, "result": [{"results": [], "meta": meta}]}
-
-
-def remote(fake: FakeD1, max_rows: int | None = 10_000) -> loader.RemoteD1:
-    return loader.RemoteD1("db", "token", "account", max_rows=max_rows, post=fake, sleep=lambda s: None)
-
-
-def test_remote_sums_rows_written_and_matches_local(built, tmp_path):
-    model, rec, local, first = built
-    fake = FakeD1()
-    db = remote(fake)
-    stats = loader.build(db, rec, log=quiet)
-    assert db.rows_written == stats["rows_written"] == first["rows_written"] > 0
-    assert sum(p.get("params") is None for p in fake.payloads) >= 1
-    assert loader.build(remote(fake), rec, log=quiet)["rows_written"] == 0
-
-
-def test_remote_stops_without_rows_written_meta(built):
-    _, rec, _, _ = built
-    with pytest.raises(RuntimeError, match="rows_written"):
-        loader.build(remote(FakeD1(meta=False)), rec, log=quiet)
-
+# ---------- statement limits and the --max-rows cap ----------
 
 def test_max_rows_cap_refuses_before_writing_and_stops_after(built):
     _, rec, _, _ = built
-    fake = FakeD1()
+    db = loader.LocalD1(":memory:", max_rows=5)
     with pytest.raises(loader.RowCap, match="Nothing written"):
-        loader.build(remote(fake, max_rows=5), rec, log=quiet)
-    assert fake.db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 0
-    db = remote(FakeD1(), max_rows=5)
+        loader.build(db, rec, log=quiet)
+    assert db.query("SELECT COUNT(*) AS n FROM nodes")[0]["n"] == 0
+    db = loader.LocalD1(":memory:", max_rows=5)
     with pytest.raises(loader.RowCap, match="passed --max-rows"):
         db.execute(["INSERT INTO meta (key, value) VALUES " + ", ".join(f"('k{i}', 'v')" for i in range(9)) + ";"])
     assert db.rows_written == 9
 
 
-def test_resume_after_an_interrupted_remote_run(built, tmp_path, monkeypatch):
-    model, rec, local, first = built
-    monkeypatch.setattr(loader, "REQUEST_BYTES", 4_000)  # many small requests
-    fake = FakeD1(fail_after=6)
-    with pytest.raises(RuntimeError, match="connection reset"):
-        loader.build(remote(fake), rec, log=quiet)
-    fake.fail_after = None
-    db = remote(fake)
-    loader.build(db, rec, log=quiet)
-    assert 0 < db.rows_written < first["rows_written"]
-    got = {t: [tuple(r) for r in fake.db.execute(f"SELECT * FROM {t} ORDER BY 1, 2")]
-           for t in ("titles", "nodes", "chunks", "docs")}
-    assert got == dump(local)
-
-
-def test_statement_and_request_limits(tmp_path, monkeypatch):
+def test_statement_limits(tmp_path):
     # 3,000 children (165 KB of keys, like 40 CFR 721 subpart E) and 300 KB of content.
     parent = {"identifier": "E", "label": "Subpart E", "type": "subpart", "size": 1, "children": [
         {"identifier": f"721.{10000 + i}", "label": f"721.{10000 + i} Chemical substance.", "type": "section", "size": 1}
@@ -567,42 +507,38 @@ def test_statement_and_request_limits(tmp_path, monkeypatch):
     big = next(r for r in rows if r.key == "part:721/subpart:E")
     big.content = json.dumps({"n": "E", "kind": "subpart", "unit": {"paragraphs": ["x'—" * 100_000]},
                               "divs": json.loads(big.children), "images": 0, "pending": 0, "unparsed": 0})
-    writer = loader.Writer(loader.LocalD1(":memory:"), quiet)
+    db = loader.LocalD1(":memory:")
+    writer = loader.Writer(db, quiet)
     statements, _ = writer.node_statements(40, rows, {})
     assert max(loader.size(s) for s in statements) <= loader.STATEMENT_BYTES
-    fake = FakeD1()
-    db = remote(fake, max_rows=None)
     db.execute(statements)
-    assert all(loader.size(p["sql"]) <= loader.REQUEST_BYTES for p in fake.payloads) and len(fake.payloads) > 1
-    stored = fake.db.execute("SELECT children, content, chunks FROM nodes WHERE key = 'part:721/subpart:E'").fetchone()
+    stored = db.query("SELECT children, content, chunks FROM nodes WHERE key = 'part:721/subpart:E'")[0]
     assert stored["children"] == big.children and stored["content"] is None and stored["chunks"] > 3
-    text = "".join(t for (t,) in fake.db.execute("SELECT text FROM chunks WHERE key = 'part:721/subpart:E' ORDER BY seq"))
+    text = "".join(r["text"] for r in db.query("SELECT text FROM chunks WHERE key = 'part:721/subpart:E' ORDER BY seq"))
     assert text == big.content
     assert loader.quote("a\x00b'") == "('a' || char(0) || 'b''')"
 
 
-def test_cli_remote_build_one_title_applies_schema_and_reruns_at_zero(tmp_path, monkeypatch, capsys):
+def test_cli_build_one_title_reruns_at_zero_and_respects_max_rows(tmp_path, capsys):
     rec = write_recording(tmp_path / "rec", base_model())
-    fake = FakeD1()
-    fake.db.executescript("DROP TABLE titles; DROP TABLE nodes; DROP TABLE chunks; DROP TABLE docs; DROP TABLE meta;")
-    monkeypatch.setattr(loader.RemoteD1, "_http", lambda self, payload: fake(payload))
-    monkeypatch.setenv("CLOUDFLARE_D1_TOKEN", "token")
-    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "846d3e41e48446abcd3570c0959f9fb5")
-    args = ["build", "--remote", "--database-id", "00000000-0000-4000-8000-000000000000",
-            "--rec", str(rec), "--titles", "48", "--json", str(tmp_path / "out.json")]
+    out = tmp_path / "out.json"
+    args = ["build", "--local", str(tmp_path / "copy.sqlite"), "--rec", str(rec), "--titles", "48", "--json", str(out)]
     assert loader.main(args) == 0
-    first = json.loads((tmp_path / "out.json").read_text())
+    first = json.loads(out.read_text())
     assert first["titles"][0]["rows_written"] > 15 and first["rows_written"] > first["titles"][0]["rows_written"]
     assert "title 48:" in capsys.readouterr().err
-    assert fake.db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 15
+    assert loader.LocalD1(tmp_path / "copy.sqlite").query("SELECT COUNT(*) AS n FROM nodes")[0]["n"] == 15
     assert loader.main(args) == 0
-    assert json.loads((tmp_path / "out.json").read_text())["rows_written"] == 0
+    assert json.loads(out.read_text())["rows_written"] == 0
     # The cap: a title that would pass --max-rows is refused before anything is written for it.
-    fake2 = FakeD1()
-    monkeypatch.setattr(loader.RemoteD1, "_http", lambda self, payload: fake2(payload))
-    assert loader.main(args + ["--max-rows", "10"]) == 2
-    assert "passes --max-rows" in json.loads((tmp_path / "out.json").read_text())["stopped"]
-    assert fake2.db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 0
+    capped = ["build", "--local", str(tmp_path / "capped.sqlite"), "--rec", str(rec), "--titles", "48",
+              "--json", str(out), "--max-rows", "10"]
+    assert loader.main(capped) == 2
+    assert "passes --max-rows" in json.loads(out.read_text())["stopped"]
+    assert loader.LocalD1(tmp_path / "capped.sqlite").query("SELECT COUNT(*) AS n FROM nodes")[0]["n"] == 0
+    # Only a local copy: the old D1 target is gone.
+    with pytest.raises(SystemExit):
+        loader.main(["build", "--remote", "--rec", str(rec)])
 
 
 def test_build_never_rolls_back_a_refreshed_title(built):
@@ -636,14 +572,17 @@ def test_every_writing_run_sets_a_new_version_last(built, tmp_path):
     loader.refresh(db, fetcher(newer)[0], log=quiet)
     second = version(db)
     assert second and second != first
-    # Remote: the version upsert is the last statement of the run's last request, after the titles row.
-    fake = FakeD1()
-    loader.build(remote(fake), rec, log=quiet)
-    writes = [p["sql"] for p in fake.payloads if "params" not in p]
-    last = writes[-1].rstrip().splitlines()[-1]
-    assert last.startswith("INSERT INTO meta (key, value) VALUES ('version', ")
-    title_writes = [i for i, sql in enumerate(writes) if "INSERT INTO titles" in sql]
-    assert all("'version'" in writes[i].rsplit("INSERT INTO titles", 1)[1] for i in title_writes)
+    # The version upsert is the last statement of every write, after the titles row.
+    fresh = loader.LocalD1(":memory:")
+    writes: list[list[str]] = []
+    execute = fresh.execute
+    fresh.execute = lambda statements: (writes.append(list(statements)), execute(statements))[1]
+    loader.build(fresh, rec, log=quiet)
+    assert writes
+    for statements in writes:
+        assert statements[-1].startswith("INSERT INTO meta (key, value) VALUES ('version', ")
+        assert not any("writing-" in s for s in statements)
+    assert any("INSERT INTO titles" in s for statements in writes for s in statements[:-1])
 
 
 # ---------- audit (real part answers for derived parts) ----------
@@ -797,18 +736,19 @@ def test_audit_skips_title_48_unless_named(built):
     assert stats["plan"] == [] and fake.calls == []
 
 
-def test_audit_remote_sums_rows_written_respects_the_cap_and_keeps_work_on_a_403(tmp_path):
+def test_audit_sums_rows_written_respects_the_cap_and_keeps_work_on_a_403(tmp_path):
     model = base_model()
     rec = write_recording(tmp_path / "derived-rec", model)
     part2 = rec / "parts/title-48/part-2.xml"
     part2.write_text(part2.read_text().replace(f"48 CFR {SG}", "48 CFR Part 2 Definitions"))
-    fake_d1 = FakeD1()
-    loader.build(remote(fake_d1), rec, log=quiet)
+    path = tmp_path / "copy.sqlite"
+    loader.build(loader.LocalD1(path), rec, log=quiet)
     # The cap: Part 2's fix would pass --max-rows 1, so nothing of it is written.
     with pytest.raises(loader.RowCap):
-        loader.audit(remote(fake_d1, max_rows=1), fetcher(model)[0], [48], log=quiet)
+        loader.audit(loader.LocalD1(path, max_rows=1), fetcher(model)[0], [48], log=quiet)
     group = f"{P2}/subject_group:{SG}"
-    stale = fake_d1.db.execute("SELECT meta FROM nodes WHERE key = ?", (group,)).fetchone()[0]
+    check = loader.LocalD1(path)
+    stale = check.query("SELECT meta FROM nodes WHERE key = ?", (group,))[0]["meta"]
     assert "Part 2 Definitions" in stale
     # eCFR refuses (403) after Part 2: the fix is written, the cursor saved, then the run stops.
     fake = FakeEcfr(model)
@@ -819,41 +759,14 @@ def test_audit_remote_sums_rows_written_respects_the_cap_and_keeps_work_on_a_403
             return httpx.Response(403, text="forbidden")
         return fake(request)
     client = httpx.Client(transport=httpx.MockTransport(refusing), base_url=loader.BASE)
-    db = remote(fake_d1)
+    db = loader.LocalD1(path)
     with pytest.raises(loader.Stop):
         loader.audit(db, loader.Fetcher(client, sleep=lambda s: None), [48], log=quiet)
     assert db.rows_written == 3  # the node, meta version, the cursor
-    fixed = fake_d1.db.execute("SELECT meta FROM nodes WHERE key = ?", (group,)).fetchone()[0]
+    fixed = check.query("SELECT meta FROM nodes WHERE key = ?", (group,))[0]["meta"]
     assert f"48 CFR {SG}" in fixed
-    saved = json.loads(fake_d1.db.execute("SELECT value FROM meta WHERE key = 'audit_cursor'").fetchone()[0])
+    saved = json.loads(check.query("SELECT value FROM meta WHERE key = 'audit_cursor'")[0]["value"])
     assert saved["after"] == P2
-
-
-def test_ecfr3_multibatch_write_marks_writing_before_data_rows(monkeypatch):
-    """ECFR-3: multi-batch D1 writes set writing-... version in batch 1 and final version in last batch."""
-    fake_d1 = FakeD1()
-    db = remote(fake_d1)
-    loader.ensure_schema(db)
-    # Lower REQUEST_BYTES so a two-statement write splits into multiple batches.
-    monkeypatch.setattr(loader, "REQUEST_BYTES", 300)
-    batches: list[str] = []
-    orig_results = db._results
-
-    def spy_results(body):
-        batches.append(body["sql"])
-        return orig_results(body)
-
-    monkeypatch.setattr(db, "_results", spy_results)
-    writer = loader.Writer(db, log=quiet)
-    stmts = [
-        f"INSERT INTO meta (key, value) VALUES ('k{i}', '{'v' * 120}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
-        for i in range(4)
-    ]
-    writer.write(stmts)
-    assert len(batches) > 1
-    assert "writing-" in batches[0]
-    final_version = fake_d1.db.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()[0]
-    assert not final_version.startswith("writing-")
 
 
 def test_ecfr4_fetcher_rejects_empty_and_html_bodies_on_xml():
@@ -876,6 +789,30 @@ def test_ecfr4_fetcher_rejects_empty_and_html_bodies_on_xml():
     f2 = loader.Fetcher(html_client, sleep=lambda s: None)
     with pytest.raises(loader.Stop, match="empty or HTML body"):
         f2.get("/api/versioner/v1/full/2026-10-29/title-48.xml", {"part": "1"}, xml=True)
+
+
+def test_fetcher_asks_for_compression_itself_not_through_library_defaults():
+    """eCFR answers 406 to a request that doesn't accept compression; every
+    request names Accept and Accept-Encoding, whatever the client's defaults."""
+    seen: list[httpx.Headers] = []
+
+    def answer(request):
+        seen.append(request.headers)
+        return httpx.Response(200, json={}) if request.url.path.endswith(".json") else httpx.Response(200, text="<DIV8/>")
+    bare = httpx.Client(transport=httpx.MockTransport(answer), base_url=loader.BASE)
+    for name in ("accept", "accept-encoding"):
+        bare.headers.pop(name, None)
+    f = loader.Fetcher(bare, sleep=lambda s: None)
+    f.json("/api/versioner/v1/titles.json")
+    f.get("/api/versioner/v1/full/2026-10-29/title-48.xml", {"part": "1"}, xml=True)
+    default = loader.Fetcher(sleep=lambda s: None)
+    default.client._transport = httpx.MockTransport(answer)
+    default.json("/api/versioner/v1/titles.json")
+    assert len(seen) == 3
+    for headers in seen:
+        assert headers["accept-encoding"] == "gzip, deflate"
+        assert headers["accept"] == "application/json, application/xml;q=0.9, */*;q=0.8"
+        assert headers["user-agent"] == loader.USER_AGENT
 
 
 # ---------- saved lists (find_recent_changes, get_corrections) ----------

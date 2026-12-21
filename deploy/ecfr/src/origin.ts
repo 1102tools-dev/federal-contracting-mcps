@@ -1,7 +1,6 @@
 // The eCFR server on the origin server (deploy/origin/compose.yaml, service
 // ecfr): the Worker's own code (src/worker.ts) over a local SQLite copy of the
-// eCFR, built and kept fresh by scripts/load_ecfr.py with the same schema as D1
-// (schema.sql). The copy answers current text; anything it can't answer goes
+// eCFR, built and kept fresh by scripts/load_ecfr.py (schema.sql). The copy answers current text; anything it can't answer goes
 // from here straight to ecfr.gov (src/live.ts). The Worker sends every call
 // here first and becomes a pure pass-through to ecfr.gov only when this server
 // is down. Per-address limits are applied by the Worker, not here.

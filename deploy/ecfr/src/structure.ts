@@ -98,7 +98,7 @@ async function getCfrStructure(db: Database, raw: Record<string, unknown>) {
   // forward to live ecfr.gov just to download 8-18 MB and trim to depth 1-3.
   // Fetch all nodes when the title has <= MAX_ROWS nodes, or only the top 4 levels
   // when it exceeds MAX_ROWS, plus a fast node/size summary in the same single
-  // D1 batch so whole-title structure answers directly from D1 in ~150ms.
+  // batch so whole-title structure answers directly from the copy.
   const wholeTitleAuto = target === null && depth === null;
   const SHALLOW_DEPTH = 4;
   const levels = appendix ? null : depth;

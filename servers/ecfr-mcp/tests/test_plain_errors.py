@@ -183,3 +183,42 @@ def test_lookup_far_clause_other_title_points_to_get_cfr_content():
     text = _error("lookup_far_clause", {"section_id": "2 CFR 200.331"})
     assert "title_number=2" in text and "get_cfr_content" in text
     assert "Pass title_number" not in text
+
+
+# --- 2026-12-21 cleanup: structure tools say a reserved part is reserved too
+
+
+def _structure_404_for_part(monkeypatch, part, chapter_answers):
+    """eCFR 404s a part's own structure; a chapter's structure answers from chapter_answers."""
+    async def latest(title_number):
+        return _LATEST
+
+    async def get_json(path, params=None, timeout=None):
+        params = params or {}
+        if "part" in params:
+            assert params["part"] == part
+            raise srv.SourceNotFoundError(srv._format_error(404, "{}", path, params))
+        if params.get("chapter") in chapter_answers:
+            return chapter_answers[params["chapter"]]
+        return {}
+    monkeypatch.setattr(srv, "_resolve_date", latest)
+    monkeypatch.setattr(srv, "_get_json", get_json)
+
+
+@pytest.mark.parametrize("tool,arguments", [
+    ("get_cfr_structure", {"part": "20"}),
+    ("list_sections_in_part", {"part_number": "20"}),
+])
+def test_structure_tools_say_a_reserved_part_is_reserved(monkeypatch, tool, arguments):
+    _structure_404_for_part(monkeypatch, "20", {"1": _CHAPTER_1})
+    assert _error(tool, arguments) == (
+        f"Error executing tool {tool}: Part 20 is reserved in Title 48: eCFR lists it under "
+        "'Parts 20-21 [Reserved]', with no text, as of 2026-12-17.")
+
+
+def test_structure_tools_part_in_reserved_chapter_and_plain_missing_part(monkeypatch):
+    _structure_404_for_part(monkeypatch, "5101", {})
+    assert "chapter 51" in _error("list_sections_in_part", {"part_number": "5101"})
+    _structure_404_for_part(monkeypatch, "99", {"1": _CHAPTER_1})
+    text = _error("get_cfr_structure", {"part": "99"})
+    assert "Check the number" in text and "reserved" not in text

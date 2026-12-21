@@ -1083,6 +1083,41 @@ def test_search_hierarchy_filter_without_title_assumes_48(monkeypatch):
         _run(srv.search_cfr("contract", page=3, per_page=5000))
 
 
+def test_search_headings_are_plain_text_like_the_excerpt(monkeypatch):
+    """eCFR highlights matches with <strong> in headings too; send them plain (2026-12-21)."""
+    hit = {
+        "full_text_excerpt": "The <strong>contracting officer</strong> shall verify.",
+        "hierarchy": {"title": "48", "part": "37", "section": "37.103"},
+        "hierarchy_headings": {"title": "Title 48", "part": "Part 37", "section": "37.103"},
+        "headings": {"title": "Federal Acquisition Regulations System", "subtitle": None,
+                     "part": "Service <strong>Contracting</strong>",
+                     "section": "<strong>Contracting</strong>  <strong>officer</strong> responsibility &amp; duties."},
+    }
+
+    async def fake(path, params=None, timeout=None):
+        return {"results": [dict(hit)]}
+    monkeypatch.setattr(srv, "_get_json", fake)
+    r = _run(srv.search_cfr("contracting officer", current_only=False))
+    assert r["results"][0]["headings"] == {
+        "title": "Federal Acquisition Regulations System", "part": "Service Contracting",
+        "section": "Contracting officer responsibility & duties."}
+    assert r["results"][0]["hierarchy_headings"] == hit["hierarchy_headings"]
+
+
+def test_definition_elsewhere_heading_is_plain_text(monkeypatch):
+    async def fake(path, params=None, timeout=None):
+        return {"results": [{"starts_on": "2026-01-01",
+                             "hierarchy": {"title": "48", "chapter": "1", "part": "19", "section": "19.001"},
+                             "headings": {"section": "<strong>Widget</strong> definitions."}}]}
+
+    async def no_xml(path, params=None):
+        raise srv.SourceNotFoundError("gone")
+    monkeypatch.setattr(srv, "_get_json", fake)
+    monkeypatch.setattr(srv, "_get_xml", no_xml)
+    found = _run(srv._defined_elsewhere("widget", "2026-10-29"))
+    assert found[0]["heading"] == "Widget definitions."
+
+
 def test_search_arabic_chapter_in_a_roman_title_is_an_error(monkeypatch):
     async def fake(path, params=None, timeout=None):
         return {"results": [{"hierarchy": {}}] if params["hierarchy[chapter]"] == "II" else []}

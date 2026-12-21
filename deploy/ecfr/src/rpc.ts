@@ -10,15 +10,8 @@ import {HANDLERS, LIVE_TOOLS, type Database} from "./tools.ts";
 // scripts/validate_versions.py), reported as serverInfo.version.
 export const SERVER_INFO = {name: "ecfr", version: SERVER.version as string};
 
-// D1 read replication: a session lets reads go to the nearest replica. The
-// loader is the only writer, and every read of one tool call shares the
-// session, so they see one consistent copy. Test doubles without withSession
-// use the database as is.
-type ReplicatedDatabase = Database & {withSession?(constraint: "first-unconstrained"): Database};
-export const readSession = (db: ReplicatedDatabase): Database => db.withSession?.("first-unconstrained") ?? db;
-
 // Answer cache: Cloudflare's cache at the location that answered. Answers the
-// Worker builds from D1 (never errors, never forwarded answers) are filed under
+// Worker builds from the copy (never errors, never forwarded answers) are filed under
 // a SHA-256 fingerprint of the release, the copy's version (meta 'version',
 // which the loader changes with every write), the tool and its validated
 // arguments, so a new load or release never serves an older answer, and kept
@@ -46,7 +39,8 @@ export interface Trace {
 export class RateLimited extends Error {}
 
 export interface Env {
-  DB: ReplicatedDatabase;
+  // The copy (src/origin.ts: SQLite through a D1-shaped adapter); tests pass their own.
+  DB: Database;
   REQUEST_LIMITER: {limit(options: {key: string}): Promise<{success: boolean}>};
   AI_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
@@ -57,7 +51,7 @@ export interface Env {
   ORIGIN_URL?: string;
   ORIGIN_SECRET?: string;
   MONITOR_SECRET?: string;
-  // Set on the Worker's failover path: every tool goes to ecfr.gov, never D1.
+  // Set on the Worker's failover path: every tool goes to ecfr.gov, never the copy.
   PASS_THROUGH?: boolean;
   // The origin server only: the saved lists find_recent_changes and
   // get_corrections answer from (src/lists.ts); without it both go to ecfr.gov.
@@ -125,7 +119,7 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
   }
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return textResult(unknownToolMessage(name), true);
-  const db = readSession(env.DB);
+  const db = env.DB;
   const cache = env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default;
   try {
     let key: Request | undefined;
@@ -180,7 +174,7 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
     if (error instanceof RateLimited) throw error;
     if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);
     if (error instanceof Forward) throw error;
-    // A D1 failure or a gap in the copy: the Python server answers instead.
+    // A failure reading the copy or a gap in it: eCFR live answers instead.
     // A category only: error text can carry arguments or SQL.
     console.log(JSON.stringify({event: "tool_forwarded", tool: name, reason: failureReason(error)}));
     throw new Forward(failureReason(error));

@@ -1,4 +1,4 @@
-// The hosted eCFR tools. Eight answer from the copy of the current eCFR in D1
+// The hosted eCFR tools. Eight answer from the copy of the current eCFR
 // (schema.sql, filled by scripts/load_ecfr.py), mirroring the Python server
 // (servers/ecfr-mcp/src/ecfr_mcp/server.py) step for step: the same
 // validation order, messages and keys. The copy holds one date per title, so a
