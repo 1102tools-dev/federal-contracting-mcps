@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
 SAM.gov Active Attachments -> Cloudflare R2 Extractor (Origin server).
-Streams active SAM.gov attachments into RAM (/tmp), extracts text (PDF/DOCX/XLSX/TXT/ZIP),
+Streams active SAM.gov attachments into RAM (/tmp), extracts text (PDF/DOCX/DOC/XLSX/XLS/PPTX/RTF/TXT/ZIP),
 gzips one JSON bundle per notice directly to Cloudflare R2, and deletes raw binaries immediately.
+After the newly posted notices, a retry queue re-reads stale files and finishes time-limited notices
+(see README.md, "Retry queue").
 
 Run by sam-attachments-sync.timer (every 4 hours) as sam-attachments-sync.service; see README.md.
 Data (state.sqlite, .env, status.json, sync.lock) lives in $SAM_ATTACHMENTS_DIR
@@ -29,6 +31,7 @@ import random
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -69,6 +72,32 @@ MAX_CONSECUTIVE_429 = 3      # circuit breaker to prevent 24h IP blocks
 # followed by an extracted notice posted on the 17th before the 19th 00:00 UTC.
 MAX_POSTED_LAG_DAYS = float(os.environ.get("SAM_ATTACHMENTS_MAX_POSTED_LAG_DAYS", "1"))
 EXIT_UNHEALTHY = 3
+
+# Stored on every extracted file (blobs.extractor_version and each bundle file's "extractor_version"). Files
+# from an older extractor whose status says they were not fully read (empty, unreadable, partly read,
+# placeholder-only, needs OCR, a type or real format the extractor now reads) go back on the retry queue
+# once per version: raising this number re-queues them automatically. Clean "ok" files are not re-read.
+#   1 (not stored): everything before 2026-12-21.
+#   2: .doc/.xls/.pptx/.rtf, real-type detection of renamed files, OCR noise and progress labels, zip and
+#      portfolio members listed when skipped, retry queue and resume after the per-notice time limit.
+EXTRACTOR_VERSION = 2
+RETENTION_DAYS = 90
+# The retry queue (notices with files to re-read, or links not read yet) runs after the newly posted
+# notices, inside its own time budget, and asks SAM.gov's public pages (never the API key) at most about
+# once a second. Oldest queued first.
+QUEUE_BUDGET_SECONDS = float(os.environ.get("SAM_ATTACHMENTS_QUEUE_BUDGET_SECONDS", "3600"))
+QUEUE_REQUEST_INTERVAL = 1.0
+QUEUE_RETRY_HOURS = 4          # a queued notice that made no progress waits this long times its attempts
+MAX_QUEUE_IDLE_ATTEMPTS = 6    # runs in a row without progress before a notice leaves the queue
+MAX_BLOB_ATTEMPTS = 3          # needs_ocr / ok_ocr_partial files are retried this often per extractor version
+# One-time index of bundles extracted before the queue existed (which file is in which notice), read from
+# R2 (Cloudflare, not SAM.gov), so their stale files can be queued; budgeted per run.
+INDEX_BUDGET_SECONDS = float(os.environ.get("SAM_ATTACHMENTS_INDEX_BUDGET_SECONDS", "900"))
+INDEX_REQUEST_INTERVAL = 0.3
+FLAG_BUDGET_SECONDS = 300
+SAM_PUBLIC_OPPS = "https://sam.gov/api/prod/opps"
+# A SAM search that ends this many notices short of its own total is an error, not a quiet success.
+SEARCH_SHORTFALL_LIMIT = 25
 
 SKIP_EXTS = {
     ".dwg", ".dxf", ".cad", ".tif", ".tiff", ".bmp", ".jpg", ".jpeg", ".png",
@@ -123,8 +152,45 @@ def init_db():
             updated_at TEXT
         )
     """)
+    migrate_db(conn)
     conn.commit()
     return conn
+
+
+def _add_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for name, decl in columns.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+def migrate_db(conn: sqlite3.Connection) -> None:
+    """Columns and tables the retry queue needs, added in place (2026-12-21). Rows extracted before then have
+    no extractor_version (version 1), are complete (complete=1) and are not indexed yet (indexed=0)."""
+    # blobs: the extractor version and attempts at it; requeue = why the file should be read again (NULL: it
+    # should not), worked out once per extractor version (checked).
+    _add_columns(conn, "blobs", {"extractor_version": "INTEGER", "attempts": "INTEGER DEFAULT 0",
+                                 "requeue": "TEXT", "checked": "INTEGER"})
+    # notices: complete=0 while links are still unread (time limit, temporary errors); such notices are kept
+    # (and pruned at 90 days) instead of having no row. indexed=1 once notice_files lists its files.
+    _add_columns(conn, "notices", {"complete": "INTEGER DEFAULT 1", "indexed": "INTEGER DEFAULT 0"})
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS notice_links (
+            notice_id TEXT, link_key TEXT, items_json TEXT, skipped_json TEXT, done INTEGER,
+            PRIMARY KEY (notice_id, link_key)
+        )
+    """)
+    conn.execute("CREATE TABLE IF NOT EXISTS notice_files (notice_id TEXT, filename TEXT, sha256 TEXT)")
+    conn.execute("CREATE INDEX IF NOT EXISTS notice_files_notice ON notice_files(notice_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS notice_files_sha ON notice_files(sha256)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS requeue (
+            notice_id TEXT PRIMARY KEY, reason TEXT, queued_at TEXT, posted_date TEXT,
+            attempts INTEGER DEFAULT 0, next_try_at TEXT, state TEXT DEFAULT 'pending', version INTEGER
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS blobs_requeue ON blobs(requeue) WHERE requeue IS NOT NULL")
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
 
 
 def extract_filename(headers: httpx.Headers, fallback: str) -> str:
@@ -234,6 +300,70 @@ def is_stale_placeholder_blob(ext: str | None, status: str | None, text: str | N
         return False
     segments = _PAGE_MARKER_RE.split(text)
     return any(is_viewer_placeholder(seg.strip()) for seg in (segments[1:] if len(segments) > 1 else segments))
+
+
+def ocr_pages_missing(pdf_pages: int | None, text: str | None) -> bool:
+    """An older OCR extraction with a large share of pages that have no text (5+ pages and 25%+): before
+    December 2026 pages whose OCR ran out of time were dropped without a note (the hosted check flags them)."""
+    if not pdf_pages or not text:
+        return False
+    without = int(pdf_pages) - len(_PAGE_MARKER_RE.findall(text))
+    return without >= 5 and without / int(pdf_pages) >= 0.25
+
+
+# Statuses that say a file was not fully read; with an older extractor they are read again.
+_RETRY_STATUSES = {"needs_ocr", NO_TEXT_STATUS, "partly_unreadable", "ok_ocr_partial", "parse_timeout_partial"}
+_RETRY_PREFIXES = ("legacy_office_skipped:", "docx_error:", "xlsx_error:", "pdf_error:", "text_error:", "doc_error:",
+                   "xls_error:", "pptx_error:", "rtf_error:")
+# OCR that came back empty or ran out of time can succeed on a later run with the same extractor.
+_SAME_VERSION_RETRY = {"needs_ocr", "ok_ocr_partial"}
+# Types the extractor reads since version 2 (they were cached as unsupported_ext:... or skipped).
+_NEWLY_READ_EXTS = {".doc", ".xls", ".pptx", ".rtf", ".xlsm"}
+
+
+def blob_requeue_reason(filename: str | None, status: str | None, text_chars: int | None, pdf_pages: int | None,
+                        scanned_pages: int | None, text: str | None, version: int | None,
+                        attempts: int | None) -> str | None:
+    """Why a cached file should be extracted again, or None. Files from an older extractor (version < EXTRACTOR_VERSION)
+    come back when their status says they were not fully read, or when their text shows an older extractor's
+    gap; the current extractor's files only for OCR that may succeed later, MAX_BLOB_ATTEMPTS times. What the
+    current extractor stores never matches again, so this cannot loop. `text` None skips the text checks."""
+    st = status or ""
+    ext = Path(filename or "").suffix.lower()
+    if is_transient_status(st):
+        return "transient"
+    if (version or 1) >= EXTRACTOR_VERSION:
+        if st in _SAME_VERSION_RETRY and (attempts or 0) < MAX_BLOB_ATTEMPTS:
+            return f"retry:{st}"
+        return None
+    if is_stale_empty_pdf_blob(ext, st, text_chars):
+        return "empty"
+    if ext == ".pdf" and st.startswith("ok") and text is not None:
+        if is_stale_unreadable_blob(ext, st, text):
+            return "unreadable"
+        if is_stale_placeholder_blob(ext, st, text):
+            return "placeholder"
+        if pages_never_read(pdf_pages, scanned_pages, text):
+            return "pages_never_read"
+        if st == "ok_ocr" and ocr_pages_missing(pdf_pages, text):
+            return "ocr_pages_missing"
+    if st in _RETRY_STATUSES or st.startswith(_RETRY_PREFIXES):
+        return f"status:{st}"
+    if st.startswith("unsupported_ext:"):
+        cached_ext = st.split(":", 1)[1]
+        if cached_ext in _NEWLY_READ_EXTS or cached_ext == "none" or not _PLAUSIBLE_EXT_RE.match(cached_ext):
+            return f"status:{st}"
+    if ext == ".rtf" and st == "ok":
+        return "rtf_codes"  # stored as raw RTF codes before version 2
+    return None
+
+
+def noisy_ocr_pages(text: str | None) -> list[int]:
+    """Pages (1-based, by marker) of stored text whose OCR reads as drawing or image noise."""
+    if not text:
+        return []
+    parts = re.split(r"^--- Page (\d+) ---$", text, flags=re.M)
+    return [int(parts[i]) for i in range(1, len(parts) - 1, 2) if ocr_text_is_noise(parts[i + 1])]
 
 
 _XFA_SKIP = {
@@ -372,8 +502,9 @@ def sniff_ext(data: bytes) -> str:
         except Exception:
             pass
         return ".zip"
-    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
-        return ".doc"
+    if head.startswith(_OLE_MAGIC):
+        kind = ole_kind(data)
+        return kind if kind in (".doc", ".xls", ".ppt") else ".doc"
     if head.startswith(b"\x89PNG"):
         return ".png"
     if head.startswith(b"\xff\xd8\xff"):
@@ -400,6 +531,338 @@ def sniff_ext(data: bytes) -> str:
     return ".bin"
 
 
+_OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+# A suffix that looks like a file type; "Amendment No. 1" or "SOW v1.2" have a dot but no type, so the
+# real type is detected from the bytes instead of storing them as unsupported_ext:. 1.
+_PLAUSIBLE_EXT_RE = re.compile(r"^\.[A-Za-z][A-Za-z0-9]{0,5}$")
+
+
+def plausible_ext(name: str | None) -> str:
+    """The file's extension when it looks like one (lower case), else ""."""
+    suffix = Path(name or "").suffix
+    return suffix.lower() if _PLAUSIBLE_EXT_RE.match(suffix) else ""
+
+
+def ole_kind(data: bytes) -> str | None:
+    """What an old-format (OLE) Office file really is: ".doc", ".xls", ".ppt", "encrypted" (a password-protected
+    Office file), or None when it cannot be told (olefile missing or not an Office file)."""
+    if not data.startswith(_OLE_MAGIC):
+        return None
+    try:
+        import olefile
+        ole = olefile.OleFileIO(data)
+        try:
+            names = {"/".join(entry) for entry in ole.listdir()}
+        finally:
+            ole.close()
+    except Exception:
+        return None
+    if "EncryptedPackage" in names:
+        return "encrypted"
+    if "WordDocument" in names:
+        return ".doc"
+    if "Workbook" in names or "Book" in names:
+        return ".xls"
+    if "PowerPoint Document" in names:
+        return ".ppt"
+    return None
+
+
+_OFFICE_LIKE = {".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".rtf", ".pdf"}
+
+
+def real_ext(data: bytes, ext: str) -> str:
+    """The type to extract a document as, from its bytes: a .docx/.xlsx that is really an old-format file (47 .docx
+    and 25 .xlsx failed as BadZipFile in December 2026), a .doc that is really RTF or a .docx, and so on. Other
+    extensions come back unchanged. "encrypted" for a password-protected Office file."""
+    if ext not in _OFFICE_LIKE:
+        return ext
+    head = data[:8]
+    if head.startswith(b"%PDF"):
+        return ".pdf"
+    if head.startswith(b"{\\rtf"):
+        return ".rtf"
+    if head.startswith(_OLE_MAGIC):
+        kind = ole_kind(data)
+        if kind:
+            return kind
+        return {".docx": ".doc", ".xlsx": ".xls", ".xlsm": ".xls", ".pptx": ".ppt"}.get(ext, ext)
+    if head.startswith(b"PK\x03\x04"):
+        kind = sniff_ext(data)
+        return kind if kind in (".docx", ".xlsx", ".xlsm", ".pptx") else ext
+    if ext in (".doc", ".xls") and data[:4096].lstrip()[:1] == b"<":
+        return ".html"  # "Save as web page" output named .doc/.xls
+    return ext
+
+
+class OldWordFormat(Exception):
+    """A Word 6/95 file: no piece table to read."""
+
+
+def clean_word_text(text: str) -> str:
+    """Word's binary text with its control characters: fields keep their result and drop their code,
+    paragraph and cell marks become line breaks and separators."""
+    out: list[str] = []
+    stack: list[str] = []
+    for ch in text:
+        if ch == "\x13":
+            stack.append("code")
+        elif ch == "\x14":
+            if stack:
+                stack[-1] = "result"
+        elif ch == "\x15":
+            if stack:
+                stack.pop()
+        elif "code" not in stack:
+            out.append(ch)
+    t = "".join(out).replace("\x07\x07", "\n").replace("\x07", " | ")
+    t = t.replace("\r", "\n").replace("\x0b", "\n").replace("\x0c", "\n").replace("\x1e", "-")
+    t = re.sub(r"[\x00-\x08\x0e-\x1f]", "", t)
+    t = re.sub(r"[ \t|]+\n", "\n", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
+def word97_text(word: bytes, table: bytes) -> str:
+    """Text of a Word 97-2003 document from its WordDocument and table streams (the piece table in the Clx)."""
+    if len(word) < 0x01AA or struct.unpack_from("<H", word, 2)[0] < 0x00C1:
+        raise OldWordFormat()
+    if struct.unpack_from("<H", word, 0x0A)[0] & 0x0100:
+        raise PermissionError("encrypted")
+    fc_clx, lcb_clx = struct.unpack_from("<II", word, 0x01A2)
+    clx = table[fc_clx:fc_clx + lcb_clx]
+    i = 0
+    while i < len(clx) and clx[i] == 0x01:  # Prc entries (formatting) before the piece table
+        i += 3 + struct.unpack_from("<H", clx, i + 1)[0]
+    if i + 5 > len(clx) or clx[i] != 0x02:
+        raise ValueError("no piece table")
+    lcb = struct.unpack_from("<I", clx, i + 1)[0]
+    plc = clx[i + 5:i + 5 + lcb]
+    n = (len(plc) - 4) // 12
+    if n <= 0:
+        return ""
+    cps = struct.unpack_from(f"<{n + 1}I", plc, 0)
+    parts = []
+    for k in range(n):
+        fc = struct.unpack_from("<I", plc, 4 * (n + 1) + 8 * k + 2)[0]
+        count = max(0, cps[k + 1] - cps[k])
+        if fc & 0x40000000:
+            start = (fc & 0x3FFFFFFF) // 2
+            parts.append(word[start:start + count].decode("cp1252", "replace"))
+        else:
+            parts.append(word[fc:fc + 2 * count].decode("utf-16-le", "replace"))
+    return clean_word_text("".join(parts))
+
+
+def doc_text(data: bytes) -> str:
+    import olefile
+    ole = olefile.OleFileIO(data)
+    try:
+        word = ole.openstream("WordDocument").read()
+        flags = struct.unpack_from("<H", word, 0x0A)[0] if len(word) >= 12 else 0
+        name = "1Table" if flags & 0x0200 else "0Table"
+        table = ole.openstream(name).read() if ole.exists(name) else b""
+    finally:
+        ole.close()
+    return word97_text(word, table)
+
+
+def _xls_cell(cell, datemode: int, xlrd) -> str:
+    if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
+        return ""
+    if cell.ctype == xlrd.XL_CELL_NUMBER:
+        v = cell.value
+        return str(int(v)) if float(v).is_integer() else str(v)
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        try:
+            return xlrd.xldate_as_datetime(cell.value, datemode).isoformat(sep=" ").removesuffix(" 00:00:00")
+        except Exception:
+            return str(cell.value)
+    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+        return "TRUE" if cell.value else "FALSE"
+    return str(cell.value).strip()
+
+
+def xls_text(data: bytes) -> str:
+    import xlrd
+    wb = xlrd.open_workbook(file_contents=data, on_demand=True)
+    try:
+        parts = []
+        names = wb.sheet_names()
+        for name in names[:30]:
+            sh = wb.sheet_by_name(name)
+            rows_out = []
+            for r in range(sh.nrows):
+                if r > 1000:
+                    rows_out.append("... [truncated >1,000 rows]")
+                    break
+                vals = [v for v in (_xls_cell(sh.cell(r, c), wb.datemode, xlrd) for c in range(sh.ncols)) if v]
+                if vals:
+                    rows_out.append(" | ".join(vals))
+            if rows_out:
+                parts.append(f"=== Sheet: {name} ===\n" + "\n".join(rows_out))
+            wb.unload_sheet(name)
+        if len(names) > 30:
+            parts.append(f"... [truncated: {len(names) - 30} additional sheets omitted — open original on SAM.gov]")
+        return "\n\n".join(parts)
+    finally:
+        wb.release_resources()
+
+
+_DML = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+
+
+def _dml_paragraphs(xml: bytes) -> list[str]:
+    root = ET.fromstring(xml)
+    out = []
+    for p in root.iter(f"{_DML}p"):
+        buf = []
+        for el in p.iter():
+            if el.tag == f"{_DML}t" and el.text:
+                buf.append(el.text)
+            elif el.tag == f"{_DML}br":
+                buf.append("\n")
+        t = "".join(buf).strip()
+        if t:
+            out.append(t)
+    return out
+
+
+def pptx_text(data: bytes) -> str:
+    """Slide text (titles, text boxes, tables) and speaker notes of a PowerPoint (.pptx) file."""
+    def num(name: str) -> int:
+        m = re.search(r"(\d+)\.xml$", name)
+        return int(m.group(1)) if m else 0
+
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = zf.namelist()
+        slides = sorted((n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=num)
+        notes = sorted((n for n in names if re.fullmatch(r"ppt/notesSlides/notesSlide\d+\.xml", n)), key=num)
+        parts = []
+        for n in slides:
+            lines = _dml_paragraphs(zf.read(n))
+            if lines:
+                parts.append(f"=== Slide {num(n)} ===\n" + "\n".join(lines))
+        for n in notes:
+            # The notes page repeats the slide number as its only text when it has no notes.
+            lines = [t for t in _dml_paragraphs(zf.read(n)) if not t.isdigit()]
+            if lines:
+                parts.append(f"=== Notes {num(n)} ===\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
+_RTF_TOKEN = re.compile(r"\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|\\([^a-zA-Z])|([{}])|[\r\n]+|([^\\{}\r\n]+)")
+# Groups that hold no document text (fonts, colors, styles, metadata, pictures, field codes, headers and footers).
+_RTF_SKIP = {
+    "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "themedata", "colorschememapping", "latentstyles",
+    "datastore", "xmlnstbl", "listtable", "listoverridetable", "rsidtbl", "generator", "fldinst", "filetbl",
+    "revtbl", "header", "headerl", "headerr", "headerf", "footer", "footerl", "footerr", "footerf", "expandedcolortbl",
+    "listtext", "pntext", "pntxta", "pntxtb", "bkmkstart", "bkmkend", "nonshppict", "shppict", "blipuid",
+}
+_RTF_CHARS = {
+    "par": "\n", "line": "\n", "sect": "\n\n", "page": "\n\n", "tab": "\t", "cell": " | ", "row": "\n",
+    "emdash": "\u2014", "endash": "\u2013", "bullet": "\u2022", "lquote": "\u2018", "rquote": "\u2019",
+    "ldblquote": "\u201c", "rdblquote": "\u201d", "emspace": " ", "enspace": " ", "qmspace": " ",
+}
+
+
+def rtf_to_text(data: bytes) -> str:
+    """Plain text of an RTF document (December 2026: .rtf files were stored as raw RTF codes marked "ok")."""
+    s = data.decode("latin-1")
+    out: list[str] = []
+    stack: list[tuple[bool, int]] = []
+    skip = False
+    uc = 1          # characters of fallback text after each \uN
+    fallback = 0    # fallback characters still to drop
+    codepage = "cp1252"
+    for m in _RTF_TOKEN.finditer(s):
+        word, arg, hexc, sym, brace, plain = m.groups()
+        if brace == "{":
+            stack.append((skip, uc))
+            fallback = 0
+        elif brace == "}":
+            skip, uc = stack.pop() if stack else (False, 1)
+            fallback = 0
+        elif sym is not None:
+            if sym == "*":
+                skip = True  # an ignorable destination: metadata this reader does not use
+            elif skip:
+                pass
+            elif sym in "\\{}":
+                out.append(sym)
+            elif sym == "~":
+                out.append("\u00a0")
+            elif sym == "_":
+                out.append("-")
+            elif sym in "\r\n":
+                out.append("\n")
+        elif hexc is not None:
+            if fallback:
+                fallback -= 1
+            elif not skip:
+                out.append(bytes([int(hexc, 16)]).decode(codepage, "replace"))
+        elif word is not None:
+            if word in _RTF_SKIP:
+                skip = True
+            elif word == "ansicpg" and arg:
+                codepage = f"cp{arg}"
+                try:
+                    b"a".decode(codepage)
+                except LookupError:
+                    codepage = "cp1252"
+            elif word == "uc" and arg:
+                uc = int(arg)
+            elif word == "u" and arg:
+                if not skip:
+                    n = int(arg)
+                    out.append(chr(n + 65536 if n < 0 else n))
+                fallback = uc
+            elif word == "bin" and arg:
+                pass
+            elif not skip and word in _RTF_CHARS:
+                out.append(_RTF_CHARS[word])
+        elif plain is not None:
+            if fallback:
+                drop = min(fallback, len(plain))
+                plain = plain[drop:]
+                fallback -= drop
+            if not skip and plain:
+                out.append(plain)
+    text = "".join(out).replace("\r", "")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+_COMMON_SHORT_WORDS = {"a", "i", "an", "as", "at", "be", "by", "do", "if", "in", "is", "it", "no", "of", "on", "or",
+                       "so", "to", "up", "us", "we"}
+_NUMBER_TOKEN = re.compile(r"^[($#]?\d[\d,./:%x-]*\)?$", re.I)
+
+
+def ocr_text_is_noise(text: str | None) -> bool | None:
+    """True when an OCR page reads as drawing or image noise (few real words or numbers): engineering drawings OCR
+    to strings like "| ae NR 18 2 Slo [Bly". None when there is too little text to judge."""
+    tokens = (text or "").split()
+    if len(tokens) < 30:
+        return None
+    words = numbers = 0
+    for tok in tokens:
+        t = tok.strip(".,;:()[]{}\"'!?")
+        if _NUMBER_TOKEN.match(t):
+            numbers += 1
+            continue
+        low = t.lower()
+        if low in _COMMON_SHORT_WORDS or (len(t) >= 3 and t.isalpha() and re.search(r"[aeiouy]", low)
+                                          and not re.search(r"[bcdfghjklmnpqrstvwxz]{5,}", low)):
+            words += 1
+    n = len(tokens)
+    return words / n < 0.25 and (words + numbers) / n < 0.4
+
+
+def noisy_ocr_note(pages: list[int]) -> str:
+    shown = ", ".join(str(i) for i in pages[:20]) + (f" and {len(pages) - 20} more" if len(pages) > 20 else "")
+    return (f"--- [OCR text on page{'s' if len(pages) > 1 else ''} {shown} looks like drawing or image noise (few real "
+            f"words); it is unreliable — open original on SAM.gov] ---")
+
+
 def ocr_png_bytes(png_bytes: bytes, timeout: float = OCR_PAGE_TIMEOUT) -> str | None:
     """OCR text of one page; "" when the page is blank, None when OCR did not finish (out of time or failed)."""
     if timeout <= 1:
@@ -423,7 +886,7 @@ def ocr_png_bytes(png_bytes: bytes, timeout: float = OCR_PAGE_TIMEOUT) -> str | 
 
 def _extract_worker(data: bytes, filename: str, q):
     try:
-        if Path(filename).suffix.lower() == ".pdf":
+        if real_ext(data, Path(filename).suffix.lower()) == ".pdf":
             _extract_pdf(data, q)
         else:
             q.put(("final", _extract_text_inner(data, filename)))
@@ -520,7 +983,7 @@ def _extract_pdf(data: bytes, q) -> None:
                 return NO_TEXT_STATUS if placeholder_idx else "needs_ocr"
             if st == "needs_ocr" and form_text:
                 st = "ok"
-            if st in ("ok", "ok_ocr") and (any(i not in page_texts for i in unreadable_idx) or (placeholder_idx and not form_text)):
+            if st in ("ok", "ok_ocr", "ok_ocr_noisy") and (any(i not in page_texts for i in unreadable_idx) or (placeholder_idx and not form_text)):
                 return "partly_unreadable"
             return st
 
@@ -550,6 +1013,8 @@ def _extract_pdf(data: bytes, q) -> None:
 
         futures = []
         unfinished: list[int] = []
+        finished = 0
+        noisy: list[int] = []
         with ThreadPoolExecutor(max_workers=min(OCR_WORKERS, len(targets))) as pool:
             for idx in targets:
                 if time.monotonic() >= deadline:
@@ -569,23 +1034,36 @@ def _extract_pdf(data: bytes, q) -> None:
                     if idx not in page_texts:
                         unfinished.append(idx)
                     continue
+                finished += 1
                 if ocr_t:
                     page_texts[idx] = ocr_t
                     ocr_used += 1
+                    if ocr_text_is_noise(ocr_t):
+                        noisy.append(idx)
         if time.monotonic() >= deadline:
             budget_hit = True
 
         notes = []
-        if unfinished and not budget_hit:
-            shown = ", ".join(str(i + 1) for i in sorted(unfinished)[:20]) + (f" and {len(unfinished) - 20} more" if len(unfinished) > 20 else "")
-            notes.append(f"--- [OCR did not finish on page{'s' if len(unfinished) > 1 else ''} {shown} — open original on SAM.gov] ---")
+        # Pages OCR never got to (budget) plus pages it started but did not finish: named, never counted as read.
+        unread = sorted(set(unfinished) | {i for i in targets[ocr_attempted:] if i not in page_texts})
+        shown = ", ".join(str(i + 1) for i in unread[:20]) + (f" and {len(unread) - 20} more" if len(unread) > 20 else "")
+        if budget_hit:
+            # December 2026: "after 34 of 34 scanned pages" when 11 of the 34 never finished. Count finished pages.
+            notes.append(f"--- [OCR time budget reached: OCR finished {finished} of {len(targets)} scanned pages"
+                         + (f"; page{'s' if len(unread) > 1 else ''} {shown} not read" if unread else "")
+                         + " — open original on SAM.gov] ---")
+        elif unread:
+            notes.append(f"--- [OCR did not finish on page{'s' if len(unread) > 1 else ''} {shown} — open original on SAM.gov] ---")
         if scanned > MAX_OCR_PAGES_PER_PDF:
             notes.append(f"--- [OCR capped at {MAX_OCR_PAGES_PER_PDF} of {scanned} scanned pages — open original on SAM.gov] ---")
-        if budget_hit:
-            notes.append(f"--- [OCR time budget reached after {ocr_attempted} of {len(targets)} scanned pages — open original on SAM.gov] ---")
+        if noisy:
+            notes.append(noisy_ocr_note([i + 1 for i in sorted(noisy)]))
         incomplete = budget_hit or bool(unfinished)
         if ocr_used > 0:
             st = "ok_ocr_partial" if incomplete else "ok_ocr"
+            # Engineering drawings OCR to symbol noise; most OCR pages noisy: say so in the status (December 2026).
+            if st == "ok_ocr" and len(noisy) * 2 >= ocr_used:
+                st = "ok_ocr_noisy"
         else:
             # Text-layer pages only, and OCR did not finish on the rest: partial, never a clean "ok".
             st = "partly_unreadable" if (incomplete and base_st == "ok") else base_st
@@ -598,7 +1076,10 @@ def _extract_pdf(data: bytes, q) -> None:
 
 
 def _extract_text_inner(data: bytes, filename: str) -> tuple[str, int, int, str]:
-    ext = Path(filename).suffix.lower()
+    # By the bytes, not only the name: renamed old-format files, RTF named .doc, and so on.
+    ext = real_ext(data, Path(filename).suffix.lower())
+    if ext == "encrypted":
+        return "", 0, 0, "encrypted_office_file"
     if ext == ".pdf":
         # Synchronous helper path (tests / direct calls); production goes through extract_text_from_bytes.
         import queue as _queue
@@ -653,14 +1134,36 @@ def _extract_text_inner(data: bytes, filename: str) -> tuple[str, int, int, str]
             return text, 0, 0, ("ok" if text.strip() else NO_TEXT_STATUS)
         except Exception as e:
             return "", 0, 0, f"xlsx_error:{type(e).__name__}"
+    elif ext == ".rtf":
+        try:
+            text = rtf_to_text(data)
+            return text, 0, 0, ("ok" if text.strip() else NO_TEXT_STATUS)
+        except Exception as e:
+            return "", 0, 0, f"rtf_error:{type(e).__name__}"
     elif ext in TEXT_EXTS:
         try:
             text = decode_text_bytes(data)
             return text, 0, 0, ("ok" if text.strip() else NO_TEXT_STATUS)
         except Exception as e:
             return "", 0, 0, f"text_error:{type(e).__name__}"
-    elif ext in {".doc", ".xls", ".ppt"}:
-        return "", 0, 0, f"legacy_office_skipped:{ext}"
+    elif ext in {".doc", ".xls", ".pptx"}:
+        # Pure-Python readers (olefile for Word 97-2003, xlrd for Excel 97-2003, the .pptx XML itself). Without
+        # the library the file is labeled as skipped, as before, never as read.
+        reader = {".doc": doc_text, ".xls": xls_text, ".pptx": pptx_text}[ext]
+        try:
+            text = reader(data)
+        except ImportError:
+            return "", 0, 0, f"legacy_office_skipped:{ext}"
+        except OldWordFormat:
+            return "", 0, 0, "legacy_office_skipped:.doc (Word 6/95 format)"
+        except PermissionError:
+            return "", 0, 0, "encrypted_office_file"
+        except Exception as e:
+            return "", 0, 0, f"{ext[1:]}_error:{type(e).__name__}"
+        return text, 0, 0, ("ok" if text.strip() else NO_TEXT_STATUS)
+    elif ext == ".ppt":
+        # PowerPoint 97-2003 has no safe pure-Python reader; labeled, never reported as read.
+        return "", 0, 0, "legacy_office_skipped:.ppt"
     else:
         return "", 0, 0, f"unsupported_ext:{ext or 'none'}"
 
@@ -719,56 +1222,84 @@ def docx_uncovered_paragraphs(data: bytes, seen: set[str]) -> list[str]:
     return out
 
 
-def unpack_recursive(data: bytes, filename: str, depth: int = 0) -> list[tuple[str, bytes]]:
-    """Members of a zip or a PDF portfolio (recursively), or the file itself."""
+def unpack_recursive(data: bytes, filename: str, depth: int = 0,
+                     skipped: list | None = None) -> list[tuple[str, bytes]]:
+    """Members of a zip or a PDF portfolio (recursively), or the file itself. Every member left out (a skipped
+    type, oversized, empty, encrypted or unreadable; a zip too large or damaged) is added to `skipped` with
+    its reason: before December 2026 they were dropped with no entry, so a whole zip could vanish."""
+    if skipped is None:
+        skipped = []
     ext = Path(filename).suffix.lower()
     if ext not in (".zip", ".pdf") or depth >= MAX_ZIP_DEPTH:
         return [(filename, data)]
+
+    def keep(inner_name: str, inner_bytes: bytes) -> list[tuple[str, bytes]]:
+        inner_ext = Path(inner_name).suffix.lower()
+        if inner_ext in (".zip", ".pdf"):
+            # Same name as before for an ordinary PDF; a nested archive's or portfolio's documents under it.
+            return [(f"{filename}/{n}", b) for n, b in unpack_recursive(inner_bytes, inner_name, depth + 1, inner_skipped)]
+        return [(f"{filename}/{inner_name}", inner_bytes)]
+
+    inner_skipped: list = []
+    results: list[tuple[str, bytes]] = []
     if ext == ".pdf":
         # A PDF portfolio's own page only says to open it in Adobe Reader; its documents are embedded files
         # (December 2026: DLA RFQs, CDRLs and drawing sets cached as "ok" with 131 characters of that message).
         members = pdf_portfolio_members(data)
-        if not members or sum(len(b) for _n, b in members) > MAX_ZIP_UNCOMPRESSED:
+        if not members:
             return [(filename, data)]
-        results = []
+        if sum(len(b) for _n, b in members) > MAX_ZIP_UNCOMPRESSED:
+            skipped.append({"filename": filename, "status": "portfolio_too_large"})
+            return [(filename, data)]
         for inner_name, inner_bytes in members:
             inner_ext = Path(inner_name).suffix.lower()
-            if inner_ext in SKIP_EXTS or len(inner_bytes) > MAX_FILE_BYTES or not inner_bytes:
-                continue
-            if inner_ext in (".zip", ".pdf"):
-                results.extend((f"{filename}/{n}", b) for n, b in unpack_recursive(inner_bytes, inner_name, depth + 1))
+            if inner_ext in SKIP_EXTS:
+                skipped.append({"filename": f"{filename}/{inner_name}", "status": f"skipped_ext:{inner_ext}"})
+            elif len(inner_bytes) > MAX_FILE_BYTES:
+                skipped.append({"filename": f"{filename}/{inner_name}", "bytes": len(inner_bytes), "status": "skipped_oversized"})
+            elif not inner_bytes:
+                skipped.append({"filename": f"{filename}/{inner_name}", "status": "member_empty"})
             else:
-                results.append((f"{filename}/{inner_name}", inner_bytes))
+                results.extend(keep(inner_name, inner_bytes))
+        skipped.extend({**e, "filename": f"{filename}/{e['filename']}"} if e.get("filename") else e for e in inner_skipped)
         # Nothing extractable inside: keep the portfolio itself, which is labeled as having no text.
         return results or [(filename, data)]
-    results = []
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            total_uncomp = sum(info.file_size for info in zf.infolist() if not info.is_dir())
-            if total_uncomp > MAX_ZIP_UNCOMPRESSED:
-                return [(filename, b"")]
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
+            infos = [info for info in zf.infolist() if not info.is_dir()]
+            if sum(info.file_size for info in infos) > MAX_ZIP_UNCOMPRESSED:
+                skipped.append({"filename": filename, "status": "zip_too_large"})
+                return []
+            for info in infos:
                 inner_name = Path(info.filename).name
                 if not inner_name or inner_name.startswith("._"):
-                    continue
+                    continue  # resource-fork copies ("._name"): not documents
                 inner_ext = Path(inner_name).suffix.lower()
-                if inner_ext in SKIP_EXTS or info.file_size > MAX_FILE_BYTES:
+                label = f"{filename}/{inner_name}"
+                if inner_ext in SKIP_EXTS:
+                    skipped.append({"filename": label, "status": f"skipped_ext:{inner_ext}"})
+                    continue
+                if info.file_size > MAX_FILE_BYTES:
+                    skipped.append({"filename": label, "bytes": info.file_size, "status": "skipped_oversized"})
+                    continue
+                if getattr(info, "flag_bits", 0) & 0x1:
+                    skipped.append({"filename": label, "status": "zip_member_encrypted"})
                     continue
                 try:
                     inner_bytes = zf.read(info)
-                except Exception:
+                except Exception as e:
+                    skipped.append({"filename": label, "status": f"zip_member_unreadable:{type(e).__name__}"})
                     continue
-                if inner_ext == ".zip":
-                    results.extend(unpack_recursive(inner_bytes, inner_name, depth + 1))
-                elif inner_ext == ".pdf":
-                    # Same name as before for an ordinary PDF; a portfolio's documents under it.
-                    results.extend((f"{filename}/{n}", b) for n, b in unpack_recursive(inner_bytes, inner_name, depth + 1))
-                else:
-                    results.append((f"{filename}/{inner_name}", inner_bytes))
-    except Exception:
-        return [(filename, b"")]
+                if not inner_bytes:
+                    skipped.append({"filename": label, "status": "member_empty"})
+                    continue
+                results.extend(keep(inner_name, inner_bytes))
+    except Exception as e:
+        skipped.append({"filename": filename, "status": f"zip_error:{type(e).__name__}"})
+        return []
+    skipped.extend({**e, "filename": f"{filename}/{e['filename']}"} if e.get("filename") else e for e in inner_skipped)
+    if not results and not any(str(e.get("filename", "")).startswith(f"{filename}/") or e.get("filename") == filename for e in skipped):
+        skipped.append({"filename": filename, "status": "zip_empty"})
     return results
 
 
@@ -799,10 +1330,13 @@ def upload_to_r2(client: httpx.Client, account_id: str, bucket: str, token: str,
     return False
 
 
-def fetch_window_notices(client: httpx.Client, api_key: str, d_from: date, d_to: date):
-    """Yield active notices in [d_from, d_to] in batches of 500 (SAM v2 offset is 0-based page index)."""
+def fetch_window_notices(client: httpx.Client, api_key: str, d_from: date, d_to: date, stats: Counter | None = None):
+    """Yield active notices in [d_from, d_to] in batches of 500 (SAM v2 offset is 0-based page index).
+    A search that ends on an empty or short page before its own total is counted in stats
+    (search_shortfall), so the run's status fails instead of reporting success on part of the window."""
     page = 0
     total = None
+    seen = 0
     page_size = 500
     pf = d_from.strftime("%m/%d/%Y")
     pt = d_to.strftime("%m/%d/%Y")
@@ -849,13 +1383,17 @@ def fetch_window_notices(client: httpx.Client, api_key: str, d_from: date, d_to:
                 raise RuntimeError(f"api_quota_reserve_reached: remaining={rem}")
         total = int(data.get("totalRecords", 0))
         batch = data.get("opportunitiesData") or []
-        if not batch:
-            break
-        print(f"  [SEARCH {pf}..{pt}] page={page} ({page * page_size}/{total}) got={len(batch)}", flush=True)
+        if batch:
+            print(f"  [SEARCH {pf}..{pt}] page={page} ({page * page_size}/{total}) got={len(batch)}", flush=True)
         for opp in batch:
             yield opp
+        seen += len(batch)
         page += 1
-        if len(batch) < page_size:
+        if not batch or len(batch) < page_size:
+            short = total - seen
+            if short > 0 and stats is not None:
+                print(f"  [SEARCH SHORT] {pf}..{pt}: page {page - 1} returned {len(batch)}; got {seen} of {total}", flush=True)
+                stats["search_shortfall"] += short
             break
         time.sleep(0.5)
 
@@ -886,12 +1424,18 @@ def prune_old_attachments(client: httpx.Client, account_id: str, bucket: str, to
     for notice_id, r2_key in rows:
         key = r2_key or f"notices/{notice_id}.json.gz"
         if delete_from_r2(client, account_id, bucket, token, key):
-            conn.execute("DELETE FROM notices WHERE notice_id = ?", (notice_id,))
+            forget_notice(conn, notice_id)
             pruned += 1
     if pruned:
         conn.commit()
         print(f"  [PRUNE] removed {pruned} notices older than {cutoff} ({retention_days}d retention)", flush=True)
     return pruned
+
+
+def forget_notice(conn: sqlite3.Connection, notice_id: str) -> None:
+    """Drops a notice from every table (its blobs stay: other notices may share them)."""
+    for table in ("notices", "notice_links", "notice_files", "requeue"):
+        conn.execute(f"DELETE FROM {table} WHERE notice_id = ?", (notice_id,))
 
 
 def newest_posted_date(conn: sqlite3.Connection) -> str | None:
@@ -932,6 +1476,10 @@ def health_problems(stats: dict, newest: str | None, now: datetime, *, tripped: 
                         key=lambda kv: -kv[1])[:3]
         why = ", ".join(f"{k}={v}" for k, v in causes) or "no per-link error counted"
         problems.append(f"processed {changed} changed notices but uploaded 0 ({why})")
+    if check_run and int(stats.get("search_shortfall", 0)) > SEARCH_SHORTFALL_LIMIT:
+        problems.append(f"SAM search ended early: {stats['search_shortfall']} notices of the window were never returned")
+    if check_run and int(stats.get("queue_due", 0)) and not int(stats.get("queue_tried", 0)) and not tripped:
+        problems.append(f"retry queue has {stats['queue_due']} notices due but tried none")
     lag = posted_lag_days(newest, now)
     if lag is None:
         problems.append("no extracted notice has a posted date")
@@ -939,6 +1487,37 @@ def health_problems(stats: dict, newest: str | None, now: datetime, *, tripped: 
         problems.append(f"newest extracted posted_date {newest} is {lag:.1f} days behind "
                         f"(limit {MAX_POSTED_LAG_DAYS:g})")
     return problems
+
+
+def queue_coverage(conn: sqlite3.Connection, now: datetime) -> dict:
+    """What the status reports about coverage: the oldest posted date kept, notices still incomplete, the retry
+    queue, files waiting to be read again, and bundles from before the queue not yet indexed."""
+    def one(sql: str, *args):
+        try:
+            row = conn.execute(sql, args).fetchone()
+            return row[0] if row else None
+        except sqlite3.Error:
+            return None
+
+    cutoff = (now - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
+    oldest_queued = one("SELECT MIN(queued_at) FROM requeue WHERE state='pending'")
+    oldest_days = None
+    if oldest_queued:
+        try:
+            oldest_days = round((now - datetime.fromisoformat(oldest_queued)).total_seconds() / 86400, 1)
+        except ValueError:
+            pass
+    return {
+        "coverage_from": one("SELECT MIN(substr(posted_date, 1, 10)) FROM notices WHERE posted_date >= ?", cutoff),
+        "retention_days": RETENTION_DAYS,
+        "incomplete_notices": int(one("SELECT COUNT(*) FROM notices WHERE complete = 0") or 0),
+        "queue_pending": int(one("SELECT COUNT(*) FROM requeue WHERE state='pending'") or 0),
+        "queue_oldest_days": oldest_days,
+        "queue_dropped": int(one("SELECT COUNT(*) FROM requeue WHERE state='dropped'") or 0),
+        "files_to_reextract": int(one("SELECT COUNT(*) FROM blobs WHERE requeue IS NOT NULL") or 0),
+        "files_unchecked": int(one("SELECT COUNT(*) FROM blobs WHERE checked IS NULL OR checked != ?", EXTRACTOR_VERSION) or 0),
+        "bundles_unindexed": int(one("SELECT COUNT(*) FROM notices WHERE indexed = 0 AND posted_date >= ?", cutoff) or 0),
+    }
 
 
 def write_sync_status(
@@ -963,6 +1542,14 @@ def write_sync_status(
     row_ocr = conn.execute("SELECT COUNT(*) FROM blobs WHERE status='ok_ocr'").fetchone()
     st = stats or {}
     now = datetime.now(timezone.utc)
+    coverage = queue_coverage(conn, now)
+    # When a run last uploaded new or re-extracted text: the hosted get_opportunity answer cache keys on it.
+    changed_at = now.isoformat() if int(st.get("r2_uploaded", 0)) else None
+    if changed_at is None:
+        try:
+            changed_at = json.loads((BASE_DIR / "status.json").read_text()).get("changed_at")
+        except Exception:
+            changed_at = None
     newest = newest_posted_date(conn)
     problems = health_problems(st, newest, now, tripped=tripped, check_run=check_run and stats is not None)
     if last_error:
@@ -997,6 +1584,13 @@ def write_sync_status(
         "posted_lag_days": posted_lag_days(newest, now),
         "max_posted_lag_days": MAX_POSTED_LAG_DAYS,
         "last_error": ("; ".join(problems)[:300] if problems else None),
+        "changed_at": changed_at,
+        "extractor_version": EXTRACTOR_VERSION,
+        **coverage,
+        "last_run_queue_tried": int(st.get("queue_tried", 0)),
+        "last_run_queue_completed": int(st.get("queue_completed", 0)),
+        "last_run_reextracted": int(st.get("blobs_reextracted", 0)),
+        "last_run_indexed": int(st.get("bundles_indexed", 0)),
     }
     raw = json.dumps(payload, indent=2).encode("utf-8")
     try:
@@ -1006,6 +1600,699 @@ def write_sync_status(
     if not upload_to_r2(r2_client, cf_account, r2_bucket, cf_token, "_status.json", raw, content_type="application/json"):
         print("  [WARN] could not upload _status.json to R2", flush=True)
     return payload
+
+
+_RESOURCE_ID_RE = re.compile(r"/files/([0-9a-fA-F]{32})(?:/|$|\?)")
+
+
+def link_key(url: str) -> str:
+    """A stable key for an attachment link: its SAM.gov resource id, else the URL without its query string."""
+    m = _RESOURCE_ID_RE.search(url or "")
+    return m.group(1).lower() if m else (url or "").split("?", 1)[0]
+
+
+def public_download_url(resource_id: str) -> str:
+    """SAM.gov's public download link for an attachment (no API key; redirects to the file)."""
+    return f"{SAM_PUBLIC_OPPS}/v3/opportunities/resources/files/{resource_id}/download"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _retention_cutoff() -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
+
+
+class RunContext:
+    """What one run shares across notices: clients, the database, counters, SAM.gov pacing and the 429 breaker."""
+
+    def __init__(self, conn, sam_client, r2_client, cf_account: str, r2_bucket: str, cf_token: str) -> None:
+        self.conn, self.sam_client, self.r2_client = conn, sam_client, r2_client
+        self.cf_account, self.r2_bucket, self.cf_token = cf_account, r2_bucket, cf_token
+        self.stats: Counter = Counter()
+        self.last_req = 0.0
+        self.consec_429 = 0
+        self.tripped = False
+        self.total_raw_bytes = 0
+        self.total_gz_bytes = 0
+        self.processed: set[str] = set()
+        self.t0 = time.time()
+
+    def pace(self, interval: float) -> None:
+        wait = (interval + random.uniform(0.05, 0.15)) - (time.time() - self.last_req)
+        if wait > 0:
+            time.sleep(wait)
+        self.last_req = time.time()
+
+    def throttled(self, code: int) -> None:
+        """A 429/503 from SAM.gov: back off, and stop the run after MAX_CONSECUTIVE_429 in a row."""
+        self.stats["http_429"] += 1
+        self.consec_429 += 1
+        backoff = 10 * (2 ** (self.consec_429 - 1))
+        print(f"  [THROTTLE {code}] consecutive={self.consec_429}, sleeping {backoff}s...", flush=True)
+        if self.consec_429 >= MAX_CONSECUTIVE_429:
+            print("  [CIRCUIT BREAKER] 3 consecutive throttles — stopping cleanly to protect IP.", flush=True)
+            self.tripped = True
+            return
+        time.sleep(backoff)
+
+
+def _blob_row(conn: sqlite3.Connection, sha: str):
+    return conn.execute(
+        "SELECT text_chars, pdf_pages, scanned_pages, status, text_gz, extractor_version, attempts FROM blobs WHERE sha256=?",
+        (sha,),
+    ).fetchone()
+
+
+def _blob_text(row) -> str:
+    return strip_nul(gzip.decompress(row[4]).decode("utf-8", "replace")) if row and row[4] else ""
+
+
+def _file_entry(item_name: str, sha: str, status: str, chars: int, pages, scanned, text: str, version) -> dict:
+    entry = {"filename": item_name, "sha256": sha, "status": status, "chars": chars,
+             "pdf_pages": pages, "scanned_pages": scanned, "text": text}
+    if version:
+        entry["extractor_version"] = version
+    return entry
+
+
+def reusable_blob(conn: sqlite3.Connection, sha: str, item_name: str, stats: Counter | None = None) -> dict | None:
+    """The bundle entry for a cached file, or None when it is not cached or should be extracted again."""
+    row = _blob_row(conn, sha)
+    if not row:
+        return None
+    text = _blob_text(row)
+    reason = blob_requeue_reason(item_name, row[3], row[0], row[1], row[2], text, row[5], row[6])
+    if reason:
+        if stats is not None:
+            stats[f"blob_reextract_{reason.split(':')[0]}"] += 1
+        return None
+    return _file_entry(item_name, sha, row[3], row[0], row[1], row[2], text, row[5])
+
+
+def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: list) -> tuple[list[dict], list[dict], bool]:
+    """Extracts (or takes from the cache) each file of one link. Returns bundle entries, their (name, sha) for
+    notice_links, and whether any extraction failed for a temporary reason."""
+    conn, stats = ctx.conn, ctx.stats
+    files, items, transient = [], [], False
+    for item_name, item_bytes in unpacked:
+        if not item_bytes:
+            stats["zip_skipped"] += 1
+            skipped.append({"filename": item_name, "status": "zip_skipped"})
+            continue
+        sha = hashlib.sha256(item_bytes).hexdigest()
+        cached = reusable_blob(conn, sha, item_name, stats)
+        if cached:
+            stats["dedupe_hits"] += 1
+            files.append(cached)
+            items.append({"filename": item_name, "sha256": sha})
+            continue
+        old = _blob_row(conn, sha)
+        text, pages, scanned, st = extract_text_from_bytes(item_bytes, item_name)
+        text = strip_nul(text)
+        stats["unique_extracted"] += 1
+        if old:
+            stats["blobs_reextracted"] += 1
+        if is_transient_status(st):
+            # Never cache transient failures; keep any partial text in this bundle and retry on a later run.
+            transient = True
+            stats[f"transient_{st.split(':')[0]}"] += 1
+        else:
+            attempts = (int(old[6] or 0) + 1) if old and (old[5] or 1) == EXTRACTOR_VERSION else 1
+            t_gz = gzip.compress(text.encode("utf-8")) if text else b""
+            conn.execute(
+                "INSERT OR REPLACE INTO blobs (sha256, filename, ext, raw_bytes, text_chars, pdf_pages, scanned_pages, status, "
+                "text_gz, extractor_version, attempts, requeue, checked) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+                (sha, item_name, Path(item_name).suffix.lower(), len(item_bytes), len(text), pages, scanned, st, t_gz,
+                 EXTRACTOR_VERSION, attempts),
+            )
+            items.append({"filename": item_name, "sha256": sha})
+        files.append(_file_entry(item_name, sha, st, len(text), pages, scanned, text, EXTRACTOR_VERSION))
+    return files, items, transient
+
+
+def fetch_link(ctx: RunContext, url: str, link_i: int, interval: float) -> tuple[list[dict], list[dict], list[dict], bool]:
+    """Downloads one attachment link and extracts it. Returns (bundle entries, items for notice_links, skipped
+    entries, transient). transient=True means a temporary failure: the link is read again on a later run."""
+    stats, sam_client = ctx.stats, ctx.sam_client
+    skipped: list[dict] = []
+    ctx.pace(interval)
+    try:
+        head_r = sam_client.head(url)
+        if head_r.status_code in (401, 403):
+            ctx.consec_429 = 0
+            stats["restricted_auth"] += 1
+            return [], [], [{"url_idx": link_i, "status": "restricted_login_required"}], False
+        if head_r.status_code in (404, 410):
+            ctx.consec_429 = 0
+            stats[f"http_{head_r.status_code}"] += 1
+            return [], [], [{"url_idx": link_i, "status": f"head_http_{head_r.status_code}"}], False
+        if head_r.status_code in (429, 503):
+            ctx.throttled(head_r.status_code)
+            return [], [], [{"url_idx": link_i, "status": f"transient_head_http_{head_r.status_code}"}], True
+        ctx.consec_429 = 0
+        if not (200 <= head_r.status_code < 400):
+            # Unknown/odd HEAD failure (405/5xx/...): transient, retry next run rather than
+            # guessing file_{i}.bin and permanently skipping it via SKIP_EXTS.
+            stats[f"head_http_{head_r.status_code}"] += 1
+            return [], [], [{"url_idx": link_i, "status": f"transient_head_http_{head_r.status_code}"}], True
+
+        fname = extract_filename(head_r.headers, "")
+        s3_url = head_r.headers.get("location")
+        s3_head = None
+        if s3_url:
+            s3_head = sam_client.head(s3_url)
+            if s3_head.status_code in (403, 405):
+                # Since 2026-12-17 the presigned S3 URL is signed for GET only: HEAD gets 403
+                # while GET works. Skip the HEAD; size and type are checked after download.
+                stats["s3_head_refused"] += 1
+                s3_head = None
+            elif not (200 <= s3_head.status_code < 400):
+                stats[f"s3_head_http_{s3_head.status_code}"] += 1
+                return [], [], [{"url_idx": link_i, "filename": fname or None,
+                                 "status": f"transient_s3_head_http_{s3_head.status_code}"}], True
+            if not fname and s3_head is not None:
+                fname = extract_filename(s3_head.headers, "")
+        ext = plausible_ext(fname)
+        if ext in SKIP_EXTS:
+            stats["skipped_junk_ext"] += 1
+            return [], [], [{"filename": fname, "status": f"skipped_ext:{ext}"}], False
+
+        if s3_url and s3_head is None:
+            dl_r = sam_client.get(s3_url)
+        elif s3_head is not None:
+            cl = int(s3_head.headers.get("content-length", "0") or 0)
+            if cl > MAX_FILE_BYTES:
+                stats["skipped_oversized"] += 1
+                return [], [], [{"filename": fname or f"file_{link_i}", "bytes": cl, "status": "skipped_oversized"}], False
+            dl_r = sam_client.get(s3_url)
+        else:
+            dl_r = sam_client.get(url, follow_redirects=True)
+
+        if dl_r.status_code != 200:
+            stats[f"dl_http_{dl_r.status_code}"] += 1
+            if dl_r.status_code in (401, 403, 404, 410) or (
+                400 <= dl_r.status_code < 500 and dl_r.status_code not in (408, 425, 429)
+            ):
+                # Permanent dead link: record it, don't force a full notice re-download every run.
+                return [], [], [{"url_idx": link_i, "filename": fname or None, "status": f"dl_http_{dl_r.status_code}"}], False
+            return [], [], [{"url_idx": link_i, "filename": fname or None,
+                             "status": f"transient_dl_http_{dl_r.status_code}"}], True
+
+        raw = dl_r.content
+        if not fname:
+            fname = extract_filename(dl_r.headers, "")
+        if not fname or not plausible_ext(fname):
+            # No name, or a dot with no real type after it ("Amendment No. 1"): type from the bytes.
+            sniffed = sniff_ext(raw)
+            stats["ext_sniffed"] += 1
+            fname = (fname or f"file_{link_i}") + sniffed
+        ext = Path(fname).suffix.lower()
+        if ext in SKIP_EXTS:
+            stats["skipped_junk_ext"] += 1
+            return [], [], [{"filename": fname, "status": f"skipped_ext:{ext}"}], False
+        if len(raw) > MAX_FILE_BYTES:
+            stats["skipped_oversized"] += 1
+            return [], [], [{"filename": fname, "status": "skipped_oversized"}], False
+
+        ctx.total_raw_bytes += len(raw)
+        stats["files_downloaded"] += 1
+        if ext == ".zip":
+            stats["zips_unpacked"] += 1
+            unpacked = unpack_recursive(raw, fname, skipped=skipped)
+        elif ext == ".pdf":
+            unpacked = unpack_recursive(raw, fname, skipped=skipped)
+            if unpacked and unpacked[0][0] != fname:
+                stats["portfolios_unpacked"] += 1
+        else:
+            unpacked = [(fname, raw)]
+        files, items, transient = extract_items(ctx, unpacked, skipped)
+        return files, items, skipped, transient
+    except Exception as e:
+        stats[f"err_{type(e).__name__}"] += 1
+        return [], [], skipped + [{"url_idx": link_i, "status": f"transient_error:{type(e).__name__}"}], True
+
+
+def _reuse_link(ctx: RunContext, prior, legacy: list[tuple[str, str]] | None, name: str | None,
+                used_legacy: set[str]) -> tuple[list[dict], list[dict], list[dict]] | None:
+    """A link already read: its bundle entries rebuilt from the cache with no download, or None when it must be
+    read (not read yet, a temporary failure last time, or one of its files should be extracted again).
+    `prior` is its notice_links row; `legacy` lists (filename, sha) of a bundle from before the queue, matched to
+    the link by the attachment's name (the bundle's file name, or name/member for a zip or portfolio)."""
+    conn, stats = ctx.conn, ctx.stats
+    if prior is not None:
+        items_json, skipped_json, done = prior
+        if not done:
+            return None
+        items = json.loads(items_json or "[]")
+        files = []
+        for it in items:
+            entry = reusable_blob(conn, it["sha256"], it["filename"], stats)
+            if entry is None:
+                return None
+            files.append(entry)
+        return files, items, json.loads(skipped_json or "[]")
+    if legacy is None or not name or name in used_legacy or name.lower().endswith(".zip"):
+        # A zip is read again: before 2026-12-21 a zip inside a zip was stored without the outer zip's name,
+        # so its members cannot be matched to the link.
+        return None
+    matched = [(fn, sha) for fn, sha in legacy if fn == name or fn.startswith(name + "/")]
+    if not matched or sum(1 for fn, _sha in matched if fn == name) > 1:
+        return None  # nothing to match, or two attachments with the same name: read them again
+    files = []
+    for fn, sha in matched:
+        entry = reusable_blob(conn, sha, fn, stats)
+        if entry is None:
+            return None
+        files.append(entry)
+    used_legacy.add(name)
+    return files, [{"filename": fn, "sha256": sha} for fn, sha in matched], []
+
+
+def enqueue(conn: sqlite3.Connection, notice_id: str, reason: str, posted_date: str | None) -> None:
+    """Puts a notice on the retry queue (keeps its place and attempts when it is already there)."""
+    conn.execute(
+        "INSERT INTO requeue (notice_id, reason, queued_at, posted_date, attempts, state, version) "
+        "VALUES (?, ?, ?, ?, 0, 'pending', ?) ON CONFLICT(notice_id) DO UPDATE SET reason = excluded.reason "
+        "WHERE requeue.state = 'pending'",
+        (notice_id, reason, _now_iso(), posted_date, EXTRACTOR_VERSION),
+    )
+
+
+def process_notice(ctx: RunContext, nid: str, meta: dict, links: list[dict], *, interval: float,
+                   links_hash: str | None = None) -> dict:
+    """Reads one notice's attachment links and uploads its bundle. Links read before (notice_links, or a bundle
+    from before the queue matched by attachment name) are rebuilt from the cache without downloading, so a
+    notice stopped by the MAX_NOTICE_SECONDS limit resumes at its first unread link on the next run instead of
+    starting again at link 0 (December 2026: a 205-link notice stopped near link 148 every run). At least one
+    unread link is read per call, so every attempt makes progress. Returns complete / progressed / uploaded."""
+    conn, stats = ctx.conn, ctx.stats
+    prior = {row[0]: row[1:] for row in conn.execute(
+        "SELECT link_key, items_json, skipped_json, done FROM notice_links WHERE notice_id=?", (nid,))}
+    legacy = None
+    if not prior:
+        legacy = [(fn, sha) for fn, sha in conn.execute(
+            "SELECT filename, sha256 FROM notice_files WHERE notice_id=? AND sha256 IS NOT NULL", (nid,))] or None
+    used_legacy: set[str] = set()
+    files: list[dict] = []
+    skipped: list[dict] = []
+    states: dict[str, tuple[list, list, bool]] = {}
+    transient = False
+    capped_remaining = 0
+    read_now = 0
+    progressed = False
+    notice_t0 = time.time()
+    scratch_dir = SCRATCH_ROOT / nid
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for link_i, link in enumerate(links):
+            if ctx.tripped:
+                break
+            key = link_key(link["url"])
+            reused = _reuse_link(ctx, prior.get(key), legacy, link.get("name"), used_legacy)
+            if reused is not None:
+                r_files, r_items, r_skipped = reused
+                stats["links_reused"] += 1
+                files.extend(r_files)
+                skipped.extend(r_skipped)
+                states[key] = (r_items, r_skipped, True)
+                continue
+            if read_now and time.time() - notice_t0 > MAX_NOTICE_SECONDS:
+                # Later links already read are still added from the cache above; only unread ones wait.
+                capped_remaining += 1
+                continue
+            l_files, l_items, l_skipped, l_transient = fetch_link(ctx, link["url"], link_i, interval)
+            read_now += 1
+            files.extend(l_files)
+            skipped.extend(l_skipped)
+            states[key] = (l_items, l_skipped, not l_transient)
+            if l_transient:
+                transient = True
+            else:
+                progressed = True
+        if capped_remaining:
+            stats["notices_time_capped"] += 1
+            skipped.append({"status": "notice_time_capped", "remaining_links": capped_remaining})
+        complete = not transient and not capped_remaining and not ctx.tripped
+        result = {"complete": complete, "progressed": progressed, "uploaded": False, "read": read_now}
+        # Link states and the blob cache are kept even when the upload fails: the next run rebuilds from them.
+        conn.execute("DELETE FROM notice_links WHERE notice_id=?", (nid,))
+        conn.executemany(
+            "INSERT INTO notice_links (notice_id, link_key, items_json, skipped_json, done) VALUES (?,?,?,?,?)",
+            [(nid, k, json.dumps(it), json.dumps(sk), int(done)) for k, (it, sk, done) in states.items()],
+        )
+        conn.commit()
+        if ctx.tripped or not (files or skipped):
+            return result
+        r2_key = f"notices/{nid}.json.gz"
+        blob_obj = {
+            "notice_id": nid,
+            "solicitation_number": meta.get("sol", ""),
+            "notice_type": meta.get("type", ""),
+            "naics": meta.get("naics", ""),
+            "posted_date": meta.get("posted", ""),
+            "extracted_at": _now_iso(),
+            "extractor_version": EXTRACTOR_VERSION,
+            "total_links": len(links),
+            "files": files,
+            "skipped": skipped,
+        }
+        gz_bytes = gzip.compress(json.dumps(blob_obj).encode("utf-8"))
+        if not upload_to_r2(ctx.r2_client, ctx.cf_account, ctx.r2_bucket, ctx.cf_token, r2_key, gz_bytes):
+            stats["r2_failed"] += 1
+            enqueue(conn, nid, "r2_failed", meta.get("posted"))
+            conn.commit()
+            return result
+        ctx.total_gz_bytes += len(gz_bytes)
+        stats["r2_uploaded"] += 1
+        result["uploaded"] = True
+        old = conn.execute("SELECT links_hash FROM notices WHERE notice_id=?", (nid,)).fetchone()
+        # An incomplete notice keeps a row (so it is pruned at 90 days like the rest; December 2026: bundles of
+        # notices with temporary errors were never pruned) with no links hash, so the search reads it again.
+        stored_hash = (links_hash if links_hash is not None else (old[0] if old else None)) if complete else None
+        conn.execute(
+            "INSERT OR REPLACE INTO notices (notice_id, solicitation_number, notice_type, naics, posted_date, links_hash, "
+            "link_count, files_extracted, gz_bytes, r2_key, updated_at, complete, indexed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)",
+            (nid, meta.get("sol", ""), meta.get("type", ""), meta.get("naics", ""), meta.get("posted", ""), stored_hash,
+             len(links), len(files), len(gz_bytes), r2_key, _now_iso(), int(complete)),
+        )
+        conn.execute("DELETE FROM notice_files WHERE notice_id=?", (nid,))
+        conn.executemany("INSERT INTO notice_files (notice_id, filename, sha256) VALUES (?,?,?)",
+                         [(nid, f["filename"], f["sha256"]) for f in files if f.get("sha256")])
+        if complete:
+            conn.execute("DELETE FROM requeue WHERE notice_id=? AND state='pending'", (nid,))
+        else:
+            enqueue(conn, nid, "time_capped" if capped_remaining else "transient", meta.get("posted"))
+        conn.commit()
+        return result
+    finally:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+
+
+def fetch_public_notice(ctx: RunContext, nid: str) -> dict | None:
+    """Whether a notice is still active and its public attachment links, from SAM.gov's public pages (no API key).
+    None on a temporary failure."""
+    base = f"{SAM_PUBLIC_OPPS}/v2/opportunities/{nid}"
+    ctx.pace(QUEUE_REQUEST_INTERVAL)
+    r = ctx.sam_client.get(base, timeout=30.0)
+    if r.status_code in (404, 410):
+        ctx.consec_429 = 0
+        return {"active": False, "why": f"http_{r.status_code}"}
+    if r.status_code in (429, 503):
+        ctx.throttled(r.status_code)
+        return None
+    if r.status_code != 200:
+        return None
+    ctx.consec_429 = 0
+    d = r.json()
+    if d.get("archived") or d.get("deleted"):
+        return {"active": False, "why": "archived" if d.get("archived") else "deleted"}
+    ctx.pace(QUEUE_REQUEST_INTERVAL)
+    r = ctx.sam_client.get(f"{SAM_PUBLIC_OPPS}/v3/opportunities/{nid}/resources", timeout=30.0)
+    if r.status_code in (429, 503):
+        ctx.throttled(r.status_code)
+        return None
+    if r.status_code == 404:
+        attachments = []
+    elif r.status_code != 200:
+        return None
+    else:
+        attachments = [a for g in ((r.json().get("_embedded") or {}).get("opportunityAttachmentList") or [])
+                       for a in (g.get("attachments") or [])]
+    links = [{"url": public_download_url(a["resourceId"]), "name": a.get("name")} for a in attachments
+             if a.get("resourceId") and a.get("type", "file") == "file" and a.get("accessLevel", "public") == "public"
+             and str(a.get("deletedFlag", "0")) != "1"]
+    data2 = d.get("data2") or {}
+    return {"active": True, "links": links, "sol": data2.get("solicitationNumber") or "",
+            "type": data2.get("type") or "", "posted": (d.get("postedDate") or "")[:10]}
+
+
+def run_queue(ctx: RunContext, budget_s: float) -> None:
+    """Works the retry queue, oldest queued first, within budget_s, at most about one SAM.gov request a second.
+    A notice leaves the queue when it is complete, archived or deleted on SAM.gov, past the 90-day window, or
+    after MAX_QUEUE_IDLE_ATTEMPTS runs in a row with no progress. Each attempt reads at least one new link."""
+    conn, stats = ctx.conn, ctx.stats
+    deadline = time.time() + budget_s
+    now = _now_iso()
+    cutoff = _retention_cutoff()
+    due = conn.execute(
+        "SELECT notice_id, posted_date, attempts FROM requeue WHERE state='pending' AND (next_try_at IS NULL OR next_try_at <= ?) "
+        "ORDER BY queued_at, rowid", (now,)).fetchall()
+    due = [row for row in due if row[0] not in ctx.processed]  # already read by the search this run
+    stats["queue_due"] = len(due)
+
+    def drop(nid: str, why: str) -> None:
+        conn.execute("UPDATE requeue SET state='dropped', reason=?, version=? WHERE notice_id=?", (why, EXTRACTOR_VERSION, nid))
+        stats[f"queue_dropped_{why}"] += 1
+
+    for nid, posted, attempts in due:
+        if ctx.tripped or time.time() > deadline:
+            break
+        stats["queue_tried"] += 1
+        if posted and str(posted)[:10] < cutoff:
+            drop(nid, "expired")
+            conn.commit()
+            continue
+        try:
+            info = fetch_public_notice(ctx, nid)
+        except Exception as e:
+            stats[f"queue_err_{type(e).__name__}"] += 1
+            info = None
+        if info is None:
+            attempts += 1
+            if attempts >= MAX_QUEUE_IDLE_ATTEMPTS:
+                drop(nid, "idle")
+            else:
+                conn.execute("UPDATE requeue SET attempts=?, next_try_at=? WHERE notice_id=?",
+                             (attempts, (datetime.now(timezone.utc) + timedelta(hours=QUEUE_RETRY_HOURS * attempts)).isoformat(), nid))
+            conn.commit()
+            continue
+        if not info["active"]:
+            drop(nid, "inactive")
+            conn.commit()
+            continue
+        if not info["links"]:
+            drop(nid, "no_links")
+            conn.commit()
+            continue
+        row = conn.execute("SELECT solicitation_number, notice_type, naics, posted_date FROM notices WHERE notice_id=?", (nid,)).fetchone()
+        meta = {"sol": (row[0] if row else None) or info["sol"], "type": (row[1] if row else None) or info["type"],
+                "naics": (row[2] if row else None) or "", "posted": (row[3] if row else None) or posted or info["posted"]}
+        result = process_notice(ctx, nid, meta, info["links"], interval=QUEUE_REQUEST_INTERVAL)
+        ctx.processed.add(nid)
+        if result["complete"]:
+            stats["queue_completed"] += 1
+        elif conn.execute("SELECT 1 FROM requeue WHERE notice_id=? AND state='pending'", (nid,)).fetchone():
+            attempts = 0 if result["progressed"] else attempts + 1
+            if attempts >= MAX_QUEUE_IDLE_ATTEMPTS:
+                drop(nid, "idle")
+            else:
+                # Progress: due again next run. None: wait longer each time.
+                nxt = None if result["progressed"] else (datetime.now(timezone.utc) + timedelta(hours=QUEUE_RETRY_HOURS * attempts)).isoformat()
+                conn.execute("UPDATE requeue SET attempts=?, next_try_at=? WHERE notice_id=?", (attempts, nxt, nid))
+        conn.commit()
+
+
+def refresh_blob_flags(ctx: RunContext, budget_s: float = FLAG_BUDGET_SECONDS) -> None:
+    """Works out, once per extractor version, which cached files should be read again (blobs.requeue), and
+    labels older OCR of drawings that reads as noise in place. Notices holding a relabeled file are queued so
+    their bundles are rebuilt (from the cache, no download)."""
+    conn, stats = ctx.conn, ctx.stats
+    deadline = time.time() + budget_s
+    while time.time() < deadline:
+        rows = conn.execute(
+            "SELECT sha256, filename, status, text_chars, pdf_pages, scanned_pages, text_gz, extractor_version, attempts "
+            "FROM blobs WHERE checked IS NULL OR checked != ? LIMIT 500", (EXTRACTOR_VERSION,)).fetchall()
+        if not rows:
+            break
+        for sha, fn, st, chars, pages, scanned, t_gz, version, attempts in rows:
+            needs_text = (version or 1) < EXTRACTOR_VERSION and (st or "").startswith("ok") and (fn or "").lower().endswith(".pdf")
+            text = strip_nul(gzip.decompress(t_gz).decode("utf-8", "replace")) if (needs_text and t_gz) else None
+            reason = blob_requeue_reason(fn, st, chars, pages, scanned, text, version, attempts)
+            if reason is None and st == "ok_ocr" and (version or 1) < EXTRACTOR_VERSION and text and pages and (scanned or 0) >= pages:
+                noisy = noisy_ocr_pages(text)
+                if noisy and len(noisy) * 2 >= len(_PAGE_MARKER_RE.findall(text)):
+                    new_text = text + "\n\n" + noisy_ocr_note(noisy)
+                    conn.execute("UPDATE blobs SET status='ok_ocr_noisy', text_gz=?, text_chars=? WHERE sha256=?",
+                                 (gzip.compress(new_text.encode("utf-8")), len(new_text), sha))
+                    stats["blobs_relabeled_noisy"] += 1
+                    for (nid, posted) in conn.execute(
+                            "SELECT n.notice_id, n.posted_date FROM notice_files nf JOIN notices n ON n.notice_id = nf.notice_id "
+                            "WHERE nf.sha256 = ? AND n.indexed = 1", (sha,)).fetchall():
+                        enqueue(conn, nid, "rebundle", posted)
+            conn.execute("UPDATE blobs SET requeue=?, checked=? WHERE sha256=?", (reason, EXTRACTOR_VERSION, sha))
+            if reason:
+                stats["blobs_flagged"] += 1
+        conn.commit()
+
+
+def r2_object_url(ctx: RunContext, key: str) -> str:
+    return f"https://api.cloudflare.com/client/v4/accounts/{ctx.cf_account}/r2/buckets/{ctx.r2_bucket}/objects/{key}"
+
+
+def r2_get_object(ctx: RunContext, key: str) -> bytes | None | bool:
+    """An R2 object's bytes; None when it does not exist; False on any other failure."""
+    try:
+        r = ctx.r2_client.get(r2_object_url(ctx, key), headers={"Authorization": f"Bearer {ctx.cf_token}"}, timeout=60.0)
+    except Exception:
+        return False
+    if r.status_code == 404:
+        return None
+    return r.content if r.status_code == 200 else False
+
+
+def r2_list_keys(ctx: RunContext, prefix: str) -> list[str] | None:
+    """Every key under prefix (Cloudflare's R2 list API, 1,000 a page); None on failure."""
+    keys, cursor = [], None
+    url = f"https://api.cloudflare.com/client/v4/accounts/{ctx.cf_account}/r2/buckets/{ctx.r2_bucket}/objects"
+    for _page in range(1000):
+        params = {"prefix": prefix, "per_page": "1000", **({"cursor": cursor} if cursor else {})}
+        try:
+            r = ctx.r2_client.get(url, params=params, headers={"Authorization": f"Bearer {ctx.cf_token}"}, timeout=60.0)
+            data = r.json() if r.status_code == 200 else None
+        except Exception:
+            return None
+        if not data or not data.get("success"):
+            return None
+        keys.extend(o["key"] for o in data.get("result") or [] if o.get("key"))
+        info = data.get("result_info") or {}
+        cursor = info.get("cursor")
+        if not info.get("is_truncated") or not cursor:
+            return keys
+    return keys
+
+
+def _read_bundle(ctx: RunContext, key: str) -> dict | None | bool:
+    obj = r2_get_object(ctx, key)
+    if obj is None or obj is False:
+        return obj
+    try:
+        return json.loads(gzip.decompress(obj))
+    except Exception:
+        return False
+
+
+def adopt_orphan_bundles(ctx: RunContext) -> None:
+    """Once: bundles in R2 with no notices row (uploaded for notices that had a temporary error, which got no row
+    before 2026-12-21, so they were never pruned or retried) get an incomplete row (indexed=0, queued by the
+    index) or, past the 90-day window, are deleted."""
+    conn = ctx.conn
+    if conn.execute("SELECT 1 FROM meta WHERE key='orphans_adopted'").fetchone():
+        return
+    keys = r2_list_keys(ctx, "notices/")
+    if keys is None:
+        print("  [WARN] could not list R2 bundles; orphan check retried next run", flush=True)
+        return
+    known = {row[0] for row in conn.execute("SELECT notice_id FROM notices")}
+    cutoff = _retention_cutoff()
+    for key in keys:
+        nid = key[len("notices/"):].removesuffix(".json.gz")
+        if not nid or nid in known:
+            continue
+        bundle = _read_bundle(ctx, key)
+        if not isinstance(bundle, dict):
+            continue
+        posted = str(bundle.get("posted_date") or "")
+        if posted and posted[:10] < cutoff:
+            if delete_from_r2(ctx.r2_client, ctx.cf_account, ctx.r2_bucket, ctx.cf_token, key):
+                ctx.stats["orphans_pruned"] += 1
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO notices (notice_id, solicitation_number, notice_type, naics, posted_date, links_hash, link_count, "
+            "files_extracted, gz_bytes, r2_key, updated_at, complete, indexed) VALUES (?,?,?,?,?,NULL,?,?,0,?,?,0,0)",
+            (nid, bundle.get("solicitation_number") or "", bundle.get("notice_type") or "", bundle.get("naics") or "", posted,
+             int(bundle.get("total_links") or 0), len(bundle.get("files") or []), key, _now_iso()))
+        ctx.stats["orphans_adopted"] += 1
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('orphans_adopted', ?)", (_now_iso(),))
+    conn.commit()
+
+
+def index_legacy_bundles(ctx: RunContext, budget_s: float) -> None:
+    """Reads bundles uploaded before the queue existed (R2, oldest posted first, within budget_s) to record which
+    files each notice holds (notice_files), and queues the notice when a file should be read again, the bundle
+    disagrees with the cache (a relabeled file), or the bundle is incomplete (links never read, temporary errors).
+    This is the one-time re-extract of the ~2,200 stale files cached before December 21, 2026."""
+    conn, stats = ctx.conn, ctx.stats
+    deadline = time.time() + budget_s
+    last = 0.0
+    rows = conn.execute(
+        "SELECT notice_id, r2_key, posted_date, complete FROM notices WHERE indexed = 0 AND posted_date >= ? "
+        "ORDER BY posted_date, notice_id LIMIT 20000", (_retention_cutoff(),)).fetchall()
+    for n, (nid, key, posted, complete) in enumerate(rows):
+        if time.time() > deadline:
+            break
+        wait = INDEX_REQUEST_INTERVAL - (time.time() - last)
+        if wait > 0:
+            time.sleep(wait)
+        last = time.time()
+        bundle = _read_bundle(ctx, key or f"notices/{nid}.json.gz")
+        if bundle is False:
+            stats["index_errors"] += 1
+            continue
+        reason = None
+        if bundle is None:
+            reason = "missing_bundle"
+        else:
+            files = [f for f in bundle.get("files") or [] if isinstance(f, dict)]
+            conn.execute("DELETE FROM notice_files WHERE notice_id=?", (nid,))
+            conn.executemany("INSERT INTO notice_files (notice_id, filename, sha256) VALUES (?,?,?)",
+                             [(nid, f.get("filename") or "", f.get("sha256")) for f in files])
+            for f in files:
+                row = conn.execute("SELECT status, requeue, checked FROM blobs WHERE sha256=?", (f.get("sha256"),)).fetchone()
+                if row is None:
+                    reason = "file_not_cached"  # a temporary extraction failure: never cached
+                elif row[2] == EXTRACTOR_VERSION and row[1]:
+                    reason = f"file:{row[1]}"
+                elif row[2] != EXTRACTOR_VERSION:
+                    entry = _blob_row(conn, f["sha256"])
+                    flag = blob_requeue_reason(f.get("filename"), entry[3], entry[0], entry[1], entry[2],
+                                               _blob_text(entry), entry[5], entry[6])
+                    if flag:
+                        reason = f"file:{flag}"
+                elif row[0] != f.get("status"):
+                    reason = "rebundle"
+                if reason:
+                    break
+            if not reason:
+                for sk in bundle.get("skipped") or []:
+                    st = str((sk or {}).get("status", "")) if isinstance(sk, dict) else ""
+                    if st == "notice_time_capped" or st.startswith("transient"):
+                        reason = "incomplete"
+                        break
+            if not reason and not complete:
+                reason = "incomplete"
+        if reason:
+            enqueue(conn, nid, reason, posted)
+            stats["index_queued"] += 1
+        conn.execute("UPDATE notices SET indexed = 1 WHERE notice_id=?", (nid,))
+        stats["bundles_indexed"] += 1
+        if n % 50 == 49:
+            conn.commit()
+    conn.commit()
+
+
+def enqueue_flagged(ctx: RunContext) -> None:
+    """Queues indexed notices holding a file flagged for re-extraction (blobs.requeue), e.g. after an extractor
+    upgrade. Notices dropped from the queue for lack of progress get one more chance per extractor version."""
+    conn = ctx.conn
+    conn.execute("DELETE FROM requeue WHERE state='dropped' AND reason='idle' AND COALESCE(version, 0) < ?", (EXTRACTOR_VERSION,))
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO requeue (notice_id, reason, queued_at, posted_date, attempts, state, version) "
+        "SELECT nf.notice_id, 'file:' || MIN(b.requeue), ?, n.posted_date, 0, 'pending', ? FROM notice_files nf "
+        "JOIN blobs b ON b.sha256 = nf.sha256 JOIN notices n ON n.notice_id = nf.notice_id "
+        "WHERE b.requeue IS NOT NULL AND n.indexed = 1 AND n.posted_date >= ? GROUP BY nf.notice_id",
+        (_now_iso(), EXTRACTOR_VERSION, _retention_cutoff()))
+    ctx.stats["queue_added_flagged"] += max(0, cur.rowcount or 0)
+    conn.commit()
+
+
+def maintenance_step(name: str, fn, *args) -> None:
+    """Runs one queue upkeep step; a failure is logged and retried next run, never ends the run."""
+    try:
+        fn(*args)
+    except Exception as e:
+        print(f"  [WARN] {name} failed: {type(e).__name__}: {e}", flush=True)
 
 
 def run_sync(days: int):
@@ -1040,19 +2327,14 @@ def run_sync(days: int):
         if days > 90:
             windows.append((today - timedelta(days=min(364, days)), today - timedelta(days=91)))
 
-    stats = Counter()
-    total_raw_bytes = 0
-    total_gz_bytes = 0
-    last_req = 0.0
-    consec_429 = 0
-    tripped = False
-    t0 = time.time()
-
     print(f"=== Starting SAM attachments sync (days={days}, windows={len(windows)}, bucket={r2_bucket}) ===", flush=True)
 
     with httpx.Client(timeout=30.0, follow_redirects=False) as sam_client, httpx.Client(timeout=30.0) as r2_client:
+        ctx = RunContext(conn, sam_client, r2_client, cf_account, r2_bucket, cf_token)
+        stats = ctx.stats
+        # 1. Newly posted and changed notices first, so the retry queue never delays them.
         for d_from, d_to in windows:
-            for opp in fetch_window_notices(sam_client, api_key, d_from, d_to):
+            for opp in fetch_window_notices(sam_client, api_key, d_from, d_to, stats):
                 stats["notices_seen"] += 1
                 nid = opp.get("noticeId", "")
                 links = opp.get("resourceLinks") or []
@@ -1061,278 +2343,48 @@ def run_sync(days: int):
                     continue
 
                 links_hash = hashlib.sha256("\n".join(sorted(links)).encode()).hexdigest()[:16]
-                existing = conn.execute("SELECT links_hash FROM notices WHERE notice_id=?", (nid,)).fetchone()
-                if existing and existing[0] == links_hash:
+                existing = conn.execute("SELECT links_hash, complete FROM notices WHERE notice_id=?", (nid,)).fetchone()
+                if existing and existing[0] == links_hash and existing[1] != 0:
                     stats["notices_unchanged"] += 1
                     continue
                 stats["notices_changed"] += 1
-
-                sol = opp.get("solicitationNumber", "")
-                ntype = opp.get("type", "")
-                naics = opp.get("naicsCode", "")
-                posted = opp.get("postedDate", "")
-
-                notice_files = []
-                skipped_meta = []
-                notice_had_transient_err = False
-                scratch_dir = SCRATCH_ROOT / nid
-                scratch_dir.mkdir(parents=True, exist_ok=True)
-                notice_t0 = time.time()
-                try:
-                    for link_i, url in enumerate(links):
-                        if tripped:
-                            break
-                        if time.time() - notice_t0 > MAX_NOTICE_SECONDS:
-                            stats["notices_time_capped"] += 1
-                            # Transient: re-process next run (dedupe makes already-extracted files cheap) instead of
-                            # freezing mega-RFPs half-extracted forever behind an unchanged links_hash.
-                            notice_had_transient_err = True
-                            skipped_meta.append({"status": "notice_time_capped", "remaining_links": len(links) - link_i})
-                            break
-                        wait = (MIN_REQUEST_INTERVAL + random.uniform(0.05, 0.15)) - (time.time() - last_req)
-                        if wait > 0:
-                            time.sleep(wait)
-                        last_req = time.time()
-
-                        try:
-                            head_r = sam_client.head(url)
-                            if head_r.status_code in (401, 403):
-                                consec_429 = 0
-                                stats["restricted_auth"] += 1
-                                skipped_meta.append({"url_idx": link_i, "status": "restricted_login_required"})
-                                continue
-                            if head_r.status_code == 404 or head_r.status_code == 410:
-                                consec_429 = 0
-                                stats[f"http_{head_r.status_code}"] += 1
-                                skipped_meta.append({"url_idx": link_i, "status": f"head_http_{head_r.status_code}"})
-                                continue
-                            if head_r.status_code in (429, 503):
-                                notice_had_transient_err = True
-                                stats["http_429"] += 1
-                                skipped_meta.append({"url_idx": link_i, "status": f"transient_head_http_{head_r.status_code}"})
-                                consec_429 += 1
-                                backoff = 10 * (2 ** (consec_429 - 1))
-                                print(f"  [THROTTLE {head_r.status_code}] consecutive={consec_429}, sleeping {backoff}s...", flush=True)
-                                if consec_429 >= MAX_CONSECUTIVE_429:
-                                    print("  [CIRCUIT BREAKER] 3 consecutive throttles — stopping cleanly to protect IP.", flush=True)
-                                    tripped = True
-                                    break
-                                time.sleep(backoff)
-                                continue
-                            consec_429 = 0
-                            if not (200 <= head_r.status_code < 400):
-                                # Unknown/odd HEAD failure (405/5xx/...): transient, retry next run rather than
-                                # guessing file_{i}.bin and permanently skipping it via SKIP_EXTS.
-                                notice_had_transient_err = True
-                                stats[f"head_http_{head_r.status_code}"] += 1
-                                skipped_meta.append({"url_idx": link_i, "status": f"transient_head_http_{head_r.status_code}"})
-                                continue
-
-                            fname = extract_filename(head_r.headers, "")
-                            s3_url = head_r.headers.get("location")
-                            s3_head = None
-                            if s3_url:
-                                s3_head = sam_client.head(s3_url)
-                                if s3_head.status_code in (403, 405):
-                                    # Since 2026-12-17 the presigned S3 URL is signed for GET only: HEAD gets 403
-                                    # while GET works. Skip the HEAD; size and type are checked after download.
-                                    stats["s3_head_refused"] += 1
-                                    s3_head = None
-                                elif not (200 <= s3_head.status_code < 400):
-                                    notice_had_transient_err = True
-                                    stats[f"s3_head_http_{s3_head.status_code}"] += 1
-                                    skipped_meta.append({"url_idx": link_i, "filename": fname or None,
-                                                         "status": f"transient_s3_head_http_{s3_head.status_code}"})
-                                    continue
-                                if not fname and s3_head is not None:
-                                    fname = extract_filename(s3_head.headers, "")
-                            ext = Path(fname).suffix.lower() if fname else ""
-                            if ext in SKIP_EXTS:
-                                stats["skipped_junk_ext"] += 1
-                                skipped_meta.append({"filename": fname, "status": f"skipped_ext:{ext}"})
-                                continue
-
-                            if s3_url and s3_head is None:
-                                dl_r = sam_client.get(s3_url)
-                            elif s3_head is not None:
-                                cl = int(s3_head.headers.get("content-length", "0") or 0)
-                                if cl > MAX_FILE_BYTES:
-                                    stats["skipped_oversized"] += 1
-                                    skipped_meta.append({"filename": fname or f"file_{link_i}", "bytes": cl, "status": "skipped_oversized"})
-                                    continue
-                                dl_r = sam_client.get(s3_url)
-                            else:
-                                dl_r = sam_client.get(url, follow_redirects=True)
-
-                            if dl_r.status_code != 200:
-                                stats[f"dl_http_{dl_r.status_code}"] += 1
-                                if dl_r.status_code in (401, 403, 404, 410) or (
-                                    400 <= dl_r.status_code < 500 and dl_r.status_code not in (408, 425, 429)
-                                ):
-                                    # Permanent dead link: record it, don't force a full notice re-download every run.
-                                    skipped_meta.append({"url_idx": link_i, "filename": fname or None, "status": f"dl_http_{dl_r.status_code}"})
-                                else:
-                                    notice_had_transient_err = True
-                                    skipped_meta.append({"url_idx": link_i, "filename": fname or None,
-                                                         "status": f"transient_dl_http_{dl_r.status_code}"})
-                                continue
-
-                            raw = dl_r.content
-                            if not fname:
-                                fname = extract_filename(dl_r.headers, "")
-                            if not fname or not Path(fname).suffix:
-                                sniffed = sniff_ext(raw)
-                                stats["ext_sniffed"] += 1
-                                fname = (fname or f"file_{link_i}") + sniffed
-                            ext = Path(fname).suffix.lower()
-                            if ext in SKIP_EXTS:
-                                stats["skipped_junk_ext"] += 1
-                                skipped_meta.append({"filename": fname, "status": f"skipped_ext:{ext}"})
-                                continue
-                            if len(raw) > MAX_FILE_BYTES:
-                                stats["skipped_oversized"] += 1
-                                skipped_meta.append({"filename": fname, "status": "skipped_oversized"})
-                                continue
-
-                            total_raw_bytes += len(raw)
-                            stats["files_downloaded"] += 1
-
-                            if ext == ".zip":
-                                stats["zips_unpacked"] += 1
-                                unpacked = unpack_recursive(raw, fname)
-                            elif ext == ".pdf":
-                                unpacked = unpack_recursive(raw, fname)
-                                if unpacked[0][0] != fname:
-                                    stats["portfolios_unpacked"] += 1
-                            else:
-                                unpacked = [(fname, raw)]
-
-                            for item_name, item_bytes in unpacked:
-                                if not item_bytes:
-                                    stats["zip_skipped"] += 1
-                                    skipped_meta.append({"filename": item_name, "status": "zip_skipped"})
-                                    continue
-                                sha = hashlib.sha256(item_bytes).hexdigest()
-                                row = conn.execute(
-                                    "SELECT text_chars, pdf_pages, scanned_pages, status, text_gz FROM blobs WHERE sha256=?",
-                                    (sha,),
-                                ).fetchone()
-                                if row and is_transient_status(row[3]):
-                                    # Legacy cached transient status: drop it and re-extract.
-                                    conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
-                                    stats["transient_blob_evicted"] += 1
-                                    row = None
-                                if row and is_stale_empty_pdf_blob(Path(item_name).suffix, row[3], row[0]):
-                                    conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
-                                    stats["empty_pdf_blob_evicted"] += 1
-                                    row = None
-                                if row and row[4] and Path(item_name).suffix.lower() == ".pdf" and (row[3] or "").startswith("ok"):
-                                    cached_text = gzip.decompress(row[4]).decode("utf-8", "replace")
-                                    if is_stale_unreadable_blob(".pdf", row[3], cached_text):
-                                        stats["unreadable_pdf_blob_evicted"] += 1
-                                        row = None
-                                    elif is_stale_placeholder_blob(".pdf", row[3], cached_text):
-                                        stats["placeholder_pdf_blob_evicted"] += 1
-                                        row = None
-                                    elif pages_never_read(row[1], row[2], cached_text):
-                                        stats["unread_pages_pdf_blob_evicted"] += 1
-                                        row = None
-                                    if row is None:
-                                        conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
-                                if row:
-                                    stats["dedupe_hits"] += 1
-                                    text = strip_nul(gzip.decompress(row[4]).decode("utf-8")) if row[4] else ""
-                                    notice_files.append({
-                                        "filename": item_name,
-                                        "sha256": sha,
-                                        "status": row[3],
-                                        "chars": row[0],
-                                        "pdf_pages": row[1],
-                                        "scanned_pages": row[2],
-                                        "text": text,
-                                    })
-                                    continue
-
-                                text, pages, scanned, st = extract_text_from_bytes(item_bytes, item_name)
-                                text = strip_nul(text)
-                                stats["unique_extracted"] += 1
-                                if is_transient_status(st):
-                                    # Never cache transient failures; keep any partial text in this bundle and retry next run.
-                                    notice_had_transient_err = True
-                                    stats[f"transient_{st.split(':')[0]}"] += 1
-                                else:
-                                    t_gz = gzip.compress(text.encode("utf-8")) if text else b""
-                                    conn.execute(
-                                        "INSERT OR IGNORE INTO blobs VALUES (?,?,?,?,?,?,?,?,?)",
-                                        (sha, item_name, Path(item_name).suffix.lower(), len(item_bytes), len(text), pages, scanned, st, t_gz),
-                                    )
-                                notice_files.append({
-                                    "filename": item_name,
-                                    "sha256": sha,
-                                    "status": st,
-                                    "chars": len(text),
-                                    "pdf_pages": pages,
-                                    "scanned_pages": scanned,
-                                    "text": text,
-                                })
-                        except Exception as e:
-                            notice_had_transient_err = True
-                            stats[f"err_{type(e).__name__}"] += 1
-                            skipped_meta.append({"url_idx": link_i, "status": f"transient_error:{type(e).__name__}"})
-
-                    if not tripped and (notice_files or skipped_meta):
-                        r2_key = f"notices/{nid}.json.gz"
-                        blob_obj = {
-                            "notice_id": nid,
-                            "solicitation_number": sol,
-                            "notice_type": ntype,
-                            "naics": naics,
-                            "posted_date": posted,
-                            "extracted_at": datetime.now(timezone.utc).isoformat(),
-                            "total_links": len(links),
-                            "files": notice_files,
-                            "skipped": skipped_meta,
-                        }
-                        gz_bytes = gzip.compress(json.dumps(blob_obj).encode("utf-8"))
-                        if upload_to_r2(r2_client, cf_account, r2_bucket, cf_token, r2_key, gz_bytes):
-                            total_gz_bytes += len(gz_bytes)
-                            stats["r2_uploaded"] += 1
-                            if not notice_had_transient_err:
-                                conn.execute(
-                                    "INSERT OR REPLACE INTO notices VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                                    (nid, sol, ntype, naics, posted, links_hash, len(links), len(notice_files), len(gz_bytes), r2_key, datetime.now(timezone.utc).isoformat()),
-                                )
-                                conn.commit()
-                        else:
-                            stats["r2_failed"] += 1
-                    # Persist blob cache (and transient evictions) even when the notice row is withheld for retry.
-                    conn.commit()
-                finally:
-                    shutil.rmtree(scratch_dir, ignore_errors=True)
-                if tripped:
+                meta = {"sol": opp.get("solicitationNumber", ""), "type": opp.get("type", ""),
+                        "naics": opp.get("naicsCode", ""), "posted": opp.get("postedDate", "")}
+                result = process_notice(ctx, nid, meta, [{"url": u, "name": None} for u in links],
+                                        interval=MIN_REQUEST_INTERVAL, links_hash=links_hash)
+                ctx.processed.add(nid)
+                if ctx.tripped:
                     break
-            if tripped:
-                break
-
-                if stats["r2_uploaded"] % 50 == 0 and stats["r2_uploaded"] > 0:
-                    elapsed = time.time() - t0
+                if result["uploaded"] and stats["r2_uploaded"] % 50 == 0:
+                    elapsed = time.time() - ctx.t0
                     print(
                         f"  [PROGRESS] {elapsed/60:.1f}m | seen={stats['notices_seen']} uploaded={stats['r2_uploaded']} "
                         f"unchanged={stats['notices_unchanged']} dl={stats['files_downloaded']} dedupe={stats['dedupe_hits']} "
-                        f"raw={total_raw_bytes/1e6:.1f}MB -> R2={total_gz_bytes/1e6:.2f}MB",
+                        f"raw={ctx.total_raw_bytes/1e6:.1f}MB -> R2={ctx.total_gz_bytes/1e6:.2f}MB",
                         flush=True,
                     )
+            if ctx.tripped:
+                break
 
-    elapsed = time.time() - t0
+        # 2. Find what to read again, then 3. work the retry queue in its own budget.
+        if not ctx.tripped:
+            maintenance_step("blob flags", refresh_blob_flags, ctx)
+            maintenance_step("orphan bundles", adopt_orphan_bundles, ctx)
+            maintenance_step("bundle index", index_legacy_bundles, ctx, INDEX_BUDGET_SECONDS)
+            maintenance_step("flagged files", enqueue_flagged, ctx)
+            maintenance_step("retry queue", run_queue, ctx, QUEUE_BUDGET_SECONDS)
+
+    elapsed = time.time() - ctx.t0
     print(
         f"=== Sync complete in {elapsed/60:.1f}m | uploaded={stats['r2_uploaded']} unchanged={stats['notices_unchanged']} "
-        f"raw={total_raw_bytes/1e6:.1f}MB -> R2={total_gz_bytes/1e6:.2f}MB | 429s={stats['http_429']} r2_fail={stats['r2_failed']} "
-        f"changed={stats['notices_changed']} s3_head_refused={stats['s3_head_refused']} ===",
+        f"raw={ctx.total_raw_bytes/1e6:.1f}MB -> R2={ctx.total_gz_bytes/1e6:.2f}MB | 429s={stats['http_429']} r2_fail={stats['r2_failed']} "
+        f"changed={stats['notices_changed']} s3_head_refused={stats['s3_head_refused']} | queue tried={stats['queue_tried']} "
+        f"completed={stats['queue_completed']} reextracted={stats['blobs_reextracted']} indexed={stats['bundles_indexed']} ===",
         flush=True,
     )
     with httpx.Client(http2=False) as status_r2:
         try:
-            prune_old_attachments(status_r2, cf_account, r2_bucket, cf_token, conn, retention_days=90)
+            prune_old_attachments(status_r2, cf_account, r2_bucket, cf_token, conn, retention_days=RETENTION_DAYS)
         except Exception as pe:
             print(f"  [WARN] prune failed: {pe}", flush=True)
         # A failure here propagates: the crash handler writes ok:false and the unit fails.
@@ -1340,7 +2392,7 @@ def run_sync(days: int):
             status_r2, cf_account, r2_bucket, cf_token, conn,
             days_window=days,
             stats=stats,
-            tripped=tripped,
+            tripped=ctx.tripped,
         )
     if not payload["ok"]:
         print(f"=== UNHEALTHY: {payload['last_error']} ===", flush=True)

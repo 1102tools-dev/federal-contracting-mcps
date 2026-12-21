@@ -4,12 +4,14 @@ import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
 import {EXCLUSION_TOOL, searchExclusions, getPublicDataStatus} from "./exclusion-tools.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import {
+  attachmentCoverage,
   buildAttachmentManifest,
   DEFAULT_MCP_ATTACHMENT_MAX_CHARS,
   extractAttachmentFileSlice,
   fetchAttachmentBundle,
   MAX_MCP_ATTACHMENT_MAX_CHARS,
   NO_TEXT_STATUS,
+  OCR_NOISY_STATUS,
   PARTLY_UNREADABLE_STATUS,
   type AttachmentsBucket,
   type RawAttachmentBundle,
@@ -2071,12 +2073,16 @@ function buildAttachmentNotes(
     if (partial.length) {
       out.push(`Some pages of ${partial.length} of ${total} attachment${total === 1 ? "" : "s"} have no extracted text (scanned pages that were not OCRed, fonts with no character map, pages that open only in Adobe Reader, or OCR that did not finish; a few may be blank): ${list(partial)}. Compare pdf_pages with the pages in the text, and open the sam.gov link to read the rest.`);
     }
-    // Files the extractor could not open (.doc, .xls, .pptx, damaged or mislabeled files, unsupported types)
+    const noisy = files.filter(f => f.status === OCR_NOISY_STATUS);
+    if (noisy.length) {
+      out.push(`The OCR text of ${noisy.length} of ${total} attachment${total === 1 ? "" : "s"} reads mostly as drawing or image noise (few real words), so it is unreliable: ${list(noisy)}. Open the sam.gov link to read ${noisy.length === 1 ? "it" : "them"}.`);
+    }
+    // Files the extractor could not open (old PowerPoint .ppt, damaged or mislabeled files, unsupported types)
     // are listed with an error status and no text; name them too, or the counts above read as complete.
     const unread = files.filter(f => !(f.status === "ok" || f.status.startsWith("ok_") || f.status === NO_TEXT_STATUS ||
       f.status === "needs_ocr" || partial.includes(f)));
     if (unread.length) {
-      out.push(`${unread.length} of ${total} attachment${total === 1 ? " was" : "s were"} not read at all (a file type the extractor does not read, such as .doc, .xls or .pptx, or a damaged file; each status says why): ${list(unread)}. Their content is not in this answer; open the sam.gov link to read them.`);
+      out.push(`${unread.length} of ${total} attachment${total === 1 ? " was" : "s were"} not read at all (a file type the extractor does not read, such as old PowerPoint (.ppt), CAD or schema files, or a damaged or password-protected file; each status says why): ${list(unread)}. Their content is not in this answer; open the sam.gov link to read them.`);
     }
     // Files that were never extracted must be named too, or the bundle reads as complete.
     const skipped = (Array.isArray(att.attachments?.skipped) ? att.attachments!.skipped : [])
@@ -2085,7 +2091,7 @@ function buildAttachmentNotes(
       .filter(s => s.status === "notice_time_capped")
       .reduce((n, s) => n + (typeof s.remaining_links === "number" ? s.remaining_links : 0), 0);
     if (remaining > 0) {
-      out.push(`Extraction of this notice's attachments stopped at the time limit: ${remaining} more attachment link${remaining === 1 ? " was" : "s were"} not read yet (they are retried on the next run). Their content is not in this answer; open the sam.gov link to read them.`);
+      out.push(`Extraction of this notice's attachments stopped at the time limit: ${remaining} more attachment link${remaining === 1 ? " was" : "s were"} not read yet (later runs continue from where this one stopped while the notice is active). Their content is not in this answer; open the sam.gov link to read them.`);
     }
     const skippedFiles = skipped.filter(s => s.status !== "notice_time_capped");
     if (skippedFiles.length) {
@@ -2093,7 +2099,7 @@ function buildAttachmentNotes(
         (typeof s.url_idx === "number" ? `attachment link ${s.url_idx + 1}` : "unnamed file"));
       out.push(`${skippedFiles.length} attachment${skippedFiles.length === 1 ? "" : "s"} could not be extracted (${names.slice(0, 5).join("; ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}; see attachments.skipped for each reason); open the sam.gov link to read ${skippedFiles.length === 1 ? "it" : "them"}.`);
       const transient = skippedFiles.filter(s => typeof s.status === "string" && s.status.startsWith("transient_")).length;
-      if (transient) out.push(`${transient} of these failed to download or extract for a temporary reason (status transient_...); they are retried on the next run for 7 days after posting.`);
+      if (transient) out.push(`${transient} of these failed to download or extract for a temporary reason (status transient_...); they are retried on later runs while the notice is active.`);
     }
     return [...out, ...freshnessNotes];
   }
@@ -3074,7 +3080,7 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
     ...(hasHistory ? {history: histObj} : {}),
     refresh: "SAM.gov publishes contract opportunities and exclusions once a day and entity registrations once a month. This server checks for new opportunity files every two hours and new entity and exclusion files every four hours. You can check as often as you like, but searches return the same results until the next file loads; loaded_at shows when each file came in.",
     coverage: hasHistory
-      ? `Active notices plus a rolling ${isSixYear ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (isSixYear ? "6 years ago" : "3 years ago")}), plus tracked field, description, and version-to-version changes since ${histObj.in_place_changes_tracked_since ?? s.file_date}. Includes a rolling 90-day window of extracted text from public active SAM.gov PDF, DOCX, XLSX, and ZIP attachments (including OCR on scanned PDFs) via get_opportunity; external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and notices older than the rolling ${isSixYear ? "6-year" : "3-year"} window (unless still active on SAM.gov) are not included. Always confirm official solicitation documents on SAM.gov. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
+      ? `Active notices plus a rolling ${isSixYear ? "6-year" : "3-year"} archive of archived notices (posted since ${cutoffDate ?? (isSixYear ? "6 years ago" : "3 years ago")}), plus tracked field, description, and version-to-version changes since ${histObj.in_place_changes_tracked_since ?? s.file_date}. Includes a rolling 90-day window of extracted text from public active SAM.gov PDF, Word, Excel, PowerPoint (.pptx), RTF, text and ZIP attachments (including OCR on scanned PDFs) via get_opportunity (see attachments for its freshness and what is still being read); external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and notices older than the rolling ${isSixYear ? "6-year" : "3-year"} window (unless still active on SAM.gov) are not included. Always confirm official solicitation documents on SAM.gov. active_notices counts every listed version of active amended notices; latest_versions and by_notice_type count only the latest active version of each.`
       : "Active notices only, including notices posted in earlier fiscal years that remain active. This is not a complete historical archive; archived notices and attachments are not included. active_notices counts every listed version of amended notices; latest_versions and by_notice_type count only the latest version of each.",
     source: hasHistory ? ARCHIVED_SOURCE : SOURCE,
     source_url: s.source_url,
@@ -3085,13 +3091,17 @@ export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Data
   search_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => searchOpportunities(db, args, new Date(), historyDb, historyDbOlder),
   get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2) => getOpportunity(db, args, new Date(), historyDb, historyDbOlder, attachmentsR2),
   summarize_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => summarizeOpportunities(db, args, new Date(), historyDb, historyDbOlder),
-  get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder) => {
-    const [opportunities, publicFiles] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!)]);
+  get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2) => {
+    const [opportunities, publicFiles, attachments] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!),
+      attachmentsR2 ? attachmentCoverage(attachmentsR2) : Promise.resolve(undefined)]);
     const staleFiles = [publicFiles.entities, publicFiles.exclusions].filter(file => file.stale);
     const stale = opportunities.stale || staleFiles.length > 0;
-    return {...opportunities, ...publicFiles, stale,
+    // Attachment freshness and coverage; a stale or unhealthy extraction adds its notes but does not mark the
+    // opportunity files stale (they load separately).
+    const attachmentNotes = attachments && attachments.stale ? (attachments.notes as string[]) : [];
+    return {...opportunities, ...publicFiles, ...(attachments ? {attachments} : {}), stale,
       status: stale ? "stale" : opportunities.status,
-      notes: [...opportunities.notes, ...staleFiles.flatMap(file => file.notes ?? [])]};
+      notes: [...opportunities.notes, ...staleFiles.flatMap(file => file.notes ?? []), ...attachmentNotes]};
   },
   search_entities: (db, args, _entityDb, nameIndexDb) => searchEntities(db, args, new Date(), nameIndexDb),
   search_exclusions: (db, args, _entityDb, nameIndexDb) => searchExclusions(db, args, new Date(), nameIndexDb),

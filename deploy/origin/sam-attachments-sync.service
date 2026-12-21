@@ -17,14 +17,16 @@ Group=origin
 Environment=SAM_ATTACHMENTS_DIR=/var/lib/sam-attachments
 WorkingDirectory=/var/lib/sam-attachments
 # update.sh keeps /opt/mcp-origin/sync/sam-attachments-sync.py at main's deploy/origin/sam-attachments/sync.py.
-# uv keeps the extraction libraries in the run user's cache (~/.cache/uv), as the crontab did.
-ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with httpx python3 /opt/mcp-origin/sync/sam-attachments-sync.py --days 7
+# uv keeps the extraction libraries in the run user's cache (~/.cache/uv), as the crontab did. olefile and xlrd
+# (pure Python) read Word and Excel 97-2003 files; without them those files are labeled skipped, never read.
+ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/sam-attachments-sync.py --days 7
 # Exit 3: the run finished but status.json says ok:false (nothing uploaded from changed notices, the
 # newest extracted posted date too old, the 429 circuit breaker, or R2 failures). The unit fails so it alerts.
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sam-attachments-sync
-# A normal run takes 0.5-35 minutes; stop well before the next 4-hourly start.
+# A normal run takes 0.5-35 minutes plus up to about 80 minutes of retry queue and bundle index
+# (SAM_ATTACHMENTS_QUEUE_BUDGET_SECONDS, SAM_ATTACHMENTS_INDEX_BUDGET_SECONDS); stop well before the next 4-hourly start.
 TimeoutStartSec=3h30min
 Nice=10
 IOSchedulingClass=best-effort
