@@ -217,13 +217,6 @@ sync_file() {
   echo "synced $repo_path -> $dest ($new_main)"
 }
 
-unit_active() {  # running, including a oneshot still in its ExecStart ("activating")
-  case $(systemctl show -P ActiveState "$1" 2>/dev/null || true) in
-    active|activating|deactivating|reloading) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 # BEGIN usaspending_copy_busy
 # The jobs that ask the USAspending copy or run its host scripts: restarting the
 # copy under the compare turned its questions into errors (2026-12-20: 11), and
