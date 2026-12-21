@@ -237,6 +237,26 @@ function parsedList(args: Args, key: string): string[] {
   return Array.isArray(value) ? value.map(item => String(item).trim()).filter(Boolean) : [];
 }
 
+const LETTER_DIGIT_JOIN = /(?<=\p{L})(?=\p{N})|(?<=\p{N})(?=\p{L})/u;
+
+/** The keyword index splits words at punctuation only, so "C130" and "C-130" (indexed as "c" "130") are
+ *  different words: December 2026, "C130" matched 214 notices and "C-130" 1,497; "F35" 3 and "F-35" 8;
+ *  "COVID19" none and "COVID-19" 9, with no hint either way. Returns the other spelling of a bare word: a
+ *  letter-digit code split at its letter-digit boundaries ("C130" -> "C 130"), or a hyphenated one whose
+ *  every break is between a letter and a digit joined up ("C-130" -> "C130"). A split that would leave the
+ *  English word "a" or "i" on its own ("8A" -> "8 a" matches "8 a.m.") is not made. */
+function otherLetterDigitSpelling(parts: string[]): string[] | undefined {
+  if (parts.length === 1) {
+    const split = parts[0].split(new RegExp(LETTER_DIGIT_JOIN.source, "gu"));
+    if (split.length < 2 || split.some(p => /^[ai]$/i.test(p))) return undefined;
+    return split;
+  }
+  for (let i = 1; i < parts.length; i++) {
+    if (!LETTER_DIGIT_JOIN.test(parts[i - 1].slice(-1) + parts[i][0])) return undefined;
+  }
+  return [parts.join("")];
+}
+
 /** Turn user keywords into an FTS5 query: every word and quoted phrase must match. */
 function parseFtsQuery(
   keywords: string,
@@ -261,11 +281,15 @@ function parseFtsQuery(
     // Only when the last part has 2+ characters: a one-character prefix ("1=1" -> "1"*)
     // expands to a huge share of the index and times out.
     const parts = text.split(/\s+/);
-    const prefix = !phrase && opts.prefixDigitTokens && parts.length > 1 && /\p{N}/u.test(text) &&
-      parts[parts.length - 1].length >= 2 ? "*" : "";
-    terms.push(`"${text.replace(/\s+/g, " ")}"${prefix}`);
+    const prefixFor = (p: string[]) => !phrase && opts.prefixDigitTokens && p.length > 1 && /\p{N}/u.test(text) &&
+      p[p.length - 1].length >= 2 ? "*" : "";
+    const term = `"${parts.join(" ")}"${prefixFor(parts)}`;
+    const other = phrase ? undefined : otherLetterDigitSpelling(parts);
+    terms.push(other ? `(${term} OR "${other.join(" ")}"${prefixFor(other.length > 1 ? other : parts)})` : term);
   }
-  return {match: terms.length ? terms.join(" ") : undefined, droppedOperators, strippedTokens};
+  // FTS5 does not take an implicit AND next to a parenthesized group: '("c130" OR "c 130") "x"' is a syntax error.
+  const joiner = terms.some(t => t.startsWith("(")) ? " AND " : " ";
+  return {match: terms.length ? terms.join(joiner) : undefined, droppedOperators, strippedTokens};
 }
 
 export function ftsQuery(
