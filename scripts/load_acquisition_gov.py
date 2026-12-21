@@ -681,7 +681,10 @@ class Fetcher:
                 result = await self._fetch(url, kind)
                 self.fetched_missing = getattr(self, "fetched_missing", 0) + 1
                 if result is not None and ("body" in result or unavailable(result)):
-                    self.raw_cache.save(url, kind, result)
+                    try:
+                        self.raw_cache.save(url, kind, result)
+                    except OSError:
+                        pass  # A read-only raw cache (the copy job's sandbox) still parses what was fetched.
             elif "body" not in result and not permanent_error:
                 raise Abort(f"{url} has no complete raw cached copy; import a recording or run a full reload first")
             # Unposted resources can truthfully remain recorded unavailable offline.
