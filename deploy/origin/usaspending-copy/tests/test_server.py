@@ -231,8 +231,8 @@ def srv(tmp_path_factory):
     os.environ["USASPENDING_COPY_WARM"] = "0"
     os.environ["USASPENDING_COPY_THREADS"] = "1"
     os.environ["USASPENDING_COPY_MEMORY"] = "256MB"
-    # The approximate recipient and award detail answers are still tested here; production passes them.
-    os.environ["USASPENDING_COPY_INEXACT"] = "award_detail,recipients"
+    # The approximate recipient, award detail and IDV amounts answers are still tested here; production passes them.
+    os.environ["USASPENDING_COPY_INEXACT"] = "award_detail,recipients,idv_amounts"
     import server
     server = importlib.reload(server)
     _build(tmp, server)
@@ -2101,3 +2101,109 @@ def test_rekey_check_fails_closed(rekey_srv, monkeypatch):
         srv._WARM["data"].pop("rekeyed", None)
     (open(os.path.join(srv.DATA_DIR, "base-rekey", "base.json"), "w")).write("{}")  # no dated source file
     assert ask(srv, "POST", path, body) == {"pass": "no_rekey_check"}
+
+
+# Awards whose history starts before the copy (server.INCOMPLETE_SQL). As DTFT6004D00013 in the 2026-12-21 sweep:
+# begun 2004, live $21.7M and 49 transactions from 2001 on; the copy (contract files from FY2007) holds one later
+# modification, so it showed $0.00, a 2008 start and 1 transaction, and left the IDV out of a FY2024 count whose
+# window ends before the copy's first action (live counts it: its real first action is 2004).
+OLD_KEY = "CONT_AWD_OLD1_4732_GS00Q14_4732"
+IDV = "CONT_IDV_GS00Q14_4732"
+
+
+def _old_rows():
+    old = dict(award_id_piid="OLD1", award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER",
+               parent_award_id_piid="GS00Q14", parent_award_agency_id="4732", recipient_name="ZETA SYSTEMS",
+               recipient_uei="UEIZETA00001", naics_code="541512", naics_description="Computer Systems Design Services")
+    return [_tx(OLD_KEY, "T-OLD-11", "2015-06-01", 3, mod="P00011", **old),
+            _tx(OLD_KEY, "T-OLD-12", str(RECENT), 4, mod="P00012", **old)]
+
+
+@pytest.fixture
+def old_srv(srv, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_rows", lambda base=_rows: base() + _old_rows())
+    _build(tmp_path, srv)
+    os.rename(tmp_path / "base-test", tmp_path / "base-old")
+    m = json.loads((tmp_path / "manifest.json").read_text())
+    (tmp_path / "manifest.json").write_text(json.dumps({**m, "base": "base-old"}))
+    monkeypatch.setattr(srv, "DATA_DIR", str(tmp_path))
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
+    srv._CACHE.clear()
+    yield srv
+    monkeypatch.undo()
+    srv._CACHE.clear()
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
+
+
+def _old_answers(srv):
+    gone = {"pass": "award_history_before_copy"}
+    award = "/api/v2/search/spending_by_award/"
+    contracts = ["A", "B", "C", "D"]
+    fields = ["Award ID", "Award Amount", "Start Date"]
+    # Its Award Amount (7.00 of a larger total) and start date are short: any search it could be in passes,
+    # a contract-number lookup included; searches it cannot be in still answer.
+    assert ask(srv, "POST", award, {"filters": {"award_type_codes": contracts, "recipient_search_text": ["zeta"]},
+                                    "fields": fields}) == gone
+    assert ask(srv, "POST", award, {"filters": {"award_type_codes": contracts, "award_ids": ["OLD1"]},
+                                    "fields": fields}) == gone
+    a = ask(srv, "POST", award, {"filters": {"award_type_codes": contracts, "award_ids": ["TO2"]}, "fields": fields})
+    assert [r["Award ID"] for r in a["answer"]["results"]] == ["TO2"]
+    # An award amount window: its total is unknown, so it could fall in any window.
+    assert ask(srv, "POST", award, {"filters": {"award_type_codes": contracts, "recipient_search_text": ["zeta"],
+                                                "award_amounts": [{"lower_bound": 1000}]}, "fields": fields}) == gone
+    # Counts: a window ending before the copy's first action of it (2015-06-01) leaves it out of the copy's count,
+    # but live counts it (its real first action is earlier): pass. A window the copy counts it in answers.
+    cnt = "/api/v2/search/spending_by_award_count/"
+    early = {"filters": {"recipient_search_text": ["zeta"],
+                         "time_period": [{"start_date": "2014-10-01", "end_date": "2015-03-31"}]}}
+    assert ask(srv, "POST", cnt, early) == gone
+    later = {"filters": {"recipient_search_text": ["zeta"],
+                         "time_period": [{"start_date": "2015-10-01", "end_date": "2016-09-30"}]}}
+    assert ask(srv, "POST", cnt, later)["answer"]["results"]["contracts"] == 1
+    # A contract-number count reads the PIID only.
+    assert ask(srv, "POST", cnt, {"filters": {"award_ids": ["OLD1"]}})["answer"]["results"]["contracts"] == 1
+    # Its transactions (live lists the earlier ones too) and its parent IDV's children, activity and amounts.
+    assert ask(srv, "POST", "/api/v2/transactions/", {"award_id": OLD_KEY, "limit": 10}) == gone
+    assert ask(srv, "POST", "/api/v2/idvs/awards/", {"award_id": IDV, "type": "child_awards", "limit": 10}) == gone
+    assert ask(srv, "POST", "/api/v2/idvs/activity/", {"award_id": IDV, "limit": 10}) == gone
+    assert ask(srv, "GET", f"/api/v2/idvs/amounts/{IDV}/") == gone
+    assert ask(srv, "GET", f"/api/v2/awards/{OLD_KEY}/") == gone  # award detail (INEXACT here) as well
+    # Awards with their base in the copy still answer.
+    a = ask(srv, "POST", "/api/v2/transactions/", {"award_id": "CONT_AWD_TO2_4732_GS00Q14_4732", "limit": 10})
+    assert [t["modification_number"] for t in a["answer"]["results"]] == ["0"]
+    a = ask(srv, "POST", "/api/v2/idvs/awards/", {"award_id": "CONT_IDV_BPA1_4732", "type": "child_awards",
+                                                   "limit": 10})
+    assert [r["piid"] for r in a["answer"]["results"]] == ["CALL1"]
+
+
+def test_awards_with_history_before_the_copy_pass(old_srv):
+    _old_answers(old_srv)
+
+
+def test_awards_with_history_before_the_copy_pass_hot(old_srv, tmp_path, monkeypatch):
+    import build_hot
+    out = tmp_path / "hot"
+    monkeypatch.setattr(sys, "argv", ["build_hot.py", "--src", str(tmp_path), "--out", str(out), "--base", "base-old",
+                                      "--threads", "1", "--memory", "256MB"])
+    assert build_hot.main() == 0
+    monkeypatch.setattr(old_srv, "HOT_DIR", str(out))
+    old_srv._hot_reset()
+    old_srv._CACHE.clear()
+    try:
+        assert old_srv._kids_source(old_srv._connections()[0], old_srv.CHILD_COLS) == "hot.idv_kids"
+        _old_answers(old_srv)
+    finally:
+        old_srv._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+        old_srv._hot_reset()
+        old_srv._CACHE.clear()
+
+
+def test_idv_amounts_pass_without_file_c(srv, monkeypatch):
+    # Live fills the File C account obligations and outlays; the copy has none (2026-12-21 sweep: 47QSWA18D008Q
+    # child account obligations $258.9M, the copy null). Only USASPENDING_COPY_INEXACT=idv_amounts answers.
+    monkeypatch.setattr(srv, "INEXACT", set())
+    srv._CACHE.clear()
+    assert ask(srv, "GET", f"/api/v2/idvs/amounts/{IDV}/") == {"pass": "idv_amounts_file_c"}
+    srv._CACHE.clear()
