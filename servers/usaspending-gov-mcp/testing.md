@@ -46,6 +46,12 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-21 Sweep: Old Awards and IDV Amounts on the Copy
+
+- **Silent error, awards begun before FY2007:** the copy's contract files start at FY2007, so an award begun earlier holds only part of its history there. Answers read that part as the whole: DTFT6004D00013 (begun 2004, live $21.7M) came back $0.00 with a 2008 start date; NAS902007's transactions listed 9 of 49; award counts missed old awards whose latest action reaches the window (DHS NAICS 541512 FY2024 IDVs: copy 45, live 46, the missing one begun 2003). The copy now sends to live any award search such an award could appear in, any count it would change, and its transactions, award detail and parent IDV's children, activity and amounts.
+- **Silent error, IDV amounts:** the copy returned null for the children's File C account obligations and outlays where live has them (47QSWA18D008Q: $258.9M obligations, $182.6M outlays). IDV amounts now go to live until the copy can fill them.
+- **Tests:** 3 new copy tests (fail before, pass after); copy suite **324 passed**.
+
 ### 2026-12-20 Outage Pace and Government Pushback
 
 - **Outage P1:** with the 1102tools server down, every hosted call went straight to USAspending under the same per-person limits as normal, so a classroom could send hundreds a minute and get the shared addresses blocked. During an outage, calls that go to USAspending are now paced for all users together: 30 a minute, 5 at once, a short wait in line before a plain refusal ("Too many people are asking at once; try again in about a minute"). Edge-cache hits and answers from the 1102tools server do not count, and normal operation is unchanged.

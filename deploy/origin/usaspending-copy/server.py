@@ -440,6 +440,28 @@ def _toptier_id(name: str | None) -> int | None:
 # USAspending reports. The bulk files' total_dollars_obligated on the award's latest row can be stale or wrong.
 OBLIGATION = "award_sum_obligation"
 
+# Awards whose history starts before the copy. The contract files start at FY2007 (2006-10-01) while USAspending's
+# award records go back to FY2001, so an award begun earlier holds only the transactions the copy has: its Award
+# Amount, start date, first action (which the default search window reads) and transaction list are short. 2026-12-21
+# sweep: DTFT6004D00013 (begun 2004, live $21.7M) came back $0.00 starting 2008-01-25; NAS902007 listed 9 of its 49
+# transactions; the DHS NAICS 541512 FY2024 IDV count was 45 against live's 46 (DTCG2303AHFG127, begun 2003, missing).
+# The trace in the copy: the award's earliest transaction is not its base (modification 0), award_has_base false
+# (441k of 77M awards on 2026-12-21, nearly all last active before FY2012). Every answer that reads such an award's
+# totals, dates, membership or transactions passes ("award_history_before_copy"). Not caught: an award whose base
+# row sits in the copy dated before FY2007 (a stray row USAspending re-exported; 17 awards on 2026-12-21).
+HISTORY_COLS = frozenset({"award_has_base"})
+INCOMPLETE_SQL = "a.award_has_base IS NOT TRUE"
+
+
+def _history_short(rows: list[tuple], date_i: int, mod_i: int, key_i: int) -> bool:
+    """Whether these transactions (all of one award) miss history before the copy: the earliest is not the base
+    (as award_has_base reads it; no dated row: not provable either)."""
+    dated = [r for r in rows if r[date_i] is not None]
+    if not dated:
+        return True
+    return min(dated, key=lambda r: (r[date_i], r[key_i] or ""))[mod_i] != "0"
+
+
 SUPPORTED_FILTERS = {
     "keywords", "award_type_codes", "agencies", "recipient_search_text", "award_ids", "naics_codes", "psc_codes",
     "set_aside_type_codes", "extent_competed_type_codes", "contract_pricing_type_codes", "time_period",
@@ -872,8 +894,11 @@ def _recipient_too_broad(fts: sqlite3.Connection, terms: list[Any]) -> bool:
 
 
 def _where(filters: dict[str, Any], fts: sqlite3.Connection,
-           table: str = "awards") -> tuple[list[str], list[Any], set[int] | None, list[str]]:
-    """WHERE parts over `table` (awards, or tx for transaction-level answers), aliased a."""
+           table: str = "awards", relax_history: bool = False) -> tuple[list[str], list[Any], set[int] | None, list[str]]:
+    """WHERE parts over `table` (awards, or tx for transaction-level answers), aliased a. relax_history: the
+    conditions an award with history before the copy could meet in live (_history_guard): its first action is
+    earlier than the copy's, so the default window keeps only "latest action on or after the start", and its
+    obligated total is unknown, so award amounts are left out."""
     unknown = set(filters) - SUPPORTED_FILTERS
     if unknown:
         raise Pass("filter_" + sorted(unknown)[0])
@@ -961,7 +986,10 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
         start = p.get("start_date") or "2007-10-01"
         end = p.get("end_date") or "2099-12-31"
         dt = p.get("date_type")
-        if dt is None:
+        if dt is None and relax_history:
+            where.append("a.action_date >= ?")
+            args.append(start)
+        elif dt is None:
             where.append("a.action_date >= ? AND a.award_first_action_date <= ?")
             args += [start, end]
         elif dt == "action_date":
@@ -977,7 +1005,7 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
         else:
             raise Pass("date_type")
 
-    for b in filters.get("award_amounts") or []:
+    for b in [] if relax_history else filters.get("award_amounts") or []:
         if len(filters["award_amounts"]) > 1:
             raise Pass("many_amounts")
         if b.get("lower_bound") is not None:
@@ -1008,9 +1036,19 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
 
 
 def _from_where(db: Any, filters: dict[str, Any], fts: sqlite3.Connection,
-                need: set[str] | frozenset[str] = frozenset()) -> tuple[str, list[Any]]:
-    """FROM + WHERE over awards (alias a). `need` names the other columns of a the caller reads (its sort)."""
+                need: set[str] | frozenset[str] = frozenset(), history: list | None = None) -> tuple[str, list[Any]]:
+    """FROM + WHERE over awards (alias a). `need` names the other columns of a the caller reads (its sort).
+    history: a list that receives (FROM + WHERE, args) over the same rows for the awards with history before the
+    copy that could meet these filters in live (_where relax_history, INCOMPLETE_SQL); see _history_guard."""
     where, args, rowids, kw = _where(filters, fts)
+    hwhere: list[str] = []
+    hargs: list[Any] = []
+    if history is not None:
+        # Keywords only pick the rows (kw_ids below); the relaxed conditions are the rest.
+        hwhere, hargs, _r, _k = _where({k: v for k, v in filters.items() if k != "keywords"}, fts,
+                                       relax_history=True)
+        hwhere = [*hwhere, INCOMPLETE_SQL]
+        need = set(need) | HISTORY_COLS | _where_columns(hwhere)
     cols = sorted(_where_columns(where) | set(need) | {"award_rowid", "contract_award_unique_key", "award_id_piid"})
     awards = "hot.award_display" if _display(db, cols) else "awards"  # the side file holds every column read here
     source = awards
@@ -1035,7 +1073,27 @@ def _from_where(db: Any, filters: dict[str, Any], fts: sqlite3.Connection,
                            f"({','.join('?' * len(found))})", found)
         source = "piid_rows"
     sql = f" FROM {source} a WHERE " + " AND ".join(where or ["TRUE"])
+    if history is not None:
+        history.append((f" FROM {source} a WHERE " + " AND ".join(hwhere), hargs))
     return sql, args
+
+
+def _history_guard(db: Any, history: list, strict: tuple[str, list[Any]] | None = None,
+                   amounts: bool = False) -> None:
+    """Pass ("award_history_before_copy") when an award with history before the copy could change the answer.
+    `history` is what _from_where put there. Without `strict` (award search: its rows show Award Amount and Start
+    Date, and its sorts read them) any such award that could match passes. With `strict` (counts, which read
+    membership only): it passes when such an award matches the relaxed filters but not the copy's own (live counts
+    it, the copy does not), or when `amounts` (an award amount filter: its total is unknown) and any could match."""
+    hsql, hargs = history[0]
+    if strict is None or amounts:
+        if db.execute("SELECT 1" + hsql + " LIMIT 1", hargs).fetchone():
+            raise Pass("award_history_before_copy")
+        return
+    ssql, sargs = strict
+    loose = db.execute("SELECT count(*)" + hsql, hargs).fetchone()[0]
+    if loose and loose != db.execute("SELECT count(*)" + ssql + " AND " + INCOMPLETE_SQL, sargs).fetchone()[0]:
+        raise Pass("award_history_before_copy")
 
 
 # ---------------------------------------------------------------------------
@@ -1108,7 +1166,9 @@ def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
     page = int(body.get("page") or 1)
     db, fts = _connections()
     col = AWARD_FIELDS[sort][0]
-    frm, args = _from_where(db, filters, fts, {col})
+    history: list = []
+    frm, args = _from_where(db, filters, fts, {col}, history)
+    _history_guard(db, history)
     need = {"naics_code", "naics_description", "product_or_service_code", "product_or_service_code_description",
             "awarding_agency_name", "contract_award_unique_key", col}
     need |= {AWARD_FIELDS[f][0] for f in fields if f in AWARD_FIELDS}
@@ -1192,7 +1252,9 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
         # A re-reported award counts once whatever its transactions say only for a contract-number lookup (its PIID
         # and award/IDV flag are on every transaction): any other filter is checked (_rekey_awards_guard).
         _rekey_awards_guard(db, fts, {**contract_filters, "award_type_codes": codes})
-        frm, args = _from_where(db, {**contract_filters, "award_type_codes": codes}, fts)
+        history: list = []
+        frm, args = _from_where(db, {**contract_filters, "award_type_codes": codes}, fts, history=history)
+        _history_guard(db, history, (frm, args), amounts=bool(contract_filters.get("award_amounts")))
         counts[group] = db.execute("SELECT count(*)" + frm, args).fetchone()[0]
     # Without the assistance copy, a PIID-shaped id never names a grant, loan or other assistance award (those use
     # FAIN/URI) and other questions are answered for contracts and IDVs only (said in messages).
@@ -1260,7 +1322,6 @@ def transactions(body: dict[str, Any]) -> dict[str, Any]:
     limit = int(body.get("limit") or 10)
     page = int(body.get("page") or 1)
     db, _ = _connections()
-    # Awards older than the copy (history before FY2008) answer with the transactions the copy holds.
     # Fetch by the indexed key alone and sort here: ORDER BY ... LIMIT makes DuckDB scan every transaction.
     src = "hot.tx_by_award" if _hot("tx_by_award") else "tx"  # hot: one award's rows sit together
     every = db.execute("SELECT " + TX_COLS + f" FROM {src} WHERE contract_award_unique_key = ?", [award_id]).fetchall()
@@ -1268,6 +1329,8 @@ def transactions(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("award_not_in_copy")
     names = [d[0] for d in db.description]
     ci, mi, ki = names.index(sort_cols[sort]), names.index("modification_number"), names.index("contract_transaction_unique_key")
+    if _history_short(every, names.index("action_date"), mi, ki):
+        raise Pass("award_history_before_copy")  # live lists the earlier transactions too (see INCOMPLETE_SQL)
     present = [r for r in every if r[ci] is not None]
     present.sort(key=lambda r: (r[ci], r[mi] or "", r[ki]), reverse=(order == "DESC"))
     ordered = present + sorted((r for r in every if r[ci] is None), key=lambda r: (r[mi] or "", r[ki]),
@@ -1349,6 +1412,11 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
             f"SELECT 1 FROM {src} a WHERE {cond} AND a.contract_award_unique_key IN ({','.join('?' * len(bad))}) "
             "LIMIT 1", [*args, *bad]).fetchone():
         raise Pass("pending_fpds_deletes")
+    # A child with history before the copy (see INCOMPLETE_SQL): its amount and start date are short, so it may
+    # sit anywhere in live's order. The in-memory path checks its list below.
+    if (src == "hot.idv_kids" or kind == "grandchild_awards") and db.execute(
+            f"SELECT 1 FROM {src} a WHERE {cond} AND a.award_has_base IS NOT TRUE LIMIT 1", args).fetchone():
+        raise Pass("award_history_before_copy")
     if _kids_source(db, CHILD_COLS) == "hot.idv_kids":  # every child and grandchild has a parent PIID
         # Sorted by parent PIID: the filter, sort and page run in SQL (an IDV can have 700k+ children).
         rows = db.execute(f"SELECT {CHILD_COLS} FROM hot.idv_kids a WHERE {cond} ORDER BY a.\"{col}\" {order} "
@@ -1365,6 +1433,9 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
         want = "AWARD" if kind == "child_awards" else "IDV"
         mine = [r for r in every if r[ai] == agency and r[fi] == want]
         _rekeyed_award(*(r[ki] for r in mine))
+        bi = names.index("award_has_base")
+        if any(r[bi] is not True for r in mine):
+            raise Pass("award_history_before_copy")
         present = sorted((r for r in mine if r[ci] is not None), key=lambda r: (r[ci], r[ki]), reverse=(order == "DESC"))
         nulls = sorted((r for r in mine if r[ci] is None), key=lambda r: r[ki], reverse=(order == "DESC"))
         rows = (present + nulls)[(page - 1) * limit:(page - 1) * limit + limit + 1]
@@ -1417,7 +1488,7 @@ def _recipient_hash(uei: str | None, duns: str | None, has_parent: bool, name: s
 
 
 ACT_KEY_COLS = ("contract_award_unique_key, award_id_piid, parent_award_id_piid, parent_award_agency_id, award_or_idv_flag, "
-                "awarding_sub_agency_code, award_sum_obligation")
+                "awarding_sub_agency_code, award_sum_obligation, award_has_base")
 ACT_EDGE_COLS = ", potential_total_value_of_award, period_of_performance_potential_end_date"
 ACT_PAGE_COLS = ("contract_award_unique_key, award_has_base, awarding_agency_name, potential_total_value_of_award, "
                  "period_of_performance_potential_end_date, award_base_start_date, recipient_name, recipient_uei, "
@@ -1473,6 +1544,8 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             kids += [(a, True, p["contract_award_unique_key"]) for a in by_parent.get(p["award_id_piid"], [])
                      if a["parent_award_agency_id"] == p["awarding_sub_agency_code"] and keep(a)]
     _rekeyed_award(*(k[0]["contract_award_unique_key"] for k in kids))
+    if any(k[0]["award_has_base"] is not True for k in kids):
+        raise Pass("award_history_before_copy")  # its amount is short: live's order and page differ (INCOMPLETE_SQL)
     total = len(kids)
     present = sorted((k for k in kids if k[0][OBLIGATION] is not None),
                      key=lambda k: (k[0][OBLIGATION], k[0]["contract_award_unique_key"]), reverse=True)
@@ -3143,7 +3216,12 @@ def subaward_count(award_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 AMOUNT_COLS = ("award_id_piid, awarding_sub_agency_code, parent_award_agency_id, award_or_idv_flag, "
-               "contract_award_unique_key")
+               "contract_award_unique_key, award_has_base")
+# Live's IDV amounts carry the children's and grandchildren's File C account obligations and outlays and their award
+# outlays; the contract files hold none of them, and a null reads as "none reported" (2026-12-21 sweep:
+# 47QSWA18D008Q child account obligations live $258.9M, outlays $182.6M; the copy said null). Until the copy fills
+# them (from the File C copy), every IDV amounts answer passes; USASPENDING_COPY_INEXACT=idv_amounts answers with
+# them null.
 MAX_SUM_AWARDS = 3000  # child + grandchild awards whose transactions idv_amounts sums (about 1 ms each)
 MAX_CHILD_IDVS = 5000
 
@@ -3199,6 +3277,8 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
         raise Pass("idv_id_form")
     if not (SNAP.manifest or {}).get("complete"):
         raise Pass("needs_all_years")
+    if "idv_amounts" not in INEXACT:
+        raise Pass("idv_amounts_file_c")
     piid, agency = m.group(1), m.group(2)
     db, _ = _connections()
     if not _key_exists(db, award_id):
@@ -3225,6 +3305,8 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
     if len(child_awards) + len(grand) > MAX_SUM_AWARDS:
         raise Pass("idv_too_many_awards_to_sum")
     _rekeyed_award(award_id, *(r[4] for r in child_awards + grand))
+    if any(r[5] is not True for r in child_awards + grand):
+        raise Pass("award_history_before_copy")  # its transactions sum short (INCOMPLETE_SQL)
     return _idv_amounts_out(award_id, len(child_idvs), _sums(db, child_awards), _sums(db, grand))
 
 

@@ -312,6 +312,23 @@ table id equals the verified one. Otherwise the code still passes (`category_sub
   so which records are gone is not known until the deletion list arrives. No dated source file in base.json, or no
   `initial_report_date` column: those answers pass (`no_rekey_check`). More than 200 such awards: they all pass;
   more than 20,000 of their transactions: answers that need the kept columns pass.
+- Awards begun before the copy. The contract files start at FY2007 (2006-10-01); USAspending's award records go
+  back to FY2001. An award whose earliest transaction in the copy is not its base (`award_has_base` false: 441k of
+  77M awards on 2026-12-21) holds only part of its history, so its Award Amount, start date, first action and
+  transaction list are short (2026-12-21 sweep: DTFT6004D00013, begun 2004, live $21.7M, the copy $0.00; NAS902007,
+  9 of its 49 transactions). Live's default award window (latest action on or after the start, signed on or before
+  the end) counts such an award whenever its latest action reaches the window (its real signing is before FY2007),
+  while the copy's first action may fall after the window's end: an old contract's closeout modification years
+  later is enough. So: award search passes when such an award could match (the window reduced to its start, award
+  amounts left out); award counts pass when one matches that reduced window but not the copy's own, or could match
+  an award amount filter; its transactions, award detail, and its parent IDV's children, activity and amounts pass
+  (`award_history_before_copy`). The exact answer needs each award's pre-FY2007 total and signing date (USAspending's
+  database dump has them). Not caught: an award whose base row sits in the copy dated before FY2007 (a stray row
+  re-exported later; 17 awards).
+- IDV amounts (`get_idv_amounts`): live adds the children's and grandchildren's File C account obligations and
+  outlays and their award outlays; the contract files carry none, and a null reads as "none reported" (2026-12-21:
+  47QSWA18D008Q child account obligations live $258.9M, the copy null). It passes (`idv_amounts_file_c`) until the
+  copy fills them from the File C copy; `USASPENDING_COPY_INEXACT=idv_amounts` answers with them null.
 - Late USAspending loads. A transaction USAspending loads long after FPDS last modified it (MCP Computer Products
   orders H9240326FE026 and FE049 under USSOCOM, FPDS last modified 2026-10-26, live internal ids ~190M against
   ~140M for orders loaded on time) is in no daily export: the last-modified window has passed and the DoD window
