@@ -58,10 +58,14 @@ function d1(sqlite: DatabaseSync, log: string[] = []) {
   }})})};
 }
 
+/** The largest request body sent to the origin: its gateway and query server accept at most 128 KB. */
+let largestBody = 0;
+
 /** The origin query server's contract (POST /entities/query, {sql, params} or {batch}) over the origin copy. */
 function originFetch(sent: Sent[]): typeof fetch {
   return (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body));
+    largestBody = Math.max(largestBody, new TextEncoder().encode(String(init?.body)).length);
     const run = (s: {sql: string; params: unknown[]}, batch: boolean) => {
       sent.push({sql: s.sql, params: s.params ?? [], batch});
       return {results: originSqlite.prepare(s.sql).all(...(s.params as any[]) ?? [])};
@@ -107,6 +111,8 @@ test("search_entities: every statement the origin path sends passes as D1's answ
     }
   }
   assert.ok(sent.some(s => /entities_name_index/.test(s.sql)), "name searches used the origin's name index");
+  assert.ok(largestBody > 0 && largestBody <= 128 * 1024, `largest origin request body: ${largestBody} bytes`);
+  if (process.env.SHOW_ORIGIN_BODY === "1") console.log(`largest entity origin request body: ${largestBody} bytes`);
   writeOrCheckSqlFixture(sent);
 });
 

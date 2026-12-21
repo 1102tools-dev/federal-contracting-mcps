@@ -1,17 +1,17 @@
 import {publicDocs} from "./public-docs.ts";
 import {explorerCorsHeaders, handleExplorerApi} from "./explorer-api.ts";
 import {handleAlertsApi, runNightlyAlerts, withAlertCors} from "./alerts.ts";
-import {rateLimited, withToolCallLog, withinExactLimit, withinLimit, withinLocalLimit, type ToolCallRecord} from "../../shared/edge.ts";
+import {mintRequestId, rateLimited, REQUEST_ID_HEADER, withToolCallLog, withinExactLimit, withinLimit, withinLocalLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
 import {createRemoteHistoryDb, HistoryOriginError} from "./remote-sqlite.ts";
-import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, ORIGIN_DEGRADED_NOTES, originEnabled, withOriginFallback, type OriginDataset} from "./entity-origin.ts";
+import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, entityOriginFinal, ORIGIN_DEGRADED_NOTES, originEnabled, withOriginFallback, type OriginDataset} from "./entity-origin.ts";
 
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.50";
+const SERVER_VERSION = "1.3.51";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -52,6 +52,9 @@ type AnswerCache = {match(key: Request): Promise<Response | undefined>; put(key:
 // load in progress with loading_started_at; while that marker is fresh, answers
 // could mix old and new rows, so none are cached.
 const STAMP_MEM_TTL_MS = 30_000;
+// The origin's entity and exclusion copy changes at most a few times a day (the daily SAM.gov updates), and every
+// stamp read is an origin round trip: remembered for 5 minutes, so a new load reaches answers within 5 minutes.
+const ORIGIN_STAMP_MEM_TTL_MS = 5 * 60_000;
 const stampMemCache = new Map<string, {value: string; expiresAt: number}>();
 
 async function getLoadStamp(
@@ -70,7 +73,7 @@ async function getLoadStamp(
   }
   const val = await loadStamp(kind, db, now, historyDb, historyDbOlder).catch(() => null);
   if (useMemCache && val !== null) {
-    stampMemCache.set(memKey, {value: val, expiresAt: Date.now() + STAMP_MEM_TTL_MS});
+    stampMemCache.set(memKey, {value: val, expiresAt: Date.now() + (backend === "entity-origin" ? ORIGIN_STAMP_MEM_TTL_MS : STAMP_MEM_TTL_MS)});
   }
   return val;
 }
@@ -284,6 +287,10 @@ export interface CallTrace {
   edits?: boolean;
   params?: string[];
   rateLimited?: boolean;
+  /** "origin" when the tool read the origin server's SAM.gov copy (entities, exclusions). */
+  backend?: "origin";
+  /** This call's request ID, sent to the origin (its gateway logs it as rid) and logged on the tool_call line. */
+  requestId?: string;
 }
 
 // Per-tool allowlist of schema parameter names so telemetry can never log
@@ -430,7 +437,10 @@ export async function handleMessage(
       const datasets: OriginDataset[] = name === "search_entities" ? ["entities"] : name === "search_exclusions" ? ["exclusions"]
         : name === "get_data_status" ? ["entities", "exclusions"] : [];
       const onOrigin = datasets.filter(dataset => originEnabled(env, dataset));
-      const originDb = onOrigin.length ? createEntityOriginDb(env.HISTORY_ORIGIN_URL!, env.ORIGIN_SECRET!, env.ENTITY_ORIGIN_FETCH) : undefined;
+      const originDb = onOrigin.length
+        ? createEntityOriginDb(env.HISTORY_ORIGIN_URL!, env.ORIGIN_SECRET!, env.ENTITY_ORIGIN_FETCH, {requestId: trace.requestId})
+        : undefined;
+      if (onOrigin.length) trace.backend = "origin";
       const entitySource = onOrigin.includes("entities") ? originDb! : entityDb;
       const exclusionSource = onOrigin.includes("exclusions") ? originDb! : entityDb;
       const toolDb = name === "search_entities" ? entitySource : name === "search_exclusions" ? exclusionSource : db;
@@ -483,13 +493,15 @@ export async function handleMessage(
         ? withOriginFallback(
           () => runOn(toolDb, entitySource, toolOnOrigin ? originDb : nameIndexDb, exclusionSource),
           fallback, onOrigin.map(dataset => ORIGIN_DEGRADED_NOTES[dataset]),
-          category => console.log(JSON.stringify({event: "entity_origin_fallback", tool: name, error: category})))
+          category => console.log(JSON.stringify({event: "entity_origin_fallback", service: "sam-gov", tool: name, error: category})))
         : runOn(toolDb, entityDb, nameIndexDb, entityDb);
       const executeWithRetry = (): Promise<unknown> =>
         // One quiet retry for a transient D1 or origin network hiccup; never retry
         // ToolError, deterministic 4xx, 503 Origin busy, 504 timeouts, or D1 overload (7429).
+        // An entity origin timeout is not retried either: the origin may still be running the first query.
         run().catch(async error => {
           if (error instanceof ToolError) throw error;
+          if (error instanceof EntityOriginError && entityOriginFinal(error)) throw error;
           if (error instanceof HistoryOriginError && (error.status === 504 || error.status === 503 || (error.status !== undefined && error.status >= 400 && error.status < 500))) {
             throw error;
           }
@@ -524,7 +536,7 @@ export async function handleMessage(
       } catch (error) {
         if (error instanceof ToolError) return toolError(error.message);
         // A category only: messages can echo request text.
-        console.log(JSON.stringify({event: "tool_failed", tool: name, error: failureCategory(error)}));
+        console.log(JSON.stringify({event: "tool_failed", service: "sam-gov", tool: name, error: failureCategory(error)}));
         if (error instanceof HistoryOriginError) {
           return toolError("SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).");
         }
@@ -534,6 +546,8 @@ export async function handleMessage(
       const isDegradedResult = Boolean(
         data && typeof data === "object" && !Array.isArray(data) && (
           (data as {possibleMatchDegraded?: unknown}).possibleMatchDegraded === true ||
+          // A partial answer (a part of the question could not be checked) is never cached.
+          (data as {incomplete?: unknown}).incomplete === true ||
           (Array.isArray((data as {notes?: unknown}).notes) &&
             (data as {notes: unknown[]}).notes.some(n => typeof n === "string" && /temporarily unavailable/i.test(n)))
         ),
@@ -633,7 +647,7 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (Array.isArray(message) || typeof message !== "object" || message === null) {
     return json(rpcError(null, -32600, "Send one JSON-RPC message per request."), 400);
   }
-  const trace: CallTrace = {};
+  const trace: CallTrace = {requestId: mintRequestId()};
   const bodyBuf = env.RATE_COUNTER ? new TextEncoder().encode(body).buffer : null;
   const onCacheMiss = env.RATE_COUNTER
     ? () => withinExactLimit(request, bodyBuf, env, 120, waitUntil)
@@ -644,6 +658,9 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (!response) return new Response(null, {status: 202});
   const out = json(response);
   if (trace.cache) out.headers.set("X-1102tools-Cache", trace.cache);
+  // The tool_call line logs this ID, the one the origin's gateway logged for this call's requests.
+  if (trace.requestId) out.headers.set(REQUEST_ID_HEADER, trace.requestId);
+  if (trace.backend) out.headers.set("X-1102tools-Backend", trace.backend);
   if (trace.scope) out.headers.set("X-1102tools-Scope", trace.scope);
   if (trace.archiveYield) out.headers.set("X-1102tools-Archive-Yield", trace.archiveYield);
   // Which store answered the archive part: the origin server's history copy or D1.

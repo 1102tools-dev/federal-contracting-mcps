@@ -60,12 +60,16 @@ function d1(sqlite: DatabaseSync, log: string[] = []) {
   }})})};
 }
 
+/** The largest request body sent to the origin: its gateway and query server accept at most 128 KB. */
+let largestBody = 0;
+
 /** The origin query server's contract (POST /entities/query, {sql, params} or {batch}) over the origin copy. */
 function originFetch(sent: Sent[], urls: string[], fail = false): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     urls.push(String(input));
     if (fail) return new Response("bad gateway", {status: 502});
     const body = JSON.parse(String(init?.body));
+    largestBody = Math.max(largestBody, new TextEncoder().encode(String(init?.body)).length);
     const run = (s: {sql: string; params: unknown[]}, batch: boolean) => {
       sent.push({sql: s.sql, params: s.params ?? [], batch});
       return {results: originSqlite.prepare(s.sql).all(...(s.params as any[]) ?? [])};
@@ -111,18 +115,22 @@ test("search_exclusions: the origin copy answers every fixture question exactly 
     assert.deepEqual(fromOrigin, fromD1, `answers differ for ${JSON.stringify(args)}`);
     assert.ok(sent.length > before, `the origin answered ${JSON.stringify(args)}`);
     assert.equal(d1Log.length, d1Before, `D1 was not read for ${JSON.stringify(args)}`);
-    // A name search used each copy's name index (one main query, started from the index's candidates).
+    // A name search used each copy's name index (one main query, started from the index's candidates). The origin
+    // copy looks its index up inside that query (the index is in the same database): one request.
     if (typeof args.entity_name === "string" && !(fromD1 as any).error) {
       const mains = (log: string[]) => log.filter(sql => sql.includes("matched_names AS MATERIALIZED"));
       const originMains = mains(sent.slice(before).map(s => s.sql));
       assert.equal(originMains.length, 1, `origin name index used for ${args.entity_name}`);
-      assert.match(originMains[0], /json_each\(\?\) AS c CROSS JOIN exclusions/);
+      assert.match(originMains[0], /name_idx AS c CROSS JOIN exclusions/);
+      assert.ok(!sent.slice(before).some(s => /^SELECT s\.source_sha/.test(s.sql.trim())), "no separate index lookup");
     }
   }
   assert.ok(urls.every(url => url === "https://sam-history-origin.example/entities/query"));
   // The D1 path used its index too: one main query per name search, each from candidates.
   const d1Mains = d1Log.filter(sql => sql.includes("matched_names AS MATERIALIZED"));
   assert.ok(d1Mains.length > 0 && d1Mains.every(sql => /json_each\(\?\) AS c CROSS JOIN exclusions/.test(sql)));
+  assert.ok(largestBody > 0 && largestBody <= 128 * 1024, `largest origin request body: ${largestBody} bytes`);
+  if (process.env.SHOW_ORIGIN_BODY === "1") console.log(`largest exclusion origin request body: ${largestBody} bytes`);
   writeOrCheckSqlFixture(sent);
 });
 

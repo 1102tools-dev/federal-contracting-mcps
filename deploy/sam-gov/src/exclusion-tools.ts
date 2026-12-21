@@ -1,5 +1,5 @@
 import {dataFreshness, noMatchSummary} from "./data-freshness.ts";
-import {compactSQL, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
+import {compactSQL, foldedIndexUsable, foldedNameIndex, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type FoldedNameIndex, type NameIndexCandidates} from "./name-matching.ts";
 import {ToolError, type Database} from "./public-types.ts";
 import {entityCaveats} from "./entity-tools.ts";
 
@@ -199,8 +199,11 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
   const baseWhere = [...predicates], baseValues = [...values];
   const reordered = name ? reorderedPersonName(name) : undefined;
   const nameQueries = name ? [name, ...(reordered ? [reordered] : [])] : [];
+  // The origin's copy holds its own name index: the index lookup runs inside the search query (one request).
+  const folded = nameQueries.length && nameIndexDb && nameIndexDb === db ? foldedNameIndex("exclusions", nameQueries) : undefined;
   let candidates: NameIndexCandidates | undefined;
-  if (nameQueries.length === 1) candidates = await nameIndexCandidates(nameIndexDb, "exclusions", name!);
+  if (folded) { /* looked up inside the search query */ }
+  else if (nameQueries.length === 1) candidates = await nameIndexCandidates(nameIndexDb, "exclusions", name!);
   else if (nameQueries.length > 1) {
     // Both spellings must come from the same index generation; otherwise search without the index.
     const found = await Promise.all(nameQueries.map(q => nameIndexCandidates(nameIndexDb, "exclusions", q)));
@@ -209,7 +212,8 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
       candidates = {ids: JSON.stringify(ids), sha256: found[0]!.sha256, loadedAt: found[0]!.loadedAt};
     }
   }
-  const runQuery = async (indexed: NameIndexCandidates | undefined) => {
+  const runQuery = async (indexed: NameIndexCandidates | FoldedNameIndex | undefined) => {
+    const fold = indexed && "cte" in indexed ? indexed : undefined;
     const predicates = [...baseWhere], values = [...baseValues];
     if (name) {
       const columns = ["name", "coalesce(first_name, '') || ' ' || coalesce(middle_name, '') || ' ' || coalesce(last_name, '')", "coalesce(first_name, '') || ' ' || coalesce(last_name, '')"];
@@ -219,8 +223,9 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     }
     const clause = `${predicates.join(" AND ") || "1=1"} AND NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='exclusions' AND state='applying')`;
     // CROSS JOIN starts from the index candidates; D1 has no planner statistics.
-    const keySource = indexed ? "json_each(?) AS c CROSS JOIN exclusions ON exclusions.rowid = c.value" : "exclusions";
-    if (indexed) values.unshift(indexed.ids);
+    const keySource = fold ? fold.source("exclusions") : indexed ? "json_each(?) AS c CROSS JOIN exclusions ON exclusions.rowid = c.value" : "exclusions";
+    if (fold) values.unshift(...fold.params);
+    else if (indexed) values.unshift((indexed as NameIndexCandidates).ids);
     // The name as searched comes first (rank 0), then names starting with it (1), then names that only
     // contain its letters (2). Listed A to Z alone, "ZTE" (December 2026) showed "ENRIQUE ANTONIO HERNANDEZ
     // TERRY" and "EYVAZ TECHNIC" first and ZTE Corporation's active exclusion on page 3.
@@ -242,7 +247,7 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
       : `, counts AS MATERIALIZED (SELECT COUNT(*) AS total_records, COALESCE(SUM(CASE WHEN record_status = 'Active' COLLATE NOCASE THEN 1 ELSE 0 END), 0) AS active_records FROM matches)`;
     const totalExpr = unfiltered ? "s.row_count AS total_records" : "(SELECT total_records FROM counts) AS total_records";
     const activeExpr = unfiltered ? "NULL AS active_records" : "(SELECT active_records FROM counts) AS active_records";
-    const result = (await db.prepare(`WITH ${matching},
+    const result = (await db.prepare(`WITH ${fold ? `${fold.cte}, ` : ""}${matching},
       selected AS (SELECT e.* FROM (SELECT matched_rowid${name ? ", name_rank" : ""} FROM matches ORDER BY ${name ? "name_rank, " : ""}name COLLATE NOCASE, exclusion_id LIMIT ? OFFSET ?) k JOIN exclusions e ON e.rowid = k.matched_rowid ORDER BY ${name ? "k.name_rank, " : ""}e.name COLLATE NOCASE, e.exclusion_id)${countsCte}
       SELECT (SELECT json_group_array(json_object('row', json_object(
         'exclusion_id', exclusion_id, 'uei', uei, 'cage_code', cage_code, 'name', name,
@@ -256,12 +261,12 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
       ${totalExpr},
       ${activeExpr},
       EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='exclusions' AND state='applying') AS refreshing,
-      s.* FROM extract_status s WHERE kind = 'exclusions'`).bind(...values, size, page * size).all<Row>()).results[0];
+      ${fold ? `${fold.columns}, ` : ""}s.* FROM extract_status s WHERE kind = 'exclusions'`).bind(...values, size, page * size).all<Row>()).results[0];
     return result;
   };
-  let result = await runQuery(candidates);
-  // The index must describe the snapshot this search read; otherwise search without it.
-  if (!nameIndexMatches(candidates, result)) result = await runQuery(undefined);
+  let result = await runQuery(folded ?? candidates);
+  // Used only when the index's candidates were complete and built from the snapshot read; otherwise without it.
+  if (folded ? !foldedIndexUsable(folded, result) : !nameIndexMatches(candidates, result)) result = await runQuery(undefined);
   if (result?.refreshing) throw new ToolError("SAM.gov public exclusions data is refreshing. Try again in about 10 minutes; no exclusion determination can be made until then.");
   if (!result) throw new ToolError("SAM.gov public exclusions data has not been loaded yet; no exclusion determination can be made.");
   // A free-text filter value that no record in the file uses can only ever match nothing; say so instead

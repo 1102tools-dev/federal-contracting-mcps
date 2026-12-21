@@ -1,6 +1,7 @@
 import {dataFreshness, easternDate, entityNoMatchSummary} from "./data-freshness.ts";
-import {compactSQL, fastGlobPredicate, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
-import type {Database} from "./public-types.ts";
+import {compactSQL, fastGlobPredicate, foldedIndexUsable, foldedNameIndex, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type FoldedNameIndex, type NameIndexCandidates} from "./name-matching.ts";
+import type {Database, Statement} from "./public-types.ts";
+import {EntityOriginError} from "./entity-origin.ts";
 import {ToolError, unknownStateCodeError} from "./public-types.ts";
 import {BUSINESS, SBA, COMMON_BUSINESS_CODES} from "./entity-business-codes.ts";
 
@@ -185,17 +186,31 @@ function totals(count: number) {
 }
 export const TOTAL_RECORDS_NOTE = "More than 1,000 registrations match, so the count stops at 1,000. Every match is still searchable: results come in the same order, and later pages continue past 1,000. To narrow it, add a state, a NAICS code or more of the company name.";
 
-/** Warn only the searches that match a company whose source row this month's file garbled. */
-async function quarantineNotes(db: Database, query: {uei?: string, cage?: string, name?: string}, fileDate: string | undefined): Promise<string[]> {
-  let rows: Row[];
-  try {rows = (await db.prepare("SELECT uei, cage_code, legal_business_name FROM entity_quarantine ORDER BY uei").bind().all<Row>()).results;}
-  catch {return [];}
+const QUARANTINE_SQL = "SELECT uei, cage_code, legal_business_name, reason FROM entity_quarantine ORDER BY uei";
+/** Said when the list of skipped records could not be read: the answer may lack a note it should have. Such an
+ *  answer is marked incomplete and is not cached. */
+export const QUARANTINE_UNREAD_NOTE = "The list of SAM.gov records left out of this copy (or kept at an older version) could not be read just now, so this answer may be incomplete: a registration missing or out of date here may have no note saying so. Check SAM.gov, or try again shortly.";
+
+/** Warn only the searches that match a company whose source record was skipped: a garbled row in SAM.gov's monthly
+ *  file (not in this copy), or a daily SAM.gov API update that could not be read (reason entity_api_...; the copy
+ *  keeps the older version of that registration). */
+function quarantineNotes(rows: Row[], query: {uei?: string, cage?: string, name?: string}, fileDate: string | undefined): string[] {
   const name = query.name ? normalizedName(query.name) : "";
   const hits = rows.filter(row =>
     (query.uei && row.uei === query.uei) || (query.cage && row.cage_code === query.cage) ||
     (name && normalizedName(row.legal_business_name).includes(name)));
   const unique = [...new Map(hits.map(row => [row.uei, row])).values()].slice(0, 5);
-  return unique.map(row => `SAM.gov's ${fileDate ?? "current"} public file had a malformed record for ${row.legal_business_name} (UEI ${row.uei}), so it is not in this hosted copy. Check SAM.gov for this registration.`);
+  return unique.map(row => String(row.reason ?? "").startsWith("entity_api_")
+    ? `A newer SAM.gov update for ${row.legal_business_name} (UEI ${row.uei}) couldn't be read; this shows the last good version. Check SAM.gov for this registration.`
+    : `SAM.gov's ${fileDate ?? "current"} public file had a malformed record for ${row.legal_business_name} (UEI ${row.uei}), so it is not in this hosted copy. Check SAM.gov for this registration.`);
+}
+
+/** Whether a failed batch failed on reading the skipped-records list (its table refused or missing), not on the
+ *  search itself, time, load or the network: only then is the search worth running alone. */
+function quarantineRefused(error: unknown): boolean {
+  const reason = error instanceof EntityOriginError ? (error.status === 400 ? error.detail ?? "" : "")
+    : error instanceof Error ? error.message : String(error);
+  return /entity_quarantine/.test(reason);
 }
 
 export async function searchEntities(db: Database, args: Args, now = new Date(), nameIndexDb?: Database) {
@@ -418,9 +433,34 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
     if (status) {w.push(suppressStatusIndex ? "+e.registration_status = ?" : "e.registration_status = ?"); p.push(status === "A" ? "Active" : "Inactive");}
     return {w, p};
   };
+  // The skipped-records list matters only to a search by UEI, CAGE or name. Where the database runs batches, it is
+  // read in the same request (and snapshot) as the search; otherwise after it, only when the file skipped records.
+  const wantsQuarantine = Boolean(uei || cage || name);
+  const quarantineStatement = wantsQuarantine && typeof db.batch === "function" ? db.prepare(QUARANTINE_SQL).bind() : undefined;
+  let quarantineRows: Row[] | undefined;
+  let quarantineUnread = false;
+  const read = async (statement: Statement): Promise<Row | undefined> => {
+    if (!quarantineStatement) return (await statement.all<Row>()).results[0];
+    try {
+      const [main, quarantine] = await db.batch!([statement, quarantineStatement]);
+      quarantineRows = quarantine.results;
+      quarantineUnread = false;
+      return main.results[0];
+    } catch (error) {
+      if (!quarantineRefused(error)) throw error;
+      // The search alone: if it is refused too, its own error stands.
+      const row = (await statement.all<Row>()).results[0];
+      quarantineRows = undefined;
+      quarantineUnread = true;
+      return row;
+    }
+  };
   if (!snapshot) {
-    const candidates = name ? await nameIndexCandidates(nameIndexDb, "entities", name) : undefined;
-    const runQuery = async (indexed: NameIndexCandidates | undefined) => {
+    // The origin's copy holds its own name index: the index lookup runs inside the search query (one request).
+    const folded = name && nameIndexDb && nameIndexDb === db ? foldedNameIndex("entities", [name]) : undefined;
+    const candidates = name && !folded ? await nameIndexCandidates(nameIndexDb, "entities", name) : undefined;
+    const runQuery = async (indexed: NameIndexCandidates | FoldedNameIndex | undefined) => {
+    const fold = indexed && "cte" in indexed ? indexed : undefined;
     const {w: baseWhere, p: baseParams} = buildFilters(Boolean(indexed));
     const fullWhere = nameFilter ? [...baseWhere, nameFilter.sql] : baseWhere;
     const fullParams = nameFilter ? [...baseParams, ...nameFilter.values] : baseParams;
@@ -449,8 +489,8 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
         // Single pass over either trigram candidates or the selective filter's
         // index: binds candidate IDs once, skips the 178k nationwide DBA scan,
         // and evaluates compactSQL() at most once per GLOB survivor.
-        const source = indexed ? "json_each(?) AS c CROSS JOIN entities e ON e.rowid = c.value" : "entities e";
-        const narrowedParams = indexed ? [indexed.ids] : [];
+        const source = fold ? fold.source("entities", "e") : indexed ? "json_each(?) AS c CROSS JOIN entities e ON e.rowid = c.value" : "entities e";
+        const narrowedParams = indexed && !fold ? [(indexed as NameIndexCandidates).ids] : [];
         const baseClause = [...baseWhere, stable].join(" AND ");
         matching = `cand AS (
           SELECT e.rowid AS matched_rowid, ${KEY_COLUMNS},
@@ -561,20 +601,35 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
             ? `selected AS (SELECT e.* FROM (SELECT matched_rowid FROM matches ORDER BY ${order.join(", ")} LIMIT ? OFFSET ?) k
                 JOIN entities e ON e.rowid = k.matched_rowid ORDER BY ${order.join(", ")})`
             : `selected AS (SELECT * FROM matches ORDER BY ${[...(sbaRankExpr ? [sbaRankExpr] : []), ...order].join(", ")} LIMIT ? OFFSET ?)`;
-    const {results} = await db.prepare(`WITH ${matching},
+    return read(db.prepare(`WITH ${fold ? `${fold.cte},\n      ` : ""}${matching},
       ${selected}
       SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM ${byKeys || deferredNameSba ? "matched_keys" : "matches"} LIMIT ${TOTAL_RECORDS_CAP + 1})) AS total_records,
       (SELECT json_group_array(json_object(${projection})) FROM selected) AS records,
       EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='entities' AND state='applying') AS refreshing,
-      s.* FROM extract_status s WHERE s.kind = 'entities'`).bind(...queryParams, ...sortParams, size, page * size).all<Row>();
-    return results[0];
+      ${fold ? `${fold.columns}, ` : ""}s.* FROM extract_status s WHERE s.kind = 'entities'`).bind(...(fold ? fold.params : []), ...queryParams, ...sortParams, size, page * size));
   };
-    snapshot = await runQuery(candidates);
-    // The index must describe the snapshot this search read; otherwise search without it.
-    if (!nameIndexMatches(candidates, snapshot)) snapshot = await runQuery(undefined);
+    if (folded) {
+      snapshot = await runQuery(folded);
+      // Used only when the index's candidates were complete and built from the snapshot read; otherwise without it.
+      if (!foldedIndexUsable(folded, snapshot)) snapshot = await runQuery(undefined);
+    } else {
+      snapshot = await runQuery(candidates);
+      // The index must describe the snapshot this search read; otherwise search without it.
+      if (!nameIndexMatches(candidates, snapshot)) snapshot = await runQuery(undefined);
+    }
   }
   if (snapshot?.refreshing) throw new ToolError("SAM.gov public entity data is refreshing. Try again in about 30 minutes; confirm current registration on SAM.gov.");
   const quarantined = Number(snapshot?.quarantined_rows ?? snapshot?.rejected_rows ?? 0);
+  let skipped: string[] = [];
+  let incomplete = false;
+  if (quarantined > 0 && wantsQuarantine) {
+    if (!quarantineRows && !quarantineUnread) {
+      try {quarantineRows = (await db.prepare(QUARANTINE_SQL).bind().all<Row>()).results;}
+      catch {quarantineUnread = true;}
+    }
+    if (quarantineRows) skipped = quarantineNotes(quarantineRows, {uei, cage, name}, snapshot?.file_date);
+    else incomplete = true;
+  }
   const updatesThrough: string | null = typeof snapshot?.updates_through === "string" ? snapshot.updates_through : null;
   const freshness = updatesThrough ? dataFreshness("entity_updates", updatesThrough, now) : dataFreshness("entities", snapshot?.file_date, now);
   const provenance = {
@@ -585,7 +640,8 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
     file_name: snapshot?.file_name ?? null, file_date: snapshot?.file_date ?? null,
     ...(updatesThrough ? {updates_through: updatesThrough} : {}),
     source_url: snapshot?.source_url ?? null,
-    notes: [...freshness.notes, ...entityCaveats(updatesThrough), ...(quarantined > 0 && (uei || cage || name) ? await quarantineNotes(db, {uei, cage, name}, snapshot?.file_date) : [])],
+    notes: [...freshness.notes, ...entityCaveats(updatesThrough), ...skipped, ...(incomplete ? [QUARANTINE_UNREAD_NOTE] : [])],
+    ...(incomplete ? {incomplete: true} : {}),
   };
   if (!snapshot?.file_date) return {summary: entityNoMatchSummary(null), status: "not_loaded", totalRecords: 0, entityData: [], page, size, ...provenance};
   const rows: Row[] = JSON.parse(snapshot.records);
