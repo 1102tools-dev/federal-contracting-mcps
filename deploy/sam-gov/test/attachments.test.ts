@@ -339,3 +339,132 @@ test("get_opportunity never reports an attachment with no extracted text as ok (
   assert.equal(res2.result.structuredContent.attachment_text.status, "no_text_extracted");
   assert.equal(res2.result.structuredContent.attachment_text.text, "");
 });
+
+test("get_opportunity labels attachment text that is glyph codes (December 2026 sweep: 509 wage determinations)", async () => {
+  // Fonts with no character map extracted as ~45,000 characters of \x01\x02\x03... and were served as
+  // status "ok", so an AI was handed noise as a complete wage determination.
+  clearAttachmentBundleCache();
+  const id = "f76802fe5e284bd38a745225befc8c28";
+  const glyphs = "\u0001\n\u0002\u0003\u0004\u0005\u0006\u0007\u0003\u0002\u0008 \u000b\u0004\u0003\u000c\u0003\u0007\u0003\u0002\r\u0005\u000e\u000b\u0007".repeat(40);
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-20T00:00:00Z"),
+    JSON.stringify("2026-12-20"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "N6247827Q0011", "Custodial", "Solicitation", "2026-12-10", "2026-12-10 12:00:00", "Desc.");
+  const symbol = [..."SEE ADDENDUM IS CHECKED"].map(c => c === " " ? " " : String.fromCharCode(0xf000 + c.charCodeAt(0))).join("");
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-20T05:00:00Z",
+    total_links: 4,
+    files: [
+      {filename: "PWS.pdf", status: "ok", chars: 60, pdf_pages: 1, scanned_pages: 0, text: "--- Page 1 ---\nThe contractor shall clean all restrooms daily."},
+      {filename: "WD - 2015-5689 - Honolulu County.pdf", status: "ok", chars: 45234, pdf_pages: 2, scanned_pages: 0, text: `--- Page 1 ---\n${glyphs}\n\n--- Page 2 ---\n${glyphs}`},
+      {filename: "Attach 6_FOOD DEFENSE CHECKLIST.pdf", status: "ok_ocr", chars: 9000, pdf_pages: 2, scanned_pages: 1, text: `--- Page 1 ---\nFOOD DEFENSE CHECKLIST March 19, 2020 BACKGROUND INFORMATION\n\n--- Page 2 ---\n${glyphs}`},
+      {filename: "SF 1449.pdf", status: "ok", chars: 30, pdf_pages: 1, scanned_pages: 0, text: `--- Page 1 ---\n${symbol}`},
+    ],
+    skipped: [],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const data = res.result.structuredContent;
+  assert.deepEqual(data.attachments.files.map((f: any) => f.status), ["ok", "no_text_extracted", "partly_unreadable", "ok"]);
+  assert.equal(data.attachments.files[1].chars, 0);
+  assert.ok(data.notes.some((n: string) => /No text could be extracted from 1 of 4 attachments.*WD - 2015-5689.*sam\.gov/.test(n)), JSON.stringify(data.notes));
+  assert.ok(data.notes.some((n: string) => /Some pages of 1 of 4 attachments have no extracted text.*FOOD DEFENSE CHECKLIST.*sam\.gov/.test(n)), JSON.stringify(data.notes));
+
+  const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 2}}}, env);
+  const slice = res2.result.structuredContent.attachment_text;
+  assert.equal(slice.status, "partly_unreadable");
+  assert.match(slice.text, /^--- Page 1 ---\nFOOD DEFENSE CHECKLIST[\s\S]*--- Page 2 ---\n\[Unreadable text removed/);
+  // Page ranges still work on cleaned text.
+  const res2b: any = await handleMessage({jsonrpc: "2.0", id: 4, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 0}}}, env);
+  assert.equal(res2b.result.structuredContent.attachment_text.text, "--- Page 1 ---\nThe contractor shall clean all restrooms daily.");
+  assert.doesNotMatch(slice.text, /[\u0001-\u0008]/);
+
+  // Symbol-encoded fonts (U+F000 + ASCII) are shifted back to readable text.
+  const res3: any = await handleMessage({jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 3}}}, env);
+  assert.match(res3.result.structuredContent.attachment_text.text, /SEE ADDENDUM IS CHECKED/);
+});
+
+test("cleanAttachmentText keeps readable text that has a few stray glyph codes or bullets", () => {
+  const text = "--- Page 1 ---\n4.\u0003 Statutory Authority Permitting Other than Full and Open Competition: 41 U.S.C. 3304(a)(1).\n\uf0b7 The contractor shall provide all labor, materials and equipment.";
+  const out = cleanAttachmentText(text);
+  assert.match(out, /Statutory Authority/);
+  assert.match(out, /• The contractor shall/);
+  assert.doesNotMatch(out, /Unreadable text removed/);
+});
+
+test("get_opportunity flags PDFs whose image-less pages were never OCRed (December 2026 sweep: 768 files)", async () => {
+  // Before December 21, 2026 the extractor OCRed only pages that listed an image and dropped the rest:
+  // a 110-page solicitation kept 2 pages of text and was served as "ok".
+  clearAttachmentBundleCache();
+  const id = "5a0c3f0d8e2b4f6a9c1d2e3f4a5b6c7d";
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-20T00:00:00Z"),
+    JSON.stringify("2026-12-20"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "W50S9E26BA002", "Repair", "Solicitation", "2026-12-10", "2026-12-10 12:00:00", "Desc.");
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-14T05:00:00Z",
+    total_links: 3,
+    files: [
+      {filename: "W50S9E26BA002 Solicitation.pdf", status: "ok", chars: 90, pdf_pages: 110, scanned_pages: 0, text: "--- Page 1 ---\nSOLICITATION, OFFER AND AWARD\n\n--- Page 2 ---\nSECTION B - SUPPLIES OR SERVICES"},
+      // The current extractor tried OCR on every empty page (scanned_pages), so its blank pages are fine.
+      {filename: "Scanned SOW.pdf", status: "ok_ocr", chars: 60, pdf_pages: 3, scanned_pages: 2, text: "--- Page 1 ---\nSTATEMENT OF WORK\n\n--- Page 2 ---\nThe contractor shall repair the roof."},
+      {filename: "PWS.pdf", status: "ok", chars: 60, pdf_pages: 2, scanned_pages: 0, text: "--- Page 1 ---\nPerformance work statement\n\n--- Page 2 ---\nTasks"},
+      // OCR was tried on all 10 pages but only 2 have text: pages lost to OCR time-outs, not blank.
+      {filename: "Medical Staff Bylaws.pdf", status: "ok_ocr", chars: 60, pdf_pages: 10, scanned_pages: 10, text: "--- Page 1 ---\nBYLAWS\n\n--- Page 2 ---\nARTICLE I"},
+    ],
+    skipped: [],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const data = res.result.structuredContent;
+  assert.deepEqual(data.attachments.files.map((f: any) => f.status), ["partly_unreadable", "ok_ocr", "ok", "partly_unreadable"]);
+  assert.ok(data.notes.some((n: string) => /Some pages of 2 of 4 attachments have no extracted text.*W50S9E26BA002 Solicitation\.pdf; Medical Staff Bylaws\.pdf.*sam\.gov/.test(n)), JSON.stringify(data.notes));
+  const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 0}}}, env);
+  assert.equal(res2.result.structuredContent.attachment_text.status, "partly_unreadable");
+});
+
+test("get_opportunity says when a bundle stopped at the time limit or skipped files (December 2026 sweep: 205-link notice)", async () => {
+  // A 205-link notice hit the per-notice time limit after 148 files. The answer said "9 of 148 attachments"
+  // and nothing about the 56 links never read or the oversized drawing set, so the bundle looked complete.
+  clearAttachmentBundleCache();
+  const id = "69f715478a7e498ea844802a588fe4bd";
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-20T00:00:00Z"),
+    JSON.stringify("2026-12-20"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "N4008527R0001", "HVAC repair", "Solicitation", "2026-12-20", "2026-12-20 12:00:00", "Desc.");
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-21T04:04:00Z",
+    total_links: 205,
+    files: [
+      {filename: "4153020.pdf", status: "ok_ocr", chars: 40, pdf_pages: 1, scanned_pages: 1, text: "--- Page 1 ---\nMECHANICAL DEMOLITION PLAN"},
+      {filename: "SOW.pdf", status: "ok", chars: 30, pdf_pages: 1, scanned_pages: 0, text: "--- Page 1 ---\nStatement of work"},
+    ],
+    skipped: [
+      {filename: "DrawingsAsOne.pdf", status: "skipped_oversized"},
+      {status: "notice_time_capped", remaining_links: 56},
+    ],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const notes: string[] = res.result.structuredContent.notes;
+  assert.ok(notes.some(n => /56 more attachment links .*not read yet.*sam\.gov/.test(n)), JSON.stringify(notes));
+  assert.ok(notes.some(n => /1 attachment could not be extracted.*DrawingsAsOne\.pdf.*attachments\.skipped/.test(n)), JSON.stringify(notes));
+
+  // A complete bundle with nothing skipped gets no such notes.
+  clearAttachmentBundleCache();
+  const env2: any = {...env, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: {...bundle, skipped: []}})};
+  const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env2);
+  assert.ok(!res2.result.structuredContent.notes.some((n: string) => /not read yet|could not be extracted/.test(n)), JSON.stringify(res2.result.structuredContent.notes));
+});

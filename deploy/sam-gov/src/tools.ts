@@ -9,6 +9,7 @@ import {
   fetchAttachmentBundle,
   MAX_MCP_ATTACHMENT_MAX_CHARS,
   NO_TEXT_STATUS,
+  PARTLY_UNREADABLE_STATUS,
   type AttachmentsBucket,
   type RawAttachmentBundle,
 } from "./attachments.ts";
@@ -1644,14 +1645,33 @@ function buildAttachmentNotes(
   }
   const hasExtractedFiles = Boolean(att.attachments && att.attachments.total_files > 0);
   if (hasExtractedFiles) {
-    const empty = (att.attachments?.files ?? []).filter(f => f.status === NO_TEXT_STATUS || (f.chars === 0 && f.status === "needs_ocr"));
-    if (!empty.length) return [...freshnessNotes];
-    const names = empty.slice(0, 5).map(f => f.filename).join("; ");
-    const more = empty.length > 5 ? ` and ${empty.length - 5} more` : "";
-    return [
-      `No text could be extracted from ${empty.length} of ${att.attachments!.total_files} attachment${att.attachments!.total_files === 1 ? "" : "s"} (likely scanned or image-only pages): ${names}${more}. Their content is not in this answer; open the sam.gov link to read them.`,
-      ...freshnessNotes,
-    ];
+    const files = att.attachments?.files ?? [];
+    const total = att.attachments!.total_files;
+    const list = (fs: typeof files) => fs.slice(0, 5).map(f => f.filename).join("; ") + (fs.length > 5 ? ` and ${fs.length - 5} more` : "");
+    const out: string[] = [];
+    const empty = files.filter(f => f.status === NO_TEXT_STATUS || f.status === "needs_ocr");
+    if (empty.length) {
+      out.push(`No text could be extracted from ${empty.length} of ${total} attachment${total === 1 ? "" : "s"} (scanned or image-only pages, or fonts with no character map): ${list(empty)}. Their content is not in this answer; open the sam.gov link to read them.`);
+    }
+    const partial = files.filter(f => f.status === PARTLY_UNREADABLE_STATUS || f.status === "ok_ocr_partial");
+    if (partial.length) {
+      out.push(`Some pages of ${partial.length} of ${total} attachment${total === 1 ? "" : "s"} have no extracted text (scanned pages that were not OCRed, fonts with no character map, or OCR that did not finish; a few may be blank): ${list(partial)}. Compare pdf_pages with the pages in the text, and open the sam.gov link to read the rest.`);
+    }
+    // Files that were never extracted must be named too, or the bundle reads as complete.
+    const skipped = (Array.isArray(att.attachments?.skipped) ? att.attachments!.skipped : [])
+      .filter((s): s is Record<string, unknown> => Boolean(s) && typeof s === "object");
+    const remaining = skipped
+      .filter(s => s.status === "notice_time_capped")
+      .reduce((n, s) => n + (typeof s.remaining_links === "number" ? s.remaining_links : 0), 0);
+    if (remaining > 0) {
+      out.push(`Extraction of this notice's attachments stopped at the time limit: ${remaining} more attachment link${remaining === 1 ? " was" : "s were"} not read yet (they are retried on the next run). Their content is not in this answer; open the sam.gov link to read them.`);
+    }
+    const skippedFiles = skipped.filter(s => s.status !== "notice_time_capped");
+    if (skippedFiles.length) {
+      const names = skippedFiles.map(s => (typeof s.filename === "string" && s.filename) || "unnamed file");
+      out.push(`${skippedFiles.length} attachment${skippedFiles.length === 1 ? "" : "s"} could not be extracted (${names.slice(0, 5).join("; ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}; see attachments.skipped for each reason); open the sam.gov link to read ${skippedFiles.length === 1 ? "it" : "them"}.`);
+    }
+    return [...out, ...freshnessNotes];
   }
   if (att.hasBucket && att.attachments) {
     // A bundle exists but every file was skipped (login-restricted, oversized, unsupported, ...).
