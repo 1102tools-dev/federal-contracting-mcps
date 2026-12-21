@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **269 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **271 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 269 offline Worker tests (~1.8s)
+npm test                       # 271 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 10: NAICS Size-Standard Exceptions and Exclusion Name Order
+
+- **Silent error:** the monthly entity file marks a NAICS code E when the code has size-standard exceptions (541330's military engineering, 541519's IT value-added reseller, 541715's aircraft standards); a separate exception string holds one Y/N per standard. The loader read E as small, so `search_entities` with assertions said `sbaSmallBusiness: "Y"` for firms SAM.gov rates not small under every standard: Booz Allen Hamilton (CAGE 17038) for 541330, 541519 and 541715; VWER, JV LLC for 562910 ("NN"); BG INS, LLC for 531120 and 531190 ("NN").
+- **Fix:** the loader reads the exception string: `sbaSmallBusiness` is the code's own standard (the first flag) and `sizeStandardExceptions` lists every standard's flag in SAM.gov's order; with no exception string the flag is left out, never assumed. Until the next monthly file is loaded, the Worker drops the stored flag for codes loaded the old way, adds `sbaSmallBusinessNote`, and the answer notes that the flag is not given and to check SAM.gov.
+- **Silent error:** `search_exclusions` listed name matches A to Z with no ranking, and names match on letters across word breaks, so "ZTE" and "ZTE Corporation" returned 26 records whose first page was "ENRIQUE ANTONIO HERNANDEZ TERRY", "EYVAZ TECHNIC" and similar; ZTE Corporation's active exclusion was on page 3, where a responsibility check reading the first page would miss it.
+- **Fix:** a record whose name is the name searched comes first (company suffixes and "Last, First" handled as before), then names that start with it, then the rest A to Z. Totals and paging are unchanged.
+- **Tests:** "a NAICS code with size-standard exceptions loaded before exception flags were read is not claimed small", "a firm's own name comes first, ahead of names that only contain the letters" (Worker) and `test_naics_exception_flag_comes_from_the_exception_string_not_assumed_small` (loader); all fail before the fix. Worker **270 passed, 1 skipped**; SAM loader suite **161 passed**.
 
 ### 2026-12-21 Sweep Round 9: Agency Text That Matches No SAM.gov Name
 

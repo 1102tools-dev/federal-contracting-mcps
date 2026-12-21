@@ -116,9 +116,18 @@ function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | 
       }
       delete entry.naicsSmallBusinessIndicator;
     }
+    // Loaded before the exception string was read: the extract's E (the code has size-standard exceptions)
+    // was stored as small. E alone does not mean small (December 2026: Booz Allen's 541330, 541519 and
+    // 541715 were served "Y"; SAM.gov says N under every standard), so the flag is unknown until reloaded.
+    if (entry && typeof entry === "object" && entry.naicsException === "Y" && !Object.hasOwn(entry, "sizeStandardExceptions")) {
+      delete entry.sbaSmallBusiness;
+      entry.sbaSmallBusinessNote = LEGACY_EXCEPTION_NOTE;
+    }
   }
   return value;
 }
+
+export const LEGACY_EXCEPTION_NOTE = "This NAICS code has size-standard exceptions, and this copy of the monthly file did not keep which standards the entity is small under, so small-business status for this code is not given here. Check the entity's NAICS size-standard answers on SAM.gov.";
 
 export function certificationLapsed(exit: unknown, now: Date): boolean | null {
   if (typeof exit !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(exit.slice(0, 10))) return null;
@@ -537,6 +546,8 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     where: buildFilters(true).w.map(w => w.replaceAll("e.", "entities.")), values: buildFilters(true).p, query: name, snapshot, nameIndexDb,
   }) : {};
   const entityData = rows.map(row => entity(row, sections, now, snapshot?.file_date));
+  const exceptionCodes = entityData.filter(e => e.assertions?.goodsAndServices?.naicsList?.some?.((n: Row) => n?.sbaSmallBusinessNote === LEGACY_EXCEPTION_NOTE)).length;
+  if (exceptionCodes) provenance.notes.push(`${exceptionCodes} registration${exceptionCodes === 1 ? " on this page lists" : "s on this page list"} NAICS codes with size-standard exceptions (such as 541330, 541519 or 541715) whose small-business status is not given (see sbaSmallBusinessNote). Do not read a missing flag as small or not small; check SAM.gov.`);
   const expiredSinceFile = entityData.filter(e => e.entityRegistration?.registrationStatusNote).length;
   if (expiredSinceFile) {
     provenance.notes.push(`${expiredSinceFile} registration${expiredSinceFile === 1 ? "" : "s"} on this page ${expiredSinceFile === 1 ? "is" : "are"} listed as Active in the ${snapshot.file_date} file but ${expiredSinceFile === 1 ? "has" : "have"} passed ${expiredSinceFile === 1 ? "its" : "their"} registrationExpirationDate since then, so ${expiredSinceFile === 1 ? "it is" : "they are"} shown as Inactive (see registrationStatusNote). The Active filter and totalRecords still follow the file. Confirm current status on SAM.gov.`);
