@@ -22,7 +22,7 @@
   "batch": true
  },
  {
-  "sql": "SELECT uei, cage_code, legal_business_name, reason FROM entity_quarantine ORDER BY uei",
+  "sql": "SELECT q.uei, q.cage_code, q.legal_business_name, q.reason, EXISTS(SELECT 1 FROM entities e WHERE e.uei = q.uei) AS present FROM entity_quarantine q ORDER BY q.uei",
   "params": [],
   "batch": true
  },

@@ -1,26 +1,22 @@
-"""Sync the SAM trigram name index (sam-gov-name-index) with sam-gov-entities.
+"""Build the SAM trigram name index for a D1-shaped copy of the public entity and exclusion tables.
 
-Reads every entity and exclusion name from sam-gov-entities (reads only),
-compares fingerprints, and writes only rows whose names changed. The index
-only narrows name searches; the Worker still checks every match exactly.
+The Cloudflare D1 copy and its scheduled sync are retired (December 2026); the origin server's copy builds its own
+index (deploy/origin/sam-entities/sync.py, which uses compact() from here so both fold names alike). sync() remains
+for the tests that check the Worker's D1 code path answers as the origin path does (tests/sam_exclusion_parity_dbs.py).
 
-Cost rules (D1 bills rows written past 50M per billing cycle):
-- A sync estimated at SMALL_SYNC_ROWS or less always runs (daily exclusion
-  changes are a few hundred rows).
-- A larger sync (first build, or a full reload that changed rowids) runs only
-  when this cycle's account writes plus the estimate stay under
-  MONTHLY_CEILING, unless --allow-paid-rows explicitly covers it.
-- --max-rows is a hard stop on measured rows written for the whole run.
+It reads every name, compares fingerprints, and writes only rows whose names changed. The index only narrows name
+searches; the Worker still checks every match exactly. A sync estimated past SMALL_SYNC_ROWS runs only when the
+caller's account rows plus the estimate stay under MONTHLY_CEILING, or allow_paid_rows covers it; max_rows is a
+hard stop on rows written.
 """
-import argparse, hashlib, json, sys
+import hashlib, json, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from load_sam_public import D1, quote, WORKER_DIR  # noqa: E402
+from load_sam_public import quote  # noqa: E402
 
 SMALL_SYNC_ROWS = 250_000
 MONTHLY_CEILING = 40_000_000
-DEFAULT_MAX_ROWS = 3_000_000
 READ_PAGE = 5000
 WRITE_BYTES = 60_000
 
@@ -124,11 +120,6 @@ def write_batch(kind, columns, rowids, rewrite, source_rows):
     return statements
 
 
-def account_written():
-    from sam_public_incremental import account_month_written, billing_period
-    return account_month_written(billing_period())
-
-
 def sync(source, index, kind, max_rows, allow_paid_rows, written_so_far, account=None, dry_run=False):
     result = {"kind": kind}
     before = snapshot(source, kind)
@@ -144,7 +135,8 @@ def sync(source, index, kind, max_rows, allow_paid_rows, written_so_far, account
     if dry_run:
         return dict(result, skipped="dry run; nothing written")
     if estimate > SMALL_SYNC_ROWS:
-        account = account if account is not None else account_written()
+        if account is None:
+            raise ValueError(f"{kind}: pass account (rows already written this billing cycle) for a sync of {estimate} rows")
         result["account_month_written"] = account
         if not (account + estimate <= MONTHLY_CEILING or estimate <= allow_paid_rows):
             return dict(result, skipped=f"waiting: {estimate} rows would take this billing cycle past the {MONTHLY_CEILING:,} ceiling; runs after the cycle resets")
@@ -163,32 +155,3 @@ def sync(source, index, kind, max_rows, allow_paid_rows, written_so_far, account
     written += sum(int(r.get("meta", {}).get("rows_written", 0)) for r in response)
     return dict(result, rows_written=written, current=True)
 
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--remote", action="store_true", required=True)
-    parser.add_argument("--kind", choices=["entities", "exclusions", "all"], default="all")
-    parser.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS, help="hard stop on measured rows written for the run")
-    parser.add_argument("--allow-paid-rows", type=int, default=0, help="run a sync up to this many rows even past the monthly ceiling")
-    parser.add_argument("--dry-run", action="store_true", help="read and plan only; write nothing")
-    args = parser.parse_args(argv)
-    source, index = D1("remote", "sam-gov-entities"), D1("remote", "sam-gov-name-index")
-    if not args.dry_run:
-        schema = (WORKER_DIR / "name-index-schema.sql").read_text()
-        index.api({"sql": "\n".join(line for line in schema.splitlines() if not line.startswith("--"))})
-    output, written, failed = [], 0, False
-    for kind in ["entities", "exclusions"] if args.kind == "all" else [args.kind]:
-        try:
-            result = sync(source, index, kind, args.max_rows, args.allow_paid_rows, written, dry_run=args.dry_run)
-            written += result.get("rows_written", 0)
-            output.append(result)
-        except Exception as exc:
-            failed = True
-            output.append({"kind": kind, "error": str(exc)})
-    print(json.dumps(output, indent=2))
-    if failed:
-        raise SystemExit(1)
-
-
-if __name__ == "__main__":
-    main()

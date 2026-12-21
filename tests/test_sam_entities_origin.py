@@ -9,6 +9,8 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -676,6 +678,29 @@ class ExclusionParityTests(unittest.TestCase):
         finally:
             conn.close()
             plain.close()
+
+    def test_query_server_answers_the_status_count_of_missing_quarantined_registrations(self):
+        # get_data_status counts only skipped registrations missing from the copy (wave 3: 4 skipped, 3 back from the
+        # API). Its SQL, read from the Worker source, must pass the origin query server's authorizer.
+        source = (ROOT / 'deploy/sam-gov/src/exclusion-tools.ts').read_text()
+        sql = re.search(r'const MISSING_QUARANTINE_SQL = "([^"]+)";', source).group(1)
+        path = Path(self.tmp.name) / 'status-copy.sqlite'
+        shutil.copy(self.built['origin'], path)
+        plain = sqlite3.connect(path)
+        try:
+            present = plain.execute('SELECT uei FROM entities LIMIT 1').fetchone()[0]
+            plain.executemany('INSERT INTO entity_quarantine VALUES (?,?,?,?)',
+                              [(present, '', 'IN THE COPY', 'ambiguous_merged_registration'), ('RC9LFKC1MFU3', '', 'MISSING', 'ambiguous_merged_registration')])
+            plain.commit()
+        finally:
+            plain.close()
+        conn = self.server.connect(str(path))
+        try:
+            self.server.validate_statement({'sql': sql, 'params': []})
+            [out] = self.server.run_statements(conn, [(sql, [])], False)
+            self.assertEqual(out['results'], [{'missing': 1}])
+        finally:
+            conn.close()
 
     def test_authorizer_still_refuses_other_tables_schema_and_writes(self):
         plain = sqlite3.connect(self.built['origin'])

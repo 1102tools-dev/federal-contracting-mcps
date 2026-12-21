@@ -113,6 +113,13 @@ const AGENCY_CODE_HINT = "Codes in the file include HHS, OPM, OFAC, DOJ, HUD, EP
 /** extract_status columns only the origin copy's loader keeps, for its entity updates. On the exclusions row they
  *  mean nothing, and get_data_status should show the same exclusion status from either copy. */
 const ORIGIN_ENTITY_COLUMNS = ["base_sha256", "api_rows", "updates_through", "api_backfill_at"];
+/** Columns left out of get_data_status. database_bytes and load_seconds were the retired D1 copy's database size
+ *  and load time, and the origin copy carried them over unchanged (December 2026: 4.36 GB on both rows, while the
+ *  one origin file holding entities and exclusions together was about 5 GB), so they were wrong figures. */
+const HIDDEN_STATUS_COLUMNS = ["database_bytes", "load_seconds"];
+/** Skipped source records whose registration is not in the copy at all. A record SAM.gov's API has since supplied
+ *  (or a daily API update that could not be read, where the older version stays) is not missing. */
+const MISSING_QUARANTINE_SQL = "SELECT COUNT(*) AS missing FROM entity_quarantine q WHERE NOT EXISTS (SELECT 1 FROM entities e WHERE e.uei = q.uei)";
 const STATUS_SQL = "SELECT s.*, EXISTS(SELECT 1 FROM public_refresh_runs r WHERE r.kind=s.kind AND r.state='applying') AS refreshing FROM extract_status s WHERE kind IN (?) ORDER BY kind";
 /** Entities from db; exclusions from exclusionDb when they are read from another copy (the origin's or D1's,
  *  each switched separately), else from db too. */
@@ -122,14 +129,23 @@ export async function getPublicDataStatus(db: Database, now = new Date(), exclus
   const rows = !exclusionDb || exclusionDb === db
     ? await read(db, ["entities", "exclusions"])
     : (await Promise.all([read(db, ["entities"]), read(exclusionDb, ["exclusions"])])).flat();
+  const entityRow = rows.find(row => row.kind === "entities");
+  // Counted only when the source skipped records; unreadable here, the old count stands (it can only overstate).
+  const skippedRows = Number(entityRow?.quarantined_rows ?? entityRow?.rejected_rows ?? 0);
+  let missing = 0;
+  if (skippedRows > 0) {
+    try {missing = Number((await db.prepare(MISSING_QUARANTINE_SQL).bind().all<Row>()).results[0]?.missing ?? 0);}
+    catch {missing = skippedRows;}
+  }
   const status = (kind: string) => {
     const found = rows.find(row => row.kind === kind);
-    const row = found && kind === "exclusions" ? Object.fromEntries(Object.entries(found).filter(([key]) => !ORIGIN_ENTITY_COLUMNS.includes(key))) : found;
-    const quarantined = Number(row?.quarantined_rows ?? row?.rejected_rows ?? 0);
+    const hidden = kind === "exclusions" ? [...ORIGIN_ENTITY_COLUMNS, ...HIDDEN_STATUS_COLUMNS] : HIDDEN_STATUS_COLUMNS;
+    const row = found && Object.fromEntries(Object.entries(found).filter(([key]) => !hidden.includes(key)));
     // The origin's entity copy is updated daily: its freshness is the last SAM.gov day applied.
     const updatesThrough = kind === "entities" && typeof row?.updates_through === "string" ? row.updates_through : null;
     const freshness = updatesThrough ? dataFreshness("entity_updates", updatesThrough, now) : dataFreshness(kind as "entities" | "exclusions", row?.file_date, now);
-    const notes = [...freshness.notes, ...(kind === "entities" ? [...entityCaveats(updatesThrough), ...(quarantined > 0 ? [`${quarantined} malformed source rows were quarantined and excluded from this hosted mirror; coverage is incomplete.`] : [])] : [...CAVEATS])];
+    const caveats = entityCaveats(updatesThrough, {fileDate: row?.file_date, backfillAt: row?.api_backfill_at});
+    const notes = [...freshness.notes, ...(kind === "entities" ? [...caveats, ...(missing > 0 ? [`${missing} malformed source ${missing === 1 ? "row was" : "rows were"} quarantined and ${missing === 1 ? "is" : "are"} missing from this hosted copy; coverage is incomplete.`] : [])] : [...CAVEATS])];
     if (row?.refreshing) notes.push(kind === "entities"
       ? "SAM.gov public entity data is refreshing; try again in about 30 minutes. The listed source describes the last completed refresh."
       : "SAM.gov public exclusions data is refreshing; try again in about 10 minutes. The listed source describes the last completed refresh.");

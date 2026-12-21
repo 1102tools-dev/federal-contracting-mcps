@@ -12,12 +12,16 @@ export const ENTITY_CAVEATS = [
   "Confirm current registration status on SAM.gov before relying on this monthly public extract.",
   "Active means the registration is active in this file, not that an SBA certification is current. SBA codes can remain after an 8(a) certification exit date; check certificationExitDate and confirm current certification with SBA before relying on it.",
 ];
-/** The caveats for the origin server's copy: the monthly file with SAM.gov's API record for every registration
- *  that was active or recently expired at its build, and for every one updated since, through updatesThrough. */
-export function entityCaveats(updatesThrough?: string | null): string[] {
+/** The caveats for the origin server's copy: SAM.gov's monthly public file, with SAM.gov's API record for every
+ *  registration SAM.gov changed since, through updatesThrough. Only after a full API refresh (backfillAt) is every
+ *  active registration SAM.gov's API record; until then the rest, SBA certifications and some business types
+ *  included, are as of the monthly file (December 2026: about 57,000 of 913,000 rows came from the API). */
+export function entityCaveats(updatesThrough?: string | null, base: {fileDate?: string | null, backfillAt?: string | null} = {}): string[] {
   if (!updatesThrough) return ENTITY_CAVEATS;
   return [ENTITY_CAVEATS[0],
-    `Registrations come from SAM.gov's Entity Management API, updated daily through ${updatesThrough} (SAM.gov's US Eastern date), over SAM.gov's monthly public file. Confirm current registration status on SAM.gov before relying on it.`,
+    base.backfillAt
+      ? `Registrations come from SAM.gov's Entity Management API, updated daily through ${updatesThrough} (SAM.gov's US Eastern date), over SAM.gov's monthly public file. Confirm current registration status on SAM.gov before relying on it.`
+      : `Registrations SAM.gov changed since its ${base.fileDate ?? "latest"} monthly public file are updated daily from its Entity Management API, through ${updatesThrough} (SAM.gov's US Eastern date). Other registrations, including their SBA certifications and some business types, are as of the monthly file. Confirm current registration status on SAM.gov before relying on it.`,
     ENTITY_CAVEATS[2]];
 }
 /** SAM.gov's monthly public file puts the latest registration submission in its "initial registration date"
@@ -28,7 +32,7 @@ const fromEntityApi = (raw: Row) => raw?.source === "entity_api";
 const stringField = (description: string, maxLength = 200) => ({type: "string", maxLength, description});
 export const ENTITY_TOOL = {
   name: "search_entities",
-  description: "Answer SAM registration and socioeconomic questions: women-owned/WOSB/EDWOSB, veteran-owned/SDVOSB, HUBZone, 8(a), and small business. Search the monthly public extract by UEI, CAGE, name, NAICS and state; filters combine. any_naics includes secondary codes. Search defaults Active; UEI/CAGE includes inactive. Use the labeled business or SBA code filters below. For NAICS-specific small-business status, request assertions or All and check sbaSmallBusiness; 2X means for-profit, not small. Codes and active registration do not prove current SBA certification; check certificationExitDate and confirm SBA/SAM.gov status. Public-display opt-outs are excluded. Up to 10 records/page.",
+  description: "Answer SAM registration and socioeconomic questions: women-owned/WOSB/EDWOSB, veteran-owned/SDVOSB, HUBZone, 8(a), and small business. Search SAM.gov's monthly public file, with registrations SAM.gov changed since updated daily, by UEI, CAGE, name, NAICS and state; filters combine. any_naics includes secondary codes. Search defaults Active; UEI/CAGE includes inactive. Use the labeled business or SBA code filters below. For NAICS-specific small-business status, request assertions or All and check sbaSmallBusiness; 2X means for-profit, not small. Codes and active registration do not prove current SBA certification; check certificationExitDate and confirm SBA/SAM.gov status. Public-display opt-outs are excluded. Up to 10 records/page.",
   inputSchema: {
     type: "object", properties: {
       uei: {type: "string", pattern: "^[A-Za-z0-9]{12}$", description: "Exact 12-character UEI."},
@@ -186,7 +190,9 @@ function totals(count: number) {
 }
 export const TOTAL_RECORDS_NOTE = "More than 1,000 registrations match, so the count stops at 1,000. Every match is still searchable: results come in the same order, and later pages continue past 1,000. To narrow it, add a state, a NAICS code or more of the company name.";
 
-const QUARANTINE_SQL = "SELECT uei, cage_code, legal_business_name, reason FROM entity_quarantine ORDER BY uei";
+/** present: the registration is in the copy anyway (SAM.gov's API has since supplied a record the monthly file
+ *  garbled), so it needs no "not in this copy" note. */
+const QUARANTINE_SQL = "SELECT q.uei, q.cage_code, q.legal_business_name, q.reason, EXISTS(SELECT 1 FROM entities e WHERE e.uei = q.uei) AS present FROM entity_quarantine q ORDER BY q.uei";
 /** Said when the list of skipped records could not be read: the answer may lack a note it should have. Such an
  *  answer is marked incomplete and is not cached. */
 export const QUARANTINE_UNREAD_NOTE = "The list of SAM.gov records left out of this copy (or kept at an older version) could not be read just now, so this answer may be incomplete: a registration missing or out of date here may have no note saying so. Check SAM.gov, or try again shortly.";
@@ -196,9 +202,9 @@ export const QUARANTINE_UNREAD_NOTE = "The list of SAM.gov records left out of t
  *  keeps the older version of that registration). */
 function quarantineNotes(rows: Row[], query: {uei?: string, cage?: string, name?: string}, fileDate: string | undefined): string[] {
   const name = query.name ? normalizedName(query.name) : "";
-  const hits = rows.filter(row =>
+  const hits = rows.filter(row => !(Number(row.present) && !String(row.reason ?? "").startsWith("entity_api_")) && (
     (query.uei && row.uei === query.uei) || (query.cage && row.cage_code === query.cage) ||
-    (name && normalizedName(row.legal_business_name).includes(name)));
+    (name && normalizedName(row.legal_business_name).includes(name))));
   const unique = [...new Map(hits.map(row => [row.uei, row])).values()].slice(0, 5);
   return unique.map(row => String(row.reason ?? "").startsWith("entity_api_")
     ? `A newer SAM.gov update for ${row.legal_business_name} (UEI ${row.uei}) couldn't be read; this shows the last good version. Check SAM.gov for this registration.`
@@ -635,12 +641,14 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
   const provenance = {
     ...freshness,
     source: updatesThrough
-      ? "SAM.gov Entity Management API (public records), updated daily, over the SAM.gov public Entity Registration monthly V2 extract"
+      ? snapshot?.api_backfill_at
+        ? "SAM.gov Entity Management API (public records), updated daily, over the SAM.gov public Entity Registration monthly V2 extract"
+        : "SAM.gov public Entity Registration monthly V2 extract, with registrations SAM.gov changed since updated daily from its Entity Management API (public records)"
       : "SAM.gov public Entity Registration monthly V2 extract",
     file_name: snapshot?.file_name ?? null, file_date: snapshot?.file_date ?? null,
     ...(updatesThrough ? {updates_through: updatesThrough} : {}),
     source_url: snapshot?.source_url ?? null,
-    notes: [...freshness.notes, ...entityCaveats(updatesThrough), ...skipped, ...(incomplete ? [QUARANTINE_UNREAD_NOTE] : [])],
+    notes: [...freshness.notes, ...entityCaveats(updatesThrough, {fileDate: snapshot?.file_date, backfillAt: snapshot?.api_backfill_at}), ...skipped, ...(incomplete ? [QUARANTINE_UNREAD_NOTE] : [])],
     ...(incomplete ? {incomplete: true} : {}),
   };
   if (!snapshot?.file_date) return {summary: entityNoMatchSummary(null), status: "not_loaded", totalRecords: 0, entityData: [], page, size, ...provenance};

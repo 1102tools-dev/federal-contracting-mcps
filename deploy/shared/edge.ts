@@ -1486,11 +1486,14 @@ export function withToolCallLog<E, C = unknown>(
 
 // --- Per-address request limits ---------------------------------------------
 //
-// Every caller gets REQUEST_LIMITER's limit (120 a minute per address). AI
-// platforms funnel all their users through a few addresses: every Claude
-// user arrives from Anthropic's outbound range, every ChatGPT user from
-// OpenAI's connector ranges. Calls from those published ranges use
-// AI_LIMITER (600 a minute per address) when the Worker has it, so one
+// REQUEST_LIMITER and AI_LIMITER are coarse flood guards: Cloudflare's
+// per-location rate-limit bindings, with the limit set in each Worker's
+// wrangler.jsonc (1200 a minute per address in the SAM.gov Worker). The
+// per-person limits (120 a minute, PLATFORM_PER_MINUTE for an AI platform
+// address) are the exact tallies below. AI platforms funnel all their users
+// through a few addresses: every Claude user arrives from Anthropic's
+// outbound range, every ChatGPT user from OpenAI's connector ranges. Calls
+// from those published ranges use AI_LIMITER when the Worker has it, so one
 // platform address isn't capped like one person. The ranges below come from
 // the companies' own allowlists; refresh them with
 // scripts/refresh_ai_platform_ranges.py. An address they miss keeps the

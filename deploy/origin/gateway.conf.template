@@ -167,7 +167,7 @@ server {
     # SAM.gov entities and exclusions (the sam-entities service, compose profile
     # "entities"). Resolved per request through a variable, so the gateway starts
     # and the archive keeps answering on a host where that service does not run;
-    # the Worker then falls back to D1 at once (502).
+    # the Worker then answers "temporarily unavailable" at once (502).
     location = /entities/query {
         limit_except POST { deny all; }
         # Keep request bodies (up to the server's 128k) in memory: the default 16k buffer wrote the Worker's

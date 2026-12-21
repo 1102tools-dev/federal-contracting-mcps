@@ -4,10 +4,9 @@ import {REQUEST_ID_HEADER} from "../../shared/edge.ts";
 
 /** The origin server's SAM.gov public copy: entities (monthly public file + daily Entity Management API
  *  updates) and exclusions (SAM.gov's daily public exclusions file), in one database with its own name index.
- *  Each dataset has its own switch (ENTITY_ORIGIN, EXCLUSION_ORIGIN). While a switch is on the origin is read
- *  first and D1 answers while the origin is unreachable, labeled degraded. The fallback is one entry per
- *  dataset in D1_FALLBACK: once the origin copy is proven, setting it to false makes an unreachable origin an
- *  error ("temporarily unavailable") instead of a D1 answer, with no other change. */
+ *  Each dataset has its own switch (ENTITY_ORIGIN, EXCLUSION_ORIGIN), both on in production. There is no D1
+ *  fallback in production: D1_FALLBACK is false for both datasets and the D1 copies are no longer bound, so an
+ *  unreachable origin answers "temporarily unavailable". The fallback code path remains for tests and local runs. */
 export class EntityOriginError extends Error {
   readonly category: string;
   /** The origin's HTTP status, when it answered with one (400 refused, 503 busy, 504 query timed out). */
@@ -42,8 +41,8 @@ export const EXCLUSION_ORIGIN_DEGRADED_NOTE = "The origin server's SAM.gov exclu
 export type OriginDataset = "entities" | "exclusions";
 type OriginEnv = {ENTITY_ORIGIN?: string; EXCLUSION_ORIGIN?: string; HISTORY_ORIGIN_URL?: string; ORIGIN_SECRET?: string};
 
-/** Whether D1 still answers while the origin copy of a dataset is unreachable. Kept until each copy is proven;
- *  removing the fallback is then this one change (the code paths and tests for false are already in place). */
+/** Whether D1 answers while the origin copy of a dataset is unreachable. False for both since the origin copies
+ *  were proven (December 2026); an unreachable origin is then an error, never a D1 answer. */
 export const D1_FALLBACK: Readonly<Record<OriginDataset, boolean>> = {entities: false, exclusions: false};
 
 export const ORIGIN_DEGRADED_NOTES: Readonly<Record<OriginDataset, string>> = {

@@ -5,11 +5,9 @@ This Cloudflare Worker has only a scheduled handler: no route, workers.dev addre
 | Workflow | Cloudflare cron (UTC) | Central time | Notes |
 | --- | --- | --- | --- |
 | SAM opportunities | `15 */2 * * *` | Every two hours at :15 (odd hours CDT, even hours CST) | |
-| SAM public entities/exclusions | `15 */4 * * *` | Every four hours at :15 (03/07/11/15/19/23 CDT; 02/06/10/14/18/22 CST) | |
-| SAM public exclusions window | `45 12-17 * * *` | Hourly 12:45-17:45 UTC | SAM posts each day's exclusions file between about 12:15 and 16:15 UTC; this loads it within the hour (until December 2026 only the 16:15 run found it, and a 05:10 Central check never did) |
 | Hosted health | `7,37 * * * *` | Every hour at :07 and :37 | Also on GitHub's own hourly schedule (dead-man) |
 
-Acquisition.gov and eCFR copies, the SAM archive and the SAM attachments job run on the Origin server itself (`deploy/origin` timers), so they have no cron here. The live Worker's schedules must be exactly these four (a test checks `wrangler.jsonc` against the dispatch table); check with `GET /accounts/{account}/workers/scripts/1102tools-scheduler/schedules` after a deploy.
+SAM.gov entities and exclusions, Acquisition.gov and eCFR copies, the SAM archive and the SAM attachments job run on the Origin server itself (`deploy/origin` timers), so they have no cron here. The live Worker's schedules must be exactly these two (a test checks `wrangler.jsonc` against the dispatch table); check with `GET /accounts/{account}/workers/scripts/1102tools-scheduler/schedules` after a deploy.
 
 Before dispatch, the Worker checks for queued, in-progress, requested, waiting and pending runs. An active run or an unreadable status response prevents dispatch. The workflow concurrency controls protect the remaining race between checking and dispatching.
 

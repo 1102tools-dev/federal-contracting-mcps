@@ -46,6 +46,17 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Entity and Exclusion Wording and Figures (Wave 3)
+
+- **`get_data_status` `refresh`** said entity registrations come once a month and entity and exclusion files are checked every four hours. It now says entities come from SAM.gov's monthly public file with the registrations SAM.gov changed since updated daily from its Entity Management API, exclusions from SAM.gov's daily public file, both checked every two hours.
+- **"Updated daily" note** said every registration came from SAM.gov's Entity Management API. Until a full API refresh has run, only registrations SAM.gov changed since the monthly file do; the note now says so, and that other registrations' SBA certifications and some business types are as of the monthly file. `source` is worded the same way. After a full refresh (`api_backfill_at`) the earlier wording returns.
+- **`search_entities` description** said it searches "the monthly public extract"; it now names the monthly file with daily updates.
+- **Wrong figures:** `database_bytes` and `load_seconds` on the entities and exclusions entries were left over from the retired D1 copy (4.36 GB on both); they are no longer shown.
+- **Quarantine note:** "4 malformed source rows were quarantined ...; coverage is incomplete" counted records SAM.gov's API had since supplied (3 of the 4). The note now counts only quarantined registrations missing from the copy and is left out when none are; a search for a quarantined company that is in the copy no longer says it is missing.
+- **Retired D1 loader removed:** its workflow and the scripts and tests only it used; the file reader the origin copy is built with stays.
+
+Tests: `entity-origin.test.ts` (3 new, plus updated wording checks), `entity-tools.test.ts` (1 new), `tools.test.ts` refresh check; all fail before the fix. `test_query_server_answers_the_status_count_of_missing_quarantined_registrations` in `tests/test_sam_entities_origin.py` runs the new count through the origin query server's authorizer. Worker suite 326 tests, 325 passed, 1 skipped; `npm run check` clean; SAM.gov Python suites 145 passed.
+
 ### 2026-12-21 Entity and Exclusion Searches: Fewer Origin Round Trips, No Futile Retries
 
 `search_entities`, `search_exclusions` and `get_data_status` read only the origin copy (since 1.3.50). Wave 2 of the SAM.gov cleanup:
