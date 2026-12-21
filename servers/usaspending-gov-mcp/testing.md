@@ -46,6 +46,10 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-21 Copy Image Missing a Module
+
+- **P0, copy down:** after #497 the copy's image did not include `award_detail.py`, so the copy crashed on start (ModuleNotFoundError) and every copy tool fell back to live. The module is now copied into the image, and `tests/test_dockerfile_modules.py` checks that every local module `server.py` imports is in the image; it fails before the fix.
+
 ### 2026-12-21 Sweep, Fourth Round: PSC Families, Keyword Prefixes, Contract Numbers, Count Windows and the Sync Start on the Copy
 
 - **Silent error, PSC families:** the copy matched each `psc_codes` value as a whole four-character code. Live reads it as a node of the PSC tree, so a family ("D", "D3", "R4", "AC1") matches every code under it. DHS FY2025 with ["D3"]: copy 0 contracts and 0 IDVs, live 531 and 84; spending by PSC category with ["R4"] listed nothing, live R425, R408, R499... The copy now matches the code as a prefix (as it does NAICS), which gives live's figures on the full copy; lower case and other shapes go to live.
