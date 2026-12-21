@@ -1,4 +1,4 @@
-import {agencyListPredicate, ftsQuery, MAX_AGENCY_LIST, resolveAgencyTerms, splitAgencyList, loadingMarkerFresh, notArchivedOnSamClause, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
+import {agencyListPredicate, ftsQuery, MAX_AGENCY_LIST, resolveAgencyTerms, splitAgencyList, loadingMarkerFresh, notArchivedOnSamClause, NOTICE_TYPES, SET_ASIDE_CODES, solicitationMatchSql, solicitationNumberForms, type Database} from "./tools.ts";
 import {EXPLORER_FTS, explorerCorsHeaders, openOnlyClause} from "./explorer-api.ts";
 import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, sesThrottled, type SesCredentials, type SesSender} from "./ses.ts";
 import type {Statement} from "./public-types.ts";
@@ -934,12 +934,13 @@ async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: strin
       params.push(kw.toLowerCase());
     } else if (SOL_TOKEN_RE.test(kw) && /\d/.test(kw)) {
       const match = ftsQuery(kw, EXPLORER_FTS);
+      const forms = solicitationNumberForms(kw);
       if (match) {
-        where.push("o.rowid IN (SELECT rowid FROM opportunities_fts WHERE opportunities_fts MATCH ? UNION SELECT rowid FROM opportunities WHERE solicitation_number = ? COLLATE NOCASE)");
-        params.push(match, kw);
+        where.push(`o.rowid IN (SELECT rowid FROM opportunities_fts WHERE opportunities_fts MATCH ? UNION SELECT rowid FROM opportunities WHERE ${solicitationMatchSql("solicitation_number", forms.length)})`);
+        params.push(match, ...forms);
       } else {
-        where.push("o.solicitation_number = ? COLLATE NOCASE");
-        params.push(kw);
+        where.push(solicitationMatchSql("o.solicitation_number", forms.length));
+        params.push(...forms);
       }
     } else {
       const match = ftsQuery(kw, EXPLORER_FTS);

@@ -93,7 +93,7 @@
         "solicitation_number": {
           "type": "string",
           "maxLength": 100,
-          "description": "Exact solicitation number."
+          "description": "Solicitation number, matched with or without its dashes."
         },
         "posted_from": {
           "type": "string",
@@ -321,7 +321,7 @@
         "solicitation_number": {
           "type": "string",
           "maxLength": 100,
-          "description": "Exact solicitation number."
+          "description": "Solicitation number, matched with or without its dashes."
         },
         "posted_from": {
           "type": "string",

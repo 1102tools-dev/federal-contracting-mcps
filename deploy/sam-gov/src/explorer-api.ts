@@ -1,6 +1,7 @@
-import {activeFilterIndex, agencyListPredicate, agencyMissNote, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {activeFilterIndex, agencyKnownNowhere, agencyListPredicate, agencyMissNote, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, solicitationMatchSql, solicitationNumberForms, ToolError, type Database} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {easternDate} from "./data-freshness.ts";
+import {FEW_MATCHES, keywordSuggestions} from "./keyword-variants.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
 import {HistoryOriginError} from "./remote-sqlite.ts";
@@ -163,6 +164,8 @@ export interface FilterInput {
   agency?: string;
   /** The agencies `agency` names (see resolveAgencyTerms); set by resolveFilterAgency. */
   agency_terms?: string[];
+  /** Set by resolveFilterAgency when no current or archived agency name has the agency text: nothing to scan. */
+  agency_nowhere?: boolean;
   /** One state code, or several joined by commas (any of them). */
   office_state?: string;
   place_of_performance_state?: string;
@@ -229,8 +232,13 @@ interface SqlParts {
 }
 
 /** Fills in agency_terms, so "Army, Navy" searches both agencies. */
-async function resolveFilterAgency(db: Database, f: FilterInput): Promise<FilterInput> {
+async function resolveFilterAgency(db: Database, f: FilterInput, historyDbs: Database[] = []): Promise<FilterInput> {
   f.agency_terms = await resolveAgencyTerms(db, f.agency);
+  // Long agency text no notice has took ~7 s over Live and Archived to answer zero; it is answered at once instead.
+  if (f.agency && f.agency_terms.length) {
+    const shards = f.scope === "active" ? [] : historyDbs;
+    f.agency_nowhere = await agencyKnownNowhere(db, f.agency_terms, shards);
+  }
   return f;
 }
 
@@ -308,15 +316,16 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
       // Single alphanumeric/code token containing digits (e.g. N0016427Q0003, 0GA2191, W912J3-21-Q-0005, F-35):
       // union indexed solicitation_number lookup with FTS5 title/description search.
       const match = ftsQuery(kw, EXPLORER_FTS);
+      const forms = solicitationNumberForms(kw);
       solCandidate = kw;
       if (match) {
         where.push(
-          `o.rowid IN (SELECT rowid FROM ${ftsTable} WHERE ${ftsTable} MATCH ? UNION SELECT rowid FROM ${table} WHERE solicitation_number = ? COLLATE NOCASE)`
+          `o.rowid IN (SELECT rowid FROM ${ftsTable} WHERE ${ftsTable} MATCH ? UNION SELECT rowid FROM ${table} WHERE ${solicitationMatchSql("solicitation_number", forms.length)})`
         );
-        params.push(match, kw);
+        params.push(match, ...forms);
       } else {
-        where.push("o.solicitation_number = ? COLLATE NOCASE");
-        params.push(kw);
+        where.push(solicitationMatchSql("o.solicitation_number", forms.length));
+        params.push(...forms);
       }
     } else {
       const match = ftsQuery(kw, EXPLORER_FTS);
@@ -398,9 +407,14 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     params.push(f.deadline_to);
   }
   if (f.agency && !isIndexedAgency) {
-    const ap = agencyListPredicate(f.agency_terms ?? [f.agency]);
-    where.push(ap.sql);
-    params.push(...ap.params);
+    if (f.agency_nowhere) {
+      where.push("1 = 0");
+      emptyMatch = true;
+    } else {
+      const ap = agencyListPredicate(f.agency_terms ?? [f.agency]);
+      where.push(ap.sql);
+      params.push(...ap.params);
+    }
   }
   if (!archivedTable && f.scope === "active" && !f.open_only) {
     // Live only means what SAM.gov shows as active (the open-only rule below carries the same cutoff).
@@ -801,7 +815,7 @@ export async function readActiveOverviewRollup(db: Database, archiveCutoff: stri
 
 /** Handles GET /api/explorer/overview — dual Present vs Historical summary + 72-month timeline + facets. */
 async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null) {
-  const f = await resolveFilterAgency(db, parseFilters(sp));
+  const f = await resolveFilterAgency(db, parseFilters(sp), historyDbs);
   const wantActive = f.scope === "both" || f.scope === "active";
   const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
   const unfiltered = isUnfiltered(f);
@@ -1031,20 +1045,25 @@ async function queryMergedSearch(
     const actionableExpr = archivedTable
       ? "0"
       : `(o.response_deadline_utc IS NOT NULL AND o.response_deadline_utc >= '${nowUtc}' AND o.notice_type NOT IN (${noRespSqlList}))`;
-    const solEsc = q.solCandidate ? `'${q.solCandidate.replace(/'/g, "''")}'` : null;
+    const solEsc = q.solCandidate
+      ? solicitationNumberForms(q.solCandidate).map(form => `'${form.replace(/'/g, "''")}'`)
+      : null;
+    const solIs = (esc: string[]) => esc.length === 1
+      ? `o.solicitation_number = ${esc[0]} COLLATE NOCASE`
+      : `(${esc.map(e => `o.solicitation_number = ${e} COLLATE NOCASE`).join(" OR ")})`;
     const liveMult = archivedTable ? "1.0" : "1.75";
     const relExpr = `(bm25(${ftsTable}, 10.0, 1.0) * ${liveMult} * (1.0 + 0.04 * MAX(0, MIN(6, COALESCE(CAST(substr(o.posted_date, 1, 4) AS INTEGER), 2020) - 2020))))`;
     const orderBy = sort === "relevance" && q.fts
       ? `${relExpr} ASC, o.posted_date DESC, o.posted_at DESC, o.notice_id ASC`
       : sort === "relevance" && solEsc
-        ? `CASE WHEN o.solicitation_number = ${solEsc} COLLATE NOCASE THEN 0 ELSE 1 END ASC, o.posted_date DESC, o.posted_at DESC, o.notice_id ASC`
+        ? `CASE WHEN ${solIs(solEsc)} THEN 0 ELSE 1 END ASC, o.posted_date DESC, o.posted_at DESC, o.notice_id ASC`
         : sort === "deadline" && !archivedTable
           ? `CASE WHEN ${actionableExpr} THEN 0 ELSE 1 END ASC, CASE WHEN ${actionableExpr} THEN o.response_deadline_utc END ASC, o.posted_date DESC, o.posted_at DESC, o.notice_id ASC`
           : "o.posted_date DESC, o.posted_at DESC, o.notice_id ASC";
     const rankSel = q.fts
       ? `, ${relExpr} AS _rank`
       : solEsc
-        ? `, CASE WHEN o.solicitation_number = ${solEsc} COLLATE NOCASE THEN -1000 ELSE 0 END AS _rank`
+        ? `, CASE WHEN ${solIs(solEsc)} THEN -1000 ELSE 0 END AS _rank`
         : "";
     const archSel = archivedTable ? ", o.archived_on" : ", o.archive_date";
     const selectColsBase = `o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office,
@@ -1315,7 +1334,7 @@ async function queryMergedSearch(
  * Uses the exact same buildSql() predicate as handleOverview across all scopes so summary/chart totals and
  * search result counts always match 100%. */
 async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null) {
-  const f = await resolveFilterAgency(db, parseFilters(sp));
+  const f = await resolveFilterAgency(db, parseFilters(sp), historyDbs);
   const sort = resolveExplorerSort(sp, f);
   const limit = parseIntParam(sp.get("limit"), "limit", 25, 1, 50);
   const offset = parseIntParam(sp.get("offset"), "offset", 0, 0, MAX_SEARCH_WINDOW - 1);
@@ -1356,8 +1375,16 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
 
   const effectiveMax = Math.min(total, MAX_SEARCH_WINDOW);
   const miss = total === 0 && f.agency ? await agencyMissNote(db, f.agency_terms ?? [f.agency]) : undefined;
+  // Other spellings from the reviewed list (keyword-variants.ts), suggested only: the matches above are unchanged.
+  const spellings = f.keywords && total < FEW_MATCHES ? keywordSuggestions(f.keywords) : [];
+  const notes = [
+    ...(miss ? [miss.note] : []),
+    ...(spellings.length ? [`Keywords match words as written, and other spellings of these keywords are common. Also try ${spellings.map(t => JSON.stringify(t)).join(" or ")}.`] : []),
+  ];
   return {
-    ...(miss ? {notes: [miss.note], agency_suggestions: miss.suggestions} : {}),
+    ...(notes.length ? {notes} : {}),
+    ...(miss ? {agency_suggestions: miss.suggestions} : {}),
+    ...(spellings.length ? {keyword_suggestions: spellings} : {}),
     total_matches: total,
     active_matches: activeMatches,
     archived_matches: archivedMatches,
@@ -1451,7 +1478,7 @@ function formatMdCurrency(val: unknown): string {
 
 /** Handles GET /api/explorer/export.csv — RFC 4180 UTF-8 (with BOM) CSV export of up to 3,000 matching notices. */
 async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null): Promise<CsvExportPayload> {
-  const f = await resolveFilterAgency(db, parseFilters(sp));
+  const f = await resolveFilterAgency(db, parseFilters(sp), historyDbs);
   const sort = resolveExplorerSort(sp, f);
   const limit = parseIntParam(sp.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
   const {total, merged, archiveDegraded} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
@@ -1501,7 +1528,7 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
 
 /** Handles GET /api/explorer/export.md — LLM- and notebook-ready Markdown export of up to 3,000 matching notices. */
 async function handleExportMd(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null): Promise<MdExportPayload> {
-  const f = await resolveFilterAgency(db, parseFilters(sp));
+  const f = await resolveFilterAgency(db, parseFilters(sp), historyDbs);
   const sort = resolveExplorerSort(sp, f);
   const limit = parseIntParam(sp.get("limit"), "limit", MAX_SEARCH_WINDOW, 1, MAX_SEARCH_WINDOW);
   const {total, merged, archiveDegraded} = await queryMergedSearch(db, historyDbs, f, sort, limit, now, memStampKey);
