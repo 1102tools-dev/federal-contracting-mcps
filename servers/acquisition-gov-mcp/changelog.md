@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.34 — 2026-12-21
+
+- `get_rfo_part` reads section cites typed with en or em dashes ("6.103–1") and alternates ("52.212-4 Alt I", which returns the base clause, whose text carries the alternate).
+- A parent section number ("15.408", "9.104") returns that section, subsections included, instead of "matches multiple headings".
+- `get_rfo_agency_deviation` says `text_truncated: true` when the default ten-page window left pages out, and names the page to start from.
+- Tool descriptions state the rules the tools enforce (agency or part required, limit 1-250, `max_characters` 1000-40000, `source_id` format, 25-page range).
+- Hosted: `list_rfo_agency_deviations` marks PDFs acquisition.gov answers "not found" for as `unavailable`; the off-site (SEC) link warning shows only when the agency filter matches that agency.
+
 ## 1.0.33 — 2026-12-20
 
 - Hosted privacy notice says what the local version trades off.
