@@ -90,6 +90,26 @@ export function reorderedPersonName(name: string): string | undefined {
   return [...first, ...last].join(" ");
 }
 
+const US_STATES: Record<string, string> = {
+  "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA", "colorado": "CO", "connecticut": "CT",
+  "delaware": "DE", "district of columbia": "DC", "washington dc": "DC", "washington d c": "DC", "florida": "FL", "georgia": "GA",
+  "hawaii": "HI", "idaho": "ID", "illinois": "IL", "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA",
+  "maine": "ME", "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN", "mississippi": "MS", "missouri": "MO",
+  "montana": "MT", "nebraska": "NE", "nevada": "NV", "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
+  "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK", "oregon": "OR", "pennsylvania": "PA", "rhode island": "RI",
+  "south carolina": "SC", "south dakota": "SD", "tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT", "virginia": "VA",
+  "washington": "WA", "west virginia": "WV", "wisconsin": "WI", "wyoming": "WY", "puerto rico": "PR", "guam": "GU",
+  "us virgin islands": "VI", "virgin islands": "VI", "american samoa": "AS", "northern mariana islands": "MP",
+};
+const USPS_CODES = new Set([...Object.values(US_STATES), "AA", "AE", "AP", "FM", "MH", "PW"]);
+/** The file stores U.S. states as 2-letter USPS codes (TX), so a search for "Texas" matched nothing and said
+ *  "No record matched" for an exclusion in Texas (December 2026: "Robert Edward Jones" with state "Texas").
+ *  Returns the code for a U.S. state or territory name, or undefined. */
+export function usStateCode(value: string): string | undefined {
+  return US_STATES[value.toLowerCase().replace(/[.,]/g, " ").replace(/\s+/g, " ").trim()];
+}
+const AGENCY_CODE_HINT = "Codes in the file include HHS, OPM, OFAC, DOJ, HUD, EPA, ICE, DLA, USN (Navy), USA (Army), USAF (Air Force), FEMA, DOI, SBA, DOL, CBP, TREAS, DOS, VA and USAID.";
+
 /** Both datasets are in the separate public extract database. */
 export async function getPublicDataStatus(db: Database, now = new Date()) {
   const rows = (await db.prepare("SELECT s.*, EXISTS(SELECT 1 FROM public_refresh_runs r WHERE r.kind=s.kind AND r.state='applying') AS refreshing FROM extract_status s WHERE kind IN ('entities', 'exclusions') ORDER BY kind").bind().all<Row>()).results;
@@ -146,7 +166,9 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
   const classification = choice(args, "classification", ["Firm", "Individual", "Vessel", "Special Entity Designation"]);
   const program = choice(args, "exclusion_program", ["Reciprocal", "NonProcurement", "Procurement"]);
   const agency = text(args, "excluding_agency_code", 100);
-  const state = text(args, "state_province", 100);
+  const stateInput = text(args, "state_province", 100);
+  const stateFromName = stateInput ? usStateCode(stateInput) : undefined;
+  const state = stateFromName ?? stateInput;
   const country = text(args, "country")?.toUpperCase();
   if (country && !/^[A-Z]{3}$/.test(country)) throw new ToolError("country must be 3-character ISO alpha-3 (USA, CAN, GBR).");
   const indexedState = !!state && /^[A-Za-z]{2}$/.test(state);
@@ -216,13 +238,33 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
   if (!nameIndexMatches(candidates, result)) result = await runQuery(undefined);
   if (result?.refreshing) throw new ToolError("SAM.gov public exclusions data is refreshing. Try again in about 10 minutes; no exclusion determination can be made until then.");
   if (!result) throw new ToolError("SAM.gov public exclusions data has not been loaded yet; no exclusion determination can be made.");
+  // A free-text filter value that no record in the file uses can only ever match nothing; say so instead
+  // of "No record matched", which reads as a clean exclusion check.
+  if (result.total_records === 0) {
+    const checks: {sql: string; value: unknown; message: string}[] = [];
+    const file = `the ${result.file_date ?? "current"} exclusions file, so this search cannot find anything and no exclusion determination can be made.`;
+    if (state && !(indexedState && USPS_CODES.has(state.toUpperCase()))) checks.push({
+      sql: indexedState ? "state = ?" : "state = ? COLLATE NOCASE", value: indexedState ? state.toUpperCase() : state,
+      message: `state_province ${JSON.stringify(stateInput)} is not used by any record in ${file} U.S. states are stored as 2-letter USPS codes (e.g. TX, VA); other countries' provinces are stored as written in the file (e.g. ONTARIO). Retry with the code, or leave state_province out.`});
+    if (agency) checks.push({sql: "excluding_agency_code = ? COLLATE NOCASE", value: agency,
+      message: `excluding_agency_code ${JSON.stringify(agency)} is not used by any record in ${file} ${AGENCY_CODE_HINT} Retry with a code, or leave excluding_agency_code out.`});
+    if (country) checks.push({sql: "country = ? COLLATE NOCASE", value: country,
+      message: `country ${JSON.stringify(country)} is not used by any record in ${file} Countries are ISO alpha-3 codes (e.g. USA, DEU for Germany, GBR for the United Kingdom). Retry with the code, or leave country out.`});
+    if (checks.length) {
+      const used = (await db.prepare(`SELECT ${checks.map((c, i) => `EXISTS(SELECT 1 FROM exclusions WHERE ${c.sql}) AS used_${i}`).join(", ")}`)
+        .bind(...checks.map(c => c.value)).all<Row>()).results[0];
+      const missing = checks.find((_, i) => !used?.[`used_${i}`]);
+      if (missing) throw new ToolError(missing.message);
+    }
+  }
   const possible = name && result.total_records === 0 ? await possibleNameMatches(db, {
     table: "exclusions", kind: "exclusions", columns: ["name", "coalesce(first_name, '') || ' ' || coalesce(middle_name, '') || ' ' || coalesce(last_name, '')"],
     projection: ["exclusion_id", "uei", "cage_code", "name", "first_name", "middle_name", "last_name", "classification", "state", "city", "zip_code", "address_line_1"],
     where: baseWhere, values: baseValues, query: reordered ?? name, snapshot: result, nameIndexDb,
   }) : {};
   const freshness = dataFreshness("exclusions", result.file_date, now);
-  const reorderNotes = reordered ? [`The name was read as "Last, First": records named "${reordered}" were searched too, as well as "${name}".`] : [];
+  const inputNotes = reordered ? [`The name was read as "Last, First": records named "${reordered}" were searched too, as well as "${name}".`] : [];
+  if (stateFromName) inputNotes.push(`state_province ${JSON.stringify(stateInput)} was searched as ${stateFromName}, the USPS code the file uses.`);
   return {
     ...(result.total_records === 0 ? {summary: noMatchSummary(result.file_date)} : {}),
     ...possible,
@@ -234,6 +276,6 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     source: "SAM.gov public Exclusions/Public V2 extract",
     file_name: result.file_name, file_date: result.file_date, data_as_of: result.file_date,
     loaded_at: result.loaded_at,
-    notes: [...reorderNotes, ...freshness.notes, ...CAVEATS],
+    notes: [...inputNotes, ...freshness.notes, ...CAVEATS],
   };
 }
