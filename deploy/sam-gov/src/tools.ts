@@ -1,3 +1,4 @@
+import {agencySuggestionNote, closestAgencyNames, currentAgencyNames} from "./agency-suggest.ts";
 import {dataFreshness, easternDate} from "./data-freshness.ts";
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
 import {EXCLUSION_TOOL, searchExclusions, getPublicDataStatus} from "./exclusion-tools.ts";
@@ -535,6 +536,38 @@ function officeWithState(agency: string): {office: string; state: string} | unde
   const m = /^(.*\S)\s*,\s*([A-Za-z]{2})$/.exec(agency.trim());
   if (!m || !US_STATE_CODES.has(m[2].toUpperCase())) return undefined;
   return {office: m[1].trim(), state: m[2].toUpperCase()};
+}
+
+/** For a search that found nothing: a note naming the closest current SAM.gov names for each agency text in
+ *  `terms` that matches no current department, sub-tier or office name, so the answer is never a bare zero
+ *  (December 2026: "NAVSUP FLC Norfolk" found 0; SAM.gov writes "NAVSUP FLT LOG CTR NORFOLK", 126 notices).
+ *  Agency text that does match a current name (the zero comes from other filters) gets no note. Reads the
+ *  per-load name list (agency-suggest.ts), never the notices. */
+export async function agencyMissNote(db: Database, terms: string[]): Promise<{note: string; suggestions: string[]} | undefined> {
+  const texts = terms.map(t => t.trim()).filter(Boolean);
+  if (!texts.length) return undefined;
+  let names;
+  try {
+    names = await currentAgencyNames(db);
+  } catch {
+    return undefined;
+  }
+  if (!names.length) return undefined;
+  const upperNames = names.map(n => n.name.toUpperCase());
+  const notes: string[] = [];
+  const suggestions: string[] = [];
+  for (const text of texts) {
+    const located = officeWithState(text);
+    const wanted = [text, ...(located ? [located.office] : [])]
+      .flatMap(t => expandAgencyTerms(t))
+      .map(t => t.toUpperCase().replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    if (wanted.some(w => upperNames.some(n => n.includes(w)))) continue;
+    const close = closestAgencyNames(located ? located.office : text, names);
+    notes.push(agencySuggestionNote(text, close));
+    suggestions.push(...close.filter(c => !suggestions.includes(c)));
+  }
+  return notes.length ? {note: notes.join(" "), suggestions} : undefined;
 }
 
 /** Most agencies one comma list may name in the Explorer and in alerts. */
@@ -1330,6 +1363,10 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     const typeNote = noResponseNote(noResponse, total);
     if (typeNote) notes.push(typeNote);
     if (hint) notes.push(hint);
+    if (total === 0) {
+      const miss = await agencyMissNote(db, [str(args, "agency", 200) ?? ""]);
+      if (miss) notes.push(miss.note);
+    }
     // The awardee note goes before the closing "No ... matched" advice.
     if (total === 0 && str(args, "keywords") !== undefined && !notes.includes(KEYWORD_AWARDEE_NOTE)) notes.push(KEYWORD_AWARDEE_NOTE);
     if (total === 0) {
@@ -1663,6 +1700,10 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const typeNote = noResponseNote(noResponse, total);
   if (typeNote) notes.push(typeNote);
   if (hint) notes.push(hint);
+  if (total === 0) {
+    const miss = await agencyMissNote(db, [str(args, "agency", 200) ?? ""]);
+    if (miss) notes.push(miss.note);
+  }
   if (total === 0 && str(args, "keywords") !== undefined && !notes.includes(KEYWORD_AWARDEE_NOTE)) notes.push(KEYWORD_AWARDEE_NOTE);
   if (total === 0) {
     notes.push(`No active or archived notices matched within the ${windowLabel} history window. Try fewer filters, a NAICS prefix, or a wider date range.`);
@@ -2465,7 +2506,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
       other_count: total - shown,
       data_as_of: asOf,
       ...freshness,
-      notes: [...q.notes, ...freshnessNotes, ...[archUnavailable, typeNote, monthNote, hint].filter((n): n is string => !!n)],
+      notes: [...q.notes, ...freshnessNotes, ...[archUnavailable, typeNote, monthNote, hint, total === 0 ? (await agencyMissNote(db, [str(args, "agency", 200) ?? ""]))?.note : undefined].filter((n): n is string => !!n)],
       source: SOURCE,
     };
   }
@@ -2778,7 +2819,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     other_count: total - shown,
     data_as_of: actSnap.asOf,
     ...freshness,
-    notes: [historyNote, ...q.notes, ...freshnessNotes, ...[typeNote, monthNote, hint].filter((n): n is string => !!n)],
+    notes: [historyNote, ...q.notes, ...freshnessNotes, ...[typeNote, monthNote, hint, total === 0 ? (await agencyMissNote(db, [str(args, "agency", 200) ?? ""]))?.note : undefined].filter((n): n is string => !!n)],
     source: ARCHIVED_SOURCE,
   };
 }

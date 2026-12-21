@@ -1,4 +1,4 @@
-import {activeFilterIndex, agencyListPredicate, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {activeFilterIndex, agencyListPredicate, agencyMissNote, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {easternDate} from "./data-freshness.ts";
 import {lookupNaics} from "./naics-labels.ts";
@@ -969,7 +969,9 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
   const setAsideRaw = collect("set_aside");
   const naicsRaw = collect("naics");
 
+  const miss = activeTotal + archivedTotal === 0 && f.agency ? await agencyMissNote(db, f.agency_terms ?? [f.agency]) : undefined;
   return {
+    ...(miss ? {notes: [miss.note], agency_suggestions: miss.suggestions} : {}),
     scope: f.scope,
     status: heroStatus,
     ...(archiveDegraded ? {archive_degraded: true, archive_degraded_reason: ARCHIVE_DEGRADED_REASON} : {}),
@@ -1353,7 +1355,9 @@ async function handleSearch(db: Database, historyDbs: Database[], sp: URLSearchP
   });
 
   const effectiveMax = Math.min(total, MAX_SEARCH_WINDOW);
+  const miss = total === 0 && f.agency ? await agencyMissNote(db, f.agency_terms ?? [f.agency]) : undefined;
   return {
+    ...(miss ? {notes: [miss.note], agency_suggestions: miss.suggestions} : {}),
     total_matches: total,
     active_matches: activeMatches,
     archived_matches: archivedMatches,
