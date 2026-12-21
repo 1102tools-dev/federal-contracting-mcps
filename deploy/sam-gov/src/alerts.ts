@@ -1,4 +1,4 @@
-import {agencyListPredicate, ftsQuery, MAX_AGENCY_LIST, resolveAgencyTerms, splitAgencyList, loadingMarkerFresh, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
+import {agencyListPredicate, ftsQuery, MAX_AGENCY_LIST, resolveAgencyTerms, splitAgencyList, loadingMarkerFresh, notArchivedOnSamClause, NOTICE_TYPES, SET_ASIDE_CODES, type Database} from "./tools.ts";
 import {EXPLORER_FTS, explorerCorsHeaders, openOnlyClause} from "./explorer-api.ts";
 import {sendSesEmail, SesError, sesMaybeSent, sesRetryable, sesThrottled, type SesCredentials, type SesSender} from "./ses.ts";
 import type {Statement} from "./public-types.ts";
@@ -993,11 +993,11 @@ async function queryAlertMatches(db: Database, f: AlertFilters, sinceDate: strin
     where.push(states.length === 1 ? "o.office_state = ?" : `o.office_state IN (${marks(states.length)})`);
     params.push(...states);
   }
-  if (f.open_only) {
-    const open = openOnlyClause(f.notice_types ?? [], now);
-    where.push(open.sql);
-    params.push(...open.params);
-  }
+  // Alerts link to Live only, so they leave out the same notices: those on or past their
+  // archive date (US Eastern), which SAM.gov has archived though that day's file lists them.
+  const open = f.open_only ? openOnlyClause(f.notice_types ?? [], now) : notArchivedOnSamClause(now);
+  where.push(open.sql);
+  params.push(...open.params);
 
   const sql = `SELECT o.notice_id, o.title, o.solicitation_number, o.department, o.sub_tier, o.office,
     o.notice_type, o.naics_code, o.set_aside_code, o.posted_date, o.response_deadline, o.office_state,

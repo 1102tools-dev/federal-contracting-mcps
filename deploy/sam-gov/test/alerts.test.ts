@@ -554,6 +554,21 @@ test("open-only alerts use the Explorer's rule, and one user's overlapping alert
   assert.equal(w.sent[0].subject, "4 new or updated SAM.gov notices across 2 alerts (Dec 11)");
 });
 
+test("alerts leave out notices on their archive date (US Eastern), as Live only and open only do", async () => {
+  const w = world([
+    notice(1, {title: "Still live"}),
+    notice(2, {title: "Archived on SAM today", archive_date: easternDay()}),
+  ]);
+  w.addActive("a@example.com", {naics: "541512", open_only: true});
+  w.addActive("b@example.com", {officeState: "MD"});
+  await runNightlyAlerts(w.env, w.deps);
+  assert.equal(w.sent.length, 2);
+  for (const mail of w.sent) {
+    assert.match(mail.text, /Still live/);
+    assert.doesNotMatch(mail.text, /Archived on SAM today/);
+  }
+});
+
 test("an alert whose query throws does not stop the next subscriber, and is retried", async () => {
   const hooks: Hooks = {failQuery: (_sql, values) => values.includes("TX")};
   const w = world([notice(1), notice(2, {office_state: "TX"})], {opp: hooks});

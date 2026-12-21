@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **254 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **258 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 254 offline Worker tests (~1.8s)
+npm test                       # 258 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 7: Archive Day in the Explorer
+
+- **Silent error:** round 5 left notices on or past their archive date (US Eastern) out of the MCP tools' active search, but not out of the Explorer. SAM.gov archives such a notice early that morning while that day's file still lists it, yet `/api/explorer/search?keywords=75H70527Q00002&scope=active` returned it with `archived: false`; Live only overview totals and facets counted it, the "open only" view kept it, and saved alerts (which share that rule) could send it. About 75 notices a day.
+- **Fix:** Live only search and overview, open only (in any scope) and every saved alert leave out notices on or past their archive date (US Eastern), using the same shared rule as `search_opportunities`. Live and Archived still finds them, shown as `archived: true` with the archive date as `archived_on` (CSV and Markdown exports say Archived), and the notice page marks them archived. The unfiltered Live only overview reads the loader's stored rollup minus the loader's new per-archive-date rollups for the days up to today, so its counts match Live only search; a stored rollup without them is counted live.
+- **Tests:** "archive day: Live only, open only, overview and search leave out a notice on its archive date (US Eastern)", "archive day: the notice page marks a live notice on its archive date as archived", "archive day: Live only overview takes the loader's archive-day rollups out of the stored rollup", "alerts leave out notices on their archive date (US Eastern), as Live only and open only do", and `test_active_overview_rollup_stores_archive_day_rollups_for_live_only` (all fail before the fix). Worker **257 passed, 1 skipped**; SAM loader and sync suites **48 passed**.
 
 ### 2026-12-21 Sweep Round 6: Exclusion Filter Values No Record Uses
 

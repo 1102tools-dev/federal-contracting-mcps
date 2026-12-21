@@ -617,3 +617,31 @@ def test_sam7_d1_run_retries_and_clears_loading_marker_on_failure(tmp_path, d1, 
     with pytest.raises(RuntimeError, match="wrangler chunk write failed"):
         load(tmp_path, [notice("a" * 32)], "--allow-small")
     assert loader.LOADING_KEY not in status(d1)
+
+
+def test_active_overview_rollup_stores_archive_day_rollups_for_live_only(tmp_path, d1):
+    """SAM.gov archives a notice early on its archive date (US Eastern), but that day's file still lists it.
+    The Worker leaves such notices out of Live only search, so the stored rollup carries per-archive-date
+    rollups it can take out, and its Live only overview counts match search."""
+    rows = [
+        notice("a" * 32),  # archive date well past the window
+        notice("b" * 32, ArchiveDate="2026-09-26", Type="Sources Sought", NaicsCode="236220", **{"Department/Ind.Agency": "GENERAL SERVICES ADMINISTRATION"}),
+        notice("c" * 32, ArchiveDate="2026-09-27"),
+        notice("d" * 32, ArchiveDate="2026-10-04"),  # one day past the covered window
+        notice("e" * 32, ArchiveDate=""),
+    ]
+    load(tmp_path, rows, "--allow-small")
+    stored = status(d1)["active_overview_rollup"]
+    assert stored["rollup"]["total"] == 5
+    assert stored["archive_days_through"] == "2026-10-03"
+    days = stored["archive_days"]
+    assert sorted(days) == ["2026-09-26", "2026-09-27"]
+    first = days["2026-09-26"]
+    assert first["total"] == 1
+    assert first["notice_type"] == [{"value": "Sources Sought", "count": 1}]
+    assert first["agency"] == [{"value": "GENERAL SERVICES ADMINISTRATION", "count": 1}]
+    assert first["naics"] == [{"value": "236220", "count": 1}]
+    assert first["timeline"] == [{"value": "2026-09", "count": 1}]
+    # Same buckets as the stored rollup's own query, for the rows due that day.
+    live = {r["k"]: r for r in d1.query(loader.ACTIVE_OVERVIEW_SQL.replace("WHERE o.is_latest = 1", "WHERE o.is_latest = 1 AND o.archive_date = '2026-09-27'"))}
+    assert days["2026-09-27"]["total"] == 1 and live["nt"]["count"] == 1

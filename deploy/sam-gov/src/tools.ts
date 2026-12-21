@@ -618,8 +618,9 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     // SAM.gov archives a notice early on its archive date (US Eastern), but that day's file still lists it
     // as active until the next file moves it to the archive (December 2026: SPMYM4-27-Q-0866, archive date
     // 2026-12-21, archived on SAM.gov at 01:07 Eastern, still served all day as an open solicitation).
-    q.where.push("(o.archive_date IS NULL OR o.archive_date > ?)");
-    q.params.push(easternDate(now));
+    const cut = notArchivedOnSamClause(now);
+    q.where.push(cut.sql);
+    q.params.push(...cut.params);
   }
   if (!bool(args, "include_earlier_versions")) {
     q.where.push("o.is_latest = 1");
@@ -1574,11 +1575,25 @@ export function applySameSecondVersionNotes(notes: string[], row: Row, siblings:
   return ids;
 }
 
+/** SQL for an active-table row SAM.gov still shows as active: its archive date (US Eastern) has not come.
+ *  SAM.gov archives a notice early on its archive date, but that day's file still lists it. Shared by
+ *  search_opportunities, the Explorer and saved alerts so all three leave out the same notices. */
+export function notArchivedOnSamClause(now: Date): {sql: string; params: unknown[]} {
+  return {sql: "(o.archive_date IS NULL OR o.archive_date > ?)", params: [easternDate(now)]};
+}
+
+/** The archive date (YYYY-MM-DD) of an active-table row that is on or past it (US Eastern), else undefined:
+ *  SAM.gov has most likely archived it already, though the latest daily file still lists it. */
+export function archivedOnSamDate(row: Row, now: Date): string | undefined {
+  const date = typeof row.archive_date === "string" ? row.archive_date.slice(0, 10) : "";
+  return DATE.test(date) && date <= easternDate(now) ? date : undefined;
+}
+
 /** Note for a notice still in the active file on or after its archive date: SAM.gov archives it early that
  *  day (US Eastern), before the next daily file moves it to the archive. */
 export function archivedOnSamNote(row: Row, now: Date): string | undefined {
-  const date = typeof row.archive_date === "string" ? row.archive_date.slice(0, 10) : "";
-  if (!DATE.test(date) || date > easternDate(now)) return undefined;
+  const date = archivedOnSamDate(row, now);
+  if (!date) return undefined;
   return `This notice's archive date is ${date}. SAM.gov archives a notice early on its archive date (US Eastern), so it is most likely archived on SAM.gov now, even though the latest daily file still lists it as active; open the sam.gov link to confirm its status before responding.`;
 }
 

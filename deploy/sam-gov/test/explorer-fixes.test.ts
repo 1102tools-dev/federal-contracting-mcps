@@ -1065,7 +1065,7 @@ test("unfiltered active overview reads the loader's stored rollup for the curren
     if (stored) {
       status.source_sha256 = stored.sha;
       // Deliberately different from the live answer, so the test can tell which one was served.
-      status.active_overview_rollup = {source_sha256: stored.rollupSha, rollup: {total: 99, timeline: [{value: "2026-01", count: 99}], agency: [{value: "STORED", count: 99}], notice_type: [{value: "Solicitation", count: 99}], set_aside: [], naics: []}};
+      status.active_overview_rollup = {source_sha256: stored.rollupSha, rollup: {total: 99, timeline: [{value: "2026-01", count: 99}], agency: [{value: "STORED", count: 99}], notice_type: [{value: "Solicitation", count: 99}], set_aside: [], naics: []}, archive_days: {}, archive_days_through: "2099-01-01"};
     }
     for (const [k, v] of Object.entries(status)) sqlite.prepare("INSERT INTO load_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
     return {db: d1(sqlite, seen), seen};
@@ -1093,5 +1093,96 @@ test("Explorer filtered facets seek the filter's index on the active table", asy
     const res = await get(env, `overview?scope=active&${qs}`);
     assert.equal(res.status, 200, qs);
     assert.ok(seen.some(sql => sql.includes(`INDEXED BY ${idx}`)), `${qs} -> ${idx}`);
+  }
+});
+
+// SAM.gov archives a notice early on its archive date (US Eastern), but that day's file still lists it
+// (December 2026: 75H70527Q00002 shown by Live only search with archived: false on its archive date).
+const easternToday = () => new Intl.DateTimeFormat("en-CA", {timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit"}).format(new Date());
+
+test("archive day: Live only, open only, overview and search leave out a notice on its archive date (US Eastern)", async () => {
+  const env = envFor(liveDb([
+    notice(7001, {title: "Still live", solicitation_number: "75H70527Q00001"}),
+    notice(7002, {title: "Archive day", solicitation_number: "75H70527Q00002", archive_date: easternToday()}),
+    notice(7003, {title: "Archive day sources sought", notice_type: "Sources Sought", archive_date: easternToday()}),
+  ]));
+  const search = async (qs: string) => (await (await get(env, `search?${qs}`)).json()) as any;
+
+  const byKeyword = await search("scope=active&keywords=75H70527Q00002");
+  assert.equal(byKeyword.total_matches, 0, "Live only leaves out a notice on its archive date");
+  const active = await search("scope=active");
+  assert.deepEqual(active.opportunities.map((o: any) => o.title), ["Still live"]);
+  const open = await search("scope=both&open_only=true");
+  assert.deepEqual(open.opportunities.map((o: any) => o.title), ["Still live"]);
+
+  const ovActive: any = await (await get(env, "overview?scope=active")).json();
+  assert.equal(ovActive.totals.active, active.active_matches);
+  assert.equal(ovActive.totals.active, 1);
+  const ovNt: any = await (await get(env, "overview?scope=active&notice_types=Sources%20Sought")).json();
+  assert.equal(ovNt.totals.active, 0);
+  const ovOpen: any = await (await get(env, "overview?scope=active&open_only=true")).json();
+  assert.equal(ovOpen.totals.active, 1);
+
+  // Live and Archived still finds it, shown as archived (not yet in the archive tables).
+  const both = await search("scope=both&keywords=75H70527Q00002");
+  assert.equal(both.opportunities.length, 1);
+  assert.equal(both.opportunities[0].archived, true);
+  assert.equal(both.opportunities[0].archived_on, easternToday());
+  const csv = await (await get(env, "export.csv?scope=both&keywords=75H70527Q00002")).text();
+  assert.match(csv, /\nArchived,/);
+});
+
+test("archive day: the notice page marks a live notice on its archive date as archived", async () => {
+  const env = envFor(liveDb([notice(7101, {archive_date: easternToday()}), notice(7102)]));
+  const archived: any = await (await get(env, `notice?notice_id=${id(7101)}`)).json();
+  assert.equal(archived.archived, true);
+  assert.equal(archived.archived_on, easternToday());
+  assert.ok(archived.notes.some((n: string) => /archives a notice early on its archive date/.test(n)));
+  const live: any = await (await get(env, `notice?notice_id=${id(7102)}`)).json();
+  assert.equal(live.archived, undefined);
+});
+
+test("archive day: Live only overview takes the loader's archive-day rollups out of the stored rollup", async () => {
+  const today = easternToday();
+  const rows = [notice(7201), notice(7202, {archive_date: today, department: "GENERAL SERVICES ADMINISTRATION", notice_type: "Sources Sought"})];
+  const build = (extra: Record<string, unknown>) => {
+    const seen: string[] = [];
+    const sqlite = new DatabaseSync(":memory:");
+    sqlite.exec(schema);
+    for (const row of rows) {
+      const cols = Object.keys(row);
+      sqlite.prepare(`INSERT INTO opportunities (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...(Object.values(row) as any[]));
+    }
+    const rollup = {total: 2, timeline: [{value: day(-10).slice(0, 7), count: 2}],
+      agency: [{value: "DEPT OF DEFENSE", count: 1}, {value: "GENERAL SERVICES ADMINISTRATION", count: 1}],
+      notice_type: [{value: "Solicitation", count: 1}, {value: "Sources Sought", count: 1}], set_aside: [{value: null, count: 2}], naics: [{value: "541512", count: 2}]};
+    const status: Record<string, unknown> = {file_date: day(0), loaded_at: `${day(0)}T06:20:00Z`, notices: rows.length, source_url: "https://sam.gov/x", by_notice_type: {},
+      source_sha256: "abc", active_overview_rollup: {source_sha256: "abc", rollup, ...extra}};
+    for (const [k, v] of Object.entries(status)) sqlite.prepare("INSERT INTO load_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
+    return {db: d1(sqlite, seen), seen};
+  };
+  const archiveDay = {[today]: {total: 1, timeline: [{value: day(-10).slice(0, 7), count: 1}], agency: [{value: "GENERAL SERVICES ADMINISTRATION", count: 1}],
+    notice_type: [{value: "Sources Sought", count: 1}], set_aside: [{value: null, count: 1}], naics: [{value: "541512", count: 1}]},
+    "2099-01-01": {total: 1, timeline: [], agency: [], notice_type: [{value: "Solicitation", count: 1}], set_aside: [], naics: []}};
+
+  const withDays = build({archive_days: archiveDay, archive_days_through: "2099-01-08"});
+  const active: any = await (await get(envFor(withDays.db), "overview?scope=active")).json();
+  assert.ok(!withDays.seen.some(sql => /WITH m AS MATERIALIZED/.test(sql)), "stored rollup, no live scan");
+  assert.equal(active.totals.active, 1);
+  assert.deepEqual(active.facets.agency.map((r: any) => r.value), ["DEPT OF DEFENSE"]);
+  assert.deepEqual(active.facets.notice_type.map((r: any) => [r.value, r.active]), [["Solicitation", 1]]);
+  assert.equal(active.timeline.find((r: any) => r.value === day(-10).slice(0, 7))?.active, 1);
+  const search: any = await (await get(envFor(withDays.db), "search?scope=active")).json();
+  assert.equal(search.active_matches, active.totals.active);
+  // Live and Archived keeps counting it (search shows it, marked archived).
+  const both: any = await (await get(envFor(withDays.db), "overview?scope=both")).json();
+  assert.equal(both.totals.active, 2);
+
+  // A stored rollup without archive-day rollups (or past the days they cover) is counted live for Live only.
+  for (const extra of [{}, {archive_days: archiveDay, archive_days_through: "2020-01-01"}]) {
+    const old = build(extra);
+    const body: any = await (await get(envFor(old.db), "overview?scope=active")).json();
+    assert.equal(body.totals.active, 1);
+    assert.ok(old.seen.some(sql => /WITH m AS MATERIALIZED/.test(sql)));
   }
 });
