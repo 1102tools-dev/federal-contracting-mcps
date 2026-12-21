@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds and restarts an Origin MCP server when a newer release tag covers it,
+# Builds and restarts an Origin MCP server when its Worker runs a newer commit
+# of main (hosted-fast-deploy.yml) or a newer release tag covers it,
 # and keeps the Origin's own files synced from origin/main. Runs every minute
 # (mcp-origin-update.timer). Usage:
 #   update.sh [slug ...]       (default: all three, sam-history and the copies)
@@ -11,6 +12,11 @@
 #   deploy/services.json) reports worker_release_sha = the tag's commit. Until
 #   then the Worker runs the old release and the Origin keeps serving it
 #   (deploy/shared/edge.ts accepts only its own release and the one before).
+#   Merges to main deploy the Worker with no tag (hosted-fast-deploy.yml): when
+#   the Worker's /health reports a commit of main newer than the newest tag,
+#   the server builds and switches to that commit instead (it is already what
+#   the Worker runs, so it switches as soon as it is built). The :prev
+#   rollback and the health check below are the same either way.
 #   A Worker that never deploys means the Origin never switches; after
 #   MCP_ORIGIN_WORKER_WAIT_MINUTES (default 60) the run says so (exit 3).
 #   Emergency override (switch without the Worker), from a shell:
@@ -176,6 +182,45 @@ release_tag() {
     --format='%(refname:short)' 'refs/tags/v*' "refs/tags/$1/"
 }
 
+# The public /health URL of a service's Worker, from deploy/services.json on main.
+worker_health_url() {
+  git -C "$REPO" show "$new_main:deploy/services.json" 2>/dev/null | python3 -c '
+import json, sys
+endpoint = json.load(sys.stdin).get(sys.argv[1], {}).get("endpoint", "")
+if endpoint.endswith("/mcp"):
+    print(endpoint[:-len("/mcp")] + "/health")
+' "$1" 2>/dev/null || true
+}
+
+# The release the service's Worker runs (its /health worker_release_sha), or "".
+worker_release() {
+  local url
+  url=$(worker_health_url "$1")
+  [[ -n $url ]] || return 0
+  curl -fsS -m 10 -H 'Cache-Control: no-cache' "$url" 2>/dev/null \
+    | grep -o '"worker_release_sha" *: *"[0-9a-f]\{40\}"' | grep -o '[0-9a-f]\{40\}' | head -1 || true
+}
+
+# release_target SLUG: "LABEL SHA" of the commit this server should run. That
+# is the Worker's own release (its /health worker_release_sha) when it is a
+# commit of main newer than the newest release tag: hosted-fast-deploy.yml
+# deploys the Worker from every merge to main, with no tag. Otherwise it is the
+# newest `v*` or `<slug>/v*` tag, as before (built early, switched once the
+# Worker runs it). Prints nothing if there is neither.
+release_target() {
+  local tag sha="" seen
+  tag=$(release_tag "$1")
+  if [[ -n $tag ]]; then sha=$(git -C "$REPO" rev-parse "$tag^{commit}"); fi
+  seen=$(worker_release "$1")
+  if [[ -n $seen && $seen != "$sha" && -n $new_main ]] \
+    && git -C "$REPO" merge-base --is-ancestor "$seen" "$new_main" 2>/dev/null \
+    && { [[ -z $sha ]] || git -C "$REPO" merge-base --is-ancestor "$sha" "$seen" 2>/dev/null; }; then
+    echo "main@${seen:0:7} $seen"
+  elif [[ -n $tag ]]; then
+    echo "$tag $sha"
+  fi
+}
+
 # The checkout is a blob-less partial clone, and the copy syncs (copy-src.sh)
 # read main and the release commits from it under ProtectSystem=strict, so
 # they cannot fetch a blob it lacks; git archive wants blobs outside the paths
@@ -184,8 +229,7 @@ release_tag() {
 mkdir -p "$STAMP_DIR/blobs"
 need_commits=()
 for c in "$new_main" $(for s in "${all_slugs[@]}"; do
-    t=$(release_tag "$s")
-    if [[ -n $t ]]; then git -C "$REPO" rev-parse "$t^{commit}"; fi
+    release_target "$s" | awk '{print $2}'
   done | sort -u); do
   if [[ -n $c && ! -e $STAMP_DIR/blobs/$c ]]; then need_commits+=("$c"); fi
 done
@@ -257,25 +301,6 @@ if [[ -n $new_main ]]; then
   done
 fi
 
-# The public /health URL of a service's Worker, from deploy/services.json on main.
-worker_health_url() {
-  git -C "$REPO" show "$new_main:deploy/services.json" 2>/dev/null | python3 -c '
-import json, sys
-endpoint = json.load(sys.stdin).get(sys.argv[1], {}).get("endpoint", "")
-if endpoint.endswith("/mcp"):
-    print(endpoint[:-len("/mcp")] + "/health")
-' "$1" 2>/dev/null || true
-}
-
-# The release the service's Worker runs (its /health worker_release_sha), or "".
-worker_release() {
-  local url
-  url=$(worker_health_url "$1")
-  [[ -n $url ]] || return 0
-  curl -fsS -m 10 -H 'Cache-Control: no-cache' "$url" 2>/dev/null \
-    | grep -o '"worker_release_sha" *: *"[0-9a-f]\{40\}"' | grep -o '[0-9a-f]\{40\}' | head -1 || true
-}
-
 force_switch() {
   [[ -n $FORCE_SWITCH ]] || return 1
   [[ $FORCE_SWITCH == all || ",$FORCE_SWITCH," == *",$1,"* ]]
@@ -323,8 +348,12 @@ for slug in ${slugs[@]+"${slugs[@]}"}; do
     echo "$slug: held ($ROOT/hold/$slug exists); not changed"
     continue
   fi
-  tag=$(release_tag "$slug")
-  sha=$(git -C "$REPO" rev-parse "$tag^{commit}")
+  tag="" sha=""
+  read -r tag sha < <(release_target "$slug") || true
+  if [[ -z $sha ]]; then
+    echo "$slug: no release tag and no Worker release on main; not changed"
+    continue
+  fi
   live_sha=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/$slug:live" 2>/dev/null || true)
   cid=$(docker compose -f "$ROOT/compose.yaml" ps -q "$slug" 2>/dev/null || true)
   running_sha=""

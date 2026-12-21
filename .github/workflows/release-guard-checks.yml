@@ -4,7 +4,10 @@ on:
   pull_request:
     paths:
       - '.github/workflows/publish-pypi.yml'
+      - '.github/workflows/hosted-fast-deploy.yml'
+      - '.github/workflows/sam-gov-native-release.yml'
       - '.github/workflows/release-guard-checks.yml'
+      - 'scripts/hosted_live_gate.py'
       - 'scripts/check_published_version.py'
       - 'scripts/release_plan.py'
       - 'scripts/verify_hosted_release.py'
@@ -20,7 +23,10 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/publish-pypi.yml'
+      - '.github/workflows/hosted-fast-deploy.yml'
+      - '.github/workflows/sam-gov-native-release.yml'
       - '.github/workflows/release-guard-checks.yml'
+      - 'scripts/hosted_live_gate.py'
       - 'scripts/check_published_version.py'
       - 'scripts/release_plan.py'
       - 'scripts/verify_hosted_release.py'

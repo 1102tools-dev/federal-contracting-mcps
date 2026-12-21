@@ -1,6 +1,9 @@
 name: Release SAM.gov native Worker
 
 # SAM native Worker only. The sam-gov/v* family separately publishes Python.
+# Hosted fixes ship by merging to main (hosted-fast-deploy.yml deploys this
+# Worker); a sam-gov-hosted/v* tag now only labels and verifies a version, and
+# skips its deploy when the Worker already runs that commit or a newer one.
 # No container build, package publishing, or deploy/services.json matrix.
 on:
   push:
@@ -60,7 +63,13 @@ jobs:
           npm run contract
           git diff --exit-code -- tools-contract.json
           npx wrangler deploy --dry-run --env production --var RELEASE_SHA:$GITHUB_SHA
+      - name: Skip the deploy if the Worker already runs this commit or a newer one
+        # Merges to main deploy this Worker (hosted-fast-deploy.yml); a tag must
+        # never put it back. Already on this commit: verify and publish as usual.
+        id: gate
+        run: python3 scripts/hosted_live_gate.py gate sam-gov "$GITHUB_SHA"
       - name: Deploy SAM native Worker
+        if: steps.gate.outputs.deploy == 'true'
         working-directory: deploy/sam-gov
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -68,15 +77,18 @@ jobs:
           test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Missing Cloudflare deployment credential'; exit 1; }
           npx wrangler deploy --env production --var RELEASE_SHA:$GITHUB_SHA
       - name: Verify deployed SHA, six tools, and public extracts
+        if: steps.gate.outputs.deploy == 'true' || steps.gate.outputs.same == 'true'
         env:
           SAM_NATIVE_VERSION: ${{ steps.tag.outputs.version }}
         run: python scripts/verify_sam_native_release.py --sha "$GITHUB_SHA" --version "$SAM_NATIVE_VERSION" --output native-release-verification.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.gate.outputs.deploy == 'true' || steps.gate.outputs.same == 'true'
         with:
           name: sam-gov-native-release-verification
           path: native-release-verification.json
           retention-days: 90
       - name: Publish verified native release
+        if: steps.gate.outputs.deploy == 'true' || steps.gate.outputs.same == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           SAM_NATIVE_VERSION: ${{ steps.tag.outputs.version }}

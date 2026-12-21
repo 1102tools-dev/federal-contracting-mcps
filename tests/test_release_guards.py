@@ -1156,3 +1156,63 @@ def test_release_gate_accepts_old_or_new_admission_line_during_rollout(monkeypat
     else:
         with pytest.raises(AssertionError, match='admission'):
             verifier.main()
+
+
+def _gate():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('hosted_live_gate', ROOT / 'scripts/hosted_live_gate.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hosted_gate_never_puts_a_worker_back(monkeypatch):
+    gate = _gate()
+    old, live, new, other = 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
+    order = [old, live, new]  # one line of history; other is off it
+    monkeypatch.setattr(gate, 'known', lambda sha: sha in (old, live, new, other))
+    monkeypatch.setattr(gate, 'is_ancestor', lambda a, b: a in order and b in order and order.index(a) <= order.index(b))
+    read = lambda url: {'worker_release_sha': live, 'release_sha': live}
+    assert gate.decide('ecfr', new, False, read)[0] is True
+    assert gate.decide('ecfr', old, False, read)[0] is False  # a package tag behind the fast lane
+    assert gate.decide('ecfr', other, False, read)[0] is False
+    assert gate.decide('ecfr', live, False, read)[0] is False  # tag on the live commit: nothing to deploy
+    assert gate.decide('ecfr', live, True, read)[0] is True  # a fast-lane dispatch redeploys
+    assert gate.decide('sam-gov', old, False, read)[0] is False
+
+    def unreadable(url):
+        raise OSError('down')
+    assert gate.decide('ecfr', old, False, unreadable)[0] is True  # unknown: deploy, as before
+
+
+def test_hosted_fast_lane_plans_only_workers_whose_inputs_changed(monkeypatch):
+    gate = _gate()
+    live, new = 'b' * 40, 'c' * 40
+    monkeypatch.setattr(gate, 'known', lambda sha: sha in (live, new))
+    monkeypatch.setattr(gate, 'is_ancestor', lambda a, b: (a, b) in {(live, new), (live, live), (new, new)})
+    monkeypatch.setattr(gate, 'changed', lambda base, sha, paths: 'deploy/ecfr' in paths and base == live)
+    read = lambda url: {'worker_release_sha': live, 'release_sha': live}
+    assert gate.plan(new, None, read) == ['ecfr']
+    assert 'usaspending' not in gate.FAST_LANE  # its container image ships only from publish-pypi.yml
+
+
+def test_hosted_fast_deploy_workflow_shape():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/hosted-fast-deploy.yml').read_text())
+    on = workflow[True] if True in workflow else workflow['on']
+    assert on['push'] == {'branches': ['main']}
+    deploy = workflow['jobs']['deploy']
+    assert deploy['environment'] == 'cloudflare-production'
+    assert deploy['concurrency']['cancel-in-progress'] is False
+    assert 'mcp-production-deploy-' in deploy['concurrency']['group'] and 'mcp-production-release' in deploy['concurrency']['group']
+    token_steps = [s['name'] for s in deploy['steps'] if 'CLOUDFLARE_API_TOKEN' in str(s.get('env', {}))]
+    assert token_steps == ['Deploy to Cloudflare production', 'Roll back to the previous Worker version']
+    text = (ROOT / '.github/workflows/hosted-fast-deploy.yml').read_text()
+    assert '--allow-superseded' in text and 'wrangler rollback' in text
+    commands = ' '.join(str(s.get('run', '')) + str(s.get('uses', ''))
+                        for job in workflow['jobs'].values() for s in job['steps']).lower()
+    for absent in ('pypa/', 'mcp-publisher', 'wait_for_origin_release', 'pytest', 'npm test', 'containers push'):
+        assert absent not in commands
+    publish = yaml.safe_load((ROOT / '.github/workflows/publish-pypi.yml').read_text())
+    steps = publish['jobs']['deploy-hosted']['steps']
+    deploy_step = next(s for s in steps if s.get('name') == 'Deploy verified service to Cloudflare')
+    assert deploy_step['if'] == "steps.gate.outputs.deploy == 'true'"

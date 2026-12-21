@@ -1,0 +1,148 @@
+name: Hosted fast deploy
+
+# The default way hosted fixes ship: every push to main deploys, within about
+# two minutes, each hosted Worker whose inputs changed since the commit it runs
+# (scripts/hosted_live_gate.py FAST_LANE): sam-gov, ecfr, acquisition-gov.
+# The Origin server follows the Worker's /health worker_release_sha on main
+# (deploy/origin/update.sh), so no tag is needed.
+#
+# Only `npm run check` gates it. Package releases (PyPI, MCP registry: they
+# cannot be undone) still take the full pipeline from a `<slug>/v*` tag
+# (publish-pypi.yml); that pipeline skips its hosted deploy when the Worker
+# already runs that commit or a newer one.
+#
+# usaspending is not deployed here: its Worker runs a Cloudflare Container
+# image built per release, which only publish-pypi.yml builds and pushes.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: 'Worker to deploy from this commit of main'
+        required: true
+        type: choice
+        options: [sam-gov, ecfr, acquisition-gov]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      slugs: ${{ steps.plan.outputs.slugs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Choose Workers to deploy
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          SLUG: ${{ github.event.inputs.slug }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo 'The fast lane deploys main only'; exit 1; }
+          if [[ $EVENT == workflow_dispatch ]]; then
+            # A dispatch redeploys even if the Worker already runs this commit,
+            # but never puts it back behind a newer one.
+            deploy=$(python3 scripts/hosted_live_gate.py gate "$SLUG" "$GITHUB_SHA" --allow-same | tail -1)
+            if [[ $deploy == deploy=true ]]; then slugs="[\"$SLUG\"]"; else slugs='[]'; fi
+            echo "slugs=$slugs" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/hosted_live_gate.py plan "$GITHUB_SHA" --before "$BEFORE"
+          fi
+
+  deploy:
+    needs: [plan]
+    if: needs.plan.outputs.slugs != '[]' && needs.plan.outputs.slugs != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: cloudflare-production
+    strategy:
+      fail-fast: false
+      matrix:
+        slug: ${{ fromJSON(needs.plan.outputs.slugs) }}
+    # The same groups as the release workflows (publish-pypi.yml deploy-hosted,
+    # sam-gov-native-release.yml), so two deploys of one Worker never overlap.
+    concurrency:
+      group: ${{ matrix.slug == 'sam-gov' && 'mcp-production-release' || format('mcp-production-deploy-{0}', matrix.slug) }}
+      cancel-in-progress: false
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 846d3e41e48446abcd3570c0959f9fb5
+      SLUG: ${{ matrix.slug }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Recheck that this commit moves the Worker forward
+        # A newer commit may have deployed while this job queued.
+        id: gate
+        run: python3 scripts/hosted_live_gate.py gate "$SLUG" "$GITHUB_SHA" --allow-same
+      - name: Type-check the Worker
+        if: steps.gate.outputs.deploy == 'true'
+        run: |
+          npm ci --prefix "deploy/$SLUG" --ignore-scripts
+          npm run check --prefix "deploy/$SLUG"
+      - name: Deploy to Cloudflare production
+        id: deploy
+        if: steps.gate.outputs.deploy == 'true'
+        # The deploy credential is visible only to the steps that use it.
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Missing Cloudflare deployment credential'; exit 1; }
+          if [[ $SLUG == sam-gov ]]; then
+            # As sam-gov-native-release.yml deploys it.
+            cd deploy/sam-gov
+            config=(--env production)
+            npx wrangler deployments status "${config[@]}" --json > previous-worker.json || true
+            echo "rollback_config=--env production" >> "$GITHUB_OUTPUT"
+            echo "deployed=true" >> "$GITHUB_OUTPUT"
+            npx wrangler deploy "${config[@]}" --var "RELEASE_SHA:$GITHUB_SHA"
+          else
+            # As publish-pypi.yml deploy-hosted deploys a Worker-only service.
+            python scripts/configure_hosted_image.py "$SLUG" "$GITHUB_SHA" --allow-superseded
+            cd "deploy/$SLUG"
+            config=(--config wrangler.release.json --env production)
+            npx wrangler deployments status "${config[@]}" --json > previous-worker.json || true
+            echo "rollback_config=--config wrangler.release.json --env production" >> "$GITHUB_OUTPUT"
+            echo "deployed=true" >> "$GITHUB_OUTPUT"
+            npx wrangler deploy "${config[@]}"
+          fi
+      - name: Check /health reports this commit (60 s)
+        id: health
+        if: steps.gate.outputs.deploy == 'true'
+        run: python3 scripts/hosted_live_gate.py wait "$SLUG" "$GITHUB_SHA" 60
+      - name: Roll back to the previous Worker version
+        if: failure() && steps.deploy.outputs.deployed == 'true'
+        working-directory: deploy/${{ matrix.slug }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ROLLBACK_CONFIG: ${{ steps.deploy.outputs.rollback_config }}
+        run: |
+          # The version that served 100% before this deploy; if unknown, wrangler's previous one.
+          previous=$(python3 -c 'import json,sys
+          try: d=json.load(open("previous-worker.json"))
+          except Exception: sys.exit()
+          d=d[0] if isinstance(d,list) and d else d
+          v=[x for x in (d.get("versions") or []) if x.get("percentage")==100]
+          print(v[0].get("version_id","") if v else "")' || true)
+          read -ra config <<< "$ROLLBACK_CONFIG"
+          npx wrangler rollback ${previous:+"$previous"} "${config[@]}" -y -m "fast lane: $GITHUB_SHA failed its health check"
+          echo "Rolled back $SLUG to ${previous:-the previous version}; $GITHUB_SHA failed its health check" >&2
+      - name: Record outcome
+        if: always()
+        env:
+          OUTCOME: ${{ job.status }}
+          DEPLOY: ${{ steps.gate.outputs.deploy }}
+        run: echo "### $SLUG — $OUTCOME (deploy=$DEPLOY) — $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
