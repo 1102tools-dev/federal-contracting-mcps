@@ -36,6 +36,10 @@ class ExtractError(RuntimeError):
     """An extract could not be requested, finished or read. Never carries the key."""
 
 
+class ExtractNotReady(ExtractError):
+    """SAM.gov is still writing the extract: a download poll answered HTTP 400 with errorCode FSP."""
+
+
 def _date(value):
     if value in (None, ''):
         return None
@@ -247,14 +251,20 @@ class ExtractClient:
                 body = error.read(500).decode('utf-8', 'replace')
             except Exception:
                 pass
+            self._note_remaining(error.headers)
             error.close()
-            raise ExtractError(self._redact(f'SAM.gov API HTTP {error.code}: {body[:300]}')) from None
+            # An unfinished extract is answered 400 errorCode "FSP" ("File Processing in Progress").
+            kind = ExtractNotReady if error.code == 400 and re.search(r'"errorCode"\s*:\s*"FSP"', body) else ExtractError
+            raise kind(self._redact(f'SAM.gov API HTTP {error.code}: {body[:300]}')) from None
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             raise ExtractError(self._redact(f'SAM.gov API request failed: {type(error).__name__}')) from None
-        remaining = (response.headers.get('X-RateLimit-Remaining') if response.headers else None)
+        self._note_remaining(response.headers)
+        return response
+
+    def _note_remaining(self, headers):
+        remaining = headers.get('X-RateLimit-Remaining') if headers else None
         if remaining and str(remaining).isdigit():
             self.remaining = int(remaining)
-        return response
 
     def request(self, filters):
         """Ask for an extract; returns its token."""
@@ -270,16 +280,20 @@ class ExtractClient:
         """Wait until the extract is ready, then save it; returns the path."""
         started = time.monotonic()
         while True:
-            response = self._call(DOWNLOAD, {'token': token}, timeout=900)
-            with response:
-                first = response.read(2)
-                if first == b'\x1f\x8b' or first[:1] == b'{':
-                    with open(destination, 'wb') as output:
-                        output.write(first)
-                        while chunk := response.read(1 << 20):
-                            output.write(chunk)
-                    return destination
-                note = (first + response.read(500)).decode('utf-8', 'replace')
+            try:
+                response = self._call(DOWNLOAD, {'token': token}, timeout=900)
+            except ExtractNotReady as not_ready:
+                note = str(not_ready)
+            else:
+                with response:
+                    first = response.read(2)
+                    if first == b'\x1f\x8b' or first[:1] == b'{':
+                        with open(destination, 'wb') as output:
+                            output.write(first)
+                            while chunk := response.read(1 << 20):
+                                output.write(chunk)
+                        return destination
+                    note = (first + response.read(500)).decode('utf-8', 'replace')
             if time.monotonic() - started > self.max_wait_seconds:
                 raise ExtractError(self._redact('Extract not ready in time: ' + note[:200]))
             self._sleep(self.poll_seconds)
