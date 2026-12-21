@@ -1,7 +1,7 @@
 import {dataFreshness, noMatchSummary} from "./data-freshness.ts";
 import {compactSQL, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
 import {ToolError, type Database} from "./public-types.ts";
-import {ENTITY_CAVEATS} from "./entity-tools.ts";
+import {entityCaveats} from "./entity-tools.ts";
 
 type Args = Record<string, unknown>;
 type Row = Record<string, any>;
@@ -116,8 +116,10 @@ export async function getPublicDataStatus(db: Database, now = new Date()) {
   const status = (kind: string) => {
     const row = rows.find(row => row.kind === kind);
     const quarantined = Number(row?.quarantined_rows ?? row?.rejected_rows ?? 0);
-    const freshness = dataFreshness(kind as "entities" | "exclusions", row?.file_date, now);
-    const notes = [...freshness.notes, ...(kind === "entities" ? [...ENTITY_CAVEATS, ...(quarantined > 0 ? [`${quarantined} malformed source rows were quarantined and excluded from this hosted mirror; coverage is incomplete.`] : [])] : [...CAVEATS])];
+    // The origin's entity copy is updated daily: its freshness is the last SAM.gov day applied.
+    const updatesThrough = kind === "entities" && typeof row?.updates_through === "string" ? row.updates_through : null;
+    const freshness = updatesThrough ? dataFreshness("entity_updates", updatesThrough, now) : dataFreshness(kind as "entities" | "exclusions", row?.file_date, now);
+    const notes = [...freshness.notes, ...(kind === "entities" ? [...entityCaveats(updatesThrough), ...(quarantined > 0 ? [`${quarantined} malformed source rows were quarantined and excluded from this hosted mirror; coverage is incomplete.`] : [])] : [...CAVEATS])];
     if (row?.refreshing) notes.push(kind === "entities"
       ? "SAM.gov public entity data is refreshing; try again in about 30 minutes. The listed source describes the last completed refresh."
       : "SAM.gov public exclusions data is refreshing; try again in about 10 minutes. The listed source describes the last completed refresh.");

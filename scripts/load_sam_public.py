@@ -173,6 +173,48 @@ def validate_count(kind, count, existing, allow_small=False):
         raise ValueError(f'{count} {kind} below {MIN_KEEP_RATIO} keep ratio of {existing}')
 
 
+def insert_row(db, kind, source, audit=None):
+    """Normalize one parsed source row and insert it with its side-table rows.
+
+    Returns the entity_id (exclusion_id for exclusions), or None for a duplicate
+    entity row. Shared by the monthly loader and the origin server's daily updates."""
+    row = dict(source)
+    if kind == 'entities':
+        row['entity_id'] = hashlib.sha256(json.dumps(row,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+        if db.execute('SELECT 1 FROM entities WHERE entity_id=?',(row['entity_id'],)).fetchone():
+            if audit is not None:
+                audit['duplicate_rows'] = audit.get('duplicate_rows',0) + 1
+            return None
+    if isinstance(row.get('record_json'), (dict,list)):
+        row['record_json'] = json.dumps(row['record_json'], ensure_ascii=False, separators=(',',':'))
+    state=row.get('state') or ''
+    if row.get('country')=='USA' and len(state)==2 and state.isascii() and state.isalpha():
+        row['state']=state.upper()
+    if kind == 'entities':
+        for key in ['naics_codes','business_type_codes','sba_business_type_codes']:
+            row[key + '_json'] = json.dumps(row.get(key, []), separators=(',',':'))
+        reg_status = row.get('registration_status') or ''
+        legal_name = row.get('legal_business_name') or ''
+        uei_val = row.get('uei') or ''
+        state_val = row.get('state')
+        for code in set(row.get('naics_codes', [])):
+            db.execute('INSERT INTO entity_naics VALUES (?,?)', (row['entity_id'],code))
+            db.execute('INSERT INTO entity_naics_sorted VALUES (?,?,?,?,?,?)', (code, reg_status, legal_name, uei_val, row['entity_id'], state_val))
+        exits = sba_exit_dates(row.get('record_json'))
+        for key, group in [('business_type_codes','business'), ('sba_business_type_codes','sba')]:
+            for code in set(row.get(key, [])):
+                db.execute('INSERT INTO entity_business_types VALUES (?,?,?)', (row['entity_id'],code,group))
+                if group == 'sba':
+                    db.execute('INSERT INTO entity_sba_certs VALUES (?,?,?,?,?,?,?)', (code, reg_status, exits.get(code, ''), legal_name, uei_val, row['entity_id'], state_val))
+    fields = ENTITY_FIELDS if kind == 'entities' else EXCLUSION_FIELDS
+    values = [row.get(f) for f in fields]
+    statement = f'INSERT INTO {kind} ({",".join(fields)}) VALUES ({",".join(quote(v) for v in values)});'
+    if len(statement.encode()) > MAX_STATEMENT_BYTES:
+        raise ValueError('Normalized row exceeds D1 SQL statement limit')
+    db.execute(f'INSERT INTO {kind} ({",".join(fields)}) VALUES ({",".join("?" for _ in fields)})', values)
+    return row.get('entity_id' if kind == 'entities' else 'exclusion_id')
+
+
 def prepare(kind, path, local_path, audit=None):
     """Fully parse into bounded-memory SQLite. Duplicate IDs are rejected."""
     validate_zip(path)
@@ -183,43 +225,11 @@ def prepare(kind, path, local_path, audit=None):
     db = sqlite3.connect(local_path)
     try:
         db.executescript('\n'.join(table_sql(kind)))
-        fields = ENTITY_FIELDS if kind == 'entities' else EXCLUSION_FIELDS
         count = 0
         iterator = iter_rows(path, audit=audit) if kind == 'entities' else iter_rows(path)
         for source in iterator:
-            row = dict(source)
-            if kind == 'entities':
-                row['entity_id'] = hashlib.sha256(json.dumps(row,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
-                if db.execute('SELECT 1 FROM entities WHERE entity_id=?',(row['entity_id'],)).fetchone():
-                    if audit is not None:
-                        audit['duplicate_rows'] = audit.get('duplicate_rows',0) + 1
-                    continue
-            if isinstance(row.get('record_json'), (dict,list)):
-                row['record_json'] = json.dumps(row['record_json'], ensure_ascii=False, separators=(',',':'))
-            state=row.get('state') or ''
-            if row.get('country')=='USA' and len(state)==2 and state.isascii() and state.isalpha():
-                row['state']=state.upper()
-            if kind == 'entities':
-                for key in ['naics_codes','business_type_codes','sba_business_type_codes']:
-                    row[key + '_json'] = json.dumps(row.get(key, []), separators=(',',':'))
-                reg_status = row.get('registration_status') or ''
-                legal_name = row.get('legal_business_name') or ''
-                uei_val = row.get('uei') or ''
-                state_val = row.get('state')
-                for code in set(row.get('naics_codes', [])):
-                    db.execute('INSERT INTO entity_naics VALUES (?,?)', (row['entity_id'],code))
-                    db.execute('INSERT INTO entity_naics_sorted VALUES (?,?,?,?,?,?)', (code, reg_status, legal_name, uei_val, row['entity_id'], state_val))
-                exits = sba_exit_dates(row.get('record_json'))
-                for key, group in [('business_type_codes','business'), ('sba_business_type_codes','sba')]:
-                    for code in set(row.get(key, [])):
-                        db.execute('INSERT INTO entity_business_types VALUES (?,?,?)', (row['entity_id'],code,group))
-                        if group == 'sba':
-                            db.execute('INSERT INTO entity_sba_certs VALUES (?,?,?,?,?,?,?)', (code, reg_status, exits.get(code, ''), legal_name, uei_val, row['entity_id'], state_val))
-            values = [row.get(f) for f in fields]
-            statement = f'INSERT INTO {kind} ({",".join(fields)}) VALUES ({",".join(quote(v) for v in values)});'
-            if len(statement.encode()) > MAX_STATEMENT_BYTES:
-                raise ValueError('Normalized row exceeds D1 SQL statement limit')
-            db.execute(f'INSERT INTO {kind} ({",".join(fields)}) VALUES ({",".join("?" for _ in fields)})', values)
+            if insert_row(db, kind, source, audit) is None and kind == 'entities':
+                continue
             count += 1
         db.commit()
         if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':

@@ -1,10 +1,12 @@
-export type Dataset = "opportunities" | "exclusions" | "entities";
+export type Dataset = "opportunities" | "exclusions" | "entities" | "entity_updates";
 export function dataFreshness(kind: Dataset, fileDate: string | null | undefined, now = new Date()) {
   // Stale only once the NEXT file is overdue. Counted from 00:00 UTC on the file date:
   // opportunities post about 04:30 UTC the next day and load on the 2-hourly runs (24 + 8.5,
   // plus margin); exclusions post 12:15-16:15 UTC the next day (24 + 16.25 + a 2-hour load
   // cycle, plus margin). The old 30 / 36 hours flagged on-time data as stale every day.
-  const threshold = kind === "entities" ? 40 * 24 : kind === "exclusions" ? 44 : 36;
+  // entity_updates (the origin's daily entity copy): the date is the last SAM.gov US Eastern day applied. A day ends
+  // at 04:00-05:00 UTC the next day and loads on the next 2-hourly run, so the newest date is normally 29-55 hours old.
+  const threshold = kind === "entities" ? 40 * 24 : kind === "exclusions" ? 44 : kind === "entity_updates" ? 60 : 36;
   const timestamp = fileDate && /^\d{4}-\d{2}-\d{2}$/.test(fileDate) ? Date.parse(fileDate + "T00:00:00Z") : NaN;
   const valid = Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === fileDate;
   const age = valid ? Math.max(0, (now.getTime() - timestamp) / 3_600_000) : null;
@@ -15,7 +17,9 @@ export function dataFreshness(kind: Dataset, fileDate: string | null | undefined
     freshness_basis: "Source file date at 00:00 UTC; posting time is not stored, so age is conservative and is not based on load time.",
     notes: !stale ? [] : [age === null
       ? `SAM.gov ${kind} freshness is unavailable because no valid source file date is loaded. Confirm current information on SAM.gov.`
-      : `STALE SAM.gov ${kind} data: the ${fileDate} public file is older than ${kind === "entities" ? "40 days" : `${threshold} hours`}. Refresh may be delayed; confirm current information on SAM.gov.`],
+      : kind === "entity_updates"
+        ? `STALE SAM.gov entity data: registrations are updated only through ${fileDate}, more than ${threshold} hours ago. The daily update may be delayed; confirm current information on SAM.gov.`
+        : `STALE SAM.gov ${kind} data: the ${fileDate} public file is older than ${kind === "entities" ? "40 days" : `${threshold} hours`}. Refresh may be delayed; confirm current information on SAM.gov.`],
   };
 }
 export function noMatchSummary(fileDate: string | null | undefined) {

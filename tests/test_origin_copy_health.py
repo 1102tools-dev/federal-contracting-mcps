@@ -159,6 +159,20 @@ def test_usaspending_copy_counters_alarm_on_errors_timeouts_and_error_passes() -
     assert ch.usaspending_copy_counter_problems({"release_sha": "r1"}, {})[1][0].startswith("usaspending: copy not configured")
 
 
+def test_entities_status(tmp_path: Path) -> None:
+    # The SAM entity copy (daily SAM.gov Entity Management API updates): silent until set up, then
+    # alarms on a failed run, no recent run, or updates that stopped.
+    status = tmp_path / "status.json"
+    assert ch.entities_problems(status, NOW) == ([], [])
+    status.write_text(json.dumps({"ok": True, "finished_at": "2026-12-18T22:50:00Z", "updates_through": "2026-12-17"}))
+    assert ch.entities_problems(status, NOW) == ([], [])
+    status.write_text(json.dumps({"ok": False, "finished_at": "2026-12-18T12:50:00Z", "error": "SAM.gov API HTTP 429 (x)", "updates_through": "2026-12-15"}))
+    assert ch.entities_problems(status, NOW)[0] == [
+        "sam-entities: status ok:false: SAM.gov API HTTP 429",
+        "sam-entities: last run 2026-12-18T12:50Z, 12 hours ago",
+        "sam-entities: entity updates only through 2026-12-15"]
+
+
 def test_attachments_status(tmp_path: Path) -> None:
     status = tmp_path / "status.json"
     problems, warnings = ch.attachments_problems(status, NOW)

@@ -164,5 +164,21 @@ server {
         proxy_pass http://sam_history;
     }
 
+    # SAM.gov entities and exclusions (the sam-entities service, compose profile
+    # "entities"). Resolved per request through a variable, so the gateway starts
+    # and the archive keeps answering on a host where that service does not run;
+    # the Worker then falls back to D1 at once (502).
+    location = /entities/query {
+        limit_except POST { deny all; }
+        set $sam_entities http://sam-entities:8080;
+        proxy_pass $sam_entities/query;
+    }
+
+    location = /entities/health {
+        limit_except GET { deny all; }
+        set $sam_entities http://sam-entities:8080;
+        proxy_pass $sam_entities/health;
+    }
+
     location / { return 404; }
 }

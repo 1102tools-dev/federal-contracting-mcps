@@ -11,6 +11,19 @@ export const ENTITY_CAVEATS = [
   "Confirm current registration status on SAM.gov before relying on this monthly public extract.",
   "Active means the registration is active in this file, not that an SBA certification is current. SBA codes can remain after an 8(a) certification exit date; check certificationExitDate and confirm current certification with SBA before relying on it.",
 ];
+/** The caveats for the origin server's copy: the monthly file with SAM.gov's API record for every registration
+ *  that was active or recently expired at its build, and for every one updated since, through updatesThrough. */
+export function entityCaveats(updatesThrough?: string | null): string[] {
+  if (!updatesThrough) return ENTITY_CAVEATS;
+  return [ENTITY_CAVEATS[0],
+    `Registrations come from SAM.gov's Entity Management API, updated daily through ${updatesThrough} (SAM.gov's US Eastern date), over SAM.gov's monthly public file. Confirm current registration status on SAM.gov before relying on it.`,
+    ENTITY_CAVEATS[2]];
+}
+/** SAM.gov's monthly public file puts the latest registration submission in its "initial registration date"
+ *  column (December 2026: UFB4JBAB7365 2026-04-29 in the file, first registered 2019-05-14 per SAM.gov's
+ *  entity API; MVQDHZ98DDW4 2026-06-08 vs 2017-04-25), so "registered since" read from it is wrong. */
+export const REGISTRATION_DATE_NOTE = "From SAM.gov's monthly public file, where this is the date of the latest registration submission, not necessarily the first registration. Check SAM.gov for when this entity first registered.";
+const fromEntityApi = (raw: Row) => raw?.source === "entity_api";
 const stringField = (description: string, maxLength = 200) => ({type: "string", maxLength, description});
 export const ENTITY_TOOL = {
   name: "search_entities",
@@ -73,7 +86,7 @@ export function registrationExpiredSinceFile(status: unknown, expiration: unknow
   return expiration.slice(0, 10) <= easternDate(now);
 }
 
-function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | null): Row {
+function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | null, updatesThrough?: string | null): Row {
   const raw = row.record_json ? (typeof row.record_json === "string" ? JSON.parse(row.record_json) : row.record_json) : {};
   const value: Row = {
     entityRegistration: raw.entityRegistration ?? {
@@ -89,8 +102,11 @@ function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | 
   const expiration = registration?.registrationExpirationDate ?? row.expiration_date;
   if (registration && registrationExpiredSinceFile(registration.registrationStatus ?? row.registration_status, expiration, now)) {
     registration.registrationStatus = "Inactive";
-    registration.registrationStatusNote = `Listed as Active in the ${fileDate ?? "monthly"} file, but this registration expired on ${String(expiration).slice(0, 10)}; SAM.gov marks a registration Inactive once it expires. A renewal after the file date appears only in the next monthly file; confirm current status on SAM.gov.`;
+    registration.registrationStatusNote = updatesThrough
+      ? `Listed as Active in this copy (updated through ${updatesThrough}), but this registration expired on ${String(expiration).slice(0, 10)}; SAM.gov marks a registration Inactive once it expires. A renewal shows here after the next daily update; confirm current status on SAM.gov.`
+      : `Listed as Active in the ${fileDate ?? "monthly"} file, but this registration expired on ${String(expiration).slice(0, 10)}; SAM.gov marks a registration Inactive once it expires. A renewal after the file date appears only in the next monthly file; confirm current status on SAM.gov.`;
   }
+  if (registration && !fromEntityApi(raw) && registration.registrationDate) registration.registrationDateNote = REGISTRATION_DATE_NOTE;
   if (sections.has("coreData")) value.coreData = raw.coreData ?? {
     physicalAddress: {addressLine1: row.address_line_1, addressLine2: row.address_line_2, city: row.city, stateOrProvinceCode: row.state, zipCode: row.zip_code, countryCode: row.country},
     businessTypes: {
@@ -109,7 +125,8 @@ function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | 
   // Older public imports used an extract-specific alias for the API field.
   // record_json is freshly parsed above; normalize only that key, preserving flags.
   const lastUpdate = String(registration?.lastUpdateDate ?? row.last_update_date ?? "").slice(0, 10);
-  if (lastUpdate >= SBA_FILE_GAP.from && lastUpdate <= SBA_FILE_GAP.to) value.sbaCertificationNote = SBA_GAP_RECORD_NOTE;
+  // The gap is in the monthly file only; SAM.gov's API record lists the certifications.
+  if (!fromEntityApi(raw) && lastUpdate >= SBA_FILE_GAP.from && lastUpdate <= SBA_FILE_GAP.to) value.sbaCertificationNote = SBA_GAP_RECORD_NOTE;
   const naicsList = value.assertions?.goodsAndServices?.naicsList;
   if (Array.isArray(naicsList)) for (const entry of naicsList) {
     if (entry && typeof entry === "object" && Object.hasOwn(entry, "naicsSmallBusinessIndicator")) {
@@ -139,6 +156,16 @@ export const SBA_GAP_RECORD_NOTE = "SAM.gov's monthly public file leaves out SBA
 export const SBA_GAP_FILTER_NOTE = "SBA-code searches can miss certified firms SAM.gov shows: the monthly public file leaves out SBA certifications for most registrations last updated March 18-30, 2026 (about 500 firms). Counts here run lower than SAM.gov's; check SAM.gov before treating a missing firm as not certified.";
 
 export const LEGACY_EXCEPTION_NOTE = "This NAICS code has size-standard exceptions, and this copy of the monthly file did not keep which standards the entity is small under, so small-business status for this code is not given here. Check the entity's NAICS size-standard answers on SAM.gov.";
+
+/** A registration whose exclusionStatusFlag says N while SAM.gov's daily exclusions list has an active exclusion
+ *  for its UEI (December 2026: EV5EP3N9F4X9, excluded 2026-12-18; SAM.gov's own entity record also still said N).
+ *  Read in the search's own query (ACTIVE_EXCLUSION_SQL); the flag stays as SAM.gov's entity record gives it. */
+const ACTIVE_EXCLUSION_SQL = "(SELECT min(x.activation_date) FROM exclusions x WHERE x.uei = selected.uei AND x.record_status = 'Active' COLLATE NOCASE)";
+function exclusionNote(registration: Row | undefined, since: unknown): boolean {
+  if (!registration || registration.exclusionStatusFlag === "Y" || typeof since !== "string") return false;
+  registration.exclusionStatusNote = `SAM.gov's daily exclusions list has an active exclusion for this UEI${since ? ` (active since ${since.slice(0, 10)})` : ""}, though this registration's exclusionStatusFlag says N. Check search_exclusions and SAM.gov before relying on the flag.`;
+  return true;
+}
 
 export function certificationLapsed(exit: unknown, now: Date): boolean | null {
   if (typeof exit !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(exit.slice(0, 10))) return null;
@@ -249,7 +276,7 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
     "uei_status", "exclusion_status_flag", "public_display_flag", "address_line_1", "address_line_2",
     "city", "state", "zip_code", "country", "primary_naics", "entity_structure", "entity_url",
     "naics_codes_json", "business_type_codes_json", "sba_business_type_codes_json", "record_json"];
-  const projection = columns.map(column => `'${column}', ${column}`).join(", ");
+  const projection = [...columns.map(column => `'${column}', ${column}`), `'active_exclusion_since', ${ACTIVE_EXCLUSION_SQL}`].join(", ");
   let snapshot: Row | undefined;
   if (canUseSbaCerts) {
     try {
@@ -548,13 +575,17 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
   }
   if (snapshot?.refreshing) throw new ToolError("SAM.gov public entity data is refreshing. Try again in about 30 minutes; confirm current registration on SAM.gov.");
   const quarantined = Number(snapshot?.quarantined_rows ?? snapshot?.rejected_rows ?? 0);
-  const freshness = dataFreshness("entities", snapshot?.file_date, now);
+  const updatesThrough: string | null = typeof snapshot?.updates_through === "string" ? snapshot.updates_through : null;
+  const freshness = updatesThrough ? dataFreshness("entity_updates", updatesThrough, now) : dataFreshness("entities", snapshot?.file_date, now);
   const provenance = {
     ...freshness,
-    source: "SAM.gov public Entity Registration monthly V2 extract",
+    source: updatesThrough
+      ? "SAM.gov Entity Management API (public records), updated daily, over the SAM.gov public Entity Registration monthly V2 extract"
+      : "SAM.gov public Entity Registration monthly V2 extract",
     file_name: snapshot?.file_name ?? null, file_date: snapshot?.file_date ?? null,
+    ...(updatesThrough ? {updates_through: updatesThrough} : {}),
     source_url: snapshot?.source_url ?? null,
-    notes: [...freshness.notes, ...ENTITY_CAVEATS, ...(quarantined > 0 && (uei || cage || name) ? await quarantineNotes(db, {uei, cage, name}, snapshot?.file_date) : [])],
+    notes: [...freshness.notes, ...entityCaveats(updatesThrough), ...(quarantined > 0 && (uei || cage || name) ? await quarantineNotes(db, {uei, cage, name}, snapshot?.file_date) : [])],
   };
   if (!snapshot?.file_date) return {summary: entityNoMatchSummary(null), status: "not_loaded", totalRecords: 0, entityData: [], page, size, ...provenance};
   const rows: Row[] = JSON.parse(snapshot.records);
@@ -563,15 +594,17 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
     projection: ["entity_id", "uei", "cage_code", "legal_business_name", "dba_name", "state", "city", "zip_code", "address_line_1"],
     where: buildFilters(true).w.map(w => w.replaceAll("e.", "entities.")), values: buildFilters(true).p, query: name, snapshot, nameIndexDb,
   }) : {};
-  const entityData = rows.map(row => entity(row, sections, now, snapshot?.file_date));
+  const entityData = rows.map(row => entity(row, sections, now, snapshot?.file_date, updatesThrough));
+  const excluded = entityData.filter((e, i) => exclusionNote(e.entityRegistration, rows[i]?.active_exclusion_since)).length;
+  if (excluded) provenance.notes.push(`${excluded} registration${excluded === 1 ? " on this page has" : "s on this page have"} an active exclusion in SAM.gov's daily exclusions list although the registration's exclusionStatusFlag says N (see exclusionStatusNote). SAM.gov's entity record can lag its exclusions list; check search_exclusions and SAM.gov.`);
   const exceptionCodes = entityData.filter(e => e.assertions?.goodsAndServices?.naicsList?.some?.((n: Row) => n?.sbaSmallBusinessNote === LEGACY_EXCEPTION_NOTE)).length;
   if (exceptionCodes) provenance.notes.push(`${exceptionCodes} registration${exceptionCodes === 1 ? " on this page lists" : "s on this page list"} NAICS codes with size-standard exceptions (such as 541330, 541519 or 541715) whose small-business status is not given (see sbaSmallBusinessNote). Do not read a missing flag as small or not small; check SAM.gov.`);
   const sbaGap = entityData.filter(e => e.sbaCertificationNote).length;
   if (sbaGap && !sba) provenance.notes.push(`${sbaGap} registration${sbaGap === 1 ? " on this page was" : "s on this page were"} last updated March 18-30, 2026, and SAM.gov's monthly file leaves out most SBA certifications for those (see sbaCertificationNote). Do not read a missing SBA certification as not certified; check SAM.gov.`);
-  if (sba) provenance.notes.push(SBA_GAP_FILTER_NOTE);
+  if (sba && !snapshot?.api_backfill_at) provenance.notes.push(SBA_GAP_FILTER_NOTE);
   const expiredSinceFile = entityData.filter(e => e.entityRegistration?.registrationStatusNote).length;
   if (expiredSinceFile) {
-    provenance.notes.push(`${expiredSinceFile} registration${expiredSinceFile === 1 ? "" : "s"} on this page ${expiredSinceFile === 1 ? "is" : "are"} listed as Active in the ${snapshot.file_date} file but ${expiredSinceFile === 1 ? "has" : "have"} passed ${expiredSinceFile === 1 ? "its" : "their"} registrationExpirationDate since then, so ${expiredSinceFile === 1 ? "it is" : "they are"} shown as Inactive (see registrationStatusNote). The Active filter and totalRecords still follow the file. Confirm current status on SAM.gov.`);
+    provenance.notes.push(`${expiredSinceFile} registration${expiredSinceFile === 1 ? "" : "s"} on this page ${expiredSinceFile === 1 ? "is" : "are"} listed as Active in ${updatesThrough ? `this copy (updated through ${updatesThrough})` : `the ${snapshot.file_date} file`} but ${expiredSinceFile === 1 ? "has" : "have"} passed ${expiredSinceFile === 1 ? "its" : "their"} registrationExpirationDate since then, so ${expiredSinceFile === 1 ? "it is" : "they are"} shown as Inactive (see registrationStatusNote). The Active filter and totalRecords still follow the file. Confirm current status on SAM.gov.`);
   }
   return {...(snapshot.total_records === 0 ? {summary: entityNoMatchSummary(snapshot.file_date)} : {}), ...possible, ...totals(snapshot.total_records), entityData, page, size, ...provenance};
 }

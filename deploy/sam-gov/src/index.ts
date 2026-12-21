@@ -6,6 +6,7 @@ export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
 import {createRemoteHistoryDb, HistoryOriginError} from "./remote-sqlite.ts";
+import {createEntityOriginDb, entityOriginEnabled, EntityOriginError, withEntityFallback} from "./entity-origin.ts";
 
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
@@ -60,8 +61,9 @@ async function getLoadStamp(
   now: Date,
   historyDb?: Database,
   historyDbOlder?: Database,
+  backend = "",
 ): Promise<string | null> {
-  const memKey = `${kind}:${historyDb ? 1 : 0}:${historyDbOlder ? 1 : 0}`;
+  const memKey = `${kind}:${backend}:${historyDb ? 1 : 0}:${historyDbOlder ? 1 : 0}`;
   if (useMemCache) {
     const hit = stampMemCache.get(memKey);
     if (hit && hit.expiresAt > Date.now()) return hit.value;
@@ -162,6 +164,10 @@ export interface Env {
   HISTORY_ORIGIN_URL?: string;
   ORIGIN_SECRET?: string;
   ENTITY_DB: ReplicatedDatabase;
+  // "on": entities and exclusions are read from the origin server's daily-updated copy (at
+  // HISTORY_ORIGIN_URL/entities), with ENTITY_DB as the fallback while the origin is unreachable.
+  ENTITY_ORIGIN?: string;
+  ENTITY_ORIGIN_FETCH?: typeof fetch; // tests only
   // Trigram name index kept out of ENTITY_DB: D1 cannot export databases with
   // virtual tables, and the public loader exports ENTITY_DB to rehearse costs.
   NAME_INDEX_DB?: ReplicatedDatabase;
@@ -222,7 +228,7 @@ async function readBounded(request: Request): Promise<string | null> {
 
 /** What kind of failure a tool call hit, for the log; never the message text. */
 export function failureCategory(error: unknown): string {
-  if (error instanceof HistoryOriginError) return error.category;
+  if (error instanceof HistoryOriginError || error instanceof EntityOriginError) return error.category;
   const message = error instanceof Error ? error.message : String(error);
   if (/timed? ?out|timeout/i.test(message)) return "d1_timeout";
   if (/D1_/.test(message)) return "d1";
@@ -408,7 +414,12 @@ export async function handleMessage(
       if (usedParams.length) trace.params = usedParams;
       const db = readSession(env.DB), entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
       const {historyDb, historyDbOlder} = resolveHistoryDbs(env);
-      const toolDb = name === "search_entities" || name === "search_exclusions" ? entityDb : db;
+      const entityTool = name === "search_entities" || name === "search_exclusions";
+      // Entities and exclusions: the origin's daily-updated copy first (it holds its own name index).
+      const entityOrigin = (entityTool || name === "get_data_status") && entityOriginEnabled(env)
+        ? createEntityOriginDb(env.HISTORY_ORIGIN_URL!, env.ORIGIN_SECRET!, env.ENTITY_ORIGIN_FETCH)
+        : undefined;
+      const toolDb = entityTool ? entityOrigin ?? entityDb : db;
       const usesLiveDeadlines = name === "search_opportunities" || name === "summarize_opportunities";
       const ttl = usesLiveDeadlines ? 300 : CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
@@ -416,7 +427,7 @@ export async function handleMessage(
       const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || wantsArchived(argRecord));
       const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
       const rawStamp = cache && keyed
-        ? await getLoadStamp(useEdgeMemCache, keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined)
+        ? await getLoadStamp(useEdgeMemCache, keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined, entityTool && entityOrigin ? "entity-origin" : "")
         : "";
       // Bucket deadline-filtered queries into 5-minute UTC intervals (dividing :00/:05/:15/:30/:45 boundaries exactly)
       // so expired solicitation deadlines drop out of cached answers immediately when their deadline passes.
@@ -447,7 +458,14 @@ export async function handleMessage(
       }
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
-      const run = async () => handler(toolDb, args, entityDb, nameIndexDb, historyDb, historyDbOlder, env.ATTACHMENTS_R2);
+      const runOn = (target: Database, entities: Database, names: Database | undefined) =>
+        handler(target, args, entities, names, historyDb, historyDbOlder, env.ATTACHMENTS_R2);
+      const run = async () => entityOrigin
+        ? withEntityFallback(
+          () => runOn(entityTool ? entityOrigin : db, entityOrigin, entityOrigin),
+          () => runOn(entityTool ? entityDb : db, entityDb, nameIndexDb),
+          category => console.log(JSON.stringify({event: "entity_origin_fallback", tool: name, error: category})))
+        : runOn(toolDb, entityDb, nameIndexDb);
       const executeWithRetry = (): Promise<unknown> =>
         // One quiet retry for a transient D1 or origin network hiccup; never retry
         // ToolError, deterministic 4xx, 503 Origin busy, 504 timeouts, or D1 overload (7429).

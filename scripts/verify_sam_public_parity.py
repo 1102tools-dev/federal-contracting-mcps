@@ -96,6 +96,16 @@ async def local_calls(calls):
     return outputs, params_seen
 
 
+HOSTED_ONLY_REGISTRATION_NOTES = ('registrationDateNote', 'exclusionStatusNote')
+
+
+def hosted_registration(registration):
+    """The hosted entityRegistration without its hosted-only warnings."""
+    if not isinstance(registration, dict):
+        return registration
+    return {k: v for k, v in registration.items() if k not in HOSTED_ONLY_REGISTRATION_NOTES}
+
+
 def run(entity_file, exclusion_file, entity_count=20, exclusion_count=10):
     from load_sam_public import prepare
     from sam_entity_extract import iter_rows as entities
@@ -171,7 +181,9 @@ def run(entity_file, exclusion_file, entity_count=20, exclusion_count=10):
         key='entityData' if call['kind']=='entities' else 'excludedEntity'
         # sbaCertificationNote is a hosted-only warning about SBA certifications SAM.gov's monthly file leaves out;
         # the local tool reads SAM.gov's live API, which has them, so it never needs the note.
-        hosted_records=[{f:v for f,v in item.items() if f!='sbaCertificationNote'} for item in right[key]] if call['kind']=='entities' else right[key]
+        # registrationDateNote and exclusionStatusNote likewise: the monthly file's registration date is the latest
+        # submission, and its exclusion flag can lag the exclusions list; the live API needs neither.
+        hosted_records=[{f:(hosted_registration(v) if f=='entityRegistration' else v) for f,v in item.items() if f!='sbaCertificationNote'} for item in right[key]] if call['kind']=='entities' else right[key]
         matched,errors=compare({k:left[k] for k in ('totalRecords',key)},{'totalRecords':right['totalRecords'],key:hosted_records})
         report['matched_fields']+=matched; report['mismatched_fields']+=len(errors)
         report['records'].append({'kind':call['kind'],'identifier':call['identifier'],

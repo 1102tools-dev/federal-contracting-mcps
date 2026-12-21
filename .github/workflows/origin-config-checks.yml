@@ -45,7 +45,7 @@ jobs:
             -v "$PWD/gateway.conf.template:/etc/nginx/templates/default.conf.template:ro" \
             "$image" sh -c '/docker-entrypoint.sh nginx -t'
       - name: SAM history server and attachments job
-        run: python3 -m py_compile sam-history/server.py sam-attachments/sync.py
+        run: python3 -m py_compile sam-history/server.py sam-attachments/sync.py sam-entities/server.py sam-entities/sync.py
       - name: Copy check, attachments job and copy-sync staging tests
         run: |
           # olefile and xlrd: the attachments job's Word and Excel 97-2003 readers (its unit installs them too).
