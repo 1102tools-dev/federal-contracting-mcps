@@ -11,7 +11,7 @@ import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, ORIGIN_DEGRADED_NO
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.49";
+const SERVER_VERSION = "1.3.50";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -168,6 +168,7 @@ export interface Env {
   HISTORY_DB_OLDER?: ReplicatedDatabase;
   HISTORY_ORIGIN_URL?: string;
   ORIGIN_SECRET?: string;
+  // Unbound since 2026-12-21 (entities and exclusions read the origin copy only); kept typed for tests and local runs.
   ENTITY_DB: ReplicatedDatabase;
   // "on": entities are read from the origin server's daily-updated copy (at
   // HISTORY_ORIGIN_URL/entities), with ENTITY_DB as the fallback while the origin is unreachable.

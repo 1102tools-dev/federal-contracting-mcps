@@ -26,7 +26,7 @@ type OriginEnv = {ENTITY_ORIGIN?: string; EXCLUSION_ORIGIN?: string; HISTORY_ORI
 
 /** Whether D1 still answers while the origin copy of a dataset is unreachable. Kept until each copy is proven;
  *  removing the fallback is then this one change (the code paths and tests for false are already in place). */
-export const D1_FALLBACK: Readonly<Record<OriginDataset, boolean>> = {entities: true, exclusions: true};
+export const D1_FALLBACK: Readonly<Record<OriginDataset, boolean>> = {entities: false, exclusions: false};
 
 export const ORIGIN_DEGRADED_NOTES: Readonly<Record<OriginDataset, string>> = {
   entities: ENTITY_ORIGIN_DEGRADED_NOTE,

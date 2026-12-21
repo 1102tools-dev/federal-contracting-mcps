@@ -17,16 +17,6 @@
       "database_id": "8875076f-cbb2-4ce8-9ea1-b152323fbbb0"
     },
     {
-      "binding": "ENTITY_DB",
-      "database_name": "sam-gov-entities",
-      "database_id": "18a226be-201f-46de-99b9-db65dd5edea7"
-    },
-    {
-      "binding": "NAME_INDEX_DB",
-      "database_name": "sam-gov-name-index",
-      "database_id": "4ed19059-3fc7-433d-aafe-ab4c1f3ee31f"
-    },
-    {
       "binding": "ALERTS_DB",
       "database_name": "sam-gov-alerts",
       "database_id": "d6ffccfd-7844-49d8-ac48-6c4aabf8db53"
@@ -135,16 +125,6 @@
           "database_id": "8875076f-cbb2-4ce8-9ea1-b152323fbbb0"
         },
         {
-          "binding": "ENTITY_DB",
-          "database_name": "sam-gov-entities",
-          "database_id": "18a226be-201f-46de-99b9-db65dd5edea7"
-        },
-        {
-          "binding": "NAME_INDEX_DB",
-          "database_name": "sam-gov-name-index",
-          "database_id": "4ed19059-3fc7-433d-aafe-ab4c1f3ee31f"
-        },
-        {
           "binding": "ALERTS_DB",
           "database_name": "sam-gov-alerts",
           "database_id": "d6ffccfd-7844-49d8-ac48-6c4aabf8db53"
@@ -166,12 +146,11 @@
         "SES_EVENTS_TOPIC_ARN": "arn:aws:sns:us-east-2:791374384172:ses-alerts-feedback",
         "HISTORY_ORIGIN_URL": "https://sam-history-origin.1102tools.com",
         // "on": search_entities and get_data_status's entity part read the origin server's
-        // daily-updated entity copy (HISTORY_ORIGIN_URL/entities), falling back to ENTITY_DB
-        // (labeled degraded) while it is unreachable. Turn on once the copy is built and healthy.
+        // daily-updated entity copy (HISTORY_ORIGIN_URL/entities). No D1 fallback since 2026-12-21:
+        // while the origin is unreachable these tools answer "temporarily unavailable".
         "ENTITY_ORIGIN": "on",
         // "on": search_exclusions and get_data_status's exclusion part read the same origin copy's
-        // exclusions (SAM.gov's daily public exclusions file), falling back to ENTITY_DB and
-        // NAME_INDEX_DB (labeled degraded) while it is unreachable. Separate from ENTITY_ORIGIN.
+        // exclusions (SAM.gov's daily public exclusions file). No D1 fallback. Separate from ENTITY_ORIGIN.
         "EXCLUSION_ORIGIN": "on"
       },
       "durable_objects": {
