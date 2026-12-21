@@ -107,7 +107,7 @@ test("D5: open-only drops no-deadline notices posted over a year ago", async () 
 test("D7 + D8: operator words are searched as words and digit tokens match longer forms", async () => {
   assert.equal(ftsQuery("research AND development"), '"research" "development"', "MCP tool keeps dropping operators");
   assert.equal(ftsQuery("research AND development", {keepOperatorWords: true}), '"research" "AND" "development"');
-  assert.equal(ftsQuery("F-35", {prefixDigitTokens: true}), '"F 35"*');
+  assert.equal(ftsQuery("F-35", {prefixDigitTokens: true}), '("F 35"* OR "F35"*)', "and the unhyphenated spelling (round 14)");
   assert.equal(ftsQuery('"F-35" radar', {prefixDigitTokens: true}), '"F 35" "radar"', "quoted phrases stay exact");
   assert.equal(ftsQuery("OR 1=1", {keepOperatorWords: true, prefixDigitTokens: true}), '"OR" "1 1"', "no one-character prefix");
   assert.equal(ftsQuery("2024", {prefixDigitTokens: true}), '"2024"', "single tokens stay exact");
