@@ -46,6 +46,11 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Incomplete Opportunities Load Shown in Answers
+
+- **Silent mixed rows after a failed load:** an opportunities load that still failed after its retries recorded `load_incomplete`, but no answer showed it, not even `get_data_status`. After the 30-minute "refreshing" window, rows from the part-written file showed under the old file date until the next load. `get_data_status` now returns `load_incomplete` (the part-written file date, when it stopped, steps written of steps; no error text), status `load_incomplete` and a note. `search_opportunities`, `summarize_opportunities` and `get_opportunity` answers carry an "INCOMPLETE LOAD" note saying results may mix rows from that file with the one named in `data_as_of`. Answers are not cached while it stands; the next good load clears it.
+- **Result:** new test `a load that stopped part-way is reported by get_data_status and noted in every opportunity answer` (`deploy/sam-gov/test/tools.test.ts`) fails before the fix and passes after; Worker suite 305 tests, 304 passed, 1 skipped; `npm run check` clean.
+
 ### 2026-12-21 Entity Data Updated Daily From SAM.gov's Entity Management API
 
 These are fixes the owner asked for. They address the cause behind the entity findings: hosted entity data came from SAM.gov's monthly public file, which runs up to a month behind. SAM.gov publishes no public daily entity file (daily entity extracts are FOUO only), so the copy now takes each day's changed registrations from SAM.gov's Entity Management API (v4 JSON extracts, one request plus download polling per day). The copy lives on the origin server, beside the opportunity archive. It starts from the monthly file, every active and recently expired registration is replaced with SAM.gov's API record, and each finished day is applied after that. The Worker reads it first and falls back to the D1 monthly copy, labeled `degraded`, while the origin is unreachable. This change ships turned off: it goes live once the copy is built on the origin server and `ENTITY_ORIGIN` is switched on. The tool contract is unchanged.
