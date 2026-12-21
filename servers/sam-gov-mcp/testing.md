@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **262 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **265 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 262 offline Worker tests (~1.8s)
+npm test                       # 265 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 9: "US EPA", "Army, Department of the", Vendor Names in Keywords
+
+- **Silent error:** the round 8 fix matched agency text with a leading "U.S." dropped, so an acronym after the prefix was matched as text: "US EPA" matched every name containing "EPA" (every "DEPARTMENT"), 5,746 active and about 449,000 archived notices, mostly VA's and none of EPA's; "U.S. IRS" ("AFFAIRS") and "US ICE" ("SERVICES") did the same, in the MCP tools, the Explorer and saved alerts.
+- **Silent error:** "Army, Department of the" and "Defense, Department of", written in the order SAM.gov uses for "VETERANS AFFAIRS, DEPARTMENT OF", matched nothing in `search_opportunities` and `summarize_opportunities`; the Explorer split them at the comma into "Army" or "Department of the" (13,145 active notices, half not Army's).
+- **Silent error:** keywords match only titles and descriptions, so a vendor named only as an award notice's awardee was never found: keywords "Ferrovial" with notice type Award Notice and `include_archived` said "No active or archived notices matched", though Ferrovial won N6247027C0001 ($39.9M, award notice posted 2026-12-18).
+- **Fix:** an acronym after "U.S." is looked up like the bare acronym ("US EPA" is EPA, "U.S. IRS" is the IRS), and a word of up to 3 letters left after the prefix is never matched on its own; "X, Department of [the]" is read as "Department of X" (SAM.gov's spelling where known) and is never split as a list; a keyword search of award notices or justifications, and any keyword search that finds nothing, notes that awardee names are not searched and points to USAspending.
+- **Tests:** "\"US EPA\", \"U.S. IRS\" and SAM.gov's \"X, Department of\" order find only that agency's notices", "Explorer: \"US EPA\" and \"Army, Department of the\" find only that agency's notices" and "keyword search for a vendor's award notices says awardee names are not searched" (all fail before the fix). Worker **264 passed, 1 skipped**.
 
 ### 2026-12-21 Sweep Round 8: Natural Agency Spellings
 

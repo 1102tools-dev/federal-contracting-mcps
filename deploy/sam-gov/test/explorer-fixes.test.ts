@@ -1229,3 +1229,24 @@ test("Explorer: \"U.S. Coast Guard\", \"U.S. Army Corps of Engineers\" and singl
     }
   }
 });
+
+test("Explorer: \"US EPA\" and \"Army, Department of the\" find only that agency's notices", async () => {
+  // December 2026 (1.3.36): "US EPA" matched 5,746 active notices (every name with "DEPARTMENT"), and
+  // "Army, Department of the" was split at the comma into "Army" or "Department of the" (13,145, half not Army).
+  const db = liveDb([
+    notice(1211, {title: "EPA buy", department: "ENVIRONMENTAL PROTECTION AGENCY", sub_tier: "ENVIRONMENTAL PROTECTION AGENCY", office: "REGION 5"}),
+    notice(1212, {title: "VA buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "NETWORK CONTRACT OFFICE 15"}),
+    notice(1213, {title: "Army buy", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W6QK ACC-PICA"}),
+    notice(1214, {title: "DOI buy", department: "INTERIOR, DEPARTMENT OF THE", sub_tier: "NATIONAL PARK SERVICE", office: "NPS SER"}),
+  ]);
+  for (const [agency, want] of [["US EPA", ["EPA buy"]], ["Army, Department of the", ["Army buy"]], ["Defense, Department of", ["Army buy"]], ["Army, Navy", ["Army buy"]]] as const) {
+    for (const endpoint of ["search", "overview"]) {
+      const url = new URL(`https://sam.1102tools.com/api/explorer/${endpoint}?scope=active&agency=${encodeURIComponent(agency)}`);
+      const res = await handleExplorerApi(new Request(url.toString()), url, db, [], null, "v1");
+      assert.equal(res.status, 200, agency);
+      const body = await res.json() as any;
+      if (endpoint === "search") assert.deepEqual(body.opportunities.map((o: any) => o.title).sort(), [...want], agency);
+      else assert.equal(body.totals.active, want.length, agency);
+    }
+  }
+});

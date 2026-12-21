@@ -33,6 +33,11 @@ export const NOTICE_TYPES = [
 /** Notice types nobody responds to; never dropped by the past-deadline filter. */
 const NO_RESPONSE_TYPES = ["Award Notice", "Justification", "Justification and Approval (J&A)"];
 
+/** Keywords match titles and descriptions; an award notice's awardee is its own field. December 2026:
+ *  keywords "Ferrovial" with notice type Award Notice answered "No active or archived notices matched"
+ *  though Ferrovial won N6247027C0001 ($39.9M, award notice posted 2026-12-18). */
+const KEYWORD_AWARDEE_NOTE = "Keywords match notice titles and descriptions only, not the awardee field of award notices, so a vendor named only as the awardee is not found by keywords. Check awards to a vendor in USAspending (or on SAM.gov) before concluding it has none.";
+
 export const SET_ASIDE_CODES = [
   "SBA", "SBP", "8A", "8AN", "HZC", "HZS", "SDVOSBC", "SDVOSBS", "WOSB", "WOSBSS", "EDWOSB",
   "EDWOSBSS", "VSA", "VSS", "ISBEE", "IEE", "BICiv", "LAS", "ESB", "NONE",
@@ -391,7 +396,7 @@ const CANONICAL_DEPARTMENTS = new Set<string>([
  *  spelling of a "Department of X" name whose spelling is known, or the plain service name for
  *  "U.S. Army" (etc.), else undefined. */
 function samAgencySpelling(agency: string): string | undefined {
-  let s = agency.trim().toUpperCase().replace(/\./g, "").replace(/\s*&\s*/g, " AND ").replace(/\s+/g, " ");
+  let s = reverseDepartmentName(agency.trim().toUpperCase().replace(/\./g, "").replace(/\s*&\s*/g, " AND ").replace(/\s+/g, " "));
   s = s.replace(/^(?:THE )?(?:U S|US|UNITED STATES) /, "");
   if (/^(?:ARMY|NAVY|AIR FORCE|MARINE CORPS|SPACE FORCE)$/.test(s) && s !== agency.trim().toUpperCase()) return s;
   const m = /^(?:DEPARTMENT|DEPT) OF (?:THE )?(.+)$/.exec(s);
@@ -401,6 +406,19 @@ function samAgencySpelling(agency: string): string | undefined {
     if (CANONICAL_DEPARTMENTS.has(spelling) || CANONICAL_SUB_TIERS.has(spelling)) return spelling;
   }
   return undefined;
+}
+
+/** SAM.gov's "X, Department of [the]" order written as "DEPARTMENT OF X" (text already upper-cased).
+ *  SAM.gov writes most departments "VETERANS AFFAIRS, DEPARTMENT OF", so users write the others the same
+ *  way ("Army, Department of the", "Defense, Department of"), which SAM.gov spells "DEPT OF THE ARMY". */
+function reverseDepartmentName(upper: string): string {
+  const m = /^(.+?),\s*(?:DEPARTMENT|DEPT\.?) OF(?: THE)?\s*$/.exec(upper.trim());
+  return m ? `DEPARTMENT OF ${m[1].trim()}` : upper;
+}
+
+/** True when text is one agency in SAM.gov's "X, Department of [the]" order, so its comma is not a list. */
+export function isReversedDepartmentName(text: string): boolean {
+  return reverseDepartmentName(text.trim().toUpperCase()) !== text.trim().toUpperCase();
 }
 
 /** Agency text upper-cased, periods dropped, "&" written AND, single spaces. */
@@ -416,8 +434,14 @@ const USACE_ALIASES = new Set<string>(["ARMY CORPS OF ENGINEERS", "ARMY CORPS OF
 
 /** "USACE" for a written-out Corps of Engineers name, else the text unchanged. */
 function agencyAliasKey(agency: string): string {
-  const core = normalizeAgencyText(agency).replace(US_PREFIX, "");
-  return USACE_ALIASES.has(core) ? "USACE" : agency;
+  const n = normalizeAgencyText(agency);
+  const core = n.replace(US_PREFIX, "");
+  if (USACE_ALIASES.has(core)) return "USACE";
+  // "US EPA", "U.S. IRS": the acronym after the prefix is looked up like the bare acronym. Matched as text,
+  // "EPA" is in every "DEPARTMENT" name and "IRS" in every "AFFAIRS" (December 2026: "US EPA" matched 5,746
+  // active notices, none of them EPA's).
+  if (core !== n && (Object.hasOwn(AGENCY_ACRONYM_MAP, core) || Object.hasOwn(OFFICE_AGENCY_PARENT_SUB_TIER, core))) return core;
+  return agency;
 }
 
 /** Other ways SAM.gov may spell agency text, for text no acronym or official name covers. SAM.gov writes
@@ -426,12 +450,16 @@ function agencyAliasKey(agency: string): string {
  *  "U.S. COAST GUARD" (December 2026: 1 of 211), and the DARPA and DoDEA names matched nothing. The first
  *  spelling is the text itself, so every notice it matched before still matches. */
 function agencySpellingVariants(agency: string): string[] {
-  const n = normalizeAgencyText(agency);
+  const n = reverseDepartmentName(normalizeAgencyText(agency));
   const core = n.replace(US_PREFIX, "");
-  const out = [agency.trim().replace(/\s+/g, " "), n, core];
+  // A word of up to 3 letters left after the prefix ("US ABC" -> "ABC") would match inside longer words, so only
+  // the prefixed spellings are added for it.
+  const shortCore = core !== n && /^[A-Z0-9]{1,3}$/.test(core);
+  const out = [agency.trim().replace(/\s+/g, " "), n, ...(shortCore ? [] : [core])];
   const dept = /^(?:DEPARTMENT|DEPT) OF (?:THE )?(.+)$/.exec(core);
   if (dept) out.push(`DEPT OF ${dept[1]}`, `${dept[1]}, DEPARTMENT OF`);
   if (core !== n) out.push(`US ${core}`, `UNITED STATES ${core}`);
+  if (n !== normalizeAgencyText(agency)) out.splice(1, 0, normalizeAgencyText(agency));
   for (const v of [...out]) if (v.includes(" (")) out.push(v.replace(/ \(/g, "  ("));
   const seen = new Set<string>();
   return out.filter(v => {
@@ -513,6 +541,8 @@ export async function resolveAgencyTerms(db: Database, agency: string | undefine
   const text = agency?.trim();
   if (!text) return [];
   if (!text.includes(",")) return [text];
+  // "Army, Department of the" is one agency in SAM.gov's order, not "Army" or "Department of the".
+  if (isReversedDepartmentName(text)) return [text];
   const parts = splitAgencyList(text);
   if (parts.length < 2) return parts.length ? parts : [text];
   try {
@@ -623,6 +653,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     }
   }
   const types = list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES);
+  if (keywords !== undefined && types.some(t => NO_RESPONSE_TYPES.includes(t))) q.notes.push(KEYWORD_AWARDEE_NOTE);
   if (types.length) {
     q.where.push(`o.notice_type IN (${types.map(() => "?").join(", ")})`);
     q.params.push(...types);
@@ -1247,6 +1278,8 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     const typeNote = noResponseNote(noResponse, total);
     if (typeNote) notes.push(typeNote);
     if (hint) notes.push(hint);
+    // The awardee note goes before the closing "No ... matched" advice.
+    if (total === 0 && str(args, "keywords") !== undefined && !notes.includes(KEYWORD_AWARDEE_NOTE)) notes.push(KEYWORD_AWARDEE_NOTE);
     if (total === 0) {
       const past = bool(args, "include_past_deadlines") ? "" : " include_past_deadlines,";
       const arch = historyDb ? " include_archived," : "";
@@ -1578,6 +1611,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const typeNote = noResponseNote(noResponse, total);
   if (typeNote) notes.push(typeNote);
   if (hint) notes.push(hint);
+  if (total === 0 && str(args, "keywords") !== undefined && !notes.includes(KEYWORD_AWARDEE_NOTE)) notes.push(KEYWORD_AWARDEE_NOTE);
   if (total === 0) {
     notes.push(`No active or archived notices matched within the ${windowLabel} history window. Try fewer filters, a NAICS prefix, or a wider date range.`);
   }
