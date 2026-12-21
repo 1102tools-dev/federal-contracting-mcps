@@ -65,6 +65,7 @@ P2/P3 fixes asked for by the owner. Answers for text that exists are unchanged; 
 - **`lookup_far_clause` on another title P3:** a Title 2 cite said "Pass title_number=2", a setting the tool doesn't have. It now points to `get_cfr_content` with `title_number` and the section.
 - **Search counts P3:** `older_copies_dropped` counted sections, not dropped hits; it now counts hits. `meta.total_count` stays eCFR's count, now labeled by `meta.total_count_note` when the current-text check runs; the notes say "section(s)" where they count sections.
 - **Tests:** 14 new Python tests (`test_plain_errors.py`, `test_tools_and_audits.py`) and 5 new Worker tests (`test/live.test.ts`, `test/worker.test.ts`), all failing before the fix; 4 existing assertions updated to the new wording. Offline Python **451 passed, 118 skipped, 0 failed**; Worker **60 passed**; loader **36 passed**; tool contract unchanged.
+- **Parity recording:** the fixture parity run (CI's "eCFR hosted tests") lacked eCFR's answer to the new history lookup after a missing section (15.399) and exited 1; `deploy/ecfr/test/fixture_recording.py` now records it (an empty history, as eCFR answers). Parity: 164 cases, 0 unexpected differences, with and without the answer cache.
 
 ### 2026-12-20 Recent Changes and Corrections Without a Live Call
 
