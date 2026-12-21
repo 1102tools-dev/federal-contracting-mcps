@@ -195,3 +195,24 @@ test("Wave 7: 1-char exclusion name rejects before querying and unfiltered searc
  assert.ok(!plans.some(p => /MATERIALIZE counts/i.test(p)), `unfiltered search should skip counts CTE: ${plans.join(" | ")}`);
  sqlite.close();
 });
+
+test("a person's name written Last, First finds the exclusion stored as First Middle Last", async () => {
+  // December 2026: "Jones, Robert Edward" returned "No record matched" for the active exclusion of
+  // Robert Edward Jones, and its close-name suggestions did not include him.
+  const {db, sqlite} = database();
+  sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)")
+    .run("5", "Robert Edward Jones", "Robert", "Edward", "Jones", "Active", "Individual");
+  for (const query of ["Jones, Robert Edward", "JONES, ROBERT", "Jones, Robert, Jr.", "Jones , Robert E."]) {
+    const result = await searchExclusions(db, {entity_name: query});
+    assert.equal(result.totalRecords, query === "Jones , Robert E." ? 0 : 1, query);
+    if (result.totalRecords) {
+      assert.equal(result.excludedEntity[0].exclusionIdentification.lastName, "Jones");
+      assert.match(result.notes[0], /read as "Last, First"/);
+    }
+  }
+  // The First Last form still works, and a company name with a comma is not reordered.
+  assert.equal((await searchExclusions(db, {entity_name: "Robert Jones"})).totalRecords, 1);
+  const company = await searchExclusions(db, {entity_name: "Acme, Inc."});
+  assert.equal(company.totalRecords, 3);
+  assert.doesNotMatch(company.notes.join(" "), /Last, First/);
+});

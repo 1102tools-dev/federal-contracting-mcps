@@ -24,3 +24,7 @@ export function noMatchSummary(fileDate: string | null | undefined) {
 export function entityNoMatchSummary(fileDate: string | null | undefined) {
   return `${noMatchSummary(fileDate)} SAM.gov lets registrants hide their record from public view, and those records are not in the public file, so no match does not mean the entity is unregistered. Confirm on SAM.gov with federal access, or ask the vendor for its UEI.`;
 }
+/** Today's date (YYYY-MM-DD) in US Eastern time, SAM.gov's own clock for archive and expiration dates. */
+export function easternDate(now: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit"}).format(now);
+}

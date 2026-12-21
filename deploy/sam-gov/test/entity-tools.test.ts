@@ -569,7 +569,21 @@ test("a registration listed Active whose expiration date passed since the file i
   assert.equal(current.entityData[0].entityRegistration.registrationStatus, "Active");
   assert.equal(current.entityData[0].entityRegistration.registrationStatusNote, undefined);
   assert.ok(!current.notes.some((n: string) => /registrationExpirationDate/.test(n)));
-  // The expiration day itself (US Eastern) is still active: 2026-12-21 03:00 UTC is 2026-12-20 in Eastern time.
-  sqlite.prepare("UPDATE entities SET expiration_date=? WHERE uei=?").run("2026-12-20", "ABCDEFGHIJK1");
+  // The day before the expiration date (US Eastern) is still active: 2026-12-21 03:00 UTC is 2026-12-20 in Eastern time.
+  sqlite.prepare("UPDATE entities SET expiration_date=? WHERE uei=?").run("2026-12-21", "ABCDEFGHIJK1");
   assert.equal((await searchEntities(db, {uei: "ABCDEFGHIJK1"}, new Date("2026-12-21T03:00:00Z"))).entityData[0].entityRegistration.registrationStatus, "Active");
+});
+
+test("a registration is shown as Inactive on its expiration date itself (US Eastern)", async () => {
+  // 2026-12-21 08:30 UTC: 7 MOUNTAINS GSU JV 1 LLC (WDK8ZNLSLXK4), expiring 2026-12-21, was Inactive on SAM.gov
+  // (as were all five sampled registrations expiring that day), but the tool served it as Active.
+  const {db, sqlite} = database();
+  sqlite.prepare("UPDATE entities SET expiration_date=? WHERE uei=?").run("2026-12-21", "ABCDEFGHIJK1");
+  const result = await searchEntities(db, {uei: "ABCDEFGHIJK1"}, new Date("2026-12-21T08:30:00Z"));
+  assert.equal(result.entityData[0].entityRegistration.registrationStatus, "Inactive");
+  assert.match(result.entityData[0].entityRegistration.registrationStatusNote, /expired on 2026-12-21/);
+  // Summer dates use Eastern daylight time: 03:30 UTC on 2027-07-01 is still 2027-06-30 in Eastern time.
+  sqlite.prepare("UPDATE entities SET expiration_date=? WHERE uei=?").run("2027-07-01", "ABCDEFGHIJK1");
+  assert.equal((await searchEntities(db, {uei: "ABCDEFGHIJK1"}, new Date("2027-07-01T03:30:00Z"))).entityData[0].entityRegistration.registrationStatus, "Active");
+  assert.equal((await searchEntities(db, {uei: "ABCDEFGHIJK1"}, new Date("2027-07-01T04:30:00Z"))).entityData[0].entityRegistration.registrationStatus, "Inactive");
 });

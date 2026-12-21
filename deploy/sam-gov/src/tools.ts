@@ -1,4 +1,4 @@
-import {dataFreshness} from "./data-freshness.ts";
+import {dataFreshness, easternDate} from "./data-freshness.ts";
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
 import {EXCLUSION_TOOL, searchExclusions, getPublicDataStatus} from "./exclusion-tools.ts";
 import {lookupNaics} from "./naics-labels.ts";
@@ -614,10 +614,12 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     const lower = date(args, from), upper = date(args, to);
     if (lower && upper && lower > upper) throw new ToolError(`${from} must be on or before ${to}.`);
   }
-  const today = now.toISOString().slice(0, 10);
   if (!opts.archivedTable && !opts.includeArchivedMode) {
-    q.where.push("(o.archive_date IS NULL OR o.archive_date >= ?)");
-    q.params.push(today);
+    // SAM.gov archives a notice early on its archive date (US Eastern), but that day's file still lists it
+    // as active until the next file moves it to the archive (December 2026: SPMYM4-27-Q-0866, archive date
+    // 2026-12-21, archived on SAM.gov at 01:07 Eastern, still served all day as an open solicitation).
+    q.where.push("(o.archive_date IS NULL OR o.archive_date > ?)");
+    q.params.push(easternDate(now));
   }
   if (!bool(args, "include_earlier_versions")) {
     q.where.push("o.is_latest = 1");
@@ -1572,6 +1574,14 @@ export function applySameSecondVersionNotes(notes: string[], row: Row, siblings:
   return ids;
 }
 
+/** Note for a notice still in the active file on or after its archive date: SAM.gov archives it early that
+ *  day (US Eastern), before the next daily file moves it to the archive. */
+export function archivedOnSamNote(row: Row, now: Date): string | undefined {
+  const date = typeof row.archive_date === "string" ? row.archive_date.slice(0, 10) : "";
+  if (!DATE.test(date) || date > easternDate(now)) return undefined;
+  return `This notice's archive date is ${date}. SAM.gov archives a notice early on its archive date (US Eastern), so it is most likely archived on SAM.gov now, even though the latest daily file still lists it as active; open the sam.gov link to confirm its status before responding.`;
+}
+
 const NEWER_VERSION_NOTE = "A newer version of this notice exists; related_notices entries with latest_version true are current.";
 
 function formatRelatedItem(raw: Row, isArchived: boolean) {
@@ -1853,6 +1863,8 @@ export async function getOpportunity(
       };
     }
     if (row.is_latest === 0) notes.unshift(NEWER_VERSION_NOTE);
+    const archivedToday = archivedOnSamNote(row, now);
+    if (archivedToday) notes.unshift(archivedToday);
     const sameSecond = applySameSecondVersionNotes(notes, row, JSON.parse(row.related_json) as Row[]);
     if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
       notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
@@ -2191,6 +2203,8 @@ export async function getOpportunity(
     notes.unshift(`This notice is archived on SAM.gov (archived ${row.archived_on}).`);
   }
   if (row.is_latest === 0) notes.unshift(NEWER_VERSION_NOTE);
+  const archivedToday = isArchived ? undefined : archivedOnSamNote(row, now);
+  if (archivedToday) notes.unshift(archivedToday);
   const sameSecond = applySameSecondVersionNotes(notes, row, combinedRaw.map(x => x.r));
   if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
     notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
