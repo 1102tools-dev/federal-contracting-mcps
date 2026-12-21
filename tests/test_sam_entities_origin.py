@@ -3,6 +3,7 @@
 Each test names the sweep finding (December 2026) it guards. Real SAM.gov rows from
 tests/fixtures/sam_public; API records are built in the API's own shape.
 """
+import contextlib
 import gzip
 import importlib.util
 import io
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -300,6 +302,134 @@ class OriginLoaderTests(unittest.TestCase):
             meta = {'file_name': 'SAM_Exclusions_Public_Extract_V2_26283.ZIP', 'file_date': '2026-10-10', 'source_url': 'u'}
             self.assertEqual(S.refresh_exclusions(db, Path(tmp), metadata=meta)['skipped'], 'source unchanged')
             db.close()
+
+
+class ExclusionCopyTests(unittest.TestCase):
+    """Exclusions on the origin copy: keyless, never held back by the entity updates, and indexed as D1 indexes them."""
+
+    def test_exclusions_refresh_without_an_api_key_and_before_a_failed_entity_rebuild(self):
+        # Exclusions move off D1 with no fallback, so a stuck entity rebuild (a new monthly file whose extract
+        # SAM.gov has not finished) or a missing SAM_API_KEY must not leave the exclusions on an old file.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+            newer_monthly = {'file_name': 'SAM_PUBLIC_UTF-8_MONTHLY_V2_20261206.ZIP', 'file_date': '2026-12-06', 'source_url': 'u'}
+            newer_exclusions = {'file_name': 'SAM_Exclusions_Public_Extract_V2_26355.ZIP', 'file_date': '2026-12-21', 'source_url': 'u'}
+
+            def newest(kind):
+                return newer_monthly if kind == 'entities' else newer_exclusions
+
+            def download(metadata, destination):  # SAM.gov's public ZIP: one CSV named like the file
+                with zipfile.ZipFile(destination, 'w') as archive:
+                    archive.write(FIXTURES / 'exclusions_v2_26283_firms.csv', metadata['file_name'][:-4] + '.CSV')
+
+            def file_date():
+                with contextlib.closing(sqlite3.connect(db_path)) as db:
+                    return db.execute("SELECT file_date FROM extract_status WHERE kind='exclusions'").fetchone()[0]
+
+            with mock.patch.dict(os.environ, {'SAM_ENTITIES_ALLOW_SMALL': '1'}), \
+                    mock.patch.object(S.L, 'newest', side_effect=newest), mock.patch.object(S.L, 'download', side_effect=download), \
+                    mock.patch.object(S, 'build_base', side_effect=RuntimeError('extract not ready')):
+                output = {}
+                with self.assertRaisesRegex(RuntimeError, 'extract not ready'):
+                    S.daily(db_path, FakeClient({}), Path(tmp), output)
+                self.assertEqual(output['exclusions'].get('rows'), 60, output['exclusions'])
+                self.assertEqual(file_date(), '2026-12-21')
+                # No key at all: the exclusions still refresh; the entity part fails the run.
+                newer_exclusions.update(file_name='SAM_Exclusions_Public_Extract_V2_26356.ZIP', file_date='2026-12-22')
+                with self.assertRaisesRegex(RuntimeError, 'SAM_API_KEY is not set'):
+                    S.daily(db_path, None, Path(tmp))
+                self.assertEqual(file_date(), '2026-12-22')
+            with contextlib.closing(sqlite3.connect(db_path)) as db:
+                status = db.execute("SELECT sha256, loaded_at FROM extract_status WHERE kind='exclusions'").fetchone()
+                self.assertEqual(db.execute("SELECT source_sha, source_loaded_at FROM name_index_status WHERE kind='exclusions'").fetchone(), status)
+
+    def test_a_failed_exclusions_refresh_still_lets_the_entity_days_run_and_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+            same_monthly = {'file_name': 'SAM_PUBLIC_UTF-8_MONTHLY_V2_20261005.ZIP', 'file_date': '2026-10-05', 'source_url': 'u'}
+            with mock.patch.object(S.L, 'newest', return_value=same_monthly), \
+                    mock.patch.object(S, 'refresh_exclusions', side_effect=ValueError('Only 12 exclusions; refusing to replace data')), \
+                    mock.patch.object(S, 'apply_days', return_value=[{'date': '2026-12-20'}]) as days:
+                output = {}
+                with self.assertRaisesRegex(RuntimeError, 'Exclusions refresh failed: Only 12'):
+                    S.daily(db_path, FakeClient({}), Path(tmp), output)
+            self.assertEqual(days.call_count, 1)
+            self.assertEqual(output['entity_days'], [{'date': '2026-12-20'}])
+            self.assertIn('refusing', output['exclusions']['error'])
+
+    def test_status_reports_the_exclusions_file_date_and_runs_keyless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+            env = {'SAM_ENTITIES_DB': str(db_path), 'SAM_API_KEY': '', 'SAM_API_KEY_FILE': ''}
+            unchanged = {'file_name': 'SAM_Exclusions_Public_Extract_V2_26283.ZIP', 'file_date': '2026-10-10', 'source_url': 'u'}
+            with mock.patch.dict(os.environ, env), mock.patch.object(S.L, 'newest', return_value=unchanged), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                S.main(['--daily'])
+            report = json.loads((Path(tmp) / 'status.json').read_text())
+            self.assertEqual((report['ok'], report['exclusions_file_date'], report['api_requests']), (False, '2026-10-10', 0))
+            self.assertEqual(report['exclusions'], {'skipped': 'source unchanged', 'file_name': unchanged['file_name']})
+            self.assertIn('SAM_API_KEY is not set', report['error'])
+
+
+class ExclusionParityTests(unittest.TestCase):
+    """The origin copy's exclusions and name index against the D1 loader's, built from the same rows
+    (tests/sam_exclusion_parity_dbs.py; deploy/sam-gov/test/exclusion-origin.test.ts compares the Worker's answers)."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('sam_exclusion_parity_dbs', ROOT / 'tests/sam_exclusion_parity_dbs.py')
+        cls.parity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.parity)
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.built = cls.parity.build(Path(cls.tmp.name))
+        spec = importlib.util.spec_from_file_location('sam_entities_server', ROOT / 'deploy/origin/sam-entities/server.py')
+        cls.server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.server)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_rows_and_name_index_match_the_d1_copy(self):
+        origin, d1, names = (sqlite3.connect(self.built[k]) for k in ('origin', 'd1', 'names'))
+        try:
+            columns = ','.join(r[1] for r in d1.execute('PRAGMA table_info(exclusions)'))
+            rows = lambda db: sorted(db.execute(f'SELECT {columns} FROM exclusions').fetchall())  # noqa: E731
+            self.assertEqual(rows(origin), rows(d1))
+            self.assertEqual(len(rows(origin)), 78)
+            for name in ['2msolutions', 'coronado', 'robertedwardjones', 'robertjones', 'gueringer', '0day', '101dayscampaign',
+                         '247express', '1111lifestyle', 'jlbbenterprises', 'robert', 'pharmacy', 'xyzzy']:
+                match = trigrams(name)
+                ids = lambda db, index: sorted(r[0] for r in db.execute(  # noqa: E731
+                    f'SELECT exclusion_id FROM exclusions WHERE rowid IN (SELECT rowid FROM {index} WHERE exclusions_name_index MATCH ?)', (match,)))
+                d1.execute('ATTACH DATABASE ? AS n', (self.built['names'],))
+                try:
+                    from_d1 = ids(d1, 'n.exclusions_name_index')
+                finally:
+                    d1.execute('DETACH DATABASE n')
+                with self.subTest(name=name):
+                    self.assertEqual(ids(origin, 'exclusions_name_index'), from_d1)
+                    self.assertEqual(bool(from_d1), name != 'xyzzy', 'every fixture name but the made-up one is found')
+        finally:
+            for db in (origin, d1, names):
+                db.close()
+
+    def test_query_server_answers_every_statement_the_worker_sends_for_exclusions(self):
+        # Kept current by exclusion-origin.test.ts: each distinct statement the origin path sent.
+        statements = json.loads((ROOT / 'deploy/sam-gov/test/fixtures/exclusion-origin-sql.json').read_text())
+        self.assertGreater(len(statements), 10)
+        plain = sqlite3.connect(self.built['origin'])
+        conn = self.server.connect(self.built['origin'])
+        try:
+            for item in statements:
+                with self.subTest(sql=item['sql'][:120]):
+                    [out] = self.server.run_statements(conn, [(item['sql'], item['params'])], item['batch'])
+                    cursor = plain.execute(item['sql'], item['params'])
+                    names = [d[0] for d in cursor.description]
+                    self.assertEqual(out['results'], [dict(zip(names, row)) for row in cursor.fetchall()])
+        finally:
+            conn.close()
+            plain.close()
 
 
 class ClientTests(unittest.TestCase):

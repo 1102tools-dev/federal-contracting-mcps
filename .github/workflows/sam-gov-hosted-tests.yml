@@ -13,6 +13,7 @@ on:
       - 'deploy/origin/sam-entities/**'
       - 'scripts/verify_sam*.py'
       - 'tests/test_sam*.py'
+      - 'tests/sam_exclusion_parity_dbs.py'
       - 'tests/fixtures/sam_public/**'
       # The local Python server: a fix there may need the same fix in the Worker.
       - 'servers/sam-gov-mcp/src/**'
@@ -31,6 +32,7 @@ on:
       - 'deploy/origin/sam-entities/**'
       - 'scripts/verify_sam*.py'
       - 'tests/test_sam*.py'
+      - 'tests/sam_exclusion_parity_dbs.py'
       - 'tests/fixtures/sam_public/**'
       # The local Python server: a fix there may need the same fix in the Worker.
       - 'servers/sam-gov-mcp/src/**'

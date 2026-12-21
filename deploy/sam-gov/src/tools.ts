@@ -3128,12 +3128,12 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
   };
 }
 
-export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket) => Promise<unknown>> = {
+export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket, exclusionDb?: Database) => Promise<unknown>> = {
   search_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => searchOpportunities(db, args, new Date(), historyDb, historyDbOlder),
   get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2) => getOpportunity(db, args, new Date(), historyDb, historyDbOlder, attachmentsR2),
   summarize_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => summarizeOpportunities(db, args, new Date(), historyDb, historyDbOlder),
-  get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2) => {
-    const [opportunities, publicFiles, attachments] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!),
+  get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2, exclusionDb) => {
+    const [opportunities, publicFiles, attachments] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!, new Date(), exclusionDb),
       attachmentsR2 ? attachmentCoverage(attachmentsR2) : Promise.resolve(undefined)]);
     const staleFiles = [publicFiles.entities, publicFiles.exclusions].filter(file => file.stale);
     const stale = opportunities.stale || staleFiles.length > 0;

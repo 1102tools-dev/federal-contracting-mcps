@@ -171,6 +171,13 @@ def test_entities_status(tmp_path: Path) -> None:
         "sam-entities: status ok:false: SAM.gov API HTTP 429",
         "sam-entities: last run 2026-12-18T12:50Z, 12 hours ago",
         "sam-entities: entity updates only through 2026-12-15"]
+    # Exclusions come from the same copy with no D1 fallback: an old exclusions file alarms too.
+    status.write_text(json.dumps({"ok": True, "finished_at": "2026-12-18T22:50:00Z", "updates_through": "2026-12-17",
+                                  "exclusions_file_date": "2026-12-18"}))
+    assert ch.entities_problems(status, NOW) == ([], [])
+    status.write_text(json.dumps({"ok": True, "finished_at": "2026-12-18T22:50:00Z", "updates_through": "2026-12-17",
+                                  "exclusions_file_date": "2026-12-17"}))
+    assert ch.entities_problems(status, NOW)[0] == ["sam-entities: exclusions file only from 2026-12-17"]
 
 
 def test_attachments_status(tmp_path: Path) -> None:

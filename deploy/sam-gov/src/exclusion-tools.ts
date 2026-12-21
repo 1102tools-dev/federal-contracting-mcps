@@ -110,11 +110,21 @@ export function usStateCode(value: string): string | undefined {
 }
 const AGENCY_CODE_HINT = "Codes in the file include HHS, OPM, OFAC, DOJ, HUD, EPA, ICE, DLA, USN (Navy), USA (Army), USAF (Air Force), FEMA, DOI, SBA, DOL, CBP, TREAS, DOS, VA and USAID.";
 
-/** Both datasets are in the separate public extract database. */
-export async function getPublicDataStatus(db: Database, now = new Date()) {
-  const rows = (await db.prepare("SELECT s.*, EXISTS(SELECT 1 FROM public_refresh_runs r WHERE r.kind=s.kind AND r.state='applying') AS refreshing FROM extract_status s WHERE kind IN ('entities', 'exclusions') ORDER BY kind").bind().all<Row>()).results;
+/** extract_status columns only the origin copy's loader keeps, for its entity updates. On the exclusions row they
+ *  mean nothing, and get_data_status should show the same exclusion status from either copy. */
+const ORIGIN_ENTITY_COLUMNS = ["base_sha256", "api_rows", "updates_through", "api_backfill_at"];
+const STATUS_SQL = "SELECT s.*, EXISTS(SELECT 1 FROM public_refresh_runs r WHERE r.kind=s.kind AND r.state='applying') AS refreshing FROM extract_status s WHERE kind IN (?) ORDER BY kind";
+/** Entities from db; exclusions from exclusionDb when they are read from another copy (the origin's or D1's,
+ *  each switched separately), else from db too. */
+export async function getPublicDataStatus(db: Database, now = new Date(), exclusionDb?: Database) {
+  const read = (source: Database, kinds: string[]) =>
+    source.prepare(STATUS_SQL.replace("?", kinds.map(() => "?").join(", "))).bind(...kinds).all<Row>().then(r => r.results);
+  const rows = !exclusionDb || exclusionDb === db
+    ? await read(db, ["entities", "exclusions"])
+    : (await Promise.all([read(db, ["entities"]), read(exclusionDb, ["exclusions"])])).flat();
   const status = (kind: string) => {
-    const row = rows.find(row => row.kind === kind);
+    const found = rows.find(row => row.kind === kind);
+    const row = found && kind === "exclusions" ? Object.fromEntries(Object.entries(found).filter(([key]) => !ORIGIN_ENTITY_COLUMNS.includes(key))) : found;
     const quarantined = Number(row?.quarantined_rows ?? row?.rejected_rows ?? 0);
     // The origin's entity copy is updated daily: its freshness is the last SAM.gov day applied.
     const updatesThrough = kind === "entities" && typeof row?.updates_through === "string" ? row.updates_through : null;
