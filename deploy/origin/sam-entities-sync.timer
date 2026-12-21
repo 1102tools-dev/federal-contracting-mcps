@@ -1,0 +1,13 @@
+[Unit]
+Description=Check for SAM.gov entity updates and a new exclusions file every two hours
+
+[Timer]
+# SAM.gov's US Eastern day ends at 04:00-05:00 UTC; exclusions post about 12:15-16:15 UTC.
+# A run with nothing new asks SAM.gov's keyless file listing only (no API requests).
+OnCalendar=*-*-* 00/2:50:00 UTC
+Persistent=true
+RandomizedDelaySec=120s
+Unit=sam-entities-sync.service
+
+[Install]
+WantedBy=timers.target

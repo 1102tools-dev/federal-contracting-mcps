@@ -164,7 +164,11 @@
       "vars": {
         "SES_CONFIGURATION_SET": "sam-alerts",
         "SES_EVENTS_TOPIC_ARN": "arn:aws:sns:us-east-2:791374384172:ses-alerts-feedback",
-        "HISTORY_ORIGIN_URL": "https://sam-history-origin.1102tools.com"
+        "HISTORY_ORIGIN_URL": "https://sam-history-origin.1102tools.com",
+        // "on": search_entities, search_exclusions and get_data_status read the origin server's
+        // daily-updated entity copy (HISTORY_ORIGIN_URL/entities), falling back to ENTITY_DB
+        // (labeled degraded) while it is unreachable. Turn on once the copy is built and healthy.
+        "ENTITY_ORIGIN": "off"
       },
       "durable_objects": {
         "bindings": [

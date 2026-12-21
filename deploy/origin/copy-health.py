@@ -38,6 +38,9 @@ check runs on the origin server itself and looks for:
   the live API answered) or passes taking over most calls
 - SAM attachments job (sam-attachments-sync.service): status.json ok:false, or
   no run for ATTACHMENTS_MAX_RUN_AGE_HOURS
+- SAM entity copy (sam-entities-sync.service), once set up: status.json ok:false, no
+  successful run for ENTITIES_MAX_RUN_AGE_HOURS, or entity updates more than
+  ENTITIES_MAX_UPDATE_AGE_DAYS behind
 - mcp-origin-update: its success stamp ($ROOT/.applied-config/last-ok-run, rewritten by every run that exits 0 or 3) older than
   UPDATE_STALE_MINUTES (a hung or failing updater stops all deploys); a missing
   stamp is a warning
@@ -88,6 +91,9 @@ COPY_PASS_MIN = 20
 COPY_PASS_SHARE = 0.9
 ATTACHMENTS_STATUS = Path(os.environ.get("SAM_ATTACHMENTS_STATUS", str(VAR / "sam-attachments" / "status.json")))
 ATTACHMENTS_MAX_RUN_AGE_HOURS = 9  # runs every 4 hours
+ENTITIES_STATUS = Path(os.environ.get("SAM_ENTITIES_STATUS", str(VAR / "sam-entities" / "status.json")))
+ENTITIES_MAX_RUN_AGE_HOURS = 7  # runs every 2 hours
+ENTITIES_MAX_UPDATE_AGE_DAYS = 2  # updates_through is the last finished SAM.gov day; normally 1 behind
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
 UPDATE_STALE_MINUTES = 60  # mcp-origin-update runs every minute
 # usaspending-*: the copy's ref-* snapshots, compare, subawards and File C jobs (usaspending-ref-cfda
@@ -275,6 +281,29 @@ def attachments_problems(path: Path, now: dt.datetime) -> tuple[list[str], list[
         out.append("sam-attachments: status.json has no last_run_at")
     elif days * 24 > ATTACHMENTS_MAX_RUN_AGE_HOURS:
         out.append(f"sam-attachments: last run {status['last_run_at'][:16]}Z, {days * 24:.0f} hours ago")
+    return out, []
+
+
+def entities_problems(path: Path, now: dt.datetime) -> tuple[list[str], list[str]]:
+    """(problems, warnings) from the SAM entity copy's status.json; nothing before the copy is set up."""
+    if not path.exists():
+        return [], []
+    try:
+        status = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        return [f"sam-entities: status.json unreadable ({type(e).__name__})"], []
+    out = []
+    if not status.get("ok"):
+        out.append(f"sam-entities: status ok:false: {str(status.get('error') or 'no error given').split(' (', 1)[0][:200]}")
+    hours = age_days(status.get("finished_at"), now)
+    if hours is None:
+        out.append("sam-entities: status.json has no finished_at")
+    elif hours * 24 > ENTITIES_MAX_RUN_AGE_HOURS:
+        out.append(f"sam-entities: last run {status['finished_at'][:16]}Z, {hours * 24:.0f} hours ago")
+    through = status.get("updates_through")
+    behind = age_days(through, now) if through else None
+    if behind is not None and behind > ENTITIES_MAX_UPDATE_AGE_DAYS:
+        out.append(f"sam-entities: entity updates only through {through}")
     return out, []
 
 
@@ -520,7 +549,8 @@ def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict, list[str
     problems += stamped_problems(VAR, now)
     problems += disabled_files(VAR)
     problems += compare_problems(VAR, now)
-    for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), updater_problems(UPDATE_STAMP, now),
+    for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), entities_problems(ENTITIES_STATUS, now),
+                          updater_problems(UPDATE_STAMP, now),
                           ecfr_lists_problems(VAR, now), ecfr_verify_problems(VAR, now)):
         problems += found
         warnings += warned

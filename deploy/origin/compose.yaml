@@ -1,6 +1,6 @@
 # The MCP servers on origin-host, behind the Workers. Images are built by
-# update.sh (each server from its release tag; sam-history and the USAspending copy
-# from their deploy/origin/<dir> tree on main); nothing here builds or pulls code.
+# update.sh (each server from its release tag; sam-history, sam-entities and the
+# USAspending copy from their deploy/origin/<dir> tree on main); nothing here builds or pulls code.
 name: mcp-origin
 
 x-server: &server
@@ -126,6 +126,40 @@ services:
     cpus: 2.0
     cpu_shares: 256
     pids_limit: 96
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+
+  # SAM.gov public entities and exclusions (the monthly public file plus SAM.gov's
+  # Entity Management API records, updated daily by sam-entities-sync.timer), read-only,
+  # for the SAM.gov Worker at sam-history-origin.../entities/*. On-disk SQLite: a small
+  # page cache per worker and no mmap, so the kernel's shared page cache does the work.
+  # Started only with the "entities" profile, after the first build:
+  #   docker compose --profile entities up -d sam-entities
+  sam-entities:
+    image: mcp-origin/sam-entities:live
+    profiles: [entities]
+    restart: unless-stopped
+    networks: [mcp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    user: "65534:65534"
+    volumes:
+      - {type: bind, source: /var/lib/sam-entities/db, target: /data, read_only: true, bind: {create_host_path: false}}
+    environment:
+      SAM_ENTITIES_CACHE_KIB: "32768"
+      SAM_ENTITIES_MAX_CONCURRENT: "6"
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1.5
+    cpu_shares: 256
+    pids_limit: 64
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
       interval: 30s

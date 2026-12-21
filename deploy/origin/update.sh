@@ -26,6 +26,8 @@
 #   (rm $ROOT/hold/<slug> to resume). Once a server is healthy on its release,
 #   $ROOT/release/<slug> records that commit; the copy syncs stage their
 #   loader from it (copy-src.sh), so loaders and schemas match the running server.
+# - sam-entities: once created on the host (compose profile "entities"), rebuilt from
+#   the tree of deploy/origin/sam-entities on main and restarted when that changes.
 # - sam-history and usaspending-copy: built from the tree of deploy/origin/<dir>
 #   on main, labelled with that tree hash. The copy keeps one :prev image; if it
 #   does not get healthy it goes back to it (and that tree is not tried again).
@@ -382,6 +384,12 @@ if [[ -n $new_main ]]; then
     "deploy/origin/copy-sync.sh:copy-sync.sh" \
     "deploy/origin/copy-health.py:copy-health.py" \
     "deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py" \
+    "deploy/origin/sam-entities/sync.py:sam-entities-sync.py" \
+    "scripts/load_sam_public.py:load_sam_public.py" \
+    "scripts/sam_entity_extract.py:sam_entity_extract.py" \
+    "scripts/sam_exclusion_extract.py:sam_exclusion_extract.py" \
+    "scripts/sam_entity_api.py:sam_entity_api.py" \
+    "scripts/sync_sam_name_index.py:sync_sam_name_index.py" \
     "deploy/origin/install-units.sh:install-units.sh" \
     "deploy/origin/install-host-packages.sh:install-host-packages.sh" \
     "deploy/origin/host-packages.txt:host-packages.txt"; do
@@ -464,6 +472,21 @@ if ((want_extra)) && [[ -n $new_main ]]; then
       build_tree_image sam-history
       docker tag "mcp-origin/sam-history:$sam_history_tree" "mcp-origin/sam-history:live"
       deploy_list+=("sam-history:$sam_history_tree")
+    fi
+  fi
+
+  # The SAM.gov entity copy's query server (compose profile "entities"): kept on main's
+  # deploy/origin/sam-entities tree once it has been created on this host
+  # (docker compose --profile entities up -d sam-entities); a host without it is left alone.
+  se_cid=$(docker compose -f "$ROOT/compose.yaml" --profile entities ps -a -q sam-entities 2>/dev/null || true)
+  se_tree=$(git -C "$REPO" rev-parse "$new_main:deploy/origin/sam-entities" 2>/dev/null || true)
+  if [[ -n $se_cid && -n $se_tree ]]; then
+    se_run=$(docker inspect -f "{{index .Config.Labels \"$LABEL\"}}" "$se_cid" 2>/dev/null || true)
+    if [[ $se_run != "$se_tree" ]]; then
+      build_tree_image sam-entities
+      docker tag "mcp-origin/sam-entities:$se_tree" "mcp-origin/sam-entities:live"
+      docker compose -f "$ROOT/compose.yaml" --profile entities up -d --no-deps sam-entities \
+        || needs_look "sam-entities: could not start $se_tree"
     fi
   fi
 
