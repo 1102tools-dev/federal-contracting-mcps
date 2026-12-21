@@ -1029,6 +1029,7 @@ _PICK_SCRIPT = ("import json,os,sys,duckdb\n"
                 "m=json.load(open(os.path.join(d,'manifest.json')))\n"
                 "con=duckdb.connect(os.path.join(d,m['base'],'copy.duckdb'),read_only=True,"
                 "config={'threads':1,'memory_limit':'1GB'})\n"
+                "con.execute('SET enable_progress_bar=false')\n"
                 "sql=%r\n"
                 "print(json.dumps(dict(con.execute(sql.format(','.join('?'*len(codes))),codes).fetchall())))\n")
 
@@ -1070,7 +1071,9 @@ def pick_shared_awards(codes, copy_db=None, container=None, awards_file=None):
         if r.returncode != 0:
             raise RuntimeError("docker exec into %s failed (exit %d): %s"
                                % (container, r.returncode, r.stderr.decode("utf-8", "replace")[-300:]))
-        return {str(c): a for c, a in json.loads(r.stdout).items() if a}
+        # the JSON is the last line; anything before it (a progress bar on an older image) is ignored
+        out = r.stdout.decode("utf-8", "replace").replace("\r", "\n").strip().splitlines()
+        return {str(c): a for c, a in json.loads(out[-1] if out else "{}").items() if a}
     raise RuntimeError("no copy given")
 
 
