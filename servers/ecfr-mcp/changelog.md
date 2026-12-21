@@ -2,6 +2,14 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.31 — 2026-12-21
+
+- Reserved Title 48 chapters (51, 53), parts and sections in a reserved range (FAR parts 20-21, AIDAR 752.7016-752.7024) now say they are reserved instead of "not a valid chapter" or "check the number".
+- A removed section says when it was removed (from eCFR's version history) and the date to pass to read its last text.
+- `lookup_far_clause` on another title's cite points to `get_cfr_content` with `title_number`.
+- `search_cfr`: `older_copies_dropped` counts dropped hits, not sections; `meta.total_count_note` says `total_count` is eCFR's count before the current-text check.
+- Hosted: a single section or appendix over the 4 MB limit says it can't be split and points to ecfr.gov or this package, which pages it.
+
 ## 1.1.30 — 2026-12-20
 
 - Hosted privacy notice says what the local version trades off.
