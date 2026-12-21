@@ -46,6 +46,12 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-21 Sweep, Third Round: Searches With No Window and Recipient Text on the Copy
+
+- **Silent error, no time window:** a search with no time window counted and summed FY2007, which live's search indexes do not hold (they start at 2007-10-01). VA NAICS 325412 with no window: copy 99,980 contracts and 3,900 IDVs, live 76,680 and 3,846 (exactly the copy's awards last active on or after 2007-10-01); V765PPVFY07APRTOAUG (VA, $269M, all in 2007) was found by contract number in the copy, not in live; spending by recipient for the same filters gave Cardinal Health $306.74M, live $304.23M (its FY2007 transactions). Award search, counts (the contract-number count too), transaction search and categories with no window now start where live does.
+- **Silent error, recipient text:** the copy matched `recipient_search_text` on contracts as a word prefix of the award's latest recipient name, through its keyword index. Live matches the text anywhere in the name, and on awards also the raw parent name (on transactions each transaction's own recipient and parent names). "saic" in FY2025: copy 8 contracts and 5 IDVs, live 52 and 15 (MOSAIC ATM and others). "SCIENCE APPLICATIONS INTERNATIONAL" in FY2026: live 128,676 contracts (127,530 are ASRC Federal Facilities Logistics orders whose raw parent name is SAIC's); the copy found about 1,300. "booz allen" with no window: live 13 more IDVs, exactly those whose raw parent name is Booz Allen's. NAICS 541512 for "booz allen" in FY2025: copy $2,739.19M, live $2,749.24M. The copy now applies live's rule (the one the assistance copy already used); on the full copy those questions give live's figures exactly. Quoted text, and a short id-like term that reaches a recipient only through an id, go to live.
+- **Tests:** 4 new copy tests (fail before, pass after) and 5 updated for the FY2007 rule; copy suite **332 passed**.
+
 ### 2026-12-21 Sweep, Second Round: More Old-Award Gaps on the Copy
 
 - **Silent error, base row before FY2007:** 17 awards have their base row in the copy dated before the contract files start (FY2007) but none of the actions between it and FY2007. 223034416 (base 2003, closed out 2026-12-14) showed Award Amount $11,108.67 and 2 transactions; live $131,839.81 and 3 (modification 4 of 2005 is not in the copy). Such an award now counts as begun before the copy: searches it could be in, its transactions and its parent IDV's answers go to live.
