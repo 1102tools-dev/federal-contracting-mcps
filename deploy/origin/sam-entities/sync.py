@@ -16,7 +16,8 @@ certifications out of date). SAM.gov publishes no daily public entity file, so:
            transaction per day; a newer exclusions file replaces the exclusions.
            A newer monthly file rebuilds the base.
 
-Only this loader uses SAM_API_KEY (from the environment, never logged). The
+Only this loader uses SAM_API_KEY (from the environment, or the one SAM_API_KEY line of the
+env file named by SAM_API_KEY_FILE; never logged). The
 hosted tools read this file through the origin's read-only query server.
 
 Usage: sync.py --daily | --build-base   (SAM_ENTITIES_DB names the database file)
@@ -385,6 +386,23 @@ def daily(db_path, client, work):
     return output
 
 
+def api_key(env=os.environ):
+    """SAM_API_KEY from the environment, else only that line of the file SAM_API_KEY_FILE names.
+
+    Reading one line, rather than loading the whole file into the environment, keeps any other
+    secret in a shared env file out of this job."""
+    if env.get('SAM_API_KEY', '').strip():
+        return env['SAM_API_KEY'].strip()
+    path = env.get('SAM_API_KEY_FILE', '').strip()
+    if not path:
+        return ''
+    for line in Path(path).read_text().splitlines():
+        name, sep, value = line.strip().removeprefix('export ').partition('=')
+        if sep and name.strip() == 'SAM_API_KEY':
+            return value.strip().strip('\'"')
+    return ''
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -393,7 +411,7 @@ def main(argv=None):
     parser.add_argument('--max-requests', type=int, default=int(os.environ.get('SAM_ENTITIES_MAX_REQUESTS', '120')))
     args = parser.parse_args(argv)
     db_path = Path(os.environ['SAM_ENTITIES_DB'])
-    client = A.ExtractClient(os.environ.get('SAM_API_KEY', ''), max_requests=args.max_requests)
+    client = A.ExtractClient(api_key(), max_requests=args.max_requests)
     status_path = db_path.parent.parent / 'status.json'
     started = now_iso()
     with locked(db_path.parent.parent / 'sync.lock'), tempfile.TemporaryDirectory(prefix='sam-entities-', dir=db_path.parent.parent) as tmp:

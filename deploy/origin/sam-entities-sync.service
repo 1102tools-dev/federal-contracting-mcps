@@ -2,18 +2,21 @@
 Description=Update the SAM.gov public entity and exclusion copy (monthly file plus daily SAM.gov Entity Management API records)
 Wants=network-online.target
 After=network-online.target
-# Off until the copy is set up: the data folder and the API key file must exist. A new timer
-# installed by update.sh therefore starts nothing on a host that does not have them.
+# The SAM.gov API key is the attachments job's (its data folder is on the NVMe data volume).
+WantsMountsFor=/mnt/fast
+# Off until the copy is set up: its data folder must exist. A new timer installed by
+# update.sh therefore starts nothing on a host that does not have it.
 ConditionPathIsDirectory=/var/lib/sam-entities/db
-ConditionPathExists=/etc/sam-entities/sam.env
 OnFailure=origin-copy-check.service
 
 [Service]
 Type=oneshot
 User=origin
 Group=origin
-# SAM_API_KEY (read only by this job; the hosted tools never call SAM.gov).
-EnvironmentFile=/etc/sam-entities/sam.env
+# SAM_API_KEY: the job reads that one line of the attachments job's env file (same user, mode 600),
+# so the key is not copied and the file's other secrets never enter this job. The hosted tools
+# never call SAM.gov. Both jobs share the key's daily quota; each keeps a reserve.
+Environment=SAM_API_KEY_FILE=/var/lib/sam-attachments/.env
 Environment=SAM_ENTITIES_DB=/var/lib/sam-entities/db/sam-entities.sqlite
 WorkingDirectory=/var/lib/sam-entities
 # update.sh keeps /opt/mcp-origin/sync/sam-entities-sync.py and its helper scripts at main.

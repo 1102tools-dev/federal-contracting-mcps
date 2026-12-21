@@ -232,6 +232,18 @@ class OriginLoaderTests(unittest.TestCase):
             self.assertEqual(entity_rows(db_path), [])
             db.close()
 
+    def test_api_key_is_read_alone_from_a_shared_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / '.env'
+            env_file.write_text('SAM_ENTITIES_TEST_OTHER_SECRET=other\nexport SAM_API_KEY="sam-test"\nSAM_API_KEY_EXPIRES=2027-03-01\n')
+            self.assertEqual(S.api_key({'SAM_API_KEY_FILE': str(env_file)}), 'sam-test')
+            self.assertEqual(S.api_key({'SAM_API_KEY': 'direct', 'SAM_API_KEY_FILE': str(env_file)}), 'direct')
+            env_file.write_text('SAM_ENTITIES_TEST_OTHER_SECRET=other\n')
+            self.assertEqual(S.api_key({'SAM_API_KEY_FILE': str(env_file)}), '')
+            self.assertEqual(S.api_key({}), '')
+            # Never print the environment on failure: it can hold real secrets.
+            self.assertFalse('SAM_ENTITIES_TEST_OTHER_SECRET' in os.environ, 'the other line entered the environment')
+
     def test_every_cage_code_of_a_uei_is_kept(self):
         # SAM.gov lists one registration per UEI and CAGE (2026-12-18 extract: T-Mobile USA ZVW2T2CCG7V9 three times).
         with tempfile.TemporaryDirectory() as tmp:
