@@ -26,10 +26,20 @@ the new date, and only the parts that changed (structure diff plus versions
 issued since the stored issue date) are fetched again. A title whose only
 change is up_to_date_as_of costs one row (plus meta version: every write ends
 by moving it, so the Worker's answer cache never outlives a content change).
+A title that fails (eCFR keeps failing on it, or its answer will not parse) is
+listed in failed_titles and keeps its stored rows and titles row, so the next
+run tries it again; the titles after it still refresh. The run then exits 1.
+Three titles failing in a row stop the run (eCFR itself is in trouble), as does
+a 403 or the row cap.
 
 verify: the daily safety net. Re-downloads about 7 titles' whole-title XML in a
 weekly rotation and compares each part's parsed text with the stored rows'
-hashes. Only parts that differ are fetched again and rewritten.
+hashes. Only parts that differ are fetched again and rewritten. A part counts
+as mismatched only when its own ?part= answer differs from the stored rows;
+one the whole-title XML parses differently but whose part answer matches is
+listed as whole_title_only (the copy is right). A title whose whole-title XML
+does not download (not 200) or does not parse is listed in failed_titles and
+the run exits 1 after the other titles, instead of skipping it quietly.
 
 audit: fetch every part's real ?part= answer (and each out-of-part ?appendix=)
 at the copy's date and rewrite only the rows that differ, for parts first loaded
@@ -94,6 +104,7 @@ PAGE_ROWS = 5_000         # stored rows read per query
 MAX_ROWS = 200_000        # default --max-rows for remote runs
 NODE_WRITES = 3           # D1 rows written per node row: the row, its primary-key index, nodes_identifier
 VERIFY_GROUPS = 7         # the safety net sees every title once a week
+REFRESH_FAILS_IN_A_ROW = 3  # refresh: this many titles failing one after another stops the run
 DOC_AGENCIES = "agencies.json"
 AUDIT_BATCH = 25          # audit: parts per write and cursor save
 AUDIT_MINUTES = 300.0     # audit: default time budget, under GitHub's 6-hour job limit
@@ -101,6 +112,10 @@ AUDIT_MINUTES = 300.0     # audit: default time budget, under GitHub's 6-hour jo
 
 class Stop(Exception):
     """eCFR refused us (403) or kept failing; stop without guessing."""
+
+
+class Blocked(Stop):
+    """eCFR answered 403: every later request would be refused too, so the whole run stops."""
 
 
 class RowCap(Exception):
@@ -164,7 +179,7 @@ class Fetcher:
                 if xml:
                     self.last_xml_end = time.monotonic()
             if status == 403:
-                raise Stop(f"403 from eCFR on {path} {params}; stopping")
+                raise Blocked(f"403 from eCFR on {path} {params}; stopping")
             if status == 200 and xml:
                 stripped = body.lstrip()
                 if not stripped or re.match(rb"(?:<!doctype\s+html|<html[\s>])", stripped[:256], re.I):
@@ -1116,7 +1131,8 @@ def refresh(db: Target, fetcher: Fetcher, titles: list[int] | None = None,
     if not titles and not stored_titles:
         raise SystemExit("The copy is empty: load it with build from a recording first "
                          "(or pass --titles to fetch those titles whole from eCFR).")
-    stats: dict[str, Any] = {"titles": [], "flags": Counter()}
+    stats: dict[str, Any] = {"titles": [], "flags": Counter(), "failed_titles": []}
+    in_a_row = 0
     for row in doc.get("titles") or []:
         n = row.get("number")
         if titles and n not in titles:
@@ -1125,34 +1141,50 @@ def refresh(db: Target, fetcher: Fetcher, titles: list[int] | None = None,
         old_row = stored_titles.get(n)
         if old_row and old_row["hash"] == sha(text):
             continue
-        old = json.loads(old_row["json"]) if old_row else None
-        same = old is not None and all(old.get(k) == row.get(k) for k in ("latest_amended_on", "latest_issue_date"))
-        if same or row.get("reserved") or not row.get("up_to_date_as_of"):
-            result = writer.sync_title(n, {}, None, {}, text)
-            log(f"title {n}: only up_to_date_as_of moved ({result['rows_written']} row)")
-            stats["titles"].append(result)
-            continue
-        date = row["up_to_date_as_of"]
-        nodes = walk(fetcher.json(f"{V}/structure/{date}/title-{n}.json"))
-        stored = writer.stored_nodes(n, ("key", "structure", "children", "chunks", "hash"))
-        units = changed_units(nodes, stored)
-        if old is None or not old.get("latest_issue_date") or not stored:
-            units = {k for k, node in nodes.items() if node.unit == k}
-        else:
-            units |= version_units(fetcher, n, old["latest_issue_date"], nodes)
-        rows, problems, _ = title_rows(nodes, live_fetch(fetcher, n, date), units, log)
-        result = writer.sync_title(n, rows, set(nodes), stored, text)
-        result.update(parts_fetched=len(units))
-        stats["titles"].append(result)
-        stats["flags"].update(problems.values())
-        log(f"title {n}: {len(units)} parts fetched, {result['changed']} rows changed, "
-            f"{result['deleted']} deleted, {result['rows_written']:,} rows written")
+        try:
+            refresh_title(writer, fetcher, n, row, text, old_row, stats, log)
+            in_a_row = 0
+        except (Blocked, RowCap):
+            raise
+        except Exception as exc:  # noqa: BLE001 - one bad title must not hold back the titles after it
+            in_a_row += 1
+            stats["failed_titles"].append({"title": n, "error": f"{type(exc).__name__}: {exc}"[:300]})
+            log(f"title {n}: FAILED ({type(exc).__name__}: {exc}); its stored rows stay, the next run tries again")
+            if in_a_row >= REFRESH_FAILS_IN_A_ROW:
+                raise Stop(f"{in_a_row} titles failed in a row (last: title {n}); eCFR looks unwell") from exc
     status, body, _ = fetcher.get("/api/admin/v1/agencies.json", None, xml=False)
     if status == 200:
         stats["agencies_rows_written"] = writer.sync_doc(DOC_AGENCIES, body.decode("utf-8", errors="replace"))
     stats["rows_written"] = db.rows_written
     stats["requests"] = fetcher.requests
     return stats
+
+
+def refresh_title(writer: Writer, fetcher: Fetcher, n: int, row: dict[str, Any], text: str,
+                  old_row: dict[str, Any] | None, stats: dict[str, Any], log: Callable[[str], None]) -> None:
+    """One title of refresh: its rows, then its titles row (written last, so a failure leaves it to retry)."""
+    old = json.loads(old_row["json"]) if old_row else None
+    same = old is not None and all(old.get(k) == row.get(k) for k in ("latest_amended_on", "latest_issue_date"))
+    if same or row.get("reserved") or not row.get("up_to_date_as_of"):
+        result = writer.sync_title(n, {}, None, {}, text)
+        log(f"title {n}: only up_to_date_as_of moved ({result['rows_written']} row)")
+        stats["titles"].append(result)
+        return
+    date = row["up_to_date_as_of"]
+    nodes = walk(fetcher.json(f"{V}/structure/{date}/title-{n}.json"))
+    stored = writer.stored_nodes(n, ("key", "structure", "children", "chunks", "hash"))
+    units = changed_units(nodes, stored)
+    if old is None or not old.get("latest_issue_date") or not stored:
+        units = {k for k, node in nodes.items() if node.unit == k}
+    else:
+        units |= version_units(fetcher, n, old["latest_issue_date"], nodes)
+    rows, problems, _ = title_rows(nodes, live_fetch(fetcher, n, date), units, log)
+    result = writer.sync_title(n, rows, set(nodes), stored, text)
+    result.update(parts_fetched=len(units))
+    stats["titles"].append(result)
+    stats["flags"].update(problems.values())
+    log(f"title {n}: {len(units)} parts fetched, {result['changed']} rows changed, "
+        f"{result['deleted']} deleted, {result['rows_written']:,} rows written")
 
 
 def whole_title_units(root: Any) -> dict[tuple[str, str], Any]:
@@ -1187,7 +1219,7 @@ def verify(db: Target, fetcher: Fetcher, titles: list[int] | None = None, today:
         plan = json.loads(rows[0]["value"])
         day = (today - Date.fromisoformat(plan["start"])).days % len(plan["groups"])
         titles = plan["groups"][day]
-    stats: dict[str, Any] = {"titles": []}
+    stats: dict[str, Any] = {"titles": [], "failed_titles": []}
     for n in titles:
         row = stored_titles.get(n)
         if not row or row.get("reserved") or not row.get("up_to_date_as_of"):
@@ -1197,12 +1229,22 @@ def verify(db: Target, fetcher: Fetcher, titles: list[int] | None = None, today:
         if not stored:
             continue
         nodes = walk(tree_from_rows(stored))
-        status, body, _ = fetcher.get(f"{V}/full/{date}/title-{n}.xml", None, xml=True)
-        if status != 200:
-            log(f"title {n}: whole-title XML answered {status}; skipped")
+        try:
+            status, body, _ = fetcher.get(f"{V}/full/{date}/title-{n}.xml", None, xml=True)
+        except Blocked:
+            raise
+        except Stop as exc:
+            status, body = None, b""
+            log(f"title {n}: whole-title XML kept failing ({exc})")
+        root = _xml_text._parse_root(body.decode("utf-8", errors="replace")) if status == 200 else None
+        if root is None:
+            # Not checked is not "no difference": say so, and fail the run after the other titles.
+            why = f"answered {status}" if status not in (None, 200) else (
+                "kept failing" if status is None else "did not parse")
+            stats["failed_titles"].append({"title": n, "error": f"whole-title XML {why}"})
+            log(f"title {n}: whole-title XML {why}; NOT verified")
             continue
-        root = _xml_text._parse_root(body.decode("utf-8", errors="replace"))
-        found = whole_title_units(root) if root is not None else {}
+        found = whole_title_units(root)
         del body
         mismatched: list[str] = []
         groups = by_unit(nodes)
@@ -1221,13 +1263,22 @@ def verify(db: Target, fetcher: Fetcher, titles: list[int] | None = None, today:
                     break
         del root, found
         written = 0
+        confirmed: list[str] = []
         if mismatched:
             rows, _, _ = title_rows(nodes, live_fetch(fetcher, n, date), set(mismatched), log)
             rows = {k: r for k, r in rows.items() if nodes[k].unit in mismatched}
+            # The part's own answer decides: the whole-title XML parses some parts differently
+            # (2026-12-20: title 4 part 28, title 26 parts 1, 20, 48, 301 "differed" and the
+            # refetch was identical), and counting those hid the parts that really changed.
+            rewritten = {nodes[k].unit for k, r in rows.items() if (stored.get(k) or {}).get("hash") != r.hash}
+            confirmed = [k for k in mismatched if k in rewritten]
             written = writer.sync_title(n, rows, None, stored, None)["rows_written"]
-        stats["titles"].append({"title": n, "parts": len(units), "mismatched": len(mismatched),
-                                "refetched": mismatched[:20], "rows_written": written})
-        log(f"title {n}: {len(units)} parts checked, {len(mismatched)} differed, {written} rows written")
+        noise = [k for k in mismatched if k not in confirmed]
+        stats["titles"].append({"title": n, "parts": len(units), "mismatched": len(confirmed),
+                                "refetched": confirmed[:20], "whole_title_only": len(noise),
+                                "whole_title_only_parts": noise[:20], "rows_written": written})
+        log(f"title {n}: {len(units)} parts checked, {len(confirmed)} differed from eCFR's part answers "
+            f"({written} rows written), {len(noise)} differed only in the whole-title XML")
     stats["rows_written"] = db.rows_written
     stats["requests"] = fetcher.requests
     return stats
@@ -1565,6 +1616,10 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # D1 or eCFR trouble: still say what was written
         log(traceback.format_exc())
         stats["error"] = f"{type(exc).__name__}: {exc}"
+        code = 1
+    if code == 0 and stats.get("failed_titles"):
+        # The other titles were done; these were not, so the run is not a success (no last-ok stamp).
+        log(f"failed titles: {', '.join(str(f['title']) for f in stats['failed_titles'])}")
         code = 1
     stats["rows_written"] = db.rows_written
     stats["rows_read"] = db.rows_read

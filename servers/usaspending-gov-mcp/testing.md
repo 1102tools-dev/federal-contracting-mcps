@@ -46,6 +46,18 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-21 Copy Alarms: New Mismatches, Ref Jobs, Deploy Blips and Cached Answers
+
+Fixes asked for by the owner (the origin server's alarm `deploy/origin/copy-health.py`, its updater and the hosted health check; no tool answer changes).
+
+- **Ref units unwatched P2:** the alarm matched only `*copy*`, `*sync*`, `sam-history*` and `mcp-origin-update*`, so a failed `usaspending-ref-cfda` (failed 2026-12-20 16:16 UTC) never alerted. It now watches every `usaspending-*` unit (ref snapshots, compare, subawards, File C).
+- **A new mismatch looked like the old one P2:** `usaspending-copy-compare` stayed failed on known mismatches, and a new one produced the same "unit failed [exit-code status=1]" subject. The compare's result file (`compare-last.json`, written by the compare once the companion PR is merged) makes each mismatch its own problem, named in brackets; a new one alerts at once with "NEW:" and the question in the subject while the known ones only get the 12-hour reminder. A problem that comes and goes (the copy-call timeouts on 2026-12-21) no longer alerts each time it comes back within 12 hours.
+- **Updater restarting the copy mid-job P3:** the updater waited only for `usaspending-copy-sync`; it now leaves the copy's image, container and host scripts alone while any `usaspending-copy-*` or `usaspending-ref-*` job runs.
+- **Deploy blips P3:** a container being recreated by a deploy made the alarm mail "/health unreadable" (2026-12-20 01:22 and 22:36). Once is now a warning; still unreadable at the next check (15 minutes on) is a problem.
+- **Cached answer passed P3:** the hosted health check's copy question repeated within a run (the retries ask in the same 30-minute slot), and an answer-cache hit was marked ok ("copy not exercised this run"). A cache hit now leads to another question this run has not asked, and every one cached fails the check.
+- **Compare errors and restarts P3 (companion PR):** `compare_live.py` exited 0 when checks errored (2026-12-20: 11 copy errors during a deploy restart). It now asks the errored questions again once the copy is healthy, notices a restart by the container's start time, exits 3 when checks still could not run, and writes `compare-last.json`. Merged separately, after the nightly sync, because a change to the copy's folder restarts the copy.
+- **Tests:** `tests/test_origin_copy_health.py` (6 new), `tests/test_origin_update_sh.py` (1 new) and `tests/test_release_guards.py` (1 new), all failing before the fix; 23, 22 (+1 skipped) and 91 passed. A dry run of the new alarm on the origin server reported only the open compare failure.
+
 ### 2026-12-21 Copy Image Missing a Module
 
 - **P0, copy down:** after #497 the copy's image did not include `award_detail.py`, so the copy crashed on start (ModuleNotFoundError) and every copy tool fell back to live. The module is now copied into the image, and `tests/test_dockerfile_modules.py` checks that every local module `server.py` imports is in the image; it fails before the fix.

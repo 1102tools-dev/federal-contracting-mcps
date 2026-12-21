@@ -201,7 +201,7 @@ def test_main_mails_warnings_only_with_a_problem(monkeypatch, tmp_path: Path, ca
     monkeypatch.setattr(ch, "collect", lambda prev, now: (["unit x.service failed [exit-code status=1]"], {},
                                                           ["mcp-origin-update: no success stamp"]))
     assert ch.main([]) == 0
-    assert sent[0][0] == "Origin copies: unit x.service failed [exit-code status=1]"
+    assert sent[0][0] == "Origin copies: NEW: unit x.service failed [exit-code status=1]"
     assert "Warnings:\n\n- mcp-origin-update: no success stamp" in sent[0][1]
 
 
@@ -232,3 +232,186 @@ def test_ecfr_saved_lists_stamp(tmp_path: Path) -> None:
     problems, warnings = ch.ecfr_lists_problems(tmp_path, now)
     assert warnings == [] and len(problems) == 1
     assert "27 hours ago" in problems[0] and "going to eCFR live" in problems[0]
+
+
+# --- Group 1 alarm fixes (owner-requested, 2026-12-21) ---------------------------
+
+
+def test_failed_usaspending_ref_and_job_units_are_watched() -> None:
+    listing = (
+        "usaspending-ref-cfda.service loaded failed failed Refresh CFDA\n"
+        "usaspending-ref-psc.service loaded failed failed Refresh PSC\n"
+        "usaspending-copy-filec.service loaded failed failed File C\n"
+        "nginx.service loaded failed failed Web\n"
+    )
+    assert ch.failed_units(listing) == [
+        "usaspending-ref-cfda.service", "usaspending-ref-psc.service", "usaspending-copy-filec.service"]
+
+
+def _compare_result(tmp_path: Path, **result) -> None:
+    (tmp_path / "usaspending-copy").mkdir(exist_ok=True)
+    (tmp_path / "usaspending-copy" / "compare-last.json").write_text(json.dumps(
+        {"finished_at": "2026-12-18T21:20:00+00:00", "exit": 1, "mismatches": [], "copy_errors": 0, **result}))
+
+
+def test_a_new_compare_mismatch_alerts_while_a_known_one_is_open(tmp_path: Path) -> None:
+    assert ch.compare_problems(tmp_path, NOW) == []
+    _compare_result(tmp_path, mismatches=["day total 2026-10-14"])
+    known = ch.compare_problems(tmp_path, NOW)
+    assert known == ["usaspending-copy-compare: MISMATCH [day total 2026-10-14]"]
+    unit = "unit usaspending-copy-compare.service failed [exit-code status=1]"
+    state = {"problems": [unit] + known, "alerted_at": NOW.isoformat()}
+    assert ch.decide([unit] + known, state, NOW + dt.timedelta(hours=1)) is None
+    # The same unit line, the same exit status: before, nothing told a new mismatch apart.
+    _compare_result(tmp_path, mismatches=["day total 2026-10-14", "spending_by_category awarding_subagency, DoD, FY"])
+    later = [unit] + ch.compare_problems(tmp_path, NOW)
+    assert ch.decide(later, state, NOW + dt.timedelta(hours=1)) == "alert"
+    assert ch.new_problems(later, state, NOW + dt.timedelta(hours=1)) == [
+        "usaspending-copy-compare: MISMATCH [spending_by_category awarding_subagency, DoD, FY]"]
+    # A different day is a different question, so a different problem.
+    assert ch.problem_key(known[0]) != ch.problem_key("usaspending-copy-compare: MISMATCH [day total 2026-10-15]")
+    # Checks that could not run are a problem; a restart mid-run says so.
+    _compare_result(tmp_path, copy_errors=11)
+    assert ch.compare_problems(tmp_path, NOW) == ["usaspending-copy-compare: 11 checks could not run (copy errors)"]
+    _compare_result(tmp_path, copy_errors=11, copy_restarted=True)
+    assert "restarted during the run" in ch.compare_problems(tmp_path, NOW)[0]
+    # An old result is not read.
+    _compare_result(tmp_path, finished_at="2026-12-10T21:20:00+00:00", mismatches=["x"])
+    assert ch.compare_problems(tmp_path, NOW) == []
+
+
+def test_main_subject_leads_with_the_new_problem(monkeypatch, tmp_path: Path) -> None:
+    sent = []
+    monkeypatch.setattr(ch, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(ch, "email", lambda subject, body: sent.append((subject, body)))
+    old = ["unit usaspending-copy-compare.service failed [exit-code status=1]",
+           "usaspending-copy-compare: MISMATCH [day total 2026-10-14]"]
+    monkeypatch.setattr(ch, "collect", lambda prev, now: (list(old), {}, []))
+    ch.main([])
+    assert sent[-1][0] == f"Origin copies: NEW: {old[0]} (+1 more)"
+    new = old + ["usaspending-copy-compare: MISMATCH [assistance: spending_over_time every type, FY]"]
+    monkeypatch.setattr(ch, "collect", lambda prev, now: (list(new), {}, []))
+    ch.main([])
+    assert sent[-1][0] == f"Origin copies: NEW: {new[2]} (+2 more)"
+    assert f"- NEW: {new[2]}" in sent[-1][1] and f"- {old[1]}" in sent[-1][1]
+    assert len(sent) == 2
+
+
+def test_a_problem_that_flaps_does_not_alert_each_time_it_comes_back(monkeypatch, tmp_path: Path) -> None:
+    sent = []
+    clock = [NOW]
+    monkeypatch.setattr(ch, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(ch, "now_utc", lambda: clock[0])
+    monkeypatch.setattr(ch, "email", lambda subject, body: sent.append(subject))
+    flappy = "usaspending-copy: 11 of 16 copy calls failed since the last check (0 errors, 11 timeouts, 0 error passes)"
+    for minutes, problems in ((0, [flappy]), (15, []), (30, [flappy.replace("11", "7")]), (45, []), (60, [flappy])):
+        clock[0] = NOW + dt.timedelta(minutes=minutes)
+        monkeypatch.setattr(ch, "collect", lambda prev, now, p=problems: (list(p), {}, []))
+        ch.main([])
+    assert len(sent) == 1, sent
+    # Gone for longer than REMIND_HOURS, then back: new again.
+    clock[0] = NOW + dt.timedelta(hours=14)
+    monkeypatch.setattr(ch, "collect", lambda prev, now: ([], {}, []))
+    ch.main([])
+    clock[0] = NOW + dt.timedelta(hours=14, minutes=15)
+    monkeypatch.setattr(ch, "collect", lambda prev, now: ([flappy], {}, []))
+    ch.main([])
+    assert len(sent) == 2 and sent[-1].startswith("Origin copies: NEW: ")
+
+
+def test_unreadable_health_during_a_deploy_is_a_warning_first(monkeypatch) -> None:
+    def broken(service):
+        raise RuntimeError("container not running")
+
+    monkeypatch.setattr(ch, "container_health", broken)
+    monkeypatch.setattr(ch, "run", lambda cmd: "")
+    monkeypatch.setattr(ch, "VAR", Path("/nonexistent-var"))
+    monkeypatch.setattr(ch, "ATTACHMENTS_STATUS", Path("/nonexistent-var/status.json"))
+    monkeypatch.setattr(ch, "UPDATE_STAMP", Path("/nonexistent-var/last-ok-run"))
+    problems, memory, warnings = ch.collect({}, NOW)
+    assert not any("/health unreadable" in p for p in problems), problems
+    assert sum("/health unreadable" in w for w in warnings) == 3
+    # Still unreadable at the next check (15 minutes on): now a problem.
+    problems, memory2, _ = ch.collect(memory, NOW + dt.timedelta(minutes=15))
+    assert sum("/health unreadable" in p for p in problems) == 3
+    assert memory2["unreadable"]["usaspending-copy"] == NOW.isoformat()
+    # Readable again: forgotten, so the next blip is a warning again.
+    monkeypatch.setattr(ch, "container_health", lambda service: {"data_date": "2026-12-18"})
+    _, memory3, _ = ch.collect(memory2, NOW + dt.timedelta(minutes=30))
+    assert "usaspending-copy" not in memory3["unreadable"]
+
+
+def test_ecfr_refresh_that_keeps_skipping_and_a_stale_verify_alarm(tmp_path: Path) -> None:
+    now = dt.datetime.now(dt.timezone.utc)
+    (tmp_path / "ecfr-copy").mkdir()
+    stamp = tmp_path / "ecfr-copy" / "last-ok-refresh"
+    stamp.touch()
+    old = (now - dt.timedelta(hours=9)).timestamp()
+    os.utime(stamp, (old, old))
+    # A refresh skipped (lock held) exits 0 without the stamp: 9 hours of that is a problem, not 2 days.
+    assert ch.stamped_problems(tmp_path, now) == [
+        f"ecfr copy: last successful refresh {dt.datetime.fromtimestamp(old, dt.timezone.utc):%Y-%m-%d %H:%M}Z, 9 hours ago"]
+    assert ch.ecfr_verify_problems(tmp_path, now) == ([], ["ecfr verify: no successful verify recorded yet"])
+    verify = tmp_path / "ecfr-copy" / "last-ok-verify"
+    verify.touch()
+    assert ch.ecfr_verify_problems(tmp_path, now) == ([], [])
+    old = (now - dt.timedelta(hours=51)).timestamp()
+    os.utime(verify, (old, old))
+    problems, _ = ch.ecfr_verify_problems(tmp_path, now)
+    assert len(problems) == 1 and "51 hours ago" in problems[0]
+
+
+def test_ecfr_title_dates_compared_with_ecfr_gov(tmp_path: Path) -> None:
+    (tmp_path / "ecfr-copy" / "db").mkdir(parents=True)
+    (tmp_path / "ecfr-copy" / "db" / "ecfr.sqlite").touch()
+    row = {"number": 48, "latest_amended_on": "2026-12-01", "latest_issue_date": "2026-12-15",
+           "up_to_date_as_of": "2026-12-18", "reserved": False}
+    live = {"titles": [dict(row), {"number": 35, "reserved": True}], "meta": {"import_in_progress": False}}
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        return live
+
+    copy = {48: dict(row)}
+    problems, warnings, memory = ch.ecfr_dates_problems(tmp_path, {}, NOW, fetch, lambda var: copy)
+    assert (problems, warnings, memory["behind"]) == ([], [], {})
+    # ecfr.gov moves title 48 on; the copy does not follow.
+    live["titles"][0].update(latest_issue_date="2026-12-18", up_to_date_as_of="2026-12-19")
+    later = NOW + dt.timedelta(hours=1)
+    problems, _, memory = ch.ecfr_dates_problems(tmp_path, {"ecfr_dates": memory}, later, fetch, lambda var: copy)
+    assert problems == [] and memory["behind"]["48"]["since"] == later.isoformat()
+    # Read at most hourly: 30 minutes on, no request; the age still grows.
+    n = len(calls)
+    problems, _, memory = ch.ecfr_dates_problems(tmp_path, {"ecfr_dates": memory}, later + dt.timedelta(minutes=30),
+                                                 fetch, lambda var: copy)
+    assert len(calls) == n and problems == []
+    much_later = later + dt.timedelta(hours=7)
+    problems, _, memory = ch.ecfr_dates_problems(tmp_path, {"ecfr_dates": memory}, much_later, fetch, lambda var: copy)
+    assert problems == ["ecfr copy: title [48] differs from ecfr.gov for 7 hours (latest_issue_date, up_to_date_as_of; "
+                        "copy up to date as of 2026-12-18, ecfr.gov 2026-12-19): the hourly refresh is not catching up"]
+    # Caught up: gone.
+    copy[48] = dict(live["titles"][0])
+    caught = much_later + dt.timedelta(hours=1)
+    problems, _, memory = ch.ecfr_dates_problems(tmp_path, {"ecfr_dates": memory}, caught, fetch, lambda var: copy)
+    assert problems == [] and memory["behind"] == {}
+    # ecfr.gov unreachable: a warning, never a problem; importing: not compared.
+    def down(url):
+        raise OSError("timed out")
+    problems, warnings, _ = ch.ecfr_dates_problems(tmp_path, {}, NOW, down, lambda var: copy)
+    assert problems == [] and warnings[0].startswith("ecfr dates: not compared (OSError")
+    live["meta"]["import_in_progress"] = True
+    copy[48]["up_to_date_as_of"] = "2026-01-01"
+    assert ch.ecfr_dates_problems(tmp_path, {}, NOW, fetch, lambda var: copy)[0] == []
+
+
+def test_ecfr_copy_titles_reads_the_copy_read_only(tmp_path: Path) -> None:
+    import sqlite3
+    db = tmp_path / "ecfr-copy" / "db" / "ecfr.sqlite"
+    db.parent.mkdir(parents=True)
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE titles (number INTEGER PRIMARY KEY, json TEXT, hash TEXT)")
+    con.execute("INSERT INTO titles VALUES (48, ?, 'h')", (json.dumps({"number": 48, "up_to_date_as_of": "2026-12-18"}),))
+    con.commit()
+    con.close()
+    assert ch.ecfr_copy_titles(tmp_path) == {48: {"number": 48, "up_to_date_as_of": "2026-12-18"}}

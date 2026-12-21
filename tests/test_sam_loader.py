@@ -645,3 +645,54 @@ def test_active_overview_rollup_stores_archive_day_rollups_for_live_only(tmp_pat
     # Same buckets as the stored rollup's own query, for the rows due that day.
     live = {r["k"]: r for r in d1.query(loader.ACTIVE_OVERVIEW_SQL.replace("WHERE o.is_latest = 1", "WHERE o.is_latest = 1 AND o.archive_date = '2026-09-27'"))}
     assert days["2026-09-27"]["total"] == 1 and live["nt"]["count"] == 1
+
+
+def test_a_load_that_fails_part_way_resumes_and_never_leaves_mixed_rows_unmarked(tmp_path, d1, monkeypatch):
+    """Owner-requested fix (2026-12-21): a load that failed after some chunks cleared the loading marker,
+    so rows from the new file were served under the old file_date with no sign until the next run."""
+    sleeps = []
+    monkeypatch.setattr(loader.time, "sleep", sleeps.append)
+    monkeypatch.setattr(loader, "SQL_CHUNK_BYTES", 1)  # one statement per chunk
+    load(tmp_path, [notice("a" * 32)], "--allow-small")
+    real_exec = d1.execute_file
+    inserts = {"n": 0}
+
+    def flaky(fail_times):
+        def execute(statements):
+            if any("INSERT INTO opportunities (" in s for s in statements):
+                inserts["n"] += 1
+                if 2 <= inserts["n"] <= 1 + fail_times:  # the second data chunk fails fail_times times
+                    raise RuntimeError("D1 blip")
+            return real_exec(statements)
+        return execute
+
+    # A blip: resumed from the failed chunk, the load finishes with the new file date and no marker.
+    monkeypatch.setattr(d1, "execute_file", flaky(1))
+    path = tmp_path / "opps.csv"
+    path.write_bytes(csv_bytes([notice("b" * 32), notice("c" * 32), notice("d" * 32)]))
+    loader.main(["--local", "--csv", str(path), "--file-date", "2026-09-27", "--allow-small"])
+    st = status(d1)
+    assert st["file_date"] == "2026-09-27" and loader.LOADING_KEY not in st and loader.INCOMPLETE_KEY not in st
+    assert sleeps == [loader.RESUME_WAITS[0]]
+    assert {r["notice_id"] for r in d1.query("SELECT notice_id FROM opportunities")} == {"b" * 32, "c" * 32, "d" * 32}
+
+    # It keeps failing: the marker stays (the Worker says "refreshing", never mixed rows under the old
+    # date) and load_incomplete says which file was part-written.
+    inserts["n"] = 0
+    sleeps.clear()
+    monkeypatch.setattr(d1, "execute_file", flaky(99))
+    path.write_bytes(csv_bytes([notice("e" * 32), notice("f" * 32), notice("g" * 32)]))
+    with pytest.raises(RuntimeError, match="D1 blip"):
+        loader.main(["--local", "--csv", str(path), "--file-date", "2026-09-28", "--allow-small"])
+    st = status(d1)
+    assert sleeps == list(loader.RESUME_WAITS)
+    assert st["file_date"] == "2026-09-27" and st[loader.LOADING_KEY]
+    note = st[loader.INCOMPLETE_KEY]
+    assert note["file_date_part_written"] == "2026-09-28" and 0 < note["steps_written"] < note["steps"]
+    assert "D1 blip" in note["error"]
+
+    # The next good load clears both.
+    monkeypatch.setattr(d1, "execute_file", real_exec)
+    loader.main(["--local", "--csv", str(path), "--file-date", "2026-09-28", "--allow-small"])
+    st = status(d1)
+    assert st["file_date"] == "2026-09-28" and loader.LOADING_KEY not in st and loader.INCOMPLETE_KEY not in st

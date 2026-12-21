@@ -705,6 +705,16 @@ def build_change_statement(old_row, new_row, file_date, detected_at, exclude_fie
 # two files are mixed. The Worker ignores a marker over 30 minutes old, so a
 # crashed load cannot block searches.
 LOADING_KEY = "loading_started_at"
+# A load that fails after some of its rows are written leaves rows from two files
+# under the old file_date. It resumes from the chunk that failed (every statement
+# is an upsert or a delete, so a chunk can run twice) after each of these waits,
+# writing the marker again first so the Worker keeps saying "refreshing". If it
+# still fails, the marker stays (not cleared) and INCOMPLETE_KEY says which file
+# was part-written, how far, and why; get_data_status lists it, and the next
+# successful load removes it. A load that fails before writing any row clears
+# the marker: nothing is mixed.
+RESUME_WAITS = (30, 120, 300)
+INCOMPLETE_KEY = "load_incomplete"
 
 
 def utc_now():
@@ -1124,22 +1134,62 @@ def main(argv=None):
     if history_summary is not None:
         status["history"] = history_summary
     db.execute_file(status_sql({LOADING_KEY: utc_now()}))
-    try:
-        for chunk in chunks(statements):
-            db.execute_file(chunk)
-        final = dict(status)
-        try:
-            final["active_overview_rollup"] = active_overview_rollup(db, source_sha, rows, file_date)
-        except Exception as exc:  # the Worker computes it live when this key is missing or stale
-            print(f"WARN: active overview rollup not stored: {type(exc).__name__}: {exc}", file=sys.stderr)
-        db.execute_file(status_sql(final) + [f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
-    except Exception:
-        try:
-            db.execute_file([f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
-        except Exception as cleanup_exc:
-            print(f"WARN: failed to clear {LOADING_KEY} after load error: {type(cleanup_exc).__name__}: {cleanup_exc}", file=sys.stderr)
-        raise
+    write_load(db, list(chunks(statements)), lambda: final_status(db, status, source_sha, rows, file_date),
+               file_date=file_date)
     print(json.dumps(status, indent=2))
+
+
+def final_status(db, status, source_sha, rows, file_date):
+    """The statements that end a load: its status (with the overview rollup), marker and incomplete note gone."""
+    final = dict(status)
+    try:
+        final["active_overview_rollup"] = active_overview_rollup(db, source_sha, rows, file_date)
+    except Exception as exc:  # the Worker computes it live when this key is missing or stale
+        print(f"WARN: active overview rollup not stored: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return status_sql(final) + [f"DELETE FROM load_status WHERE key IN ({quote(LOADING_KEY)}, {quote(INCOMPLETE_KEY)});"]
+
+
+def write_load(db, data_chunks, final_statements, waits=None, sleep=None, file_date=None):
+    """Write the data chunks, then the final status; resume after a failure (see RESUME_WAITS)."""
+    waits = RESUME_WAITS if waits is None else waits
+    sleep = sleep or time.sleep
+    steps = len(data_chunks) + 1
+    done = 0
+    retries = 0
+    while True:
+        try:
+            while done < len(data_chunks):
+                db.execute_file(data_chunks[done])
+                done += 1
+            db.execute_file(final_statements())
+            return
+        except Exception as exc:
+            if done == 0:
+                # Nothing written: no mixed rows, so no reason to hold searches.
+                try:
+                    db.execute_file([f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])
+                except Exception as cleanup_exc:
+                    print(f"WARN: failed to clear {LOADING_KEY} after load error: {type(cleanup_exc).__name__}: {cleanup_exc}", file=sys.stderr)
+                raise
+            if retries >= len(waits):
+                note = {"file_date_part_written": file_date, "failed_at": utc_now(), "steps_written": done,
+                        "steps": steps, "error": f"{type(exc).__name__}: {exc}"[:300]}
+                try:
+                    db.execute_file(status_sql({INCOMPLETE_KEY: note, LOADING_KEY: utc_now()}))
+                except Exception as note_exc:
+                    print(f"WARN: could not record {INCOMPLETE_KEY}: {type(note_exc).__name__}: {note_exc}", file=sys.stderr)
+                print(f"ERROR: load stopped after {done} of {steps} steps; rows from two files are mixed until the "
+                      f"next load. {LOADING_KEY} kept, {INCOMPLETE_KEY} written.", file=sys.stderr)
+                raise
+            wait = waits[retries]
+            retries += 1
+            print(f"WARN: load failed after {done} of {steps} steps ({type(exc).__name__}: {exc}); "
+                  f"resuming in {wait}s (try {retries} of {len(waits)})", file=sys.stderr)
+            sleep(wait)
+            try:
+                db.execute_file(status_sql({LOADING_KEY: utc_now()}))  # keep the Worker saying "refreshing"
+            except Exception:  # noqa: BLE001 - the resumed write will fail the same way and be counted
+                pass
 
 
 if __name__ == "__main__":
