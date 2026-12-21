@@ -6,7 +6,7 @@ export {RateCounter} from "../../shared/rate-counter.ts";
 import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
 import {createRemoteHistoryDb, HistoryOriginError} from "./remote-sqlite.ts";
-import {createEntityOriginDb, entityOriginEnabled, EntityOriginError, withEntityFallback} from "./entity-origin.ts";
+import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, ORIGIN_DEGRADED_NOTES, originEnabled, withOriginFallback, type OriginDataset} from "./entity-origin.ts";
 
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
@@ -169,9 +169,12 @@ export interface Env {
   HISTORY_ORIGIN_URL?: string;
   ORIGIN_SECRET?: string;
   ENTITY_DB: ReplicatedDatabase;
-  // "on": entities and exclusions are read from the origin server's daily-updated copy (at
+  // "on": entities are read from the origin server's daily-updated copy (at
   // HISTORY_ORIGIN_URL/entities), with ENTITY_DB as the fallback while the origin is unreachable.
   ENTITY_ORIGIN?: string;
+  // "on": exclusions are read from the same origin copy (SAM.gov's daily public exclusions file, with
+  // its own name index), with ENTITY_DB and NAME_INDEX_DB as the fallback while it is unreachable.
+  EXCLUSION_ORIGIN?: string;
   ENTITY_ORIGIN_FETCH?: typeof fetch; // tests only
   // Trigram name index kept out of ENTITY_DB: D1 cannot export databases with
   // virtual tables, and the public loader exports ENTITY_DB to rehearse costs.
@@ -420,11 +423,17 @@ export async function handleMessage(
       const db = readSession(env.DB), entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
       const {historyDb, historyDbOlder} = resolveHistoryDbs(env);
       const entityTool = name === "search_entities" || name === "search_exclusions";
-      // Entities and exclusions: the origin's daily-updated copy first (it holds its own name index).
-      const entityOrigin = (entityTool || name === "get_data_status") && entityOriginEnabled(env)
-        ? createEntityOriginDb(env.HISTORY_ORIGIN_URL!, env.ORIGIN_SECRET!, env.ENTITY_ORIGIN_FETCH)
-        : undefined;
-      const toolDb = entityTool ? entityOrigin ?? entityDb : db;
+      // Entities and exclusions: each is read from the origin's copy (one database with its own name index)
+      // when its switch is on, else from D1. search_entities' active-exclusion cross-reference reads the
+      // exclusions beside the entities it searched, in the same query.
+      const datasets: OriginDataset[] = name === "search_entities" ? ["entities"] : name === "search_exclusions" ? ["exclusions"]
+        : name === "get_data_status" ? ["entities", "exclusions"] : [];
+      const onOrigin = datasets.filter(dataset => originEnabled(env, dataset));
+      const originDb = onOrigin.length ? createEntityOriginDb(env.HISTORY_ORIGIN_URL!, env.ORIGIN_SECRET!, env.ENTITY_ORIGIN_FETCH) : undefined;
+      const entitySource = onOrigin.includes("entities") ? originDb! : entityDb;
+      const exclusionSource = onOrigin.includes("exclusions") ? originDb! : entityDb;
+      const toolDb = name === "search_entities" ? entitySource : name === "search_exclusions" ? exclusionSource : db;
+      const toolOnOrigin = entityTool && onOrigin.length > 0;
       const usesLiveDeadlines = name === "search_opportunities" || name === "summarize_opportunities";
       const ttl = usesLiveDeadlines ? 300 : CACHE_SECONDS[name];
       const cache = ttl ? env.ANSWER_CACHE ?? (globalThis as {caches?: {default?: AnswerCache}}).caches?.default : undefined;
@@ -432,7 +441,7 @@ export async function handleMessage(
       const needsHistory = Boolean(historyDb) && (name === "get_opportunity" || wantsArchived(argRecord));
       const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
       const rawStamp = cache && keyed
-        ? await getLoadStamp(useEdgeMemCache, keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined, entityTool && entityOrigin ? "entity-origin" : "")
+        ? await getLoadStamp(useEdgeMemCache, keyed, toolDb, new Date(), keyed === "opportunities" && needsHistory ? historyDb : undefined, keyed === "opportunities" && needsHistory ? historyDbOlder : undefined, toolOnOrigin ? "entity-origin" : "")
         : "";
       // Bucket deadline-filtered queries into 5-minute UTC intervals (dividing :00/:05/:15/:30/:45 boundaries exactly)
       // so expired solicitation deadlines drop out of cached answers immediately when their deadline passes.
@@ -463,14 +472,18 @@ export async function handleMessage(
       }
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
-      const runOn = (target: Database, entities: Database, names: Database | undefined) =>
-        handler(target, args, entities, names, historyDb, historyDbOlder, env.ATTACHMENTS_R2);
-      const run = async () => entityOrigin
-        ? withEntityFallback(
-          () => runOn(entityTool ? entityOrigin : db, entityOrigin, entityOrigin),
-          () => runOn(entityTool ? entityDb : db, entityDb, nameIndexDb),
+      const runOn = (target: Database, entities: Database, names: Database | undefined, exclusions: Database) =>
+        handler(target, args, entities, names, historyDb, historyDbOlder, env.ATTACHMENTS_R2, exclusions);
+      // D1 answers (labeled degraded) only while every dataset this tool read from the origin keeps its fallback.
+      const fallback = onOrigin.every(dataset => D1_FALLBACK[dataset])
+        ? () => runOn(entityTool ? entityDb : db, entityDb, nameIndexDb, entityDb)
+        : undefined;
+      const run = async () => originDb
+        ? withOriginFallback(
+          () => runOn(toolDb, entitySource, toolOnOrigin ? originDb : nameIndexDb, exclusionSource),
+          fallback, onOrigin.map(dataset => ORIGIN_DEGRADED_NOTES[dataset]),
           category => console.log(JSON.stringify({event: "entity_origin_fallback", tool: name, error: category})))
-        : runOn(toolDb, entityDb, nameIndexDb);
+        : runOn(toolDb, entityDb, nameIndexDb, entityDb);
       const executeWithRetry = (): Promise<unknown> =>
         // One quiet retry for a transient D1 or origin network hiccup; never retry
         // ToolError, deterministic 4xx, 503 Origin busy, 504 timeouts, or D1 overload (7429).

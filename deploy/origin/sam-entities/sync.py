@@ -11,14 +11,18 @@ certifications out of date). SAM.gov publishes no daily public entity file, so:
            EXPIRED_BACKFILL_DAYS replaced by SAM.gov's Entity Management API record
            (two asynchronous extracts). Built into a new file and swapped in only
            when complete, so readers never see half a build.
-  daily    each finished US Eastern day's updated registrations (one extract per
-           day, updateDate=that day) replace their rows in place, one short
-           transaction per day; a newer exclusions file replaces the exclusions.
-           A newer monthly file rebuilds the base.
+  daily    a newer exclusions file replaces the exclusions first, in one transaction,
+           keyless and apart from the entity updates (a failed entity update, or no
+           SAM_API_KEY, never holds the exclusions back); then each finished US
+           Eastern day's updated registrations (one extract per day, updateDate=that
+           day) replace their rows in place, one short transaction per day. A newer
+           monthly file rebuilds the base.
 
-Only this loader uses SAM_API_KEY (from the environment, or the one SAM_API_KEY line of the
-env file named by SAM_API_KEY_FILE; never logged). The
-hosted tools read this file through the origin's read-only query server.
+Only this loader uses SAM_API_KEY, and only for entities (from the environment, or the one
+SAM_API_KEY line of the env file named by SAM_API_KEY_FILE; never logged). The exclusions
+come from the same keyless public file the D1 loader uses, with the same parser, and get
+the same trigram name index. The hosted tools read this file through the origin's
+read-only query server.
 
 Usage: sync.py --daily | --build-base   (SAM_ENTITIES_DB names the database file)
 """
@@ -352,8 +356,39 @@ def locked(path):
         yield
 
 
-def daily(db_path, client, work):
-    output = {}
+def daily_exclusions(db_path, work):
+    """Refresh the exclusions alone (keyless). Needs a built copy; a first build loads them with the entities."""
+    db = sqlite3.connect(db_path, isolation_level=None, timeout=30)
+    try:
+        db.execute('PRAGMA journal_mode=DELETE')
+        db.execute('PRAGMA busy_timeout=30000')
+        ensure_schema(db)
+        return refresh_exclusions(db, work)
+    finally:
+        db.close()
+
+
+def daily(db_path, client, work, output=None):
+    """One scheduled run: exclusions first, then the entities. output (filled in place) survives a failure.
+
+    A failed exclusions refresh does not stop the entity updates, and the reverse; the run fails if either did."""
+    output = {} if output is None else output
+    exclusions_error = None
+    if db_path.exists():
+        try:
+            output['exclusions'] = daily_exclusions(db_path, work)
+        except Exception as failure:
+            exclusions_error = failure
+            output['exclusions'] = {'error': str(failure)[:300]}
+    daily_entities(db_path, client, work, output)
+    if exclusions_error is not None:
+        raise RuntimeError(f'Exclusions refresh failed: {exclusions_error}')
+    return output
+
+
+def daily_entities(db_path, client, work, output):
+    if client is None:
+        raise RuntimeError('SAM_API_KEY is not set: entity updates need it (exclusions are keyless)')
     base_date = None
     if db_path.exists():
         with contextlib.closing(sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)) as ro:
@@ -379,7 +414,6 @@ def daily(db_path, client, work):
         db.execute('PRAGMA journal_mode=DELETE')
         db.execute('PRAGMA busy_timeout=30000')
         ensure_schema(db)
-        output['exclusions'] = refresh_exclusions(db, work)
         output['entity_days'] = apply_days(db, client, work)
     finally:
         db.close()
@@ -411,20 +445,30 @@ def main(argv=None):
     parser.add_argument('--max-requests', type=int, default=int(os.environ.get('SAM_ENTITIES_MAX_REQUESTS', '120')))
     args = parser.parse_args(argv)
     db_path = Path(os.environ['SAM_ENTITIES_DB'])
-    client = A.ExtractClient(api_key(), max_requests=args.max_requests)
+    key = api_key()
+    # Without a key the exclusions still refresh (keyless); the entity part then fails the run.
+    client = A.ExtractClient(key, max_requests=args.max_requests) if key else None
     status_path = db_path.parent.parent / 'status.json'
     started = now_iso()
+    output = {}
     with locked(db_path.parent.parent / 'sync.lock'), tempfile.TemporaryDirectory(prefix='sam-entities-', dir=db_path.parent.parent) as tmp:
         try:
-            output = build_base(db_path, client, Path(tmp)) if args.build_base else daily(db_path, client, Path(tmp))
+            if args.build_base:
+                if client is None:
+                    raise RuntimeError('SAM_API_KEY is not set: the entity backfill needs it')
+                output = build_base(db_path, client, Path(tmp))
+            else:
+                daily(db_path, client, Path(tmp), output)
             ok, error = True, None
         except Exception as failure:
-            output, ok, error = {}, False, str(failure)[:500]
-    updates_through = None
+            ok, error = False, str(failure)[:500]
+    updates_through = exclusions_file_date = None
     with contextlib.suppress(Exception), contextlib.closing(sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)) as ro:
-        updates_through = ro.execute("SELECT updates_through FROM extract_status WHERE kind='entities'").fetchone()[0]
+        dates = dict(ro.execute("SELECT kind, CASE kind WHEN 'entities' THEN updates_through ELSE file_date END FROM extract_status").fetchall())
+        updates_through, exclusions_file_date = dates.get('entities'), dates.get('exclusions')
     report = {'ok': ok, 'started_at': started, 'finished_at': now_iso(), 'updates_through': updates_through,
-              'api_requests': client.requests, **output, **({'error': error} if error else {})}
+              'exclusions_file_date': exclusions_file_date,
+              'api_requests': client.requests if client else 0, **output, **({'error': error} if error else {})}
     tmp_status = status_path.with_suffix('.tmp')
     tmp_status.write_text(json.dumps(report, indent=2))
     os.replace(tmp_status, status_path)

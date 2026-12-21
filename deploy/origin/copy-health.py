@@ -39,8 +39,9 @@ check runs on the origin server itself and looks for:
 - SAM attachments job (sam-attachments-sync.service): status.json ok:false, or
   no run for ATTACHMENTS_MAX_RUN_AGE_HOURS
 - SAM entity copy (sam-entities-sync.service), once set up: status.json ok:false, no
-  successful run for ENTITIES_MAX_RUN_AGE_HOURS, or entity updates more than
-  ENTITIES_MAX_UPDATE_AGE_DAYS behind
+  successful run for ENTITIES_MAX_RUN_AGE_HOURS, entity updates more than
+  ENTITIES_MAX_UPDATE_AGE_DAYS behind, or an exclusions file older than
+  EXCLUSIONS_MAX_FILE_AGE_DAYS
 - mcp-origin-update: its success stamp ($ROOT/.applied-config/last-ok-run, rewritten by every run that exits 0 or 3) older than
   UPDATE_STALE_MINUTES (a hung or failing updater stops all deploys); a missing
   stamp is a warning
@@ -94,6 +95,9 @@ ATTACHMENTS_MAX_RUN_AGE_HOURS = 9  # runs every 4 hours
 ENTITIES_STATUS = Path(os.environ.get("SAM_ENTITIES_STATUS", str(VAR / "sam-entities" / "status.json")))
 ENTITIES_MAX_RUN_AGE_HOURS = 7  # runs every 2 hours
 ENTITIES_MAX_UPDATE_AGE_DAYS = 2  # updates_through is the last finished SAM.gov day; normally 1 behind
+# SAM.gov posts the exclusions file dated D at about 12:15-16:15 UTC on D, and a date counts from the end of
+# its day, so the loaded file is normally under 1 day old. Past this the hosted exclusion search is stale too.
+EXCLUSIONS_MAX_FILE_AGE_DAYS = 1
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
 UPDATE_STALE_MINUTES = 60  # mcp-origin-update runs every minute
 # usaspending-*: the copy's ref-* snapshots, compare, subawards and File C jobs (usaspending-ref-cfda
@@ -304,6 +308,10 @@ def entities_problems(path: Path, now: dt.datetime) -> tuple[list[str], list[str
     behind = age_days(through, now) if through else None
     if behind is not None and behind > ENTITIES_MAX_UPDATE_AGE_DAYS:
         out.append(f"sam-entities: entity updates only through {through}")
+    excl = status.get("exclusions_file_date")
+    excl_age = age_days(excl, now) if excl else None
+    if excl_age is not None and excl_age > EXCLUSIONS_MAX_FILE_AGE_DAYS:
+        out.append(f"sam-entities: exclusions file only from {excl}")
     return out, []
 
 
