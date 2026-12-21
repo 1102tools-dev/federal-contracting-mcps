@@ -2171,6 +2171,11 @@ def _old_answers(srv):
         signed = {"filters": {"recipient_search_text": ["zeta"], "time_period": [
             {"start_date": "2014-10-01", "end_date": "2015-09-30", "date_type": dt_}]}}
         assert ask(srv, "POST", cnt, signed) == gone
+        # A window ending before that first action may still hold its real signing: the count and the search pass.
+        signed["filters"]["time_period"][0].update(start_date="2013-10-01", end_date="2014-09-30")
+        assert ask(srv, "POST", cnt, signed) == gone
+        assert ask(srv, "POST", award, {"filters": {**signed["filters"], "award_type_codes": contracts},
+                                        "fields": fields}) == gone
         signed["filters"]["time_period"][0].update(start_date="2015-10-01", end_date="2016-09-30")
         assert ask(srv, "POST", cnt, signed)["answer"]["results"]["contracts"] == 0
     # Its transactions (live lists the earlier ones too) and its parent IDV's children, activity and amounts.

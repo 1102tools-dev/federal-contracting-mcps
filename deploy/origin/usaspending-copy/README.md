@@ -326,7 +326,7 @@ table id equals the verified one. Otherwise the code still passes (`category_sub
   database dump has them). An award whose base row sits in the copy dated before FY2007 (a stray row re-exported
   later; 17 awards on 2026-12-21) is short the same way: it holds the base and later actions but none in between
   (second-round sweep 2026-12-21: 223034416, base 2003, the copy $11,108.67 and 2 transactions, live $131,839.81 and
-  3), so an award counts as short when its first action is before FY2007 too. A count with a signing-date window
+  3), so an award counts as short when its first action is before FY2007 too. A count or search with a signing-date window
   (`date_signed`, `new_awards_only`) passes when such an award's first action in the copy is on or after the window's
   start: its real signing is earlier and unknown (Coast Guard NAICS 334511 signed in FY2025: the copy 256, live 208).
   An IDV begun before the copy (or with a child IDV that was) misses the orders placed before FY2007 that never had
