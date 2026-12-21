@@ -8,12 +8,7 @@ type DispatchSpec = {
 
 export const WORKFLOWS: Record<string, DispatchSpec> = {
   "15 */2 * * *": {workflow: "sam-opportunities-load.yml"},
-  "15 */4 * * *": {workflow: "sam-public-load.yml"},
-  // SAM.gov posts each day's exclusions file between about 12:15 and 16:15 UTC on its own date
-  // (December 2026: only the 16:15 UTC run ever found it; the old 05:10 Central check never did).
-  // Hourly checks across that window load it within the hour, so the daily "stale" stretch that
-  // starts at 12:00 UTC (36 h after the file date) ends as soon as SAM posts.
-  "45 12-17 * * *": {workflow: "sam-public-load.yml"},
+  // SAM.gov entities and exclusions update on the Origin server since 2026-12-21 (no D1 loader).
   "7,37 * * * *": {workflow: "hosted-health.yml"},
   // Acquisition.gov and eCFR copies, the SAM archive and the SAM attachments job run on the
   // Origin server itself (deploy/origin timers), not dispatched here.
