@@ -20,7 +20,7 @@ import {repr, str, type Py} from "./pyjson.ts";
 import {STRUCTURE_HANDLERS} from "./structure.ts";
 import {cpLen, strip} from "./text.ts";
 import {
-  COMMON_FAR_SECTIONS, alternateNamed, checkCitedTitle, checkTitle48Chapter, clamp, clampStrLen, coerceCfrStr, stripOrNone,
+  COMMON_FAR_SECTIONS, alternateNamed, checkCitedTitle, checkFarClauseTitle, checkTitle48Chapter, clamp, oneUnitTooLargeMessage, clampStrLen, coerceCfrStr, stripOrNone,
   validateChapter, validateDate, validateTitle,
 } from "./validate.ts";
 
@@ -100,6 +100,8 @@ async function nodeText(db: Database, title: number, date: string | null, target
   // A DIV parse() can't be rebuilt from (flag 1), or a scope too big to send through the Worker.
   if (node.flags! & 1) throw new Forward("flagged");
   if (Number(json(node.structure).size) > MAX_XML_BYTES) {
+    // One section or appendix can't be narrowed: say so, and where else to read it.
+    if (target.type === "section" || target.type === "appendix") throw new ToolError(oneUnitTooLargeMessage(title, target.type, target.identifier));
     throw new ToolError(
       "This eCFR section or part exceeds the hosted 4 MB size limit. "
       + "Narrow the request with subpart= or section= (use list_sections_in_part to list sections in this part)."
@@ -184,7 +186,7 @@ async function getCfrContent(db: Database, raw: Record<string, unknown>) {
 
 async function lookupFarClause(db: Database, raw: Record<string, unknown>) {
   const a = validateArgs("lookup_far_clause", raw);
-  checkCitedTitle(a.section_id, 48, "section_id");
+  checkFarClauseTitle(a.section_id);
   const alternate = alternateNamed(a.section_id);
   const section = coerceCfrStr(a.section_id, "section_id", {stripPrefixes: true, stripCites: true, stripAlternates: true});
   if (!section) {

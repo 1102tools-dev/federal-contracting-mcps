@@ -848,6 +848,31 @@ def test_search_drops_old_copies_and_reports_replaced_and_removed(monkeypatch):
     assert len(r["results"]) == 4 and "current_check" not in r and len(calls) == 1
 
 
+def test_search_counts_say_what_they_count(monkeypatch):
+    """2026-12-21: older_copies_dropped counts dropped hits (not sections); meta.total_count is labeled as eCFR's count."""
+    history = _versions(("52.212-5", "52", "2024-01-01", False), ("52.212-5", "52", "2025-08-27", False),
+                        ("52.212-5", "52", "2026-03-13", False))
+
+    async def fake(path, params=None, timeout=None):
+        if path == "/api/search/v1/results":
+            return {"results": [
+                _row("52.212-5", "52", "2026-03-13"), _row("52.212-5", "52", "2025-08-27"),
+                _row("52.212-5", "52", "2024-01-01"),
+            ], "meta": {"total_count": 3, "total_pages": 1}}
+        return history
+
+    monkeypatch.setattr(srv, "_get_json", fake)
+    r = _run(srv.search_cfr("anything", title=48))
+    check = r["current_check"]
+    assert check["hits_on_page"] == 3 and check["kept"] == 1
+    assert check["older_copies_dropped"] == 2
+    assert r["meta"]["total_count"] == 3
+    assert "before" in r["meta"]["total_count_note"] and "eCFR" in r["meta"]["total_count_note"]
+    # Without the check, total_count is the count of what comes back: no note.
+    r = _run(srv.search_cfr("anything", title=48, current_only=False))
+    assert "total_count_note" not in r["meta"]
+
+
 def test_recent_changes_include_removals_and_page(monkeypatch):
     pages = {
         None: {"content_versions": [
@@ -1327,7 +1352,7 @@ async def test_only_current_title_isolation_truncation_and_missing_starts_on(mon
 
 @pytest.mark.asyncio
 async def test_validation_fixes_and_roman_probe_resilience(monkeypatch):
-    with pytest.raises(UserInputError, match="is in title 2, but title_number is 48"):
+    with pytest.raises(UserInputError, match="is in title 2, but lookup_far_clause reads Title 48"):
         await server.lookup_far_clause(section_id="2 CFR 200.320")
     with pytest.raises(UserInputError, match="is in title 2, but title_number is 48"):
         await server.get_corrections(section="2 CFR 200.320")

@@ -43,6 +43,11 @@ export const TITLE_48_CHAPTERS: Record<string, string> = {
   "61": "CBCA, Civilian Board of Contract Appeals (Parts 6100-6199)",
   "99": "CAS (Part 9900)",
 };
+/** Title 48 chapters the CFR keeps as reserved placeholders (no text), named as eCFR's structure names them. */
+export const TITLE_48_RESERVED_CHAPTERS: Record<string, string> = {
+  "51": "Department of the Army Acquisition Regulations",
+  "53": "Department of the Air Force Federal Acquisition Regulation Supplement",
+};
 // Object.keys lists integer-like keys in numeric order, which is also the map's order.
 const CHAPTER_LIST = Object.entries(TITLE_48_CHAPTERS).map(([k, v]) => `${k} = ${v.split(" (")[0]}`).join("; ");
 
@@ -123,6 +128,25 @@ export function checkCitedTitle(value: unknown, titleNumber: number, field: stri
   }
 }
 
+/** lookup_far_clause has no title_number: a cite in another title is sent to get_cfr_content. */
+export function checkFarClauseTitle(value: unknown): void {
+  const cited = citedTitle(value);
+  if (cited === null || cited == 48) return;
+  const bare = coerceCfrStr(value, "section_id", {stripPrefixes: true, stripCites: true});
+  fail(`section_id=${repr(value)} is in title ${show(cited)}, but lookup_far_clause reads Title 48 (the FAR and `
+    + `its supplements) only. Use get_cfr_content with title_number=${show(cited)}` + (bare ? ` and section=${repr(bare)}.` : "."));
+}
+
+/** One section or appendix too big for the hosted server: it can't be narrowed, so say where else to read it. */
+export function oneUnitTooLargeMessage(title: number, kind: "section" | "appendix", identifier: string): string {
+  const where = kind === "section"
+    ? `Read it on ecfr.gov (https://www.ecfr.gov/current/title-${title}/section-${identifier}), or run`
+    : "Read it on ecfr.gov, or run";
+  return `${kind === "section" ? "Section" : "Appendix"} ${identifier} of Title ${title} is more than 4 MB of XML, over the hosted `
+    + `server's limit for one answer, and eCFR can't send part of a ${kind}, so it can't be read here. ${where} the local `
+    + "ecfr-mcp package (uvx ecfr-mcp), which has no size limit and returns long text in pages.";
+}
+
 /** _alternate_named: 'Alternate II' for a cite like '52.212-5 Alt 2', or null. */
 export function alternateNamed(value: unknown): string | null {
   const match = typeof value === "string" ? ALTERNATE.exec(strip(value)) : null;
@@ -165,6 +189,9 @@ export function validateChapter(value: unknown, titleNumber: number | null): str
   const s = coerceCfrStr(value, "chapter", {maxlen: 8});
   if (s === null) return null;
   if (titleNumber === 48 && !Object.hasOwn(TITLE_48_CHAPTERS, s)) {
+    if (Object.hasOwn(TITLE_48_RESERVED_CHAPTERS, s)) {
+      fail(`Title 48 chapter ${s} (${TITLE_48_RESERVED_CHAPTERS[s]}) is reserved: the CFR keeps its number but it has no text. Title 48 chapters with text: ${CHAPTER_LIST}.`);
+    }
     fail(`chapter=${repr(value)} is not a valid Title 48 chapter. Title 48 chapters: ${CHAPTER_LIST}. For a section or part number, leave chapter out.`);
   }
   return s;

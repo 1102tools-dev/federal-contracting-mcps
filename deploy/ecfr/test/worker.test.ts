@@ -556,9 +556,33 @@ test("forwarded D1 calls do not double-count RATE_COUNTER and invalid LIVE_TOOLS
 });
 
 test("D1 validation catches cited-title mismatches and Title 48 chapter conflicts", async () => {
-  assert.match(await errorText("lookup_far_clause", {section_id: "2 CFR 200.320"}), /is in title 2, but title_number is 48/);
+  // lookup_far_clause has no title_number: another title's cite points to get_cfr_content (2026-12-21).
+  assert.equal(await errorText("lookup_far_clause", {section_id: "2 CFR 200.320"}), "Error executing tool lookup_far_clause: "
+    + "section_id='2 CFR 200.320' is in title 2, but lookup_far_clause reads Title 48 (the FAR and its supplements) only. "
+    + "Use get_cfr_content with title_number=2 and section='200.320'.");
   assert.match(await errorText("get_cfr_structure", {title_number: 48, chapter: "1", part: "252", depth: 1}), /252 is in Title 48 chapter 2/);
   assert.match(await errorText("get_cfr_content", {title_number: 48, chapter: "1", part: "252", subpart: "A"}), /252 is in Title 48 chapter 2/);
+});
+
+test("reserved Title 48 chapters say reserved; a single section over 4 MB says it can't be narrowed (2026-12-21)", async () => {
+  for (const chapter of ["51", "53"]) {
+    const text = await errorText("get_cfr_content", {chapter, part: `${chapter}01`});
+    assert.match(text, new RegExp(`Title 48 chapter ${chapter} \\(Department of the (Army|Air Force)[^)]*\\) is reserved`));
+    assert.doesNotMatch(text, /not a valid/);
+  }
+  const {sqlite, db: big} = copy();
+  const row = sqlite.prepare("SELECT key, structure FROM nodes WHERE title = 48 AND type = 'section' AND identifier = '15.305'").get() as any;
+  assert.ok(row, "fixture has 48 CFR 15.305");
+  const structure = JSON.parse(row.structure);
+  structure.size = 5_000_000;
+  sqlite.prepare("UPDATE nodes SET structure = ? WHERE title = 48 AND key = ?").run(JSON.stringify(structure), row.key);
+  const result = await call("get_cfr_content", {section: "15.305"}, big);
+  assert.equal(result.isError, true);
+  assert.equal(result.content[0].text, "Error executing tool get_cfr_content: Section 15.305 of Title 48 is more than 4 MB of XML, "
+    + "over the hosted server's limit for one answer, and eCFR can't send part of a section, so it can't be read here. "
+    + "Read it on ecfr.gov (https://www.ecfr.gov/current/title-48/section-15.305), or run the local ecfr-mcp package "
+    + "(uvx ecfr-mcp), which has no size limit and returns long text in pages.");
+  assert.doesNotMatch(result.content[0].text, /section=/);
 });
 
 test("/privacy describes the 1102tools server with Cloudflare as the pass-through, in 1102tools voice", async () => {

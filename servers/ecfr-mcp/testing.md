@@ -1,6 +1,6 @@
 # eCFR MCP: Testing
 
-547 regression tests: 429 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 55 hosted Worker unit tests in `deploy/ecfr` and 36 loader tests in `tests/test_ecfr_loader.py`).
+569 regression tests: 451 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 60 hosted Worker unit tests in `deploy/ecfr` and 36 loader tests in `tests/test_ecfr_loader.py`).
 
 ## What is tested
 
@@ -36,12 +36,25 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 - **Images stay links.** Formulas, forms and other graphics appear as `[Image: <link>]` with a warning; they are not turned into text.
 - **Large answers are paged.** Each page stays under 64,000 characters as sent. Comparisons too long to send whole keep the changes and leave out the full texts, and say how to read the dated text.
 - **Hosted recent changes and corrections can be a day old.** The hosted server answers `find_recent_changes` and `get_corrections` from eCFR's lists saved at least daily. A list over 26 hours old, a `find_recent_changes` question older than the last 365 days, a version eCFR issued after the list was saved, or a chapter filter outside title 48 goes to eCFR live instead. A correction eCFR adds during the day can be missing until the next save.
-- **Search limits.** eCFR search stops at 10,000 results. Search counts reflect version hits; `current_check` explains which hits were dropped as superseded or removed.
+- **Search limits.** eCFR search stops at 10,000 results. `meta.total_count` and `total_pages` are eCFR's counts of version hits before the current-text check (`meta.total_count_note` says so); `current_check` counts the hits dropped on the page and explains which were superseded or removed.
+- **Hosted size limit.** The hosted server sends at most 4 MB of XML per answer. A larger part or subpart can be read by subpart or section; a single section or appendix over 4 MB (50 CFR 17.95, for example) can't be split, so the error says so and points to ecfr.gov or the local package, which pages it.
 - **Rate limits.** eCFR does not publish numeric limits. The server paces its own requests (a shared budget of 500 per rolling five minutes, at least 0.6 seconds between starts, two in flight, and a three-second gap for uncached XML) and honors `Retry-After` without automatic retries.
 - **Reserved titles.** The server's reserved-title check can lag if eCFR reactivates a title.
 - **Not a legal edition.** eCFR is not the official annual CFR. Pending amendment links and editorial notes do not by themselves establish legal effect, and codified text does not establish whether a rule or agency deviation applies to a particular procurement.
 
 ## History
+
+### 2026-12-21 Reserved, Removed and Too-Large Answers Say So (1.1.31)
+
+P2/P3 fixes asked for by the owner. Answers for text that exists are unchanged; only "not found" messages, one size message, one argument message and two search counts change.
+
+- **Reserved chapters P3:** chapters 51 and 53 of Title 48 answered "not a valid Title 48 chapter". They now say the chapter is reserved and name it; a part numbered in one (5101) says the same without asking eCFR.
+- **Reserved parts and sections P3:** a part in a reserved range (FAR parts 20-21) or a section in one (AIDAR 752.7020 in "752.7016-752.7024 [Reserved]") answered "check the number". After eCFR's "not found", the server reads the part's (or, for a Title 48 part, the chapter's) structure and says which reserved entry covers it.
+- **Removed sections P3:** a removed section (48 CFR 9904.407, removed 2026-10-01) answered "check the number". It now gives the removal date from the version history and the date to pass to read its last text, and says when its number is now reserved. If those lookups fail, the old message stands.
+- **Single section over 4 MB P3 (hosted):** the error told you to narrow with `section=` when the request already was one section. It now says one section can't be split and points to ecfr.gov or the local package (50 CFR 17.95 reads locally in 81 pages).
+- **`lookup_far_clause` on another title P3:** a Title 2 cite said "Pass title_number=2", a setting the tool doesn't have. It now points to `get_cfr_content` with `title_number` and the section.
+- **Search counts P3:** `older_copies_dropped` counted sections, not dropped hits; it now counts hits. `meta.total_count` stays eCFR's count, now labeled by `meta.total_count_note` when the current-text check runs; the notes say "section(s)" where they count sections.
+- **Tests:** 14 new Python tests (`test_plain_errors.py`, `test_tools_and_audits.py`) and 5 new Worker tests (`test/live.test.ts`, `test/worker.test.ts`), all failing before the fix; 4 existing assertions updated to the new wording. Offline Python **451 passed, 118 skipped, 0 failed**; Worker **60 passed**; loader **36 passed**; tool contract unchanged.
 
 ### 2026-12-20 Recent Changes and Corrections Without a Live Call
 
