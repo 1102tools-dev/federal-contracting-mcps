@@ -6,7 +6,7 @@
       "readOnlyHint": true,
       "title": "List FAR Overhaul parts"
     },
-    "description": "List official RFO model parts and counts of posted agency deviations.",
+    "description": "List official RFO model parts and counts of posted agency deviations.\n\n    All filters are optional. part: 1-53. agency: a posted agency name or acronym (e.g. \"GSA\", \"Defense\"); counts then cover that agency only. updated_since: YYYY-MM-DD; keeps parts whose index card was updated on or after that date (cards with no update date are kept, with a warning).",
     "inputSchema": {
       "properties": {
         "part": {
@@ -63,7 +63,7 @@
       "readOnlyHint": true,
       "title": "Get FAR Overhaul model part"
     },
-    "description": "Return parsed, paginated model-deviation text for one FAR part.",
+    "description": "Return parsed, paginated model-deviation text for one FAR part.\n\n    part: 1-53 (required). section: a heading or a section citation, e.g. \"15.305\", \"FAR 15.305(a)(2)\", \"6.103-1\" (en dashes are accepted) or \"52.212-4 Alt I\" (alternates are printed inside the base clause's text); a section from another part reads that part. max_characters: 1000-40000 (default 20000); values outside the range are clamped, with a warning. cursor: the next_cursor of a prior call, to read the next page of text.",
     "inputSchema": {
       "properties": {
         "part": {
@@ -120,7 +120,7 @@
       "readOnlyHint": true,
       "title": "List posted agency RFO deviations"
     },
-    "description": "List official agency-deviation links discovered through the RFO index.",
+    "description": "List official agency-deviation links discovered through the RFO index.\n\n    agency or part is required (at least one filter). agency: a posted agency name or acronym (e.g. \"GSA\", \"NASA\"). part: 1-53. limit: 1-250 (default 100); total_matches gives the full count. Pass a result's source_id to get_rfo_agency_deviation to read the PDF.",
     "inputSchema": {
       "properties": {
         "agency": {
@@ -170,7 +170,7 @@
       "readOnlyHint": true,
       "title": "Get posted agency RFO deviation"
     },
-    "description": "Resolve an indexed source ID and return page-numbered official PDF text.",
+    "description": "Resolve an indexed source ID and return page-numbered official PDF text.\n\n    source_id: \"agency-deviation-\" plus 20 lowercase hex characters, exactly as list_rfo_agency_deviations returns it. page_start (default 1) and page_end select up to 25 pages in increasing order; without page_end, 10 pages from page_start are read, and text_truncated says when pages were left out.",
     "inputSchema": {
       "properties": {
         "source_id": {
@@ -215,7 +215,7 @@
       "readOnlyHint": true,
       "title": "Get approved RFO guidance"
     },
-    "description": "Return an allowlisted Acquisition.gov RFO FAQ or guidance resource.",
+    "description": "Return an allowlisted Acquisition.gov RFO FAQ or guidance resource.\n\n    resource: one of faq, policy_and_guidance, deviation_guidance. heading: optional; returns the text from that heading (1-500 characters). cursor: the next_cursor of a prior call, to read the next page of text.",
     "inputSchema": {
       "properties": {
         "resource": {

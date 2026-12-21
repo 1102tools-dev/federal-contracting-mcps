@@ -119,6 +119,10 @@ def part_12() -> bytes:
 <h2>Definitions.</h2><p>First definitions.</p>
 <h3>Definitions.</h3><p>Repeated heading.</p>
 <h2>12.103 Special [characters] (here).</h2><p>Text with &amp; entity.</p>
+<h2>12.104 Parent section.</h2><p>Parent text.</p>
+<h3>12.104-1 First subsection.</h3><p>First subsection text.</p>
+<h3>12.104-2 Second subsection.</h3><p>Second subsection text. (End of clause)</p>
+<p>Alternate I (Nov 2021). Substitute paragraph (b).</p>
 </main></body></html>"""
 
 

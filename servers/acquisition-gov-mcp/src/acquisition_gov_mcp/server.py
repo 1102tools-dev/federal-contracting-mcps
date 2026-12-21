@@ -23,7 +23,7 @@ from mcp.server import MCPServer
 
 from ._errors import GovernmentApiError, UserInputError, plain_warnings, translate_error
 from ._html import (
-    _source_id, _validated_url, _validate_html_body, _main_content, _text_lines, _validate_heading, _section_number, _validate_chunk_inputs, _extract_section, _chunk, _part_from_card, _agency_name, _parse_index, _parse_html_document
+    _source_id, _validated_url, _validate_html_body, _main_content, _text_lines, _validate_heading, _section_number, _section_alternate, _validate_chunk_inputs, _extract_section, _chunk, _part_from_card, _agency_name, _parse_index, _parse_html_document
 )
 from ._pdf import _normalize_date, _labeled_date, _extract_document_fields, _read_pdf
 from . import __version__, _tool_errors
@@ -578,12 +578,14 @@ async def _indexed_parts(excluding: int) -> list[int]:
     return sorted({item["part"] for item in parts} - {excluding})
 
 
-def _matching_agency_names(parts, query):
-    """Match posted labels consistently, including explicit acronym variants."""
+def _matching_agency_names(parts, query, extra=()):
+    """Match posted labels consistently, including explicit acronym variants.
+
+    extra: more labels to match against (the agencies of skipped off-site links)."""
     if not query:
         return set()
     normalize = lambda text: re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
-    names = {d["agency"] for part in parts for d in part["agency_deviations"]}
+    names = {d["agency"] for part in parts for d in part["agency_deviations"]} | set(extra)
     needle = normalize(query)
     if not needle:
         return set()
@@ -605,13 +607,24 @@ def _matching_agency_names(parts, query):
     return direct | {name for name in names if acronym(name) in aliases}
 
 
+def _card_warnings_apply(parts, item, agency_filter) -> bool:
+    """A card's skipped-link warning applies to an agency-filtered list only when
+    the filter matches the agency that posted the skipped link."""
+    skipped = item.get("skipped_link_agencies")
+    if not agency_filter or skipped is None:
+        return True
+    return bool(_matching_agency_names(parts, agency_filter, extra=skipped) & set(skipped))
+
+
 @mcp.tool(annotations={"title": "List FAR Overhaul parts", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def list_rfo_parts(
     part: int | None = None,
     agency: str | None = None,
     updated_since: str | None = None,
 ) -> dict[str, Any]:
-    """List official RFO model parts and counts of posted agency deviations."""
+    """List official RFO model parts and counts of posted agency deviations.
+
+    All filters are optional. part: 1-53. agency: a posted agency name or acronym (e.g. "GSA", "Defense"); counts then cover that agency only. updated_since: YYYY-MM-DD; keeps parts whose index card was updated on or after that date (cards with no update date are kept, with a warning)."""
     wanted_part = _validate_part(part) if part is not None else None
     since = _validate_date(updated_since, "updated_since")
     agency_filter = " ".join(agency.split()).casefold() if agency and agency.strip() else None
@@ -634,7 +647,7 @@ async def list_rfo_parts(
             {
                 key: value
                 for key, value in item.items()
-                if key != "agency_deviations"
+                if key not in ("agency_deviations", "skipped_link_agencies")
             }
             | {"agency_deviation_count": len(matches)}
         )
@@ -661,7 +674,9 @@ async def get_rfo_part(
     cursor: str | None = None,
     max_characters: int = DEFAULT_MAX_CHARACTERS,
 ) -> dict[str, Any]:
-    """Return parsed, paginated model-deviation text for one FAR part."""
+    """Return parsed, paginated model-deviation text for one FAR part.
+
+    part: 1-53 (required). section: a heading or a section citation, e.g. "15.305", "FAR 15.305(a)(2)", "6.103-1" (en dashes are accepted) or "52.212-4 Alt I" (alternates are printed inside the base clause's text); a section from another part reads that part. max_characters: 1000-40000 (default 20000); values outside the range are clamped, with a warning. cursor: the next_cursor of a prior call, to read the next page of text."""
     wanted = _validate_part(part)
     # Slightly-off inputs are corrected, with a warning, rather than refused.
     maximum = min(max(max_characters, 1_000), MAX_OUTPUT_CHARACTERS)
@@ -671,6 +686,11 @@ async def get_rfo_part(
     if maximum != max_characters:
         adjusted.append(f"max_characters {max_characters} is outside 1000 through {MAX_OUTPUT_CHARACTERS}; {maximum} was used.")
     number = _section_number(section)
+    if alternate := _section_alternate(section):
+        adjusted.append(
+            f"Alternate {alternate} of {number} isn't a separate heading on the RFO model page, so {number} was returned; "
+            "where the page has the alternate, it is printed in this text after the end of the clause or provision."
+        )
     home = int(number.split(".", 1)[0]) if number else wanted
     if home != wanted and 1 <= home <= 53:
         adjusted.append(f"Section {number} is in FAR part {home}, so part {home} was read instead of part {wanted}.")
@@ -717,7 +737,9 @@ async def list_rfo_agency_deviations(
     part: int | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
-    """List official agency-deviation links discovered through the RFO index."""
+    """List official agency-deviation links discovered through the RFO index.
+
+    agency or part is required (at least one filter). agency: a posted agency name or acronym (e.g. "GSA", "NASA"). part: 1-53. limit: 1-250 (default 100); total_matches gives the full count. Pass a result's source_id to get_rfo_agency_deviation to read the PDF."""
     if not (agency and agency.strip()) and part is None:
         raise UserInputError("At least one filter is required: agency or part.")
     if not 1 <= limit <= 250:
@@ -739,7 +761,8 @@ async def list_rfo_agency_deviations(
     warnings = [
         "Documents are listed as posted; retrieve the PDF before relying on dates or applicability."
     ]
-    warnings.extend(warning for item in parts if wanted_part is None or item["part"] == wanted_part for warning in item.get("warnings", []))
+    warnings.extend(warning for item in parts if (wanted_part is None or item["part"] == wanted_part)
+                    and _card_warnings_apply(parts, item, agency_filter) for warning in item.get("warnings", []))
     if agency_filter and len(names) > 1:
         warnings.append(f"The agency filter matched multiple normalized names: {names}.")
     if len(matches) > limit:
@@ -764,7 +787,9 @@ async def get_rfo_agency_deviation(
     page_start: int = 1,
     page_end: int | None = None,
 ) -> dict[str, Any]:
-    """Resolve an indexed source ID and return page-numbered official PDF text."""
+    """Resolve an indexed source ID and return page-numbered official PDF text.
+
+    source_id: "agency-deviation-" plus 20 lowercase hex characters, exactly as list_rfo_agency_deviations returns it. page_start (default 1) and page_end select up to 25 pages in increasing order; without page_end, 10 pages from page_start are read, and text_truncated says when pages were left out."""
     if not re.fullmatch(r"agency-deviation-[a-f0-9]{20}", source_id):
         raise UserInputError("source_id must come from list_rfo_agency_deviations.")
     if page_start < 1 or (page_end is not None and (page_end < page_start or page_end - page_start + 1 > MAX_PDF_PAGES)):
@@ -796,6 +821,14 @@ async def get_rfo_agency_deviation(
             f"Page-numbered text was truncated at {MAX_OUTPUT_CHARACTERS} characters; "
             "request a smaller page range to retrieve the omitted text."
         )
+    # Pages past the window that the caller didn't choose to leave out (the default
+    # ten pages, or the extraction cap ending the range early) make the text truncated.
+    if total_pages and 0 < selected_end < total_pages and (page_end is None or selected_end < page_end):
+        text_truncated = True
+        warnings.append(
+            f"Pages {selected_end + 1} through {total_pages} were left out; "
+            f"call again with page_start={selected_end + 1} to read them."
+        )
     if len(discovered) > 1:
         warnings.append(
             f"The same source appears {len(discovered)} times in the official index; duplicate metadata was preserved."
@@ -826,7 +859,9 @@ async def get_rfo_guidance(
     heading: str | None = None,
     cursor: str | None = None,
 ) -> dict[str, Any]:
-    """Return an allowlisted Acquisition.gov RFO FAQ or guidance resource."""
+    """Return an allowlisted Acquisition.gov RFO FAQ or guidance resource.
+
+    resource: one of faq, policy_and_guidance, deviation_guidance. heading: optional; returns the text from that heading (1-500 characters). cursor: the next_cursor of a prior call, to read the next page of text."""
     _validate_chunk_inputs(cursor, DEFAULT_MAX_CHARACTERS)
     heading = _validate_heading(heading)
     if resource not in GUIDANCE_URLS:

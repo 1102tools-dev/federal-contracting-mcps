@@ -69,13 +69,25 @@ function validateHeading(section: string | null): string | null {
 
 // A section cited the way people write it, over squashed casefolded text:
 // "FAR 15.305", "48 CFR 52.212-4(c)", "§ 15.305(a)(2)". Group 1 is the bare
-// section number; trailing paragraph cites are dropped.
-const SECTION_CITE = /^(?:(?:far|part|section|48 ?c\.?f\.?r\.?) ?|§ ?)*([0-9]{1,2}\.[0-9]{3,4}(?:-[0-9]+)?)(?: ?\([a-z0-9]{1,4}\))*\.?$/;
+// section number; trailing paragraph cites are dropped. An alternate
+// ("52.212-4 Alt I", "52.212-4, Alternate II") is group 2: the RFO pages print
+// alternates inside the base clause's text, not as headings.
+const SECTION_CITE = /^(?:(?:far|part|section|48 ?c\.?f\.?r\.?) ?|§ ?)*([0-9]{1,2}\.[0-9]{3,4}(?:-[0-9]+)?)(?: ?\([a-z0-9]{1,4}\))*(?:,? ?(?:alt\.?|alternate) ?(i{1,3}|iv|vi{0,3}|ix|x))?\.?$/;
+// En and em dashes, non-breaking hyphens and minus signs, as people paste cites.
+const DASHES = /[\u2010-\u2015\u2212]/g;
+
+const sectionCite = (section: string) => SECTION_CITE.exec(casefold(squash(section)).replace(DASHES, "-"));
 
 /** _section_number: the bare section number when the query is only a section citation. */
 function sectionNumber(section: string | null): string | null {
   if (section === null) return null;
-  return SECTION_CITE.exec(casefold(squash(section)))?.[1] ?? null;
+  return sectionCite(section)?.[1] ?? null;
+}
+
+/** _section_alternate: the alternate a section citation names ("52.212-4 Alt I" -> "I"), if any. */
+function sectionAlternate(section: string | null): string | null {
+  if (section === null) return null;
+  return sectionCite(section)?.[2]?.toUpperCase() ?? null;
 }
 
 /** Sorted part numbers as runs: [1, 2, 3, 5] -> "1-3, 5". */
@@ -251,7 +263,14 @@ async function htmlDocument(db: Database, key: string, heading: string | null, c
   const needle = number ?? casefold(heading);
   const pattern = new RegExp(`(?<![${WORD}.])${escapeRegex(needle)}(?![${WORD}.])`, "u");
   const exact = headings.results.filter(h => h.key === needle);
-  const candidates = exact.length ? exact : headings.results.filter(h => pattern.test(h.key));
+  let candidates = exact.length ? exact : headings.results.filter(h => pattern.test(h.key));
+  if (candidates.length > 1 && number !== null) {
+    // A parent section number ("15.408") also matches its subsections
+    // ("15.408-1"); the parent's own heading is the section asked for.
+    const parent = new RegExp(`(?<![${WORD}.])${escapeRegex(needle)}(?![${WORD}.]|-[0-9])`, "u");
+    const own = candidates.filter(h => parent.test(h.key));
+    if (own.length === 1) candidates = own;
+  }
   if (!candidates.length) throw new ToolError(`section ${repr(heading)} was not found in the official source${searched}.`);
   if (candidates.length > 1) throw new ToolError(`section ${repr(heading)} matches multiple headings; use a more specific heading.`);
   const {start, end: stop} = candidates[0];
@@ -297,6 +316,34 @@ function matchingAgencyNames(agencies: Index["agencies"], query: string | null):
   return new Set([...direct.map(([name]) => name), ...agencies.filter(([, , acronym]) => acronym !== null && aliases.has(acronym)).map(([name]) => name)]);
 }
 
+/** The acronym _matching_agency_names reads from a posted label ("... (NASA)" -> "NASA"), or null. */
+export function agencyAcronym(name: string): string | null {
+  const m = /(?:\(([A-Za-z][A-Za-z0-9]{1,9})\)|(?:^|\s)((?:Do[A-Z]|[A-Z][A-Z0-9]{1,9})))$/u.exec(name);
+  if (!m) return null;
+  const token = m[1] ?? m[2];
+  return [...token].filter(ch => ch !== ch.toLowerCase() && ch === ch.toUpperCase()).length >= 2 ? token.toUpperCase() : null;
+}
+
+/** _card_warnings_apply: a card's skipped-link warning applies to an agency-filtered
+ * list only when the filter matches the agency that posted the skipped link. */
+function cardWarningsApply(agencies: Index["agencies"], item: Record<string, any>, agencyFilter: string | null): boolean {
+  const skipped: string[] | undefined = item.skipped_link_agencies;
+  if (!agencyFilter || skipped === undefined) return true;
+  const known = new Set(agencies.map(([name]) => name));
+  const extra = skipped.filter(name => !known.has(name))
+    .map((name): [string, string, string | null] => [name, casefold(name).replace(/[^a-z0-9]+/g, " ").trim(), agencyAcronym(name)]);
+  const matched = matchingAgencyNames([...agencies, ...extra], agencyFilter);
+  return skipped.some(name => matched.has(name));
+}
+
+/** The loader's stored error for a PDF the site no longer has (HTTP 404 or 410). */
+const DEAD_LINK = /^Acquisition\.gov returned HTTP (?:404|410)(?![\p{L}\p{N}_])/u;
+/** Each listed deviation's stored PDF fetch error, if any (a column of index_deviations queries). */
+const PDF_ERROR = `(SELECT error FROM sources WHERE snapshot = ${CURRENT} AND key = 'pdf:' || index_deviations.url) AS pdf_error`;
+export {PDF_ERROR as PDF_ERROR_SQL};
+const DEAD_LINK_NOTE = "Acquisition.gov answered 'not found' (HTTP 404) for this PDF link when the copy last checked it; "
+  + "the document may have moved or been removed, so its text can't be read.";
+
 const agencyFilterOf = (agency: string | null) => (agency !== null && strip(agency) ? casefold(squash(agency)) : null);
 const placeholders = (n: number) => Array(n).fill("?").join(", ");
 
@@ -328,7 +375,8 @@ async function listRfoParts(db: Database, args: Args): Promise<Py> {
     if (since && item.updated_date && item.updated_date < since) continue;
     const count = agencyFilter ? perCard.get(card.ordinal) ?? 0 : card.deviations;
     if (agencyFilter && !count) continue;
-    results.push({...item, agency_deviation_count: count});
+    const {skipped_link_agencies: _skipped, ...shown} = item;
+    results.push({...shown, agency_deviation_count: count});
   }
   const warnings = ["This index documents posted sources; it does not decide which text governs a procurement."];
   if (agencyFilter && matched.size > 1) {
@@ -354,6 +402,11 @@ async function getRfoPart(db: Database, args: Args): Promise<Py> {
     adjusted.push(`max_characters ${intStr(a.max_characters)} is outside 1000 through ${MAX_OUTPUT_CHARACTERS}; ${maximum} was used.`);
   }
   const number = sectionNumber(heading);
+  const alternate = sectionAlternate(heading);
+  if (alternate !== null) {
+    adjusted.push(`Alternate ${alternate} of ${number} isn't a separate heading on the RFO model page, so ${number} was returned; `
+      + "where the page has the alternate, it is printed in this text after the end of the clause or provision.");
+  }
   const home = number === null ? wanted : Number(number.split(".")[0]);
   if (home !== wanted && home >= 1 && home <= 53) {
     adjusted.push(`Section ${number} is in FAR part ${home}, so part ${home} was read instead of part ${wanted}.`);
@@ -402,7 +455,7 @@ async function listRfoAgencyDeviations(db: Database, args: Args): Promise<Py> {
       db.prepare(SOURCE + "'index'"),
       db.prepare(`SELECT item FROM index_parts WHERE doc = ${DOC_OF} AND part = ? ORDER BY ordinal`).bind("index", wanted),
       db.prepare(`SELECT agency, source_id, part FROM index_deviations WHERE doc = ${DOC_OF} AND part = ? ORDER BY seq`).bind("index", wanted),
-      db.prepare(`SELECT item FROM index_deviations WHERE doc = ${DOC_OF} AND part = ? ORDER BY seq LIMIT ?`).bind("index", wanted, limit),
+      db.prepare(`SELECT item, ${PDF_ERROR} FROM index_deviations WHERE doc = ${DOC_OF} AND part = ? ORDER BY seq LIMIT ?`).bind("index", wanted, limit),
     ]);
     const row = indexRow(source.results[0]);
     sourceUrl = row.final_url;
@@ -416,7 +469,8 @@ async function listRfoAgencyDeviations(db: Database, args: Args): Promise<Py> {
     sourceUrl = index.source_url;
     retrievedAt = index.retrieved_at;
     contentSha256 = index.content_sha256;
-    cardWarnings = index.cards.filter(c => wanted === null || c.part === wanted).flatMap(c => c.item.warnings ?? []);
+    cardWarnings = index.cards.filter(c => (wanted === null || c.part === wanted) && cardWarningsApply(index.agencies, c.item, agencyFilter))
+      .flatMap(c => c.item.warnings ?? []);
     const matched = matchingAgencyNames(index.agencies, agencyFilter);
     if (matched.size) {
       let where = "doc = ?";
@@ -429,11 +483,20 @@ async function listRfoAgencyDeviations(db: Database, args: Args): Promise<Py> {
       values.push(...matched);
       [{results: matches}, {results: selected}] = await db.batch([
         db.prepare(`SELECT agency, source_id, part FROM index_deviations WHERE ${where} ORDER BY seq`).bind(...values),
-        db.prepare(`SELECT item FROM index_deviations WHERE ${where} ORDER BY seq LIMIT ?`).bind(...values, limit),
+        db.prepare(`SELECT item, ${PDF_ERROR} FROM index_deviations WHERE ${where} ORDER BY seq LIMIT ?`).bind(...values, limit),
       ]);
     }
   }
-  const results = selected.map(r => ({...JSON.parse(r.item), retrieved_at: retrievedAt}));
+  let dead = 0;
+  const results = selected.map(r => {
+    const item = {...JSON.parse(r.item), retrieved_at: retrievedAt};
+    // A link the copy found gone is marked, not listed as an ordinary unread PDF.
+    if (typeof r.pdf_error === "string" && DEAD_LINK.test(r.pdf_error)) {
+      dead++;
+      return {...item, text_extraction_status: "unavailable", warnings: [DEAD_LINK_NOTE]};
+    }
+    return item;
+  });
   const names = pySorted(new Set(matches.map(m => m.agency)));
   const warnings = ["Documents are listed as posted; retrieve the PDF before relying on dates or applicability.", ...cardWarnings];
   if (agencyFilter && names.length > 1) warnings.push(`The agency filter matched multiple normalized names: ${repr(names)}.`);
@@ -442,6 +505,10 @@ async function listRfoAgencyDeviations(db: Database, args: Args): Promise<Py> {
   }
   const duplicates = matches.length - new Set(matches.map(m => `${m.source_id} ${m.part}`)).size;
   if (duplicates) warnings.push(`The official index contains ${duplicates} duplicate entry or entries; they were preserved.`);
+  if (dead) {
+    warnings.push(`${dead} listed link(s) are dead: Acquisition.gov answered 'not found' for the PDF when the copy last checked; `
+      + "they are marked text_extraction_status 'unavailable'.");
+  }
   return {source_url: sourceUrl, retrieved_at: retrievedAt, content_sha256: contentSha256,
     count: results.length, total_matches: matches.length, results, warnings};
 }
@@ -587,10 +654,16 @@ async function getRfoAgencyDeviation(db: Database, args: Args): Promise<Py> {
     ? [failure[0], failure[1], [...failure[2]], failure[3], failure[4], failure[5]] as Read
     : readPdf(src.info, pageRows.results, a.page_start, a.page_end);
   const totalExtracted = cpLen(text);
-  const truncated = totalExtracted > MAX_OUTPUT_CHARACTERS;
+  let truncated = totalExtracted > MAX_OUTPUT_CHARACTERS;
   if (truncated) {
     text = cpSlice(text, 0, MAX_OUTPUT_CHARACTERS);
     warnings.push(`Page-numbered text was truncated at ${MAX_OUTPUT_CHARACTERS} characters; request a smaller page range to retrieve the omitted text.`);
+  }
+  // Pages past the window that the caller didn't choose to leave out (the default
+  // ten pages, or the extraction cap ending the range early) make the text truncated.
+  if (total && end > 0 && end < total && (a.page_end === null || end < a.page_end)) {
+    truncated = true;
+    warnings.push(`Pages ${end + 1} through ${total} were left out; call again with page_start=${end + 1} to read them.`);
   }
   if (entries.length > 1) {
     warnings.push(`The same source appears ${entries.length} times in the official index; duplicate metadata was preserved.`);

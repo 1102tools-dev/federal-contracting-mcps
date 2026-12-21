@@ -612,3 +612,85 @@ test("a page's generic warning gives way to a specific one for the same page", (
     "Page 2 couldn't be read; consult the official PDF for its text.",
   ]);
 });
+
+// ---------- 2026-12-21 sweep fixes (P2/P3, asked for) ----------
+
+test("section cites with en dashes or alternates, and parent section numbers, resolve the section", async () => {
+  const parent = await data("get_rfo_part", {part: 12, section: "12.104"});
+  assert.match(parent.content, /^12\.104 Parent section\.\nParent text\.\n12\.104-1 First subsection\./);
+  assert.ok(parent.content.includes("12.104-2 Second subsection."));
+  const dashed = await data("get_rfo_part", {part: 12, section: "FAR 12.104\u20131"});
+  assert.equal(dashed.content, "12.104-1 First subsection.\nFirst subsection text.");
+  assert.equal(dashed.section, "FAR 12.104\u20131");
+  const alternate = await data("get_rfo_part", {part: 12, section: "12.104-2, Alternate I"});
+  const base = await data("get_rfo_part", {part: 12, section: "12.104-2"});
+  assert.equal(alternate.content, base.content);
+  assert.ok(base.content.includes("Alternate I (Nov 2021)"));
+  assert.ok(alternate.warnings.includes("Alternate I of 12.104-2 isn't a separate heading on the RFO model page, so 12.104-2 was returned; "
+    + "where the page has the alternate, it is printed in this text after the end of the clause or provision."));
+  assert.ok(!base.warnings.some((w: string) => w.includes("Alternate")));
+  // Descriptive headings and real ambiguity are unchanged.
+  assert.match(await errorText("get_rfo_part", {part: 12, section: "Definitions."}), /matches multiple headings/);
+});
+
+test("the default ten-page PDF window says pages were left out; a chosen range doesn't", async () => {
+  const gsa = (await data("list_rfo_agency_deviations", {agency: "general services", limit: 1})).results[0].source_id;
+  const first = await data("get_rfo_agency_deviation", {source_id: gsa});
+  assert.deepEqual([first.total_pages, first.page_end, first.text_truncated], [45, 10, true]);
+  assert.ok(first.warnings.includes("Pages 11 through 45 were left out; call again with page_start=11 to read them."));
+  const chosen = await data("get_rfo_agency_deviation", {source_id: gsa, page_start: 1, page_end: 3});
+  assert.equal(chosen.text_truncated, false);
+  assert.ok(!chosen.warnings.some((w: string) => w.includes("left out")));
+  const last = await data("get_rfo_agency_deviation", {source_id: gsa, page_start: 44});
+  assert.deepEqual([last.page_end, last.text_truncated], [45, false]);
+});
+
+test("dead PDF links are marked unavailable in deviation lists", async () => {
+  const {sqlite, db: local} = copy();
+  sqlite.prepare("UPDATE sources SET error = ?, doc = NULL, final_url = NULL, content_sha256 = NULL WHERE key = ? AND snapshot = (SELECT value FROM meta WHERE key = 'current')")
+    .run("Acquisition.gov returned HTTP 404: <!DOCTYPE html>", `pdf:${UPLOADS}/NASA_RFO_Deviation_Part-10.pdf`);
+  const before = await data("list_rfo_agency_deviations", {part: 10});
+  for (const listed of [before, await data("list_rfo_agency_deviations", {agency: "aeronautics"}, local), await data("list_rfo_agency_deviations", {part: 10}, local)]) {
+    const nasa = listed.results.find((d: any) => d.source_url.endsWith("NASA_RFO_Deviation_Part-10.pdf"));
+    const dead = listed !== before;
+    assert.equal(nasa.text_extraction_status, dead ? "unavailable" : "not_retrieved");
+    assert.equal(listed.warnings.some((w: string) => w.startsWith("1 listed link(s) are dead")), dead);
+    // Live links are unchanged.
+    assert.ok(listed.results.filter((d: any) => d !== nasa).every((d: any) => d.text_extraction_status === "not_retrieved"));
+  }
+  sqlite.close();
+});
+
+test("the off-site link warning shows on agency-filtered lists only when the filter matches its agency", async () => {
+  const {sqlite, db: local} = copy();
+  const doc = sqlite.prepare("SELECT doc FROM sources WHERE key = 'index' AND snapshot = (SELECT value FROM meta WHERE key = 'current')").get()!.doc as string;
+  const skipped = "An agency-deviation link was skipped because it is outside permitted HTTPS Acquisition.gov sources; the deviation count excludes that link.";
+  const setCard = (extra: Record<string, unknown>) => {
+    const row = sqlite.prepare("SELECT item FROM index_parts WHERE doc = ? AND part = 10").get(doc)!;
+    const item = {...JSON.parse(row.item as string), warnings: [skipped], ...extra};
+    sqlite.prepare("UPDATE index_parts SET item = ? WHERE doc = ? AND part = 10").run(JSON.stringify(item), doc);
+  };
+  setCard({skipped_link_agencies: ["Securities and Exchange Commission (SEC)"]});
+  const warns = async (args: Record<string, unknown>) => (await data("list_rfo_agency_deviations", args, local)).warnings.includes(skipped);
+  assert.equal(await warns({agency: "GSA"}), false);
+  assert.equal(await warns({agency: "aeronautics", part: 10}), false);
+  assert.equal(await warns({agency: "SEC"}), true);
+  assert.equal(await warns({agency: "securities and exchange"}), true);
+  assert.equal(await warns({part: 10}), true);
+  const parts = await data("list_rfo_parts", {part: 10}, local);
+  assert.ok(parts.results.every((p: any) => !("skipped_link_agencies" in p)));
+  // A snapshot loaded before the agencies were stored keeps the warning everywhere.
+  const row = sqlite.prepare("SELECT item FROM index_parts WHERE doc = ? AND part = 10").get(doc)!;
+  const {skipped_link_agencies: _dropped, ...older} = JSON.parse(row.item as string);
+  sqlite.prepare("UPDATE index_parts SET item = ? WHERE doc = ? AND part = 10").run(JSON.stringify(older), doc);
+  assert.equal(await warns({agency: "GSA"}), true);
+  sqlite.close();
+});
+
+test("tool descriptions state the rules the tools enforce", () => {
+  const description = (name: string) => (TOOLS as any[]).find(t => t.name === name).description as string;
+  assert.ok(description("list_rfo_agency_deviations").includes("agency or part is required"));
+  assert.ok(description("list_rfo_agency_deviations").includes("limit: 1-250"));
+  assert.ok(description("get_rfo_part").includes("max_characters: 1000-40000"));
+  assert.ok(description("get_rfo_agency_deviation").includes("\"agency-deviation-\" plus 20 lowercase hex characters"));
+});
