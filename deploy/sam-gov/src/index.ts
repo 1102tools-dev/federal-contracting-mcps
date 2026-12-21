@@ -73,6 +73,26 @@ async function getLoadStamp(
   return val;
 }
 
+/** When the attachments job last uploaded new or re-extracted text (R2 `_status.json` changed_at), so cached
+ *  get_opportunity answers (up to an hour) are not served after new attachment text lands. "" when unknown. */
+export async function attachmentsStamp(useMemCache: boolean, bucket: AttachmentsBucket | undefined): Promise<string> {
+  if (!bucket) return "";
+  if (useMemCache) {
+    const hit = stampMemCache.get("attachments");
+    if (hit && hit.expiresAt > Date.now()) return hit.value;
+  }
+  let value = "";
+  try {
+    const obj = await bucket.get("_status.json");
+    if (obj?.body) {
+      const st = JSON.parse(await new Response(obj.body).text()) as {changed_at?: unknown; last_run_at?: unknown};
+      value = typeof st?.changed_at === "string" ? st.changed_at : "";
+    }
+  } catch { /* unknown: the answer cache keys on the data load alone, as before */ }
+  if (useMemCache) stampMemCache.set("attachments", {value, expiresAt: Date.now() + STAMP_MEM_TTL_MS});
+  return value;
+}
+
 export async function loadStamp(kind: "opportunities" | "public", db: Database, now = new Date(), historyDb?: Database, historyDbOlder?: Database): Promise<string | null> {
   if (kind === "opportunities") {
     const actOnlyRes = await db.prepare(
@@ -402,12 +422,13 @@ export async function handleMessage(
       // so expired solicitation deadlines drop out of cached answers immediately when their deadline passes.
       // Bucket other load-keyed tools (get_opportunity, search_entities, search_exclusions) into hourly UTC intervals
       // so file_age_hours, stale flags, and SBA certification lapsed status never freeze for 24 hours.
+      const attStamp = name === "get_opportunity" && rawStamp !== null && cache ? await attachmentsStamp(useEdgeMemCache, env.ATTACHMENTS_R2) : "";
       const stamp = rawStamp === null
         ? null
         : usesLiveDeadlines
           ? `${rawStamp}@${Math.floor(Date.now() / 300_000)}`
           : keyed
-            ? `${rawStamp}@h${Math.floor(Date.now() / 3_600_000)}`
+            ? `${rawStamp}@h${Math.floor(Date.now() / 3_600_000)}${attStamp ? `|att:${attStamp}` : ""}`
             : rawStamp;
       const key = cache && stamp !== null ? await answerKey(name, args, env.RELEASE_SHA ?? SERVER_VERSION, stamp) : undefined;
       if (cache && key) {

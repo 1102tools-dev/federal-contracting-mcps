@@ -493,5 +493,8 @@ def test_links_that_fail_for_a_temporary_reason_are_named_in_the_bundle(monkeypa
     assert [f["filename"] for f in bundle["files"]] == ["ok.txt"]
     assert sorted((s.get("url_idx"), s["status"]) for s in bundle["skipped"]) == [
         (1, "transient_head_http_500"), (2, "transient_dl_http_503"), (3, "transient_error:ConnectionError")]
-    # Still retried: the notice row is withheld so the next run processes it again.
-    assert sqlite3.connect(tmp_path / "state.sqlite").execute("SELECT COUNT(*) FROM notices").fetchone()[0] == 0
+    # Still retried: the notice is kept as incomplete (so it is pruned at 90 days, not orphaned) with no
+    # links hash, so the next search reads it again, and it is on the retry queue for after 7 days.
+    db = sqlite3.connect(tmp_path / "state.sqlite")
+    assert db.execute("SELECT complete, links_hash FROM notices").fetchall() == [(0, None)]
+    assert db.execute("SELECT notice_id, reason, state FROM requeue").fetchall() == [("n1", "transient", "pending")]
