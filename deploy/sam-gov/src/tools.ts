@@ -385,8 +385,28 @@ const CANONICAL_DEPARTMENTS = new Set<string>([
   "SMALL BUSINESS ADMINISTRATION",
 ]);
 
-/** Expands a whole-input federal agency acronym to its canonical SAM.gov term(s). */
+/** SAM.gov writes department names as "VETERANS AFFAIRS, DEPARTMENT OF" or "DEPT OF THE ARMY", so an
+ *  official name ("Department of Veterans Affairs", "U.S. Department of the Army") matched no name and
+ *  search said no notices matched (December 2026: 0 vs 2,216 for "Veterans Affairs"). Returns SAM.gov's
+ *  spelling of a "Department of X" name whose spelling is known, or the plain service name for
+ *  "U.S. Army" (etc.), else undefined. */
+function samAgencySpelling(agency: string): string | undefined {
+  let s = agency.trim().toUpperCase().replace(/\./g, "").replace(/\s*&\s*/g, " AND ").replace(/\s+/g, " ");
+  s = s.replace(/^(?:THE )?(?:U S|US|UNITED STATES) /, "");
+  if (/^(?:ARMY|NAVY|AIR FORCE|MARINE CORPS|SPACE FORCE)$/.test(s) && s !== agency.trim().toUpperCase()) return s;
+  const m = /^(?:DEPARTMENT|DEPT) OF (?:THE )?(.+)$/.exec(s);
+  if (!m) return undefined;
+  const core = m[1];
+  for (const spelling of [`${core}, DEPARTMENT OF`, `${core}, DEPARTMENT OF THE`, `DEPT OF ${core}`, `DEPT OF THE ${core}`]) {
+    if (CANONICAL_DEPARTMENTS.has(spelling) || CANONICAL_SUB_TIERS.has(spelling)) return spelling;
+  }
+  return undefined;
+}
+
+/** Expands a whole-input federal agency acronym (or official department name) to its canonical SAM.gov term(s). */
 export function expandAgencyTerms(agency: string): string[] {
+  const spelled = samAgencySpelling(agency);
+  if (spelled) return [spelled];
   const key = agency.trim().toUpperCase();
   if (Object.hasOwn(AGENCY_ACRONYM_MAP, key)) {
     const mapped = AGENCY_ACRONYM_MAP[key];

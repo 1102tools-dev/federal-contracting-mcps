@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **258 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **260 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 258 offline Worker tests (~1.8s)
+npm test                       # 260 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 7: Official Agency Names
+
+- **Silent error:** SAM.gov writes department names as "VETERANS AFFAIRS, DEPARTMENT OF" or "DEPT OF THE ARMY", and agency text is matched against those names, so an agency's official name matched nothing. `search_opportunities` with agency "Department of Veterans Affairs" said "No active notices matched" (0, against 2,216 for "Veterans Affairs"), and "Department of the Navy", "Department of Defense", "Department of Homeland Security" and "U.S. Army" did the same in the MCP tools, the Explorer search and overview, exports and saved alerts.
+- **Fix:** a "Department of X" name (also "U.S. Department of X", "Dept. of X", "&" for "and") whose SAM.gov spelling is a known department or sub-tier is searched as that spelling, and "U.S. Army", "United States Navy" (etc.) are searched as "Army", "Navy". Other agency text is matched as before.
+- **Tests:** "an agency's official name (\"Department of Veterans Affairs\", \"U.S. Department of the Army\") finds its notices" and "Explorer: an agency's official name (\"Department of Veterans Affairs\") finds its notices, not zero" (both fail before the fix). Worker **259 passed, 1 skipped**.
 
 ### 2026-12-21 Sweep Round 7: Archive Day in the Explorer
 
