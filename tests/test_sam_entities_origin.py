@@ -140,8 +140,11 @@ class ApiRowTests(unittest.TestCase):
         self.assertIsNone(A.api_row(api_entity(registration={'publicDisplayFlag': 'N'})))
         with self.assertRaises(ValueError):
             A.api_row(api_entity(uei='short'))
-        with self.assertRaises(ValueError):
-            A.api_row(api_entity(registration={'registrationDate': '05/14/2019'}))
+        # An unreadable date blanks that field; it no longer aborts the whole build (2026-12-21).
+        row = A.api_row(api_entity(registration={'registrationDate': '05/14/2019'}))
+        self.assertIsNotNone(row)
+        self.assertIsNone(row['registration_date'])
+        self.assertEqual(A.api_row(api_entity(registration={'registrationDate': '20190514'}))['registration_date'], '2019-05-14')
 
 
 class ExtractStreamTests(unittest.TestCase):

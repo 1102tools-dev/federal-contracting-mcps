@@ -137,3 +137,18 @@ def test_naics_exception_flag_comes_from_the_exception_string_not_assumed_small(
         'sizeStandardExceptions': [{'exception': 1, 'sbaSmallBusiness': 'N'}, {'exception': 2, 'sbaSmallBusiness': 'Y'}]}
     # No exception string for the code: unknown, never assumed small.
     assert m._naics_entry('541519E', {}) == {'naicsCode': '541519', 'naicsException': 'Y'}
+
+
+def test_entity_api_dates_accept_compact_form_and_never_abort_the_build():
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("sam_entity_api", root / "scripts/sam_entity_api.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    assert mod._date("20240226") == "2024-02-26"
+    assert mod._date("2024-02-26") == "2024-02-26"
+    assert mod._date("2024-02-26T00:00:00") == "2024-02-26"
+    assert mod._date(None) is None and mod._date("") is None
+    assert mod._date("2024-13-40") is None
+    assert mod._date("not a date") is None
+    assert mod._date("20241340") is None
