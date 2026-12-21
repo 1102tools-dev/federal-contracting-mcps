@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **260 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **262 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 260 offline Worker tests (~1.8s)
+npm test                       # 262 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 8: Natural Agency Spellings
+
+- **Silent error:** after the round 7 fix for official department names, other natural spellings still matched part or none of an agency's notices, and the answer read as complete. SAM.gov writes "US COAST GUARD", "DEPT OF DEFENSE EDUCATION ACTIVITY (DODEA)", "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY  (DARPA)" and 195 office names with doubled spaces ("DLA  AVIATION AT OGDEN, UT"), and posts Corps of Engineers districts as "ENDIST" offices. Agency "U.S. Coast Guard" found 4 of 395 active Coast Guard notices (only an office spelled "U.S. COAST GUARD"; `summarize_opportunities` 1 of 211 open ones), "DLA Aviation at Ogden" found 34 of about 500, and "U.S. Army Corps of Engineers" (0 of 917 open), "Department of Defense Education Activity" and "Defense Advanced Research Projects Agency (DARPA)" found none, in the MCP tools, the Explorer search, overview and exports, and saved alerts. In the Explorer, "DLA Aviation at Ogden, UT" also failed the whole-name check and was split at the comma into "UT", which matches many unrelated names.
+- **Fix:** a leading "U.S.", "US" or "United States" is matched with or without the prefix, and as SAM.gov's own spelling where that is a known department or sub-tier ("U.S. Coast Guard" is sub-tier "US COAST GUARD"); "Department of X" is also matched as "Dept of X" and "X, Department of"; "&" also as "and"; runs of spaces in SAM.gov's names are read as one; "Army Corps of Engineers" is searched as USACE. The text itself is still matched, so every notice it found before is still found.
+- **Tests:** "natural agency spellings (\"U.S. Coast Guard\", \"U.S. Army Corps of Engineers\", \"(DARPA)\", \"Department of Defense Education Activity\") find all their notices" and "Explorer: \"U.S. Coast Guard\", \"U.S. Army Corps of Engineers\" and single-spaced office names find all their notices" (both fail before the fix). Worker **261 passed, 1 skipped**.
 
 ### 2026-12-21 Sweep Round 7: Official Agency Names
 
