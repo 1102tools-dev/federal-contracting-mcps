@@ -113,6 +113,53 @@ export async function currentAgencyNames(db: Database): Promise<NameCount[]> {
   return names;
 }
 
+const archivedMemo = new Map<string, NameCount[]>();
+
+/** Every department, sub-tier and office name on a latest-version archived notice (counts not kept), read
+ *  from one archive shard. Built once per archive load (keyed by the shard's place and load stamp), kept in
+ *  memory and in the edge cache, so a search whose agency text is in no name can skip the archive scan. Throws
+ *  when the shard cannot be read; the caller then searches as before. */
+export async function archivedAgencyNames(historyDb: Database, shard = 0): Promise<NameCount[]> {
+  const s = await historyDb.prepare("SELECT key, value FROM history_status WHERE key IN ('loaded_at', 'file_date', 'retention_cutoff_posted_date')")
+    .bind().all<{key: string; value: string}>();
+  const loaded = s.results.map(r => `${r.key}=${r.value}`).sort().join("&");
+  if (!loaded) throw new Error("archive shard has no load stamp");
+  const stamp = `shard${shard}&${loaded}`;
+  const hit = archivedMemo.get(stamp);
+  if (hit) return hit;
+  const cache = (globalThis as {caches?: {default?: CacheLike}}).caches?.default;
+  const cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/archived-agency-names-v1/${encodeURIComponent(stamp)}`);
+  if (cache) {
+    const cached = await cache.match(cacheKey).catch(() => undefined);
+    if (cached) {
+      const names = await cached.json().catch(() => null) as NameCount[] | null;
+      if (Array.isArray(names) && names.length) {
+        archivedMemo.set(stamp, names);
+        return names;
+      }
+    }
+  }
+  const res = await historyDb.prepare(
+    "SELECT department, sub_tier, office FROM archived_opportunities INDEXED BY arch_facets WHERE is_latest = 1 GROUP BY department, sub_tier, office",
+  ).bind().all<{department: string | null; sub_tier: string | null; office: string | null}>();
+  const seen = new Set<string>();
+  for (const r of res.results) {
+    for (const v of [r.department, r.sub_tier, r.office]) {
+      if (v) seen.add(v.replace(/\s+/g, " ").trim());
+    }
+  }
+  const names = [...seen].map(name => ({name, count: 0}));
+  if (!names.length) throw new Error("archive shard has no agency names");
+  if (archivedMemo.size >= 4) archivedMemo.clear();
+  archivedMemo.set(stamp, names);
+  if (cache) {
+    await cache.put(cacheKey, new Response(JSON.stringify(names), {
+      headers: {"Content-Type": "application/json", "Cache-Control": "public, max-age=86400"},
+    })).catch(() => {});
+  }
+  return names;
+}
+
 /** Closest current names for agency text that matched nothing; [] when none come close or the list can't be read. */
 export async function agencySuggestions(db: Database, agency: string | undefined): Promise<string[]> {
   if (!agency?.trim()) return [];
@@ -135,4 +182,5 @@ export function agencySuggestionNote(agency: string, names: string[]): string {
 /** For tests: forget the in-memory name list. */
 export function resetAgencyNameMemo(): void {
   memo = null;
+  archivedMemo.clear();
 }

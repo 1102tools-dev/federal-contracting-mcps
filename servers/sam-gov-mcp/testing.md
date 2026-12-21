@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **292 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **142 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **338 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **142 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 292 offline Worker tests (~1.8s)
+npm test                       # 338 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,19 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Notice Keyword Spellings (Wave 4b)
+
+Owner's decision: suggest other spellings, never widen a search silently.
+
+- **Solicitation numbers without dashes:** "N0024425Q0004" found nothing filed as "N00244-25-Q-0004". A number read from keywords, `solicitation_number`, the Explorer and saved alerts now match it as written, without its dashes, and (for a PIID-shaped number) with the dashes SAM.gov shows. Ordinary keywords are unaffected.
+- **"Department of War":** the Department of Defense's secondary name since 2025 matched no agency; it (and "Dept. of War", "War, Department of", "War Department") now reads as the Department of Defense.
+- **Other-spelling suggestions:** a keyword search with fewer than 10 matches names other spellings from a short reviewed list (`deploy/sam-gov/src/keyword-variants.ts`, 21 entries): "cyber security"/"cybersecurity", "health care"/"healthcare", "A&E"/"architect-engineer", "O&M", "R&D", "defence"/"defense", "programme", "centre", "owner's representative" and others. Active-only searches give the other spelling's count with the same filters; over the archive the suggestion alone. Results and totals are unchanged, and "women's" is never widened to women-owned set-asides.
+- **Aircraft-style designators:** "C-130" missed "C-130J" and "C-130H" (6-year archive: 1,612 latest notices, 2,038 with the variants; active 67 to 77), "F-35" missed "F-35A" (archive 1,011 to 1,048). A letter-dash-number designator (1-3 letters, 1-4 digits) now also matches it followed by one variant letter. "B52" and "B-52" matched "(b) 52.212-4"-style clause citations (archive 4,868 to 1,148; none of the 3,765 citation-only notices mentions the bomber or Stratofortress); those are left out. The Explorer read the number as a prefix, which took longer numbers ("C17" matched "U.S.C. 1792": 3,025 against 819; "F-35" took "F-350" trucks) and gave C17 and C-17 different totals; both now match the same notices.
+- **Agency text no notice has:** it scanned every notice before answering zero; it is now answered at once from the current and archived agency name lists, with the closest-name note. An office found only in the archive is still searched, and a list that cannot be read means the search runs as before.
+- **Regression check:** 25 unchanged searches (keywords, NAICS, set-asides, agencies, with and without the archive, search and summarize) give identical totals; archive counts compared before and after the change on the real archive.
+
+Tests: `test/notice-spellings.test.ts` (12 tests; 9 fail before the fix, 3 guard unchanged behavior); round 14 and 15 designator checks updated for the variant letters. Worker suite 338 tests, 337 passed, 1 skipped; `npm run check` clean; tool contract updated.
 
 ### 2026-12-21 Entity and Exclusion Wording and Figures (Wave 3)
 

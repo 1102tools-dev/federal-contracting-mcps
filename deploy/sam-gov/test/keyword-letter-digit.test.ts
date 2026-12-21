@@ -63,14 +63,16 @@ test("a code typed without its hyphen also finds the hyphenated spelling, and th
 });
 
 test("letter-digit spellings: what is and is not expanded", () => {
-  assert.equal(ftsQuery("C130"), '("C130" OR "C 130")');
-  assert.equal(ftsQuery("C-130"), '("C 130" OR "C130")');
-  assert.equal(ftsQuery("F35 radar"), '("F35" OR "F 35") AND "radar"');
+  // Designators also match one variant letter (wave 4b), listed after the two spellings.
+  assert.ok(ftsQuery("C130")!.startsWith('("C130" OR "C 130" OR "C130a"'));
+  assert.ok(ftsQuery("C-130")!.startsWith('("C 130" OR "C130" OR "C 130a"'));
+  assert.ok(/^\("F35" OR "F 35" OR .*"F 35z"\) AND "radar"$/.test(ftsQuery("F35 radar")!));
   assert.equal(ftsQuery('"F-35" radar'), '"F 35" "radar"', "quoted phrases stay exact");
   assert.equal(ftsQuery("541512"), '"541512"', "numbers alone are not split");
   assert.equal(ftsQuery("1=1"), '"1 1"', "digits on both sides of a symbol are not joined");
   assert.equal(ftsQuery("8A"), '"8A"', "no split that leaves the English word a or i (8 a.m.)");
-  assert.equal(ftsQuery("F-35", {prefixDigitTokens: true}), '("F 35"* OR "F35"*)', "the Explorer's prefix form applies to both spellings");
+  assert.equal(ftsQuery("F-35", {prefixDigitTokens: true}), ftsQuery("F-35"), "the Explorer lists the variant letters too, no prefix");
+  assert.equal(ftsQuery("W912DY-26", {prefixDigitTokens: true}), '("W912DY 26"* OR "W912DY26"*)', "other digit codes keep the Explorer's prefix");
   assert.equal(ftsQuery("2024", {prefixDigitTokens: true}), '"2024"');
 });
 

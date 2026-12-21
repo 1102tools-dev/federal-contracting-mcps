@@ -57,8 +57,8 @@ test("a bare one-letter, one-digit code does not match (b)(2)-style paragraph nu
   assert.equal(ftsQuery("3D"), '"3D"');
   assert.equal(ftsQuery("H1B"), '"H1B"', "any one-letter/one-digit pair blocks the split");
   // Longer parts keep both spellings (96-100% of the split matches are the hyphenated code).
-  assert.equal(ftsQuery("C130"), '("C130" OR "C 130")');
-  assert.equal(ftsQuery("MQ9"), '("MQ9" OR "MQ 9")');
+  assert.ok(ftsQuery("C130")!.startsWith('("C130" OR "C 130" OR '));
+  assert.ok(ftsQuery("MQ9")!.startsWith('("MQ9" OR "MQ 9" OR '));
   assert.equal(ftsQuery("COVID19"), '("COVID19" OR "COVID 19")');
   // A hyphenated short code still also matches its joined spelling, which is precise.
   assert.equal(ftsQuery("B-2"), '("B 2" OR "B2")');

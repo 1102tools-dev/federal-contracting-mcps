@@ -1,4 +1,5 @@
-import {agencySuggestionNote, closestAgencyNames, currentAgencyNames} from "./agency-suggest.ts";
+import {agencySuggestionNote, archivedAgencyNames, closestAgencyNames, currentAgencyNames, type NameCount} from "./agency-suggest.ts";
+import {FEW_MATCHES, keywordSuggestions} from "./keyword-variants.ts";
 import {assumedDeadlineOffset, dataFreshness, easternDate, easternTimestamp, easternToUtcIso, isEasternOffsetAt} from "./data-freshness.ts";
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
 import {EXCLUSION_TOOL, searchExclusions, getPublicDataStatus} from "./exclusion-tools.ts";
@@ -109,7 +110,7 @@ const FILTERS = {
   agency: {type: "string", maxLength: 200, description: "Text matched against the department, sub-tier, and office names, e.g. Army, Veterans Affairs, NSWC Dahlgren. Field activities post under their own office names, so a command name matches only its headquarters office (NAVSEA matches NAVSEA HQ, not NSWC or NUWC offices)."},
   place_of_performance_state: {type: "string", pattern: "^[A-Za-z]{2}$", description: "Two-letter state code for the place of performance. Most notices leave the place of performance blank, so results also report how many more notices have a contracting office in that state (see office_state)."},
   office_state: {type: "string", pattern: "^[A-Za-z]{2}$", description: "Two-letter state code of the contracting office. Filled in on nearly every notice, but an office's state is not always where the work happens."},
-  solicitation_number: {type: "string", maxLength: 100, description: "Exact solicitation number."},
+  solicitation_number: {type: "string", maxLength: 100, description: "Solicitation number, matched with or without its dashes."},
   posted_from: dateField("Earliest posted date, YYYY-MM-DD."),
   posted_to: dateField("Latest posted date, YYYY-MM-DD."),
   deadline_from: dateField("Earliest response deadline date, YYYY-MM-DD, in the deadline's own time zone."),
@@ -269,6 +270,45 @@ function otherSpelling(parts: string[], word: string | undefined): string[] | un
   return [parts.join("")];
 }
 
+/** An aircraft-style designator typed bare: 1-3 letters, an optional dash, 1-4 digits ("C-130", "F35", "KC-135",
+ *  "MQ-9"). A one-letter, one-digit code ("B2", "E-2") is left to otherSpelling's rules. */
+const DESIGNATOR = /^(\p{L}{1,3})-?(\p{N}{1,4})$/u;
+/** No "s": the porter tokenizer reads "130s" as "130", so the plural is already the designator itself (and
+ *  "B 52s" would bring back the "(b) 52.212" citations). */
+const VARIANT_LETTERS = "abcdefghijklmnopqrtuvwxyz";
+
+/** FAR clause numbers 52.200-52.253: "(b) 52.212-4" is indexed as "b 52 212 4", so the split spelling of "B52"
+ *  matched clause citations (6-year archive: 3,765 of the 4,868 latest notices "B52" found cite one this way;
+ *  none of those 3,765 says bomber or Stratofortress). */
+const FAR_CLAUSE_SECTIONS = Array.from({length: 54}, (_, i) => String(200 + i));
+
+/** The keyword's designator search: as typed, its other spelling, and each of those followed by one variant
+ *  letter. The index reads "C-130J" as "c" "130j", so "C-130" missed "C-130J" and "C-130H" (6-year archive: 1,612
+ *  latest notices, 2,038 with the variants) and "F-35" missed "F-35A". The Explorer read the number as a prefix,
+ *  which also took longer numbers ("C17" matched "U.S.C. 1792") and was not symmetric (C17 3,049, C-17 3,196);
+ *  the variant letters are listed instead, so C17 and C-17 match the same notices. A one-letter "52" split
+ *  ("B 52") leaves out "(b) 52.212"-style clause citations. Undefined for any other keyword. */
+function designatorTerm(parts: string[], other: string[] | undefined, word: string | undefined): string | undefined {
+  const bare = word?.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "") ?? "";
+  const m = DESIGNATOR.exec(bare);
+  if (!m || (m[1].length === 1 && m[2].length === 1)) return undefined;
+  const forms = [parts, ...(other ? [other] : [])];
+  const out: string[] = [];
+  for (const form of forms) {
+    const base = form.join(" ");
+    if (form.length === 2 && form[0].length === 1 && form[1] === "52") {
+      out.push(`("${base}" NOT (${FAR_CLAUSE_SECTIONS.map(s => `"${base} ${s}"`).join(" OR ")}))`);
+    } else {
+      out.push(`"${base}"`);
+    }
+  }
+  for (const form of forms) {
+    const base = form.join(" ");
+    for (const letter of VARIANT_LETTERS) out.push(`"${base}${letter}"`);
+  }
+  return `(${out.join(" OR ")})`;
+}
+
 /** Turn user keywords into an FTS5 query: every word and quoted phrase must match. */
 function parseFtsQuery(
   keywords: string,
@@ -293,10 +333,15 @@ function parseFtsQuery(
     // Only when the last part has 2+ characters: a one-character prefix ("1=1" -> "1"*)
     // expands to a huge share of the index and times out.
     const parts = text.split(/\s+/);
+    const other = phrase ? undefined : otherSpelling(parts, word);
+    const designator = phrase ? undefined : designatorTerm(parts, other, word);
+    if (designator) {
+      terms.push(designator);
+      continue;
+    }
     const prefixFor = (p: string[]) => !phrase && opts.prefixDigitTokens && p.length > 1 && /\p{N}/u.test(text) &&
       p[p.length - 1].length >= 2 ? "*" : "";
     const term = `"${parts.join(" ")}"${prefixFor(parts)}`;
-    const other = phrase ? undefined : otherSpelling(parts, word);
     terms.push(other ? `(${term} OR "${other.join(" ")}"${prefixFor(other.length > 1 ? other : parts)})` : term);
   }
   // FTS5 does not take an implicit AND next to a parenthesized group: '("c130" OR "c 130") "x"' is a syntax error.
@@ -465,6 +510,9 @@ function samAgencySpelling(agency: string): string | undefined {
   let s = reverseDepartmentName(agency.trim().toUpperCase().replace(/\./g, "").replace(/\s*&\s*/g, " AND ").replace(/\s+/g, " "));
   s = s.replace(/^(?:THE )?(?:U S|US|UNITED STATES) /, "");
   if (/^(?:ARMY|NAVY|AIR FORCE|MARINE CORPS|SPACE FORCE)$/.test(s) && s !== agency.trim().toUpperCase()) return s;
+  // "Department of War" is the Department of Defense's secondary name since 2025; SAM.gov still writes
+  // "DEPT OF DEFENSE", so the name matched no notice.
+  if (/^(?:(?:DEPARTMENT|DEPT) OF (?:THE )?WAR|WAR DEPARTMENT)$/.test(s)) return "DEPT OF DEFENSE";
   const m = /^(?:DEPARTMENT|DEPT) OF (?:THE )?(.+)$/.exec(s);
   if (!m) return undefined;
   const core = m[1];
@@ -623,16 +671,47 @@ export async function agencyMissNote(db: Database, terms: string[]): Promise<{no
   const suggestions: string[] = [];
   for (const text of texts) {
     const located = officeWithState(text);
-    const wanted = [text, ...(located ? [located.office] : [])]
-      .flatMap(t => expandAgencyTerms(t))
-      .map(t => t.toUpperCase().replace(/\s+/g, " ").trim())
-      .filter(Boolean);
-    if (wanted.some(w => upperNames.some(n => n.includes(w)))) continue;
+    if (agencyTextInNames(text, upperNames)) continue;
     const close = closestAgencyNames(located ? located.office : text, names);
     notes.push(agencySuggestionNote(text, close));
     suggestions.push(...close.filter(c => !suggestions.includes(c)));
   }
   return notes.length ? {note: notes.join(" "), suggestions} : undefined;
+}
+
+/** True when agency text (or, for "OFFICE, ST", its office part) is in one of the upper-cased names, read the way
+ *  agencyPredicate matches: any expanded spelling contained in a name, runs of spaces read as one. */
+function agencyTextInNames(text: string, upperNames: string[]): boolean {
+  const located = officeWithState(text);
+  const wanted = [text, ...(located ? [located.office] : [])]
+    .flatMap(t => expandAgencyTerms(t))
+    .map(t => t.toUpperCase().replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  return wanted.some(w => upperNames.some(n => n.includes(w)));
+}
+
+/** True only when every agency text is canonical-free and in no current name and (for each archive shard given) no
+ *  archived latest-version name, all lists read successfully. Then a search for it matches no notice, so it can be
+ *  answered without scanning. Any list that cannot be read answers false (search as before). */
+export async function agencyKnownNowhere(db: Database, terms: string[], historyDbs: Database[]): Promise<boolean> {
+  const texts = terms.map(t => t.trim()).filter(Boolean);
+  if (!texts.length) return false;
+  if (texts.some(t => canonicalDepartment(t) || canonicalSubTier(t) || parentSubTierForOfficeAgency(t))) return false;
+  const missesAll = (names: NameCount[]) => {
+    const upper = names.map(n => n.name.toUpperCase());
+    return texts.every(t => !agencyTextInNames(t, upper));
+  };
+  try {
+    // The current list is cheap and settles most text; the archive's list is read only for text it does not have.
+    const current = await currentAgencyNames(db);
+    if (!current.length || !missesAll(current)) return false;
+    for (const [i, h] of historyDbs.entries()) {
+      if (!missesAll(await archivedAgencyNames(h, i))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Most agencies one comma list may name in the Explorer and in alerts. */
@@ -783,6 +862,32 @@ function agencyNamePredicate(
   return {sql: `(${clauses.join(" OR ")})`, params};
 }
 
+/** A uniform DoD/agency PIID written without dashes: 6-character office code, 2-digit year, 1-2 type letters, 4 characters. */
+const UNDASHED_PIID = /^([A-Z0-9]{6})(\d{2})([A-Z]{1,2})([A-Z0-9]{4})$/i;
+
+/** The spellings of a solicitation number to match: as written, without its dashes, and a PIID-shaped number with
+ *  the dashes SAM.gov often shows ("N0024427Q0019" -> "N00244-27-Q-0019", "FA810525SS0007" -> "FA8105-25-SS-0007"). SAM.gov files a solicitation under one
+ *  spelling, so "N0024427Q0019" found nothing filed as "N00244-27-Q-0019". A number with no dashes and no PIID
+ *  shape has the one spelling. */
+export function solicitationNumberForms(sol: string): string[] {
+  const s = sol.trim();
+  const forms = [s];
+  const undashed = s.includes("-") ? s.replace(/-/g, "") : s;
+  if (/^[A-Za-z0-9]+$/.test(undashed)) {
+    forms.push(undashed);
+    const m = UNDASHED_PIID.exec(undashed);
+    if (m) forms.push(`${m[1]}-${m[2]}-${m[3]}-${m[4]}`);
+  }
+  const seen = new Set<string>();
+  return forms.filter(f => f && !seen.has(f.toUpperCase()) && Boolean(seen.add(f.toUpperCase())));
+}
+
+/** SQL matching `column` against `count` spellings (case-insensitive); one spelling keeps the plain `= ?` form. */
+export function solicitationMatchSql(column: string, count: number): string {
+  const one = `${column} = ? COLLATE NOCASE`;
+  return count <= 1 ? one : `(${Array.from({length: count}, () => one).join(" OR ")})`;
+}
+
 function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   const table = opts.archivedTable ? "archived_opportunities" : "opportunities";
   const ftsTable = opts.archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
@@ -852,8 +957,9 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   }
   const sol = str(args, "solicitation_number", 100);
   if (sol !== undefined) {
-    q.where.push("o.solicitation_number = ? COLLATE NOCASE");
-    q.params.push(sol);
+    const forms = solicitationNumberForms(sol);
+    q.where.push(solicitationMatchSql("o.solicitation_number", forms.length));
+    q.params.push(...forms);
   }
   const ranges: [string, string, string][] = [
     ["posted_from", "o.posted_date >= ?", ""], ["posted_to", "o.posted_date <= ?", ""],
@@ -882,9 +988,14 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     q.where.push("o.is_latest = 1");
   }
   if (agency !== undefined && !isCanonAgency) {
-    const ap = agencyPredicate(agency, undefined, {escapeWildcards: true});
-    q.where.push(ap.sql);
-    q.params.push(...ap.params);
+    if ((args as {[AGENCY_NOWHERE]?: boolean})[AGENCY_NOWHERE]) {
+      // The text is in no current or archived agency name (withAgencyShortCut): nothing to scan for.
+      q.where.push("1 = 0");
+    } else {
+      const ap = agencyPredicate(agency, undefined, {escapeWildcards: true});
+      q.where.push(ap.sql);
+      q.params.push(...ap.params);
+    }
   }
   if (!opts.archivedTable && !opts.includeArchivedMode && !bool(args, "include_past_deadlines")) {
     // Award notices and justifications take no responses; a deadline on them
@@ -1887,7 +1998,7 @@ async function withSolicitationKeyword<T extends {total_matches: number; notes: 
   }
   const scope = bool(args, "include_archived") ? "no active or archived notice" : "no active notice";
   const idHint = NOTICE_ID.test(kw) ? ` "${kw}" looks like a notice ID; pass it to get_opportunity as notice_id.` : "";
-  const note = `Keywords search notice titles and descriptions, not solicitation or award (contract) numbers, and ${scope} has the solicitation number "${kw}" either (exact match; try it with or without dashes). An award notice is filed under its solicitation's number, so a contract number alone is not searchable here; check USAspending or SAM.gov for it.${idHint}`;
+  const note = `Keywords search notice titles and descriptions, not solicitation or award (contract) numbers, and ${scope} has the solicitation number "${kw}" either (matched with and without dashes). An award notice is filed under its solicitation's number, so a contract number alone is not searchable here; check USAspending or SAM.gov for it.${idHint}`;
   const notes = [...first.notes];
   notes.splice(Math.max(0, notes.length - 1), 0, note);
   return {...first, notes};
@@ -1901,8 +2012,62 @@ function checkStateCodes<T extends {total_matches: number}>(args: Args, result: 
   return result;
 }
 
+/** For a keyword search that found fewer than FEW_MATCHES notices: a note naming other spellings from the reviewed
+ *  list (keyword-variants.ts), so "cyber security" points to "cybersecurity" instead of silently searching both.
+ *  The result's own matches are unchanged. For an active-only search each suggestion's count with the same filters
+ *  is given (at most two cheap counts); over the archive the suggestion alone is given. */
+async function withSpellingSuggestions<T extends {total_matches: number; notes: string[]}>(
+  args: Args,
+  result: T,
+  count: (a: Args) => Promise<{total_matches: number}>,
+): Promise<T> {
+  const kw = typeof args.keywords === "string" ? args.keywords : "";
+  if (!kw.trim() || result.total_matches >= FEW_MATCHES) return result;
+  if (result.notes.some(n => /read as a solicitation number/.test(n))) return result;
+  const suggestions = keywordSuggestions(kw);
+  if (!suggestions.length) return result;
+  const archived = bool(args, "include_archived");
+  const shown: string[] = [];
+  for (const [i, text] of suggestions.entries()) {
+    if (archived || i >= 2) {
+      shown.push(JSON.stringify(text));
+      continue;
+    }
+    try {
+      const n = (await count({...args, keywords: text})).total_matches;
+      if (n > result.total_matches) shown.push(`${JSON.stringify(text)} (${n.toLocaleString("en-US")} active notice${n === 1 ? "" : "s"} with the same filters)`);
+    } catch {
+      shown.push(JSON.stringify(text));
+    }
+  }
+  if (!shown.length) return result;
+  const note = `Keywords match words as written, and other spellings of these keywords are common. Also try keywords ${shown.join(" or ")}.`;
+  const notes = [...result.notes];
+  if (result.total_matches === 0) notes.splice(Math.max(0, notes.length - 1), 0, note);
+  else notes.push(note);
+  return {...result, notes};
+}
+
+/** Set on a copy of the arguments when the agency text matches no known department, sub-tier or office name. */
+const AGENCY_NOWHERE = Symbol("agency matches no known name");
+
+/** Marks args whose agency text matches no current or archived agency name, so the search answers at once with the
+ *  closest names instead of scanning every notice for text no notice has (long agency text over the 6-year archive
+ *  took about 5-7 s to answer zero). Totals are unchanged: such text matches no notice either way. */
+async function withAgencyShortCut(db: Database, args: Args, historyDbs: Database[]): Promise<Args> {
+  const agency = str(args, "agency", 200);
+  if (agency === undefined || bool(args, "include_earlier_versions")) return args;
+  const shards = bool(args, "include_archived") ? historyDbs : [];
+  if (await agencyKnownNowhere(db, [agency], shards)) return Object.assign({...args}, {[AGENCY_NOWHERE]: true});
+  return args;
+}
+
 export async function searchOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
-  const result = checkStateCodes(args, await withSolicitationKeyword(args, a => searchOpportunitiesOnce(db, a, now, historyDb, historyDbOlder)));
+  const shards = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
+  const once = (a: Args) => searchOpportunitiesOnce(db, a, now, historyDb, historyDbOlder);
+  const shortArgs = await withAgencyShortCut(db, args, shards);
+  const first = checkStateCodes(args, await withSolicitationKeyword(shortArgs, once));
+  const result = await withSpellingSuggestions(shortArgs, first, a => once({...a, limit: 1, offset: 0}));
   const results = (result as {results?: Row[]}).results;
   if (Array.isArray(results) && results.some(r => r?.response_deadline_assumed_zone) && Array.isArray(result.notes) && !result.notes.includes(ASSUMED_ZONE_SEARCH_NOTE)) {
     return {...result, notes: [...result.notes, ASSUMED_ZONE_SEARCH_NOTE]};
@@ -1911,7 +2076,11 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
 }
 
 export async function summarizeOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
-  return checkStateCodes(args, await withSolicitationKeyword(args, a => summarizeOpportunitiesOnce(db, a, now, historyDb, historyDbOlder)));
+  const shards = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
+  const once = (a: Args) => summarizeOpportunitiesOnce(db, a, now, historyDb, historyDbOlder);
+  const shortArgs = await withAgencyShortCut(db, args, shards);
+  const first = checkStateCodes(args, await withSolicitationKeyword(shortArgs, once));
+  return withSpellingSuggestions(shortArgs, first, once);
 }
 
 function oneNoticeCte(table: string, statusTable: string, hit: string) {

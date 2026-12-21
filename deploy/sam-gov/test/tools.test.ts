@@ -1345,6 +1345,7 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   assert.equal(((await rareRes.json()) as any).total_matches, 0);
   assert.ok(agencySearchPlans.length >= 2);
   for (const plan of agencySearchPlans) {
+    // Agency text in no name: each shard's name list is read from COVERING INDEX arch_facets and no notice is scanned.
     assert.match(plan, /COVERING INDEX arch_facets/, `Agency candidate lookup must scan COVERING INDEX arch_facets, got: ${plan}`);
   }
 
