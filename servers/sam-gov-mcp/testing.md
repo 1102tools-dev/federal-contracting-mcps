@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **248 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **250 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 248 offline Worker tests (~1.8s)
+npm test                       # 250 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 4: Expired Registrations, Same-Second Versions, Unnamed Failed Links
+
+- **Silent error:** `search_entities` returned `registrationStatus: "Active"` for registrations whose `registrationExpirationDate` had passed since the monthly file: PRODAR, INC. (VJU2RFTHHQV8) expired 2026-12-10 and is Inactive on SAM.gov, but the 2026-12-06 file lists it Active. About 750 registrations expire each day, so by the end of a month tens of thousands read as active.
+- **Silent error:** two versions of a notice posted in the same second (the file's PostedDate has no fractions of a second; 101 active version groups) were ranked by notice ID, which picked SAM.gov's current version in only 48 of 97 checked pairs. SPRMM126QKA71 showed the version without "The due date is now 04 January 2027" as the latest, and the current version said "A newer version of this notice exists".
+- **Silent error:** an attachment link whose HEAD or download failed for a temporary reason (5xx, 429, network error) was in neither `files` nor `skipped`, so the bundle and the hosted answer read as complete until a later run succeeded (and never, after the 7-day retry window).
+- **Fix:** a registration listed Active whose expiration date (US Eastern) has passed is shown as Inactive with a `registrationStatusNote` and a note saying the Active filter and totals follow the file; `get_opportunity` lists versions posted in the same second in `same_second_versions` and says SAM.gov's file cannot tell which is newer instead of calling one newer; the attachments job records every temporarily failed link in `skipped` (`transient_head_http_500`, `transient_dl_http_503`, `transient_error:...`), and the hosted note names unread links by number and says they are retried. The public-file parity replay is now judged as of the file's date.
+- **Tests:** Worker tests "a registration listed Active whose expiration date passed since the file is shown as Inactive, with a note", "versions posted in the same second are flagged instead of one being called newer" and the extended "get_opportunity says when a bundle stopped at the time limit or skipped files"; `test_links_that_fail_for_a_temporary_reason_are_named_in_the_bundle` (tests/test_sam_attachments_sync.py). Worker **249 passed, 1 skipped**; SAM Python suites **302 passed**.
 
 ### 2026-12-21 Sweep Round 3: XFA Forms and PDF Portfolios Shown as OK
 

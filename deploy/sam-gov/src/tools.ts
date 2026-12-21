@@ -1542,6 +1542,38 @@ function oneNoticeCte(table: string, statusTable: string, hit: string) {
     FROM (SELECT 1) LEFT JOIN h`;
 }
 
+/** Versions of this notice posted in the same second (the file's PostedDate has no fractions of a second).
+ *  The loader then picks the "latest" by notice ID, which matched SAM.gov in only 48 of 97 such pairs
+ *  (December 2026: SPRMM126QKA71 showed the version without "The due date is now 04 January 2027" as
+ *  current, and the real current version said "A newer version of this notice exists"). */
+export function sameSecondVersions(row: Row, siblings: Row[]): Row[] {
+  if (!row.posted_at) return [];
+  return siblings.filter(r => r && r.notice_id !== row.notice_id && r.posted_at === row.posted_at &&
+    r.notice_type === row.notice_type &&
+    (row.notice_type !== "Award Notice" || ((r.award_number ?? null) === (row.award_number ?? null) && (r.awardee ?? null) === (row.awardee ?? null))));
+}
+
+/** Replaces the "newer version" note with an honest one when the only "newer" version was posted in the same second. */
+export function applySameSecondVersionNotes(notes: string[], row: Row, siblings: Row[]): string[] {
+  const ties = sameSecondVersions(row, siblings);
+  if (!ties.length) return [];
+  const ids = ties.map(r => r.notice_id as string);
+  const others = ids.join(", ");
+  if (row.is_latest === 1) {
+    notes.unshift(`Another version of this notice (${others}) was posted in the same second (${row.posted_at}). SAM.gov's file does not say which one is newer, so this one is labeled the latest version, but it may be the earlier one. Compare both on SAM.gov; the current version is the one SAM.gov's page shows without a newer version.`);
+  } else {
+    const newerElsewhere = siblings.some(r => r && r.notice_id !== row.notice_id && r.notice_type === row.notice_type && String(r.posted_at ?? "") > String(row.posted_at));
+    if (!newerElsewhere && ties.some(r => r.is_latest === 1)) {
+      const i = notes.indexOf(NEWER_VERSION_NOTE);
+      if (i >= 0) notes.splice(i, 1);
+      notes.unshift(`Another version of this notice (${others}) was posted in the same second (${row.posted_at}) and is labeled the latest version, but SAM.gov's file does not say which one is newer; this one may be the current version. Compare both on SAM.gov.`);
+    }
+  }
+  return ids;
+}
+
+const NEWER_VERSION_NOTE = "A newer version of this notice exists; related_notices entries with latest_version true are current.";
+
 function formatRelatedItem(raw: Row, isArchived: boolean) {
   return {
     notice_id: raw.notice_id,
@@ -1675,8 +1707,11 @@ function buildAttachmentNotes(
     }
     const skippedFiles = skipped.filter(s => s.status !== "notice_time_capped");
     if (skippedFiles.length) {
-      const names = skippedFiles.map(s => (typeof s.filename === "string" && s.filename) || "unnamed file");
+      const names = skippedFiles.map(s => (typeof s.filename === "string" && s.filename) ||
+        (typeof s.url_idx === "number" ? `attachment link ${s.url_idx + 1}` : "unnamed file"));
       out.push(`${skippedFiles.length} attachment${skippedFiles.length === 1 ? "" : "s"} could not be extracted (${names.slice(0, 5).join("; ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}; see attachments.skipped for each reason); open the sam.gov link to read ${skippedFiles.length === 1 ? "it" : "them"}.`);
+      const transient = skippedFiles.filter(s => typeof s.status === "string" && s.status.startsWith("transient_")).length;
+      if (transient) out.push(`${transient} of these failed to download or extract for a temporary reason (status transient_...); they are retried on the next run for 7 days after posting.`);
     }
     return [...out, ...freshnessNotes];
   }
@@ -1817,7 +1852,8 @@ export async function getOpportunity(
         source: SOURCE,
       };
     }
-    if (row.is_latest === 0) notes.unshift("A newer version of this notice exists; related_notices entries with latest_version true are current.");
+    if (row.is_latest === 0) notes.unshift(NEWER_VERSION_NOTE);
+    const sameSecond = applySameSecondVersionNotes(notes, row, JSON.parse(row.related_json) as Row[]);
     if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
       notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
     }
@@ -1836,6 +1872,7 @@ export async function getOpportunity(
       notice_type: row.notice_type,
       original_notice_type: row.base_type,
       latest_version: row.is_latest === 1,
+      ...(sameSecond.length ? {same_second_versions: sameSecond} : {}),
       posted_at: row.posted_at,
       response_deadline: row.response_deadline,
       archive_date: row.archive_date,
@@ -2153,7 +2190,8 @@ export async function getOpportunity(
   if (isArchived) {
     notes.unshift(`This notice is archived on SAM.gov (archived ${row.archived_on}).`);
   }
-  if (row.is_latest === 0) notes.unshift("A newer version of this notice exists; related_notices entries with latest_version true are current.");
+  if (row.is_latest === 0) notes.unshift(NEWER_VERSION_NOTE);
+  const sameSecond = applySameSecondVersionNotes(notes, row, combinedRaw.map(x => x.r));
   if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
     notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
   }
@@ -2175,6 +2213,7 @@ export async function getOpportunity(
     notice_type: row.notice_type,
     original_notice_type: row.base_type,
     latest_version: row.is_latest === 1,
+    ...(sameSecond.length ? {same_second_versions: sameSecond} : {}),
     posted_at: row.posted_at,
     response_deadline: row.response_deadline,
     archive_date: row.archive_date,

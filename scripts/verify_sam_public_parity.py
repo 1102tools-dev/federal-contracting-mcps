@@ -64,7 +64,9 @@ const input = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const sqlite = new DatabaseSync(input.database);
 const db = {prepare: sql => ({bind: (...values) => ({all: async () => ({results: sqlite.prepare(sql).all(...values)})})})};
 const outputs=[];
-for(const call of input.calls) outputs.push(await (call.kind==='entities'?searchEntities:searchExclusions)(db,call.args));
+// A replay of the public files is judged as of their file date (input.now); live comparisons use today.
+const now = input.now ? new Date(input.now) : new Date();
+for(const call of input.calls) outputs.push(await (call.kind==='entities'?searchEntities:searchExclusions)(db,call.args,now));
 console.log(JSON.stringify(outputs));
 sqlite.close();
 '''
@@ -142,7 +144,7 @@ def run(entity_file, exclusion_file, entity_count=20, exclusion_count=10):
                 db.execute('INSERT INTO extract_status (kind,file_name,file_date,source_url,loaded_at,row_count,sha256,database_bytes,load_seconds) VALUES (?,?,?,?,?,?,?,?,?)',
                            (kind,*source_metadata[kind],'public-file-fixture','2026-10-11T00:00:00Z',len(rows[kind]),hashlib.sha256(path.read_bytes()).hexdigest(),database.stat().st_size,0))
         payload=Path(temp)/'input.json'
-        payload.write_text(json.dumps({'database':str(database),'calls':calls}))
+        payload.write_text(json.dumps({'database':str(database),'calls':calls,'now':f'{entity_date}T12:00:00Z'}))
         # Script resides beside src because native Node TypeScript resolves relative imports.
         with tempfile.NamedTemporaryFile(mode='w',suffix='.ts',prefix='.parity-',dir=ROOT/'deploy/sam-gov',delete=False) as script:
             script.write(NODE); script_path=Path(script.name)

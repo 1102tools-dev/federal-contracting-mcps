@@ -437,3 +437,61 @@ def test_pdf_portfolio_documents_are_extracted(monkeypatch, tmp_path: Path) -> N
     assert sync.unpack_recursive(b"%PDF rfq", "RFQ.pdf") == [("RFQ.pdf", b"%PDF rfq")]
     assert sync.unpack_recursive(b"%PDF qap", "QAP.pdf") == [("QAP.pdf", b"%PDF qap")]
     assert sync.unpack_recursive(b"%PDF empty", "Drawings.pdf") == [("Drawings.pdf", b"%PDF empty")]
+
+
+def test_links_that_fail_for_a_temporary_reason_are_named_in_the_bundle(monkeypatch, tmp_path: Path) -> None:
+    # December 2026 sweep: a link whose HEAD or download failed for a temporary reason (5xx, 429, network
+    # error) was left out of both files and skipped, so the uploaded bundle (and the hosted answer) read as
+    # complete until a later run happened to succeed; after 7 days it was never retried.
+    import gzip
+
+    sync = _load(monkeypatch, tmp_path)
+    monkeypatch.setattr(sync, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(sync, "DB_PATH", tmp_path / "state.sqlite")
+    monkeypatch.setattr(sync, "LOCK_PATH", tmp_path / "sync.lock")
+    monkeypatch.setattr(sync, "SCRATCH_ROOT", tmp_path / "scratch")
+    monkeypatch.setattr(sync, "MIN_REQUEST_INTERVAL", 0.0)
+    monkeypatch.setattr(sync.time, "sleep", lambda _s: None)
+    for k, v in {"SAM_API_KEY": "k", "CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ACCOUNT_ID": "a"}.items():
+        monkeypatch.setenv(k, v)
+    links = ["https://sam.gov/file/ok", "https://sam.gov/file/head500", "https://sam.gov/file/dl503", "https://sam.gov/file/boom"]
+    opp = {"noticeId": "n1", "resourceLinks": links, "postedDate": dt.date.today().isoformat(), "type": "Solicitation"}
+    monkeypatch.setattr(sync, "fetch_window_notices", lambda *a, **k: iter([opp]))
+    monkeypatch.setattr(sync, "extract_text_from_bytes", lambda data, name: ("Statement of work", 0, 0, "ok"))
+    monkeypatch.setattr(sync, "prune_old_attachments", lambda *a, **k: 0)
+    monkeypatch.setattr(sync, "write_sync_status", lambda *a, **k: {"ok": True})
+    uploads: dict[str, bytes] = {}
+    monkeypatch.setattr(sync, "upload_to_r2", lambda _c, _a, _b, _t, key, payload, **_k: uploads.__setitem__(key, payload) or True)
+
+    class Resp:
+        def __init__(self, status: int, headers: dict | None = None, content: bytes = b"") -> None:
+            self.status_code, self.headers, self.content = status, headers or {}, content
+
+    class Client:
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            return None
+
+        def head(self, url: str):
+            if url.endswith("head500"):
+                return Resp(500)
+            if url.endswith("boom"):
+                raise ConnectionError("reset")
+            return Resp(200, {"content-disposition": f'attachment; filename="{url.rsplit("/", 1)[-1]}.txt"'})
+
+        def get(self, url: str, **_k):
+            return Resp(503) if url.endswith("dl503") else Resp(200, {}, b"Statement of work")
+
+    monkeypatch.setattr(sync.httpx, "Client", Client, raising=False)
+    sync.run_sync(7)
+    bundle = json.loads(gzip.decompress(uploads["notices/n1.json.gz"]))
+    assert [f["filename"] for f in bundle["files"]] == ["ok.txt"]
+    assert sorted((s.get("url_idx"), s["status"]) for s in bundle["skipped"]) == [
+        (1, "transient_head_http_500"), (2, "transient_dl_http_503"), (3, "transient_error:ConnectionError")]
+    # Still retried: the notice row is withheld so the next run processes it again.
+    assert sqlite3.connect(tmp_path / "state.sqlite").execute("SELECT COUNT(*) FROM notices").fetchone()[0] == 0

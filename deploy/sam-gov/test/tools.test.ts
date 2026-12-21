@@ -2277,3 +2277,37 @@ test("an open solicitation whose deadline is a typo before its posting date stay
   const past = database(true, [notice(22, {response_deadline: "2026-09-20T14:00:00-04:00", response_deadline_utc: "2026-09-20T18:00:00Z"})]);
   assert.deepEqual(ids(await searchOpportunities(past, {}, NOW)), []);
 });
+
+test("versions posted in the same second are flagged instead of one being called newer", async () => {
+  // December 2026: SPRMM126QKA71 had two versions posted 2026-12-18 05:52:12 (SAM.gov's file has no
+  // fractions of a second). The loader labeled b628... latest by notice ID; SAM.gov's current version was
+  // 31cd..., whose amendment text ("The due date is now 04 January 2027") the labeled one lacked, and 31cd...
+  // said "A newer version of this notice exists".
+  const tied = database(true, [
+    notice(60, {solicitation_number: "SPRMM126QKA71", posted_at: "2026-12-18 05:52:12", posted_date: "2026-12-18", is_latest: 1, description: "Original."}),
+    notice(61, {solicitation_number: "SPRMM126QKA71", posted_at: "2026-12-18 05:52:12", posted_date: "2026-12-18", is_latest: 0, description: "Original. The due date is now 04 January 2027."}),
+    notice(62, {solicitation_number: "SPRMM126QKA71", posted_at: "2026-12-01 05:00:00", posted_date: "2026-12-01", is_latest: 0}),
+  ]);
+  const labeled = await getOpportunity(tied, {notice_id: id(60)}, NOW) as any;
+  assert.deepEqual(labeled.same_second_versions, [id(61)]);
+  assert.match(labeled.notes[0], /posted in the same second .* may be the earlier one/);
+  const other = await getOpportunity(tied, {notice_id: id(61)}, NOW) as any;
+  assert.deepEqual(other.same_second_versions, [id(60)]);
+  assert.ok(!other.notes.some((n: string) => n.startsWith("A newer version of this notice exists")));
+  assert.match(other.notes[0], /this one may be the current version/);
+  // A truly older version keeps the plain note and gets no same-second flag.
+  const older = await getOpportunity(tied, {notice_id: id(62)}, NOW) as any;
+  assert.equal(older.same_second_versions, undefined);
+  assert.equal(older.notes[0], "A newer version of this notice exists; related_notices entries with latest_version true are current.");
+  // Same with the archive configured (the hosted path), including a tie between two archived versions.
+  const hist = historyDatabase([
+    archivedNotice(63, {solicitation_number: "N0010424QBT74", posted_at: "2025-04-10 09:00:00", is_latest: 1}),
+    archivedNotice(64, {solicitation_number: "N0010424QBT74", posted_at: "2025-04-10 09:00:00", is_latest: 0}),
+  ]);
+  const activeWithHist = await getOpportunity(tied, {notice_id: id(61)}, NOW, hist) as any;
+  assert.deepEqual(activeWithHist.same_second_versions, [id(60)]);
+  assert.ok(!activeWithHist.notes.some((n: string) => n.startsWith("A newer version of this notice exists")));
+  const archived = await getOpportunity(tied, {notice_id: id(64)}, NOW, hist) as any;
+  assert.deepEqual(archived.same_second_versions, [id(63)]);
+  assert.match(archived.notes.join(" "), /this one may be the current version/);
+});

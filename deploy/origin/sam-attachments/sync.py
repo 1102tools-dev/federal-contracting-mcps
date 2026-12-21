@@ -1109,6 +1109,7 @@ def run_sync(days: int):
                             if head_r.status_code in (429, 503):
                                 notice_had_transient_err = True
                                 stats["http_429"] += 1
+                                skipped_meta.append({"url_idx": link_i, "status": f"transient_head_http_{head_r.status_code}"})
                                 consec_429 += 1
                                 backoff = 10 * (2 ** (consec_429 - 1))
                                 print(f"  [THROTTLE {head_r.status_code}] consecutive={consec_429}, sleeping {backoff}s...", flush=True)
@@ -1124,6 +1125,7 @@ def run_sync(days: int):
                                 # guessing file_{i}.bin and permanently skipping it via SKIP_EXTS.
                                 notice_had_transient_err = True
                                 stats[f"head_http_{head_r.status_code}"] += 1
+                                skipped_meta.append({"url_idx": link_i, "status": f"transient_head_http_{head_r.status_code}"})
                                 continue
 
                             fname = extract_filename(head_r.headers, "")
@@ -1139,6 +1141,8 @@ def run_sync(days: int):
                                 elif not (200 <= s3_head.status_code < 400):
                                     notice_had_transient_err = True
                                     stats[f"s3_head_http_{s3_head.status_code}"] += 1
+                                    skipped_meta.append({"url_idx": link_i, "filename": fname or None,
+                                                         "status": f"transient_s3_head_http_{s3_head.status_code}"})
                                     continue
                                 if not fname and s3_head is not None:
                                     fname = extract_filename(s3_head.headers, "")
@@ -1169,6 +1173,8 @@ def run_sync(days: int):
                                     skipped_meta.append({"url_idx": link_i, "filename": fname or None, "status": f"dl_http_{dl_r.status_code}"})
                                 else:
                                     notice_had_transient_err = True
+                                    skipped_meta.append({"url_idx": link_i, "filename": fname or None,
+                                                         "status": f"transient_dl_http_{dl_r.status_code}"})
                                 continue
 
                             raw = dl_r.content
@@ -1272,6 +1278,7 @@ def run_sync(days: int):
                         except Exception as e:
                             notice_had_transient_err = True
                             stats[f"err_{type(e).__name__}"] += 1
+                            skipped_meta.append({"url_idx": link_i, "status": f"transient_error:{type(e).__name__}"})
 
                     if not tripped and (notice_files or skipped_meta):
                         r2_key = f"notices/{nid}.json.gz"
