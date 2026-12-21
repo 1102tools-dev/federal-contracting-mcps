@@ -46,6 +46,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Entity Name Searches Refused by the Origin Copy (1.3.49)
+
+With `ENTITY_ORIGIN` on in 1.3.49, every `search_entities` name search was refused by the origin query server (HTTP 400, "not authorized"), so it answered from D1's monthly copy, labeled `degraded`. UEI, CAGE and filter searches, and exclusion searches, answered from the origin.
+
+- **Cause:** the name search counts its matches with `SELECT 1 FROM matched_keys`, which reads no column of that CTE. SQLite then asks the authorizer to read `matched_keys` itself, and the authorizer allowed reads of named tables only. It now also allows that no-column read for the Worker's own CTE names, none of which is a table in the copy. Other tables, `sqlite_master`, PRAGMA, ATTACH and writes stay refused (tested).
+- **Guard:** `deploy/sam-gov/test/entity-origin-sql.test.ts` asks 39 entity questions (names exact, partial, lowercase, punctuated, DBA, misspelled, none; UEI and CAGE; primary and any NAICS at 2-6 digits; states; business and SBA codes; status, purpose, sections, pages) of both copies, checks the answers are identical, and keeps every statement sent in `test/fixtures/entity-origin-sql.json`. `tests/test_sam_entities_origin.py` runs each through the real authorizer, as it already did for exclusions, so a refused entity statement fails CI.
+- **Tests:** the new statement test fails before the fix (14 name-search statements refused) and passes after. `tests/test_sam_entities_origin.py` and `tests/test_origin_copy_health.py` 56 passed. Worker suite 311 tests, 310 passed, 1 skipped; `npm run check` clean.
+
 ### 2026-12-21 Exclusions From the Origin Copy (switched off)
 
 The owner asked for exclusions to move off D1 the way entities are moving, with no D1 fallback once proven. The origin copy already loaded SAM.gov's keyless daily public exclusions file with the D1 loader's parser and built the same trigram name index. The Worker now has an `EXCLUSION_ORIGIN` switch, separate from `ENTITY_ORIGIN`, which ships `off`. While it is on, `search_exclusions` and the exclusions part of `get_data_status` read the origin copy, and D1 answers, labeled `degraded` with an exclusions note and not cached, if the origin cannot. Removing that fallback later is one setting (`D1_FALLBACK` in `entity-origin.ts`); the no-fallback path is already tested. `search_entities`' active-exclusion cross-reference reads the exclusions beside the entities it searched, so it follows `ENTITY_ORIGIN`. The tool contract is unchanged.

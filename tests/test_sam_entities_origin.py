@@ -434,6 +434,41 @@ class ExclusionParityTests(unittest.TestCase):
             conn.close()
             plain.close()
 
+    def test_query_server_answers_every_statement_the_worker_sends_for_entities(self):
+        # Kept current by entity-origin-sql.test.ts: each distinct statement search_entities sent the origin.
+        # 1.3.49's name search counted matched_keys without reading a column, which the authorizer refused (HTTP 400).
+        statements = json.loads((ROOT / 'deploy/sam-gov/test/fixtures/entity-origin-sql.json').read_text())
+        self.assertGreater(len(statements), 20)
+        self.assertTrue(any('FROM matched_keys LIMIT' in item['sql'] for item in statements))
+        plain = sqlite3.connect(self.built['origin'])
+        conn = self.server.connect(self.built['origin'])
+        try:
+            for item in statements:
+                with self.subTest(sql=item['sql'][:120]):
+                    [out] = self.server.run_statements(conn, [(item['sql'], item['params'])], item['batch'])
+                    cursor = plain.execute(item['sql'], item['params'])
+                    names = [d[0] for d in cursor.description]
+                    self.assertEqual(out['results'], [dict(zip(names, row)) for row in cursor.fetchall()])
+        finally:
+            conn.close()
+            plain.close()
+
+    def test_authorizer_still_refuses_other_tables_schema_and_writes(self):
+        plain = sqlite3.connect(self.built['origin'])
+        tables = {r[0] for r in plain.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+        plain.close()
+        self.assertFalse(tables & self.server.WORKER_CTES, 'no CTE name the authorizer allows is a real table')
+        conn = self.server.connect(self.built['origin'])
+        try:
+            for sql in ['SELECT 1 FROM sqlite_master', 'SELECT name FROM sqlite_master', 'SELECT COUNT(*) FROM sqlite_schema',
+                        'SELECT 1 FROM sqlite_stat1', 'PRAGMA table_info(entities)', 'SELECT * FROM pragma_table_info(\'entities\')',
+                        "ATTACH DATABASE ':memory:' AS x", 'DELETE FROM entities', 'CREATE TABLE matched_keys (x)',
+                        'WITH matched_keys AS (SELECT name FROM sqlite_master) SELECT 1 FROM matched_keys']:
+                with self.subTest(sql=sql), self.assertRaises(self.server.ClientQueryError):
+                    self.server.run_statements(conn, [(sql, [])], False)
+        finally:
+            conn.close()
+
 
 class ClientTests(unittest.TestCase):
     KEY = 'SECRETKEY1234567890'
