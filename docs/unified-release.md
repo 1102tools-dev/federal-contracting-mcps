@@ -1,8 +1,17 @@
 # Unified MCP releases
 
 A versioned GitHub release builds the Python packages and the eight hosted MCP
-services selected by its release scope from the same canonical checkout. Ordinary commits and documentation
-edits do not deploy production.
+services selected by its release scope from the same canonical checkout.
+
+**Hosted fixes no longer need a tag.** Every merge to main deploys the sam-gov,
+ecfr and acquisition-gov Workers whose inputs changed
+(`.github/workflows/hosted-fast-deploy.yml`, about two minutes: `npm run check`,
+deploy, a 60-second `/health` check, rollback on failure), and the origin server
+follows the Worker's `worker_release_sha` on main. A release tag still runs the
+full pipeline below for PyPI and the MCP registry, and skips its hosted deploy
+when the Worker already runs that commit or a newer one
+(`scripts/hosted_live_gate.py`). usaspending, whose Worker runs a per-release
+container image, still ships hosted changes only from a release tag.
 
 ```text
 release tag -> shared tests + package tests + hosted image/contract checks

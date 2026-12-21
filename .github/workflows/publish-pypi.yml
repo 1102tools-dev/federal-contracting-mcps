@@ -356,11 +356,18 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+      - name: Skip the deploy if the Worker already runs this commit or a newer one
+        # Merges to main deploy the hosted Workers (hosted-fast-deploy.yml), so a
+        # package tag must never put a Worker back. Skipped here, the job still
+        # succeeds and PyPI and the MCP registry publish as usual.
+        id: gate
+        run: python3 scripts/hosted_live_gate.py gate "$SLUG" "$GITHUB_SHA"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: matrix.slug != 'acquisition-gov' && matrix.slug != 'bls-oews' && matrix.slug != 'ecfr' && matrix.slug != 'gsa-perdiem'
+        if: steps.gate.outputs.deploy == 'true' && matrix.slug != 'acquisition-gov' && matrix.slug != 'bls-oews' && matrix.slug != 'ecfr' && matrix.slug != 'gsa-perdiem'
         with:
           name: hosted-${{ matrix.slug }}
       - name: Deploy verified service to Cloudflare
+        if: steps.gate.outputs.deploy == 'true'
         # The deploy credential is visible only to this step, not to every action in the job.
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -395,9 +402,10 @@ jobs:
         # release (PREVIOUS_RELEASE_SHA = the Worker this deploy replaced), so
         # users see no fallback. The check below then tests the Origin's new
         # code. A stuck Origin fails the release here, saying what it last reported.
-        if: ${{ github.event.inputs.skip_origin_wait != 'true' }}
+        if: ${{ steps.gate.outputs.deploy == 'true' && github.event.inputs.skip_origin_wait != 'true' }}
         run: python scripts/wait_for_origin_release.py "$SLUG" --sha "$GITHUB_SHA" --timeout-seconds 2100
       - name: Verify production code and repeated upstream requests
+        if: steps.gate.outputs.deploy == 'true'
         run: python scripts/verify_hosted_release.py "$SLUG" --sha "$GITHUB_SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -409,7 +417,8 @@ jobs:
         if: always()
         env:
           OUTCOME: ${{ job.status }}
-        run: echo "### $SLUG — $OUTCOME — $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          DEPLOY: ${{ steps.gate.outputs.deploy }}
+        run: echo "### $SLUG — $OUTCOME (deployed=$DEPLOY) — $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   release-summary:
     needs: [plan, publish, deploy-hosted, publish-registry]

@@ -569,6 +569,52 @@ def test_origin_switches_only_after_the_worker_runs_the_release(tmp_path: Path) 
     assert not (root / ".applied-config" / "attention").exists()
 
 
+def _merge_to_main(env_paths: dict[str, Path], note: str) -> str:
+    work = env_paths["work"]
+    (work / "deploy" / "usaspending" / "Dockerfile").write_text(f"FROM scratch\n# {note}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "commit", "-qam", note], check=True)
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "main"], check=True)
+    return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+
+
+def test_origin_follows_a_worker_deployed_from_main_without_a_tag(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    root = env_paths["root"]
+    sha1 = _first_release(env_paths)
+    main2 = _merge_to_main(env_paths, "fix")
+    # hosted-fast-deploy.yml deployed main2 to the Worker: the Origin builds and switches to it.
+    _set_state(env_paths, worker={"usaspending": main2})
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert f"usaspending: live on {main2}" in res.stdout
+    state = _state(env_paths)
+    assert state["containers"]["usaspending"]["sha"] == main2
+    assert state["images"]["mcp-origin/usaspending:prev"] == sha1
+    assert (root / "release" / "usaspending").read_text().strip() == main2
+
+    # A Worker commit that is not on main is never followed.
+    work = env_paths["work"]
+    subprocess.run(["git", "-C", str(work), "checkout", "-qb", "side"], check=True)
+    side = _merge_to_main(env_paths, "side")  # pushes main, unchanged; side stays local
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "side"], check=True)
+    subprocess.run(["git", "-C", str(work), "checkout", "-q", "main"], check=True)
+    _set_state(env_paths, worker={"usaspending": side})
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert _state(env_paths)["containers"]["usaspending"]["sha"] == main2
+
+    # A Worker on a main commit older than the newest tag: the tag rule applies (waits for the Worker).
+    sha3 = _release(env_paths, "usaspending/v1.0.1")
+    _set_state(env_paths, worker={"usaspending": sha1})
+    res = _run(env_paths)
+    assert res.returncode == 0, res.stderr
+    assert "waiting for its Worker" in res.stdout
+    assert _state(env_paths)["containers"]["usaspending"]["sha"] == main2
+    _set_state(env_paths, worker={"usaspending": sha3})
+    assert _run(env_paths).returncode == 0
+    assert _state(env_paths)["containers"]["usaspending"]["sha"] == sha3
+
+
 def test_origin_never_accepts_a_release_whose_health_check_failed(tmp_path: Path) -> None:
     env_paths = _setup_fake_origin(tmp_path)
     root = env_paths["root"]
