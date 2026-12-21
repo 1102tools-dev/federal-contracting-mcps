@@ -244,13 +244,20 @@ const LETTER_DIGIT_JOIN = /(?<=\p{L})(?=\p{N})|(?<=\p{N})(?=\p{L})/u;
  *  "COVID19" none and "COVID-19" 9, with no hint either way. Returns the other spelling of a bare word: a
  *  letter-digit code split at its letter-digit boundaries ("C130" -> "C 130"), or a hyphenated one whose
  *  every break is between a letter and a digit joined up ("C-130" -> "C130"). A split that would leave the
- *  English word "a" or "i" on its own ("8A" -> "8 a" matches "8 a.m.") is not made. */
-function otherLetterDigitSpelling(parts: string[]): string[] | undefined {
+ *  English word "a" or "i" on its own ("8A" -> "8 a" matches "8 a.m.") is not made, and neither is one that
+ *  leaves a one-letter part next to a one-digit part: "B 2" is mostly "(b)(2)" citations and "2.2. B"
+ *  outlines (archive: "B2" 1,047 notices, split spelling +15,898), "E2" "(e)(2)", "5G" "5.g.", "M4" "M.4".
+ *  A hyphenated word whose parts are all letters, two or more each, also matches the joined word:
+ *  "sub-contractor" found 6,826 archived notices and "subcontractor" 129,443. */
+function otherSpelling(parts: string[], word: string | undefined): string[] | undefined {
   if (parts.length === 1) {
     const split = parts[0].split(new RegExp(LETTER_DIGIT_JOIN.source, "gu"));
     if (split.length < 2 || split.some(p => /^[ai]$/i.test(p))) return undefined;
+    if (split.some((p, i) => i > 0 && p.length === 1 && split[i - 1].length === 1)) return undefined;
     return split;
   }
+  const bare = word?.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "") ?? "";
+  if (/^\p{L}{2,}(?:-\p{L}{2,})+$/u.test(bare)) return [parts.join("")];
   for (let i = 1; i < parts.length; i++) {
     if (!LETTER_DIGIT_JOIN.test(parts[i - 1].slice(-1) + parts[i][0])) return undefined;
   }
@@ -284,7 +291,7 @@ function parseFtsQuery(
     const prefixFor = (p: string[]) => !phrase && opts.prefixDigitTokens && p.length > 1 && /\p{N}/u.test(text) &&
       p[p.length - 1].length >= 2 ? "*" : "";
     const term = `"${parts.join(" ")}"${prefixFor(parts)}`;
-    const other = phrase ? undefined : otherLetterDigitSpelling(parts);
+    const other = phrase ? undefined : otherSpelling(parts, word);
     terms.push(other ? `(${term} OR "${other.join(" ")}"${prefixFor(other.length > 1 ? other : parts)})` : term);
   }
   // FTS5 does not take an implicit AND next to a parenthesized group: '("c130" OR "c 130") "x"' is a syntax error.
