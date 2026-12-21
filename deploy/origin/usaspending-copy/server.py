@@ -511,6 +511,7 @@ def _idv_short(db: Any, award_id: str) -> bool:
     return row is None or _short_award(row[0], award_id)
 
 
+_PSC_NODE = re.compile(r"^[0-9A-Z]{1,4}$")
 SUPPORTED_FILTERS = {
     "keywords", "award_type_codes", "agencies", "recipient_search_text", "award_ids", "naics_codes", "psc_codes",
     "set_aside_type_codes", "extent_competed_type_codes", "contract_pricing_type_codes", "time_period",
@@ -879,16 +880,11 @@ def _keyword_rowids(fts: sqlite3.Connection, words: list[str]) -> set[int]:
 
 
 def _keyword_match(tokens: list[str]) -> str:
-    """FTS5 query for one keyword. A single word keeps its prefix match (cheap). A multi-word
-    phrase is matched exactly, plus the plural of its last word: a prefix on the last word of a
-    phrase makes FTS5 walk every term with that prefix and check positions, 15-30x slower."""
-    if len(tokens) == 1:
-        return '"' + tokens[0] + '"*'
-    phrase = '"' + " ".join(tokens) + '"'
-    last = tokens[-1]
-    if last[-1:].lower() != "s" and last.isalpha():
-        phrase += ' OR "' + " ".join(tokens[:-1] + [last + "s"]) + '"'
-    return phrase
+    """FTS5 query for one keyword, as live's phrase_prefix: the words in order, the last one a prefix. Fourth-round
+    sweep 2026-12-21: a multi-word keyword was matched as the exact phrase plus the plural of its last word (#372, for
+    speed), so "software engineer" in FY2026 counted 15 contracts and 0 IDVs, live 238 and 100 ("software
+    engineering"). A slow match runs into the query limit and goes to live."""
+    return '"' + " ".join(tokens) + '"*'
 
 
 def _recipient_rowids(fts: sqlite3.Connection, terms: list[str]) -> set[int] | None:
@@ -1114,9 +1110,14 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
         args += [f"{c}%" for c in naics]
     psc = filters.get("psc_codes")
     if psc:
-        if not isinstance(psc, list):
+        # Live reads each listed code as a node of the PSC tree: a family ("D", "D3", "R4", "AC1") matches every
+        # code under it, as NAICS does. Fourth-round sweep 2026-12-21: DHS FY2025 with psc_codes ["D3"], the copy
+        # counted 0 contracts and 0 IDVs, live 531 and 84 (the copy matched the four-character code exactly); by
+        # category with ["R4"] the copy listed nothing, live R425, R408, R499... Anything but upper-case letters and
+        # digits (live refuses lower case) passes.
+        if not isinstance(psc, list) or not all(isinstance(c, str) and _PSC_NODE.match(c) for c in psc):
             raise Pass("psc_shape")
-        where.append("a.product_or_service_code IN (" + ",".join("?" * len(psc)) + ")")
+        where.append("(" + " OR ".join("starts_with(a.product_or_service_code, ?)" for _ in psc) + ")")
         args += list(psc)
 
     if not filters.get("time_period"):

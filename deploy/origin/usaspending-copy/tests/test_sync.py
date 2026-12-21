@@ -233,8 +233,20 @@ def test_covered_through_prefers_manifest_then_source_files(tmp_path):
         "All_PrimeTransactions_2026-12-18_H15M47S44341011.duckdb", "FY2007_All_Contracts_Full_20261215.duckdb",
         "FY2023_All_Contracts_Full_20261218.duckdb"]}))
     m = {"base": "base-a", "data_date": "2026-12-18"}
-    assert sync.covered_through(str(tmp_path), m) == D(2026, 12, 15)  # the oldest full file
+    # Fourth-round sweep 2026-12-21: a full file's name is the day it was written; the 2026-12-15..18 files held
+    # changes only through 2026-12-03, so reading the names (12-15, less the margin: changes from 12-10) lost every
+    # FY2007-FY2023 change of 12-04..12-09. Without a recorded day, a full file counts FULL_FILE_LAG_DAYS earlier.
+    assert sync.covered_through(str(tmp_path), m) == D(2026, 11, 24)  # the oldest full file, 21 days back
     assert sync.covered_through(str(tmp_path), {**m, "changes_through": "2026-12-20"}) == D(2026, 12, 20)
+    # load.py records the day each file's data is complete through (its newest last_modified_date): that wins.
+    (tmp_path / "base-a" / "base.json").write_text(json.dumps({
+        "source_files": ["All_PrimeTransactions_2026-12-18_H15M47S44341011.duckdb",
+                         "FY2007_All_Contracts_Full_20261215.duckdb", "FY2023_All_Contracts_Full_20261218.duckdb"],
+        "source_data_through": {"FY2007_All_Contracts_Full_20261215.duckdb": "2026-12-03",
+                                "FY2023_All_Contracts_Full_20261218.duckdb": "2026-12-09",
+                                "All_PrimeTransactions_2026-12-18_H15M47S44341011.duckdb": "2026-12-17"}}))
+    assert sync.covered_through(str(tmp_path), m) == D(2026, 12, 3)
+    assert sync.change_windows(D(2026, 12, 19), D(2026, 12, 3), 30)["modified"][0] == D(2026, 11, 28)
     (tmp_path / "base-a" / "base.json").write_text("{}")
     assert sync.covered_through(str(tmp_path), m) == D(2026, 12, 18)
 

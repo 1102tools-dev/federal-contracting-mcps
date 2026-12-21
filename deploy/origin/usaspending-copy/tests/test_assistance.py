@@ -430,6 +430,15 @@ def test_counts(srv):
     # The default window: latest action on or after the start, first action on or before the end.
     w = ask(srv, "POST", CNT, {"filters": {"time_period": [{"start_date": "2019-10-01", "end_date": "2020-12-31"}]}})
     assert w["answer"]["results"]["grants"] == 2  # G1 (latest action recent) and G2
+    # Fourth-round sweep 2026-12-21: a count reads the window with its date_type (it read the default rule: DHS on
+    # 2026-12-01 by action_date, 236 grants against live's 15). By action date only G2's latest action is inside.
+    win = {"start_date": "2019-10-01", "end_date": "2020-12-31", "date_type": "action_date"}
+    a = ask(srv, "POST", CNT, {"filters": {"time_period": [win]}})["answer"]
+    assert a["results"]["grants"] == 1 and srv.CONTRACTS_ONLY_NOTE not in a["messages"]
+    # A date_type the assistance copy cannot read: contracts and IDVs only, said in messages (not the default rule).
+    lm = ask(srv, "POST", CNT, {"filters": {"time_period": [{**win, "date_type": "last_modified_date"}]}})["answer"]
+    assert (lm["results"]["grants"], lm["results"]["direct_payments"]) == (0, 0)
+    assert srv.CONTRACTS_ONLY_NOTE in lm["messages"]
     ids = ask(srv, "POST", CNT, {"filters": {"award_ids": ["G-FAIN-1", "URI1"]}})["answer"]["results"]
     assert (ids["grants"], ids["direct_payments"], ids["contracts"]) == (1, 1, 0)
     lower = ask(srv, "POST", CNT, {"filters": {"award_ids": ["g-fain-1"]}})["answer"]["results"]

@@ -52,6 +52,27 @@ def load(*args):
     return r.stdout
 
 
+def test_base_records_the_day_each_source_file_is_complete_through(tmp_path):
+    # Fourth-round sweep 2026-12-21: full files named 2026-12-15 to 12-18 held changes only through 2026-12-03, and
+    # the first nightly run, reading the names, fetched changes from 2026-12-10. base.json now records each file's
+    # newest last_modified_date for sync.covered_through.
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    write_zip(raw / "FY2026_All_Contracts_Full_20261215.zip", [
+        row("T-A-0", "CONT_AWD_AAAA_9700_-NONE-_-NONE-", "0", "2026-01-10", 100, modified="2026-12-03 10:51:18"),
+        row("T-B-0", "CONT_AWD_BBBB_9700_-NONE-_-NONE-", "0", "2026-02-10", 70, modified="2026-11-20 00:00:00")])
+    load("base", "--raw", str(raw), "--out", str(tmp_path / "base-1"), "--threads", "1", "--memory", "512MB")
+    info = json.loads((tmp_path / "base-1" / "base.json").read_text())
+    assert info["source_data_through"] == {"FY2026_All_Contracts_Full_20261215.zip": "2026-12-03"}
+    staged = tmp_path / "staged"
+    load("stage", "--zip", str(raw / "FY2026_All_Contracts_Full_20261215.zip"), "--out", str(staged),
+         "--threads", "1", "--memory", "512MB")
+    load("base-staged", "--staged", str(staged), "--out", str(tmp_path / "base-2"), "--threads", "1",
+         "--memory", "512MB")
+    info = json.loads((tmp_path / "base-2" / "base.json").read_text())
+    assert info["source_data_through"] == {"FY2026_All_Contracts_Full_20261215.duckdb": "2026-12-03"}
+
+
 def test_apply_deletes_transactions_and_rebuilds_awards(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()

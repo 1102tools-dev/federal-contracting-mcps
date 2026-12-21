@@ -212,6 +212,11 @@ def base(args) -> None:
             log(f"FY{fy} ({stamp}): {parts} parts loaded in {time.time() - t:.0f}s")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    # Each full file holds one fiscal year: its newest last_modified_date is the day its data is complete through
+    # (sync.covered_through; the file's name carries the day it was written, up to two weeks later).
+    newest = dict(con.execute("SELECT action_date_fiscal_year, max(CAST(last_modified_date AS DATE)) FROM tx_load "
+                              "GROUP BY 1").fetchall())
+    through = {os.path.basename(p): str(newest[fy]) for fy, _s, p in files if newest.get(fy) is not None}
     log("ordering transactions by action date")
     con.execute("CREATE TABLE tx AS SELECT * FROM tx_load ORDER BY action_date, contract_award_unique_key")
     con.execute("DROP TABLE tx_load")
@@ -230,6 +235,7 @@ def base(args) -> None:
     info = {
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source_files": [os.path.basename(p) for _fy, _s, p in files],
+        "source_data_through": through,
         "transactions": stats[0], "awards": stats[1], "first_action": str(stats[2]), "last_action": str(stats[3]),
         "obligations": float(stats[4] or 0),
         "by_fiscal_year": {str(fy): {"transactions": n, "obligations": float(s or 0)} for fy, n, s in by_fy},
@@ -288,10 +294,14 @@ def base_from_staged(args) -> None:
     # Load one file at a time in date order, each sorted on its own: a global sort of every wide
     # row does not fit in memory, and per-file order is enough for date-range skipping.
     order = []
+    through = {}  # file -> its newest last_modified_date: the day its data is complete through (sync.covered_through)
     for f in files:
         c = duckdb.connect(f, read_only=True)
-        order.append((str(c.execute("SELECT min(action_date) FROM tx_load").fetchone()[0]), f))
+        first, newest = c.execute("SELECT min(action_date), max(CAST(last_modified_date AS DATE)) FROM tx_load").fetchone()
         c.close()
+        order.append((str(first), f))
+        if newest is not None:
+            through[os.path.basename(f)] = str(newest)
     order.sort()
     log(f"loading {len(order)} staged files")
     for i, (_first, f) in enumerate(order):
@@ -343,6 +353,7 @@ def base_from_staged(args) -> None:
     info = {
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source_files": [os.path.basename(f) for f in files],
+        "source_data_through": through,
         "transactions": stats[0], "awards": stats[1], "first_action": str(stats[2]), "last_action": str(stats[3]),
         "obligations": float(stats[4] or 0),
         "by_fiscal_year": {str(fy): {"transactions": n, "obligations": float(s or 0)} for fy, n, s in by_fy},
