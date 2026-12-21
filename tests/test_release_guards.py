@@ -1033,20 +1033,49 @@ def test_usaspending_copy_check_requires_the_origin_copy_to_answer():
     services = {'usaspending': {'endpoint': 'https://usaspending.example/mcp'}}
     copy = {'x-1102tools-backend': 'origin', 'x-1102tools-answer': 'copy', 'x-1102tools-cache': 'miss',
             'x-1102tools-copy-ms': '24'}
-    assert 'answered by the Origin copy in 24 ms' in hc.check_usaspending_copy(services, 0, _copy_answer(copy))
+    assert 'answered by the Origin copy in 24 ms' in hc.check_usaspending_copy(services, 0, _copy_answer(copy), set())
     with pytest.raises(hc.CopyNotAnswering, match='answered by live'):
-        hc.check_usaspending_copy(services, 0, _copy_answer({**copy, 'x-1102tools-answer': 'live'}))
+        hc.check_usaspending_copy(services, 0, _copy_answer({**copy, 'x-1102tools-answer': 'live'}), set())
     with pytest.raises(hc.CopyNotAnswering, match='found nothing'):
-        hc.check_usaspending_copy(services, 0, _copy_answer(copy, results=()))
+        hc.check_usaspending_copy(services, 0, _copy_answer(copy, results=()), set())
     with pytest.raises(hc.UpstreamDown):
-        hc.check_usaspending_copy(services, 0, _copy_answer(copy, is_error=True))
+        hc.check_usaspending_copy(services, 0, _copy_answer(copy, is_error=True), set())
     with pytest.raises(hc.ServiceDown, match='HTTP 502'):
-        hc.check_usaspending_copy(services, 0, _copy_answer(copy, status=502))
-    # A cache hit or a fallback backend proves nothing about the copy; other rows report those.
-    assert 'copy not exercised' in hc.check_usaspending_copy(services, 0, _copy_answer({**copy, 'x-1102tools-cache': 'hit'}))
+        hc.check_usaspending_copy(services, 0, _copy_answer(copy, status=502), set())
+    # A fallback backend proves nothing about the copy; the Origin rows report it.
+    assert 'not the Origin' in hc.check_usaspending_copy(services, 0, _copy_answer({**copy, 'x-1102tools-backend': 'container'}), set())
+
+
+def test_usaspending_copy_check_never_passes_on_a_cached_answer():
+    """Owner-requested fix (2026-12-21): a retry in the same 30-minute slot asked the same question, got the
+    edge-cached answer, and passed ("copy not exercised this run" marked ok)."""
+    hc = _health_check()
+    services = {'usaspending': {'endpoint': 'https://usaspending.example/mcp'}}
+    copy = {'x-1102tools-backend': 'origin', 'x-1102tools-answer': 'copy', 'x-1102tools-cache': 'miss',
+            'x-1102tools-copy-ms': '24'}
     edge_hit = {'x-1102tools-backend': 'edge-cache', 'x-1102tools-answer': 'copy', 'x-1102tools-cache': 'hit'}
-    assert 'copy not exercised' in hc.check_usaspending_copy(services, 0, _copy_answer(edge_hit))
-    assert 'not the Origin' in hc.check_usaspending_copy(services, 0, _copy_answer({**copy, 'x-1102tools-backend': 'container'}))
+    origin_hit = {**copy, 'x-1102tools-origin-cache': 'hit'}
+    for hit in (edge_hit, {**copy, 'x-1102tools-cache': 'hit'}, origin_hit):
+        with pytest.raises(hc.CopyNotAnswering, match='came from an answer cache'):
+            hc.check_usaspending_copy(services, 0, _copy_answer(hit), set())
+    # A cached first question: another, different question is asked, and the copy's answer passes.
+    seen = []
+    def first_cached(url, payload):
+        seen.append((payload['params']['arguments']['piid'], payload['params']['arguments']['limit']))
+        return _copy_answer(edge_hit if len(seen) == 1 else copy)(url, payload)
+    detail = hc.check_usaspending_copy(services, 0, first_cached, set())
+    assert 'answered by the Origin copy' in detail and 'after 1 cached' in detail
+    assert len(set(seen)) == 2
+    # The retry in the same run never repeats a question already asked (it would be cached).
+    asked = set()
+    hc.check_usaspending_copy(services, 0, _copy_answer(copy), asked)
+    again = []
+    def record(url, payload):
+        again.append((payload['params']['arguments']['piid'], payload['params']['arguments']['limit']))
+        return _copy_answer(copy)(url, payload)
+    hc.check_usaspending_copy(services, 0, record, asked)
+    assert again and again[0] not in {hc.copy_question(0)}
+    assert len({hc.copy_question(0, k) for k in range(250)}) == 250
 
 
 def test_usaspending_copy_question_rotates_past_the_answer_caches():

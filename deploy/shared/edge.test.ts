@@ -892,6 +892,37 @@ test("withEdgeCache caches successful JSON and SSE tool calls, rewrites id, and 
   assert.equal(originCalls, 4);
 });
 
+test("a failed or short live AI-range fetch is logged, not swallowed; the built-in list parses whole", async () => {
+  const realFetch = globalThis.fetch;
+  const realLog = console.log;
+  const logged: any[] = [];
+  try {
+    console.log = (line: string) => { try { logged.push(JSON.parse(line)); } catch { logged.push(line); } };
+    resetLiveRanges();
+    globalThis.fetch = (async () => { throw new TypeError("network down"); }) as any;
+    assert.equal(await isAiPlatformLive("203.0.113.9"), false);
+    resetLiveRanges();
+    globalThis.fetch = (async () => new Response("nope", {status: 503})) as any;
+    assert.equal(await isAiPlatformLive("203.0.113.9"), false);
+    resetLiveRanges();
+    globalThis.fetch = (async () => Response.json({prefixes: [{ipv4Prefix: "203.0.113.0/24"}]})) as any;
+    assert.equal(await isAiPlatformLive("203.0.113.9"), false);
+    const events = logged.filter(e => e?.event === "ai_ranges_refresh_failed");
+    assert.deepEqual(events.map(e => e.reason), ["error", "http_status", "short_list"]);
+    assert.equal(events[0].error, "TypeError");
+    assert.equal(events[1].status, 503);
+    assert.equal(events[2].ranges, 1);
+    assert.ok(events[0].built_in >= 300, "the built-in fallback list is the refreshed one (283 OpenAI ranges was from October)");
+  } finally {
+    globalThis.fetch = realFetch;
+    console.log = realLog;
+    resetLiveRanges();
+  }
+  // Every built-in range parses (PARSED_RANGES would hold a null otherwise): spot-check both ends.
+  assert.equal(isAiPlatform("160.79.106.12"), true);
+  assert.equal(isAiPlatform("8.8.8.8"), false);
+});
+
 test("isOriginFailure treats non-JSON 500 as an origin failure", () => {
   assert.equal(isOriginFailure(new Response("<html>500</html>", {status: 500, headers: {"Content-Type": "text/html"}})), true);
   assert.equal(isOriginFailure(Response.json({error: "boom"}, {status: 500})), false);

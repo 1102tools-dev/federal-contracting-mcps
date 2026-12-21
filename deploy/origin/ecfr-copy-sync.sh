@@ -15,8 +15,16 @@
 #
 # Every command writes the same ecfr.sqlite and stages the same $DATA/src and
 # $DATA/venv, so they take turns on $DATA/.sync.lock, held from staging to the
-# end: the hourly refresh skips (exit 0) while another command holds it;
-# verify and audit wait for it.
+# end: the hourly refresh skips (exit 0, no last-ok-refresh stamp) while
+# another command holds it; verify and audit wait for it. A skip is normal
+# while verify runs (minutes) or audit (hours); copy-health.py alarms when
+# last-ok-refresh is ECFR_REFRESH_MAX_AGE_HOURS old, so a refresh that keeps
+# skipping or failing is not quiet.
+#
+# A loader run that fails (for refresh: a title that failed while the others
+# were refreshed; for verify: a title whose whole-title XML did not download or
+# parse) exits 1 and writes no last-ok stamp, so the unit fails and
+# copy-health.py mails it. After refresh the saved lists are still updated.
 set -euo pipefail
 ROOT=${MCP_ORIGIN_ROOT:-/opt/mcp-origin}
 REPO=$ROOT/repo
@@ -30,7 +38,7 @@ case "$command" in refresh|verify|audit|lists) ;; *) echo "unknown command $comm
 
 exec 9>>"$DATA/.sync.lock"
 if [[ $command == refresh ]]; then
-  flock -n 9 || { echo "refresh: skipped, another eCFR copy command (verify?) is running"; exit 0; }
+  flock -n 9 || { echo "refresh: skipped, another eCFR copy command (verify or audit) holds $DATA/.sync.lock; no last-ok-refresh stamp this hour"; exit 0; }
 else
   flock 9
 fi
@@ -54,10 +62,16 @@ if [[ $command == lists ]]; then
   save_lists "$@"
   exit 0
 fi
-loader "$command" --local "$DB" --json "$DATA/last-$command.json" "$@"
-# Written only after a successful run; the origin copy check alarms when it ages.
-touch "$DATA/last-ok-$command"
-echo "$command: $(cat "$DATA/last-$command.json")"
+rc=0
+loader "$command" --local "$DB" --json "$DATA/last-$command.json" "$@" || rc=$?
+if ((rc == 0)); then
+  # Written only after a successful run; the origin copy check alarms when it ages.
+  touch "$DATA/last-ok-$command"
+  echo "$command: $(cat "$DATA/last-$command.json")"
+else
+  echo "$command: FAILED (exit $rc): $(cat "$DATA/last-$command.json" 2>/dev/null || echo 'no stats')" >&2
+fi
 if [[ $command == refresh ]]; then
   save_lists || echo "lists: failed (exit $?); find_recent_changes and get_corrections go to eCFR live once the saved lists are 26 hours old"
 fi
+exit "$rc"

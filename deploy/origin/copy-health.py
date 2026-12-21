@@ -6,13 +6,24 @@ Workers serve, so a copy that quietly stops refreshing, or a sync unit stuck in
 "failed", goes unnoticed there: the copy keeps answering with older data. This
 check runs on the origin server itself and looks for:
 
-- any failed systemd unit named *copy*, *sync*, sam-history* or mcp-origin-update*,
+- any failed systemd unit named *copy*, *sync*, usaspending-* (the copy's
+  ref-*, compare, subawards and File C jobs), sam-history* or mcp-origin-update*,
   with how it failed (Result and exit status), so a second failure of the same
   unit for another reason alerts again
+- USAspending copy compare (usaspending-copy-compare, compare_live.py): each
+  mismatch its last run wrote to compare-last.json is its own problem, so a new
+  mismatch alerts even while known ones are still open; checks that could not
+  run (copy errors, the copy restarted mid-run) are a problem too
 - a copy whose data is more than MAX_AGE_DAYS old: data_date from /health for
   the USAspending copy; the last successful refresh
   (last-ok stamp written by copy-sync.sh / ecfr-copy-sync.sh) for the eCFR
-  and Acquisition.gov copies
+  copy (ECFR_REFRESH_MAX_AGE_HOURS: it runs hourly, and a refresh skipped
+  because another eCFR command holds the lock exits 0 without the stamp) and
+  the Acquisition.gov copy; the eCFR daily verify's stamp
+  (ECFR_VERIFY_MAX_AGE_HOURS)
+- eCFR copy against ecfr.gov: each title whose dates in the copy's titles table
+  differ from ecfr.gov's titles.json for more than ECFR_BEHIND_HOURS (read at
+  most hourly; skipped while eCFR imports; ecfr.gov unreachable is a warning)
 - eCFR saved lists (find_recent_changes, get_corrections): the last-ok-lists
   stamp ecfr-copy-sync.sh writes after a successful lists run older than
   ECFR_LISTS_MAX_AGE_HOURS, the age past which the server quietly sends both
@@ -32,11 +43,17 @@ check runs on the origin server itself and looks for:
   stamp is a warning
 
 Warnings are printed and included in an alert email, but never send one alone.
+A /health that cannot be read is a warning the first time and a problem only when
+it is still unreadable UNREADABLE_GRACE_MINUTES later: a deploy recreating a
+container makes it unreadable for a minute or two.
 
 It reads aggregate status only (no request records, no addresses). When a
-problem appears it emails at once (a problem is new when its text differs from
-last run's ignoring numbers, except numbers in [brackets], such as an exit status), then every REMIND_HOURS while anything is
-still wrong. It never emails a recovery or all-clear (failures only). Email goes through
+problem appears it emails at once (a problem is new when its text, ignoring
+numbers except numbers in [brackets] such as an exit status, was not seen in the
+last REMIND_HOURS, so a problem that comes and goes does not alert each time it
+comes back), with the new problem first in the subject ("NEW: ..."), then every
+REMIND_HOURS while anything is still wrong ("reminder"). It never emails a
+recovery or all-clear (failures only). Email goes through
 Resend, configured by RESEND_API_KEY, ALERT_FROM and ALERT_TO in the unit's
 EnvironmentFile. Usage: copy-health.py [--dry-run] [--json]
 """
@@ -47,6 +64,7 @@ import fnmatch
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import urllib.request
@@ -72,12 +90,29 @@ ATTACHMENTS_STATUS = Path(os.environ.get("SAM_ATTACHMENTS_STATUS", str(VAR / "sa
 ATTACHMENTS_MAX_RUN_AGE_HOURS = 9  # runs every 4 hours
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
 UPDATE_STALE_MINUTES = 60  # mcp-origin-update runs every minute
-UNIT_PATTERNS = ("*copy*", "*sync*", "sam-history*", "mcp-origin-update*")
-# Copies refreshed by copy-sync@ / ecfr-copy-sync@: data dir -> success stamp.
+# usaspending-*: the copy's ref-* snapshots, compare, subawards and File C jobs (usaspending-ref-cfda
+# sat failed for a day in December 2026 with no alert: no pattern matched it).
+UNIT_PATTERNS = ("*copy*", "*sync*", "usaspending-*", "sam-history*", "mcp-origin-update*")
+# Copies refreshed by copy-sync@ / ecfr-copy-sync@: data dir -> success stamp, fallback, max age in hours.
+# The eCFR refresh runs hourly; one skipped because verify or audit holds the lock exits 0 without the
+# stamp, so its age is what shows a refresh that keeps skipping or failing.
+ECFR_REFRESH_MAX_AGE_HOURS = 8
 STAMPED = {
-    "ecfr": ("ecfr-copy", "last-ok-refresh", "last-refresh.json"),
-    "acquisition-gov": ("acquisition-gov-copy", "last-ok", "last-refresh.json"),
+    "ecfr": ("ecfr-copy", "last-ok-refresh", "last-refresh.json", ECFR_REFRESH_MAX_AGE_HOURS),
+    "acquisition-gov": ("acquisition-gov-copy", "last-ok", "last-refresh.json", MAX_AGE_DAYS * 24),
 }
+# The eCFR daily verify (09:50 UTC) writes last-ok-verify only after a run with no failed title.
+ECFR_VERIFY_MAX_AGE_HOURS = 50
+# eCFR copy against ecfr.gov's titles.json: a title whose dates differ this long is behind.
+ECFR_TITLES_URL = "https://www.ecfr.gov/api/versioner/v1/titles.json"
+ECFR_DATE_FIELDS = ("latest_amended_on", "latest_issue_date", "up_to_date_as_of")
+ECFR_BEHIND_HOURS = 6
+ECFR_DATES_EVERY_MINUTES = 55
+# A /health unreadable this long (two checks in a row) is a problem; once is a warning (a deploy).
+UNREADABLE_GRACE_MINUTES = 10
+# compare_live.py's result file (in the copy's data folder); older than this it is not read.
+COMPARE_RESULT = "compare-last.json"
+COMPARE_MAX_AGE_HOURS = 50
 DATA_DIRS = ("usaspending-copy", "ecfr-copy", "acquisition-gov-copy")
 # The eCFR server answers from saved lists younger than this (deploy/ecfr/src/lists.ts LISTS_MAX_AGE_HOURS).
 ECFR_LISTS_MAX_AGE_HOURS = 26
@@ -269,7 +304,7 @@ def updater_problems(stamp: Path, now: dt.datetime) -> tuple[list[str], list[str
 
 def stamped_problems(var: Path, now: dt.datetime) -> list[str]:
     out = []
-    for slug, (data_dir, stamp, fallback) in STAMPED.items():
+    for slug, (data_dir, stamp, fallback, max_hours) in STAMPED.items():
         base = var / data_dir
         if not base.is_dir():
             continue
@@ -286,9 +321,112 @@ def stamped_problems(var: Path, now: dt.datetime) -> list[str]:
             out.append(f"{slug} copy: no successful refresh recorded")
             continue
         last = dt.datetime.fromtimestamp(when, dt.timezone.utc)
-        days = (now - last).total_seconds() / 86400
-        if days > MAX_AGE_DAYS:
-            out.append(f"{slug} copy: last successful refresh {last:%Y-%m-%d %H:%M}Z, {days:.1f} days ago")
+        hours = (now - last).total_seconds() / 3600
+        if hours > max_hours:
+            ago = f"{hours / 24:.1f} days ago" if hours >= 48 else f"{hours:.0f} hours ago"
+            out.append(f"{slug} copy: last successful refresh {last:%Y-%m-%d %H:%M}Z, {ago}")
+    return out
+
+
+def ecfr_verify_problems(var: Path, now: dt.datetime) -> tuple[list[str], list[str]]:
+    """(problems, warnings) from the stamp a successful eCFR verify writes."""
+    base = var / "ecfr-copy"
+    if not base.is_dir():
+        return [], []
+    try:
+        when = dt.datetime.fromtimestamp((base / "last-ok-verify").stat().st_mtime, dt.timezone.utc)
+    except FileNotFoundError:
+        return [], ["ecfr verify: no successful verify recorded yet"]
+    except OSError as e:
+        return [f"ecfr verify: success stamp unreadable ({type(e).__name__})"], []
+    hours = (now - when).total_seconds() / 3600
+    if hours > ECFR_VERIFY_MAX_AGE_HOURS:
+        return [f"ecfr verify: last successful verify {when:%Y-%m-%d %H:%M}Z, {hours:.0f} hours ago "
+                "(the daily safety net is failing or not running)"], []
+    return [], []
+
+
+def ecfr_copy_titles(var: Path) -> dict[int, dict]:
+    """The eCFR copy's titles rows (number -> titles.json row), read-only."""
+    path = var / "ecfr-copy" / "db" / "ecfr.sqlite"
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    try:
+        return {int(n): json.loads(text) for n, text in con.execute("SELECT number, json FROM titles")}
+    finally:
+        con.close()
+
+
+def fetch_json(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "origin-copy-check (+https://1102tools.com)",
+                                               "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def ecfr_dates_problems(var: Path, previous: dict, now: dt.datetime,
+                        fetch=fetch_json, copy_titles=ecfr_copy_titles) -> tuple[list[str], list[str], dict]:
+    """(problems, warnings, memory): titles whose dates in the copy differ from ecfr.gov's for more than
+    ECFR_BEHIND_HOURS. ecfr.gov is read at most every ECFR_DATES_EVERY_MINUTES; between reads the last
+    read's list stands (its ages keep growing)."""
+    if not (var / "ecfr-copy" / "db" / "ecfr.sqlite").exists():
+        return [], [], {}
+    prev = previous.get("ecfr_dates") or {}
+    behind: dict = dict(prev.get("behind") or {})
+    memory = {"checked_at": prev.get("checked_at"), "behind": behind}
+    warnings: list[str] = []
+    last = prev.get("checked_at")
+    due = not last or (now - parse_time(last)).total_seconds() >= ECFR_DATES_EVERY_MINUTES * 60
+    if due:
+        try:
+            live = fetch(ECFR_TITLES_URL)
+            if (live.get("meta") or {}).get("import_in_progress"):
+                return [], [], memory  # eCFR is importing: dates move under the refresh; look again later
+            copy = copy_titles(var)
+        except Exception as e:  # noqa: BLE001 - ecfr.gov or the copy unreadable: not proof the copy is behind
+            return [], [f"ecfr dates: not compared ({type(e).__name__}: {str(e)[:120]})"], memory
+        found = {}
+        for row in live.get("titles") or []:
+            n = row.get("number")
+            if not isinstance(n, int) or row.get("reserved"):
+                continue
+            mine = copy.get(n) or {}
+            moved = [f for f in ECFR_DATE_FIELDS if mine.get(f) != row.get(f)]
+            if moved:
+                old = behind.get(str(n)) or {}
+                found[str(n)] = {"since": old.get("since") or now.isoformat(),
+                                 "copy": mine.get("up_to_date_as_of"), "live": row.get("up_to_date_as_of"),
+                                 "fields": moved}
+        behind = found
+        memory = {"checked_at": now.isoformat(), "behind": behind}
+    problems = []
+    for n, info in sorted(behind.items(), key=lambda kv: int(kv[0])):
+        hours = (now - parse_time(info["since"])).total_seconds() / 3600
+        if hours > ECFR_BEHIND_HOURS:
+            problems.append(f"ecfr copy: title [{n}] differs from ecfr.gov for {hours:.0f} hours "
+                            f"({', '.join(info.get('fields') or [])}; copy up to date as of {info.get('copy')}, "
+                            f"ecfr.gov {info.get('live')}): the hourly refresh is not catching up")
+    return problems, warnings, memory
+
+
+def compare_problems(var: Path, now: dt.datetime) -> list[str]:
+    """Each mismatch in the USAspending copy compare's last result, as its own problem (the question in
+    brackets), so a new mismatch is a new problem while known ones stay open; and checks that could not run."""
+    path = var / "usaspending-copy" / COMPARE_RESULT
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        return [f"usaspending-copy-compare: {COMPARE_RESULT} unreadable ({type(e).__name__})"]
+    days = age_days(result.get("finished_at"), now)
+    if days is None or days * 24 > COMPARE_MAX_AGE_HOURS:
+        return []  # an old result: the unit's own state (and its timer) say more
+    out = [f"usaspending-copy-compare: MISMATCH [{str(name)[:160]}]" for name in result.get("mismatches") or []]
+    errors = int(result.get("copy_errors") or 0)
+    if result.get("copy_restarted"):
+        out.append(f"usaspending-copy-compare: the copy restarted during the run; {errors} checks could not run")
+    elif errors:
+        out.append(f"usaspending-copy-compare: {errors} checks could not run (copy errors)")
     return out
 
 
@@ -329,6 +467,18 @@ def container_health(service: str) -> dict:
     return json.loads(body)
 
 
+def unreadable(service: str, error: Exception, previous: dict, memory: dict, now: dt.datetime
+               ) -> tuple[list[str], list[str]]:
+    """(problems, warnings) for a /health that could not be read: a warning until it has been unreadable
+    for UNREADABLE_GRACE_MINUTES (a deploy recreating the container takes a minute or two)."""
+    text = f"{service}: /health unreadable ({type(error).__name__}: {str(error)[:120]})"
+    since = (previous.get("unreadable") or {}).get(service) or now.isoformat()
+    memory.setdefault("unreadable", {})[service] = since
+    if (now - parse_time(since)).total_seconds() >= UNREADABLE_GRACE_MINUTES * 60:
+        return [text], []
+    return [], [text + "; a problem if still unreadable at the next check"]
+
+
 def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict, list[str]]:
     """(problems, memory for the next run, warnings)."""
     problems: list[str] = []
@@ -338,7 +488,7 @@ def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict, list[str
         problems += unit_causes(failed_units(listing))
     except Exception as e:  # noqa: BLE001 - report the check's own failure as a problem
         problems.append(f"could not list failed units: {type(e).__name__}")
-    memory: dict = {}
+    memory: dict = {"unreadable": {}}
     checks = {
         "usaspending-copy": lambda h: usaspending_problems(h, now),
     }
@@ -346,25 +496,40 @@ def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict, list[str
         try:
             problems += judge(container_health(service))
         except Exception as e:  # noqa: BLE001
-            problems.append(f"{service}: /health unreadable ({type(e).__name__}: {str(e)[:120]})")
+            found, warned = unreadable(service, e, previous, memory, now)
+            problems += found
+            warnings += warned
     try:
         sam, memory["sam_warmer"] = sam_history_problems(container_health("sam-history"), previous, now)
         problems += sam
     except Exception as e:  # noqa: BLE001
-        problems.append(f"sam-history: /health unreadable ({type(e).__name__}: {str(e)[:120]})")
+        memory["sam_warmer"] = previous.get("sam_warmer") or {}
+        found, warned = unreadable("sam-history", e, previous, memory, now)
+        problems += found
+        warnings += warned
     try:
         copy_problems, copy_warnings, memory["usaspending_copy"] = usaspending_copy_counter_problems(
             container_health("usaspending"), previous)
         problems += copy_problems
         warnings += copy_warnings
     except Exception as e:  # noqa: BLE001
-        problems.append(f"usaspending: /health unreadable ({type(e).__name__}: {str(e)[:120]})")
-    problems += stamped_problems(VAR, now)
-    problems += disabled_files(VAR)
-    for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), updater_problems(UPDATE_STAMP, now),
-                          ecfr_lists_problems(VAR, now)):
+        memory["usaspending_copy"] = previous.get("usaspending_copy") or {}
+        found, warned = unreadable("usaspending", e, previous, memory, now)
         problems += found
         warnings += warned
+    problems += stamped_problems(VAR, now)
+    problems += disabled_files(VAR)
+    problems += compare_problems(VAR, now)
+    for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), updater_problems(UPDATE_STAMP, now),
+                          ecfr_lists_problems(VAR, now), ecfr_verify_problems(VAR, now)):
+        problems += found
+        warnings += warned
+    try:
+        found, warned, memory["ecfr_dates"] = ecfr_dates_problems(VAR, previous, now)
+        problems += found
+        warnings += warned
+    except Exception as e:  # noqa: BLE001
+        warnings.append(f"ecfr dates: check failed ({type(e).__name__}: {str(e)[:120]})")
     return problems, memory, warnings
 
 
@@ -377,17 +542,51 @@ def problem_key(problem: str) -> str:
                    for part in re.split(r"(\[[^\]]*\])", problem))
 
 
+def recently_seen(state: dict, now: dt.datetime) -> set[str]:
+    """Problem keys present last run or at any check in the last REMIND_HOURS."""
+    keys = {problem_key(p) for p in state.get("problems", [])}
+    for key, when in (state.get("seen") or {}).items():
+        try:
+            if (now - parse_time(when)).total_seconds() < REMIND_HOURS * 3600:
+                keys.add(key)
+        except (TypeError, ValueError):
+            continue
+    return keys
+
+
+def new_problems(problems: list[str], state: dict, now: dt.datetime) -> list[str]:
+    """The problems not seen in the last REMIND_HOURS (a problem that went away and came back within
+    that time is not new: no alert each time it flaps)."""
+    before = recently_seen(state, now)
+    return [p for p in problems if problem_key(p) not in before]
+
+
+def remember_seen(problems: list[str], state: dict, now: dt.datetime) -> dict:
+    """state["seen"] updated: each current problem's key at now; keys older than REMIND_HOURS dropped."""
+    seen = {}
+    for key, when in (state.get("seen") or {}).items():
+        try:
+            if (now - parse_time(when)).total_seconds() < REMIND_HOURS * 3600:
+                seen[key] = when
+        except (TypeError, ValueError):
+            continue
+    for p in problems:
+        seen[problem_key(p)] = now.isoformat()
+    return seen
+
+
 def decide(problems: list[str], state: dict, now: dt.datetime) -> str | None:
-    """'alert', 'remind', 'recovered' or None, given last run's state."""
+    """'alert', 'remind', 'cleared' or None, given last run's state."""
     before = {problem_key(p) for p in state.get("problems", [])}
     if problems:
-        if {problem_key(p) for p in problems} - before:
+        if new_problems(problems, state, now):
             return "alert"
         last = state.get("alerted_at")
         if not last or (now - parse_time(last)).total_seconds() >= REMIND_HOURS * 3600:
             return "remind"
         return None
-    # Failures only: no recovery or all-clear email. Clearing alerted_at lets the next problem alert at once.
+    # Failures only: no recovery or all-clear email. alerted_at stays, so a problem that comes back
+    # within REMIND_HOURS waits for the reminder; a new one alerts at once (new_problems).
     return "cleared" if before and state.get("alerted_at") else None
 
 
@@ -416,16 +615,21 @@ def main(argv: list[str]) -> int:
             print(f"warning: {w}")
     action = decide(problems, state, now)
     status = 0
-    if action == "cleared" and "--dry-run" not in argv:
-        state["alerted_at"] = None
+    if action == "cleared":
         action = None
     if action and "--dry-run" not in argv:
         if action == "recovered":
             subject, body = "Origin copies recovered", "Every origin copy check passes again."
         else:
             n = len(problems)
-            subject = f"Origin copies: {problems[0]}" + (f" (+{n - 1} more)" if n > 1 else "")
-            body = ("Problems on the origin server's local copies:\n\n" + "\n".join(f"- {p}" for p in problems)
+            fresh = new_problems(problems, state, now)
+            if action == "alert" and fresh:
+                # The new problem leads the subject, so it never reads like the reminder of an open one.
+                subject = f"Origin copies: NEW: {fresh[0]}" + (f" (+{n - 1} more)" if n > 1 else "")
+            else:
+                subject = f"Origin copies (reminder): {problems[0]}" + (f" (+{n - 1} more)" if n > 1 else "")
+            listed = [f"- NEW: {p}" if p in fresh else f"- {p}" for p in problems]
+            body = ("Problems on the origin server's local copies:\n\n" + "\n".join(listed)
                     + ("\n\nWarnings:\n\n" + "\n".join(f"- {w}" for w in warnings) if warnings else "")
                     + "\n\nCheck: systemctl --failed; journalctl -u <unit>; systemctl reset-failed <unit> "
                       "after fixing, then start it once.")
@@ -436,9 +640,10 @@ def main(argv: list[str]) -> int:
         except Exception as e:  # noqa: BLE001 - leave state so the next run tries again
             print(f"alert email failed: {type(e).__name__}: {e}", file=sys.stderr)
             status = 1
-            problems = list(state.get("problems", []))  # resend the alert next run
+            problems = list(state.get("problems", []))  # resend the alert next run (unsent ones stay unseen)
     if "--dry-run" not in argv:
         state.update(memory)
+        state["seen"] = remember_seen(problems, state, now)
         state["problems"] = problems
         state["checked_at"] = now.isoformat()
         STATE.parent.mkdir(parents=True, exist_ok=True)

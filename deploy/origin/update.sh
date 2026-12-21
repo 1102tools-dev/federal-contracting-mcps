@@ -29,7 +29,9 @@
 # - sam-history and usaspending-copy: built from the tree of deploy/origin/<dir>
 #   on main, labelled with that tree hash. The copy keeps one :prev image; if it
 #   does not get healthy it goes back to it (and that tree is not tried again).
-#   Nothing about the USAspending copy changes while its sync runs.
+#   Nothing about the USAspending copy changes (image, container or host
+#   scripts) while any job that uses it runs: the sync, the compare, the
+#   subawards and File C builds, the ref-* snapshots (usaspending_copy_busy).
 #   The hosted GSA Per Diem, BLS OEWS, Federal Register, Regulations.gov and
 #   GSA CALC+ servers (and the Federal Register copy) are retired: their
 #   Workers answer without an Origin, so nothing here builds or starts them.
@@ -222,6 +224,24 @@ unit_active() {  # running, including a oneshot still in its ExecStart ("activat
   esac
 }
 
+# BEGIN usaspending_copy_busy
+# The jobs that ask the USAspending copy or run its host scripts: restarting the
+# copy under the compare turned its questions into errors (2026-12-20: 11), and
+# the subawards, File C and ref-* jobs read the same folder. Prints the first
+# one running; false when none is.
+usaspending_copy_busy() {
+  local unit
+  while read -r unit _; do
+    [[ -n $unit ]] || continue
+    echo "$unit"
+    return 0
+  done < <(systemctl list-units --no-legend --plain --no-pager \
+    --state=active,activating,deactivating,reloading \
+    'usaspending-copy-*.service' 'usaspending-ref-*.service' 2>/dev/null || true)
+  return 1
+}
+# END usaspending_copy_busy
+
 # Always compare origin/main config files against disk AND against the
 # applied-config stamp so a mid-run compose failure self-heals on the next run.
 config_changed=0
@@ -379,8 +399,8 @@ if [[ -n $new_main ]]; then
   # sync runs builders from this folder later on, so wait while it runs.
   for dir in "${copies[@]}"; do
     [[ -d $ROOT/$dir ]] || continue
-    if [[ $dir == usaspending-copy ]] && unit_active usaspending-copy-sync.service; then
-      echo "$dir: sync running; its scripts later"
+    if [[ $dir == usaspending-copy ]] && busy=$(usaspending_copy_busy); then
+      echo "$dir: $busy running; its scripts later"
       continue
     fi
     while read -r name; do
@@ -473,8 +493,8 @@ if ((want_extra)) && [[ -n $new_main ]]; then
       image_due=0
     fi
     ((image_due)) || [[ $applied != "$compose_hash" ]] || continue
-    if [[ $name == usaspending-copy ]] && unit_active usaspending-copy-sync.service; then
-      echo "$name: sync running (it uses this image); changes later"
+    if [[ $name == usaspending-copy ]] && busy=$(usaspending_copy_busy); then
+      echo "$name: $busy running (it uses the copy); changes later"
       continue
     fi
     if ((image_due)); then
