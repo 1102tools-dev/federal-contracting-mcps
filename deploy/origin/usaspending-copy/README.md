@@ -43,6 +43,11 @@ fails on any difference (daily as `usaspending-copy-compare.timer`, and by every
   transaction answers match each transaction's own recipient and parent names. Quoted text, and a short id-like
   term that reaches a recipient only through an id, pass. The keyword index's word-prefix match on the recipient
   name alone missed MOSAIC ATM for "saic" (FY2025: copy 8 contracts, live 52) and Booz Allen's subsidiaries.
+  Award answers find the matching awards through the hot file's distinct names (`rcp_name`, under a million) and
+  their awards by name id (`rcp_award`), not a scan of every award's two names (77M rows, 3-6 s); `rcp_id` (the
+  distinct UEI/DUNS values) tells at once whether an id-like term starts any id. A hot file built before those
+  tables falls back to the scan. Award searches and counts with recipient text go live after 3 s
+  (`USASPENDING_COPY_RCP_TEXT_SECONDS`).
 - Award amounts: an award's obligation and option values are the sums of its transactions
   (`federal_action_obligation`, `base_and_exercised_options_value`, `base_and_all_options_value`), as
   USAspending computes them. The bulk files' award-level columns (`total_dollars_obligated`,
@@ -448,7 +453,8 @@ live base:
 - `fts-slim.sqlite` (`build_slim_fts.py`): contentless copy of the keyword index; about 40 min.
 - `hot.duckdb` (`build_hot.py`): side tables for transactions, IDV children, recipients, autocompletes,
   award display and the keyword transaction search (`tx_kw`, `tx_names`: about 7.5 GB and 10 min of the
-  build); about 40 min at 5 GB / 2 CPUs (its `hot_tx_award` index does not fit and is skipped).
+  build), recipient text on award answers (`rcp_name`, `rcp_award`, `rcp_id`: about 0.4 GB and under a minute);
+  about 40 min at 5 GB / 2 CPUs (its `hot_tx_award` index does not fit and is skipped).
 
 Since every run makes a new base, both are rebuilt every run, and the new base goes live only after both are
 built and checked (slim: rows == base.json awards and identical rowids on 20 sample queries against the full

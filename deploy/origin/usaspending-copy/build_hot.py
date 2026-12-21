@@ -29,6 +29,13 @@ Reads <src>/<base>/copy.duckdb read-only and writes <out>/<base>/hot.duckdb (bui
                    reads only its own row groups; a keyword's matched award rowids, description pattern and name
                    values then filter, sort and page in one pass
   tx_names         (col, value): the distinct values of tx_kw's name columns, the text a keyword is matched against
+  rcp_name         (name_id, name, awards): the distinct recipient names award answers match recipient text against
+                   (awards.recipient_name and recipient_parent_name_raw), numbered in name order, with how many
+                   awards carry each
+  rcp_award        (name_id, award_rowid): every award under each of its names, sorted by name_id, so the awards of
+                   the names a recipient text matches are found without scanning the awards' names
+  rcp_id           the distinct recipient ids (UEI / DUNS, own and parent's) in recipient_month, sorted: whether an
+                   id-like recipient text starts any id at all
   tx_kw_text       row for row with tx_kw (rowid i is tx_kw's rowid i): the award_rowid and the keyword index's
                    award fields of the row's award (load.FTS_ROWS_SQL: recipient name, NAICS and PSC descriptions,
                    PSC code, recipient ids), so the keyword search reads them with the row instead of looking each
@@ -156,6 +163,34 @@ def build_tx_kw_text(con: duckdb.DuckDBPyConnection, timings: dict) -> tuple[int
 TX_NAMES = ("CREATE TABLE tx_names AS " + " UNION ALL ".join(
     f"SELECT '{c}' AS col, {c} AS value FROM tx_kw WHERE {c} IS NOT NULL GROUP BY ALL" for c in TX_KW_NAMES) +
     " ORDER BY col, value")
+
+
+# Recipient text on award answers (server.py _recipient_award_ids): the text is matched against these few distinct
+# names (under a million) instead of every award's two name columns (77M rows each), and the matched names' awards
+# are read from rcp_award by name_id. The names are exactly the values the full scan reads (NULLs match nothing).
+RCP_NAME = ("CREATE TABLE rcp_name AS SELECT (row_number() OVER (ORDER BY name))::INTEGER AS name_id, name, "
+            "count(*) AS awards FROM (SELECT recipient_name AS name FROM src.awards WHERE recipient_name IS NOT NULL "
+            "UNION ALL SELECT recipient_parent_name_raw FROM src.awards WHERE recipient_parent_name_raw IS NOT NULL "
+            "AND recipient_parent_name_raw IS DISTINCT FROM recipient_name) GROUP BY name ORDER BY name_id")
+RCP_AWARD = ("CREATE TABLE rcp_award AS SELECT n.name_id, a.award_rowid FROM (SELECT award_rowid, recipient_name AS name "
+             "FROM src.awards WHERE recipient_name IS NOT NULL UNION ALL SELECT award_rowid, recipient_parent_name_raw "
+             "FROM src.awards WHERE recipient_parent_name_raw IS NOT NULL AND recipient_parent_name_raw IS DISTINCT "
+             "FROM recipient_name) a JOIN rcp_name n USING (name) ORDER BY 1, 2")
+RCP_ID = ("CREATE TABLE rcp_id AS SELECT DISTINCT id FROM (SELECT unnest([recipient_uei, recipient_duns, "
+          "recipient_parent_uei, recipient_parent_duns]) AS id FROM recipient_month) WHERE id IS NOT NULL ORDER BY 1")
+# rcp_award must hold one row per (award, name): as many as rcp_name's award counts add up to.
+RCP_CHECK = "SELECT (SELECT count(*) FROM rcp_award), (SELECT coalesce(sum(awards), 0) FROM rcp_name)"
+
+
+def build_rcp(con: duckdb.DuckDBPyConnection, timings: dict) -> bool:
+    """Create rcp_name, rcp_award and rcp_id (see RCP_NAME). False when rcp_award's rows do not add up."""
+    timings["rcp_name"] = step(con, "rcp_name", RCP_NAME)
+    timings["rcp_award"] = step(con, "rcp_award", RCP_AWARD)
+    timings["rcp_id"] = step(con, "rcp_id", RCP_ID)
+    con.execute("CHECKPOINT")
+    got, want = con.execute(RCP_CHECK).fetchone()
+    log(f"rcp_award: {got:,} rows, rcp_name award counts add up to {want:,}")
+    return got == want
 
 
 # Union of the IDV children (CHILD_COLS + sort columns), activity (ACT_*) and amounts (AMOUNT_COLS) columns.
@@ -367,6 +402,10 @@ def verify(src: str, final: str, base: str, end: dt.date | None, max_skew_days: 
                                           "(SELECT count(*) FROM piid_key)").fetchone()
             if n_prefix != n_key:
                 problems.append(f"piid_prefix {n_prefix} != piid_key {n_key}")
+        if {"rcp_name", "rcp_award"} <= tables:  # optional (older files lack them); when there they must add up
+            n, want = con.execute(RCP_CHECK).fetchone()
+            if n != want:
+                problems.append(f"rcp_award {n} rows != rcp_name award counts {want}")
         if "award_display" in got and got["award_display"] != src_awards:
             problems.append(f"award_display {got['award_display']} != source awards {src_awards}")
         if end is not None:
@@ -443,6 +482,7 @@ def main() -> int:
     con.execute("CREATE TABLE recipient_12m AS " + RECIPIENT_12M, list(window(end)))
     timings["recipient_12m"] = time.time() - t
     log(f"recipient_12m (to {end}): {timings['recipient_12m']:.1f}s")
+    rcp_ok = build_rcp(con, timings)
     timings["ref_psc"] = step(con, "ref_psc", "CREATE TABLE ref_psc AS " + REF_CODES.format(
         code="product_or_service_code", desc="product_or_service_code_description"))
     timings["ref_naics"] = step(con, "ref_naics", "CREATE TABLE ref_naics AS " + REF_CODES.format(
@@ -505,7 +545,9 @@ def main() -> int:
     if got_kw is not None and text is not None and (text[0] != got_kw or text[1]):
         log(f"tx_kw_text: {text[0]:,} rows, {text[1]:,} misaligned against tx_kw {got_kw:,}")
         kw_ok = False
-    ok = kw_ok and got_tx == src_tx and got_kids == src_kids and got_display in (None, src_awards) and abs(float(sum_src or 0) - float(sum_rm or 0)) < 1
+    if not rcp_ok:
+        log("rcp_award rows do not add up to rcp_name's award counts")
+    ok = rcp_ok and kw_ok and got_tx == src_tx and got_kids == src_kids and got_display in (None, src_awards) and abs(float(sum_src or 0) - float(sum_rm or 0)) < 1
     con.execute("DETACH src")
     con.execute("CREATE TABLE meta AS SELECT ?::VARCHAR AS base, ?::TIMESTAMP AS built_at, ?::BIGINT AS src_tx_rows, "
                 "?::BIGINT AS src_awards_with_parent, ?::BIGINT AS tx_by_award_rows, ?::BIGINT AS idv_kids_rows, "

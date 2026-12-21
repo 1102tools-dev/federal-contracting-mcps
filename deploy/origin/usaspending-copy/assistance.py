@@ -286,27 +286,44 @@ def recipient_terms(filters: dict[str, Any]) -> list[str] | None:
     return out
 
 
-def recipient_match_sql(terms: list[str], name_cols: tuple[str, str], id_cols: tuple[str, ...]) -> tuple[str, list[Any]]:
+def recipient_match_sql(terms: list[str], name_cols: tuple[str, str], id_cols: tuple[str, ...],
+                        reach: set[str] | None = None) -> tuple[str, list[Any]]:
     """USAspending's unquoted recipient_search_text: a phrase_prefix query on the names' ngram ("contains") fields,
     which matches when the upper-cased text occurs anywhere in the upper-cased name, plus a prefix match on the
-    UEI/DUNS fields for a one-word term (their standard analyzer keeps the id as one token)."""
+    UEI/DUNS fields for a one-word term (their standard analyzer keeps the id as one token). reach (id_reach): the
+    id-like terms that start some id in the table matched; the others' id comparisons are left out (all false)."""
     ors, args = [], []
     for t in terms:
         part = [f"contains(upper({c}), ?)" for c in name_cols]
         args += [t] * len(name_cols)
-        if _ID_TERM.match(t):
+        if _ID_TERM.match(t) and (reach is None or t in reach):
             part += [f"starts_with({c}, ?)" for c in id_cols]
             args += [t] * len(id_cols)
         ors.append("(" + " OR ".join(part) + ")")
     return "(" + " OR ".join(ors) + ")", args
 
 
-def check_id_prefix(db: Any, table: str, terms: list[str], name_cols: tuple[str, str], id_cols: tuple[str, ...]) -> None:
+def id_reach(db: Any, table: str, terms: list[str], id_cols: tuple[str, ...]) -> set[str]:
+    """The id-like terms that start at least one id in `table`: a LIMIT 1 probe each, much cheaper than a scan that
+    reads the names as well (a term that starts no id reaches no one through an id)."""
+    out = set()
+    id_hit = " OR ".join(f"starts_with({c}, ?)" for c in id_cols)
+    for t in dict.fromkeys(terms):
+        if _ID_TERM.match(t) and db.execute(f"SELECT 1 FROM {table} WHERE {id_hit} LIMIT 1",
+                                            [t] * len(id_cols)).fetchone():
+            out.add(t)
+    return out
+
+
+def check_id_prefix(db: Any, table: str, terms: list[str], name_cols: tuple[str, str],
+                    id_cols: tuple[str, ...]) -> set[str]:
     """A short one-word term is a prefix query on the id fields, which USAspending expands to at most 50 terms per
     index shard. When such a term reaches recipients only through an id (not through a name), the copy cannot tell
-    which of them live finds: pass. Full-length ids (9-digit DUNS, 12-character UEI) expand to one term."""
+    which of them live finds: pass. Full-length ids (9-digit DUNS, 12-character UEI) expand to one term. Returns
+    id_reach's terms (for recipient_match_sql)."""
+    reach = id_reach(db, table, terms, id_cols)
     for t in terms:
-        if not _ID_TERM.match(t) or len(t) >= 9:
+        if t not in reach or len(t) >= 9:
             continue
         id_hit = " OR ".join(f"starts_with({c}, ?)" for c in id_cols)
         name_hit = " OR ".join(f"contains(upper(coalesce({c}, '')), ?)" for c in name_cols)
@@ -314,6 +331,7 @@ def check_id_prefix(db: Any, table: str, terms: list[str], name_cols: tuple[str,
                        [t] * len(id_cols) + [t] * len(name_cols)).fetchone()[0]
         if n:
             raise Pass("recipient_id_prefix")
+    return reach
 
 
 TX_NAME_COLS = ("recipient_name", "recipient_parent_name")
@@ -380,8 +398,8 @@ def _tx_source(db: Any, meta: dict[str, Any], terms: list[str] | None) -> tuple[
     A = meta["alias"]
     if not terms:
         return f"{A}.aday", [], []
-    check_id_prefix(db, f"{A}.arcp", terms, TX_NAME_COLS, ID_COLS)
-    sql, args = recipient_match_sql(terms, TX_NAME_COLS, ID_COLS)
+    reach = check_id_prefix(db, f"{A}.arcp", terms, TX_NAME_COLS, ID_COLS)
+    sql, args = recipient_match_sql(terms, TX_NAME_COLS, ID_COLS, reach)
     db.execute(f"CREATE OR REPLACE TEMP TABLE asst_rk AS SELECT rkey FROM {A}.arcp WHERE {sql}", args)
     return f"{A}.arday", ["rkey IN (SELECT rkey FROM asst_rk)"], []
 
@@ -487,8 +505,8 @@ def award_filters(db: Any, meta: dict[str, Any], filters: dict[str, Any], *, cou
     _pop(filters, where, args, f"{a}primary_place_of_performance_country_code")
     terms = recipient_terms(filters)
     if terms:
-        check_id_prefix(db, f"{A}.arcpa", terms, AWARD_NAME_COLS, ID_COLS)
-        sql, more = recipient_match_sql(terms, AWARD_NAME_COLS, ID_COLS)
+        reach = check_id_prefix(db, f"{A}.arcpa", terms, AWARD_NAME_COLS, ID_COLS)
+        sql, more = recipient_match_sql(terms, AWARD_NAME_COLS, ID_COLS, reach)
         db.execute(f"CREATE OR REPLACE TEMP TABLE asst_ark AS SELECT award_rkey FROM {A}.arcpa WHERE {sql}", more)
         where.append(f"{a}award_rkey IN (SELECT award_rkey FROM asst_ark)")
     ids = filters.get("award_ids")
