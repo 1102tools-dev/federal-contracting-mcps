@@ -11,7 +11,7 @@ import {createEntityOriginDb, entityOriginEnabled, EntityOriginError, withEntity
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.47";
+const SERVER_VERSION = "1.3.48";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -101,15 +101,20 @@ export async function loadStamp(kind: "opportunities" | "public", db: Database, 
       `SELECT (SELECT value FROM load_status WHERE key = 'loaded_at') AS loaded_at,
          (SELECT value FROM load_status WHERE key = 'loading_started_at') AS loading_started_at,
          (SELECT value FROM load_status WHERE key = 'archive_loaded_stamp') AS archive_loaded_stamp,
-         (SELECT value FROM load_status WHERE key = 'archive_loading_started_at') AS archive_loading_started_at`
+         (SELECT value FROM load_status WHERE key = 'archive_loading_started_at') AS archive_loading_started_at,
+         (SELECT value FROM load_status WHERE key = 'load_incomplete') AS load_incomplete`
     ).bind().all<{
       loaded_at: string | null;
       loading_started_at: string | null;
+      load_incomplete?: string | null;
       archive_loaded_stamp?: string | null;
       archive_loading_started_at?: string | null;
     }>();
     const row = actOnlyRes.results[0];
     if (!row?.loaded_at || loadingMarkerFresh(row.loading_started_at, now)) return null;
+    // A load that stopped part-way left rows from two files under the same loaded_at; answers cached
+    // before it would be served without the incomplete-load note, so nothing is cached until the next load.
+    if (row.load_incomplete) return null;
     if (!historyDb && !historyDbOlder) return row.loaded_at;
     if (loadingMarkerFresh(row.archive_loading_started_at, now)) return null;
     if (row.archive_loaded_stamp) {

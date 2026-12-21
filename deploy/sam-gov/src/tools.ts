@@ -1252,6 +1252,42 @@ async function status(db: Database, table = "load_status"): Promise<Row> {
 const LOADING_KEY = "loading_started_at";
 const LOADING_MAX_MS = 30 * 60_000;
 const REFRESHING = "SAM.gov opportunity data is refreshing. Try again in about 2 minutes; confirm deadlines on SAM.gov.";
+// A load that still fails after its retries keeps the marker and writes this key (which file, when, how far);
+// once the marker ages out, answers show rows from two files under the old file_date until the next good load
+// deletes it, so every opportunities answer says so.
+const INCOMPLETE_KEY = "load_incomplete";
+
+function parseIncomplete(value: unknown): Row | undefined {
+  if (value === null || value === undefined || value === "") return undefined;
+  let parsed: unknown = value;
+  if (typeof value === "string") { try { parsed = JSON.parse(value); } catch { parsed = undefined; } }
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Row : {};
+}
+
+/** The public part of a load_incomplete record (no error text), or undefined when the last load finished. */
+export function loadIncomplete(value: unknown): Row | undefined {
+  const rec = parseIncomplete(value);
+  if (!rec) return undefined;
+  const text = (v: unknown) => (typeof v === "string" ? v : null);
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  return {file_date_part_written: text(rec.file_date_part_written), failed_at: text(rec.failed_at),
+    steps_written: num(rec.steps_written), steps: num(rec.steps)};
+}
+
+/** The note every opportunities answer carries while the last load is incomplete. */
+export function loadIncompleteNote(value: unknown, asOf: string | null | undefined): string | undefined {
+  const rec = loadIncomplete(value);
+  if (!rec) return undefined;
+  const file = rec.file_date_part_written ? `the ${rec.file_date_part_written} SAM.gov opportunities file` : "the newest SAM.gov opportunities file";
+  return `INCOMPLETE LOAD: loading ${file} stopped part-way${rec.failed_at ? ` (${rec.failed_at})` : ""}. Until the next load finishes, results may mix rows from that file with the ${asOf ? `${asOf} file named in data_as_of` : "previous file"}; confirm details on SAM.gov.`;
+}
+
+/** dataFreshness for opportunities, plus the incomplete-load note when the last load stopped part-way. */
+function opportunityFreshness(asOf: string | null, now: Date, incomplete?: unknown) {
+  const freshness = dataFreshness("opportunities", asOf, now);
+  const note = loadIncompleteNote(incomplete, asOf);
+  return note ? {...freshness, notes: [...freshness.notes, note]} : freshness;
+}
 
 /** Whether a loading_started_at value (JSON text) names a load still in progress. */
 export function loadingMarkerFresh(value: string | null | undefined, now: Date): boolean {
@@ -1263,14 +1299,15 @@ export function loadingMarkerFresh(value: string | null | undefined, now: Date):
 }
 
 const LOAD_SQL = `SELECT (SELECT value FROM load_status WHERE key = 'file_date') AS file_date,
-  (SELECT value FROM load_status WHERE key = '${LOADING_KEY}') AS loading_started_at`;
+  (SELECT value FROM load_status WHERE key = '${LOADING_KEY}') AS loading_started_at,
+  (SELECT value FROM load_status WHERE key = '${INCOMPLETE_KEY}') AS load_incomplete`;
 const HISTORY_LOAD_SQL = `SELECT (SELECT value FROM history_status WHERE key = 'file_date') AS file_date,
   (SELECT value FROM history_status WHERE key = '${LOADING_KEY}') AS loading_started_at,
   (SELECT value FROM history_status WHERE key = 'retention_cutoff_posted_date') AS cutoff_date`;
 
 /** Runs the statements and the file date in one D1 batch, so every count and
  * page comes from the same snapshot; refuses while a load is being written. */
-async function readSnapshot(db: Database, now: Date, statements: (Statement | undefined)[], loadSql = LOAD_SQL): Promise<{asOf: string | null; cutoff?: string | null; results: (Row[] | undefined)[]}> {
+async function readSnapshot(db: Database, now: Date, statements: (Statement | undefined)[], loadSql = LOAD_SQL): Promise<{asOf: string | null; cutoff?: string | null; incomplete?: unknown; results: (Row[] | undefined)[]}> {
   const present = statements.filter((s): s is Statement => s !== undefined);
   const all = [db.prepare(loadSql).bind(), ...present];
   const [load, ...rest] = db.batch ? await db.batch(all) : await Promise.all(all.map(s => s.all<Row>()));
@@ -1280,6 +1317,7 @@ async function readSnapshot(db: Database, now: Date, statements: (Statement | un
   return {
     asOf: status?.file_date ? JSON.parse(status.file_date) : null,
     cutoff: status?.cutoff_date ? JSON.parse(status.cutoff_date) : null,
+    incomplete: status?.load_incomplete ?? undefined,
     results: statements.map(s => (s ? rest[i++].results : undefined)),
   };
 }
@@ -1438,7 +1476,7 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
   if (!includeArchived || !historyDb) {
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
-    const {asOf, results: [count, page, officeRows]} = await readSnapshot(db, now, [
+    const {asOf, incomplete, results: [count, page, officeRows]} = await readSnapshot(db, now, [
       db.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(q, args, false)}${where}`).bind(...q.params),
       buildActiveRowsStmt(where, limit, offset, false),
       office?.statement,
@@ -1447,7 +1485,7 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
     const results = (page ?? []).map(r => summary(r, false));
     const hint = officeStateHint(office?.state, officeRows);
     const noResponse = Number(count?.[0]?.nr ?? 0);
-    const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
+    const {notes: freshnessNotes, ...freshness} = opportunityFreshness(asOf, now, incomplete);
     const notes = [...q.notes, ...freshnessNotes];
     if (includeArchived && !historyDb) notes.push("Archived notice history is not configured on this instance; showing active notices only.");
     const typeNote = noResponseNote(noResponse, total);
@@ -1780,7 +1818,7 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
   const combinedOfficeCount = (actSnap.results[2]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[2]?.[0]?.n ?? 0), 0);
   const hint = officeStateHint(activeOffice?.state, [{n: combinedOfficeCount}]);
   const noResponse = Number(actSnap.results[0]?.[0]?.nr ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[0]?.[0]?.nr ?? 0), 0);
-  const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
+  const {notes: freshnessNotes, ...freshness} = opportunityFreshness(actSnap.asOf, now, actSnap.incomplete);
   const windowLabel = `${historyWindowYears(historyDb, historyDbOlder)}-year`;
   const notes = [
     `Includes active notices (${activeTotal}) and archived notices (${archivedTotal}${earliestCutoff ? `, archived window since ${earliestCutoff}` : `, ${windowLabel} rolling archive`}).`,
@@ -1882,6 +1920,7 @@ function oneNoticeCte(table: string, statusTable: string, hit: string) {
   return `WITH h AS MATERIALIZED (${hit})
     SELECT h.*, (SELECT value FROM ${statusTable} WHERE key = 'file_date') AS file_date_json,
       (SELECT value FROM ${statusTable} WHERE key = '${LOADING_KEY}') AS loading_json,
+      (SELECT value FROM ${statusTable} WHERE key = '${INCOMPLETE_KEY}') AS incomplete_json,
       CASE WHEN coalesce(h.solicitation_number, '') = '' THEN '[]' ELSE (SELECT json_group_array(json_object(
         'notice_id', notice_id, 'notice_type', notice_type, 'title', title, 'posted_date', posted_date,
         'posted_at', posted_at, 'response_deadline', response_deadline, 'award_number', award_number,
@@ -2191,7 +2230,7 @@ export async function getOpportunity(
     const [row] = (await db.prepare(oneNoticeCte("opportunities", "load_status", activeHit)).bind(...hitParams).all<Row>()).results;
     if (loadingMarkerFresh(row?.loading_json, now)) throw new ToolError(REFRESHING);
     const asOf = row?.file_date_json ? JSON.parse(row.file_date_json) : null;
-    const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
+    const {notes: freshnessNotes, ...freshness} = opportunityFreshness(asOf, now, row?.incomplete_json);
     if (!row?.notice_id) {
       earlyBundlePromise?.catch(() => {});
       return {
@@ -2362,7 +2401,7 @@ export async function getOpportunity(
   const asOf = actRow?.file_date_json
     ? JSON.parse(actRow.file_date_json)
     : (histRow?.file_date_json ? JSON.parse(histRow.file_date_json) : (olderRow?.file_date_json ? JSON.parse(olderRow.file_date_json) : null));
-  const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
+  const {notes: freshnessNotes, ...freshness} = opportunityFreshness(asOf, now, actRow?.incomplete_json);
 
   // Pick best archived candidate across history shards (prefer latest_version, solicitation over award/J&A, then newest posted_at)
   const archCandidates = [histRow, olderRow].filter((r): r is Row => Boolean(r?.notice_id));
@@ -2665,7 +2704,7 @@ async function summarizeOpportunitiesOnce(db: Database, args: Args, now = new Da
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
     const actFacetFrom = facetFrom(q, args, false);
-    const {asOf, results: [groupRows, countRows, officeRows]} = await readSnapshot(db, now, [
+    const {asOf, incomplete, results: [groupRows, countRows, officeRows]} = await readSnapshot(db, now, [
       db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${actFacetFrom}${where} GROUP BY value ORDER BY ${byMonth ? "value DESC" : "count DESC, value"} LIMIT ?`).bind(...q.params, top),
       db.prepare(`SELECT COUNT(*) AS n, COUNT(DISTINCT ${column}) + MAX(${column} IS NULL) AS g${noRespSelect} FROM ${actFacetFrom}${where}`).bind(...q.params),
       office?.statement,
@@ -2677,7 +2716,7 @@ async function summarizeOpportunitiesOnce(db: Database, args: Args, now = new Da
     const shown = groups.reduce((sum, g) => sum + g.count, 0);
     const typeNote = noResponseNote(Number(count?.nr ?? 0), total);
     const rows = byMonth ? [...groups].reverse() : groups;
-    const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", asOf, now);
+    const {notes: freshnessNotes, ...freshness} = opportunityFreshness(asOf, now, incomplete);
     const archWindow = `${historyWindowYears(historyDb, historyDbOlder)}-year`;
     const monthNote = byMonth ? `Months are in order. Each month counts only notices still active today; SAM.gov archives notices over time, so earlier months look smaller and the counts are not a posting trend.${historyDb ? ` Set include_archived to true for full monthly counts across the ${archWindow} history window.` : ""}` : undefined;
     const archUnavailable = includeArchived && !historyDb ? "Archived notice history is not configured on this instance; counting active notices only." : undefined;
@@ -2913,7 +2952,7 @@ async function summarizeOpportunitiesOnce(db: Database, args: Args, now = new Da
     }),
   );
 
-  let actSnap: {asOf: string | null; cutoff?: string | null; results: (Row[] | undefined)[]};
+  let actSnap: {asOf: string | null; cutoff?: string | null; incomplete?: unknown; results: (Row[] | undefined)[]};
   let histSnaps: HistSnapResult[];
   if (tryActiveMirror && rollupSpec) {
     // Fast path: check active D1 mirrored archive rollups in the same batch as the active
@@ -2987,7 +3026,7 @@ async function summarizeOpportunitiesOnce(db: Database, args: Args, now = new Da
   const combinedOfficeCount = (actSnap.results[1]?.[0]?.n ?? 0) + histSnaps.reduce((sum, s) => sum + Number(s.results[1]?.[0]?.n ?? 0), 0);
   const hint = officeStateHint(activeOffice?.state, [{n: combinedOfficeCount}]);
   const typeNote = noResponseNote(noResponse, total);
-  const {notes: freshnessNotes, ...freshness} = dataFreshness("opportunities", actSnap.asOf, now);
+  const {notes: freshnessNotes, ...freshness} = opportunityFreshness(actSnap.asOf, now, actSnap.incomplete);
   const windowLabel = `${historyWindowYears(historyDb, historyDbOlder)}-year`;
   const historyNote = `Includes active notices (${activeTotal}) and archived notices (${archivedTotal}${earliestCutoff ? `, archived window since ${earliestCutoff}` : `, ${windowLabel} rolling archive`}).`;
   const monthNote = byMonth ? `Months are in order and include both active and archived notices within the ${windowLabel} history window.` : undefined;
@@ -3025,7 +3064,8 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
   if (hsoSettled.status === "rejected") throw hsoSettled.reason;
   const hs = hsSettled.value;
   const hso = hsoSettled.value;
-  const freshness = dataFreshness("opportunities", s.file_date ?? null, now);
+  const freshness = opportunityFreshness(s.file_date ?? null, now, s[INCOMPLETE_KEY]);
+  const incomplete = loadIncomplete(s[INCOMPLETE_KEY]);
   if (!s.file_date) {
     return {...freshness, status: "not_loaded", api_key_required: false, message: "The opportunities database has not been loaded yet.", source: SOURCE};
   }
@@ -3068,9 +3108,10 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
   };
   return {
     ...freshness,
-    status: freshness.stale ? "stale" : "current",
+    status: freshness.stale ? "stale" : incomplete ? "load_incomplete" : "current",
     api_key_required: false,
     file_date: s.file_date,
+    ...(incomplete ? {load_incomplete: incomplete} : {}),
     file_age_days: ageDays,
     loaded_at: s.loaded_at,
     active_notices: s.notices,

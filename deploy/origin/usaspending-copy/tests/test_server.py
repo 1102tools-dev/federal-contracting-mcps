@@ -1033,6 +1033,35 @@ def test_transaction_keywords(srv, monkeypatch):
     assert ask(srv, "POST", "/api/v2/search/spending_by_transaction/", TX_BODY) == {"pass": "tx_keywords_too_broad"}
 
 
+def _tx_piid_prefix_case(srv):
+    path = "/api/v2/search/spending_by_transaction/"
+    for words in (["to"], ["acme", "to"], ["TO"]):
+        srv._CACHE.clear()
+        got = ask(srv, "POST", path, {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": words}})
+        assert got == {"pass": "tx_keyword_piid_prefix"}, words
+    # A word that starts no contract number is still answered from the copy.
+    srv._CACHE.clear()
+    assert "answer" in ask(srv, "POST", path, {**TX_BODY, "filters": {**TX_BODY["filters"], "keywords": ["acme"]}})
+    # The award search and counts keep matching the prefix, as live does there.
+    srv._CACHE.clear()
+    cnt = ask(srv, "POST", "/api/v2/search/spending_by_award_count/", {"filters": {"keywords": ["TO"]}})
+    assert cnt["answer"]["results"]["contracts"] == 3
+
+
+def test_transaction_keyword_that_starts_contract_numbers_goes_live(srv):
+    # Fifth-round sweep 2026-12-21: live's transaction search (keyword_search) matches a contract number only whole,
+    # while #516 made the copy's shared PIID match a prefix, so the copy listed transactions live does not:
+    # "70B04C25F0000013" FY2025-FY2027: copy 5 transactions (70B04C25F00000133 to 139), live 0; "hhsn" in
+    # FY2027 Q1: copy 46 transactions, live 8 (HHSN272201700082C and others matched on their contract number only).
+    _tx_piid_prefix_case(srv)
+
+
+def test_transaction_keyword_that_starts_contract_numbers_goes_live_hot(hot):
+    ask(hot, "POST", "/api/v2/search/spending_by_award_count/", {"filters": {"keywords": ["TO"]}})  # attaches it
+    assert hot._hot("piid_prefix")  # the guard reads the PIID-sorted table there
+    _tx_piid_prefix_case(hot)
+
+
 @pytest.mark.parametrize("block,path", [(1024, "kw"), (1024, "kw-list"), (1024, "award"), (1, "award"), (2, "award"),
                                         (3, "award")])
 def test_transaction_keywords_same_with_hot(hot, monkeypatch, block, path):
