@@ -1,7 +1,9 @@
 """Pure, bounded HTML parsing helpers shared with the isolated worker."""
 from __future__ import annotations
 import hashlib
+import json
 import re
+from pathlib import Path
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -25,6 +27,18 @@ _SECTION_CITE_RE = re.compile(
 )
 # En and em dashes, non-breaking hyphens and minus signs, as people paste cites.
 _DASHES_RE = re.compile("[\u2010-\u2015\u2212]")
+
+# Hand-kept fixes for Acquisition.gov's own misfiled deviation links and dates.
+OVERRIDES: dict[str, Any] = json.loads(Path(__file__).with_name("deviation_overrides.json").read_text("utf-8"))
+_LINK_OVERRIDES = {(o["part"], o["posted"]): o for o in OVERRIDES["links"]}
+
+
+def _rewrite_host(url: str) -> str:
+    """A posted link on a known wrong Acquisition.gov host (a staging site), moved to the real one."""
+    parsed = urlsplit(url)
+    host = OVERRIDES["host_rewrites"].get((parsed.hostname or "").lower())
+    return urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment)) if host else url
+
 
 def _source_id(kind: str, url: str) -> str:
     return f"{kind}-{hashlib.sha256(url.encode('utf-8')).hexdigest()[:20]}"
@@ -232,11 +246,13 @@ def _parse_index(html: bytes, source_url: str) -> list[dict[str, Any]]:
             if not href:
                 continue
             try:
-                url = _validated_url(urljoin(source_url, href))
+                url = _validated_url(_rewrite_host(urljoin(source_url, href)))
             except ValueError:
                 index_warnings.append("An agency-deviation link was skipped because it is outside permitted HTTPS Acquisition.gov sources; the deviation count excludes that link.")
                 skipped_agencies.append(_agency_name(link))
                 continue
+            fix = _LINK_OVERRIDES.get((part, url))
+            url = fix["url"] if fix else url
             deviations.append(
                 {
                     "source_id": _source_id("agency-deviation", url),
@@ -247,13 +263,14 @@ def _parse_index(html: bytes, source_url: str) -> list[dict[str, Any]]:
                     "index_occurrence": occurrence,
                     "issuance_date": None,
                     "updated_date": None,
-                    "effective_date": None,
+                    "effective_date": OVERRIDES["effective_dates"].get(url),
                     "expiration_date": None,
                     "applicability_text": None,
                     "retrieved_at": None,
                     "content_sha256": None,
                     "text_extraction_status": "not_retrieved",
-                    "warnings": ["Dates and applicability require retrieval of the official document."],
+                    "warnings": ["Dates and applicability require retrieval of the official document."]
+                    + ([fix["note"]] if fix else []),
                 }
             )
         results.append(

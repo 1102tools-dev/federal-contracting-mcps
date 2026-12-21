@@ -7,6 +7,7 @@ ARG RELEASE_SHA=development
 ENV RELEASE_SHA=$RELEASE_SHA NODE_ENV=production COPY_DB=/data/acquisition-gov.sqlite
 WORKDIR /app
 COPY servers/acquisition-gov-mcp/server.json servers/acquisition-gov-mcp/server.json
+COPY servers/acquisition-gov-mcp/src/acquisition_gov_mcp/deviation_overrides.json servers/acquisition-gov-mcp/src/acquisition_gov_mcp/deviation_overrides.json
 COPY deploy/shared deploy/shared
 COPY deploy/acquisition-gov/package.json deploy/acquisition-gov/tools-contract.json deploy/acquisition-gov/
 COPY deploy/acquisition-gov/src deploy/acquisition-gov/src

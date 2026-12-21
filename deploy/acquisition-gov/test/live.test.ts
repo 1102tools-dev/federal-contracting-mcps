@@ -48,6 +48,7 @@ const PAGES = [
   {name: "package part 10 fixture", kind: "html", file: join(PACKAGE_FIXTURES, "rfo-part-10.html"), part: 10},
   {name: "package faq fixture", kind: "html", file: join(PACKAGE_FIXTURES, "rfo-guidance.html"), resource: "faq"},
   {name: "part 1 page as the index", kind: "index", file: join(FIXTURES, "part-1.html.gz"), url: RFO_INDEX_URL},
+  {name: "misfiled deviation links", kind: "index", file: join(FIXTURES, "misfiled-index.html"), url: RFO_INDEX_URL},
 ];
 
 const bodyOf = (file: string) => {
@@ -72,6 +73,25 @@ test("saved acquisition.gov pages parse exactly as the copy's loader parses them
     }
     assert.deepEqual(JSON.parse(JSON.stringify(parsed)), want, page.name);
   }
+});
+
+test("acquisition.gov's misfiled deviation links and known dates are corrected", async () => {
+  const body = bodyOf(join(FIXTURES, "misfiled-index.html"));
+  const parsed = await parseIndexPage(new TextDecoder().decode(body), body.byteLength, RFO_INDEX_URL);
+  const part = (n: number) => parsed.parts!.find(p => p.part === n)!;
+  const up = "https://www.acquisition.gov/sites/default/files/page_file_uploads/";
+  const p42 = part(42).agency_deviations;
+  // SEC's Part 42 link goes through a staging host: listed on the real host, as under Part 9.
+  assert.equal(p42.length, 4);
+  assert.deepEqual(part(42).warnings, []);
+  assert.equal(p42[0].source_url, `${up}SEC_RFO_Deviation_Part-9and42.pdf`);
+  assert.equal(p42[0].source_id, part(9).agency_deviations[0].source_id);
+  // USDA's Part 42 link points at its Part 12 memo.
+  assert.equal(p42[1].source_url, `${up}USDA_RFO_Deviation_Part-42.pdf`);
+  assert.match(p42[1].warnings.join(" "), /Part 12 memo/);
+  // SSA's Part 43 link points at a memo that doesn't cover Part 43.
+  assert.deepEqual(part(43).agency_deviations.map((d: any) => d.source_url), [`${up}SSA_RFO_Deviation_Part-6-11-18-39-43.pdf`]);
+  assert.deepEqual(p42.map((d: any) => d.effective_date), [null, null, "2025-11-03", "2026-11-16"]);
 });
 
 test("URLs join and validate as urllib and the package do", () => {

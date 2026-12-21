@@ -17,7 +17,7 @@ import worker, {callTool, handleMessage} from "../src/worker.ts";
 import {casefold} from "../src/casefold.ts";
 import {dumps} from "../src/pyjson.ts";
 import {cpLen, cpSlice, pySorted, splitlines, squash, strip} from "../src/text.ts";
-import {TOOLS, plainSourceError, plainWarning, plainWarnings} from "../src/tools.ts";
+import {NO_EFFECTIVE_DATE, OVERRIDES, TOOLS, plainSourceError, plainWarning, plainWarnings} from "../src/tools.ts";
 import {d1} from "./d1.ts";
 import {fixtureDatabase} from "./fixture.ts";
 
@@ -280,6 +280,24 @@ test("explicit effective-date sentence is returned only in its selected range", 
   assert.equal(other.effective_date, null);
 });
 
+test("a hand-checked effective date wins over the PDF's; a missing one says date not stated", async () => {
+  const source_id = "agency-deviation-20da883fc4477be46f14";
+  const plain = await data("get_rfo_agency_deviation", {source_id, page_start: 1, page_end: 1});
+  assert.equal(plain.effective_date, null);
+  assert.ok(plain.warnings.includes(NO_EFFECTIVE_DATE));
+  const dates = OVERRIDES.effective_dates as Record<string, string>;
+  dates[plain.source_url] = "2026-11-16";
+  try {
+    for (const page_end of [1, 2]) {
+      const fixed = await data("get_rfo_agency_deviation", {source_id, page_start: 1, page_end});
+      assert.equal(fixed.effective_date, "2026-11-16");
+      assert.ok(!fixed.warnings.includes(NO_EFFECTIVE_DATE));
+    }
+  } finally {
+    delete dates[plain.source_url];
+  }
+});
+
 // Three affected official PDFs saved as three-page excerpts, for bounded regressions.
 for (const name of ["doe-part19", "hhs-amendment3", "nasa-part13"]) {
   test(`saved ${name} PDF: loader and Worker match Python for selected ranges`, async () => {
@@ -295,7 +313,7 @@ for (const name of ["doe-part19", "hhs-amendment3", "nasa-part13"]) {
       const [text, status, warnings, fields, total, end] = range.expected;
       assert.equal(actual.page_numbered_text, text);
       assert.equal(actual.text_extraction_status, status);
-      assert.deepEqual(actual.warnings, warnings);
+      assert.deepEqual(actual.warnings, fields.effective_date === null ? [...warnings, NO_EFFECTIVE_DATE] : warnings);
       for (const [key, value] of Object.entries(fields)) assert.equal(actual[key], value, key);
       assert.equal(actual.total_pages, total);
       assert.equal(actual.page_end, end);

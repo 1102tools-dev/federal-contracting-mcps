@@ -26,7 +26,7 @@ from ._html import (
     _source_id, _validated_url, _validate_html_body, _main_content, _text_lines, _validate_heading, _section_number, _section_alternate, _validate_chunk_inputs, _extract_section, _chunk, _part_from_card, _agency_name, _parse_index, _parse_html_document
 )
 from ._pdf import _normalize_date, _labeled_date, _extract_document_fields, _read_pdf
-from . import __version__, _tool_errors
+from . import __version__, _html, _tool_errors
 from ._throughput import AcquisitionGovPacer
 from ._pacing import (
     FederalApiPacer,
@@ -59,6 +59,8 @@ _CURL_FALLBACK_COOLDOWN_SECONDS = 300.0
 # Share the memory budget: never run a PDF and HTML parser child together.
 _pdf_slots = asyncio.Semaphore(1)
 _html_slots = _pdf_slots
+NO_EFFECTIVE_DATE = ("effective_date: date not stated in the pages read; "
+                     "check the official PDF before relying on an effective date.")
 MAX_HTML_PARSE_SECONDS = 40
 CACHE_TTL_SECONDS = 300.0
 
@@ -833,6 +835,10 @@ async def get_rfo_agency_deviation(
         warnings.append(
             f"The same source appears {len(discovered)} times in the official index; duplicate metadata was preserved."
         )
+    # A hand-checked date wins over one read from the PDF (an attached older memo can supply the wrong one).
+    fields = fields | {"effective_date": _html.OVERRIDES["effective_dates"].get(target["source_url"], fields.get("effective_date"))}
+    if fields["effective_date"] is None:
+        warnings.append(NO_EFFECTIVE_DATE)
     return {
         **target,
         **fields,
