@@ -447,19 +447,60 @@ OBLIGATION = "award_sum_obligation"
 # transactions; the DHS NAICS 541512 FY2024 IDV count was 45 against live's 46 (DTCG2303AHFG127, begun 2003, missing).
 # The trace in the copy: the award's earliest transaction is not its base (modification 0), award_has_base false
 # (441k of 77M awards on 2026-12-21, nearly all last active before FY2012). Every answer that reads such an award's
-# totals, dates, membership or transactions passes ("award_history_before_copy"). Not caught: an award whose base
-# row sits in the copy dated before FY2007 (a stray row USAspending re-exported; 17 awards on 2026-12-21).
-HISTORY_COLS = frozenset({"award_has_base"})
-INCOMPLETE_SQL = "a.award_has_base IS NOT TRUE"
+# totals, dates, membership or transactions passes ("award_history_before_copy").
+# Also short: an award whose base row sits in the copy dated before FY2007 (a stray row USAspending re-exported; 17
+# awards on 2026-12-21). The copy holds the base and its later actions but none of the actions between the base and
+# FY2007. Second-round sweep 2026-12-21: 223034416 (FDA, base 2003-05-01, a P00006 on 2026-12-14) showed Award Amount
+# $11,108.67 and 2 transactions; live $131,839.81 and 3 (modification 4 of 2005-05-01 is not in the copy). Such an
+# award counts as short whenever its first action is before FILES_START (_early_base for the columns without dates).
+FILES_START = "2006-10-01"  # the contract files' first action date (FY2007)
+HISTORY_COLS = frozenset({"award_has_base", "award_first_action_date"})
+INCOMPLETE_SQL = f"(a.award_has_base IS NOT TRUE OR a.award_first_action_date < DATE '{FILES_START}')"
 
 
 def _history_short(rows: list[tuple], date_i: int, mod_i: int, key_i: int) -> bool:
     """Whether these transactions (all of one award) miss history before the copy: the earliest is not the base
-    (as award_has_base reads it; no dated row: not provable either)."""
+    (as award_has_base reads it; no dated row: not provable either), or it is dated before the contract files."""
     dated = [r for r in rows if r[date_i] is not None]
     if not dated:
         return True
-    return min(dated, key=lambda r: (r[date_i], r[key_i] or ""))[mod_i] != "0"
+    first = min(dated, key=lambda r: (r[date_i], r[key_i] or ""))
+    return first[mod_i] != "0" or str(first[date_i])[:10] < FILES_START
+
+
+def _early_base() -> frozenset[str]:
+    """Award keys whose base is in the copy but dated before FILES_START (see INCOMPLETE_SQL): for answers that read
+    columns without award_first_action_date (the IDV children side table). Once per copy (about 0.1 s)."""
+    SNAP.refresh()
+    key = _warm_key()
+    with _WARM_LOCK:
+        if key is not None and _WARM["key"] == key and "early_base" in _WARM["data"]:
+            return _WARM["data"]["early_base"]
+    db, _ = _connections()
+    got = frozenset(r[0] for r in db.execute(
+        "SELECT contract_award_unique_key FROM awards a WHERE a.award_has_base "
+        f"AND a.award_first_action_date < DATE '{FILES_START}'").fetchall())
+    if key is not None:
+        _warm_put(key, "early_base", got)
+    return got
+
+
+def _short_award(has_base: Any, key: Any) -> bool:
+    """Whether an award (its award_has_base and key) holds history before the copy (INCOMPLETE_SQL)."""
+    return has_base is not True or key in _early_base()
+
+
+def _idv_short(db: Any, award_id: str) -> bool:
+    """Whether an IDV holds history before the copy (INCOMPLETE_SQL). Its children and grandchildren lists, activity
+    and amounts then miss the orders placed before the contract files that never had a later action: live lists
+    them. Second-round sweep 2026-12-21: ING05WRCN0500 (begun 2005) listed 10 child awards against live's 15
+    (ING05500W0001-W0005, 2005-08 to 2006-05, missing), GS05P04GAC0181 12 against 16."""
+    if _keys_ok(db) and _display(db, ("award_has_base",)):
+        got, _names = _display_by_rowid(db, "award_has_base", _rowids_by_key(db, [award_id]))
+        row = got[0][1:] if got else None
+    else:
+        row = db.execute("SELECT award_has_base FROM awards WHERE contract_award_unique_key = ?", [award_id]).fetchone()
+    return row is None or _short_award(row[0], award_id)
 
 
 SUPPORTED_FILTERS = {
@@ -995,6 +1036,10 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
         elif dt == "action_date":
             where.append("a.action_date BETWEEN ? AND ?")
             args += [start, end]
+        elif dt in ("date_signed", "new_awards_only") and relax_history:
+            # Its signing is on or before the copy's first action of it: in the window only if that is not before.
+            where.append("a.award_first_action_date >= ?")
+            args.append(start)
         elif dt in ("date_signed", "new_awards_only"):
             # The award's first action (its signing) falls in the window. Counts can differ slightly from live.
             where.append("a.award_first_action_date BETWEEN ? AND ?")
@@ -1084,7 +1129,8 @@ def _history_guard(db: Any, history: list, strict: tuple[str, list[Any]] | None 
     `history` is what _from_where put there. Without `strict` (award search: its rows show Award Amount and Start
     Date, and its sorts read them) any such award that could match passes. With `strict` (counts, which read
     membership only): it passes when such an award matches the relaxed filters but not the copy's own (live counts
-    it, the copy does not), or when `amounts` (an award amount filter: its total is unknown) and any could match."""
+    it, the copy does not), or when `amounts` (an award amount filter or a signing-date window: its total or signing
+    date is unknown) and any could match."""
     hsql, hargs = history[0]
     if strict is None or amounts:
         if db.execute("SELECT 1" + hsql + " LIMIT 1", hargs).fetchone():
@@ -1254,7 +1300,12 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
         _rekey_awards_guard(db, fts, {**contract_filters, "award_type_codes": codes})
         history: list = []
         frm, args = _from_where(db, {**contract_filters, "award_type_codes": codes}, fts, history=history)
-        _history_guard(db, history, (frm, args), amounts=bool(contract_filters.get("award_amounts")))
+        # A signing-date window (date_signed, new_awards_only) reads its signing date, which the copy does not hold:
+        # second-round sweep 2026-12-21, Coast Guard NAICS 334511 signed in FY2025: the copy counted 256 contracts,
+        # live 208; the 48 more were awards begun before the copy whose first action in the copy is in FY2025.
+        signed = any(isinstance(p, dict) and p.get("date_type") in ("date_signed", "new_awards_only")
+                     for p in contract_filters.get("time_period") or [])
+        _history_guard(db, history, (frm, args), amounts=bool(contract_filters.get("award_amounts")) or signed)
         counts[group] = db.execute("SELECT count(*)" + frm, args).fetchone()[0]
     # Without the assistance copy, a PIID-shaped id never names a grant, loan or other assistance award (those use
     # FAIN/URI) and other questions are answered for contracts and IDVs only (said in messages).
@@ -1390,6 +1441,8 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     db, _ = _connections()
     if not _key_exists(db, award_id):
         raise Pass("idv_not_in_copy")
+    if _idv_short(db, award_id):
+        raise Pass("idv_history_before_copy")
     if kind == "child_awards":
         cond, args = "a.parent_award_id_piid = ? AND a.parent_award_agency_id = ? AND a.award_or_idv_flag = 'AWARD'", [piid, agency]
     elif kind == "child_idvs":
@@ -1414,9 +1467,17 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("pending_fpds_deletes")
     # A child with history before the copy (see INCOMPLETE_SQL): its amount and start date are short, so it may
     # sit anywhere in live's order. The in-memory path checks its list below.
+    early = sorted(_early_base())
+    short = "a.award_has_base IS NOT TRUE" + (
+        f" OR a.contract_award_unique_key IN ({','.join('?' * len(early))})" if early else "")
     if (src == "hot.idv_kids" or kind == "grandchild_awards") and db.execute(
-            f"SELECT 1 FROM {src} a WHERE {cond} AND a.award_has_base IS NOT TRUE LIMIT 1", args).fetchone():
+            f"SELECT 1 FROM {src} a WHERE {cond} AND ({short}) LIMIT 1", [*args, *early]).fetchone():
         raise Pass("award_history_before_copy")
+    # A child IDV with history before the copy: its grandchildren list misses the orders placed before (_idv_short).
+    if kind == "grandchild_awards" and db.execute(
+            f"SELECT 1 FROM {src} a WHERE a.parent_award_id_piid = ? AND a.parent_award_agency_id = ? "
+            f"AND a.award_or_idv_flag = 'IDV' AND ({short}) LIMIT 1", [piid, agency, *early]).fetchone():
+        raise Pass("idv_history_before_copy")
     if _kids_source(db, CHILD_COLS) == "hot.idv_kids":  # every child and grandchild has a parent PIID
         # Sorted by parent PIID: the filter, sort and page run in SQL (an IDV can have 700k+ children).
         rows = db.execute(f"SELECT {CHILD_COLS} FROM hot.idv_kids a WHERE {cond} ORDER BY a.\"{col}\" {order} "
@@ -1434,7 +1495,7 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
         mine = [r for r in every if r[ai] == agency and r[fi] == want]
         _rekeyed_award(*(r[ki] for r in mine))
         bi = names.index("award_has_base")
-        if any(r[bi] is not True for r in mine):
+        if any(_short_award(r[bi], r[ki]) for r in mine):
             raise Pass("award_history_before_copy")
         present = sorted((r for r in mine if r[ci] is not None), key=lambda r: (r[ci], r[ki]), reverse=(order == "DESC"))
         nulls = sorted((r for r in mine if r[ci] is None), key=lambda r: r[ki], reverse=(order == "DESC"))
@@ -1519,6 +1580,8 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
     db, _ = _connections()
     if not _key_exists(db, award_id):
         raise Pass("idv_not_in_copy")
+    if _idv_short(db, award_id):
+        raise Pass("idv_history_before_copy")
     hide = bool(body.get("hide_edge_cases"))
     cols = ACT_KEY_COLS + (ACT_EDGE_COLS if hide else "")
     def keep(a):
@@ -1535,6 +1598,8 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
     kids = [(a, False, award_id) for a in level1 if keep(a)]
     parents = [p for p in level1 if p["award_or_idv_flag"] == "IDV" and p["award_id_piid"] is not None
                and p["awarding_sub_agency_code"] is not None]
+    if any(_short_award(p["award_has_base"], p["contract_award_unique_key"]) for p in parents):
+        raise Pass("idv_history_before_copy")  # a child IDV's grandchildren miss orders before the copy (_idv_short)
     if parents:
         piids = list(dict.fromkeys(p["award_id_piid"] for p in parents))
         by_parent = {}
@@ -1544,7 +1609,7 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             kids += [(a, True, p["contract_award_unique_key"]) for a in by_parent.get(p["award_id_piid"], [])
                      if a["parent_award_agency_id"] == p["awarding_sub_agency_code"] and keep(a)]
     _rekeyed_award(*(k[0]["contract_award_unique_key"] for k in kids))
-    if any(k[0]["award_has_base"] is not True for k in kids):
+    if any(_short_award(k[0]["award_has_base"], k[0]["contract_award_unique_key"]) for k in kids):
         raise Pass("award_history_before_copy")  # its amount is short: live's order and page differ (INCOMPLETE_SQL)
     total = len(kids)
     present = sorted((k for k in kids if k[0][OBLIGATION] is not None),
@@ -3283,11 +3348,14 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
     db, _ = _connections()
     if not _key_exists(db, award_id):
         raise Pass("idv_not_in_copy")
+    if _idv_short(db, award_id):
+        raise Pass("idv_history_before_copy")
     kids = _children(db, piid, agency)
     child_idvs = [r for r in kids if r[3] == "IDV"]
     child_awards = [r for r in kids if r[3] == "AWARD"]
     # Grandchildren: every award under a child IDV, at any depth (USAspending's rollup less the direct children).
     grand: list[tuple] = []
+    idvs = list(child_idvs)  # every IDV under it, at any depth
     seen = {(piid, agency)}
     queue = [(r[0], r[1]) for r in child_idvs]
     while queue:
@@ -3300,12 +3368,15 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
         for r in _children(db, *key):
             if r[3] == "IDV":
                 queue.append((r[0], r[1]))
+                idvs.append(r)
             else:
                 grand.append(r)
+    if any(_short_award(r[5], r[4]) for r in idvs):
+        raise Pass("idv_history_before_copy")  # its awards miss the orders placed before the copy (_idv_short)
     if len(child_awards) + len(grand) > MAX_SUM_AWARDS:
         raise Pass("idv_too_many_awards_to_sum")
     _rekeyed_award(award_id, *(r[4] for r in child_awards + grand))
-    if any(r[5] is not True for r in child_awards + grand):
+    if any(_short_award(r[5], r[4]) for r in child_awards + grand):
         raise Pass("award_history_before_copy")  # its transactions sum short (INCOMPLETE_SQL)
     return _idv_amounts_out(award_id, len(child_idvs), _sums(db, child_awards), _sums(db, grand))
 

@@ -323,8 +323,15 @@ table id equals the verified one. Otherwise the code still passes (`category_sub
   amounts left out); award counts pass when one matches that reduced window but not the copy's own, or could match
   an award amount filter; its transactions, award detail, and its parent IDV's children, activity and amounts pass
   (`award_history_before_copy`). The exact answer needs each award's pre-FY2007 total and signing date (USAspending's
-  database dump has them). Not caught: an award whose base row sits in the copy dated before FY2007 (a stray row
-  re-exported later; 17 awards).
+  database dump has them). An award whose base row sits in the copy dated before FY2007 (a stray row re-exported
+  later; 17 awards on 2026-12-21) is short the same way: it holds the base and later actions but none in between
+  (second-round sweep 2026-12-21: 223034416, base 2003, the copy $11,108.67 and 2 transactions, live $131,839.81 and
+  3), so an award counts as short when its first action is before FY2007 too. A count with a signing-date window
+  (`date_signed`, `new_awards_only`) passes when such an award's first action in the copy is on or after the window's
+  start: its real signing is earlier and unknown (Coast Guard NAICS 334511 signed in FY2025: the copy 256, live 208).
+  An IDV begun before the copy (or with a child IDV that was) misses the orders placed before FY2007 that never had
+  a later action, which live lists: its children, grandchildren, activity and amounts pass
+  (`idv_history_before_copy`; ING05WRCN0500: the copy 10 child awards, live 15).
 - IDV amounts (`get_idv_amounts`): live adds the children's and grandchildren's File C account obligations and
   outlays and their award outlays; the contract files carry none, and a null reads as "none reported" (2026-12-21:
   47QSWA18D008Q child account obligations live $258.9M, the copy null). It passes (`idv_amounts_file_c`) until the

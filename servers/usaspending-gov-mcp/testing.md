@@ -46,6 +46,13 @@ Live tests are paced 1-2 seconds apart automatically. A few tests in the default
 
 ## History
 
+### 2026-12-21 Sweep, Second Round: More Old-Award Gaps on the Copy
+
+- **Silent error, base row before FY2007:** 17 awards have their base row in the copy dated before the contract files start (FY2007) but none of the actions between it and FY2007. 223034416 (base 2003, closed out 2026-12-14) showed Award Amount $11,108.67 and 2 transactions; live $131,839.81 and 3 (modification 4 of 2005 is not in the copy). Such an award now counts as begun before the copy: searches it could be in, its transactions and its parent IDV's answers go to live.
+- **Silent error, signing-date counts:** award counts with `date_type` `date_signed` or `new_awards_only` counted awards begun before the copy by their first action in the copy. Coast Guard NAICS 334511 signed in FY2025: copy 256 contracts, live 208 (the 48 more were old awards whose first action in the copy is in FY2025). Such counts now go to live when one of those awards could be in the window.
+- **Silent error, old IDVs:** an IDV begun before FY2007 missed the orders placed under it before then that never had a later action. ING05WRCN0500 listed 10 child awards, live 15 (W0001-W0005, 2005-2006); GS05P04GAC0181 12, live 16. Its children, grandchildren, activity and amounts now go to live, and so do an IDV's grandchildren, activity and amounts when one of its child IDVs began before FY2007.
+- **Tests:** 4 new copy tests and 1 extended (fail before, pass after); copy suite **328 passed**.
+
 ### 2026-12-21 Sweep: Old Awards and IDV Amounts on the Copy
 
 - **Silent error, awards begun before FY2007:** the copy's contract files start at FY2007, so an award begun earlier holds only part of its history there. Answers read that part as the whole: DTFT6004D00013 (begun 2004, live $21.7M) came back $0.00 with a 2008 start date; NAS902007's transactions listed 9 of 49; award counts missed old awards whose latest action reaches the window (DHS NAICS 541512 FY2024 IDVs: copy 45, live 46, the missing one begun 2003). The copy now sends to live any award search such an award could appear in, any count it would change, and its transactions, award detail and parent IDV's children, activity and amounts.
