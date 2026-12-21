@@ -430,3 +430,41 @@ test("get_opportunity flags PDFs whose image-less pages were never OCRed (Decemb
   const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 0}}}, env);
   assert.equal(res2.result.structuredContent.attachment_text.status, "partly_unreadable");
 });
+
+test("get_opportunity says when a bundle stopped at the time limit or skipped files (December 2026 sweep: 205-link notice)", async () => {
+  // A 205-link notice hit the per-notice time limit after 148 files. The answer said "9 of 148 attachments"
+  // and nothing about the 56 links never read or the oversized drawing set, so the bundle looked complete.
+  clearAttachmentBundleCache();
+  const id = "69f715478a7e498ea844802a588fe4bd";
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-20T00:00:00Z"),
+    JSON.stringify("2026-12-20"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "N4008527R0001", "HVAC repair", "Solicitation", "2026-12-20", "2026-12-20 12:00:00", "Desc.");
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-21T04:04:00Z",
+    total_links: 205,
+    files: [
+      {filename: "4153020.pdf", status: "ok_ocr", chars: 40, pdf_pages: 1, scanned_pages: 1, text: "--- Page 1 ---\nMECHANICAL DEMOLITION PLAN"},
+      {filename: "SOW.pdf", status: "ok", chars: 30, pdf_pages: 1, scanned_pages: 0, text: "--- Page 1 ---\nStatement of work"},
+    ],
+    skipped: [
+      {filename: "DrawingsAsOne.pdf", status: "skipped_oversized"},
+      {status: "notice_time_capped", remaining_links: 56},
+    ],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const notes: string[] = res.result.structuredContent.notes;
+  assert.ok(notes.some(n => /56 more attachment links .*not read yet.*sam\.gov/.test(n)), JSON.stringify(notes));
+  assert.ok(notes.some(n => /1 attachment could not be extracted.*DrawingsAsOne\.pdf.*attachments\.skipped/.test(n)), JSON.stringify(notes));
+
+  // A complete bundle with nothing skipped gets no such notes.
+  clearAttachmentBundleCache();
+  const env2: any = {...env, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: {...bundle, skipped: []}})};
+  const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env2);
+  assert.ok(!res2.result.structuredContent.notes.some((n: string) => /not read yet|could not be extracted/.test(n)), JSON.stringify(res2.result.structuredContent.notes));
+});
