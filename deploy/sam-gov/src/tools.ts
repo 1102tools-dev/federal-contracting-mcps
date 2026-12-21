@@ -41,9 +41,11 @@ const KEYWORD_AWARDEE_NOTE = "Keywords match notice titles and descriptions only
 
 /** SAM.gov's files began giving "NONE" (No Set aside used) on 2025-05-31; earlier notices with no set-aside leave
  *  the code blank. December 2026: NONE over FY2023-FY2025 counted 9,501 notices, every one posted from June 2025,
- *  while 186,439 notices posted in 2023 alone have a blank code. */
+ *  while 186,439 notices posted in 2023 alone have a blank code. Most notices with no set-aside still leave it
+ *  blank after that date: solicitations posted November 1 to December 20, 2026 were 7,601 blank (5,587 DLA,
+ *  1,110 Navy) vs 822 NONE, so the note goes with every NONE filter, not only dates before 2025-05-31. */
 export const SET_ASIDE_NONE_SINCE = "2025-05-31";
-export const SET_ASIDE_NONE_NOTE = `SAM.gov's files began using the set-aside code NONE on ${SET_ASIDE_NONE_SINCE}; notices posted before then with no set-aside leave the code blank, so NONE leaves them out. Group by set_aside to see the "(blank)" count (blank also covers notices that just don't say).`;
+export const SET_ASIDE_NONE_NOTE = `The set-aside code NONE marks only notices that say outright that no set-aside was used, and SAM.gov's files began using it on ${SET_ASIDE_NONE_SINCE}. Most notices with no set-aside leave the code blank, before and after that date (solicitations posted November 1 to December 20, 2026: 7,601 blank, mostly DLA and Navy, vs 822 NONE), so NONE leaves them out. Group by set_aside to see the "(blank)" count (blank also covers notices that just don't say).`;
 
 /** Notice types SAM.gov no longer posts. "Justification and Approval (J&A)" stopped in 2019 (the 77 active ones in
  *  December 2026 were posted 2017-2019; none in the 6-year archive, which has 33,507 "Justification" notices).
@@ -796,10 +798,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     q.where.push(`o.set_aside_code IN (${setAsides.map(() => "?").join(", ")})`);
     q.params.push(...setAsides);
   }
-  if (setAsides.includes("NONE")) {
-    const from = date(args, "posted_from");
-    if (from === undefined || from < SET_ASIDE_NONE_SINCE) q.notes.push(SET_ASIDE_NONE_NOTE);
-  }
+  if (setAsides.includes("NONE")) q.notes.push(SET_ASIDE_NONE_NOTE);
   const agency = str(args, "agency", 200);
   const isCanonAgency = Boolean(canonicalDepartment(agency) || canonicalSubTier(agency) || parentSubTierForOfficeAgency(agency));
   if (agency !== undefined && isCanonAgency) {
@@ -1278,7 +1277,7 @@ function relevanceScoreSql(ftsTable: string, archivedShard: boolean): string {
 
 // ---------- tools ----------
 
-export async function searchOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
+async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
   unknownKeys(args, Object.keys(TOOLS[0].inputSchema.properties));
   const includeArchived = bool(args, "include_archived");
   const includePastDeadlines = bool(args, "include_past_deadlines");
@@ -1760,6 +1759,50 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
     notes,
     source: ARCHIVED_SOURCE,
   };
+}
+
+/** One token with a digit that could be a solicitation, award or notice number (the Explorer's and alerts' test). */
+const SOLICITATION_TOKEN = /^[A-Za-z0-9][A-Za-z0-9/_.-]{2,63}$/;
+
+/** The keywords, when they are a single solicitation-number-like token and no solicitation_number is given. */
+function solicitationKeyword(args: Args): string | undefined {
+  const kw = typeof args.keywords === "string" ? args.keywords.trim() : "";
+  if (!kw || !SOLICITATION_TOKEN.test(kw) || !/\d/.test(kw)) return undefined;
+  if (typeof args.solicitation_number === "string" && args.solicitation_number.trim()) return undefined;
+  return kw;
+}
+
+/** Keywords search titles and descriptions only, so a solicitation number typed as keywords answered "No active
+ *  notices matched" (December 2026: N6264927R0010, an open Navy solicitation, and N6247027C0001, Ferrovial's
+ *  $39.9M award notice), while the Explorer and saved alerts already read such a token as a solicitation number.
+ *  When a single number-like keyword matches nothing, the same question is asked by solicitation number. */
+async function withSolicitationKeyword<T extends {total_matches: number; notes: string[]}>(
+  args: Args,
+  run: (a: Args) => Promise<T>,
+): Promise<T> {
+  const first = await run(args);
+  const kw = solicitationKeyword(args);
+  if (!kw || first.total_matches !== 0) return first;
+  const bySol: Args = {...args, keywords: undefined, solicitation_number: kw};
+  if (bySol.sort === "relevance") delete bySol.sort;
+  const second = await run(bySol);
+  if (second.total_matches > 0) {
+    return {...second, notes: [`No notice has "${kw}" in its title or description, so keywords were read as a solicitation number: these are the notices filed under solicitation number ${kw}.`, ...second.notes]};
+  }
+  const scope = bool(args, "include_archived") ? "no active or archived notice" : "no active notice";
+  const idHint = NOTICE_ID.test(kw) ? ` "${kw}" looks like a notice ID; pass it to get_opportunity as notice_id.` : "";
+  const note = `Keywords search notice titles and descriptions, not solicitation or award (contract) numbers, and ${scope} has the solicitation number "${kw}" either (exact match; try it with or without dashes). An award notice is filed under its solicitation's number, so a contract number alone is not searchable here; check USAspending or SAM.gov for it.${idHint}`;
+  const notes = [...first.notes];
+  notes.splice(Math.max(0, notes.length - 1), 0, note);
+  return {...first, notes};
+}
+
+export async function searchOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
+  return withSolicitationKeyword(args, a => searchOpportunitiesOnce(db, a, now, historyDb, historyDbOlder));
+}
+
+export async function summarizeOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
+  return withSolicitationKeyword(args, a => summarizeOpportunitiesOnce(db, a, now, historyDb, historyDbOlder));
 }
 
 function oneNoticeCte(table: string, statusTable: string, hit: string) {
@@ -2501,7 +2544,7 @@ export async function getOpportunity(
   };
 }
 
-export async function summarizeOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
+async function summarizeOpportunitiesOnce(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
   unknownKeys(args, Object.keys(TOOLS[2].inputSchema.properties));
   const includeArchived = bool(args, "include_archived");
   const groupBy = str(args, "group_by", 40);
