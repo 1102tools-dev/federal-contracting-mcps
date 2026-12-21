@@ -896,7 +896,7 @@ def answer(award_id: str, lenient: bool = False) -> dict[str, Any]:
         raise Pass("award_type_unknown")
     is_idv = category == "idv"
     first = pick(txs, latest=False)
-    if first["modification_number"] != "0":
+    if first["modification_number"] != "0" or str(first["action_date"])[:10] < srv.FILES_START:
         raise Pass("award_history_before_copy")  # totals, dates and description would be short (server.INCOMPLETE_SQL)
     early = _tx_row(db, award_id, first, ("period_of_performance_start_date", "transaction_description"))
     if early["transaction_description"] != a["prime_award_base_transaction_description"] and not lenient:

@@ -451,7 +451,7 @@ def test_count_and_award_rules(srv):
     assert ask(srv, "GET", count.format(TO2))["answer"] == {"subawards": 6}
     assert ask(srv, "GET", count.format(IDV))["answer"] == {"subawards": 2}
     assert ask(srv, "GET", count.format(CALL))["answer"] == {"subawards": 0}  # base on RECENT, no rows
-    # TO1 began 2003-02-01: the bulk files leave its subawards out.
+    # TO1 began 2007-02-01 (before FY2008): the bulk files leave its subawards out.
     assert ask(srv, "GET", count.format(TO1)) == {"pass": "subaward_award_before_index"}
     # BPA1's rows name two base action dates: something is off.
     assert ask(srv, "GET", count.format(BPA)) == {"pass": "subaward_base_dates"}
