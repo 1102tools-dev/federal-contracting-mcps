@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
-import worker, {failureCategory, handleMessage} from "../src/index.ts";
+import worker, {failureCategory, handleMessage, loadStamp} from "../src/index.ts";
 import {TURNED_AWAY_HEADER} from "../../shared/edge.ts";
 import {agencyPredicate, ftsQuery, getDataStatus, getOpportunity, searchOpportunities, summarizeOpportunities, TOOLS, ToolError, HANDLERS} from "../src/tools.ts";
 
@@ -486,6 +486,61 @@ test("opportunity answers wait while a load is being written, and use one snapsh
   mark("2026-09-27T11:29:00Z");
   assert.equal((await searchOpportunities(loading, {}, NOW)).total_matches, 3);
   assert.equal((await getOpportunity(loading, {notice_id: id(1)}, NOW) as any).found, true);
+  sqlite.close();
+});
+
+test("a load that stopped part-way is reported by get_data_status and noted in every opportunity answer", async (t) => {
+  t.mock.timers.enable({apis: ["Date"], now: NOW});
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(schema);
+  for (const row of NOTICES.slice(0, 4)) {
+    const columns = Object.keys(row);
+    sqlite.prepare(`INSERT INTO opportunities (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`).run(...(Object.values(row) as any[]));
+  }
+  const put = (key: string, value: unknown) => sqlite.prepare("INSERT OR REPLACE INTO load_status (key, value) VALUES (?, ?)").run(key, JSON.stringify(value));
+  for (const [key, value] of Object.entries({file_date: "2026-09-26", loaded_at: "2026-09-26T10:20:00Z", notices: 4})) put(key, value);
+  const db = d1(sqlite);
+  const incompleteNote = (notes: string[]) => notes.filter(n => n.startsWith("INCOMPLETE LOAD"));
+
+  // A finished load: no note, status current, answers cacheable.
+  assert.deepEqual(incompleteNote((await searchOpportunities(db, {}, NOW)).notes), []);
+  const clean: any = await getDataStatus(db, {}, NOW);
+  assert.equal(clean.status, "current");
+  assert.equal(clean.load_incomplete, undefined);
+  assert.equal(await loadStamp("opportunities", db as any, NOW), JSON.stringify("2026-09-26T10:20:00Z"));
+
+  // The loader gave up on the 2026-09-27 file after its retries: the marker is over 30 minutes old (answers are
+  // served again) and load_incomplete names the part-written file.
+  put("loading_started_at", "2026-09-27T11:00:00Z");
+  put("load_incomplete", {file_date_part_written: "2026-09-27", failed_at: "2026-09-27T11:00:00Z", steps_written: 3, steps: 9,
+    error: "RuntimeError: internal detail that must not be shown"});
+  const want = "INCOMPLETE LOAD: loading the 2026-09-27 SAM.gov opportunities file stopped part-way (2026-09-27T11:00:00Z). Until the next load finishes, results may mix rows from that file with the 2026-09-26 file named in data_as_of; confirm details on SAM.gov.";
+  const search: any = await searchOpportunities(db, {}, NOW);
+  assert.equal(search.total_matches, 3);
+  assert.equal(search.data_as_of, "2026-09-26");
+  assert.deepEqual(incompleteNote(search.notes), [want]);
+  assert.deepEqual(incompleteNote(((await summarizeOpportunities(db, {group_by: "agency"}, NOW)) as any).notes), [want]);
+  const found: any = await getOpportunity(db, {notice_id: id(1)}, NOW);
+  assert.equal(found.found, true);
+  assert.deepEqual(incompleteNote(found.notes), [want]);
+  assert.deepEqual(incompleteNote(((await getOpportunity(db, {notice_id: id(999)}, NOW)) as any).notes), [want]);
+
+  const status: any = await getDataStatus(db, {}, NOW);
+  assert.equal(status.status, "load_incomplete");
+  assert.equal(status.file_date, "2026-09-26");
+  assert.deepEqual(status.load_incomplete, {file_date_part_written: "2026-09-27", failed_at: "2026-09-27T11:00:00Z", steps_written: 3, steps: 9});
+  assert.deepEqual(incompleteNote(status.notes), [want]);
+  assert.doesNotMatch(JSON.stringify(status), /internal detail/);
+  // Through the MCP handler too (it merges the entity and exclusion files' status).
+  const entities = new DatabaseSync(":memory:");
+  entities.exec(readFileSync(new URL("../entity-schema.sql", import.meta.url), "utf8"));
+  for (const kind of ["entities", "exclusions"]) entities.prepare("INSERT INTO extract_status (kind,file_name,file_date,source_url,loaded_at,row_count,sha256,database_bytes,load_seconds) VALUES (?,?,?,?,?,?,?,?,?)").run(kind, kind + ".ZIP", "2026-09-26", "https://sam.gov/public", "2026-09-26T10:00:00Z", 1, "hash", 1000, 1);
+  const tool: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_data_status", arguments: {}}}, {...env(), DB: db, ENTITY_DB: d1(entities)} as any);
+  assert.equal(tool.result.structuredContent.load_incomplete.file_date_part_written, "2026-09-27");
+  assert.deepEqual(incompleteNote(tool.result.structuredContent.notes), [want]);
+  // Answers are not cached while the load is incomplete (a cached answer would lack the note).
+  assert.equal(await loadStamp("opportunities", db as any, NOW), null);
+  entities.close();
   sqlite.close();
 });
 
