@@ -1,5 +1,5 @@
 import {dataFreshness, noMatchSummary} from "./data-freshness.ts";
-import {namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
+import {compactSQL, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
 import {ToolError, type Database} from "./public-types.ts";
 import {ENTITY_CAVEATS} from "./entity-tools.ts";
 
@@ -209,7 +209,21 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     // CROSS JOIN starts from the index candidates; D1 has no planner statistics.
     const keySource = indexed ? "json_each(?) AS c CROSS JOIN exclusions ON exclusions.rowid = c.value" : "exclusions";
     if (indexed) values.unshift(indexed.ids);
-    const matching = name ? `matched_keys AS MATERIALIZED (SELECT exclusions.rowid AS matched_rowid FROM ${keySource} WHERE ${clause}), matches AS NOT MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, exclusions.* FROM exclusions WHERE rowid IN (SELECT matched_rowid FROM matched_keys))` : `matches AS NOT MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, exclusions.* FROM exclusions WHERE ${clause})`;
+    // The name as searched comes first (rank 0), then names starting with it (1), then names that only
+    // contain its letters (2). Listed A to Z alone, "ZTE" (December 2026) showed "ENRIQUE ANTONIO HERNANDEZ
+    // TERRY" and "EYVAZ TECHNIC" first and ZTE Corporation's active exclusion on page 3.
+    const keys = [...new Set(nameQueries.map(normalizedName))];
+    const marks = keys.map(() => "?").join(", ");
+    const nameColumns = ["n", "fml", "fl"];
+    const rank = `CASE WHEN ${nameColumns.map(c => `${c} IN (${marks})`).join(" OR ")} THEN 0
+      WHEN ${nameColumns.flatMap(c => keys.map(() => `instr(${c}, ?) = 1`)).join(" OR ")} THEN 1 ELSE 2 END`;
+    const rankValues = [...nameColumns.flatMap(() => keys), ...nameColumns.flatMap(() => keys)];
+    const fml = "coalesce(exclusions.first_name, '') || ' ' || coalesce(exclusions.middle_name, '') || ' ' || coalesce(exclusions.last_name, '')";
+    const fl = "coalesce(exclusions.first_name, '') || ' ' || coalesce(exclusions.last_name, '')";
+    const matching = name ? `matched_names AS MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, ${compactSQL("exclusions.name", name)} AS n, ${compactSQL(fml, name)} AS fml, ${compactSQL(fl, name)} AS fl FROM ${keySource} WHERE ${clause}),
+      matched_keys AS MATERIALIZED (SELECT matched_rowid, ${rank} AS name_rank FROM matched_names),
+      matches AS NOT MATERIALIZED (SELECT k.name_rank, exclusions.rowid AS matched_rowid, exclusions.* FROM matched_keys k JOIN exclusions ON exclusions.rowid = k.matched_rowid)` : `matches AS NOT MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, exclusions.* FROM exclusions WHERE ${clause})`;
+    if (name) values.push(...rankValues);
     const unfiltered = !name && baseWhere.length === 0;
     const countsCte = unfiltered
       ? ""
@@ -217,7 +231,7 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     const totalExpr = unfiltered ? "s.row_count AS total_records" : "(SELECT total_records FROM counts) AS total_records";
     const activeExpr = unfiltered ? "NULL AS active_records" : "(SELECT active_records FROM counts) AS active_records";
     const result = (await db.prepare(`WITH ${matching},
-      selected AS (SELECT e.* FROM (SELECT matched_rowid FROM matches ORDER BY name COLLATE NOCASE, exclusion_id LIMIT ? OFFSET ?) k JOIN exclusions e ON e.rowid = k.matched_rowid ORDER BY e.name COLLATE NOCASE, e.exclusion_id)${countsCte}
+      selected AS (SELECT e.* FROM (SELECT matched_rowid${name ? ", name_rank" : ""} FROM matches ORDER BY ${name ? "name_rank, " : ""}name COLLATE NOCASE, exclusion_id LIMIT ? OFFSET ?) k JOIN exclusions e ON e.rowid = k.matched_rowid ORDER BY ${name ? "k.name_rank, " : ""}e.name COLLATE NOCASE, e.exclusion_id)${countsCte}
       SELECT (SELECT json_group_array(json_object('row', json_object(
         'exclusion_id', exclusion_id, 'uei', uei, 'cage_code', cage_code, 'name', name,
         'first_name', first_name, 'middle_name', middle_name, 'last_name', last_name, 'suffix', suffix,

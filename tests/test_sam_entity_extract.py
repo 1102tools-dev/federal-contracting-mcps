@@ -113,7 +113,27 @@ def test_naics_exception_suffix_is_small_with_exception_marker():
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("sam_entity_extract", root / "scripts/sam_entity_extract.py")
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-    assert mod._naics_entry("541519E") == {"naicsCode": "541519", "sbaSmallBusiness": "Y", "naicsException": "Y"}
+    assert mod._naics_entry("541519E", {"541519": "YY"}) == {"naicsCode": "541519", "sbaSmallBusiness": "Y", "naicsException": "Y",
+        "sizeStandardExceptions": [{"exception": 1, "sbaSmallBusiness": "Y"}, {"exception": 2, "sbaSmallBusiness": "Y"}]}
     assert mod._naics_entry("541330Y") == {"naicsCode": "541330", "sbaSmallBusiness": "Y"}
     assert mod._naics_entry("236220N") == {"naicsCode": "236220", "sbaSmallBusiness": "N"}
     assert mod._naics_entry("561210") == {"naicsCode": "561210"}
+
+
+def test_naics_exception_flag_comes_from_the_exception_string_not_assumed_small():
+    """E only says the code has size-standard exceptions; the exception string holds one Y/N per standard.
+    Real rows (December 2026): VWER, JV LLC 562910E with "562910NN" and BG INS, LLC 531120E/531190E with
+    "NN" were served as small (Y); SAM.gov's entity API says N for every standard (Booz Allen 541330 too)."""
+    rows = {row['uei']: row for row in m.iter_rows(FIXTURE)}
+    def entry(uei, code):
+        return next(e for e in rows[uei]['record_json']['assertions']['goodsAndServices']['naicsList'] if e['naicsCode'] == code)
+    assert entry('HC3VN1NAZNJ6', '562910') == {'naicsCode': '562910', 'sbaSmallBusiness': 'N', 'naicsException': 'Y',
+        'sizeStandardExceptions': [{'exception': 1, 'sbaSmallBusiness': 'N'}, {'exception': 2, 'sbaSmallBusiness': 'N'}]}
+    assert entry('LUAXW8SV5FL6', '531190')['sbaSmallBusiness'] == 'N'
+    small = entry('LUAXBCNV8CX6', '541330')
+    assert small['sbaSmallBusiness'] == 'Y' and [x['sbaSmallBusiness'] for x in small['sizeStandardExceptions']] == ['Y'] * 4
+    # Mixed: small only under the second standard (e.g. 541519's IT value-added reseller).
+    assert m._naics_entry('541519E', {'541519': 'NY'}) == {'naicsCode': '541519', 'sbaSmallBusiness': 'N', 'naicsException': 'Y',
+        'sizeStandardExceptions': [{'exception': 1, 'sbaSmallBusiness': 'N'}, {'exception': 2, 'sbaSmallBusiness': 'Y'}]}
+    # No exception string for the code: unknown, never assumed small.
+    assert m._naics_entry('541519E', {}) == {'naicsCode': '541519', 'naicsException': 'Y'}

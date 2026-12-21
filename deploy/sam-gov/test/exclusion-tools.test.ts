@@ -217,6 +217,34 @@ test("a person's name written Last, First finds the exclusion stored as First Mi
   assert.doesNotMatch(company.notes.join(" "), /Last, First/);
 });
 
+test("a firm's own name comes first, ahead of names that only contain the letters", async () => {
+  // December 2026: "ZTE" and "ZTE Corporation" matched 26 records listed A to Z, so the first page was
+  // "ENRIQUE ANTONIO HERNANDEZ TERRY", "EYVAZ TECHNIC" and others; ZTE Corporation's active exclusion was on page 3.
+  const {db, sqlite} = database();
+  for (const [id, name, first, middle, last, classification] of [
+    ["10", "ENRIQUE ANTONIO HERNANDEZ TERRY", "ENRIQUE", "ANTONIO HERNANDEZ", "TERRY", "Individual"],
+    ["11", "EYVAZ TECHNIC", null, null, null, "Special Entity Designation"],
+    ["12", "ZTE KANGXUN TELECOM CO., LTD.", null, null, null, "Firm"],
+    ["13", "ZTE Corporation", null, null, null, "Firm"],
+  ]) sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)")
+    .run(id, name, first, middle, last, "Active", classification);
+  for (const query of ["ZTE", "ZTE Corporation", "zte corp."]) {
+    const result = await searchExclusions(db, {entity_name: query, size: 2});
+    assert.equal(result.totalRecords, 4, query);
+    assert.deepEqual(result.excludedEntity.map((e: any) => e.exclusionIdentification.entityName), ["ZTE Corporation", "ZTE KANGXUN TELECOM CO., LTD."], query);
+    const next = await searchExclusions(db, {entity_name: query, size: 2, page: 1});
+    assert.deepEqual(next.excludedEntity.map((e: any) => e.exclusionIdentification.entityName), ["ENRIQUE ANTONIO HERNANDEZ TERRY", "EYVAZ TECHNIC"], query);
+  }
+  // A person's full name ranks first too, written either way.
+  sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)")
+    .run("14", "ANNA TERRY", "ANNA", null, "TERRY", "Active", "Individual");
+  for (const query of ["Enrique Terry", "Terry, Enrique"]) {
+    const result = await searchExclusions(db, {entity_name: query});
+    assert.equal(result.excludedEntity[0].exclusionIdentification.entityName, "ENRIQUE ANTONIO HERNANDEZ TERRY", query);
+  }
+  sqlite.close();
+});
+
 test("a U.S. state written out or a filter value no record uses never reads as a clean no-match", async () => {
   // December 2026: "Robert Edward Jones" with state_province "Texas" said "No record matched" for the
   // exclusion of Robert Edward Jones of El Paso, TX: the file stores U.S. states as USPS codes.

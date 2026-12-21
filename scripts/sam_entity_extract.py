@@ -71,7 +71,7 @@ def parse_row(line):
     naics = _list(a,33,34,r'\d{6}[YNE ]?')
     sba = _list(a,116,117,r'[A-Z0-9]{2}(?:\d{8})?')
     _list(a,35,36,r'[A-Z0-9]{4}')
-    _list(a,112,113,r'\d{6}[YNE ]{4,16}')
+    exceptions = {v[:6]: v[6:].rstrip() for v in _list(a,112,113,r'\d{6}[YNE ]{4,16}')}
     _list(a,119,120,r'(?:ANY|STA[A-Z0-9]{2}|CTY[A-Z]{2}\d{3}|MSA\d{4})')
     if a[115].strip() not in ('', 'D'):
         raise ValueError('Unexpected entity exclusion flag')
@@ -106,20 +106,28 @@ def parse_row(line):
         'businessTypes':{'businessTypeList':[{'businessTypeCode':v} for v in business],
         'sbaBusinessTypeList':[dict(sbaBusinessTypeCode=v[:2],**({'certificationExitDate':_date(v[2:])} if len(v)>2 else {})) for v in sba]}},
         'assertions':{'goodsAndServices':{'primaryNaics':row['primary_naics'],
-        'naicsList':[_naics_entry(v) for v in naics]}}}
+        'naicsList':[_naics_entry(v, exceptions) for v in naics]}}}
     return row
 
-def _naics_entry(v):
-    """One NAICS code and its small-business flag. The extract suffixes each code with Y (small),
-    N (not small) or E (small under the code's size-standard exception, e.g. 541519's IT value-added
-    reseller or 541330's military engineering); SAM.gov's entity API reports E as small (Y)."""
+def _naics_entry(v, exceptions=None):
+    """One NAICS code and its small-business flag. The extract suffixes each code with Y (small), N (not
+    small) or E: the code has size-standard exceptions (541330's military engineering, 541519's IT
+    value-added reseller), and the NAICS exception string holds one Y/N per standard, the code's own
+    standard first. E alone does not mean small: December 2026, Booz Allen's 541330E was served as small
+    while SAM.gov's entity API says N under all four standards. sbaSmallBusiness is the code's own
+    standard; sizeStandardExceptions lists each standard's flag in SAM.gov's order."""
     flag = v[6:]
     entry = {'naicsCode': v[:6]}
     if flag in ('Y', 'N'):
         entry['sbaSmallBusiness'] = flag
     elif flag == 'E':
-        entry['sbaSmallBusiness'] = 'Y'
+        flags = (exceptions or {}).get(v[:6], '')
+        if flags[:1] in ('Y', 'N'):
+            entry['sbaSmallBusiness'] = flags[0]
         entry['naicsException'] = 'Y'
+        if flags:
+            entry['sizeStandardExceptions'] = [{'exception': i + 1, 'sbaSmallBusiness': f}
+                for i, f in enumerate(flags) if f in ('Y', 'N')]
     return entry
 
 def _quarantined(fields, reason):

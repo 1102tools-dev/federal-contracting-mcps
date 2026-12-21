@@ -228,6 +228,33 @@ test("legacy cached NAICS aliases normalize to the official API key without chan
   assert.match((sqlite.prepare("SELECT record_json FROM entities WHERE uei=?").get("ABCDEFGHIJK1") as any).record_json, /naicsSmallBusinessIndicator/);
 });
 
+test("a NAICS code with size-standard exceptions loaded before exception flags were read is not claimed small", async () => {
+  // December 2026: Booz Allen Hamilton (CAGE 17038) was served sbaSmallBusiness "Y" for 541330, 541519 and
+  // 541715 because the loader read the extract's E (has exceptions) as small; SAM.gov says N under every standard.
+  const {db, sqlite} = database();
+  const legacy = {entityRegistration: {ueiSAM: "ABCDEFGHIJK1"}, assertions: {goodsAndServices: {primaryNaics: "541512", naicsList: [
+    {naicsCode: "541330", sbaSmallBusiness: "Y", naicsException: "Y"},
+    {naicsCode: "541512", sbaSmallBusiness: "N"},
+  ]}}};
+  sqlite.prepare("UPDATE entities SET record_json=? WHERE uei=?").run(JSON.stringify(legacy), "ABCDEFGHIJK1");
+  const fixed = {entityRegistration: {ueiSAM: "ABCDEFGHIJK3"}, assertions: {goodsAndServices: {primaryNaics: "541512", naicsList: [
+    {naicsCode: "541519", sbaSmallBusiness: "N", naicsException: "Y", sizeStandardExceptions: [{exception: 1, sbaSmallBusiness: "N"}, {exception: 2, sbaSmallBusiness: "Y"}]},
+  ]}}};
+  sqlite.prepare("UPDATE entities SET record_json=? WHERE uei=?").run(JSON.stringify(fixed), "ABCDEFGHIJK3");
+  const result = await searchEntities(db, {uei: "ABCDEFGHIJK1", include_sections: ["assertions"]});
+  const list = result.entityData[0].assertions.goodsAndServices.naicsList;
+  assert.equal(list[0].naicsCode, "541330");
+  assert.equal(Object.hasOwn(list[0], "sbaSmallBusiness"), false);
+  assert.equal(list[0].naicsException, "Y");
+  assert.match(list[0].sbaSmallBusinessNote, /size-standard exceptions/);
+  assert.deepEqual(list[1], {naicsCode: "541512", sbaSmallBusiness: "N"});
+  assert.ok(result.notes.some((n: string) => /size-standard exceptions/.test(n) && /SAM\.gov/.test(n)));
+  const current = await searchEntities(db, {uei: "ABCDEFGHIJK3", include_sections: ["assertions"]});
+  assert.deepEqual(current.entityData[0].assertions.goodsAndServices.naicsList, fixed.assertions.goodsAndServices.naicsList);
+  assert.ok(!current.notes.some((n: string) => /size-standard exceptions/.test(n)));
+  sqlite.close();
+});
+
 test("unfinished incremental entities refresh hides partial records until completion", async () => {
  const {db, sqlite} = database();
  sqlite.exec("INSERT INTO public_refresh_runs VALUES ('entities','applying','target','parser','{}',3,100,10,'2026-10','now','now','owner','later')");
