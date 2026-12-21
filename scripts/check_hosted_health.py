@@ -451,6 +451,15 @@ def check_usaspending_copy(services=None, now=None, request=None, asked=None):
     """One lookup_piid through the hosted USAspending endpoint must be answered by the Origin copy.
     A cached answer is never a pass: another question is asked, and all of them cached is a failure."""
     services = services or json.loads((ROOT / "deploy/services.json").read_text())
+    if request is None:
+        # The copy switched off on purpose (/health copy.mode "off": every tool answers from live) is not an outage.
+        try:
+            mode = (_verify.request(services["usaspending"]["endpoint"].removesuffix("/mcp") + "/health")
+                    .get("copy") or {}).get("mode")
+        except Exception:  # noqa: BLE001 - /health itself is the usaspending check's job
+            mode = None
+        if mode == "off":
+            return "copy switched off on purpose (answers from live); not checked"
     request = request or curl_with_headers
     asked = _COPY_ASKED if asked is None else asked
     cached = []
