@@ -216,3 +216,26 @@ test("a person's name written Last, First finds the exclusion stored as First Mi
   assert.equal(company.totalRecords, 3);
   assert.doesNotMatch(company.notes.join(" "), /Last, First/);
 });
+
+test("a U.S. state written out or a filter value no record uses never reads as a clean no-match", async () => {
+  // December 2026: "Robert Edward Jones" with state_province "Texas" said "No record matched" for the
+  // exclusion of Robert Edward Jones of El Paso, TX: the file stores U.S. states as USPS codes.
+  const {db, sqlite} = database();
+  const named = await searchExclusions(db, {entity_name: "Acme Group", state_province: "Maryland"});
+  assert.equal(named.totalRecords, 2);
+  assert.ok(named.notes.some((n: string) => /"Maryland" was searched as MD/.test(n)));
+  assert.equal((await searchExclusions(db, {state_province: "new  york"})).totalRecords, 0);
+  // A province stored as written still works; one no record uses is an error, not "No record matched".
+  assert.equal((await searchExclusions(db, {state_province: "on"})).totalRecords, 1);
+  await assert.rejects(searchExclusions(db, {entity_name: "Acme Group", state_province: "Narnia"}), (err: unknown) => err instanceof ToolError && /not used by any record/.test(err.message) && /USPS codes/.test(err.message));
+  await assert.rejects(searchExclusions(db, {state_province: "XQ"}), /not used by any record/);
+  // A real USPS code with no records is an ordinary no-match.
+  assert.equal((await searchExclusions(db, {state_province: "OH"})).totalRecords, 0);
+  // Agency codes: "Army" is not a code (the file writes USA); a real code that matches nothing here is fine.
+  await assert.rejects(searchExclusions(db, {entity_name: "Acme Group", excluding_agency_code: "Army"}), (err: unknown) => err instanceof ToolError && /excluding_agency_code "Army" is not used/.test(err.message) && /USA \(Army\)/.test(err.message));
+  assert.equal((await searchExclusions(db, {entity_name: "Acme Other", excluding_agency_code: "hhs"})).totalRecords, 0);
+  assert.equal((await searchExclusions(db, {excluding_agency_code: "hhs"})).totalRecords, 1);
+  await assert.rejects(searchExclusions(db, {entity_name: "Acme", country: "GER"}), /country "GER" is not used/);
+  assert.equal((await searchExclusions(db, {entity_name: "Acme Other", country: "USA"})).totalRecords, 0);
+  sqlite.close();
+});

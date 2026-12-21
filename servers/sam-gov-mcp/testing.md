@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **253 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **254 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 253 offline Worker tests (~1.8s)
+npm test                       # 254 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 6: Exclusion Filter Values No Record Uses
+
+- **Silent error:** `search_exclusions` matched `state_province` exactly against the file, which stores U.S. states as 2-letter USPS codes. "Robert Edward Jones" with `state_province` "Texas" returned "No record matched" and no close-name suggestion, though his exclusion record is in El Paso, TX. The same held for any filter value no record uses: `excluding_agency_code` "Army" (the file writes USA, Department of the Army) or `country` "GER" (ISO alpha-3 is DEU) could only ever return nothing, and the answer read as a clean exclusion check.
+- **Fix:** a U.S. state or territory name ("Texas", "new york", "District of Columbia") is searched as its USPS code, with a note. When a search finds nothing and its state (other than a USPS code), excluding agency code or country is used by no record in the file, the tool returns an error that says how the file writes that field instead of "No record matched". A real code that simply has no match (state "OH", agency "HHS") is still an ordinary no-match.
+- **Tests:** "a U.S. state written out or a filter value no record uses never reads as a clean no-match" (fails before the fix). Worker **253 passed, 1 skipped**.
 
 ### 2026-12-21 Sweep Round 5: Expiration Day, Archive Day, "Last, First" Exclusion Names
 
