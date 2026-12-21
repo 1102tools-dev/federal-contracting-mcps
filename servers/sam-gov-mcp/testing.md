@@ -46,6 +46,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Sweep: Attachments With No Text Shown as OK
+
+- **Silent error:** 534 attachment PDFs (3,702 pages) had no extracted text but status "ok"; `get_opportunity` listed them as `chars: 0, status: ok` with no note. Most were wage determinations; others were a QASP, amendments and conformed solicitations. Pages with no text layer went to OCR only when they listed an image, and these PDFs draw text as vector paths or nested images.
+- **Fix:** the attachments job sends every page with (almost) no text to OCR and never marks a PDF with no text "ok"; cached empty "ok" PDFs are re-extracted when their notice is next processed. The hosted tool labels any attachment with no text `no_text_extracted` and adds a note naming the files and pointing to sam.gov, so bundles saved before the fix read correctly too.
+- **Tests:** `test_image_less_pdf_with_no_text_layer_goes_to_ocr`, `test_pdf_with_no_text_at_all_is_never_ok`, `test_text_pdf_stays_ok_and_only_empty_pages_are_ocred`, `test_cached_empty_ok_pdfs_are_re_extracted` (tests/test_sam_attachments_sync.py) and the Worker test "get_opportunity never reports an attachment with no extracted text as ok". Worker **241 passed, 1 skipped**; SAM Python suites **198 passed**.
+
 ### 2026-12-19 Night: Plain-Words Errors (#447)
 
 - **Per-minute limit P2:** past the hosted limit, a call got a protocol error with no request id; it now gets the plain limit message as a tool error for that call. Unknown tool names read plainly (released hosted 1.3.25).

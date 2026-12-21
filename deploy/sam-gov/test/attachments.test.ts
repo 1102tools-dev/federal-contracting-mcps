@@ -305,3 +305,37 @@ test("get_opportunity emits a single clean note when attachment_index is request
   assert.ok(notes.some(n => /No extracted attachments are available/i.test(n)));
   assert.equal(notes.some(n => /Attachments and amendment documents are not included/i.test(n)), false);
 });
+
+test("get_opportunity never reports an attachment with no extracted text as ok (December 2026 wage determinations)", async () => {
+  // The extractor stored image-less scanned PDFs as status "ok" with no text; the manifest showed
+  // {"chars": 0, "status": "ok"} and no note, so an AI read the wage determination as empty.
+  clearAttachmentBundleCache();
+  const id = "0122245936834314b50b8a19caf9b4c7";
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-14T00:00:00Z"),
+    JSON.stringify("2026-12-14"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "W912EP27QA001", "Janitorial", "Solicitation", "2026-12-10", "2026-12-10 12:00:00", "Desc.");
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-14T05:00:00Z",
+    total_links: 2,
+    files: [
+      {filename: "SOW.pdf", status: "ok", chars: 40, pdf_pages: 1, scanned_pages: 0, text: "--- Page 1 ---\nThe contractor shall clean."},
+      {filename: "Wage Determination_Service Contract Act WD 2015-4547.pdf", status: "ok", chars: 0, pdf_pages: 10, scanned_pages: 0, text: ""},
+    ],
+    skipped: [],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const data = res.result.structuredContent;
+  assert.equal(data.attachments.files[0].status, "ok");
+  assert.equal(data.attachments.files[1].status, "no_text_extracted");
+  assert.ok(data.notes.some((n: string) => /No text could be extracted from 1 of 2 attachments.*Wage Determination_Service Contract Act WD 2015-4547\.pdf.*sam\.gov/.test(n)), JSON.stringify(data.notes));
+
+  const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 1}}}, env);
+  assert.equal(res2.result.structuredContent.attachment_text.status, "no_text_extracted");
+  assert.equal(res2.result.structuredContent.attachment_text.text, "");
+});
