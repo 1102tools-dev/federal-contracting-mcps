@@ -74,11 +74,12 @@ test("set-aside code NONE says SAM.gov only began using it on 2025-05-31", async
   const {act, hist} = fixture();
   const old: any = await summarizeOpportunities(act, {group_by: "posted_month", include_archived: true, set_aside_codes: ["NONE"], posted_from: "2022-10-01", posted_to: "2025-09-30"}, NOW, hist);
   assert.equal(old.archived_matches, 1);
-  assert.ok(has(old.notes, /began using the set-aside code NONE on 2025-05-31/), JSON.stringify(old.notes));
+  assert.ok(has(old.notes, /began using it on 2025-05-31/), JSON.stringify(old.notes));
   const search: any = await searchOpportunities(act, {set_aside_codes: ["NONE"], include_archived: true}, NOW, hist);
-  assert.ok(has(search.notes, /code NONE on 2025-05-31/));
+  assert.ok(has(search.notes, /began using it on 2025-05-31/));
+  // Round 13: after 2025-05-31 most notices with no set-aside still leave the code blank, so the note stays.
   const recent: any = await searchOpportunities(act, {set_aside_codes: ["NONE"], include_archived: true, posted_from: "2025-06-01"}, NOW, hist);
-  assert.ok(!has(recent.notes, /code NONE/));
+  assert.ok(has(recent.notes, /code NONE/));
   const sba: any = await searchOpportunities(act, {set_aside_codes: ["SBA"], include_archived: true}, NOW, hist);
   assert.ok(!has(sba.notes, /code NONE/));
 });
