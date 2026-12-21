@@ -2311,3 +2311,27 @@ test("versions posted in the same second are flagged instead of one being called
   assert.deepEqual(archived.same_second_versions, [id(63)]);
   assert.match(archived.notes.join(" "), /this one may be the current version/);
 });
+
+test("a notice on its archive date (US Eastern) is not served as active; get_opportunity says SAM.gov has archived it", async () => {
+  // December 2026: SPMYM4-27-Q-0866 (archive date 2026-12-21, deadline 16:00 UTC that day) was archived on
+  // SAM.gov at 01:07 Eastern on 2026-12-21, but the 2026-12-21 file still listed it and default search served
+  // it all day as an open solicitation. 117 notices in that file had that day's archive date.
+  const now = new Date("2026-12-21T08:45:00Z");
+  const rows = [
+    notice(31, {title: "Archives today", solicitation_number: "SPMYM4-27-Q-0866", archive_date: "2026-12-21",
+      response_deadline: "2026-12-21T06:00:00-10:00", response_deadline_utc: "2026-12-21T16:00:00Z", posted_at: "2026-12-17 19:08:55", posted_date: "2026-12-17"}),
+    notice(32, {title: "Archives tomorrow", archive_date: "2026-12-22",
+      response_deadline: "2026-12-22T14:00:00-05:00", response_deadline_utc: "2026-12-22T19:00:00Z", posted_at: "2026-12-17 10:00:00", posted_date: "2026-12-17"}),
+  ];
+  const archiving = database(true, rows);
+  assert.deepEqual(ids(await searchOpportunities(archiving, {}, now)), [32]);
+  assert.equal((await summarizeOpportunities(archiving, {group_by: "agency"}, now) as any).total_matches, 1);
+  const detail: any = await getOpportunity(archiving, {notice_id: id(31)}, now);
+  assert.match(detail.notes[0], /archive date is 2026-12-21.*most likely archived on SAM\.gov now/);
+  const full: any = await getOpportunity(archiving, {notice_id: id(31)}, now, historyDatabase([]) as any);
+  assert.match(full.notes.join(" "), /most likely archived on SAM\.gov now/);
+  const tomorrow: any = await getOpportunity(archiving, {notice_id: id(32)}, now, historyDatabase([]) as any);
+  assert.doesNotMatch(tomorrow.notes.join(" "), /most likely archived/);
+  // 03:00 UTC on 2026-12-21 is still 2026-12-20 in Eastern time: the notice is active until its archive date starts.
+  assert.deepEqual(ids(await searchOpportunities(archiving, {}, new Date("2026-12-21T03:00:00Z"))), [31, 32]);
+});

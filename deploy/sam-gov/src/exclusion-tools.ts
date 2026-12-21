@@ -69,6 +69,27 @@ function choice(args: Args, key: string, allowed: string[]): string | undefined 
   return match;
 }
 
+const COMPANY_WORDS = new Set(["inc", "incorporated", "llc", "corp", "corporation", "co", "company", "ltd", "limited", "lp", "llp", "pllc", "pc", "and", "associates", "group", "the"]);
+const PERSON_SUFFIXES = new Set(["jr", "sr", "ii", "iii", "iv", "v"]);
+/** "Last, First Middle" (the usual way lists write a person) as "First Middle Last", or undefined when the
+ *  name is not in that form. The stored exclusion names are "First Middle Last", so a search for
+ *  "Jones, Robert Edward" found nothing and said "No record matched" for an active exclusion of
+ *  Robert Edward Jones (December 2026). Company names with a comma ("Acme, Inc.") are left alone. */
+export function reorderedPersonName(name: string): string | undefined {
+  const parts = name.split(",").map(p => p.trim());
+  if (parts.length < 2 || parts.length > 3 || parts.some(p => !p)) return undefined;
+  const words = (p: string) => p.split(/\s+/).filter(Boolean);
+  const bare = (w: string) => w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const last = words(parts[0]), given = words(parts[1]), tail = parts[2] ? words(parts[2]) : [];
+  if (!last.length || last.length > 3 || !given.length || given.length > 4) return undefined;
+  if (tail.some(w => !PERSON_SUFFIXES.has(bare(w)))) return undefined;
+  if ([...last, ...given].some(w => COMPANY_WORDS.has(bare(w)))) return undefined;
+  // Jr./Sr. are dropped: the file keeps them in a separate suffix field, so "First Last" alone matches.
+  const first = given.filter(w => !PERSON_SUFFIXES.has(bare(w)));
+  if (!first.length || !first.some(w => /\p{L}/u.test(w))) return undefined;
+  return [...first, ...last].join(" ");
+}
+
 /** Both datasets are in the separate public extract database. */
 export async function getPublicDataStatus(db: Database, now = new Date()) {
   const rows = (await db.prepare("SELECT s.*, EXISTS(SELECT 1 FROM public_refresh_runs r WHERE r.kind=s.kind AND r.state='applying') AS refreshing FROM extract_status s WHERE kind IN ('entities', 'exclusions') ORDER BY kind").bind().all<Row>()).results;
@@ -142,12 +163,25 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     }
   }
   const baseWhere = [...predicates], baseValues = [...values];
-  const candidates = name ? await nameIndexCandidates(nameIndexDb, "exclusions", name) : undefined;
+  const reordered = name ? reorderedPersonName(name) : undefined;
+  const nameQueries = name ? [name, ...(reordered ? [reordered] : [])] : [];
+  let candidates: NameIndexCandidates | undefined;
+  if (nameQueries.length === 1) candidates = await nameIndexCandidates(nameIndexDb, "exclusions", name!);
+  else if (nameQueries.length > 1) {
+    // Both spellings must come from the same index generation; otherwise search without the index.
+    const found = await Promise.all(nameQueries.map(q => nameIndexCandidates(nameIndexDb, "exclusions", q)));
+    if (found.every(c => c && c.sha256 === found[0]!.sha256 && c.loadedAt === found[0]!.loadedAt)) {
+      const ids = [...new Set(found.flatMap(c => JSON.parse(c!.ids) as number[]))];
+      candidates = {ids: JSON.stringify(ids), sha256: found[0]!.sha256, loadedAt: found[0]!.loadedAt};
+    }
+  }
   const runQuery = async (indexed: NameIndexCandidates | undefined) => {
     const predicates = [...baseWhere], values = [...baseValues];
     if (name) {
-      const filter = namePredicate(["name", "coalesce(first_name, '') || ' ' || coalesce(middle_name, '') || ' ' || coalesce(last_name, '')", "coalesce(first_name, '') || ' ' || coalesce(last_name, '')"], name);
-      predicates.push(filter.sql); values.push(...filter.values);
+      const columns = ["name", "coalesce(first_name, '') || ' ' || coalesce(middle_name, '') || ' ' || coalesce(last_name, '')", "coalesce(first_name, '') || ' ' || coalesce(last_name, '')"];
+      const filters = nameQueries.map(q => namePredicate(columns, q));
+      predicates.push(filters.length === 1 ? filters[0].sql : `(${filters.map(f => f.sql).join(" OR ")})`);
+      for (const f of filters) values.push(...f.values);
     }
     const clause = `${predicates.join(" AND ") || "1=1"} AND NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='exclusions' AND state='applying')`;
     // CROSS JOIN starts from the index candidates; D1 has no planner statistics.
@@ -185,9 +219,10 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
   const possible = name && result.total_records === 0 ? await possibleNameMatches(db, {
     table: "exclusions", kind: "exclusions", columns: ["name", "coalesce(first_name, '') || ' ' || coalesce(middle_name, '') || ' ' || coalesce(last_name, '')"],
     projection: ["exclusion_id", "uei", "cage_code", "name", "first_name", "middle_name", "last_name", "classification", "state", "city", "zip_code", "address_line_1"],
-    where: baseWhere, values: baseValues, query: name, snapshot: result, nameIndexDb,
+    where: baseWhere, values: baseValues, query: reordered ?? name, snapshot: result, nameIndexDb,
   }) : {};
   const freshness = dataFreshness("exclusions", result.file_date, now);
+  const reorderNotes = reordered ? [`The name was read as "Last, First": records named "${reordered}" were searched too, as well as "${name}".`] : [];
   return {
     ...(result.total_records === 0 ? {summary: noMatchSummary(result.file_date)} : {}),
     ...possible,
@@ -199,6 +234,6 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     source: "SAM.gov public Exclusions/Public V2 extract",
     file_name: result.file_name, file_date: result.file_date, data_as_of: result.file_date,
     loaded_at: result.loaded_at,
-    notes: [...freshness.notes, ...CAVEATS],
+    notes: [...reorderNotes, ...freshness.notes, ...CAVEATS],
   };
 }

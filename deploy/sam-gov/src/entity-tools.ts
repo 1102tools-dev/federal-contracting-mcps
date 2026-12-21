@@ -1,4 +1,4 @@
-import {dataFreshness, entityNoMatchSummary} from "./data-freshness.ts";
+import {dataFreshness, easternDate, entityNoMatchSummary} from "./data-freshness.ts";
 import {compactSQL, fastGlobPredicate, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
 import type {Database} from "./public-types.ts";
 import {ToolError} from "./public-types.ts";
@@ -62,15 +62,15 @@ function codes(row: Row, key: string): string[] {
   if (!Array.isArray(parsed) || parsed.some(v => typeof v !== "string")) throw new ToolError("The public entity extract contains invalid code data.");
   return parsed;
 }
-/** True when a registration the monthly file lists as Active has passed its expiration date since then.
+/** True when a registration the monthly file lists as Active has reached its expiration date since then.
  *  SAM.gov marks a registration Inactive once it expires (December 2026: PRODAR, INC. expired 2026-12-10,
- *  Inactive on SAM.gov, still served here as "Active" from the 2026-12-06 file). Dates are compared in
- *  US Eastern time, SAM.gov's own. */
+ *  Inactive on SAM.gov, still served here as "Active" from the 2026-12-06 file). The expiration date itself
+ *  counts: at 03:30 Eastern on 2026-12-21, all five sampled registrations expiring that day were already
+ *  Inactive on SAM.gov (lastUpdateDate 2026-12-21). Dates are compared in US Eastern time, SAM.gov's own. */
 export function registrationExpiredSinceFile(status: unknown, expiration: unknown, now: Date): boolean {
   if (status !== "Active" && status !== "A") return false;
   if (typeof expiration !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(expiration)) return false;
-  const easternToday = new Date(now.getTime() - 5 * 3600_000).toISOString().slice(0, 10);
-  return expiration.slice(0, 10) < easternToday;
+  return expiration.slice(0, 10) <= easternDate(now);
 }
 
 function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | null): Row {

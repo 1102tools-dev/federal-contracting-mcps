@@ -144,7 +144,9 @@ def run(entity_file, exclusion_file, entity_count=20, exclusion_count=10):
                 db.execute('INSERT INTO extract_status (kind,file_name,file_date,source_url,loaded_at,row_count,sha256,database_bytes,load_seconds) VALUES (?,?,?,?,?,?,?,?,?)',
                            (kind,*source_metadata[kind],'public-file-fixture','2026-10-11T00:00:00Z',len(rows[kind]),hashlib.sha256(path.read_bytes()).hexdigest(),database.stat().st_size,0))
         payload=Path(temp)/'input.json'
-        payload.write_text(json.dumps({'database':str(database),'calls':calls,'now':f'{entity_date}T12:00:00Z'}))
+        # 04:00 UTC is the evening before the file date in US Eastern: the file shows registrations as of the start
+        # of its date, before registrations expiring that day turn Inactive.
+        payload.write_text(json.dumps({'database':str(database),'calls':calls,'now':f'{entity_date}T04:00:00Z'}))
         # Script resides beside src because native Node TypeScript resolves relative imports.
         with tempfile.NamedTemporaryFile(mode='w',suffix='.ts',prefix='.parity-',dir=ROOT/'deploy/sam-gov',delete=False) as script:
             script.write(NODE); script_path=Path(script.name)

@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **250 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **253 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 250 offline Worker tests (~1.8s)
+npm test                       # 253 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 5: Expiration Day, Archive Day, "Last, First" Exclusion Names
+
+- **Silent error:** `search_entities` still showed a registration as "Active" on its expiration date itself. 7 MOUNTAINS GSU JV 1 LLC (WDK8ZNLSLXK4) expires 2026-12-21 and was Inactive on SAM.gov at 03:30 Eastern that day (as were all five sampled registrations expiring that day, each with lastUpdateDate equal to the expiration date); the round 4 fix counted only dates before today.
+- **Silent error:** SAM.gov archives a notice early on its archive date (US Eastern), but that day's file still lists it, so it was served as active until the next file. SPMYM4-27-Q-0866 (archive date 2026-12-21, deadline 16:00 UTC that day) was archived on SAM.gov at 01:07 Eastern and still came back from default search as an open solicitation; 117 notices in the 2026-12-21 file had that day's archive date.
+- **Silent error:** `search_exclusions` with a person's name written "Last, First" ("Jones, Robert Edward", "Wilkerson, Ashley") returned "No record matched" for active exclusions stored as "Robert Edward Jones" and "Ashley Michelle Wilkerson"; for Jones the close-name suggestions did not include him.
+- **Fix:** the expiration date (US Eastern) counts as expired; notices on or past their archive date (US Eastern) are left out of active search and counts, and `get_opportunity` notes that SAM.gov has most likely archived them; a "Last, First Middle" name (optionally with Jr./Sr.) is also searched as "First Middle Last", with a note, while company names with a comma ("Acme, Inc.") are not reordered. The public-file parity replay runs as of 04:00 UTC on the file date (the evening before in Eastern time), so a registration expiring on the file date is judged as the file shows it.
+- **Tests:** "a registration is shown as Inactive on its expiration date itself (US Eastern)", "a notice on its archive date (US Eastern) is not served as active; get_opportunity says SAM.gov has archived it" and "a person's name written Last, First finds the exclusion stored as First Middle Last" (all fail before the fix). Worker **252 passed, 1 skipped**; SAM Python suites **159 passed**.
 
 ### 2026-12-21 Sweep Round 4: Expired Registrations, Same-Second Versions, Unnamed Failed Links
 
