@@ -336,6 +336,43 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), ready)
         self.assertEqual(client.requests, 2)
 
+    def test_download_keeps_polling_while_sam_says_file_processing_in_progress(self):
+        # SAM.gov answers a download poll for an unfinished extract with HTTP 400 errorCode FSP
+        # (seen on the first full build); that is "not ready yet", not a failure.
+        ready = gzip.compress(b'{"totalRecords":0,"entityData":[]}')
+        fsp = (b'{"detail":"File Processing in Progress. Please check again later ","errorCode":"FSP",'
+               b'"httpStatus":"400","title":"Extract File Generation is Still in Progress","type":"Still in Progress"}')
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            if len(calls) < 3:
+                raise urllib.error.HTTPError(request.full_url, 400, 'Bad Request', {}, io.BytesIO(fsp))
+            reply = io.BytesIO(ready)
+            reply.headers = {}
+            return reply
+        slept = []
+        client = A.ExtractClient(self.KEY, opener=opener, sleep=slept.append, poll_seconds=7)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = client.download('tok', Path(tmp) / 'x.json.gz')
+            self.assertEqual(path.read_bytes(), ready)
+        self.assertEqual(client.requests, 3)
+        self.assertEqual(slept, [7, 7])
+
+    def test_other_http_400_still_fails_and_fsp_past_the_wait_limit_stops(self):
+        def bad(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 400, 'Bad Request', {}, io.BytesIO(b'{"errorCode":"400","detail":"Invalid token"}'))
+        client = A.ExtractClient(self.KEY, opener=bad, sleep=lambda s: None)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(A.ExtractError, 'HTTP 400'):
+            client.download('tok', Path(tmp) / 'x.json.gz')
+        self.assertEqual(client.requests, 1)
+
+        def fsp(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 400, 'Bad Request', {}, io.BytesIO(b'{"errorCode":"FSP","title":"Extract File Generation is Still in Progress"}'))
+        client = A.ExtractClient(self.KEY, opener=fsp, sleep=lambda s: None, max_wait_seconds=0)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(A.ExtractError, 'not ready in time'):
+            client.download('tok', Path(tmp) / 'x.json.gz')
+
 
 @unittest.skipUnless(importlib.util.find_spec('starlette'), 'starlette not installed')
 class QueryServerTests(unittest.TestCase):

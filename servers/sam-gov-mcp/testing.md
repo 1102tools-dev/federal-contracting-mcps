@@ -46,6 +46,11 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Entity Copy: Waits While SAM.gov Is Still Writing an Extract
+
+- **First build stopped at the first download check:** SAM.gov answers a download check for an extract it is still writing with HTTP 400 and error code `FSP` ("File Processing in Progress"), not with a ready-later page. The entity loader treated every HTTP error as fatal, so the first full build (the active-registration extract takes SAM.gov a while to write) stopped about 24 minutes in, at its first check, and kept the live copy unchanged. A daily update whose extract was not ready at its first check would have failed the same way. Fixed: `FSP` now means "not ready, check again" until the wait limit; any other HTTP error still stops the run, and the quota reserve is still read from every reply.
+- **Tests:** `tests/test_sam_entities_origin.py`: `test_download_keeps_polling_while_sam_says_file_processing_in_progress` and `test_other_http_400_still_fails_and_fsp_past_the_wait_limit_stops` fail before the fix and pass after. The SAM.gov and origin Python suites pass (295 passed; 4 parity tests need the `mcp` package and fail the same way without this change).
+
 ### 2026-12-21 Entity Data Updated Daily From SAM.gov's Entity Management API
 
 These are fixes the owner asked for. They address the cause behind the entity findings: hosted entity data came from SAM.gov's monthly public file, which runs up to a month behind. SAM.gov publishes no public daily entity file (daily entity extracts are FOUO only), so the copy now takes each day's changed registrations from SAM.gov's Entity Management API (v4 JSON extracts, one request plus download polling per day). The copy lives on the origin server, beside the opportunity archive. It starts from the monthly file, every active and recently expired registration is replaced with SAM.gov's API record, and each finished day is applied after that. The Worker reads it first and falls back to the D1 monthly copy, labeled `degraded`, while the origin is unreachable. This change ships turned off: it goes live once the copy is built on the origin server and `ENTITY_ORIGIN` is switched on. The tool contract is unchanged.
