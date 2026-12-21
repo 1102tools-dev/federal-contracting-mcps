@@ -464,8 +464,10 @@ def award_type_sql(codes: list[str], a: str = "a.") -> tuple[str, list[Any]]:
 def award_filters(db: Any, meta: dict[str, Any], filters: dict[str, Any], *, counts: bool,
                   a: str = "a.") -> tuple[list[str], list[Any]] | None:
     """WHERE parts over aawards (alias a), or None when no assistance award can match (a contracts-only filter).
-    counts: spending_by_award_count, which reads the window without its date_type (USAspending passes no time period
-    object there, so the default rule applies)."""
+    counts: spending_by_award_count. It reads the window with its date_type, as award search does. Fourth-round sweep
+    2026-12-21: the copy read a count's window by the default rule whatever its date_type; DHS with an action_date
+    window of 2026-12-01 alone counted 236 grants and 57 direct payments, live 15 and 8 (with a last_modified_date
+    window of 2026-12-01 to 12-10, 239 grants against live's 110)."""
     unknown = set(k for k, v in filters.items() if v) - AWARD_FILTERS
     if unknown:
         raise Pass("filter_" + sorted(unknown)[0])
@@ -532,7 +534,7 @@ def award_filters(db: Any, meta: dict[str, Any], filters: dict[str, Any], *, cou
         end = p.get("end_date") or API_MAX_DATE
         if start < meta["coverage_start"]:
             raise Pass("window_before_copy")
-        dtype = None if counts else p.get("date_type")
+        dtype = p.get("date_type")
         if dtype is None:
             # An award whose history starts before the copy (agap) has its true first action before FY2008, so
             # its date_signed <= end whenever the copy's first action is (end is on or after FY2008's first day).

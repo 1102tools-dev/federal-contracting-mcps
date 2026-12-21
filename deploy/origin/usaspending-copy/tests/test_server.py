@@ -623,12 +623,33 @@ def test_transaction_keyword_rule():
         assert bool(re.search(pat, text.lower())) is hit, text
 
 
-def test_keyword_match_skips_slow_phrase_prefix():
+def test_keyword_matches_a_contract_number_prefix(srv):
+    # Fourth-round sweep 2026-12-21: live matches a keyword as a prefix of the contract number, ignoring case
+    # ("70B04C25F0000013": live 4 awards, the copy 0, so lookup_piid's fallback said "no match").
+    cnt = "/api/v2/search/spending_by_award_count/"
+    for words, want in ((["gs00q"], (0, 1)), (["GS00Q14"], (0, 1)), (["call"], (1, 0)), (["TO"], (3, 0)),
+                        (["GS00Q15"], (0, 0)), (["gs00 q"], (0, 0))):
+        srv._CACHE.clear()
+        r = ask(srv, "POST", cnt, {"filters": {"keywords": words}})["answer"]["results"]
+        assert (r["contracts"], r["idvs"]) == want, words
+    a = ask(srv, "POST", "/api/v2/search/spending_by_award/", {
+        "filters": {"keywords": ["to"], "award_type_codes": ["A", "B", "C", "D"]}, "fields": ["Award ID"],
+        "sort": "Award ID", "order": "asc"})["answer"]
+    assert [r["Award ID"] for r in a["results"]] == ["TO1", "TO2", "TO9"]
+
+
+def test_keyword_match_is_a_phrase_prefix(srv):
+    # Fourth-round sweep 2026-12-21: live matches a keyword's last word as a prefix; the copy matched an exact phrase
+    # plus a plural ("software engineer" in FY2026: copy 15 contracts, live 238, which hold "software engineering").
     from server import _keyword_match
     assert _keyword_match(["drone"]) == '"drone"*'
-    assert _keyword_match(["software", "license"]) == '"software license" OR "software licenses"'
-    assert _keyword_match(["medical", "supplies"]) == '"medical supplies"'
-    assert _keyword_match(["part", "123"]) == '"part 123"'
+    assert _keyword_match(["software", "license"]) == '"software license"*'
+    assert _keyword_match(["part", "123"]) == '"part 123"*'
+    cnt = "/api/v2/search/spending_by_award_count/"
+    for words, want in ((["systems design"], 1), (["computer systems des"], 1), (["professional oth"], 1),
+                        (["systems designs"], 0)):
+        srv._CACHE.clear()
+        assert ask(srv, "POST", cnt, {"filters": {"keywords": words}})["answer"]["results"]["contracts"] == want, words
 
 
 # ---------------------------------------------------------------------------
@@ -707,6 +728,8 @@ def test_hot_same_transactions_and_idv_answers(hot, monkeypatch):
 
 ALL_TIME = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
 DISPLAY_CALLS = [
+    ("POST", "/api/v2/search/spending_by_award_count/", {"filters": {"keywords": ["gs00q"]}}),  # hot.piid_prefix
+    ("POST", "/api/v2/search/spending_by_award_count/", {"filters": {"keywords": ["TO"]}}),
     ("GET", "/api/v2/awards/CONT_AWD_TO1_4732_GS00Q14_4732/", None),  # child order: parent IDV row too
     ("GET", "/api/v2/awards/CONT_IDV_GS00Q14_4732/", None),
     ("GET", "/api/v2/awards/CONT_IDV_BPA1_4732/", None),
@@ -772,7 +795,7 @@ def test_display_columns_cover_every_reader():
     filters = {"award_type_codes": ["A"], "agencies": [
         {"type": t, "tier": "subtier", "name": "x", "toptier_name": "y"} for t in ("awarding", "funding")],
         "award_ids": ["X"], "set_aside_type_codes": ["x"], "extent_competed_type_codes": ["x"],
-        "contract_pricing_type_codes": ["x"], "naics_codes": ["1"], "psc_codes": ["x"],
+        "contract_pricing_type_codes": ["x"], "naics_codes": ["1"], "psc_codes": ["X"],
         "award_amounts": [{"lower_bound": 1, "upper_bound": 2}],
         "place_of_performance_locations": [{"country": "USA", "state": "VA"}]}
     for dt_ in (None, "action_date", "date_signed", "last_modified_date"):
@@ -1273,6 +1296,25 @@ def test_more_categories(srv):
         kw_body = {**body, "filters": {**body["filters"], "keywords": [word]}}
         assert ask(srv, "POST", f"/api/v2/search/spending_by_category/{name}/", kw_body) == {"pass": "category_keywords"}
     assert ask(srv, "POST", "/api/v2/search/spending_by_category/cfda/", body) == {"pass": "category_cfda"}
+
+
+def test_psc_family_codes_match_every_code_under_them(srv):
+    # Fourth-round sweep 2026-12-21: live reads a listed PSC as a node of the PSC tree (DHS FY2025 ["D3"]: live 531
+    # contracts, the copy 0, matching the four-character code exactly). TO1 is R499, TO2 is D302.
+    cnt = "/api/v2/search/spending_by_award_count/"
+    for codes, want in ((["R4"], 1), (["R"], 1), (["R499"], 1), (["D3"], 1), (["D"], 1), (["D302"], 1),
+                        (["R4", "D3"], 2), (["R49"], 1), (["R42"], 0), (["Y1"], 0)):
+        srv._CACHE.clear()
+        got = ask(srv, "POST", cnt, {"filters": {"psc_codes": codes}})["answer"]["results"]["contracts"]
+        assert got == want, codes
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "psc_codes": ["R4"],
+                        "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}, "limit": 9}
+    rows = ask(srv, "POST", "/api/v2/search/spending_by_category/psc/", body)["answer"]["results"]
+    assert [r["code"] for r in rows] == ["R499"]
+    # Lower case (live refuses it) and other shapes pass.
+    for codes in (["r4"], ["D3 "], [302], ["R4999"]):
+        srv._CACHE.clear()
+        assert ask(srv, "POST", cnt, {"filters": {"psc_codes": codes}}) == {"pass": "psc_shape"}, codes
 
 
 def test_naics_category_names_come_from_the_reference_table(srv, monkeypatch):

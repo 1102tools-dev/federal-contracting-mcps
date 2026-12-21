@@ -22,6 +22,8 @@ Reads <src>/<base>/copy.duckdb read-only and writes <out>/<base>/hot.duckdb (bui
   award_key        (key_hash, contract_award_unique_key, award_rowid) sorted by key_hash = hash(key): an
                    award key lookup reads one row group (sorted strings sharing the CONT_AWD_ prefix barely prune)
   piid_key         (piid_hash, award_id_piid, award_rowid, award_or_idv_flag) sorted by piid_hash, the same for PIIDs
+  piid_prefix      (award_id_piid, award_rowid) sorted by award_id_piid: a keyword's contract-number prefix match
+                   reads only the row groups of that prefix (live matches every keyword as a PIID prefix)
   tx_kw            the transaction keyword search's table: per transaction its award_rowid, the columns the search
                    filters, sorts, shows or matches by name (TX_KW_COLS), sorted by action_date so a date window
                    reads only its own row groups; a keyword's matched award rowids, description pattern and name
@@ -360,6 +362,11 @@ def verify(src: str, final: str, base: str, end: dt.date | None, max_skew_days: 
                 bad, n = con.execute(TX_KW_TEXT_CHECK).fetchone()
                 if n != got["tx_kw"] or bad:
                     problems.append(f"tx_kw_text: {n} rows, {bad} not lined up with tx_kw")
+        if "piid_prefix" in tables and "piid_key" in tables:  # optional (older files lack it)
+            n_prefix, n_key = con.execute("SELECT (SELECT count(*) FROM piid_prefix), "
+                                          "(SELECT count(*) FROM piid_key)").fetchone()
+            if n_prefix != n_key:
+                problems.append(f"piid_prefix {n_prefix} != piid_key {n_key}")
         if "award_display" in got and got["award_display"] != src_awards:
             problems.append(f"award_display {got['award_display']} != source awards {src_awards}")
         if end is not None:
@@ -466,6 +473,8 @@ def main() -> int:
         timings["piid_key"] = step(con, "piid_key", "CREATE TABLE piid_key AS SELECT hash(award_id_piid) AS piid_hash, "
                                    "award_id_piid, award_rowid, award_or_idv_flag FROM award_display "
                                    "WHERE award_id_piid IS NOT NULL ORDER BY 1")
+        timings["piid_prefix"] = step(con, "piid_prefix", "CREATE TABLE piid_prefix AS SELECT award_id_piid, "
+                                      "award_rowid FROM piid_key ORDER BY award_id_piid")
         con.execute("CHECKPOINT")
         got_display = con.execute("SELECT count(*) FROM award_display").fetchone()[0]
 

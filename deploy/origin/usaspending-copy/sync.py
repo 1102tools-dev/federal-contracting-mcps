@@ -146,24 +146,45 @@ def request_export(date_type: str, start: dt.date, end: dt.date, agency: dict = 
     return http_json(API + "/api/v2/bulk_download/awards/", body)["status_url"]
 
 
+# A full file's name carries the day USAspending wrote it, not the day its data is complete through: the FY2007 to
+# FY2023 full files named 2026-12-15 to 2026-12-18 hold changes only through 2026-12-03. The first nightly run after
+# the 2026-12-18 rebuild read the names (2026-12-15, less the 5-day margin) and fetched changes from 2026-12-10, so
+# every FY2007-FY2023 transaction changed or first loaded on 2026-12-04 to 12-09 was missing or stale (fourth-round
+# sweep 2026-12-21: about 1,000 such transactions a working day; DHS awards last modified on 2026-12-09, live 337,
+# the copy 292). load.py now records each source file's newest last_modified_date (base.json
+# "source_data_through"); for a base without it, a full file counts as complete through its name's day less this.
+FULL_FILE_LAG_DAYS = 21
+
+
 def covered_through(data: str, manifest: dict) -> dt.date:
     """The last day the live base's changes are known complete: the manifest's changes_through, else (a base
-    built from full files) the oldest file date in its base.json, else its data date."""
+    built from full files) the oldest day its source files are complete through (each file's newest
+    last_modified_date as base.json records it, else its name's day; a full file's less FULL_FILE_LAG_DAYS), else
+    its data date."""
     if manifest.get("changes_through"):
         return dt.date.fromisoformat(str(manifest["changes_through"]))
     try:
         with open(os.path.join(data, manifest["base"], "base.json")) as f:
-            names = json.load(f).get("source_files") or []
-    except (OSError, ValueError, KeyError):
-        names = []
+            info = json.load(f)
+        names = info.get("source_files") or []
+        through = info.get("source_data_through") or {}
+    except (OSError, ValueError, KeyError, AttributeError):
+        names, through = [], {}
     days = []
     for n in names:
+        if through.get(n):
+            try:
+                days.append(dt.date.fromisoformat(str(through[n])[:10]))
+                continue
+            except ValueError:
+                pass
         m = re.search(r"_(\d{4})-?(\d{2})-?(\d{2})(?:[._]|_H)", n)
         if m:
             try:
-                days.append(dt.date(int(m[1]), int(m[2]), int(m[3])))
+                day = dt.date(int(m[1]), int(m[2]), int(m[3]))
             except ValueError:
-                pass
+                continue
+            days.append(day - dt.timedelta(days=FULL_FILE_LAG_DAYS) if "_Full_" in n else day)
     if days:
         return min(days)
     return dt.date.fromisoformat(str(manifest["data_date"]))

@@ -511,6 +511,7 @@ def _idv_short(db: Any, award_id: str) -> bool:
     return row is None or _short_award(row[0], award_id)
 
 
+_PSC_NODE = re.compile(r"^[0-9A-Z]{1,4}$")
 SUPPORTED_FILTERS = {
     "keywords", "award_type_codes", "agencies", "recipient_search_text", "award_ids", "naics_codes", "psc_codes",
     "set_aside_type_codes", "extent_competed_type_codes", "contract_pricing_type_codes", "time_period",
@@ -805,8 +806,9 @@ def _rekey_text_conds(fts: sqlite3.Connection, terms: Any, words: Any,
                 hit |= {r["contract_award_unique_key"] for r in rows for c in NAME_COLS
                         if r[c] and _name_hits(body, toks[0], (str(r[c]).lower(), str(r[c]).lower()))}
             u = w.strip().upper()
-            if re.fullmatch(r"[0-9A-Z-]{6,}", u) and re.search(r"[0-9]", u):  # _piid_like_rowids
-                hit |= {r["contract_award_unique_key"] for r in rows if str(r["award_id_piid"] or "").upper() == u}
+            if re.fullmatch(r"[0-9A-Z-]+", u):  # _piid_like_rowids: a prefix of the contract number
+                hit |= {r["contract_award_unique_key"] for r in rows
+                        if str(r["award_id_piid"] or "").upper().startswith(u)}
         if pats:
             where.append("(a.contract_award_unique_key IN (SELECT unnest(?::VARCHAR[])) OR "
                          "regexp_matches(lower(coalesce(a.transaction_description, '')), ?))")
@@ -879,16 +881,11 @@ def _keyword_rowids(fts: sqlite3.Connection, words: list[str]) -> set[int]:
 
 
 def _keyword_match(tokens: list[str]) -> str:
-    """FTS5 query for one keyword. A single word keeps its prefix match (cheap). A multi-word
-    phrase is matched exactly, plus the plural of its last word: a prefix on the last word of a
-    phrase makes FTS5 walk every term with that prefix and check positions, 15-30x slower."""
-    if len(tokens) == 1:
-        return '"' + tokens[0] + '"*'
-    phrase = '"' + " ".join(tokens) + '"'
-    last = tokens[-1]
-    if last[-1:].lower() != "s" and last.isalpha():
-        phrase += ' OR "' + " ".join(tokens[:-1] + [last + "s"]) + '"'
-    return phrase
+    """FTS5 query for one keyword, as live's phrase_prefix: the words in order, the last one a prefix. Fourth-round
+    sweep 2026-12-21: a multi-word keyword was matched as the exact phrase plus the plural of its last word (#372, for
+    speed), so "software engineer" in FY2026 counted 15 contracts and 0 IDVs, live 238 and 100 ("software
+    engineering"). A slow match runs into the query limit and goes to live."""
+    return '"' + " ".join(tokens) + '"*'
 
 
 def _recipient_rowids(fts: sqlite3.Connection, terms: list[str]) -> set[int] | None:
@@ -1114,9 +1111,14 @@ def _where(filters: dict[str, Any], fts: sqlite3.Connection,
         args += [f"{c}%" for c in naics]
     psc = filters.get("psc_codes")
     if psc:
-        if not isinstance(psc, list):
+        # Live reads each listed code as a node of the PSC tree: a family ("D", "D3", "R4", "AC1") matches every
+        # code under it, as NAICS does. Fourth-round sweep 2026-12-21: DHS FY2025 with psc_codes ["D3"], the copy
+        # counted 0 contracts and 0 IDVs, live 531 and 84 (the copy matched the four-character code exactly); by
+        # category with ["R4"] the copy listed nothing, live R425, R408, R499... Anything but upper-case letters and
+        # digits (live refuses lower case) passes.
+        if not isinstance(psc, list) or not all(isinstance(c, str) and _PSC_NODE.match(c) for c in psc):
             raise Pass("psc_shape")
-        where.append("a.product_or_service_code IN (" + ",".join("?" * len(psc)) + ")")
+        where.append("(" + " OR ".join("starts_with(a.product_or_service_code, ?)" for _ in psc) + ")")
         args += list(psc)
 
     if not filters.get("time_period"):
@@ -1786,16 +1788,29 @@ def _where_columns(where: list[str]) -> set[str]:
 
 
 def _piid_like_rowids(db: Any, words: list[Any]) -> set[int]:
-    """Contract numbers are not in the keyword index: a keyword that looks like one also matches it exactly,
-    through the PIID index. Prefix matches on contract numbers are not copied."""
+    """Contract numbers are not in the keyword index. Live also matches every keyword as a prefix of the award's
+    contract number, ignoring case. Fourth-round sweep 2026-12-21: the copy matched only a whole contract number,
+    so "70B04C25F0000013" (or "70b04c25f0000013") counted 0 awards, live 4 (70B04C25F00000133 to 139), and
+    lookup_piid's fallback search answered "no match"; a keyword such as "hhsn" missed every HHSN contract. A
+    keyword with a space or other character no contract number holds matches none. PIIDs are stored upper case."""
     out: set[int] = set()
     for w in words:
         w = str(w).strip().upper()
-        if re.fullmatch(r"[0-9A-Z-]{6,}", w) and re.search(r"[0-9]", w):
-            if _keys_ok(db):
-                out |= {r[0] for r in _piid_rows(db, w)}
-            else:
-                out |= {r[0] for r in db.execute("SELECT award_rowid FROM awards WHERE award_id_piid = ?", [w]).fetchall()}
+        if not re.fullmatch(r"[0-9A-Z-]+", w):
+            continue
+        if _hot("piid_prefix"):
+            # Sorted by PIID: the range reads only the row groups that hold the prefix.
+            rows = db.execute("SELECT award_rowid FROM hot.piid_prefix WHERE award_id_piid >= ? AND award_id_piid < ? "
+                              "AND starts_with(award_id_piid, ?) LIMIT ?",
+                              [w, w[:-1] + chr(ord(w[-1]) + 1), w, MAX_KEYWORD_MATCHES + 1]).fetchall()
+        elif _hot("award_display"):
+            raise Pass("keyword_piid_prefix")  # a hot file built before piid_prefix: a scan of every PIID is slow
+        else:
+            rows = db.execute("SELECT award_rowid FROM awards WHERE starts_with(award_id_piid, ?) LIMIT ?",
+                              [w, MAX_KEYWORD_MATCHES + 1]).fetchall()
+        if len(rows) > MAX_KEYWORD_MATCHES:
+            raise Pass("keyword_too_broad")
+        out |= {r[0] for r in rows}
     return out
 
 
