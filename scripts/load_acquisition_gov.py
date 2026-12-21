@@ -675,7 +675,14 @@ class Fetcher:
                 raise Abort("Re-parse requires a local raw response cache")
             result = self.raw_cache.load(url, kind)
             permanent_error = unavailable(result)
-            if result is None or ("body" not in result and not permanent_error):
+            if result is None:
+                # A resource the raw cache has never held (a newly posted or newly linked PDF) is
+                # fetched from the site and saved, so one new link doesn't send every PDF back to the site.
+                result = await self._fetch(url, kind)
+                self.fetched_missing = getattr(self, "fetched_missing", 0) + 1
+                if result is not None and ("body" in result or unavailable(result)):
+                    self.raw_cache.save(url, kind, result)
+            elif "body" not in result and not permanent_error:
                 raise Abort(f"{url} has no complete raw cached copy; import a recording or run a full reload first")
             # Unposted resources can truthfully remain recorded unavailable offline.
             # They have no document to extract; transient failures are incomplete.
