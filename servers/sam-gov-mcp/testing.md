@@ -46,6 +46,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Sweep Round 11: SBA Certifications Missing From the Monthly File
+
+- **Silent error:** SAM.gov's monthly public entity file leaves out SBA certifications (8(a), HUBZone, WOSB, EDWOSB) for most registrations last updated March 18-30, 2026, though SAM.gov shows them. Active WOSB (A9) last updated on a day, file vs SAM.gov: 03-18 1 vs 70, 03-19 1 vs 84, 03-23 1 vs 57, 03-26 0 vs 44; 03-17 and 03-31 match. EDWOSB, HUBZone and 8(a) the same (03-18 to 03-20: 2 vs 55, 5 vs 51, 3 vs 29). About 500 certified firms, e.g. MT Coatings LLC (HU6QZUXLELZ8, SBA-certified WOSB since 2022) and Oceanetics (KZGBQ7W1GRC5, HUBZone). `search_entities` showed them with an empty `sbaBusinessTypeList` and left them out of SBA-code searches, which reads as "not certified". The stored rows exactly match what the loader read from the file, so the gap is in SAM.gov's file.
+- **Fix:** a registration last updated March 18-30, 2026 gets `sbaCertificationNote` saying SBA certifications may be missing from the file and to check SAM.gov or SBA, and the answer notes it; every SBA-code search notes that it can miss certified firms SAM.gov shows and that counts run lower than SAM.gov's. To be rechecked when the next monthly file loads.
+- **Tests:** "registrations last updated March 18-30, 2026 warn that SAM.gov's file may leave out their SBA certifications" (fails before the fix). Worker **271 passed, 1 skipped**; SAM loader suite **161 passed** (the public-file replay skips the hosted-only note, which the live-API local tool never needs).
+
 ### 2026-12-21 Sweep Round 10: NAICS Size-Standard Exceptions and Exclusion Name Order
 
 - **Silent error:** the monthly entity file marks a NAICS code E when the code has size-standard exceptions (541330's military engineering, 541519's IT value-added reseller, 541715's aircraft standards); a separate exception string holds one Y/N per standard. The loader read E as small, so `search_entities` with assertions said `sbaSmallBusiness: "Y"` for firms SAM.gov rates not small under every standard: Booz Allen Hamilton (CAGE 17038) for 541330, 541519 and 541715; VWER, JV LLC for 562910 ("NN"); BG INS, LLC for 531120 and 531190 ("NN").

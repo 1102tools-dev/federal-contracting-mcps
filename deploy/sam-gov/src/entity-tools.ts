@@ -108,6 +108,8 @@ function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | 
   if (statuses.length) value.sbaCertificationStatus = statuses.map((item: Row) => ({sbaBusinessTypeCode: item.sbaBusinessTypeCode, certificationExitDate: item.certificationExitDate ?? null, lapsed: item.lapsed}));
   // Older public imports used an extract-specific alias for the API field.
   // record_json is freshly parsed above; normalize only that key, preserving flags.
+  const lastUpdate = String(registration?.lastUpdateDate ?? row.last_update_date ?? "").slice(0, 10);
+  if (lastUpdate >= SBA_FILE_GAP.from && lastUpdate <= SBA_FILE_GAP.to) value.sbaCertificationNote = SBA_GAP_RECORD_NOTE;
   const naicsList = value.assertions?.goodsAndServices?.naicsList;
   if (Array.isArray(naicsList)) for (const entry of naicsList) {
     if (entry && typeof entry === "object" && Object.hasOwn(entry, "naicsSmallBusinessIndicator")) {
@@ -126,6 +128,15 @@ function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | 
   }
   return value;
 }
+
+/** SAM.gov's monthly public file leaves out SBA certifications for most registrations last updated March 18-30,
+ *  2026, though SAM.gov's entity API shows them. December 2026 file vs SAM.gov, WOSB (A9) last updated on a day:
+ *  03-18 1 vs 70, 03-19 1 vs 84, 03-23 1 vs 57, 03-26 0 vs 44; 03-17 and 03-31 match. EDWOSB, HUBZone and 8(a)
+ *  likewise (03-18..20: A0 2 vs 55, XX 5 vs 51, A6 3 vs 29). The stored rows hash-match what the file said, so
+ *  the gap is in the file; about 500 certified firms nationally. Recheck when a new monthly file loads. */
+export const SBA_FILE_GAP = {from: "2026-03-18", to: "2026-03-30"};
+export const SBA_GAP_RECORD_NOTE = "SAM.gov's monthly public file leaves out SBA certifications (8(a), HUBZone, WOSB, EDWOSB) for most registrations last updated March 18-30, 2026, as this one was, though SAM.gov shows them. This entity may hold SBA certifications that are not listed here; check SAM.gov or SBA's certification search.";
+export const SBA_GAP_FILTER_NOTE = "SBA-code searches can miss certified firms SAM.gov shows: the monthly public file leaves out SBA certifications for most registrations last updated March 18-30, 2026 (about 500 firms). Counts here run lower than SAM.gov's; check SAM.gov before treating a missing firm as not certified.";
 
 export const LEGACY_EXCEPTION_NOTE = "This NAICS code has size-standard exceptions, and this copy of the monthly file did not keep which standards the entity is small under, so small-business status for this code is not given here. Check the entity's NAICS size-standard answers on SAM.gov.";
 
@@ -548,6 +559,9 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
   const entityData = rows.map(row => entity(row, sections, now, snapshot?.file_date));
   const exceptionCodes = entityData.filter(e => e.assertions?.goodsAndServices?.naicsList?.some?.((n: Row) => n?.sbaSmallBusinessNote === LEGACY_EXCEPTION_NOTE)).length;
   if (exceptionCodes) provenance.notes.push(`${exceptionCodes} registration${exceptionCodes === 1 ? " on this page lists" : "s on this page list"} NAICS codes with size-standard exceptions (such as 541330, 541519 or 541715) whose small-business status is not given (see sbaSmallBusinessNote). Do not read a missing flag as small or not small; check SAM.gov.`);
+  const sbaGap = entityData.filter(e => e.sbaCertificationNote).length;
+  if (sbaGap && !sba) provenance.notes.push(`${sbaGap} registration${sbaGap === 1 ? " on this page was" : "s on this page were"} last updated March 18-30, 2026, and SAM.gov's monthly file leaves out most SBA certifications for those (see sbaCertificationNote). Do not read a missing SBA certification as not certified; check SAM.gov.`);
+  if (sba) provenance.notes.push(SBA_GAP_FILTER_NOTE);
   const expiredSinceFile = entityData.filter(e => e.entityRegistration?.registrationStatusNote).length;
   if (expiredSinceFile) {
     provenance.notes.push(`${expiredSinceFile} registration${expiredSinceFile === 1 ? "" : "s"} on this page ${expiredSinceFile === 1 ? "is" : "are"} listed as Active in the ${snapshot.file_date} file but ${expiredSinceFile === 1 ? "has" : "have"} passed ${expiredSinceFile === 1 ? "its" : "their"} registrationExpirationDate since then, so ${expiredSinceFile === 1 ? "it is" : "they are"} shown as Inactive (see registrationStatusNote). The Active filter and totalRecords still follow the file. Confirm current status on SAM.gov.`);
