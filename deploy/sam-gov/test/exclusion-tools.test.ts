@@ -228,12 +228,11 @@ test("a firm's own name comes first, ahead of names that only contain the letter
     ["13", "ZTE Corporation", null, null, null, "Firm"],
   ]) sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)")
     .run(id, name, first, middle, last, "Active", classification);
-  for (const query of ["ZTE", "ZTE Corporation", "zte corp."]) {
+  for (const query of ["ZTE", "ZTE Corporation", "zte corp.", "Z.T.E."]) {
+    // A short name or acronym matches at the start of a word: not "hernandeZ TErry" or "eyvaZ TEchnic" (below).
     const result = await searchExclusions(db, {entity_name: query, size: 2});
-    assert.equal(result.totalRecords, 4, query);
+    assert.equal(result.totalRecords, 2, query);
     assert.deepEqual(result.excludedEntity.map((e: any) => e.exclusionIdentification.entityName), ["ZTE Corporation", "ZTE KANGXUN TELECOM CO., LTD."], query);
-    const next = await searchExclusions(db, {entity_name: query, size: 2, page: 1});
-    assert.deepEqual(next.excludedEntity.map((e: any) => e.exclusionIdentification.entityName), ["ENRIQUE ANTONIO HERNANDEZ TERRY", "EYVAZ TECHNIC"], query);
   }
   // A person's full name ranks first too, written either way.
   sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)")
@@ -265,5 +264,88 @@ test("a U.S. state written out or a filter value no record uses never reads as a
   assert.equal((await searchExclusions(db, {excluding_agency_code: "hhs"})).totalRecords, 1);
   await assert.rejects(searchExclusions(db, {entity_name: "Acme", country: "GER"}), /country "GER" is not used/);
   assert.equal((await searchExclusions(db, {entity_name: "Acme Other", country: "USA"})).totalRecords, 0);
+  sqlite.close();
+});
+
+test("an acronym or short name matches whole words or word starts, never letters across a word break", async () => {
+  // December 2026: "ZTE" matched "HERNANDEZ TERRY" and "EYVAZ TECHNIC" (letters across the space), so the total was
+  // 26 against SAM.gov's 1.
+  const {db, sqlite} = database();
+  for (const [id, name, classification] of [["10", "ENRIQUE ANTONIO HERNANDEZ TERRY", "Individual"], ["11", "EYVAZ TECHNIC", "Firm"],
+    ["12", "ZTE Corporation", "Firm"], ["13", "ZTEK HOLDINGS", "Firm"], ["14", "THE IBM GROUP", "Firm"], ["15", "LIBMAN STORES", "Firm"], ["16", "MOSAIC TRADING", "Firm"], ["17", "SAIC SERVICES", "Firm"]])
+    sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, record_status, classification) VALUES (?,?,?,?)").run(id, name, "Active", classification);
+  const names = async (query: string) => (await searchExclusions(db, {entity_name: query, size: 100})).excludedEntity.map((e: any) => e.exclusionIdentification.entityName);
+  assert.deepEqual(await names("ZTE"), ["ZTE Corporation", "ZTEK HOLDINGS"]);
+  assert.deepEqual(await names("zte"), ["ZTE Corporation", "ZTEK HOLDINGS"]);
+  assert.deepEqual(await names("IBM"), ["THE IBM GROUP"]);
+  assert.deepEqual(await names("saic"), ["SAIC SERVICES"]);
+  // Longer names still match inside words (partial names), as before.
+  assert.deepEqual(await names("ernandez"), ["ENRIQUE ANTONIO HERNANDEZ TERRY"]);
+  sqlite.close();
+});
+
+test("a record is found through its cross-reference names, marked as such and listed after name matches", async () => {
+  // December 2026: "Huawei" missed Skycom Tech. Co., Limited, which the public file lists "(also HUAWEI DEVICE USA
+  // INC., Huawei Technologies Co., Ltd., Huawei Device Co., Ltd.)".
+  const {db, sqlite} = database();
+  const insert = sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, record_status, classification, country, record_json) VALUES (?,?,?,?,?,?)");
+  const xref = (text: string | null) => JSON.stringify({exclusionIdentification: {entityName: "x"}, publicExtract: {crossReference: text}});
+  insert.run("20", "Skycom Tech. Co., Limited", "Active", "Firm", "HKG", xref("(also HUAWEI DEVICE USA INC., Huawei Technologies Co., Ltd., Huawei Device Co., Ltd.)"));
+  insert.run("21", "Huawei Technologies Co., Ltd.", "Active", "Firm", "CHN", xref(null));
+  insert.run("22", "Aaron Lee Young", "Active", "Individual", "USA", xref("(also Young's Convalescent Service)"));
+  const huawei = await searchExclusions(db, {entity_name: "Huawei"});
+  assert.equal(huawei.totalRecords, 2);
+  assert.equal(huawei.crossReferenceOnlyRecords, 1);
+  assert.deepEqual(huawei.excludedEntity.map((e: any) => e.matchedOn ?? "name"), ["name", "crossReference"]);
+  assert.equal(huawei.excludedEntity[1].matchedName, "(also HUAWEI DEVICE USA INC., Huawei Technologies Co., Ltd., Huawei Device Co., Ltd.)");
+  assert.ok(huawei.notes.some((n: string) => /1 of these records was found only through its SAM.gov cross-reference/.test(n)));
+  assert.equal((await searchExclusions(db, {entity_name: "Huawei Technologies", country: "HKG"})).totalRecords, 1);
+  assert.equal((await searchExclusions(db, {entity_name: "Youngs Convalescent Service"})).excludedEntity[0].matchedOn, "crossReference");
+  // The "(also" wrapper is not a name, and a cross-reference name matches from the start of a word.
+  assert.equal((await searchExclusions(db, {entity_name: "also"})).totalRecords, 0);
+  assert.equal((await searchExclusions(db, {entity_name: "uawei Device"})).totalRecords, 0);
+  // A record matched by its own name is not marked.
+  assert.equal((await searchExclusions(db, {entity_name: "Skycom"})).excludedEntity[0].matchedOn, undefined);
+  sqlite.close();
+});
+
+test("a person's name written last name first without a comma finds the individual, not firms", async () => {
+  // December 2026: "Jones Robert" found nothing for Robert Jones; only "Jones, Robert" was read as Last, First.
+  const {db, sqlite} = database();
+  const insert = sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)");
+  insert.run("30", "Robert Edward Jones", "Robert", "Edward", "Jones", "Active", "Individual");
+  insert.run("31", "ROBERT JONES CONSULTING", null, null, null, "Active", "Firm");
+  insert.run("32", "JONES ROBERT TRUCKING", null, null, null, "Active", "Firm");
+  sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, record_status, classification, record_json) VALUES (?,?,?,?,?)")
+    .run("33", "RJ HOLDINGS LLC", "Active", "Firm", JSON.stringify({exclusionIdentification: {entityName: "RJ HOLDINGS LLC"}, publicExtract: {crossReference: "(also Robert Jones)"}}));
+  const result = await searchExclusions(db, {entity_name: "Jones Robert"});
+  // A firm named in the other order is not; a firm listing him in its cross-reference names is (marked).
+  assert.deepEqual(result.excludedEntity.map((e: any) => e.exclusionIdentification.entityName), ["JONES ROBERT TRUCKING", "Robert Edward Jones", "RJ HOLDINGS LLC"]);
+  assert.equal(result.excludedEntity[2].matchedOn, "crossReference");
+  assert.ok(result.notes.some((n: string) => /also searched as "Robert Jones".*for individuals and for people named in records' cross-reference names/.test(n)));
+  // The name as typed still works; a firm-like or one-word name is not swapped.
+  assert.equal((await searchExclusions(db, {entity_name: "Robert Jones"})).totalRecords, 3);
+  assert.doesNotMatch((await searchExclusions(db, {entity_name: "Acme Group"})).notes.join(" "), /also searched as/);
+  assert.equal((await searchExclusions(db, {entity_name: "Jones Robert", classification: "Firm"})).totalRecords, 2);
+  sqlite.close();
+});
+
+test("a state filter says how many records it left out because their state is blank or in the city field", async () => {
+  // December 2026: "Huawei" in CHN with state_province "Guangdong" found 0 of 7 records and said nothing: the file has
+  // their state blank, or the province in the city field. SAM.gov's own search finds 0 too; the answer now says so.
+  const {db, sqlite} = database();
+  const insert = sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, record_status, classification, country, state, city) VALUES (?,?,?,?,?,?,?)");
+  insert.run("40", "HUAWEI INVESTMENT & HOLDING CO., LTD.", "Active", "Special Entity Designation", "CHN", "SHENZHEN", "GUANGDONG");
+  insert.run("41", "Huawei Technologies Co., Ltd.", "Active", "Firm", "CHN", null, "Shenzhen");
+  insert.run("42", "Huawei Device Co., Ltd.", "Active", "Firm", "CHN", "Guangdong", "Dongguan");
+  insert.run("43", "Wenbin Deng", "Active", "Individual", "CHN", "Guangdong", "Shenzhen");
+  const result = await searchExclusions(db, {entity_name: "Huawei", country: "CHN", state_province: "Guangdong"});
+  assert.equal(result.totalRecords, 1);
+  assert.match(result.notes[0], /^2 more records match the other filters but have no state\/province in the file, or "Guangdong" in the city field/);
+  const none = await searchExclusions(db, {entity_name: "Huawei Technologies", state_province: "Guangdong"});
+  assert.equal(none.totalRecords, 0);
+  assert.match(none.notes[0], /^1 more record matches the other filters/);
+  // No other filter: a state search alone does not count the rest of the file.
+  assert.ok(!(await searchExclusions(db, {state_province: "Guangdong"})).notes.some((n: string) => /more record/.test(n)));
   sqlite.close();
 });

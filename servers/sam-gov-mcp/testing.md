@@ -46,6 +46,15 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Exclusion Name Search (Wave 4a)
+
+- **Cross-reference names:** `search_exclusions` matched only a record's own names, never the cross-reference ("also") names the public file lists on it, so "Huawei" missed Skycom Tech. Co., Limited ("also ... Huawei Technologies Co., Ltd. ..."). Those names are now searched; such records are listed last, marked `matchedOn: "crossReference"` with `matchedName`, counted in `crossReferenceOnlyRecords` and named in a note. SAM.gov's own search does not look in these names, so `totalRecords` less `crossReferenceOnlyRecords` is its count. The 3 Proven Honour and Proven Glory records SAM.gov returns for "Huawei" are linked by something not in the public file (their records name only their own "Capital Limited" companies), so they still are not found.
+- **"Last First" without a comma:** "Doe John" missed John Doe; only "Doe, John" was read as last name first. A two-word name is now also searched in the other order, for individuals' own names and for people named in any record's cross-reference names, and listed after the name as typed, with a note. Company names are not swapped.
+- **Letters across word breaks:** a short name or acronym (up to 4 letters, or up to 6 typed in capitals) now matches at the start of a word; "ZTE" matched "HERNANDEZ TERRY" and "EYVAZ TECHNIC" (26 records against SAM.gov's 1, now 1), and "SMIC" matched 94 names such as "KOSMICHESKIE" (now 0, as no SMIC is excluded).
+- **Blank or swapped state:** `state_province` matches the file's state field exactly, as SAM.gov's own search does ("Huawei", CHN, "Guangdong" is 0 there too), and dropped records with a blank state or the province in the city field without saying so. With a name, UEI, CAGE or country, the answer now says how many such records were left out; a state written only in the city field no longer reads as "not used by any record".
+- **Tests:** 5 new Worker tests fail before and pass after (`exclusion-tools.test.ts`), plus a stale-index test (`name-index.test.ts`) and 8 new parity questions through both copies (`exclusion-origin.test.ts`), which also check every origin request stays within 128 KB, 16 statements a batch and 100,000 characters a statement (largest 30 KB, was 39 KB); the origin index test and the name-index sync test fail before and pass after. The 40 earlier parity questions answer the same except "Robert Jones", which gains the swapped-order note. Worker suite 331 tests, 330 passed, 1 skipped; `npm run check` clean; origin and name-index Python tests 50 passed.
+- **Real data:** 21 names compared against the hosted answer and SAM.gov's search (exclusion copy of 2026-12-21).
+
 ### 2026-12-21 Notice Keyword Spellings (Wave 4b)
 
 Owner's decision: suggest other spellings, never widen a search silently.

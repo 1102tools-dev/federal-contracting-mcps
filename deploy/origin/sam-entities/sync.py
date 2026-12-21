@@ -76,6 +76,13 @@ QUARANTINE_MIN_ROWS = 5
 QUARANTINE_MAX_ROWS = 50
 BACKFILL_QUARANTINE_MAX_ROWS = 1000
 
+# xref: each record's cross-reference ("also") names, so a search finds a record by them (December 2026: "Huawei"
+# missed Skycom Tech, listed "also Huawei Technologies"). An index built before it is rebuilt by ensure_schema.
+EXCLUSIONS_INDEX_SQL = "CREATE VIRTUAL TABLE IF NOT EXISTS exclusions_name_index USING fts5(name, full_name, short_name, xref, tokenize='trigram', content='', contentless_delete=1, detail='none');"
+# Written beside the exclusions' name_index_status row when their index holds the cross-reference names. Without it
+# the Worker does not use the index for an exclusion name search and reads the table itself.
+XREF_MARKER = 'exclusions_xref'
+
 EXTRA_SQL = [
     L.STATUS_SQL,
     L.QUARANTINE_SQL,
@@ -85,7 +92,7 @@ EXTRA_SQL = [
  committed_write_units INTEGER NOT NULL DEFAULT 0, budget_month TEXT NOT NULL, started_at TEXT NOT NULL,
  updated_at TEXT NOT NULL, owner_token TEXT NOT NULL, owner_expires_at TEXT NOT NULL);''',
     "CREATE VIRTUAL TABLE IF NOT EXISTS entities_name_index USING fts5(legal, dba, tokenize='trigram', content='', contentless_delete=1, detail='none');",
-    "CREATE VIRTUAL TABLE IF NOT EXISTS exclusions_name_index USING fts5(name, full_name, short_name, tokenize='trigram', content='', contentless_delete=1, detail='none');",
+    EXCLUSIONS_INDEX_SQL,
     'CREATE TABLE IF NOT EXISTS name_index_status (kind TEXT PRIMARY KEY, source_sha TEXT NOT NULL, source_loaded_at TEXT NOT NULL, row_count INTEGER NOT NULL, synced_at TEXT NOT NULL);',
     'CREATE TABLE IF NOT EXISTS entity_api_runs (update_date TEXT PRIMARY KEY, extract_rows INTEGER NOT NULL, applied_rows INTEGER NOT NULL, applied_at TEXT NOT NULL, quarantined_rows INTEGER NOT NULL DEFAULT 0);',
     # Their keys start with code; replacing one registration deletes by entity_id.
@@ -168,6 +175,32 @@ def ensure_schema(db):
     for name, kind in STATUS_COLUMNS.items():
         if name not in have:
             db.execute(f'ALTER TABLE extract_status ADD COLUMN {name} {kind}')
+    add_xref_index(db)
+
+
+def add_xref_index(db):
+    """Rebuild an exclusions name index made before it held cross-reference names, in one transaction, and mark it
+    as describing the load its status row names. The data is unchanged; a new exclusions file rebuilds it anyway."""
+    if 'xref' in {row[1] for row in db.execute('PRAGMA table_info(exclusions_name_index)')}:
+        return False
+    loaded = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='exclusions'").fetchone()
+    own = not db.in_transaction
+    if own:
+        db.execute('BEGIN IMMEDIATE')
+    try:
+        db.execute('DROP TABLE exclusions_name_index')
+        db.execute(EXCLUSIONS_INDEX_SQL)
+        if loaded:
+            rebuild_name_index(db, 'exclusions')
+            db.execute('INSERT OR REPLACE INTO name_index_status SELECT ?, source_sha, source_loaded_at, row_count, synced_at '
+                       "FROM name_index_status WHERE kind='exclusions'", (XREF_MARKER,))
+        if own:
+            db.execute('COMMIT')
+    except BaseException:
+        if own:
+            db.execute('ROLLBACK')
+        raise
+    return True
     if 'quarantined_rows' not in {row[1] for row in db.execute('PRAGMA table_info(entity_api_runs)')}:
         db.execute('ALTER TABLE entity_api_runs ADD COLUMN quarantined_rows INTEGER NOT NULL DEFAULT 0')
 
@@ -178,7 +211,8 @@ def entity_index_values(legal, dba):
 
 def exclusion_index_values(row):
     first, middle, last = (row[k] or '' for k in ('first_name', 'middle_name', 'last_name'))
-    return compact(row['name']), compact(f'{first} {middle} {last}'), compact(f'{first} {last}')
+    xref = (row['xref'] or '').replace('(also ', '')
+    return compact(row['name']), compact(f'{first} {middle} {last}'), compact(f'{first} {last}'), compact(xref)
 
 
 def replace_entity(db, row, seen=None):
@@ -279,9 +313,10 @@ def rebuild_name_index(db, kind):
                        ((r[0], *entity_index_values(r[1], r[2])) for r in rows))
     else:
         db.row_factory = sqlite3.Row
-        rows = db.execute('SELECT rowid, name, first_name, middle_name, last_name FROM exclusions').fetchall()
+        rows = db.execute("SELECT rowid, name, first_name, middle_name, last_name, "
+                          "json_extract(record_json, '$.publicExtract.crossReference') AS xref FROM exclusions").fetchall()
         db.row_factory = None
-        db.executemany('INSERT INTO exclusions_name_index(rowid, name, full_name, short_name) VALUES (?,?,?,?)',
+        db.executemany('INSERT INTO exclusions_name_index(rowid, name, full_name, short_name, xref) VALUES (?,?,?,?,?)',
                        ((r['rowid'], *exclusion_index_values(r)) for r in rows))
 
 
@@ -294,7 +329,8 @@ def stamp(db, kind, **fields):
     version = hashlib.sha256(json.dumps([base, loaded_at, count, fields.get('updates_through')]).encode()).hexdigest()
     sets = {'loaded_at': loaded_at, 'row_count': count, 'sha256': version, 'base_sha256': base, **fields}
     db.execute(f'UPDATE extract_status SET {", ".join(f"{k}=?" for k in sets)} WHERE kind=?', (*sets.values(), kind))
-    db.execute('INSERT OR REPLACE INTO name_index_status VALUES (?,?,?,?,?)', (kind, version, loaded_at, count, loaded_at))
+    for marked in [kind] + ([XREF_MARKER] if kind == 'exclusions' else []):
+        db.execute('INSERT OR REPLACE INTO name_index_status VALUES (?,?,?,?,?)', (marked, version, loaded_at, count, loaded_at))
 
 
 def insert_status(db, kind, metadata, path, count, audit):

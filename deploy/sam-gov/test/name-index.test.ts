@@ -15,7 +15,7 @@ function adapter(sqlite: DatabaseSync, log: string[] = []) {
   }})})};
 }
 
-function databases(indexSha = "sha") {
+function databases(indexSha = "sha", xrefMarker = true) {
   const source = new DatabaseSync(":memory:");
   source.exec(readFileSync(new URL("../entity-schema.sql", import.meta.url), "utf8"));
   for (const kind of ["entities", "exclusions"]) source.prepare("INSERT INTO extract_status (kind,file_name,file_date,source_url,loaded_at,row_count,sha256,database_bytes,load_seconds) VALUES (?,?,?,?,?,?,?,?,?)").run(kind, "file.zip", "2026-10-11", "https://sam.gov/public", "2026-10-11T10:00:00Z", 3, "sha", 1, 1);
@@ -23,11 +23,12 @@ function databases(indexSha = "sha") {
   names.forEach(([legal, dba], i) => source.prepare("INSERT INTO entities (entity_id,uei,legal_business_name,dba_name,registration_status) VALUES (?,?,?,?,?)").run(`e${i}`, `UEI00000000${i}`, legal, dba, "Active"));
   const people: [string | null, string | null, string | null, string | null][] = [[null, "Allen", "Q", "Smith"], ["Allen Industries", null, null, null], [null, "Mary", null, "Hamilton"]];
   people.forEach(([name, first, middle, last], i) => source.prepare("INSERT INTO exclusions (exclusion_id,name,first_name,middle_name,last_name,record_status) VALUES (?,?,?,?,?,?)").run(`x${i}`, name, first, middle, last, "Active"));
+  source.prepare("INSERT INTO exclusions (exclusion_id,name,record_status,classification,record_json) VALUES (?,?,?,?,?)").run("x3", "Widget Holdings", "Active", "Firm", JSON.stringify({publicExtract: {crossReference: "(also Hamilton Allen Partners)"}}));
   const index = new DatabaseSync(":memory:");
   index.exec(readFileSync(new URL("../name-index-schema.sql", import.meta.url), "utf8"));
   for (const row of source.prepare("SELECT rowid AS r, legal_business_name AS a, dba_name AS b FROM entities").all() as any[]) index.prepare("INSERT INTO entities_name_index(rowid,legal,dba) VALUES (?,?,?)").run(row.r, normalizedName(row.a ?? ""), normalizedName(row.b ?? ""));
-  for (const row of source.prepare("SELECT rowid AS r, name AS a, coalesce(first_name,'')||' '||coalesce(middle_name,'')||' '||coalesce(last_name,'') AS b, coalesce(first_name,'')||' '||coalesce(last_name,'') AS c FROM exclusions").all() as any[]) index.prepare("INSERT INTO exclusions_name_index(rowid,name,full_name,short_name) VALUES (?,?,?,?)").run(row.r, normalizedName(row.a ?? ""), normalizedName(row.b), normalizedName(row.c));
-  for (const kind of ["entities", "exclusions"]) index.prepare("INSERT INTO name_index_status VALUES (?,?,?,?,datetime('now'))").run(kind, indexSha, "2026-10-11T10:00:00Z", 3);
+  for (const row of source.prepare("SELECT rowid AS r, name AS a, coalesce(first_name,'')||' '||coalesce(middle_name,'')||' '||coalesce(last_name,'') AS b, coalesce(first_name,'')||' '||coalesce(last_name,'') AS c, replace(json_extract(record_json,'$.publicExtract.crossReference'),'(also ','') AS d FROM exclusions").all() as any[]) index.prepare("INSERT INTO exclusions_name_index(rowid,name,full_name,short_name,xref) VALUES (?,?,?,?,?)").run(row.r, normalizedName(row.a ?? ""), normalizedName(row.b), normalizedName(row.c), normalizedName(row.d ?? ""));
+  for (const kind of ["entities", "exclusions", ...(xrefMarker ? ["exclusions_xref"] : [])]) index.prepare("INSERT INTO name_index_status VALUES (?,?,?,?,datetime('now'))").run(kind, indexSha, "2026-10-11T10:00:00Z", 3);
   return {source, index};
 }
 
@@ -48,6 +49,18 @@ test("indexed entity and exclusion name searches equal the unindexed results", a
     ["Acme Widgets", "Allen & Sons LLC", "Booz Allen Hamilton Inc."]);
 });
 
+test("an exclusions index without cross-reference names is not used, so those matches are never missed", async () => {
+  // December 2026: the index gained each record's cross-reference names. An index from before (no exclusions_xref
+  // row) cannot find Widget Holdings ("also Hamilton Allen Partners"); the search then reads the table itself.
+  for (const marked of [true, false]) {
+    const {source, index} = databases("sha", marked);
+    const log: string[] = [];
+    const result = await searchExclusions(adapter(source, log), {entity_name: "Hamilton Allen"}, undefined, adapter(index));
+    assert.deepEqual(result.excludedEntity.map((e: any) => e.matchedOn ?? "name"), ["crossReference"], String(marked));
+    assert.equal(/json_each\(\?\) AS c CROSS JOIN exclusions/.test(log.find(sql => sql.includes("matched_names"))!), marked, String(marked));
+  }
+});
+
 test("an index built for another source generation, or a missing index, is not used", async () => {
   const {source, index} = databases("older-sha");
   const log: string[] = [];
@@ -56,7 +69,8 @@ test("an index built for another source generation, or a missing index, is not u
   assert.equal(log.length, 2);
   assert.doesNotMatch(log[1], /json_each\(\?\)\)/);
   const broken = {prepare: () => { throw new Error("no such table"); }};
-  assert.equal((await searchExclusions(adapter(source), {entity_name: "allen"}, undefined, broken as any)).totalRecords, 2);
+  // Allen Industries, Allen Q Smith, and Widget Holdings through its cross-reference name.
+  assert.equal((await searchExclusions(adapter(source), {entity_name: "allen"}, undefined, broken as any)).totalRecords, 3);
 });
 
 test("short queries skip the index and long queries cap trigram term count", () => {

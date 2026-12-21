@@ -27,10 +27,14 @@ SUFFIXES = {"inc", "llc", "corp", "corporation", "co", "company", "ltd", "lp", "
 
 KINDS = {
     "entities": (["legal", "dba"], "legal_business_name AS a, dba_name AS b"),
-    "exclusions": (["name", "full_name", "short_name"],
+    "exclusions": (["name", "full_name", "short_name", "xref"],
                    "name AS a, coalesce(first_name,'')||' '||coalesce(middle_name,'')||' '||coalesce(last_name,'') AS b, "
-                   "coalesce(first_name,'')||' '||coalesce(last_name,'') AS c"),
+                   "coalesce(first_name,'')||' '||coalesce(last_name,'') AS c, "
+                   "replace(json_extract(record_json,'$.publicExtract.crossReference'),'(also ','') AS d"),
 }
+# Written beside the exclusions' status row: its index also holds each record's cross-reference ("also") names,
+# which the Worker searches only through an index that has them (deploy/sam-gov/src/exclusion-tools.ts).
+XREF_MARKER = "exclusions_xref"
 
 
 def compact(value):
@@ -61,7 +65,7 @@ def read_source(source, kind):
     while True:
         page = source.query(f"SELECT rowid AS r, {columns} FROM {kind} WHERE rowid > {last} ORDER BY rowid LIMIT {READ_PAGE}")
         for row in page:
-            rows[row["r"]] = [compact(row[k]) for k in ("a", "b", "c") if k in row]
+            rows[row["r"]] = [compact(row[k]) for k in ("a", "b", "c", "d") if k in row]
         if len(page) < READ_PAGE:
             return rows
         last = page[-1]["r"]
@@ -151,7 +155,8 @@ def sync(source, index, kind, max_rows, allow_paid_rows, written_so_far, account
     after = snapshot(source, kind)
     if after != before:
         return dict(result, rows_written=written, skipped="source changed during sync; status not marked current, next run finishes the diff")
-    response = index.api({"sql": f"INSERT OR REPLACE INTO name_index_status VALUES ({quote(kind)},{quote(before[0])},{quote(before[1])},{len(source_rows)},datetime('now'));"})
+    marked = [kind] + ([XREF_MARKER] if kind == "exclusions" else [])
+    response = index.api({"sql": "\n".join(f"INSERT OR REPLACE INTO name_index_status VALUES ({quote(k)},{quote(before[0])},{quote(before[1])},{len(source_rows)},datetime('now'));" for k in marked)})
     written += sum(int(r.get("meta", {}).get("rows_written", 0)) for r in response)
     return dict(result, rows_written=written, current=True)
 

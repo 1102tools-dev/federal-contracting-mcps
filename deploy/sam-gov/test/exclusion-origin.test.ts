@@ -70,6 +70,10 @@ function originFetch(sent: Sent[], urls: string[], fail = false): typeof fetch {
     if (fail) return new Response("bad gateway", {status: 502});
     const body = JSON.parse(String(init?.body));
     largestBody = Math.max(largestBody, new TextEncoder().encode(String(init?.body)).length);
+    // The origin query server's limits: 128 KB a request, 16 statements a batch, 100,000 characters a statement.
+    assert.ok(new TextEncoder().encode(String(init?.body)).length <= 128 * 1024, "request over 128 KB");
+    if (body.batch) assert.ok(body.batch.length >= 1 && body.batch.length <= 16, `batch of ${body.batch.length} statements`);
+    for (const s of body.batch ?? [body]) assert.ok(s.sql.length <= 100_000, `statement of ${s.sql.length} characters`);
     const run = (s: {sql: string; params: unknown[]}, batch: boolean) => {
       sent.push({sql: s.sql, params: s.params ?? [], batch});
       return {results: originSqlite.prepare(s.sql).all(...(s.params as any[]) ?? [])};
@@ -104,6 +108,12 @@ const CASES: Record<string, unknown>[] = [
   {country: "RUS"}, {country: "CAN", classification: "Firm"}, {country: "QQQ"},
   {classification: "Individual"}, {classification: "Vessel"}, {exclusion_program: "NonProcurement"},
   {exclusion_program: "Reciprocal", state_province: "FL", page: 1, size: 3},
+  // Cross-reference ("also") names, "Last First" without a comma, a short name, a state blank or in the city field.
+  {entity_name: "Coleman"}, {entity_name: "Jason Junior Coleman"}, {entity_name: "Ayvazyan"}, {entity_name: "Hayrapetyan Arman"},
+  {entity_name: "DAY"}, {entity_name: "0DAY", country: "RUS", state_province: "Moscow"},
+  // The largest name SQL: every spelling, many letters with their own case pairs, and a state filter's second query.
+  {entity_name: "Ёжиков Щукин", state_province: "Moscow", country: "RUS"},
+  {entity_name: "Ёжиков-Щукинъ Эдуард Юрьевич Фёдорович Ψαλτήρας Ωμέγα Ђорђевић Љубомир Њего, Жанна Зиновий Ћирило Џемаил Ѓорѓи ÆØÅ ÇĞİŞ Œuvre Þórður Ðorđe ẞtraße ĦŻĠ ŁĆŃŚŹ ĚŠČŘŽ ŐŰ ĀĒĪŪ ĄĘĮŲ"},
 ];
 
 test("search_exclusions: the origin copy answers every fixture question exactly as D1 does, through the name index", async () => {
@@ -120,8 +130,9 @@ test("search_exclusions: the origin copy answers every fixture question exactly 
     if (typeof args.entity_name === "string" && !(fromD1 as any).error) {
       const mains = (log: string[]) => log.filter(sql => sql.includes("matched_names AS MATERIALIZED"));
       const originMains = mains(sent.slice(before).map(s => s.sql));
-      assert.equal(originMains.length, 1, `origin name index used for ${args.entity_name}`);
-      assert.match(originMains[0], /name_idx AS c CROSS JOIN exclusions/);
+      // With a state filter, a second query counts the records it leaves out (state blank or in the city field).
+      assert.equal(originMains.length, args.state_province ? 2 : 1, `origin name index used for ${args.entity_name}`);
+      for (const sql of originMains) assert.match(sql, /name_idx AS c CROSS JOIN exclusions/);
       assert.ok(!sent.slice(before).some(s => /^SELECT s\.source_sha/.test(s.sql.trim())), "no separate index lookup");
     }
   }
@@ -148,6 +159,13 @@ test("the fixture answers are the real ones: active and terminated records, Last
   assert.equal(cross.totalRecords, 2);
   assert.equal(cross.activeRecordsInFile, 1);
   assert.match(JSON.stringify(await ask({state_province: "ZZ"})), /not used by any record/);
+  // Firms listed "also Jason Junior Coleman, Kimberly Djai Coleman" are found by his name, marked and listed last.
+  const coleman = await ask({entity_name: "Jason Junior Coleman"});
+  assert.ok(coleman.totalRecords >= 2 && coleman.excludedEntity.every((e: any) => e.matchedOn === "crossReference" && /Jason Junior Coleman/.test(e.matchedName)));
+  const arman = await ask({entity_name: "Hayrapetyan Arman"});
+  assert.ok(arman.totalRecords >= 1 && arman.excludedEntity.some((e: any) => e.exclusionIdentification.lastName === "Hayrapetyan"));
+  const moscow = await ask({entity_name: "0DAY", country: "RUS", state_province: "Moscow"});
+  assert.ok(moscow.notes.some((n: string) => /in the city field instead/.test(n)), JSON.stringify(moscow.notes));
   assert.equal((await ask({excluding_agency_code: "HHS"})).file_date, "2026-10-10");
 });
 

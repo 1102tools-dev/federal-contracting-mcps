@@ -532,7 +532,7 @@
         "entity_name": {
           "type": "string",
           "maxLength": 200,
-          "description": "Partial firm or individual name; punctuation, spacing, ampersands and common company suffixes are normalized, including first/middle/last names. Zero results include separately labeled possible name matches; names alone do not confirm identity."
+          "description": "Partial firm or individual name; punctuation, spacing, ampersands and common company suffixes are normalized, including first/middle/last names. A short name or acronym (ZTE) matches at the start of a word. A person's name may be written last name first (\"Doe, John\" or \"Doe John\"). Records whose cross-reference (\"also\") names match are included, listed last and marked matchedOn \"crossReference\". Zero results include separately labeled possible name matches; names alone do not confirm identity."
         },
         "classification": {
           "type": "string",

@@ -1,5 +1,5 @@
 import {dataFreshness, noMatchSummary} from "./data-freshness.ts";
-import {compactSQL, foldedIndexUsable, foldedNameIndex, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type FoldedNameIndex, type NameIndexCandidates} from "./name-matching.ts";
+import {fastGlobPredicate, foldedIndexUsable, foldedNameIndex, normalizedName, nameWords, possibleNameMatches, nameIndexCandidates, nameIndexMatches, spacedSQL, type FoldedNameIndex, type NameIndexCandidates} from "./name-matching.ts";
 import {ToolError, type Database} from "./public-types.ts";
 import {entityCaveats} from "./entity-tools.ts";
 
@@ -20,7 +20,7 @@ export const EXCLUSION_TOOL = {
     properties: {
       uei: {type: "string", pattern: "^[A-Za-z0-9]{12}$", description: "12-character Unique Entity ID; exact match."},
       cage_code: {type: "string", pattern: "^[A-Za-z0-9]{5}$", description: "5-character CAGE; exact match."},
-      entity_name: {type: "string", maxLength: 200, description: "Partial firm or individual name; punctuation, spacing, ampersands and common company suffixes are normalized, including first/middle/last names. Zero results include separately labeled possible name matches; names alone do not confirm identity."},
+      entity_name: {type: "string", maxLength: 200, description: "Partial firm or individual name; punctuation, spacing, ampersands and common company suffixes are normalized, including first/middle/last names. A short name or acronym (ZTE) matches at the start of a word. A person's name may be written last name first (\"Doe, John\" or \"Doe John\"). Records whose cross-reference (\"also\") names match are included, listed last and marked matchedOn \"crossReference\". Zero results include separately labeled possible name matches; names alone do not confirm identity."},
       classification: {type: "string", enum: ["Firm", "Individual", "Vessel", "Special Entity Designation"]},
       exclusion_program: {type: "string", enum: ["Reciprocal", "NonProcurement", "Procurement"]},
       excluding_agency_code: {type: "string", maxLength: 100},
@@ -89,6 +89,40 @@ export function reorderedPersonName(name: string): string | undefined {
   if (!first.length || !first.some(w => /\p{L}/u.test(w))) return undefined;
   return [...first, ...last].join(" ");
 }
+
+/** "Doe John" (a person's name, last name first, no comma) as "John Doe", or undefined when the name is not two
+ *  plain words. Only the comma form was read as "Last, First", so "Doe John" missed John Doe (December 2026). The
+ *  swapped order is searched in individuals' own names and in cross-reference names (people listed on a record), and
+ *  ranks below the name as typed, so company names keep their precision (no firm is searched as "Group Acme"). */
+export function swappedPersonName(name: string): string | undefined {
+  if (name.includes(",")) return undefined;
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length !== 2) return undefined;
+  const bare = (w: string) => w.toLowerCase().replace(/[^\p{L}]/gu, "");
+  if (words.some(w => !/^\p{L}[\p{L}'’.-]*$/u.test(w) || bare(w).length < 2 || COMPANY_WORDS.has(bare(w)) || PERSON_SUFFIXES.has(bare(w)))) return undefined;
+  if (bare(words[0]) === bare(words[1])) return undefined;
+  return `${words[1]} ${words[0]}`;
+}
+
+/** Whether a name must match at the start of a word: a single short word or acronym ("ZTE", "IBM", "KBR", or up to
+ *  6 letters typed in capitals, like "SMIC"). Matching its letters anywhere in the name with the spaces removed made
+ *  "ZTE" match "HERNANDEZ TERRY" (26 records against SAM.gov's 1, December 2026). */
+export function wordStartName(name: string): boolean {
+  const words = nameWords(name), key = [...normalizedName(name)];
+  if (words.length !== 1) return false;
+  const letters = name.replace(/[^\p{L}]/gu, "");
+  return key.length <= 4 || (key.length <= 6 && letters.length > 0 && letters === letters.toUpperCase());
+}
+
+/** name_index_status kind the loaders write beside "exclusions" once the exclusions' name index also holds each
+ *  record's cross-reference ("also") names. An index without it cannot find a record by those names. */
+export const EXCLUSION_XREF_MARKER = "exclusions_xref";
+/** A record's cross-reference names (the public file's "(also A, B)") without the "(also " wrapper. */
+const XREF_SQL = "replace(json_extract(exclusions.record_json, '$.publicExtract.crossReference'), '(also ', '')";
+const FML_SQL = "coalesce(exclusions.first_name, '') || ' ' || coalesce(exclusions.middle_name, '') || ' ' || coalesce(exclusions.last_name, '')";
+const FL_SQL = "coalesce(exclusions.first_name, '') || ' ' || coalesce(exclusions.last_name, '')";
+/** name_rank of a record found only through its cross-reference names. */
+const XREF_RANK = 4;
 
 const US_STATES: Record<string, string> = {
   "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA", "colorado": "CO", "connecticut": "CT",
@@ -205,8 +239,10 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
   // One statement snapshots rows and metadata together, even across a loader swap.
   const predicates: string[] = [];
   const values: unknown[] = [];
+  let statePosition = -1;
   for (const [column, value] of [["uei", uei], ["cage_code", cage], ["classification", classification], ["exclusion_program", program], ["excluding_agency_code", agency], ["state", state], ["country", country]]) {
     if (value) {
+      if (column === "state") statePosition = predicates.length;
       // Identifiers are normalized uppercase at ingestion; use their binary indexes.
       predicates.push(`${column} = ?${column === "uei" || column === "cage_code" || (column === "state" && indexedState) ? "" : " COLLATE NOCASE"}`);
       values.push(column === "state" && indexedState ? value.toUpperCase() : value);
@@ -214,27 +250,37 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
   }
   const baseWhere = [...predicates], baseValues = [...values];
   const reordered = name ? reorderedPersonName(name) : undefined;
-  const nameQueries = name ? [name, ...(reordered ? [reordered] : [])] : [];
+  const swapped = name && !reordered ? swappedPersonName(name) : undefined;
+  // The name as typed (and its "Last, First" reading) ranks first; "Doe John" read as "John Doe" is for individuals.
+  const primaryQueries = name ? [name, ...(reordered ? [reordered] : [])] : [];
+  const nameQueries = [...primaryQueries, ...(swapped ? [swapped] : [])];
+  const wordStart = name ? wordStartName(name) : false;
   // The origin's copy holds its own name index: the index lookup runs inside the search query (one request).
-  const folded = nameQueries.length && nameIndexDb && nameIndexDb === db ? foldedNameIndex("exclusions", nameQueries) : undefined;
+  const folded = nameQueries.length && nameIndexDb && nameIndexDb === db ? foldedNameIndex("exclusions", nameQueries, EXCLUSION_XREF_MARKER) : undefined;
   let candidates: NameIndexCandidates | undefined;
   if (folded) { /* looked up inside the search query */ }
-  else if (nameQueries.length === 1) candidates = await nameIndexCandidates(nameIndexDb, "exclusions", name!);
+  else if (nameQueries.length === 1) candidates = await nameIndexCandidates(nameIndexDb, "exclusions", name!, EXCLUSION_XREF_MARKER);
   else if (nameQueries.length > 1) {
     // Both spellings must come from the same index generation; otherwise search without the index.
-    const found = await Promise.all(nameQueries.map(q => nameIndexCandidates(nameIndexDb, "exclusions", q)));
+    const found = await Promise.all(nameQueries.map(q => nameIndexCandidates(nameIndexDb, "exclusions", q, EXCLUSION_XREF_MARKER)));
     if (found.every(c => c && c.sha256 === found[0]!.sha256 && c.loadedAt === found[0]!.loadedAt)) {
       const ids = [...new Set(found.flatMap(c => JSON.parse(c!.ids) as number[]))];
       candidates = {ids: JSON.stringify(ids), sha256: found[0]!.sha256, loadedAt: found[0]!.loadedAt};
     }
   }
-  const runQuery = async (indexed: NameIndexCandidates | FoldedNameIndex | undefined) => {
+  /** blankState: count the records the state filter leaves out because their state is blank, or the state text is
+   *  in their city field (the file has provinces swapped with cities, e.g. Shenzhen and Guangdong). */
+  const runQuery = async (indexed: NameIndexCandidates | FoldedNameIndex | undefined, blankState = false) => {
     const fold = indexed && "cte" in indexed ? indexed : undefined;
     const predicates = [...baseWhere], values = [...baseValues];
+    if (blankState) {
+      predicates[statePosition] = `(state IS NULL OR state = '' OR city = ? COLLATE NOCASE) AND NOT coalesce(${baseWhere[statePosition]}, 0)`;
+      values.splice(statePosition, 0, stateInput);
+    }
     if (name) {
-      const columns = ["name", "coalesce(first_name, '') || ' ' || coalesce(middle_name, '') || ' ' || coalesce(last_name, '')", "coalesce(first_name, '') || ' ' || coalesce(last_name, '')"];
-      const filters = nameQueries.map(q => namePredicate(columns, q));
-      predicates.push(filters.length === 1 ? filters[0].sql : `(${filters.map(f => f.sql).join(" OR ")})`);
+      // A cheap subsequence prefilter on each name and the cross-reference names; matched_keys checks exactly.
+      const filters = nameQueries.flatMap(q => [["exclusions.name", q], [FML_SQL, q], [FL_SQL, q], [XREF_SQL, q]].map(([column, query]) => fastGlobPredicate(column, query)));
+      predicates.push(`(${filters.map(f => f.sql).join(" OR ")})`);
       for (const f of filters) values.push(...f.values);
     }
     const clause = `${predicates.join(" AND ") || "1=1"} AND NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='exclusions' AND state='applying')`;
@@ -242,29 +288,47 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
     const keySource = fold ? fold.source("exclusions") : indexed ? "json_each(?) AS c CROSS JOIN exclusions ON exclusions.rowid = c.value" : "exclusions";
     if (fold) values.unshift(...fold.params);
     else if (indexed) values.unshift((indexed as NameIndexCandidates).ids);
-    // The name as searched comes first (rank 0), then names starting with it (1), then names that only
-    // contain its letters (2). Listed A to Z alone, "ZTE" (December 2026) showed "ENRIQUE ANTONIO HERNANDEZ
-    // TERRY" and "EYVAZ TECHNIC" first and ZTE Corporation's active exclusion on page 3.
-    const keys = [...new Set(nameQueries.map(normalizedName))];
-    const marks = keys.map(() => "?").join(", ");
+    // The name as searched comes first (rank 0), then names starting with it (1), then "Doe John" read as "John
+    // Doe" (2), then names that only contain its letters (3), then records found only through their
+    // cross-reference names (4). The swapped order matches an individual's own name, or a person named in any
+    // record's cross-reference names (a firm listed "also John Doe"). Listed A to Z alone, "ZTE" (December 2026)
+    // showed "ENRIQUE ANTONIO HERNANDEZ TERRY" and "EYVAZ TECHNIC" first and ZTE Corporation's active exclusion on page 3.
     const nameColumns = ["n", "fml", "fl"];
-    const rank = `CASE WHEN ${nameColumns.map(c => `${c} IN (${marks})`).join(" OR ")} THEN 0
-      WHEN ${nameColumns.flatMap(c => keys.map(() => `instr(${c}, ?) = 1`)).join(" OR ")} THEN 1 ELSE 2 END`;
-    const rankValues = [...nameColumns.flatMap(() => keys), ...nameColumns.flatMap(() => keys)];
-    const fml = "coalesce(exclusions.first_name, '') || ' ' || coalesce(exclusions.middle_name, '') || ' ' || coalesce(exclusions.last_name, '')";
-    const fl = "coalesce(exclusions.first_name, '') || ' ' || coalesce(exclusions.last_name, '')";
-    const matching = name ? `matched_names AS MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, ${compactSQL("exclusions.name", name)} AS n, ${compactSQL(fml, name)} AS fml, ${compactSQL(fl, name)} AS fl FROM ${keySource} WHERE ${clause}),
-      matched_keys AS MATERIALIZED (SELECT matched_rowid, ${rank} AS name_rank FROM matched_names),
+    const compact = (c: string) => `replace(${c}, ' ', '')`;
+    const rankValues: unknown[] = [];
+    const nameHit = (query: string) => {
+      const key = normalizedName(query);
+      rankValues.push(...nameColumns.map(() => wordStart && query === name ? ` ${key}` : key));
+      return nameColumns.map(c => wordStart && query === name ? `instr(${c}, ?) > 0` : `instr(${compact(c)}, ?) > 0`).join(" OR ");
+    };
+    // A cross-reference lists several names: the match must start at a word, as well as be in the names run together.
+    const xrefHit = (query: string) => {rankValues.push(` ${nameWords(query)[0]}`, normalizedName(query)); return `instr(x, ?) > 0 AND instr(${compact("x")}, ?) > 0`;};
+    const individual = "cls = 'Individual' COLLATE NOCASE";
+    const keys = [...new Set(primaryQueries.map(normalizedName))];
+    let rank = `CASE WHEN ${nameColumns.map(c => `${compact(c)} IN (${keys.map(() => "?").join(", ")})`).join(" OR ")} THEN 0
+      WHEN ${nameColumns.flatMap(c => keys.map(() => `instr(${compact(c)}, ?) = 1`)).join(" OR ")} THEN 1`;
+    rankValues.push(...nameColumns.flatMap(() => keys), ...nameColumns.flatMap(() => keys));
+    if (swapped) {
+      const key = normalizedName(swapped);
+      rank += `\n      WHEN ${individual} AND (${nameColumns.map(c => `instr(${compact(c)}, ?) = 1`).join(" OR ")}) THEN 2`;
+      rankValues.push(...nameColumns.map(() => key));
+    }
+    const nameHits = () => [...primaryQueries.map(q => `(${nameHit(q)})`), ...(swapped ? [`(${individual} AND (${nameHit(swapped)}))`] : [])].join(" OR ");
+    rank += `\n      WHEN ${nameHits()} THEN 3 ELSE ${XREF_RANK} END`;
+    const anyHit = `${nameHits()} OR ${[...primaryQueries.map(q => `(${xrefHit(q)})`), ...(swapped ? [`(${xrefHit(swapped)})`] : [])].join(" OR ")}`;
+    const spelled = nameQueries.join(" ");
+    const matching = name ? `matched_names AS MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, exclusions.classification AS cls, ${spacedSQL("exclusions.name", spelled)} AS n, ${spacedSQL(FML_SQL, spelled)} AS fml, ${spacedSQL(FL_SQL, spelled)} AS fl, ${spacedSQL(XREF_SQL, spelled)} AS x FROM ${keySource} WHERE ${clause}),
+      matched_keys AS MATERIALIZED (SELECT matched_rowid, ${rank} AS name_rank FROM matched_names WHERE ${anyHit}),
       matches AS NOT MATERIALIZED (SELECT k.name_rank, exclusions.rowid AS matched_rowid, exclusions.* FROM matched_keys k JOIN exclusions ON exclusions.rowid = k.matched_rowid)` : `matches AS NOT MATERIALIZED (SELECT exclusions.rowid AS matched_rowid, exclusions.* FROM exclusions WHERE ${clause})`;
     if (name) values.push(...rankValues);
     const unfiltered = !name && baseWhere.length === 0;
     const countsCte = unfiltered
       ? ""
-      : `, counts AS MATERIALIZED (SELECT COUNT(*) AS total_records, COALESCE(SUM(CASE WHEN record_status = 'Active' COLLATE NOCASE THEN 1 ELSE 0 END), 0) AS active_records FROM matches)`;
+      : `, counts AS MATERIALIZED (SELECT COUNT(*) AS total_records, COALESCE(SUM(CASE WHEN record_status = 'Active' COLLATE NOCASE THEN 1 ELSE 0 END), 0) AS active_records${name ? `, COALESCE(SUM(CASE WHEN name_rank = ${XREF_RANK} THEN 1 ELSE 0 END), 0) AS xref_records` : ""} FROM matches)`;
     const totalExpr = unfiltered ? "s.row_count AS total_records" : "(SELECT total_records FROM counts) AS total_records";
     const activeExpr = unfiltered ? "NULL AS active_records" : "(SELECT active_records FROM counts) AS active_records";
     const result = (await db.prepare(`WITH ${fold ? `${fold.cte}, ` : ""}${matching},
-      selected AS (SELECT e.* FROM (SELECT matched_rowid${name ? ", name_rank" : ""} FROM matches ORDER BY ${name ? "name_rank, " : ""}name COLLATE NOCASE, exclusion_id LIMIT ? OFFSET ?) k JOIN exclusions e ON e.rowid = k.matched_rowid ORDER BY ${name ? "k.name_rank, " : ""}e.name COLLATE NOCASE, e.exclusion_id)${countsCte}
+      selected AS (SELECT e.*${name ? ", k.name_rank AS name_rank" : ""} FROM (SELECT matched_rowid${name ? ", name_rank" : ""} FROM matches ORDER BY ${name ? "name_rank, " : ""}name COLLATE NOCASE, exclusion_id LIMIT ? OFFSET ?) k JOIN exclusions e ON e.rowid = k.matched_rowid ORDER BY ${name ? "k.name_rank, " : ""}e.name COLLATE NOCASE, e.exclusion_id)${countsCte}
       SELECT (SELECT json_group_array(json_object('row', json_object(
         'exclusion_id', exclusion_id, 'uei', uei, 'cage_code', cage_code, 'name', name,
         'first_name', first_name, 'middle_name', middle_name, 'last_name', last_name, 'suffix', suffix,
@@ -273,24 +337,28 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
         'record_status', record_status, 'activation_date', activation_date, 'termination_date', termination_date,
         'creation_date', creation_date, 'last_update_date', last_update_date,
         'address_line_1', address_line_1, 'address_line_2', address_line_2, 'city', city, 'state', state,
-        'zip_code', zip_code, 'country', country, 'description', description, 'record_json', record_json))) FROM selected) AS records,
+        'zip_code', zip_code, 'country', country, 'description', description, 'record_json', record_json${name ? ", 'name_rank', name_rank" : ""}))) FROM selected) AS records,
       ${totalExpr},
-      ${activeExpr},
+      ${activeExpr},${name ? "\n      (SELECT xref_records FROM counts) AS xref_records," : ""}
       EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='exclusions' AND state='applying') AS refreshing,
-      ${fold ? `${fold.columns}, ` : ""}s.* FROM extract_status s WHERE kind = 'exclusions'`).bind(...values, size, page * size).all<Row>()).results[0];
+      ${fold ? `${fold.columns}, ` : ""}s.* FROM extract_status s WHERE kind = 'exclusions'`).bind(...values, blankState ? 0 : size, blankState ? 0 : page * size).all<Row>()).results[0];
     return result;
   };
-  let result = await runQuery(folded ?? candidates);
+  let indexUsed: NameIndexCandidates | FoldedNameIndex | undefined = folded ?? candidates;
+  let result = await runQuery(indexUsed);
   // Used only when the index's candidates were complete and built from the snapshot read; otherwise without it.
-  if (folded ? !foldedIndexUsable(folded, result) : !nameIndexMatches(candidates, result)) result = await runQuery(undefined);
+  if (folded ? !foldedIndexUsable(folded, result) : !nameIndexMatches(candidates, result)) result = await runQuery(indexUsed = undefined);
   if (result?.refreshing) throw new ToolError("SAM.gov public exclusions data is refreshing. Try again in about 10 minutes; no exclusion determination can be made until then.");
   if (!result) throw new ToolError("SAM.gov public exclusions data has not been loaded yet; no exclusion determination can be made.");
   // A free-text filter value that no record in the file uses can only ever match nothing; say so instead
   // of "No record matched", which reads as a clean exclusion check.
+  // state_province matches the file's state field exactly, as SAM.gov's own search does ("Huawei" in CHN with
+  // "Guangdong" is 0 records there too). Records whose state is blank, or swapped with the city, are counted.
+  const left = state && statePosition >= 0 && (name || uei || cage || country) ? Number((await runQuery(indexUsed, true))?.total_records ?? 0) : 0;
   if (result.total_records === 0) {
     const checks: {sql: string; value: unknown; message: string}[] = [];
     const file = `the ${result.file_date ?? "current"} exclusions file, so this search cannot find anything and no exclusion determination can be made.`;
-    if (state && !(indexedState && USPS_CODES.has(state.toUpperCase()))) checks.push({
+    if (state && !left && !(indexedState && USPS_CODES.has(state.toUpperCase()))) checks.push({
       sql: indexedState ? "state = ?" : "state = ? COLLATE NOCASE", value: indexedState ? state.toUpperCase() : state,
       message: `state_province ${JSON.stringify(stateInput)} is not used by any record in ${file} U.S. states are stored as 2-letter USPS codes (e.g. TX, VA); other countries' provinces are stored as written in the file (e.g. ONTARIO). Retry with the code, or leave state_province out.`});
     if (agency) checks.push({sql: "excluding_agency_code = ? COLLATE NOCASE", value: agency,
@@ -304,22 +372,34 @@ export async function searchExclusions(db: Database | undefined, args: Args, now
       if (missing) throw new ToolError(missing.message);
     }
   }
+  const inputNotes = reordered ? [`The name was read as "Last, First": records named "${reordered}" were searched too, as well as "${name}".`] : [];
+  if (swapped) inputNotes.push(`The name was also searched as "${swapped}" (a person's name written last name first), for individuals and for people named in records' cross-reference names; those records are listed after the name as typed.`);
+  if (stateFromName) inputNotes.push(`state_province ${JSON.stringify(stateInput)} was searched as ${stateFromName}, the USPS code the file uses.`);
+  if (left > 0) {
+    inputNotes.unshift(`${left} more ${left === 1 ? "record matches" : "records match"} the other filters but ${left === 1 ? "has" : "have"} no state/province in the file, or ${JSON.stringify(stateInput)} in the city field instead, so state_province left ${left === 1 ? "it" : "them"} out (it matches only the file's state field, as SAM.gov's search does). Leave state_province out to see ${left === 1 ? "it" : "them"}.`);
+  }
+  const xrefRecords = Number(result.xref_records ?? 0);
+  if (xrefRecords > 0) inputNotes.push(`${xrefRecords} of these records ${xrefRecords === 1 ? "was" : "were"} found only through ${xrefRecords === 1 ? "its" : "their"} SAM.gov cross-reference ("also") names, listed last and marked matchedOn "crossReference"; compare identifiers and addresses before treating ${xrefRecords === 1 ? "it" : "them"} as the same party.`);
   const possible = name && result.total_records === 0 ? await possibleNameMatches(db, {
     table: "exclusions", kind: "exclusions", columns: ["name", "coalesce(first_name, '') || ' ' || coalesce(middle_name, '') || ' ' || coalesce(last_name, '')"],
     projection: ["exclusion_id", "uei", "cage_code", "name", "first_name", "middle_name", "last_name", "classification", "state", "city", "zip_code", "address_line_1"],
     where: baseWhere, values: baseValues, query: reordered ?? name, snapshot: result, nameIndexDb,
   }) : {};
   const freshness = dataFreshness("exclusions", result.file_date, now);
-  const inputNotes = reordered ? [`The name was read as "Last, First": records named "${reordered}" were searched too, as well as "${name}".`] : [];
-  if (stateFromName) inputNotes.push(`state_province ${JSON.stringify(stateInput)} was searched as ${stateFromName}, the USPS code the file uses.`);
   return {
     ...(result.total_records === 0 ? {summary: noMatchSummary(result.file_date)} : {}),
     ...possible,
     ...freshness,
     totalRecords: result.total_records,
-    excludedEntity: JSON.parse(result.records).map((item: {row: Row}) => record(item.row)),
+    excludedEntity: JSON.parse(result.records).map((item: {row: Row}) => {
+      const found = record(item.row);
+      if (item.row.name_rank !== XREF_RANK) return found;
+      return {...found, matchedOn: "crossReference", matchedName: found?.publicExtract?.crossReference ?? null};
+    }),
     page, size,
     ...(result.active_records !== null && result.active_records !== undefined ? {activeRecordsInFile: result.active_records} : {}),
+    // Records found only through cross-reference names, which SAM.gov's own search does not look in.
+    ...(xrefRecords > 0 ? {crossReferenceOnlyRecords: xrefRecords} : {}),
     source: "SAM.gov public Exclusions/Public V2 extract",
     file_name: result.file_name, file_date: result.file_date, data_as_of: result.file_date,
     loaded_at: result.loaded_at,
