@@ -39,6 +39,33 @@ const NO_RESPONSE_TYPES = ["Award Notice", "Justification", "Justification and A
  *  though Ferrovial won N6247027C0001 ($39.9M, award notice posted 2026-12-18). */
 const KEYWORD_AWARDEE_NOTE = "Keywords match notice titles and descriptions only, not the awardee field of award notices, so a vendor named only as the awardee is not found by keywords. Check awards to a vendor in USAspending (or on SAM.gov) before concluding it has none.";
 
+/** SAM.gov's files began giving "NONE" (No Set aside used) on 2025-05-31; earlier notices with no set-aside leave
+ *  the code blank. December 2026: NONE over FY2023-FY2025 counted 9,501 notices, every one posted from June 2025,
+ *  while 186,439 notices posted in 2023 alone have a blank code. */
+export const SET_ASIDE_NONE_SINCE = "2025-05-31";
+export const SET_ASIDE_NONE_NOTE = `SAM.gov's files began using the set-aside code NONE on ${SET_ASIDE_NONE_SINCE}; notices posted before then with no set-aside leave the code blank, so NONE leaves them out. Group by set_aside to see the "(blank)" count (blank also covers notices that just don't say).`;
+
+/** Notice types SAM.gov no longer posts. "Justification and Approval (J&A)" stopped in 2019 (the 77 active ones in
+ *  December 2026 were posted 2017-2019; none in the 6-year archive, which has 33,507 "Justification" notices).
+ *  Amendments and cancellations are posted as new versions that keep the original type, so
+ *  "Modification/Amendment/Cancel" is almost unused (2 active, none archived): December 2026, that type with
+ *  include_archived over 2025 answered "No active or archived notices matched". */
+export const LEGACY_JA_NOTE = "SAM.gov stopped posting the type \"Justification and Approval (J&A)\" in 2019; justifications since then use \"Justification\". Add Justification to notice_types to include them.";
+export const LEGACY_MOD_NOTE = "SAM.gov posts amendments and cancellations as new versions of the original notice, which keep its type, so \"Modification/Amendment/Cancel\" is almost never used. Use include_earlier_versions to see amendments; cancellations usually appear as a new version titled \"Cancelled\" or \"Cancellation\" (SAM.gov's files carry no cancelled flag).";
+
+/** Archived notices posted before the retention cutoff are pruned, so a posted-date range reaching back past it
+ *  counts only notices still active. December 2026: posted 2020-06-01..2020-11-30 with include_archived answered
+ *  55 notices (SAM.gov's archive files hold tens of thousands), and FY2021 justifications by month gave
+ *  October 1, November 1, December 95. */
+export function preWindowNote(args: Args, cutoff: string | null | undefined, windowLabel: string, earliestMonth?: string | null): string | undefined {
+  if (!cutoff) return undefined;
+  const from = date(args, "posted_from"), to = date(args, "posted_to");
+  const reachesBack = from !== undefined ? from < cutoff
+    : (to !== undefined && to < cutoff) || (earliestMonth != null && earliestMonth <= cutoff.slice(0, 7));
+  if (!reachesBack) return undefined;
+  return `The ${windowLabel} archive keeps notices posted on or after ${cutoff} (the start moves forward daily). Matches posted ${from !== undefined ? `from ${from} ` : ""}before ${cutoff} are only the few notices still active, so counts for those dates fall far short of what SAM.gov posted; set posted_from to ${cutoff} or later for complete counts.`;
+}
+
 export const SET_ASIDE_CODES = [
   "SBA", "SBP", "8A", "8AN", "HZC", "HZS", "SDVOSBC", "SDVOSBS", "WOSB", "WOSBSS", "EDWOSB",
   "EDWOSBSS", "VSA", "VSS", "ISBEE", "IEE", "BICiv", "LAS", "ESB", "NONE",
@@ -120,7 +147,7 @@ export const TOOLS = [
   },
   {
     name: "summarize_opportunities",
-    description: "Count SAM.gov notices grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, place-of-performance state, contracting office state, or posted month. Accepts the same filters as search_opportunities, e.g. counts of open solicitations under one NAICS by set-aside, or set include_archived to true to count across both active notices and the rolling 6-year archive (e.g. which agencies posted the most sources sought notices or sole-source justifications over the past year or 6 fiscal years).",
+    description: "Count SAM.gov notices grouped by agency, sub-tier, office, NAICS, PSC, set-aside, notice type, place-of-performance state, contracting office state, or posted month. Accepts the same filters as search_opportunities, e.g. counts of open solicitations under one NAICS by set-aside, or set include_archived to true to count across both active notices and the rolling 6-year archive (e.g. which agencies posted the most sources sought notices or sole-source justifications over the past year or the rolling 6-year window, which starts 6 years before today, so the oldest fiscal year in it is only partly covered).",
     inputSchema: {
       type: "object",
       properties: {
@@ -743,6 +770,8 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     q.where.push(`o.notice_type IN (${types.map(() => "?").join(", ")})`);
     q.params.push(...types);
   }
+  if (types.includes("Justification and Approval (J&A)") && !types.includes("Justification")) q.notes.push(LEGACY_JA_NOTE);
+  if (types.includes("Modification/Amendment/Cancel")) q.notes.push(LEGACY_MOD_NOTE);
   const prefixes = (key: string, column: string, pattern: RegExp, hint: string, exactLen: number) => {
     const codes = list(args, key, pattern, hint);
     if (!codes.length) return;
@@ -766,6 +795,10 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   if (setAsides.length) {
     q.where.push(`o.set_aside_code IN (${setAsides.map(() => "?").join(", ")})`);
     q.params.push(...setAsides);
+  }
+  if (setAsides.includes("NONE")) {
+    const from = date(args, "posted_from");
+    if (from === undefined || from < SET_ASIDE_NONE_SINCE) q.notes.push(SET_ASIDE_NONE_NOTE);
   }
   const agency = str(args, "agency", 200);
   const isCanonAgency = Boolean(canonicalDepartment(agency) || canonicalSubTier(agency) || parentSubTierForOfficeAgency(agency));
@@ -1694,6 +1727,7 @@ export async function searchOpportunities(db: Database, args: Args, now = new Da
   const windowLabel = `${historyWindowYears(historyDb, historyDbOlder)}-year`;
   const notes = [
     `Includes active notices (${activeTotal}) and archived notices (${archivedTotal}${earliestCutoff ? `, archived window since ${earliestCutoff}` : `, ${windowLabel} rolling archive`}).`,
+    ...[preWindowNote(args, earliestCutoff, windowLabel)].filter((n): n is string => !!n),
     ...q.notes,
     ...freshnessNotes,
   ];
@@ -2819,7 +2853,7 @@ export async function summarizeOpportunities(db: Database, args: Args, now = new
     other_count: total - shown,
     data_as_of: actSnap.asOf,
     ...freshness,
-    notes: [historyNote, ...q.notes, ...freshnessNotes, ...[typeNote, monthNote, hint, total === 0 ? (await agencyMissNote(db, [str(args, "agency", 200) ?? ""]))?.note : undefined].filter((n): n is string => !!n)],
+    notes: [historyNote, ...[preWindowNote(args, earliestCutoff, windowLabel, byMonth ? (rows[0]?.rawKey ?? null) : null)].filter((n): n is string => !!n), ...q.notes, ...freshnessNotes, ...[typeNote, monthNote, hint, total === 0 ? (await agencyMissNote(db, [str(args, "agency", 200) ?? ""]))?.note : undefined].filter((n): n is string => !!n)],
     source: ARCHIVED_SOURCE,
   };
 }
