@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.35 — 2026-12-21
+
+- Deviation lists correct acquisition.gov's misfiled links: SEC's Part 42 memo (linked through a staging host) is listed under Part 42; USDA Part 42 lists its Part 42 memo instead of the Part 12 memo; SSA Part 43 lists its Part 43 memo instead of a memo that doesn't cover Part 43.
+- `get_rfo_agency_deviation` gives the checked effective date for DHS Part 42 and GSA Part 42 Supplement 1, and says "date not stated" when no effective date is found in the pages read.
+
 ## 1.0.34 — 2026-12-21
 
 - `get_rfo_part` reads section cites typed with en or em dashes ("6.103–1") and alternates ("52.212-4 Alt I", which returns the base clause, whose text carries the alternate).

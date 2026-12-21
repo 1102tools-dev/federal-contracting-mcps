@@ -41,6 +41,16 @@ python3 deploy/acquisition-gov/scripts/parity.py --cases deploy/acquisition-gov/
 
 ## History
 
+### 2026-12-21: Misfiled Deviation Links and Dates (`1.0.35`)
+
+Silent-error fixes. Acquisition.gov's own index misfiles a few deviation links; one small hand-kept file (`deviation_overrides.json`, read by the package and the Worker) corrects them, checked against the memos.
+
+- **SEC Part 42:** the index links SEC's Parts 9 and 42 memo through a staging host, so Part 42 skipped it (31 deviations against acquisition.gov's 32). It is now listed under Part 42 on the real host, with the same `source_id` as under Part 9, and the "link was skipped" warning is gone.
+- **USDA Part 42:** the index's Part 42 link points at USDA's Part 12 memo. Part 42 now lists USDA's Part 42 memo, with a note saying acquisition.gov's link points at the Part 12 memo.
+- **SSA Part 43:** the index's Part 43 link points at SSA's memo for Parts 14, 19, 25, 32, 37, 41, 42, 47 and 53 (its file name says 43; its subject line doesn't). Part 43 now lists SSA's memo for Parts 6, 11, 18, 39 and 43. The multi-part memo stays under its other parts; SSA's Part 42 entry is a copy of the same memo.
+- **Effective dates:** DHS Part 42 had none (now 2025-11-03, from the memo's section 7); GSA Part 42 Supplement 1 took the attached older memo's date (now 2026-11-16, the supplement's date; it is effective immediately). When no effective date is found in the pages read, `get_rfo_agency_deviation` now says "date not stated".
+- **Tests:** `tests/test_deviation_overrides.py` (5) and 2 Worker tests (`test/live.test.ts`, `test/worker.test.ts`), all failing before the fix, plus a new parity page. Python **428 passed, 3 skipped**; Worker **65 passed**, `npm run check` clean; loader **106 passed**; parity 182 cases, 0 unexpected differences.
+
 ### 2026-12-21: Section Cites, Truncation Flag, Descriptions and Deviation-List Notes (`1.0.34`)
 
 P2/P3 fixes asked for by the owner; input handling and messages only, answers for valid input otherwise unchanged.

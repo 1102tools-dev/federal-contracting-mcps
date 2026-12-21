@@ -27,7 +27,7 @@ import {casefold} from "./casefold.ts";
 import {labeledDate} from "./dates.ts";
 import {Element, parseHtml, validateHtmlBody} from "./html.ts";
 import {linkIndexFresh, type LinkIndex} from "./link-index.ts";
-import {CURRENT_SQL, DOC_OF_SQL, PDF_ERROR_SQL, PDF_KEY_SQL, SOURCE_SQL, type Database, type Statement} from "./tools.ts";
+import {OVERRIDES, CURRENT_SQL, DOC_OF_SQL, PDF_ERROR_SQL, PDF_KEY_SQL, SOURCE_SQL, type Database, type Statement} from "./tools.ts";
 import {cpLen, cpSlice, pySorted, splitlines, squash} from "./text.ts";
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
@@ -314,6 +314,15 @@ export function parseHtmlPage(html: string, bytes: number, part: number | null, 
   return {kind: "html", info: {...dates, text_error: textError}, streams: {text, sections}, headings};
 }
 
+const LINK_OVERRIDES = new Map(OVERRIDES.links.map(o => [`${o.part} ${o.posted}`, o]));
+
+/** _rewrite_host: a posted link on a known wrong Acquisition.gov host (a staging site), moved to the real one. */
+function rewriteHost(url: string): string {
+  const parts = splitUrl(url);
+  const host = (OVERRIDES.host_rewrites as Record<string, string>)[(parts.netloc ?? "").toLowerCase()];
+  return host ? unsplit(parts.scheme, host, parts.path, parts.query, parts.fragment) : url;
+}
+
 /** _part_from_card */
 function partFromCard(card: Element): number | null {
   const title = card.find(e => hasClass(e, "far-title")) ?? card.find(isHeading);
@@ -360,12 +369,14 @@ async function parseIndexCards(html: string, bytes: number, sourceUrl: string): 
       if (!linkHref) continue;
       let url: string;
       try {
-        url = validatedUrl(urljoin(sourceUrl, linkHref));
+        url = validatedUrl(rewriteHost(urljoin(sourceUrl, linkHref)));
       } catch {
         warnings.push("An agency-deviation link was skipped because it is outside permitted HTTPS Acquisition.gov sources; the deviation count excludes that link.");
         skipped.push(agencyName(link));
         continue;
       }
+      const fix = LINK_OVERRIDES.get(`${part} ${url}`);
+      if (fix) url = fix.url;
       deviations.push({
         source_id: await sourceId("agency-deviation", url),
         source_kind: "agency_class_deviation",
@@ -375,13 +386,13 @@ async function parseIndexCards(html: string, bytes: number, sourceUrl: string): 
         index_occurrence: j + 1,
         issuance_date: null,
         updated_date: null,
-        effective_date: null,
+        effective_date: (OVERRIDES.effective_dates as Record<string, string>)[url] ?? null,
         expiration_date: null,
         applicability_text: null,
         retrieved_at: null,
         content_sha256: null,
         text_extraction_status: "not_retrieved",
-        warnings: ["Dates and applicability require retrieval of the official document."],
+        warnings: ["Dates and applicability require retrieval of the official document.", ...(fix ? [fix.note] : [])],
       });
     }
     results.push({

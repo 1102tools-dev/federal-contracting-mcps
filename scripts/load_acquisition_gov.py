@@ -50,7 +50,7 @@ FORMAT = 5
 # loader and the package's parsing modules), not the package version: a release
 # that only touches the server or the Worker must not re-parse every stored PDF
 # from a raw cache that can be up to a week older than the copy.
-_PARSER_SOURCES = ("_html.py", "_html_worker.py", "_pdf.py", "_pdf_worker.py", "constants.py")
+_PARSER_SOURCES = ("_html.py", "_html_worker.py", "_pdf.py", "_pdf_worker.py", "constants.py", "deviation_overrides.json")
 
 
 def _parser_digest() -> str:

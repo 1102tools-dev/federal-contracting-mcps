@@ -1,5 +1,6 @@
 **
 !servers/acquisition-gov-mcp/server.json
+!servers/acquisition-gov-mcp/src/acquisition_gov_mcp/deviation_overrides.json
 !deploy/shared/
 !deploy/shared/*.ts
 deploy/shared/*.test.ts

@@ -6,6 +6,8 @@
 // fetch errors are the ones the snapshot run saw, and fields that record when
 // a source was retrieved carry the snapshot's fetch time.
 import CONTRACT from "../tools-contract.json" with {type: "json"};
+// Hand-kept fixes for Acquisition.gov's own misfiled deviation links and dates (shared with the package).
+import OVERRIDES from "../../../servers/acquisition-gov-mcp/src/acquisition_gov_mcp/deviation_overrides.json" with {type: "json"};
 import {DataMissing, ToolError, validateArgs, type PyInt} from "./args.ts";
 import {casefold} from "./casefold.ts";
 import {intStr, repr, type Py} from "./pyjson.ts";
@@ -624,6 +626,10 @@ function readPdf(info: Record<string, any>, rows: Row[], pageStart: PyInt, pageE
   return [numbered, status, warnings, documentFields(pages, info.dates), total, end];
 }
 
+export {OVERRIDES};
+export const NO_EFFECTIVE_DATE = "effective_date: date not stated in the pages read; "
+  + "check the official PDF before relying on an effective date.";
+
 async function getRfoAgencyDeviation(db: Database, args: Args): Promise<Py> {
   const a = validateArgs("get_rfo_agency_deviation", args);
   const sourceId: string = a.source_id;
@@ -668,6 +674,10 @@ async function getRfoAgencyDeviation(db: Database, args: Args): Promise<Py> {
   if (entries.length > 1) {
     warnings.push(`The same source appears ${entries.length} times in the official index; duplicate metadata was preserved.`);
   }
+  // A hand-checked date wins over one read from the PDF (an attached older memo can supply the wrong one).
+  const checked = (OVERRIDES.effective_dates as Record<string, string>)[target.source_url];
+  fields = {...fields, effective_date: checked ?? fields.effective_date ?? null};
+  if (fields.effective_date === null) warnings.push(NO_EFFECTIVE_DATE);
   return {
     ...target, ...fields, source_url: src.final_url, retrieved_at: src.retrieved_at, index_retrieved_at: indexSource.retrieved_at,
     content_sha256: src.content_sha256, text_extraction_status: status, warnings: plainWarnings(warnings), total_pages: total, page_start: a.page_start,
