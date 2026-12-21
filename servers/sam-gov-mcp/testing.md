@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **265 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **267 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 265 offline Worker tests (~1.8s)
+npm test                       # 267 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,13 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 9: "Office, ST" Agency Text and "and" vs "&"
+
+- **Silent error:** the Explorer reads a comma as a list of agencies unless the whole text is a name SAM.gov uses, so an office name with its state that is not SAM.gov's exact spelling was split, and the state code searched as an agency: "NAVSUP FLC Norfolk, VA" answered with every Veterans Affairs notice (2,216, since "VA" is Veterans Affairs) and none of the Norfolk office's, in Explorer search, overview, exports and saved alerts. `search_opportunities` found nothing for the same text.
+- **Silent error:** agency text with "and" missed SAM.gov names written with "&": "Office of Construction and Facilities" matched none of "OFFICE OF CONSTRUCTION &  FACILITIES MGMT (36C10F)", "USA Engr R and D Ctr" none of "W2R2 USA ENGR R & D CTR" (about 23 offices use "&").
+- **Fix:** a 2-letter U.S. state, territory or military code after a comma belongs to the name before it and is never an agency of its own (a leading "VA" is still Veterans Affairs); "office, ST" matches SAM.gov's own "OFFICE, ST" spelling, or the office text with a contracting office in that state (the change log, which stores no office state, matches the office text); "and" in agency text also matches "&" ("A and E" matches "A&E"), and "&" still matches "and".
+- **Tests:** "Explorer: \"office, ST\" never reads the state code as an agency; \"and\" matches SAM.gov's \"&\"" and "agency text \"office, ST\" matches that office in that state; \"and\" matches SAM.gov's \"&\"" (both fail before the fix). Worker **266 passed, 1 skipped**.
 
 ### 2026-12-21 Sweep Round 9: "US EPA", "Army, Department of the", Vendor Names in Keywords
 

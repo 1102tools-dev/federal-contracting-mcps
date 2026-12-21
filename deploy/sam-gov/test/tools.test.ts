@@ -2460,3 +2460,27 @@ test("keyword search for a vendor's award notices says awardee names are not sea
   assert.ok(plain.total_matches > 0);
   assert.ok(!plain.notes.some((n: string) => /awardee/i.test(n)), JSON.stringify(plain.notes));
 });
+
+test("agency text \"office, ST\" matches that office in that state; \"and\" matches SAM.gov's \"&\"", async () => {
+  // December 2026: "NAVSUP FLC Norfolk, VA" found nothing in the MCP tools (and every VA notice in the Explorer);
+  // "Office of Construction and Facilities" found nothing (SAM.gov: "OFFICE OF CONSTRUCTION &  FACILITIES MGMT").
+  const rows = [
+    notice(81, {title: "Norfolk buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLC NORFOLK", office_state: "VA"}),
+    notice(82, {title: "Philadelphia det buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLC NORFOLK DET PHILADELPHIA", office_state: "PA"}),
+    notice(83, {title: "VA buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "NETWORK CONTRACT OFFICE 6", office_state: "VA"}),
+    notice(84, {title: "CFM buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "OFFICE OF CONSTRUCTION &  FACILITIES MGMT (36C10F)", office_state: "DC"}),
+    notice(85, {title: "Ogden buy", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA  AVIATION AT OGDEN, UT", office_state: "UT"}),
+  ];
+  const db = database(true, rows);
+  const cases: [string, number[]][] = [
+    ["NAVSUP FLC Norfolk, VA", [81]],
+    ["NAVSUP FLC Norfolk, PA", [82]],
+    ["DLA Aviation at Ogden, UT", [85]],
+    ["Office of Construction and Facilities", [84]],
+    ["Office of Construction & Facilities", [84]],
+  ];
+  for (const [agency, want] of cases) {
+    assert.deepEqual(ids(await searchOpportunities(db, {agency}, NOW)).sort(), want, agency);
+    assert.equal((await summarizeOpportunities(db, {agency, group_by: "sub_tier"}, NOW) as any).total_matches, want.length, agency);
+  }
+});

@@ -1250,3 +1250,42 @@ test("Explorer: \"US EPA\" and \"Army, Department of the\" find only that agency
     }
   }
 });
+
+test("Explorer: \"office, ST\" never reads the state code as an agency; \"and\" matches SAM.gov's \"&\"", async () => {
+  // December 2026: "NAVSUP FLC Norfolk, VA" was split at the comma into "NAVSUP FLC Norfolk" or "VA", and "VA" is
+  // Veterans Affairs, so the answer was every VA notice (2,216) and none of the Norfolk office's.
+  // "Office of Construction and Facilities" matched nothing: SAM.gov writes "OFFICE OF CONSTRUCTION &  FACILITIES MGMT".
+  const db = liveDb([
+    notice(1301, {title: "VA buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "NETWORK CONTRACT OFFICE 6", office_state: "VA"}),
+    notice(1302, {title: "Norfolk buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLC NORFOLK", office_state: "VA"}),
+    notice(1303, {title: "Philadelphia det buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLC NORFOLK DET PHILADELPHIA", office_state: "PA"}),
+    notice(1304, {title: "Ogden buy", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA  AVIATION AT OGDEN, UT", office_state: "UT"}),
+    notice(1305, {title: "Army buy", office: "W6QK ACC", office_state: "VA"}),
+    notice(1306, {title: "CFM buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "OFFICE OF CONSTRUCTION &  FACILITIES MGMT (36C10F)", office_state: "DC"}),
+    notice(1307, {title: "ERDC buy", office: "W2R2 USA ENGR R & D CTR", office_state: "MS"}),
+    notice(1308, {title: "AE buy", department: "GENERAL SERVICES ADMINISTRATION", sub_tier: "PUBLIC BUILDINGS SERVICE", office: "OCP CONSTRUCTION AND A&E DIV", office_state: "DC"}),
+  ]);
+  const cases = [
+    ["NAVSUP FLC Norfolk, VA", ["Norfolk buy"]],
+    ["NAVSUP FLC Norfolk, PA", ["Philadelphia det buy"]],
+    ["Army, Navy, VA", ["Army buy", "ERDC buy", "Norfolk buy"]],
+    ["DLA Aviation at Ogden, UT", ["Ogden buy"]],
+    ["Office of Construction and Facilities", ["CFM buy"]],
+    ["USA Engr R and D Ctr", ["ERDC buy"]],
+    ["USA Engr R&D Ctr", ["ERDC buy"]],
+    ["Construction and A and E Div", ["AE buy"]],
+    ["Construction & A&E Div", ["AE buy"]],
+    // Unchanged: a list of agencies, and a leading "VA" (Veterans Affairs).
+    ["VA, Army", ["Army buy", "CFM buy", "ERDC buy", "VA buy"]],
+  ] as const;
+  for (const [agency, want] of cases) {
+    for (const endpoint of ["search", "overview"]) {
+      const url = new URL(`https://sam.1102tools.com/api/explorer/${endpoint}?scope=active&agency=${encodeURIComponent(agency)}`);
+      const res = await handleExplorerApi(new Request(url.toString()), url, db, [], null, "v1");
+      assert.equal(res.status, 200, agency);
+      const body = await res.json() as any;
+      if (endpoint === "search") assert.deepEqual(body.opportunities.map((o: any) => o.title).sort(), [...want].sort(), `${agency} (search)`);
+      else assert.equal(body.totals.active, want.length, `${agency} (overview)`);
+    }
+  }
+});

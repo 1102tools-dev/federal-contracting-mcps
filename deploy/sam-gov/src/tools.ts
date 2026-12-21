@@ -460,6 +460,13 @@ function agencySpellingVariants(agency: string): string[] {
   if (dept) out.push(`DEPT OF ${dept[1]}`, `${dept[1]}, DEPARTMENT OF`);
   if (core !== n) out.push(`US ${core}`, `UNITED STATES ${core}`);
   if (n !== normalizeAgencyText(agency)) out.splice(1, 0, normalizeAgencyText(agency));
+  // SAM.gov writes some names with "&" ("OFFICE OF CONSTRUCTION &  FACILITIES MGMT", "W2R2 USA ENGR R & D CTR",
+  // "OCP CONSTRUCTION AND A&E DIV"); n has every "&" as AND, so add the "&" spellings too.
+  for (const v of [...out]) {
+    const u = v.toUpperCase();
+    if (!/ AND /.test(u)) continue;
+    out.push(u.replace(/ AND /g, " & "), u.replace(/\b([A-Z0-9]) AND ([A-Z0-9])\b/g, "$1&$2"));
+  }
   for (const v of [...out]) if (v.includes(" (")) out.push(v.replace(/ \(/g, "  ("));
   const seen = new Set<string>();
   return out.filter(v => {
@@ -515,6 +522,21 @@ export function parentSubTierForOfficeAgency(agency: string | undefined): string
   return OFFICE_AGENCY_PARENT_SUB_TIER[agencyAliasKey(agency).trim().toUpperCase()];
 }
 
+/** USPS state, D.C., territory and military codes. */
+const US_STATE_CODES = new Set<string>([
+  "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA",
+  "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR",
+  "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "PR", "GU", "VI", "AS", "MP", "FM",
+  "MH", "PW", "AA", "AE", "AP",
+]);
+
+/** "NAVSUP FLC Norfolk, VA" as the office text and its state, else undefined. */
+function officeWithState(agency: string): {office: string; state: string} | undefined {
+  const m = /^(.*\S)\s*,\s*([A-Za-z]{2})$/.exec(agency.trim());
+  if (!m || !US_STATE_CODES.has(m[2].toUpperCase())) return undefined;
+  return {office: m[1].trim(), state: m[2].toUpperCase()};
+}
+
 /** Most agencies one comma list may name in the Explorer and in alerts. */
 export const MAX_AGENCY_LIST = 5;
 
@@ -522,7 +544,15 @@ export const MAX_AGENCY_LIST = 5;
 export function splitAgencyList(agency: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
+  // A 2-letter U.S. state code after a comma is where the office before it is ("NAVSUP FLC Norfolk, VA"),
+  // never an agency of its own ("VA" would be Veterans Affairs).
+  const pieces: string[] = [];
   for (const raw of agency.split(",")) {
+    const piece = raw.trim();
+    if (pieces.length && US_STATE_CODES.has(piece.toUpperCase()) && pieces[pieces.length - 1]) pieces[pieces.length - 1] += `, ${piece}`;
+    else pieces.push(piece);
+  }
+  for (const raw of pieces) {
     const part = raw.trim();
     const key = part.toUpperCase();
     if (part && !seen.has(key)) {
@@ -575,6 +605,28 @@ export function agencyListPredicate(
 export function agencyPredicate(
   agency: string,
   columns: string[] = ["o.department", "o.sub_tier", "o.office"],
+  opts?: {escapeWildcards?: boolean},
+): {sql: string; params: unknown[]} {
+  // "NAVSUP FLC Norfolk, VA": SAM.gov's own "OFFICE, ST" spelling, or the office text with a contracting office in
+  // that state (December 2026: the Explorer read "VA" as Veterans Affairs and answered with all 2,216 VA notices).
+  const located = officeWithState(agency);
+  if (located && located.office.length > 0) {
+    const whole = agencyNamePredicate(agency, columns, opts);
+    const part = agencyNamePredicate(located.office, columns, opts);
+    const officeCol = columns.find(c => c === "office" || c.endsWith(".office"));
+    // The changes table has no office_state; there the office text alone is matched.
+    const stateCol = officeCol?.startsWith("o.") ? "o.office_state" : undefined;
+    return stateCol
+      ? {sql: `(${whole.sql} OR (${part.sql} AND ${stateCol} = ?))`, params: [...whole.params, ...part.params, located.state]}
+      : {sql: `(${whole.sql} OR ${part.sql})`, params: [...whole.params, ...part.params]};
+  }
+  return agencyNamePredicate(agency, columns, opts);
+}
+
+/** agencyPredicate for agency text read as one name. */
+function agencyNamePredicate(
+  agency: string,
+  columns: string[],
   opts?: {escapeWildcards?: boolean},
 ): {sql: string; params: unknown[]} {
   const canon = canonicalDepartment(agency);
