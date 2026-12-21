@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **292 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **292 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **140 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -59,6 +59,12 @@ Fixes the owner asked for after the sweep's attachments review. The root cause o
 - **Hosted:** `get_data_status` reports attachment freshness and coverage (`attachments`: last run, health, oldest posted date kept, retry queue); `get_opportunity` answers cached for up to an hour are not served after new attachment text lands. Notes about unread links say later runs continue them while the notice is active.
 - **Backfill window (posted Sep 20 - Nov 15):** active notices in that window have bundles at the same rate as later months (checked against the active file); the missing ones are archived notices, whose attachments the hosted tools never serve. The coverage note says the window covers active notices.
 - **Tests:** `tests/test_sam_attachments_queue.py` (16 tests; 15 fail before the fix, the 16th checks the label when a reader library is missing), the updated `test_links_that_fail_for_a_temporary_reason_are_named_in_the_bundle`, Worker `test/attachment-queue.test.ts` (4 tests) and "get_opportunity says when OCR text reads as drawing noise", all failing before the fix. Attachments job suites **73 passed** (with the reader libraries); Worker **296 passed, 1 skipped**; `npm run check` clean; tool contract unchanged.
+### 2026-12-21 A Load That Fails Part-Way Says So
+
+Fix asked for by the owner (the opportunities loader; no Worker change).
+
+- **Mixed rows under the old date P3:** a load that failed after some of its rows were written cleared its `loading_started_at` marker, so rows from the new file were served under the old file date, with no sign, until the next run two hours later. It now resumes from the chunk that failed after 30 s, 2 min and 5 min (every statement is an upsert or a delete, so a chunk can run twice), writing the marker again first so searches keep saying "refreshing". If it still fails, the marker stays and `load_status.load_incomplete` records the part-written file date, how many steps were written and the error; the next good load removes both. A load that fails before writing any row still clears the marker (SAM-7).
+- **Tests:** `test_a_load_that_fails_part_way_resumes_and_never_leaves_mixed_rows_unmarked` (`tests/test_sam_loader.py`) fails before the fix. Origin sync, loader and guard suites **140 passed**.
 
 ### 2026-12-21 P2/P3 Fixes: Time Zones, State Codes and Filter Notes
 

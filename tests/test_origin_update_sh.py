@@ -706,3 +706,94 @@ def test_update_sh_installs_host_packages_and_flags_a_failure() -> None:
     text = UPDATE_SH.read_text()
     assert 'bash "$ROOT/sync/install-host-packages.sh" "$ROOT/sync/host-packages.txt"' in text
     assert 'needs_look "host packages: install-host-packages.sh failed' in text
+
+
+def _busy_function() -> str:
+    text = UPDATE_SH.read_text()
+    return text.split("# BEGIN usaspending_copy_busy\n", 1)[1].split("# END usaspending_copy_busy", 1)[0]
+
+
+def test_updater_leaves_the_copy_alone_while_any_job_that_uses_it_runs(tmp_path: Path) -> None:
+    """Owner-requested fix (2026-12-21): the updater waited only for usaspending-copy-sync, so a merge
+    could restart the copy under the compare (11 errors on 2026-12-20), subawards, File C or ref-* jobs."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    running = tmp_path / "running"
+    calls = tmp_path / "calls"
+    # A systemctl that lists the units in $running whose names match the patterns it is given.
+    _make_executable(bin_dir / "systemctl", f"""#!/usr/bin/env python3
+import fnmatch, sys
+open({str(calls)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")
+pats = [a for a in sys.argv[1:] if not a.startswith("-") and a != "list-units"]
+for unit in open({str(running)!r}).read().split():
+    if any(fnmatch.fnmatch(unit, p) for p in pats):
+        print(unit + " loaded activating start start Job")
+""")
+    script = _busy_function() + 'if busy=$(usaspending_copy_busy); then echo "busy:$busy"; else echo idle; fi\n'
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    for units, want in (("", "idle"), ("nginx.service", "idle"),
+                        ("usaspending-copy-sync.service", "busy:usaspending-copy-sync.service"),
+                        ("usaspending-copy-compare.service", "busy:usaspending-copy-compare.service"),
+                        ("usaspending-copy-subawards.service", "busy:usaspending-copy-subawards.service"),
+                        ("usaspending-copy-filec.service", "busy:usaspending-copy-filec.service"),
+                        ("usaspending-ref-cfda.service", "busy:usaspending-ref-cfda.service")):
+        running.write_text(units)
+        out = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True).stdout
+        assert out.strip() == want, (units, out)
+    assert "--state=active,activating,deactivating,reloading" in calls.read_text()
+    # Both places that change the copy (its host scripts, its image and container) ask it.
+    text = UPDATE_SH.read_text()
+    assert text.count("busy=$(usaspending_copy_busy)") == 2
+    assert "unit_active usaspending-copy-sync.service" not in text
+
+
+def _ecfr_sync_env(tmp_path: Path, loader_exit: int) -> tuple[Path, Path, dict]:
+    """ecfr-copy-sync.sh copied next to a stub copy-src.sh, with a fake uv as the loader."""
+    here = tmp_path / "sync"
+    here.mkdir()
+    script = here / "ecfr-copy-sync.sh"
+    script.write_text((ROOT / "deploy" / "origin" / "ecfr-copy-sync.sh").read_text())
+    (here / "copy-src.sh").write_text("copy_src_ref() { echo origin/main; }\nstage_copy_src() { :; }\n")
+    data = tmp_path / "ecfr-copy"
+    (data / "db").mkdir(parents=True)
+    (data / "db" / "ecfr.sqlite").touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # The fake loader writes --json's file, and fails a refresh/verify with loader_exit; lists succeed.
+    _make_executable(bin_dir / "uv", f"""#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+out = args[args.index("--json") + 1] if "--json" in args else None
+if out:
+    open(out, "w").write('{{"failed_titles": [{{"title": 48}}]}}')
+sys.exit(0 if "lists" in args else {loader_exit})
+""")
+    # flock: held while $data/held exists (not every test machine has flock(1); this also keeps the test exact).
+    _make_executable(bin_dir / "flock", f"#!/bin/sh\n[ ! -e {str(data / 'held')!r} ]\n")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "ECFR_COPY_DIR": str(data),
+           "MCP_ORIGIN_ROOT": str(tmp_path)}
+    return script, data, env
+
+
+def test_ecfr_sync_failed_title_fails_the_unit_without_a_stamp_and_still_saves_lists(tmp_path: Path) -> None:
+    """Owner-requested fix (2026-12-21): a refresh or verify with a failed title exits 1 and writes no
+    last-ok stamp (copy-health alarms on both); the refresh's saved lists are still updated."""
+    script, data, env = _ecfr_sync_env(tmp_path, loader_exit=1)
+    for command in ("refresh", "verify"):
+        res = subprocess.run(["bash", str(script), command], env=env, capture_output=True, text=True)
+        assert res.returncode == 1, res.stderr
+        assert not (data / f"last-ok-{command}").exists()
+        assert f"{command}: FAILED (exit 1)" in res.stderr
+    assert (data / "last-ok-lists").exists()  # the refresh still saved the lists
+    (tmp_path / "ok").mkdir()
+    script, data, env = _ecfr_sync_env(tmp_path / "ok", loader_exit=0)
+    res = subprocess.run(["bash", str(script), "verify"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0 and (data / "last-ok-verify").exists(), res.stderr
+
+
+def test_ecfr_refresh_skipped_for_the_lock_writes_no_stamp(tmp_path: Path) -> None:
+    script, data, env = _ecfr_sync_env(tmp_path, loader_exit=0)
+    (data / "held").touch()  # verify or audit holds the lock
+    res = subprocess.run(["bash", str(script), "refresh"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0 and "skipped" in res.stdout and "no last-ok-refresh stamp" in res.stdout
+    assert not (data / "last-ok-refresh").exists()

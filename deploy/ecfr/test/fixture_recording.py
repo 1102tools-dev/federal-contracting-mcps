@@ -241,6 +241,10 @@ def main(out):
     answer(f"{full}/title-2.xml", {"section": "200.1"}, s200)
     answer(f"{full}/title-2.xml", {"part": "200"}, part200)
     answer(f"{full}/title-48.xml", {"section": "15.399"}, '{"error":"Not Found"}', 404, "application/json")
+    # After a "not found", both servers read the section's history to say whether it was removed (eCFR's answer
+    # for a section that never existed), then the part's structure (recorded below) to say whether it is reserved.
+    answer(f"{V}/versions/title-48", {"section": "15.399"},
+           '{"content_versions":[],"meta":{"title":"48","section":"15.399","result_count":"0"}}', content_type="application/json")
 
     def chains(tree, path=()):
         yield tree, path

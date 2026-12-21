@@ -47,6 +47,10 @@ Data freshness:
   - USAspending copy (usaspending-copy): one lookup_piid through the hosted
     endpoint must be answered by the Origin's local copy (X-1102tools-Answer:
     copy). The PIID and limit rotate so the hosted answer caches do not hide it.
+    An answer from a cache proves nothing, so it asks another question not yet
+    asked by this run (up to COPY_TRIES); if every one comes from a cache, the
+    check fails rather than pass without having exercised the copy (a retry in
+    the same 30-minute slot used to repeat the question and pass on the cache).
 
 A failing check is retried after RETRY_WAITS seconds before it counts, so a
 brief upstream blip does not fail the run.
@@ -186,10 +190,16 @@ def _check_posted_age_hours(label, date_str, posted_hour, max_hours, now=None):
     return f"file {day.isoformat()}"
 
 
-def copy_question(now=None):
-    """(piid, limit) for this 30-minute slot."""
-    slot = int((time.time() if now is None else now) // 1800)
+def copy_question(now=None, k=0):
+    """(piid, limit) for this 30-minute slot; k > 0 steps to other questions (a stride coprime with the
+    250 combinations, so k = 0..249 visits each once)."""
+    slot = int((time.time() if now is None else now) // 1800) + k * COPY_STRIDE
     return COPY_PIIDS[slot % len(COPY_PIIDS)], (slot // len(COPY_PIIDS)) % 5 + 1
+
+
+COPY_TRIES = 4
+COPY_STRIDE = 97
+_COPY_ASKED = set()  # questions this run already asked: asked again, they come from the answer cache
 
 
 def tool_error(name, result, *, keyed=True):
@@ -437,11 +447,30 @@ def sam_public_freshness(base=SAM_NATIVE_BASE, now=None):
     return f"exclusions {exclusions}; entities {entities}"
 
 
-def check_usaspending_copy(services=None, now=None, request=None):
-    """One lookup_piid through the hosted USAspending endpoint must be answered by the Origin copy."""
+def check_usaspending_copy(services=None, now=None, request=None, asked=None):
+    """One lookup_piid through the hosted USAspending endpoint must be answered by the Origin copy.
+    A cached answer is never a pass: another question is asked, and all of them cached is a failure."""
     services = services or json.loads((ROOT / "deploy/services.json").read_text())
     request = request or curl_with_headers
-    piid, limit = copy_question(now)
+    asked = _COPY_ASKED if asked is None else asked
+    cached = []
+    k = 0
+    while len(cached) < COPY_TRIES and k < 250:
+        question = copy_question(now, k)
+        k += 1
+        if question in asked:
+            continue
+        asked.add(question)
+        detail = _copy_question_answer(services, request, *question)
+        if detail is not None:
+            return detail + (f" (after {len(cached)} cached: {', '.join(cached)})" if cached else "")
+        cached.append(f"{question[0]}/{question[1]}")
+    raise CopyNotAnswering(f"every lookup_piid asked ({', '.join(cached)}) came from an answer cache; "
+                           "the copy was not exercised this run")
+
+
+def _copy_question_answer(services, request, piid, limit):
+    """The check's detail when the Origin copy answered; None when the answer came from a cache."""
     url = services["usaspending"]["endpoint"]
     status, headers, body = request(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                           "params": {"name": "lookup_piid", "arguments": {"piid": piid, "limit": limit}}})
@@ -461,7 +490,7 @@ def check_usaspending_copy(services=None, now=None, request=None):
                                "the PIID is in the copy")
     backend, answer = headers.get("x-1102tools-backend"), headers.get("x-1102tools-answer")
     if "hit" in (headers.get("x-1102tools-cache"), headers.get("x-1102tools-origin-cache")) or backend == "edge-cache":
-        return f"lookup_piid {piid} (limit {limit}): from an answer cache ({answer}); copy not exercised this run"
+        return None
     if backend != "origin":
         return f"lookup_piid {piid}: answered by {backend or 'an unknown backend'}, not the Origin; copy not checked"
     if answer != "copy":

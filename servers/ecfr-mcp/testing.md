@@ -1,6 +1,6 @@
 # eCFR MCP: Testing
 
-569 regression tests: 451 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 60 hosted Worker unit tests in `deploy/ecfr` and 36 loader tests in `tests/test_ecfr_loader.py`).
+569 regression tests: 451 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 60 hosted Worker unit tests in `deploy/ecfr` and 40 loader tests in `tests/test_ecfr_loader.py`).
 
 ## What is tested
 
@@ -44,6 +44,16 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 
 ## History
 
+### 2026-12-21 Copy Refresh and Verify Fail Loudly
+
+Fixes asked for by the owner (origin server copy jobs and its alarm; no tool answer changes).
+
+- **One bad title held back the rest P2:** a title eCFR kept failing on (or whose answer would not parse) stopped `refresh` before every title after it, until it was fixed. Each title now fails on its own: it is listed in `failed_titles`, keeps its stored rows and titles row so the next run tries it again, the titles after it refresh, and the run exits 1 (the unit fails and the alarm mails it). Three titles failing in a row, a 403 or the row cap still stop the run.
+- **Quiet skips P3:** `verify` skipped a title whose whole-title XML did not download ("answered 404; skipped") and exited 0; a download that did not parse made every part "mismatched". Both now fail that title (`failed_titles`) and the run, after the other titles. A failed run writes no last-ok stamp (`ecfr-copy-sync.sh`), and after a failed refresh the saved lists are still updated. The alarm now checks the refresh stamp at 8 hours (a refresh skipped for the lock exits 0 with no stamp) and the verify stamp at 50 hours.
+- **No check against ecfr.gov P3:** the alarm now reads ecfr.gov's titles.json at most hourly and compares each title's dates with the copy's titles table (read-only); a title behind for 6 hours alerts, ecfr.gov unreachable is a warning, nothing is compared while eCFR imports.
+- **Verify noise P3:** parts the whole-title XML parses differently but whose own answer matches the copy (title 4 part 28; title 26 parts 1, 20, 48, 301; 4 of title 7's) were counted as mismatched. `mismatched` now counts only parts whose own `?part=` answer differs from the stored rows; the others are listed as `whole_title_only`.
+- **Tests:** 4 new loader tests (`tests/test_ecfr_loader.py`), 2 new shell tests (`tests/test_origin_update_sh.py`) and 3 new alarm tests (`tests/test_origin_copy_health.py`), all failing before the fix. Loader **40 passed**. The loader change reaches the origin server's copy with the next eCFR release (the copy stages the loader from the commit the eCFR container runs).
+
 ### 2026-12-21 Reserved, Removed and Too-Large Answers Say So (1.1.31)
 
 P2/P3 fixes asked for by the owner. Answers for text that exists are unchanged; only "not found" messages, one size message, one argument message and two search counts change.
@@ -55,6 +65,7 @@ P2/P3 fixes asked for by the owner. Answers for text that exists are unchanged; 
 - **`lookup_far_clause` on another title P3:** a Title 2 cite said "Pass title_number=2", a setting the tool doesn't have. It now points to `get_cfr_content` with `title_number` and the section.
 - **Search counts P3:** `older_copies_dropped` counted sections, not dropped hits; it now counts hits. `meta.total_count` stays eCFR's count, now labeled by `meta.total_count_note` when the current-text check runs; the notes say "section(s)" where they count sections.
 - **Tests:** 14 new Python tests (`test_plain_errors.py`, `test_tools_and_audits.py`) and 5 new Worker tests (`test/live.test.ts`, `test/worker.test.ts`), all failing before the fix; 4 existing assertions updated to the new wording. Offline Python **451 passed, 118 skipped, 0 failed**; Worker **60 passed**; loader **36 passed**; tool contract unchanged.
+- **Parity recording:** the fixture parity run (CI's "eCFR hosted tests") lacked eCFR's answer to the new history lookup after a missing section (15.399) and exited 1; `deploy/ecfr/test/fixture_recording.py` now records it (an empty history, as eCFR answers). Parity: 164 cases, 0 unexpected differences, with and without the answer cache.
 
 ### 2026-12-20 Recent Changes and Corrections Without a Live Call
 

@@ -1021,3 +1021,120 @@ def test_lists_command_line(tmp_path, monkeypatch):
     assert loader.main(["lists", "--out", str(out), "--json", str(stats), "--titles", "48"]) == 0
     assert set(json.loads(out.read_text())["versions"]) == {"48"}
     assert json.loads(stats.read_text())["versions_fetched"] == [48]
+
+
+# ---------- one bad title, quiet skips, verify noise (owner-requested, 2026-12-21) ----------
+
+def _fetcher_with(model, override):
+    """fetcher(model), but override(request) answers first when it returns a response."""
+    fake = FakeEcfr(model)
+
+    def handler(request):
+        return override(request) or fake(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url=loader.BASE)
+    return REAL_FETCHER(client, sleep=lambda s: None), fake
+
+
+REAL_FETCHER = loader.Fetcher
+
+
+def test_refresh_one_failing_title_does_not_hold_back_the_titles_after_it(built, tmp_path):
+    model, _, db, _ = built
+    model = copy.deepcopy(model)
+    model["titles"].update(latest_amended_on="2026-10-30", latest_issue_date="2026-10-30", up_to_date_as_of="2026-10-30")
+    renamed = {"number": 35, "name": "Reserved (renamed)", "latest_amended_on": None, "latest_issue_date": None,
+               "up_to_date_as_of": None, "reserved": True}
+
+    def override(request):
+        path = request.url.path
+        if path == "/api/versioner/v1/titles.json":  # title 48 first, then the (changed) title 35
+            return httpx.Response(200, json={"titles": [model["titles"], renamed], "meta": {"import_in_progress": False}})
+        if path == "/api/versioner/v1/structure/2026-10-30/title-48.json":
+            return httpx.Response(500, text="boom")  # eCFR keeps failing on title 48
+        return None
+
+    f, _ = _fetcher_with(model, override)
+    stats = loader.refresh(db, f, log=quiet)
+    assert [t["title"] for t in stats["failed_titles"]] == [48] and "kept failing" in stats["failed_titles"][0]["error"]
+    titles = {r["number"]: json.loads(r["json"]) for r in db.query("SELECT number, json FROM titles")}
+    assert titles[35]["name"] == "Reserved (renamed)"  # the title after the failing one was refreshed
+    assert titles[48]["up_to_date_as_of"] == DATE  # the failing title's row stays, so the next run tries it again
+    # The run as a whole fails (no last-ok stamp from the shell), after doing the rest.
+    loader_main = loader.main
+    orig_fetcher, orig_target = loader.Fetcher, loader.target
+    try:
+        loader.Fetcher = lambda: _fetcher_with(model, override)[0]
+        loader.target = lambda args: db
+        assert loader_main(["refresh", "--local", str(tmp_path / "unused.sqlite"), "--json", str(tmp_path / "r.json")]) == 1
+    finally:
+        loader.Fetcher, loader.target = orig_fetcher, orig_target
+    assert json.loads((tmp_path / "r.json").read_text())["failed_titles"][0]["title"] == 48
+
+
+def test_refresh_stops_on_a_403_and_after_titles_failing_in_a_row(built):
+    model, _, db, _ = built
+    model = copy.deepcopy(model)
+    model["titles"].update(latest_amended_on="2026-10-30", latest_issue_date="2026-10-30", up_to_date_as_of="2026-10-30")
+
+    def forbidden(request):
+        if request.url.path.startswith("/api/versioner/v1/structure/"):
+            return httpx.Response(403, text="no")
+        return None
+
+    with pytest.raises(loader.Blocked):
+        loader.refresh(db, _fetcher_with(model, forbidden)[0], log=quiet)
+    many = [dict(model["titles"], number=n) for n in (48, 49, 50, 51)]
+
+    def failing(request):
+        if request.url.path == "/api/versioner/v1/titles.json":
+            return httpx.Response(200, json={"titles": many, "meta": {"import_in_progress": False}})
+        if request.url.path.startswith("/api/versioner/v1/structure/"):
+            return httpx.Response(500, text="boom")
+        return None
+
+    with pytest.raises(loader.Stop, match="3 titles failed in a row"):
+        loader.refresh(db, _fetcher_with(model, failing)[0], log=quiet)
+
+
+def test_verify_a_bad_download_fails_the_title_instead_of_skipping_it(built, tmp_path):
+    model, _, db, _ = built
+
+    def broken(request):
+        if request.url.path.endswith("/title-48.xml") and not request.url.params:
+            return httpx.Response(404, text="gone")
+        return None
+
+    stats = loader.verify(db, _fetcher_with(model, broken)[0], [48], log=quiet)
+    assert stats["titles"] == [] and stats["failed_titles"] == [{"title": 48, "error": "whole-title XML answered 404"}]
+
+    def garbage(request):
+        if request.url.path.endswith("/title-48.xml") and not request.url.params:
+            return httpx.Response(200, text="<ECFR><DIV1 N='48'")  # truncated
+        return None
+
+    stats = loader.verify(db, _fetcher_with(model, garbage)[0], [48], log=quiet)
+    assert stats["failed_titles"] == [{"title": 48, "error": "whole-title XML did not parse"}]
+    assert stats["rows_written"] == 0  # no "refetch every part" from an unparsed answer
+    orig_fetcher, orig_target = loader.Fetcher, loader.target
+    try:
+        loader.Fetcher = lambda: _fetcher_with(model, broken)[0]
+        loader.target = lambda args: db
+        assert loader.main(["verify", "--local", str(tmp_path / "unused.sqlite"), "--titles", "48"]) == 1
+    finally:
+        loader.Fetcher, loader.target = orig_fetcher, orig_target
+
+
+def test_verify_counts_only_parts_whose_own_answer_differs(built):
+    model, _, db, _ = built
+
+    def whole_title_differs(request):
+        if request.url.path.endswith("/title-48.xml") and not request.url.params:
+            # The whole-title XML parses Part 2 differently; Part 2's own answer is unchanged.
+            return httpx.Response(200, text=title_xml(model).replace("acquiring by contract.", "acquiring by contract!"))
+        return None
+
+    stats = loader.verify(db, _fetcher_with(model, whole_title_differs)[0], [48], log=quiet)
+    title = stats["titles"][0]
+    assert title["mismatched"] == 0 and title["refetched"] == [] and stats["rows_written"] == 0
+    assert title["whole_title_only"] == 1 and title["whole_title_only_parts"] == [P2]
