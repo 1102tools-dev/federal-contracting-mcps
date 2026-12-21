@@ -2411,3 +2411,52 @@ test("natural agency spellings (\"U.S. Coast Guard\", \"U.S. Army Corps of Engin
     assert.equal((await summarizeOpportunities(db, {agency, group_by: "sub_tier"}, NOW) as any).total_matches, want.length, agency);
   }
 });
+
+test("\"US EPA\", \"U.S. IRS\" and SAM.gov's \"X, Department of\" order find only that agency's notices", async () => {
+  // December 2026 (1.3.36): the "U.S." prefix was dropped and the rest matched as text, so "US EPA" matched every
+  // name containing "EPA" ("DEPARTMENT"): 5,746 active and 449,789 archived notices, mostly VA, against EPA's 134.
+  // "Army, Department of the" and "Defense, Department of" (SAM.gov's order for other departments) matched none.
+  const rows = [
+    notice(71, {title: "EPA buy", department: "ENVIRONMENTAL PROTECTION AGENCY", sub_tier: "ENVIRONMENTAL PROTECTION AGENCY", office: "REGION 5"}),
+    notice(72, {title: "VA buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "236-NETWORK CONTRACT OFFICE 15 (36C263)"}),
+    notice(73, {title: "IRS buy", department: "TREASURY, DEPARTMENT OF THE", sub_tier: "INTERNAL REVENUE SERVICE", office: "IRS OFFICE OF PROCUREMENT"}),
+    notice(74, {title: "ICE buy", department: "HOMELAND SECURITY, DEPARTMENT OF", sub_tier: "US IMMIGRATION AND CUSTOMS ENFORCEMENT", office: "DETENTION COMPLIANCE AND REMOVALS"}),
+    notice(75, {title: "Army buy", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W6QK ACC-PICA"}),
+    notice(76, {title: "DOI buy", department: "INTERIOR, DEPARTMENT OF THE", sub_tier: "NATIONAL PARK SERVICE", office: "NPS SER"}),
+  ];
+  const db = database(true, rows);
+  const cases: [string, number[]][] = [
+    ["US EPA", [71]],
+    ["U.S. EPA", [71]],
+    ["U.S. IRS", [73]],
+    ["US ICE", [74]],
+    ["Army, Department of the", [75]],
+    ["Defense, Department of", [75]],
+    ["Interior, Department of the", [76]],
+    ["Veterans Affairs, Department of", [72]],
+    ["EPA", [71]],
+  ];
+  for (const [agency, want] of cases) {
+    assert.deepEqual(ids(await searchOpportunities(db, {agency}, NOW)).sort(), want, agency);
+    assert.equal((await summarizeOpportunities(db, {agency, group_by: "sub_tier"}, NOW) as any).total_matches, want.length, agency);
+  }
+});
+
+test("keyword search for a vendor's award notices says awardee names are not searched", async () => {
+  // December 2026: keywords "Ferrovial" with notice_types Award Notice (include_archived) answered "No active or
+  // archived notices matched" though Ferrovial won N6247027C0001 ($39.9M, award notice posted 2026-12-18): the
+  // awardee is its own field, and keywords match only titles and descriptions.
+  const db = database();
+  const awards = await searchOpportunities(db, {keywords: "Acme", notice_types: ["Award Notice"]}, NOW) as any;
+  assert.equal(awards.total_matches, 0);
+  assert.ok(awards.notes.some((n: string) => /awardee/i.test(n)), JSON.stringify(awards.notes));
+  const anyType = await searchOpportunities(db, {keywords: "Acme"}, NOW) as any;
+  assert.equal(anyType.total_matches, 0);
+  assert.ok(anyType.notes.some((n: string) => /awardee/i.test(n)), JSON.stringify(anyType.notes));
+  const counted = await summarizeOpportunities(db, {keywords: "Acme", notice_types: ["Award Notice"], group_by: "agency"}, NOW) as any;
+  assert.ok(counted.notes.some((n: string) => /awardee/i.test(n)), JSON.stringify(counted.notes));
+  // No awardee note on an ordinary keyword search that finds notices.
+  const plain = await searchOpportunities(db, {keywords: "bridge"}, NOW) as any;
+  assert.ok(plain.total_matches > 0);
+  assert.ok(!plain.notes.some((n: string) => /awardee/i.test(n)), JSON.stringify(plain.notes));
+});
