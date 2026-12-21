@@ -8,8 +8,6 @@ const CST_1445 = new Date("2026-01-15T14:45:00Z");
 
 const cases: {cron: string; workflow: string; body: string; now: Date}[] = [
   {cron: "15 */2 * * *", workflow: "sam-opportunities-load.yml", body: '{"ref":"main"}', now: CDT_1010},
-  {cron: "15 */4 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CDT_1010},
-  {cron: "45 12-17 * * *", workflow: "sam-public-load.yml", body: '{"ref":"main"}', now: CST_1445},
   {cron: "7,37 * * * *", workflow: "hosted-health.yml", body: '{"ref":"main"}', now: CDT_1010},
 ];
 const token = "test-only-secret-never-log";
@@ -36,13 +34,10 @@ for (const {cron, workflow, body, now} of cases) {
   });
 }
 
-test("exclusions are checked hourly while SAM posts them (12:45-17:45 UTC), whatever the season", () => {
-  for (const now of [new Date("2026-07-15T12:45:00Z"), new Date("2026-01-15T17:45:00Z")]) {
-    assert.deepEqual(workflowsForCron("45 12-17 * * *", now), ["sam-public-load.yml"]);
-  }
-  assert.deepEqual(workflowsForCron("10 10 * * *"), []);
-  assert.deepEqual(workflowsForCron("10 11 * * *"), []);
+test("the retired D1 entities and exclusions loader is never dispatched", () => {
+  for (const cron of Object.keys(WORKFLOWS)) assert.ok(!workflowsForCron(cron).includes("sam-public-load.yml"));
 });
+
 
 test("wrangler crons are exactly the dispatch table", () => {
   const config = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
