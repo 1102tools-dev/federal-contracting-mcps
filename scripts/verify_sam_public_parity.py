@@ -44,9 +44,19 @@ def leaves(value, path=''):
         yield path, value
 
 
+# Labels the hosted exclusion search adds to say why a record was listed (name, partial word or
+# cross-reference). SAM.gov sends no such field, so one is allowed only where SAM.gov's record has none.
+HOSTED_MATCH_LABELS = ('matchedOn', 'matchedName')
+
+
+def _hosted_label(path):
+    return path.rsplit('.', 1)[-1] in HOSTED_MATCH_LABELS
+
+
 def compare(expected, actual):
-    """Fail for removed, added, or changed fields, including explicit nulls."""
+    """Fail for removed, added, or changed fields, including explicit nulls (except hosted match labels)."""
     left, right = dict(leaves(expected)), dict(leaves(actual))
+    right = {key: value for key, value in right.items() if key in left or not _hosted_label(key)}
     paths = sorted(set(left) | set(right))
     errors = [{'field': key, 'expected': left.get(key), 'actual': right.get(key),
                'expected_present': key in left, 'actual_present': key in right}

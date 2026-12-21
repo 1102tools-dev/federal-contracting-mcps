@@ -120,6 +120,14 @@ class PublicParityTests(unittest.TestCase):
             path.write_text('SAM.gov: SIMULATED_EXISTING_KEY_123456789\n')
             self.assertEqual(module.existing_key(path),'SIMULATED_EXISTING_KEY_123456789')
 
+    def test_hosted_match_labels_are_allowed_only_as_additions(self):
+        matched, errors = module.compare({'a': 1}, {'a': 1, 'matchedOn': 'name', 'matchedName': 'X'})
+        self.assertEqual(errors, [])
+        matched, errors = module.compare({'a': 1}, {'a': 1, 'other': 2})
+        self.assertEqual([e['field'] for e in errors], ['other'])
+        matched, errors = module.compare({'matchedOn': 'x'}, {'matchedOn': 'name'})
+        self.assertEqual([e['field'] for e in errors], ['matchedOn'])
+
     def test_real_extract_cross_runtime_replay(self):
         report = module.run(ROOT/'tests/fixtures/sam_public/entities.dat',
                             ROOT/'tests/fixtures/sam_public/exclusions_v2_26283_slice.csv')
