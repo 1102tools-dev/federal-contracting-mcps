@@ -8,12 +8,15 @@ export type HistoryOriginErrorCategory =
 export class HistoryOriginError extends Error {
   readonly category: HistoryOriginErrorCategory;
   readonly status?: number;
+  /** For a refused query (HTTP 400): the start of the origin's reason, such as "no such table: x". Never logged. */
+  readonly detail?: string;
 
-  constructor(category: HistoryOriginErrorCategory, message: string, status?: number) {
+  constructor(category: HistoryOriginErrorCategory, message: string, status?: number, detail?: string) {
     super(message);
     this.name = "HistoryOriginError";
     this.category = category;
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -21,6 +24,11 @@ export interface RemoteSqliteOptions {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   retentionYears?: number;
+  /** One time budget (ms) shared by every request this client sends: each request gets what is left of it, capped
+   *  at timeoutMs, and none starts once it is spent. Unset: each request gets timeoutMs. */
+  budgetMs?: number;
+  /** Extra request headers (the tool call's request ID, which the origin gateway logs as rid). */
+  headers?: Record<string, string>;
 }
 
 const REMOTE_STMT = Symbol("remote_sqlite_stmt");
@@ -45,19 +53,23 @@ export function createRemoteHistoryDb(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchFn = opts.fetchImpl ?? fetch;
   const retentionYears = opts.retentionYears ?? 6;
+  const deadline = opts.budgetMs === undefined ? undefined : performance.now() + opts.budgetMs;
 
   async function postQuery(payload: unknown): Promise<any> {
+    const left = deadline === undefined ? timeoutMs : Math.ceil(Math.min(timeoutMs, deadline - performance.now()));
+    if (left <= 0) throw new HistoryOriginError("history_origin_timeout", "History origin time budget spent.");
     let response: Response;
     try {
       response = await fetchFn(endpoint, {
         method: "POST",
         headers: {
+          ...opts.headers,
           "Content-Type": "application/json",
           "X-Origin-Auth": originSecret,
           "User-Agent": "1102tools-sam-worker/1.0",
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(left),
       });
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
@@ -69,6 +81,10 @@ export function createRemoteHistoryDb(
     }
 
     if (!response.ok) {
+      if (response.status === 400) {
+        const detail = (await response.text().catch(() => "")).slice(0, 300);
+        throw new HistoryOriginError("history_origin_http", `History origin returned HTTP ${response.status}.`, response.status, detail);
+      }
       await response.body?.cancel().catch(() => {});
       if (response.status === 504) {
         throw new HistoryOriginError("history_origin_timeout", "History origin query timed out.", 504);

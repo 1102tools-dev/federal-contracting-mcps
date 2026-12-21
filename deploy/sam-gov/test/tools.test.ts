@@ -443,7 +443,7 @@ test("a failure that outlasts the retry is logged once by category, never by mes
   assert.equal(result.result.structuredContent.error, "SAM.gov data is temporarily unavailable. Try again in a minute.");
   assert.equal(logged.mock.callCount(), 1);
   const line = logged.mock.calls[0].arguments[0] as string;
-  assert.deepEqual(JSON.parse(line), {event: "tool_failed", tool: "search_opportunities", error: "d1_timeout"});
+  assert.deepEqual(JSON.parse(line), {event: "tool_failed", service: "sam-gov", tool: "search_opportunities", error: "d1_timeout"});
   assert.doesNotMatch(line, /SOL-123/);
   assert.equal(failureCategory(new Error("D1_TYPE_ERROR: bad binding")), "d1");
   assert.equal(failureCategory(new Error("Operation timeout")), "d1_timeout");

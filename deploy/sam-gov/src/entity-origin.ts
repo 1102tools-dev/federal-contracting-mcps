@@ -1,5 +1,6 @@
 import {createRemoteHistoryDb, HistoryOriginError} from "./remote-sqlite.ts";
 import type {Database, Statement} from "./public-types.ts";
+import {REQUEST_ID_HEADER} from "../../shared/edge.ts";
 
 /** The origin server's SAM.gov public copy: entities (monthly public file + daily Entity Management API
  *  updates) and exclusions (SAM.gov's daily public exclusions file), in one database with its own name index.
@@ -9,14 +10,31 @@ import type {Database, Statement} from "./public-types.ts";
  *  error ("temporarily unavailable") instead of a D1 answer, with no other change. */
 export class EntityOriginError extends Error {
   readonly category: string;
-  constructor(category: string) {
+  /** The origin's HTTP status, when it answered with one (400 refused, 503 busy, 504 query timed out). */
+  readonly status?: number;
+  /** For a refused query (HTTP 400): the start of the origin's reason. Never logged. */
+  readonly detail?: string;
+  constructor(category: string, status?: number, detail?: string) {
     super("Entity origin unavailable.");
     this.name = "EntityOriginError";
     this.category = category;
+    this.status = status;
+    this.detail = detail;
   }
 }
 
+/** True when sending the same request again cannot help: the origin refused it (4xx), was busy (503) or ran out of
+ *  time (504, or the Worker's own timeout, while the origin may still be running the first query). A network
+ *  failure with no answer may be retried once. */
+export function entityOriginFinal(error: EntityOriginError): boolean {
+  return error.status !== undefined || error.category === "entity_origin_timeout";
+}
+
+/** Each origin request's limit. The origin stops a query at 8 s; the Worker stops waiting at 6 s. */
 export const ENTITY_ORIGIN_TIMEOUT_MS = 6_000;
+/** All origin requests of one tool call, its retry included, share this budget, so a slow origin is never sent a
+ *  second heavy query while it may still be running the first. */
+export const ENTITY_ORIGIN_BUDGET_MS = 8_000;
 export const ENTITY_ORIGIN_DEGRADED_NOTE = "The daily-updated SAM.gov entity copy is temporarily unavailable, so this answer comes from the monthly public file (degraded): registrations renewed, changed or excluded since that file are not reflected. Confirm on SAM.gov or try again shortly.";
 
 export const EXCLUSION_ORIGIN_DEGRADED_NOTE = "The origin server's SAM.gov exclusions copy is temporarily unavailable, so this answer comes from the backup copy of SAM.gov's public exclusions file (degraded); it can be a day behind. Check file_date, and confirm on SAM.gov or try again shortly.";
@@ -46,10 +64,14 @@ export const exclusionOriginEnabled = (env: OriginEnv) => originEnabled(env, "ex
 
 /** Read-only client for the origin's entity query server (the gateway routes /entities/query to it). Every
  *  origin failure surfaces as EntityOriginError, never HistoryOriginError (that one means the opportunity archive). */
-export function createEntityOriginDb(originUrl: string, originSecret: string, fetchImpl?: typeof fetch): Database {
-  const remote = createRemoteHistoryDb(originUrl.replace(/\/+$/, "") + "/entities", originSecret, {timeoutMs: ENTITY_ORIGIN_TIMEOUT_MS, fetchImpl});
+export function createEntityOriginDb(originUrl: string, originSecret: string, fetchImpl?: typeof fetch,
+  options: {timeoutMs?: number; budgetMs?: number; requestId?: string} = {}): Database {
+  const remote = createRemoteHistoryDb(originUrl.replace(/\/+$/, "") + "/entities", originSecret, {
+    timeoutMs: options.timeoutMs ?? ENTITY_ORIGIN_TIMEOUT_MS, budgetMs: options.budgetMs ?? ENTITY_ORIGIN_BUDGET_MS, fetchImpl,
+    headers: options.requestId ? {[REQUEST_ID_HEADER]: options.requestId} : undefined,
+  });
   const translate = (error: unknown): never => {
-    if (error instanceof HistoryOriginError) throw new EntityOriginError(error.category.replace("history_origin", "entity_origin"));
+    if (error instanceof HistoryOriginError) throw new EntityOriginError(error.category.replace("history_origin", "entity_origin"), error.status, error.detail);
     throw error;
   };
   return {
@@ -57,11 +79,13 @@ export function createEntityOriginDb(originUrl: string, originSecret: string, fe
       return {
         bind(...values: unknown[]): Statement {
           const statement = remote.prepare(sql).bind(...values);
-          return {all: <T>() => statement.all<T>().catch(translate)};
+          // Keeps the remote statement's own fields, so a batch of these goes to the origin as one request.
+          return {...statement, all: <T>() => statement.all<T>().catch(translate)};
         },
       };
     },
-    batch: (statements: Statement[]) => Promise.all(statements.map(s => s.all())),
+    // One request for the whole batch ({batch: [...]}), read in one snapshot, as D1 runs a batch.
+    batch: (statements: Statement[]) => remote.batch!(statements).catch(translate),
   };
 }
 

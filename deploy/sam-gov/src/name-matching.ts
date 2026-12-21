@@ -101,6 +101,17 @@ export async function possibleNameMatches(db: Database, options: {
   // FTS5 multi-trigram anchors (full-word conjunctions for >=4-char words plus
   // 4-5 char prefix/suffix windows so single-character typos never drown in
   // 50,000-row single-trigram hits under LIMIT 500).
+  // The bounded candidate read (up to 501 rows by coarse anchors), from the index's candidates or the whole table.
+  const coarse = columns.flatMap(column => anchors.map(() => `instr(lower(replace(coalesce(${column}, ''), '&', 'and')), ?) > 0`)).join(" OR ");
+  const prefix = [...key].slice(0, 3).join("");
+  const priority = `max(${columns.map(column => `CASE WHEN lower(replace(coalesce(${column}, ''), '&', 'and')) GLOB ? THEN 1000 ELSE 0 END`).join(", ")}) + max(${columns.map(column => `CASE WHEN lower(replace(coalesce(${column}, ''), '&', 'and')) GLOB ? THEN 100 ELSE 0 END`).join(", ")})`;
+  const candidateParams = () => [...values, ...columns.flatMap(() => anchors), ...columns.map(() => globCharacters([...key].slice(0, 8).join("")) + "*"), ...columns.map(() => globCharacters(prefix) + "*")];
+  const fields = projection.map(c => `${quote(c)}, ${c}`).join(", ");
+  const candidatesCte = (fromClause: string) => `candidates AS (SELECT ${projection.map(c => `${table}.${c}`).join(", ")} FROM ${fromClause} WHERE ${[...where, `(${coarse})`, `NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='${kind}' AND state='applying')`].join(" AND ")}
+    ORDER BY (${priority}) DESC, ${columns[0]} COLLATE NOCASE LIMIT 501)`;
+  const candidatesColumns = `(SELECT json_group_array(json_object(${fields})) FROM candidates) AS candidates,
+    EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='${kind}' AND state='applying') AS refreshing,
+    s.* FROM extract_status s WHERE kind='${kind}'`;
   let indexedIds: string | undefined;
   let trigramTruncated = false;
   const degradedNote = "Close-name suggestions are temporarily unavailable because the name index is unavailable or out of sync with the current extract. Confirm current status on SAM.gov.";
@@ -140,15 +151,34 @@ export async function possibleNameMatches(db: Database, options: {
     if (!activeExprs.length) {
       return {possibleMatches: [], possibleMatchNote: stdNote, possibleMatchCandidatesTruncated: false};
     }
+    const unionSql = activeExprs
+      .map((_, idx) => `SELECT rowid, ${idx} AS anchor_idx FROM (SELECT rowid FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT 500)`)
+      .join(" UNION ALL ");
+    // The origin's copy has its name index in the same database: the index lookup and the candidate read go in one
+    // request. The answer is the one the two-step reads give (the same anchors, candidates and checks).
+    let folded: Record<string, any> | undefined;
+    if (nameIndexDb === db) {
+      try {
+        folded = (await db.prepare(`WITH pairs AS MATERIALIZED (${unionSql}),
+          ids AS MATERIALIZED (SELECT DISTINCT rowid AS value FROM pairs),
+          ${candidatesCte("ids AS c CROSS JOIN " + table + " ON " + table + ".rowid = c.value")}
+          SELECT (SELECT json_group_array(json_array(rowid, anchor_idx)) FROM pairs) AS pairs,
+            (SELECT source_sha FROM name_index_status WHERE kind = '${kind}') AS idx_sha,
+            (SELECT source_loaded_at FROM name_index_status WHERE kind = '${kind}') AS idx_loaded_at,
+            ${candidatesColumns}`).bind(...activeExprs, ...candidateParams()).all<Record<string, any>>()).results[0];
+      } catch {
+        folded = undefined;
+      }
+    }
     try {
-      const unionSql = activeExprs
-        .map((_, idx) => `SELECT rowid, ${idx} AS anchor_idx FROM (SELECT rowid FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT 500)`)
-        .join(" UNION ALL ");
-      const idxRow = (await nameIndexDb.prepare(
-        `SELECT s.source_sha AS sha256, s.source_loaded_at AS loaded_at,
-          (SELECT json_group_array(json_array(rowid, anchor_idx)) FROM (${unionSql})) AS pairs
-         FROM name_index_status s WHERE s.kind = ?`
-      ).bind(...activeExprs, kind).all<Record<string, any>>()).results[0];
+      const idxRow = nameIndexDb === db
+        ? folded && {sha256: folded.idx_sha, loaded_at: folded.idx_loaded_at, pairs: folded.pairs}
+        : (await nameIndexDb.prepare(
+          `SELECT s.source_sha AS sha256, s.source_loaded_at AS loaded_at,
+            (SELECT json_group_array(json_array(rowid, anchor_idx)) FROM (${unionSql})) AS pairs
+           FROM name_index_status s WHERE s.kind = ?`
+        ).bind(...activeExprs, kind).all<Record<string, any>>()).results[0];
+      if (nameIndexDb === db && !idxRow) throw new Error("folded name index read failed");
       if (idxRow?.sha256 && idxRow.sha256 === snapshot.sha256 && idxRow.loaded_at === snapshot.loaded_at) {
         const pairs = JSON.parse(idxRow.pairs) as [number, number][];
         const anchorCounts = new Map<number, number>();
@@ -176,19 +206,16 @@ export async function possibleNameMatches(db: Database, options: {
     if (!indexedIds && table === "entities") {
       return {possibleMatches: [], possibleMatchNote: degradedNote, possibleMatchCandidatesTruncated: false, possibleMatchDegraded: true};
     }
+    // The folded read already holds the candidates from these index matches.
+    if (indexedIds && folded) return rankCandidates(folded);
   }
 
-  const coarse = columns.flatMap(column => anchors.map(() => `instr(lower(replace(coalesce(${column}, ''), '&', 'and')), ?) > 0`)).join(" OR ");
-  const prefix = [...key].slice(0, 3).join("");
-  const priority = `max(${columns.map(column => `CASE WHEN lower(replace(coalesce(${column}, ''), '&', 'and')) GLOB ? THEN 1000 ELSE 0 END`).join(", ")}) + max(${columns.map(column => `CASE WHEN lower(replace(coalesce(${column}, ''), '&', 'and')) GLOB ? THEN 100 ELSE 0 END`).join(", ")})`;
   const fromClause = indexedIds ? `json_each(?) AS c CROSS JOIN ${table} ON ${table}.rowid = c.value` : table;
-  const params = [...(indexedIds ? [indexedIds] : []), ...values, ...columns.flatMap(() => anchors), ...columns.map(() => globCharacters([...key].slice(0, 8).join("")) + "*"), ...columns.map(() => globCharacters(prefix) + "*")];
-  const fields = projection.map(c => `${quote(c)}, ${c}`).join(", ");
-  const result = (await db.prepare(`WITH candidates AS (SELECT ${projection.map(c => `${table}.${c}`).join(", ")} FROM ${fromClause} WHERE ${[...where, `(${coarse})`, `NOT EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='${kind}' AND state='applying')`].join(" AND ")}
-    ORDER BY (${priority}) DESC, ${columns[0]} COLLATE NOCASE LIMIT 501)
-    SELECT (SELECT json_group_array(json_object(${fields})) FROM candidates) AS candidates,
-    EXISTS(SELECT 1 FROM public_refresh_runs WHERE kind='${kind}' AND state='applying') AS refreshing,
-    s.* FROM extract_status s WHERE kind='${kind}'`).bind(...params).all<Record<string, any>>()).results[0];
+  const result = (await db.prepare(`WITH ${candidatesCte(fromClause)}
+    SELECT ${candidatesColumns}`).bind(...(indexedIds ? [indexedIds] : []), ...candidateParams()).all<Record<string, any>>()).results[0];
+  return rankCandidates(result);
+
+  function rankCandidates(result: Record<string, any> | undefined) {
   if (!result || result.refreshing || result.sha256 !== snapshot.sha256 || result.loaded_at !== snapshot.loaded_at) {
     throw new ToolError("SAM.gov name search is refreshing. Try again in about 10 minutes; confirm current status on SAM.gov.");
   }
@@ -214,6 +241,7 @@ export async function possibleNameMatches(db: Database, options: {
       ...(table === "exclusions" ? {exclusion_id: row.exclusion_id, classification: row.classification} : {entity_id: row.entity_id})};
   }).filter(row => row.similarity >= 0.65).sort((a, b) => b.similarity - a.similarity || a.matched_name.localeCompare(b.matched_name)).slice(0, 5);
   return {possibleMatches: ranked, possibleMatchNote: "Possible matches, not confirmed. Bounded close-name suggestions are not an exhaustive search or an identity, exclusion, registration or eligibility determination. Compare identifiers and addresses; confirm current status on SAM.gov.", possibleMatchCandidatesTruncated: trigramTruncated || (ranked.length > 0 && candidates.length === 501)};
+  }
 }
 
 // Trigram name index (separate sam-gov-name-index D1). It only narrows the
@@ -254,6 +282,42 @@ export async function nameIndexCandidates(indexDb: Database | undefined, kind: "
   } catch {
     return undefined; // Index unavailable: the exact scan still answers.
   }
+}
+
+/** The name-index lookup folded into the main query, for a copy whose name index is in the same database (the
+ *  origin server's): one round trip instead of two. It finds the same candidates as nameIndexCandidates (one
+ *  MATCH per spelling, each capped at NAME_INDEX_MAX_CANDIDATES + 1), and the row reports each spelling's candidate
+ *  count and the load the index was built from. foldedIndexUsable then says whether the index could be used, exactly
+ *  when the two-step lookup would have used it; when it could not, the search runs again without it. */
+export type FoldedNameIndex = {cte: string; params: string[]; source: (table: string, alias?: string) => string; columns: string; spellings: number};
+export function foldedNameIndex(kind: "entities" | "exclusions", queries: string[]): FoldedNameIndex | undefined {
+  const matches = queries.map(trigramMatch);
+  if (!matches.length || matches.some(m => !m)) return undefined;
+  const lookup = `SELECT rowid AS value FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT ${NAME_INDEX_MAX_CANDIDATES + 1}`;
+  const parts = matches.length === 1
+    ? [`name_idx_0 AS MATERIALIZED (${lookup})`, "name_idx AS (SELECT value FROM name_idx_0)"]
+    : [...matches.map((_, i) => `name_idx_${i} AS MATERIALIZED (${lookup})`),
+      `name_idx AS MATERIALIZED (${matches.map((_, i) => `SELECT value FROM name_idx_${i}`).join(" UNION ")})`];
+  const status = (column: string) => `(SELECT ${column} FROM name_index_status WHERE kind = '${kind}')`;
+  return {
+    cte: parts.join(", "),
+    params: matches as string[],
+    source: (table, alias) => `name_idx AS c CROSS JOIN ${table}${alias ? ` ${alias}` : ""} ON ${alias ?? table}.rowid = c.value`,
+    // COUNT(value), not COUNT(*): the origin's authorizer refuses a read of a CTE that names none of its columns.
+    columns: [...matches.map((_, i) => `(SELECT COUNT(value) FROM name_idx_${i}) AS name_idx_n${i}`),
+      `${status("source_sha")} AS name_idx_sha`, `${status("source_loaded_at")} AS name_idx_loaded_at`].join(", "),
+    spellings: matches.length,
+  };
+}
+
+/** Whether a folded lookup's candidates could be used for this row's snapshot; removes its bookkeeping columns. */
+export function foldedIndexUsable(folded: FoldedNameIndex, row: Record<string, any> | undefined): boolean {
+  if (!row) return false;
+  const counts = Array.from({length: folded.spellings}, (_, i) => Number(row[`name_idx_n${i}`]));
+  const usable = Boolean(row.name_idx_sha) && counts.every(n => n <= NAME_INDEX_MAX_CANDIDATES)
+    && row.name_idx_sha === row.sha256 && row.name_idx_loaded_at === row.loaded_at;
+  for (const key of Object.keys(row)) if (key.startsWith("name_idx_")) delete row[key];
+  return usable;
 }
 
 /** True when the index was built from the snapshot the search actually read. */
