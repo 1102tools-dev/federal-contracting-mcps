@@ -245,3 +245,17 @@ def test_docx_text_boxes_are_extracted(monkeypatch, tmp_path: Path) -> None:
     extra = sync.docx_uncovered_paragraphs(_docx_bytes(box), {"Body paragraph"})
     assert extra == ["9A. AMENDMENT OF SOLICITATION NUMBER", "W912DY-27-R-0003", "Text in a content control"]
     assert sync.docx_uncovered_paragraphs(b"not a zip", set()) == []
+
+
+def test_cached_pdfs_with_pages_never_ocred_are_re_extracted(monkeypatch, tmp_path: Path) -> None:
+    # Before December 21, 2026 image-less pages with no text were dropped without OCR: a 110-page
+    # solicitation kept 2 pages and was cached as "ok" (768 cached PDFs had pages OCR never tried).
+    sync = _load(monkeypatch, tmp_path)
+    two_pages = "--- Page 1 ---\nSOLICITATION, OFFER AND AWARD\n\n--- Page 2 ---\nSECTION B"
+    assert sync.pages_never_read(110, 0, two_pages) == 108
+    # The current extractor counts every page it tried to OCR, blank ones included: nothing to redo.
+    assert sync.pages_never_read(3, 1, two_pages) == 0
+    assert sync.pages_never_read(0, 0, two_pages) == 0 and sync.pages_never_read(5, 0, "") == 0
+    # What a re-extraction stores for the same file never looks stale again (no loop).
+    text, n_pages, scanned, _status = _extract(sync, monkeypatch, ["SOLICITATION, OFFER AND AWARD " * 3, "", ""], "")
+    assert sync.pages_never_read(n_pages, scanned, text) == 0

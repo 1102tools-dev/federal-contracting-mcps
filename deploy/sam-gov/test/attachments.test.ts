@@ -372,7 +372,7 @@ test("get_opportunity labels attachment text that is glyph codes (December 2026 
   assert.deepEqual(data.attachments.files.map((f: any) => f.status), ["ok", "no_text_extracted", "partly_unreadable", "ok"]);
   assert.equal(data.attachments.files[1].chars, 0);
   assert.ok(data.notes.some((n: string) => /No text could be extracted from 1 of 4 attachments.*WD - 2015-5689.*sam\.gov/.test(n)), JSON.stringify(data.notes));
-  assert.ok(data.notes.some((n: string) => /Some pages of 1 of 4 attachments could not be read.*FOOD DEFENSE CHECKLIST.*sam\.gov/.test(n)), JSON.stringify(data.notes));
+  assert.ok(data.notes.some((n: string) => /Some pages of 1 of 4 attachments have no extracted text.*FOOD DEFENSE CHECKLIST.*sam\.gov/.test(n)), JSON.stringify(data.notes));
 
   const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 2}}}, env);
   const slice = res2.result.structuredContent.attachment_text;
@@ -394,4 +394,37 @@ test("cleanAttachmentText keeps readable text that has a few stray glyph codes o
   assert.match(out, /Statutory Authority/);
   assert.match(out, /• The contractor shall/);
   assert.doesNotMatch(out, /Unreadable text removed/);
+});
+
+test("get_opportunity flags PDFs whose image-less pages were never OCRed (December 2026 sweep: 768 files)", async () => {
+  // Before December 21, 2026 the extractor OCRed only pages that listed an image and dropped the rest:
+  // a 110-page solicitation kept 2 pages of text and was served as "ok".
+  clearAttachmentBundleCache();
+  const id = "5a0c3f0d8e2b4f6a9c1d2e3f4a5b6c7d";
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-20T00:00:00Z"),
+    JSON.stringify("2026-12-20"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "W50S9E26BA002", "Repair", "Solicitation", "2026-12-10", "2026-12-10 12:00:00", "Desc.");
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-14T05:00:00Z",
+    total_links: 3,
+    files: [
+      {filename: "W50S9E26BA002 Solicitation.pdf", status: "ok", chars: 90, pdf_pages: 110, scanned_pages: 0, text: "--- Page 1 ---\nSOLICITATION, OFFER AND AWARD\n\n--- Page 2 ---\nSECTION B - SUPPLIES OR SERVICES"},
+      // The current extractor tried OCR on every empty page (scanned_pages), so its blank pages are fine.
+      {filename: "Scanned SOW.pdf", status: "ok_ocr", chars: 60, pdf_pages: 3, scanned_pages: 2, text: "--- Page 1 ---\nSTATEMENT OF WORK\n\n--- Page 2 ---\nThe contractor shall repair the roof."},
+      {filename: "PWS.pdf", status: "ok", chars: 60, pdf_pages: 2, scanned_pages: 0, text: "--- Page 1 ---\nPerformance work statement\n\n--- Page 2 ---\nTasks"},
+    ],
+    skipped: [],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const data = res.result.structuredContent;
+  assert.deepEqual(data.attachments.files.map((f: any) => f.status), ["partly_unreadable", "ok_ocr", "ok"]);
+  assert.ok(data.notes.some((n: string) => /Some pages of 1 of 3 attachments have no extracted text.*W50S9E26BA002 Solicitation\.pdf.*sam\.gov/.test(n)), JSON.stringify(data.notes));
+  const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 0}}}, env);
+  assert.equal(res2.result.structuredContent.attachment_text.status, "partly_unreadable");
 });

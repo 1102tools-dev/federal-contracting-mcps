@@ -188,6 +188,18 @@ def unreadable_page_count(text: str | None) -> int:
     return sum(1 for seg in segments if is_unreadable_text(fix_symbol_font_text(seg), codes_only=True))
 
 
+def pages_never_read(pdf_pages: int | None, scanned_pages: int | None, text: str | None) -> int:
+    """Pages with no text that OCR never tried. Every page with (almost) no text goes to OCR and counts in
+    scanned_pages, so a blank page is always among them. Before December 21, 2026 only pages listing an
+    image went to OCR and the rest were dropped (a 110-page solicitation kept 2 pages, status "ok")."""
+    if not pdf_pages or not text:
+        return 0
+    markers = len(_PAGE_MARKER_RE.findall(text))
+    if not markers:
+        return 0
+    return max(0, int(pdf_pages) - markers - int(scanned_pages or 0))
+
+
 def is_stale_unreadable_blob(ext: str | None, status: str | None, text: str | None) -> bool:
     """A PDF cached as "ok"/"ok_ocr" with pages of glyph codes: extracted before such pages went to OCR.
     Re-extraction never stores glyph codes, so this cannot loop."""
@@ -1022,11 +1034,16 @@ def run_sync(days: int):
                                     conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
                                     stats["empty_pdf_blob_evicted"] += 1
                                     row = None
-                                if row and row[4] and is_stale_unreadable_blob(
-                                        Path(item_name).suffix, row[3], gzip.decompress(row[4]).decode("utf-8", "replace")):
-                                    conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
-                                    stats["unreadable_pdf_blob_evicted"] += 1
-                                    row = None
+                                if row and row[4] and Path(item_name).suffix.lower() == ".pdf" and (row[3] or "").startswith("ok"):
+                                    cached_text = gzip.decompress(row[4]).decode("utf-8", "replace")
+                                    if is_stale_unreadable_blob(".pdf", row[3], cached_text):
+                                        stats["unreadable_pdf_blob_evicted"] += 1
+                                        row = None
+                                    elif pages_never_read(row[1], row[2], cached_text):
+                                        stats["unread_pages_pdf_blob_evicted"] += 1
+                                        row = None
+                                    if row is None:
+                                        conn.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
                                 if row:
                                     stats["dedupe_hits"] += 1
                                     text = strip_nul(gzip.decompress(row[4]).decode("utf-8")) if row[4] else ""

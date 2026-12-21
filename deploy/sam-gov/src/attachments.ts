@@ -179,12 +179,15 @@ export interface CleanedAttachmentText {
   text: string;
   /** Pages (or the whole text, when it has no page markers) whose stored text was glyph codes. */
   unreadable_pages: number;
+  /** `--- Page N ---` markers in the text: pages that have text, or a marker for removed glyph codes. */
+  page_markers: number;
 }
 
 /** Shown in place of a page whose stored text was glyph codes. */
 export const UNREADABLE_PAGE_TEXT = "[Unreadable text removed: this page's font has no character map, so its text did not extract. Open the original on SAM.gov.]";
 
 const PAGE_MARKER_SPLIT = /^(---\s*Page\s+\d+\s*---)[ \t]*$/m;
+const PAGE_MARKER_COUNT = /^---\s*Page\s+\d+\s*---[ \t]*$/gm;
 // Whitespace, form fill (underscores, dot leaders, rules, bullets) and box drawing: left out of the count.
 const NOT_COUNTED = /[\s_.\-\u2013\u2014=*|\u2022\u00b7\u2500-\u257f]/gu;
 const SUSPECT = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Cn}\p{Co}\ufffd]/u;
@@ -220,7 +223,7 @@ export function isUnreadableText(text: string): boolean {
 /** Cleans extracted text and replaces pages of glyph codes with a marker; a file whose every page is
  *  glyph codes comes back empty, so it is labeled no_text_extracted. */
 export function cleanAttachmentTextDetailed(raw: string | undefined | null): CleanedAttachmentText {
-  if (!raw) return {text: "", unreadable_pages: 0};
+  if (!raw) return {text: "", unreadable_pages: 0, page_markers: 0};
   const base = raw.replace(/\u0000/g, "").replace(/\r\n?/g, "\n").replace(/[\uf0a7\uf0b7\uf076]/g, "•");
   // Most files have no control, private-use or unassigned characters: nothing to judge page by page.
   const parts = SUSPECT.test(base) ? base.split(PAGE_MARKER_SPLIT) : [base];
@@ -228,7 +231,7 @@ export function cleanAttachmentTextDetailed(raw: string | undefined | null): Cle
   let readable = 0;
   if (parts.length === 1) {
     const fixed = fixSymbolFontText(parts[0]);
-    if (isUnreadableText(fixed)) return {text: "", unreadable_pages: 1};
+    if (isUnreadableText(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
     parts[0] = fixed;
   } else {
     // parts: [before first marker, marker, page text, marker, page text, ...]
@@ -242,13 +245,23 @@ export function cleanAttachmentTextDetailed(raw: string | undefined | null): Cle
         parts[i] = fixed;
       }
     }
-    if (unreadable && !readable && !parts[0].trim()) return {text: "", unreadable_pages: unreadable};
+    if (unreadable && !readable && !parts[0].trim()) return {text: "", unreadable_pages: unreadable, page_markers: 0};
   }
   const text = parts.join("")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return {text, unreadable_pages: unreadable};
+  return {text, unreadable_pages: unreadable, page_markers: text.match(PAGE_MARKER_COUNT)?.length ?? 0};
+}
+
+/** Pages of a PDF with no text that OCR never tried. The extractor OCRs every page with (almost) no text
+ *  and counts it in scanned_pages, so a blank page is always among them; before December 21, 2026 it
+ *  OCRed only pages that listed an image and dropped the rest (a 110-page solicitation kept 2 pages, "ok"). */
+export function pagesNeverRead(file: Pick<RawAttachmentFile, "pdf_pages" | "scanned_pages">, cleaned: CleanedAttachmentText): number {
+  const pages = typeof file.pdf_pages === "number" ? file.pdf_pages : 0;
+  if (!pages || !cleaned.page_markers) return 0;
+  const scanned = typeof file.scanned_pages === "number" ? file.scanned_pages : 0;
+  return Math.max(0, pages - cleaned.page_markers - scanned);
 }
 
 /** Normalizes stray PDF bullet glyphs, collapses excessive blank lines and removes pages of glyph codes. */
@@ -339,11 +352,11 @@ export const NO_TEXT_STATUS = "no_text_extracted";
 /** Status shown for a file with some pages whose text could not be read (glyph codes or OCR failure). */
 export const PARTLY_UNREADABLE_STATUS = "partly_unreadable";
 
-export function attachmentDisplayStatus(status: string | undefined, chars: number, unreadablePages = 0): string {
+export function attachmentDisplayStatus(status: string | undefined, chars: number, unreadablePages = 0, pagesUnread = 0): string {
   const st = status ?? "unknown";
   const ok = st === "ok" || st.startsWith("ok_");
   if (chars === 0 && ok) return NO_TEXT_STATUS;
-  if (unreadablePages > 0 && (st === "ok" || st === "ok_ocr")) return PARTLY_UNREADABLE_STATUS;
+  if ((unreadablePages > 0 || pagesUnread > 0) && (st === "ok" || st === "ok_ocr")) return PARTLY_UNREADABLE_STATUS;
   return st;
 }
 
@@ -367,7 +380,7 @@ export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNot
         chars,
         pdf_pages: typeof f.pdf_pages === "number" ? f.pdf_pages : 0,
         scanned_pages: typeof f.scanned_pages === "number" ? f.scanned_pages : 0,
-        status: attachmentDisplayStatus(f.status, chars, cleaned?.unreadable_pages ?? 0),
+        status: attachmentDisplayStatus(f.status, chars, cleaned?.unreadable_pages ?? 0, cleaned ? pagesNeverRead(f, cleaned) : 0),
       };
     }),
     skipped,
@@ -418,7 +431,10 @@ export function extractAttachmentFileSlice(
   return {
     index,
     filename: file.filename,
-    status: attachmentDisplayStatus(file.status, getCleanedFileText(bundle, index, file.text).length, getCleanedFile(bundle, index, file.text).unreadable_pages),
+    status: (() => {
+      const full = getCleanedFile(bundle, index, file.text);
+      return attachmentDisplayStatus(file.status, full.text.length, full.unreadable_pages, pagesNeverRead(file, full));
+    })(),
     pdf_pages: typeof file.pdf_pages === "number" ? file.pdf_pages : 0,
     scanned_pages: typeof file.scanned_pages === "number" ? file.scanned_pages : 0,
     chars: totalChars,

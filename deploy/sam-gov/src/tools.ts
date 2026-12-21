@@ -1655,7 +1655,7 @@ function buildAttachmentNotes(
     }
     const partial = files.filter(f => f.status === PARTLY_UNREADABLE_STATUS || f.status === "ok_ocr_partial");
     if (partial.length) {
-      out.push(`Some pages of ${partial.length} of ${total} attachment${total === 1 ? "" : "s"} could not be read (fonts with no character map, or OCR did not finish): ${list(partial)}. Those pages are marked in the text; open the sam.gov link to read them.`);
+      out.push(`Some pages of ${partial.length} of ${total} attachment${total === 1 ? "" : "s"} have no extracted text (scanned pages that were not OCRed, fonts with no character map, or OCR that did not finish; a few may be blank): ${list(partial)}. Compare pdf_pages with the pages in the text, and open the sam.gov link to read the rest.`);
     }
     return [...out, ...freshnessNotes];
   }
