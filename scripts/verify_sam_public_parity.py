@@ -169,7 +169,10 @@ def run(entity_file, exclusion_file, entity_count=20, exclusion_count=10):
         report['fixtures'][kind]={'path':str(path.relative_to(ROOT)),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'rows':len(rows[kind]),'source_file':source_metadata[kind][0],'source_date':source_metadata[kind][1]}
     for call,left,right,param in zip(calls,local,hosted,params,strict=True):
         key='entityData' if call['kind']=='entities' else 'excludedEntity'
-        matched,errors=compare({k:left[k] for k in ('totalRecords',key)},{k:right[k] for k in ('totalRecords',key)})
+        # sbaCertificationNote is a hosted-only warning about SBA certifications SAM.gov's monthly file leaves out;
+        # the local tool reads SAM.gov's live API, which has them, so it never needs the note.
+        hosted_records=[{f:v for f,v in item.items() if f!='sbaCertificationNote'} for item in right[key]] if call['kind']=='entities' else right[key]
+        matched,errors=compare({k:left[k] for k in ('totalRecords',key)},{'totalRecords':right['totalRecords'],key:hosted_records})
         report['matched_fields']+=matched; report['mismatched_fields']+=len(errors)
         report['records'].append({'kind':call['kind'],'identifier':call['identifier'],
                                   'matched_fields':matched,'mismatches':errors,'local_request':param,

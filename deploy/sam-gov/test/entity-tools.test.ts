@@ -255,6 +255,31 @@ test("a NAICS code with size-standard exceptions loaded before exception flags w
   sqlite.close();
 });
 
+test("registrations last updated March 18-30, 2026 warn that SAM.gov's file may leave out their SBA certifications", async () => {
+  // December 2026: SAM.gov's monthly file has no SBA certification for most registrations last updated March 18-30,
+  // 2026, though SAM.gov shows them (WOSB updated 03-18: 70 on SAM.gov, 1 in the file; MT Coatings HU6QZUXLELZ8
+  // A9 since 2022, Oceanetics KZGBQ7W1GRC5 HUBZone). An empty SBA list read as "not certified" was wrong.
+  const {db, sqlite} = database();
+  const record = (uei: string, lastUpdateDate: string, sba: unknown[]) => JSON.stringify({entityRegistration: {ueiSAM: uei, registrationStatus: "Active", lastUpdateDate},
+    coreData: {businessTypes: {businessTypeList: [{businessTypeCode: "8W"}], sbaBusinessTypeList: sba}}});
+  sqlite.prepare("UPDATE entities SET record_json=?, last_update_date=? WHERE uei=?").run(record("ABCDEFGHIJK1", "2026-03-18", []), "2026-03-18", "ABCDEFGHIJK1");
+  sqlite.prepare("UPDATE entities SET record_json=?, last_update_date=? WHERE uei=?").run(record("ABCDEFGHIJK3", "2026-03-31", []), "2026-03-31", "ABCDEFGHIJK3");
+  const inWindow = await searchEntities(db, {uei: "ABCDEFGHIJK1"});
+  assert.match(inWindow.entityData[0].sbaCertificationNote, /March 18.30, 2026/);
+  assert.match(inWindow.entityData[0].sbaCertificationNote, /SAM\.gov/);
+  assert.ok(inWindow.notes.some((n: string) => /SBA certification/.test(n) && /March 18.30, 2026/.test(n)));
+  // Sections without coreData still carry the warning.
+  const regOnly = await searchEntities(db, {uei: "ABCDEFGHIJK1", include_sections: ["entityRegistration"]});
+  assert.match(regOnly.entityData[0].sbaCertificationNote, /March 18.30, 2026/);
+  const outside = await searchEntities(db, {uei: "ABCDEFGHIJK3"});
+  assert.equal(Object.hasOwn(outside.entityData[0], "sbaCertificationNote"), false);
+  assert.ok(!outside.notes.some((n: string) => /March 18.30, 2026/.test(n)));
+  // An SBA-code search says the list can miss certified firms SAM.gov shows.
+  const filtered = await searchEntities(db, {sba_business_type_code: "XX", state_code: "VA"});
+  assert.ok(filtered.notes.some((n: string) => /can miss/.test(n) && /March 18.30, 2026/.test(n)));
+  sqlite.close();
+});
+
 test("unfinished incremental entities refresh hides partial records until completion", async () => {
  const {db, sqlite} = database();
  sqlite.exec("INSERT INTO public_refresh_runs VALUES ('entities','applying','target','parser','{}',3,100,10,'2026-10','now','now','owner','later')");
