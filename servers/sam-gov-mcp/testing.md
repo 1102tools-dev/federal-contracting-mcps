@@ -46,6 +46,15 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 
 ## History
 
+### 2026-12-21 Exclusion Name Search (Wave 4a)
+
+- **Counting rule (owner's decision):** `totalRecords` for a name search now counts what SAM.gov's exclusion name search counts: records whose own name holds every word of the query as a whole word, in any order, with punctuation and hyphens as word breaks. Before, it also counted letters inside longer words and names run together, so "ZTE" counted 26 (SAM.gov 1), "DJI" 59 (1) and "Sberbank" 104 (93). On the full exclusions file the totals now equal SAM.gov's: Huawei 8, DJI 1, Sberbank 93, Richard Ayvazyan 1 (and "Ayvazyan Richard" 1), Rosoboronexport 4.
+- **Other matches listed, counted apart:** records whose name matches only partly (`partialWordMatches`, `matchedOn: "partialWord"`, such as Djibril for DJI and "SBER BANK" for Sberbank) and records found only through their cross-reference ("also") names (`crossReferenceMatches`, `matchedOn: "crossReference"` with `matchedName`, such as Skycom Tech for Huawei) come after the direct matches (`matchedOn: "name"`). They are never added to `totalRecords`. `listedRecords` counts the whole list that `page` and `size` walk, and a note explains the counts. Before, cross-reference names were not searched at all. The 3 Proven Honour and Proven Glory records SAM.gov's free-text search returns for "Huawei" are linked by something not in the public file, so they still are not found.
+- **"Last First" without a comma:** "Doe John" missed John Doe; only "Doe, John" was read as last name first. Words now count in any order, and a two-word name is also searched swapped among partial and cross-reference matches.
+- **Letters across word breaks:** a short name or acronym (up to 4 letters, or up to 6 typed in capitals) now matches only at the start of a word. "ZTE" no longer lists "HERNANDEZ TERRY", and "SMIC" no longer lists 94 names such as "KOSMICHESKIE".
+- **Blank or swapped state:** `state_province` matches the file's state field exactly, as SAM.gov's own search does ("Huawei", CHN, "Guangdong" is 0 there too), and dropped records with a blank state or the province in the city field without saying so. With a name, UEI, CAGE or country, the answer now says how many such records were left out; a state written only in the city field no longer reads as "not used by any record".
+- **Tests:** 6 Worker tests fail before and pass after (`exclusion-tools.test.ts`, including the counting rule and paging over the combined list). New tests: a stale-index test (`name-index.test.ts`) and 8 new parity questions through both copies (`exclusion-origin.test.ts`), which also check every origin request stays within 128 KB, 16 statements a batch and 100,000 characters a statement (largest 46 KB). The origin index test and the name-index sync test fail before and pass after. Worker suite 344 tests, 343 passed, 1 skipped; `npm run check` clean; origin and name-index Python tests 50 passed.
+
 ### 2026-12-21 Notice Keyword Spellings (Wave 4b)
 
 Owner's decision: suggest other spellings, never widen a search silently.

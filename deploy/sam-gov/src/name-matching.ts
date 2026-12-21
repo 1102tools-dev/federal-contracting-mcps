@@ -14,16 +14,47 @@ export function nameWords(value: string): string[] {
 }
 export function normalizedName(value: string): string {return nameWords(value).join("");}
 
-export function compactSQL(column: string, query: string): string {
+export function compactSQL(column: string, query: string): string {return normalizedSQL(column, query, false);}
+/** The name normalized as compactSQL does (punctuation and company suffixes removed), with its words still
+ *  separated by spaces and a space at each end: ' ' || key finds key only at the start of a word, and
+ *  replace(value, ' ', '') is compactSQL's value. */
+export function spacedSQL(column: string, query: string): string {return normalizedSQL(column, query, true);}
+/** The name's words as SAM.gov's exclusion name search reads them: lowercase, with punctuation, hyphens and "&" as
+ *  word breaks and nothing dropped, a space between words and at each end. ' ' || word || ' ' finds a whole word;
+ *  queryWords() splits a query the same way. */
+export function wordsSQL(column: string, query: string): string {return normalizedSQL(column, query, true, true);}
+export function queryWords(query: string): string[] {
+  let s = query.toLowerCase().replaceAll("&", " ");
+  for (const c of PUNCTUATION) s = s.replaceAll(c, " ");
+  for (const c of SPACES) s = s.replaceAll(c, " ");
+  return [...new Set(s.split(/ +/).filter(Boolean))];
+}
+/** An index match for a record holding every word of the query in any order: each word's own trigrams (the index
+ *  holds names run together, without company suffixes). Undefined when no word gives a trigram. */
+export function wordsTrigramMatch(query: string): string | undefined {
+  const grams = [...new Set(queryWords(query).filter(w => !SUFFIXES.includes(w)).flatMap(w => {
+    const chars = [...w];
+    return Array.from({length: Math.max(0, chars.length - 2)}, (_, i) => chars.slice(i, i + 3).join(""));
+  }))];
+  if (!grams.length) return undefined;
+  const selected = grams.length <= MAX_TRIGRAM_TERMS ? grams
+    : Array.from({length: MAX_TRIGRAM_TERMS}, (_, i) => grams[Math.round(i * (grams.length - 1) / (MAX_TRIGRAM_TERMS - 1))]);
+  return selected.map(gram => `"${gram.replaceAll('"', '""')}"`).join(" AND ");
+}
+/** A GLOB pattern finding word anywhere in lower(text) (non-ASCII letters in either case). */
+export function wordGlob(word: string): string {
+  return "*" + [...word].map(c => c.charCodeAt(0) > 127 && c.toUpperCase() !== c ? `[${c}${c.toUpperCase()}]` : c.replace(/[*?[\]]/g, m => `[${m}]`)).join("") + "*";
+}
+function normalizedSQL(column: string, query: string, spaced: boolean, words = false): string {
   const operations: ((value: string) => string)[] = [];
   const replace = (from: string, to: string) => operations.push(value => `replace(${value}, ${quote(from)}, ${quote(to)})`);
   for (const c of new Set(query.toLowerCase())) if (c.charCodeAt(0) > 127 && c.toUpperCase() !== c) replace(c.toUpperCase(), c);
-  replace("&", "and");
-  for (const c of PUNCTUATION) replace(c, "");
+  replace("&", words ? " " : "and");
+  for (const c of PUNCTUATION) replace(c, words ? " " : "");
   for (const c of SPACES) replace(c, " ");
   operations.push(value => `(' ' || ${value} || ' ')`);
-  for (const suffix of SUFFIXES) for (let n = 0; n < 7; n++) replace(` ${suffix} `, " ");
-  replace(" ", "");
+  if (!words) for (const suffix of SUFFIXES) for (let n = 0; n < 7; n++) replace(` ${suffix} `, " ");
+  if (!spaced) replace(" ", "");
   // D1 limits each expression tree to depth 100. Small scalar stages keep
   // arbitrary input below that limit; LIMIT prevents flattening the stages.
   let stage = `SELECT lower(coalesce(${column}, '')) AS value LIMIT 1`;
@@ -268,14 +299,19 @@ export function trigramMatch(query: string): string | undefined {
   return selected.map(gram => `"${gram.replaceAll('"', '""')}"`).join(" AND ");
 }
 
-export async function nameIndexCandidates(indexDb: Database | undefined, kind: "entities" | "exclusions", query: string): Promise<NameIndexCandidates | undefined> {
-  const match = trigramMatch(query);
+/** marker: a name_index_status kind that must describe the same load as kind's own row, written by a loader whose
+ *  index holds something an older index lacks (EXCLUSION_XREF_MARKER: the exclusions' cross-reference names).
+ *  Without it the index cannot be trusted for that search, which then reads the table itself. */
+export async function nameIndexCandidates(indexDb: Database | undefined, kind: "entities" | "exclusions", query: string, marker?: string, fts?: string): Promise<NameIndexCandidates | undefined> {
+  const match = fts ?? trigramMatch(query);
   if (!indexDb || !match) return undefined;
   try {
     const row = (await indexDb.prepare(`SELECT s.source_sha AS sha256, s.source_loaded_at AS loaded_at,
-      (SELECT json_group_array(rowid) FROM (SELECT rowid FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT ?)) AS ids
+      (SELECT json_group_array(rowid) FROM (SELECT rowid FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT ?)) AS ids${marker ? `,
+      (SELECT m.source_sha || ' ' || m.source_loaded_at FROM name_index_status m WHERE m.kind = '${marker}') AS marker` : ""}
       FROM name_index_status s WHERE s.kind = ?`).bind(match, NAME_INDEX_MAX_CANDIDATES + 1, kind).all<Record<string, any>>()).results[0];
     if (!row?.sha256) return undefined;
+    if (marker && row.marker !== `${row.sha256} ${row.loaded_at}`) return undefined;
     const ids = JSON.parse(row.ids) as number[];
     if (ids.length > NAME_INDEX_MAX_CANDIDATES) return undefined;
     return {ids: JSON.stringify(ids), sha256: row.sha256, loadedAt: row.loaded_at};
@@ -289,9 +325,10 @@ export async function nameIndexCandidates(indexDb: Database | undefined, kind: "
  *  MATCH per spelling, each capped at NAME_INDEX_MAX_CANDIDATES + 1), and the row reports each spelling's candidate
  *  count and the load the index was built from. foldedIndexUsable then says whether the index could be used, exactly
  *  when the two-step lookup would have used it; when it could not, the search runs again without it. */
-export type FoldedNameIndex = {cte: string; params: string[]; source: (table: string, alias?: string) => string; columns: string; spellings: number};
-export function foldedNameIndex(kind: "entities" | "exclusions", queries: string[]): FoldedNameIndex | undefined {
-  const matches = queries.map(trigramMatch);
+export type FoldedNameIndex = {cte: string; params: string[]; source: (table: string, alias?: string) => string; columns: string; spellings: number; marker?: string};
+/** extra: more FTS match expressions (wordsTrigramMatch), looked up as further spellings. */
+export function foldedNameIndex(kind: "entities" | "exclusions", queries: string[], marker?: string, extra: (string | undefined)[] = []): FoldedNameIndex | undefined {
+  const matches = [...queries.map(trigramMatch), ...extra];
   if (!matches.length || matches.some(m => !m)) return undefined;
   const lookup = `SELECT rowid AS value FROM ${kind}_name_index WHERE ${kind}_name_index MATCH ? LIMIT ${NAME_INDEX_MAX_CANDIDATES + 1}`;
   const parts = matches.length === 1
@@ -305,8 +342,10 @@ export function foldedNameIndex(kind: "entities" | "exclusions", queries: string
     source: (table, alias) => `name_idx AS c CROSS JOIN ${table}${alias ? ` ${alias}` : ""} ON ${alias ?? table}.rowid = c.value`,
     // COUNT(value), not COUNT(*): the origin's authorizer refuses a read of a CTE that names none of its columns.
     columns: [...matches.map((_, i) => `(SELECT COUNT(value) FROM name_idx_${i}) AS name_idx_n${i}`),
-      `${status("source_sha")} AS name_idx_sha`, `${status("source_loaded_at")} AS name_idx_loaded_at`].join(", "),
+      `${status("source_sha")} AS name_idx_sha`, `${status("source_loaded_at")} AS name_idx_loaded_at`,
+      ...(marker ? [`(SELECT source_sha || ' ' || source_loaded_at FROM name_index_status WHERE kind = '${marker}') AS name_idx_marker`] : [])].join(", "),
     spellings: matches.length,
+    ...(marker ? {marker} : {}),
   };
 }
 
@@ -315,7 +354,8 @@ export function foldedIndexUsable(folded: FoldedNameIndex, row: Record<string, a
   if (!row) return false;
   const counts = Array.from({length: folded.spellings}, (_, i) => Number(row[`name_idx_n${i}`]));
   const usable = Boolean(row.name_idx_sha) && counts.every(n => n <= NAME_INDEX_MAX_CANDIDATES)
-    && row.name_idx_sha === row.sha256 && row.name_idx_loaded_at === row.loaded_at;
+    && row.name_idx_sha === row.sha256 && row.name_idx_loaded_at === row.loaded_at
+    && (!folded.marker || row.name_idx_marker === `${row.sha256} ${row.loaded_at}`);
   for (const key of Object.keys(row)) if (key.startsWith("name_idx_")) delete row[key];
   return usable;
 }

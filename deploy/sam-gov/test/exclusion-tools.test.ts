@@ -204,8 +204,10 @@ test("a person's name written Last, First finds the exclusion stored as First Mi
     .run("5", "Robert Edward Jones", "Robert", "Edward", "Jones", "Active", "Individual");
   for (const query of ["Jones, Robert Edward", "JONES, ROBERT", "Jones, Robert, Jr.", "Jones , Robert E."]) {
     const result = await searchExclusions(db, {entity_name: query});
-    assert.equal(result.totalRecords, query === "Jones , Robert E." ? 0 : 1, query);
-    if (result.totalRecords) {
+    // Every word must be a whole word of the name: "Jr." and "E." are not in his record, so it is listed, not counted.
+    assert.equal(result.totalRecords, ["Jones , Robert E.", "Jones, Robert, Jr."].includes(query) ? 0 : 1, query);
+    assert.equal(result.listedRecords, query === "Jones , Robert E." ? 0 : 1, query);
+    if (result.listedRecords) {
       assert.equal(result.excludedEntity[0].exclusionIdentification.lastName, "Jones");
       assert.match(result.notes[0], /read as "Last, First"/);
     }
@@ -213,7 +215,8 @@ test("a person's name written Last, First finds the exclusion stored as First Mi
   // The First Last form still works, and a company name with a comma is not reordered.
   assert.equal((await searchExclusions(db, {entity_name: "Robert Jones"})).totalRecords, 1);
   const company = await searchExclusions(db, {entity_name: "Acme, Inc."});
-  assert.equal(company.totalRecords, 3);
+  // "Inc" must be a whole word of the name too (as SAM.gov counts): the Acme records are listed, not counted.
+  assert.deepEqual([company.totalRecords, company.listedRecords], [0, 3]);
   assert.doesNotMatch(company.notes.join(" "), /Last, First/);
 });
 
@@ -228,12 +231,13 @@ test("a firm's own name comes first, ahead of names that only contain the letter
     ["13", "ZTE Corporation", null, null, null, "Firm"],
   ]) sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)")
     .run(id, name, first, middle, last, "Active", classification);
-  for (const query of ["ZTE", "ZTE Corporation", "zte corp."]) {
+  for (const [query, direct] of [["ZTE", 2], ["ZTE Corporation", 1], ["zte corp.", 0], ["Z.T.E.", 0]] as [string, number][]) {
+    // A short name or acronym matches at the start of a word: not "hernandeZ TErry" or "eyvaZ TEchnic" (below).
+    // totalRecords counts names with every word whole ("corp" is not "Corporation"); the rest are listed after.
     const result = await searchExclusions(db, {entity_name: query, size: 2});
-    assert.equal(result.totalRecords, 4, query);
+    assert.equal(result.totalRecords, direct, query);
+    assert.equal(result.listedRecords, 2, query);
     assert.deepEqual(result.excludedEntity.map((e: any) => e.exclusionIdentification.entityName), ["ZTE Corporation", "ZTE KANGXUN TELECOM CO., LTD."], query);
-    const next = await searchExclusions(db, {entity_name: query, size: 2, page: 1});
-    assert.deepEqual(next.excludedEntity.map((e: any) => e.exclusionIdentification.entityName), ["ENRIQUE ANTONIO HERNANDEZ TERRY", "EYVAZ TECHNIC"], query);
   }
   // A person's full name ranks first too, written either way.
   sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)")
@@ -265,5 +269,131 @@ test("a U.S. state written out or a filter value no record uses never reads as a
   assert.equal((await searchExclusions(db, {excluding_agency_code: "hhs"})).totalRecords, 1);
   await assert.rejects(searchExclusions(db, {entity_name: "Acme", country: "GER"}), /country "GER" is not used/);
   assert.equal((await searchExclusions(db, {entity_name: "Acme Other", country: "USA"})).totalRecords, 0);
+  sqlite.close();
+});
+
+test("an acronym or short name matches whole words or word starts, never letters across a word break", async () => {
+  // December 2026: "ZTE" matched "HERNANDEZ TERRY" and "EYVAZ TECHNIC" (letters across the space), so the total was
+  // 26 against SAM.gov's 1.
+  const {db, sqlite} = database();
+  for (const [id, name, classification] of [["10", "ENRIQUE ANTONIO HERNANDEZ TERRY", "Individual"], ["11", "EYVAZ TECHNIC", "Firm"],
+    ["12", "ZTE Corporation", "Firm"], ["13", "ZTEK HOLDINGS", "Firm"], ["14", "THE IBM GROUP", "Firm"], ["15", "LIBMAN STORES", "Firm"], ["16", "MOSAIC TRADING", "Firm"], ["17", "SAIC SERVICES", "Firm"]])
+    sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, record_status, classification) VALUES (?,?,?,?)").run(id, name, "Active", classification);
+  const names = async (query: string) => (await searchExclusions(db, {entity_name: query, size: 100})).excludedEntity.map((e: any) => e.exclusionIdentification.entityName);
+  assert.deepEqual(await names("ZTE"), ["ZTE Corporation", "ZTEK HOLDINGS"]);
+  assert.deepEqual(await names("zte"), ["ZTE Corporation", "ZTEK HOLDINGS"]);
+  assert.deepEqual(await names("IBM"), ["THE IBM GROUP"]);
+  assert.deepEqual(await names("saic"), ["SAIC SERVICES"]);
+  // Longer names still match inside words (partial names), as before.
+  assert.deepEqual(await names("ernandez"), ["ENRIQUE ANTONIO HERNANDEZ TERRY"]);
+  sqlite.close();
+});
+
+test("a record is found through its cross-reference names, marked as such and listed after name matches", async () => {
+  // December 2026: "Huawei" missed Skycom Tech. Co., Limited, which the public file lists "(also HUAWEI DEVICE USA
+  // INC., Huawei Technologies Co., Ltd., Huawei Device Co., Ltd.)".
+  const {db, sqlite} = database();
+  const insert = sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, record_status, classification, country, record_json) VALUES (?,?,?,?,?,?)");
+  const xref = (text: string | null) => JSON.stringify({exclusionIdentification: {entityName: "x"}, publicExtract: {crossReference: text}});
+  insert.run("20", "Skycom Tech. Co., Limited", "Active", "Firm", "HKG", xref("(also HUAWEI DEVICE USA INC., Huawei Technologies Co., Ltd., Huawei Device Co., Ltd.)"));
+  insert.run("21", "Huawei Technologies Co., Ltd.", "Active", "Firm", "CHN", xref(null));
+  insert.run("22", "Aaron Lee Young", "Active", "Individual", "USA", xref("(also Young's Convalescent Service)"));
+  const huawei = await searchExclusions(db, {entity_name: "Huawei"});
+  assert.equal(huawei.totalRecords, 1);
+  assert.equal(huawei.crossReferenceMatches, 1);
+  assert.equal(huawei.listedRecords, 2);
+  assert.deepEqual(huawei.excludedEntity.map((e: any) => e.matchedOn), ["name", "crossReference"]);
+  assert.equal(huawei.excludedEntity[1].matchedName, "(also HUAWEI DEVICE USA INC., Huawei Technologies Co., Ltd., Huawei Device Co., Ltd.)");
+  assert.ok(huawei.notes.some((n: string) => /1 record found only through SAM.gov cross-reference \("also"\) names \(crossReferenceMatches/.test(n)));
+  const hkg = await searchExclusions(db, {entity_name: "Huawei Technologies", country: "HKG"});
+  assert.deepEqual([hkg.totalRecords, hkg.crossReferenceMatches, hkg.listedRecords], [0, 1, 1]);
+  assert.equal((await searchExclusions(db, {entity_name: "Youngs Convalescent Service"})).excludedEntity[0].matchedOn, "crossReference");
+  // The "(also" wrapper is not a name, and a cross-reference name matches from the start of a word.
+  assert.equal((await searchExclusions(db, {entity_name: "also"})).listedRecords, 0);
+  assert.equal((await searchExclusions(db, {entity_name: "uawei Device"})).listedRecords, 0);
+  assert.equal((await searchExclusions(db, {entity_name: "Skycom"})).excludedEntity[0].matchedOn, "name");
+  sqlite.close();
+});
+
+test("a person's name written last name first without a comma finds the individual, not firms", async () => {
+  // December 2026: "Jones Robert" found nothing for Robert Jones; only "Jones, Robert" was read as Last, First.
+  const {db, sqlite} = database();
+  const insert = sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification) VALUES (?,?,?,?,?,?,?)");
+  insert.run("30", "Robert Edward Jones", "Robert", "Edward", "Jones", "Active", "Individual");
+  insert.run("31", "ROBERT JONES CONSULTING", null, null, null, "Active", "Firm");
+  insert.run("32", "JONES ROBERT TRUCKING", null, null, null, "Active", "Firm");
+  sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, record_status, classification, record_json) VALUES (?,?,?,?,?)")
+    .run("33", "RJ HOLDINGS LLC", "Active", "Firm", JSON.stringify({exclusionIdentification: {entityName: "RJ HOLDINGS LLC"}, publicExtract: {crossReference: "(also Robert Jones)"}}));
+  const result = await searchExclusions(db, {entity_name: "Jones Robert"});
+  // Every name holding both words counts, in any order (as SAM.gov counts); a firm listing him in its
+  // cross-reference names is listed after them, marked, and not counted.
+  assert.deepEqual(result.excludedEntity.map((e: any) => [e.exclusionIdentification.entityName, e.matchedOn]),
+    [["JONES ROBERT TRUCKING", "name"], ["Robert Edward Jones", "name"], ["ROBERT JONES CONSULTING", "name"], ["RJ HOLDINGS LLC", "crossReference"]]);
+  assert.deepEqual([result.totalRecords, result.crossReferenceMatches, result.listedRecords], [3, 1, 4]);
+  assert.equal((await searchExclusions(db, {entity_name: "Robert Jones"})).totalRecords, 3);
+  assert.equal((await searchExclusions(db, {entity_name: "Jones Robert", classification: "Firm"})).totalRecords, 2);
+  sqlite.close();
+});
+
+test("a state filter says how many records it left out because their state is blank or in the city field", async () => {
+  // December 2026: "Huawei" in CHN with state_province "Guangdong" found 0 of 7 records and said nothing: the file has
+  // their state blank, or the province in the city field. SAM.gov's own search finds 0 too; the answer now says so.
+  const {db, sqlite} = database();
+  const insert = sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, record_status, classification, country, state, city) VALUES (?,?,?,?,?,?,?)");
+  insert.run("40", "HUAWEI INVESTMENT & HOLDING CO., LTD.", "Active", "Special Entity Designation", "CHN", "SHENZHEN", "GUANGDONG");
+  insert.run("41", "Huawei Technologies Co., Ltd.", "Active", "Firm", "CHN", null, "Shenzhen");
+  insert.run("42", "Huawei Device Co., Ltd.", "Active", "Firm", "CHN", "Guangdong", "Dongguan");
+  insert.run("43", "Wenbin Deng", "Active", "Individual", "CHN", "Guangdong", "Shenzhen");
+  const result = await searchExclusions(db, {entity_name: "Huawei", country: "CHN", state_province: "Guangdong"});
+  assert.equal(result.totalRecords, 1);
+  assert.match(result.notes[0], /^2 more records match the other filters but have no state\/province in the file, or "Guangdong" in the city field/);
+  const none = await searchExclusions(db, {entity_name: "Huawei Technologies", state_province: "Guangdong"});
+  assert.equal(none.totalRecords, 0);
+  assert.match(none.notes[0], /^1 more record matches the other filters/);
+  // No other filter: a state search alone does not count the rest of the file.
+  assert.ok(!(await searchExclusions(db, {state_province: "Guangdong"})).notes.some((n: string) => /more record/.test(n)));
+  sqlite.close();
+});
+
+test("totalRecords counts names holding every word whole, as SAM.gov counts; partial and cross-reference matches are listed after, counted apart", async () => {
+  // December 2026: SAM.gov's exclusion name search counts a record when its own name has every word of the query as
+  // a whole word (any order; punctuation and hyphens break words): DJI 1, Sberbank 93, "Ayvazyan Richard" 1. Our
+  // total also counted letters inside longer words (Djibril for DJI), names run together ("SBER BANK") and
+  // cross-reference names, so the counts disagreed.
+  const {db, sqlite} = database();
+  const insert = sqlite.prepare("INSERT INTO exclusions (exclusion_id, name, first_name, middle_name, last_name, record_status, classification, record_json) VALUES (?,?,?,?,?,?,?,?)");
+  const xref = (name: string, text: string) => JSON.stringify({exclusionIdentification: {entityName: name}, publicExtract: {crossReference: text}});
+  for (const [id, name, first, middle, last, status, cls, json] of [
+    ["50", "SZ DJI TECHNOLOGY CO., LTD.", null, null, null, "Active", "Firm", null],
+    ["51", "Djibril Abdul KAREEM", "Djibril", "Abdul", "KAREEM", "Active", "Individual", null],
+    ["52", "SBERBANK CAPITAL LLC", null, null, null, "Active", "Firm", null],
+    ["53", "BPS-SBERBANK", null, null, null, "Inactive", "Firm", null],
+    ["54", "SBER BANK", null, null, null, "Active", "Firm", null],
+    ["55", "OAO SBERBANKA", null, null, null, "Active", "Firm", null],
+    ["56", "SAVINGS BANK OF RUSSIA", null, null, null, "Active", "Firm", xref("SAVINGS BANK OF RUSSIA", "(also SBERBANK ROSSII)")],
+    ["57", "Richard Ayvazyan", "Richard", null, "Ayvazyan", "Active", "Individual", null],
+    ["58", "Top Quality Contracting", null, null, null, "Active", "Firm", xref("Top Quality Contracting", "(also Richard Ayvazyan)")],
+  ] as (string | null)[][]) insert.run(id, name, first, middle, last, status, cls, json);
+  const ask = (entity_name: string, more: Record<string, unknown> = {}) => searchExclusions(db, {entity_name, ...more}) as Promise<any>;
+  const dji = await ask("DJI");
+  assert.deepEqual([dji.totalRecords, dji.partialWordMatches, dji.crossReferenceMatches, dji.listedRecords], [1, 1, 0, 2]);
+  assert.deepEqual(dji.excludedEntity.map((e: any) => e.matchedOn), ["name", "partialWord"]);
+  const sber = await ask("Sberbank");
+  assert.deepEqual([sber.totalRecords, sber.activeRecordsInFile, sber.partialWordMatches, sber.crossReferenceMatches, sber.listedRecords], [2, 1, 2, 1, 5]);
+  assert.deepEqual(sber.excludedEntity.map((e: any) => [e.exclusionIdentification.entityName, e.matchedOn]), [
+    ["SBERBANK CAPITAL LLC", "name"], ["BPS-SBERBANK", "name"], ["OAO SBERBANKA", "partialWord"], ["SBER BANK", "partialWord"], ["SAVINGS BANK OF RUSSIA", "crossReference"]]);
+  assert.match(sber.notes.join(" "), /totalRecords counts the 2 records whose own name has every word of "Sberbank" as a whole word.*2 records whose name matches only partly \(partialWordMatches.*1 record found only through SAM.gov cross-reference.*listedRecords is all 5/);
+  // Paging walks the combined list, direct matches first; the counts stay the same on every page.
+  const second = await ask("Sberbank", {size: 2, page: 1});
+  assert.deepEqual(second.excludedEntity.map((e: any) => e.matchedOn), ["partialWord", "partialWord"]);
+  assert.deepEqual([second.totalRecords, second.listedRecords], [2, 5]);
+  assert.deepEqual((await ask("Sberbank", {size: 2, page: 2})).excludedEntity.map((e: any) => e.matchedOn), ["crossReference"]);
+  for (const query of ["Richard Ayvazyan", "Ayvazyan Richard", "AYVAZYAN, Richard"]) {
+    const r = await ask(query);
+    assert.deepEqual([r.totalRecords, r.crossReferenceMatches, r.listedRecords], [1, 1, 2], query);
+  }
+  // Only partial matches: no direct match is counted, but the answer is not "no record matched".
+  const partial = await ask("Djib");
+  assert.deepEqual([partial.totalRecords, partial.listedRecords, partial.summary], [0, 1, undefined]);
   sqlite.close();
 });

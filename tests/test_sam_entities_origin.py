@@ -313,6 +313,36 @@ class OriginLoaderTests(unittest.TestCase):
             self.assertEqual(S.refresh_exclusions(db, Path(tmp), metadata=meta)['skipped'], 'source unchanged')
             db.close()
 
+    def test_exclusion_cross_reference_names_are_indexed_and_an_older_index_is_rebuilt_with_them(self):
+        # December 2026: a search found records by their names only, never by the cross-reference ("also") names
+        # SAM.gov lists on them (Skycom Tech, "also Huawei Technologies"). 103 BRONETANKOVY REMONTNY ZAVOD PAO is
+        # listed "also JOINT STOCK COMPANY 103 ARSENAL" in the fixture.
+        def hits(db, text):
+            grams = ' AND '.join(f'"{text[i:i + 3]}"' for i in range(len(text) - 2))
+            return [r[0] for r in db.execute(f"SELECT e.name FROM exclusions_name_index i JOIN exclusions e ON e.rowid = i.rowid WHERE exclusions_name_index MATCH '{grams}'")]
+
+        def marked(db):
+            return [r for r in db.execute("SELECT kind, source_sha, source_loaded_at FROM name_index_status WHERE kind LIKE 'exclusions%' ORDER BY kind")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+            db = sqlite3.connect(db_path, isolation_level=None)
+            try:
+                self.assertIn('103 BRONETANKOVY REMONTNY ZAVOD PAO', hits(db, 'jointstock103arsenal'))
+                (_, sha, loaded), xref = marked(db)
+                self.assertEqual(xref, ('exclusions_xref', sha, loaded))
+                # A copy whose index was built before the cross-reference names: rebuilt, marked, data unchanged.
+                db.executescript("DROP TABLE exclusions_name_index; DELETE FROM name_index_status WHERE kind='exclusions_xref';"
+                                 "CREATE VIRTUAL TABLE exclusions_name_index USING fts5(name, full_name, short_name, tokenize='trigram', content='', contentless_delete=1, detail='none');")
+                rows = db.execute('SELECT COUNT(*) FROM exclusions').fetchone()[0]
+                S.ensure_schema(db)
+                self.assertIn('103 BRONETANKOVY REMONTNY ZAVOD PAO', hits(db, 'jointstock103arsenal'))
+                self.assertEqual(marked(db), [('exclusions', sha, loaded), ('exclusions_xref', sha, loaded)])
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM exclusions').fetchone()[0], rows)
+                self.assertFalse(S.add_xref_index(db), 'a current index is left alone')
+            finally:
+                db.close()
+
 
 class BadRecordTests(unittest.TestCase):
     """Wave 1 (group 9): one bad UEI or unreadable record in a day's extract used to roll that day back, and

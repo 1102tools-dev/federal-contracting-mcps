@@ -37,11 +37,12 @@ def source_db():
     d1 = FakeD1()
     d1.db.executescript("""
       CREATE TABLE entities (entity_id TEXT PRIMARY KEY, legal_business_name TEXT, dba_name TEXT);
-      CREATE TABLE exclusions (exclusion_id TEXT PRIMARY KEY, name TEXT, first_name TEXT, middle_name TEXT, last_name TEXT);
+      CREATE TABLE exclusions (exclusion_id TEXT PRIMARY KEY, name TEXT, first_name TEXT, middle_name TEXT, last_name TEXT, record_json TEXT);
       CREATE TABLE extract_status (kind TEXT PRIMARY KEY, sha256 TEXT, loaded_at TEXT);
       CREATE TABLE public_refresh_runs (kind TEXT PRIMARY KEY, state TEXT);
       INSERT INTO entities VALUES ('e1','Booz Allen Hamilton Inc.',NULL),('e2','Acme Widgets LLC','Acme Federal'),('e3','Leidos, Inc.','');
-      INSERT INTO exclusions VALUES ('x1',NULL,'John','Q','Smith'),('x2','Bad Actor Corp',NULL,NULL,NULL);
+      INSERT INTO exclusions VALUES ('x1',NULL,'John','Q','Smith',NULL),('x2','Bad Actor Corp',NULL,NULL,NULL,NULL),
+        ('x3','Skycom Tech. Co., Limited',NULL,NULL,NULL,'{"publicExtract":{"crossReference":"(also Huawei Technologies Co., Ltd.)"}}');
       INSERT INTO extract_status VALUES ('entities','sha-e1','2026-10-12T00:00:00Z'),('exclusions','sha-x1','2026-10-12T00:00:00Z');
     """)
     return d1
@@ -86,6 +87,15 @@ class NameIndex(unittest.TestCase):
         self.assertEqual(match(index, 'exclusions', 'johnqsmith'), [1])
         self.assertEqual(match(index, 'exclusions', 'johnsmith'), [1])
         self.assertEqual(match(index, 'exclusions', 'badactor'), [2])
+
+    def test_exclusion_cross_reference_names_are_indexed_and_marked(self):
+        # December 2026: "Huawei" missed Skycom Tech, whose record lists "also Huawei Technologies Co., Ltd.".
+        source, index = source_db(), index_db()
+        self.assertTrue(name_index.sync(source, index, 'exclusions', 10_000, 0, 0, account=0)['current'])
+        self.assertEqual(match(index, 'exclusions', 'huaweitechnologies'), [3])
+        self.assertEqual(match(index, 'exclusions', 'alsohuawei'), [])  # the "(also " wrapper is not a name
+        status = index.query("SELECT kind, source_sha, source_loaded_at FROM name_index_status ORDER BY kind")
+        self.assertEqual([(r['kind'], r['source_sha']) for r in status], [('exclusions', 'sha-x1'), ('exclusions_xref', 'sha-x1')])
 
     def test_large_sync_waits_for_billing_ceiling_unless_explicitly_paid(self):
         source, index = source_db(), index_db()
