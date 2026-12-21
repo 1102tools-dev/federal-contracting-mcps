@@ -75,6 +75,8 @@ SKIP_EXTS = {
     ".gif", ".webp", ".mp4", ".mov", ".avi", ".mp3", ".wav", ".exe", ".dll",
     ".bin", ".iso", ".shp", ".kmz", ".kml", ".step", ".stp", ".iges", ".igs",
 }
+# A DOCX, XLSX or text file with no text (only images, or empty) is never "ok"; the hosted tool shows the same status.
+NO_TEXT_STATUS = "no_text_extracted"
 TEXT_EXTS = {".txt", ".csv", ".tsv", ".xml", ".json", ".md", ".htm", ".html", ".rtf"}
 PRIORITY_RE = re.compile(r"(pws|sow|rfp|rfq|solicitation|amend|q&a|qa|pricing|sf1449|statement|section|att)", re.I)
 
@@ -480,7 +482,8 @@ def _extract_text_inner(data: bytes, filename: str) -> tuple[str, int, int, str]
             extra = docx_uncovered_paragraphs(data, seen)
             if extra:
                 parts.append("=== Text boxes, content controls and nested tables ===\n" + "\n".join(extra))
-            return "\n".join(parts), 0, 0, "ok"
+            text = "\n".join(parts)
+            return text, 0, 0, ("ok" if text.strip() else NO_TEXT_STATUS)
         except Exception as e:
             return "", 0, 0, f"docx_error:{type(e).__name__}"
     elif ext in {".xlsx", ".xlsm"}:
@@ -503,12 +506,14 @@ def _extract_text_inner(data: bytes, filename: str) -> tuple[str, int, int, str]
             if total_sheets > 30:
                 parts.append(f"... [truncated: {total_sheets - 30} additional sheets omitted — open original on SAM.gov]")
             wb.close()
-            return "\n\n".join(parts), 0, 0, "ok"
+            text = "\n\n".join(parts)
+            return text, 0, 0, ("ok" if text.strip() else NO_TEXT_STATUS)
         except Exception as e:
             return "", 0, 0, f"xlsx_error:{type(e).__name__}"
     elif ext in TEXT_EXTS:
         try:
-            return decode_text_bytes(data), 0, 0, "ok"
+            text = decode_text_bytes(data)
+            return text, 0, 0, ("ok" if text.strip() else NO_TEXT_STATUS)
         except Exception as e:
             return "", 0, 0, f"text_error:{type(e).__name__}"
     elif ext in {".doc", ".xls", ".ppt"}:

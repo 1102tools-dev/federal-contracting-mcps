@@ -281,3 +281,16 @@ def test_ocr_that_does_not_finish_is_not_a_blank_page(monkeypatch, tmp_path: Pat
     body = "SECTION C - PERFORMANCE WORK STATEMENT. The contractor shall provide all labor and materials."
     text, _pages, _scanned, status = _extract(sync, monkeypatch, [body, ""], None)
     assert status == "partly_unreadable" and "OCR did not finish on page 2" in text
+
+
+def test_docx_with_no_text_is_never_ok(monkeypatch, tmp_path: Path) -> None:
+    # December 2026 sweep: 65 DOCX files were cached as "ok" with 0 chars (VA SF-30 amendments whose text is all in
+    # text boxes, now read); a DOCX that still yields no text (only pictures) is never "ok".
+    sync = _load(monkeypatch, tmp_path)
+    monkeypatch.setattr(sync, "Document", lambda _f: types.SimpleNamespace(paragraphs=[], tables=[]))
+    text, _p, _s, status = sync._extract_text_inner(_docx_bytes('<w:p><w:r><w:drawing/></w:r></w:p>'), "Signed letter.docx")
+    assert text == "" and status == "no_text_extracted"
+    text, _p, _s, status = sync._extract_text_inner(b"  \r\n", "notes.txt")
+    assert status == "no_text_extracted"
+    text, _p, _s, status = sync._extract_text_inner(b"Questions and answers", "qa.txt")
+    assert status == "ok"
