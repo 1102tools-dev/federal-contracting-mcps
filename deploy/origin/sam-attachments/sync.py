@@ -273,9 +273,10 @@ def sniff_ext(data: bytes) -> str:
     return ".bin"
 
 
-def ocr_png_bytes(png_bytes: bytes, timeout: float = OCR_PAGE_TIMEOUT) -> str:
+def ocr_png_bytes(png_bytes: bytes, timeout: float = OCR_PAGE_TIMEOUT) -> str | None:
+    """OCR text of one page; "" when the page is blank, None when OCR did not finish (out of time or failed)."""
     if timeout <= 1:
-        return ""
+        return None
     try:
         env = dict(os.environ, OMP_THREAD_LIMIT="1")
         res = subprocess.run(
@@ -290,7 +291,7 @@ def ocr_png_bytes(png_bytes: bytes, timeout: float = OCR_PAGE_TIMEOUT) -> str:
             return res.stdout.decode("utf-8", errors="replace").strip()
     except Exception:
         pass
-    return ""
+    return None
 
 
 def _extract_worker(data: bytes, filename: str, q):
@@ -403,6 +404,7 @@ def _extract_pdf(data: bytes, q) -> None:
             return idx, ocr_png_bytes(png, min(OCR_PAGE_TIMEOUT, remaining))
 
         futures = []
+        unfinished: list[int] = []
         with ThreadPoolExecutor(max_workers=min(OCR_WORKERS, len(targets))) as pool:
             for idx in targets:
                 if time.monotonic() >= deadline:
@@ -416,6 +418,12 @@ def _extract_pdf(data: bytes, q) -> None:
                     idx, ocr_t = fut.result()
                 except Exception:
                     continue
+                if ocr_t is None:
+                    # Out of time or failed: not a blank page. Said so below instead of silently dropped
+                    # (December 2026: a 30-page drawing set lost pages 1-5 to page timeouts, still "ok_ocr").
+                    if idx not in page_texts:
+                        unfinished.append(idx)
+                    continue
                 if ocr_t:
                     page_texts[idx] = ocr_t
                     ocr_used += 1
@@ -423,14 +431,19 @@ def _extract_pdf(data: bytes, q) -> None:
             budget_hit = True
 
         notes = []
+        if unfinished and not budget_hit:
+            shown = ", ".join(str(i + 1) for i in sorted(unfinished)[:20]) + (f" and {len(unfinished) - 20} more" if len(unfinished) > 20 else "")
+            notes.append(f"--- [OCR did not finish on page{'s' if len(unfinished) > 1 else ''} {shown} — open original on SAM.gov] ---")
         if scanned > MAX_OCR_PAGES_PER_PDF:
             notes.append(f"--- [OCR capped at {MAX_OCR_PAGES_PER_PDF} of {scanned} scanned pages — open original on SAM.gov] ---")
         if budget_hit:
             notes.append(f"--- [OCR time budget reached after {ocr_attempted} of {len(targets)} scanned pages — open original on SAM.gov] ---")
+        incomplete = budget_hit or bool(unfinished)
         if ocr_used > 0:
-            st = "ok_ocr_partial" if budget_hit else "ok_ocr"
+            st = "ok_ocr_partial" if incomplete else "ok_ocr"
         else:
-            st = base_st
+            # Text-layer pages only, and OCR did not finish on the rest: partial, never a clean "ok".
+            st = "partly_unreadable" if (incomplete and base_st == "ok") else base_st
         q.put(("final", (assemble(unrecovered_note(notes)), pages, scanned, final_status(st))))
     finally:
         try:

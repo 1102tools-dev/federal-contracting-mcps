@@ -259,3 +259,25 @@ def test_cached_pdfs_with_pages_never_ocred_are_re_extracted(monkeypatch, tmp_pa
     # What a re-extraction stores for the same file never looks stale again (no loop).
     text, n_pages, scanned, _status = _extract(sync, monkeypatch, ["SOLICITATION, OFFER AND AWARD " * 3, "", ""], "")
     assert sync.pages_never_read(n_pages, scanned, text) == 0
+
+
+def test_ocr_that_does_not_finish_is_not_a_blank_page(monkeypatch, tmp_path: Path) -> None:
+    # December 2026 sweep: a 30-page drawing set lost pages 1-5 to OCR page timeouts and stayed "ok_ocr";
+    # a timed-out page looked the same as a blank one.
+    sync = _load(monkeypatch, tmp_path)
+    monkeypatch.setattr(sync.pymupdf, "open", lambda **_kw: _Doc(_Page(t) for t in ["", "", ""]), raising=False)
+    monkeypatch.setattr(sync, "OCR_AVAILABLE", True)
+    answers = {b"png": iter(["SHEET 1 GENERAL NOTES", None, ""])}
+    monkeypatch.setattr(sync, "ocr_png_bytes", lambda png, _timeout=20: next(answers[png]))
+    monkeypatch.setattr(sync, "OCR_WORKERS", 1)
+    q = _Queue()
+    sync._extract_pdf(b"%PDF", q)
+    _kind, (text, _pages, _scanned, status) = q.items[-1]
+    assert status == "ok_ocr_partial"
+    assert "OCR did not finish on page 2" in text and "time budget" not in text
+    # A blank page (OCR finished, no text) is not reported.
+    assert "page 3" not in text
+    # Text-layer pages plus a page OCR could not finish: partial, not "ok".
+    body = "SECTION C - PERFORMANCE WORK STATEMENT. The contractor shall provide all labor and materials."
+    text, _pages, _scanned, status = _extract(sync, monkeypatch, [body, ""], None)
+    assert status == "partly_unreadable" and "OCR did not finish on page 2" in text

@@ -261,7 +261,11 @@ export function pagesNeverRead(file: Pick<RawAttachmentFile, "pdf_pages" | "scan
   const pages = typeof file.pdf_pages === "number" ? file.pdf_pages : 0;
   if (!pages || !cleaned.page_markers) return 0;
   const scanned = typeof file.scanned_pages === "number" ? file.scanned_pages : 0;
-  return Math.max(0, pages - cleaned.page_markers - scanned);
+  const withoutText = pages - cleaned.page_markers;
+  if (withoutText > scanned) return withoutText - scanned;
+  // OCR was tried but a large share of pages has no text: older extractions dropped pages whose OCR ran
+  // out of time without saying so (a 110-page scanned document kept 50 pages, "ok_ocr").
+  return withoutText >= 5 && withoutText / pages >= 0.25 ? withoutText : 0;
 }
 
 /** Normalizes stray PDF bullet glyphs, collapses excessive blank lines and removes pages of glyph codes. */

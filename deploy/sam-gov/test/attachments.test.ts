@@ -417,14 +417,16 @@ test("get_opportunity flags PDFs whose image-less pages were never OCRed (Decemb
       // The current extractor tried OCR on every empty page (scanned_pages), so its blank pages are fine.
       {filename: "Scanned SOW.pdf", status: "ok_ocr", chars: 60, pdf_pages: 3, scanned_pages: 2, text: "--- Page 1 ---\nSTATEMENT OF WORK\n\n--- Page 2 ---\nThe contractor shall repair the roof."},
       {filename: "PWS.pdf", status: "ok", chars: 60, pdf_pages: 2, scanned_pages: 0, text: "--- Page 1 ---\nPerformance work statement\n\n--- Page 2 ---\nTasks"},
+      // OCR was tried on all 10 pages but only 2 have text: pages lost to OCR time-outs, not blank.
+      {filename: "Medical Staff Bylaws.pdf", status: "ok_ocr", chars: 60, pdf_pages: 10, scanned_pages: 10, text: "--- Page 1 ---\nBYLAWS\n\n--- Page 2 ---\nARTICLE I"},
     ],
     skipped: [],
   };
   const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
   const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
   const data = res.result.structuredContent;
-  assert.deepEqual(data.attachments.files.map((f: any) => f.status), ["partly_unreadable", "ok_ocr", "ok"]);
-  assert.ok(data.notes.some((n: string) => /Some pages of 1 of 3 attachments have no extracted text.*W50S9E26BA002 Solicitation\.pdf.*sam\.gov/.test(n)), JSON.stringify(data.notes));
+  assert.deepEqual(data.attachments.files.map((f: any) => f.status), ["partly_unreadable", "ok_ocr", "ok", "partly_unreadable"]);
+  assert.ok(data.notes.some((n: string) => /Some pages of 2 of 4 attachments have no extracted text.*W50S9E26BA002 Solicitation\.pdf; Medical Staff Bylaws\.pdf.*sam\.gov/.test(n)), JSON.stringify(data.notes));
   const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 0}}}, env);
   assert.equal(res2.result.structuredContent.attachment_text.status, "partly_unreadable");
 });
