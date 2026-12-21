@@ -11,6 +11,13 @@ it reads D1. Behind the nginx gateway, which checks X-Origin-Auth. Defense in de
   4. a concurrency limit
 A loader commit or a swapped-in rebuild changes the data version, which empties the
 answer cache, and a rebuild's new file is picked up by inode.
+
+The loader keeps the file in WAL mode, so a long write (the daily exclusions swap rebuilds
+about 170,000 rows and their name index in one transaction) never locks readers out. This
+server's data folder is mounted read-only: SQLite reads a WAL database there through the
+-wal and -shm files the loader leaves in place (it never deletes them), opening them
+read-only. The data version is PRAGMA data_version, which a WAL commit changes (the file
+header's change counter it used before does not change on WAL commits).
 """
 from __future__ import annotations
 
@@ -35,6 +42,8 @@ QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_ENTITIES_TIMEOUT_SECONDS", "8.
 MAX_CONCURRENT = int(os.environ.get("SAM_ENTITIES_MAX_CONCURRENT", "6"))
 CACHE_SIZE_KIB = -int(os.environ.get("SAM_ENTITIES_CACHE_KIB", "32768"))
 MMAP_SIZE_BYTES = int(os.environ.get("SAM_ENTITIES_MMAP_BYTES", "0"))
+# How long a reader waits for a lock (WAL readers wait only while the loader switches journal mode or recovers).
+BUSY_TIMEOUT_MS = int(os.environ.get("SAM_ENTITIES_BUSY_TIMEOUT_MS", "15000"))
 ANSWER_CACHE_ENTRIES = int(os.environ.get("SAM_ENTITIES_ANSWER_CACHE_ENTRIES", "2048"))
 ANSWER_CACHE_BYTES = int(os.environ.get("SAM_ENTITIES_ANSWER_CACHE_BYTES", str(64 * 1024 * 1024)))
 ANSWER_CACHE_MAX_ENTRY_BYTES = 2 * 1024 * 1024
@@ -94,7 +103,7 @@ def connect(path: str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None, check_same_thread=True)
     conn.execute("PRAGMA query_only = ON")
     conn.execute("PRAGMA trusted_schema = OFF")
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA temp_store = MEMORY")
     conn.execute(f"PRAGMA cache_size = {CACHE_SIZE_KIB}")
     if MMAP_SIZE_BYTES > 0:
@@ -117,13 +126,33 @@ def _get_connection() -> sqlite3.Connection:
     return _TLS.conn
 
 
-def _data_version() -> tuple[int, bytes]:
-    """(inode, header change counter): changes on every committed write and on a swapped file."""
-    fd = os.open(DB_PATH, os.O_RDONLY)
+_VERSION: dict[str, Any] = {"conn": None, "inode": None, "opened": 0}
+
+
+def _data_version() -> tuple[int, int, int] | None:
+    """(inode, connection number, PRAGMA data_version): changes on every commit, WAL or not, and on a swapped file.
+
+    PRAGMA data_version counts other connections' commits as seen by one connection, so one connection
+    (event-loop thread only) is kept for it and replaced when the file is. It never waits for a lock (this
+    runs on the event loop): None when the file is locked, and then the answer cache is not used. Raises
+    OSError when the file is missing or unreadable."""
+    inode = os.stat(DB_PATH).st_ino
+    conn = _VERSION["conn"]
     try:
-        return os.fstat(fd).st_ino, os.pread(fd, 4, 24)
-    finally:
-        os.close(fd)
+        if conn is None or _VERSION["inode"] != inode:
+            if conn is not None:
+                _VERSION["conn"] = None
+                conn.close()
+            conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, isolation_level=None, timeout=0)
+            _VERSION.update(conn=conn, inode=inode, opened=_VERSION["opened"] + 1)
+        return inode, _VERSION["opened"], conn.execute("PRAGMA data_version").fetchone()[0]
+    except sqlite3.Error as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return None
+        if _VERSION["conn"] is conn and conn is not None:
+            _VERSION["conn"] = None
+            conn.close()
+        raise OSError(f"data version unreadable: {type(exc).__name__}") from exc
 
 
 class AnswerCache:
@@ -299,7 +328,7 @@ async def query(request: Request) -> Response:
         version: Any = _data_version()
     except OSError:
         return JSONResponse({"error": "Database unavailable."}, status_code=503)
-    cached = _ANSWERS.get(version, key)
+    cached = _ANSWERS.get(version, key) if version is not None else None
     if cached is not None:
         return Response(content=cached, media_type="application/json", headers={"X-Answer-Cache": "hit"})
     try:
@@ -323,7 +352,7 @@ async def query(request: Request) -> Response:
     if len(body) > MAX_RESPONSE_BYTES:
         return JSONResponse({"error": "Query response exceeds size limit."}, status_code=413)
     try:
-        if _data_version() == version:  # no commit landed while it ran
+        if version is not None and _data_version() == version:  # no commit landed while it ran
             _ANSWERS.put(version, key, body)
     except OSError:
         pass

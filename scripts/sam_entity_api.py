@@ -41,6 +41,44 @@ class ExtractNotReady(ExtractError):
     """SAM.gov is still writing the extract: a download poll answered HTTP 400 with errorCode FSP."""
 
 
+class BadRecord:
+    """One record of an extract that is not a readable entity: complete (its braces close) but not valid
+    JSON, or not an object. iter_extract yields it in place of the record so one bad record is skipped and
+    counted, not the end of the whole extract. uei and name are what could be read from its raw text."""
+
+    def __init__(self, reason, raw=''):
+        self.reason = reason
+        found = re.search(r'"ueiSAM"\s*:\s*"([^"\\]{1,40})"', raw)
+        self.uei = found.group(1).strip() if found else ''
+        found = re.search(r'"legalBusinessName"\s*:\s*"([^"\\]{1,200})"', raw)
+        self.name = found.group(1).strip() if found else ''
+        found = re.search(r'"cageCode"\s*:\s*"([^"\\]{1,10})"', raw)
+        self.cage_code = found.group(1).strip() if found else ''
+
+
+def _record_end(text, pos):
+    """Index just past the object starting at text[pos] ('{'), or None if it does not close within text."""
+    depth, in_string, escaped = 0, False, False
+    for i in range(pos, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in '{[':
+            depth += 1
+        elif ch in '}]':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
 def _date(value):
     """ISO date from SAM.gov's entity API. The full active extract mixes YYYY-MM-DD and YYYYMMDD (seen 2026-12-21:
     '20240226'). One unreadable date blanks that field; it must not abort an 830,000-record build."""
@@ -155,7 +193,9 @@ def api_row(entity):
 def iter_extract(stream, chunk_size=1 << 20, max_buffer=64 << 20):
     """Yield each entity of a {"totalRecords": N, "entityData": [...]} extract without loading it whole.
 
-    Raises unless the array is complete and its length equals totalRecords."""
+    A record that is complete but unreadable (not valid JSON, or not an object) is yielded as a BadRecord
+    and still counts toward totalRecords. Raises unless the array is complete and its length equals
+    totalRecords."""
     decoder = json.JSONDecoder()
     buffer, eof = '', False
 
@@ -202,11 +242,15 @@ def iter_extract(stream, chunk_size=1 << 20, max_buffer=64 << 20):
         try:
             item, end = decoder.raw_decode(buffer, pos)
         except json.JSONDecodeError:
-            if more():
-                continue
-            raise ExtractError('Entity extract ended inside a record (truncated)')
-        if not isinstance(item, dict):
-            raise ExtractError('Entity extract record is not an object')
+            # A record whose braces close inside the buffer is complete but unreadable: skip just that one.
+            end = _record_end(buffer, pos) if buffer[pos] == '{' else None
+            if end is None:
+                if more():
+                    continue
+                raise ExtractError('Entity extract ended inside a record (truncated)')
+            item = BadRecord('unreadable_record', buffer[pos:end])
+        if not isinstance(item, (dict, BadRecord)):
+            item = BadRecord('record_not_an_object')
         count += 1
         yield item
         buffer, pos = buffer[end:], 0

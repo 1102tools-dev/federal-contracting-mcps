@@ -18,6 +18,14 @@ certifications out of date). SAM.gov publishes no daily public entity file, so:
            day) replace their rows in place, one short transaction per day. A newer
            monthly file rebuilds the base.
 
+The copy is kept in WAL mode, so readers are never locked out by a write (the daily exclusions swap
+rebuilds about 170,000 rows and their name index in one transaction). The query server reads it from a
+read-only mount, where SQLite needs the -wal and -shm files to exist already: every connection this
+loader opens to write keeps them (SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE) and checkpoints the WAL into the file
+before it closes. Do not open the live file read-write with anything else that could delete them (the
+sqlite3 shell, a plain Python connection): if it is the last connection open, closing it deletes them and
+the query server cannot open the file until the next run of this loader puts them back.
+
 Only this loader uses SAM_API_KEY, and only for entities (from the environment, or the one
 SAM_API_KEY line of the env file named by SAM_API_KEY_FILE; never logged). The exclusions
 come from the same keyless public file the D1 loader uses, with the same parser, and get
@@ -59,6 +67,14 @@ MAX_GAP_DAYS = 45                # past this the daily updates cannot be trusted
 MIN_BACKFILL_ACTIVE = 300_000    # SAM.gov has about 830,000 active registrations
 BACKFILL_POLL_SECONDS = 300
 REBUILD_RETRY_HOURS = 12         # after a failed rebuild, keep updating the current copy this long
+# Unreadable API records are skipped and listed in entity_quarantine (reason entity_api_*), unless an
+# extract has more than max(QUARANTINE_MIN_ROWS, 1%) of them, capped at QUARANTINE_MAX_ROWS (a day) or
+# BACKFILL_QUARANTINE_MAX_ROWS (the 830,000-record backfill): then it is broken and refused whole.
+QUARANTINE_PREFIX = 'entity_api_'
+QUARANTINE_MAX_SHARE = 0.01
+QUARANTINE_MIN_ROWS = 5
+QUARANTINE_MAX_ROWS = 50
+BACKFILL_QUARANTINE_MAX_ROWS = 1000
 
 EXTRA_SQL = [
     L.STATUS_SQL,
@@ -71,7 +87,7 @@ EXTRA_SQL = [
     "CREATE VIRTUAL TABLE IF NOT EXISTS entities_name_index USING fts5(legal, dba, tokenize='trigram', content='', contentless_delete=1, detail='none');",
     "CREATE VIRTUAL TABLE IF NOT EXISTS exclusions_name_index USING fts5(name, full_name, short_name, tokenize='trigram', content='', contentless_delete=1, detail='none');",
     'CREATE TABLE IF NOT EXISTS name_index_status (kind TEXT PRIMARY KEY, source_sha TEXT NOT NULL, source_loaded_at TEXT NOT NULL, row_count INTEGER NOT NULL, synced_at TEXT NOT NULL);',
-    'CREATE TABLE IF NOT EXISTS entity_api_runs (update_date TEXT PRIMARY KEY, extract_rows INTEGER NOT NULL, applied_rows INTEGER NOT NULL, applied_at TEXT NOT NULL);',
+    'CREATE TABLE IF NOT EXISTS entity_api_runs (update_date TEXT PRIMARY KEY, extract_rows INTEGER NOT NULL, applied_rows INTEGER NOT NULL, applied_at TEXT NOT NULL, quarantined_rows INTEGER NOT NULL DEFAULT 0);',
     # Their keys start with code; replacing one registration deletes by entity_id.
     'CREATE INDEX IF NOT EXISTS entity_sba_certs_entity ON entity_sba_certs (entity_id);',
     'CREATE INDEX IF NOT EXISTS entity_naics_sorted_entity ON entity_naics_sorted (entity_id);',
@@ -89,6 +105,62 @@ def eastern_yesterday(now=None):
     return ((now or dt.datetime.now(dt.timezone.utc)).astimezone(EASTERN).date() - dt.timedelta(days=1)).isoformat()
 
 
+def keep_wal_files(db):
+    """Closing db never deletes the -wal and -shm files (the read-only query server cannot recreate them)."""
+    config = getattr(sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
+    if config is None or not hasattr(db, 'setconfig'):
+        raise RuntimeError('Python 3.12+ (sqlite3 setconfig) is needed to keep the WAL files for the read-only query server')
+    db.setconfig(config, True)
+
+
+def connect_writer(db_path, timeout=60):
+    """A read-write connection to the live copy, in WAL mode (switching a DELETE-mode file over on first use)."""
+    db = sqlite3.connect(db_path, isolation_level=None, timeout=timeout)
+    try:
+        keep_wal_files(db)
+        db.execute(f'PRAGMA busy_timeout={int(timeout * 1000)}')
+        mode = db.execute('PRAGMA journal_mode=WAL').fetchone()[0]
+        if mode != 'wal':
+            raise RuntimeError(f'Could not put the entity copy in WAL mode (journal_mode is {mode})')
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def close_writer(db):
+    """Checkpoint the WAL into the file and empty it (as far as readers allow), then close, keeping the files."""
+    try:
+        db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    except sqlite3.Error:
+        pass  # a reader held it: the next writer or an automatic checkpoint finishes it
+    finally:
+        db.close()
+
+
+def swap_in(new, db_path):
+    """Put a finished build (WAL mode, its -wal empty and -shm beside it) in place of the live copy.
+
+    The live copy is checkpointed first, so its -wal holds nothing the old file still needs. The new -wal and
+    -shm go in before the new file: a reader that opens in between pairs the old file with an empty WAL (it
+    reads the file itself), never the new file with the old file's WAL or wal-index. Readers still on the old
+    file keep their open handles to its unlinked files."""
+    if db_path.exists():
+        live = sqlite3.connect(db_path, isolation_level=None, timeout=60)
+        try:
+            keep_wal_files(live)
+            if live.execute('PRAGMA journal_mode').fetchone()[0] == 'wal':
+                for _ in range(30):
+                    if live.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0:
+                        break
+                    time.sleep(1)
+        finally:
+            live.close()
+    for suffix in ('-wal', '-shm'):
+        os.replace(f'{new}{suffix}', f'{db_path}{suffix}')
+    os.replace(new, db_path)
+
+
 def ensure_schema(db):
     for statement in EXTRA_SQL:
         db.execute(statement)
@@ -96,6 +168,8 @@ def ensure_schema(db):
     for name, kind in STATUS_COLUMNS.items():
         if name not in have:
             db.execute(f'ALTER TABLE extract_status ADD COLUMN {name} {kind}')
+    if 'quarantined_rows' not in {row[1] for row in db.execute('PRAGMA table_info(entity_api_runs)')}:
+        db.execute('ALTER TABLE entity_api_runs ADD COLUMN quarantined_rows INTEGER NOT NULL DEFAULT 0')
 
 
 def entity_index_values(legal, dba):
@@ -143,18 +217,57 @@ def replace_entity(db, row, seen=None):
     return 'applied'
 
 
-def apply_extract(db, path):
-    """Apply one downloaded extract (caller owns the transaction). Counts by outcome."""
-    counts = {'extract_rows': 0, 'applied': 0, 'older': 0, 'hidden': 0}
+def bad_row_limit(extract_rows, max_rows=QUARANTINE_MAX_ROWS):
+    """How many unreadable records an extract may skip. More than this means a broken extract: refuse it."""
+    return min(max_rows, max(QUARANTINE_MIN_ROWS, int(extract_rows * QUARANTINE_MAX_SHARE)))
+
+
+def quarantine(db, uei, cage_code, name, reason):
+    """Record a skipped API record where the monthly loader records its skipped rows (entity_quarantine)."""
+    db.execute('INSERT OR REPLACE INTO entity_quarantine VALUES (?,?,?,?)',
+               ((uei or '')[:40], (cage_code or '')[:10], (name or '')[:200], f'{QUARANTINE_PREFIX}{reason}'))
+
+
+def apply_extract(db, path, max_bad_rows=QUARANTINE_MAX_ROWS):
+    """Apply one downloaded extract (caller owns the transaction). Counts by outcome.
+
+    A record that cannot be read (bad UEI, unreadable JSON, a shape api_row cannot handle) is skipped,
+    counted as quarantined and listed in entity_quarantine; the registration keeps its current row. If
+    more than bad_row_limit() records are bad the extract is refused (ValueError): that is a broken
+    extract, not a bad row."""
+    counts = {'extract_rows': 0, 'applied': 0, 'older': 0, 'hidden': 0, 'quarantined': 0}
     seen = {}
+    bad = []
     with A.open_extract(path) as stream:
         for entity in A.iter_extract(stream):
             counts['extract_rows'] += 1
-            row = A.api_row(entity)
+            if isinstance(entity, A.BadRecord):
+                bad.append((entity.uei, entity.cage_code, entity.name, entity.reason))
+                continue
+            registration = entity.get('entityRegistration') if isinstance(entity.get('entityRegistration'), dict) else {}
+            try:
+                row = A.api_row(entity)
+            except Exception as failure:  # noqa: BLE001 - one record's shape must not stop the day
+                reason = 'invalid_uei' if 'UEI' in str(failure) else f'bad_record_{type(failure).__name__}'
+                bad.append((str(registration.get('ueiSAM') or ''), str(registration.get('cageCode') or ''),
+                            str(registration.get('legalBusinessName') or ''), reason))
+                continue
             if row is None:
-                uei = ((entity.get('entityRegistration') or {}).get('ueiSAM') or '').strip()
+                uei = (registration.get('ueiSAM') or '').strip()
                 row = {'uei': uei, 'public_display_flag': 'N'}
-            counts[replace_entity(db, row, seen)] += 1
+            outcome = replace_entity(db, row, seen)
+            if outcome == 'applied' and row.get('public_display_flag') == 'Y':
+                # A readable record now in place: an earlier skipped one for this registration no longer applies.
+                db.execute('DELETE FROM entity_quarantine WHERE uei=? AND reason LIKE ?', (row['uei'], QUARANTINE_PREFIX + '%'))
+            counts[outcome] += 1
+    limit = bad_row_limit(counts['extract_rows'], max_bad_rows)
+    if len(bad) > limit:
+        reasons = sorted({b[3] for b in bad})
+        raise ValueError(f'{len(bad)} of {counts["extract_rows"]} extract records unreadable (limit {limit}: '
+                         f'{", ".join(reasons)[:120]}); refusing the extract as broken')
+    for item in bad:
+        quarantine(db, *item)
+    counts['quarantined'] = len(bad)
     return counts
 
 
@@ -203,7 +316,7 @@ def backfill(db, client, work, today=None):
     for label, filters in [('active', {'registrationStatus': 'A'}),
                            ('expired', {'registrationStatus': 'E', 'registrationExpirationDate': f'[{since},{today.strftime("%m/%d/%Y")}]'})]:
         path = client.extract(filters, work / f'{label}.json.gz')
-        counts = apply_extract(db, path)
+        counts = apply_extract(db, path, max_bad_rows=BACKFILL_QUARANTINE_MAX_ROWS)
         if label == 'active' and counts['extract_rows'] < MIN_BACKFILL_ACTIVE:
             raise RuntimeError(f'Active backfill returned only {counts["extract_rows"]} registrations; refusing it')
         totals[label] = counts
@@ -221,14 +334,14 @@ def build_base(db_path, client, work, entities=None, exclusions=None, with_backf
     try:
         return _build_base(db_path, new, client, work, entities, exclusions, with_backfill)
     except BaseException:
-        for leftover in (new, Path(str(new) + '-journal')):
-            leftover.unlink(missing_ok=True)
+        for suffix in ('', '-journal', '-wal', '-shm'):
+            Path(f'{new}{suffix}').unlink(missing_ok=True)
         raise
 
 
 def _build_base(db_path, new, client, work, entities, exclusions, with_backfill):
-    for leftover in (new, Path(str(new) + '-journal')):
-        leftover.unlink(missing_ok=True)
+    for suffix in ('', '-journal', '-wal', '-shm'):
+        Path(f'{new}{suffix}').unlink(missing_ok=True)
     started = time.monotonic()
     result = {}
     for kind, given in (('entities', entities), ('exclusions', exclusions)):
@@ -271,11 +384,13 @@ def _build_base(db_path, new, client, work, entities, exclusions, with_backfill)
         db.execute('COMMIT')
         if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise RuntimeError('Built database failed quick_check')
-        db.execute('PRAGMA journal_mode=DELETE')
     finally:
         db.close()
-    os.chmod(new, 0o644)
-    os.replace(new, db_path)
+    # WAL mode with its -wal (empty) and -shm kept, ready for the read-only query server.
+    close_writer(connect_writer(new))
+    for suffix in ('', '-wal', '-shm'):
+        os.chmod(f'{new}{suffix}', 0o644)
+    swap_in(new, db_path)
     result['seconds'] = round(time.monotonic() - started, 1)
     return result
 
@@ -333,7 +448,8 @@ def apply_days(db, client, work, through=None, max_days=MAX_DAYS_PER_RUN):
         db.execute('BEGIN IMMEDIATE')
         try:
             counts = apply_extract(db, path)
-            db.execute('INSERT OR REPLACE INTO entity_api_runs VALUES (?,?,?,?)', (day.isoformat(), counts['extract_rows'], counts['applied'], now_iso()))
+            db.execute('INSERT OR REPLACE INTO entity_api_runs (update_date, extract_rows, applied_rows, applied_at, quarantined_rows) VALUES (?,?,?,?,?)',
+                       (day.isoformat(), counts['extract_rows'], counts['applied'], now_iso(), counts['quarantined']))
             api_rows = db.execute("SELECT api_rows FROM extract_status WHERE kind='entities'").fetchone()[0] or 0
             stamp(db, 'entities', updates_through=day.isoformat(), api_rows=api_rows + counts['applied'])
             db.execute('COMMIT')
@@ -358,14 +474,12 @@ def locked(path):
 
 def daily_exclusions(db_path, work):
     """Refresh the exclusions alone (keyless). Needs a built copy; a first build loads them with the entities."""
-    db = sqlite3.connect(db_path, isolation_level=None, timeout=30)
+    db = connect_writer(db_path)
     try:
-        db.execute('PRAGMA journal_mode=DELETE')
-        db.execute('PRAGMA busy_timeout=30000')
         ensure_schema(db)
         return refresh_exclusions(db, work)
     finally:
-        db.close()
+        close_writer(db)
 
 
 def daily(db_path, client, work, output=None):
@@ -409,32 +523,43 @@ def daily_entities(db_path, client, work, output):
             marker.unlink(missing_ok=True)
             return output
         output['base'] = {'skipped': f'rebuild for {newest["file_name"]} failed within {REBUILD_RETRY_HOURS} hours; retrying later'}
-    db = sqlite3.connect(db_path, isolation_level=None, timeout=30)
+    db = connect_writer(db_path)
     try:
-        db.execute('PRAGMA journal_mode=DELETE')
-        db.execute('PRAGMA busy_timeout=30000')
         ensure_schema(db)
         output['entity_days'] = apply_days(db, client, work)
     finally:
-        db.close()
+        close_writer(db)
     return output
 
 
-def api_key(env=os.environ):
-    """SAM_API_KEY from the environment, else only that line of the file SAM_API_KEY_FILE names.
+def key_file_value(wanted, env=os.environ):
+    """wanted from the environment, else only that line of the file SAM_API_KEY_FILE names.
 
     Reading one line, rather than loading the whole file into the environment, keeps any other
     secret in a shared env file out of this job."""
-    if env.get('SAM_API_KEY', '').strip():
-        return env['SAM_API_KEY'].strip()
+    if env.get(wanted, '').strip():
+        return env[wanted].strip()
     path = env.get('SAM_API_KEY_FILE', '').strip()
     if not path:
         return ''
     for line in Path(path).read_text().splitlines():
         name, sep, value = line.strip().removeprefix('export ').partition('=')
-        if sep and name.strip() == 'SAM_API_KEY':
+        if sep and name.strip() == wanted:
             return value.strip().strip('\'"')
     return ''
+
+
+def api_key(env=os.environ):
+    return key_file_value('SAM_API_KEY', env)
+
+
+def api_key_expires(env=os.environ):
+    """SAM_API_KEY_EXPIRES (YYYY-MM-DD) beside the key, for the origin alarm's expiry warning; None if unknown."""
+    try:
+        value = key_file_value('SAM_API_KEY_EXPIRES', env)
+        return dt.date.fromisoformat(value).isoformat() if value else None
+    except (OSError, ValueError):
+        return None
 
 
 def main(argv=None):
@@ -468,7 +593,8 @@ def main(argv=None):
         updates_through, exclusions_file_date = dates.get('entities'), dates.get('exclusions')
     report = {'ok': ok, 'started_at': started, 'finished_at': now_iso(), 'updates_through': updates_through,
               'exclusions_file_date': exclusions_file_date,
-              'api_requests': client.requests if client else 0, **output, **({'error': error} if error else {})}
+              'api_requests': client.requests if client else 0, 'key_expires': api_key_expires(),
+              **output, **({'error': error} if error else {})}
     tmp_status = status_path.with_suffix('.tmp')
     tmp_status.write_text(json.dumps(report, indent=2))
     os.replace(tmp_status, status_path)

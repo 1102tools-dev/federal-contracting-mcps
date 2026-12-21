@@ -1530,6 +1530,7 @@ def test_server_answer_cache_is_byte_bounded():
     assert spec and spec.loader
     srv = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(srv)
+    srv.ANSWER_CACHE_ENTRY_OVERHEAD = 0  # count only the 1-byte keys and the bodies here
     cache = srv._AnswerCache(max_entries=3, max_bytes=10)
     v = (1, b"\x00\x00\x00\x01")
     cache.put(v, "a", b"1234")
@@ -1540,6 +1541,31 @@ def test_server_answer_cache_is_byte_bounded():
     assert cache.get(v, "big") is None
     assert cache.get((1, b"\x00\x00\x00\x02"), "c") is None  # new version clears
     assert len(cache) == 0
+
+
+def test_server_answer_cache_is_sized_by_bytes_not_2048_entries():
+    """Wave 1 (group 9): the archive's answer cache sat full at 2,048 of 2,048 entries (43% hits) with most
+    answers a few KB, so the entry cap, not memory, decided what was kept. Bytes decide now, and a request's
+    key (its SQL, up to 128 KB) counts toward them as well as its answer."""
+    import importlib.util
+
+    server_path = ROOT / "deploy" / "origin" / "sam-history" / "server.py"
+    spec = importlib.util.spec_from_file_location("sam_history_server_bytes", server_path)
+    assert spec and spec.loader
+    srv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(srv)
+    v = (1, b"\x00\x00\x00\x01")
+    cache = srv._AnswerCache(srv.ANSWER_CACHE_ENTRIES, srv.ANSWER_CACHE_BYTES)
+    for i in range(10_000):
+        cache.put(v, f'["select {i}"]', b'{"results":[{"n":1}]}')
+    assert len(cache) == 10_000
+    assert srv.ANSWER_CACHE_BYTES >= 128 * 1024 * 1024
+    # A big request key costs its bytes: two 60 KB keys do not fit a 100 KB budget.
+    small = srv._AnswerCache(max_entries=1000, max_bytes=100_000)
+    small.put(v, "a" * 60_000, b"1")
+    small.put(v, "b" * 60_000, b"1")
+    assert small.get(v, "a" * 60_000) is None and small.get(v, "b" * 60_000) == b"1"
+    assert small._bytes == 60_000 + 1 + srv.ANSWER_CACHE_ENTRY_OVERHEAD
 
 
 def _pin_fixture(tmp_path: Path) -> Path:
@@ -1682,3 +1708,41 @@ def test_pinner_reports_eperm_without_raising_and_health_exposes_fields(tmp_path
     for key in ("pinned_bytes", "pinned_ranges", "last_pin_seconds", "pin_error"):
         assert key in info
     assert info["pin_error"].startswith("EPERM") and info["status"] == "ok"
+
+
+def test_server_logs_one_line_per_query_without_addresses_or_sql(tmp_path: Path, capsys):
+    """Wave 1 (group 9): the archive container kept no request log (uvicorn runs with --no-access-log, the
+    server printed nothing per request), so a slow or failing archive call could not be followed past the
+    gateway. One JSON line per /query now, at the gateway's detail: no address, SQL or answer text."""
+    import importlib.util
+
+    TestClient = pytest.importorskip("starlette.testclient").TestClient
+    db_path = tmp_path / "sam-history.sqlite"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE history_status (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO history_status VALUES ('loaded_at', '\"2026-12-21T00:00:00Z\"')")
+    con.commit()
+    con.close()
+    server_path = ROOT / "deploy" / "origin" / "sam-history" / "server.py"
+    spec = importlib.util.spec_from_file_location("sam_history_server_log", server_path)
+    assert spec and spec.loader
+    srv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(srv)
+    srv.DB_PATH = str(db_path)
+    srv.WARM_SECONDS = 0  # no background threads in tests
+    srv.PIN_SECONDS = 0
+    body = {"sql": "SELECT value FROM history_status WHERE key = ?", "params": ["loaded_at"]}
+    capsys.readouterr()
+    with TestClient(srv.app, client=("203.0.113.9", 1234)) as client:
+        headers = {"X-1102tools-Request-Id": "0e157dfe5503541ce9791935"}
+        assert client.post("/query", json=body, headers=headers).status_code == 200
+        assert client.post("/query", json=body, headers=headers).headers["x-answer-cache"] == "hit"
+        assert client.post("/query", json={"sql": "DELETE FROM history_status"},
+                           headers={"X-1102tools-Request-Id": "bad id\nforged"}).status_code == 400
+    out = capsys.readouterr().out
+    lines = [json.loads(line) for line in out.splitlines() if line.startswith('{"event":"query"')]
+    assert [(r["status"], r["answer_cache"], r["rid"]) for r in lines] == [
+        (200, "miss", "0e157dfe5503541ce9791935"), (200, "hit", "0e157dfe5503541ce9791935"), (400, "-", "")]
+    assert lines[0]["lane"] == "fast" and lines[0]["statements"] == 1 and lines[0]["bytes"] > 0
+    assert all(isinstance(r["ms"], int) for r in lines)
+    assert "203.0.113.9" not in out and "history_status" not in out and "loaded_at" not in out

@@ -246,6 +246,11 @@ class OriginLoaderTests(unittest.TestCase):
             env_file.write_text('SAM_ENTITIES_TEST_OTHER_SECRET=other\n')
             self.assertEqual(S.api_key({'SAM_API_KEY_FILE': str(env_file)}), '')
             self.assertEqual(S.api_key({}), '')
+            # The key's expiry goes into status.json for the origin alarm (Wave 1, group 9).
+            env_file.write_text('SAM_API_KEY=sam-test\nSAM_API_KEY_EXPIRES=2027-02-28\n')
+            self.assertEqual(S.api_key_expires({'SAM_API_KEY_FILE': str(env_file)}), '2027-02-28')
+            self.assertIsNone(S.api_key_expires({'SAM_API_KEY_EXPIRES': 'soon'}))
+            self.assertIsNone(S.api_key_expires({}))
             # Never print the environment on failure: it can hold real secrets.
             self.assertFalse('SAM_ENTITIES_TEST_OTHER_SECRET' in os.environ, 'the other line entered the environment')
 
@@ -305,6 +310,219 @@ class OriginLoaderTests(unittest.TestCase):
             meta = {'file_name': 'SAM_Exclusions_Public_Extract_V2_26283.ZIP', 'file_date': '2026-10-10', 'source_url': 'u'}
             self.assertEqual(S.refresh_exclusions(db, Path(tmp), metadata=meta)['skipped'], 'source unchanged')
             db.close()
+
+
+class BadRecordTests(unittest.TestCase):
+    """Wave 1 (group 9): one bad UEI or unreadable record in a day's extract used to roll that day back, and
+    every later run retried the same day, so vendor updates stopped for good."""
+
+    def day_extract_text(self, records):
+        return '{"totalRecords": %d, "entityData": [%s]}' % (len(records), ', '.join(records))
+
+    def apply_day(self, tmp, text):
+        db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+        path = Path(tmp) / 'day.json'
+
+        class Client(FakeClient):
+            def extract(self, filters, destination):
+                self.calls.append(filters)
+                if filters.get('updateDate') == '12/20/2026':
+                    destination.write_text(text)
+                    return destination
+                return write_extract(destination, [])
+        db = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            with mock.patch.object(S, 'eastern_yesterday', return_value='2026-12-20'):
+                return db_path, S.apply_days(db, Client({}), Path(tmp))
+        finally:
+            db.close()
+
+    def test_one_bad_uei_is_quarantined_and_the_day_still_applies(self):
+        renamed = api_entity(registration={'legalBusinessName': 'ZEBRA RENAMED HOLDINGS LLC', 'lastUpdateDate': '2026-12-20'})
+        bad = api_entity(uei='NOT A UEI', registration={'legalBusinessName': 'BAD UEI LLC', 'cageCode': '1ABC2'})
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, days = self.apply_day(tmp, self.day_extract_text([json.dumps(bad), json.dumps(renamed)]))
+            self.assertEqual([(d['date'], d['applied'], d['quarantined']) for d in days], [('2026-12-19', 0, 0), ('2026-12-20', 1, 1)])
+            self.assertEqual(entity_rows(db_path)[0]['legal_business_name'], 'ZEBRA RENAMED HOLDINGS LLC')
+            db = sqlite3.connect(db_path)
+            self.assertEqual(db.execute("SELECT updates_through FROM extract_status WHERE kind='entities'").fetchone()[0], '2026-12-20')
+            self.assertEqual(db.execute("SELECT uei, cage_code, legal_business_name, reason FROM entity_quarantine WHERE reason LIKE 'entity_api_%'").fetchall(),
+                             [('NOT A UEI', '1ABC2', 'BAD UEI LLC', 'entity_api_invalid_uei')])
+            self.assertEqual(db.execute("SELECT quarantined_rows FROM entity_api_runs WHERE update_date='2026-12-20'").fetchone()[0], 1)
+            db.close()
+
+    def test_unreadable_record_is_skipped_and_a_later_good_record_clears_it(self):
+        broken = '{"entityRegistration": {"ueiSAM": "ABCDEFGHJKL1", "legalBusinessName": "BROKEN JSON LLC", "publicDisplayFlag": tru}}'
+        renamed = api_entity(registration={'legalBusinessName': 'ZEBRA RENAMED HOLDINGS LLC', 'lastUpdateDate': '2026-12-20'})
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, days = self.apply_day(tmp, self.day_extract_text([broken, json.dumps(renamed)]))
+            self.assertEqual((days[-1]['extract_rows'], days[-1]['applied'], days[-1]['quarantined']), (2, 1, 1))
+            db = sqlite3.connect(db_path, isolation_level=None)
+            self.assertEqual(db.execute("SELECT uei, legal_business_name, reason FROM entity_quarantine WHERE reason LIKE 'entity_api_%'").fetchall(),
+                             [('ABCDEFGHJKL1', 'BROKEN JSON LLC', 'entity_api_unreadable_record')])
+            # The next day's extract has a readable record for it: the note goes.
+            fixed = api_entity(uei='ABCDEFGHJKL1', registration={'legalBusinessName': 'BROKEN JSON LLC', 'cageCode': '9ZZZ9'})
+            path = write_extract(Path(tmp) / 'next.json.gz', [fixed])
+            db.execute('BEGIN')
+            self.assertEqual(S.apply_extract(db, path)['applied'], 1)
+            db.execute('COMMIT')
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM entity_quarantine WHERE reason LIKE 'entity_api_%'").fetchone()[0], 0)
+            db.close()
+
+    def test_mostly_bad_extract_is_refused_and_the_day_rolled_back(self):
+        renamed = api_entity(registration={'legalBusinessName': 'ZEBRA RENAMED HOLDINGS LLC', 'lastUpdateDate': '2026-12-20'})
+        bad = [json.dumps(api_entity(uei=f'BAD{i}')) for i in range(6)]
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, '6 of 7 extract records unreadable.*refusing'):
+                self.apply_day(tmp, self.day_extract_text(bad + [json.dumps(renamed)]))
+            db_path = Path(tmp) / 'db' / 'sam-entities.sqlite'
+            self.assertEqual(entity_rows(db_path)[0]['legal_business_name'], 'JLBB ENTERPRISES LLC', 'nothing of the day applied')
+            db = sqlite3.connect(db_path)
+            self.assertEqual(db.execute("SELECT updates_through FROM extract_status WHERE kind='entities'").fetchone()[0], '2026-12-19')
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM entity_quarantine WHERE reason LIKE 'entity_api_%'").fetchone()[0], 0)
+            db.close()
+
+    def test_bad_row_limit(self):
+        self.assertEqual([S.bad_row_limit(n) for n in (0, 7, 499, 1000, 4000, 900_000)], [5, 5, 5, 10, 40, 50])
+        self.assertEqual(S.bad_row_limit(830_000, S.BACKFILL_QUARANTINE_MAX_ROWS), 1000)
+
+    def test_stream_yields_a_bad_record_across_chunks(self):
+        good = json.dumps(api_entity(uei='ABCDEFGHIJK0'))
+        text = '{"totalRecords": 3, "entityData": [%s, {"entityRegistration": {"ueiSAM": "ABCDEFGHIJK1", "x": "a}b\\"c", "y": nope}}, %s]}' % (good, good)
+        for chunk in (5, 7, 4096):
+            got = list(A.iter_extract(io.StringIO(text), chunk_size=chunk))
+            self.assertEqual(len(got), 3)
+            self.assertIsInstance(got[1], A.BadRecord)
+            self.assertEqual((got[1].uei, got[1].reason), ('ABCDEFGHIJK1', 'unreadable_record'))
+            self.assertEqual(got[2]['entityRegistration']['ueiSAM'], 'ABCDEFGHIJK0')
+
+
+WAL_WRITER = r"""
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('sam_entities_sync_writer', sys.argv[1])
+S = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(S)
+db = S.connect_writer(Path(sys.argv[2]))
+db.execute('PRAGMA cache_size=10')  # spill to the file mid-transaction, as the 170,000-row exclusions swap does
+db.execute('BEGIN IMMEDIATE')
+db.execute('CREATE TABLE IF NOT EXISTS filler (x)')
+db.executemany('INSERT INTO filler VALUES (?)', (('x' * 300,) for _ in range(20000)))
+db.execute("UPDATE extract_status SET row_count = 424242 WHERE kind = 'exclusions'")
+print('writing', flush=True)
+sys.stdin.readline()
+db.execute('COMMIT')
+S.close_writer(db)
+print('committed', flush=True)
+"""
+
+
+class WalReaderTests(unittest.TestCase):
+    """Wave 1 (group 9): the copy used the DELETE journal with a 5 s reader wait, so the daily exclusions swap
+    (one long write transaction) could answer readers "database is locked". WAL keeps readers going, the
+    read-only query server must still read it, and the answer cache must still clear on a WAL commit."""
+
+    COUNT_SQL = {'sql': "SELECT row_count FROM extract_status WHERE kind = 'exclusions'", 'params': []}
+
+    def server_for(self, db_path):
+        TestClient = __import__('starlette.testclient', fromlist=['TestClient']).TestClient
+        with mock.patch.dict(os.environ, {'SAM_ENTITIES_DB': str(db_path), 'SAM_ENTITIES_BUSY_TIMEOUT_MS': '2000'}):
+            spec = importlib.util.spec_from_file_location('sam_entities_server_wal', ROOT / 'deploy/origin/sam-entities/server.py')
+            server = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(server)
+        return server, TestClient(server.app)
+
+    def count(self, client):
+        response = client.post('/query', json=self.COUNT_SQL)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()['results'][0]['row_count'], response.headers['x-answer-cache']
+
+    def test_build_and_daily_writers_leave_a_wal_copy_with_its_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+            names = sorted(p.name for p in db_path.parent.iterdir())
+            self.assertEqual(names, ['sam-entities.sqlite', 'sam-entities.sqlite-shm', 'sam-entities.sqlite-wal'])
+            self.assertEqual(Path(f'{db_path}-wal').stat().st_size, 0, 'checkpointed before the swap')
+            with contextlib.closing(sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)) as ro:
+                self.assertEqual(ro.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+            db = S.connect_writer(db_path)
+            db.execute("UPDATE extract_status SET row_count = 7 WHERE kind = 'exclusions'")
+            S.close_writer(db)
+            self.assertTrue(Path(f'{db_path}-wal').exists() and Path(f'{db_path}-shm').exists(), 'closing keeps the WAL files')
+            # A rebuild swaps in a new file with its own (empty) WAL files; the old file's are never paired with it.
+            before = db_path.stat().st_ino
+            build_again = (FIXTURES / 'entities.dat', {'file_name': 'f2', 'file_date': '2026-11-05', 'source_url': 'u'})
+            with mock.patch.dict(os.environ, {'SAM_ENTITIES_ALLOW_SMALL': '1'}), mock.patch.object(S, 'MIN_BACKFILL_ACTIVE', 0):
+                S.build_base(db_path, FakeClient({'A': [], 'E': []}), Path(tmp), entities=build_again,
+                             exclusions=(FIXTURES / 'exclusions_v2_26283_slice.csv', {'file_name': 'g2', 'file_date': '2026-11-05', 'source_url': 'u'}))
+            self.assertNotEqual(db_path.stat().st_ino, before)
+            self.assertEqual(sorted(p.name for p in db_path.parent.iterdir()), names, 'no .new files left')
+            with contextlib.closing(sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)) as ro:
+                self.assertNotEqual(ro.execute("SELECT row_count FROM extract_status WHERE kind='exclusions'").fetchone()[0], 7)
+                self.assertEqual(ro.execute("SELECT file_name FROM extract_status WHERE kind='entities'").fetchone()[0], 'f2')
+
+    def test_answer_cache_clears_after_a_wal_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+            _server, client = self.server_for(db_path)
+            with client:
+                first, _ = self.count(client)
+                self.assertEqual(self.count(client), (first, 'hit'))
+                db = S.connect_writer(db_path)
+                db.execute('BEGIN IMMEDIATE')
+                db.execute("UPDATE extract_status SET row_count = 99 WHERE kind = 'exclusions'")
+                self.assertEqual(self.count(client), (first, 'hit'), 'not committed yet')
+                db.execute('COMMIT')
+                db.close()  # no checkpoint: the commit is only in the -wal file
+                self.assertEqual(self.count(client), (99, 'miss'))
+                self.assertEqual(self.count(client), (99, 'hit'))
+
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'file modes do not bind root')
+    def test_read_only_server_answers_during_a_long_write(self):
+        import subprocess
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+            writer = subprocess.Popen([sys.executable, '-c', WAL_WRITER, str(ROOT / 'deploy/origin/sam-entities/sync.py'), str(db_path)],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            folder = db_path.parent
+            try:
+                self.assertEqual(writer.stdout.readline().strip(), 'writing')
+                # As in the query server's container: its data folder and files are read-only to it.
+                for path in folder.iterdir():
+                    path.chmod(0o444)
+                folder.chmod(0o555)
+                _server, client = self.server_for(db_path)
+                with client:
+                    started = time.monotonic()
+                    before, _ = self.count(client)
+                    self.assertNotEqual(before, 424242)
+                    self.assertLess(time.monotonic() - started, 1.5, 'the reader did not wait for the writer')
+                    writer.stdin.write('commit\n')
+                    writer.stdin.flush()
+                    self.assertEqual(writer.stdout.readline().strip(), 'committed')
+                    self.assertEqual(self.count(client), (424242, 'miss'))
+                    health = client.get('/health')
+                    self.assertEqual(health.status_code, 200, health.text)
+            finally:
+                folder.chmod(0o755)
+                for path in folder.iterdir():
+                    path.chmod(0o644)
+                writer.kill()
+                writer.wait()
+                writer.stdin.close()
+                writer.stdout.close()
+
+
+class GatewayTests(unittest.TestCase):
+    def test_entity_query_bodies_stay_in_memory(self):
+        # Wave 1 (group 9): nginx's default 16k body buffer wrote larger entity/exclusion queries to disk.
+        import re
+        text = (ROOT / 'deploy/origin/gateway.conf.template').read_text()
+        block = re.search(r'location = /entities/query \{(.*?)\n    \}', text, re.S).group(1)
+        self.assertRegex(block, r'\n\s*client_body_buffer_size 128k;')
+        server = text.split('server_name sam-history-origin.1102tools.com;', 1)[1]
+        self.assertIn('client_max_body_size 128k;', server.split('location', 1)[0], 'the buffer holds the largest allowed body')
 
 
 class ExclusionCopyTests(unittest.TestCase):

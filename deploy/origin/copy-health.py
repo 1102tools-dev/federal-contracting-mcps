@@ -42,6 +42,10 @@ check runs on the origin server itself and looks for:
   successful run for ENTITIES_MAX_RUN_AGE_HOURS, entity updates more than
   ENTITIES_MAX_UPDATE_AGE_DAYS behind, or an exclusions file older than
   EXCLUSIONS_MAX_FILE_AGE_DAYS
+- SAM.gov API key (shared by the entity updates and the attachments job): expiring within
+  SAM_KEY_WARN_DAYS days, or expired. The date is SAM_API_KEY_EXPIRES from this check's
+  environment, else key_expires from either job's status.json (each reads it from the
+  key's env file); none known is a warning
 - mcp-origin-update: its success stamp ($ROOT/.applied-config/last-ok-run, rewritten by every run that exits 0 or 3) older than
   UPDATE_STALE_MINUTES (a hung or failing updater stops all deploys); a missing
   stamp is a warning
@@ -98,6 +102,8 @@ ENTITIES_MAX_UPDATE_AGE_DAYS = 2  # updates_through is the last finished SAM.gov
 # SAM.gov posts the exclusions file dated D at about 12:15-16:15 UTC on D, and a date counts from the end of
 # its day, so the loaded file is normally under 1 day old. Past this the hosted exclusion search is stale too.
 EXCLUSIONS_MAX_FILE_AGE_DAYS = 1
+# Both jobs stop when the SAM.gov API key expires; SAM.gov sends no reminder, so warn this far ahead.
+SAM_KEY_WARN_DAYS = 30
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
 UPDATE_STALE_MINUTES = 60  # mcp-origin-update runs every minute
 # usaspending-*: the copy's ref-* snapshots, compare, subawards and File C jobs (usaspending-ref-cfda
@@ -313,6 +319,39 @@ def entities_problems(path: Path, now: dt.datetime) -> tuple[list[str], list[str
     if excl_age is not None and excl_age > EXCLUSIONS_MAX_FILE_AGE_DAYS:
         out.append(f"sam-entities: exclusions file only from {excl}")
     return out, []
+
+
+def sam_key_problems(status_paths: tuple[Path, ...], now: dt.datetime,
+                     env: dict | None = None) -> tuple[list[str], list[str]]:
+    """(problems, warnings): the SAM.gov API key expiring within SAM_KEY_WARN_DAYS, or expired."""
+    env = os.environ if env is None else env
+    dates = set()
+    if (env.get("SAM_API_KEY_EXPIRES") or "").strip():
+        dates.add(env["SAM_API_KEY_EXPIRES"].strip())
+    else:
+        for path in status_paths:
+            try:
+                value = json.loads(path.read_text()).get("key_expires")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if value:
+                dates.add(str(value).strip())
+    if not dates:
+        if any(path.exists() for path in status_paths):
+            return [], ["SAM.gov API key expiry unknown: set SAM_API_KEY_EXPIRES (YYYY-MM-DD) beside SAM_API_KEY"]
+        return [], []
+    try:
+        expires = min(dt.date.fromisoformat(d) for d in dates)
+    except ValueError:
+        return [], [f"SAM.gov API key expiry unreadable: {sorted(dates)[0][:40]}"]
+    days = (expires - now.date()).days
+    stops = "entity (vendor) updates and SAM attachments stop"
+    if days < 0:
+        return [f"SAM.gov API key expired {expires}: {stops} until it is renewed on SAM.gov"], []
+    if days <= SAM_KEY_WARN_DAYS:
+        return [f"SAM.gov API key expires {expires} (in {days} days): {stops} then; renew it on SAM.gov "
+                "and update SAM_API_KEY and SAM_API_KEY_EXPIRES"], []
+    return [], []
 
 
 def updater_problems(stamp: Path, now: dt.datetime) -> tuple[list[str], list[str]]:
@@ -558,6 +597,7 @@ def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict, list[str
     problems += disabled_files(VAR)
     problems += compare_problems(VAR, now)
     for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), entities_problems(ENTITIES_STATUS, now),
+                          sam_key_problems((ATTACHMENTS_STATUS, ENTITIES_STATUS), now),
                           updater_problems(UPDATE_STAMP, now),
                           ecfr_lists_problems(VAR, now), ecfr_verify_problems(VAR, now)):
         problems += found
