@@ -2484,3 +2484,34 @@ test("agency text \"office, ST\" matches that office in that state; \"and\" matc
     assert.equal((await summarizeOpportunities(db, {agency, group_by: "sub_tier"}, NOW) as any).total_matches, want.length, agency);
   }
 });
+
+test("agency text that matches no SAM.gov name gets the closest real names, never a bare zero", async () => {
+  // December 2026: agency "NAVSUP FLC Norfolk" answered "No active notices matched" with nothing else; SAM.gov
+  // writes the office "NAVSUP FLT LOG CTR NORFOLK" (126 active notices).
+  const rows = [
+    notice(91, {title: "Norfolk buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLT LOG CTR NORFOLK", office_state: "VA"}),
+    notice(92, {title: "San Diego buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLT LOG CTR SAN DIEGO", office_state: "CA"}),
+    notice(93, {title: "Nashville buy", office: "W071 ENDIST NASHVILLE", office_state: "TN"}),
+    notice(94, {title: "VA buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "NETWORK CONTRACT OFFICE 6", office_state: "VA"}),
+  ];
+  const db = database(true, rows);
+  for (const include_archived of [false]) {
+    const found = await searchOpportunities(db, {agency: "NAVSUP FLC Norfolk", include_archived}, NOW) as any;
+    assert.equal(found.total_matches, 0);
+    const note = found.notes.find((n: string) => /closest current names/.test(n));
+    assert.ok(note, JSON.stringify(found.notes));
+    assert.match(note, /^No notice matched agency "NAVSUP FLC Norfolk" as written.*"NAVSUP FLT LOG CTR NORFOLK"/);
+    assert.ok(note.indexOf("NORFOLK") < note.indexOf("SAN DIEGO") || !note.includes("SAN DIEGO"), note);
+    const counted = await summarizeOpportunities(db, {agency: "NAVSUP FLC Norfolk", group_by: "office", include_archived}, NOW) as any;
+    assert.ok(counted.notes.some((n: string) => /"NAVSUP FLT LOG CTR NORFOLK"/.test(n)), JSON.stringify(counted.notes));
+  }
+  const district = await searchOpportunities(db, {agency: "Nashville District"}, NOW) as any;
+  assert.ok(district.notes.some((n: string) => /"W071 ENDIST NASHVILLE"/.test(n)), JSON.stringify(district.notes));
+  // Agency text that does match a name, with nothing found because of another filter: no suggestion.
+  const other = await searchOpportunities(db, {agency: "NAVSUP FLT LOG CTR NORFOLK", naics_codes: ["111110"]}, NOW) as any;
+  assert.equal(other.total_matches, 0);
+  assert.ok(!other.notes.some((n: string) => /closest current names|comes close/.test(n)), JSON.stringify(other.notes));
+  // Nothing close at all still says so instead of a bare zero.
+  const nothing = await searchOpportunities(db, {agency: "Zzyzx Qwerty"}, NOW) as any;
+  assert.ok(nothing.notes.some((n: string) => /No current SAM\.gov department, sub-tier or office name comes close/.test(n)), JSON.stringify(nothing.notes));
+});

@@ -1289,3 +1289,28 @@ test("Explorer: \"office, ST\" never reads the state code as an agency; \"and\" 
     }
   }
 });
+
+test("Explorer: agency text that matches no SAM.gov name returns the closest real names", async () => {
+  // December 2026: "NAVSUP FLC Norfolk" returned 0 with no hint; SAM.gov writes "NAVSUP FLT LOG CTR NORFOLK" (126).
+  const db = liveDb([
+    notice(1401, {title: "Norfolk buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLT LOG CTR NORFOLK", office_state: "VA"}),
+    notice(1402, {title: "San Diego buy", sub_tier: "DEPT OF THE NAVY", office: "NAVSUP FLT LOG CTR SAN DIEGO", office_state: "CA"}),
+  ]);
+  for (const agency of ["NAVSUP FLC Norfolk", "NAVSUP FLC Norfolk, VA", "Army, NAVSUP FLC Norfolk"]) {
+    for (const endpoint of ["search", "overview"]) {
+      const url = new URL(`https://sam.1102tools.com/api/explorer/${endpoint}?scope=active&agency=${encodeURIComponent(agency)}`);
+      const res = await handleExplorerApi(new Request(url.toString()), url, db, [], null, "v1");
+      assert.equal(res.status, 200, agency);
+      const body = await res.json() as any;
+      const total = endpoint === "search" ? body.total_matches : body.totals.total;
+      if (agency.startsWith("Army")) {
+        // The Army part matches; the NAVSUP part matches nothing and still gets its suggestions only if the whole list found nothing.
+        assert.ok(total > 0 || body.agency_suggestions?.[0] === "NAVSUP FLT LOG CTR NORFOLK", `${agency} ${endpoint}`);
+        continue;
+      }
+      assert.equal(total, 0, `${agency} ${endpoint}`);
+      assert.equal(body.agency_suggestions?.[0], "NAVSUP FLT LOG CTR NORFOLK", `${agency} ${endpoint}: ${JSON.stringify(body.notes)}`);
+      assert.match(body.notes?.[0] ?? "", /closest current names/);
+    }
+  }
+});

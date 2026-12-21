@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **267 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **269 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 267 offline Worker tests (~1.8s)
+npm test                       # 269 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,12 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 9: Agency Text That Matches No SAM.gov Name
+
+- **Silent error:** agency text is matched against SAM.gov's department, sub-tier and office names, which SAM.gov abbreviates in many ways, so a name spelled differently matched nothing and the answer was a bare zero: "NAVSUP FLC Norfolk" said "No active notices matched", while SAM.gov writes the office "NAVSUP FLT LOG CTR NORFOLK" (126 active notices). No spelling list can cover every abbreviation.
+- **Fix:** when `search_opportunities`, `summarize_opportunities` (active or with `include_archived`), or the Explorer search or overview find nothing, and the agency text (or any part of an Explorer agency list) matches no current department, sub-tier or office name, the answer notes the closest current names. Names are ranked by shared words, ignoring filler words ("of", "office", "department") and reading common abbreviations as the full words (FLC, FLT LOG CTR, CTR, CMD, DIST, ENDIST, HQ, NSWC, NAVAIR). The Explorer also returns them as `agency_suggestions`. If nothing comes close, the note says so and suggests a shorter part of the name, the acronym or the department. Agency text that does match a name, where other filters make the zero, gets no note. The name list is built once per data load from a covering index and kept in memory and the edge cache; no notice scan per search.
+- **Tests:** "agency text that matches no SAM.gov name gets the closest real names, never a bare zero" and "Explorer: agency text that matches no SAM.gov name returns the closest real names" (both fail before the fix). Worker **268 passed, 1 skipped**.
 
 ### 2026-12-21 Sweep Round 9: "Office, ST" Agency Text and "and" vs "&"
 
