@@ -462,6 +462,15 @@ test("get_opportunity says when a bundle stopped at the time limit or skipped fi
   assert.ok(notes.some(n => /56 more attachment links .*not read yet.*sam\.gov/.test(n)), JSON.stringify(notes));
   assert.ok(notes.some(n => /1 attachment could not be extracted.*DrawingsAsOne\.pdf.*attachments\.skipped/.test(n)), JSON.stringify(notes));
 
+  // A link that failed for a temporary reason is named by its link number (December 2026 sweep: such links
+  // were left out of the bundle entirely, so the answer read as complete).
+  clearAttachmentBundleCache();
+  const env3: any = {...env, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: {...bundle, skipped: [{url_idx: 3, status: "transient_dl_http_503"}]}})};
+  const res3: any = await handleMessage({jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env3);
+  const notes3: string[] = res3.result.structuredContent.notes;
+  assert.ok(notes3.some(n => /1 attachment could not be extracted \(attachment link 4;/.test(n)), JSON.stringify(notes3));
+  assert.ok(notes3.some(n => /temporary reason .*retried on the next run/.test(n)), JSON.stringify(notes3));
+
   // A complete bundle with nothing skipped gets no such notes.
   clearAttachmentBundleCache();
   const env2: any = {...env, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: {...bundle, skipped: []}})};

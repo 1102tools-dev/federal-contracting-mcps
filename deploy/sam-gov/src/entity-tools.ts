@@ -62,7 +62,18 @@ function codes(row: Row, key: string): string[] {
   if (!Array.isArray(parsed) || parsed.some(v => typeof v !== "string")) throw new ToolError("The public entity extract contains invalid code data.");
   return parsed;
 }
-function entity(row: Row, sections: Set<string>, now: Date): Row {
+/** True when a registration the monthly file lists as Active has passed its expiration date since then.
+ *  SAM.gov marks a registration Inactive once it expires (December 2026: PRODAR, INC. expired 2026-12-10,
+ *  Inactive on SAM.gov, still served here as "Active" from the 2026-12-06 file). Dates are compared in
+ *  US Eastern time, SAM.gov's own. */
+export function registrationExpiredSinceFile(status: unknown, expiration: unknown, now: Date): boolean {
+  if (status !== "Active" && status !== "A") return false;
+  if (typeof expiration !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(expiration)) return false;
+  const easternToday = new Date(now.getTime() - 5 * 3600_000).toISOString().slice(0, 10);
+  return expiration.slice(0, 10) < easternToday;
+}
+
+function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | null): Row {
   const raw = row.record_json ? (typeof row.record_json === "string" ? JSON.parse(row.record_json) : row.record_json) : {};
   const value: Row = {
     entityRegistration: raw.entityRegistration ?? {
@@ -74,6 +85,12 @@ function entity(row: Row, sections: Set<string>, now: Date): Row {
       exclusionStatusFlag: row.exclusion_status_flag, publicDisplayFlag: row.public_display_flag,
     },
   };
+  const registration = value.entityRegistration;
+  const expiration = registration?.registrationExpirationDate ?? row.expiration_date;
+  if (registration && registrationExpiredSinceFile(registration.registrationStatus ?? row.registration_status, expiration, now)) {
+    registration.registrationStatus = "Inactive";
+    registration.registrationStatusNote = `Listed as Active in the ${fileDate ?? "monthly"} file, but this registration expired on ${String(expiration).slice(0, 10)}; SAM.gov marks a registration Inactive once it expires. A renewal after the file date appears only in the next monthly file; confirm current status on SAM.gov.`;
+  }
   if (sections.has("coreData")) value.coreData = raw.coreData ?? {
     physicalAddress: {addressLine1: row.address_line_1, addressLine2: row.address_line_2, city: row.city, stateOrProvinceCode: row.state, zipCode: row.zip_code, countryCode: row.country},
     businessTypes: {
@@ -519,5 +536,10 @@ export async function searchEntities(db: Database, args: Args, now = new Date(),
     projection: ["entity_id", "uei", "cage_code", "legal_business_name", "dba_name", "state", "city", "zip_code", "address_line_1"],
     where: buildFilters(true).w.map(w => w.replaceAll("e.", "entities.")), values: buildFilters(true).p, query: name, snapshot, nameIndexDb,
   }) : {};
-  return {...(snapshot.total_records === 0 ? {summary: entityNoMatchSummary(snapshot.file_date)} : {}), ...possible, ...totals(snapshot.total_records), entityData: rows.map(row => entity(row, sections, now)), page, size, ...provenance};
+  const entityData = rows.map(row => entity(row, sections, now, snapshot?.file_date));
+  const expiredSinceFile = entityData.filter(e => e.entityRegistration?.registrationStatusNote).length;
+  if (expiredSinceFile) {
+    provenance.notes.push(`${expiredSinceFile} registration${expiredSinceFile === 1 ? "" : "s"} on this page ${expiredSinceFile === 1 ? "is" : "are"} listed as Active in the ${snapshot.file_date} file but ${expiredSinceFile === 1 ? "has" : "have"} passed ${expiredSinceFile === 1 ? "its" : "their"} registrationExpirationDate since then, so ${expiredSinceFile === 1 ? "it is" : "they are"} shown as Inactive (see registrationStatusNote). The Active filter and totalRecords still follow the file. Confirm current status on SAM.gov.`);
+  }
+  return {...(snapshot.total_records === 0 ? {summary: entityNoMatchSummary(snapshot.file_date)} : {}), ...possible, ...totals(snapshot.total_records), entityData, page, size, ...provenance};
 }

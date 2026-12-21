@@ -552,3 +552,24 @@ test("Wave 9: entity_sba_certs and entity_naics_sorted covering WITHOUT ROWID fa
   await searchEntities(db, {legal_business_name: "Alpha"});
   assert.match(queries[0].sql, /e\.legal_business_name >= \? COLLATE NOCASE AND e\.legal_business_name < \? COLLATE NOCASE/);
 });
+
+test("a registration listed Active whose expiration date passed since the file is shown as Inactive, with a note", async () => {
+  // December 2026: PRODAR, INC. (VJU2RFTHHQV8) expired 2026-12-10 and is Inactive on SAM.gov, but the
+  // 2026-12-06 monthly file lists it Active; the tool served "Active" with a past expiration date.
+  const {db, sqlite} = database();
+  sqlite.prepare("UPDATE entities SET expiration_date=? WHERE uei=?").run("2026-12-10", "ABCDEFGHIJK1");
+  sqlite.prepare("UPDATE entities SET expiration_date=? WHERE uei=?").run("2027-09-23", "ABCDEFGHIJK3");
+  const now = new Date("2026-12-21T04:00:00Z");
+  const result = await searchEntities(db, {uei: "ABCDEFGHIJK1"}, now);
+  const reg = result.entityData[0].entityRegistration;
+  assert.equal(reg.registrationStatus, "Inactive");
+  assert.match(reg.registrationStatusNote, /expired on 2026-12-10/);
+  assert.ok(result.notes.some((n: string) => /passed its registrationExpirationDate/.test(n)));
+  const current = await searchEntities(db, {uei: "ABCDEFGHIJK3"}, now);
+  assert.equal(current.entityData[0].entityRegistration.registrationStatus, "Active");
+  assert.equal(current.entityData[0].entityRegistration.registrationStatusNote, undefined);
+  assert.ok(!current.notes.some((n: string) => /registrationExpirationDate/.test(n)));
+  // The expiration day itself (US Eastern) is still active: 2026-12-21 03:00 UTC is 2026-12-20 in Eastern time.
+  sqlite.prepare("UPDATE entities SET expiration_date=? WHERE uei=?").run("2026-12-20", "ABCDEFGHIJK1");
+  assert.equal((await searchEntities(db, {uei: "ABCDEFGHIJK1"}, new Date("2026-12-21T03:00:00Z"))).entityData[0].entityRegistration.registrationStatus, "Active");
+});
