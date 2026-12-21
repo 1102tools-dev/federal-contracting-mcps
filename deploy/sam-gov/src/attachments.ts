@@ -186,6 +186,20 @@ export interface CleanedAttachmentText {
 /** Shown in place of a page whose stored text was glyph codes. */
 export const UNREADABLE_PAGE_TEXT = "[Unreadable text removed: this page's font has no character map, so its text did not extract. Open the original on SAM.gov.]";
 
+/** Shown in place of a page whose stored text is only a viewer's "open this in Adobe Reader" message. */
+export const VIEWER_PLACEHOLDER_PAGE_TEXT = "[This page only tells viewers to open the file in Adobe Reader (a dynamic form or PDF portfolio), so its content did not extract. Open the original on SAM.gov.]";
+
+// What a viewer that cannot open a dynamic (XFA) form or a PDF portfolio shows on the page (December 2026:
+// 197 cached XFA forms such as DD 254s, CDRLs and Q&As and ~110 portfolios holding RFQs, CDRLs and drawings
+// were "ok" with only this message). Matches the attachments job (is_viewer_placeholder).
+const VIEWER_PLACEHOLDER = /If\s+this\s+message\s+is\s+not\s+eventually\s+replaced\s+by\s+the\s+proper\s+contents\s+of\s+the\s+document|open\s+this\s+PDF\s+portfolio\s+in|To\s+view\s+the\s+full\s+contents\s+of\s+this\s+document,\s+you\s+need\s+a\s+later\s+version\s+of\s+the\s+PDF\s+viewer/i;
+
+/** True when a page's text is only the "open this in Adobe Reader" message of an XFA form or PDF portfolio. */
+export function isViewerPlaceholder(text: string): boolean {
+  const t = text.trim();
+  return t.length > 0 && t.length < 2000 && VIEWER_PLACEHOLDER.test(t);
+}
+
 const PAGE_MARKER_SPLIT = /^(---\s*Page\s+\d+\s*---)[ \t]*$/m;
 const PAGE_MARKER_COUNT = /^---\s*Page\s+\d+\s*---[ \t]*$/gm;
 // Whitespace, form fill (underscores, dot leaders, rules, bullets) and box drawing: left out of the count.
@@ -226,12 +240,12 @@ export function cleanAttachmentTextDetailed(raw: string | undefined | null): Cle
   if (!raw) return {text: "", unreadable_pages: 0, page_markers: 0};
   const base = raw.replace(/\u0000/g, "").replace(/\r\n?/g, "\n").replace(/[\uf0a7\uf0b7\uf076]/g, "•");
   // Most files have no control, private-use or unassigned characters: nothing to judge page by page.
-  const parts = SUSPECT.test(base) ? base.split(PAGE_MARKER_SPLIT) : [base];
+  const parts = SUSPECT.test(base) || VIEWER_PLACEHOLDER.test(base) ? base.split(PAGE_MARKER_SPLIT) : [base];
   let unreadable = 0;
   let readable = 0;
   if (parts.length === 1) {
     const fixed = fixSymbolFontText(parts[0]);
-    if (isUnreadableText(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
+    if (isUnreadableText(fixed) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
     parts[0] = fixed;
   } else {
     // parts: [before first marker, marker, page text, marker, page text, ...]
@@ -240,6 +254,9 @@ export function cleanAttachmentTextDetailed(raw: string | undefined | null): Cle
       if (isUnreadableText(fixed)) {
         unreadable++;
         parts[i] = `\n${UNREADABLE_PAGE_TEXT}\n\n`;
+      } else if (isViewerPlaceholder(fixed)) {
+        unreadable++;
+        parts[i] = `\n${VIEWER_PLACEHOLDER_PAGE_TEXT}\n\n`;
       } else {
         if (fixed.trim()) readable++;
         parts[i] = fixed;

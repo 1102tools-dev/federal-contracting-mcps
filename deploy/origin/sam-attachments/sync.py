@@ -208,6 +208,131 @@ def is_stale_unreadable_blob(ext: str | None, status: str | None, text: str | No
     return (ext or "").lower() == ".pdf" and (status or "").startswith("ok") and unreadable_page_count(text) > 0
 
 
+# What a viewer that cannot open a dynamic (XFA) form or a PDF portfolio shows on the page; the content is
+# elsewhere in the file (December 2026: 197 XFA forms such as DD 254s, CDRLs and Q&As, and ~110 portfolios
+# holding RFQs, CDRLs and drawings were cached as "ok" with only this message as their text).
+_VIEWER_PLACEHOLDER_RE = re.compile(
+    r"If\s+this\s+message\s+is\s+not\s+eventually\s+replaced\s+by\s+the\s+proper\s+contents\s+of\s+the\s+document"
+    r"|open\s+this\s+PDF\s+portfolio\s+in"
+    r"|To\s+view\s+the\s+full\s+contents\s+of\s+this\s+document,\s+you\s+need\s+a\s+later\s+version\s+of\s+the\s+PDF\s+viewer",
+    re.I,
+)
+XFA_PAGE_TEXT = "[Dynamic (XFA) form: this page only tells viewers to open it in Adobe Reader; the form's text is under \"Form content\" below.]"
+PLACEHOLDER_PAGE_TEXT = ("[This page only tells viewers to open the file in Adobe Reader (a dynamic form or PDF portfolio); "
+                         "its content did not extract. Open the original on SAM.gov.]")
+
+
+def is_viewer_placeholder(text: str | None) -> bool:
+    """True when a page's text is only the "open this in Adobe Reader" message of an XFA form or PDF portfolio."""
+    return bool(text) and len(text) < 2000 and bool(_VIEWER_PLACEHOLDER_RE.search(text))
+
+
+def is_stale_placeholder_blob(ext: str | None, status: str | None, text: str | None) -> bool:
+    """A PDF cached as "ok" whose text is (on some page) the viewer placeholder: extracted before XFA forms
+    and portfolios were read. Re-extraction never stores the placeholder, so this cannot loop."""
+    if (ext or "").lower() != ".pdf" or not (status or "").startswith("ok") or not text:
+        return False
+    segments = _PAGE_MARKER_RE.split(text)
+    return any(is_viewer_placeholder(seg.strip()) for seg in (segments[1:] if len(segments) > 1 else segments))
+
+
+_XFA_SKIP = {
+    "script", "toolTip", "speak", "items", "bind", "calculate", "validate", "message", "picture", "format",
+    "event", "variables", "desc", "extras", "proto", "assist", "traversal", "keep", "occur", "font", "para",
+    "margin", "border", "edge", "fill", "corner", "color", "ui", "setProperty", "connect", "pageSet",
+}
+
+
+def _xml_local(tag) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def xfa_text_from_packets(template_xml: bytes | None, datasets_xml: bytes | None) -> str:
+    """Text of a dynamic (XFA) form: the template's fixed text (headings, labels, instructions) and the
+    values filled in (datasets), e.g. a CDRL's data item and authority or a DD 254's answers."""
+    lines: list[str] = []
+    if template_xml:
+        try:
+            root = ET.fromstring(template_xml)
+        except ET.ParseError:
+            root = None
+
+        def walk(el) -> None:
+            tag = _xml_local(el.tag)
+            if tag in _XFA_SKIP:
+                return
+            if tag == "exData":
+                t = " ".join(x.strip() for x in el.itertext() if x.strip())
+                if t:
+                    lines.append(t)
+                return
+            if tag == "text" and el.text and el.text.strip():
+                lines.append(el.text.strip())
+            for child in el:
+                walk(child)
+
+        if root is not None:
+            walk(root)
+    values: list[str] = []
+    if datasets_xml:
+        try:
+            root = ET.fromstring(datasets_xml)
+            data = next((el for el in root.iter() if _xml_local(el.tag) == "data"), root)
+            for el in data.iter():
+                if len(el) == 0 and el.text and el.text.strip():
+                    values.append(f"{_xml_local(el.tag)}: {el.text.strip()}")
+        except ET.ParseError:
+            pass
+    text = "\n".join(dict.fromkeys(lines))
+    if values:
+        text += ("\n\n" if text else "") + "=== Filled-in values ===\n" + "\n".join(values)
+    return text.strip()
+
+
+def xfa_form_text(doc) -> str:
+    """Reads the template and datasets packets of a PDF's XFA form; "" when it has none."""
+    try:
+        kind, val = doc.xref_get_key(doc.pdf_catalog(), "AcroForm/XFA")
+        if kind == "xref":  # the whole XDP in one stream
+            xml = doc.xref_stream(int(val.split()[0])) or b""
+            m_t = re.search(rb"<template[\s>].*?</template>", xml, re.S)
+            m_d = re.search(rb"<xfa:datasets[\s>].*?</xfa:datasets>", xml, re.S)
+            return xfa_text_from_packets(m_t.group(0) if m_t else None, m_d.group(0) if m_d else None)
+        if kind != "array":
+            return ""
+        packets = dict(zip(re.findall(r"\(([^)]*)\)", val), (int(x) for x in re.findall(r"(\d+) 0 R", val))))
+        template = doc.xref_stream(packets["template"]) if "template" in packets else None
+        datasets = doc.xref_stream(packets["datasets"]) if "datasets" in packets else None
+        return xfa_text_from_packets(template, datasets)
+    except Exception:
+        return ""
+
+
+def pdf_portfolio_members(data: bytes) -> list[tuple[str, bytes]] | None:
+    """The files inside a PDF portfolio (a PDF whose own page only says to open it in Adobe Reader), or
+    None when the PDF is not a portfolio."""
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:
+        return None
+    try:
+        if doc.xref_get_key(doc.pdf_catalog(), "Collection")[0] in ("null", "") or not doc.embfile_count():
+            return None
+        members = []
+        for i in range(doc.embfile_count()):
+            info = doc.embfile_info(i) or {}
+            name = Path(str(info.get("ufilename") or info.get("filename") or f"file_{i}").replace("\\", "/")).name or f"file_{i}"
+            members.append((name, doc.embfile_get(i)))
+        return members
+    except Exception:
+        return None
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+
 def strip_nul(text: str) -> str:
     return text.replace("\x00", "") if text else (text or "")
 
@@ -350,8 +475,14 @@ def _extract_pdf(data: bytes, q) -> None:
         page_texts: dict[int, str] = {}
         scanned_idx: list[int] = []
         unreadable_idx: set[int] = set()
+        placeholder_idx: set[int] = set()
         for i, page in enumerate(doc):
             t = fix_symbol_font_text((page.get_text("text") or "").strip())
+            if is_viewer_placeholder(t):
+                # "Open this in Adobe Reader" from a dynamic (XFA) form or a portfolio: not the content, and
+                # OCR of the page reads the same message. The form's own text is read from its XFA below.
+                placeholder_idx.add(i)
+                continue
             if t and is_unreadable_text(t):
                 # Glyph codes from a font with no character map: never kept as text; OCR reads the page.
                 unreadable_idx.add(i)
@@ -366,6 +497,14 @@ def _extract_pdf(data: bytes, q) -> None:
             if t:
                 page_texts[i] = t
         scanned = len(scanned_idx)
+        form_text = xfa_form_text(doc) if placeholder_idx else ""
+        if placeholder_idx:
+            # A marker per placeholder page keeps the page count right (pages_never_read) and says why it is empty.
+            for i in placeholder_idx:
+                page_texts[i] = XFA_PAGE_TEXT if form_text else PLACEHOLDER_PAGE_TEXT
+
+        def has_content() -> bool:
+            return bool(form_text) or any(i not in placeholder_idx for i in page_texts)
 
         def unrecovered_note(notes: list[str]) -> list[str]:
             lost = sorted(i + 1 for i in unreadable_idx if i not in page_texts)
@@ -376,19 +515,23 @@ def _extract_pdf(data: bytes, q) -> None:
             return notes
 
         def final_status(st: str) -> str:
-            if pages > 0 and not page_texts:
+            if pages > 0 and not has_content():
                 # Nothing came out of the text layer or OCR: never report an empty file as "ok".
-                return "needs_ocr"
-            if st in ("ok", "ok_ocr") and any(i not in page_texts for i in unreadable_idx):
+                return NO_TEXT_STATUS if placeholder_idx else "needs_ocr"
+            if st == "needs_ocr" and form_text:
+                st = "ok"
+            if st in ("ok", "ok_ocr") and (any(i not in page_texts for i in unreadable_idx) or (placeholder_idx and not form_text)):
                 return "partly_unreadable"
             return st
 
         def assemble(notes: list[str]) -> str:
             parts = [f"--- Page {i+1} ---\n{page_texts[i]}" for i in sorted(page_texts)]
+            if form_text:
+                parts.append(f"=== Form content (dynamic XFA form; layout not kept) ===\n{form_text}")
             parts.extend(notes)
             return "\n\n".join(parts)
 
-        base_st = "needs_ocr" if (pages > 0 and (scanned >= pages or not page_texts)) else "ok"
+        base_st = "needs_ocr" if (pages > 0 and (scanned >= pages or not has_content())) else "ok"
         if not (OCR_AVAILABLE and scanned_idx):
             q.put(("final", (assemble(unrecovered_note([])), pages, scanned, final_status(base_st))))
             return
@@ -577,9 +720,27 @@ def docx_uncovered_paragraphs(data: bytes, seen: set[str]) -> list[str]:
 
 
 def unpack_recursive(data: bytes, filename: str, depth: int = 0) -> list[tuple[str, bytes]]:
+    """Members of a zip or a PDF portfolio (recursively), or the file itself."""
     ext = Path(filename).suffix.lower()
-    if ext != ".zip" or depth >= MAX_ZIP_DEPTH:
+    if ext not in (".zip", ".pdf") or depth >= MAX_ZIP_DEPTH:
         return [(filename, data)]
+    if ext == ".pdf":
+        # A PDF portfolio's own page only says to open it in Adobe Reader; its documents are embedded files
+        # (December 2026: DLA RFQs, CDRLs and drawing sets cached as "ok" with 131 characters of that message).
+        members = pdf_portfolio_members(data)
+        if not members or sum(len(b) for _n, b in members) > MAX_ZIP_UNCOMPRESSED:
+            return [(filename, data)]
+        results = []
+        for inner_name, inner_bytes in members:
+            inner_ext = Path(inner_name).suffix.lower()
+            if inner_ext in SKIP_EXTS or len(inner_bytes) > MAX_FILE_BYTES or not inner_bytes:
+                continue
+            if inner_ext in (".zip", ".pdf"):
+                results.extend((f"{filename}/{n}", b) for n, b in unpack_recursive(inner_bytes, inner_name, depth + 1))
+            else:
+                results.append((f"{filename}/{inner_name}", inner_bytes))
+        # Nothing extractable inside: keep the portfolio itself, which is labeled as having no text.
+        return results or [(filename, data)]
     results = []
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -601,6 +762,9 @@ def unpack_recursive(data: bytes, filename: str, depth: int = 0) -> list[tuple[s
                     continue
                 if inner_ext == ".zip":
                     results.extend(unpack_recursive(inner_bytes, inner_name, depth + 1))
+                elif inner_ext == ".pdf":
+                    # Same name as before for an ordinary PDF; a portfolio's documents under it.
+                    results.extend((f"{filename}/{n}", b) for n, b in unpack_recursive(inner_bytes, inner_name, depth + 1))
                 else:
                     results.append((f"{filename}/{inner_name}", inner_bytes))
     except Exception:
@@ -1030,6 +1194,10 @@ def run_sync(days: int):
                             if ext == ".zip":
                                 stats["zips_unpacked"] += 1
                                 unpacked = unpack_recursive(raw, fname)
+                            elif ext == ".pdf":
+                                unpacked = unpack_recursive(raw, fname)
+                                if unpacked[0][0] != fname:
+                                    stats["portfolios_unpacked"] += 1
                             else:
                                 unpacked = [(fname, raw)]
 
@@ -1056,6 +1224,9 @@ def run_sync(days: int):
                                     cached_text = gzip.decompress(row[4]).decode("utf-8", "replace")
                                     if is_stale_unreadable_blob(".pdf", row[3], cached_text):
                                         stats["unreadable_pdf_blob_evicted"] += 1
+                                        row = None
+                                    elif is_stale_placeholder_blob(".pdf", row[3], cached_text):
+                                        stats["placeholder_pdf_blob_evicted"] += 1
                                         row = None
                                     elif pages_never_read(row[1], row[2], cached_text):
                                         stats["unread_pages_pdf_blob_evicted"] += 1

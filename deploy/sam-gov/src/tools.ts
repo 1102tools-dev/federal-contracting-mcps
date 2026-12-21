@@ -1651,11 +1651,18 @@ function buildAttachmentNotes(
     const out: string[] = [];
     const empty = files.filter(f => f.status === NO_TEXT_STATUS || f.status === "needs_ocr");
     if (empty.length) {
-      out.push(`No text could be extracted from ${empty.length} of ${total} attachment${total === 1 ? "" : "s"} (scanned or image-only pages, or fonts with no character map): ${list(empty)}. Their content is not in this answer; open the sam.gov link to read them.`);
+      out.push(`No text could be extracted from ${empty.length} of ${total} attachment${total === 1 ? "" : "s"} (scanned or image-only pages, fonts with no character map, or forms and portfolios that open only in Adobe Reader): ${list(empty)}. Their content is not in this answer; open the sam.gov link to read them.`);
     }
-    const partial = files.filter(f => f.status === PARTLY_UNREADABLE_STATUS || f.status === "ok_ocr_partial");
+    const partial = files.filter(f => f.status === PARTLY_UNREADABLE_STATUS || f.status === "ok_ocr_partial" || f.status === "parse_timeout_partial");
     if (partial.length) {
-      out.push(`Some pages of ${partial.length} of ${total} attachment${total === 1 ? "" : "s"} have no extracted text (scanned pages that were not OCRed, fonts with no character map, or OCR that did not finish; a few may be blank): ${list(partial)}. Compare pdf_pages with the pages in the text, and open the sam.gov link to read the rest.`);
+      out.push(`Some pages of ${partial.length} of ${total} attachment${total === 1 ? "" : "s"} have no extracted text (scanned pages that were not OCRed, fonts with no character map, pages that open only in Adobe Reader, or OCR that did not finish; a few may be blank): ${list(partial)}. Compare pdf_pages with the pages in the text, and open the sam.gov link to read the rest.`);
+    }
+    // Files the extractor could not open (.doc, .xls, .pptx, damaged or mislabeled files, unsupported types)
+    // are listed with an error status and no text; name them too, or the counts above read as complete.
+    const unread = files.filter(f => !(f.status === "ok" || f.status.startsWith("ok_") || f.status === NO_TEXT_STATUS ||
+      f.status === "needs_ocr" || partial.includes(f)));
+    if (unread.length) {
+      out.push(`${unread.length} of ${total} attachment${total === 1 ? " was" : "s were"} not read at all (a file type the extractor does not read, such as .doc, .xls or .pptx, or a damaged file; each status says why): ${list(unread)}. Their content is not in this answer; open the sam.gov link to read them.`);
     }
     // Files that were never extracted must be named too, or the bundle reads as complete.
     const skipped = (Array.isArray(att.attachments?.skipped) ? att.attachments!.skipped : [])

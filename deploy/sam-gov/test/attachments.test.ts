@@ -468,3 +468,78 @@ test("get_opportunity says when a bundle stopped at the time limit or skipped fi
   const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env2);
   assert.ok(!res2.result.structuredContent.notes.some((n: string) => /not read yet|could not be extracted/.test(n)), JSON.stringify(res2.result.structuredContent.notes));
 });
+
+test("get_opportunity labels XFA forms and PDF portfolios whose text is only 'open in Adobe Reader' (December 2026 sweep: ~300 files)", async () => {
+  // 197 cached dynamic (XFA) forms (DD 254s, CDRLs, Q&As) and ~110 PDF portfolios (DLA RFQs, CDRLs, drawings)
+  // were "ok" with only the viewer's placeholder message as their text.
+  clearAttachmentBundleCache();
+  const id = "6c4f1244ccee458eb804997fa24b21c1";
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-20T00:00:00Z"),
+    JSON.stringify("2026-12-20"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "SPRTA127Q2486", "Valve", "Solicitation", "2026-12-10", "2026-12-10 12:00:00", "Desc.");
+  const xfa = "--- Page 1 ---\nPlease wait... \n  \nIf this message is not eventually replaced by the proper contents of the document, your PDF \nviewer may not be able to display this type of document. \n  \nYou can upgrade to the latest version of Adobe Reader for Windows®, Mac, or Linux® by \nvisiting  http://www.adobe.com/go/reader_download.";
+  const portfolio = "--- Page 1 ---\nFor the best experience, open this PDF portfolio in  \nAcrobat X or Adobe Reader X, or later.  \nGet Adobe Reader Now!";
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-14T05:00:00Z",
+    total_links: 4,
+    files: [
+      {filename: "Attachment 2 - DD_254_Draft.pdf", status: "ok", chars: 713, pdf_pages: 1, scanned_pages: 0, text: xfa},
+      {filename: "SPRTA1-27-Q-2486.pdf", status: "ok", chars: 131, pdf_pages: 1, scanned_pages: 0, text: portfolio},
+      {filename: "Mixed.pdf", status: "ok", chars: 900, pdf_pages: 2, scanned_pages: 0, text: `--- Page 1 ---\nSECTION C - STATEMENT OF WORK\n\n${portfolio.replace("Page 1", "Page 2")}`},
+      // What the fixed extractor stores for an XFA form: no placeholder, the form's text.
+      {filename: "CDRL.pdf", status: "ok", chars: 200, pdf_pages: 1, scanned_pages: 0, text: "--- Page 1 ---\n[Dynamic (XFA) form: this page only tells viewers to open it in Adobe Reader; the form's text is under \"Form content\" below.]\n\n=== Form content (dynamic XFA form; layout not kept) ===\nCONTRACT DATA REQUIREMENTS LIST"},
+    ],
+    skipped: [],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const data = res.result.structuredContent;
+  assert.deepEqual(data.attachments.files.map((f: any) => [f.status, f.chars > 0]), [
+    ["no_text_extracted", false], ["no_text_extracted", false], ["partly_unreadable", true], ["ok", true]]);
+  assert.ok(data.notes.some((n: string) => /No text could be extracted from 2 of 4 attachments.*Adobe Reader.*DD_254_Draft\.pdf; SPRTA1-27-Q-2486\.pdf.*sam\.gov/.test(n)), JSON.stringify(data.notes));
+  assert.ok(data.notes.some((n: string) => /Some pages of 1 of 4 attachments.*Mixed\.pdf/.test(n)), JSON.stringify(data.notes));
+  const res2: any = await handleMessage({jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id, attachment_index: 2}}}, env);
+  const slice = res2.result.structuredContent.attachment_text;
+  assert.equal(slice.status, "partly_unreadable");
+  assert.match(slice.text, /SECTION C/);
+  assert.match(slice.text, /only tells viewers to open the file in Adobe Reader/);
+  assert.doesNotMatch(slice.text, /Get Adobe Reader Now/);
+});
+
+test("get_opportunity names attachments the extractor could not open at all (December 2026 sweep: .doc, .pptx, damaged files)", async () => {
+  // 145 .doc, 121 .pptx, 41 .xls and 72 damaged or mislabeled DOCX/XLSX files sit in bundles with an error
+  // status and no text; the notes counted only empty PDFs, so "No text ... from 1 of 4" read as the whole gap.
+  clearAttachmentBundleCache();
+  const id = "59ce2f3e4389418aa4204da4f4c102d6";
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-20T00:00:00Z"),
+    JSON.stringify("2026-12-20"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "N6264926RA037", "Repair", "Solicitation", "2026-12-10", "2026-12-10 12:00:00", "Desc.");
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-14T05:00:00Z",
+    total_links: 5,
+    files: [
+      {filename: "RFP.pdf", status: "ok", chars: 40, pdf_pages: 1, scanned_pages: 0, text: "--- Page 1 ---\nSECTION L - INSTRUCTIONS"},
+      {filename: "Scan.pdf", status: "needs_ocr", chars: 0, pdf_pages: 1, scanned_pages: 1, text: ""},
+      {filename: "Attachment J2 - Past Performance Questionnaire.doc", status: "legacy_office_skipped:.doc", chars: 0, pdf_pages: 0, scanned_pages: 0, text: ""},
+      {filename: "Product Description.docx", status: "docx_error:BadZipFile", chars: 0, pdf_pages: 0, scanned_pages: 0, text: ""},
+      {filename: "Briefing.pptx", status: "legacy_office_skipped:.pptx", chars: 0, pdf_pages: 0, scanned_pages: 0, text: ""},
+    ],
+    skipped: [],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const notes: string[] = res.result.structuredContent.notes;
+  assert.ok(notes.some(n => /No text could be extracted from 1 of 5 attachments.*Scan\.pdf/.test(n)), JSON.stringify(notes));
+  assert.ok(notes.some(n => /3 of 5 attachments were not read at all.*Past Performance Questionnaire\.doc; Product Description\.docx; Briefing\.pptx.*sam\.gov/.test(n)), JSON.stringify(notes));
+  assert.ok(!notes.some(n => /not read at all.*RFP\.pdf/.test(n)), JSON.stringify(notes));
+});
