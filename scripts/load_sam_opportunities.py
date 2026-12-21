@@ -408,20 +408,60 @@ ACTIVE_OVERVIEW_SQL = (
 )
 
 
-def active_overview_rollup(db, source_sha):
+# Days past the file date the archive-day rollups cover; a file older than this
+# makes the Worker count Live only overviews live instead.
+ARCHIVE_DAYS_AHEAD = 7
+
+
+def archive_day_rollups(rows, file_date):
+    """Per archive date, the overview rollup of the latest notices with that date, from
+    the file date through ARCHIVE_DAYS_AHEAD days later (rows past their archive date
+    are already left out of the table, so this covers every row due by then).
+
+    SAM.gov archives a notice early on its archive date (US Eastern), but that day's
+    file still lists it. Search leaves such notices out of Live only, so the Worker
+    takes the days up to today (US Eastern) out of the stored rollup to match it."""
+    through = (dt.date.fromisoformat(file_date) + dt.timedelta(days=ARCHIVE_DAYS_AHEAD)).isoformat()
+    days = {}
+    for row in rows.values():
+        ad = row.get("archive_date")
+        if not row.get("is_latest") or not ad or ad > through:
+            continue
+        b = days.setdefault(ad, {"tl": {}, "ag": {}, "nt": {}, "sa": {}, "na": {}})
+        posted = row.get("posted_date")
+        # Same buckets as ACTIVE_OVERVIEW_SQL (keyed by value; None is SQL NULL).
+        if posted is not None:
+            b["tl"][posted[:7]] = b["tl"].get(posted[:7], 0) + 1
+        for key, field in (("ag", "department"), ("nt", "notice_type"), ("sa", "set_aside_code")):
+            b[key][row.get(field)] = b[key].get(row.get(field), 0) + 1
+        if row.get("naics_code"):
+            b["na"][row["naics_code"]] = b["na"].get(row["naics_code"], 0) + 1
+    out = {}
+    for ad, b in sorted(days.items()):
+        listed = {k: [{"value": v, "count": c} for v, c in sorted(m.items(), key=lambda kv: (-kv[1], str(kv[0])))] for k, m in b.items()}
+        out[ad] = {"total": sum(b["nt"].values()), "timeline": listed["tl"], "agency": listed["ag"],
+                   "notice_type": listed["nt"], "set_aside": listed["sa"], "naics": listed["na"]}
+    return out, through
+
+
+def active_overview_rollup(db, source_sha, rows=None, file_date=None):
     """The Explorer landing page's unfiltered active rollup, computed once per load.
 
     Same query and shape as the Worker's live path (explorer-api.ts runFacetBatch),
     stored in load_status.active_overview_rollup with the load's source_sha256 so the
     Worker serves it only for the data now in the table. One ~500K-row read per night
-    replaces one per landing-page cache miss."""
+    replaces one per landing-page cache miss. With the load's rows, also stores the
+    archive-day rollups (archive_day_rollups) the Worker takes out for Live only."""
     buckets = {"tl": [], "ag": [], "nt": [], "sa": [], "na": []}
     for row in db.query(ACTIVE_OVERVIEW_SQL):
         if row["k"] in buckets:
             buckets[row["k"]].append({"value": row["value"], "count": int(row["count"] or 0)})
     rollup = {"total": sum(r["count"] for r in buckets["nt"]), "timeline": buckets["tl"], "agency": buckets["ag"],
               "notice_type": buckets["nt"], "set_aside": buckets["sa"], "naics": buckets["na"]}
-    return {"source_sha256": source_sha, "rollup": rollup}
+    stored = {"source_sha256": source_sha, "rollup": rollup}
+    if rows is not None and file_date:
+        stored["archive_days"], stored["archive_days_through"] = archive_day_rollups(rows, file_date)
+    return stored
 
 
 def merge_rollup_shapes(parts, caps=None):
@@ -1089,7 +1129,7 @@ def main(argv=None):
             db.execute_file(chunk)
         final = dict(status)
         try:
-            final["active_overview_rollup"] = active_overview_rollup(db, source_sha)
+            final["active_overview_rollup"] = active_overview_rollup(db, source_sha, rows, file_date)
         except Exception as exc:  # the Worker computes it live when this key is missing or stale
             print(f"WARN: active overview rollup not stored: {type(exc).__name__}: {exc}", file=sys.stderr)
         db.execute_file(status_sql(final) + [f"DELETE FROM load_status WHERE key = {quote(LOADING_KEY)};"])

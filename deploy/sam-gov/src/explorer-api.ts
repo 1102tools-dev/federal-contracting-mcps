@@ -1,5 +1,6 @@
-import {activeFilterIndex, agencyListPredicate, agencyPredicate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
+import {activeFilterIndex, agencyListPredicate, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, ToolError, type Database} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
+import {easternDate} from "./data-freshness.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
 import {HistoryOriginError} from "./remote-sqlite.ts";
@@ -30,18 +31,29 @@ export const EXPLORER_FTS = {keepOperatorWords: true, prefixDigitTokens: true};
 const OPEN_NO_DEADLINE_DAYS = 365;
 
 /** The Explorer's "open only" rule for active notices, shared with the nightly
- *  alerts so a saved "Open Solicitations" alert means what the page showed. */
+ *  alerts so a saved "Open Solicitations" alert means what the page showed.
+ *  A notice on or past its archive date (US Eastern) is not open: SAM.gov archives
+ *  it early that day, though that day's file still lists it. */
 export function openOnlyClause(noticeTypes: string[], now: Date): {sql: string; params: unknown[]} {
   const nowUtc = now.toISOString().slice(0, 19) + "Z";
   const recent = new Date(now.getTime() - OPEN_NO_DEADLINE_DAYS * 86400_000).toISOString().slice(0, 10);
-  const base = "((o.response_deadline_utc IS NULL AND o.posted_date >= ?) OR o.response_deadline_utc >= ?)";
+  const cut = notArchivedOnSamClause(now);
+  const base = `((o.response_deadline_utc IS NULL AND o.posted_date >= ?) OR o.response_deadline_utc >= ?) AND ${cut.sql}`;
   if (noticeTypes.some(t => NO_RESPONSE_TYPES.includes(t))) {
-    return {sql: base, params: [recent, nowUtc]};
+    return {sql: base, params: [recent, nowUtc, ...cut.params]};
   }
   return {
     sql: `${base} AND o.notice_type NOT IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`,
-    params: [recent, nowUtc, ...NO_RESPONSE_TYPES],
+    params: [recent, nowUtc, ...cut.params, ...NO_RESPONSE_TYPES],
   };
+}
+
+/** Marks an active-table row on or past its archive date (US Eastern) as archived for display:
+ *  SAM.gov has most likely archived it already, though the latest daily file still lists it. */
+function markArchivedOnSam<T extends Row>(row: T, now: Date): T {
+  if (row._archived || row.archived) return row;
+  const date = archivedOnSamDate(row, now);
+  return date ? {...row, _archived: true, archived_on: date} : row;
 }
 
 export function explorerCorsHeaders(request: Request): Record<string, string> {
@@ -390,6 +402,12 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
     where.push(ap.sql);
     params.push(...ap.params);
   }
+  if (!archivedTable && f.scope === "active" && !f.open_only) {
+    // Live only means what SAM.gov shows as active (the open-only rule below carries the same cutoff).
+    const cut = notArchivedOnSamClause(now);
+    where.push(cut.sql);
+    params.push(...cut.params);
+  }
   if (f.open_only) {
     if (archivedTable) {
       where.push("1 = 0");
@@ -723,19 +741,59 @@ async function getGlobalHeroStatus(
   return statusObj;
 }
 
+/** base minus each part, bucket by bucket (a value missing from a capped base list was past its cap). */
+function subtractRollups(base: RollupShape, parts: RollupShape[]): RollupShape {
+  if (!parts.length) return base;
+  const NULL_SENTINEL = "\0__NULL__\0";
+  const bucket = (key: keyof Omit<RollupShape, "total">) => {
+    const m = new Map<string, number>();
+    for (const r of base[key] ?? []) m.set(r.value === null ? NULL_SENTINEL : r.value, Number(r.count ?? 0));
+    for (const p of parts) {
+      for (const r of p[key] ?? []) {
+        const k = r.value === null ? NULL_SENTINEL : r.value;
+        if (m.has(k)) m.set(k, (m.get(k) ?? 0) - Number(r.count ?? 0));
+      }
+    }
+    const out = [...m.entries()].filter(([, count]) => count > 0).map(([k, count]) => ({value: k === NULL_SENTINEL ? null : k, count}));
+    if (key === "timeline") out.sort((a, b) => String(b.value ?? "").localeCompare(String(a.value ?? "")));
+    else out.sort((a, b) => (b.count - a.count) || String(a.value ?? "").localeCompare(String(b.value ?? "")));
+    return out;
+  };
+  return {
+    total: Math.max(0, Number(base.total ?? 0) - parts.reduce((s, p) => s + Number(p.total ?? 0), 0)),
+    timeline: bucket("timeline"),
+    agency: bucket("agency"),
+    notice_type: bucket("notice_type"),
+    set_aside: bucket("set_aside"),
+    naics: bucket("naics"),
+  };
+}
+
 /** The unfiltered active overview rollup the nightly loader stores with each load
  *  (load_status.active_overview_rollup): the same query the landing page would run
  *  over every latest notice (~500K rows read), read as two rows. Used only when it was
- *  computed from the load now in the table (matching source_sha256); else null. */
-export async function readActiveOverviewRollup(db: Database): Promise<RollupShape | null> {
+ *  computed from the load now in the table (matching source_sha256); else null.
+ *
+ *  archiveCutoff (Live only): the US Eastern date on or before which an archive date
+ *  means SAM.gov has archived the notice. The loader stores, per archive date, the
+ *  rollup of the latest notices with that date (archive_days, complete through
+ *  archive_days_through); those up to the cutoff are taken out, so the counts match
+ *  Live only search. Without them, or past the dates they cover, null (live query). */
+export async function readActiveOverviewRollup(db: Database, archiveCutoff: string | null = null): Promise<RollupShape | null> {
   try {
     const row = (await db.prepare(
       "SELECT (SELECT value FROM load_status WHERE key = 'active_overview_rollup') AS r, (SELECT value FROM load_status WHERE key = 'source_sha256') AS s"
     ).bind().all<{r: string | null; s: string | null}>()).results?.[0];
     if (!row?.r || !row.s) return null;
-    const stored = JSON.parse(row.r) as {source_sha256?: string; rollup?: RollupShape};
+    const stored = JSON.parse(row.r) as {source_sha256?: string; rollup?: RollupShape; archive_days?: Record<string, RollupShape>; archive_days_through?: string};
     if (!stored.rollup || stored.source_sha256 !== JSON.parse(row.s)) return null;
-    return stored.rollup;
+    if (archiveCutoff === null) return stored.rollup;
+    const through = stored.archive_days_through;
+    if (!stored.archive_days || typeof stored.archive_days !== "object" || typeof through !== "string" || !DATE_RE.test(through) || archiveCutoff > through) {
+      return null;
+    }
+    const parts = Object.entries(stored.archive_days).filter(([d]) => d <= archiveCutoff).map(([, r]) => r);
+    return subtractRollups(stored.rollup, parts);
   } catch {
     return null;
   }
@@ -747,6 +805,9 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
   const wantActive = f.scope === "both" || f.scope === "active";
   const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
   const unfiltered = isUnfiltered(f);
+  // Live only leaves out notices on or past their archive date (US Eastern), as search does.
+  const archiveCutoff = f.scope === "active" ? easternDate(now) : null;
+  const activeOverviewKey = memStampKey ? `active_overview:${memStampKey}:${archiveCutoff ?? "all"}` : null;
   const keepTimeline = sp.get("keep_timeline") === "1" && Boolean(f.posted_from || f.posted_to);
   const fTimeline: FilterInput = keepTimeline ? {...f, posted_from: undefined, posted_to: undefined} : f;
 
@@ -757,14 +818,14 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     if (archivedTable) {
       const pre = await readPrecomputedArchiveRollup(targetDb, shardIdx, f, memStampKey);
       if (pre) return pre;
-    } else if (unfiltered && memStampKey) {
-      const hit = shardRollupMemCache.get(`active_overview:${memStampKey}`);
+    } else if (unfiltered && activeOverviewKey) {
+      const hit = shardRollupMemCache.get(activeOverviewKey);
       if (hit && hit.expiresAt > Date.now()) return hit.value as RollupShape;
     }
     if (!archivedTable && unfiltered) {
-      const pre = await readActiveOverviewRollup(targetDb);
+      const pre = await readActiveOverviewRollup(targetDb, archiveCutoff);
       if (pre) {
-        if (memStampKey) setRollupMemCache(`active_overview:${memStampKey}`, pre, 60_000);
+        if (activeOverviewKey) setRollupMemCache(activeOverviewKey, pre, 60_000);
         return pre;
       }
     }
@@ -825,8 +886,8 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
         set_aside: buckets.sa,
         naics: buckets.na,
       };
-      if (!archivedTable && unfiltered && memStampKey) {
-        setRollupMemCache(`active_overview:${memStampKey}`, rollup, 60_000);
+      if (!archivedTable && unfiltered && activeOverviewKey) {
+        setRollupMemCache(activeOverviewKey, rollup, 60_000);
       }
       return rollup;
     }
@@ -983,7 +1044,7 @@ async function queryMergedSearch(
       : solEsc
         ? `, CASE WHEN o.solicitation_number = ${solEsc} COLLATE NOCASE THEN -1000 ELSE 0 END AS _rank`
         : "";
-    const archSel = archivedTable ? ", o.archived_on" : "";
+    const archSel = archivedTable ? ", o.archived_on" : ", o.archive_date";
     const selectColsBase = `o.notice_id, o.title, o.solicitation_number, o.notice_type, o.department, o.sub_tier, o.office,
                 o.posted_date, o.posted_at, o.response_deadline, o.response_deadline_utc${archSel}, o.naics_code, o.psc_code,
                 o.set_aside_code, o.set_aside, o.pop_city, o.pop_state, o.pop_country,
@@ -1217,7 +1278,8 @@ async function queryMergedSearch(
       const id = String(r.notice_id ?? "");
       if (id && seenIds.has(id)) continue;
       if (id) seenIds.add(id);
-      merged.push(r);
+      // Live and Archived: a live row on or past its archive date shows as archived (Live only leaves it out).
+      merged.push(sr.archived ? r : markArchivedOnSam(r, now));
     }
   }
 
@@ -1771,6 +1833,14 @@ function recordExplorerMetric(
       doubles: [ms, status],
     });
   } catch { /* never break responses on metrics */ }
+}
+
+/** Notice page: a live notice on or past its archive date (US Eastern) shows as archived (get_opportunity's note says why). */
+function markArchivedOnSamNotice(res: Row, now: Date): Row {
+  const marked = markArchivedOnSam(res, now);
+  if (marked === res) return res;
+  const {_archived: _a, ...rest} = marked;
+  return {...rest, archived: true};
 }
 
 /** Non-blocking single-notice lookup used if getOpportunity pauses on a nightly history load marker. */
@@ -2390,10 +2460,11 @@ export async function handleExplorerApi(
         if (attachmentsR2 && Array.isArray(res.notes)) {
           res.notes = res.notes.filter((n: unknown) => n !== "Attachments and amendment documents are not included; open the sam.gov link for them.");
         }
-        return res;
+        return res.found ? markArchivedOnSamNotice(res, now) : res;
       } catch (e) {
         if (noticeId && e instanceof ToolError && /refreshing/i.test(e.message)) {
-          return readNoticeDirect(db, historyDbs, noticeId);
+          const direct = await readNoticeDirect(db, historyDbs, noticeId);
+          return direct.found ? markArchivedOnSamNotice(direct, now) : direct;
         }
         throw e;
       }
