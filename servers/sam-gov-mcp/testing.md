@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **271 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **292 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **125 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 271 offline Worker tests (~1.8s)
+npm test                       # 292 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,18 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 P2/P3 Fixes: Time Zones, State Codes and Filter Notes
+
+These are P2/P3 fixes the owner asked for after sweep round 15. They change labels, date math and error messages only; answers are otherwise the same.
+
+- **Revision-history times and `posted_at`:** a change between two versions of a notice stored the new version's posting time, which SAM.gov gives in US Eastern with no zone, with a "Z", so it read 5 hours early (47QTCB22R0001: "2026-10-16T14:40:29Z" for a 14:40 Eastern posting). `get_opportunity` now gives those times in true UTC; it recognizes them by matching the version's posting time, looking up versions beyond the 20 related notices listed. In-place edits already stored UTC and are unchanged. `posted_at` now carries its Eastern offset ("2026-11-20T15:17:27-05:00").
+- **Zone-less deadlines:** SAM.gov's file gives some deadlines with no time zone (DARPA-SN-27-19, "2026-12-23T14:00:00"). Search results and `get_opportunity` now add `response_deadline_assumed_zone` (e.g. "US Eastern (-05:00)"), the zone the deadline is read in for sorting and filtering (the contracting office's local time, Eastern when unknown), with a note. The published deadline text is unchanged.
+- **SBA certification `lapsed`:** compared the exit date with the UTC date, so for a few hours each evening a certification ending that day read as lapsed. It now uses the US Eastern date, as the registration expiration check does.
+- **Made-up state codes:** `office_state`, `place_of_performance_state` and entity `state_code` answered "XX" with "no matches". A code that is not a US state, territory or military (AA, AE, AP) code and matches nothing now gets a clear error. Real US codes with no matches stay a normal no-match, and foreign codes in SAM.gov's data still answer (office state "DF" for Mexico City offices; entity provinces such as "ON").
+- **Past-deadline note:** now says a notice whose deadline is before its posted date (a SAM.gov data error) is kept like an undated notice if posted within the past year.
+- **Justification filter note:** `notice_types` "Justification" now says the older "Justification and Approval (J&A)" type (77 active notices, posted 2017-2019) is separate and how to include it, the reverse of the existing J&A note. Filters stay exact.
+- **Tests:** `deploy/sam-gov/test/time-zones-and-codes.test.ts`, 8 tests, all failing before the fix. Worker suite 291 passed, 1 skipped; `npm run check` clean; tool contract unchanged.
 
 ### 2026-12-21 Sweep Round 15: Keyword Spelling Variants
 

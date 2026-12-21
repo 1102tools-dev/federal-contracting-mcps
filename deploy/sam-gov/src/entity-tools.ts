@@ -1,7 +1,7 @@
 import {dataFreshness, easternDate, entityNoMatchSummary} from "./data-freshness.ts";
 import {compactSQL, fastGlobPredicate, normalizedName, namePredicate, possibleNameMatches, nameIndexCandidates, nameIndexMatches, type NameIndexCandidates} from "./name-matching.ts";
 import type {Database} from "./public-types.ts";
-import {ToolError} from "./public-types.ts";
+import {ToolError, unknownStateCodeError} from "./public-types.ts";
 import {BUSINESS, SBA, COMMON_BUSINESS_CODES} from "./entity-business-codes.ts";
 
 type Args = Record<string, unknown>;
@@ -144,7 +144,8 @@ export function certificationLapsed(exit: unknown, now: Date): boolean | null {
   if (typeof exit !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(exit.slice(0, 10))) return null;
   const date = exit.slice(0, 10), parsed = Date.parse(date + "T00:00:00Z");
   if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== date) return null;
-  return date < now.toISOString().slice(0, 10);
+  // US Eastern, SAM.gov's own clock, as registrationExpiredSinceFile uses.
+  return date < easternDate(now);
 }
 // Counting every match of a broad search (a common word, a whole state) took
 // seconds; past this many the total says "more than" and stops counting. Pages
@@ -171,6 +172,12 @@ async function quarantineNotes(db: Database, query: {uei?: string, cage?: string
 }
 
 export async function searchEntities(db: Database, args: Args, now = new Date(), nameIndexDb?: Database) {
+  const result = await searchEntitiesOnce(db, args, now, nameIndexDb);
+  const error = unknownStateCodeError("state_code", args.state_code, Number((result as {totalRecords?: number}).totalRecords ?? -1), "registration matching these filters");
+  if (error) throw error;
+  return result;
+}
+async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndexDb?: Database) {
   if (!db || typeof db.prepare !== "function") throw new ToolError("SAM.gov public entity data is unavailable; confirm registration status on SAM.gov.");
   const allowed = Object.keys(ENTITY_TOOL.inputSchema.properties);
   const extra = Object.keys(args).filter(k => !allowed.includes(k));
