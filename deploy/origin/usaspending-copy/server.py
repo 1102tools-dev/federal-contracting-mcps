@@ -61,6 +61,11 @@ BUSY_SECONDS = float(os.environ.get("USASPENDING_COPY_BUSY_SECONDS", "1"))
 # Keyword transaction searches: live answers them in about 0.5 s, so a slow copy search goes live after this long
 # (speed check 2026-12-20: keyword searches timing out at 3 s took 3.9 s in all, against 0.5 s from live).
 TX_KEYWORD_SECONDS = float(os.environ.get("USASPENDING_COPY_TX_KEYWORD_SECONDS", "1.5"))
+# Award searches and counts with recipient text: with build_hot.py's recipient name tables they take well under a
+# second (the count's assistance part about one more); without them (a hot file built before those tables) the name
+# scan takes 3-6 s, so such a question goes live after this long instead of after QUERY_SECONDS.
+RCP_TEXT_SECONDS = float(os.environ.get("USASPENDING_COPY_RCP_TEXT_SECONDS", "3"))
+RCP_TEXT_PATHS = ("/api/v2/search/spending_by_award/", "/api/v2/search/spending_by_award_count/")
 _IN_FLIGHT = 0  # questions handed to the executor and not finished (event-loop only)
 MAX_KEYWORD_MATCHES = 1_500_000
 FTS_MMAP_BYTES = int(os.environ.get("USASPENDING_COPY_FTS_MMAP_BYTES", str(8 * 1024 ** 3)))
@@ -974,6 +979,14 @@ def _recipient_live(db: Any, terms: Any, table: str, a: str = "a.") -> tuple[str
         # Every recipient id with its transactions' names (a narrow table when the hot copy is there).
         src = "hot.recipient_month" if _hot("recipient_month") else "tx"
         id_hit = " OR ".join(f"starts_with({c}, ?)" for c in RCP_ID_COLS)
+        # First whether any id starts with it at all (hot.rcp_id: recipient_month's distinct ids, sorted), which is
+        # cheap; the check below (an id hit whose names lack the text) upper-cases every row's names.
+        if src == "hot.recipient_month" and _hot("rcp_id"):
+            probe, probe_args = "SELECT 1 FROM hot.rcp_id WHERE starts_with(id, ?) LIMIT 1", [t]
+        else:
+            probe, probe_args = f"SELECT 1 FROM {src} WHERE {id_hit} LIMIT 1", [t] * len(RCP_ID_COLS)
+        if not db.execute(probe, probe_args).fetchone():
+            continue
         name_hit = " OR ".join(f"contains(upper(coalesce({c}, '')), ?)" for c in seen)
         if db.execute(f"SELECT 1 FROM {src} WHERE ({id_hit}) AND NOT ({name_hit}) LIMIT 1",
                       [t] * (len(RCP_ID_COLS) + len(seen))).fetchone():
@@ -984,22 +997,41 @@ def _recipient_live(db: Any, terms: Any, table: str, a: str = "a.") -> tuple[str
         if table == "awards":
             # No id reaches a recipient its name does not: names alone.
             sql, args = _rcp_match_sql(up, tuple(a + c for c in names), ())
-            return _recipient_award_ids(db, up, sql, args, a)
+            return _recipient_award_ids(db, up, sql, args, a, names_only=True)
     sql, args = _rcp_match_sql(up, tuple(a + c for c in names), tuple(a + c for c in RCP_ID_COLS))
     if table != "awards":
         return sql, args
     return _recipient_award_ids(db, up, sql, args, a)
 
 
-def _recipient_award_ids(db: Any, up: list[str], sql: str, args: list[Any], a: str) -> tuple[str, list[Any]]:
+# Above this many (award, name) pairs under the matched names, the listing through hot.rcp_award is not tried (its
+# distinct ids would be built in memory only to find more than MAX_KEYWORD_MATCHES): the condition itself is used.
+RCP_PAIRS_MAX = 4 * MAX_KEYWORD_MATCHES
+
+
+def _recipient_award_ids(db: Any, up: list[str], sql: str, args: list[Any], a: str,
+                         names_only: bool = False) -> tuple[str, list[Any]]:
     """Award answers: the matched award ids, found once per question (a count asks for contracts and IDVs, each with
-    the history check: one scan of the name columns instead of several). The hot copy's display table lacks the raw
-    parent name, so the scan reads the base table; the answers then read the hot copy by id."""
+    the history check: one search instead of several); the answers then read the hot copy by id. names_only (sql
+    matches the name columns alone) with hot.rcp_name / hot.rcp_award (build_hot.py): the same rule on the distinct
+    names, then their awards by name_id (an award matches when any of its names does), about 0.05 s against 3-6 s
+    for the scan. Otherwise the scan of the base table's name columns (the hot display table lacks the raw parent
+    name)."""
     key = (id(db), getattr(_TLS, "base", None), tuple(up), sql)
     if getattr(_TLS, "rcp_key", None) != key:
         _TLS.rcp_key = None
-        db.execute("CREATE OR REPLACE TEMP TABLE rcp_ids AS SELECT a.award_rowid FROM awards a WHERE " + sql
-                   + " LIMIT ?", [*args, MAX_KEYWORD_MATCHES + 1])
+        if names_only and _hot("rcp_name") and _hot("rcp_award"):
+            nsql, nargs = _rcp_match_sql(up, ("name",), ())
+            hit = db.execute(f"SELECT name_id, awards FROM hot.rcp_name WHERE {nsql}", nargs).fetchall()
+            if sum(r[1] for r in hit) > RCP_PAIRS_MAX:
+                return sql, args  # far too many to list: the condition itself
+            # The ids as a list (a subquery on rcp_name would not prune rcp_award's row groups by name_id).
+            db.execute("CREATE OR REPLACE TEMP TABLE rcp_ids AS SELECT DISTINCT award_rowid FROM hot.rcp_award "
+                       "WHERE name_id IN (SELECT unnest(?::INTEGER[])) LIMIT ?",
+                       [[r[0] for r in hit], MAX_KEYWORD_MATCHES + 1])
+        else:
+            db.execute("CREATE OR REPLACE TEMP TABLE rcp_ids AS SELECT a.award_rowid FROM awards a WHERE " + sql
+                       + " LIMIT ?", [*args, MAX_KEYWORD_MATCHES + 1])
         _TLS.rcp_n = db.execute("SELECT count(*) FROM rcp_ids").fetchone()[0]
         _TLS.rcp_key = key
     if _TLS.rcp_n > MAX_KEYWORD_MATCHES:
@@ -4428,6 +4460,8 @@ async def answer(request: Request) -> JSONResponse:
         limit = min(limit, BUSY_SECONDS)
     if path == "/api/v2/search/spending_by_transaction/" and _has_keywords(req.get("body")):
         limit = min(limit, TX_KEYWORD_SECONDS)
+    if path in RCP_TEXT_PATHS and _has_recipient_text(req.get("body")):
+        limit = min(limit, RCP_TEXT_SECONDS)
     try:
         asked = float(req.get("seconds") or 0)
         if 0 < asked < limit:
@@ -4455,6 +4489,11 @@ async def answer(request: Request) -> JSONResponse:
 def _has_keywords(body: Any) -> bool:
     f = body.get("filters") if isinstance(body, dict) else None
     return isinstance(f, dict) and bool(f.get("keywords"))
+
+
+def _has_recipient_text(body: Any) -> bool:
+    f = body.get("filters") if isinstance(body, dict) else None
+    return isinstance(f, dict) and bool(f.get("recipient_search_text"))
 
 
 def _finished(_fut: Any) -> None:

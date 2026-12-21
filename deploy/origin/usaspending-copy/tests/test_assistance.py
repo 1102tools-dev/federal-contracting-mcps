@@ -1023,3 +1023,25 @@ def test_query_service_goes_by_checked_through(srv, monkeypatch):
         if os.path.exists(side):
             os.remove(side)
         srv._CACHE.clear()
+
+
+def test_recipient_id_reach_leaves_out_ids_no_term_starts():
+    """Speed (not a bug): a cheap LIMIT 1 probe says which id-like terms start any id; the id check's name scan and
+    the match's id comparisons are skipped for the rest, with the same rows matched."""
+    import assistance
+    db = duckdb.connect()
+    db.execute("CREATE TABLE r AS SELECT * FROM (VALUES ('ACME UNIVERSITY', NULL, 'ZZZZ00000001', NULL, NULL, NULL), "
+               "('SAIC INC', 'SAIC', 'AB12CD34EF56', NULL, NULL, NULL)) t(recipient_name, recipient_parent_name_raw, "
+               "recipient_uei, recipient_duns, recipient_parent_uei, recipient_parent_duns)")
+    names, ids = ("recipient_name", "recipient_parent_name_raw"), assistance.ID_COLS
+    assert assistance.id_reach(db, "r", ["SAIC", "ZZZZ", "ZZZZ00000001", "ACME UNIV"], ids) == {"ZZZZ", "ZZZZ00000001"}
+    with pytest.raises(assistance.Pass, match="recipient_id_prefix"):
+        assistance.check_id_prefix(db, "r", ["ZZZZ"], names, ids)
+    assert assistance.check_id_prefix(db, "r", ["SAIC", "ZZZZ00000001"], names, ids) == {"ZZZZ00000001"}
+    for terms in (["SAIC"], ["ACME"], ["ZZZZ00000001"], ["AB12"], ["SAIC", "ZZZZ00000001"], ["NONE"]):
+        reach = assistance.id_reach(db, "r", terms, ids)
+        full, fargs = assistance.recipient_match_sql(terms, names, ids)
+        short, sargs = assistance.recipient_match_sql(terms, names, ids, reach)
+        assert sorted(db.execute(f"SELECT recipient_name FROM r WHERE {full}", fargs).fetchall()) == \
+            sorted(db.execute(f"SELECT recipient_name FROM r WHERE {short}", sargs).fetchall()), terms
+    assert "starts_with" not in assistance.recipient_match_sql(["SAIC"], names, ids, set())[0]

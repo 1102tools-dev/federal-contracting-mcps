@@ -20,6 +20,15 @@ def test_keyword_transaction_search_detected():
     assert 0 < server.TX_KEYWORD_SECONDS <= server.QUERY_SECONDS
 
 
+def test_recipient_text_award_search_detected():
+    assert server._has_recipient_text({"filters": {"recipient_search_text": ["saic"]}})
+    assert not server._has_recipient_text({"filters": {"recipient_search_text": []}})
+    assert not server._has_recipient_text({"filters": {"naics_codes": ["541512"]}})
+    assert not server._has_recipient_text(None)
+    assert 0 < server.RCP_TEXT_SECONDS <= server.QUERY_SECONDS
+    assert "/api/v2/search/spending_by_award_count/" in server.RCP_TEXT_PATHS
+
+
 def test_warming_passes_only_while_building(monkeypatch):
     monkeypatch.setattr(server, "WARM_AT_START", True)
     with server._WARM_LOCK:

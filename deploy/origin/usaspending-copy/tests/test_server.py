@@ -2622,20 +2622,90 @@ def test_recipient_text_matches_as_live(rcp_srv):
     _rcp_answers(rcp_srv)
 
 
-def test_recipient_text_matches_as_live_hot(rcp_srv, tmp_path, monkeypatch):
+def _rcp_hot(srv, tmp_path, monkeypatch):
+    """Build the hot file for base-rcp and attach it."""
     import build_hot
     out = tmp_path / "hot"
     monkeypatch.setattr(sys, "argv", ["build_hot.py", "--src", str(tmp_path), "--out", str(out), "--base", "base-rcp",
                                       "--threads", "1", "--memory", "256MB"])
     assert build_hot.main() == 0
-    monkeypatch.setattr(rcp_srv, "HOT_DIR", str(out))
-    rcp_srv._hot_reset()
-    rcp_srv._CACHE.clear()
+    monkeypatch.setattr(srv, "HOT_DIR", str(out))
+    srv._hot_reset()
+    srv._CACHE.clear()
+    srv._connections()
+    return out
+
+
+def _rcp_hot_off(srv):
+    srv._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
+    srv._hot_reset()
+    srv._CACHE.clear()
+
+
+RCP_TABLES = {"rcp_name", "rcp_award", "rcp_id"}
+
+
+def test_recipient_text_matches_as_live_hot(rcp_srv, tmp_path, monkeypatch):
+    _rcp_hot(rcp_srv, tmp_path, monkeypatch)
     try:
-        rcp_srv._connections()
         assert rcp_srv._hot("recipient_month")  # recipient trends sum from it
+        assert all(rcp_srv._hot(t) for t in RCP_TABLES)  # award answers find recipients through the name tables
+        _rcp_answers(rcp_srv)
+        # A hot file built before the name tables (the scan of the awards' names, as before) answers the same.
+        real = rcp_srv._hot
+        monkeypatch.setattr(rcp_srv, "_hot", lambda t: t not in RCP_TABLES and real(t))
+        rcp_srv._CACHE.clear()
+        _rcp_answers(rcp_srv)
+        monkeypatch.setattr(rcp_srv, "_hot", real)
+        # Names whose awards are too many to list: the condition itself, same answers.
+        monkeypatch.setattr(rcp_srv, "RCP_PAIRS_MAX", 0)
+        rcp_srv._CACHE.clear()
         _rcp_answers(rcp_srv)
     finally:
-        rcp_srv._TLS.db.execute("DETACH DATABASE IF EXISTS hot")
-        rcp_srv._hot_reset()
-        rcp_srv._CACHE.clear()
+        _rcp_hot_off(rcp_srv)
+
+
+# Speed (not a bug): the name scan PR #514 brought in read every award's two name columns (77M rows) per question,
+# 3-6 s on the full copy; hot.rcp_name (under a million distinct names) and hot.rcp_award (their awards by name_id)
+# find the same awards in about 0.05 s. The award ids must be exactly the scan's for any text.
+def test_recipient_name_tables_same_awards_as_scan(rcp_srv, tmp_path, monkeypatch):
+    import assistance
+    import build_hot
+    out = _rcp_hot(rcp_srv, tmp_path, monkeypatch)
+    srv = rcp_srv
+    try:
+        db = srv._TLS.db
+        names = [r[0] for r in db.execute("SELECT name FROM hot.rcp_name ORDER BY name_id").fetchall()]
+        assert names == sorted({r[0] for r in db.execute(
+            "SELECT recipient_name FROM awards WHERE recipient_name IS NOT NULL UNION "
+            "SELECT recipient_parent_name_raw FROM awards WHERE recipient_parent_name_raw IS NOT NULL").fetchall()})
+        terms = [["acme"], ["cme corp"], ["acme holdings"], ["lta works"], ["acm_"], ["acm%"], ["newco"], ["omega"],
+                 ["corp"], ["a"], ["s"], ["works llc"], ["zzz nothing"], ["acme", "newco"], ["delta", "omega old"],
+                 ["ACME CORP"], ["holdings"]]
+        terms += [[n[i:i + 4]] for n in names for i in (0, 2) if n[i:i + 4].strip()]  # pieces of every name
+        for t in terms:
+            up = assistance.recipient_terms({"recipient_search_text": t})
+            sql, args = srv._rcp_match_sql(up, ("a.recipient_name", "a.recipient_parent_name_raw"), ())
+            want = {r[0] for r in db.execute("SELECT a.award_rowid FROM awards a WHERE " + sql, args).fetchall()}
+            srv._TLS.rcp_key = None
+            cond, more = srv._recipient_award_ids(db, up, sql, args, "a.", names_only=True)
+            assert (cond, more) == ("a.award_rowid IN (SELECT award_rowid FROM rcp_ids)", [])
+            got = [r[0] for r in db.execute("SELECT award_rowid FROM rcp_ids").fetchall()]
+            assert len(got) == len(set(got)) and set(got) == want, t
+        # An id-like term that starts no id skips the id check's scan (hot.rcp_id); one that does still passes.
+        assert db.execute("SELECT count(*) FROM hot.rcp_id WHERE starts_with(id, 'UEIDELTA')").fetchone()[0] == 1
+        srv._TLS.rcp_key = None
+        assert srv._recipient_live(db, ["acme"], "awards")[0] == "a.award_rowid IN (SELECT award_rowid FROM rcp_ids)"
+        with pytest.raises(srv.Pass, match="recipient_id_prefix"):
+            srv._recipient_live(db, ["UEIDELTA"], "tx")
+    finally:
+        _rcp_hot_off(srv)
+    ok, report = build_hot.verify(str(tmp_path / "base-rcp" / "copy.duckdb"), str(out / "base-rcp" / "hot.duckdb"),
+                                  "base-rcp", None, 0)
+    assert ok, report
+    con = duckdb.connect(str(out / "base-rcp" / "hot.duckdb"))
+    con.execute("DELETE FROM rcp_award WHERE rowid = 0")
+    con.close()
+    ok, report = build_hot.verify(str(tmp_path / "base-rcp" / "copy.duckdb"), str(out / "base-rcp" / "hot.duckdb"),
+                                  "base-rcp", None, 0)
+    assert not ok and any("rcp_award" in p for p in report["problems"])
