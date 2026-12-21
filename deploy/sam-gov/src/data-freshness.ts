@@ -28,3 +28,57 @@ export function entityNoMatchSummary(fileDate: string | null | undefined) {
 export function easternDate(now: Date): string {
   return new Intl.DateTimeFormat("en-CA", {timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit"}).format(now);
 }
+
+const EASTERN_PARTS = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York", hourCycle: "h23",
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+});
+/** Minutes US Eastern time is ahead of UTC at an instant (-300 standard, -240 daylight). */
+function easternOffsetMinutes(utcMs: number): number {
+  const p = Object.fromEntries(EASTERN_PARTS.formatToParts(new Date(utcMs)).map(x => [x.type, x.value]));
+  const wall = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second));
+  return Math.round((wall - Math.floor(utcMs / 1000) * 1000) / 60_000);
+}
+const NAIVE_TIME = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/;
+const offsetLabel = (minutes: number) => `${minutes < 0 ? "-" : "+"}${String(Math.floor(Math.abs(minutes) / 60)).padStart(2, "0")}:${String(Math.abs(minutes) % 60).padStart(2, "0")}`;
+/** A zone-less wall-clock time in US Eastern ("2026-11-20 15:17:27", SAM.gov's PostedDate) as an instant, or
+ *  undefined when the text is not a zone-less date and time. */
+function easternWall(value: unknown): {utcMs: number; offset: number; wall: string} | undefined {
+  const m = typeof value === "string" ? NAIVE_TIME.exec(value.trim()) : null;
+  if (!m) return undefined;
+  const wall = `${m[1]}T${m[2]}:${m[3]}:${m[4] ?? "00"}`;
+  const asUtc = Date.parse(wall + "Z");
+  if (!Number.isFinite(asUtc)) return undefined;
+  let offset = easternOffsetMinutes(asUtc - -300 * 60_000);
+  offset = easternOffsetMinutes(asUtc - offset * 60_000);
+  return {utcMs: asUtc - offset * 60_000, offset, wall};
+}
+/** SAM.gov's zone-less posting time (US Eastern) with its Eastern UTC offset, e.g. "2026-11-20T15:17:27-05:00".
+ *  Other values come back unchanged. */
+export function easternTimestamp(value: unknown): unknown {
+  const t = easternWall(value);
+  return t ? `${t.wall}${offsetLabel(t.offset)}` : value;
+}
+/** SAM.gov's zone-less posting time (US Eastern) in UTC, "YYYY-MM-DDTHH:MM:SSZ", or undefined. */
+export function easternToUtcIso(value: unknown): string | undefined {
+  const t = easternWall(value);
+  return t ? new Date(t.utcMs).toISOString().slice(0, 19) + "Z" : undefined;
+}
+/** The UTC offset ("-05:00") at which a zone-less local deadline equals its stored UTC instant, or undefined.
+ *  A date-only deadline is the end of that day. */
+export function assumedDeadlineOffset(local: unknown, utc: unknown): string | undefined {
+  if (typeof local !== "string" || typeof utc !== "string") return undefined;
+  const text = local.trim();
+  const wall = /^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T23:59:59` : NAIVE_TIME.test(text) ? text.replace(" ", "T").replace(/\.\d+$/, "") : undefined;
+  if (!wall) return undefined;
+  const localMs = Date.parse((wall.length === 16 ? wall + ":00" : wall) + "Z"), utcMs = Date.parse(utc);
+  if (!Number.isFinite(localMs) || !Number.isFinite(utcMs)) return undefined;
+  const minutes = Math.round((localMs - utcMs) / 60_000);
+  if (Math.abs(minutes) > 14 * 60) return undefined;
+  return offsetLabel(minutes);
+}
+/** True when an offset ("-05:00") is US Eastern's at that UTC instant. */
+export function isEasternOffsetAt(offset: string, utc: unknown): boolean {
+  const utcMs = typeof utc === "string" ? Date.parse(utc) : NaN;
+  return Number.isFinite(utcMs) && offsetLabel(easternOffsetMinutes(utcMs)) === offset;
+}

@@ -1,5 +1,5 @@
 import {agencySuggestionNote, closestAgencyNames, currentAgencyNames} from "./agency-suggest.ts";
-import {dataFreshness, easternDate} from "./data-freshness.ts";
+import {assumedDeadlineOffset, dataFreshness, easternDate, easternTimestamp, easternToUtcIso, isEasternOffsetAt} from "./data-freshness.ts";
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
 import {EXCLUSION_TOOL, searchExclusions, getPublicDataStatus} from "./exclusion-tools.ts";
 import {lookupNaics} from "./naics-labels.ts";
@@ -18,7 +18,7 @@ import {
 // Hosted SAM.gov tools query separate D1 mirrors of public opportunities,
 // entity registrations and exclusions. No SAM.gov API key is used.
 
-import {ToolError, type Database, type Statement} from "./public-types.ts";
+import {ToolError, unknownStateCodeError, type Database, type Statement} from "./public-types.ts";
 export {ToolError, type Database} from "./public-types.ts";
 
 type Row = Record<string, any>;
@@ -53,6 +53,9 @@ export const SET_ASIDE_NONE_NOTE = `The set-aside code NONE marks only notices t
  *  "Modification/Amendment/Cancel" is almost unused (2 active, none archived): December 2026, that type with
  *  include_archived over 2025 answered "No active or archived notices matched". */
 export const LEGACY_JA_NOTE = "SAM.gov stopped posting the type \"Justification and Approval (J&A)\" in 2019; justifications since then use \"Justification\". Add Justification to notice_types to include them.";
+/** The reverse: "Justification" leaves out the 77 active "Justification and Approval (J&A)" notices (December 2026,
+ *  posted 2017-2019 and still active). Filters stay exact, as SAM.gov's own type filter is; the note says so. */
+export const JUSTIFICATION_JA_NOTE = "SAM.gov's older type \"Justification and Approval (J&A)\" (used until 2019; some of those notices are still active) is a separate type, so \"Justification\" leaves them out. Add \"Justification and Approval (J&A)\" to notice_types to include them.";
 export const LEGACY_MOD_NOTE = "SAM.gov posts amendments and cancellations as new versions of the original notice, which keep its type, so \"Modification/Amendment/Cancel\" is almost never used. Use include_earlier_versions to see amendments; cancellations usually appear as a new version titled \"Cancelled\" or \"Cancellation\" (SAM.gov's files carry no cancelled flag).";
 
 /** Archived notices posted before the retention cutoff are pruned, so a posted-date range reaching back past it
@@ -804,6 +807,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     q.params.push(...types);
   }
   if (types.includes("Justification and Approval (J&A)") && !types.includes("Justification")) q.notes.push(LEGACY_JA_NOTE);
+  if (types.includes("Justification") && !types.includes("Justification and Approval (J&A)")) q.notes.push(JUSTIFICATION_JA_NOTE);
   if (types.includes("Modification/Amendment/Cancel")) q.notes.push(LEGACY_MOD_NOTE);
   const prefixes = (key: string, column: string, pattern: RegExp, hint: string, exactLen: number) => {
     const codes = list(args, key, pattern, hint);
@@ -892,7 +896,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
       `(o.notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")}) OR o.response_deadline_utc >= ? OR ((o.response_deadline_utc IS NULL OR substr(o.response_deadline_utc, 1, 10) < o.posted_date) AND o.posted_date >= ?))`,
     );
     q.params.push(...NO_RESPONSE_TYPES, now.toISOString().slice(0, 19) + "Z", undatedCutoff);
-    q.notes.push("Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept); set include_past_deadlines to true to include them.");
+    q.notes.push("Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept). A notice whose deadline is before its posted date, a SAM.gov data error, is kept like an undated notice if it was posted within the past year. Set include_past_deadlines to true to include them.");
   }
   return q;
 }
@@ -1183,6 +1187,26 @@ function formatGroupRow(groupBy: string, value: string | null, count: number) {
   return {value: label, count};
 }
 
+/** SAM.gov's file drops the time zone from some deadlines (December 2026: DARPA-SN-27-19, "2026-12-23T14:00:00").
+ *  The loader reads those in the contracting office's time zone (US Eastern when unknown) to fill
+ *  response_deadline_utc; this names that zone, e.g. "US Eastern (-05:00)". Undefined for zoned deadlines. */
+export function assumedDeadlineZone(row: Row): string | undefined {
+  const deadline = typeof row.response_deadline === "string" ? row.response_deadline : "";
+  if (!/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)?$/.test(deadline)) return undefined;
+  const offset = assumedDeadlineOffset(deadline, row.response_deadline_utc);
+  if (!offset) return undefined;
+  return isEasternOffsetAt(offset, row.response_deadline_utc) ? `US Eastern (${offset})` : `UTC${offset}`;
+}
+export const ASSUMED_ZONE_SEARCH_NOTE = "Results with response_deadline_assumed_zone have no time zone on their deadline in SAM.gov's file; the deadline is read in that zone (the contracting office's local time) for sorting and filtering. Confirm the time on the sam.gov page.";
+function zonelessDeadlineNote(row: Row): string | undefined {
+  if (!/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) return undefined;
+  const zone = assumedDeadlineZone(row);
+  const office = row.office_state ? ` (office in ${row.office_state})` : "";
+  return zone
+    ? `SAM.gov's file gives this response deadline without a time zone. It is read here as ${zone}, the contracting office's local time${office}; confirm on the sam.gov page.`
+    : `SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${office}; confirm on the sam.gov page.`;
+}
+
 function summary(row: Row, isArchived = false) {
   return {
     notice_id: row.notice_id,
@@ -1194,6 +1218,7 @@ function summary(row: Row, isArchived = false) {
     office: row.office,
     posted_date: row.posted_date,
     response_deadline: row.response_deadline,
+    response_deadline_assumed_zone: assumedDeadlineZone(row),
     set_aside: row.set_aside_code ? {code: row.set_aside_code, name: row.set_aside} : undefined,
     naics_code: row.naics_code,
     ...naicsFields(row.naics_code),
@@ -1828,12 +1853,25 @@ async function withSolicitationKeyword<T extends {total_matches: number; notes: 
   return {...first, notes};
 }
 
+function checkStateCodes<T extends {total_matches: number}>(args: Args, result: T): T {
+  for (const key of ["office_state", "place_of_performance_state"]) {
+    const error = unknownStateCodeError(key, args[key], result.total_matches, "notice matching these filters");
+    if (error) throw error;
+  }
+  return result;
+}
+
 export async function searchOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
-  return withSolicitationKeyword(args, a => searchOpportunitiesOnce(db, a, now, historyDb, historyDbOlder));
+  const result = checkStateCodes(args, await withSolicitationKeyword(args, a => searchOpportunitiesOnce(db, a, now, historyDb, historyDbOlder)));
+  const results = (result as {results?: Row[]}).results;
+  if (Array.isArray(results) && results.some(r => r?.response_deadline_assumed_zone) && Array.isArray(result.notes) && !result.notes.includes(ASSUMED_ZONE_SEARCH_NOTE)) {
+    return {...result, notes: [...result.notes, ASSUMED_ZONE_SEARCH_NOTE]};
+  }
+  return result;
 }
 
 export async function summarizeOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database) {
-  return withSolicitationKeyword(args, a => summarizeOpportunitiesOnce(db, a, now, historyDb, historyDbOlder));
+  return checkStateCodes(args, await withSolicitationKeyword(args, a => summarizeOpportunitiesOnce(db, a, now, historyDb, historyDbOlder)));
 }
 
 function oneNoticeCte(table: string, statusTable: string, hit: string) {
@@ -1869,13 +1907,13 @@ export function applySameSecondVersionNotes(notes: string[], row: Row, siblings:
   const ids = ties.map(r => r.notice_id as string);
   const others = ids.join(", ");
   if (row.is_latest === 1) {
-    notes.unshift(`Another version of this notice (${others}) was posted in the same second (${row.posted_at}). SAM.gov's file does not say which one is newer, so this one is labeled the latest version, but it may be the earlier one. Compare both on SAM.gov; the current version is the one SAM.gov's page shows without a newer version.`);
+    notes.unshift(`Another version of this notice (${others}) was posted in the same second (${easternTimestamp(row.posted_at)}). SAM.gov's file does not say which one is newer, so this one is labeled the latest version, but it may be the earlier one. Compare both on SAM.gov; the current version is the one SAM.gov's page shows without a newer version.`);
   } else {
     const newerElsewhere = siblings.some(r => r && r.notice_id !== row.notice_id && r.notice_type === row.notice_type && String(r.posted_at ?? "") > String(row.posted_at));
     if (!newerElsewhere && ties.some(r => r.is_latest === 1)) {
       const i = notes.indexOf(NEWER_VERSION_NOTE);
       if (i >= 0) notes.splice(i, 1);
-      notes.unshift(`Another version of this notice (${others}) was posted in the same second (${row.posted_at}) and is labeled the latest version, but SAM.gov's file does not say which one is newer; this one may be the current version. Compare both on SAM.gov.`);
+      notes.unshift(`Another version of this notice (${others}) was posted in the same second (${easternTimestamp(row.posted_at)}) and is labeled the latest version, but SAM.gov's file does not say which one is newer; this one may be the current version. Compare both on SAM.gov.`);
     }
   }
   return ids;
@@ -1937,11 +1975,24 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
   try { return JSON.parse(raw) as T; } catch { return fallback; }
 }
 
-function formatChangeRow(c: Row) {
+/** detected_at in UTC. For a change between versions the loader stores the new version's posting time, which
+ *  SAM.gov gives in US Eastern with no zone, with a "Z" appended (5 hours off; December 2026). Those are
+ *  recognized by matching the version's posting time and converted; an in-place edit stores the load time,
+ *  already UTC, and is left alone. */
+export function changeDetectedAtUtc(c: Row, postedAtById: Map<string, unknown>): unknown {
+  const detected = c.detected_at;
+  const posted = typeof c.notice_id === "string" ? postedAtById.get(c.notice_id.toLowerCase()) : undefined;
+  if (typeof detected !== "string" || typeof posted !== "string") return detected;
+  const wall = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2})?/.exec(posted.trim());
+  if (!wall || detected !== `${wall[1]}T${wall[2]}${wall[3] ?? ":00"}Z`) return detected;
+  return easternToUtcIso(posted) ?? detected;
+}
+
+function formatChangeRow(c: Row, postedAtById: Map<string, unknown> = new Map()) {
   return {
     ...(c.notice_id ? {notice_id: c.notice_id} : {}),
     detected_date: c.detected_date,
-    detected_at: c.detected_at,
+    detected_at: changeDetectedAtUtc(c, postedAtById),
     changed_fields: safeJsonParse<string[]>(c.changed_fields, []),
     old_values: safeJsonParse<Record<string, unknown>>(c.old_values, {}),
     new_values: safeJsonParse<Record<string, unknown>>(c.new_values, {}),
@@ -2187,9 +2238,8 @@ export async function getOpportunity(
     const archivedToday = archivedOnSamNote(row, now);
     if (archivedToday) notes.unshift(archivedToday);
     const sameSecond = applySameSecondVersionNotes(notes, row, JSON.parse(row.related_json) as Row[]);
-    if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
-      notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
-    }
+    const zoneNote = zonelessDeadlineNote(row);
+    if (zoneNote) notes.push(zoneNote);
     if (relatedTotal > related.length) notes.push(`${relatedTotal} other notices share this solicitation number; ${related.length} are listed.`);
     const contact = (prefix: string) => {
       const c = {title: row[`${prefix}_title`], name: row[`${prefix}_name`], email: row[`${prefix}_email`], phone: row[`${prefix}_phone`], fax: row[`${prefix}_fax`]};
@@ -2206,8 +2256,9 @@ export async function getOpportunity(
       original_notice_type: row.base_type,
       latest_version: row.is_latest === 1,
       ...(sameSecond.length ? {same_second_versions: sameSecond} : {}),
-      posted_at: row.posted_at,
+      posted_at: easternTimestamp(row.posted_at),
       response_deadline: row.response_deadline,
+      response_deadline_assumed_zone: assumedDeadlineZone(row),
       archive_date: row.archive_date,
       agency: {
         department: row.department, sub_tier: row.sub_tier, office: row.office, cgac: row.cgac,
@@ -2483,7 +2534,25 @@ export async function getOpportunity(
   }
   const archivedSibTotal = histSib.total + olderSib.total;
 
-  const revisionHistory = changeRows.map(formatChangeRow);
+  // Posting times of the notices the change rows belong to, to put version-change times in UTC.
+  const postedAtById = new Map<string, unknown>();
+  for (const r of [row, ...activeSiblings, ...archivedSiblings, ...histSib.rows, ...olderSib.rows]) {
+    if (r && typeof r.notice_id === "string" && r.posted_at) postedAtById.set(r.notice_id.toLowerCase(), r.posted_at);
+  }
+  const missingPosted = [...new Set(changeRows.map(c => String(c.notice_id ?? "").toLowerCase()).filter(n => n && !postedAtById.has(n)))];
+  if (missingPosted.length) {
+    const marks = missingPosted.map(() => "?").join(", ");
+    const lookups = await Promise.allSettled([
+      db.prepare(`SELECT notice_id, posted_at FROM opportunities WHERE notice_id IN (${marks})`).bind(...missingPosted).all<Row>(),
+      historyDb ? historyDb.prepare(`SELECT notice_id, posted_at FROM archived_opportunities WHERE notice_id IN (${marks})`).bind(...missingPosted).all<Row>() : Promise.resolve(null),
+      historyDbOlder ? historyDbOlder.prepare(`SELECT notice_id, posted_at FROM archived_opportunities WHERE notice_id IN (${marks})`).bind(...missingPosted).all<Row>() : Promise.resolve(null),
+    ]);
+    for (const res of lookups) {
+      if (res.status !== "fulfilled" || !res.value) continue;
+      for (const r of res.value.results ?? []) if (r.notice_id && r.posted_at) postedAtById.set(String(r.notice_id).toLowerCase(), r.posted_at);
+    }
+  }
+  const revisionHistory = changeRows.map(c => formatChangeRow(c, postedAtById));
 
   const combinedRaw = [
     ...activeSiblings.map(r => ({r, arch: false})),
@@ -2527,9 +2596,8 @@ export async function getOpportunity(
   const archivedToday = isArchived ? undefined : archivedOnSamNote(row, now);
   if (archivedToday) notes.unshift(archivedToday);
   const sameSecond = applySameSecondVersionNotes(notes, row, combinedRaw.map(x => x.r));
-  if (/T\d{2}:\d{2}(:\d{2})?$/.test(row.response_deadline ?? "")) {
-    notes.push(`SAM.gov's file gives this response deadline without a time zone. It is most likely the contracting office's local time${row.office_state ? ` (office in ${row.office_state})` : ""}; confirm on the sam.gov page.`);
-  }
+  const zoneNote = zonelessDeadlineNote(row);
+  if (zoneNote) notes.push(zoneNote);
   if (relatedTotal > related.length) notes.push(`${relatedTotal} other notices share this solicitation number; ${related.length} are listed.`);
   if (degradedShards > 0) notes.push("One or more archived history shards were temporarily unavailable; related archived notices or revision history may be incomplete.");
 
@@ -2549,8 +2617,9 @@ export async function getOpportunity(
     original_notice_type: row.base_type,
     latest_version: row.is_latest === 1,
     ...(sameSecond.length ? {same_second_versions: sameSecond} : {}),
-    posted_at: row.posted_at,
+    posted_at: easternTimestamp(row.posted_at),
     response_deadline: row.response_deadline,
+    response_deadline_assumed_zone: assumedDeadlineZone(row),
     archive_date: row.archive_date,
     agency: {
       department: row.department, sub_tier: row.sub_tier, office: row.office, cgac: row.cgac,
