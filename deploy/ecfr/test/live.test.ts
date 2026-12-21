@@ -636,3 +636,70 @@ test("argument problems read as plain words, as the Python server words them", a
   ], ["section", "part"]), "'part' is required. 'section' must be text or a whole number (got 1). 'slugs' entry 2 must be text (got 5). "
     + "tool_x doesn't take settings called '10', 'zeta'. It accepts: part, section.");
 });
+
+// ---------- 2026-12-21 cleanup: plain search headings, reserved parts in structure tools ----------
+
+test("search_cfr and find_far_definition strip eCFR's <strong> highlights from headings, as from excerpts", async () => {
+  const hit = {
+    starts_on: "2026-01-15",
+    full_text_excerpt: "The <strong>contracting officer</strong> shall verify.",
+    hierarchy: {title: "48", chapter: "1", part: "37", section: "37.103"},
+    hierarchy_headings: {title: "Title 48", part: "Part 37", section: "37.103"},
+    headings: {title: "Federal Acquisition Regulations System", subtitle: null, part: "Service <strong>Contracting</strong>",
+      section: "<strong>Contracting</strong>  <strong>officer</strong> responsibility &amp; duties."},
+  };
+  const searchFetch: FetchFn = async (input) => {
+    const url = String(input);
+    if (url.includes("/api/search/v1/results")) return jsonResp({results: [hit], meta: {total_count: 1}});
+    throw new Error(`unexpected url: ${url}`);
+  };
+  const res = await callLiveTool("search_cfr", {query: "contracting officer", current_only: false}, searchFetch) as any;
+  assert.equal(res.isError, false);
+  const row = res.structuredContent.results[0];
+  assert.deepEqual(row.headings, {title: "Federal Acquisition Regulations System", part: "Service Contracting",
+    section: "Contracting officer responsibility & duties."});
+  assert.deepEqual(row.hierarchy_headings, hit.hierarchy_headings);
+  assert.doesNotMatch(res.content[0].text, /<strong>/);
+
+  const defFetch: FetchFn = async (input) => {
+    const url = String(input);
+    if (url.includes("titles.json")) return jsonResp({titles: [{number: 48, up_to_date_as_of: "2026-10-29", reserved: false}]});
+    if (url.includes("section=2.101")) return xmlResp("<DIV8 N='2.101'><HEAD>2.101 Definitions.</HEAD><P>Other term means something else.</P></DIV8>");
+    if (url.includes("/api/search/v1/results")) {
+      return jsonResp({results: [{starts_on: "2026-01-01", hierarchy: {title: "48", chapter: "1", part: "19", section: "19.001"},
+        headings: {section: "<strong>Widget</strong> definitions."}}]});
+    }
+    return new Response("Not Found", {status: 404});
+  };
+  const def = await callLiveTool("find_far_definition", {term: "widget"}, defFetch) as any;
+  assert.equal(def.isError, false);
+  assert.equal(def.structuredContent.defined_elsewhere[0].heading, "Widget definitions.");
+});
+
+test("get_cfr_structure and list_sections_in_part say a reserved part is reserved, as get_cfr_content does", async () => {
+  const reserved = "Part 20 is reserved in Title 48: eCFR lists it under 'Parts 20-21 [Reserved]', with no text, as of 2026-12-17.";
+  /** eCFR 404s the part's own structure; the chapter's structure lists the reserved range. */
+  const fetchFor = () => missingFetch([
+    ["/structure/2026-12-17/title-48.json?part=20", jsonResp({}, 404)],
+    ["/structure/2026-12-17/title-48.json?chapter=1", CHAPTER_1],
+  ]).fetchFn;
+  const structure = await callLiveTool("get_cfr_structure", {part: "20"}, fetchFor()) as any;
+  assert.equal(structure.isError, true);
+  assert.equal(structure.content[0].text, `Error executing tool get_cfr_structure: ${reserved}`);
+  assert.equal(upstreamStatusOf.get(structure), 404);
+  const sections = await callLiveTool("list_sections_in_part", {part_number: "20"}, fetchFor()) as any;
+  assert.equal(sections.isError, true);
+  assert.equal(sections.content[0].text, `Error executing tool list_sections_in_part: ${reserved}`);
+
+  // A part numbered in a reserved chapter says so without the structure lookup.
+  const chapter51 = missingFetch([["/structure/2026-12-17/title-48.json?part=5101", jsonResp({}, 404)]]);
+  const army = await callLiveTool("list_sections_in_part", {part_number: "5101"}, chapter51.fetchFn) as any;
+  assert.match(army.content[0].text, /Part 5101 would be in Title 48 chapter 51 \(Department of the Army Acquisition Regulations\), which is reserved/);
+
+  // A part that is simply not there keeps eCFR's not-found message.
+  const plain = missingFetch([["/structure/2026-12-17/title-48.json?part=99", jsonResp({}, 404)],
+    ["/structure/2026-12-17/title-48.json?chapter=1", CHAPTER_1]]);
+  const missing = await callLiveTool("get_cfr_structure", {part: "99"}, plain.fetchFn) as any;
+  assert.equal(missing.isError, true);
+  assert.doesNotMatch(missing.content[0].text, /reserved/);
+});

@@ -222,7 +222,7 @@ wheels = [
 
 [[package]]
 name = "ecfr-mcp"
-version = "1.1.31"
+version = "1.1.32"
 source = { editable = "." }
 dependencies = [
     { name = "filelock" },

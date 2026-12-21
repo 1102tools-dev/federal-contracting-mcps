@@ -1,4 +1,4 @@
-// Reading the copy of the eCFR in D1 (schema.sql, written by scripts/load_ecfr.py).
+// Reading the copy of the eCFR (schema.sql, written by scripts/load_ecfr.py).
 // Every tool reads what it needs in one batch: the title's row from eCFR's
 // titles.json, the node the filters name (by type and identifier), and its
 // ancestors or descendants. Anything missing or inconsistent means the copy

@@ -1,5 +1,5 @@
 // Direct TypeScript fetch() handlers for the 5 live eCFR API tools and
-// historical/raw_xml/fallback cases for the 8 D1 tools, calling
+// historical/raw_xml/fallback cases for the 8 copy tools, calling
 // https://www.ecfr.gov/api/... directly from the Cloudflare Worker.
 import SERVER from "../../../servers/ecfr-mcp/server.json" with {type: "json"};
 import {ToolError, unknownToolMessage, validateArgs} from "./args.ts";
@@ -506,14 +506,26 @@ async function checkAgencySlugs(fetchFn: FetchFn, slugs: string[]): Promise<void
 
 const EXCERPT_TAGS = /<[^>]+>/g;
 
+/** eCFR's search highlights (<strong>) dropped, entities decoded, whitespace collapsed. */
+function plainText(text: string): string {
+  return unescapeHtml(text.replace(EXCERPT_TAGS, "")).trim().replace(/\s+/g, " ");
+}
+
+/** A search hit's headings with eCFR's highlight tags removed (text values only). */
+function plainHeadings(headings: unknown): unknown {
+  if (!headings || typeof headings !== "object" || Array.isArray(headings)) return headings;
+  return Object.fromEntries(Object.entries(headings).map(([k, v]) => [k, typeof v === "string" ? plainText(v) : v]));
+}
+
 function plainExcerpts(data: Obj): Obj {
   const out = {...data};
   const rows: Obj[] = [];
   for (const rawRow of asList(data.results)) {
     const row = {...safeDict(rawRow)};
     if (typeof row.full_text_excerpt === "string") {
-      row.full_text_excerpt = unescapeHtml(row.full_text_excerpt.replace(EXCERPT_TAGS, "")).trim().replace(/\s+/g, " ");
+      row.full_text_excerpt = plainText(row.full_text_excerpt);
     }
+    if (row.headings !== undefined) row.headings = plainHeadings(row.headings);
     for (const key of ["hierarchy", "hierarchy_headings", "headings"]) {
       if (row[key] && typeof row[key] === "object" && !Array.isArray(row[key])) {
         row[key] = Object.fromEntries(Object.entries(row[key]).filter(([, v]) => v !== null && v !== undefined));
@@ -1216,7 +1228,7 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
   return result as Py;
 }
 
-// ---------- Live fallbacks for the 8 D1 tools ----------
+// ---------- Live fallbacks for the 8 copy tools ----------
 
 async function getLatestDateLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
   const a = validateArgs("get_latest_date", raw);
@@ -1351,6 +1363,21 @@ async function whyMissing(fetchFn: FetchFn, title: number, date: string, section
   if (removed) return removed + (node ? ` Its number is now reserved: eCFR lists '${label}'.` : "");
   if (!node) return null;
   return `${Kind} ${identifier} is reserved in Title ${title}: eCFR lists it under '${label}', with no text, as of ${date}.`;
+}
+
+/** A structure answer; after eCFR's "not found" for a part or subpart, the
+ * reason whyMissing gives (reserved, or in a reserved chapter) when it has one. */
+async function structureOrWhyMissing(fetchFn: FetchFn, title: number, date: string, params: Record<string, string>,
+  subpart: string | null, part: string | null): Promise<Obj> {
+  try {
+    return await getJson(fetchFn, `/api/versioner/v1/structure/${date}/title-${title}.json`, params);
+  } catch (err) {
+    if (err instanceof NotFoundError && (subpart || part)) {
+      const why = await whyMissing(fetchFn, title, date, null, subpart, part);
+      if (why) throw new NotFoundError(why);
+    }
+    throw err;
+  }
 }
 
 async function cfrContentLive(fetchFn: FetchFn, a: Obj, alternateTaken: string | null = null): Promise<Py> {
@@ -1497,7 +1524,7 @@ async function getCfrStructureLive(fetchFn: FetchFn, raw: Record<string, unknown
   if (part) params.part = part;
   if (subpart) params.subpart = subpart;
 
-  let tree = await getJson(fetchFn, `/api/versioner/v1/structure/${date}/title-${title}.json`, params);
+  let tree = await structureOrWhyMissing(fetchFn, title, date, params, subpart, part);
   if (appendix) {
     const found: Obj[] = [];
     const names: string[] = [];
@@ -1575,7 +1602,7 @@ async function listSectionsInPartLive(fetchFn: FetchFn, raw: Record<string, unkn
   const params: Record<string, string> = {part};
   if (chapter) params.chapter = chapter;
   if (subpart) params.subpart = subpart;
-  const structure = await getJson(fetchFn, `/api/versioner/v1/structure/${date}/title-${title}.json`, params);
+  const structure = await structureOrWhyMissing(fetchFn, title, date, params, subpart, part);
 
   const entries: Obj[] = [];
   const subparts: Obj[] = [];
@@ -1695,7 +1722,8 @@ async function definedElsewhere(fetchFn: FetchFn, query: string, date: string, c
   });
   const newest = new Map<string, Obj>();
   for (const rawRow of asList(data.results)) {
-    const row = safeDict(rawRow);
+    const row = {...safeDict(rawRow)};
+    if (row.headings !== undefined) row.headings = plainHeadings(row.headings);
     const section = safeDict(row.hierarchy).section;
     if (!section || section === "2.101") continue;
     const kept = newest.get(section);

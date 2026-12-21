@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Keeps the origin server's eCFR copy fresh with scripts/load_ecfr.py, as the
-# GitHub workflow does for D1: `refresh` hourly, `verify` daily (the timer
-# passes the command). The loader and its parsing package come from the commit
+# Keeps the origin server's eCFR copy fresh with scripts/load_ecfr.py:
+# `refresh` hourly, `verify` daily (the timer passes the command). The loader and its parsing package come from the commit
 # the ecfr container runs (see copy-src.sh). Usage:
 #   ecfr-copy-sync.sh refresh|verify|audit|lists [loader options]
 #

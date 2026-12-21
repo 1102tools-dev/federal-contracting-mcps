@@ -1,6 +1,6 @@
 # eCFR MCP: Testing
 
-569 regression tests: 451 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 60 hosted Worker unit tests in `deploy/ecfr` and 40 loader tests in `tests/test_ecfr_loader.py`).
+574 regression tests: 456 run offline on every release, and 118 call the live eCFR API when you turn them on (plus 61 hosted Worker unit tests in `deploy/ecfr` and 37 loader tests in `tests/test_ecfr_loader.py`).
 
 ## What is tested
 
@@ -43,6 +43,16 @@ ECFR_LIVE_TESTS=1 uv run pytest -m live_smoke    # small one-call-per-test live 
 - **Not a legal edition.** eCFR is not the official annual CFR. Pending amendment links and editorial notes do not by themselves establish legal effect, and codified text does not establish whether a rule or agency deviation applies to a particular procurement.
 
 ## History
+
+### 2026-12-21 Plain Search Headings, Reserved Parts in Structure Tools, Loader Cleanup
+
+The four open eCFR items from the bug list. Answers for text that exists are unchanged apart from the highlight tags.
+
+- **Highlight tags in search headings P3:** `search_cfr` removed eCFR's `<strong>` highlight tags from `full_text_excerpt` but not from `headings` ("Service <strong>Contracting</strong>"). Headings are now plain text the same way (tags dropped, entities decoded, spaces collapsed), in the package and the hosted server; `find_far_definition`'s `heading` for definitions found outside FAR 2.101 too. `hierarchy_headings` carries no tags and is unchanged.
+- **Reserved part in structure tools P3:** `get_cfr_structure` and `list_sections_in_part` answered "check the number" for a reserved part (FAR part 20) or a part in a reserved chapter (5101). After eCFR's "not found" they now give the same reserved message as `get_cfr_content` (1.1.31), from the same helper; a part that simply isn't there keeps the old message.
+- **Loader compression header P3:** the copy loader relied on its HTTP library to ask for compression, which eCFR requires (406 without it). Every request now names `Accept` and `Accept-Encoding: gzip, deflate` itself.
+- **Leftover D1 code P3:** the loader's unused D1 target (`--remote`, `--database-id`, its HTTP client and schema bootstrap) and the multi-request "writing-" version marker it needed are removed; the copy is written in one transaction per write. The hosted server's unused read-replication session and comments that still said D1 are updated. The fallback to ecfr.gov when the origin copy is down is unchanged.
+- **Tests:** 5 new Python tests (`test_plain_errors.py`, `test_tools_and_audits.py`), 2 new Worker tests (`test/live.test.ts`) and 1 new loader test (`tests/test_ecfr_loader.py`), all failing before the fix. The loader tests that drove the removed D1 target now run the same checks (row cap, statement size, command line, audit resume, version written last) on the local copy; tests only about D1's HTTP API were removed, as was the Worker's read-session test. Offline Python **456 passed, 118 skipped, 0 failed**; Worker **61 passed**; shared edge **80 passed**; loader **37 passed**; tool contract unchanged (13 definitions); parity 164 cases, 0 unexpected differences, with and without the answer cache.
 
 ### 2026-12-21 Copy Refresh and Verify Fail Loudly
 

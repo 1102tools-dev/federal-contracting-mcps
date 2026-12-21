@@ -379,15 +379,7 @@ test("identifiers, dates and sizes are read the way the Python server reads them
   assert.equal(sizeOf(["x"], 2), 21);
 });
 
-// ---------- read sessions and the answer cache ----------
-
-test("every read of a call goes through one first-unconstrained session", async () => {
-  const constraints: string[] = [];
-  const replicated = {prepare: () => { throw new Error("read outside the session"); }, batch: () => { throw new Error("read outside the session"); },
-    withSession: (constraint: string) => { constraints.push(constraint); return db; }};
-  assert.equal((await data("get_cfr_content", {section: "15.305"}, replicated)).section, "15.305");
-  assert.deepEqual(constraints, ["first-unconstrained"]);
-});
+// ---------- the answer cache ----------
 
 test("the answer cache gives the same bytes and is keyed to the copy's version", async () => {
   const {sqlite, db: local} = copy();
@@ -667,7 +659,6 @@ test("whole-title get_cfr_structure (>MAX_ROWS nodes) answers from D1 in 1 batch
   const grpRow = {key: "chapter:1/part:1/subpart:1.1/subject_group:A", type: "subject_group", identifier: "A", structure: JSON.stringify({identifier: "A", type: "subject_group", label: "Group A", children: true}), children: JSON.stringify(["chapter:1/part:1/subpart:1.1/subject_group:A/section:1.101"])};
   let batches = 0;
   const bigDb = {
-    withSession() { return bigDb; },
     prepare(sql: string) {
       return {
         bind() { return {sql, async all() { return {results: []}; }}; },
@@ -699,9 +690,8 @@ test("whole-title get_cfr_structure (>MAX_ROWS nodes) answers from D1 in 1 batch
 // ---------- origin server first, pure pass-through when it is down ----------
 
 const untouchable = {
-  withSession() { return untouchable; },
-  prepare() { throw new Error("D1 must not be read"); },
-  async batch() { throw new Error("D1 must not be read"); },
+  prepare() { throw new Error("the copy must not be read"); },
+  async batch() { throw new Error("the copy must not be read"); },
 };
 let originCounter = 0;
 const originEnv = (extra: Record<string, unknown> = {}) =>

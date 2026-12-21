@@ -919,6 +919,22 @@ async def _why_missing(
     )
 
 
+async def _structure_or_why_missing(
+    title_number: int, date: str, params: dict[str, str], *, subpart: str | None, part: str | None
+) -> Any:
+    """A structure answer; after eCFR's "not found" for a part or subpart, the reason
+    _why_missing gives (reserved, or in a reserved chapter) when it has one."""
+    try:
+        return await _get_json(f"/api/versioner/v1/structure/{date}/title-{title_number}.json", params,
+                               timeout=DEFAULT_TIMEOUT_STRUCTURE)
+    except SourceNotFoundError as e:
+        if subpart or part:
+            why = await _why_missing(title_number, date, section=None, subpart=subpart, part=part)
+            if why:
+                raise SourceNotFoundError(why) from e
+        raise
+
+
 def _title48_chapter(part: Any) -> str | None:
     """Title 48 chapter that owns a part: FAR parts 1-99, then part // 100."""
     number = _safe_int(str(part).split(".")[0]) if part is not None else None
@@ -1204,7 +1220,7 @@ async def get_cfr_structure(
     if subpart:
         params["subpart"] = subpart
 
-    tree = _safe_dict(await _get_json(path, params, timeout=DEFAULT_TIMEOUT_STRUCTURE))
+    tree = _safe_dict(await _structure_or_why_missing(title_number, date, params, subpart=subpart, part=part))
     if appendix:
         # eCFR's structure endpoint has no appendix filter; find it in the tree.
         found: list[dict[str, Any]] = []
@@ -1594,15 +1610,29 @@ async def search_cfr(
 _EXCERPT_TAGS = re.compile(r"<[^>]+>")
 
 
+def _plain_text(text: str) -> str:
+    """eCFR's search highlights (<strong>) dropped, entities decoded, whitespace collapsed."""
+    return " ".join(html.unescape(_EXCERPT_TAGS.sub("", text)).split())
+
+
+def _plain_headings(headings: Any) -> Any:
+    """A search hit's headings with eCFR's highlight tags removed (text values only)."""
+    if not isinstance(headings, dict):
+        return headings
+    return {k: _plain_text(v) if isinstance(v, str) else v for k, v in headings.items()}
+
+
 def _plain_excerpts(data: dict[str, Any]) -> dict[str, Any]:
-    """eCFR's excerpts carry HTML highlight tags; send plain text."""
+    """eCFR's excerpts and headings carry HTML highlight tags; send plain text."""
     data = dict(data)
     rows = []
     for row in _as_list(data.get("results")):
         row = dict(_safe_dict(row))
         excerpt = row.get("full_text_excerpt")
         if isinstance(excerpt, str):
-            row["full_text_excerpt"] = " ".join(html.unescape(_EXCERPT_TAGS.sub("", excerpt)).split())
+            row["full_text_excerpt"] = _plain_text(excerpt)
+        if "headings" in row:
+            row["headings"] = _plain_headings(row["headings"])
         # Drop the empty levels (subtitle, subject_group...) eCFR lists on every hit.
         for key in ("hierarchy", "hierarchy_headings", "headings"):
             if isinstance(row.get(key), dict):
@@ -2263,11 +2293,7 @@ async def list_sections_in_part(
     if subpart:
         params["subpart"] = subpart
 
-    structure = await _get_json(
-        f"/api/versioner/v1/structure/{date}/title-{title_number}.json",
-        params,
-        timeout=DEFAULT_TIMEOUT_STRUCTURE,
-    )
+    structure = await _structure_or_why_missing(title_number, date, params, subpart=subpart, part=part_number)
 
     entries: list[dict[str, Any]] = []
     subparts: list[dict[str, Any]] = []
@@ -2480,7 +2506,9 @@ async def _defined_elsewhere(query: str, date: str, chapter: str = "1") -> list[
     data = await _get_json("/api/search/v1/results", params)
     newest: dict[str, dict[str, Any]] = {}
     for row in _as_list(_safe_dict(data).get("results")):
-        row = _safe_dict(row)
+        row = dict(_safe_dict(row))
+        if "headings" in row:
+            row["headings"] = _plain_headings(row["headings"])
         section = _safe_dict(row.get("hierarchy")).get("section")
         if not section or section == "2.101":
             continue

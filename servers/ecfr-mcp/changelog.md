@@ -2,6 +2,12 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.32 — 2026-12-21
+- search_cfr and find_far_definition headings are plain text (no highlight tags).
+- get_cfr_structure and list_sections_in_part say when a part is reserved.
+- The copy loader asks for compression itself; old setup code removed.
+- Loader keeps going when one title fails; refreshed AI-platform address ranges.
+
 ## 1.1.31 — 2026-12-21
 
 - Reserved Title 48 chapters (51, 53), parts and sections in a reserved range (FAR parts 20-21, AIDAR 752.7016-752.7024) now say they are reserved instead of "not a valid chapter" or "check the number".

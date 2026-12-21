@@ -1,7 +1,7 @@
 name: eCFR hosted tests
 
-# The hosted eCFR Worker answers most tool calls from a D1 copy of the current
-# eCFR and forwards the rest to the Python server. This checks the loader
+# The hosted eCFR server answers most tool calls from a SQLite copy of the
+# current eCFR on the origin server and the rest from eCFR live. This checks the loader
 # offline, the Worker's types and tests, and parity with the Python server:
 # every case in deploy/ecfr/test/fixture-cases.json is sent to both, compared
 # byte for byte, over a small recording built from the package's own eCFR XML

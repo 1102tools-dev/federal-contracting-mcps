@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) James Jenrette / 1102tools
-"""Keep a copy of the current eCFR in D1 for the hosted eCFR Worker.
+"""Keep the origin server's SQLite copy of the current eCFR for the hosted eCFR server.
 
 record: download one date's eCFR (titles, agencies, every title's structure,
 every part's XML as eCFR answers ?part=X) into a recording directory, one XML
@@ -55,11 +55,9 @@ when its latest_issue_date moves, and anything 20 hours old is fetched again,
 so every list is re-read at least daily. Nothing is fetched while eCFR is
 importing. No database target.
 
-Targets: --local PATH (a sqlite file with schema.sql) or --remote (the D1 HTTP
-API with CLOUDFLARE_D1_TOKEN, CLOUDFLARE_ACCOUNT_ID, and the database id from
---database-id, ECFR_D1_DATABASE_ID or deploy/ecfr/wrangler.jsonc
-env.production). Remote runs add up every result's meta.rows_written and stop
-once a run passes --max-rows (default 200,000).
+Target: --local PATH (a sqlite file with schema.sql; the origin server's copy
+is one). Each write is one transaction. --max-rows stops a run once it has
+written more rows than that (no cap by default).
 """
 
 from __future__ import annotations
@@ -68,14 +66,11 @@ import argparse
 import hashlib
 import html
 import json
-import os
 import re
 import sqlite3
 import sys
 import time
 import traceback
-import urllib.error
-import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date as Date, datetime, timedelta, timezone
@@ -95,14 +90,19 @@ from ecfr_mcp._xml_text import _GROUP_KEYS, _SECTION_DIVS, _Unit, _tag  # noqa: 
 BASE = "https://www.ecfr.gov"
 V = "/api/versioner/v1"
 USER_AGENT = "ecfr-mcp-loader (+https://github.com/1102tools-dev/federal-contracting-mcps)"
+# Sent on every request, not left to the HTTP library's defaults: eCFR answers
+# 406 to a request that doesn't accept compression. httpx decodes gzip/deflate.
+REQUEST_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "application/json, application/xml;q=0.9, */*;q=0.8",
+    "Accept-Encoding": "gzip, deflate",
+}
 XML_GAP = 3.0  # seconds after the previous XML request completes (docs/pacing.md)
 JSON_GAP = 0.6
-STATEMENT_BYTES = 90_000  # D1 allows 100 KB per SQL statement
-REQUEST_BYTES = 900_000   # SQL per D1 HTTP API request
+STATEMENT_BYTES = 90_000  # SQL per statement; content over CONTENT_BYTES is split into chunks rows
 CONTENT_BYTES = 85_000    # content (or a doc piece) over this goes to chunks
 PAGE_ROWS = 5_000         # stored rows read per query
-MAX_ROWS = 200_000        # default --max-rows for remote runs
-NODE_WRITES = 3           # D1 rows written per node row: the row, its primary-key index, nodes_identifier
+NODE_WRITES = 3           # rows counted per node row in --max-rows estimates: the row, its primary-key index, nodes_identifier
 VERIFY_GROUPS = 7         # the safety net sees every title once a week
 REFRESH_FAILS_IN_A_ROW = 3  # refresh: this many titles failing one after another stops the run
 DOC_AGENCIES = "agencies.json"
@@ -149,7 +149,7 @@ class Fetcher:
     """One eCFR request at a time: XML 3 s after the previous one completes, JSON 0.6 s apart."""
 
     def __init__(self, client: httpx.Client | None = None, sleep: Callable[[float], None] = time.sleep):
-        self.client = client or httpx.Client(base_url=BASE, headers={"User-Agent": USER_AGENT}, timeout=600.0)
+        self.client = client or httpx.Client(base_url=BASE, headers=REQUEST_HEADERS, timeout=600.0)
         self.sleep = sleep
         self.last_xml_end = 0.0
         self.last_json_start = 0.0
@@ -170,7 +170,7 @@ class Fetcher:
             self.last_json_start = started
             self.requests += 1
             try:
-                r = self.client.get(path, params=params or {})
+                r = self.client.get(path, params=params or {}, headers=REQUEST_HEADERS)
             except httpx.HTTPError as exc:
                 status, body, error = None, b"", f"{type(exc).__name__}: {exc}"
             else:
@@ -588,7 +588,7 @@ def title_rows(nodes: dict[str, Node], fetch: Callable[[Node], tuple[int, str] |
     return rows, problems, counts
 
 
-# ---------- D1 ----------
+# ---------- the copy (SQLite, schema.sql) ----------
 
 def quote(value: Any) -> str:
     if value is None:
@@ -608,7 +608,7 @@ def size(text: str) -> int:
 
 
 def upserts(table: str, columns: tuple[str, ...], key: tuple[str, ...], rows: list[list[Any]]) -> list[str]:
-    """Multi-row upserts, each under the D1 statement limit. An existing row is
+    """Multi-row upserts, each under STATEMENT_BYTES. An existing row is
     updated in place (not deleted and re-inserted as INSERT OR REPLACE would)."""
     head = f"INSERT INTO {table} ({', '.join(columns)}) VALUES "
     rest = [c for c in columns if c not in key]
@@ -650,8 +650,6 @@ NODE_KEY = ("title", "key")
 class Target:
     """What every database target shares: the rows-written count and its cap."""
 
-    target = "local"
-
     def __init__(self, max_rows: int | None = None):
         self.max_rows = max_rows
         self.rows_written = 0
@@ -669,7 +667,8 @@ class Target:
 
 
 class LocalD1(Target):
-    """A sqlite file with schema.sql applied, for wrangler dev, tests and parity runs."""
+    """A sqlite file with schema.sql applied: the origin server's copy, tests and parity runs.
+    (The name is the one every loader here uses for its local SQLite target.)"""
 
     def __init__(self, path: Path | str, max_rows: int | None = None):
         super().__init__(max_rows)
@@ -699,106 +698,6 @@ class LocalD1(Target):
         return written
 
 
-class RemoteD1(Target):
-    """The D1 HTTP API /query endpoint (what wrangler d1 execute --remote uses).
-
-    Every result's meta.rows_written is added up; a result without it stops the
-    run, and so does passing max_rows. Statements are idempotent upserts and
-    deletes, so a retried request after a lost answer does no harm.
-    """
-
-    target = "remote"
-
-    def __init__(self, database_id: str, token: str, account_id: str, max_rows: int | None = MAX_ROWS,
-                 post: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-                 sleep: Callable[[float], None] = time.sleep):
-        super().__init__(max_rows)
-        self.url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/d1/database/{database_id}/query"
-        self.token = token
-        self.post = post or self._http
-        self.sleep = sleep
-        self.calls = 0
-
-    def _http(self, payload: dict[str, Any]) -> dict[str, Any]:
-        data = json.dumps(payload).encode("utf-8")
-        for attempt in range(4):
-            request = urllib.request.Request(self.url, data=data, method="POST", headers={
-                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
-                "User-Agent": "1102tools-ecfr-loader"})
-            try:
-                with urllib.request.urlopen(request, timeout=120) as response:
-                    return json.loads(response.read())
-            except urllib.error.HTTPError as exc:
-                detail = exc.read()[:1000].decode("utf-8", "replace")
-                if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
-                    self.sleep(5 * (attempt + 1))
-                    continue
-                raise RuntimeError(f"D1 HTTP API returned {exc.code}: {detail}") from None
-            except urllib.error.URLError as exc:
-                if attempt < 3:
-                    self.sleep(5 * (attempt + 1))
-                    continue
-                raise RuntimeError(f"D1 HTTP API unreachable: {exc.reason}") from None
-        raise AssertionError("unreachable")
-
-    def _results(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        self.calls += 1
-        body = self.post(payload)
-        if not body.get("success"):
-            raise RuntimeError(f"D1 query failed: {json.dumps(body.get('errors'))[:1000]}")
-        results = body.get("result")
-        if not isinstance(results, list) or not results or any(
-                not isinstance((r.get("meta") or {}).get("rows_written"), int) for r in results):
-            raise RuntimeError("D1 write metrics unavailable (no meta.rows_written); stopping before any further writes")
-        self.rows_read += sum(int((r.get("meta") or {}).get("rows_read") or 0) for r in results)
-        self.count(sum(r["meta"]["rows_written"] for r in results))
-        return results
-
-    def query(self, sql: str, params: tuple | list = ()) -> list[dict[str, Any]]:
-        return self._results({"sql": sql, "params": list(params)})[0].get("results") or []
-
-    def execute(self, statements: list[str]) -> int:
-        before = self.rows_written
-        batch: list[str] = []
-        used = 0
-        for statement in statements:
-            length = size(statement) + 1
-            if length > STATEMENT_BYTES + 1:
-                raise ValueError(f"statement of {length:,} bytes is over the D1 limit")
-            if batch and used + length > REQUEST_BYTES:
-                self._results({"sql": "\n".join(batch)})
-                batch, used = [], 0
-            batch.append(statement)
-            used += length
-        if batch:
-            self._results({"sql": "\n".join(batch)})
-        return self.rows_written - before
-
-
-def wrangler_config() -> dict[str, Any]:
-    return json.loads(re.sub(r"^\s*//.*$", "", (WORKER_DIR / "wrangler.jsonc").read_text(), flags=re.M))
-
-
-def database_id(argument: str | None) -> str:
-    value = argument or os.environ.get("ECFR_D1_DATABASE_ID")
-    if not value:
-        databases = wrangler_config().get("env", {}).get("production", {}).get("d1_databases") or []
-        value = next((d.get("database_id") for d in databases if d.get("binding") == "DB"), None) or (
-            databases[0].get("database_id") if databases else None)
-    if not value or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value):
-        raise SystemExit("Set --database-id or ECFR_D1_DATABASE_ID to the ecfr D1 database id "
-                         "(or add it to deploy/ecfr/wrangler.jsonc env.production d1_databases).")
-    return value
-
-
-def ensure_schema(db: Target) -> None:
-    """Remote: apply schema.sql once if the tables aren't there yet."""
-    have = {r["name"] for r in db.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if not {"titles", "nodes", "chunks", "docs", "meta"} <= have:
-        statements = [s.strip() + ";" for s in re.sub(r"--[^\n]*", "", SCHEMA.read_text()).split(";") if s.strip()]
-        db.execute(statements)
-
-
 # ---------- change-only writes ----------
 
 class Writer:
@@ -821,12 +720,7 @@ class Writer:
         digest = sha(stamp + chr(10).join(statements))[:8]
         final_version = f"{stamp}-{digest}"
         suffix = upserts("meta", ("key", "value"), ("key",), [["version", final_version]])
-        total_bytes = sum(size(s) + 1 for s in statements) + sum(size(s) + 1 for s in suffix)
-        if total_bytes > REQUEST_BYTES:
-            # Multi-batch writes span separate D1 requests: mark writing in batch 1
-            # so concurrent Worker reads skip the 24h edge cache during torn states.
-            prefix = upserts("meta", ("key", "value"), ("key",), [["version", f"writing-{stamp}-{digest}"]])
-            return self.db.execute(prefix + statements + suffix)
+        # One transaction (LocalD1.execute): readers see the old copy or the new one, never a torn state.
         return self.db.execute(statements + suffix)
 
     def stored_nodes(self, title: int, columns: tuple[str, ...] = ("key", "chunks", "hash")) -> dict[str, dict[str, Any]]:
@@ -930,9 +824,7 @@ class Writer:
                 planned += 1
                 title_changed = True
         if statements:
-            planned += 1  # meta version (plus 1 more if multi-batch)
-            if sum(size(s) + 1 for s in statements) > REQUEST_BYTES - 512:
-                planned += 1
+            planned += 1  # meta version
         self.db.room(planned, f"Title {title}")
         written = self.write(statements)
         return {"title": title, "changed": len(changed), "deleted": len(removed), "title_row": title_changed,
@@ -1528,18 +1420,7 @@ def save_lists(out: Path, fetcher: Fetcher, titles: list[int] | None = None, day
 
 
 def target(args: argparse.Namespace) -> Target:
-    if args.remote:
-        token = os.environ.get("CLOUDFLARE_D1_TOKEN") or os.environ.get("CLOUDFLARE_API_TOKEN")
-        if not token:
-            raise SystemExit("Set CLOUDFLARE_D1_TOKEN.")
-        account = os.environ.get("CLOUDFLARE_ACCOUNT_ID") or wrangler_config().get("account_id")
-        db = RemoteD1(database_id(args.database_id), token, account,
-                      max_rows=MAX_ROWS if args.max_rows is None else args.max_rows)
-        ensure_schema(db)
-        return db
-    if args.local:
-        return LocalD1(args.local, max_rows=args.max_rows)
-    raise SystemExit("Pass --remote or --local PATH.")
+    return LocalD1(args.local, max_rows=args.max_rows)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1559,11 +1440,8 @@ def main(argv: list[str] | None = None) -> int:
                        ("verify", "today's safety-net slice: whole-title XML vs stored hashes"),
                        ("audit", "real part answers for derived parts, change-only, resumable")):
         p = sub.add_parser(name, help=text)
-        where = p.add_mutually_exclusive_group(required=True)
-        where.add_argument("--remote", action="store_true", help="write to the ecfr D1 database")
-        where.add_argument("--local", type=Path, help="write to this sqlite file")
-        p.add_argument("--database-id")
-        p.add_argument("--max-rows", type=int, help=f"stop once a run writes more rows (remote default {MAX_ROWS:,})")
+        p.add_argument("--local", type=Path, required=True, help="write to this sqlite file")
+        p.add_argument("--max-rows", type=int, help="stop once a run writes more rows (default: no cap)")
         p.add_argument("--titles", type=int, nargs="*")
         p.add_argument("--json", type=Path, help="also write the run's stats here")
         if name == "build":
@@ -1613,7 +1491,7 @@ def main(argv: list[str] | None = None) -> int:
         log(f"stopped: {exc}")
         stats["stopped"] = str(exc)
         code = 2
-    except Exception as exc:  # D1 or eCFR trouble: still say what was written
+    except Exception as exc:  # copy or eCFR trouble: still say what was written
         log(traceback.format_exc())
         stats["error"] = f"{type(exc).__name__}: {exc}"
         code = 1
@@ -1623,8 +1501,6 @@ def main(argv: list[str] | None = None) -> int:
         code = 1
     stats["rows_written"] = db.rows_written
     stats["rows_read"] = db.rows_read
-    if isinstance(db, RemoteD1):
-        stats["d1_requests"] = db.calls
     log(f"rows written: {db.rows_written:,}")
     text = json.dumps(stats, indent=2, default=str)
     print(text)
