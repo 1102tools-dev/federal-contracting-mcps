@@ -2364,3 +2364,50 @@ test("an agency's official name (\"Department of Veterans Affairs\", \"U.S. Depa
     assert.equal((await summarizeOpportunities(db, {agency, group_by: "agency"}, NOW) as any).total_matches, want.length, agency);
   }
 });
+
+test("natural agency spellings (\"U.S. Coast Guard\", \"U.S. Army Corps of Engineers\", \"(DARPA)\", \"Department of Defense Education Activity\") find all their notices", async () => {
+  // December 2026: SAM.gov writes "US COAST GUARD", "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY  (DARPA)" (two spaces),
+  // "DEPT OF DEFENSE EDUCATION ACTIVITY (DODEA)", and USACE offices as "ENDIST ..."; live answers were
+  // "U.S. Coast Guard" 1 of 211 (only an office spelled "U.S. COAST GUARD"), "U.S. Army Corps of Engineers" 0 of 917,
+  // "Defense Advanced Research Projects Agency (DARPA)" 0, "Department of Defense Education Activity" 0.
+  const rows = [
+    notice(51, {title: "USCG buy", department: "HOMELAND SECURITY, DEPARTMENT OF", sub_tier: "US COAST GUARD", office: "SFLC PROCUREMENT BRANCH 3"}),
+    notice(52, {title: "USCG office buy", department: "HOMELAND SECURITY, DEPARTMENT OF", sub_tier: "US COAST GUARD", office: "U.S. COAST GUARD"}),
+    notice(53, {title: "USACE buy", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W071 ENDIST NASHVILLE"}),
+    notice(54, {title: "DARPA buy", department: "DEPT OF DEFENSE", sub_tier: "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY  (DARPA)", office: "DEF ADVANCED RESEARCH PROJECTS AGCY"}),
+    notice(55, {title: "DODEA buy", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF DEFENSE EDUCATION ACTIVITY (DODEA)", office: "DODEA HQ"}),
+    notice(56, {title: "CBP buy", department: "HOMELAND SECURITY, DEPARTMENT OF", sub_tier: "US CUSTOMS AND BORDER PROTECTION", office: "BORDER ENFORCEMENT CONTRACTING DIVISION"}),
+    notice(57, {title: "Embassy buy", department: "STATE, DEPARTMENT OF", sub_tier: "STATE, DEPARTMENT OF", office: "U.S.EMBASSY GUATEMALA CITY"}),
+    notice(58, {title: "USPS buy", department: "POSTAL SERVICE", sub_tier: "POSTAL SERVICE", office: "SUPPLY MANAGEMENT"}),
+    notice(59, {title: "HHS buy", department: "HEALTH AND HUMAN SERVICES, DEPARTMENT OF", sub_tier: "NATIONAL INSTITUTES OF HEALTH", office: "NIH NCI"}),
+    notice(60, {title: "Ogden buy", department: "DEPT OF DEFENSE", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA  AVIATION AT OGDEN, UT"}),
+    notice(61, {title: "AFNWC buy", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE AIR FORCE", office: "FA8221  AFNWC   PZBB"}),
+  ];
+  const db = database(true, rows);
+  const cases: [string, number[]][] = [
+    ["U.S. Coast Guard", [51, 52]],
+    ["United States Coast Guard", [51, 52]],
+    ["US Coast Guard", [51, 52]],
+    ["U.S. Army Corps of Engineers", [53]],
+    ["Army Corps of Engineers", [53]],
+    ["Defense Advanced Research Projects Agency (DARPA)", [54]],
+    ["Department of Defense Education Activity", [55]],
+    ["U.S. Customs & Border Protection", [56]],
+    ["U.S. Embassy Guatemala City", [57]],
+    ["United States Postal Service", [58]],
+    ["Health & Human Services", [59]],
+    // SAM.gov's doubled spaces ("DLA  AVIATION AT OGDEN, UT": 0 of 468 live for the single-spaced name).
+    ["DLA Aviation at Ogden", [60]],
+    ["DLA  AVIATION AT OGDEN, UT", [60]],
+    ["FA8221 AFNWC PZBB", [61]],
+    // Unchanged: plain and partial agency text.
+    ["Coast Guard", [51, 52]],
+    ["ENDIST", [53]],
+    ["DARPA", [54]],
+    ["Guatemala", [57]],
+  ];
+  for (const [agency, want] of cases) {
+    assert.deepEqual(ids(await searchOpportunities(db, {agency}, NOW)).sort(), want, agency);
+    assert.equal((await summarizeOpportunities(db, {agency, group_by: "sub_tier"}, NOW) as any).total_matches, want.length, agency);
+  }
+});

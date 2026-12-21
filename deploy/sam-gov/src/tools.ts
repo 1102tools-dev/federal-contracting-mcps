@@ -403,8 +403,48 @@ function samAgencySpelling(agency: string): string | undefined {
   return undefined;
 }
 
+/** Agency text upper-cased, periods dropped, "&" written AND, single spaces. */
+function normalizeAgencyText(agency: string): string {
+  return agency.trim().toUpperCase().replace(/\./g, "").replace(/\s*&\s*/g, " AND ").replace(/\s+/g, " ").trim();
+}
+
+/** Leading "U.S.", "US", "United States" (after normalizeAgencyText). */
+const US_PREFIX = /^(?:THE )?(?:U S|US|UNITED STATES) (?=\S)/;
+
+/** Names users write for the Army Corps of Engineers, whose districts post as "ENDIST ..." offices. */
+const USACE_ALIASES = new Set<string>(["ARMY CORPS OF ENGINEERS", "ARMY CORPS OF ENGINEERS (USACE)"]);
+
+/** "USACE" for a written-out Corps of Engineers name, else the text unchanged. */
+function agencyAliasKey(agency: string): string {
+  const core = normalizeAgencyText(agency).replace(US_PREFIX, "");
+  return USACE_ALIASES.has(core) ? "USACE" : agency;
+}
+
+/** Other ways SAM.gov may spell agency text, for text no acronym or official name covers. SAM.gov writes
+ *  "US COAST GUARD", "DEFENSE ADVANCED RESEARCH PROJECTS AGENCY  (DARPA)" (two spaces) and
+ *  "DEPT OF DEFENSE EDUCATION ACTIVITY (DODEA)", so "U.S. Coast Guard" matched only an office spelled
+ *  "U.S. COAST GUARD" (December 2026: 1 of 211), and the DARPA and DoDEA names matched nothing. The first
+ *  spelling is the text itself, so every notice it matched before still matches. */
+function agencySpellingVariants(agency: string): string[] {
+  const n = normalizeAgencyText(agency);
+  const core = n.replace(US_PREFIX, "");
+  const out = [agency.trim().replace(/\s+/g, " "), n, core];
+  const dept = /^(?:DEPARTMENT|DEPT) OF (?:THE )?(.+)$/.exec(core);
+  if (dept) out.push(`DEPT OF ${dept[1]}`, `${dept[1]}, DEPARTMENT OF`);
+  if (core !== n) out.push(`US ${core}`, `UNITED STATES ${core}`);
+  for (const v of [...out]) if (v.includes(" (")) out.push(v.replace(/ \(/g, "  ("));
+  const seen = new Set<string>();
+  return out.filter(v => {
+    const k = v.toUpperCase();
+    if (!v || seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
 /** Expands a whole-input federal agency acronym (or official department name) to its canonical SAM.gov term(s). */
 export function expandAgencyTerms(agency: string): string[] {
+  agency = agencyAliasKey(agency);
   const spelled = samAgencySpelling(agency);
   if (spelled) return [spelled];
   const key = agency.trim().toUpperCase();
@@ -412,7 +452,12 @@ export function expandAgencyTerms(agency: string): string[] {
     const mapped = AGENCY_ACRONYM_MAP[key];
     return Array.isArray(mapped) ? [...mapped] : [mapped as string];
   }
-  return [agency];
+  const variants = agencySpellingVariants(agency);
+  const exact = variants.find(v => CANONICAL_DEPARTMENTS.has(v.toUpperCase()) || CANONICAL_SUB_TIERS.has(v.toUpperCase()));
+  if (exact) return [exact.toUpperCase()];
+  // A spelling that contains another one adds no match (LIKE '%COAST GUARD%' already covers "US COAST GUARD").
+  const upper = variants.map(v => v.toUpperCase());
+  return variants.filter((_, i) => !upper.some((u, j) => j !== i && upper[i].includes(u)));
 }
 
 /** Returns the exact canonical SAM.gov department string if `agency` maps to one of the
@@ -439,7 +484,7 @@ export function canonicalSubTier(agency: string | undefined): string | undefined
  *  USACE) has verified 100% containment under that sub_tier. */
 export function parentSubTierForOfficeAgency(agency: string | undefined): string | undefined {
   if (!agency) return undefined;
-  return OFFICE_AGENCY_PARENT_SUB_TIER[agency.trim().toUpperCase()];
+  return OFFICE_AGENCY_PARENT_SUB_TIER[agencyAliasKey(agency).trim().toUpperCase()];
 }
 
 /** Most agencies one comma list may name in the Explorer and in alerts. */
@@ -516,7 +561,7 @@ export function agencyPredicate(
   const officeCol = columns.find(c => c === "office" || c.endsWith(".office"));
   const effectiveCols = (parentSub && subTierCol && officeCol)
     ? [officeCol]
-    : (agency.trim().toUpperCase() === "USACE"
+    : (agencyAliasKey(agency).trim().toUpperCase() === "USACE"
         ? (() => {
             const nonDept = columns.filter(c => c !== "department" && !c.endsWith(".department"));
             if (!nonDept.length) return columns;
@@ -531,17 +576,23 @@ export function agencyPredicate(
     // Explorer changes give the same rows for the same agency text. opts.escapeWildcards is
     // kept for call-site compatibility; stripping them silently changed the match.
     void opts;
-    const escaped = term.replace(/[\\%_]/g, c => `\\${c}`);
+    // SAM.gov names often carry doubled spaces ("DLA  AVIATION AT OGDEN, UT": 195 offices, ~2,000 active
+    // notices in December 2026), so "DLA Aviation at Ogden" matched none of its 468 notices. Text with spaces
+    // is matched with runs of spaces read as one; replace() runs only on names that have a doubled space.
+    const spaced = /\s/.test(term.trim());
+    const text = spaced ? term.trim().replace(/\s+/g, " ") : term;
+    const col = (c: string) => spaced ? `(CASE WHEN instr(${c}, '  ') > 0 THEN replace(replace(${c}, '  ', ' '), '  ', ' ') ELSE ${c} END)` : c;
+    const escaped = text.replace(/[\\%_]/g, c => `\\${c}`);
     const like = `%${escaped}%`;
     if (new TextEncoder().encode(like).length <= 50) {
       for (const c of effectiveCols) {
-        clauses.push(`${c} LIKE ? ESCAPE '\\'`);
+        clauses.push(`${col(c)} LIKE ? ESCAPE '\\'`);
         params.push(like);
       }
     } else {
-      const needle = term.toLowerCase();
+      const needle = text.toLowerCase();
       for (const c of effectiveCols) {
-        clauses.push(`instr(lower(${c}), ?) > 0`);
+        clauses.push(`instr(lower(${col(c)}), ?) > 0`);
         params.push(needle);
       }
     }

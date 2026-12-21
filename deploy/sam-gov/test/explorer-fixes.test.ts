@@ -88,8 +88,9 @@ test("D3: agency text over 50 bytes searches instead of failing with a 503", asy
   const lower: any = await (await get(env, "search?scope=active&agency=blind%20or%20severely")).json();
   assert.equal(lower.total_matches, 1);
   // Short text keeps the faster LIKE; long text switches to instr().
-  assert.ok(seen.some(sql => /department LIKE/.test(sql)));
-  assert.ok(seen.some(sql => /instr\(lower\(o\.department\)/.test(sql)));
+  // (Text with spaces reads SAM.gov's doubled spaces as one, so the column may be wrapped in a CASE.)
+  assert.ok(seen.some(sql => /(?:o\.department|o\.department END\)) LIKE/.test(sql)));
+  assert.ok(seen.some(sql => /instr\(lower\((?:o\.department\)|\(CASE WHEN instr\(o\.department)/.test(sql)));
 });
 
 test("D5: open-only drops no-deadline notices posted over a year ago", async () => {
@@ -1200,6 +1201,30 @@ test("Explorer: an agency's official name (\"Department of Veterans Affairs\") f
       assert.equal(res.status, 200, agency);
       const body = await res.json() as any;
       if (endpoint === "search") assert.deepEqual(body.opportunities.map((o: any) => o.title), want, agency);
+      else assert.equal(body.totals.active, want.length, agency);
+    }
+  }
+});
+
+test("Explorer: \"U.S. Coast Guard\", \"U.S. Army Corps of Engineers\" and single-spaced office names find all their notices", async () => {
+  // December 2026: "U.S. Coast Guard" matched 1 of 211 Coast Guard notices (an office spelled "U.S. COAST GUARD"),
+  // and "U.S. Army Corps of Engineers" matched none of USACE's 917.
+  const db = liveDb([
+    notice(1111, {title: "USCG buy", department: "HOMELAND SECURITY, DEPARTMENT OF", sub_tier: "US COAST GUARD", office: "SFLC PROCUREMENT BRANCH 3"}),
+    notice(1112, {title: "USCG office buy", department: "HOMELAND SECURITY, DEPARTMENT OF", sub_tier: "US COAST GUARD", office: "U.S. COAST GUARD"}),
+    notice(1113, {title: "USACE buy", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W071 ENDIST NASHVILLE"}),
+    notice(1114, {title: "Ogden buy", department: "DEPT OF DEFENSE", sub_tier: "DEFENSE LOGISTICS AGENCY", office: "DLA  AVIATION AT OGDEN, UT"}),
+    notice(1115, {title: "Utah buy", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W6QM UTAH NG"}),
+  ]);
+  // "DLA Aviation at Ogden, UT" (SAM.gov has two spaces after DLA) used to fail the whole-name check, split at
+  // the comma, and match every name containing "UT".
+  for (const [agency, want] of [["U.S. Coast Guard", ["USCG buy", "USCG office buy"]], ["U.S. Army Corps of Engineers", ["USACE buy"]], ["DLA Aviation at Ogden, UT", ["Ogden buy"]]] as const) {
+    for (const endpoint of ["search", "overview"]) {
+      const url = new URL(`https://sam.1102tools.com/api/explorer/${endpoint}?scope=active&agency=${encodeURIComponent(agency)}`);
+      const res = await handleExplorerApi(new Request(url.toString()), url, db, [], null, "v1");
+      assert.equal(res.status, 200, agency);
+      const body = await res.json() as any;
+      if (endpoint === "search") assert.deepEqual(body.opportunities.map((o: any) => o.title).sort(), [...want], agency);
       else assert.equal(body.totals.active, want.length, agency);
     }
   }
