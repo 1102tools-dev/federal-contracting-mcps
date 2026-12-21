@@ -623,6 +623,21 @@ def test_transaction_keyword_rule():
         assert bool(re.search(pat, text.lower())) is hit, text
 
 
+def test_keyword_matches_a_contract_number_prefix(srv):
+    # Fourth-round sweep 2026-12-21: live matches a keyword as a prefix of the contract number, ignoring case
+    # ("70B04C25F0000013": live 4 awards, the copy 0, so lookup_piid's fallback said "no match").
+    cnt = "/api/v2/search/spending_by_award_count/"
+    for words, want in ((["gs00q"], (0, 1)), (["GS00Q14"], (0, 1)), (["call"], (1, 0)), (["TO"], (3, 0)),
+                        (["GS00Q15"], (0, 0)), (["gs00 q"], (0, 0))):
+        srv._CACHE.clear()
+        r = ask(srv, "POST", cnt, {"filters": {"keywords": words}})["answer"]["results"]
+        assert (r["contracts"], r["idvs"]) == want, words
+    a = ask(srv, "POST", "/api/v2/search/spending_by_award/", {
+        "filters": {"keywords": ["to"], "award_type_codes": ["A", "B", "C", "D"]}, "fields": ["Award ID"],
+        "sort": "Award ID", "order": "asc"})["answer"]
+    assert [r["Award ID"] for r in a["results"]] == ["TO1", "TO2", "TO9"]
+
+
 def test_keyword_match_is_a_phrase_prefix(srv):
     # Fourth-round sweep 2026-12-21: live matches a keyword's last word as a prefix; the copy matched an exact phrase
     # plus a plural ("software engineer" in FY2026: copy 15 contracts, live 238, which hold "software engineering").
@@ -713,6 +728,8 @@ def test_hot_same_transactions_and_idv_answers(hot, monkeypatch):
 
 ALL_TIME = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
 DISPLAY_CALLS = [
+    ("POST", "/api/v2/search/spending_by_award_count/", {"filters": {"keywords": ["gs00q"]}}),  # hot.piid_prefix
+    ("POST", "/api/v2/search/spending_by_award_count/", {"filters": {"keywords": ["TO"]}}),
     ("GET", "/api/v2/awards/CONT_AWD_TO1_4732_GS00Q14_4732/", None),  # child order: parent IDV row too
     ("GET", "/api/v2/awards/CONT_IDV_GS00Q14_4732/", None),
     ("GET", "/api/v2/awards/CONT_IDV_BPA1_4732/", None),

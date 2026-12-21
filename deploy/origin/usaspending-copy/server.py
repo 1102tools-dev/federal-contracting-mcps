@@ -806,8 +806,9 @@ def _rekey_text_conds(fts: sqlite3.Connection, terms: Any, words: Any,
                 hit |= {r["contract_award_unique_key"] for r in rows for c in NAME_COLS
                         if r[c] and _name_hits(body, toks[0], (str(r[c]).lower(), str(r[c]).lower()))}
             u = w.strip().upper()
-            if re.fullmatch(r"[0-9A-Z-]{6,}", u) and re.search(r"[0-9]", u):  # _piid_like_rowids
-                hit |= {r["contract_award_unique_key"] for r in rows if str(r["award_id_piid"] or "").upper() == u}
+            if re.fullmatch(r"[0-9A-Z-]+", u):  # _piid_like_rowids: a prefix of the contract number
+                hit |= {r["contract_award_unique_key"] for r in rows
+                        if str(r["award_id_piid"] or "").upper().startswith(u)}
         if pats:
             where.append("(a.contract_award_unique_key IN (SELECT unnest(?::VARCHAR[])) OR "
                          "regexp_matches(lower(coalesce(a.transaction_description, '')), ?))")
@@ -1787,16 +1788,29 @@ def _where_columns(where: list[str]) -> set[str]:
 
 
 def _piid_like_rowids(db: Any, words: list[Any]) -> set[int]:
-    """Contract numbers are not in the keyword index: a keyword that looks like one also matches it exactly,
-    through the PIID index. Prefix matches on contract numbers are not copied."""
+    """Contract numbers are not in the keyword index. Live also matches every keyword as a prefix of the award's
+    contract number, ignoring case. Fourth-round sweep 2026-12-21: the copy matched only a whole contract number,
+    so "70B04C25F0000013" (or "70b04c25f0000013") counted 0 awards, live 4 (70B04C25F00000133 to 139), and
+    lookup_piid's fallback search answered "no match"; a keyword such as "hhsn" missed every HHSN contract. A
+    keyword with a space or other character no contract number holds matches none. PIIDs are stored upper case."""
     out: set[int] = set()
     for w in words:
         w = str(w).strip().upper()
-        if re.fullmatch(r"[0-9A-Z-]{6,}", w) and re.search(r"[0-9]", w):
-            if _keys_ok(db):
-                out |= {r[0] for r in _piid_rows(db, w)}
-            else:
-                out |= {r[0] for r in db.execute("SELECT award_rowid FROM awards WHERE award_id_piid = ?", [w]).fetchall()}
+        if not re.fullmatch(r"[0-9A-Z-]+", w):
+            continue
+        if _hot("piid_prefix"):
+            # Sorted by PIID: the range reads only the row groups that hold the prefix.
+            rows = db.execute("SELECT award_rowid FROM hot.piid_prefix WHERE award_id_piid >= ? AND award_id_piid < ? "
+                              "AND starts_with(award_id_piid, ?) LIMIT ?",
+                              [w, w[:-1] + chr(ord(w[-1]) + 1), w, MAX_KEYWORD_MATCHES + 1]).fetchall()
+        elif _hot("award_display"):
+            raise Pass("keyword_piid_prefix")  # a hot file built before piid_prefix: a scan of every PIID is slow
+        else:
+            rows = db.execute("SELECT award_rowid FROM awards WHERE starts_with(award_id_piid, ?) LIMIT ?",
+                              [w, MAX_KEYWORD_MATCHES + 1]).fetchall()
+        if len(rows) > MAX_KEYWORD_MATCHES:
+            raise Pass("keyword_too_broad")
+        out |= {r[0] for r in rows}
     return out
 
 
