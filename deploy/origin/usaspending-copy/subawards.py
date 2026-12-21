@@ -241,6 +241,20 @@ def award_totals(award_id: str, award_info: Callable[[str], dict[str, Any]]) -> 
     return int(n), (total if n else None)
 
 
+def award_rows(award_id: str, award_info: Callable[[str], dict[str, Any]]) -> list[tuple]:
+    """The award's subaward rows as (subaward_number, amount, action_date), after award_totals' checks; or Pass.
+    dumpdb.py checks the database download's rows against these."""
+    n, _total = award_totals(award_id, award_info)
+    if n > MAX_ROWS:
+        raise Pass("subawards_too_many_rows")
+    con, _meta = ready()
+    rows = con.execute("SELECT subaward_number, sa_amount, sa_action_date FROM sub_contract WHERE sa_key = ?",
+                       [award_id]).fetchall()
+    if len(rows) != n:
+        raise Pass("subawards_rows_differ")
+    return rows
+
+
 def _money(v: Any) -> float | None:
     return None if v is None else float(v)
 

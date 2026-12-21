@@ -898,6 +898,89 @@ Run steps (on the Origin):
    `rm` the file to turn it off again). Watch `journalctl -u usaspending-copy-subawards` and the folder's `run.log`;
    `/health`'s `subawards.windows_over_max_age` lists windows that answers currently pass on.
 
+## USAspending's database download (off unless `USASPENDING_DUMP_DB`)
+
+USAspending publishes its whole database monthly as one zip (`usaspending-db_YYYYMMDD.zip`, about 190 GB): a
+PostgreSQL `pg_dump --format=directory` folder, `toc.dat` plus one gzip file of COPY text per table. It holds the
+tables live answers from, so the eight hosted tools the contracts copy could not answer exactly can be answered from
+it: search_recipients, autocomplete_recipient, get_recipient_profile, get_recipient_children, search_subawards,
+get_award_subaward_count, get_award_funding and get_award_detail's File C and subaward fields.
+
+No PostgreSQL restore: `dump_tables.py` reads `toc.dat` (archive versions 1.12 to 1.16), `dump_restore.py` streams
+each wanted table's file out of the zip (never unzipped), decompresses it in Python and has DuckDB read the COPY text
+from a pipe into Parquet, the columns the tools need only. The COPY escapes, NULLs, numerics, timestamps and arrays
+are converted exactly (arrays stay Postgres array text); each part's row count is checked against its lines and its
+end-of-data marker, so a cut-off or damaged file fails instead of loading short. `build_dump.py build` then makes one
+read-only DuckDB file, `verify` checks it against the Parquet, and `delta` makes the nightly file of what changed
+since the dump. `dumpdb.py` answers from them; `compare_dump.py` checks it against live.
+
+| Tool | Live endpoint | Dump tables used |
+|---|---|---|
+| search_recipients | POST /recipient/ | recipient_profile (amounts recomputed from transaction_search + the nightly delta) |
+| autocomplete_recipient | POST /autocomplete/recipient/ | recipient_profile (the rows the recipient index is built from) |
+| get_recipient_profile | GET /recipient/{hash-level}/ | recipient_lookup, recipient_profile, duns, transaction_search, ref_country_code |
+| get_recipient_children | GET /recipient/children/{uei or duns}/ | transaction_search, recipient_lookup, recipient_profile |
+| search_subawards | POST /subawards/ | subaward_search, award_search |
+| get_award_subaward_count | GET /awards/count/subaward/{id}/ | award_search.subaward_count (checked against subaward_search) |
+| get_award_funding | POST /awards/funding/ | financial_accounts_by_awards + treasury_appropriation_account, federal_account, object_class, ref_program_activity, submission_attributes, dabs_submission_window_schedule, agency, toptier_agency |
+| get_award_detail (File C, subawards) | GET /awards/{id}/ | the same File C tables + disaster_emergency_fund_code; award_search |
+
+What keeps answers exact after the dump's date (anything unproven passes with a reason):
+
+- the dump is at most 45 days old (`USASPENDING_DUMP_MAX_AGE_DAYS`);
+- recipients need the nightly delta for this dump, made today or yesterday from a contracts copy (and, for every
+  answer that includes assistance amounts, an assistance copy) current within 3 days. The delta replaces changed
+  transactions and adds new ones; profile amounts are recomputed the way the nightly restock does for both possible
+  restock days, and an answer passes when they differ. A recipient new since the dump, a name the newer data spells
+  differently, ties at a page edge, a newest transaction that is an assistance row (its business categories are not
+  computed here) all pass;
+- autocomplete answers only when every Elasticsearch shard would return every matching name (no more distinct
+  matches than its shard size) and both readings of the word splitter agree;
+- subawards: the files-based subaward copy holds the same rows for the award (its date then stands), or the dump is
+  at most 3 days old (`USASPENDING_DUMP_SUBAWARDS_MAX_AGE_DAYS`);
+- File C: USAspending's submission snapshot (`ref/filec_submissions.json`, under 24 hours old) shows no submission
+  the dump lacks or that was published again since, no File C row USAspending could still link to the award, and the
+  award's agencies agree with the contracts copy.
+
+Each of the eight paths asks the download first and falls back to the handler it had (the File C and subaward copies,
+or a pass); when both pass the download's reason is reported. Recipient answers carry the delta's contracts date,
+subaward answers the subaward copy's date (or the dump's), File C answers the copy's date. Nothing changes until
+`USASPENDING_DUMP_DB` is set; the tools move to the copy only when they are added to `USASPENDING_COPY_TOOLS` after
+`compare_dump.py` matches.
+
+### Size and time (estimates until the inventory measures the real zip)
+
+`dump_restore.py plan` prints per-table estimates from the zip's real member sizes (assumed: gzip text 6x, Parquet
+0.12x of the text, 120 MB/s parse). Before it: transaction_search is most of the work (perhaps 50 to 80 GB of the
+zip, read once as a stream; 26 of its columns kept); the other tables together are a few GB. Expect Parquet of 40 to
+80 GB, a query file of about the same, and DuckDB temp files; peak extra disk about 150 to 200 GB beside the zip.
+Convert about 3 to 6 hours, build 1 to 2 hours, verify minutes; the nightly delta minutes. DuckDB runs with 2 threads
+and 2 to 3 GB of memory, under `nice`, one table at a time. Nothing is deleted: the new files go to a new folder
+beside the current copy.
+
+### Running it (in the copy's image, no network)
+
+    IMG=<the copy image>; Z=<folder holding the zip>; W=<new work folder on the data disk>
+    run() { docker run --rm --network none --memory 6g --cpus 2 --init -v "$Z":/zip:ro -v "$W":/w "$IMG" nice python3 -I "$@"; }
+    run dump_restore.py inventory /zip/usaspending-db_YYYYMMDD.zip /w/work      # reads toc.dat only; inventory.json
+    run dump_restore.py plan /w/work /w/parquet                                  # sizes, order, disk check
+    run dump_restore.py convert /zip/usaspending-db_YYYYMMDD.zip /w/work /w/parquet   # resumable; exit 1 on any failed part
+    run build_dump.py build /w/parquet /w/dump.duckdb --temp /w/tmp               # verifies before renaming into place
+    run build_dump.py verify /w/dump.duckdb --parquet /w/parquet
+
+Nightly, after the contracts (and assistance) sync, with the copy files mounted read-only:
+
+    run build_dump.py delta /w/dump.duckdb /w/delta.duckdb --copy <copy.duckdb> --assistance <assistance.duckdb> \
+        --changes-through <the copy's data date> --checked-through <the assistance copy's checked-through date>
+
+Then a side-by-side query service with `USASPENDING_DUMP_DB=/w/dump.duckdb` and
+`USASPENDING_DUMP_DELTA_DB=/w/delta.duckdb` mounted read-only, and
+`python3 compare_dump.py --copy-url <its URL>` (at most 100 live requests, 2 s apart, stops on a 403). Tools that
+match go into `USASPENDING_COPY_TOOLS` in one batch.
+
+`tests/make_dump_fixture.py` remakes the small synthetic download the tests read (`tests/fixtures/`) with any
+PostgreSQL 14 to 17; `USASPENDING_TEST_PG_BIN` also checks it against `pg_restore --list`.
+
 ## compare_live.py
 
     python3 compare_live.py --copy-container mcp-origin-usaspending-copy-1            on the Origin
