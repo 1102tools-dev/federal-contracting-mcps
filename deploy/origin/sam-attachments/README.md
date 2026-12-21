@@ -1,7 +1,7 @@
 # SAM.gov attachments job
 
 `sync.py` extracts text from the attachments of active SAM.gov notices posted in the last 7 days
-(PDF with OCR, DOCX, XLSX, text, ZIP), uploads one gzipped JSON bundle per notice to the R2 bucket
+(PDF with OCR, XFA forms and PDF portfolios, DOCX, XLSX, text, ZIP), uploads one gzipped JSON bundle per notice to the R2 bucket
 `1102tools-sam-attachments`, and prunes bundles older than 90 days. The SAM.gov Worker serves them
 through `get_opportunity` and the Explorer.
 

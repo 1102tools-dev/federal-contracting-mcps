@@ -294,3 +294,146 @@ def test_docx_with_no_text_is_never_ok(monkeypatch, tmp_path: Path) -> None:
     assert status == "no_text_extracted"
     text, _p, _s, status = sync._extract_text_inner(b"Questions and answers", "qa.txt")
     assert status == "ok"
+
+
+# December 2026 sweep, round 3: 197 dynamic (XFA) forms (DD 254s, CDRLs, Q&As) and ~110 PDF portfolios (DLA RFQs,
+# CDRLs, drawing sets) were cached as "ok" with only the viewer's "open this in Adobe Reader" message as text.
+XFA_PLACEHOLDER = ("Please wait... \n  \nIf this message is not eventually replaced by the proper contents of the document, your PDF \n"
+                   "viewer may not be able to display this type of document. \n  \nYou can upgrade to the latest version of Adobe Reader")
+PORTFOLIO_PLACEHOLDER = "For the best experience, open this PDF portfolio in  \nAcrobat X or Adobe Reader X, or later.  \nGet Adobe Reader Now!"
+XFA_TEMPLATE = (b'<template xmlns="http://www.xfa.org/schema/xfa-template/3.6/"><subform name="form1">'
+                b'<draw><value><text>CONTRACT DATA REQUIREMENTS LIST</text></value></draw>'
+                b'<field name="dataItemNum"><caption><value><text>2. TITLE OF DATA ITEM</text></value></caption>'
+                b'<items><text>should not appear</text></items><validate><message><text>nor this</text></message></validate></field>'
+                b'<draw><value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p>Instructions for '
+                b'<span>completing</span> the form.</p></body></exData></value></draw></subform></template>')
+XFA_DATASETS = (b'<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>'
+                b'<dataItemNum>A001</dataItemNum><titleDataItem>TEST/INSPECTION REPORTS</titleDataItem><blank/></form1></xfa:data>'
+                b'<dd:dataDescription xmlns:dd="http://ns.adobe.com/data-description/"><form1><x>schema only</x></form1></dd:dataDescription>'
+                b'</xfa:datasets>')
+
+
+class _XfaDoc(_Doc):
+    def pdf_catalog(self) -> int:
+        return 1
+
+    def xref_get_key(self, _xref: int, key: str):
+        assert key == "AcroForm/XFA"
+        return "array", "[(xdp:xdp)9 0 R(template)10 0 R(datasets)11 0 R(</xdp:xdp>)12 0 R]"
+
+    def xref_stream(self, xref: int) -> bytes:
+        return {10: XFA_TEMPLATE, 11: XFA_DATASETS}[xref]
+
+
+def test_xfa_form_text_is_read_instead_of_the_viewer_message(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    monkeypatch.setattr(sync.pymupdf, "open", lambda **_kw: _XfaDoc([_Page(XFA_PLACEHOLDER)]), raising=False)
+    monkeypatch.setattr(sync, "OCR_AVAILABLE", True)
+    monkeypatch.setattr(sync, "ocr_png_bytes", lambda _png, _timeout=20: "Please wait...")
+    q = _Queue()
+    sync._extract_pdf(b"%PDF", q)
+    _kind, (text, n_pages, scanned, status) = q.items[-1]
+    assert (n_pages, scanned, status) == (1, 0, "ok")
+    assert "CONTRACT DATA REQUIREMENTS LIST" in text and "2. TITLE OF DATA ITEM" in text
+    assert "Instructions for completing the form." in text
+    assert "dataItemNum: A001" in text and "titleDataItem: TEST/INSPECTION REPORTS" in text
+    assert "should not appear" not in text and "nor this" not in text and "schema only" not in text
+    assert "not eventually replaced" not in text
+    # What is stored never looks stale again (no re-extraction loop).
+    assert sync.pages_never_read(n_pages, scanned, text) == 0
+    assert not sync.is_stale_placeholder_blob(".pdf", status, text)
+
+
+def test_placeholder_only_pdf_is_never_ok(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    # A portfolio cover (or an XFA form whose XFA cannot be read): no content, never "ok", and OCR is not
+    # spent reading the same message off the page.
+    calls = []
+    for ocr_available in (True, False):
+        monkeypatch.setattr(sync, "ocr_png_bytes", lambda _png, _timeout=20: calls.append(1) or "Get Adobe Reader Now!")
+        text, n_pages, scanned, status = _extract(sync, monkeypatch, [PORTFOLIO_PLACEHOLDER], "x", ocr_available)
+        assert status == "no_text_extracted" and scanned == 0 and "Get Adobe Reader" not in text
+        assert sync.pages_never_read(n_pages, scanned, text) == 0 and not sync.is_stale_placeholder_blob(".pdf", "ok", text)
+    # A placeholder page among real pages: the file is partial, not "ok".
+    body = "SECTION C - PERFORMANCE WORK STATEMENT. The contractor shall provide all labor and materials."
+    text, n_pages, scanned, status = _extract(sync, monkeypatch, [body, XFA_PLACEHOLDER], "")
+    assert status == "partly_unreadable" and body in text and "Adobe Reader (a dynamic form or PDF portfolio)" in text
+    assert sync.pages_never_read(n_pages, scanned, text) == 0
+
+
+def test_cached_placeholder_pdfs_are_re_extracted(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    assert sync.is_stale_placeholder_blob(".pdf", "ok", f"--- Page 1 ---\n{XFA_PLACEHOLDER}")
+    assert sync.is_stale_placeholder_blob(".PDF", "ok", f"--- Page 1 ---\n{PORTFOLIO_PLACEHOLDER}")
+    assert sync.is_stale_placeholder_blob(".pdf", "ok", f"--- Page 1 ---\nSECTION C\n\n--- Page 2 ---\n{PORTFOLIO_PLACEHOLDER}")
+    assert not sync.is_stale_placeholder_blob(".pdf", "no_text_extracted", f"--- Page 1 ---\n{PORTFOLIO_PLACEHOLDER}")
+    assert not sync.is_stale_placeholder_blob(".pdf", "ok", "--- Page 1 ---\nSECTION C - STATEMENT OF WORK")
+    # A long document that merely quotes the message is not a placeholder.
+    assert not sync.is_stale_placeholder_blob(".pdf", "ok", "--- Page 1 ---\n" + "Requirements. " * 200 + XFA_PLACEHOLDER)
+
+
+class _PortfolioDoc:
+    def __init__(self, members: dict[str, bytes], collection: bool = True) -> None:
+        self.members, self.collection = list(members.items()), collection
+
+    def pdf_catalog(self) -> int:
+        return 1
+
+    def xref_get_key(self, _xref: int, key: str):
+        assert key == "Collection"
+        return ("dict", "<</View/D>>") if self.collection else ("null", "null")
+
+    def embfile_count(self) -> int:
+        return len(self.members)
+
+    def embfile_info(self, i: int) -> dict:
+        return {"filename": self.members[i][0], "ufilename": self.members[i][0]}
+
+    def embfile_get(self, i: int) -> bytes:
+        return self.members[i][1]
+
+    def close(self) -> None:
+        pass
+
+
+def test_pdf_portfolio_documents_are_extracted(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    docs = {
+        b"%PDF portfolio": _PortfolioDoc({"SPRTA1-27-Q-2486_Signed.pdf": b"%PDF rfq", "CDRLs.zip": b"PK zip", "drawing.dwg": b"x",
+                                          "Inner portfolio.pdf": b"%PDF inner"}),
+        b"%PDF inner": _PortfolioDoc({"QAP E12.pdf": b"%PDF qap"}),
+        b"%PDF rfq": _PortfolioDoc({}, collection=False),
+        b"%PDF qap": _PortfolioDoc({"attached.txt": b"x"}, collection=False),  # an ordinary PDF with an attachment
+        b"%PDF empty": _PortfolioDoc({"drawing.dwg": b"x"}),
+    }
+    monkeypatch.setattr(sync.pymupdf, "open", lambda stream, filetype: docs[stream], raising=False)
+    real_zip = sync.zipfile.ZipFile
+
+    class _Zip:
+        def __init__(self, _f) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            pass
+
+        def infolist(self):
+            return [types.SimpleNamespace(filename="CDRL A001.pdf", file_size=8, is_dir=lambda: False)]
+
+        def read(self, _info) -> bytes:
+            return b"%PDF rfq"
+
+    monkeypatch.setattr(sync.zipfile, "ZipFile", _Zip)
+    assert sync.unpack_recursive(b"%PDF portfolio", "SPRTA1-27-Q-2486.pdf") == [
+        ("SPRTA1-27-Q-2486.pdf/SPRTA1-27-Q-2486_Signed.pdf", b"%PDF rfq"),
+        ("SPRTA1-27-Q-2486.pdf/CDRLs.zip/CDRL A001.pdf", b"%PDF rfq"),
+        ("SPRTA1-27-Q-2486.pdf/Inner portfolio.pdf/QAP E12.pdf", b"%PDF qap"),
+    ]
+    monkeypatch.setattr(sync.zipfile, "ZipFile", real_zip)
+    # Ordinary PDFs (even with attachments) are extracted as themselves; a portfolio with nothing
+    # extractable inside is kept, so its placeholder page is labeled as having no text.
+    assert sync.unpack_recursive(b"%PDF rfq", "RFQ.pdf") == [("RFQ.pdf", b"%PDF rfq")]
+    assert sync.unpack_recursive(b"%PDF qap", "QAP.pdf") == [("QAP.pdf", b"%PDF qap")]
+    assert sync.unpack_recursive(b"%PDF empty", "Drawings.pdf") == [("Drawings.pdf", b"%PDF empty")]

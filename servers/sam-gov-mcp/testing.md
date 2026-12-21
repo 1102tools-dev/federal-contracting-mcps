@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **233 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **248 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **124 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -24,7 +24,7 @@ Hosted Worker (from `deploy/sam-gov`):
 
 ```sh
 npm run check                  # wrangler types + tsc --noEmit
-npm test                       # 233 offline Worker tests (~1.8s)
+npm test                       # 248 offline Worker tests (~1.8s)
 npm run contract               # verify tools-contract.json parity
 ```
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-21 Sweep Round 3: XFA Forms and PDF Portfolios Shown as OK
+
+- **Silent error:** 197 cached dynamic (XFA) form PDFs (DD 254s, CDRLs, subcontracting plans, a Q&A) were status "ok" with 713 characters of the viewer's "Please wait... If this message is not eventually replaced..." text; the form's content lives in its XFA, which was never read.
+- **Silent error:** about 110 cached PDF portfolios (DLA letter RFQs, CDRLs, quality assurance provisions, drawing sets, a Q&A) were status "ok" with 131 characters of "open this PDF portfolio in Adobe Reader"; the documents are embedded files inside the portfolio, never extracted.
+- **Silent error:** files the extractor could not open at all (.doc, .xls, .pptx, damaged or mislabeled DOCX/XLSX, unsupported types) sit in bundles with an error status, but the notes named only empty PDFs, so "No text could be extracted from 1 of 5 attachments" read as the whole gap.
+- **Fix:** the attachments job reads an XFA form's template text and filled-in values, extracts each document inside a portfolio as its own file (`portfolio.pdf/member.pdf`, like zip members), never stores or OCRs the viewer message, marks a file with nothing else `no_text_extracted` and a file with a placeholder page among real pages `partly_unreadable`, and re-extracts cached placeholder PDFs when their notice is next processed. The hosted tool removes the message from bundles saved earlier, labels those files `no_text_extracted` or `partly_unreadable` with a note, and names every file it could not read at all.
+- **Tests:** `test_xfa_form_text_is_read_instead_of_the_viewer_message`, `test_placeholder_only_pdf_is_never_ok`, `test_cached_placeholder_pdfs_are_re_extracted`, `test_pdf_portfolio_documents_are_extracted` (tests/test_sam_attachments_sync.py) and the Worker tests "get_opportunity labels XFA forms and PDF portfolios whose text is only 'open in Adobe Reader'" and "get_opportunity names attachments the extractor could not open at all". Worker **247 passed, 1 skipped**; SAM Python suites **211 passed**.
 
 ### 2026-12-21 Sweep Round 2: Unreadable or Partly Extracted Attachments Shown as OK
 
