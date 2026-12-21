@@ -17,6 +17,8 @@ export interface RawAttachmentFile {
   pdf_pages?: number;
   scanned_pages?: number;
   text?: string;
+  /** Extractor version that read the file (absent before version 2, 2026-12-21). */
+  extractor_version?: number;
 }
 
 export interface RawAttachmentBundle {
@@ -274,12 +276,16 @@ export function cleanAttachmentTextDetailed(raw: string | undefined | null): Cle
 /** Pages of a PDF with no text that OCR never tried. The extractor OCRs every page with (almost) no text
  *  and counts it in scanned_pages, so a blank page is always among them; before December 21, 2026 it
  *  OCRed only pages that listed an image and dropped the rest (a 110-page solicitation kept 2 pages, "ok"). */
-export function pagesNeverRead(file: Pick<RawAttachmentFile, "pdf_pages" | "scanned_pages">, cleaned: CleanedAttachmentText): number {
+export function pagesNeverRead(file: Pick<RawAttachmentFile, "pdf_pages" | "scanned_pages" | "extractor_version">, cleaned: CleanedAttachmentText): number {
   const pages = typeof file.pdf_pages === "number" ? file.pdf_pages : 0;
   if (!pages || !cleaned.page_markers) return 0;
   const scanned = typeof file.scanned_pages === "number" ? file.scanned_pages : 0;
   const withoutText = pages - cleaned.page_markers;
   if (withoutText > scanned) return withoutText - scanned;
+  // From extractor version 2 on, pages whose OCR did not finish are named in the text and the status says
+  // partial; the rest without text are blank pages OCR read as empty. Flagging those marked complete files
+  // "partly_unreadable" (December 2026).
+  if ((file.extractor_version ?? 0) >= 2) return 0;
   // OCR was tried but a large share of pages has no text: older extractions dropped pages whose OCR ran
   // out of time without saying so (a 110-page scanned document kept 50 pages, "ok_ocr").
   return withoutText >= 5 && withoutText / pages >= 0.25 ? withoutText : 0;
@@ -499,5 +505,61 @@ export function buildAttachmentAllFiles(
     truncated: anyTruncated,
     max_total_chars: maxTotalChars,
     files,
+  };
+}
+
+/** Status of OCR text that reads as drawing or image noise (few real words); the text is kept but unreliable. */
+export const OCR_NOISY_STATUS = "ok_ocr_noisy";
+
+/** The attachments job's heartbeat (R2 `_status.json`), summarized for get_data_status: when it last ran,
+ *  whether it was healthy, which posted dates it covers, and what is still waiting to be read or re-read. */
+export async function attachmentCoverage(bucket: AttachmentsBucket | undefined, now = new Date()): Promise<Record<string, unknown>> {
+  const unavailable = (why: string) => ({available: false, stale: true, notes: [`Attachment extraction status is unavailable (${why}); extracted attachment text may be missing or out of date.`]});
+  if (!bucket) return unavailable("not configured");
+  let st: Record<string, unknown>;
+  try {
+    const obj = await bucket.get("_status.json");
+    if (!obj?.body) return unavailable("no heartbeat");
+    st = JSON.parse(await new Response(obj.body).text());
+    if (!st || typeof st !== "object") return unavailable("unreadable heartbeat");
+  } catch {
+    return unavailable("unreadable heartbeat");
+  }
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const lastRun = typeof st.last_run_at === "string" ? Date.parse(st.last_run_at) : NaN;
+  const runAgeHours = Number.isFinite(lastRun) ? Math.round(((now.getTime() - lastRun) / 3_600_000) * 10) / 10 : null;
+  const ok = st.ok === true;
+  // The job runs every 4 hours; the hosted health check fails after 12.
+  const stale = !ok || runAgeHours === null || runAgeHours > 12;
+  const pending = num(st.queue_pending) ?? 0;
+  const unindexed = num(st.bundles_unindexed) ?? 0;
+  const incomplete = num(st.incomplete_notices) ?? 0;
+  const retention = num(st.retention_days) ?? 90;
+  const notes: string[] = [];
+  if (runAgeHours === null) notes.push("Attachment extraction has no recorded run; extracted attachment text may be missing.");
+  else if (runAgeHours > 12) notes.push(`Attachment extraction last ran ${Math.round(runAgeHours)} hours ago (it runs every 4 hours); attachments of recently posted or changed notices may be missing.`);
+  if (!ok) notes.push(`Attachment extraction's last run reported a problem${typeof st.last_error === "string" && st.last_error ? `: ${st.last_error}` : ""}. Extracted attachment text may be incomplete.`);
+  if (pending || unindexed || incomplete) {
+    notes.push(`Some extracted attachment text is still being finished or re-read: ${pending} notice${pending === 1 ? "" : "s"} on the retry queue` +
+      (incomplete ? `, ${incomplete} with attachment links not read yet` : "") +
+      (unindexed ? `, ${unindexed} older bundle${unindexed === 1 ? "" : "s"} not yet checked for files to re-read` : "") +
+      ". Each file's status in get_opportunity says when its text is partial or missing.");
+  }
+  return {
+    available: true,
+    stale,
+    ok,
+    last_run_at: st.last_run_at ?? null,
+    run_age_hours: runAgeHours,
+    coverage: `Public attachments of active notices posted in the last ${retention} days${typeof st.coverage_from === "string" ? ` (oldest kept: ${st.coverage_from})` : ""}; attachments of archived notices, external portals and Login.gov/CUI-restricted files are not included.`,
+    coverage_from: st.coverage_from ?? null,
+    newest_posted_date: st.newest_posted_date ?? null,
+    notices: num(st.notices_total),
+    files: num(st.files_total),
+    extractor_version: num(st.extractor_version),
+    retry_queue: {pending, oldest_days: num(st.queue_oldest_days), incomplete_notices: incomplete,
+      files_to_reextract: num(st.files_to_reextract) ?? 0, bundles_unindexed: unindexed},
+    changed_at: st.changed_at ?? null,
+    notes,
   };
 }

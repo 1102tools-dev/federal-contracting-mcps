@@ -469,7 +469,7 @@ test("get_opportunity says when a bundle stopped at the time limit or skipped fi
   const res3: any = await handleMessage({jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env3);
   const notes3: string[] = res3.result.structuredContent.notes;
   assert.ok(notes3.some(n => /1 attachment could not be extracted \(attachment link 4;/.test(n)), JSON.stringify(notes3));
-  assert.ok(notes3.some(n => /temporary reason .*retried on the next run/.test(n)), JSON.stringify(notes3));
+  assert.ok(notes3.some(n => /temporary reason .*retried on later runs while the notice is active/.test(n)), JSON.stringify(notes3));
 
   // A complete bundle with nothing skipped gets no such notes.
   clearAttachmentBundleCache();
@@ -551,4 +551,33 @@ test("get_opportunity names attachments the extractor could not open at all (Dec
   assert.ok(notes.some(n => /No text could be extracted from 1 of 5 attachments.*Scan\.pdf/.test(n)), JSON.stringify(notes));
   assert.ok(notes.some(n => /3 of 5 attachments were not read at all.*Past Performance Questionnaire\.doc; Product Description\.docx; Briefing\.pptx.*sam\.gov/.test(n)), JSON.stringify(notes));
   assert.ok(!notes.some(n => /not read at all.*RFP\.pdf/.test(n)), JSON.stringify(notes));
+});
+
+test("get_opportunity says when OCR text reads as drawing noise (December 2026 sweep: 69f71547 drawings)", async () => {
+  clearAttachmentBundleCache();
+  const id = "69f71547aaaaaaaaaaaaaaaaaaaaaaaa";
+  const {raw, db} = sqliteDb("schema.sql");
+  raw.prepare("INSERT INTO load_status (key, value) VALUES ('loaded_at', ?), ('file_date', ?)").run(
+    JSON.stringify("2026-12-20T00:00:00Z"),
+    JSON.stringify("2026-12-20"),
+  );
+  raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, is_latest, description, row_hash)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'h1')`).run(id, "N4008527R0001", "HVAC repair", "Solicitation", "2026-12-10", "2026-12-10 12:00:00", "Desc.");
+  const bundle: RawAttachmentBundle = {
+    notice_id: id,
+    extracted_at: "2026-12-21T05:00:00Z",
+    total_links: 2,
+    files: [
+      {filename: "SOW.pdf", status: "ok", chars: 40, pdf_pages: 1, scanned_pages: 0, text: "--- Page 1 ---\nSTATEMENT OF WORK"},
+      {filename: "M-101.pdf", status: "ok_ocr_noisy", chars: 60, pdf_pages: 1, scanned_pages: 1, extractor_version: 2,
+        text: "--- Page 1 ---\n| ae NR 18 2 Slo [Bly _ 0 : yt |\n\n--- [OCR text on page 1 looks like drawing or image noise (few real words); it is unreliable — open original on SAM.gov] ---"},
+    ],
+    skipped: [],
+  };
+  const env: any = {DB: db, ENTITY_DB: db, ATTACHMENTS_R2: fakeR2({[`notices/${id}.json.gz`]: bundle}), REQUEST_LIMITER: {limit: async () => ({success: true})}};
+  const res: any = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_opportunity", arguments: {notice_id: id}}}, env);
+  const sc = res.result.structuredContent;
+  assert.equal(sc.attachments.files[1].status, "ok_ocr_noisy");
+  assert.ok(sc.notes.some((n: string) => /OCR text of 1 of 2 attachments reads mostly as drawing or image noise.*M-101\.pdf/.test(n)), JSON.stringify(sc.notes));
+  assert.ok(!sc.notes.some((n: string) => /not read at all/.test(n)), JSON.stringify(sc.notes));
 });
