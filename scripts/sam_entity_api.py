@@ -30,6 +30,7 @@ QUOTA_RESERVE = 150
 USER_AGENT = '1102tools-sam-entity-loader'
 UEI = re.compile(r'[A-Z0-9]{12}')
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
+COMPACT_DATE = re.compile(r'\d{8}')
 
 
 class ExtractError(RuntimeError):
@@ -41,12 +42,20 @@ class ExtractNotReady(ExtractError):
 
 
 def _date(value):
+    """ISO date from SAM.gov's entity API. The full active extract mixes YYYY-MM-DD and YYYYMMDD (seen 2026-12-21:
+    '20240226'). One unreadable date blanks that field; it must not abort an 830,000-record build."""
     if value in (None, ''):
         return None
-    text = str(value)[:10]
+    text = str(value).strip()
+    if COMPACT_DATE.fullmatch(text[:8]) and (len(text) == 8 or not text[8].isdigit()):
+        text = f'{text[:4]}-{text[4:6]}-{text[6:8]}'
+    text = text[:10]
     if not DATE.fullmatch(text):
-        raise ValueError(f'Invalid entity API date {value!r}')
-    dt.date.fromisoformat(text)
+        return None
+    try:
+        dt.date.fromisoformat(text)
+    except ValueError:
+        return None
     return text
 
 
