@@ -1186,3 +1186,21 @@ test("archive day: Live only overview takes the loader's archive-day rollups out
     assert.ok(old.seen.some(sql => /WITH m AS MATERIALIZED/.test(sql)));
   }
 });
+
+test("Explorer: an agency's official name (\"Department of Veterans Affairs\") finds its notices, not zero", async () => {
+  // December 2026: /api/explorer/search?agency=Department of Veterans Affairs returned 0 of 2,216 VA notices.
+  const db = liveDb([
+    notice(1101, {title: "VA buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "NETWORK CONTRACT OFFICE 17"}),
+    notice(1102, {title: "Army buy"}),
+  ]);
+  for (const [agency, want] of [["Department of Veterans Affairs", ["VA buy"]], ["Department of the Army", ["Army buy"]], ["U.S. Army", ["Army buy"]]] as const) {
+    for (const endpoint of ["search", "overview"]) {
+      const url = new URL(`https://sam.1102tools.com/api/explorer/${endpoint}?scope=active&agency=${encodeURIComponent(agency)}`);
+      const res = await handleExplorerApi(new Request(url.toString()), url, db, [], null, "v1");
+      assert.equal(res.status, 200, agency);
+      const body = await res.json() as any;
+      if (endpoint === "search") assert.deepEqual(body.opportunities.map((o: any) => o.title), want, agency);
+      else assert.equal(body.totals.active, want.length, agency);
+    }
+  }
+});

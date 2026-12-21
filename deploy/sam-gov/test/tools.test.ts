@@ -2335,3 +2335,32 @@ test("a notice on its archive date (US Eastern) is not served as active; get_opp
   // 03:00 UTC on 2026-12-21 is still 2026-12-20 in Eastern time: the notice is active until its archive date starts.
   assert.deepEqual(ids(await searchOpportunities(archiving, {}, new Date("2026-12-21T03:00:00Z"))), [31, 32]);
 });
+
+test("an agency's official name (\"Department of Veterans Affairs\", \"U.S. Department of the Army\") finds its notices", async () => {
+  // December 2026: SAM.gov writes department names as "VETERANS AFFAIRS, DEPARTMENT OF" and "DEPT OF THE ARMY",
+  // so agency "Department of Veterans Affairs" matched no name and search said "No active notices matched"
+  // (live: 0 vs 2,216 for "Veterans Affairs"); "Department of the Army" and "U.S. Army" likewise found 0.
+  const rows = [
+    notice(41, {title: "VA buy", department: "VETERANS AFFAIRS, DEPARTMENT OF", sub_tier: "VETERANS AFFAIRS, DEPARTMENT OF", office: "NETWORK CONTRACT OFFICE 17"}),
+    notice(42, {title: "Army buy", department: "DEPT OF DEFENSE", sub_tier: "DEPT OF THE ARMY", office: "W6QM MICC-FT DRUM"}),
+    notice(43, {title: "Interior buy", department: "INTERIOR, DEPARTMENT OF THE", sub_tier: "NATIONAL PARK SERVICE", office: "NPS REGION 1"}),
+    notice(44, {title: "HHS buy", department: "HEALTH AND HUMAN SERVICES, DEPARTMENT OF", sub_tier: "NATIONAL INSTITUTES OF HEALTH", office: "NIH NCI"}),
+  ];
+  const db = database(true, rows);
+  const cases: [string, number[]][] = [
+    ["Department of Veterans Affairs", [41]],
+    ["U.S. Department of Veterans Affairs", [41]],
+    ["Dept. of Veterans Affairs", [41]],
+    ["Department of the Army", [42]],
+    ["U.S. Army", [42]],
+    ["United States Army", [42]],
+    ["Department of Defense", [42]],
+    ["US Department of Defense", [42]],
+    ["Department of the Interior", [43]],
+    ["Department of Health & Human Services", [44]],
+  ];
+  for (const [agency, want] of cases) {
+    assert.deepEqual(ids(await searchOpportunities(db, {agency}, NOW)), want, agency);
+    assert.equal((await summarizeOpportunities(db, {agency, group_by: "agency"}, NOW) as any).total_matches, want.length, agency);
+  }
+});
