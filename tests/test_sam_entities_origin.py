@@ -4,6 +4,7 @@ Each test names the sweep finding (December 2026) it guards. Real SAM.gov rows f
 tests/fixtures/sam_public; API records are built in the API's own shape.
 """
 import contextlib
+import pytest
 import gzip
 import importlib.util
 import io
@@ -867,3 +868,14 @@ class QueryServerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_busy_lock_skips_cleanly(tmp_path, capsys):
+    """While a longer run (the monthly rebuild) holds the lock, a timer run exits 0 instead of failing."""
+    lock = tmp_path / 'sync.lock'
+    with S.locked(lock):
+        with pytest.raises(SystemExit) as stop:
+            with S.locked(lock):
+                pass
+    assert stop.value.code == 0
+    assert 'skipped' in capsys.readouterr().out

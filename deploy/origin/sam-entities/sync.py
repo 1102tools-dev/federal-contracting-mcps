@@ -504,7 +504,10 @@ def locked(path):
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise SystemExit('Another SAM entities sync is running') from None
+            # A longer run (the monthly rebuild) holds the lock and does this run's work too: skip cleanly so the
+            # timer doesn't report a failure every 2 hours while it runs.
+            print('Another SAM entities sync is running; skipped', flush=True)
+            raise SystemExit(0) from None
         yield
 
 
