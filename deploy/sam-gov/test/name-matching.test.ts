@@ -56,14 +56,15 @@ test("both hosted searches find ampersand and joined-word variants without broad
   add("Unrelated Smith Holdings");
   for (const name of smithVariants) {
     assert.equal((await searchEntities(db, {legal_business_name: name})).totalRecords, smith.length, name);
-    assert.equal((await searchExclusions(db, {entity_name: name})).totalRecords, smith.length, name);
+    // Exclusions list every variant; totalRecords counts only names holding each word whole (as SAM.gov counts).
+    assert.equal((await searchExclusions(db, {entity_name: name})).listedRecords, smith.length, name);
   }
   for (const name of [...boozVariants, "booz allen", "Booz-Allen"]) {
     assert.equal((await searchEntities(db, {legal_business_name: name})).totalRecords, booz.length, name);
-    assert.equal((await searchExclusions(db, {entity_name: name})).totalRecords, booz.length, name);
+    assert.equal((await searchExclusions(db, {entity_name: name})).listedRecords, booz.length, name);
   }
   assert.equal((await searchEntities(db, {uei: smith[0].uei, legal_business_name: "A&A Smith"})).totalRecords, 1);
-  assert.equal((await searchExclusions(db, {cage_code: smith[0].cage, entity_name: "AandA Smith"})).totalRecords, 1);
+  assert.equal((await searchExclusions(db, {cage_code: smith[0].cage, entity_name: "AandA Smith"})).listedRecords, 1);
   assert.equal((await searchEntities(db, {uei: smith[0].uei, legal_business_name: "Booz Allen"})).totalRecords, 0);
   assert.equal((await searchExclusions(db, {uei: smith[0].uei, entity_name: "Booz Allen"})).totalRecords, 0);
   sqlite.close();
@@ -75,7 +76,8 @@ test("every legal suffix remains searchable across entity and exclusion datasets
   for (const suffix of suffixes) add(`Distinctive Research ${suffix}`);
   for (const suffix of suffixes) {
     assert.equal((await searchEntities(db, {legal_business_name: `Distinctive Research ${suffix}`})).totalRecords, suffixes.length);
-    assert.equal((await searchExclusions(db, {entity_name: `Distinctive Research ${suffix}`})).totalRecords, suffixes.length);
+    const found = await searchExclusions(db, {entity_name: `Distinctive Research ${suffix}`});
+    assert.deepEqual([found.listedRecords, found.totalRecords], [suffixes.length, 1], suffix);
   }
   sqlite.close();
 });

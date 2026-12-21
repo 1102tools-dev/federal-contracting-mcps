@@ -69,8 +69,9 @@ test("an index built for another source generation, or a missing index, is not u
   assert.equal(log.length, 2);
   assert.doesNotMatch(log[1], /json_each\(\?\)\)/);
   const broken = {prepare: () => { throw new Error("no such table"); }};
-  // Allen Industries, Allen Q Smith, and Widget Holdings through its cross-reference name.
-  assert.equal((await searchExclusions(adapter(source), {entity_name: "allen"}, undefined, broken as any)).totalRecords, 3);
+  // Allen Industries and Allen Q Smith, and Widget Holdings listed after them through its cross-reference name.
+  const allen = await searchExclusions(adapter(source), {entity_name: "allen"}, undefined, broken as any);
+  assert.deepEqual([allen.totalRecords, allen.crossReferenceMatches, allen.listedRecords], [2, 1, 3]);
 });
 
 test("short queries skip the index and long queries cap trigram term count", () => {

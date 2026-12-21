@@ -161,7 +161,8 @@ test("the fixture answers are the real ones: active and terminated records, Last
   assert.match(JSON.stringify(await ask({state_province: "ZZ"})), /not used by any record/);
   // Firms listed "also Jason Junior Coleman, Kimberly Djai Coleman" are found by his name, marked and listed last.
   const coleman = await ask({entity_name: "Jason Junior Coleman"});
-  assert.ok(coleman.totalRecords >= 2 && coleman.excludedEntity.every((e: any) => e.matchedOn === "crossReference" && /Jason Junior Coleman/.test(e.matchedName)));
+  assert.ok(coleman.totalRecords === 0 && coleman.crossReferenceMatches >= 2 && coleman.listedRecords === coleman.crossReferenceMatches
+    && coleman.excludedEntity.every((e: any) => e.matchedOn === "crossReference" && /Jason Junior Coleman/.test(e.matchedName)));
   const arman = await ask({entity_name: "Hayrapetyan Arman"});
   assert.ok(arman.totalRecords >= 1 && arman.excludedEntity.some((e: any) => e.exclusionIdentification.lastName === "Hayrapetyan"));
   const moscow = await ask({entity_name: "0DAY", country: "RUS", state_province: "Moscow"});
