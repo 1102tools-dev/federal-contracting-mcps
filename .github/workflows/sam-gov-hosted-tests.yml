@@ -63,7 +63,7 @@ jobs:
             echo "::warning title=SAM Worker not changed::This PR changes the local Python SAM server but not the hosted Worker in deploy/sam-gov. If the fix applies to hosted users too, make it there as well."
           fi
       - name: Loader
-        run: uv run --python 3.12 --with pytest --with pyyaml --with 'mcp>=2.0.0a1,<3' --with httpx --with filelock --with platformdirs --with starlette --prerelease allow pytest -q tests/test_sam_loader.py tests/test_sam_entity_extract.py tests/test_sam_exclusion_extract.py tests/test_sam_public_loader.py tests/test_sam_public_incremental.py tests/test_sam_public_cost.py tests/test_sam_public_parity.py tests/test_sam_native_release.py tests/test_sam_entities_origin.py
+        run: uv run --python 3.12 --with pytest --with pyyaml --with 'mcp>=2.0.0a1,<3' --with httpx --with filelock --with platformdirs --with starlette --prerelease allow pytest -q tests/test_sam_loader.py tests/test_sam_entity_extract.py tests/test_sam_exclusion_extract.py tests/test_sam_public_loader.py tests/test_sam_public_parity.py tests/test_sam_native_release.py tests/test_sam_entities_origin.py
       - name: Worker typecheck, tools, and contract
         working-directory: deploy/sam-gov
         run: |

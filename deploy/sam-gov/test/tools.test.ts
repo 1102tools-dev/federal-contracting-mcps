@@ -609,7 +609,10 @@ test("recent ingestion does not make an old opportunities source current", async
   assert.equal(result.loaded_at, NOW.toISOString());
   assert.ok(result.file_age_hours > 30);
   assert.match(result.refresh, /every two hours/);
-  assert.match(result.refresh, /same results until the next file loads/);
+  assert.match(result.refresh, /same results until the next update loads/);
+  // Wave 3: entities are no longer "once a month" and nothing is checked "every four hours".
+  assert.doesNotMatch(result.refresh, /once a month|four hours/);
+  assert.match(result.refresh, /monthly public file, with registrations SAM.gov changed since updated daily/);
   sqlite.close();
 });
 

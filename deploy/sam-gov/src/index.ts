@@ -11,7 +11,7 @@ import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, entityOriginFinal,
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
 // this Worker from D1. No container, no session state, no SAM.gov API key.
 
-const SERVER_VERSION = "1.3.51";
+const SERVER_VERSION = "1.3.52";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_BODY_BYTES = 65536;
 
@@ -174,14 +174,13 @@ export interface Env {
   // Unbound since 2026-12-21 (entities and exclusions read the origin copy only); kept typed for tests and local runs.
   ENTITY_DB: ReplicatedDatabase;
   // "on": entities are read from the origin server's daily-updated copy (at
-  // HISTORY_ORIGIN_URL/entities), with ENTITY_DB as the fallback while the origin is unreachable.
+  // HISTORY_ORIGIN_URL/entities). No D1 fallback (D1_FALLBACK): an unreachable origin is an error.
   ENTITY_ORIGIN?: string;
   // "on": exclusions are read from the same origin copy (SAM.gov's daily public exclusions file, with
-  // its own name index), with ENTITY_DB and NAME_INDEX_DB as the fallback while it is unreachable.
+  // its own name index). No D1 fallback either.
   EXCLUSION_ORIGIN?: string;
   ENTITY_ORIGIN_FETCH?: typeof fetch; // tests only
-  // Trigram name index kept out of ENTITY_DB: D1 cannot export databases with
-  // virtual tables, and the public loader exports ENTITY_DB to rehearse costs.
+  // Trigram name index for ENTITY_DB, kept in its own database. Unbound like ENTITY_DB; tests and local runs only.
   NAME_INDEX_DB?: ReplicatedDatabase;
   ALERTS_DB?: ReplicatedDatabase;
   ATTACHMENTS_R2?: AttachmentsBucket;
