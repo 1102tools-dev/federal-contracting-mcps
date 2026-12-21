@@ -38,6 +38,7 @@ TEMP_DIR = os.environ.get("USASPENDING_COPY_TEMP_DIR", "/tmp")
 SCHEMA = 2
 RECHECK_SECONDS = 5.0
 RETIRE_SECONDS = 120.0  # an old file stays attached this long after a new one appears (queries finish on it)
+GAP_REASON = "assistance_current_fy_not_loaded"
 MAX_RESULT_WINDOW = 10_000  # USAspending's award search refuses pages past this (ES_AWARDS_MAX_RESULT_WINDOW)
 
 
@@ -221,18 +222,40 @@ def health() -> dict[str, Any]:
             "complete": meta.get("complete"), "newest_last_modified": meta.get("newest_last_modified")}
 
 
+def fy_gap_start(meta: dict[str, Any]) -> str | None:
+    """The first day of the data date's fiscal year when the copy holds no full file for it (None otherwise).
+    Fifth-round sweep 2026-12-21: the copy held full files for FY2008-FY2026 only, with data dated 2026-12-14
+    (FY2027), and counted itself complete (build_assistance.coverage takes a year without a full file to hold only
+    actions changed after the data date). FY2027 actions changed between Oct 1 and the start of the Delta file
+    and daily checks are in no file it read: grants in October 2026, copy $62.4B, live $258.5B; NASA grants with an
+    action in FY2027 Q1, copy 503, live 995; Johns Hopkins grants by action date in FY2026, copy 2,368, live 2,345
+    (a missing FY2027 action is their latest)."""
+    try:
+        fy = build_assistance.fiscal_year(str(meta.get("data_date")))
+        held = int(meta.get("full_fys_through"))
+    except (TypeError, ValueError):
+        return None
+    return f"{held}-10-01" if fy > held else None
+
+
 def check_tx_window(meta: dict[str, Any], start: str, end: str) -> None:
     """Transaction-level answers: the window must lie inside what the copy holds."""
     if start < meta["coverage_start"]:
         raise Pass("window_before_copy")
     if end > meta["coverage_end"] and not meta.get("complete"):
         raise Pass("window_after_copy")
+    gap = fy_gap_start(meta)
+    if gap and end >= gap:
+        raise Pass(GAP_REASON)
 
 
-def check_awards(meta: dict[str, Any]) -> None:
-    """Award-level answers need every fiscal year: an award's latest action and totals can come from any year."""
+def check_awards(meta: dict[str, Any], gap: bool = True) -> None:
+    """Award-level answers need every fiscal year: an award's latest action and totals can come from any year.
+    gap=False: the caller checks fy_gap_start itself (after ruling out a contracts-only question)."""
     if not meta.get("complete"):
         raise Pass("needs_all_years")
+    if gap and fy_gap_start(meta):
+        raise Pass(GAP_REASON)  # an award's latest action (or the award itself) can be in the missing part
 
 
 # ---------------------------------------------------------------------------
@@ -580,10 +603,12 @@ def award_filters(db: Any, meta: dict[str, Any], filters: dict[str, Any], *, cou
 
 def award_counts(db: Any, meta: dict[str, Any], filters: dict[str, Any]) -> dict[str, int]:
     """Award counts per assistance group (USAspending's count buckets by award type; "-1" counts as other)."""
-    check_awards(meta)
+    check_awards(meta, gap=False)
     built = award_filters(db, meta, filters, counts=True)
     if built is None:
         return {"grants": 0, "direct_payments": 0, "loans": 0, "other": 0}
+    if fy_gap_start(meta):  # a contracts-only filter (NAICS, PSC, set-aside...) still counts no assistance award
+        raise Pass(GAP_REASON)
     where, args = built
     A = meta["alias"]
     sums = ", ".join(f"count(*) FILTER (WHERE {award_type_sql(codes)[0]})" for codes in GROUPS.values())
