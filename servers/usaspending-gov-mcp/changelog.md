@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.58 — 2026-12-22
+
+- lookup_piid takes piids: up to 20 contract numbers in one call, each answered in order under lookups.
+- search_awards, get_award_count, spending_over_time and spending_by_category take recipient_names: up to 10 names, matched as any of them, in one request.
+
 ## 1.0.57 — 2026-12-20
 
 - Hosted: search_awards answers from the copy (12 of 12 compared answers matched live). When the copy is already busy, a question goes live after 1 second instead of waiting the full limit.
