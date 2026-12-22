@@ -34,7 +34,7 @@ from . import __version__
 from . import _tool_errors
 from ._pacing import government_limited_message, government_unavailable_message
 from ._throughput import USASpendingPacer
-from ._response_cache import DAY, HOUR, MINUTE, ResponseCache, cache_key
+from ._response_cache import DAY, HOUR, MINUTE, ResponseCache, cache_key, limit_edge_ttl
 from .constants import (
     AWARD_TYPE_GROUPS,
     BASE_URL,
@@ -1081,6 +1081,10 @@ def _validate_strings_no_control_chars(values: list[str] | None, *, field: str) 
 DateType = Literal["action_date", "date_signed", "last_modified_date", "new_awards_only"]
 
 
+# recipient_names: at most this many names in one search (sent as one request).
+_RECIPIENT_NAMES_MAX = 10
+
+
 def _build_filters(
     *,
     keywords: list[str] | None = None,
@@ -1089,6 +1093,7 @@ def _build_filters(
     awarding_subagency: str | None = None,
     funding_agency: str | None = None,
     recipient_name: str | None = None,
+    recipient_names: list[str] | None = None,
     recipient_uei: str | None = None,
     award_ids: list[str | int] | None = None,
     naics_codes: list[str | int] | None = None,
@@ -1178,6 +1183,31 @@ def _build_filters(
     recipient_terms: list[str] = []
     if recipient_name:
         recipient_terms.append(recipient_name)
+    if recipient_names is not None:
+        # One request with every name: USAspending matches a recipient when ANY
+        # of the recipient_search_text values matches (a bool "should" with
+        # minimum_should_match=1 in its query builder).
+        if recipient_name is not None:
+            raise UserInputError(
+                "Use recipient_name for one recipient or recipient_names for several, not both."
+            )
+        if not recipient_names:
+            raise UserInputError(
+                "recipient_names was passed as an empty list. Pass at least one name, "
+                "or use recipient_name for a single one."
+            )
+        if len(recipient_names) > _RECIPIENT_NAMES_MAX:
+            raise UserInputError(
+                f"recipient_names takes at most {_RECIPIENT_NAMES_MAX} names per call; "
+                f"got {len(recipient_names)}. Split the list across calls."
+            )
+        seen_names: set[str] = set()
+        for i, name in enumerate(recipient_names):
+            cleaned_name = _clean_text_filter(name, f"recipient_names[{i}]")
+            assert cleaned_name is not None
+            if cleaned_name.upper() not in seen_names:
+                seen_names.add(cleaned_name.upper())
+                recipient_terms.append(cleaned_name)
     if recipient_uei is not None:
         cleaned_uei = _clean_text_filter(recipient_uei, "recipient_uei")
         assert cleaned_uei is not None
@@ -1333,6 +1363,7 @@ async def search_awards(
     awarding_subagency: str | None = None,
     funding_agency: str | None = None,
     recipient_name: str | None = None,
+    recipient_names: list[str] | None = None,
     naics_codes: list[str | int] | None = None,
     psc_codes: list[str | int] | None = None,
     set_aside_type_codes: list[str | int] | None = None,
@@ -1424,6 +1455,9 @@ async def search_awards(
     number, e.g. ['93.778'] for Medicaid; use it with award_type='grants',
     'loans', 'direct_payments', or 'other'. autocomplete_cfda() finds numbers
     by program name.
+
+    To cover several companies at once, pass recipient_names (up to 10)
+    instead of recipient_name: one search that matches any of the names.
     """
     codes = _resolve_award_type(award_type)
     limit = _clamp_limit(limit, cap=100)
@@ -1476,6 +1510,7 @@ async def search_awards(
         awarding_subagency=awarding_subagency,
         funding_agency=funding_agency,
         recipient_name=recipient_name,
+        recipient_names=recipient_names,
         award_ids=award_ids,
         naics_codes=naics_codes,
         psc_codes=psc_codes,
@@ -1532,6 +1567,7 @@ async def get_award_count(
     awarding_subagency: str | None = None,
     funding_agency: str | None = None,
     recipient_name: str | None = None,
+    recipient_names: list[str] | None = None,
     naics_codes: list[str | int] | None = None,
     psc_codes: list[str | int] | None = None,
     set_aside_type_codes: list[str | int] | None = None,
@@ -1577,6 +1613,9 @@ async def get_award_count(
     number, e.g. ['93.778'] for Medicaid (counts appear in the assistance
     categories: grants, loans, direct_payments, other). autocomplete_cfda()
     finds numbers by program name.
+
+    To cover several companies at once, pass recipient_names (up to 10)
+    instead of recipient_name: one search that matches any of the names.
     """
     _validate_strings_no_control_chars(keywords, field="keywords")
     _validate_no_control_chars(awarding_agency, field="awarding_agency")
@@ -1592,6 +1631,7 @@ async def get_award_count(
         awarding_subagency=awarding_subagency,
         funding_agency=funding_agency,
         recipient_name=recipient_name,
+        recipient_names=recipient_names,
         naics_codes=naics_codes,
         psc_codes=psc_codes,
         set_aside_type_codes=set_aside_type_codes,
@@ -1631,6 +1671,7 @@ async def spending_over_time(
     extent_competed_type_codes: list[str | int] | None = None,
     contract_pricing_type_codes: list[str | int] | None = None,
     recipient_name: str | None = None,
+    recipient_names: list[str] | None = None,
     naics_codes: list[str | int] | None = None,
     psc_codes: list[str | int] | None = None,
     award_type: Literal["contracts", "idvs", "grants", "loans", "direct_payments", "other"] | None = None,
@@ -1679,6 +1720,9 @@ async def spending_over_time(
     number, e.g. ['93.778'] for Medicaid; use it with award_type='grants',
     'loans', 'direct_payments', or 'other'. autocomplete_cfda() finds numbers
     by program name.
+
+    To cover several companies at once, pass recipient_names (up to 10)
+    instead of recipient_name: one search that matches any of the names.
     """
     _validate_strings_no_control_chars(keywords, field="keywords")
     _validate_no_control_chars(awarding_agency, field="awarding_agency")
@@ -1693,6 +1737,7 @@ async def spending_over_time(
         extent_competed_type_codes=extent_competed_type_codes,
         contract_pricing_type_codes=contract_pricing_type_codes,
         recipient_name=recipient_name,
+        recipient_names=recipient_names,
         naics_codes=naics_codes,
         psc_codes=psc_codes,
         time_period_start=time_period_start,
@@ -1732,6 +1777,7 @@ async def spending_by_category(
     awarding_subagency: str | None = None,
     funding_agency: str | None = None,
     recipient_name: str | None = None,
+    recipient_names: list[str] | None = None,
     extent_competed_type_codes: list[str | int] | None = None,
     contract_pricing_type_codes: list[str | int] | None = None,
     naics_codes: list[str | int] | None = None,
@@ -1778,6 +1824,9 @@ async def spending_by_category(
     number, e.g. ['93.778'] for Medicaid; use it with award_type='grants',
     'loans', 'direct_payments', or 'other'. autocomplete_cfda() finds numbers
     by program name.
+
+    To cover several companies at once, pass recipient_names (up to 10)
+    instead of recipient_name: one search that matches any of the names.
     """
     limit = _clamp_limit(limit, cap=100)
     page = _validate_page(page)
@@ -1791,6 +1840,7 @@ async def spending_by_category(
         awarding_subagency=awarding_subagency,
         funding_agency=funding_agency,
         recipient_name=recipient_name,
+        recipient_names=recipient_names,
         extent_competed_type_codes=extent_competed_type_codes,
         contract_pricing_type_codes=contract_pricing_type_codes,
         naics_codes=naics_codes,
@@ -2033,33 +2083,32 @@ async def _piid_search(filters: dict[str, Any], kind: str, limit: int) -> dict[s
     return {"rows": rows, "hasNext": bool((result.get("page_metadata") or {}).get("hasNext"))}
 
 
-@mcp.tool(annotations={"title": "Lookup PIID", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
-async def lookup_piid(piid: str, limit: int = 5) -> dict[str, Any]:
-    """Look up awards by their exact PIID, across contracts AND IDVs.
+_PIID_AMBIGUOUS_HELP = (
+    "Order numbers repeat under different parent IDVs, so identify the "
+    "award by parent_idv_piid and Awarding Agency, or narrow with "
+    "search_awards(award_ids=[...], awarding_agency=..., time window)."
+)
+_PIID_FUZZY_HELP = (
+    "These are keyword "
+    "matches (the term appears in the award's own PIID or description "
+    "text), not lookups: an award's parent IDV is not searched, so "
+    "orders under a vehicle are missing unless their description cites "
+    "it. For a vehicle's orders use get_idv_activity() on the IDV."
+)
+_PIID_NONE_HELP = (
+    "Try grants/loans/direct_payments via search_awards with the "
+    "appropriate award_type parameter, or widen the time_period range."
+)
+# piids: at most this many contract numbers per call, looked up this many at a
+# time (each still waits its turn with the USAspending pacer), and whatever has
+# not finished after this many seconds comes back as "timed out".
+_PIID_BATCH_MAX = 20
+_PIID_BATCH_CONCURRENCY = 5
+_PIID_BATCH_SECONDS = 45.0
 
-    Looks for awards whose own PIID is exactly this value (the award_ids
-    filter), in both contracts and IDVs, and says how many share it.
-    match='exact' rows are the awards themselves: an IDV PIID returns the
-    IDV (award_type='idv'; its Award Amount is what was obligated on the IDV
-    record itself, usually 0, so use get_idv_amounts() for the order total).
-    PIIDs are not unique: task and delivery order numbers like '0001' repeat
-    under different parent IDVs, so check 'ambiguous' and tell matches apart
-    by parent_idv_piid and Awarding Agency.
 
-    Only when nothing has that exact PIID does it fall back to keyword
-    search, and those rows come back as match='fuzzy': keyword search
-    matches the award's own PIID and its description text, NOT its parent
-    IDV, so a vehicle PIID or prefix returns only orders whose description
-    happens to cite it. For the orders under a vehicle use get_idv_activity()
-    or get_idv_children() with the IDV's generated_internal_id; for a
-    contracting-office prefix (N00024, W91CRB, FA8650) use search_awards
-    keywords with a time window.
-
-    limit applies to contracts and to IDVs separately. Use
-    get_award_detail() with a returned generated_internal_id for the full
-    record. Handy for enriching PRISM, Contract Court, or FPDS exports where
-    you have a PIID but don't know whether it's a contract or IDV.
-    """
+async def _lookup_one_piid(piid: str, limit: int) -> dict[str, Any]:
+    """lookup_piid for one contract number."""
     piid = (piid or "").strip()
     if len(piid) < 3:
         raise UserInputError(
@@ -2100,9 +2149,7 @@ async def lookup_piid(piid: str, limit: int = 5) -> dict[str, Any]:
             out["note"] = (
                 f"Ambiguous: {total:,} awards have PIID {piid.upper()} exactly "
                 f"({n_contracts:,} contracts, {n_idvs:,} IDVs); the largest are shown. "
-                "Order numbers repeat under different parent IDVs, so identify the "
-                "award by parent_idv_piid and Awarding Agency, or narrow with "
-                "search_awards(award_ids=[...], awarding_agency=..., time window)."
+                + _PIID_AMBIGUOUS_HELP
             )
         return out
 
@@ -2122,13 +2169,7 @@ async def lookup_piid(piid: str, limit: int = 5) -> dict[str, Any]:
             "ambiguous": False,
             "results": rows,
             "page_metadata": {"page": 1, "hasNext": has_next},
-            "note": (
-                f"No award has PIID {piid.upper()} exactly. These are keyword "
-                "matches (the term appears in the award's own PIID or description "
-                "text), not lookups: an award's parent IDV is not searched, so "
-                "orders under a vehicle are missing unless their description cites "
-                "it. For a vehicle's orders use get_idv_activity() on the IDV."
-            ),
+            "note": f"No award has PIID {piid.upper()} exactly. " + _PIID_FUZZY_HELP,
         }
 
     return {
@@ -2138,12 +2179,189 @@ async def lookup_piid(piid: str, limit: int = 5) -> dict[str, Any]:
         "exact_match_count": {"contracts": 0, "idvs": 0},
         "ambiguous": False,
         "results": [],
-        "message": (
-            f"No contracts or IDVs found matching '{piid}'. "
-            "Try grants/loans/direct_payments via search_awards with the "
-            "appropriate award_type parameter, or widen the time_period range."
-        ),
+        "message": f"No contracts or IDVs found matching '{piid}'. " + _PIID_NONE_HELP,
     }
+
+
+
+
+@mcp.tool(annotations={"title": "Lookup PIID", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
+async def lookup_piid(
+    piid: str | None = None,
+    piids: list[str] | None = None,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Look up awards by their exact PIID, across contracts AND IDVs.
+
+    Looks for awards whose own PIID is exactly this value (the award_ids
+    filter), in both contracts and IDVs, and says how many share it.
+    match='exact' rows are the awards themselves: an IDV PIID returns the
+    IDV (award_type='idv'; its Award Amount is what was obligated on the IDV
+    record itself, usually 0, so use get_idv_amounts() for the order total).
+    PIIDs are not unique: task and delivery order numbers like '0001' repeat
+    under different parent IDVs, so check 'ambiguous' and tell matches apart
+    by parent_idv_piid and Awarding Agency.
+
+    Only when nothing has that exact PIID does it fall back to keyword
+    search, and those rows come back as match='fuzzy': keyword search
+    matches the award's own PIID and its description text, NOT its parent
+    IDV, so a vehicle PIID or prefix returns only orders whose description
+    happens to cite it. For the orders under a vehicle use get_idv_activity()
+    or get_idv_children() with the IDV's generated_internal_id; for a
+    contracting-office prefix (N00024, W91CRB, FA8650) use search_awards
+    keywords with a time window.
+
+    limit applies to contracts and to IDVs separately. Use
+    get_award_detail() with a returned generated_internal_id for the full
+    record. Handy for enriching PRISM, Contract Court, or FPDS exports where
+    you have a PIID but don't know whether it's a contract or IDV.
+
+    To check a list of contract numbers, pass piids (up to 20) in one call
+    instead of one call per number: each is looked up as above and answered
+    in order under lookups, with a summary; one that fails or runs out of
+    time gets its own error entry and the rest still answer.
+    """
+    if piids is not None:
+        if piid is not None:
+            raise UserInputError(
+                "Use piid for one contract number or piids for several, not both."
+            )
+        limit = _clamp_limit(limit, cap=100)
+        return await _lookup_piid_batch(piids, limit)
+    if piid is None:
+        raise UserInputError(
+            "lookup_piid needs piid (one contract number) or piids "
+            f"(a list of up to {_PIID_BATCH_MAX})."
+        )
+    return await _lookup_one_piid(piid, limit)
+
+
+async def _lookup_piid_batch(piids: list[str], limit: int) -> dict[str, Any]:
+    """lookup_piid for several contract numbers: in order, each on its own."""
+    if not piids:
+        raise UserInputError(
+            "piids was passed as an empty list. Pass at least one contract number, "
+            "or use piid for a single one."
+        )
+    if len(piids) > _PIID_BATCH_MAX:
+        raise UserInputError(
+            f"piids takes at most {_PIID_BATCH_MAX} contract numbers per call; "
+            f"got {len(piids)}. Split the list across calls."
+        )
+    unique: list[str] = []
+    seen: set[str] = set()
+    for value in piids:
+        cleaned = value.strip()
+        key = cleaned.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(cleaned)
+    dropped = len(piids) - len(unique)
+
+    gate = asyncio.Semaphore(_PIID_BATCH_CONCURRENCY)
+
+    async def one(value: str) -> dict[str, Any]:
+        async with gate:
+            return await _lookup_one_piid(value, limit)
+
+    tasks = [asyncio.create_task(one(v)) for v in unique]
+    try:
+        await asyncio.wait(tasks, timeout=_PIID_BATCH_SECONDS)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        # Let cancelled lookups unwind (release pacer slots) before answering.
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    lookups: list[dict[str, Any]] = []
+    tally = {"exact": 0, "fuzzy": 0, "none": 0, "failed": 0, "timed_out": 0, "ambiguous": 0}
+    notes: list[str] = []
+    gov_errors: list[BaseException] = []
+
+    def note_once(text: str) -> None:
+        if text not in notes:
+            notes.append(text)
+
+    for value, task in zip(unique, tasks):
+        label = value.upper()
+        if task.cancelled():
+            tally["timed_out"] += 1
+            lookups.append({"piid": label, "error": "timed out; retry this number"})
+            continue
+        exc = task.exception()
+        if exc is not None:
+            tally["failed"] += 1
+            if isinstance(exc, ToolError):
+                text = str(exc)
+                if isinstance(exc, GovernmentApiError):
+                    gov_errors.append(exc)
+            else:
+                print(f"lookup_piid batch item failed: {type(exc).__name__}", file=sys.stderr)
+                text = _tool_errors.unexpected_message(_SERVICE, "usaspending.gov")
+            lookups.append({"piid": label, "error": text})
+            continue
+        answer = dict(task.result())
+        match = answer.get("match")
+        if match == "exact":
+            tally["exact"] += 1
+            if answer.get("ambiguous"):
+                tally["ambiguous"] += 1
+                note = answer.get("note")
+                if isinstance(note, str) and note.endswith(_PIID_AMBIGUOUS_HELP):
+                    answer["note"] = note[: -len(_PIID_AMBIGUOUS_HELP)].rstrip()
+                    note_once(_PIID_AMBIGUOUS_HELP)
+        elif match == "fuzzy":
+            tally["fuzzy"] += 1
+            note = answer.get("note")
+            if isinstance(note, str) and note.endswith(_PIID_FUZZY_HELP):
+                answer["note"] = f"No award has PIID {label} exactly; keyword matches shown."
+                note_once(_PIID_FUZZY_HELP)
+        else:
+            tally["none"] += 1
+            message = answer.get("message")
+            if isinstance(message, str) and message.endswith(_PIID_NONE_HELP):
+                answer["message"] = message[: -len(_PIID_NONE_HELP)].rstrip()
+                note_once(_PIID_NONE_HELP)
+        lookups.append({"piid": label, **answer})
+
+    answered = len(unique) - tally["failed"] - tally["timed_out"]
+    if answered == 0 and tally["timed_out"] == 0 and len(gov_errors) == len(unique):
+        # Every lookup was refused or failed on the government's side: say so
+        # as the call's own error, like a single lookup would.
+        raise gov_errors[0]
+    if tally["failed"] or tally["timed_out"]:
+        # A partial answer: never kept at the edge, so a retry asks again.
+        limit_edge_ttl(0)
+
+    parts = [f"{tally['exact']} found"]
+    if tally["fuzzy"]:
+        parts.append(f"{tally['fuzzy']} with keyword matches only")
+    parts.append(f"{tally['none']} not found")
+    if tally["failed"]:
+        parts.append(f"{tally['failed']} failed")
+    if tally["timed_out"]:
+        parts.append(f"{tally['timed_out']} timed out")
+    summary = f"Looked up {len(unique)} contract number{'s' if len(unique) != 1 else ''}: " + ", ".join(parts) + "."
+    if tally["ambiguous"]:
+        summary += (
+            f" {tally['ambiguous']} found number{'s are' if tally['ambiguous'] != 1 else ' is'} "
+            "shared by several awards (ambiguous)."
+        )
+    if dropped:
+        summary += f" {dropped} repeated number{'s' if dropped != 1 else ''} dropped."
+    if tally["timed_out"]:
+        summary += " Retry the timed-out numbers in another call."
+    out: dict[str, Any] = {
+        "summary": summary,
+        "lookupCount": len(unique),
+        "limit": limit,
+        "lookups": lookups,
+    }
+    if notes:
+        out["notes"] = notes
+    return out
 
 
 # ---------------------------------------------------------------------------
