@@ -15,6 +15,36 @@
       "posted": "https://www.acquisition.gov/sites/default/files/page_file_uploads/SSA_RFO_Deviaiton_Parts-14-19-25-32-37-41-43-47and53.pdf",
       "url": "https://www.acquisition.gov/sites/default/files/page_file_uploads/SSA_RFO_Deviation_Part-6-11-18-39-43.pdf",
       "note": "Acquisition.gov's Part 43 link for this agency points at its memo for Parts 14, 19, 25, 32, 37, 41, 42, 47 and 53; this is the agency's memo that covers Part 43 instead."
+    },
+    {
+      "part": 18,
+      "posted": "https://www.acquisition.gov/sites/default/files/page_file_uploads/SSA_RFO_Deviations_Parts-6-11-18-39-43.pdf",
+      "url": "https://www.acquisition.gov/sites/default/files/page_file_uploads/SSA_RFO_Deviation_Part-6-11-18-39-43.pdf",
+      "note": "Acquisition.gov's Part 18 link for this agency names a file that doesn't exist (\"Deviations_Parts\"); this is the same memo under its real name, covering Parts 6, 11, 18, 39 and 43."
+    },
+    {
+      "part": 39,
+      "posted": "https://www.acquisition.gov/sites/default/files/page_file_uploads/SSA_RFO_Deviations_Parts-6-11-18-39-43.pdf",
+      "url": "https://www.acquisition.gov/sites/default/files/page_file_uploads/SSA_RFO_Deviation_Part-6-11-18-39-43.pdf",
+      "note": "Acquisition.gov's Part 39 link for this agency names a file that doesn't exist (\"Deviations_Parts\"); this is the same memo under its real name, covering Parts 6, 11, 18, 39 and 43."
+    },
+    {
+      "part": 10,
+      "posted": "https://www.acquisition.gov/sites/default/files/page_file_uploads/OSHRC_RFO_Deviation_Part_10.pdf",
+      "url": "https://www.acquisition.gov/sites/default/files/page_file_uploads/OSHRC_RFO_Class_Deviation_Part_10.pdf",
+      "note": "Acquisition.gov's Part 10 link for this agency names a file that doesn't exist; this is the agency's Part 10 memo under its real name."
+    },
+    {
+      "part": 34,
+      "posted": "https://www.acquisition.gov/sites/default/files/page_file_uploads/OSHRC_RFO_Deviation_Part_34.pdf",
+      "url": "https://www.acquisition.gov/sites/default/files/page_file_uploads/OSHRC_RFO_Class_Deviation_Part_34.pdf",
+      "note": "Acquisition.gov's Part 34 link for this agency names a file that doesn't exist; this is the agency's Part 34 memo under its real name."
+    },
+    {
+      "part": 6,
+      "posted": "https://www.acquisition.gov/sites/default/files/page_file_uploads/NLRB_RFO_%20Deviation_Parts-6.pdf",
+      "url": "https://www.acquisition.gov/sites/default/files/page_file_uploads/NLRB_RFO_Deviation_Parts-6.pdf",
+      "note": "Acquisition.gov's Part 6 link for this agency has a stray space in the file name and doesn't exist; this is the agency's Part 6 memo under its real name."
     }
   ],
   "effective_dates": {
