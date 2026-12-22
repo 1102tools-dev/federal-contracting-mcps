@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.36 — 2026-12-22
+
+- Corrected four more Acquisition.gov deviation links that name files that don't exist (SSA Parts 18 and 39, OSHRC Parts 10 and 34, NLRB Part 6); each now points at the agency's real memo.
+
 ## 1.0.35 — 2026-12-21
 
 - Deviation lists correct acquisition.gov's misfiled links: SEC's Part 42 memo (linked through a staging host) is listed under Part 42; USDA Part 42 lists its Part 42 memo instead of the Part 12 memo; SSA Part 43 lists its Part 43 memo instead of a memo that doesn't cover Part 43.
