@@ -101,8 +101,12 @@ def test_extra_argument_lists_what_the_tool_accepts():
 
 def test_missing_and_wrong_type_arguments():
     with pytest.raises(ToolError) as caught:
+        asyncio.run(server.mcp.call_tool("get_award_detail", {}))
+    assert str(caught.value) == "Error executing tool get_award_detail: 'generated_award_id' is required."
+    # lookup_piid takes piid or piids, so neither is required by the schema; it says which to pass.
+    with pytest.raises(ToolError) as caught:
         asyncio.run(server.mcp.call_tool("lookup_piid", {}))
-    assert str(caught.value) == "Error executing tool lookup_piid: 'piid' is required."
+    assert "needs piid (one contract number) or piids" in str(caught.value)
     with pytest.raises(ToolError) as caught:
         asyncio.run(server.mcp.call_tool("search_awards", {"keywords": ["x"], "limit": "fifteen"}))
     assert "'limit' must be a whole number (got 'fifteen')." in str(caught.value)

@@ -511,6 +511,28 @@ def test_recipient_search_text_uses_index(srv):
     assert sorted(r["Award ID"] for r in tx["results"]) == ["CALL1", "TO2"]
 
 
+def test_recipient_search_text_list_matches_any_name(srv):
+    """Several names in one recipient_search_text (the tools' recipient_names): an award or transaction matches
+    when ANY name matches, as live's bool should / minimum_should_match=1 does."""
+    window = [{"start_date": "2007-10-01", "end_date": str(TODAY)}]
+
+    def awards(terms):
+        body = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": terms,
+                            "time_period": window}, "fields": ["Award ID", "Recipient Name"], "limit": 10}
+        return sorted(r["Award ID"] for r in ask(srv, "POST", "/api/v2/search/spending_by_award/", body)[
+            "answer"]["results"])
+
+    def tx(terms):
+        body = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "recipient_search_text": terms,
+                            "time_period": window}, "fields": ["Award ID", "Transaction Amount"], "limit": 10}
+        return sorted(r["Award ID"] for r in ask(srv, "POST", "/api/v2/search/spending_by_transaction/", body)[
+            "answer"]["results"])
+
+    assert awards(["acme", "beta"]) == sorted(set(awards(["acme"])) | set(awards(["beta"])))
+    assert set(awards(["acme"])) < set(awards(["acme", "beta"]))
+    assert tx(["acme", "beta"]) == sorted(tx(["acme"]) + tx(["beta"]))
+
+
 def test_stats_counts_only(srv):
     from starlette.testclient import TestClient
     srv._STATS.clear()
