@@ -192,7 +192,7 @@ test("one D1 round trip per tool call", async () => {
   assert.equal(await trips("get_cfr_content", {section: "15.305", page: 0}), 0);
 });
 
-test("section_ids: several clauses from the copy in one call, in order; a clause the copy lacks sends the call live", async () => {
+test("section_ids: several clauses from the copy in one call, in order; a missing clause is not found, an older date goes live", async () => {
   const answer = await data("lookup_far_clause", {section_ids: ["15.305", "FAR 52.212–3(b)", "2 CFR 200.320", "52.219-9 Alt I", "15.305"]});
   assert.equal(answer.summary, "Looked up 4 clauses: 3 found, 0 not found, 1 could not be looked up (see error). "
     + "Each clause is listed under lookups in the order asked.");
@@ -205,8 +205,11 @@ test("section_ids: several clauses from the copy in one call, in order; a clause
   const single = await data("lookup_far_clause", {section_id: "FAR 52.212–3(b)"});
   const {section_id: _, ...own} = answer.lookups[1];
   assert.deepEqual({...own, date: answer.date, title: answer.title}, single);
-  // A clause the copy can't answer: the whole call goes to eCFR live, which answers section_ids too.
-  await forwards("lookup_far_clause", {section_ids: ["15.305", "15.399"]});
+  // A clause missing from today's copy is not found in its own slot; the rest still come from the copy.
+  const missing = await data("lookup_far_clause", {section_ids: ["15.305", "15.399"]});
+  assert.equal(missing.summary, "Looked up 2 clauses: 1 found, 1 not found. Each clause is listed under lookups in the order asked.");
+  assert.match(missing.lookups[1].error, /^15\.399 is not in FAR title 48 as of the latest eCFR date/);
+  // Other copy gaps (here an older date) still send the whole call to eCFR live, which answers section_ids too.
   await forwards("lookup_far_clause", {section_ids: ["15.305"], date: "2026-11-03"});
   assert.match(await errorText("lookup_far_clause", {section_ids: Array.from({length: 11}, (_, i) => `52.204-${i + 1}`)}),
     /section_ids takes at most 10 clauses per call; got 11\. Split the list across calls\.$/);
