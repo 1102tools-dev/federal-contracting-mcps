@@ -72,7 +72,7 @@ test("get_opportunity bundles up to 5 notices and refuses attachment text in a b
   const db = {prepare() {throw new Error("should not query");}} as any;
   const ids = (n: number) => Array.from({length: n}, (_, i) => i.toString(16).padStart(32, "a"));
   await assert.rejects(getOpportunities(db, {notice_ids: ids(6)}), /at most 5 notices/);
-  await assert.rejects(getOpportunities(db, {notice_ids: ids(2), attachment_index: 0}), /work with one notice only/);
+  await assert.rejects(getOpportunities(db, {notice_ids: ids(2), attachment_index: 0}), /attachment_index works with one notice only/);
   await assert.rejects(getOpportunities(db, {notice_ids: ids(1), notice_id: ids(2)[1]}), /not both/);
   await assert.rejects(getOpportunities(db, {solicitation_numbers: ["A", "B"], notice_ids: ids(1)}), /one list per call/);
 });
