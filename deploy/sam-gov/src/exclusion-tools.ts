@@ -2,6 +2,7 @@ import {dataFreshness, noMatchSummary} from "./data-freshness.ts";
 import {fastGlobPredicate, foldedIndexUsable, foldedNameIndex, normalizedName, nameWords, possibleNameMatches, nameIndexCandidates, nameIndexMatches, queryWords, spacedSQL, wordGlob, wordsSQL, wordsTrigramMatch, type FoldedNameIndex, type NameIndexCandidates} from "./name-matching.ts";
 import {ToolError, type Database} from "./public-types.ts";
 import {entityCaveats} from "./entity-tools.ts";
+import {batchRequest, runBatch, MAX_BATCH_NAMES, MAX_BATCH_UEIS, type BatchSpec} from "./batch.ts";
 
 type Args = Record<string, unknown>;
 type Row = Record<string, any>;
@@ -14,13 +15,15 @@ const CAVEATS = [
 
 export const EXCLUSION_TOOL = {
   name: "search_exclusions",
-  description: "Check SAM.gov public exclusion/debarment records by UEI, CAGE, or name. Filters combine. Searches the dated public extract, which is not a complete exclusion history; inactive or terminated historical records may be absent. Every result identifies the source file and date. No matches in the extract is not a live clearance or eligibility determination; confirm current status on SAM.gov.",
+  description: "Check SAM.gov public exclusion/debarment records by UEI, CAGE, or name. To check a vendor list, pass ueis (up to 20) or entity_names (up to 10) in one call instead of one call per vendor. Filters combine. Searches the dated public extract, which is not a complete exclusion history; inactive or terminated historical records may be absent. Every result identifies the source file and date. No matches in the extract is not a live clearance or eligibility determination; confirm current status on SAM.gov.",
   inputSchema: {
     type: "object",
     properties: {
       uei: {type: "string", pattern: "^[A-Za-z0-9]{12}$", description: "12-character Unique Entity ID; exact match."},
+      ueis: {type: "array", items: {type: "string", pattern: "^[A-Za-z0-9]{12}$"}, minItems: 1, maxItems: MAX_BATCH_UEIS, description: `Several UEIs in one call (up to ${MAX_BATCH_UEIS}), e.g. a vendor list; each is checked separately and answered in order under lookups. Use instead of uei.`},
       cage_code: {type: "string", pattern: "^[A-Za-z0-9]{5}$", description: "5-character CAGE; exact match."},
       entity_name: {type: "string", maxLength: 200, description: "Partial firm or individual name; punctuation, spacing, ampersands and common company suffixes are normalized, including first/middle/last names. totalRecords counts records whose own name has every word of the query as a whole word, in any order (as SAM.gov counts). Partial-word matches (a short name or acronym matches at the start of a word) and records matching only through cross-reference (\"also\") names are listed after them, marked matchedOn, and counted in partialWordMatches and crossReferenceMatches; listedRecords counts the whole list that page and size walk. A person's name may be written last name first (\"Doe, John\" or \"Doe John\"). Zero results include separately labeled possible name matches; names alone do not confirm identity."},
+      entity_names: {type: "array", items: {type: "string", maxLength: 200}, minItems: 1, maxItems: MAX_BATCH_NAMES, description: `Several names in one call (up to ${MAX_BATCH_NAMES}); each is searched like entity_name and answered in order under lookups, with the other filters applied to every name. Use instead of entity_name.`},
       classification: {type: "string", enum: ["Firm", "Individual", "Vessel", "Special Entity Designation"]},
       exclusion_program: {type: "string", enum: ["Reciprocal", "NonProcurement", "Procurement"]},
       excluding_agency_code: {type: "string", maxLength: 100},
@@ -223,7 +226,13 @@ function record(row: Row) {
   };
 }
 
-export async function searchExclusions(db: Database | undefined, args: Args, now = new Date(), nameIndexDb?: Database) {
+const EXCLUSION_BATCHES: BatchSpec[] = [
+  {listKey: "ueis", singleKey: "uei", max: MAX_BATCH_UEIS, what: "UEI"},
+  {listKey: "entity_names", singleKey: "entity_name", max: MAX_BATCH_NAMES, what: "name"},
+];
+export async function searchExclusions(db: Database | undefined, args: Args, now = new Date(), nameIndexDb?: Database): Promise<Row> {
+  const batch = batchRequest(args, EXCLUSION_BATCHES);
+  if (batch) return runBatch(args, batch, (one): Promise<Row> => searchExclusions(db, one, now, nameIndexDb));
   if (!db) throw new ToolError("SAM.gov public exclusions database is not configured; no exclusion determination can be made.");
   const allowed = Object.keys(EXCLUSION_TOOL.inputSchema.properties);
   const extra = Object.keys(args).filter(k => !allowed.includes(k));
