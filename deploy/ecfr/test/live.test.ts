@@ -620,7 +620,7 @@ test("argument problems read as plain words, as the Python server words them", a
   const {validationMessage, unknownToolMessage} = await import("../src/args.ts");
   const call = async (name: string, args: Record<string, unknown>) => (await callLiveTool(name, args, async () => jsonResp({})) as any).content[0].text;
   assert.equal(await call("lookup_far_clause", {section_id: "15.305", bogus: 1}),
-    "Error executing tool lookup_far_clause: lookup_far_clause doesn't take a setting called 'bogus'. It accepts: chapter, date, page, section_id.");
+    "Error executing tool lookup_far_clause: lookup_far_clause doesn't take a setting called 'bogus'. It accepts: chapter, date, page, section_id, section_ids.");
   assert.equal(await call("compare_versions", {section_id: "15.305"}),
     "Error executing tool compare_versions: 'date_before' is required. 'date_after' is required.");
   assert.equal(await call("get_cfr_content", {title_number: "abc", section: "15.305"}),

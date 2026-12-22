@@ -753,6 +753,20 @@ def test_ready_version_still_rejects_unexpected_instructions(tmp_path, monkeypat
     assert state["tools_lists"] == 0
 
 
+def test_hosted_tools_replace_local_definitions_in_the_published_list(tmp_path, monkeypatch):
+    setup_service(tmp_path, monkeypatch, ["2.0.0"])
+    local = {"name": "lookup", "description": "local"}
+    (tmp_path / "deploy/demo/tools-contract.json").write_text(json.dumps([local]))
+    (tmp_path / "deploy/demo/tools-hosted.json").write_text(json.dumps([{"name": "lookup", "description": "hosted"}]))
+    served = {"tools": [{"name": "lookup", "description": "hosted"}]}
+    original = verifier.request
+    monkeypatch.setattr(verifier, "request", lambda url, payload=None, **kw: {"result": served} if payload and payload["method"] == "tools/list" else original(url, payload, **kw))
+    verifier.main()
+    served["tools"] = [local]
+    with pytest.raises(AssertionError, match="Published tool definitions differ"):
+        verifier.main()
+
+
 def test_sam_package_only_scope_uses_python_version_and_only_python_manifest():
     rp = _release_plan()
     version = rp._package_version('sam-gov-mcp')

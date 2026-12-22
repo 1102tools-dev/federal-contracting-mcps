@@ -7,7 +7,7 @@ ENV RELEASE_SHA=$RELEASE_SHA NODE_ENV=production ECFR_COPY_DB=/data/ecfr.sqlite
 WORKDIR /app
 COPY servers/ecfr-mcp/server.json servers/ecfr-mcp/server.json
 COPY deploy/shared deploy/shared
-COPY deploy/ecfr/package.json deploy/ecfr/tools-contract.json deploy/ecfr/
+COPY deploy/ecfr/package.json deploy/ecfr/tools-contract.json deploy/ecfr/tools-hosted.json deploy/ecfr/
 COPY deploy/ecfr/src deploy/ecfr/src
 USER node
 EXPOSE 8080

@@ -3,6 +3,7 @@
 // https://www.ecfr.gov/api/... directly from the Cloudflare Worker.
 import SERVER from "../../../servers/ecfr-mcp/server.json" with {type: "json"};
 import {ToolError, unknownToolMessage, validateArgs} from "./args.ts";
+import {clauseList, lookupClauses} from "./batch.ts";
 import {PAGE_CHARS, paginate, sizeOf} from "./assemble.ts";
 import {truthy} from "./data.ts";
 import {cleanQuery, closeMatches, definingBlock, find, key} from "./definitions.ts";
@@ -1462,7 +1463,14 @@ async function getCfrContentLive(fetchFn: FetchFn, raw: Record<string, unknown>)
   return await cfrContentLive(fetchFn, validateArgs("get_cfr_content", raw));
 }
 
+/** lookup_far_clause: one clause (section_id), or up to 10 (section_ids, src/batch.ts). */
 async function lookupFarClauseLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
+  const clauses = clauseList(validateArgs("lookup_far_clause", raw), raw);
+  if (!clauses) return await lookupOneClauseLive(fetchFn, raw);
+  return await lookupClauses(raw, clauses, args => lookupOneClauseLive(fetchFn, args), error => error instanceof NotFoundError);
+}
+
+async function lookupOneClauseLive(fetchFn: FetchFn, raw: Record<string, unknown>): Promise<Py> {
   const a = validateArgs("lookup_far_clause", raw);
   checkFarClauseTitle(a.section_id);
   const alternate = alternateNamed(a.section_id);

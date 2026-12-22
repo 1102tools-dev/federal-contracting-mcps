@@ -8,9 +8,10 @@
 // The five tools that need eCFR's history or search are forwarded
 // (LIVE_TOOLS), except that on the origin server find_recent_changes and
 // get_corrections answer from saved lists while those are fresh (src/lists.ts).
-import CONTRACT from "../tools-contract.json" with {type: "json"};
+import {CONTRACT} from "./contract.ts";
 import {Forward, ToolError, validateArgs} from "./args.ts";
 import {paginate, parse, type Content} from "./assemble.ts";
+import {clauseList, lookupClauses} from "./batch.ts";
 import {
   belowStatement, checkDate, chunksStatement, contents, docStatement, joinDoc, json, only, resolveDate, targetStatement,
   titleEntry, titleStatement, truthy, type Database, type NodeRow, type Step,
@@ -26,7 +27,7 @@ import {
 
 export {Forward, ToolError, type Database};
 
-/** The reviewed tool definitions, sorted by name. */
+/** The reviewed tool definitions (src/contract.ts), sorted by name. */
 export const TOOLS = [...CONTRACT].sort((a, b) => (a.name < b.name ? -1 : 1));
 
 /** Tools that read eCFR's version history, search or corrections: answered
@@ -184,7 +185,16 @@ async function getCfrContent(db: Database, raw: Record<string, unknown>) {
   return await cfrContent(db, validateArgs("get_cfr_content", raw) as ContentArgs);
 }
 
+/** lookup_far_clause: one clause (section_id), or up to 10 (section_ids, src/batch.ts). A clause the copy
+ * can't answer throws Forward, which sends the whole call to eCFR live (src/live.ts answers section_ids too). */
 async function lookupFarClause(db: Database, raw: Record<string, unknown>) {
+  const clauses = clauseList(validateArgs("lookup_far_clause", raw), raw);
+  if (!clauses) return await lookupOneClause(db, raw);
+  // Missing clauses are not ToolErrors here (they throw Forward), so none counts as not found.
+  return await lookupClauses(raw, clauses, args => lookupOneClause(db, args), () => false);
+}
+
+async function lookupOneClause(db: Database, raw: Record<string, unknown>) {
   const a = validateArgs("lookup_far_clause", raw);
   checkFarClauseTitle(a.section_id);
   const alternate = alternateNamed(a.section_id);
