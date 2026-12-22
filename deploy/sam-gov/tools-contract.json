@@ -164,7 +164,7 @@
   },
   {
     "name": "get_opportunity",
-    "description": "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes tracked field, description, and version-to-version changes when available.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks.",
+    "description": "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes tracked field, description, and version-to-version changes when available.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks. To pull several notices, pass notice_ids or solicitation_numbers (up to 5) in one call instead of one call per notice.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -177,6 +177,26 @@
           "type": "string",
           "maxLength": 100,
           "description": "Solicitation number, used when notice_id is not given."
+        },
+        "notice_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "description": "Several notice IDs in one call (up to 5), answered in order under lookups. Each notice comes back in full with its attachments manifest but no attachment text; read attachment text with a single notice_id call."
+        },
+        "solicitation_numbers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "description": "Several solicitation numbers in one call (up to 5), each resolved like solicitation_number. No attachment text in a bundled call."
         },
         "attachment_index": {
           "type": "integer",

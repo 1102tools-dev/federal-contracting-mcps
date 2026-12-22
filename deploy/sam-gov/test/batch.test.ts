@@ -66,3 +66,19 @@ test("search_entities and search_exclusions validate the list before any lookup"
   await assert.rejects(searchEntities(db, {legal_business_names: Array.from({length: 11}, (_, i) => `Acme ${i}`)}), /at most 10 names/);
   await assert.rejects(searchExclusions(db, {ueis: [UEI(1)], uei: UEI(2)}), /not both/);
 });
+
+test("get_opportunity bundles up to 5 notices and refuses attachment text in a bundle", async () => {
+  const {getOpportunities} = await import("../src/tools.ts");
+  const db = {prepare() {throw new Error("should not query");}} as any;
+  const ids = (n: number) => Array.from({length: n}, (_, i) => i.toString(16).padStart(32, "a"));
+  await assert.rejects(getOpportunities(db, {notice_ids: ids(6)}), /at most 5 notices/);
+  await assert.rejects(getOpportunities(db, {notice_ids: ids(2), attachment_index: 0}), /work with one notice only/);
+  await assert.rejects(getOpportunities(db, {notice_ids: ids(1), notice_id: ids(2)[1]}), /not both/);
+  await assert.rejects(getOpportunities(db, {solicitation_numbers: ["A", "B"], notice_ids: ids(1)}), /one list per call/);
+});
+
+test("found() decides what counts as a match", async () => {
+  const answer = await runBatch({}, {spec: {listKey: "notice_ids", singleKey: "notice_id", max: 5, what: "notice"}, values: ["a", "b"]},
+    async a => ({found: a.notice_id === "a"}), r => r.found === true);
+  assert.match(answer.summary, /2 notices: 1 with a match, 1 with none/);
+});
