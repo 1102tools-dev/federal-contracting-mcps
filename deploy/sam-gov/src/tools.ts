@@ -2355,7 +2355,7 @@ export async function getOpportunities(db: Database, args: Args, now = new Date(
   const batch = batchRequest(args, NOTICE_BATCHES);
   if (!batch) return getOpportunity(db, args, now, historyDb, historyDbOlder, attachmentsR2);
   const used = ATTACHMENT_ARGS.filter(k => args[k] !== undefined && args[k] !== null);
-  if (used.length) throw new ToolError(`${used.join(", ")} work with one notice only. Read attachment text with a single notice_id call.`);
+  if (used.length) throw new ToolError(`${used.join(", ")} ${used.length === 1 ? "works" : "work"} with one notice only. Read attachment text with a single notice_id call.`);
   return runBatch(args, batch, one => getOpportunity(db, one, now, historyDb, historyDbOlder, attachmentsR2), r => r.found === true);
 }
 export async function getOpportunity(
