@@ -1,3 +1,4 @@
+import {batchRequest, runBatch, MAX_BATCH_NOTICES, type BatchSpec} from "./batch.ts";
 import {agencySuggestionNote, archivedAgencyNames, closestAgencyNames, currentAgencyNames, type NameCount} from "./agency-suggest.ts";
 import {FEW_MATCHES, keywordSuggestions} from "./keyword-variants.ts";
 import {assumedDeadlineOffset, dataFreshness, easternDate, easternTimestamp, easternToUtcIso, isEasternOffsetAt} from "./data-freshness.ts";
@@ -138,12 +139,14 @@ export const TOOLS = [
   },
   {
     name: "get_opportunity",
-    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes tracked field, description, and version-to-version changes when available.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks.",
+    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes tracked field, description, and version-to-version changes when available.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks. To pull several notices, pass notice_ids or solicitation_numbers (up to 5) in one call instead of one call per notice.",
     inputSchema: {
       type: "object",
       properties: {
         notice_id: {type: "string", pattern: "^[0-9a-fA-F]{32}$", description: "32-character SAM.gov notice ID."},
         solicitation_number: {type: "string", maxLength: 100, description: "Solicitation number, used when notice_id is not given."},
+        notice_ids: {type: "array", items: {type: "string", pattern: "^[0-9a-fA-F]{32}$"}, minItems: 1, maxItems: MAX_BATCH_NOTICES, description: `Several notice IDs in one call (up to ${MAX_BATCH_NOTICES}), answered in order under lookups. Each notice comes back in full with its attachments manifest but no attachment text; read attachment text with a single notice_id call.`},
+        solicitation_numbers: {type: "array", items: {type: "string", maxLength: 100}, minItems: 1, maxItems: MAX_BATCH_NOTICES, description: `Several solicitation numbers in one call (up to ${MAX_BATCH_NOTICES}), each resolved like solicitation_number. No attachment text in a bundled call.`},
         attachment_index: {type: "integer", minimum: 0, description: "0-based index from the attachments manifest to read extracted text for one attachment."},
         attachment_filename: {type: "string", maxLength: 300, description: "Filename from the attachments manifest to read extracted text for one attachment."},
         attachment_offset: {type: "integer", minimum: 0, default: 0, description: "Character offset into the selected attachment's extracted text (default 0)."},
@@ -2342,6 +2345,19 @@ function isWithin90Days(postedAt: string | null | undefined, now: Date): boolean
   return Number.isFinite(t) && (now.getTime() - t) <= 92 * 86_400_000;
 }
 
+const NOTICE_BATCHES: BatchSpec[] = [
+  {listKey: "notice_ids", singleKey: "notice_id", max: MAX_BATCH_NOTICES, what: "notice"},
+  {listKey: "solicitation_numbers", singleKey: "solicitation_number", max: MAX_BATCH_NOTICES, what: "solicitation number"},
+];
+const ATTACHMENT_ARGS = ["attachment_index", "attachment_filename", "attachment_offset", "attachment_max_chars"];
+/** get_opportunity as the tool runs it: one notice, or up to MAX_BATCH_NOTICES in one call (no attachment text). */
+export async function getOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket): Promise<Row> {
+  const batch = batchRequest(args, NOTICE_BATCHES);
+  if (!batch) return getOpportunity(db, args, now, historyDb, historyDbOlder, attachmentsR2);
+  const used = ATTACHMENT_ARGS.filter(k => args[k] !== undefined && args[k] !== null);
+  if (used.length) throw new ToolError(`${used.join(", ")} work with one notice only. Read attachment text with a single notice_id call.`);
+  return runBatch(args, batch, one => getOpportunity(db, one, now, historyDb, historyDbOlder, attachmentsR2), r => r.found === true);
+}
 export async function getOpportunity(
   db: Database,
   args: Args,
@@ -3299,7 +3315,7 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
 
 export const HANDLERS: Record<string, (db: Database, args: Args, entityDb?: Database, nameIndexDb?: Database, historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket, exclusionDb?: Database) => Promise<unknown>> = {
   search_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => searchOpportunities(db, args, new Date(), historyDb, historyDbOlder),
-  get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2) => getOpportunity(db, args, new Date(), historyDb, historyDbOlder, attachmentsR2),
+  get_opportunity: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2) => getOpportunities(db, args, new Date(), historyDb, historyDbOlder, attachmentsR2),
   summarize_opportunities: (db, args, _entityDb, _nameIndexDb, historyDb, historyDbOlder) => summarizeOpportunities(db, args, new Date(), historyDb, historyDbOlder),
   get_data_status: async (db, args, entityDb, _nameIndexDb, historyDb, historyDbOlder, attachmentsR2, exclusionDb) => {
     const [opportunities, publicFiles, attachments] = await Promise.all([getDataStatus(db, args, new Date(), historyDb, historyDbOlder), getPublicDataStatus(entityDb!, new Date(), exclusionDb),

@@ -7,6 +7,8 @@ type Row = Record<string, any>;
  *  Names stay at 10 so an answer for a whole list stays short enough for the AI to read every record. */
 export const MAX_BATCH_UEIS = 20;
 export const MAX_BATCH_NAMES = 10;
+/** Notices carry full descriptions, so a bundle stays small and leaves attachment text out. */
+export const MAX_BATCH_NOTICES = 5;
 /** Lookups run at the same time, a few at once, so a 20-UEI call doesn't open 20 origin requests together. */
 const CONCURRENCY = 5;
 /** Fields that describe the data, not one lookup: when every lookup returns the same value, the batch answer
@@ -38,7 +40,8 @@ export function batchRequest(args: Args, specs: BatchSpec[]): {spec: BatchSpec, 
 
 /** Runs `run` once per value (the other arguments unchanged) and returns one answer: a lookup that fails
  *  reports its own error and the rest still answer. */
-export async function runBatch(args: Args, request: {spec: BatchSpec, values: string[]}, run: (args: Args) => Promise<Row>): Promise<Row> {
+export async function runBatch(args: Args, request: {spec: BatchSpec, values: string[]}, run: (args: Args) => Promise<Row>,
+  found: (result: Row) => boolean = r => Number(r.totalRecords ?? 0) > 0): Promise<Row> {
   const {spec, values} = request;
   const rest: Args = {...args};
   delete rest[spec.listKey];
@@ -81,7 +84,7 @@ export async function runBatch(args: Args, request: {spec: BatchSpec, values: st
     }
     return own;
   });
-  const matched = results.filter(r => Number(r.totalRecords ?? 0) > 0).length;
+  const matched = results.filter(found).length;
   const incomplete = results.some(r => r.incomplete);
   return {
     summary: `Looked up ${values.length} ${spec.what}${values.length === 1 ? "" : "s"}: ${matched} with a match, ${results.length - matched} with none${failed ? `, ${failed} that could not be looked up (see error)` : ""}. Each lookup is listed in the order asked.`,
