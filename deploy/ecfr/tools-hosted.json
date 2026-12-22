@@ -1,0 +1,94 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": true,
+      "title": "Lookup FAR Clause"
+    },
+    "description": "Convenience tool: look up the current text of a FAR, DFARS or FAR supplement section or clause.\n\n    Pass a section identifier like '15.305', '52.212-4', '2.101',\n    'DFARS 252.204-7012' or '552.238-81'. The chapter comes from the number\n    (52.x = FAR, 252.x = DFARS, 552.x = GSAR, 852.x = VAAR, 1852.x = NFS,\n    3052.x = HSAR), so chapter is optional. Prefixes like 'FAR', 'DFARS',\n    '\u00a7' and '48 CFR', en dashes, and trailing paragraph cites such as\n    '(d)(11)(xviii)' are handled.\n\n    To pull several clauses (for example, from a solicitation's clause\n    list), pass section_ids (up to 10) in one call instead of one call per\n    clause. Each clause is answered under 'lookups' in the order asked;\n    chapter, date and page apply to every clause.\n\n    Auto-resolves the latest available date. Returns parsed clean text\n    with heading, paragraphs and citations, plus tables, notes (such as\n    drafting notes, which are not clause text), examples, images and\n    pending_amendments when present; see get_cfr_content. A clause longer\n    than about 60,000 characters comes in pages: use page=2 and so on.\n\n    Common FAR sections: 2.101 (Definitions), 9.104-1 (Responsibility),\n    15.305 (Proposal Evaluation), 19.502-2 (Small Business Set-Asides),\n    52.212-4 (Commercial Terms), 52.212-5 (Required Commercial Terms).\n    ",
+    "inputSchema": {
+      "properties": {
+        "chapter": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chapter"
+        },
+        "date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Date"
+        },
+        "page": {
+          "default": 1,
+          "title": "Page",
+          "type": "integer"
+        },
+        "section_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Section Id"
+        },
+        "section_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Section Ids"
+        }
+      },
+      "title": "lookup_far_clauseArguments",
+      "type": "object"
+    },
+    "name": "lookup_far_clause",
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "lookup_far_clauseDictOutput",
+      "type": "object"
+    }
+  }
+]

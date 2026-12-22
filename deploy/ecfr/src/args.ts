@@ -2,7 +2,7 @@
 // pre_parse_json, then the pydantic argument model built from each tool's
 // signature (lax mode, extra="forbid", smart unions). Failures carry
 // the same plain words the Python server shows (shared/tool_errors.py).
-import CONTRACT from "../tools-contract.json" with {type: "json"};
+import {CONTRACT} from "./contract.ts";
 import {PyFloat, parseJson, repr} from "./pyjson.ts";
 
 /** Deliberate tool errors (Python exceptions): "Error executing tool <name>: <message>". */
@@ -29,7 +29,7 @@ const SIGNATURES: Record<string, string[]> = {
   search_cfr: ["query", "title", "chapter", "part", "subpart", "section", "current_only", "last_modified_after", "last_modified_before", "order", "agency_slugs", "per_page", "page"],
   list_agencies: ["summary_only"],
   get_corrections: ["title_number", "limit", "since_year", "section", "part", "chapter"],
-  lookup_far_clause: ["section_id", "chapter", "date", "page"],
+  lookup_far_clause: ["section_id", "chapter", "date", "page", "section_ids"],
   compare_versions: ["section_id", "date_before", "date_after", "title_number", "chapter", "changes_only"],
   list_sections_in_part: ["part_number", "chapter", "title_number", "date", "subpart", "detail", "page"],
   find_far_definition: ["term", "date", "max_matches"],

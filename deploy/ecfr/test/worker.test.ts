@@ -100,14 +100,33 @@ function recordingWorker() {
 
 // ---------- contract and protocol ----------
 
-test("tools/list is the reviewed contract, sorted by name", async () => {
+test("tools/list is the reviewed contract with the hosted tools in place, sorted by name", async () => {
   const contract = JSON.parse(read("../tools-contract.json"));
-  const sorted = [...contract].sort((a, b) => (a.name < b.name ? -1 : 1));
+  const hosted = JSON.parse(read("../tools-hosted.json"));
+  assert.deepEqual(hosted.map((t: any) => t.name), ["lookup_far_clause"]);
+  const served = contract.map((t: any) => hosted.find((h: any) => h.name === t.name) ?? t);
+  const sorted = [...served].sort((a, b) => (a.name < b.name ? -1 : 1));
   assert.deepEqual(TOOLS, sorted);
   const list = await handleMessage({jsonrpc: "2.0", id: 1, method: "tools/list"}, env()) as any;
   assert.equal(JSON.stringify(list.result.tools), JSON.stringify(sorted));
   assert.equal(TOOLS.length, 13);
   assert.deepEqual([...LIVE_TOOLS].sort(), ["compare_versions", "find_recent_changes", "get_corrections", "get_version_history", "search_cfr"]);
+});
+
+test("hosted lookup_far_clause is the local one plus section_ids and one paragraph", () => {
+  // A change to the local tool must be made in tools-hosted.json too: this fails until it is.
+  const local = JSON.parse(read("../tools-contract.json")).find((t: any) => t.name === "lookup_far_clause");
+  const [hosted] = JSON.parse(read("../tools-hosted.json"));
+  const expected = structuredClone(local);
+  expected.description = local.description.replace("are handled.\n\n", "are handled.\n\n    To pull several clauses (for example, from a solicitation's clause\n"
+    + "    list), pass section_ids (up to 10) in one call instead of one call per\n    clause. Each clause is answered under 'lookups' in the order asked;\n"
+    + "    chapter, date and page apply to every clause.\n\n");
+  expected.inputSchema.properties.section_id = {anyOf: [{type: "string"}, {type: "integer"}, {type: "null"}], default: null, title: "Section Id"};
+  expected.inputSchema.properties.section_ids = {anyOf: [{type: "array", items: {anyOf: [{type: "string"}, {type: "integer"}]}, minItems: 1, maxItems: 10},
+    {type: "null"}], default: null, title: "Section Ids"};
+  delete expected.inputSchema.required;
+  assert.notEqual(expected.description, local.description);
+  assert.deepEqual(hosted, expected);
 });
 
 test("initialize matches the Python server", async () => {
@@ -171,6 +190,27 @@ test("one D1 round trip per tool call", async () => {
   assert.equal(await trips("find_far_definition", {term: "supplies"}), 1);
   // Validation errors never reach D1.
   assert.equal(await trips("get_cfr_content", {section: "15.305", page: 0}), 0);
+});
+
+test("section_ids: several clauses from the copy in one call, in order; a clause the copy lacks sends the call live", async () => {
+  const answer = await data("lookup_far_clause", {section_ids: ["15.305", "FAR 52.212–3(b)", "2 CFR 200.320", "52.219-9 Alt I", "15.305"]});
+  assert.equal(answer.summary, "Looked up 4 clauses: 3 found, 0 not found, 1 could not be looked up (see error). "
+    + "Each clause is listed under lookups in the order asked.");
+  assert.deepEqual(answer.lookups.map((l: any) => [l.section_id, l.section ?? null]),
+    [["15.305", "15.305"], ["FAR 52.212–3(b)", "52.212-3"], ["2 CFR 200.320", null], ["52.219-9 Alt I", "52.219-9"]]);
+  assert.match(answer.lookups[2].error, /is in title 2, but lookup_far_clause reads Title 48/);
+  assert.match(answer.lookups[3].note, /^eCFR has no separate section for 52\.219-9 Alternate I/);
+  assert.deepEqual([answer.date, answer.title, answer.note], ["2026-10-29", 48, undefined]);
+  // Each clause's answer is the single-clause answer, which is unchanged.
+  const single = await data("lookup_far_clause", {section_id: "FAR 52.212–3(b)"});
+  const {section_id: _, ...own} = answer.lookups[1];
+  assert.deepEqual({...own, date: answer.date, title: answer.title}, single);
+  // A clause the copy can't answer: the whole call goes to eCFR live, which answers section_ids too.
+  await forwards("lookup_far_clause", {section_ids: ["15.305", "15.399"]});
+  await forwards("lookup_far_clause", {section_ids: ["15.305"], date: "2026-11-03"});
+  assert.match(await errorText("lookup_far_clause", {section_ids: Array.from({length: 11}, (_, i) => `52.204-${i + 1}`)}),
+    /section_ids takes at most 10 clauses per call; got 11\. Split the list across calls\.$/);
+  assert.match(await errorText("lookup_far_clause", {section_id: "15.305", section_ids: ["15.305"]}), /not both/);
 });
 
 // ---------- what is forwarded ----------

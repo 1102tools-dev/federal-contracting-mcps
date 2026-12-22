@@ -45,6 +45,11 @@ def main():
     assert not init.get('instructions'),'Server instructions changed from the published baseline'
     actual=rpc('tools/list',{})['tools']
     expected=json.loads((ROOT/'deploy'/args.slug/'tools-contract.json').read_text())
+    # tools-hosted.json: tools the hosted server serves in place of the local package's (deploy/ecfr/src/contract.ts).
+    hosted_file=ROOT/'deploy'/args.slug/'tools-hosted.json'
+    if hosted_file.exists():
+        hosted={t['name']:t for t in json.loads(hosted_file.read_text())}
+        expected=[hosted.get(t['name'],t) for t in expected]
     assert sorted(actual,key=lambda t:t['name'])==sorted(expected,key=lambda t:t['name']),'Published tool definitions differ'
     def tool_once(name, arguments):
         result=rpc('tools/call',{'name':name,'arguments':arguments})
