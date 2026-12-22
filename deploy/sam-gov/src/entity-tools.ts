@@ -4,6 +4,7 @@ import type {Database, Statement} from "./public-types.ts";
 import {EntityOriginError} from "./entity-origin.ts";
 import {ToolError, unknownStateCodeError} from "./public-types.ts";
 import {BUSINESS, SBA, COMMON_BUSINESS_CODES} from "./entity-business-codes.ts";
+import {batchRequest, runBatch, MAX_BATCH_NAMES, MAX_BATCH_UEIS, type BatchSpec} from "./batch.ts";
 
 type Args = Record<string, unknown>;
 type Row = Record<string, any>;
@@ -32,12 +33,14 @@ const fromEntityApi = (raw: Row) => raw?.source === "entity_api";
 const stringField = (description: string, maxLength = 200) => ({type: "string", maxLength, description});
 export const ENTITY_TOOL = {
   name: "search_entities",
-  description: "Answer SAM registration and socioeconomic questions: women-owned/WOSB/EDWOSB, veteran-owned/SDVOSB, HUBZone, 8(a), and small business. Search SAM.gov's monthly public file, with registrations SAM.gov changed since updated daily, by UEI, CAGE, name, NAICS and state; filters combine. any_naics includes secondary codes. Search defaults Active; UEI/CAGE includes inactive. Use the labeled business or SBA code filters below. For NAICS-specific small-business status, request assertions or All and check sbaSmallBusiness; 2X means for-profit, not small. Codes and active registration do not prove current SBA certification; check certificationExitDate and confirm SBA/SAM.gov status. Public-display opt-outs are excluded. Up to 10 records/page.",
+  description: "Answer SAM registration and socioeconomic questions: women-owned/WOSB/EDWOSB, veteran-owned/SDVOSB, HUBZone, 8(a), and small business. Search SAM.gov's monthly public file, with registrations SAM.gov changed since updated daily, by UEI, CAGE, name, NAICS and state; filters combine. any_naics includes secondary codes. Search defaults Active; UEI/CAGE includes inactive. Use the labeled business or SBA code filters below. For NAICS-specific small-business status, request assertions or All and check sbaSmallBusiness; 2X means for-profit, not small. Codes and active registration do not prove current SBA certification; check certificationExitDate and confirm SBA/SAM.gov status. Public-display opt-outs are excluded. To check a list of companies, pass ueis (up to 20) or legal_business_names (up to 10) in one call instead of one call per company. Up to 10 records/page.",
   inputSchema: {
     type: "object", properties: {
       uei: {type: "string", pattern: "^[A-Za-z0-9]{12}$", description: "Exact 12-character UEI."},
+      ueis: {type: "array", items: {type: "string", pattern: "^[A-Za-z0-9]{12}$"}, minItems: 1, maxItems: MAX_BATCH_UEIS, description: `Several exact UEIs in one call (up to ${MAX_BATCH_UEIS}); each is looked up separately, inactive included, and answered in order under lookups. Use instead of uei.`},
       cage_code: {type: "string", pattern: "^[A-Za-z0-9]{5}$", description: "Exact 5-character CAGE code."},
       legal_business_name: stringField("Partial legal or DBA name; punctuation, spacing, ampersands and common company suffixes are normalized. Zero results include separately labeled possible name matches; names alone do not confirm identity."),
+      legal_business_names: {type: "array", items: {type: "string", maxLength: 200}, minItems: 1, maxItems: MAX_BATCH_NAMES, description: `Several company names in one call (up to ${MAX_BATCH_NAMES}); each is searched like legal_business_name and answered in order under lookups, with the other filters applied to every name. Use instead of legal_business_name.`},
       primary_naics: {anyOf: [{type: "string", pattern: "^[0-9]{2,6}$"}, {type: "integer"}], description: "Designated primary NAICS, 2-6 digits."},
       any_naics: {anyOf: [{type: "string", pattern: "^[0-9]{2,6}$"}, {type: "integer"}], description: "Any listed NAICS, 2-6 digits."},
       state_code: {type: "string", pattern: "^[A-Za-z]{2}$", description: "Physical address state, 2-letter USPS code."},
@@ -219,7 +222,13 @@ function quarantineRefused(error: unknown): boolean {
   return /entity_quarantine/.test(reason);
 }
 
-export async function searchEntities(db: Database, args: Args, now = new Date(), nameIndexDb?: Database) {
+const ENTITY_BATCHES: BatchSpec[] = [
+  {listKey: "ueis", singleKey: "uei", max: MAX_BATCH_UEIS, what: "UEI"},
+  {listKey: "legal_business_names", singleKey: "legal_business_name", max: MAX_BATCH_NAMES, what: "name"},
+];
+export async function searchEntities(db: Database, args: Args, now = new Date(), nameIndexDb?: Database): Promise<Row> {
+  const batch = batchRequest(args, ENTITY_BATCHES);
+  if (batch) return runBatch(args, batch, (one): Promise<Row> => searchEntities(db, one, now, nameIndexDb));
   const result = await searchEntitiesOnce(db, args, now, nameIndexDb);
   const error = unknownStateCodeError("state_code", args.state_code, Number((result as {totalRecords?: number}).totalRecords ?? -1), "registration matching these filters");
   if (error) throw error;
