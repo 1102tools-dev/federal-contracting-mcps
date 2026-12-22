@@ -186,13 +186,28 @@ async function getCfrContent(db: Database, raw: Record<string, unknown>) {
 }
 
 /** lookup_far_clause: one clause (section_id), or up to 10 (section_ids, src/batch.ts). A clause the copy
- * can't answer throws Forward, which sends the whole call to eCFR live (src/live.ts answers section_ids too). */
+ * can't answer throws Forward, which sends the whole call to eCFR live (src/live.ts answers section_ids too); in a list,
+ * a clause missing from today's copy is reported not found instead. */
 async function lookupFarClause(db: Database, raw: Record<string, unknown>) {
   const clauses = clauseList(validateArgs("lookup_far_clause", raw), raw);
   if (!clauses) return await lookupOneClause(db, raw);
-  // Missing clauses are not ToolErrors here (they throw Forward), so none counts as not found.
-  return await lookupClauses(raw, clauses, args => lookupOneClause(db, args), () => false);
+  // A clause that isn't in today's copy is reported not found in its own slot instead of sending the whole
+  // list to eCFR live: one mistyped number in a 10-clause list took 12 s live and came back throttled
+  // (December 2026). Other copy gaps (an older date, a section the copy can't rebuild) still go live.
+  const today = raw.date === undefined || raw.date === null;
+  return await lookupClauses(raw, clauses, async args => {
+    try {
+      return await lookupOneClause(db, args);
+    } catch (error) {
+      if (today && error instanceof Forward && error.message === "not_found") {
+        throw new ClauseNotInCopy(`${String(args.section_id)} is not in FAR title 48 as of the latest eCFR date. Check the clause number; `
+          + "look it up on its own to confirm with eCFR live.");
+      }
+      throw error;
+    }
+  }, error => error instanceof ClauseNotInCopy);
 }
+class ClauseNotInCopy extends ToolError {}
 
 async function lookupOneClause(db: Database, raw: Record<string, unknown>) {
   const a = validateArgs("lookup_far_clause", raw);
