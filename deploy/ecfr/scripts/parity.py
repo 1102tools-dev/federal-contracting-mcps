@@ -40,7 +40,7 @@ XML_GAP, JSON_GAP = 3.0, 0.6
 TOOLS_LIST = (
     "The Worker returns tools-contract.json sorted by name (keys sorted, as "
     "scripts/check_hosted_contract.py writes it); Python lists tools in registration order. "
-    "Same tools, same definitions.",
+    "Same tools, same definitions, except the hosted-only versions in tools-hosted.json.",
     lambda py, ts: py["status"] == ts["status"] and same_except_tool_order(py, ts),
 )
 INVALID_MESSAGE = (
@@ -75,13 +75,20 @@ def error_code(answer):
     return json.loads(answer["body"])["error"]["code"]
 
 
+HOSTED_TOOLS = {tool["name"]: tool for tool in json.loads((WORKER_DIR / "tools-hosted.json").read_text())}
+
+
 def same_except_tool_order(py, ts):
-    """The same tool definitions (compared as data), and the rest of the body byte for byte."""
-    def split(answer):
+    """The same tool definitions (compared as data), and the rest of the body byte for byte. Tools in
+    tools-hosted.json are hosted-only versions (lookup_far_clause takes section_ids): the Worker must list
+    exactly that definition in place of Python's."""
+    def split(answer, hosted):
         message = json.loads(answer["body"])
         tools = sorted(message["result"].pop("tools"), key=lambda tool: tool["name"])
+        if hosted:
+            tools = [HOSTED_TOOLS.get(tool["name"], tool) for tool in tools]
         return json.dumps(message), tools
-    return split(py) == split(ts)
+    return split(py, True) == split(ts, False)
 
 
 MODERN = "2026-07-28"
