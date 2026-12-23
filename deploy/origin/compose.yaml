@@ -15,9 +15,11 @@ x-server: &server
   environment: &cache_room
     MCP_RESPONSE_CACHE_MB: "256"
     MCP_RESPONSE_CACHE_ENTRIES: "32768"
-  cpus: 0.75
-  # Keep bounded CPU share under contention (default weight is 1024).
-  cpu_shares: 256
+  # CPU caps are sized for the 20-thread origin server (load test 2026-12-23): one busy server can use
+  # several cores, and no single one can take them all.
+  cpus: 2.0
+  # Live answers come before the background syncs and builds (default weight is 1024).
+  cpu_shares: 2048
   pids_limit: 128
   healthcheck:
     test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
@@ -58,8 +60,8 @@ services:
     environment:
       ECFR_ANSWER_CACHE_MB: "256"
     mem_limit: 1g
-    cpus: 1.0
-    cpu_shares: 256
+    cpus: 2.0
+    cpu_shares: 2048
     pids_limit: 64
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/', {signal: AbortSignal.timeout(3000)}).then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
@@ -82,8 +84,8 @@ services:
     environment:
       ANSWER_CACHE_MB: "64"
     mem_limit: 384m
-    cpus: 0.5
-    cpu_shares: 256
+    cpus: 2.0
+    cpu_shares: 2048
     pids_limit: 64
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/', {signal: AbortSignal.timeout(3000)}).then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
@@ -123,8 +125,8 @@ services:
     mem_limit: 6g
     memswap_limit: 8g
     mem_reservation: 4g
-    cpus: 2.0
-    cpu_shares: 256
+    cpus: 8.0
+    cpu_shares: 2048
     pids_limit: 96
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
@@ -157,8 +159,8 @@ services:
       SAM_ENTITIES_MAX_CONCURRENT: "6"
     mem_limit: 1g
     memswap_limit: 1g
-    cpus: 1.5
-    cpu_shares: 256
+    cpus: 6.0
+    cpu_shares: 2048
     pids_limit: 64
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
@@ -204,9 +206,9 @@ services:
       # USAspending rate limit, so the copy is still the faster answer (burst test 2026-12-20).
       USASPENDING_COPY_BUSY_SECONDS: "3"
     mem_limit: 6g
-    # Every core (burst test 2026-12-20: 30 different award searches at once, 3 cores answered 9 of 60, 5 cores 27).
+    # Most of the cores (burst test 2026-12-20, on the earlier 6-core server: 30 different award searches at once, 3 cores answered 9 of 60, 5 cores 27).
     # cpu_shares stays low, so the other services still win the CPU whenever they need it.
-    cpus: 6.0
+    cpus: 12.0
     cpu_shares: 256
     pids_limit: 96
     healthcheck:
@@ -229,8 +231,8 @@ services:
     cap_add: [CHOWN, SETGID, SETUID]
     pids_limit: 64
     mem_limit: 64m
-    cpus: 0.5
-    cpu_shares: 256
+    cpus: 2.0
+    cpu_shares: 2048
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 8080 || exit 1"]
       interval: 30s
