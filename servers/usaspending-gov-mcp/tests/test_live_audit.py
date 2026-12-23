@@ -1269,8 +1269,8 @@ def test_live_get_award_detail_nonexistent_id():
         )
     except Exception as e:
         msg = str(e).lower()
-        # Should be a clear 404, not a crash
-        assert "404" in msg or "not found" in msg or "verify" in msg
+        # Should be a clear "no such award" message, not a crash
+        assert "no award with that id" in msg
 
 
 def test_live_get_transactions_real_id():
@@ -2546,8 +2546,8 @@ def test_live_get_agency_overview_nonexistent_code():
         data = _payload_s2(r)
         assert isinstance(data, dict)
     except Exception as e:
-        # 404 is acceptable
-        assert "404" in str(e) or "not exist" in str(e).lower()
+        # A clear "no such record" message is acceptable
+        assert "no record for that identifier" in str(e).lower()
 
 
 def test_live_get_state_profile_invalid_fips():
