@@ -104,7 +104,9 @@ def _rows():
             naics_code="541511", naics_description="Custom Computer Programming Services",
             primary_place_of_performance_state_code="MD", primary_place_of_performance_state_name="MARYLAND",
             primary_place_of_performance_country_code="USA", primary_place_of_performance_country_name="UNITED STATES"),
+        # Moved to another agency code after it was awarded: its key and its calls keep the first one (4732).
         _tx("CONT_IDV_BPA1_4732", "T-BPA-0", "2020-01-01", 0, award_id_piid="BPA1", award_or_idv_flag="IDV",
+            awarding_sub_agency_code="4730",
             idv_type_code="E", idv_type="BPA", parent_award_id_piid="GS00Q14", parent_award_agency_id="4732",
             recipient_name="BETA LLC", recipient_uei="UEIBETA00001"),
         _tx("CONT_AWD_CALL1_4732_BPA1_4732", "T-CALL-0", str(RECENT), 10, award_id_piid="CALL1",

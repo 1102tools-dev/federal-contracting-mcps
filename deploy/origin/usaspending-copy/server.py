@@ -1594,10 +1594,12 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     elif kind == "child_idvs":
         cond, args = "a.parent_award_id_piid = ? AND a.parent_award_agency_id = ? AND a.award_or_idv_flag = 'IDV'", [piid, agency]
     elif kind == "grandchild_awards":
+        # Orders name their parent by the agency in its key. A child IDV's current agency code can differ from it:
+        # GSA moved GS02FXA005 from 4730 to 4732, and its 433 orders still say 4730 (2026-12-24).
         # The child IDVs come from the hot copy sorted by parent PIID when it is there (the base has no indexes).
         kids = "hot.idv_kids" if _kids_source(db, AMOUNT_COLS + ", parent_award_id_piid") == "hot.idv_kids" else "awards"
         cond = ("a.award_or_idv_flag = 'AWARD' AND (a.parent_award_id_piid, a.parent_award_agency_id) IN ("
-                f"SELECT award_id_piid, awarding_sub_agency_code FROM {kids} WHERE parent_award_id_piid = ? "
+                f"SELECT award_id_piid, right(contract_award_unique_key, 4) FROM {kids} WHERE parent_award_id_piid = ? "
                 "AND parent_award_agency_id = ? AND award_or_idv_flag = 'IDV')")
         args = [piid, agency]
     else:
@@ -1743,7 +1745,7 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("idv_too_many_children")
     kids = [(a, False, award_id) for a in level1 if keep(a)]
     parents = [p for p in level1 if p["award_or_idv_flag"] == "IDV" and p["award_id_piid"] is not None
-               and p["awarding_sub_agency_code"] is not None]
+               and _IDV_KEY.match(p["contract_award_unique_key"] or "")]
     if any(_short_award(p["award_has_base"], p["contract_award_unique_key"]) for p in parents):
         raise Pass("idv_history_before_copy")  # a child IDV's grandchildren miss orders before the copy (_idv_short)
     if parents:
@@ -1753,7 +1755,8 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             by_parent.setdefault(a["parent_award_id_piid"], []).append(a)
         for p in parents:
             kids += [(a, True, p["contract_award_unique_key"]) for a in by_parent.get(p["award_id_piid"], [])
-                     if a["parent_award_agency_id"] == p["awarding_sub_agency_code"] and keep(a)]
+                     # The agency in the child IDV's key, not its current code (see grandchild_awards in idv_children).
+                     if a["parent_award_agency_id"] == p["contract_award_unique_key"][-4:] and keep(a)]
     _rekeyed_award(*(k[0]["contract_award_unique_key"] for k in kids))
     if any(_short_award(k[0]["award_has_base"], k[0]["contract_award_unique_key"]) for k in kids):
         raise Pass("award_history_before_copy")  # its amount is short: live's order and page differ (INCOMPLETE_SQL)
@@ -3639,7 +3642,7 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
     grand: list[tuple] = []
     idvs = list(child_idvs)  # every IDV under it, at any depth
     seen = {(piid, agency)}
-    queue = [(r[0], r[1]) for r in child_idvs]
+    queue = [(r[0], (r[4] or "")[-4:]) for r in child_idvs]  # the agency in its key, not its current code (see idv_children)
     while queue:
         key = queue.pop()
         if key in seen or key[0] is None:
@@ -3649,7 +3652,7 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
             raise Pass("idv_too_many_children")
         for r in _children(db, *key):
             if r[3] == "IDV":
-                queue.append((r[0], r[1]))
+                queue.append((r[0], (r[4] or "")[-4:]))
                 idvs.append(r)
             else:
                 grand.append(r)
