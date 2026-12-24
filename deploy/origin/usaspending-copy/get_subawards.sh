@@ -224,8 +224,11 @@ if [ "${BUILD:-0}" = 1 ]; then
     if [ "${BUILD_LOCAL:-0}" = 1 ]; then
       "$PY" "$SCRIPTS/build_subawards.py" build . stage "$OUT" --allow-empty
     else
+      # The processor's efficiency cores, if it has them: cooler, and the fast cores stay free for the servers.
+      small_cores=$(cat /sys/devices/cpu_atom/cpus 2>/dev/null)
       docker run --rm --init --label mcp-origin.job=usaspending-copy-subawards --user "$(id -u):$(id -g)" \
         --network none --memory "${MEMORY_CAP:-6g}" --memory-swap "${MEMORY_CAP:-6g}" --cpus 2 --cpu-shares 256 \
+        ${small_cores:+--cpuset-cpus "$small_cores"} \
         -e TMPDIR=/sub/stage -v "$PWD:/sub" -v "$SCRIPTS:/scripts:ro" --entrypoint nice \
         "${IMAGE:-mcp-origin/usaspending-copy:live}" -n 15 ionice -c3 \
         python /scripts/build_subawards.py build /sub /sub/stage "/sub/$OUT" --allow-empty

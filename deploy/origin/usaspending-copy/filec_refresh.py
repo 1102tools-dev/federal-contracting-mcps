@@ -246,6 +246,20 @@ def superseded(folder: str) -> list[str]:
     return sorted(out)
 
 
+SMALL_CORES = "/sys/devices/cpu_atom/cpus"
+
+
+def small_cores(path: str = SMALL_CORES) -> list[str]:
+    """docker run arguments that keep a build on the processor's efficiency cores, so it runs cooler and leaves the
+    fast cores to the servers; none on a machine without them."""
+    try:
+        with open(path) as f:
+            cpus = f.read().strip()
+    except OSError:
+        return []
+    return ["--cpuset-cpus", cpus] if cpus else []
+
+
 def builder(args, script_args: list[str]) -> int:
     """build_filec.py with DIR at /filec and the output folder at /out (in the image, no network), or locally."""
     d, outdir = os.path.realpath(args.dir), os.path.dirname(os.path.realpath(args.out))
@@ -257,6 +271,7 @@ def builder(args, script_args: list[str]) -> int:
         uid, gid = os.getuid(), os.getgid()
         cmd = ["docker", "run", "--rm", "--init", "--label", LABEL, "--user", f"{uid}:{gid}", "--network", "none",
                "--memory", args.memory_cap, "--memory-swap", args.memory_cap, "--cpus", "2", "--cpu-shares", "256",
+               *small_cores(),
                "-e", "TMPDIR=/filec/stage", "-v", f"{d}:/filec", "-v", f"{outdir}:/out",
                "-v", f"{SCRIPTS}:/scripts:ro", "--entrypoint", "nice", args.image, "-n", "15", "ionice", "-c3",
                "python", "/scripts/build_filec.py", *script_args]

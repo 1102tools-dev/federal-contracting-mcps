@@ -449,6 +449,20 @@ def write_assistance_checked(asst: str, copy_id: str, checked_through: dt.date, 
     os.replace(tmp, os.path.join(asst, ASSIST_CHECKED))
 
 
+SMALL_CORES = "/sys/devices/cpu_atom/cpus"
+
+
+def small_cores(path: str = SMALL_CORES) -> list[str]:
+    """docker run arguments that keep a build on the processor's efficiency cores, so it runs cooler and leaves the
+    fast cores to the servers; none on a machine without them."""
+    try:
+        with open(path) as f:
+            cpus = f.read().strip()
+    except OSError:
+        return []
+    return ["--cpuset-cpus", cpus] if cpus else []
+
+
 def assistance_cmd(asst: str, image: str, args: list[str], memory: str, local: bool) -> list[str]:
     """build_assistance.py inside the copy's image (DIR mounted at /asst, no network), or with this Python (--local)."""
     if local:
@@ -456,7 +470,7 @@ def assistance_cmd(asst: str, image: str, args: list[str], memory: str, local: b
                 *[a.replace("/asst", asst, 1) if a.startswith("/asst") else a for a in args]]
     uid, gid = os.getuid(), os.getgid()
     return ["docker", "run", "--rm", "--init", "--label", LABEL, "--user", f"{uid}:{gid}", "--network", "none",
-            "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--cpu-shares", "256",
+            "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--cpu-shares", "256", *small_cores(),
             "-v", f"{asst}:/asst", "--entrypoint", "nice", image, "-n", "15", "ionice", "-c3",
             "python", "build_assistance.py", *args]
 
@@ -709,7 +723,7 @@ class DockerRunner:
         uid, gid = os.getuid(), os.getgid()
         tmp = f"{self.hot_path}/{base}/.tmp"
         cmd = ["docker", "run", "--rm", "--init", "--label", LABEL, "--user", f"{uid}:{gid}", "--network", "none",
-               "--memory", memory, "--memory-swap", memory, "--cpus", self.cpus, "--cpu-shares", "256",
+               "--memory", memory, "--memory-swap", memory, "--cpus", self.cpus, "--cpu-shares", "256", *small_cores(),
                "-e", f"SQLITE_TMPDIR={tmp}", "-e", f"TMPDIR={tmp}", "-e", "PYTHONUNBUFFERED=1",
                "-v", f"{self.data}:{self.data_path}:ro", "-v", f"{self.hot}:{self.hot_path}",
                "-v", f"{SCRIPTS}:/scripts:ro", "--entrypoint", "nice", self.image,
@@ -936,7 +950,7 @@ def apply_cmd(data: str, image: str, live: str, new: str, names: list[str], memo
     if deletes:
         zips += ["--deletes", *(f"/data/changes/{n}" for n in deletes)]
     return ["docker", "run", "--rm", "--init", "--label", LABEL, "--user", f"{uid}:{gid}", "--network", "none",
-            "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--cpu-shares", "256",
+            "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--cpu-shares", "256", *small_cores(),
             "-v", f"{data}:/data", "--entrypoint", "python", image, "load.py", "apply",
             "--base", f"/data/{live}", "--out", f"/data/{new}", *zips,
             "--scratch", "/data/scratch", "--memory", APPLY_DUCKDB_MEMORY, "--threads", "2"]
