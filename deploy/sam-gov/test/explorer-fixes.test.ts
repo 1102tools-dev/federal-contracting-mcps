@@ -779,7 +779,7 @@ test("Wave 7: neither /mcp nor /api/explorer retries HTTP 503 Origin busy or D1 
   assert.equal(mcp7429.getCalls(), 1, "MCP must not retry D1 7429 overload");
 });
 
-test("Wave 7: per-isolate in-flight coalescing shares 1 fetch across concurrent identical misses on /mcp and /api/explorer/search", async () => {
+test("concurrent identical misses on /mcp and /api/explorer/search each run their own queries (a canceled visitor cannot fail the others)", async () => {
   const mkCache = () => {
     const store = new Map<string, {body: string; headers: [string, string][]}>();
     return {
@@ -793,7 +793,7 @@ test("Wave 7: per-isolate in-flight coalescing shares 1 fetch across concurrent 
     };
   };
 
-  // 1. Explorer /search coalescing (5 concurrent misses -> 1 DB query)
+  // 1. Explorer /search. Sharing one promise gave instant 503s after a cancel (production, 2026-12-23).
   const actBase = liveDb([notice(830, {naics_code: "541512"})]);
   let expQueryRuns = 0;
   const slowExpDb = {
@@ -823,14 +823,14 @@ test("Wave 7: per-isolate in-flight coalescing shares 1 fetch across concurrent 
   };
   const expEnv = {...envFor(slowExpDb as any), ANSWER_CACHE: mkCache()};
   const expResponses = await Promise.all(Array.from({length: 5}, () => get(expEnv, "search?scope=active&naics_codes=541512")));
-  assert.equal(expQueryRuns, 1, "5 concurrent identical Explorer misses must coalesce to 1 DB fetch");
+  assert.equal(expQueryRuns, 5);
   for (const r of expResponses) {
     assert.equal(r.status, 200);
     const j: any = await r.json();
     assert.equal(j.total_matches, 1);
   }
 
-  // 2. MCP /mcp coalescing (5 concurrent misses -> 1 DB query)
+  // 2. MCP /mcp
   let mcpQueryRuns = 0;
   const slowMcpDb = {
     ...actBase,
@@ -864,7 +864,7 @@ test("Wave 7: per-isolate in-flight coalescing shares 1 fetch across concurrent 
     body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_opportunities", arguments: {naics_codes: ["541512"]}}}),
   }), mcpEnv as any);
   const mcpResponses = await Promise.all(Array.from({length: 5}, mkMcpReq));
-  assert.equal(mcpQueryRuns, 1, "5 concurrent identical MCP misses must coalesce to 1 DB fetch");
+  assert.equal(mcpQueryRuns, 5);
   for (const r of mcpResponses) {
     assert.equal(r.status, 200);
     const j: any = await r.json();

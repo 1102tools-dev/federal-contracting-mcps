@@ -102,7 +102,6 @@ interface BundleCacheEntry {
 
 const bundleMemCache = new Map<string, BundleCacheEntry>();
 let bundleMemCacheBytes = 0;
-const inFlightBundleFetches = new Map<string, Promise<RawAttachmentBundle | null>>();
 const cleanedTextCache = new WeakMap<RawAttachmentBundle, Map<number, CleanedAttachmentText>>();
 
 function hasEdgeRuntime(): boolean {
@@ -113,7 +112,6 @@ function hasEdgeRuntime(): boolean {
 export function clearAttachmentBundleCache(): void {
   bundleMemCache.clear();
   bundleMemCacheBytes = 0;
-  inFlightBundleFetches.clear();
 }
 
 function getCachedBundle(key: string): {hit: true; bundle: RawAttachmentBundle | null} | {hit: false} {
@@ -331,46 +329,31 @@ export async function fetchAttachmentBundle(
   if (useCache) {
     const cached = getCachedBundle(normalizedId);
     if (cached.hit) return cached.bundle;
-    const inflight = inFlightBundleFetches.get(normalizedId);
-    if (inflight) return inflight;
   }
 
-  const load = (async (): Promise<RawAttachmentBundle | null> => {
-    try {
-      const obj = await bucket.get(key);
-      if (!obj?.body) {
-        if (useCache) setCachedBundle(normalizedId, null, 64);
-        return null;
-      }
-      const decompressed = obj.body.pipeThrough(new DecompressionStream("gzip"));
-      const jsonText = await new Response(decompressed).text();
-      const parsed = JSON.parse(jsonText) as RawAttachmentBundle;
-      if (!parsed || typeof parsed !== "object") {
-        if (useCache) setCachedBundle(normalizedId, null, 64);
-        return null;
-      }
-      if (useCache) {
-        // Estimate heap footprint (~2 bytes per UTF-16 char of the JSON payload).
-        setCachedBundle(normalizedId, parsed, jsonText.length * 2);
-      }
-      return parsed;
-    } catch (err) {
-      if (opts?.throwOnError) throw err;
+  // Not shared between requests: a load dies with the request that started it.
+  try {
+    const obj = await bucket.get(key);
+    if (!obj?.body) {
+      if (useCache) setCachedBundle(normalizedId, null, 64);
       return null;
     }
-  })();
-
-  if (useCache) {
-    inFlightBundleFetches.set(normalizedId, load);
-    try {
-      return await load;
-    } finally {
-      if (inFlightBundleFetches.get(normalizedId) === load) {
-        inFlightBundleFetches.delete(normalizedId);
-      }
+    const decompressed = obj.body.pipeThrough(new DecompressionStream("gzip"));
+    const jsonText = await new Response(decompressed).text();
+    const parsed = JSON.parse(jsonText) as RawAttachmentBundle;
+    if (!parsed || typeof parsed !== "object") {
+      if (useCache) setCachedBundle(normalizedId, null, 64);
+      return null;
     }
+    if (useCache) {
+      // Estimate heap footprint (~2 bytes per UTF-16 char of the JSON payload).
+      setCachedBundle(normalizedId, parsed, jsonText.length * 2);
+    }
+    return parsed;
+  } catch (err) {
+    if (opts?.throwOnError) throw err;
+    return null;
   }
-  return load;
 }
 
 /** Status shown for a file with no extracted text. The extractor marked some such files "ok" (image-less

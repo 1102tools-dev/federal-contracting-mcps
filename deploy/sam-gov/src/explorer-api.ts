@@ -2055,8 +2055,6 @@ function renderExplorerCardSvg(ov: Awaited<ReturnType<typeof handleOverview>>): 
 </svg>`;
 }
 
-const inFlightExplorerRequests = new Map<string, Promise<unknown>>();
-
 export async function handleExplorerApi(
   request: Request,
   url: URL,
@@ -2517,29 +2515,11 @@ export async function handleExplorerApi(
       return runEndpoint();
     });
 
-  const coalescedKey = cache && cacheKey ? cacheKey.url : undefined;
-  let isLeader = true;
+  // Each request runs its own queries. Sharing one request's promise with another (as this did until 2026-12-24)
+  // fails in Workers: when the first visitor cancels, its context ends and everyone waiting on it gets an instant 503.
   let data: unknown;
   try {
-    if (coalescedKey) {
-      const existing = inFlightExplorerRequests.get(coalescedKey);
-      if (existing) {
-        isLeader = false;
-        data = await existing;
-      } else {
-        const p = executeWithRetry();
-        inFlightExplorerRequests.set(coalescedKey, p);
-        try {
-          data = await p;
-        } finally {
-          if (inFlightExplorerRequests.get(coalescedKey) === p) {
-            inFlightExplorerRequests.delete(coalescedKey);
-          }
-        }
-      }
-    } else {
-      data = await executeWithRetry();
-    }
+    data = await executeWithRetry();
   } catch (err) {
     if (err instanceof ToolError) {
       recordExplorerMetric(metrics, endpoint, url.searchParams, "", 400, Date.now() - started);
@@ -2587,7 +2567,7 @@ export async function handleExplorerApi(
     (exportPayload && exportPayload.archiveDegraded) ||
     (data && typeof data === "object" && !Array.isArray(data) && (data as {archive_degraded?: unknown}).archive_degraded === true),
   );
-  const canCache = isLeader && !isDegradedNotice && !isArchiveDegraded && !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
+  const canCache = !isDegradedNotice && !isArchiveDegraded && !((endpoint === "overview" || isCardSvg) && historyDbs.length > 0 && !(data as any)?.status?.history);
   if (cache && cacheKey && canCache) {
     const putPromise = cache.put(cacheKey, new Response(body, {
       headers: {
