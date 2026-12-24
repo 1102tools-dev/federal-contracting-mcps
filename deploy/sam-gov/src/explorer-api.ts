@@ -4,7 +4,7 @@ import {easternDate} from "./data-freshness.ts";
 import {FEW_MATCHES, keywordSuggestions} from "./keyword-variants.ts";
 import {lookupNaics} from "./naics-labels.ts";
 import type {Statement} from "./public-types.ts";
-import {HistoryOriginError} from "./remote-sqlite.ts";
+import {archiveReachable, HistoryOriginError} from "./remote-sqlite.ts";
 import {
   buildAttachmentAllFiles,
   buildAttachmentManifest,
@@ -519,6 +519,22 @@ function setRollupMemCache(key: string, value: unknown, ttlMs = 60_000): void {
 const ARCHIVE_DEGRADED_REASON = "6-year historical archive is temporarily unavailable. Showing live SAM.gov notices only.";
 const ARCHIVE_ONLY_UNAVAILABLE_ERROR = "SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still available.";
 
+/** Whether the archive's server answers, kept per isolate: 30 s when it does, 10 s when it does not. Asked when an
+ *  answer would describe the archive from figures mirrored in the active database, which stay readable while the
+ *  archive itself is down. */
+const archiveUpMemo = new WeakMap<object, {until: number; up: boolean}>();
+let archiveUpShared: {until: number; up: boolean} | null = null;
+async function archiveUp(historyDb: Database, shared: boolean): Promise<boolean> {
+  const kept = shared ? archiveUpShared : archiveUpMemo.get(historyDb);
+  if (kept && kept.until > Date.now()) return kept.up;
+  const up = await archiveReachable(historyDb);
+  const memo = {until: Date.now() + (up ? 30_000 : 10_000), up};
+  if (shared) archiveUpShared = memo;
+  else archiveUpMemo.set(historyDb, memo);
+  return up;
+}
+const archiveDownError = () => new HistoryOriginError("history_origin", "Archive server is unreachable.");
+
 export function archiveRollupSpec(f: FilterInput): {statusKey: string; codes: string[] | null; partialMap?: boolean} | null {
   if (
     f.keywords || f.naics_codes.length || f.psc_codes.length ||
@@ -814,7 +830,7 @@ export async function readActiveOverviewRollup(db: Database, archiveCutoff: stri
 }
 
 /** Handles GET /api/explorer/overview — dual Present vs Historical summary + 72-month timeline + facets. */
-async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null) {
+async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null, checkArchive = true) {
   const f = await resolveFilterAgency(db, parseFilters(sp), historyDbs);
   const wantActive = f.scope === "both" || f.scope === "active";
   const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
@@ -940,7 +956,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
       throw err;
     }
   };
-  const [heroStatus, actRollup, mirroredCombinedArchive, directHistRollups] = await Promise.all([
+  const [heroStatus, actRollup, mirroredCombinedArchive, directHistRollups, mirrorUsable] = await Promise.all([
     f.scope !== "archived"
       ? statusPromise.catch(err => {
           if (err instanceof HistoryOriginError) {
@@ -957,10 +973,14 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
     wantArchived && !canUseMirroredArchive
       ? runHistDirect()
       : Promise.resolve(null),
+    canUseMirroredArchive && checkArchive ? archiveUp(historyDbs[0], memStampKey !== null) : Promise.resolve(true),
   ]);
   let histRollups: (RollupShape | null)[] = [];
   if (wantArchived) {
-    if (mirroredCombinedArchive) {
+    if (!mirrorUsable) {
+      if (f.scope !== "both") throw archiveDownError();
+      archiveDegraded = true;
+    } else if (mirroredCombinedArchive) {
       histRollups = [mirroredCombinedArchive];
     } else if (directHistRollups !== null) {
       histRollups = directHistRollups;
@@ -1216,15 +1236,20 @@ async function queryMergedSearch(
 
   // Fast Path A: Unfiltered landing page (pages 1-2, sort=newest or sort=deadline) reads top-50 archive rows & total directly from hot active DB (0 queries to 6 GB archive replicas!).
   const tryFastPathA = wantArchived && isUnfiltered(f) && fetchLimit <= 50 && (sort === "newest" || sort === "deadline");
-  const [mirroredOverviewRollup, mirroredTop50, fastPathActive] = tryFastPathA
+  const [mirroredOverviewRollup, mirroredTop50, fastPathActive, mirrorUsable] = tryFastPathA
     ? await Promise.all([
         readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null),
         readMirroredLatestArchiveRows(db, memStampKey),
         wantActive ? queryShard(db, false, -1) : Promise.resolve(null),
+        archiveUp(historyDbs[0], memStampKey !== null),
       ])
-    : [null, null, null];
+    : [null, null, null, true];
 
-  if (mirroredOverviewRollup && mirroredTop50) {
+  if (!mirrorUsable) {
+    if (f.scope !== "both") throw archiveDownError();
+    archiveDegraded = true;
+    shardResults = fastPathActive ? [fastPathActive] : [];
+  } else if (mirroredOverviewRollup && mirroredTop50) {
     shardResults = [
       ...(fastPathActive ? [fastPathActive] : []),
       {archived: true, total: mirroredOverviewRollup.total, rows: mirroredTop50.slice(0, fetchLimit)},
@@ -2467,7 +2492,7 @@ export async function handleExplorerApi(
       return handleOverview(db, historyDbs, url.searchParams, now, memStampKey);
     }
     if (endpoint === "card.svg") {
-      return handleOverview(db, historyDbs, new URLSearchParams("scope=both"), now, memStampKey);
+      return handleOverview(db, historyDbs, new URLSearchParams("scope=both"), now, memStampKey, false);
     }
     if (endpoint === "search") {
       return handleSearch(db, historyDbs, url.searchParams, now, memStampKey);

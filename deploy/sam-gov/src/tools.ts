@@ -23,6 +23,7 @@ import {
 // entity registrations and exclusions. No SAM.gov API key is used.
 
 import {ToolError, unknownStateCodeError, type Database, type Statement} from "./public-types.ts";
+import {archiveReachable, HistoryOriginError} from "./remote-sqlite.ts";
 export {ToolError, type Database} from "./public-types.ts";
 
 type Row = Record<string, any>;
@@ -3310,6 +3311,34 @@ export async function getDataStatus(db: Database, _args: Args, now = new Date(),
       : "Active notices only, including notices posted in earlier fiscal years that remain active. This is not a complete historical archive; archived notices and attachments are not included. active_notices counts every listed version of amended notices; latest_versions and by_notice_type count only the latest version of each.",
     source: hasHistory ? ARCHIVED_SOURCE : SOURCE,
     source_url: s.source_url,
+  };
+}
+
+/** get_data_status while the origin server's vendor and exclusion copies cannot be read: the opportunity and
+ *  attachment parts, which live elsewhere, with the rest marked unavailable. The notes' "temporarily unavailable"
+ *  keeps the answer out of the answer cache. */
+export async function getPartialDataStatus(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket): Promise<Row> {
+  const [archiveUp, attachments] = await Promise.all([
+    historyDb ? archiveReachable(historyDb) : Promise.resolve(true),
+    attachmentsR2 ? attachmentCoverage(attachmentsR2) : Promise.resolve(undefined),
+  ]);
+  const opportunities: Row = await getDataStatus(db, args, now, historyDb, historyDbOlder).catch(error => {
+    if (error instanceof HistoryOriginError) return getDataStatus(db, args, now);
+    throw error;
+  });
+  const down = (what: string) => ({available: false, status: "unavailable", notes: [`${what} is temporarily unavailable.`]});
+  return {
+    ...opportunities,
+    ...(opportunities.history && !archiveUp ? {history: {...opportunities.history, available: false}} : {}),
+    entities: down("Vendor registration search (search_entities)"),
+    exclusions: down("Exclusions search (search_exclusions)"),
+    ...(attachments ? {attachments} : {}),
+    degraded: true,
+    notes: [
+      `Vendor registration and exclusions searches are temporarily unavailable.${archiveUp ? "" : " So is the 6-year archive of older notices."} Active notices still work.`,
+      ...((opportunities.notes as string[] | undefined) ?? []),
+      ...(attachments && attachments.stale ? (attachments.notes as string[]) : []),
+    ],
   };
 }
 

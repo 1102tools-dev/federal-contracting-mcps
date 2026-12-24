@@ -3,9 +3,9 @@ import {explorerCorsHeaders, handleExplorerApi} from "./explorer-api.ts";
 import {handleAlertsApi, runNightlyAlerts, withAlertCors} from "./alerts.ts";
 import {mintRequestId, rateLimited, REQUEST_ID_HEADER, withToolCallLog, withinExactLimit, withinLimit, withinLocalLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
-import {HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
+import {getPartialDataStatus, HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
-import {createRemoteHistoryDb, HistoryOriginError} from "./remote-sqlite.ts";
+import {createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
 import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, entityOriginFinal, ORIGIN_DEGRADED_NOTES, originEnabled, withOriginFallback, type OriginDataset} from "./entity-origin.ts";
 
 // Stateless MCP over streamable HTTP with JSON responses, served entirely by
@@ -516,7 +516,25 @@ export async function handleMessage(
         if (error instanceof ToolError) return toolError(error.message);
         // A category only: messages can echo request text.
         console.log(JSON.stringify({event: "tool_failed", service: "sam-gov", tool: name, error: failureCategory(error)}));
+        if (name === "get_data_status" && error instanceof EntityOriginError) {
+          // The opportunity part lives in D1: answer with it, and say which parts are down.
+          const partial = await getPartialDataStatus(db, argRecord, new Date(), historyDb, historyDbOlder, env.ATTACHMENTS_R2).catch(() => undefined);
+          if (partial) {
+            populateTrace(trace, name, argRecord, partial);
+            return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify(partial)}], structuredContent: partial}};
+          }
+        }
+        if (entityTool && error instanceof EntityOriginError) {
+          const what = name === "search_entities" ? "Vendor registration search" : "Exclusions search";
+          const caution = name === "search_exclusions" ? " This is not a clearance." : "";
+          return toolError(originUnreachable(error)
+            ? `${what} is temporarily unavailable.${caution} Opportunity searches still work. To check now, use SAM.gov.`
+            : `${what} is temporarily unavailable.${caution} Try again in a minute.`);
+        }
         if (error instanceof HistoryOriginError) {
+          if (name === "get_opportunity") {
+            return toolError("The 6-year archive of older SAM.gov notices is temporarily unavailable, so this notice can't be looked up there right now. Active notices still work.");
+          }
           return toolError("SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).");
         }
         return toolError("SAM.gov data is temporarily unavailable. Try again in a minute.");

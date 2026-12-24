@@ -4,7 +4,7 @@ import {DatabaseSync} from "node:sqlite";
 import test from "node:test";
 import worker, {failureCategory, handleMessage, resolveHistoryDbs, type CallTrace} from "../src/index.ts";
 import {handleExplorerApi} from "../src/explorer-api.ts";
-import {createRemoteHistoryDb, HistoryOriginError} from "../src/remote-sqlite.ts";
+import {ARCHIVE_PROBE_SQL, createRemoteHistoryDb, HistoryOriginError} from "../src/remote-sqlite.ts";
 import {getDataStatus, getOpportunity, searchOpportunities, summarizeOpportunities, type Database} from "../src/tools.ts";
 
 const ACTIVE_SCHEMA = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -673,7 +673,7 @@ test("Round 2 P1 #2: archive_explorer_agency_rollups serves top agencies with 0 
   const spyHist: Database = {
     retentionYears: 6,
     prepare(sql: string) {
-      histQueries++;
+      if (sql !== ARCHIVE_PROBE_SQL) histQueries++;  // the "does the archive answer" check reads one row
       return hist.db.prepare(sql);
     },
     batch(stmts) {

@@ -1,5 +1,6 @@
 // Tool handlers and MCP edge behavior against a D1-shaped adapter over
 // node:sqlite, using the same schema.sql the loader applies.
+import {ARCHIVE_PROBE_SQL} from "../src/remote-sqlite.ts";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
@@ -1398,7 +1399,7 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   const countTableReads = (target: any, bump: () => void) => ({
     ...target,
     prepare: (sql: string) => {
-      if (/archived_opportunities/.test(sql)) bump();
+      if (/archived_opportunities/.test(sql) && sql !== ARCHIVE_PROBE_SQL) bump();
       return target.prepare(sql);
     },
   });
@@ -1461,7 +1462,8 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   );
   let coldShardCalls = 0;
   const failIfTouched = {
-    prepare: () => {
+    prepare: (sql: string) => {
+      if (sql === ARCHIVE_PROBE_SQL) return {bind: () => ({all: async () => ({results: [{ok: 1}]})})};
       coldShardCalls++;
       throw new Error("Cold 6 GB archive replica should NOT be queried on mirrored landing page!");
     },
