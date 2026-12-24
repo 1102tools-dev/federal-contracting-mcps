@@ -3164,6 +3164,37 @@ def _naics_names() -> dict[str, tuple[Any, Any]]:
     return _NAICS_NAMES["map"]
 
 
+_PSC_NAMES: dict[str, Any] = {"src": None, "map": {}}
+
+
+def _psc_names() -> dict[str, str]:
+    """code -> description as live's category rows show it (live reads its PSC table, whose newer rows are in mixed
+    case: 7E20, DE01; FPDS files them in capitals): psc.json "table", else the tree. {} without a snapshot."""
+    ref = SNAP.ref.get("psc")
+    if _PSC_NAMES["src"] is not ref:
+        names = dict(_psc_codes() or {})
+        for r in ((SNAP.ref_meta.get("psc") or {}).get("table") or {}).get("rows") or ():
+            if r.get("product_or_service_code") and r.get("psc_description"):
+                names[str(r["product_or_service_code"])] = r["psc_description"]
+        _PSC_NAMES["map"], _PSC_NAMES["src"] = names, ref
+    return _PSC_NAMES["map"]
+
+
+def _fill_recipient_duns(db: Any, rows: list[tuple]) -> list[tuple]:
+    """Category rows are (uei, amount, name, uei, duns, has_parent). Live's `code` is the DUNS of its recipient
+    table, kept for a UEI after DUNS numbers stopped being filed (April 2022); a window after that has none, so
+    take the one last filed with the UEI. A UEI never filed with one: live may know it from SAM, so pass."""
+    need = sorted({r[3] for r in rows if r[3] and not r[4]})
+    if not need:
+        return rows
+    found = dict(db.execute(f"""SELECT recipient_uei, arg_max(recipient_duns, action_date) FROM tx
+        WHERE recipient_uei IN ({','.join('?' * len(need))}) AND recipient_duns IS NOT NULL GROUP BY 1""",
+                            need).fetchall())
+    if len(found) < len(need):
+        raise Pass("category_recipient_duns_unknown")
+    return [(*r[:4], r[4] or found.get(r[3]), *r[5:]) for r in rows]
+
+
 def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
     if set(body) - {"filters", "limit", "page"}:
         raise Pass("body_keys")
@@ -3205,6 +3236,8 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
             raise Pass("category_subagency_ties")
         return _category_answer(category, rows[before:], limit, page, note)
     rows = _category_rows(db, fts, category, filters, words, periods, limit + 1, (page - 1) * limit)
+    if category == "recipient":
+        rows = _fill_recipient_duns(db, rows[:limit]) + rows[limit:]
     return _category_answer(category, rows, limit, page, note)
 
 
@@ -3315,7 +3348,14 @@ def _category_answer(category: str, rows: list[tuple], limit: int, page: int, no
             out.append({"id": None, "code": r[0], "name": name, "year_retired": retired, "amount": amt,
                         "total_outlays": None})
         elif CATEGORY_KEYS[category]:
-            out.append({"id": None, "code": r[0], "name": r[2], "amount": amt, "total_outlays": None})
+            name = r[2]
+            if category == "psc":
+                name = _psc_names().get(str(r[0]))
+                if name is None:
+                    raise Pass("category_psc_unknown_code")
+            elif category == "state_territory" and name:
+                name = name.title()  # live: "District Of Columbia"; FPDS files it in capitals
+            out.append({"id": None, "code": r[0], "name": name, "amount": amt, "total_outlays": None})
         elif category in SUBAGENCY_PREFIX:
             out.append(_subagency_row(r, amt))
         elif category == "recipient":

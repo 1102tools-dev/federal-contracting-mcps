@@ -1329,7 +1329,7 @@ def test_more_categories(srv):
         return ask(srv, "POST", f"/api/v2/search/spending_by_category/{name}/", b)["answer"]
 
     st = cat("state_territory")
-    assert [(r["code"], r["name"], r["amount"]) for r in st["results"]] == [("VA", "VIRGINIA", 50.0), ("MD", "MARYLAND", 25.0)]
+    assert [(r["code"], r["name"], r["amount"]) for r in st["results"]] == [("VA", "Virginia", 50.0), ("MD", "Maryland", 25.0)]
     assert set(st["results"][0]) == {"id", "code", "name", "amount", "total_outlays"} and st["category"] == "state_territory"
     assert [(r["code"], r["amount"]) for r in cat("country")["results"]] == [("USA", 75.0)]
     assert [(r["code"], r["name"]) for r in cat("naics")["results"]] == [
@@ -1366,6 +1366,34 @@ def test_psc_family_codes_match_every_code_under_them(srv):
     for codes in (["r4"], ["D3 "], [302], ["R4999"]):
         srv._CACHE.clear()
         assert ask(srv, "POST", cnt, {"filters": {"psc_codes": codes}}) == {"pass": "psc_shape"}, codes
+
+
+def test_psc_category_names_come_from_the_reference_table(srv, monkeypatch):
+    # 2026-12-24: live names PSC rows from its PSC table, mixed case for some ("IT and Telecom - End User: ...").
+    path = "/api/v2/search/spending_by_category/psc/"
+    body = {"filters": {"award_type_codes": ["A", "B", "C", "D"], "psc_codes": ["R4"],
+                        "time_period": [{"start_date": "2007-10-01", "end_date": str(TODAY)}]}, "limit": 9}
+    monkeypatch.setitem(srv.SNAP.ref, "psc", list(PSC_REF))
+    monkeypatch.setitem(srv.SNAP.ref_meta, "psc", {"table": {"rows": [
+        {"product_or_service_code": "R499", "psc_description": "Support - Professional: Other"}]}})
+    srv._CACHE.clear()
+    assert [r["name"] for r in ask(srv, "POST", path, body)["answer"]["results"]] == ["Support - Professional: Other"]
+    monkeypatch.setattr(srv, "_psc_names", lambda: {})
+    srv._CACHE.clear()
+    assert ask(srv, "POST", path, body) == {"pass": "category_psc_unknown_code"}
+
+
+def test_recipient_category_duns(srv):
+    # Live keeps a recipient's DUNS after filings stopped carrying it (April 2022).
+    con = duckdb.connect()
+    con.execute("CREATE TABLE tx (recipient_uei VARCHAR, recipient_duns VARCHAR, action_date DATE)")
+    con.execute("INSERT INTO tx VALUES ('U1','111','2019-01-01'),('U1','222','2021-01-01'),('U1',NULL,'2024-01-01'),"
+                "('U2',NULL,'2024-01-01')")
+    row = ("U1", 5, "ONE", "U1", None, False)
+    assert srv._fill_recipient_duns(con, [row, ("U3", 4, "X", "U3", "9", True)]) == [
+        ("U1", 5, "ONE", "U1", "222", False), ("U3", 4, "X", "U3", "9", True)]
+    with pytest.raises(srv.Pass, match="category_recipient_duns_unknown"):
+        srv._fill_recipient_duns(con, [row, ("U2", 3, "TWO", "U2", None, False)])
 
 
 def test_naics_category_names_come_from_the_reference_table(srv, monkeypatch):
@@ -2511,6 +2539,8 @@ def _fy7_rows():
 
 @pytest.fixture
 def fy7_srv(srv, tmp_path, monkeypatch):
+    # These rows carry no DUNS (test_recipient_category_duns covers it).
+    monkeypatch.setattr(srv, "_fill_recipient_duns", lambda db, rows: rows)
     monkeypatch.setattr(sys.modules[__name__], "_rows", lambda base=_rows: base() + _fy7_rows())
     _build(tmp_path, srv)
     os.rename(tmp_path / "base-test", tmp_path / "base-fy7")
@@ -2602,6 +2632,8 @@ def _rcp_rows():
 
 @pytest.fixture
 def rcp_srv(srv, tmp_path, monkeypatch):
+    # These rows carry no DUNS (test_recipient_category_duns covers it).
+    monkeypatch.setattr(srv, "_fill_recipient_duns", lambda db, rows: rows)
     monkeypatch.setattr(sys.modules[__name__], "_rows", lambda base=_rows: base() + _rcp_rows())
     _build(tmp_path, srv)
     os.rename(tmp_path / "base-test", tmp_path / "base-rcp")
