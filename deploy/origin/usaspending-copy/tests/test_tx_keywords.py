@@ -40,6 +40,15 @@ def _many_rows():
                 naics_description=naics[1], product_or_service_code="R499",
                 product_or_service_code_description="SUPPORT- PROFESSIONAL: OTHER", awarding_sub_agency_name=sub,
                 transaction_description=rnd.choice(DESCRIPTIONS)))
+    # A vendor renamed between two actions of one award (75F40123F80012: PLANET LABS INC., then PLANET LABS PBC).
+    for t, (name, days) in enumerate((("ORBIT PHOTO INC.", 15), ("ORBIT PHOTO PBC", 4))):
+        rows.append(ts._tx("CONT_AWD_KREN_4732_-NONE-_-NONE-", f"T-KREN-{t}", str(today - dt.timedelta(days=days)),
+                           700 - t, mod=str(t), award_id_piid="KREN", award_or_idv_flag="AWARD", award_type_code="C",
+                           award_type="DELIVERY ORDER", recipient_name=name, recipient_uei="UEIKREN00001",
+                           naics_code="541370", naics_description="Mapping Services", product_or_service_code="R499",
+                           product_or_service_code_description="SUPPORT- PROFESSIONAL: OTHER",
+                           awarding_sub_agency_name="Public Buildings Service",
+                           transaction_description="ORBITAL PICTURES"))
     return rows
 
 
@@ -98,6 +107,19 @@ MODES = {
     "lists-small": {"TX_FTS_FIRST_SECONDS": 60.0, "TX_WALK_CHUNK": 1},
     "default": {},
 }
+
+
+@pytest.mark.parametrize("path", ["fast", "sets", "tx_by_award"])
+def test_each_action_keeps_its_own_vendor_name(kwhot, monkeypatch, path):
+    if path == "sets":
+        monkeypatch.setattr(kwhot, "_tx_kw_fast", lambda *a: None)
+    if path == "tx_by_award":  # a hot file built before tx_kw
+        monkeypatch.setattr(kwhot, "_tx_keyword_rows_kw", lambda *a: None)
+    kwhot._CACHE.clear()
+    got = ts.ask(kwhot, "POST", "/api/v2/search/spending_by_transaction/", {
+        **ts.TX_BODY, "filters": {"award_type_codes": ["A", "B", "C", "D"], "keywords": ["orbital pictures"]},
+        "fields": ["Award ID", "Recipient Name", "Mod"]})["answer"]["results"]
+    assert [(r["Mod"], r["Recipient Name"]) for r in got] == [("0", "ORBIT PHOTO INC."), ("1", "ORBIT PHOTO PBC")]
 
 
 @pytest.mark.parametrize("mode", sorted(MODES))
