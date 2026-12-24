@@ -218,7 +218,7 @@ test("Explorer API /api/explorer/attachments/:noticeId serves manifest, single f
   assert.equal(r5.status, 400);
 });
 
-test("in-isolate bundle cache avoids repeat R2 fetches and deduplicates concurrent reads", async () => {
+test("in-isolate bundle cache avoids repeat R2 fetches", async () => {
   clearAttachmentBundleCache();
   let gets = 0;
   const base = fakeR2({[`notices/${SAMPLE_ID}.json.gz`]: SAMPLE_BUNDLE});
@@ -233,10 +233,10 @@ test("in-isolate bundle cache avoids repeat R2 fetches and deduplicates concurre
     fetchAttachmentBundle(countingBucket, SAMPLE_ID, {useMemCache: true}),
   ]);
   assert.ok(a && b);
-  assert.equal(gets, 1);
+  assert.equal(gets, 2); // concurrent reads are not shared between requests
   const c = await fetchAttachmentBundle(countingBucket, SAMPLE_ID, {useMemCache: true});
   assert.ok(c);
-  assert.equal(gets, 1);
+  assert.equal(gets, 2);
   clearAttachmentBundleCache();
 });
 

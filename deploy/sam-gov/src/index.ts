@@ -387,8 +387,6 @@ export function recordMetrics(record: ToolCallRecord, env: Env): void {
   });
 }
 
-const inFlightToolCalls = new Map<string, Promise<unknown>>();
-
 export async function handleMessage(
   message: Message,
   env: Env,
@@ -509,29 +507,11 @@ export async function handleMessage(
           await new Promise(resolve => setTimeout(resolve, 250 + Math.floor(Math.random() * 250)));
           return run();
         });
-      const coalescedKey = cache && key ? key.url : undefined;
-      let isLeader = true;
+      // Each call runs its own queries: a promise shared between requests (as until 2026-12-24) fails for everyone
+      // waiting on it when the first caller cancels, because its request context ends.
       let data: unknown;
       try {
-        if (coalescedKey) {
-          const existing = inFlightToolCalls.get(coalescedKey);
-          if (existing) {
-            isLeader = false;
-            data = await existing;
-          } else {
-            const p = executeWithRetry();
-            inFlightToolCalls.set(coalescedKey, p);
-            try {
-              data = await p;
-            } finally {
-              if (inFlightToolCalls.get(coalescedKey) === p) {
-                inFlightToolCalls.delete(coalescedKey);
-              }
-            }
-          }
-        } else {
-          data = await executeWithRetry();
-        }
+        data = await executeWithRetry();
       } catch (error) {
         if (error instanceof ToolError) return toolError(error.message);
         // A category only: messages can echo request text.
@@ -551,7 +531,7 @@ export async function handleMessage(
             (data as {notes: unknown[]}).notes.some(n => typeof n === "string" && /temporarily unavailable/i.test(n)))
         ),
       );
-      if (isLeader && cache && key && !isDegradedResult) {
+      if (cache && key && !isDegradedResult) {
         const body = JSON.stringify(data);
         const putPromise = cache.put(key, new Response(body, {headers: {"Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}`}})).catch(() => {});
         if (waitUntil) waitUntil(putPromise);
