@@ -803,7 +803,10 @@ def _rekey_text_conds(fts: sqlite3.Connection, terms: Any, words: Any,
             if not tokens:
                 raise Pass("keyword_no_tokens")
             if mode == "award":
-                hit |= keys(AWARD_KW_COLS + " : (" + _keyword_match(tokens) + ")")
+                rule = _desc_rule(w, "description")
+                if not rule:
+                    raise Pass("keyword_no_tokens")
+                hit |= keys(KW_AWARD_COLS + " : (" + _keyword_match(tokens) + ")") | keys(rule[0])
             else:
                 rule = _desc_rule(w)
                 if not rule:
@@ -872,21 +875,34 @@ def _rekey_awards_guard(db: Any, fts: sqlite3.Connection, filters: dict[str, Any
 # Award search reads the award's own fields only (USAspending's award index: recipient, NAICS and PSC names, PSC code,
 # the award description, UEI/DUNS). Modification descriptions (tx_descriptions) are not in it: matching them made
 # the copy return awards live does not (2026-12-19 audit: N6523619F3501 for "cybersecurity assessment").
-AWARD_KW_COLS = "{recipient_name naics_description psc_description psc_code description recipient_ids}"
+class _KwRows(set):
+    """Award rowids a keyword search matches. desc_only: those only the description matches; pat: the RE2 pattern a
+    lowercased description must match for them (the keyword index splits words at "_", live does not)."""
+    desc_only: set[int] = set()
+    pat: str | None = None
 
 
-def _keyword_rowids(fts: sqlite3.Connection, words: list[str]) -> set[int]:
-    ids: set[int] = set()
+def _keyword_rowids(fts: sqlite3.Connection, words: list[str]) -> _KwRows:
+    """Live stems the award description (singular_stemmer), not the other fields. 2026-12-24: "elevator maintenance"
+    in FY2021, live 547 contracts, copy 523: the missing ones say "elevators maintenance"."""
+    named: set[int] = set()
+    desc: set[int] = set()
+    pats: list[str] = []
     for w in words:
         tokens = re.findall(r"[0-9A-Za-z]+", w)
-        if not tokens:
+        rule = _desc_rule(w, "description")
+        if not tokens or not rule:
             raise Pass("keyword_no_tokens")
-        rows = fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
-                           (AWARD_KW_COLS + " : (" + _keyword_match(tokens) + ")", MAX_KEYWORD_MATCHES + 1)).fetchall()
-        if len(rows) > MAX_KEYWORD_MATCHES:
-            raise Pass("keyword_too_broad")
-        ids.update(r[0] for r in rows)
-    return ids
+        for q, into in ((KW_AWARD_COLS + " : (" + _keyword_match(tokens) + ")", named), (rule[0], desc)):
+            rows = fts.execute("SELECT rowid FROM award_text WHERE award_text MATCH ? LIMIT ?",
+                               (q, MAX_KEYWORD_MATCHES + 1)).fetchall()
+            if len(rows) > MAX_KEYWORD_MATCHES:
+                raise Pass("keyword_too_broad")
+            into.update(r[0] for r in rows)
+        pats.append(rule[1])
+    out = _KwRows(named | desc)
+    out.desc_only, out.pat = desc - named, "|".join(pats)
+    return out
 
 
 def _keyword_match(tokens: list[str]) -> str:
@@ -1239,10 +1255,17 @@ def _from_where(db: Any, filters: dict[str, Any], fts: sqlite3.Connection,
     awards = "hot.award_display" if _display(db, cols) else "awards"  # the side file holds every column read here
     source = awards
     if rowids is not None:
-        rowids |= _piid_like_rowids(db, filters.get("keywords") or [])
-        db.execute("CREATE OR REPLACE TEMP TABLE kw_ids AS SELECT unnest(?::BIGINT[]) AS award_rowid",
-                   [sorted(rowids)])
+        by_piid = _piid_like_rowids(db, filters.get("keywords") or [])
+        desc_only = rowids.desc_only - by_piid
+        db.execute("CREATE OR REPLACE TEMP TABLE kw_ids AS SELECT unnest(?::BIGINT[]) AS award_rowid, FALSE AS kw_desc "
+                   "UNION ALL SELECT unnest(?::BIGINT[]), TRUE",
+                   [sorted((rowids | by_piid) - desc_only), sorted(desc_only)])
         source = f"(SELECT * FROM {awards} SEMI JOIN kw_ids USING (award_rowid))"
+        if desc_only and (awards == "awards" or _display(db, [*cols, KW_DESC])):
+            # Of the awards only the description matches, those with a "_" in it are checked again (see _KwRows).
+            pat = rowids.pat.replace("'", "''")
+            source = (f"(SELECT a.* FROM {awards} a JOIN kw_ids k USING (award_rowid) WHERE NOT (k.kw_desc AND "
+                      f"contains(a.{KW_DESC}, '_') AND NOT regexp_matches(lower(a.{KW_DESC}), '{pat}')))")
     ids = filters.get("award_ids")
     if ids and rowids is None:
         # Pull only these contract numbers through the index; any other filter on the full table scans it.
@@ -1594,10 +1617,12 @@ def idv_awards(body: dict[str, Any]) -> dict[str, Any]:
     elif kind == "child_idvs":
         cond, args = "a.parent_award_id_piid = ? AND a.parent_award_agency_id = ? AND a.award_or_idv_flag = 'IDV'", [piid, agency]
     elif kind == "grandchild_awards":
+        # Orders name their parent by the agency in its key. A child IDV's current agency code can differ from it:
+        # GSA moved GS02FXA005 from 4730 to 4732, and its 433 orders still say 4730 (2026-12-24).
         # The child IDVs come from the hot copy sorted by parent PIID when it is there (the base has no indexes).
         kids = "hot.idv_kids" if _kids_source(db, AMOUNT_COLS + ", parent_award_id_piid") == "hot.idv_kids" else "awards"
         cond = ("a.award_or_idv_flag = 'AWARD' AND (a.parent_award_id_piid, a.parent_award_agency_id) IN ("
-                f"SELECT award_id_piid, awarding_sub_agency_code FROM {kids} WHERE parent_award_id_piid = ? "
+                f"SELECT award_id_piid, right(contract_award_unique_key, 4) FROM {kids} WHERE parent_award_id_piid = ? "
                 "AND parent_award_agency_id = ? AND award_or_idv_flag = 'IDV')")
         args = [piid, agency]
     else:
@@ -1743,7 +1768,7 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
         raise Pass("idv_too_many_children")
     kids = [(a, False, award_id) for a in level1 if keep(a)]
     parents = [p for p in level1 if p["award_or_idv_flag"] == "IDV" and p["award_id_piid"] is not None
-               and p["awarding_sub_agency_code"] is not None]
+               and _IDV_KEY.match(p["contract_award_unique_key"] or "")]
     if any(_short_award(p["award_has_base"], p["contract_award_unique_key"]) for p in parents):
         raise Pass("idv_history_before_copy")  # a child IDV's grandchildren miss orders before the copy (_idv_short)
     if parents:
@@ -1753,7 +1778,8 @@ def idv_activity(body: dict[str, Any]) -> dict[str, Any]:
             by_parent.setdefault(a["parent_award_id_piid"], []).append(a)
         for p in parents:
             kids += [(a, True, p["contract_award_unique_key"]) for a in by_parent.get(p["award_id_piid"], [])
-                     if a["parent_award_agency_id"] == p["awarding_sub_agency_code"] and keep(a)]
+                     # The agency in the child IDV's key, not its current code (see grandchild_awards in idv_children).
+                     if a["parent_award_agency_id"] == p["contract_award_unique_key"][-4:] and keep(a)]
     _rekeyed_award(*(k[0]["contract_award_unique_key"] for k in kids))
     if any(_short_award(k[0]["award_has_base"], k[0]["contract_award_unique_key"]) for k in kids):
         raise Pass("award_history_before_copy")  # its amount is short: live's order and page differ (INCOMPLETE_SQL)
@@ -1864,6 +1890,7 @@ def _piid_like_rowids(db: Any, words: list[Any]) -> set[int]:
 # match (every transaction of that award), or when its own description does; the award-level text is the award's
 # latest transaction, which upstream's per-transaction values almost always equal. For the wider transaction
 # search, a keyword that matches any agency, parent, place or award type name, or looks like a code, is passed on.
+KW_DESC = "prime_award_base_transaction_description"
 KW_AWARD_COLS = "{recipient_name naics_description psc_description psc_code recipient_ids}"
 _TOKEN = re.compile(r"[0-9a-z]+")
 _SEP = "[^0-9a-z_]+"
@@ -1900,8 +1927,8 @@ def _phrase_pat(toks: list[str], stem: bool, sep: str = _SEP, lead: bool = True)
             "(?:" + "|".join([last + "[0-9a-z_]*", *last_alt]) + ")")
 
 
-def _desc_rule(word: str) -> tuple[str, str] | None:
-    """(FTS5 query on tx_descriptions that finds every award holding a match, RE2 pattern over a lowercased
+def _desc_rule(word: str, col: str = "tx_descriptions") -> tuple[str, str] | None:
+    """(FTS5 query on `col` that finds every award holding a match, RE2 pattern over a lowercased
     transaction description) for one keyword, as upstream's phrase_prefix on the stemmed description field."""
     toks = [_min_stem(t) for t in _TOKEN.findall(word.lower())]
     if not toks:
@@ -1918,7 +1945,7 @@ def _desc_rule(word: str) -> tuple[str, str] | None:
     else:  # many word forms: every word anywhere, the description check in DuckDB keeps the phrase
         q = " AND ".join("(" + " OR ".join(f'"{x}"' for x in f) + ")" for f in forms)
         q = (q + " AND " if q else "") + "(" + " OR ".join([f'"{last}"*', *(f'"{x}"' for x in last_alt)]) + ")"
-    return "{tx_descriptions} : (" + q + ")", _phrase_pat(toks, True)
+    return "{" + col + "} : (" + q + ")", _phrase_pat(toks, True)
 
 
 # Fields only the transaction search reads that the keyword index does not hold: per column its distinct values,
@@ -3639,7 +3666,7 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
     grand: list[tuple] = []
     idvs = list(child_idvs)  # every IDV under it, at any depth
     seen = {(piid, agency)}
-    queue = [(r[0], r[1]) for r in child_idvs]
+    queue = [(r[0], (r[4] or "")[-4:]) for r in child_idvs]  # the agency in its key, not its current code (see idv_children)
     while queue:
         key = queue.pop()
         if key in seen or key[0] is None:
@@ -3649,7 +3676,7 @@ def idv_amounts(award_id: str) -> dict[str, Any]:
             raise Pass("idv_too_many_children")
         for r in _children(db, *key):
             if r[3] == "IDV":
-                queue.append((r[0], r[1]))
+                queue.append((r[0], (r[4] or "")[-4:]))
                 idvs.append(r)
             else:
                 grand.append(r)

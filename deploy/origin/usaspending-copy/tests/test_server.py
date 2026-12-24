@@ -75,6 +75,7 @@ def _rows():
             potential_total_value_of_award=1000, current_total_value_of_award=500,
             base_and_exercised_options_value=500, base_and_all_options_value=1000),
         _tx("CONT_AWD_TO1_4732_GS00Q14_4732", "T-TO1-0", "2007-02-01", 100, award_id_piid="TO1",
+            prime_award_base_transaction_description="NEW ELEVATORS MAINTENANCE",
             base_and_exercised_options_value=150, base_and_all_options_value=250,
             award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER", parent_award_id_piid="GS00Q14",
             parent_award_agency_id="4732", recipient_name="ACME CORP", recipient_uei="UEIACME00001",
@@ -83,6 +84,7 @@ def _rows():
             product_or_service_code="R499", product_or_service_code_description="SUPPORT- PROFESSIONAL: OTHER",
             naics_code="541512", naics_description="Computer Systems Design Services"),
         _tx("CONT_AWD_TO1_4732_GS00Q14_4732", "T-TO1-1", str(RECENT), 50, mod="P00001", award_id_piid="TO1",
+            prime_award_base_transaction_description="NEW ELEVATORS MAINTENANCE",
             base_and_exercised_options_value=50, base_and_all_options_value=50,
             transaction_description="BODY ARMOR VESTS AND SONAR-ARRAY REPAIRS",
             award_or_idv_flag="AWARD", award_type_code="C", award_type="DELIVERY ORDER", parent_award_id_piid="GS00Q14",
@@ -104,10 +106,13 @@ def _rows():
             naics_code="541511", naics_description="Custom Computer Programming Services",
             primary_place_of_performance_state_code="MD", primary_place_of_performance_state_name="MARYLAND",
             primary_place_of_performance_country_code="USA", primary_place_of_performance_country_name="UNITED STATES"),
+        # Moved to another agency code after it was awarded: its key and its calls keep the first one (4732).
         _tx("CONT_IDV_BPA1_4732", "T-BPA-0", "2020-01-01", 0, award_id_piid="BPA1", award_or_idv_flag="IDV",
+            awarding_sub_agency_code="4730",
             idv_type_code="E", idv_type="BPA", parent_award_id_piid="GS00Q14", parent_award_agency_id="4732",
             recipient_name="BETA LLC", recipient_uei="UEIBETA00001"),
         _tx("CONT_AWD_CALL1_4732_BPA1_4732", "T-CALL-0", str(RECENT), 10, award_id_piid="CALL1",
+            prime_award_base_transaction_description="FAC_ELEVATOR MAINTENANCE",
             award_or_idv_flag="AWARD", award_type_code="A", award_type="BPA CALL", parent_award_id_piid="BPA1",
             parent_award_agency_id="4732", recipient_name="BETA LLC", recipient_uei="UEIBETA00001",
             total_dollars_obligated=10, current_total_value_of_award=11, potential_total_value_of_award=12,
@@ -150,14 +155,14 @@ def _build(tmp, server, rows=None):
                   psc_code, description, tx_descriptions, recipient_ids, detail=full)""")
     con = duckdb.connect(str(base / "copy.duckdb"), read_only=True)
     # The columns load.py indexes (FTS_ROWS_SQL).
-    for rid, name, naics, psc_desc, psc, descs, uei, puei in con.execute(
+    for rid, name, naics, psc_desc, psc, descs, uei, puei, desc in con.execute(
             "SELECT award_rowid, recipient_name, naics_description, product_or_service_code_description, "
             "product_or_service_code, (SELECT string_agg(DISTINCT t.transaction_description, ' ¶ ') FROM tx t "
-            "WHERE t.contract_award_unique_key = a.contract_award_unique_key), recipient_uei, recipient_parent_uei "
-            "FROM awards a").fetchall():
+            "WHERE t.contract_award_unique_key = a.contract_award_unique_key), recipient_uei, recipient_parent_uei, "
+            "prime_award_base_transaction_description FROM awards a").fetchall():
         db.execute("INSERT INTO award_text(rowid, recipient_name, naics_description, psc_description, psc_code, "
-                   "tx_descriptions, recipient_ids) VALUES (?,?,?,?,?,?,?)",
-                   (rid, name, naics, psc_desc, psc, descs, " ".join(x for x in (uei, puei) if x)))
+                   "description, tx_descriptions, recipient_ids) VALUES (?,?,?,?,?,?,?,?)",
+                   (rid, name, naics, psc_desc, psc, desc, descs, " ".join(x for x in (uei, puei) if x)))
     con.close()
     db.commit()
     db.close()
@@ -672,6 +677,17 @@ def test_keyword_match_is_a_phrase_prefix(srv):
                         (["systems designs"], 0)):
         srv._CACHE.clear()
         assert ask(srv, "POST", cnt, {"filters": {"keywords": words}})["answer"]["results"]["contracts"] == want, words
+
+
+def test_award_keyword_stems_the_description(srv):
+    # 2026-12-24: "elevator maintenance" also finds "elevators maintenance" in live (547 contracts, copy 523), in the
+    # description only, and "FAC_ELEVATOR" is one word there.
+    cnt = "/api/v2/search/spending_by_award_count/"
+    for word, want in (("elevator maintenance", 1), ("elevators maintenance", 1), ("elevator maintenances", 1),
+                       ("elevator mainten", 1), ("maintenance elevator", 0), ("fac_elevator", 0),
+                       ("computer system design", 0)):
+        srv._CACHE.clear()
+        assert ask(srv, "POST", cnt, {"filters": {"keywords": [word]}})["answer"]["results"]["contracts"] == want, word
 
 
 # ---------------------------------------------------------------------------
@@ -1497,7 +1513,7 @@ def test_award_keywords_skip_modification_descriptions(srv):
     hit = {**body, "filters": {**body["filters"], "keywords": ["computer systems design"]}}
     assert [r["Award ID"] for r in ask(srv, "POST", "/api/v2/search/spending_by_award/", hit)["answer"]["results"]] \
         == ["TO1"]
-    assert srv.AWARD_KW_COLS.startswith("{") and "tx_descriptions" not in srv.AWARD_KW_COLS
+    assert srv.KW_AWARD_COLS.startswith("{") and "tx_descriptions" not in srv.KW_AWARD_COLS
 
 
 def test_copy_errors_are_logged_by_type_only(srv, monkeypatch, capsys):
