@@ -18,6 +18,7 @@ import duckdb
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOAD = os.path.join(os.path.dirname(HERE), "load.py")
 COLS = ["contract_transaction_unique_key", "contract_award_unique_key", "award_id_piid", "parent_award_id_piid",
+        "transaction_number",
         "modification_number", "action_date", "action_date_fiscal_year", "last_modified_date",
         "federal_action_obligation", "total_dollars_obligated", "base_and_exercised_options_value",
         "base_and_all_options_value", "period_of_performance_start_date", "transaction_description",
@@ -150,3 +151,57 @@ def test_apply_with_delete_flag_column_still_deletes(tmp_path):
          "--threads", "1", "--memory", "512MB")
     con = duckdb.connect(str(tmp_path / "base-2" / "copy.duckdb"), read_only=True)
     assert con.execute("SELECT count(*), sum(federal_action_obligation) FROM tx").fetchone() == (1, 100)
+
+
+def test_award_re_reported_under_a_new_agency_code_is_set_aside(tmp_path):
+    """USAID to State (7200 to 1900, 2026-12-18): FPDS re-enters the award under a new key, the exports carry no
+    deletion. The old copy moves to tx_superseded once every one of its actions has a newer twin, and not before."""
+    def usaid(key, agency, parts, lm):
+        return [{**row(f"{agency}_{piid}_{mod}", f"CONT_AWD_{piid}_{agency}_-NONE-_-NONE-", mod, date, amt,
+                       modified=lm), "transaction_number": "0"} for piid, mod, date, amt in parts if piid in key]
+    old = "2025-05-01 00:00:00"
+    parts = [("AAAA", "0", "2024-01-10", 100), ("AAAA", "P00001", "2024-03-10", -40),
+             ("BBBB", "0", "2024-02-10", 70), ("BBBB", "P00001", "2024-04-10", 5),
+             ("CCCC", "0", "2024-02-11", 30), ("DDDD", "0", "2024-02-12", 0)]
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    write_zip(raw / "FY2026_All_Contracts_Full_20261101.zip",
+              usaid(("AAAA", "BBBB", "CCCC", "DDDD"), "7200", parts, old))
+    load("base", "--raw", str(raw), "--out", str(tmp_path / "base-1"), "--threads", "1", "--memory", "512MB")
+    changes = tmp_path / "changes.zip"
+    new = "2026-12-18 17:21:21"
+    other_firm = [{**r, "recipient_uei": "UEIOTHER0002"} for r in usaid(("DDDD",), "9700", parts, new)]
+    write_zip(changes, usaid(("AAAA",), "1900", parts, new)            # all of A re-reported
+              + usaid(("BBBB",), "1900", parts, new)[:1]               # B: only the base so far
+              + other_firm)                                            # same number, another firm: another award
+    out = load("apply", "--base", str(tmp_path / "base-1"), "--out", str(tmp_path / "base-2"),
+               "--zip", str(changes), "--threads", "1", "--memory", "512MB")
+    assert "2 transactions of 1 awards set aside, 1 awards only partly re-reported and kept" in out
+
+    def sums(base):
+        con = duckdb.connect(str(tmp_path / base / "copy.duckdb"), read_only=True)
+        tx = con.execute("SELECT contract_award_unique_key, count(*), sum(federal_action_obligation) FROM tx "
+                         "GROUP BY 1").fetchall()
+        aw = con.execute("SELECT contract_award_unique_key, award_transaction_count, award_sum_obligation "
+                         "FROM awards").fetchall()
+        side = con.execute("SELECT contract_transaction_unique_key, superseded_by FROM tx_superseded").fetchall()
+        con.close()
+        assert sorted(tx) == sorted(aw)
+        return {k[9:18]: (n, float(s)) for k, n, s in tx}, sorted(side)
+    got, side = sums("base-2")
+    assert got == {"AAAA_1900": (2, 60.0), "BBBB_7200": (2, 75.0), "BBBB_1900": (1, 70.0), "CCCC_7200": (1, 30.0),
+                   "DDDD_7200": (1, 0.0), "DDDD_9700": (1, 0.0)}
+    a_new = "CONT_AWD_AAAA_1900_-NONE-_-NONE-"
+    assert side == [("7200_AAAA_0", a_new), ("7200_AAAA_P00001", a_new)]
+    fts = sqlite3.connect(str(tmp_path / "base-2" / "fts.sqlite"))
+    assert fts.execute("SELECT count(*) FROM award_text").fetchone()[0] == 6
+    info = json.load(open(tmp_path / "base-2" / "base.json"))
+    assert info["changes"][-1]["superseded"] == 2 and info["transactions"] == 8
+
+    # The rest of B arrives: B's old copy goes too, and A's set-aside rows are kept.
+    later = tmp_path / "later.zip"
+    write_zip(later, usaid(("BBBB",), "1900", parts, new)[1:])
+    load("apply", "--base", str(tmp_path / "base-2"), "--out", str(tmp_path / "base-3"),
+         "--zip", str(later), "--threads", "1", "--memory", "512MB")
+    got, side = sums("base-3")
+    assert got["BBBB_1900"] == (2, 75.0) and "BBBB_7200" not in got and len(side) == 4

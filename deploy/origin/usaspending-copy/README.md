@@ -307,6 +307,12 @@ table id equals the verified one. Otherwise the code still passes (`category_sub
 
 ## Passes by design (contracts copy)
 
+- Awards re-reported under a new agency code. FPDS replaces every record of the award (USAID to State, 7200 to 1900,
+  2026-12-18 and 12-21; Commerce contracting offices, 1323 to 1301, 2026-11-06) and the daily changes carry the new
+  records with no deletion of the old ones. `load.py apply` moves an old award from `tx` to `tx_superseded` once every
+  one of its transactions has a newer twin under one other award key (`_set_aside_superseded`; 1,087 awards, 4,713
+  transactions, $16.5B on 2026-12-24). USAspending still lists some of the replaced Commerce awards next to the new
+  ones, so its totals can count them twice; FPDS has only the new ones.
 - FPDS deletions between full files. The daily changes carry new and changed transactions only; deletions arrive
   with the next full file or monthly Delta file. When an agency re-reports a contract, FPDS deletes its
   transactions and enters them again under new transaction numbers, so for a while the copy holds both

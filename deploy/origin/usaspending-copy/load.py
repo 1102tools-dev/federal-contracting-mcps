@@ -389,6 +389,61 @@ def _load_deletes(con, paths: list[str]) -> int:
     return n
 
 
+# How far back apply looks for re-reported awards: replacement records modified within this many days of the base's
+# newest record. Wide enough that a missed night or a late load is still caught on the next run.
+SUPERSEDED_LOOKBACK_DAYS = 60
+
+
+def _set_aside_superseded(con) -> int:
+    """Move transactions FPDS replaced under a new award key from tx to tx_superseded; returns how many.
+
+    When an agency's code changes, FPDS deletes its records and enters them again under the new code (USAID to State,
+    7200 to 1900, on 2026-12-18 and 12-21). The daily exports carry the new records but no deletions, so tx holds
+    both and every total counts the award twice. An old award is set aside only when every one of its transactions
+    has a newer twin under ONE other award key: same PIID, parent PIID, modification, transaction number, action
+    date, obligation and recipient, with an agency code in the key as the only difference. A partial match (some of
+    the new records not loaded yet) is left alone and looked at again on the next run. Rows are kept in
+    tx_superseded, not thrown away. Fills TEMP TABLE superseded (the old award keys)."""
+    con.execute(f"""CREATE TEMP TABLE fresh AS
+        SELECT contract_award_unique_key AS k, left(contract_award_unique_key, 9) AS kind, award_id_piid AS piid,
+               coalesce(parent_award_id_piid, '') AS parent, coalesce(modification_number, '') AS mod,
+               coalesce(transaction_number, '') AS tn, action_date AS d, federal_action_obligation AS amt,
+               recipient_uei AS uei, last_modified_date AS lm
+        FROM tx WHERE last_modified_date >= (SELECT max(last_modified_date) FROM tx)
+                                            - INTERVAL {SUPERSEDED_LOOKBACK_DAYS} DAY
+          AND award_id_piid IS NOT NULL AND recipient_uei IS NOT NULL""")
+    con.execute("""CREATE TEMP TABLE twins AS
+        SELECT DISTINCT t.contract_award_unique_key AS old_key, f.k AS new_key, t.contract_transaction_unique_key AS txk
+        FROM tx t JOIN fresh f ON t.award_id_piid = f.piid AND coalesce(t.parent_award_id_piid, '') = f.parent
+          AND coalesce(t.modification_number, '') = f.mod AND coalesce(t.transaction_number, '') = f.tn
+          AND t.action_date = f.d AND t.federal_action_obligation IS NOT DISTINCT FROM f.amt
+          AND t.recipient_uei = f.uei AND left(t.contract_award_unique_key, 9) = f.kind
+        WHERE t.contract_award_unique_key <> f.k AND t.last_modified_date < f.lm""")
+    con.execute("""CREATE TEMP TABLE superseded AS
+        SELECT p.old_key, p.new_key FROM
+          (SELECT old_key, min(new_key) AS new_key, count(DISTINCT txk) AS n FROM twins
+           GROUP BY old_key HAVING count(DISTINCT new_key) = 1) p
+        JOIN (SELECT contract_award_unique_key AS k, count(*) AS n FROM tx
+              WHERE contract_award_unique_key IN (SELECT old_key FROM twins) GROUP BY 1) a
+          ON a.k = p.old_key AND a.n = p.n""")
+    partial = con.execute("SELECT count(DISTINCT old_key) FROM twins "
+                          "WHERE old_key NOT IN (SELECT old_key FROM superseded)").fetchone()[0]
+    con.execute("DROP TABLE fresh")
+    con.execute("DROP TABLE twins")
+    con.execute("CREATE TABLE IF NOT EXISTS tx_superseded AS SELECT *, '' AS superseded_by, "
+                "current_date AS set_aside_on FROM tx LIMIT 0")
+    con.execute("""INSERT INTO tx_superseded BY NAME
+        SELECT t.*, s.new_key AS superseded_by, current_date AS set_aside_on
+        FROM tx t JOIN superseded s ON t.contract_award_unique_key = s.old_key""")
+    n = con.execute("SELECT count(*) FROM tx WHERE contract_award_unique_key IN "
+                    "(SELECT old_key FROM superseded)").fetchone()[0]
+    con.execute("DELETE FROM tx WHERE contract_award_unique_key IN (SELECT old_key FROM superseded)")
+    awards = con.execute("SELECT count(*) FROM superseded").fetchone()[0]
+    log(f"re-reported under a new award key: {n:,} transactions of {awards:,} awards set aside, "
+        f"{partial:,} awards only partly re-reported and kept")
+    return n
+
+
 def apply_changes(args) -> None:
     """Make a new base from a live base plus change files (daily changed-record exports, or the
     monthly delta file with its delete flag). The live base is copied, never touched."""
@@ -461,6 +516,10 @@ def apply_changes(args) -> None:
     con.execute("CHECKPOINT")
     con.execute("INSERT INTO tx BY NAME SELECT * EXCLUDE (is_delete) FROM chg1 WHERE NOT is_delete")
     con.execute("CHECKPOINT")
+    n_superseded = _set_aside_superseded(con)
+    con.execute("INSERT INTO touched SELECT old_key FROM superseded "
+                "WHERE old_key NOT IN (SELECT contract_award_unique_key FROM touched)")
+    con.execute("CHECKPOINT")
     con.execute("CREATE TEMP TABLE old_ids AS SELECT contract_award_unique_key, award_rowid FROM awards "
                 "WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)")
     con.execute("DELETE FROM awards WHERE contract_award_unique_key IN (SELECT contract_award_unique_key FROM touched)")
@@ -502,6 +561,7 @@ def apply_changes(args) -> None:
     info.setdefault("changes", []).append({
         "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "files": [os.path.basename(z) for z in args.zip], "changed": n_chg, "deleted": n_del + n_gone,
+        "superseded": n_superseded,
         "delete_lists": [os.path.basename(d) for d in (getattr(args, "deletes", None) or [])],
         "awards_touched": len(gone) or n,
     })
