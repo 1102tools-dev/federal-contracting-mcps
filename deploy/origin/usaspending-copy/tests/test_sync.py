@@ -525,3 +525,22 @@ def test_refetch_failure_keeps_the_days(nightly, monkeypatch):
 def test_refetch_ranges_unreadable_file_is_no_days(tmp_path):
     (tmp_path / sync.REFETCH_FILE).write_text("not json")
     assert sync.refetch_ranges(str(tmp_path)) == ([], [])
+
+
+def test_builds_stay_on_the_small_cores_when_the_processor_has_them(monkeypatch, tmp_path):
+    cpus = tmp_path / "cpus"
+    assert sync.small_cores(str(cpus)) == []  # a processor without them: no limit
+    cpus.write_text("\n")
+    assert sync.small_cores(str(cpus)) == []
+    cpus.write_text("12-19\n")
+    assert sync.small_cores(str(cpus)) == ["--cpuset-cpus", "12-19"]
+
+    monkeypatch.setattr(sync, "small_cores", lambda: ["--cpuset-cpus", "12-19"])
+    seen = []
+    monkeypatch.setattr(sync.subprocess, "run", lambda cmd, **kw: seen.append(cmd))
+    sync.DockerRunner("/d", "/h", "img")("build_slim_fts.py", ["--x"], "2g", "base-a")
+    seen.append(sync.apply_cmd("/d", "img", "base-a", "base-b", ["x.zip"], "5g"))
+    seen.append(sync.assistance_cmd("/a", "img", ["verify", "/asst/x"], "2g", local=False))
+    for cmd in seen:
+        at = cmd.index("--cpuset-cpus")
+        assert cmd[at + 1] == "12-19" and at < cmd.index("img")
