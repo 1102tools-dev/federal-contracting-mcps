@@ -1351,6 +1351,18 @@ def _two_phase(db: Any, cols: str, frm: str, args: list[Any], order_by: str, lim
     return [by_id[i] for i in ids if i in by_id], names
 
 
+def _zero_outlays(db: Any, rowids: list[int]) -> set[int]:
+    """Which of these awards, whose outlay the bulk files leave blank, live shows as 0 rather than null: those with
+    account data. The files name the accounts that funded an award once an agency has reported it in its account
+    submissions, and live's outlay is null only without one (2026-12-24: 334 of 334 blank outlays sorted this way,
+    147 live zeros and 187 live nulls)."""
+    if not rowids:
+        return set()
+    return {r[0] for r in db.execute(
+        f"SELECT award_rowid FROM awards WHERE award_rowid IN ({','.join('?' * len(rowids))}) "
+        "AND coalesce(treasury_accounts_funding_this_award, '') <> ''", list(rowids)).fetchall()}
+
+
 def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
     if body.get("subawards") or body.get("spending_level") not in (None, "awards"):
         raise Pass("subawards")
@@ -1382,21 +1394,38 @@ def spending_by_award(body: dict[str, Any]) -> dict[str, Any]:
     need = {"naics_code", "naics_description", "product_or_service_code", "product_or_service_code_description",
             "awarding_agency_name", "contract_award_unique_key", col}
     need |= {AWARD_FIELDS[f][0] for f in fields if f in AWARD_FIELDS}
+    outlay_col = AWARD_FIELDS["Total Outlays"][0]
+    if outlay_col in need:
+        need.add("award_rowid")
     cols = ", ".join(f'"{c}"' for c in sorted(need))
     _rekey_awards_guard(db, fts, filters)
     rows, names = _two_phase(db, cols, frm, args, f"a.\"{col}\" {order} NULLS LAST, a.contract_award_unique_key {order}",
                              limit + 1, (page - 1) * limit)
+    if sort == "Total Outlays":
+        # A blank outlay that live holds as 0 sorts among the zeros there and last here: only pages before them agree.
+        at = names.index(outlay_col)
+        if any(r[at] is None or (r[at] >= 0 if order == "ASC" else r[at] <= 0) for r in rows):
+            raise Pass("outlay_sort_blank")
     has_next = len(rows) > limit
     rows = rows[:limit]
+    zero = set()
+    if "Total Outlays" in fields:
+        at, rid = names.index(outlay_col), names.index("award_rowid")
+        zero = _zero_outlays(db, [r[rid] for r in rows if r[at] is None])
+    psc_names = _psc_names() if "PSC" in fields else {}
     results = []
     for r in rows:
         row = dict(zip(names, r))
+        if row.get("award_rowid") in zero:
+            row[outlay_col] = 0.0
         out: dict[str, Any] = {"internal_id": None}
         for f in fields:
             if f == "NAICS":
                 out[f] = _code_desc(row["naics_code"], row["naics_description"])
             elif f == "PSC":
-                out[f] = _code_desc(row["product_or_service_code"], row["product_or_service_code_description"])
+                # Live names a code from its PSC table; the award carries the name as it was filed.
+                psc = row["product_or_service_code"]
+                out[f] = _code_desc(psc, psc_names.get(str(psc)) or row["product_or_service_code_description"])
             else:
                 c, conv = AWARD_FIELDS[f]
                 out[f] = conv(row[c]) if conv else row[c]
@@ -1424,6 +1453,14 @@ CONTRACTS_ONLY_NOTE = ("Answered from a copy of USAspending's contract data: con
                        "direct payments and other assistance are not included (shown as 0).")
 
 
+def _contracts_only_pass(note: bool) -> None:
+    """A question that also covers grants, loans or other assistance the copy cannot answer goes to live, unless
+    USASPENDING_COPY_INEXACT lists contracts_only. The contracts-only answer said so in its messages, but its zeros
+    were wrong (2026-12-24, FY2026 "body armor": the copy said 0 grants, live 36)."""
+    if note and "contracts_only" not in INEXACT:
+        raise Pass("contracts_only")
+
+
 def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
     filters = dict(body.get("filters") or {})
     if set(body) - {"filters", "subawards", "spending_level"} or body.get("subawards"):
@@ -1443,6 +1480,7 @@ def spending_by_award_count(body: dict[str, Any]) -> dict[str, Any]:
     if assisted is not None:
         note = False
         contract_filters = {k: v for k, v in filters.items() if k != "program_numbers"}
+    _contracts_only_pass(note)
     counts = {}
     ids = filters.get("award_ids")
     if set(k for k, v in filters.items() if v) == {"award_ids"} and all(isinstance(v, str) and not v.startswith('"') for v in ids):
@@ -2887,6 +2925,7 @@ def spending_over_time(body: dict[str, Any]) -> dict[str, Any]:
         if not set(codes) & copied:
             raise Pass("award_type_not_copied")
         note = note or bool(set(codes) - copied)
+    _contracts_only_pass(note)
     db, fts = _connections()
     parts = {"Contract_Obligations": CONTRACT_CODES, "Idv_Obligations": IDV_CODES}
     _over_time_guard(db, fts, filters, start, end)
@@ -3253,6 +3292,7 @@ def spending_by_category(body: dict[str, Any], category: str) -> dict[str, Any]:
             return merged
     _check_window({"time_period": periods} if periods else {})
     note = not codes and not any(filters.get(k) for k in CONTRACT_ONLY_FILTERS)  # answered contracts-only
+    _contracts_only_pass(note)
     if not codes:
         filters["award_type_codes"] = ["*ALL*"]
     db, fts = _connections()

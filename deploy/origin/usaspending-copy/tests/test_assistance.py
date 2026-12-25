@@ -294,6 +294,7 @@ def srv(tmp_path_factory, built):
     env = {"USASPENDING_COPY_DIR": str(tmp), "USASPENDING_COPY_WARM": "0", "USASPENDING_COPY_THREADS": "1",
            "USASPENDING_COPY_MEMORY": "256MB", "USASPENDING_ASSISTANCE_DB": live,
            "USASPENDING_COPY_TEMP_DIR": str(tmp)}
+    env["USASPENDING_COPY_INEXACT"] = "contracts_only"  # production passes those; what they would say is checked here
     saved = {k: os.environ.get(k) for k in env}
     os.environ.update(env)
     import assistance
