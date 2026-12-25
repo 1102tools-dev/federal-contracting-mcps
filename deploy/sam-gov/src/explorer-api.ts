@@ -294,7 +294,9 @@ function sortedRowScanFromSql(q: SqlParts, f: FilterInput, archivedTable: boolea
   return q.from;
 }
 
-function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
+/** archiveDay (active table only): the notices on or past their archive date (US Eastern). SAM.gov has archived them
+ *  though its latest file still lists them, so they count as archived; every other active-table query leaves them out. */
+function buildSql(f: FilterInput, now: Date, archivedTable: boolean, archiveDay = false): SqlParts {
   const table = archivedTable ? "archived_opportunities" : "opportunities";
   const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
   let from = `${table} o`;
@@ -416,8 +418,12 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean): SqlParts {
       params.push(...ap.params);
     }
   }
-  if (!archivedTable && f.scope === "active" && !f.open_only) {
-    // Live only means what SAM.gov shows as active (the open-only rule below carries the same cutoff).
+  if (archiveDay) {
+    where.push("o.archive_date <= ?");
+    params.push(easternDate(now));
+    if (f.open_only) emptyMatch = true;
+  } else if (!archivedTable && !f.open_only) {
+    // Live means what SAM.gov shows as active (the open-only rule below carries the same cutoff).
     const cut = notArchivedOnSamClause(now);
     where.push(cut.sql);
     params.push(...cut.params);
@@ -734,6 +740,16 @@ async function shardMatchesDateRange(
   return true;
 }
 
+/** Latest notices in the active table on or past their archive date (US Eastern), counted as archived. */
+async function countArchiveDay(db: Database, now: Date): Promise<number> {
+  const stored = await readActiveOverviewRollup(db, easternDate(now), true);
+  if (stored) return stored.total;
+  const res = await db.prepare(
+    "SELECT COUNT(*) AS n FROM opportunities o INDEXED BY opp_facets WHERE o.is_latest = 1 AND o.archive_date <= ?"
+  ).bind(easternDate(now)).all<{n: number}>();
+  return Number(res.results?.[0]?.n ?? 0);
+}
+
 async function getGlobalHeroStatus(
   db: Database,
   historyDbs: Database[],
@@ -746,8 +762,9 @@ async function getGlobalHeroStatus(
   }
   const nowUtc = now.toISOString().slice(0, 19) + "Z";
   const in14dUtc = new Date(now.getTime() + 14 * 86400_000).toISOString().slice(0, 19) + "Z";
-  const [dataStatus, closingSoonRes] = await Promise.all([
+  const [dataStatus, archiveDayTotal, closingSoonRes] = await Promise.all([
     getDataStatus(db, {}, now, historyDbs[0], historyDbs[1]),
+    countArchiveDay(db, now),
     db.prepare(
       // opp_deadline seeks the 14-day window (~15K entries) instead of every latest notice (~53K).
       `SELECT COUNT(*) AS n FROM opportunities INDEXED BY opp_deadline
@@ -757,11 +774,14 @@ async function getGlobalHeroStatus(
   ]);
   const ds = dataStatus as Row;
   const mergedHistory: Row | null = ds.history ? {...ds.history} : null;
+  if (mergedHistory && Number(mergedHistory.archived_latest_versions) > 0) {
+    mergedHistory.archived_latest_versions = Number(mergedHistory.archived_latest_versions) + archiveDayTotal;
+  }
   const statusObj = {
     file_date: ds.file_date ?? null,
     loaded_at: ds.loaded_at ?? null,
     active_notices: ds.active_notices ?? 0,
-    active_latest_versions: ds.latest_versions ?? 0,
+    active_latest_versions: Math.max(0, Number(ds.latest_versions ?? 0) - archiveDayTotal),
     closing_soon_14d: Number(closingSoonRes.results?.[0]?.n ?? 0),
     history: mergedHistory,
   };
@@ -804,12 +824,13 @@ function subtractRollups(base: RollupShape, parts: RollupShape[]): RollupShape {
  *  over every latest notice (~500K rows read), read as two rows. Used only when it was
  *  computed from the load now in the table (matching source_sha256); else null.
  *
- *  archiveCutoff (Live only): the US Eastern date on or before which an archive date
+ *  archiveCutoff: the US Eastern date on or before which an archive date
  *  means SAM.gov has archived the notice. The loader stores, per archive date, the
  *  rollup of the latest notices with that date (archive_days, complete through
  *  archive_days_through); those up to the cutoff are taken out, so the counts match
- *  Live only search. Without them, or past the dates they cover, null (live query). */
-export async function readActiveOverviewRollup(db: Database, archiveCutoff: string | null = null): Promise<RollupShape | null> {
+ *  search. archiveDay returns the taken-out notices instead. Without them, or past
+ *  the dates they cover, null (live query). */
+export async function readActiveOverviewRollup(db: Database, archiveCutoff: string, archiveDay = false): Promise<RollupShape | null> {
   try {
     const row = (await db.prepare(
       "SELECT (SELECT value FROM load_status WHERE key = 'active_overview_rollup') AS r, (SELECT value FROM load_status WHERE key = 'source_sha256') AS s"
@@ -817,13 +838,12 @@ export async function readActiveOverviewRollup(db: Database, archiveCutoff: stri
     if (!row?.r || !row.s) return null;
     const stored = JSON.parse(row.r) as {source_sha256?: string; rollup?: RollupShape; archive_days?: Record<string, RollupShape>; archive_days_through?: string};
     if (!stored.rollup || stored.source_sha256 !== JSON.parse(row.s)) return null;
-    if (archiveCutoff === null) return stored.rollup;
     const through = stored.archive_days_through;
     if (!stored.archive_days || typeof stored.archive_days !== "object" || typeof through !== "string" || !DATE_RE.test(through) || archiveCutoff > through) {
       return null;
     }
     const parts = Object.entries(stored.archive_days).filter(([d]) => d <= archiveCutoff).map(([, r]) => r);
-    return subtractRollups(stored.rollup, parts);
+    return archiveDay ? combineRollups(parts) : subtractRollups(stored.rollup, parts);
   } catch {
     return null;
   }
@@ -835,15 +855,15 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
   const wantActive = f.scope === "both" || f.scope === "active";
   const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
   const unfiltered = isUnfiltered(f);
-  // Live only leaves out notices on or past their archive date (US Eastern), as search does.
-  const archiveCutoff = f.scope === "active" ? easternDate(now) : null;
-  const activeOverviewKey = memStampKey ? `active_overview:${memStampKey}:${archiveCutoff ?? "all"}` : null;
+  // Notices on or past their archive date (US Eastern) count as archived, as search shows them.
+  const archiveCutoff = easternDate(now);
   const keepTimeline = sp.get("keep_timeline") === "1" && Boolean(f.posted_from || f.posted_to);
   const fTimeline: FilterInput = keepTimeline ? {...f, posted_from: undefined, posted_to: undefined} : f;
 
   const statusPromise = getGlobalHeroStatus(db, historyDbs, now, memStampKey);
 
-  const runFacetBatch = async (targetDb: Database, archivedTable: boolean, shardIdx = 0): Promise<RollupShape> => {
+  const runFacetBatch = async (targetDb: Database, archivedTable: boolean, shardIdx = 0, archiveDay = false): Promise<RollupShape> => {
+    const activeOverviewKey = memStampKey ? `active_overview:${memStampKey}:${archiveCutoff}:${archiveDay ? "archive_day" : "live"}` : null;
     // Fast path for archive shards: read pre-computed rollup (unfiltered, Notice Type, or Set-Aside) in 1 row instead of scanning up to 860K rows.
     if (archivedTable) {
       const pre = await readPrecomputedArchiveRollup(targetDb, shardIdx, f, memStampKey);
@@ -853,13 +873,13 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
       if (hit && hit.expiresAt > Date.now()) return hit.value as RollupShape;
     }
     if (!archivedTable && unfiltered) {
-      const pre = await readActiveOverviewRollup(targetDb, archiveCutoff);
+      const pre = await readActiveOverviewRollup(targetDb, archiveCutoff, archiveDay);
       if (pre) {
         if (activeOverviewKey) setRollupMemCache(activeOverviewKey, pre, 60_000);
         return pre;
       }
     }
-    const q = buildSql(f, now, archivedTable);
+    const q = buildSql(f, now, archivedTable, archiveDay);
     if (q.emptyMatch) {
       return EMPTY_ROLLUP;
     }
@@ -881,7 +901,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
         return {...EMPTY_ROLLUP, timeline: tlOnlyRes.results ?? []};
       }
     }
-    const qTl = keepTimeline && !preTimeline ? buildSql(fTimeline, now, archivedTable) : q;
+    const qTl = keepTimeline && !preTimeline ? buildSql(fTimeline, now, archivedTable, archiveDay) : q;
     const fFrom = facetFromSql(q, f, archivedTable);
     const fFromTl = keepTimeline && !preTimeline ? facetFromSql(qTl, fTimeline, archivedTable) : fFrom;
 
@@ -956,7 +976,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
       throw err;
     }
   };
-  const [heroStatus, actRollup, mirroredCombinedArchive, directHistRollups, mirrorUsable] = await Promise.all([
+  const [heroStatus, actRollup, archiveDayRollup, mirroredCombinedArchive, directHistRollups, mirrorUsable] = await Promise.all([
     f.scope !== "archived"
       ? statusPromise.catch(err => {
           if (err instanceof HistoryOriginError) {
@@ -967,6 +987,7 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
         })
       : statusPromise,
     wantActive ? runFacetBatch(db, false, -1) : Promise.resolve(null),
+    f.scope !== "active" ? runFacetBatch(db, false, -1, true) : Promise.resolve(null),
     canUseMirroredArchive
       ? readPrecomputedArchiveRollup(db, -100, f, memStampKey, "load_status").catch(() => null)
       : Promise.resolve(null),
@@ -988,6 +1009,9 @@ async function handleOverview(db: Database, historyDbs: Database[], sp: URLSearc
       histRollups = await runHistDirect();
     }
   }
+
+  // While the archive is down the page shows live notices only.
+  if (archiveDayRollup && !archiveDegraded) histRollups = [archiveDayRollup, ...histRollups];
 
   const activeTotal = actRollup?.total ?? 0;
   const archivedTotal = histRollups.reduce((sum, r) => sum + (r?.total ?? 0), 0);
@@ -1050,8 +1074,8 @@ async function queryMergedSearch(
   const noRespSet = new Set(NO_RESPONSE_TYPES);
   const noRespSqlList = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
 
-  const queryShard = async (targetDb: Database, archivedTable: boolean, shardIdx = 0): Promise<{archived: boolean; total: number; rows: Row[]}> => {
-    const q = buildSql(f, now, archivedTable);
+  const queryShard = async (targetDb: Database, archivedTable: boolean, shardIdx = 0, archiveDay = false): Promise<{archived: boolean; total: number; rows: Row[]}> => {
+    const q = buildSql(f, now, archivedTable, archiveDay);
     if (q.emptyMatch) {
       return {archived: archivedTable, total: 0, rows: [] as Row[]};
     }
@@ -1062,7 +1086,7 @@ async function queryMergedSearch(
       }
     }
     const ftsTable = archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
-    const actionableExpr = archivedTable
+    const actionableExpr = archivedTable || archiveDay
       ? "0"
       : `(o.response_deadline_utc IS NOT NULL AND o.response_deadline_utc >= '${nowUtc}' AND o.notice_type NOT IN (${noRespSqlList}))`;
     const solEsc = q.solCandidate
@@ -1219,6 +1243,10 @@ async function queryMergedSearch(
 
   const wantActive = f.scope === "both" || f.scope === "active";
   const wantArchived = (f.scope === "both" || f.scope === "archived") && historyDbs.length > 0;
+  const archiveDayQuery = f.scope !== "active"
+    ? queryShard(db, false, -1, true).then(r => ({...r, archived: true, rows: r.rows.map(row => markArchivedOnSam(row, now))}))
+    : Promise.resolve(null);
+  archiveDayQuery.catch(() => {}); // awaited below; a failure in between must not go unhandled
   let archiveDegraded = false;
   let shardResults: {archived: boolean; total: number; rows: Row[]}[];
 
@@ -1311,6 +1339,9 @@ async function queryMergedSearch(
     ]);
     shardResults = [...(actRes ? [actRes] : []), ...histRes];
   }
+  // While the archive is down the page shows live notices only.
+  const archiveDayRes = await archiveDayQuery;
+  if (archiveDayRes && !archiveDegraded) shardResults = [archiveDayRes, ...shardResults];
   let activeMatches = 0;
   let archivedMatches = 0;
   const merged: Row[] = [];
@@ -1324,8 +1355,7 @@ async function queryMergedSearch(
       const id = String(r.notice_id ?? "");
       if (id && seenIds.has(id)) continue;
       if (id) seenIds.add(id);
-      // Live and Archived: a live row on or past its archive date shows as archived (Live only leaves it out).
-      merged.push(sr.archived ? r : markArchivedOnSam(r, now));
+      merged.push(r);
     }
   }
 
@@ -2443,7 +2473,7 @@ export async function handleExplorerApi(
   let cacheKey: Request | undefined;
   // Never read or populate edge cache while stamp is null (active refresh or load-stamp failure).
   if (cache && stamp !== null) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v11-6yr", release, cacheStamp, endpoint, sortedParams])));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v12-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
     const saved = await cache.match(cacheKey).catch(() => undefined);
