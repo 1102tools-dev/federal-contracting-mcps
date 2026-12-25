@@ -7,7 +7,7 @@ This repository runs over **6,000 automated offline tests** across nine local Py
 - **Offline regression suites:** Deterministic Python (`pytest`) and Cloudflare Worker (`node --test` against in-memory SQLite and mock R2/Cache/Durable Object bindings) tests run on every change without touching live government APIs.
 - **Schema contract parity:** Each hosted Worker pins `tools-contract.json` and verifies exact tool names, descriptions, and parameter schemas against its local Python server (`scripts/check_hosted_contract.py`).
 - **Daily CI against the newest MCP SDK:** Automated workflows run offline suites against current MCP SDK releases so upstream SDK changes do not silently mask tool errors.
-- **Live health checks (every 30 minutes):** `scripts/check_hosted_health.py` checks `/health`, deployed `release_sha`, data freshness, and live tool lookups across all nine hosted endpoints.
+- **Live health checks (every 30 minutes):** `scripts/check_hosted_health.py` checks `/health`, deployed `release_sha`, data freshness, and live tool lookups across all four hosted endpoints.
 - **Adversarial audits & outage simulation:** Periodic read-only P0/P1 code audits, live edge probes, security red-team checks, and real-browser outage simulations (including simulated Origin downtime for SAM.gov Explorer).
 
 ## Dated Audit & Verification Log

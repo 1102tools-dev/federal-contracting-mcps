@@ -88,5 +88,5 @@ codex mcp add --env SAM_API_KEY=your-key sam-gov -- uvx --refresh-package sam-go
 
 ---
 
-[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All 9 MCP servers](../../#local-or-hosted)<br>
+[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy) · [Testing record](testing.md) · [All MCP servers](../../#local-or-hosted)<br>
 MIT licensed ([license](license)). Independently built and not affiliated with or endorsed by any federal agency.
