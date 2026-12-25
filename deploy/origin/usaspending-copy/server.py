@@ -2286,6 +2286,25 @@ def _tx_samples(db: Any) -> tuple[int, list[str]]:
         return _TX_SAMPLES[path]
 
 
+def _tx_own_cols(db: Any, rows: list[dict[str, Any]], cols: list[str]) -> None:
+    """Fill `cols` (TX_AWARD_COLS) of these page rows from each transaction's own record. The award's row holds the
+    latest action's names, so an award whose vendor was renamed would show the new name on its older actions
+    (75F40123F80012 mod 0 is PLANET LABS INC. in FPDS and on live, mod P00001 PLANET LABS PBC). Rows need their
+    transaction key and action_date: tx is sorted by date, so the dates prune the read."""
+    if not (cols and rows):
+        return
+    days = ", ".join(f"DATE '{d}'" for d in sorted({str(r["action_date"])[:10] for r in rows if r["action_date"]}))
+    when = f"action_date IN ({days})" if days else "FALSE"
+    if any(r["action_date"] is None for r in rows):
+        when = f"({when} OR action_date IS NULL)"
+    own = {k: v for k, *v in db.execute(
+        f"SELECT contract_transaction_unique_key, {', '.join(cols)} FROM tx WHERE {when} "
+        "AND contract_transaction_unique_key IN (SELECT unnest(?::VARCHAR[]))",
+        [[r["contract_transaction_unique_key"] for r in rows]]).fetchall()}
+    for r in rows:
+        r.update(zip(cols, own.get(r["contract_transaction_unique_key"], [None] * len(cols))))
+
+
 def _tx_ranges(samples: tuple[int, list[str]], keys: list[str]) -> list[tuple[int, int]]:
     """Merged rowid ranges [lo, hi] of hot.tx_by_award that hold every transaction of these (sorted) keys."""
     import bisect
@@ -2307,7 +2326,7 @@ def _tx_keyword_rows_hot(db: Any, fts: sqlite3.Connection, words: Any, where: li
     rowid ranges of hot.tx_by_award -> filter, sort and page there -> the page's award-level columns (PIID,
     recipient and agency names) from hot.award_display. None when the hot file lacks a column needed."""
     tx_cols = _hot_columns(db, "tx_by_award")
-    need = _where_columns(where) | {col, "contract_transaction_unique_key", "contract_award_unique_key"}
+    need = _where_columns(where) | {col, "contract_transaction_unique_key", "contract_award_unique_key", "action_date"}
     award_cols = [c for c in show if c not in tx_cols]
     if not (need <= tx_cols and set(award_cols) <= set(TX_AWARD_COLS) and _display(db, award_cols)):
         return None
@@ -2329,21 +2348,15 @@ def _tx_keyword_rows_hot(db: Any, fts: sqlite3.Connection, words: Any, where: li
     db.execute("CREATE OR REPLACE TEMP TABLE txkw_rng AS SELECT unnest(?::BIGINT[]) AS lo, unnest(?::BIGINT[]) AS hi",
                [[a for a, _ in ranges], [b for _, b in ranges]])
     tx_show = [c for c in show if c in tx_cols]
-    sel = ", ".join(dict.fromkeys(f'a."{c}"' for c in [*tx_show, "contract_award_unique_key"]))
+    names = list(dict.fromkeys([*tx_show, "contract_award_unique_key", "contract_transaction_unique_key", "action_date"]))
+    sel = ", ".join(f'a."{c}"' for c in names)
     w = " AND ".join([*where, "a.rowid IN (SELECT unnest(range(lo, hi + 1)) FROM txkw_rng)",
                       "a.contract_award_unique_key IN (SELECT contract_award_unique_key FROM txkw_keys)",
                       TX_KW_WHERE])
     page = db.execute(f"SELECT {sel} FROM hot.tx_by_award a WHERE {w} ORDER BY {order_by} LIMIT ? OFFSET ?",
                       [*args, pat or "a^", limit, offset]).fetchall()
-    names = list(dict.fromkeys([*tx_show, "contract_award_unique_key"]))
     rows = [dict(zip(names, r)) for r in page]
-    if award_cols and rows:
-        rowid_of = {k: r for r, k in key_of.items()}
-        want = sorted({rowid_of[r["contract_award_unique_key"]] for r in rows})
-        disp, dnames = _display_by_rowid(db, ", ".join(award_cols), want)
-        by_rowid = {d[0]: dict(zip(dnames, d)) for d in disp}
-        for r in rows:
-            r.update({c: by_rowid.get(rowid_of[r["contract_award_unique_key"]], {}).get(c) for c in award_cols})
+    _tx_own_cols(db, rows, award_cols)
     return [tuple(r.get(c) for c in show) for r in rows]
 
 
@@ -2746,7 +2759,7 @@ def _tx_keyword_rows_kw(db: Any, fts: sqlite3.Connection, words: Any, where: lis
     lists are read in full (_tx_keyword_rows_kw_sets). None when a column needed is not there (the older paths
     answer)."""
     kw_cols = _hot_columns(db, "tx_kw")
-    need = _where_columns(where) | {col, "contract_transaction_unique_key", "award_rowid", "transaction_description",
+    need = _where_columns(where) | {col, "contract_transaction_unique_key", "award_rowid", "transaction_description", "action_date",
                                     *NAME_COLS}
     award_cols = [c for c in show if c not in kw_cols]
     if not (need <= kw_cols and set(award_cols) <= {*TX_AWARD_COLS, "contract_award_unique_key"}
@@ -2762,16 +2775,12 @@ def _tx_keyword_rows_kw(db: Any, fts: sqlite3.Connection, words: Any, where: lis
 def _tx_kw_show(db: Any, rids: list[int], show: list[str], kw_cols: set[str], award_cols: list[str]) -> list[tuple]:
     """The `show` columns of these hot.tx_kw rows, in this order (award-level columns from hot.award_display)."""
     tx_show = [c for c in show if c in kw_cols]
-    names_out = list(dict.fromkeys([*tx_show, "award_rowid"]))
+    names_out = list(dict.fromkeys([*tx_show, "award_rowid", "contract_transaction_unique_key", "action_date"]))
     sel = ", ".join(f'a."{c}"' for c in names_out)
     got = {r[0]: dict(zip(names_out, r[1:])) for r in db.execute(
         f"SELECT a.rowid, {sel} FROM hot.tx_kw a WHERE a.rowid IN (SELECT unnest(?::BIGINT[]))", [rids]).fetchall()}
     rows = [got[r] for r in rids]
-    if award_cols and rows:
-        disp, dnames = _display_by_rowid(db, ", ".join(award_cols), sorted({r["award_rowid"] for r in rows}))
-        by_rowid = {d[0]: dict(zip(dnames, d)) for d in disp}
-        for r in rows:
-            r.update({c: by_rowid.get(r["award_rowid"], {}).get(c) for c in award_cols})
+    _tx_own_cols(db, rows, award_cols)
     return [tuple(r.get(c) for c in show) for r in rows]
 
 
@@ -2805,17 +2814,13 @@ def _tx_keyword_rows_kw_sets(db: Any, fts: sqlite3.Connection, words: Any, where
     # Pass 2, those rows only: the description pattern for transactions of description-matched awards, then
     # sort and page.
     tx_show = [c for c in show if c in kw_cols]
-    names_out = list(dict.fromkeys([*tx_show, "award_rowid"]))
+    names_out = list(dict.fromkeys([*tx_show, "award_rowid", "contract_transaction_unique_key", "action_date"]))
     sel = ", ".join(f'a."{c}"' for c in names_out)
     rows = [dict(zip(names_out, r)) for r in db.execute(
         f"SELECT {sel} FROM hot.tx_kw a JOIN txkw_c c ON a.rowid = c.rid WHERE c.whole OR "
         f"regexp_matches(lower(coalesce(a.transaction_description, '')), ?) ORDER BY {order_by} LIMIT ? OFFSET ?",
         [pat or "a^", limit, offset]).fetchall()]
-    if award_cols and rows:
-        disp, dnames = _display_by_rowid(db, ", ".join(award_cols), sorted({r["award_rowid"] for r in rows}))
-        by_rowid = {d[0]: dict(zip(dnames, d)) for d in disp}
-        for r in rows:
-            r.update({c: by_rowid.get(r["award_rowid"], {}).get(c) for c in award_cols})
+    _tx_own_cols(db, rows, award_cols)
     return [tuple(r.get(c) for c in show) for r in rows]
 
 
