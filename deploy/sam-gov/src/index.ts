@@ -3,7 +3,7 @@ import {explorerCorsHeaders, handleExplorerApi} from "./explorer-api.ts";
 import {handleAlertsApi, runNightlyAlerts, withAlertCors} from "./alerts.ts";
 import {mintRequestId, rateLimited, REQUEST_ID_HEADER, withToolCallLog, withinExactLimit, withinLimit, withinLocalLimit, type ToolCallRecord} from "../../shared/edge.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
-import {getPartialDataStatus, HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
+import {ARCHIVED_NOTICE_DOWN, getPartialDataStatus, HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
 import {createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
 import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, entityOriginFinal, ORIGIN_DEGRADED_NOTES, originEnabled, withOriginFallback, type OriginDataset} from "./entity-origin.ts";
@@ -533,7 +533,7 @@ export async function handleMessage(
         }
         if (error instanceof HistoryOriginError) {
           if (name === "get_opportunity") {
-            return toolError("The 6-year archive of older SAM.gov notices is temporarily unavailable, so this notice can't be looked up there right now. Active notices still work.");
+            return toolError(ARCHIVED_NOTICE_DOWN);
           }
           return toolError("SAM.gov 6-year historical archive is temporarily unavailable. Live active notices are still searchable (omit include_archived or set include_archived to false).");
         }
