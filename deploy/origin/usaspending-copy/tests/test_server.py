@@ -33,7 +33,8 @@ MONEY_COLS = {"federal_action_obligation", "total_dollars_obligated", "total_out
 EXTRA_COLS = ["contract_award_unique_key", "contract_transaction_unique_key", "action_date", "federal_action_obligation",
               "modification_number", "transaction_description", "action_type_code", "action_type",
               "awarding_agency_code", "funding_agency_code", "period_of_performance_start_date",
-              "base_and_exercised_options_value", "base_and_all_options_value", "initial_report_date"]
+              "base_and_exercised_options_value", "base_and_all_options_value", "initial_report_date",
+              "treasury_accounts_funding_this_award"]
 # The base's oldest source file (base.json): records first reported after it may sit beside deleted ones.
 SOURCE_DAY = TODAY - dt.timedelta(days=10)
 
@@ -238,7 +239,7 @@ def srv(tmp_path_factory):
     os.environ["USASPENDING_COPY_THREADS"] = "1"
     os.environ["USASPENDING_COPY_MEMORY"] = "256MB"
     # The approximate recipient, award detail and IDV amounts answers are still tested here; production passes them.
-    os.environ["USASPENDING_COPY_INEXACT"] = "award_detail,recipients,idv_amounts"
+    os.environ["USASPENDING_COPY_INEXACT"] = "award_detail,recipients,idv_amounts,contracts_only"
     import server
     server = importlib.reload(server)
     _build(tmp, server)
@@ -488,6 +489,21 @@ def test_contracts_only_note(srv):
     assert ask(srv, "POST", "/api/v2/search/spending_over_time/",
                {"group": "fiscal_year", "filters": {"time_period": period, "award_type_codes": ["02"]}}) == {
         "pass": "award_type_not_copied"}
+
+
+def test_a_contracts_only_answer_goes_to_live(srv, monkeypatch):
+    """2026-12-24: FY2026 "body armor" said 0 grants beside a note, live 36."""
+    monkeypatch.setattr(srv, "INEXACT", srv.INEXACT - {"contracts_only"})
+    srv._CACHE.clear()  # answers cached by the test above
+    period = [{"start_date": "2025-10-01", "end_date": str(TODAY)}]
+    for path, body in (("spending_by_award_count/", {}), ("spending_by_category/awarding_agency/", {}),
+                       ("spending_over_time/", {"group": "fiscal_year"})):
+        path = "/api/v2/search/" + path
+        assert ask(srv, "POST", path, {**body, "filters": {"time_period": period}}) == {"pass": "contracts_only"}, path
+        assert "answer" in ask(srv, "POST", path, {**body, "filters": {"time_period": period,
+                                                                       "naics_codes": ["541512"]}}), path
+    assert ask(srv, "POST", "/api/v2/search/spending_over_time/", {"group": "fiscal_year", "filters": {
+        "time_period": period, "award_type_codes": ["A", "02"]}}) == {"pass": "contracts_only"}
 
 
 def test_transactions_answer_old_awards(srv):
@@ -2052,6 +2068,50 @@ def _rekey_rows():
         _tx("CONT_AWD_N2_9700_-NONE-_-NONE-", "9700_-NONE-_N2_0_-NONE-_2", first, 6,
             initial_report_date=str(SOURCE_DAY - dt.timedelta(days=30)), **corrected),
     ]
+
+
+def _outlay_rows():
+    def one(n, amount, outlay, accounts, **kw):
+        return _tx(f"CONT_AWD_{n}_4732_-NONE-_-NONE-", f"T-{n}", str(RECENT), amount, award_id_piid=n,
+                   award_or_idv_flag="AWARD", award_type_code="D", recipient_name="OUTLAY CO", recipient_uei="UEIOUTLAY001",
+                   total_dollars_obligated=amount, total_outlayed_amount_for_overall_award=outlay,
+                   treasury_accounts_funding_this_award=accounts, **kw)
+    return [one("OUT1", 40, 12.5, "047-X-4534-001", product_or_service_code="R702",
+                product_or_service_code_description="DATA COLLECTION SERVICES"),
+            one("OUT2", 30, None, "047-X-4534-001", product_or_service_code="ZZ99",
+                product_or_service_code_description="AS FILED"),
+            one("OUT3", 20, None, None), one("OUT4", 10, 0, "047-X-4534-001")]
+
+
+def test_blank_outlays_and_psc_names_read_as_live_shows_them(srv, tmp_path, monkeypatch):
+    """2026-12-24: 27 of 43 award searches differed from live only here. The files leave an outlay blank both when it
+    is 0 and when no agency has reported the award's accounts; live shows 0 and null."""
+    monkeypatch.setattr(sys.modules[__name__], "_rows", lambda base=_rows: base() + _outlay_rows())
+    _build(tmp_path, srv)
+    os.rename(tmp_path / "base-test", tmp_path / "base-outlay")
+    m = json.loads((tmp_path / "manifest.json").read_text())
+    (tmp_path / "manifest.json").write_text(json.dumps({**m, "base": "base-outlay"}))
+    with monkeypatch.context() as mp:
+        mp.setattr(srv, "DATA_DIR", str(tmp_path))
+        mp.setattr(srv, "_psc_names", lambda: {"R702": "SUPPORT- MANAGEMENT: DATA COLLECTION"})
+        srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+        srv.SNAP.refresh()
+
+        def search(fields, **kw):
+            return ask(srv, "POST", "/api/v2/search/spending_by_award/", {
+                "filters": {"recipient_search_text": ["outlay co"], "award_type_codes": ["A", "B", "C", "D"]},
+                "fields": fields, "sort": "Award Amount", "order": "desc", "limit": 10, "page": 1, **kw})
+        got = search(["Award ID", "Total Outlays", "PSC"])["answer"]["results"]
+        assert [(r["Award ID"], r["Total Outlays"]) for r in got] == [
+            ("OUT1", 12.5), ("OUT2", 0.0), ("OUT3", None), ("OUT4", 0.0)]
+        assert [r["PSC"] and r["PSC"]["description"] for r in got] == [
+            "SUPPORT- MANAGEMENT: DATA COLLECTION", "AS FILED", None, None]
+        # Sorted by outlay, a page is live's only while it stays among the reported amounts.
+        by = {"sort": "Total Outlays"}
+        assert search(["Award ID", "Total Outlays"], **by) == {"pass": "outlay_sort_blank"}
+        assert search(["Award ID"], limit=1, **by) == {"pass": "outlay_sort_blank"}  # the next row decides hasNext
+    srv.SNAP.loaded_at, srv.SNAP.mtime = 0, None
+    srv.SNAP.refresh()
 
 
 @pytest.fixture
