@@ -23,7 +23,7 @@ import {
 // entity registrations and exclusions. No SAM.gov API key is used.
 
 import {ToolError, unknownStateCodeError, type Database, type Statement} from "./public-types.ts";
-import {archiveReachable, HistoryOriginError} from "./remote-sqlite.ts";
+import {archiveReachable, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
 export {ToolError, type Database} from "./public-types.ts";
 
 type Row = Record<string, any>;
@@ -2351,13 +2351,32 @@ const NOTICE_BATCHES: BatchSpec[] = [
   {listKey: "solicitation_numbers", singleKey: "solicitation_number", max: MAX_BATCH_NOTICES, what: "solicitation number"},
 ];
 const ATTACHMENT_ARGS = ["attachment_index", "attachment_filename", "attachment_offset", "attachment_max_chars"];
+export const ARCHIVED_NOTICE_DOWN = "The 6-year archive of older SAM.gov notices is temporarily unavailable, so this notice can't be looked up there right now. Active notices still work.";
 /** get_opportunity as the tool runs it: one notice, or up to MAX_BATCH_NOTICES in one call (no attachment text). */
 export async function getOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket): Promise<Row> {
   const batch = batchRequest(args, NOTICE_BATCHES);
   if (!batch) return getOpportunity(db, args, now, historyDb, historyDbOlder, attachmentsR2);
   const used = ATTACHMENT_ARGS.filter(k => args[k] !== undefined && args[k] !== null);
   if (used.length) throw new ToolError(`${used.join(", ")} ${used.length === 1 ? "works" : "work"} with one notice only. Read attachment text with a single notice_id call.`);
-  return runBatch(args, batch, one => getOpportunity(db, one, now, historyDb, historyDbOlder, attachmentsR2), r => r.found === true);
+  // A notice only the archive could answer reports its own error while the archive is down; the others still answer.
+  let archiveDown = false;
+  const lookUp = async (one: Args): Promise<Row> => {
+    const run = () => getOpportunity(db, one, now, historyDb, historyDbOlder, attachmentsR2) as Promise<Row>;
+    try {
+      return await run().catch(async error => {
+        if (!(error instanceof HistoryOriginError) || !originUnreachable(error)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 300));
+        return run();
+      });
+    } catch (error) {
+      if (!(error instanceof HistoryOriginError)) throw error;
+      archiveDown = true;
+      throw new ToolError(ARCHIVED_NOTICE_DOWN);
+    }
+  };
+  const answer = await runBatch(args, batch, lookUp, r => r.found === true);
+  // incomplete keeps the answer out of the answer cache.
+  return archiveDown ? {...answer, incomplete: true} : answer;
 }
 export async function getOpportunity(
   db: Database,

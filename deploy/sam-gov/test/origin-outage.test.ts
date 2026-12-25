@@ -98,3 +98,45 @@ test("the saved counts still answer while the archive is up, busy or slow", asyn
   const never = (() => new Promise(() => {})) as unknown as typeof fetch;
   assert.equal(await archiveReachable(archive(never)), true);
 });
+
+test("an answer saved before the outage is not shown while the archive is down", async () => {
+  const kept = new Map<string, Response>();
+  const cache = {match: async (k: Request) => kept.get(k.url)?.clone(), put: async (k: Request, r: Response) => {kept.set(k.url, r);}} as any;
+  const db = active();
+  const up = archive((async () => Response.json({results: [{ok: 1}]})) as unknown as typeof fetch);
+  const get = async (path: string, history: Database) => {
+    const url = new URL(`https://sam.example/api/explorer/${path}`);
+    const res = await handleExplorerApi(new Request(url), url, db, [history], "stamp", "sha", cache);
+    return {cache: res.headers.get("X-1102tools-Cache"), body: await res.json() as any};
+  };
+  assert.equal((await get("overview?scope=both", up)).body.totals.archived, 1675349);
+  assert.equal((await get("overview?scope=both", up)).cache, "hit");
+  const down = await get("overview?scope=both", archive(off()));
+  assert.equal(down.cache, "miss");
+  assert.equal(down.body.archive_degraded, true);
+  assert.equal(down.body.totals.archived, 0);
+  // The saved answer serves again once the archive is back, and live-only answers never depend on it.
+  assert.equal((await get("overview?scope=both", up)).cache, "hit");
+  await get("search?scope=active", up);
+  assert.equal((await get("search?scope=active", archive(off()))).cache, "hit");
+});
+
+test("a list of notices still returns the active ones, and is not saved", async () => {
+  const saved: string[] = [];
+  const e = {...env(off()), ANSWER_CACHE: {match: async () => undefined, put: async (k: Request) => {saved.push(k.url);}}};
+  const r = await ask("get_opportunity", {notice_ids: [ID, OLD]}, e);
+  assert.notEqual(r.isError, true);
+  const d = r.structuredContent;
+  assert.equal(d.lookups[0].found, true);
+  assert.equal(d.lookups[0].title, "Pump repair");
+  assert.match(d.lookups[1].error, /6-year archive of older SAM\.gov notices is temporarily unavailable/);
+  assert.equal(d.failedLookups, 1);
+  assert.equal(d.incomplete, true);
+  assert.deepEqual(saved, []);
+});
+
+test("the Markdown export says it holds live notices only", async () => {
+  const url = new URL("https://sam.example/api/explorer/export.md?scope=both");
+  const res = await handleExplorerApi(new Request(url), url, active(), [archive(off())], "stamp", "sha");
+  assert.match(await res.text(), /\*\*Scope:\*\* Live only \(6-year archive temporarily unavailable\)/);
+});

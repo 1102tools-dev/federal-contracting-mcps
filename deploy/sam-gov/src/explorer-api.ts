@@ -1573,7 +1573,7 @@ async function handleExportMd(db: Database, historyDbs: Database[], sp: URLSearc
   if (f.open_only) filterSummary.push("Open only");
   if (f.closed_only) filterSummary.push("Closed only");
 
-  const scopeLabel = f.scope === "active" ? "Live only" : f.scope === "archived" ? "Archived only" : "Live and Archived";
+  const scopeLabel = archiveDegraded ? "Live only (6-year archive temporarily unavailable)" : f.scope === "active" ? "Live only" : f.scope === "archived" ? "Archived only" : "Live and Archived";
   const blocks: string[] = [
     "# SAM.gov Explorer Export",
     "",
@@ -2446,7 +2446,12 @@ export async function handleExplorerApi(
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["explorer-v11-6yr", release, cacheStamp, endpoint, sortedParams])));
     const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
     cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/${hex}`);
-    const hit = await cache.match(cacheKey).catch(() => undefined);
+    const saved = await cache.match(cacheKey).catch(() => undefined);
+    // An answer saved before the archive went down still counts archived notices, beside a page that says it shows
+    // live notices only. While the archive is down, answer fresh instead.
+    const countsArchive = (endpoint === "overview" || endpoint === "search" || isExport) && historyDbs.length > 0
+      && (url.searchParams.get("scope")?.trim().toLowerCase() || "both") !== "active";
+    const hit = saved && countsArchive && !await archiveUp(historyDbs[0], memStampKey !== null) ? undefined : saved;
     if (hit) {
       // CSV: read bytes, not text(), which drops the UTF-8 byte-order mark Excel needs.
       const text = isExportCsv ? new Uint8Array(await hit.arrayBuffer()) : await hit.text();
