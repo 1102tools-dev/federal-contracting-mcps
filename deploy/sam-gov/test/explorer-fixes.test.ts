@@ -627,7 +627,11 @@ test("Wave 7: Explorer /search and /changes FTS5 use single-pass materialized ft
 
   const actFtsSqls = actSeen.filter(s => /opportunities_fts/i.test(s));
   const histFtsSqls = histSeen.filter(s => /archived_opportunities_fts/i.test(s));
-  assert.equal(actFtsSqls.length, 1, "active FTS search must run in 1 single-pass statement");
+  assert.equal(actFtsSqls.length, 2, "active FTS search: one single-pass statement for live notices, one for archive-day notices");
+  for (const sql of actFtsSqls) {
+    assert.match(sql, /WITH fts_hits AS MATERIALIZED/i);
+    assert.doesNotMatch(sql, /COUNT\(\*\)/i);
+  }
   assert.equal(histFtsSqls.length, 1, "archived FTS search must run in 1 single-pass statement");
   assert.match(histFtsSqls[0], /WITH fts_hits AS MATERIALIZED/i);
   assert.match(histFtsSqls[0], /COUNT\(_rid\)/i);
@@ -1132,6 +1136,20 @@ test("archive day: Live only, open only, overview and search leave out a notice 
   assert.equal(both.opportunities.length, 1);
   assert.equal(both.opportunities[0].archived, true);
   assert.equal(both.opportunities[0].archived_on, easternToday());
+  // Counts, charts and cards agree: Live and Archived is Live only plus Archived only.
+  for (const filter of ["", "&notice_types=Sources%20Sought", "&keywords=archive", "&sort=deadline"]) {
+    const [b, a, h] = await Promise.all(["both", "active", "archived"].map(s => search(`scope=${s}${filter}`)));
+    const cards = (r: any, archived: boolean) => r.opportunities.filter((o: any) => o.archived === archived).length;
+    assert.equal(b.active_matches, cards(b, false), filter);
+    assert.equal(b.archived_matches, cards(b, true), filter);
+    assert.equal(b.active_matches, a.total_matches, filter);
+    assert.equal(b.archived_matches, h.total_matches, filter);
+    const ov = async (s: string) => (await (await get(env, `overview?scope=${s}${filter}`)).json()) as any;
+    const [ob, oa, oh] = await Promise.all(["both", "active", "archived"].map(ov));
+    assert.deepEqual([ob.totals.active, ob.totals.archived], [b.active_matches, b.archived_matches], filter);
+    assert.deepEqual([oa.totals.active, oh.totals.archived], [b.active_matches, b.archived_matches], filter);
+    assert.equal(ob.facets.notice_type.reduce((n: number, r: any) => n + r.archived, 0), b.archived_matches, filter);
+  }
   const csv = await (await get(env, "export.csv?scope=both&keywords=75H70527Q00002")).text();
   assert.match(csv, /\nArchived,/);
 });
@@ -1160,7 +1178,7 @@ test("archive day: Live only overview takes the loader's archive-day rollups out
     const rollup = {total: 2, timeline: [{value: day(-10).slice(0, 7), count: 2}],
       agency: [{value: "DEPT OF DEFENSE", count: 1}, {value: "GENERAL SERVICES ADMINISTRATION", count: 1}],
       notice_type: [{value: "Solicitation", count: 1}, {value: "Sources Sought", count: 1}], set_aside: [{value: null, count: 2}], naics: [{value: "541512", count: 2}]};
-    const status: Record<string, unknown> = {file_date: day(0), loaded_at: `${day(0)}T06:20:00Z`, notices: rows.length, source_url: "https://sam.gov/x", by_notice_type: {},
+    const status: Record<string, unknown> = {file_date: day(0), loaded_at: `${day(0)}T06:20:00Z`, notices: rows.length, latest_versions: rows.length, source_url: "https://sam.gov/x", by_notice_type: {},
       source_sha256: "abc", active_overview_rollup: {source_sha256: "abc", rollup, ...extra}};
     for (const [k, v] of Object.entries(status)) sqlite.prepare("INSERT INTO load_status (key, value) VALUES (?, ?)").run(k, JSON.stringify(v));
     return {db: d1(sqlite, seen), seen};
@@ -1178,9 +1196,12 @@ test("archive day: Live only overview takes the loader's archive-day rollups out
   assert.equal(active.timeline.find((r: any) => r.value === day(-10).slice(0, 7))?.active, 1);
   const search: any = await (await get(envFor(withDays.db), "search?scope=active")).json();
   assert.equal(search.active_matches, active.totals.active);
-  // Live and Archived keeps counting it (search shows it, marked archived).
+  // Live and Archived counts it as archived, as search shows it, still without a live scan.
   const both: any = await (await get(envFor(withDays.db), "overview?scope=both")).json();
-  assert.equal(both.totals.active, 2);
+  assert.deepEqual(both.totals, {total: 2, active: 1, archived: 1});
+  assert.equal(both.status.active_latest_versions, 1);
+  assert.deepEqual(both.facets.agency.map((r: any) => [r.value, r.active, r.archived]).sort(), [["DEPT OF DEFENSE", 1, 0], ["GENERAL SERVICES ADMINISTRATION", 0, 1]]);
+  assert.ok(!withDays.seen.some(sql => /WITH m AS MATERIALIZED/.test(sql)), "stored rollup, no live scan");
 
   // A stored rollup without archive-day rollups (or past the days they cover) is counted live for Live only.
   for (const extra of [{}, {archive_days: archiveDay, archive_days_through: "2020-01-01"}]) {
