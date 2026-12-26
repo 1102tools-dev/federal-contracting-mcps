@@ -5,11 +5,13 @@ import {mintRequestId, rateLimited, REQUEST_ID_HEADER, withToolCallLog, withinEx
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {ARCHIVED_NOTICE_DOWN, getPartialDataStatus, HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
+import {attachmentsBucket, logBackup, noticesDb, noticesOriginEnabled, type BoxFirstTrace} from "./box-first.ts";
 import {createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
 import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, entityOriginFinal, ORIGIN_DEGRADED_NOTES, originEnabled, withOriginFallback, type OriginDataset} from "./entity-origin.ts";
 
-// Stateless MCP over streamable HTTP with JSON responses, served entirely by
-// this Worker from D1. No container, no session state, no SAM.gov API key.
+// Stateless MCP over streamable HTTP with JSON responses. Every tool reads the origin server's copies;
+// D1 (active notices) and R2 (attachment text) answer only while that server cannot (box-first.ts).
+// No session state, no SAM.gov API key.
 
 const SERVER_VERSION = "1.3.54";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -46,8 +48,10 @@ const LOAD_KEYED: Record<string, "opportunities" | "public"> = {
 type AnswerCache = {match(key: Request): Promise<Response | undefined>; put(key: Request, response: Response): Promise<void>};
 
 // Both loaders write these stamps after their data, so a stamp never names a
-// load that is still being written. Read in the same session as the answer,
-// which is then at least as new as the stamp. Null (not loaded, mid-refresh or
+// load that is still being written. Read from the same side as the answer (the
+// origin server, or D1 while it is off), which is then at least as new as the
+// stamp. Both sides carry the same stamp for the same load, so answers cached
+// before an outage stay good during it, and a new load retires them on either. Null (not loaded, mid-refresh or
 // unreadable) means no caching for this call. The opportunities loader marks a
 // load in progress with loading_started_at; while that marker is fresh, answers
 // could mix old and new rows, so none are cached.
@@ -180,6 +184,10 @@ export interface Env {
   // its own name index). No D1 fallback either.
   EXCLUSION_ORIGIN?: string;
   ENTITY_ORIGIN_FETCH?: typeof fetch; // tests only
+  // "on": active notices and attachment text are read from the origin server's copies first, and from DB (D1)
+  // and ATTACHMENTS_R2 only while the origin cannot answer.
+  NOTICES_ORIGIN?: string;
+  NOTICES_ORIGIN_FETCH?: typeof fetch; // tests only
   // Trigram name index for ENTITY_DB, kept in its own database. Unbound like ENTITY_DB; tests and local runs only.
   NAME_INDEX_DB?: ReplicatedDatabase;
   ALERTS_DB?: ReplicatedDatabase;
@@ -206,6 +214,9 @@ export interface Env {
   METRICS?: {writeDataPoint(event?: {blobs?: string[]; doubles?: number[]; indexes?: string[]}): void};
   ANSWER_CACHE?: AnswerCache; // tests only; production uses caches.default
 }
+
+/** env with DB replaced by the box-first notices database, for code that only reads notices from env.DB (alerts). */
+const withNoticesDb = (env: Env): Env => ({...env, DB: noticesDb(env, readSession(env.DB), {origin: 0, backup: 0})});
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any};
 
@@ -286,8 +297,8 @@ export interface CallTrace {
   edits?: boolean;
   params?: string[];
   rateLimited?: boolean;
-  /** "origin" when the tool read the origin server's SAM.gov copy (entities, exclusions). */
-  backend?: "origin";
+  /** "origin" when the origin server's copies answered; "backup" when notices or attachments needed D1 or R2. */
+  backend?: "origin" | "backup";
   /** This call's request ID, sent to the origin (its gateway logs it as rid) and logged on the tool_call line. */
   requestId?: string;
 }
@@ -425,7 +436,10 @@ export async function handleMessage(
       const argRecord = args as Record<string, unknown>;
       const usedParams = usedParamKeys(name, argRecord);
       if (usedParams.length) trace.params = usedParams;
-      const db = readSession(env.DB), entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
+      const box: BoxFirstTrace = {origin: 0, backup: 0};
+      const db = noticesDb(env, readSession(env.DB), box, trace.requestId ? {[REQUEST_ID_HEADER]: trace.requestId} : undefined);
+      const attachments = attachmentsBucket(env, env.ATTACHMENTS_R2, box);
+      const entityDb = env.ENTITY_DB && readSession(env.ENTITY_DB);
       const {historyDb, historyDbOlder} = resolveHistoryDbs(env);
       const entityTool = name === "search_entities" || name === "search_exclusions";
       // Entities and exclusions: each is read from the origin's copy (one database with its own name index)
@@ -455,7 +469,7 @@ export async function handleMessage(
       // so expired solicitation deadlines drop out of cached answers immediately when their deadline passes.
       // Bucket other load-keyed tools (get_opportunity, search_entities, search_exclusions) into hourly UTC intervals
       // so file_age_hours, stale flags, and SBA certification lapsed status never freeze for 24 hours.
-      const attStamp = name === "get_opportunity" && rawStamp !== null && cache ? await attachmentsStamp(useEdgeMemCache, env.ATTACHMENTS_R2) : "";
+      const attStamp = name === "get_opportunity" && rawStamp !== null && cache ? await attachmentsStamp(useEdgeMemCache, attachments) : "";
       const stamp = rawStamp === null
         ? null
         : usesLiveDeadlines
@@ -481,7 +495,7 @@ export async function handleMessage(
       const toolError = (message: string) => ({jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify({error: message})}], structuredContent: {error: message}, isError: true}});
       const nameIndexDb = env.NAME_INDEX_DB && readSession(env.NAME_INDEX_DB);
       const runOn = (target: Database, entities: Database, names: Database | undefined, exclusions: Database) =>
-        handler(target, args, entities, names, historyDb, historyDbOlder, env.ATTACHMENTS_R2, exclusions);
+        handler(target, args, entities, names, historyDb, historyDbOlder, attachments, exclusions);
       // D1 answers (labeled degraded) only while every dataset this tool read from the origin keeps its fallback.
       const fallback = onOrigin.every(dataset => D1_FALLBACK[dataset])
         ? () => runOn(entityTool ? entityDb : db, entityDb, nameIndexDb, entityDb)
@@ -518,7 +532,7 @@ export async function handleMessage(
         console.log(JSON.stringify({event: "tool_failed", service: "sam-gov", tool: name, error: failureCategory(error)}));
         if (name === "get_data_status" && error instanceof EntityOriginError) {
           // The opportunity part lives in D1: answer with it, and say which parts are down.
-          const partial = await getPartialDataStatus(db, argRecord, new Date(), historyDb, historyDbOlder, env.ATTACHMENTS_R2).catch(() => undefined);
+          const partial = await getPartialDataStatus(db, argRecord, new Date(), historyDb, historyDbOlder, attachments).catch(() => undefined);
           if (partial) {
             populateTrace(trace, name, argRecord, partial);
             return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: JSON.stringify(partial)}], structuredContent: partial}};
@@ -540,6 +554,10 @@ export async function handleMessage(
         return toolError("SAM.gov data is temporarily unavailable. Try again in a minute.");
       }
       populateTrace(trace, name, argRecord, data);
+      if (noticesOriginEnabled(env) && (box.origin || box.backup)) {
+        trace.backend = box.backup ? "backup" : "origin";
+        logBackup(box, name);
+      }
       const isDegradedResult = Boolean(
         data && typeof data === "object" && !Array.isArray(data) && (
           (data as {possibleMatchDegraded?: unknown}).possibleMatchDegraded === true ||
@@ -577,14 +595,15 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   if (url.pathname.startsWith("/api/explorer/alerts/")) {
     // The 429 carries the alert CORS headers so the Explorer page can read it.
     if (request.method !== "OPTIONS" && !await withinLimit(request, env, 60)) return withAlertCors(request, await rateLimited(request, "SAM.gov", 60));
-    return handleAlertsApi(request, url, env);
+    return handleAlertsApi(request, url, withNoticesDb(env));
   }
   if (url.pathname.startsWith("/api/explorer/")) {
     if (request.method !== "OPTIONS" && !await withinLocalLimit(request, env, waitUntil)) return withExplorerCors(request, await rateLimited(request, "SAM.gov", 120));
     const onExplorerCacheMiss = request.method !== "OPTIONS" && env.RATE_COUNTER
       ? async () => (await withinExactLimit(request, null, env, 120, waitUntil) ? null : withExplorerCors(request, await rateLimited(request, "SAM.gov", 120)))
       : undefined;
-    const db = readSession(env.DB);
+    const box: BoxFirstTrace = {origin: 0, backup: 0};
+    const db = noticesDb(env, readSession(env.DB), box);
     const {historyDb, historyDbOlder, backend: historyBackend} = resolveHistoryDbs(env);
     const historyDbs = [historyDb, historyDbOlder].filter((d): d is Database => Boolean(d));
     const useEdgeMemCache = Boolean((globalThis as {caches?: {default?: AnswerCache}}).caches?.default) && !env.ANSWER_CACHE;
@@ -595,7 +614,8 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     const stamp = (!isWarm && !isAttachments && (request.method === "GET" || request.method === "HEAD"))
       ? await getLoadStamp(useEdgeMemCache, "opportunities", db, new Date(), needsHist ? historyDbs[0] : undefined, needsHist ? historyDbs[1] : undefined)
       : null;
-    const res = await handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, env.ATTACHMENTS_R2, env.MONITOR_SECRET, onExplorerCacheMiss);
+    const res = await handleExplorerApi(request, url, db, historyDbs, stamp, env.RELEASE_SHA ?? SERVER_VERSION, env.ANSWER_CACHE, env.METRICS, waitUntil, attachmentsBucket(env, env.ATTACHMENTS_R2, box), env.MONITOR_SECRET, onExplorerCacheMiss);
+    logBackup(box, "explorer");
     if (request.method !== "OPTIONS" && historyBackend !== "none") {
       const headers = new Headers(res.headers);
       headers.set("X-1102tools-History-Backend", historyBackend);
@@ -691,7 +711,7 @@ export default {
   // date has been handled; otherwise it sends, or resumes, the nightly digests.
   async scheduled(_controller, env, ctx) {
     ctx.waitUntil(
-      runNightlyAlerts(env).catch(err => {
+      runNightlyAlerts(withNoticesDb(env)).catch(err => {
         console.error(JSON.stringify({
           event: "nightly_alerts_unhandled_error",
           error: failureCategory(err),

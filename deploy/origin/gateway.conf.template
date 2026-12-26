@@ -164,6 +164,17 @@ server {
         proxy_pass http://sam_history;
     }
 
+    # The copies of the active notices and attachment text, in the same server as the archive.
+    location = /notices/query {
+        limit_except POST { deny all; }
+        proxy_pass http://sam_history;
+    }
+
+    location ^~ /attachments/ {
+        limit_except GET { deny all; }
+        proxy_pass http://sam_history;
+    }
+
     # SAM.gov entities and exclusions (the sam-entities service, compose profile
     # "entities"). Resolved per request through a variable, so the gateway starts
     # and the archive keeps answering on a host where that service does not run;

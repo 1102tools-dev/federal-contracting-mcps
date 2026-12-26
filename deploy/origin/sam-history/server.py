@@ -1,4 +1,9 @@
-"""Hardened read-only SQLite HTTP query server for SAM.gov 6-year archive.
+"""Hardened read-only SQLite HTTP query server for SAM.gov notices: the 6-year archive (/query), the
+active notices (/notices/query) and attachment text (/attachments/<key>).
+
+The active notices and attachment text are copies of Cloudflare's D1 database and R2 bucket, kept by
+sam-notices-copy.py. A copy not confirmed current within COPY_MAX_AGE_SECONDS answers 503, and the
+Worker then asks Cloudflare.
 
 Listens on the internal Docker bridge behind the nginx gateway (which verifies
 X-Origin-Auth and strips client IP headers). Enforces defense-in-depth at the
@@ -50,6 +55,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 DB_PATH = os.environ.get("SAM_HISTORY_DB", "/data/sam-history.sqlite")
+NOTICES_DB_PATH = os.environ.get("SAM_NOTICES_DB", os.path.join(os.path.dirname(DB_PATH), "sam-notices.sqlite"))
+ATTACHMENTS_DB_PATH = os.environ.get("SAM_ATTACHMENTS_DB", os.path.join(os.path.dirname(DB_PATH), "sam-attachments.sqlite"))
+COPY_MAX_AGE_SECONDS = float(os.environ.get("SAM_COPY_MAX_AGE_SECONDS", str(6 * 3600)))
 RELEASE_SHA = os.environ.get("RELEASE_SHA", "development")
 QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "10.0"))
 MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_MAX_CONCURRENT", "8"))
@@ -64,9 +72,9 @@ MMAP_SIZE_BYTES = int(os.environ.get("SAM_HISTORY_MMAP_BYTES", str(4 * 1024 * 10
 
 # Sized by bytes: the 2,048-entry cap filled (2,048 of 2,048, 43% hits, December 2026) while most answers are a few
 # KB. Each entry is charged its request key, its answer and ANSWER_CACHE_ENTRY_OVERHEAD for the bookkeeping; the
-# entry cap only guards against a flood of tiny answers. 256 MiB sits well inside the container's memory limit.
+# entry cap only guards against a flood of tiny answers. 1 GiB for each of the two caches sits well inside the container's memory limit.
 ANSWER_CACHE_ENTRIES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_ENTRIES", "500000"))
-ANSWER_CACHE_BYTES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_BYTES", str(256 * 1024 * 1024)))
+ANSWER_CACHE_BYTES = int(os.environ.get("SAM_HISTORY_ANSWER_CACHE_BYTES", str(1024 * 1024 * 1024)))
 ANSWER_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024
 ANSWER_CACHE_ENTRY_OVERHEAD = 256
 WARM_SECONDS = float(os.environ.get("SAM_HISTORY_WARM_SECONDS", "300"))
@@ -104,6 +112,17 @@ ALLOWED_TABLES = frozenset({
     "history_status",
 })
 
+NOTICES_ALLOWED_TABLES = frozenset({
+    "opportunities",
+    "opportunities_fts",
+    "opportunities_fts_data",
+    "opportunities_fts_idx",
+    "opportunities_fts_docsize",
+    "opportunities_fts_config",
+    "opportunities_fts_content",
+    "load_status",
+})
+
 BLOCKED_FUNCTIONS = frozenset({
     "load_extension",
     "fts3_tokenizer",
@@ -128,7 +147,7 @@ _HEAVY_SQL_RE = re.compile(
     re.IGNORECASE,
 )
 _FAST_SQL_RE = re.compile(
-    r"\b(?:notice_id\s*=\s*\?|solicitation_number\s*=\s*\?|from\s+history_status\b"
+    r"\b(?:notice_id\s*=\s*\?|solicitation_number\s*=\s*\?|from\s+(?:history|load)_status\b"
     r"|indexed\s+by\s+arch_latest_posted\b.*\blimit\s+1\b)",
     re.IGNORECASE | re.DOTALL,
 )
@@ -158,10 +177,14 @@ class QueryTimeoutError(Exception):
     """Query exceeded QUERY_TIMEOUT_SECONDS (maps to HTTP 504)."""
 
 
-def _get_connection() -> sqlite3.Connection:
-    cur_inode = os.stat(DB_PATH).st_ino
-    conn: sqlite3.Connection | None = getattr(_TLS, "conn", None)
-    cached_inode: int | None = getattr(_TLS, "inode", None)
+def _get_connection(notices: bool = False) -> sqlite3.Connection:
+    """This thread's connection to the archive, or to the active notices copy."""
+    path = NOTICES_DB_PATH if notices else DB_PATH
+    allowed = NOTICES_ALLOWED_TABLES if notices else ALLOWED_TABLES
+    conn_slot, inode_slot = ("notices_conn", "notices_inode") if notices else ("conn", "inode")
+    cur_inode = os.stat(path).st_ino
+    conn: sqlite3.Connection | None = getattr(_TLS, conn_slot, None)
+    cached_inode: int | None = getattr(_TLS, inode_slot, None)
     if conn is not None:
         if cached_inode == cur_inode:
             return conn
@@ -169,9 +192,9 @@ def _get_connection() -> sqlite3.Connection:
             conn.close()
         except sqlite3.Error:
             pass
-        _TLS.conn = None
-        _TLS.inode = None
-    uri = f"file:{DB_PATH}?mode=ro"
+        setattr(_TLS, conn_slot, None)
+        setattr(_TLS, inode_slot, None)
+    uri = f"file:{path}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=True)
     conn.execute("PRAGMA query_only = ON")
     conn.execute("PRAGMA trusted_schema = OFF")
@@ -190,7 +213,7 @@ def _get_connection() -> sqlite3.Connection:
         if action == sqlite3.SQLITE_SELECT:
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_READ:
-            if arg1 in ALLOWED_TABLES:
+            if arg1 in allowed:
                 return sqlite3.SQLITE_OK
             return sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_FUNCTION:
@@ -200,15 +223,15 @@ def _get_connection() -> sqlite3.Connection:
         return sqlite3.SQLITE_DENY
 
     conn.set_authorizer(authorizer)
-    _TLS.conn = conn
-    _TLS.inode = cur_inode
+    setattr(_TLS, conn_slot, conn)
+    setattr(_TLS, inode_slot, cur_inode)
     _TLS.allow_tx = False
     return conn
 
 
-def _data_version() -> tuple[int, bytes]:
+def _data_version(path: str | None = None) -> tuple[int, bytes]:
     """(inode, header change counter). The counter (bytes 24-27) changes on every commit."""
-    fd = os.open(DB_PATH, os.O_RDONLY)
+    fd = os.open(path or DB_PATH, os.O_RDONLY)
     try:
         return os.fstat(fd).st_ino, os.pread(fd, 4, 24)
     finally:
@@ -268,6 +291,18 @@ class _AnswerCache:
 
 
 _ANSWERS = _AnswerCache(ANSWER_CACHE_ENTRIES, ANSWER_CACHE_BYTES)
+# Its own cache: a cache is emptied whenever its database changes, and the two change at different times.
+_NOTICE_ANSWERS = _AnswerCache(ANSWER_CACHE_ENTRIES, ANSWER_CACHE_BYTES)
+
+
+def _copy_current(path: str) -> bool:
+    """Whether sam-notices-copy.py confirmed this copy recently (it touches <name>.checked)."""
+    try:
+        return time.time() - os.stat(os.path.splitext(path)[0] + ".checked").st_mtime <= COPY_MAX_AGE_SECONDS
+    except OSError:
+        return False
+
+
 _WARM_STATE: dict[str, Any] = {"runs": 0, "last_seconds": None, "last_error": None}
 
 
@@ -542,8 +577,8 @@ def _validate_statement(item: Any) -> tuple[str, list[Any]]:
     return sql, params
 
 
-def _run_statements_sync(statements: list[tuple[str, list[Any]]], is_batch: bool) -> list[dict[str, Any]]:
-    conn = _get_connection()
+def _run_statements_sync(statements: list[tuple[str, list[Any]]], is_batch: bool, notices: bool = False) -> list[dict[str, Any]]:
+    conn = _get_connection(notices)
     deadline = time.monotonic() + QUERY_TIMEOUT_SECONDS
     timed_out = False
 
@@ -639,6 +674,10 @@ def _health_sync() -> dict[str, Any]:
         "latest_versions": meta.get("latest_versions"),
         "answer_cache": {"entries": len(_ANSWERS), "bytes": _ANSWERS._bytes, "max_bytes": _ANSWERS.max_bytes,
                          "hits": _ANSWERS.hits, "misses": _ANSWERS.misses},
+        "notices": {"current": _copy_current(NOTICES_DB_PATH),
+                    "answer_cache": {"entries": len(_NOTICE_ANSWERS), "bytes": _NOTICE_ANSWERS._bytes,
+                                     "hits": _NOTICE_ANSWERS.hits, "misses": _NOTICE_ANSWERS.misses}},
+        "attachments": {"current": _copy_current(ATTACHMENTS_DB_PATH)},
         "warmer": dict(_WARM_STATE),
         "pinned_bytes": _PIN_STATE["pinned_bytes"],
         "pinned_ranges": _PIN_STATE["pinned_ranges"],
@@ -670,6 +709,7 @@ def log_request(request: Request, response: Response, started: float) -> None:
     rid = request.headers.get("x-1102tools-request-id", "")
     line = {
         "event": "query",
+        "db": getattr(request.state, "db", "archive"),
         "rid": rid if _REQUEST_ID.fullmatch(rid) else "",
         "status": response.status_code,
         "ms": round((time.monotonic() - started) * 1000),
@@ -692,7 +732,48 @@ async def query(request: Request) -> Response:
     return response
 
 
-async def _query(request: Request) -> Response:
+async def notices_query(request: Request) -> Response:
+    started = time.monotonic()
+    request.state.db = "notices"
+    if _copy_current(NOTICES_DB_PATH):
+        response = await _query(request, notices=True)
+    else:
+        response = JSONResponse({"error": "The notices copy is not current."}, status_code=503)
+    log_request(request, response, started)
+    return response
+
+
+def _attachment_sync(key: str) -> bytes | None:
+    conn = sqlite3.connect(f"file:{ATTACHMENTS_DB_PATH}?mode=ro", uri=True, isolation_level=None)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 2000")
+        row = conn.execute("SELECT body FROM objects WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+async def attachment(request: Request) -> Response:
+    """One stored attachment bundle, byte for byte. 404: no such bundle. 503: ask Cloudflare."""
+    started = time.monotonic()
+    request.state.db = "attachments"
+    key = request.path_params["key"]
+    if not _copy_current(ATTACHMENTS_DB_PATH):
+        response: Response = JSONResponse({"error": "The attachments copy is not current."}, status_code=503)
+    else:
+        try:
+            body = await asyncio.get_running_loop().run_in_executor(_FAST_EXECUTOR, _attachment_sync, key)
+            response = (JSONResponse({"error": "Not found."}, status_code=404) if body is None
+                        else Response(content=body, media_type="application/json" if key.endswith(".json") else "application/gzip"))
+        except sqlite3.Error as exc:
+            response = JSONResponse({"error": f"Database unavailable: {type(exc).__name__}"}, status_code=503)
+    log_request(request, response, started)
+    return response
+
+
+async def _query(request: Request, notices: bool = False) -> Response:
+    answers, path = (_NOTICE_ANSWERS, NOTICES_DB_PATH) if notices else (_ANSWERS, DB_PATH)
     raw = await request.body()
     if len(raw) > MAX_REQUEST_BYTES:
         return JSONResponse({"error": "Request body too large."}, status_code=413)
@@ -718,11 +799,11 @@ async def _query(request: Request) -> Response:
     request.state.statements = len(stmts)
     cache_key = json.dumps([is_batch, stmts], separators=(",", ":"))
     try:
-        version: Any = _data_version()
+        version: Any = _data_version(path)
     except OSError:
         version = None
     if version is not None:
-        cached = _ANSWERS.get(version, cache_key)
+        cached = answers.get(version, cache_key)
         if cached is not None:
             return Response(content=cached, status_code=200, media_type="application/json",
                             headers={"X-Answer-Cache": "hit"})
@@ -738,7 +819,7 @@ async def _query(request: Request) -> Response:
 
     loop = asyncio.get_running_loop()
     try:
-        outputs = await loop.run_in_executor(executor, _run_statements_sync, stmts, is_batch)
+        outputs = await loop.run_in_executor(executor, _run_statements_sync, stmts, is_batch, notices)
     except ClientQueryError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except QueryTimeoutError:
@@ -756,8 +837,8 @@ async def _query(request: Request) -> Response:
     if version is not None:
         try:
             # Store only when no commit landed while the query ran.
-            if _data_version() == version:
-                _ANSWERS.put(version, cache_key, body)
+            if _data_version(path) == version:
+                answers.put(version, cache_key, body)
         except OSError:
             pass
     return Response(content=body, status_code=200, media_type="application/json",
@@ -775,6 +856,8 @@ app = Starlette(
     routes=[
         Route("/health", health, methods=["GET"]),
         Route("/query", query, methods=["POST"]),
+        Route("/notices/query", notices_query, methods=["POST"]),
+        Route("/attachments/{key:path}", attachment, methods=["GET"]),
     ],
     lifespan=lifespan,
 )
