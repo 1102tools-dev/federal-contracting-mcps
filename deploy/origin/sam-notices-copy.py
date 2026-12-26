@@ -169,7 +169,7 @@ def sync_notices(query=d1_query, db_dir: Path = DB_DIR) -> dict:
 def sync_attachments(get=r2_get, state: Path = ATTACHMENTS_STATE, db_dir: Path = DB_DIR, limit: int = MAX_BUNDLES_PER_RUN) -> dict:
     source = sqlite3.connect(f"file:{state}?mode=ro", uri=True)
     try:
-        wanted = {(k or f"notices/{n}.json.gz"): u or "" for n, k, u in source.execute("SELECT notice_id, r2_key, updated_at FROM notices WHERE gz_bytes > 0")}
+        wanted = {(k or f"notices/{n}.json.gz"): u or "" for n, k, u in source.execute("SELECT notice_id, r2_key, updated_at FROM notices WHERE gz_bytes > 0 OR r2_key IS NOT NULL")}
     finally:
         source.close()
     path, checked = db_dir / "sam-attachments.sqlite", db_dir / "sam-attachments.checked"

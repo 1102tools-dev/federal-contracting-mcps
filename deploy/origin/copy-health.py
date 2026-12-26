@@ -675,6 +675,8 @@ def decide(problems: list[str], state: dict, now: dt.datetime) -> str | None:
 # The first match wins.
 ATTACHMENTS_NOTE = "Searches still work. Files from the newest notices may be missing until the next good run."
 AREAS = (
+    ("sam-copy-match", "SAM.gov backup on Cloudflare", "Nobody is affected: the server is answering. Its Cloudflare backup "
+                                                       "has not matched it for hours; the Architecture tab says why."),
     ("sam-attachments", "SAM.gov attachments", ATTACHMENTS_NOTE),
     ("sam-entities", "SAM.gov vendors and exclusions", "Lookups still answer, from the last good copy."),
     ("sam-history", "SAM.gov 6-year archive", "The archive may be slow or missing the newest notices."),

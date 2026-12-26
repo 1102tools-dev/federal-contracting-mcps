@@ -415,6 +415,7 @@ if [[ -n $new_main ]]; then
     "deploy/origin/copy-health.py:copy-health.py" \
     "deploy/origin/ram-pin.py:ram-pin.py" \
     "deploy/origin/sam-notices-copy.py:sam-notices-copy.py" \
+    "deploy/origin/sam-copy-match.py:sam-copy-match.py" \
     "deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py" \
     "deploy/origin/sam-entities/sync.py:sam-entities-sync.py" \
     "scripts/load_sam_public.py:load_sam_public.py" \

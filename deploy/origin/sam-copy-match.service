@@ -1,0 +1,31 @@
+[Unit]
+Description=Check that Cloudflare's SAM.gov backup matches this server's copy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Background work stays on the small cores; the servers have the big ones (compose.yaml).
+AllowedCPUs=12-19
+Type=oneshot
+User=origin
+Group=origin
+# The attachments job's file first (R2 token and bucket), then the notices database's.
+EnvironmentFile=/var/lib/sam-attachments/.env
+EnvironmentFile=/etc/sam-history/d1.env
+UnsetEnvironment=SAM_API_KEY
+ExecStart=/usr/bin/python3 /opt/mcp-origin/sync/sam-copy-match.py
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sam-copy-match
+TimeoutStartSec=30m
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+UMask=0022
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/sam-history
