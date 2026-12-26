@@ -15,8 +15,9 @@ hosted health check) says ok:false, and the run exits 3, when:
   - the run hit the 429 circuit breaker or an R2 upload failed (as before);
   - the run processed changed notices (new or changed attachment links) but uploaded none of them:
     every link failed in a way counted as transient, as when S3 started refusing HEAD (2026-12-17);
-  - the newest posted_date among extracted notices is more than MAX_POSTED_LAG_DAYS behind: no newly
-    posted notice has been extracted, for any reason (SAM search stopped returning resourceLinks, ...).
+  - the newest posted_date among extracted notices is more than MAX_POSTED_LAG_DAYS behind, not
+    counting federal holidays: no newly posted notice has been extracted, for any reason (SAM search
+    stopped returning resourceLinks, ...).
 A crash also writes ok:false and exits non-zero. Either way the unit fails and origin-copy-check alerts.
 """
 import argparse
@@ -69,7 +70,7 @@ MIN_REQUEST_INTERVAL = 0.33  # polite default ~2.3 req/sec + jitter for ongoing 
 MIN_API_QUOTA_RESERVE = 50   # stop cleanly if SAM_API_KEY remaining < 50
 MAX_CONSECUTIVE_429 = 3      # circuit breaker to prevent 24h IP blocks
 # A posted date D counts through the end of D (UTC): with 1, notices posted on the 16th must be
-# followed by an extracted notice posted on the 17th before the 19th 00:00 UTC.
+# followed by an extracted notice posted on the 17th before the 19th 00:00 UTC. Federal holidays don't count.
 MAX_POSTED_LAG_DAYS = float(os.environ.get("SAM_ATTACHMENTS_MAX_POSTED_LAG_DAYS", "1"))
 EXIT_UNHEALTHY = 3
 
@@ -1446,8 +1447,24 @@ def newest_posted_date(conn: sqlite3.Connection) -> str | None:
     return row[0] if row and row[0] else None
 
 
+def federal_holidays(year: int) -> set[date]:
+    """The year's federal holidays, plus the weekday observed when one falls on a weekend."""
+    def nth(month: int, weekday: int, n: int) -> date:
+        first = date(year, month, 1)
+        return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    last_may = date(year, 5, 31)
+    days = {nth(1, 0, 3), nth(2, 0, 3), last_may - timedelta(days=last_may.weekday()),
+            nth(9, 0, 1), nth(10, 0, 2), nth(11, 3, 4)}
+    # New Year's Day of the next year too: on a Saturday it is observed on December 31 of this one.
+    for d in (date(year, 1, 1), date(year, 6, 19), date(year, 7, 4), date(year, 11, 11), date(year, 12, 25),
+              date(year + 1, 1, 1)):
+        days |= {d, d + timedelta(days={5: -1, 6: 1}.get(d.weekday(), 0))}
+    return {d for d in days if d.year == year}
+
+
 def posted_lag_days(newest: str | None, now: datetime) -> float | None:
-    """Days from the end of the newest posted date (UTC) to now; None when there is no usable date."""
+    """Days from the end of the newest posted date (UTC) to now, not counting federal holidays (almost
+    nothing is posted on them); None when there is no usable date."""
     if not newest:
         return None
     try:
@@ -1455,7 +1472,12 @@ def posted_lag_days(newest: str | None, now: datetime) -> float | None:
     except ValueError:
         return None
     end = datetime(d.year, d.month, d.day, tzinfo=timezone.utc) + timedelta(days=1)
-    return round((now - end).total_seconds() / 86400, 2)
+    lag = now - end
+    for year in range(end.year, now.year + 1):
+        for h in federal_holidays(year):
+            start = datetime(h.year, h.month, h.day, tzinfo=timezone.utc)
+            lag -= max(timedelta(0), min(now, start + timedelta(days=1)) - max(end, start))
+    return round(lag.total_seconds() / 86400, 2)
 
 
 # Per-link outcomes that leave a notice unuploaded and are retried next run (see run_sync).
