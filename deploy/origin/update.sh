@@ -411,6 +411,7 @@ if [[ -n $new_main ]]; then
     "deploy/origin/copy-src.sh:copy-src.sh" \
     "deploy/origin/ecfr-copy-sync.sh:ecfr-copy-sync.sh" \
     "deploy/origin/copy-sync.sh:copy-sync.sh" \
+    "deploy/origin/alert_email.py:alert_email.py" \
     "deploy/origin/copy-health.py:copy-health.py" \
     "deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py" \
     "deploy/origin/sam-entities/sync.py:sam-entities-sync.py" \

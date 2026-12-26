@@ -29,10 +29,13 @@ Data freshness:
   - SAM opportunities: loaded within SAM_MAX_AGE_HOURS; 6-year archive loaded
     within SAM_MAX_AGE_HOURS and its newest posted date within
     SAM_ARCHIVE_MAX_AGE_DAYS.
-  - SAM attachments: status ok, run within ATTACHMENTS_MAX_RUN_AGE_HOURS, and the
-    newest posted date among extracted notices within ATTACHMENTS_MAX_POSTED_AGE_DAYS,
-    not counting federal holidays (a job that runs but extracts nothing new is stale; run time alone hid that
-    for two days in December 2026).
+  - SAM attachments: run within ATTACHMENTS_MAX_RUN_AGE_HOURS, and the newest posted
+    date among extracted notices within ATTACHMENTS_MAX_POSTED_AGE_DAYS (a job that runs
+    but extracts nothing new is stale; run time alone hid that for two days in December
+    2026). When the job itself says ok:false, or its API key is close to expiring, the
+    Origin's own alarm (deploy/origin/copy-health.py) has already emailed: this check only
+    notes it, so one problem is one email.
+  - Posted dates count working days only: little is posted on weekends and federal holidays.
   - SAM exclusions: the daily file appears between about 12:15 and 16:15 UTC on
     its own date, so its age is counted from EXCLUSIONS_POSTED_HOUR_UTC on the file
     date, limit EXCLUSIONS_MAX_AGE_HOURS. (Counting from midnight, as the Worker's
@@ -88,9 +91,9 @@ USAGE_DATA_URL = "https://1102tools.com/data/usage.json"
 # SAM posts the daily opportunities file ~04:30 UTC and it loads by ~06:20, so a loaded_at older
 # than 36 hours means no file loaded on a whole day.
 SAM_MAX_AGE_HOURS = 36
-SAM_ARCHIVE_MAX_AGE_DAYS = 3  # newest archived posted date; weekends post few notices
+SAM_ARCHIVE_MAX_AGE_DAYS = 3  # working days since the newest archived posted date
 ATTACHMENTS_MAX_RUN_AGE_HOURS = 12  # the job runs every 4 hours
-ATTACHMENTS_MAX_POSTED_AGE_DAYS = 2  # the job itself reports ok:false past 1 day
+ATTACHMENTS_MAX_POSTED_AGE_DAYS = 2  # working days; the job itself reports ok:false past 1 day
 EXCLUSIONS_POSTED_HOUR_UTC = 17
 EXCLUSIONS_MAX_AGE_HOURS = 36
 ENTITIES_MAX_AGE_DAYS = 40
@@ -178,7 +181,7 @@ def federal_holidays(year: int) -> set[date]:
     return {d for d in days if d.year == year}
 
 
-def _check_date_age_days(label, date_str, max_days, now=None, *, skip_holidays=False):
+def _check_date_age_days(label, date_str, max_days, now=None, *, working_days=False):
     if not isinstance(date_str, str) or not date_str.strip():
         raise DataStale(f"{label} missing freshness date")
     try:
@@ -187,8 +190,9 @@ def _check_date_age_days(label, date_str, max_days, now=None, *, skip_holidays=F
         raise DataStale(f"{label} unparseable date {date_str!r}") from e
     today = _now_utc(now).date()
     age_days = (today - parsed).days
-    if skip_holidays:
-        age_days -= sum(parsed < h <= today for y in range(parsed.year, today.year + 1) for h in federal_holidays(y))
+    if working_days:
+        later = (parsed + timedelta(days=n) for n in range(1, age_days + 1))
+        age_days = sum(d.weekday() < 5 and d not in federal_holidays(d.year) for d in later)
     if age_days > max_days:
         raise DataStale(f"{label} up to date as of {parsed.isoformat()} ({age_days}d old, limit {max_days}d)")
     return f"as of {parsed.isoformat()}"
@@ -420,23 +424,29 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
     hist = status.get("history") or {}
     arch_freshness = _check_age_hours("SAM 6-year archive", hist.get("loaded_at"), SAM_MAX_AGE_HOURS, now=now)
     arch_data = _check_date_age_days("SAM 6-year archive newest posted notice", hist.get("latest_posted_date"),
-                                     SAM_ARCHIVE_MAX_AGE_DAYS, now=now)
+                                     SAM_ARCHIVE_MAX_AGE_DAYS, now=now, working_days=True)
     arch_latest = int(hist.get("archived_latest_versions") or 0)
     tot_arch = int((ov.get("totals") or {}).get("archived") or 0)
     if arch_latest < 1_000_000 or tot_arch < 1_000_000:
         raise RuntimeError(f"Explorer overview missing 6-year archive stats (status={arch_latest}, totals={tot_arch})")
     att = _verify.request(base + "/api/explorer/attachments-status")
-    if not isinstance(att, dict) or not att.get("ok"):
-        raise DataStale(f"SAM attachments sync failed: {att.get('last_error') if isinstance(att, dict) else 'bad payload'}")
+    if not isinstance(att, dict):
+        raise DataStale("SAM attachments status: bad payload")
     _check_age_hours("SAM attachments run", att.get("last_run_at"), ATTACHMENTS_MAX_RUN_AGE_HOURS, now=now)
-    if not att.get("newest_posted_date"):
+    noted = ""
+    if not att.get("ok"):
+        noted = f" (job reports: {att.get('last_error')}; the Origin's own alarm emails it)"
+    elif not att.get("newest_posted_date"):
         raise DataStale("SAM attachments newest extracted notice missing freshness date (status from the old "
                         "crontab sync.py? finish the cutover in deploy/origin/sam-attachments/README.md)")
-    att_freshness = _check_date_age_days("SAM attachments newest extracted notice", att.get("newest_posted_date"),
-                                         ATTACHMENTS_MAX_POSTED_AGE_DAYS, now=now, skip_holidays=True)
+    if noted:
+        att_freshness = f"as of {att.get('newest_posted_date')}{noted}"
+    else:
+        att_freshness = _check_date_age_days("SAM attachments newest extracted notice", att.get("newest_posted_date"),
+                                             ATTACHMENTS_MAX_POSTED_AGE_DAYS, now=now, working_days=True)
     key_days = att.get("key_days_left")
     if key_days is not None and int(key_days) < 14:
-        raise DataStale(f"SAM attachments API key expires in {key_days} days ({att.get('key_expires')})")
+        att_freshness += f"; API key expires in {key_days} days ({att.get('key_expires')})"
     # Keep both archive D1 read replicas warm every 30 minutes (marked with X-1102tools-Monitor: 1)
     slot = int(time.time() // 1800)
     _verify.request(f"{base}/api/explorer/search?scope=archived&posted_from=2025-01-01&naics_codes=54151{slot % 3 + 1}&limit=1")

@@ -212,18 +212,20 @@ def test_updater_stamp(tmp_path: Path) -> None:
     assert len(problems) == 1 and "120 minutes ago" in problems[0]
 
 
-def test_main_mails_warnings_only_with_a_problem(monkeypatch, tmp_path: Path, capsys) -> None:
+def test_main_prints_warnings_and_never_mails_them(monkeypatch, tmp_path: Path, capsys) -> None:
     sent = []
     monkeypatch.setattr(ch, "STATE", tmp_path / "state.json")
-    monkeypatch.setattr(ch, "email", lambda subject, body: sent.append((subject, body)))
+    monkeypatch.setattr(ch, "email", lambda subject, text, page: sent.append((subject, text, page)))
     monkeypatch.setattr(ch, "collect", lambda prev, now: ([], {}, ["mcp-origin-update: no success stamp"]))
     assert ch.main([]) == 0 and sent == []
     assert "warning: mcp-origin-update: no success stamp" in capsys.readouterr().out
     monkeypatch.setattr(ch, "collect", lambda prev, now: (["unit x.service failed [exit-code status=1]"], {},
                                                           ["mcp-origin-update: no success stamp"]))
     assert ch.main([]) == 0
-    assert sent[0][0] == "Origin copies: NEW: unit x.service failed [exit-code status=1]"
-    assert "Warnings:\n\n- mcp-origin-update: no success stamp" in sent[0][1]
+    subject, text, page = sent[0]
+    assert subject == "1102tools: Server check: problem"
+    assert "unit x.service failed [exit-code status=1]" in text and "unit x.service failed" in page
+    assert "no success stamp" not in text + page
 
 
 def test_updater_attention_file_is_reported(tmp_path):
@@ -304,18 +306,32 @@ def test_a_new_compare_mismatch_alerts_while_a_known_one_is_open(tmp_path: Path)
 def test_main_subject_leads_with_the_new_problem(monkeypatch, tmp_path: Path) -> None:
     sent = []
     monkeypatch.setattr(ch, "STATE", tmp_path / "state.json")
-    monkeypatch.setattr(ch, "email", lambda subject, body: sent.append((subject, body)))
+    monkeypatch.setattr(ch, "email", lambda subject, text, page: sent.append((subject, text, page)))
     old = ["unit usaspending-copy-compare.service failed [exit-code status=1]",
            "usaspending-copy-compare: MISMATCH [day total 2026-10-14]"]
     monkeypatch.setattr(ch, "collect", lambda prev, now: (list(old), {}, []))
     ch.main([])
-    assert sent[-1][0] == f"Origin copies: NEW: {old[0]} (+1 more)"
-    new = old + ["usaspending-copy-compare: MISMATCH [assistance: spending_over_time every type, FY]"]
+    # Both lines are about one thing, so the email has one card.
+    assert sent[-1][0] == "1102tools: USAspending accuracy check: problem"
+    assert sent[-1][1].count("NEW: ") == 1
+    new = old + ["unit sam-attachments-sync.service failed [exit-code status=3]",
+                 "sam-attachments: status ok:false: <b>uploaded 0</b>"]
     monkeypatch.setattr(ch, "collect", lambda prev, now: (list(new), {}, []))
     ch.main([])
-    assert sent[-1][0] == f"Origin copies: NEW: {new[2]} (+2 more)"
-    assert f"- NEW: {new[2]}" in sent[-1][1] and f"- {old[1]}" in sent[-1][1]
+    subject, text, page = sent[-1]
+    assert subject == "1102tools: SAM.gov attachments: problem (+1 more)"
+    assert "NEW: SAM.gov attachments" in text and "STILL OPEN: USAspending accuracy check" in text
+    assert all(line in text for line in new)
+    assert "&lt;b&gt;uploaded 0" in page and "<b>uploaded" not in page
     assert len(sent) == 2
+
+
+def test_reminder_email_and_usaspending_note() -> None:
+    unit = "unit usaspending-copy-sync.service failed [exit-code status=8]"
+    subject, text, page = ch.compose([unit], [], ["usaspending: copy mode off; every call goes live"], NOW)
+    assert subject == "1102tools: USAspending data update: still broken"
+    assert ch.USASPENDING_LIVE in text and ch.USASPENDING_LIVE in page
+    assert ch.USASPENDING_LIVE not in ch.compose([unit], [unit], [], NOW)[1]
 
 
 def test_a_problem_that_flaps_does_not_alert_each_time_it_comes_back(monkeypatch, tmp_path: Path) -> None:
@@ -323,7 +339,7 @@ def test_a_problem_that_flaps_does_not_alert_each_time_it_comes_back(monkeypatch
     clock = [NOW]
     monkeypatch.setattr(ch, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(ch, "now_utc", lambda: clock[0])
-    monkeypatch.setattr(ch, "email", lambda subject, body: sent.append(subject))
+    monkeypatch.setattr(ch, "email", lambda subject, text, page: sent.append(subject))
     flappy = "usaspending-copy: 11 of 16 copy calls failed since the last check (0 errors, 11 timeouts, 0 error passes)"
     for minutes, problems in ((0, [flappy]), (15, []), (30, [flappy.replace("11", "7")]), (45, []), (60, [flappy])):
         clock[0] = NOW + dt.timedelta(minutes=minutes)
@@ -337,7 +353,7 @@ def test_a_problem_that_flaps_does_not_alert_each_time_it_comes_back(monkeypatch
     clock[0] = NOW + dt.timedelta(hours=14, minutes=15)
     monkeypatch.setattr(ch, "collect", lambda prev, now: ([flappy], {}, []))
     ch.main([])
-    assert len(sent) == 2 and sent[-1].startswith("Origin copies: NEW: ")
+    assert len(sent) == 2 and sent[-1] == "1102tools: USAspending data update: problem"
 
 
 def test_unreadable_health_during_a_deploy_is_a_warning_first(monkeypatch) -> None:

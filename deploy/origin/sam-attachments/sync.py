@@ -16,7 +16,7 @@ hosted health check) says ok:false, and the run exits 3, when:
   - the run processed changed notices (new or changed attachment links) but uploaded none of them:
     every link failed in a way counted as transient, as when S3 started refusing HEAD (2026-12-17);
   - the newest posted_date among extracted notices is more than MAX_POSTED_LAG_DAYS behind, not
-    counting federal holidays: no newly posted notice has been extracted, for any reason (SAM search
+    counting weekends and federal holidays: no newly posted notice has been extracted, for any reason (SAM search
     stopped returning resourceLinks, ...).
 A crash also writes ok:false and exits non-zero. Either way the unit fails and origin-copy-check alerts.
 """
@@ -70,7 +70,7 @@ MIN_REQUEST_INTERVAL = 0.33  # polite default ~2.3 req/sec + jitter for ongoing 
 MIN_API_QUOTA_RESERVE = 50   # stop cleanly if SAM_API_KEY remaining < 50
 MAX_CONSECUTIVE_429 = 3      # circuit breaker to prevent 24h IP blocks
 # A posted date D counts through the end of D (UTC): with 1, notices posted on the 16th must be
-# followed by an extracted notice posted on the 17th before the 19th 00:00 UTC. Federal holidays don't count.
+# followed by an extracted notice posted on the 17th before the 19th 00:00 UTC. Weekends and holidays don't count.
 MAX_POSTED_LAG_DAYS = float(os.environ.get("SAM_ATTACHMENTS_MAX_POSTED_LAG_DAYS", "1"))
 EXIT_UNHEALTHY = 3
 
@@ -1463,8 +1463,8 @@ def federal_holidays(year: int) -> set[date]:
 
 
 def posted_lag_days(newest: str | None, now: datetime) -> float | None:
-    """Days from the end of the newest posted date (UTC) to now, not counting federal holidays (almost
-    nothing is posted on them); None when there is no usable date."""
+    """Days from the end of the newest posted date (UTC) to now, not counting weekends and federal
+    holidays (little or nothing is posted on them); None when there is no usable date."""
     if not newest:
         return None
     try:
@@ -1473,10 +1473,11 @@ def posted_lag_days(newest: str | None, now: datetime) -> float | None:
         return None
     end = datetime(d.year, d.month, d.day, tzinfo=timezone.utc) + timedelta(days=1)
     lag = now - end
-    for year in range(end.year, now.year + 1):
-        for h in federal_holidays(year):
-            start = datetime(h.year, h.month, h.day, tzinfo=timezone.utc)
-            lag -= max(timedelta(0), min(now, start + timedelta(days=1)) - max(end, start))
+    start = end
+    while start < now:
+        if start.weekday() >= 5 or start.date() in federal_holidays(start.year):
+            lag -= min(now, start + timedelta(days=1)) - start
+        start += timedelta(days=1)
     return round(lag.total_seconds() / 86400, 2)
 
 

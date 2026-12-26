@@ -978,12 +978,12 @@ def test_sam_native_health_alerts_on_stale_or_missing_archive_loaded_at(monkeypa
         hc.check_sam_native('https://sam.example', now=now)
 
     # Loaded on time, but no newly posted notice reached the archive.
-    monkeypatch.setattr(hc._verify, 'request', _sam_native_stub(latest_posted='2026-12-11'))
-    with pytest.raises(hc.DataStale, match='SAM 6-year archive newest posted notice up to date as of 2026-12-11'):
+    monkeypatch.setattr(hc._verify, 'request', _sam_native_stub(latest_posted='2026-12-09'))
+    with pytest.raises(hc.DataStale, match='SAM 6-year archive newest posted notice up to date as of 2026-12-09'):
         hc.check_sam_native('https://sam.example', now=now)
 
 
-def test_sam_native_attachments_age_skips_federal_holidays(monkeypatch):
+def test_sam_native_posted_dates_count_working_days(monkeypatch):
     import ast
     from datetime import date, datetime, timedelta, timezone
     hc = _health_check()
@@ -996,10 +996,10 @@ def test_sam_native_attachments_age_skips_federal_holidays(monkeypatch):
             att={'ok': True, 'last_run_at': ran, 'newest_posted_date': newest, 'key_days_left': 60}))
         return hc.check_sam_native('https://sam.example', now=now)
 
-    # Christmas Day does not count, so December 24 is 2 days old on the 27th and stale on the 28th.
-    assert 'attachments newest extracted as of 2026-12-24' in check('2026-12-24', datetime(2026, 12, 27, 7, tzinfo=timezone.utc))
+    # Christmas Day (a Friday) and the weekend do not count: December 24 is 2 days old on Tuesday the 29th.
+    assert 'attachments newest extracted as of 2026-12-24' in check('2026-12-24', datetime(2026, 12, 29, 7, tzinfo=timezone.utc))
     with pytest.raises(hc.DataStale, match='as of 2026-12-24 .3d old, limit 2d'):
-        check('2026-12-24', datetime(2026, 12, 28, 7, tzinfo=timezone.utc))
+        check('2026-12-24', datetime(2026, 12, 30, 7, tzinfo=timezone.utc))
     # Across New Year.
     assert check('2026-12-31', datetime(2027, 1, 3, 7, tzinfo=timezone.utc))
     # Other dated checks still count every day.
@@ -1021,10 +1021,10 @@ def test_sam_native_attachments_fresh_by_newest_extracted_posted_date_not_run_ti
     now = datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc)
     stub = lambda att: _sam_native_stub('2026-12-19T06:21:20Z', latest_posted='2026-12-18', att=att,
                                         exclusions='2026-12-18', loaded_at='2026-12-19T06:16:26Z')
-    # December 2026: the job ran every 4 hours and said ok, but extracted nothing posted after the 16th.
-    silent = {'ok': True, 'last_run_at': '2026-12-19T04:30:38Z', 'newest_posted_date': '2026-12-16', 'key_days_left': 71}
+    # December 2026: the job ran every 4 hours and said ok, but extracted nothing new.
+    silent = {'ok': True, 'last_run_at': '2026-12-19T04:30:38Z', 'newest_posted_date': '2026-12-15', 'key_days_left': 71}
     monkeypatch.setattr(hc._verify, 'request', stub(silent))
-    with pytest.raises(hc.DataStale, match='SAM attachments newest extracted notice up to date as of 2026-12-16'):
+    with pytest.raises(hc.DataStale, match='SAM attachments newest extracted notice up to date as of 2026-12-15'):
         hc.check_sam_native('https://sam.example', now=now)
     # A status from before the job reported newest_posted_date also fails, naming the field.
     monkeypatch.setattr(hc._verify, 'request', stub({**silent, 'newest_posted_date': None}))
@@ -1038,8 +1038,8 @@ def test_sam_native_attachments_fresh_by_newest_extracted_posted_date_not_run_ti
     with pytest.raises(hc.DataStale, match='SAM attachments run last updated 15.0h ago'):
         hc.check_sam_native('https://sam.example', now=now)
     monkeypatch.setattr(hc._verify, 'request', stub({**silent, 'ok': False, 'last_error': 'processed 9 changed notices but uploaded 0'}))
-    with pytest.raises(hc.DataStale, match='uploaded 0'):
-        hc.check_sam_native('https://sam.example', now=now)
+    # The Origin's own alarm emails a job that reports a problem; a second email from here would repeat it.
+    assert 'uploaded 0' in hc.check_sam_native('https://sam.example', now=now)
 
 
 @pytest.mark.parametrize('now, exclusions, entities, error', [
