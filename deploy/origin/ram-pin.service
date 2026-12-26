@@ -1,0 +1,29 @@
+# install-units.sh installs it but does not enable a service: once, run
+#   sudo systemctl enable --now ram-pin.service
+[Unit]
+Description=Keep the hosted servers' databases in RAM
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=origin
+Group=origin
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/sync/ram-pin.py
+Restart=always
+RestartSec=30
+LimitMEMLOCK=infinity
+# If memory ever runs out, stopping this frees the most and costs only speed.
+OOMScoreAdjust=800
+Nice=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ram-pin
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
