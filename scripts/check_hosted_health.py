@@ -30,8 +30,8 @@ Data freshness:
     within SAM_MAX_AGE_HOURS and its newest posted date within
     SAM_ARCHIVE_MAX_AGE_DAYS.
   - SAM attachments: status ok, run within ATTACHMENTS_MAX_RUN_AGE_HOURS, and the
-    newest posted date among extracted notices within ATTACHMENTS_MAX_POSTED_AGE_DAYS
-    (a job that runs but extracts nothing new is stale; run time alone hid that
+    newest posted date among extracted notices within ATTACHMENTS_MAX_POSTED_AGE_DAYS,
+    not counting federal holidays (a job that runs but extracts nothing new is stale; run time alone hid that
     for two days in December 2026).
   - SAM exclusions: the daily file appears between about 12:15 and 16:15 UTC on
     its own date, so its age is counted from EXCLUSIONS_POSTED_HOUR_UTC on the file
@@ -61,7 +61,7 @@ government API behind it. The workflow uses it as the alert's job name, which
 is what the GitHub failure email shows.
 """
 import argparse, concurrent.futures, importlib.util, json, os, re, subprocess, sys, time, urllib.request
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,14 +161,34 @@ def _check_age_hours(label, timestamp, max_hours, now=None):
     return f"fresh ({age_hours:.1f}h old)"
 
 
-def _check_date_age_days(label, date_str, max_days, now=None):
+# The same function as in deploy/origin/sam-attachments/sync.py, which is installed as a single file and
+# needs its extraction libraries to import; tests/test_release_guards.py checks that the two agree.
+def federal_holidays(year: int) -> set[date]:
+    """The year's federal holidays, plus the weekday observed when one falls on a weekend."""
+    def nth(month: int, weekday: int, n: int) -> date:
+        first = date(year, month, 1)
+        return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    last_may = date(year, 5, 31)
+    days = {nth(1, 0, 3), nth(2, 0, 3), last_may - timedelta(days=last_may.weekday()),
+            nth(9, 0, 1), nth(10, 0, 2), nth(11, 3, 4)}
+    # New Year's Day of the next year too: on a Saturday it is observed on December 31 of this one.
+    for d in (date(year, 1, 1), date(year, 6, 19), date(year, 7, 4), date(year, 11, 11), date(year, 12, 25),
+              date(year + 1, 1, 1)):
+        days |= {d, d + timedelta(days={5: -1, 6: 1}.get(d.weekday(), 0))}
+    return {d for d in days if d.year == year}
+
+
+def _check_date_age_days(label, date_str, max_days, now=None, *, skip_holidays=False):
     if not isinstance(date_str, str) or not date_str.strip():
         raise DataStale(f"{label} missing freshness date")
     try:
         parsed = date.fromisoformat(date_str.strip()[:10])
     except ValueError as e:
         raise DataStale(f"{label} unparseable date {date_str!r}") from e
-    age_days = (_now_utc(now).date() - parsed).days
+    today = _now_utc(now).date()
+    age_days = (today - parsed).days
+    if skip_holidays:
+        age_days -= sum(parsed < h <= today for y in range(parsed.year, today.year + 1) for h in federal_holidays(y))
     if age_days > max_days:
         raise DataStale(f"{label} up to date as of {parsed.isoformat()} ({age_days}d old, limit {max_days}d)")
     return f"as of {parsed.isoformat()}"
@@ -413,7 +433,7 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
         raise DataStale("SAM attachments newest extracted notice missing freshness date (status from the old "
                         "crontab sync.py? finish the cutover in deploy/origin/sam-attachments/README.md)")
     att_freshness = _check_date_age_days("SAM attachments newest extracted notice", att.get("newest_posted_date"),
-                                         ATTACHMENTS_MAX_POSTED_AGE_DAYS, now=now)
+                                         ATTACHMENTS_MAX_POSTED_AGE_DAYS, now=now, skip_holidays=True)
     key_days = att.get("key_days_left")
     if key_days is not None and int(key_days) < 14:
         raise DataStale(f"SAM attachments API key expires in {key_days} days ({att.get('key_expires')})")

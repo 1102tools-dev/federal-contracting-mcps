@@ -983,6 +983,38 @@ def test_sam_native_health_alerts_on_stale_or_missing_archive_loaded_at(monkeypa
         hc.check_sam_native('https://sam.example', now=now)
 
 
+def test_sam_native_attachments_age_skips_federal_holidays(monkeypatch):
+    import ast
+    from datetime import date, datetime, timedelta, timezone
+    hc = _health_check()
+
+    def check(newest, now):
+        ran = now.strftime('%Y-%m-%dT%H:%M:%SZ')
+        today = now.date().isoformat()
+        monkeypatch.setattr(hc._verify, 'request', _sam_native_stub(
+            ran, latest_posted=today, exclusions=(now.date() - timedelta(days=1)).isoformat(), entities=today, loaded_at=ran,
+            att={'ok': True, 'last_run_at': ran, 'newest_posted_date': newest, 'key_days_left': 60}))
+        return hc.check_sam_native('https://sam.example', now=now)
+
+    # Christmas Day does not count, so December 24 is 2 days old on the 27th and stale on the 28th.
+    assert 'attachments newest extracted as of 2026-12-24' in check('2026-12-24', datetime(2026, 12, 27, 7, tzinfo=timezone.utc))
+    with pytest.raises(hc.DataStale, match='as of 2026-12-24 .3d old, limit 2d'):
+        check('2026-12-24', datetime(2026, 12, 28, 7, tzinfo=timezone.utc))
+    # Across New Year.
+    assert check('2026-12-31', datetime(2027, 1, 3, 7, tzinfo=timezone.utc))
+    # Other dated checks still count every day.
+    with pytest.raises(hc.DataStale, match='3d old'):
+        hc._check_date_age_days('x', '2026-12-24', 2, now=datetime(2026, 12, 27, 7, tzinfo=timezone.utc))
+
+    # The attachments job keeps its own copy of the holiday list; the two must agree.
+    tree = ast.parse((ROOT / 'deploy/origin/sam-attachments/sync.py').read_text())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'federal_holidays')
+    job = {'date': date, 'timedelta': timedelta}
+    exec(compile(ast.Module([fn], []), 'sync.py', 'exec'), job)
+    for year in range(2026, 2040):
+        assert job['federal_holidays'](year) == hc.federal_holidays(year)
+
+
 def test_sam_native_attachments_fresh_by_newest_extracted_posted_date_not_run_time(monkeypatch):
     from datetime import datetime, timezone
     hc = _health_check()
