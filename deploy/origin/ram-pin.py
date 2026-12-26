@@ -18,8 +18,10 @@ import time
 
 # In order of priority: when memory is short, the ones at the end go without.
 FILES = (
+    "/var/lib/sam-history/db/sam-notices.sqlite",
     "/var/lib/sam-history/db/sam-history.sqlite",
     "/var/lib/sam-entities/db/sam-entities.sqlite",
+    "/var/lib/sam-history/db/sam-attachments.sqlite",
     "/var/lib/ecfr-copy/db/ecfr.sqlite",
     "/var/lib/acquisition-gov-copy/db/acquisition-gov.sqlite",
 )

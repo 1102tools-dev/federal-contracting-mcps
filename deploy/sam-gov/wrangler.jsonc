@@ -151,7 +151,10 @@
         "ENTITY_ORIGIN": "on",
         // "on": search_exclusions and get_data_status's exclusion part read the same origin copy's
         // exclusions (SAM.gov's daily public exclusions file). No D1 fallback. Separate from ENTITY_ORIGIN.
-        "EXCLUSION_ORIGIN": "on"
+        "EXCLUSION_ORIGIN": "on",
+        // "on": active notices and attachment text are read from the origin server's copies first; D1 (DB) and
+        // R2 answer only while it cannot. Remove it to read D1 and R2 directly.
+        "NOTICES_ORIGIN": "on"
       },
       "durable_objects": {
         "bindings": [
