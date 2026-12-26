@@ -1,0 +1,9 @@
+[Unit]
+Description=Every two hours, after both SAM.gov loads, check that the two copies match
+
+[Timer]
+OnCalendar=*-*-* 00/2:50:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
