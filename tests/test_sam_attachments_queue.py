@@ -594,3 +594,29 @@ def test_no_code_after_break_continue_or_return(monkeypatch, tmp_path: Path) -> 
                 if isinstance(stmt, (ast.Break, ast.Continue, ast.Return, ast.Raise)):
                     dead.append(block[i + 1].lineno)
     assert dead == []
+
+
+def test_new_text_is_saved_for_serving_first_and_survives_an_r2_failure(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    serving = tmp_path / "sam-attachments.sqlite"
+    monkeypatch.setattr(sync, "SERVING_DB", serving)
+    con = sqlite3.connect(serving)
+    con.execute("CREATE TABLE objects (key TEXT PRIMARY KEY, updated_at TEXT NOT NULL, body BLOB)")
+    con.commit()
+    sam = FakeSam(sync, {_rid(0): ("PWS.txt", b"Performance work statement")}, {"n" * 32: {"rids": [_rid(0)]}})
+    link = f"https://sam.gov/api/prod/opps/v3/opportunities/resources/files/{_rid(0)}/download?api_key=null&token="
+    opp = {"noticeId": "n" * 32, "resourceLinks": [link], "postedDate": dt.date.today().isoformat(), "type": "Solicitation"}
+    _setup_run(sync, monkeypatch, sam, search=[opp])
+    monkeypatch.setattr(sync, "upload_to_r2", lambda *_a, **_k: False)
+    sync.run_sync(7)
+    key = "notices/" + "n" * 32 + ".json.gz"
+    rows = {k: (u, b) for k, u, b in con.execute("SELECT * FROM objects")}
+    assert rows[key][0] == sync.WAITING_FOR_R2
+    assert json.loads(gzip.decompress(rows[key][1]))["files"][0]["filename"] == "PWS.txt"
+    assert json.loads(rows["_status.json"][1])["changed_at"]  # retires answers cached without the new text
+    # R2 is back: the retry uploads it, and both sides name the same version.
+    store = _setup_run(sync, monkeypatch, sam, search=[opp])
+    sync.run_sync(7)
+    rows = {k: (u, b) for k, u, b in con.execute("SELECT * FROM objects")}
+    updated = sqlite3.connect(tmp_path / "state.sqlite").execute("SELECT updated_at FROM notices").fetchone()[0]
+    assert rows[key] == (updated, store[key]) and rows["_status.json"][1] == store["_status.json"]

@@ -1,5 +1,5 @@
 [Unit]
-Description=Copy SAM.gov active notices and attachment text to this server
+Description=Check and repair this server's SAM.gov notices and attachment copies
 After=network-online.target
 Wants=network-online.target
 

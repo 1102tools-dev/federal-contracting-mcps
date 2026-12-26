@@ -1746,3 +1746,86 @@ def test_server_logs_one_line_per_query_without_addresses_or_sql(tmp_path: Path,
     assert lines[0]["lane"] == "fast" and lines[0]["statements"] == 1 and lines[0]["bytes"] > 0
     assert all(isinstance(r["ms"], int) for r in lines)
     assert "203.0.113.9" not in out and "history_status" not in out and "loaded_at" not in out
+
+
+def notices_file(path: Path, d1_schema: str, rows: list[dict], sha: str = "old") -> None:
+    con = sqlite3.connect(path)
+    con.executescript(d1_schema)
+    con.execute("CREATE TABLE copy_status (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.execute("INSERT INTO load_status VALUES ('source_sha256', ?), ('loaded_at', '\"old\"')", (json.dumps(sha),))
+    con.commit()
+    con.close()
+
+
+def test_one_load_updates_the_notices_and_the_archive_from_the_same_file(tmp_path: Path, monkeypatch):
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    db, snap, notices = tmp_path / "sam-history.sqlite", tmp_path / "active-snapshot.sqlite", tmp_path / "sam-notices.sqlite"
+    a, b, c = (x * 32 for x in "abc")
+    day1 = [base_row(a, "Pump Alpha", "SOL-1", "2026-12-10"), base_row(b, "Pump Beta", "SOL-2", "2026-12-11")]
+    (csv_dir / "ContractOpportunitiesFullCSV.csv").write_bytes(make_csv(day1))
+    (csv_dir / "manifest.json").write_text(json.dumps([
+        {"file": "ContractOpportunitiesFullCSV.csv", "last_modified": "Mon, 14 Dec 2026 04:30:00 GMT"}]))
+    write_empty_fy_files(csv_dir)
+    S.bootstrap(csv_dir, db, snap)
+    notices_file(notices, (Path(__file__).resolve().parents[1] / "deploy/sam-gov/schema.sql").read_text(), [])
+
+    def active():
+        con = sqlite3.connect(notices)
+        ids = {r[0] for r in con.execute("SELECT notice_id FROM opportunities")}
+        assert {r[0] for r in con.execute(
+            "SELECT notice_id FROM opportunities WHERE rowid IN (SELECT rowid FROM opportunities_fts WHERE opportunities_fts MATCH 'pump')")} == ids
+        status = {k: json.loads(v) for k, v in con.execute("SELECT key, value FROM load_status")}
+        con.close()
+        return ids, status
+
+    def archived():
+        con = sqlite3.connect(db)
+        rows = {r[0] for r in con.execute("SELECT notice_id FROM archived_opportunities")}
+        status = {k: json.loads(v) for k, v in con.execute("SELECT key, value FROM history_status")}
+        con.close()
+        return rows, status
+
+    # At the swap the archive already holds what left the active list: no instant with a notice in neither place.
+    replace, seen = S.os.replace, []
+
+    def watched(src, dst):
+        if Path(dst) == notices:
+            seen.append((archived()[0], active()[0]))
+        replace(src, dst)
+    monkeypatch.setattr(S.os, "replace", watched)
+
+    day2 = tmp_path / "day2.csv"
+    day2.write_bytes(make_csv([base_row(a, "Pump Alpha", "SOL-1", "2026-12-10"), base_row(c, "Pump Gamma", "SOL-3", "2026-12-14")]))
+    # The notices file is behind (its source is "old"), so it is brought to the archive's file and past it in one run.
+    out = S.sync_once(db, snap, csv_path=day2, file_date_override="2026-12-15", allow_small=True, notices_path=notices)
+    assert out["active_notices"] == 2
+    assert b in seen[0][0]
+    ids, status = active()
+    rows, hist = archived()
+    assert ids == {a, c} and rows == {b}
+    assert status["source_sha256"] == hist["source_sha256"] and status["notices"] == 2
+    assert status["archive_loaded_stamp"][0] == json.dumps(hist["loaded_at"])
+    assert status["active_overview_rollup"]["source_sha256"] == hist["source_sha256"]
+    assert not {"loading_started_at", "load_incomplete", "archive_loading_started_at"} & set(status)
+    assert sqlite3.connect(notices).execute("SELECT COUNT(*) FROM sqlite_master WHERE name = 'copy_status'").fetchone()[0] == 0
+
+    # The same file again: nothing is loaded, the copy is confirmed, and a stamp lost to a crash is put back.
+    checked, inode = notices.with_suffix(".checked"), notices.stat().st_ino
+    checked.unlink()
+    con = sqlite3.connect(notices)
+    con.execute("UPDATE load_status SET value = '[null,null]' WHERE key = 'archive_loaded_stamp'")
+    con.commit()
+    con.close()
+    out = S.sync_once(db, snap, csv_path=day2, file_date_override="2026-12-15", allow_small=True, notices_path=notices)
+    assert out["skipped"] == "source unchanged" and checked.exists() and notices.stat().st_ino == inode
+    assert active()[1]["archive_loaded_stamp"][0] == json.dumps(hist["loaded_at"])
+
+    # A run that stopped between the archive's commit and the swap: the same file is loaded again.
+    con = sqlite3.connect(notices)
+    con.execute("UPDATE load_status SET value = '\"old\"' WHERE key = 'source_sha256'")
+    con.execute("DELETE FROM opportunities WHERE notice_id = ?", (c,))
+    con.commit()
+    con.close()
+    assert "skipped" not in S.sync_once(db, snap, csv_path=day2, file_date_override="2026-12-15", allow_small=True, notices_path=notices)
+    assert active()[0] == {a, c} and archived()[0] == {b}

@@ -1,5 +1,5 @@
 [Unit]
-Description=Sync SAM.gov 6-year archived opportunities and Silent Edits to local SQLite and mirror rollups to D1
+Description=Load SAM.gov's daily file into the active notices, 6-year archive and Silent Edits, and mirror rollups to D1
 Wants=network-online.target
 After=network-online.target
 ConditionPathIsDirectory=/var/lib/sam-history/db
@@ -12,7 +12,7 @@ User=origin
 Group=origin
 WorkingDirectory=/opt/mcp-origin/sync
 EnvironmentFile=/etc/sam-history/d1.env
-ExecStart=/usr/bin/python3 /opt/mcp-origin/sync/sync_sam_history_local.py --sync --db /var/lib/sam-history/db/sam-history.sqlite --snapshot /var/lib/sam-history/active-snapshot.sqlite --mirror-d1
+ExecStart=/usr/bin/python3 /opt/mcp-origin/sync/sync_sam_history_local.py --sync --db /var/lib/sam-history/db/sam-history.sqlite --snapshot /var/lib/sam-history/active-snapshot.sqlite --notices /var/lib/sam-history/db/sam-notices.sqlite --mirror-d1
 # If a sync is killed mid-commit leaving a hot rollback journal, immediately roll it back RW so :ro readers recover.
 ExecStopPost=/usr/bin/python3 -c "import os, sqlite3; p='/var/lib/sam-history/db/sam-history.sqlite'; os.path.exists(p+'-journal') and sqlite3.connect(p, timeout=30).execute('SELECT 1').fetchone()"
 StandardOutput=journal

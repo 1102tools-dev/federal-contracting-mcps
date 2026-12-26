@@ -1,4 +1,4 @@
-"""sam-notices-copy.py makes exact copies, and the query server serves them only while they are current."""
+"""sam-notices-copy.py makes and repairs the copies, and the query server serves them only while they are current."""
 import asyncio
 import importlib.util
 import json
@@ -50,44 +50,28 @@ def dump(con):
     return (con.execute("SELECT * FROM opportunities ORDER BY rowid").fetchall(),
             con.execute("SELECT * FROM load_status ORDER BY key").fetchall(),
             con.execute("SELECT rowid FROM opportunities_fts WHERE opportunities_fts MATCH 'pump' ORDER BY rowid").fetchall(),
-            sorted(r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('index','trigger') AND tbl_name <> 'copy_status'")))
+            sorted(r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('index','trigger')")))
 
 
-@pytest.mark.parametrize("full_above", [0, 5000])
-def test_notices_copy_is_exact_and_follows_loads(tmp_path, monkeypatch, full_above):
-    monkeypatch.setattr(copy, "FULL_ABOVE", full_above)
-    monkeypatch.setattr(copy, "HASH_PAGE", 7)
+def test_the_first_notices_copy_is_exact_and_later_ones_are_left_to_the_sync(tmp_path, monkeypatch):
     monkeypatch.setattr(copy, "ROW_PAGE", 5)
-    monkeypatch.setattr(copy, "CHANGED_PAGE", 4)
     d1 = D1()
     for i in range(1, 31, 2):
         d1.add(i)
-    assert copy.sync_notices(d1.query, tmp_path)["written"] == 15
-    live = tmp_path / "sam-notices.sqlite"
-    assert dump(sqlite3.connect(live)) == dump(d1.con)
+    assert copy.sync_notices(d1.query, tmp_path)["n"] == 15
+    assert dump(sqlite3.connect(tmp_path / "sam-notices.sqlite")) == dump(d1.con)
     d1.queries = 0
-    assert copy.sync_notices(d1.query, tmp_path) == {"notices": "current"}
-    assert d1.queries == 2
-    # A new load: one changed, one added, one gone, and one id now under another rowid.
-    d1.add(3, "valve", "h2")
     d1.add(40)
-    d1.con.execute("DELETE FROM opportunities WHERE rowid IN (5, 7)")
-    d1.con.execute("INSERT INTO opportunities (rowid, notice_id, title, description, row_hash) VALUES (41, 'n7', 'pump', 'x', 'h1')")
-    d1.status("loaded_at", '"2"')
-    copy.sync_notices(d1.query, tmp_path)
-    assert dump(sqlite3.connect(live)) == dump(d1.con)
+    assert copy.sync_notices(d1.query, tmp_path) == {"notices": "kept by sam-history-sync"}
+    assert d1.queries == 0
 
 
-def test_notices_copy_keeps_the_old_file_while_a_load_runs_or_totals_differ(tmp_path):
+def test_no_first_notices_copy_while_a_load_runs_or_totals_differ(tmp_path):
     d1 = D1()
     d1.add(1)
-    copy.sync_notices(d1.query, tmp_path)
-    before = (tmp_path / "sam-notices.sqlite").stat().st_ino
     d1.status("loading_started_at", '"x"')
-    d1.add(2)
     assert "waiting" in copy.sync_notices(d1.query, tmp_path)["notices"]
     d1.con.execute("DELETE FROM load_status WHERE key = 'loading_started_at'")
-    d1.status("loaded_at", '"2"')
 
     def wrong_totals(sql, params=None):
         rows = d1.query(sql, params)
@@ -95,7 +79,7 @@ def test_notices_copy_keeps_the_old_file_while_a_load_runs_or_totals_differ(tmp_
 
     with pytest.raises(RuntimeError, match="does not match"):
         copy.sync_notices(wrong_totals, tmp_path)
-    assert (tmp_path / "sam-notices.sqlite").stat().st_ino == before
+    assert not (tmp_path / "sam-notices.sqlite").exists()
 
 
 def attachments_state(path, rows):
@@ -119,10 +103,21 @@ def test_attachments_copy_follows_changes_and_writes_the_status_last(tmp_path):
     assert "_status.json" not in objects() and not (tmp_path / "sam-attachments.checked").exists()
     copy.sync_attachments(r2.get, state, tmp_path)
     assert objects() == {**r2, "notices/c.json.gz": None}
-    r2.update({"_status.json": b'{"changed_at":2}', "notices/a.json.gz": b"A2"})
+    # Nothing missing: no question to Cloudflare at all, so its outage cannot make this copy look old.
+    copy.sync_attachments(lambda key: pytest.fail(key), state, tmp_path)
+    con = sqlite3.connect(tmp_path / "sam-attachments.sqlite")
+    con.execute("INSERT INTO objects VALUES ('notices/new.json.gz', ?, 'N')", (copy.WAITING_FOR_R2,))
+    con.commit()
+    r2["notices/a.json.gz"] = b"A2"
     attachments_state(state, [("a", None, "2"), ("c", None, "1")])
     copy.sync_attachments(r2.get, state, tmp_path)
-    assert objects() == {"_status.json": r2["_status.json"], "notices/a.json.gz": b"A2", "notices/c.json.gz": None}
+    assert objects() == {"_status.json": b'{"changed_at":1}', "notices/a.json.gz": b"A2", "notices/c.json.gz": None,
+                         "notices/new.json.gz": "N"}
+
+
+def test_the_attachments_job_and_the_repair_job_agree_on_the_waiting_mark():
+    text = (ROOT / "deploy/origin/sam-attachments/sync.py").read_text()
+    assert f'WAITING_FOR_R2 = "{copy.WAITING_FOR_R2}"' in text
 
 
 def test_server_answers_from_the_copies_only_while_current(tmp_path, monkeypatch):
@@ -162,6 +157,7 @@ def test_server_answers_from_the_copies_only_while_current(tmp_path, monkeypatch
     # A new load is answered at once: the cached answer belongs to the old file.
     d1.add(1, "pump two", "h2")
     d1.status("loaded_at", '"2"')
+    (tmp_path / "sam-notices.sqlite").rename(tmp_path / "old.sqlite")
     copy.sync_notices(d1.query, tmp_path)
     assert json.loads(ask("SELECT title FROM opportunities")[1]) == {"results": [{"title": "pump two"}]}
     old = time.time() - srv.COPY_MAX_AGE_SECONDS - 60
