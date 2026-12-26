@@ -64,7 +64,7 @@ A crash writes ok:false too. `last_error` lists every problem; `newest_posted_da
 Who alerts: the unit's `OnFailure=` starts `origin-copy-check.service` at once (it emails about the
 failed unit and about `status.json` ok:false or no run for 9 hours), and the hosted health check
 fails on ok:false, on a run older than 12 hours, or on a newest extracted posted date more than
-2 days old.
+2 days old, not counting federal holidays.
 
 ## Cutover from the crontab (once)
 
