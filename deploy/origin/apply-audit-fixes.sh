@@ -12,7 +12,7 @@
 #  1. creates /var/lib/acquisition-gov-copy/pacing (shared Acquisition.gov pacer)
 #  2. installs main's update.sh and install-units.sh, then runs update.sh once:
 #     host scripts, systemd units (rendered for this host), compose (sam-history
-#     6g/8g/4g reservation), and the USAspending copy image built from main with
+#     24g/26g/16g reservation), and the USAspending copy image built from main with
 #     its label (the copy restarts once, health-checked, rolled back on failure;
 #     it waits while its sync runs)
 #  3. installs the tunnel config (no restart: ingress is remote-managed)
@@ -76,7 +76,7 @@ if ((check_only == 0)); then
 
   echo "== 4. retire sam-archive-memprot"
   reservation=$(docker inspect -f '{{.HostConfig.MemoryReservation}}' mcp-origin-sam-history-1 2>/dev/null || echo 0)
-  if [[ $reservation == 4294967296 ]]; then
+  if [[ $reservation == 17179869184 ]]; then
     if [[ -e /etc/systemd/system/sam-archive-memprot.timer || -e /usr/local/bin/sam-archive-memprot ]]; then
       sudo systemctl disable --now sam-archive-memprot.timer 2>/dev/null || true
       sudo install -d -m 0755 "$BACKUP"
@@ -91,7 +91,7 @@ if ((check_only == 0)); then
       echo "already retired"
     fi
   else
-    echo "sam-history does not run with mem_reservation 4g yet ($reservation); memprot left in place" >&2
+    echo "sam-history does not run with mem_reservation 16g yet ($reservation); memprot left in place" >&2
   fi
 fi
 
@@ -134,9 +134,9 @@ for name in "${copies[@]}"; do
   echo "     $name tags: $tags"
 done
 mem=$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.MemoryReservation}}' mcp-origin-sam-history-1)
-[[ $mem == "6442450944 8589934592 4294967296" ]] && ok "sam-history memory $mem" || bad "sam-history memory $mem"
+[[ $mem == "25769803776 27917287424 17179869184" ]] && ok "sam-history memory $mem" || bad "sam-history memory $mem"
 cg=/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' mcp-origin-sam-history-1).scope/memory.low
-[[ $(cat "$cg" 2>/dev/null) == 4294967296 ]] && ok "sam-history memory.low 4G (from mem_reservation)" || bad "memory.low is $(cat "$cg" 2>/dev/null)"
+[[ $(cat "$cg" 2>/dev/null) == 17179869184 ]] && ok "sam-history memory.low 16G (from mem_reservation)" || bad "memory.low is $(cat "$cg" 2>/dev/null)"
 [[ -n $(systemctl list-unit-files sam-archive-memprot.timer --no-legend 2>/dev/null) ]] && bad "sam-archive-memprot still installed" || ok "sam-archive-memprot retired"
 sudo cmp -s <(git -C "$REPO" show "$main:deploy/origin/cloudflared-config.yml") /etc/cloudflared-mcp/config.yml \
   && ok "tunnel config matches main" || bad "tunnel config differs from main"
