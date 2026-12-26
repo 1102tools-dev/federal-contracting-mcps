@@ -60,6 +60,27 @@ def test_healthy_runs_and_quiet_days(monkeypatch, tmp_path: Path) -> None:
     assert sync.health_problems(Counter(notices_changed=3), "2026-12-18", NOW, check_run=False) == []
 
 
+def test_federal_holidays_do_not_count_toward_the_lag(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    at = lambda *a: dt.datetime(*a, tzinfo=dt.timezone.utc)
+    # 2026-12-26: nothing with attachments was posted on Christmas Day, and the job was marked failed.
+    assert sync.health_problems(Counter(), "2026-12-24", at(2026, 12, 26, 4, 1)) == []
+    assert sync.posted_lag_days("2026-12-24", at(2026, 12, 26, 4, 1)) == 0.17
+    # Only the holiday is skipped: a job that stays stuck still fails a day later.
+    assert sync.health_problems(Counter(), "2026-12-24", at(2026, 12, 27, 4, 1)) == [
+        "newest extracted posted_date 2026-12-24 is 1.2 days behind (limit 1)"]
+    # During the holiday, across New Year, and a newest date still in progress.
+    assert sync.posted_lag_days("2026-12-24", at(2026, 12, 25, 12)) == 0
+    assert sync.posted_lag_days("2026-12-31", at(2027, 1, 2, 12)) == 0.5
+    assert sync.posted_lag_days("2026-12-25", at(2026, 12, 25, 12)) == -0.5
+    d = dt.date
+    assert sync.federal_holidays(2026) == {
+        d(2026, 1, 1), d(2026, 1, 19), d(2026, 2, 16), d(2026, 5, 25), d(2026, 6, 19), d(2026, 7, 3), d(2026, 7, 4),
+        d(2026, 9, 7), d(2026, 10, 12), d(2026, 11, 11), d(2026, 11, 26), d(2026, 12, 25)}
+    # January 1, 2028 is a Saturday, observed on Friday, December 31, 2027.
+    assert d(2027, 12, 31) in sync.federal_holidays(2027) and d(2027, 12, 31) not in sync.federal_holidays(2028)
+
+
 def test_status_json_reports_ok_false_with_every_problem(monkeypatch, tmp_path: Path) -> None:
     sync = _load(monkeypatch, tmp_path)
     monkeypatch.setattr(sync, "BASE_DIR", tmp_path)
