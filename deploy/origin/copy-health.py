@@ -50,7 +50,7 @@ check runs on the origin server itself and looks for:
   UPDATE_STALE_MINUTES (a hung or failing updater stops all deploys); a missing
   stamp is a warning
 
-Warnings are printed and included in an alert email, but never send one alone.
+Warnings are printed, never emailed.
 A /health that cannot be read is a warning the first time and a problem only when
 it is still unreadable UNREADABLE_GRACE_MINUTES later: a deploy recreating a
 container makes it unreadable for a minute or two.
@@ -59,10 +59,10 @@ It reads aggregate status only (no request records, no addresses). When a
 problem appears it emails at once (a problem is new when its text, ignoring
 numbers except numbers in [brackets] such as an exit status, was not seen in the
 last REMIND_HOURS, so a problem that comes and goes does not alert each time it
-comes back), with the new problem first in the subject ("NEW: ..."), then every
-REMIND_HOURS while anything is still wrong ("reminder"). It never emails a
-recovery or all-clear (failures only). Email goes through
-Resend, configured by RESEND_API_KEY, ALERT_FROM and ALERT_TO in the unit's
+comes back), then every REMIND_HOURS while anything is still wrong ("Still
+broken"). It never emails a recovery or all-clear (failures only). The email
+(alert_email.py) has one card per part of the service (AREAS), new ones first,
+with the raw problem lines under it. Email goes through Resend, configured by RESEND_API_KEY, ALERT_FROM and ALERT_TO in the unit's
 EnvironmentFile. Usage: copy-health.py [--dry-run] [--json]
 """
 from __future__ import annotations
@@ -77,6 +77,9 @@ import subprocess
 import sys
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import alert_email  # noqa: E402 - beside this script; python -I leaves its folder off the path
 
 ROOT = Path(os.environ.get("MCP_ORIGIN_ROOT", "/opt/mcp-origin"))
 VAR = Path(os.environ.get("COPY_CHECK_VAR", "/var/lib"))
@@ -668,17 +671,57 @@ def decide(problems: list[str], state: dict, now: dt.datetime) -> str | None:
     return "cleared" if before and state.get("alerted_at") else None
 
 
-def email(subject: str, text: str) -> None:
+# Which part of the service a problem line is about: (what it contains, name, what people using it notice).
+# The first match wins.
+ATTACHMENTS_NOTE = "Searches still work. Files from the newest notices may be missing until the next good run."
+AREAS = (
+    ("sam-attachments", "SAM.gov attachments", ATTACHMENTS_NOTE),
+    ("sam-entities", "SAM.gov vendors and exclusions", "Lookups still answer, from the last good copy."),
+    ("sam-history", "SAM.gov 6-year archive", "The archive may be slow or missing the newest notices."),
+    ("SAM.gov API key", "SAM.gov API key", "Vendor and attachment updates stop when it expires."),
+    ("usaspending-copy-compare", "USAspending accuracy check", "The saved copy and the live site gave different answers, "
+                                                               "or the check could not finish."),
+    ("usaspending", "USAspending data update", "The last good copy stays in place."),
+    ("ecfr", "eCFR data update", "Answers can fall back to eCFR.gov."),
+    ("acquisition-gov", "Acquisition.gov data update", "Lookups still answer, from the last good copy."),
+    ("mcp-origin-update", "Automatic server updates", "New releases may not be going live."),
+)
+USASPENDING_LIVE = "Nobody using it is affected: answers are coming straight from USAspending.gov."
+
+
+def area(problem: str) -> tuple[str, str]:
+    for key, name, note in AREAS:
+        if key in problem:
+            return name, note
+    return "Server check", ""
+
+
+def compose(problems: list[str], fresh: list[str], warnings: list[str], now: dt.datetime) -> tuple[str, str, str]:
+    """(subject, text, html): one card per area, areas with a new problem first."""
+    cards: dict[str, dict] = {}
+    for p in fresh + [p for p in problems if p not in fresh]:
+        name, note = area(p)
+        if name == "USAspending data update" and any("copy mode off" in w for w in warnings):
+            note = USASPENDING_LIVE
+        card = cards.setdefault(name, {"title": name, "note": note, "details": [],
+                                       "label": "New" if p in fresh else "Still open"})
+        card["details"].append(p)
+    names = list(cards)
+    more = f" (+{len(names) - 1} more)" if len(names) > 1 else ""
+    if fresh:
+        headline, summary = f"{names[0]}: problem{more}", "A check on the server just found this."
+    else:
+        headline, summary = f"{names[0]}: still broken{more}", "Already reported, and not fixed yet."
+    page, text = alert_email.alert(headline, summary, list(cards.values()), now,
+                                   f"Repeats every {REMIND_HOURS} hours until it is fixed.")
+    return f"1102tools: {headline}", text, page
+
+
+def email(subject: str, text: str, page: str) -> None:
     key, sender, to = (os.environ.get(k, "") for k in ("RESEND_API_KEY", "ALERT_FROM", "ALERT_TO"))
     if not (key and sender and to):
         raise RuntimeError("RESEND_API_KEY, ALERT_FROM and ALERT_TO must be set")
-    payload = {"from": sender, "to": [a.strip() for a in to.split(",") if a.strip()],
-               "subject": subject, "text": text}
-    req = urllib.request.Request("https://api.resend.com/emails", data=json.dumps(payload).encode(),
-                                 method="POST", headers={"Authorization": "Bearer " + key,
-                                                         "Content-Type": "application/json",
-                                                         "User-Agent": "origin-copy-check"})
-    urllib.request.urlopen(req, timeout=30).close()
+    alert_email.send(key, [a.strip() for a in to.split(",") if a.strip()], subject, text, page, sender)
 
 
 def main(argv: list[str]) -> int:
@@ -696,25 +739,12 @@ def main(argv: list[str]) -> int:
     if action == "cleared":
         action = None
     if action and "--dry-run" not in argv:
-        if action == "recovered":
-            subject, body = "Origin copies recovered", "Every origin copy check passes again."
-        else:
-            n = len(problems)
-            fresh = new_problems(problems, state, now)
-            if action == "alert" and fresh:
-                # The new problem leads the subject, so it never reads like the reminder of an open one.
-                subject = f"Origin copies: NEW: {fresh[0]}" + (f" (+{n - 1} more)" if n > 1 else "")
-            else:
-                subject = f"Origin copies (reminder): {problems[0]}" + (f" (+{n - 1} more)" if n > 1 else "")
-            listed = [f"- NEW: {p}" if p in fresh else f"- {p}" for p in problems]
-            body = ("Problems on the origin server's local copies:\n\n" + "\n".join(listed)
-                    + ("\n\nWarnings:\n\n" + "\n".join(f"- {w}" for w in warnings) if warnings else "")
-                    + "\n\nCheck: systemctl --failed; journalctl -u <unit>; systemctl reset-failed <unit> "
-                      "after fixing, then start it once.")
+        fresh = new_problems(problems, state, now) if action == "alert" else []
+        subject, text, page = compose(problems, fresh, warnings, now)
         try:
-            email(subject, body)
+            email(subject, text, page)
             print(f"emailed: {subject}")
-            state["alerted_at"] = now.isoformat() if action != "recovered" else None
+            state["alerted_at"] = now.isoformat()
         except Exception as e:  # noqa: BLE001 - leave state so the next run tries again
             print(f"alert email failed: {type(e).__name__}: {e}", file=sys.stderr)
             status = 1

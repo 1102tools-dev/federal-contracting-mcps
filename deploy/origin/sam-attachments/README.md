@@ -52,7 +52,7 @@ Each run writes `status.json` and R2 `_status.json` (read by `/api/explorer/atta
   (2026-12-17: S3 began refusing HEAD on the presigned URLs, every link counted as transient, and
   nothing was uploaded for two days while the status said ok);
 - the newest `posted_date` among extracted notices is more than 1 day behind (counted from the end
-  of that day, UTC, not counting federal holidays; `SAM_ATTACHMENTS_MAX_POSTED_LAG_DAYS`), whatever
+  of that day, UTC, not counting weekends and federal holidays; `SAM_ATTACHMENTS_MAX_POSTED_LAG_DAYS`), whatever
   the cause;
 - the 429 circuit breaker tripped or an R2 upload failed;
 - the SAM search ended on an empty or short page more than 25 notices before its own total;
@@ -64,7 +64,7 @@ A crash writes ok:false too. `last_error` lists every problem; `newest_posted_da
 Who alerts: the unit's `OnFailure=` starts `origin-copy-check.service` at once (it emails about the
 failed unit and about `status.json` ok:false or no run for 9 hours), and the hosted health check
 fails on ok:false, on a run older than 12 hours, or on a newest extracted posted date more than
-2 days old, not counting federal holidays.
+2 days old, not counting weekends and federal holidays.
 
 ## Cutover from the crontab (once)
 

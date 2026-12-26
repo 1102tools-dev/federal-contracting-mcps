@@ -652,7 +652,7 @@ def test_sync_failure_keeps_the_live_copy(asst_dir, tmp_path, monkeypatch, capsy
 
 def test_sync_assistance_docker_command_has_no_network():
     import sync
-    cmd = sync.assistance_cmd("/srv/asst", "img", ["verify", "/asst/assistance.duckdb"], "2g", local=False)
+    cmd = sync.assistance_cmd("/srv/asst", "img", ["verify", "/asst/assistance.duckdb"], sync.ASSIST_VERIFY_MEMORY, local=False)
     assert cmd[:3] == ["docker", "run", "--rm"] and "--network" in cmd and cmd[cmd.index("--network") + 1] == "none"
     assert "/srv/asst:/asst" in cmd and cmd[-2:] == ["verify", "/asst/assistance.duckdb"]
 

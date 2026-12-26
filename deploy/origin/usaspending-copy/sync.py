@@ -396,6 +396,9 @@ ASSIST_DB, ASSIST_NEXT, ASSIST_PREV = "assistance.duckdb", "assistance.next.duck
 ASSIST_STATE = "assistance-state.json"
 ASSIST_CHECKED = "assistance.checked.json"  # = USASPENDING_ASSISTANCE_DB without .duckdb, plus .checked.json
 ASSIST_DUCKDB_MEMORY = "3GB"
+# DuckDB takes 80% of the container. With 2g the check's distinct counts over 98 million awards ran out of
+# memory on some runs and marked a good copy as failed (2026-12-26).
+ASSIST_VERIFY_MEMORY = "6g"
 # Every assistance award type code (bulk download's prime_award_types; "-1" is Not Specified), F001-F010 included:
 # USAspending files most grant and loan transactions under them now. The same codes as assistance.py's GROUPS (a test
 # holds the two equal; sync.py runs on the host without duckdb, so it cannot import assistance.py).
@@ -478,7 +481,7 @@ def assistance_cmd(asst: str, image: str, args: list[str], memory: str, local: b
 def verify_assistance(asst: str, image: str, name: str, local: bool) -> dict:
     """build_assistance.py verify on DIR/name: {"ok", "problems", "data_date", "checked_through", "copy_id", ...}
     ({"ok": False} if unreadable)."""
-    v = subprocess.run(assistance_cmd(asst, image, ["verify", f"/asst/{name}"], "2g", local),
+    v = subprocess.run(assistance_cmd(asst, image, ["verify", f"/asst/{name}"], ASSIST_VERIFY_MEMORY, local),
                        stdout=subprocess.PIPE, text=True)
     for line in reversed((v.stdout or "").strip().splitlines()):
         try:
