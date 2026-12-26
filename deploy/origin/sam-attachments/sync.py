@@ -1304,6 +1304,28 @@ def unpack_recursive(data: bytes, filename: str, depth: int = 0,
     return results
 
 
+# The copy this server answers from (sam-notices-copy.py repairs it). R2 is its backup, used while the server is off.
+SERVING_DB = Path(os.environ.get("SAM_ATTACHMENTS_SERVING_DB", "/var/lib/sam-history/db/sam-attachments.sqlite"))
+WAITING_FOR_R2 = "waiting for R2"  # updated_at of a bundle R2 does not have yet; the repair job leaves it alone
+
+
+def save_for_serving(key: str, payload: bytes, updated_at: str) -> bool:
+    """Puts a bundle (or _status.json) where the query server reads it. False when there is no copy here yet."""
+    if not SERVING_DB.exists():
+        return False
+    try:
+        con = sqlite3.connect(SERVING_DB, timeout=30.0)
+        try:
+            with con:
+                con.execute("INSERT OR REPLACE INTO objects (key, updated_at, body) VALUES (?, ?, ?)", (key, updated_at, payload))
+        finally:
+            con.close()
+        return True
+    except sqlite3.Error as e:
+        print(f"  [WARN] could not save {key} to the serving copy: {e}", flush=True)
+        return False
+
+
 def upload_to_r2(client: httpx.Client, account_id: str, bucket: str, token: str, key: str, payload: bytes, content_type: str = "application/gzip") -> bool:
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/r2/buckets/{bucket}/objects/{key}"
     for attempt in range(3):
@@ -1567,7 +1589,7 @@ def write_sync_status(
     now = datetime.now(timezone.utc)
     coverage = queue_coverage(conn, now)
     # When a run last uploaded new or re-extracted text: the hosted get_opportunity answer cache keys on it.
-    changed_at = now.isoformat() if int(st.get("r2_uploaded", 0)) else None
+    changed_at = now.isoformat() if int(st.get("r2_uploaded", 0)) or int(st.get("saved_for_serving", 0)) else None
     if changed_at is None:
         try:
             changed_at = json.loads((BASE_DIR / "status.json").read_text()).get("changed_at")
@@ -1620,6 +1642,7 @@ def write_sync_status(
         (BASE_DIR / "status.json").write_bytes(raw)
     except Exception:
         pass
+    save_for_serving("_status.json", raw, "")
     if not upload_to_r2(r2_client, cf_account, r2_bucket, cf_token, "_status.json", raw, content_type="application/json"):
         print("  [WARN] could not upload _status.json to R2", flush=True)
     return payload
@@ -1982,6 +2005,8 @@ def process_notice(ctx: RunContext, nid: str, meta: dict, links: list[dict], *, 
             "skipped": skipped,
         }
         gz_bytes = gzip.compress(json.dumps(blob_obj).encode("utf-8"))
+        if save_for_serving(r2_key, gz_bytes, WAITING_FOR_R2):
+            stats["saved_for_serving"] += 1
         if not upload_to_r2(ctx.r2_client, ctx.cf_account, ctx.r2_bucket, ctx.cf_token, r2_key, gz_bytes):
             stats["r2_failed"] += 1
             enqueue(conn, nid, "r2_failed", meta.get("posted"))
@@ -1993,12 +2018,13 @@ def process_notice(ctx: RunContext, nid: str, meta: dict, links: list[dict], *, 
         old = conn.execute("SELECT links_hash FROM notices WHERE notice_id=?", (nid,)).fetchone()
         # An incomplete notice keeps a row (so it is pruned at 90 days like the rest; December 2026: bundles of
         # notices with temporary errors were never pruned) with no links hash, so the search reads it again.
+        updated_at = _now_iso()
         stored_hash = (links_hash if links_hash is not None else (old[0] if old else None)) if complete else None
         conn.execute(
             "INSERT OR REPLACE INTO notices (notice_id, solicitation_number, notice_type, naics, posted_date, links_hash, "
             "link_count, files_extracted, gz_bytes, r2_key, updated_at, complete, indexed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)",
             (nid, meta.get("sol", ""), meta.get("type", ""), meta.get("naics", ""), meta.get("posted", ""), stored_hash,
-             len(links), len(files), len(gz_bytes), r2_key, _now_iso(), int(complete)),
+             len(links), len(files), len(gz_bytes), r2_key, updated_at, int(complete)),
         )
         conn.execute("DELETE FROM notice_files WHERE notice_id=?", (nid,))
         conn.executemany("INSERT INTO notice_files (notice_id, filename, sha256) VALUES (?,?,?)",
@@ -2008,6 +2034,7 @@ def process_notice(ctx: RunContext, nid: str, meta: dict, links: list[dict], *, 
         else:
             enqueue(conn, nid, "time_capped" if capped_remaining else "transient", meta.get("posted"))
         conn.commit()
+        save_for_serving(r2_key, gz_bytes, updated_at)
         return result
     finally:
         shutil.rmtree(scratch_dir, ignore_errors=True)

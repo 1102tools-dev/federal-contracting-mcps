@@ -1123,20 +1123,25 @@ def main(argv=None):
     if history is not None:
         history_summary = sync_history(db, history, rows, past_archive_rows, existing, file_date)
 
-    types = {}
-    for row in rows.values():
-        if row["is_latest"]:
-            types[row["notice_type"] or "Unknown"] = types.get(row["notice_type"] or "Unknown", 0) + 1
-    status = {"source_sha256": source_sha, "file_date": file_date, "loaded_at": utc_now(),
-              "source_url": SOURCE_URL, "notices": len(rows),
-              "latest_versions": sum(r["is_latest"] for r in rows.values()), "skipped_past_archive_date": skipped,
-              "by_notice_type": dict(sorted(types.items(), key=lambda kv: -kv[1])), **counts}
+    status = load_summary(rows, skipped, counts, source_sha, file_date)
     if history_summary is not None:
         status["history"] = history_summary
     db.execute_file(status_sql({LOADING_KEY: utc_now()}))
     write_load(db, list(chunks(statements)), lambda: final_status(db, status, source_sha, rows, file_date),
                file_date=file_date)
     print(json.dumps(status, indent=2))
+
+
+def load_summary(rows, skipped, counts, source_sha, file_date):
+    """What load_status says about a load (also used by the origin server's own load, sync_sam_history_local.py)."""
+    types = {}
+    for row in rows.values():
+        if row["is_latest"]:
+            types[row["notice_type"] or "Unknown"] = types.get(row["notice_type"] or "Unknown", 0) + 1
+    return {"source_sha256": source_sha, "file_date": file_date, "loaded_at": utc_now(),
+            "source_url": SOURCE_URL, "notices": len(rows),
+            "latest_versions": sum(r["is_latest"] for r in rows.values()), "skipped_past_archive_date": skipped,
+            "by_notice_type": dict(sorted(types.items(), key=lambda kv: -kv[1])), **counts}
 
 
 def final_status(db, status, source_sha, rows, file_date):

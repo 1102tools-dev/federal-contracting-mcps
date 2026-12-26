@@ -1,9 +1,8 @@
 [Unit]
-Description=Every 2 minutes, bring the SAM.gov notices and attachment copies up to date
+Description=Every 30 minutes, check the SAM.gov copies and fetch anything missing
 
 [Timer]
-OnCalendar=*:0/2:20
-AccuracySec=5s
+OnCalendar=*:05/30:40
 Persistent=true
 
 [Install]

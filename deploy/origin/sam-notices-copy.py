@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
-"""Keeps this server's copies of the SAM.gov active notices and attachment text (sam-notices-copy.timer).
+"""Makes and repairs this server's copies of the SAM.gov active notices and attachment text (sam-notices-copy.timer).
 
 The SAM.gov Worker answers from these copies first and uses Cloudflare (D1 for notices, R2 for
-attachment text) only when this server cannot answer. Both copies hold exactly what Cloudflare holds:
+attachment text) only when this server cannot answer. Each copy is kept by the job that has the data:
 
-  sam-notices.sqlite      every table, index and trigger of the D1 notices database, same rowids, so
-                          the same SQL gives the same answer. Each new load is applied to a second file
-                          that replaces the first in one step, only after its totals match D1's.
-  sam-attachments.sqlite  objects(key, body): the R2 bundles, byte for byte, and _status.json, written
-                          last because its changed_at is what retires cached answers.
+  sam-notices.sqlite      loaded from SAM.gov's daily file by sam-history-sync, together with the archive.
+                          This script only makes the first one, from D1 (same tables, indexes and rowids).
+  sam-attachments.sqlite  objects(key, body): the bundles, byte for byte, and _status.json, saved by
+                          sam-attachments-sync before it uploads them to R2. This script fetches from R2
+                          only what is missing here, and drops notices past their 90 days.
 
-After every pass that finds a copy current, its .checked file is touched. The query server stops using a
-copy whose .checked file is old, so a stuck copy is replaced by Cloudflare's answers, not served stale.
+So nothing here needs Cloudflare once the copies exist. Each keeper touches a .checked file; the query
+server stops using a copy whose .checked file is old, and the Worker then asks Cloudflare.
 """
 from __future__ import annotations
 
 import fcntl
 import json
 import os
-import shutil
 import sqlite3
 import sys
 import time
@@ -32,13 +31,11 @@ NOTICES_D1_ID = "8875076f-cbb2-4ce8-9ea1-b152323fbbb0"
 DB_DIR = Path(os.environ.get("SAM_COPY_DIR", "/var/lib/sam-history/db"))
 ATTACHMENTS_STATE = Path(os.environ.get("SAM_ATTACHMENTS_STATE", "/var/lib/sam-attachments/state.sqlite"))
 API = "https://api.cloudflare.com/client/v4/accounts"
-HASH_PAGE = 20_000
 ROW_PAGE = 1_000
-CHANGED_PAGE = 90  # D1 takes at most 100 parameters
-FULL_ABOVE = 5_000  # more changed rows than this: read the table in order instead of by id
 LOADING_KEYS = ("loading_started_at", "archive_loading_started_at", "load_incomplete")
 MAX_BUNDLES_PER_RUN = 400  # Cloudflare's API allows 1,200 requests per 5 minutes for the whole account
-ALERT_AFTER_SECONDS = 3 * 3600  # a passing Cloudflare hiccup is not a failure; a copy this old is
+ALERT_AFTER_SECONDS = 5 * 3600  # one missed two-hour check is not a failure; two are
+WAITING_FOR_R2 = "waiting for R2"  # sam-attachments-sync saved this bundle here but could not upload it yet
 
 
 def request(url: str, token: str, body: bytes | None = None, attempts: int = 3) -> bytes | None:
@@ -110,76 +107,41 @@ def insert(con: sqlite3.Connection, rows: list[dict]) -> None:
                         [tuple(r[c] for c in cols) for r in rows])
 
 
-def apply_rows(con: sqlite3.Connection, query) -> dict[str, int]:
-    """Makes the local rows (and, through the triggers, the keyword index) match D1's."""
-    remote: dict[int, tuple[str, str]] = {}
+def copy_rows(con: sqlite3.Connection, query) -> None:
+    """Every notice, with its rowid (the triggers fill the keyword index)."""
     last = 0
     while True:
-        page = query(f"SELECT rowid AS id, notice_id, row_hash FROM opportunities WHERE rowid > ? ORDER BY rowid LIMIT {HASH_PAGE}", [last])
-        remote.update((r["id"], (r["notice_id"], r["row_hash"])) for r in page)
-        if len(page) < HASH_PAGE:
-            break
-        last = page[-1]["id"]
-    local = {r[0]: (r[1], r[2]) for r in con.execute("SELECT rowid, notice_id, row_hash FROM opportunities")}
-    stale = [i for i, v in local.items() if remote.get(i) != v]
-    wanted = sorted(i for i, v in remote.items() if local.get(i) != v)
-    con.executemany("DELETE FROM opportunities WHERE rowid = ?", [(i,) for i in stale])
-    if len(wanted) > FULL_ABOVE:
-        need, last = set(wanted), 0
-        while True:
-            page = query(f"SELECT * FROM opportunities WHERE rowid > ? ORDER BY rowid LIMIT {ROW_PAGE}", [last])
-            insert(con, [r for r in page if r["rowid"] in need])
-            if len(page) < ROW_PAGE:
-                break
-            last = page[-1]["rowid"]
-    else:
-        for start in range(0, len(wanted), CHANGED_PAGE):
-            ids = wanted[start:start + CHANGED_PAGE]
-            insert(con, query(f"SELECT * FROM opportunities WHERE rowid IN ({', '.join('?' * len(ids))})", ids))
-    return {"removed": len(stale), "written": len(wanted)}
+        page = query(f"SELECT * FROM opportunities WHERE rowid > ? ORDER BY rowid LIMIT {ROW_PAGE}", [last])
+        insert(con, page)
+        if len(page) < ROW_PAGE:
+            return
+        last = page[-1]["rowid"]
 
 
 def sync_notices(query=d1_query, db_dir: Path = DB_DIR) -> dict:
     live, checked = db_dir / "sam-notices.sqlite", db_dir / "sam-notices.checked"
+    if live.exists():
+        return {"notices": "kept by sam-history-sync"}
     status = query(STATUS_SQL)
     keys = {r["key"] for r in status}
     if keys & set(LOADING_KEYS) or "loaded_at" not in keys:
         return {"notices": "waiting for a load to finish"}
     schema = schema_of(query(SCHEMA_SQL))
-    stamp = json.dumps([status, schema], separators=(",", ":"))
-    current = None
-    if live.exists():
-        con = sqlite3.connect(f"file:{live}?mode=ro", uri=True)
-        try:
-            current = con.execute("SELECT value FROM copy_status WHERE key = 'stamp'").fetchone()[0]
-        finally:
-            con.close()
-    if current == stamp:
-        touch(checked)
-        return {"notices": "current"}
-
     work = db_dir / "sam-notices.new"
     for leftover in (work, Path(f"{work}-journal")):
         leftover.unlink(missing_ok=True)
-    same_schema = current is not None and json.loads(current)[1] == schema
-    if same_schema:
-        shutil.copyfile(live, work)
     con = sqlite3.connect(work, isolation_level=None)
     try:
         con.execute("PRAGMA synchronous = OFF")  # fsynced below, before it is used
         con.execute("PRAGMA cache_size = -262144")
         con.execute("BEGIN")
-        if not same_schema:
-            for sql in schema:
-                con.execute(sql)
-            con.execute("CREATE TABLE copy_status (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        changes = apply_rows(con, query)
+        for sql in schema:
+            con.execute(sql)
+        copy_rows(con, query)
         con.execute("DELETE FROM load_status")
         con.executemany("INSERT INTO load_status (key, value) VALUES (?, ?)",
                         [(r["key"], r["value"]) for r in query("SELECT key, value FROM load_status")])
-        con.execute("INSERT OR REPLACE INTO copy_status (key, value) VALUES ('stamp', ?)", (stamp,))
-        if not same_schema:
-            con.execute("INSERT INTO opportunities_fts(opportunities_fts) VALUES ('optimize')")
+        con.execute("INSERT INTO opportunities_fts(opportunities_fts) VALUES ('optimize')")
         con.execute("COMMIT")
         ours, theirs = local_rows(con, TOTALS_SQL), query(TOTALS_SQL)
         if ours != theirs:
@@ -199,15 +161,12 @@ def sync_notices(query=d1_query, db_dir: Path = DB_DIR) -> dict:
     os.chmod(work, 0o644)
     os.replace(work, live)
     touch(checked)
-    return {"notices": "updated", **changes, **ours[0]}
+    return {"notices": "made from D1", **ours[0]}
 
 
 # --- Attachment text -----------------------------------------------------------------------------
 
 def sync_attachments(get=r2_get, state: Path = ATTACHMENTS_STATE, db_dir: Path = DB_DIR, limit: int = MAX_BUNDLES_PER_RUN) -> dict:
-    status_raw = get("_status.json")
-    if status_raw is None:
-        raise RuntimeError("no _status.json in R2")
     source = sqlite3.connect(f"file:{state}?mode=ro", uri=True)
     try:
         wanted = {(k or f"notices/{n}.json.gz"): u or "" for n, k, u in source.execute("SELECT notice_id, r2_key, updated_at FROM notices WHERE gz_bytes > 0")}
@@ -219,8 +178,8 @@ def sync_attachments(get=r2_get, state: Path = ATTACHMENTS_STATE, db_dir: Path =
         os.chmod(path, 0o644)
         con.execute("CREATE TABLE IF NOT EXISTS objects (key TEXT PRIMARY KEY, updated_at TEXT NOT NULL, body BLOB)")
         have = dict(con.execute("SELECT key, updated_at FROM objects WHERE key <> '_status.json'"))
-        todo = [k for k, u in wanted.items() if have.get(k) != u]
-        gone = [k for k in have if k not in wanted]
+        todo = [k for k, u in wanted.items() if have.get(k) not in (u, WAITING_FOR_R2)]
+        gone = [k for k, u in have.items() if k not in wanted and u != WAITING_FOR_R2]
         batch = todo[:limit]
         with ThreadPoolExecutor(8) as pool:
             bodies = list(pool.map(get, batch))
@@ -234,8 +193,10 @@ def sync_attachments(get=r2_get, state: Path = ATTACHMENTS_STATE, db_dir: Path =
         left = len(todo) - len(batch)
         if left:
             return {"attachments": "copying", "copied": len(batch), "left": left}
-        row = con.execute("SELECT body FROM objects WHERE key = '_status.json'").fetchone()
-        if row is None or row[0] != status_raw:
+        if con.execute("SELECT 1 FROM objects WHERE key = '_status.json'").fetchone() is None:
+            status_raw = get("_status.json")
+            if status_raw is None:
+                raise RuntimeError("no _status.json in R2")
             con.execute("INSERT OR REPLACE INTO objects (key, updated_at, body) VALUES ('_status.json', '', ?)", (status_raw,))
     finally:
         con.close()
@@ -262,7 +223,7 @@ def main() -> int:
         except FileNotFoundError:
             continue  # the first copy is still being made
         if age > ALERT_AFTER_SECONDS:
-            print(f"{name}: not confirmed current for {age / 3600:.1f} hours; Cloudflare answers instead", file=sys.stderr)
+            print(f"{name}: not confirmed current for {age / 3600:.1f} hours; Cloudflare answers once it is a day and a half", file=sys.stderr)
             failed = True
     return 1 if failed else 0
 

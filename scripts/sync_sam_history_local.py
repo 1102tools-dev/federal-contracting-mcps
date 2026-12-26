@@ -14,6 +14,10 @@ Modes:
                 archive removed/expired notices, prune past rolling 6-year
                 cutoff (keeping notices archived within the past year), rebuild
                 rollups, and mirror 6 compact keys into active D1 load_status.
+                With --notices, the same downloaded file also updates the active notices this server
+                answers from (sam-notices.sqlite), swapped in as the archive commits, so the two never
+                come from different files. D1 loads the file on its own (sam-opportunities-load.yml):
+                it is the backup, and must stay fresh while this server is off.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import time
@@ -831,6 +836,74 @@ def mirror_archive_status_to_d1(mirror_payload: dict[str, Any], db_id: str = ACT
     d1_rest_query(db_id, "DELETE FROM load_status WHERE key = 'archive_loading_started_at'")
 
 
+def read_notices_status(notices_path: Path) -> dict[str, Any]:
+    """The active notices file's source_sha256 and archive_loaded_stamp ({} when there is no file yet)."""
+    if not notices_path.exists():
+        return {}
+    con = sqlite3.connect(f"file:{notices_path}?mode=ro", uri=True)
+    try:
+        return {k: json.loads(v) for k, v in con.execute(
+            "SELECT key, value FROM load_status WHERE key IN ('source_sha256', 'archive_loaded_stamp')")}
+    finally:
+        con.close()
+
+
+def stage_notices(notices_path: Path, rows: dict[str, dict[str, Any]], skipped: int, source_sha: str, file_date: str) -> Path:
+    """The next version of the active notices file, complete and checked but not yet in use."""
+    work = notices_path.with_name("sam-notices.next")
+    for leftover in (work, Path(f"{work}-journal")):
+        leftover.unlink(missing_ok=True)
+    shutil.copyfile(notices_path, work)
+    con = sqlite3.connect(work, isolation_level=None)
+    try:
+        con.execute("PRAGMA synchronous = OFF")  # fsynced below, before it is used
+        con.execute("PRAGMA cache_size = -262144")
+        con.execute("BEGIN")
+        existing = dict(con.execute("SELECT notice_id, row_hash FROM opportunities"))
+        statements, counts = L.plan(rows, existing)
+        for statement in statements:
+            con.execute(statement)
+        for statement in L.final_status(LocalSqlite(con), L.load_summary(rows, skipped, counts, source_sha, file_date),
+                                        source_sha, rows, file_date):
+            con.execute(statement)
+        con.execute("DROP TABLE IF EXISTS copy_status")  # from when this file was copied from D1
+        con.execute("COMMIT")
+        if dict(con.execute("SELECT notice_id, row_hash FROM opportunities")) != {i: r["row_hash"] for i, r in rows.items()}:
+            raise RuntimeError("the new active notices file does not match SAM.gov's file")
+        con.execute("INSERT INTO opportunities_fts(opportunities_fts, rank) VALUES ('integrity-check', 1)")
+        if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise RuntimeError("the new active notices file failed SQLite's check")
+    finally:
+        con.close()
+    fd = os.open(work, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(work, 0o644)
+    return work
+
+
+def store_archive_status_in_notices(notices_path: Path, payload: dict[str, Any]) -> None:
+    """The archive's rollups and stamp, in the active notices' load_status (what D1 gets through the mirror)."""
+    con = sqlite3.connect(notices_path, isolation_level=None, timeout=30.0)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany("INSERT INTO load_status (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        [(k, json.dumps(v, separators=(",", ":"))) for k, v in payload.items()])
+        con.execute("DELETE FROM load_status WHERE key = 'archive_loading_started_at'")
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
+
+def confirm_notices(notices_path: Path) -> None:
+    """Touches sam-notices.checked: the query server uses the file while this is recent."""
+    checked = notices_path.with_suffix(".checked")
+    checked.touch()
+    os.utime(checked)
+
+
 def pull_live_d1_daily_delta(
     history_db_id: str = HISTORY_D1_ID,
     tail_window: int = 20_000,
@@ -1299,9 +1372,14 @@ def sync_once(
     mirror_d1: bool = False,
     force: bool = False,
     allow_small: bool = False,
+    notices_path: Path | None = None,
 ) -> dict[str, Any]:
     if not db_path.exists():
         raise SystemExit(f"Missing {db_path}; run --bootstrap first.")
+    if notices_path is not None and not notices_path.exists():
+        # sam-notices-copy.py makes the first one from D1; the archive must not wait for it.
+        print(f"WARN: no {notices_path.name} yet; only the archive is updated", file=sys.stderr)
+        notices_path = None
 
     lock_path = snapshot_path.parent / ".sync.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1351,11 +1429,27 @@ def sync_once(
             bool(hist_status.get("source_sha256"))
             and snap_meta.get("source_sha256") == hist_status.get("source_sha256")
         )
+        notices_status = read_notices_status(notices_path) if notices_path else {}
+        # Behind only if a run stopped between the archive's commit and the swap: this file is loaded again.
+        if notices_path and notices_status.get("source_sha256") != hist_status.get("source_sha256"):
+            snapshot_in_sync = False
         pending_mirror = (
             mirror_d1
             and bool(hist_status.get("source_sha256"))
             and snap_meta.get("d1_mirrored_sha256") != hist_status.get("source_sha256")
         )
+
+        def confirm_unchanged() -> None:
+            if not notices_path:
+                return
+            if (notices_status.get("archive_loaded_stamp") or [None])[0] != json.dumps(hist_status.get("loaded_at")):
+                n_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    top50_now = compute_top50(LocalSqlite(n_con))
+                finally:
+                    n_con.close()
+                store_archive_status_in_notices(notices_path, build_mirror_payload(hist_status, top50_now))
+            confirm_notices(notices_path)
 
         def maybe_catchup_mirror() -> bool:
             if not pending_mirror:
@@ -1376,6 +1470,7 @@ def sync_once(
         else:
             head_lm = head_last_modified()
             if not force and snapshot_in_sync and head_lm and hist_status.get("source_last_modified") == head_lm:
+                confirm_unchanged()
                 mirrored_catchup = maybe_catchup_mirror()
                 res = {
                     "skipped": "last_modified unchanged",
@@ -1404,6 +1499,7 @@ def sync_once(
                     lm_con.execute("COMMIT")
                 finally:
                     lm_con.close()
+            confirm_unchanged()
             mirrored_catchup = maybe_catchup_mirror()
             res = {
                 "skipped": "source unchanged",
@@ -1413,7 +1509,7 @@ def sync_once(
             print(json.dumps(res, indent=2))
             return res
 
-        active_rows, _skipped, past_archive_rows = L.parse_all(raw, file_date)
+        active_rows, skipped, past_archive_rows = L.parse_all(raw, file_date)
         if len(active_rows) < L.MIN_ROWS and not allow_small:
             raise SystemExit(f"Only {len(active_rows)} active notices in file; refusing to sync.")
 
@@ -1494,6 +1590,8 @@ def sync_once(
         cutoff_6yr = L.years_ago(file_date, UNIFIED_RETENTION_YEARS)
         cutoff_chg = L.years_ago(file_date, CHANGES_RETENTION_YEARS)
         cutoff_1yr = L.years_ago(file_date, RECENT_ARCHIVE_YEARS)
+
+        next_notices = stage_notices(notices_path, active_rows, skipped, source_sha, file_date) if notices_path else None
 
         con = sqlite3.connect(db_path, isolation_level=None, timeout=60.0)
         try:
@@ -1620,6 +1718,11 @@ def sync_once(
                 con.execute("ROLLBACK")
                 raise
 
+            # A notice that left the active list entered the archive in that commit; swap in the same instant.
+            if notices_path and next_notices:
+                os.replace(next_notices, notices_path)
+                confirm_notices(notices_path)
+
             # Phase B: Compute Explorer rollups outside any write lock (zero reader contention).
             min_det_row = con.execute("SELECT MIN(detected_date) FROM opportunity_changes").fetchone()
             tracked_since = (
@@ -1668,8 +1771,11 @@ def sync_once(
             extra_meta={"d1_mirrored_sha256": snap_meta["d1_mirrored_sha256"]} if "d1_mirrored_sha256" in snap_meta else None,
         )
 
+        mirror_payload = build_mirror_payload(new_hist_status, top50)
+        if notices_path:
+            store_archive_status_in_notices(notices_path, mirror_payload)
+
         if mirror_d1:
-            mirror_payload = build_mirror_payload(new_hist_status, top50)
             mirror_archive_status_to_d1(mirror_payload)
             set_snapshot_meta(snapshot_path, "d1_mirrored_sha256", source_sha)
 
@@ -1682,6 +1788,7 @@ def sync_once(
             "disjoint_deleted": disjoint_del,
             "pruned_6yr": pruned_arch,
             "is_latest_flips": flips,
+            "active_notices": len(active_rows) if notices_path else None,
             "mirrored_d1": mirror_d1,
         }
         print(json.dumps(summary, indent=2), flush=True)
@@ -1695,8 +1802,6 @@ def backfill_changes(
     mirror_d1: bool = False,
 ) -> dict[str, Any]:
     """Backfill 6 years of historical Silent Edits from multi-version solicitations in a zero-downtime staged copy."""
-    import shutil
-
     t0 = time.monotonic()
     lock_path = snapshot_path.parent / ".sync.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1924,6 +2029,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--file-date", help="Override YYYY-MM-DD file date")
     p.add_argument("--db", type=Path, required=True, help="Path to sam-history.sqlite")
     p.add_argument("--snapshot", type=Path, required=True, help="Path to active-snapshot.sqlite")
+    p.add_argument("--notices", type=Path, help="Path to sam-notices.sqlite: --sync also loads the active notices into it")
     p.add_argument("--pull-d1-delta", action="store_true", help="Pull post-backfill daily rows & changes from live D1 during --bootstrap")
     p.add_argument("--mirror-d1", action="store_true", help="Mirror 6 compact rollup/status keys into active D1 load_status")
     p.add_argument("--force", action="store_true", help="Overwrite existing DB (--bootstrap) or ignore unchanged SHA (--sync)")
@@ -1956,6 +2062,7 @@ def main(argv: list[str] | None = None) -> None:
             mirror_d1=args.mirror_d1,
             force=args.force,
             allow_small=args.allow_small,
+            notices_path=args.notices,
         )
 
 

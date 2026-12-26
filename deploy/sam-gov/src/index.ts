@@ -50,8 +50,8 @@ type AnswerCache = {match(key: Request): Promise<Response | undefined>; put(key:
 // Both loaders write these stamps after their data, so a stamp never names a
 // load that is still being written. Read from the same side as the answer (the
 // origin server, or D1 while it is off), which is then at least as new as the
-// stamp. Both sides carry the same stamp for the same load, so answers cached
-// before an outage stay good during it, and a new load retires them on either. Null (not loaded, mid-refresh or
+// stamp. Each side loads SAM.gov's file itself, so their stamps differ and one
+// side's cached answers are never given for the other. Null (not loaded, mid-refresh or
 // unreadable) means no caching for this call. The opportunities loader marks a
 // load in progress with loading_started_at; while that marker is fresh, answers
 // could mix old and new rows, so none are cached.

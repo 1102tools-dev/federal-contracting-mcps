@@ -5,6 +5,10 @@ name: SAM.gov opportunities two-hour check
 # notices are written; the loader refuses files with changed columns or far
 # fewer notices than the database. Never deploys the Worker.
 #
+# This is the backup copy: the origin server loads the same file itself and answers
+# first (sam-history-sync). D1 keeps its own load so it stays fresh while that server
+# is off.
+#
 # Credential: the sam-data-load environment (main only) holds
 # CLOUDFLARE_D1_TOKEN, a Cloudflare API token limited to D1 edit on this
 # account. The release credential in cloudflare-production stays tag-only.

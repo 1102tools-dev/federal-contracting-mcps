@@ -1,35 +1,9 @@
 """Hardened read-only SQLite HTTP query server for SAM.gov notices: the 6-year archive (/query), the
 active notices (/notices/query) and attachment text (/attachments/<key>).
 
-The active notices and attachment text are copies of Cloudflare's D1 database and R2 bucket, kept by
-sam-notices-copy.py. A copy not confirmed current within COPY_MAX_AGE_SECONDS answers 503, and the
-Worker then asks Cloudflare.
-
-Listens on the internal Docker bridge behind the nginx gateway (which verifies
-X-Origin-Auth and strips client IP headers). Enforces defense-in-depth at the
-SQLite engine layer:
-  1. Opened URI mode=ro + PRAGMA query_only=ON + PRAGMA trusted_schema=OFF
-  2. C-level sqlite3.Connection.set_authorizer() allowlisting ONLY SELECT/READ
-     on the 5 archive/FTS/status tables (denies writes, DDL, PRAGMA, ATTACH,
-     WITH RECURSIVE, sqlite_master, and client-supplied transactions)
-  3. 10-second set_progress_handler() interrupt deadline per request
-  4. Bounded batch size, row count, response size, and concurrency semaphore
-
-Speed:
-  - Answer cache: identical requests against the same data version (file inode
-    plus SQLite's header change counter, bumped by every committed write) are
-    answered from memory. A sync commit changes the version, so stale answers
-    are never served.
-  - Index warmer: a background thread re-reads the B-trees every keyword search
-    walks (the narrow rowid facet index and the FTS doc-size table) at start and
-    every SAM_HISTORY_WARM_SECONDS, so other work on the host cannot push them
-    out of the page cache and turn a 0.5 s search into a 5-10 s disk read.
-  - Index pinner: a second thread finds the exact pages of those B-trees (dbstat),
-    maps the file read-only and mlock()s them, so the kernel can never evict them.
-    It re-checks every SAM_HISTORY_PIN_SECONDS and soon after a sync commit, pins
-    new pages and unpins pages that left those B-trees. Capped at
-    SAM_HISTORY_PIN_MAX_BYTES. If locking is refused it reports pin_error on
-    /health and the warmer keeps working. SAM_HISTORY_PIN_SECONDS=0 turns it off.
+sam-history-sync loads the notices and the archive from the same SAM.gov file; sam-attachments-sync saves
+the attachment text. A copy not confirmed within COPY_MAX_AGE_SECONDS (its jobs have been failing, or this
+server was off) answers 503, and the Worker then asks Cloudflare.
 """
 from __future__ import annotations
 
@@ -57,7 +31,7 @@ from starlette.routing import Route
 DB_PATH = os.environ.get("SAM_HISTORY_DB", "/data/sam-history.sqlite")
 NOTICES_DB_PATH = os.environ.get("SAM_NOTICES_DB", os.path.join(os.path.dirname(DB_PATH), "sam-notices.sqlite"))
 ATTACHMENTS_DB_PATH = os.environ.get("SAM_ATTACHMENTS_DB", os.path.join(os.path.dirname(DB_PATH), "sam-attachments.sqlite"))
-COPY_MAX_AGE_SECONDS = float(os.environ.get("SAM_COPY_MAX_AGE_SECONDS", str(6 * 3600)))
+COPY_MAX_AGE_SECONDS = float(os.environ.get("SAM_COPY_MAX_AGE_SECONDS", str(36 * 3600)))
 RELEASE_SHA = os.environ.get("RELEASE_SHA", "development")
 QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "10.0"))
 MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_MAX_CONCURRENT", "8"))
@@ -296,7 +270,7 @@ _NOTICE_ANSWERS = _AnswerCache(ANSWER_CACHE_ENTRIES, ANSWER_CACHE_BYTES)
 
 
 def _copy_current(path: str) -> bool:
-    """Whether sam-notices-copy.py confirmed this copy recently (it touches <name>.checked)."""
+    """Whether the job that keeps this copy confirmed it recently (it touches <name>.checked)."""
     try:
         return time.time() - os.stat(os.path.splitext(path)[0] + ".checked").st_mtime <= COPY_MAX_AGE_SECONDS
     except OSError:
