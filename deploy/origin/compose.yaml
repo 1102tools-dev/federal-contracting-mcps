@@ -10,8 +10,10 @@ x-server: &server
   dns: [1.1.1.1, 9.9.9.9]
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
+  # Memory limits are sized for the 64 GB origin server and add up to about 49 GB, which leaves room for the
+  # system and the background syncs (6 GB each).
   # Room for a 256 MiB answer cache (MCP_RESPONSE_CACHE_MB) on top of the server.
-  mem_limit: 768m
+  mem_limit: 1536m
   environment: &cache_room
     MCP_RESPONSE_CACHE_MB: "256"
     MCP_RESPONSE_CACHE_ENTRIES: "32768"
@@ -59,7 +61,8 @@ services:
       - /var/lib/ecfr-copy/db:/data:ro
     environment:
       ECFR_ANSWER_CACHE_MB: "256"
-    mem_limit: 1g
+    # The whole 1 GB database stays cached beside the server.
+    mem_limit: 2g
     cpus: 2.0
     cpu_shares: 2048
     pids_limit: 64
@@ -83,7 +86,7 @@ services:
       - /var/lib/acquisition-gov-copy/db:/data:ro
     environment:
       ANSWER_CACHE_MB: "64"
-    mem_limit: 384m
+    mem_limit: 1g
     cpus: 2.0
     cpu_shares: 2048
     pids_limit: 64
@@ -117,14 +120,12 @@ services:
     environment:
       SAM_HISTORY_MMAP_BYTES: "4294967296"
       SAM_HISTORY_PIN_MAX_BYTES: "1073741824"
-    # Room for the 4 GiB mmap window plus the pinned index. mem_reservation is the cgroup v2
-    # memory.low: under memory pressure the kernel reclaims everything else first, so the
-    # archive's cached database pages stay resident (replaces the hand-made
-    # sam-archive-memprot timer, which re-applied 6g / 8g swap / memory.low 4G every 5 minutes).
-    # Revisit after the 32 GB RAM upgrade.
-    mem_limit: 6g
-    memswap_limit: 8g
-    mem_reservation: 4g
+    # Room for the whole 19 GB database in the page cache, plus the server. mem_reservation is
+    # the cgroup v2 memory.low: under memory pressure the kernel reclaims everything else first,
+    # so the archive's cached database pages stay resident.
+    mem_limit: 24g
+    memswap_limit: 26g
+    mem_reservation: 16g
     cpus: 8.0
     cpu_shares: 2048
     pids_limit: 96
@@ -157,8 +158,9 @@ services:
     environment:
       SAM_ENTITIES_CACHE_KIB: "32768"
       SAM_ENTITIES_MAX_CONCURRENT: "6"
-    mem_limit: 1g
-    memswap_limit: 1g
+    # Room for the whole 5.4 GB database in the page cache.
+    mem_limit: 8g
+    memswap_limit: 8g
     cpus: 6.0
     cpu_shares: 2048
     pids_limit: 64
@@ -196,16 +198,16 @@ services:
       # Assistance (grants, loans, direct payments) copy, refreshed daily by the sync unit's --assistance step.
       - {type: bind, source: /var/lib/usaspending-assistance, target: /asst, read_only: true, bind: {create_host_path: false}}
     # Memory budget inside mem_limit (audit 2026-12-19: on the defaults, 4GB for DuckDB plus 256MB of keyword-index
-    # cache per worker, the copy sat at 4.6GB idle and touched 6g 504 times in an hour of compare runs): DuckDB 3GB,
+    # cache per worker, the copy sat at 4.6GB idle and touched 6g 504 times in an hour of compare runs): DuckDB 8GB,
     # 128MB index cache for each of the 6 workers, the rest for Python and answers.
     environment:
-      USASPENDING_COPY_MEMORY: 3GB
+      USASPENDING_COPY_MEMORY: 8GB
       USASPENDING_COPY_FTS_CACHE_KIB: "131072"
       USASPENDING_ASSISTANCE_DB: /asst/assistance.duckdb
       # When every worker is busy, wait up to 3 s before going live: in a burst the live calls queue behind the
       # USAspending rate limit, so the copy is still the faster answer (burst test 2026-12-20).
       USASPENDING_COPY_BUSY_SECONDS: "3"
-    mem_limit: 6g
+    mem_limit: 12g
     # Most of the cores (burst test 2026-12-20, on the earlier 6-core server: 30 different award searches at once, 3 cores answered 9 of 60, 5 cores 27).
     # cpu_shares stays low, so the other services still win the CPU whenever they need it.
     cpus: 12.0
@@ -230,7 +232,7 @@ services:
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID, SETUID]
     pids_limit: 64
-    mem_limit: 64m
+    mem_limit: 128m
     cpus: 2.0
     cpu_shares: 2048
     healthcheck:
