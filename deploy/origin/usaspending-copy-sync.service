@@ -5,6 +5,8 @@ After=network-online.target docker.service
 ConditionPathExists=/var/lib/usaspending-copy/manifest.json
 
 [Service]
+# Background work stays on the small cores; the servers have the big ones (compose.yaml).
+AllowedCPUs=12-19
 Type=oneshot
 # The account must own /var/lib/usaspending-copy and /var/lib/usaspending-copy-hot and be allowed to run docker
 # install-units.sh replaces origin with the account that owns /opt/mcp-origin.

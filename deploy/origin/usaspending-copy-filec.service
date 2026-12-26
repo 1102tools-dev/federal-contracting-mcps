@@ -7,6 +7,8 @@ After=network-online.target docker.service
 ConditionPathExists=/var/lib/usaspending-filec/refresh-enabled
 
 [Service]
+# Background work stays on the small cores; the servers have the big ones (compose.yaml).
+AllowedCPUs=12-19
 Type=oneshot
 # One request at a time, at least 3 s apart; stops on a 403, 429 or Access Denied (exit 2); waits while the contracts
 # sync, the compare or a reference refresh is active (exit 4 after 12 h). Exit 5 = built, but some agencies'

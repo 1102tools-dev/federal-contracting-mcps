@@ -5,6 +5,8 @@ After=network-online.target docker.service
 ConditionPathExists=/var/lib/usaspending-copy/manifest.json
 
 [Service]
+# Background work stays on the small cores; the servers have the big ones (compose.yaml).
+AllowedCPUs=12-19
 Type=oneshot
 # Asks the copy (docker exec) and api.usaspending.gov (2 s apart) the same ~40 questions, for the tools the Origin
 # lets ask the copy, and fails on any difference; origin-copy-check mails failed *copy* units. Writes only

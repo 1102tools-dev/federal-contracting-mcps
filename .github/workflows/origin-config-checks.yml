@@ -50,7 +50,7 @@ jobs:
         run: |
           # olefile and xlrd: the attachments job's Word and Excel 97-2003 readers (its unit installs them too).
           python3 -m pip install -q pytest olefile xlrd
-          cd ../.. && python3 -m pytest -q tests/test_origin_copy_health.py tests/test_ram_pin.py tests/test_origin_update_sh.py tests/test_sam_attachments_sync.py tests/test_sam_attachments_queue.py
+          cd ../.. && python3 -m pytest -q tests/test_origin_copy_health.py tests/test_ram_pin.py tests/test_origin_cores.py tests/test_origin_update_sh.py tests/test_sam_attachments_sync.py tests/test_sam_attachments_queue.py
       - name: Tunnel config
         run: |
           python3 -m pip install -q pyyaml
