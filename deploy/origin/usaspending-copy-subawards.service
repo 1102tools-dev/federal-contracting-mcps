@@ -7,6 +7,8 @@ After=network-online.target docker.service
 ConditionPathExists=/var/lib/usaspending-subawards/refresh-enabled
 
 [Service]
+# Background work stays on the small cores; the servers have the big ones (compose.yaml).
+AllowedCPUs=12-19
 Type=oneshot
 # get_subawards.sh REFRESH=1 BUILD=1: windows never asked, then the windows due by their tier (the tail and windows
 # that ended within 183 days every 2 days, within two years weekly, older every 28 days, at most MAX_PER_RUN warm

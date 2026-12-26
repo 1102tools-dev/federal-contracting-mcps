@@ -10,6 +10,8 @@ ConditionPathIsDirectory=/var/lib/sam-entities/db
 OnFailure=origin-copy-check.service
 
 [Service]
+# Background work stays on the small cores; the servers have the big ones (compose.yaml).
+AllowedCPUs=12-19
 Type=oneshot
 User=origin
 Group=origin

@@ -5,6 +5,8 @@ After=network-online.target
 ConditionPathIsDirectory=/var/lib/sam-history/db
 
 [Service]
+# Background work stays on the small cores; the servers have the big ones (compose.yaml).
+AllowedCPUs=12-19
 Type=oneshot
 User=origin
 Group=origin
