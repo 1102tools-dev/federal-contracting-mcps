@@ -1,9 +1,10 @@
 // Run: node --test deploy/shared/edge.test.ts
 import assert from "node:assert/strict";
 import {test} from "node:test";
+import {readFileSync} from "node:fs";
 import {FailoverBudget, MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
 import {originFront} from "./origin-front.ts";
-import {WALL_HEADER, UPSTREAM_STATUS_HEADER, ORIGIN_FAILURE_HEADER, upstreamBlocked, exactCount, logTurnedAway, callResult, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache, FAILOVER_BLOCK_SECONDS, FAILOVER_COOLDOWN_SECONDS, FAILOVER_MAX_COOLDOWN_SECONDS, failoverFetch, failoverPace, failoverRefused, failoverTurn, noteFailoverPushback, resetFailover} from "./edge.ts";
+import {WALL_HEADER, UPSTREAM_STATUS_HEADER, ORIGIN_FAILURE_HEADER, upstreamBlocked, exactCount, logTurnedAway, callResult, mistakeIn, SETTING_NAMES, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache, FAILOVER_BLOCK_SECONDS, FAILOVER_COOLDOWN_SECONDS, FAILOVER_MAX_COOLDOWN_SECONDS, failoverFetch, failoverPace, failoverRefused, failoverTurn, noteFailoverPushback, resetFailover} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -2323,4 +2324,73 @@ test("originFront paces only the pass-through: the origin server's answers never
     mock.restore();
     resetFailover();
   }
+});
+
+const failed = (words: string) => JSON.stringify({jsonrpc: "2.0", id: 1, result: {isError: true, content: [{type: "text", text: words}]}});
+const wrongIn = (words: string) => {
+  const body = failed(words);
+  const {result} = callResult(body);
+  return [result, mistakeIn(body, result)?.mistake ?? null, mistakeIn(body, result)?.setting ?? null];
+};
+
+test("SETTING_NAMES is exactly the setting names of the four hosted servers", () => {
+  const names = new Set<string>();
+  for (const slug of ["sam-gov", "usaspending", "ecfr", "acquisition-gov"]) {
+    const contract = JSON.parse(readFileSync(new URL(`../${slug}/tools-contract.json`, import.meta.url), "utf8"));
+    const tools = Object.values(contract.tools ?? contract) as Array<{inputSchema?: {properties?: object}; input_schema?: {properties?: object}}>;
+    for (const tool of tools) for (const name of Object.keys((tool.inputSchema ?? tool.input_schema)?.properties ?? {})) names.add(name);
+  }
+  assert.deepEqual([...SETTING_NAMES].sort(), [...names].sort());
+});
+
+test("a failed call is labeled with its type of mistake and our own setting name", () => {
+  const x = "Error executing tool x: ";
+  for (const [words, expected] of [
+    ["sort='award_amount' is not a field USAspending can sort contracts by. Use one of: Award ID.", ["bad_input", "not_a_choice", "sort"]],
+    ["generated_award_id='N1' is not a valid generated award id.", ["bad_input", "bad_format", "generated_award_id"]],
+    ["date_after (2026-12-27) exceeds the latest available eCFR snapshot (2026-12-22) for title 48.", ["bad_input", "dates", "date_after"]],
+    ["date_before (2026-12-27) must be earlier than date_after (2025-01-01).", ["bad_input", "dates", "date_before"]],
+    ["part must be from 1 through 53. Got 60.", ["bad_input", "out_of_range", "part"]],
+    ["'part' must be a whole number (got 'FAR Part 15').", ["bad_input", "wrong_type", "part"]],
+    ["'resource' must be 'faq', 'policy_and_guidance' or 'deviation_guidance' (got 'policy').", ["bad_input", "not_a_choice", "resource"]],
+    ["'part' is required.", ["bad_input", "missing", "part"]],
+    ["section 'Source selection' matches multiple headings; use a more specific heading.", ["bad_input", "several_matches", "section"]],
+    ["section '15.999' was not found in the official source.", ["not_found", "no_match", "section"]],
+    ["USAspending has no award with that ID.", ["not_found", "no_match", null]],
+    ["Something went wrong reading eCFR's answer. Try again.", ["tool_error", "other", null]],
+  ] as Array<[string, unknown[]]>) assert.deepEqual(wrongIn(x + words), expected, words);
+  // SAM.gov wraps its message in JSON.
+  assert.deepEqual(wrongIn(JSON.stringify({error: "posted_from must be on or before posted_to."})), ["bad_input", "dates", "posted_from"]);
+  // Answers that worked, and the government site's own failures, carry no mistake.
+  assert.equal(mistakeIn(failed("HTTP 503: Service Unavailable"), "upstream_error"), null);
+  assert.equal(mistakeIn(failed("x"), "ok"), null);
+});
+
+test("what the caller typed never reaches the log line", async () => {
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (line: string) => void lines.push(line);
+  try {
+    for (const words of [
+      "lookup_far_clause doesn't take a setting called 'jane_doe_secret'. It accepts: chapter, date.",
+      "'part' must be a whole number (got 'jane_doe_secret').",
+      "generated_award_id='jane_doe_secret' is not a valid generated award id.",
+      "section 'jane_doe_secret' was not found in the official source.",
+      "There's no tool named 'jane_doe_secret' on this server.",
+      "jane_doe_secret crashed",
+      "There's no tool named 'agency' on this server.",
+      "section 'agency' was not found in the official source.",
+    ]) {
+      const call = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_rfo_part", arguments: {section: "jane_doe_secret"}}})).buffer as ArrayBuffer;
+      const answer = await logToolCall("acquisition-gov", call, new Response(failed(`Error executing tool x: ${words}`), {status: 200}), Date.now(), "Claude-User");
+      assert.ok((await answer.text()).includes(words.slice(0, 10)));  // the caller still gets the full message
+    }
+  } finally {
+    console.log = log;
+  }
+  assert.equal(lines.length, 8);
+  assert.ok(lines.every(line => !line.includes("jane_doe_secret")), lines.join("\n"));
+  const records = lines.map(line => JSON.parse(line));
+  assert.deepEqual(records.map(r => r.mistake), ["unknown_setting", "wrong_type", "bad_format", "no_match", "unknown_tool", "other", "unknown_tool", "no_match"]);
+  assert.deepEqual(records.map(r => r.setting ?? null), [null, "part", "generated_award_id", "section", null, null, null, "section"]);
 });

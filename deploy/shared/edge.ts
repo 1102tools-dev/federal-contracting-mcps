@@ -965,9 +965,84 @@ const LIST_KEYS = ["results", "data", "items", "records", "hits", "matches", "do
 const EMPTY_STATUS = new Set(["unresolved", "not_found", "no_match", "no_matches", "none", "no_data"]);
 const NO_MATCH_TEXT = /^(no (record|result|match|data|document|entit|opportunit|award|comment|docket)s?\b|nothing (matched|found))/i;
 // The tool rejected the request itself: a missing filter, a wrong value or type.
-const BAD_INPUT = /validation error|input should be|requires at least one|require(s)? attachment_index|is required|are required|must be (one of|between|a |an |the |at least|at most|on or before|true or false|deadline\b|\d)|must (include|provide|supply|specify|use|contain a meaningful)|invalid |not a valid|is not a |unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|is longer than \d+ characters|accepts at most \d+ values|out of range|not supported|unsupported|supports only |use one of|pass (either |notice_id|it as )|did you mean|cannot be empty|contains (a )?control character|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid|predates the federal register|yyyy-mm-dd format|is silently ignored|contains only empty|cannot be combined with|50-page limit|cfr_part requires|max 20 documents|cannot contain|colon|has no searchable words|needs keywords|doesn't take (a setting|settings) called|isn't a real calendar date|must be text\b|there's no tool named/i;
-const NOT_FOUND = /\bnot found\b|\bhas no (award|section|part|record|subpart|appendix) |could not be found|couldn't be found|does not exist|doesn't exist|no such |no (document|docket|comment|award|record|entity|section|part|opportunity|notice|extracted attachment) (with|for|matching|matches|found)/i;
+const BAD_INPUT = /validation error|input should be|requires at least one|require(s)? attachment_index|is required|are required|must be (one of|'|between|a |an |the |at least|at most|on or before|true or false|deadline\b|\d)|must (include|provide|supply|specify|use|contain a meaningful)|invalid |not a valid|is not a |unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|is longer than \d+ characters|accepts at most \d+ values|out of range|not supported|unsupported|supports only |use one of|pass (either |notice_id|it as )|did you mean|cannot be empty|contains (a )?control character|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid|predates the federal register|yyyy-mm-dd|is silently ignored|silently ignored by|contains only empty|cannot be combined with|50-page limit|cfr_part requires|max 20 documents|cannot contain|colon|has no searchable words|needs keywords|doesn't take (a setting|settings) called|isn't a real calendar date|must be text\b|there's no tool named|must be (from|earlier|numeric|>=|<=|faq)|must (come from|select|not contain)|is not (an idv|an assistance|an ecfr agency|accepted)|unknown award_type|matches (multiple|at least|\d+ (awards|idvs))|matches \d+\+ idvs|passed as an empty list|takes at most|exceeds (\d+ chars|the latest available)|needs (piid|a time window|chapter)|, not both|is greater than|only exist on|is in title \d|contains a null byte|leave chapter out|reaches past result|nothing to compare|has no words left|in roman numerals|appendix names must|must contain \d|may retrieve at most|greater than or equal|is outside the source|contains (a )?(null|tab|newline)/i;
+const NOT_FOUND = /\bnot found\b|\bhas no (award|section|part|record|subpart|appendix) |could not be found|couldn't be found|does not exist|doesn't exist|no such |no (document|docket|comment|award|record|entity|section|part|opportunity|notice|extracted attachment) (with|for|matching|matches|found)|is not in the ecfr text|has no (version history|available (content|text snapshot)|rfo model page)|no appendix named|is reserved: |cannot resolve a date|is not present in the current/i;
 const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error|refused this request)|isn't responding right now|refused this request|is limiting requests for now/i;
+
+// --- What went wrong with a refused request ----------------------------------
+//
+// A failed call's log line also names the setting that was wrong and the type
+// of mistake, so repeat mistakes can be fixed without anyone's request being
+// logged. Both come from fixed lists: a setting is logged only when it is one
+// of the hosted tools' own setting names, and a made-up setting's name (typed
+// by the caller) is never logged. The value sent is never logged.
+export type Mistake = "unknown_setting" | "unknown_tool" | "missing" | "wrong_type" | "not_a_choice" | "out_of_range"
+  | "bad_format" | "dates" | "conflict" | "several_matches" | "too_many" | "no_match" | "other";
+
+/** Every setting name in the four hosted servers' tools-contract.json files (a test keeps them equal). */
+export const SETTING_NAMES: ReadonlySet<string> = new Set(`
+  agency agency_slugs any_naics appendix attachment_filename attachment_index attachment_max_chars
+  attachment_offset award_amount_max award_amount_min award_id award_ids award_type awarding_agency
+  awarding_subagency business_type_code cage_code category changes_only chapter child_type classification
+  contract_pricing_type_codes country current_only cursor date date_after date_before date_type deadline_from
+  deadline_to def_codes depth detail entity_name entity_names exclude_retired excluding_agency_code
+  exclusion_program extent_competed_type_codes funding_agency generated_award_id generated_idv_id group group_by
+  heading hide_edge_cases include_archived include_earlier_versions include_past_deadlines include_sections
+  keyword keywords last_modified_after last_modified_before legal_business_name legal_business_names limit
+  max_characters max_matches naics_codes notice_id notice_ids notice_types office_state offset order page
+  page_end page_start part part_number per_page piid piids place_of_performance_state posted_from posted_to
+  primary_naics program_numbers psc_codes purpose_of_registration query raw_xml recipient_hash recipient_name
+  recipient_names recipient_uei registration_status resource sba_business_type_code search_text section
+  section_id set_aside_codes set_aside_type_codes since_date since_year size solicitation_number
+  solicitation_numbers sort source_id state_code state_province subchapter subpart summary_only term
+  time_period_end time_period_start title title_number top uei uei_or_duns ueis until_date updated_since year
+`.trim().split(/\s+/));
+
+const MISTAKES: Array<[Mistake, RegExp]> = [
+  ["unknown_tool", /there's no tool named/i],
+  ["unknown_setting", /doesn't take (a setting|settings) called/i],
+  ["several_matches", /matches (multiple|at least|\d+\+? (awards|idvs))/i],
+  ["conflict", /, not both|cannot be combined|is in title \d|leave chapter out|is greater than|only exist on/i],
+  ["dates", /must be (earlier|on or before)|exceeds the latest available|nothing to compare|is after |real calendar date|text snapshot|yyyy-mm-dd/i],
+  ["missing", /is required|are required|requires at least one|requires? attachment_index|cannot be empty|empty (list|array)|needs (piid|a time window|chapter|keywords)|^pass (either |notice_id)/i],
+  ["too_many", /takes at most|accepts at most|too (long|many)|is longer than|exceeds \d+ chars/i],
+  ["out_of_range", /must be (between|from|>=|<=|at least|at most)|out of range|must select|reaches past|exceeds maximum|must contain \d|may retrieve at most|greater than or equal|is outside the source/i],
+  ["wrong_type", /must be (a whole number|text|a list|true or false|an? (integer|number|string|boolean))/i],
+  ["not_a_choice", /is not a field|must be (one of|faq)|must be ''|must be [a-z]+, [a-z]+,? or |unknown award_type|is not an ecfr agency|supports only|not supported/i],
+  ["bad_format", /not a valid|is not an? |invalid |path characters|control character|null byte|must (come from|be numeric|not contain|be the|be an? )|looks like|contains only empty|no words left|no searchable words|requires keywords of|contains (a )?(null|tab|newline)|is not accepted|in roman numerals|appendix names must/i],
+];
+
+/** The fixed mistake type and, when it is one of our own, the setting a failed call's answer names. */
+export function mistakeIn(text: string, result: CallResult["result"]): {mistake: Mistake; setting: string | null} | null {
+  if (result !== "bad_input" && result !== "not_found" && result !== "tool_error") return null;
+  const message = rpcAnswer(text);
+  const answer = isObject(message) && isObject(message.result) ? message.result : null;
+  if (!answer || answer.isError !== true || !Array.isArray(answer.content)) return {mistake: "other", setting: null};
+  const first = answer.content.find(item => isObject(item) && typeof item.text === "string") as {text: string} | undefined;
+  let words = (first?.text ?? "").replace(/^Error executing tool \w+: /, "").replace(/^\{"error":\s*"/, "").replaceAll('\\"', '"').slice(0, 2000);
+  // Blank out quoted text (what the caller sent is quoted back), except a setting our own message names.
+  const said = words;
+  words = said.replace(/(?<![A-Za-z0-9])(?:'([^']*)'|"([^"]*)")/g, (quoted: string, a: string | undefined, b: string | undefined, at: number) =>
+    SETTING_NAMES.has(a ?? b ?? "") && /^ (must be|is required)/.test(said.slice(at + quoted.length)) ? quoted : "''");
+  const mistake = result === "not_found" ? "no_match"
+    : result === "tool_error" ? "other"
+    : MISTAKES.find(([, pattern]) => pattern.test(words))?.[0] ?? "other";
+  // "At least one filter" is about no single setting.
+  if (/at least one (filter|of:)/i.test(words) || mistake === "unknown_tool" || mistake === "unknown_setting") return {mistake, setting: null};
+  // What the caller sent is quoted back after these; look for our setting names before it.
+  words = words.split(/ doesn't take (?:a setting|settings) called|\(got |\. Got |It accepts:/)[0];
+  for (const match of words.matchAll(/(['"]?)\b([a-z][a-z_]*)\1(?![a-z_])/g)) {
+    const [whole, quote, name] = match;
+    if (!SETTING_NAMES.has(name)) continue;
+    const next = words[(match.index ?? 0) + whole.length] ?? "";
+    const after = words.slice((match.index ?? 0) + whole.length);
+    // One-word names ("section", "date") are also plain English: they count only where the message uses them as a setting.
+    if (name.includes("_") || quote || next === "=" || /^ (must|is required|entry|contains|cannot|is longer|accepts|takes|exceeds|has no|'|")/.test(after)) {
+      return {mistake, setting: name};
+    }
+  }
+  return {mistake, setting: null};
+}
 
 function countIn(value: Record<string, unknown>): number | null {
   for (const key of COUNT_KEYS) {
@@ -1091,6 +1166,9 @@ export interface ToolCallRecord {
   status: number;
   result: CallResult["result"];
   upstream: number | null;
+  /** On a failed request: the type of mistake and the setting it was in, from fixed lists. Never the value sent. */
+  mistake?: Mistake;
+  setting?: string;
   ms: number;
   meta: string[];
   wall?: Wall;
@@ -1392,11 +1470,13 @@ export async function logToolCall(
   const client = clientApp(userAgent);
   let outcome: CallResult = {result: "unknown", upstream: null};
   let answer = response;
+  let wrong: ReturnType<typeof mistakeIn> = null;
   if (response.body && response.status === 200) {
     const bounded = await readResponseBounded(response);
     answer = bounded.response;
     if (bounded.text !== null) {
       outcome = callResult(bounded.text, upstreamStatus(response.headers));
+      wrong = mistakeIn(bounded.text, outcome.result);
     }
   } else if (response.status >= 400) {
     outcome = {result: "tool_error", upstream: null};
@@ -1441,6 +1521,7 @@ export async function logToolCall(
     ...(cachedFrom ? {cached_from: cachedFrom} : {}),
     ...(originRelease ? {origin_release: originRelease} : {}),
     status: response.status, result: outcome.result, upstream: outcome.upstream,
+    ...(wrong ? {mistake: wrong.mistake} : {}), ...(wrong?.setting ? {setting: wrong.setting} : {}),
     ms: Date.now() - started, meta: metaKeys(body),
   };
   const wall = response.headers.get(WALL_HEADER);
