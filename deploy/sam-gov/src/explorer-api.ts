@@ -1,4 +1,4 @@
-import {activeFilterIndex, agencyKnownNowhere, agencyListPredicate, agencyMissNote, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, solicitationMatchSql, solicitationNumberForms, ToolError, type Database} from "./tools.ts";
+import {activeFilterIndex, agencyKnownNowhere, agencyListPredicate, agencyMissNote, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, solicitationMatchSql, solicitationNumberForms, ToolError, type Database, trimChangeHistory} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {easternDate} from "./data-freshness.ts";
 import {FEW_MATCHES, keywordSuggestions} from "./keyword-variants.ts";
@@ -2545,7 +2545,7 @@ export async function handleExplorerApi(
       if (noticeId && !NOTICE_ID_RE.test(noticeId)) throw new ToolError("notice_id must be a 32-character hex ID.");
       const lookupArgs = noticeId ? {notice_id: noticeId} : {solicitation_number: sol};
       try {
-        const res = await getOpportunity(db, lookupArgs, now, historyDbs[0], historyDbs[1]) as Row;
+        const res = trimChangeHistory(await getOpportunity(db, lookupArgs, now, historyDbs[0], historyDbs[1]) as Row);
         if (attachmentsR2 && Array.isArray(res.notes)) {
           res.notes = res.notes.filter((n: unknown) => n !== "Attachments and amendment documents are not included; open the sam.gov link for them.");
         }

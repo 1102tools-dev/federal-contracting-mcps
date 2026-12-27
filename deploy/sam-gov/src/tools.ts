@@ -2353,8 +2353,7 @@ const NOTICE_BATCHES: BatchSpec[] = [
 ];
 const ATTACHMENT_ARGS = ["attachment_index", "attachment_filename", "attachment_offset", "attachment_max_chars"];
 export const ARCHIVED_NOTICE_DOWN = "The 6-year archive of older SAM.gov notices is temporarily unavailable, so this notice can't be looked up there right now. Active notices still work.";
-/** Cuts each description edit in a tool answer down to the words that changed. The Explorer calls
- *  getOpportunity itself and keeps the stored diff. */
+/** Cuts each description edit in a notice answer (tool or Explorer) down to the words that changed. */
 export function trimChangeHistory(answer: Row): Row {
   const history = answer.revision_history as Row[] | undefined;
   const edited = history?.filter(c => typeof c.description_diff === "string") ?? [];

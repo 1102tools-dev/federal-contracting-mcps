@@ -342,6 +342,8 @@ test("Silent Edits P1 #3 + P2: /notice returns full solicitation version-chain r
   ins.run(id(304), "NONE", "2026-12-03", "2026-12-03T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "W6QK", "541512", '["title"]', '{}', '{}', null);
   // Award Notice under shared MAS must stay scoped to notice_id only.
   ins.run(id(306), "47QSMD20R0001", "2026-12-04", "2026-12-04T10:00:00Z", "GENERAL SERVICES ADMINISTRATION", "FEDERAL ACQUISITION SERVICE", "GSA/FAS", "541512", '["award_amount"]', '{}', '{}', null);
+  // A description edit is answered as its changed words, not both full texts.
+  ins.run(id(302), "SOL-WORDS", "2026-12-06", "2026-12-06T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "W6QK", "541512", '["description"]', '{"description_length":15}', '{"description_length":15}', "--- previous\n+++ 2026-12-06\n@@ -1 +1 @@\n-due 22 December\n+due 28 December");
   // Malformed JSON row on id(308) must not throw 503.
   ins.run(id(308), "SOL-BADJSON", "2026-12-05", "2026-12-05T10:00:00Z", "DEPT OF DEFENSE", "DEPT OF THE ARMY", "W6QK", "541512", '{broken', '{broken', '{broken', null);
 
@@ -358,13 +360,14 @@ test("Silent Edits P1 #3 + P2: /notice returns full solicitation version-chain r
   // Latest notice id(302) sees earlier id(301) edit, NOT Navy's id(303).
   const byId: any = await (await get(env, `notice?notice_id=${id(302)}`)).json();
   assert.equal(byId.found, true);
-  assert.equal(byId.revision_history?.length, 1);
-  assert.equal(byId.revision_history[0].notice_id, id(301));
+  assert.equal(byId.revision_history?.length, 2);
+  assert.equal(byId.revision_history[0].description_diff, "due [-22-] {+28+} December");
+  assert.equal(byId.revision_history[1].notice_id, id(301));
 
   // Lookup by solicitation_number matches too.
   const bySol: any = await (await get(env, "notice?solicitation_number=SOL-CHAIN")).json();
-  assert.equal(bySol.revision_history?.length, 1);
-  assert.equal(bySol.revision_history[0].notice_id, id(301));
+  assert.equal(bySol.revision_history?.length, 2);
+  assert.equal(bySol.revision_history[1].notice_id, id(301));
 
   // Placeholder "NONE" notice id(305) does NOT pick up id(304).
   const noneRes: any = await (await get(env, `notice?notice_id=${id(305)}`)).json();
