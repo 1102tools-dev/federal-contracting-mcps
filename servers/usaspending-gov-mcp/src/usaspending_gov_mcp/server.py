@@ -1355,6 +1355,64 @@ def _resolve_award_type(
 # Search tools
 # ---------------------------------------------------------------------------
 
+# Every field USAspending sorts awards by, from its own error message
+# (read live 2026-12-27). The first tuple is shared by all award types.
+_AWARD_SORT_FIELDS = (
+    "Award ID", "Recipient Name", "Recipient DUNS Number", "recipient_id",
+    "Awarding Agency", "Awarding Agency Code", "Awarding Sub Agency",
+    "Awarding Sub Agency Code", "Funding Agency", "Funding Agency Code",
+    "Funding Sub Agency", "Funding Sub Agency Code",
+    "Place of Performance City Code", "Place of Performance State Code",
+    "Place of Performance Country Code", "Place of Performance Zip5",
+    "Description", "Last Modified Date", "Base Obligation Date",
+    "prime_award_recipient_id", "generated_internal_id", "def_codes",
+    "COVID-19 Obligations", "COVID-19 Outlays", "Infrastructure Obligations",
+    "Infrastructure Outlays", "Recipient UEI", "naics_code",
+    "naics_description", "psc_code", "psc_description",
+)
+_ASSISTANCE_SORT_FIELDS = (
+    "Start Date", "End Date", "Award Amount", "Total Outlays", "Award Type",
+    "SAI Number", "CFDA Number", "Assistance Listings",
+)
+_AWARD_SORT_FIELDS_BY_TYPE = {
+    "contracts": ("Start Date", "End Date", "Award Amount", "Total Outlays",
+                  "Contract Award Type"),
+    "idvs": ("Start Date", "Award Amount", "Total Outlays",
+             "Contract Award Type", "Last Date to Order"),
+    "loans": ("Issued Date", "Loan Value", "Subsidy Cost", "Award Type",
+              "SAI Number", "CFDA Number", "Assistance Listings"),
+}
+
+
+def _sort_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _award_sort_field(sort: str, award_type: str, fields: list[str]) -> str:
+    """USAspending's own spelling of a sort field.
+
+    AI clients send 'award_amount' or 'awardAmount' for 'Award Amount', which
+    USAspending refuses. Only case, spaces and punctuation are forgiven: a name
+    that means something else ('Action Date') still gets an error, never a guess.
+    """
+    known = _AWARD_SORT_FIELDS + _AWARD_SORT_FIELDS_BY_TYPE.get(
+        award_type, _ASSISTANCE_SORT_FIELDS)
+    if sort in known:
+        return sort
+    wanted = _sort_key(sort)
+    for name in known:
+        if _sort_key(name) == wanted:
+            return name
+    # Loans have no 'Award Amount'; their amount field is 'Loan Value'.
+    if award_type == "loans" and wanted == "awardamount":
+        return "Loan Value"
+    usable = [f for f in fields if f in known]
+    raise UserInputError(
+        f"sort={sort!r} is not a field USAspending can sort {award_type} by. "
+        f"Use one of: {', '.join(usable)}."
+    )
+
+
 @mcp.tool(annotations={"title": "Search Awards", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
 async def search_awards(
     award_type: Literal["contracts", "idvs", "grants", "loans", "direct_payments", "other"] = "contracts",
@@ -1498,6 +1556,8 @@ async def search_awards(
     # Default sort differs for loans
     if sort is None:
         sort = "Loan Value" if award_type == "loans" else "Award Amount"
+
+    sort = _award_sort_field(sort, award_type, fields)
 
     # CRITICAL: sort field MUST be in fields array
     if sort not in fields:
@@ -1906,11 +1966,9 @@ async def get_award_detail(generated_award_id: str) -> dict[str, Any]:
     # no format validation at all, so path metacharacters could walk the
     # request onto arbitrary API endpoints ('../references/toptier_agencies'
     # returned the agency list dressed up as award detail).
-    if not award_id.isdigit():
-        award_id = _validate_generated_award_id(
-            award_id, field="generated_award_id", allow_numeric_hint=True,
-        )
-    result = await _get(f"/api/v2/awards/{award_id}/")
+    # A bare contract number is looked up first.
+    award_id, id_note = await _resolve_award_id(award_id, field="generated_award_id")
+    result = _with_id_note(await _get(f"/api/v2/awards/{award_id}/"), id_note)
     return _add_note(result, "Award-level outlays and total_account_obligation come from File C. "
                      "They can be partial or lagged and do not establish the amount paid to the contractor. "
                      "Compare total_account_obligation with total_obligation for File C coverage.")
@@ -2702,12 +2760,13 @@ async def search_subawards(
         "limit": limit,
         "page": page,
     }
+    id_note = None
     if award_id is not None:
         award_id = _validate_no_control_chars(award_id, field="award_id")
         if not award_id.strip():
             raise UserInputError("award_id cannot be empty whitespace; omit instead.")
-        payload["award_id"] = _validate_award_id_or_numeric(award_id, field="award_id")
-    return await _post("/api/v2/subawards/", payload)
+        payload["award_id"], id_note = await _resolve_award_id(award_id, field="award_id")
+    return _with_id_note(await _post("/api/v2/subawards/", payload), id_note)
 
 
 @mcp.tool(annotations={"title": "Spending by Subaward Grouped", "readOnlyHint": True, "destructiveHint": False, "openWorldHint": True})
@@ -3598,6 +3657,47 @@ async def _resolve_idv_award_id(award_id: str, *, field: str = "award_id") -> tu
     raise UserInputError(
         f"{field}={raw!r} matches {len(ids)}{'+' if found['hasNext'] else ''} IDVs: "
         f"{', '.join(ids)}. Pass the one you mean."
+    )
+
+
+async def _resolve_award_id(award_id: str, *, field: str) -> tuple[str, str | None]:
+    """Accept a bare contract number where a generated award id is expected.
+
+    It is resolved only when exactly one contract or IDV carries that number:
+    order numbers repeat under different parents, so several matches are listed
+    for the caller to choose from, never guessed. Returns the id to send and a
+    note when it was resolved.
+    """
+    raw = _validate_no_control_chars(award_id.strip(), field=field) or ""
+    if (raw.isdigit() or raw.upper().startswith(("CONT_", "ASST_"))
+            or not _BARE_PIID.match(raw)):
+        return _validate_award_id_or_numeric(raw, field=field), None
+    ids = list(dict.fromkeys([raw.upper(), raw]))
+    matches: list[dict[str, Any]] = []
+    more = False
+    for kind in ("contract", "idv"):
+        found = await _piid_search({"award_ids": ids}, kind, 10)
+        matches += [r for r in found["rows"]
+                    if isinstance(r, dict) and r.get("generated_internal_id")]
+        more = more or found["hasNext"]
+        if len(matches) > 1 or more:
+            break  # already ambiguous: don't spend another government call
+    if len(matches) == 1 and not more:
+        only = _validate_generated_award_id(matches[0]["generated_internal_id"], field=field)
+        return only, f"{field}={raw!r} is a contract number; answered for its award {only}."
+    if not matches:
+        raise UserInputError(
+            f"USAspending has no award with the contract number {raw!r}. Check it with lookup_piid(), or for a grant or loan use "
+            f"search_awards() and pass the generated_internal_id it returns."
+        )
+    listed = "; ".join(
+        f"{r['generated_internal_id']} ({r.get('Recipient Name') or 'recipient not given'}, "
+        f"{r.get('Awarding Agency') or 'agency not given'})" for r in matches
+    )
+    raise UserInputError(
+        f"{field}={raw!r} is not a valid generated award id on its own: it matches "
+        f"{'at least ' if more else ''}{len(matches)} awards. Pass the id of the one you "
+        f"mean: {listed}."
     )
 
 

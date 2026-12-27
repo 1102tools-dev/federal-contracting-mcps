@@ -122,6 +122,8 @@ def test_get_idv_children_normalizes_lowercase_cont_idv_prefix(monkeypatch):
     ("../references/toptier_agencies", ["path characters"]),
 ])
 def test_award_subtools_reject_bare_piid_and_bogus_ids(monkeypatch, tool, param, bad_id, hint):
+    if tool == "search_subawards" and bad_id == "FA865021C0001":
+        pytest.skip("resolved since 1.0.59: test_accepted_inputs.py")
     calls = _no_network(monkeypatch)
     _expect_error(tool, hint, **{param: bad_id})
     assert calls == []

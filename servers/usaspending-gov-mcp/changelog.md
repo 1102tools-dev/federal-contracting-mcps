@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.59 — 2026-12-27
+
+- search_awards accepts any spelling of a sort field's case, spaces and punctuation (award_amount for Award Amount). Other names get an error that lists the choices.
+- get_award_detail and search_subawards accept a bare contract number when exactly one award has it. When several do, the error lists them.
+
 ## 1.0.58 — 2026-12-22
 
 - lookup_piid takes piids: up to 20 contract numbers in one call, each answered in order under lookups.
