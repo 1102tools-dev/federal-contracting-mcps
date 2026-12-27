@@ -1,6 +1,6 @@
 # SAM.gov MCP: Testing
 
-1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **338 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **142 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
+1,218 regression tests for the local 20-tool Python package (844 offline on every release, 374 live-gated with your own key), plus **374 Cloudflare Worker tests** (`deploy/sam-gov/test/*.test.ts`) and **142 Origin archive sync, loader, and release-guard tests** (`tests/test_sam_history_sync.py`, `tests/test_sam_loader.py`, `tests/test_release_guards.py`).
 
 ## What is tested
 
@@ -45,6 +45,14 @@ Live Python tests are paced 2–4 seconds apart; a personal key with no SAM role
 - **Source data gaps:** Notices can have blank descriptions, missing work locations, or deadlines without time zones. Estimated and award amounts in notices are not verified obligations; use USAspending for obligation totals.
 
 ## History
+
+### 2026-12-26 Change History Shows Only the Changed Words
+
+- **Unrequested content check:** 12 ordinary customer questions through two AI models (475 calls): 0 archived notices in 146 searches that did not ask for the archive, 0 attachment text in 64 lookups that did not ask for a file.
+- **Change history:** most descriptions are one long line, so `get_opportunity` returned the whole old and new text for a one-word edit, and long ones were cut off before the change. Each edit now shows `[-removed-] {+added+}` with a few words around it. An edit cut off when it was stored is completed from the current description or a neighboring change; if neither fits, it says so. SAM Explorer is unchanged.
+- **Real notices:** 204 description edits on 124 notices: answers half as long, history 80% shorter. The 187 complete edits match an independent word count (0 mismatches); 16 of the 17 cut-off edits now show their change.
+
+Tests: `test/word-diff.test.ts` (6 tests, one over 300 random edits). Worker suite 374 passed; type check clean.
 
 ### 2026-12-21 Exclusion Name Search (Wave 4a)
 
