@@ -91,14 +91,15 @@ def test_status_json_reports_ok_false_with_every_problem(monkeypatch, tmp_path: 
     monkeypatch.setattr(sync, "upload_to_r2", lambda *a, **k: uploads.append(a[4]) or True)
     conn = sync.init_db()
     today = dt.datetime.now(dt.timezone.utc).date()
+    # 14 days: late on any date, since weekends and federal holidays do not count toward the age.
     conn.execute("INSERT INTO notices (notice_id, posted_date, files_extracted, gz_bytes) VALUES ('a', ?, 2, 1000)",
-                 ((today - dt.timedelta(days=4)).isoformat(),))
+                 ((today - dt.timedelta(days=14)).isoformat(),))
     conn.commit()
     stats = Counter(notices_seen=10, notices_changed=4, s3_head_refused=7, s3_head_http_500=4)
     payload = sync.write_sync_status(None, "acct", "bucket", "tok", conn, days_window=7, stats=stats)
     assert payload["ok"] is False
     assert payload["last_run_changed"] == 4 and payload["last_run_s3_head_refused"] == 7
-    assert payload["newest_posted_date"] == (today - dt.timedelta(days=4)).isoformat()
+    assert payload["newest_posted_date"] == (today - dt.timedelta(days=14)).isoformat()
     assert payload["last_error"].startswith("processed 4 changed notices but uploaded 0 (s3_head_http_500=4)")
     assert "days behind" in payload["last_error"]
     assert json.loads((tmp_path / "status.json").read_text()) == payload
