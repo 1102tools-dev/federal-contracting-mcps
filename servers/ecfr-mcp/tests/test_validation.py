@@ -1166,9 +1166,9 @@ def test_stdio_preserves_guidance_and_corrected_question_completes():
                 result = await session.call_tool("compare_versions", {
                     "section_id": "15.305", "date_before": "2026-10-01", "date_after": "2026-10-10",
                 })
-                assert result.is_error
-                assert "latest available" in result.content[0].text
-                assert "2026-10-07" in result.content[0].text
+                assert not result.is_error
+                assert _data(result)["identical"] is True and _data(result)["after"]["date"] == "2026-10-07"
+                assert "as of 2026-10-07, not 2026-10-10" in _data(result)["note"]
                 corrected = await session.call_tool("compare_versions", {
                     "section_id": "15.305", "date_before": "2026-10-01", "date_after": "2026-10-07",
                 })

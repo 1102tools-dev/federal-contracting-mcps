@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.37 — 2026-12-27
+
+- "Department of War" (and "DoW") finds the documents Acquisition.gov posts under Defense.
+
 ## 1.0.36 — 2026-12-22
 
 - Corrected four more Acquisition.gov deviation links that name files that don't exist (SSA Parts 18 and 39, OSHRC Parts 10 and 34, NLRB Part 6); each now points at the agency's real memo.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.60 — 2026-12-27
+
+- Hosted server only: a failed call's log line names the setting that was wrong and the type of mistake, never what was entered. The privacy notice says so, and says the hosted server asks USAspending.gov for every answer.
+
 ## 1.0.59 — 2026-12-27
 
 - search_awards accepts any spelling of a sort field's case, spaces and punctuation (award_amount for Award Amount). Other names get an error that lists the choices.

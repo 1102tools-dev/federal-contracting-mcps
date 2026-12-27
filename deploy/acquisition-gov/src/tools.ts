@@ -308,12 +308,16 @@ async function loadIndex(db: Database): Promise<Index> {
     agencies: JSON.parse(row.info).agencies, cards};
 }
 
+/** The Department of Defense's other name since September 2025; Acquisition.gov posts its documents under Defense. */
+const WAR_NAMES = new Set(["department of war", "dept of war", "war department", "dow", "department of war dow"]);
+
 /** _matching_agency_names: posted labels containing the query, plus their acronym variants. */
 function matchingAgencyNames(agencies: Index["agencies"], query: string | null): Set<string> {
   if (!query) return new Set();
   const needle = casefold(query).replace(/[^a-z0-9]+/g, " ").trim();
   if (!needle) return new Set();
-  const direct = agencies.filter(([, normalized]) => (` ${normalized} `).includes(` ${needle} `));
+  const needles = WAR_NAMES.has(needle) ? [needle, "department of defense"] : [needle];
+  const direct = agencies.filter(([, normalized]) => needles.some(n => (` ${normalized} `).includes(` ${n} `)));
   const aliases = new Set(direct.map(([, , acronym]) => acronym).filter(a => a !== null));
   return new Set([...direct.map(([name]) => name), ...agencies.filter(([, , acronym]) => acronym !== null && aliases.has(acronym)).map(([name]) => name)]);
 }

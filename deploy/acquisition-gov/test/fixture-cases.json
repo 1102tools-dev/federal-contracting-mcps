@@ -87,6 +87,8 @@
 {"name": "parts: GSA", "tool": "list_rfo_parts", "arguments": {"agency": "general services"}},
 {"name": "parts: updated since", "tool": "list_rfo_parts", "arguments": {"updated_since": "2025-07-01"}},
 {"name": "deviations: part 10", "tool": "list_rfo_agency_deviations", "arguments": {"part": 10}},
+{"name": "parts: Department of War", "tool": "list_rfo_parts", "arguments": {"agency": "Department of War"}},
+{"name": "deviations: Department of War", "tool": "list_rfo_agency_deviations", "arguments": {"agency": "Department of War"}},
 {"name": "deviations: GSA limit 1", "tool": "list_rfo_agency_deviations", "arguments": {"agency": "GSA", "limit": 1}},
 {"name": "part 10", "tool": "get_rfo_part", "arguments": {"part": 10}},
 {"name": "part 10 section", "tool": "get_rfo_part", "arguments": {"part": 10, "section": "10.001 policy"}},

@@ -157,6 +157,16 @@ test("compare_versions diffs two snapshots and supports changes_only", async () 
   const shortDiff = (await callLiveTool("compare_versions", {section_id: "15.305", date_before: "2025-01-01", date_after: "2026-10-29", changes_only: true}, mockFetch) as any).structuredContent;
   assert.equal(shortDiff.texts_omitted, true);
   assert.equal(shortDiff.before.paragraphs, undefined);
+
+  // A date after eCFR's newest text compares with the newest text and says so.
+  for (const changes_only of [false, true]) {
+    const later = (await callLiveTool("compare_versions", {section_id: "15.305", date_before: "2025-01-01", date_after: "2026-11-02", changes_only}, mockFetch) as any).structuredContent;
+    assert.equal(later.after.date, "2026-10-29");
+    assert.match(later.note, /so this compares with the text as of 2026-10-29, not 2026-11-02\.$/);
+  }
+  const early = await callLiveTool("compare_versions", {section_id: "15.305", date_before: "2026-10-30", date_after: "2026-11-02"}, mockFetch) as any;
+  assert.equal(early.isError, true);
+  assert.match(early.content[0].text, /nothing to compare yet/);
 });
 
 test("historical get_cfr_content, raw_xml, and /health work standalone without Origin or Containers", async () => {

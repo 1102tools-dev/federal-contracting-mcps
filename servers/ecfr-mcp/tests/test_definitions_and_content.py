@@ -408,13 +408,16 @@ def comparison_source(monkeypatch):
 
 @pytest.mark.parametrize("after", ["2026-10-10", "2099-01-01"])
 def test_unavailable_snapshot_cannot_mean_section_removed(comparison_source, after):
-    # Route through MCP's actual validation/handler pipeline.
-    with pytest.raises(Exception, match="latest available.*2026-10-07"):
-        asyncio.run(srv.mcp.call_tool("compare_versions", {
-            "section_id": "15.305", "date_before": "2026-10-01",
-            "date_after": after, "changes_only": True,
-        }))
-    assert comparison_source == []
+    # Route through MCP's actual validation/handler pipeline. A date eCFR has no
+    # text for yet is never asked for: only the newest text can show a removal.
+    r = asyncio.run(srv.mcp.call_tool("compare_versions", {
+        "section_id": "15.305", "date_before": "2026-10-01",
+        "date_after": after, "changes_only": True,
+    })).structured_content
+    assert len(comparison_source) == 2 and not any(after in path for path in comparison_source)
+    assert r["after"]["date"] == "2026-10-07"
+    assert "is not in the eCFR text on 2026-10-07" in r["changes"][0]["detail"]
+    assert r["note"].endswith(f"as of 2026-10-07, not {after}.")
 
 
 @pytest.mark.parametrize("missing", ["before", "after"])
