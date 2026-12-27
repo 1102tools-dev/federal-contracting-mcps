@@ -28,4 +28,5 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/var/lib/sam-history
+# SQLite needs to create helper files beside the attachments job's database, even to read it.
+ReadWritePaths=/var/lib/sam-history /var/lib/sam-attachments
