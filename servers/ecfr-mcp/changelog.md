@@ -2,6 +2,10 @@
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
+## 1.1.33 — 2026-12-27
+
+- compare_versions accepts a date_after later than eCFR's newest text: it compares with the newest text and says so.
+
 ## 1.1.32 — 2026-12-21
 - search_cfr and find_far_definition headings are plain text (no highlight tags).
 - get_cfr_structure and list_sections_in_part say when a part is reserved.

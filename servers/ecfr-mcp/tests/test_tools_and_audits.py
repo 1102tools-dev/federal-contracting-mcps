@@ -680,6 +680,22 @@ def test_compare_versions_says_when_nothing_changed(mock_xml):
     assert "same" in r["note"]
 
 
+def test_compare_versions_uses_the_newest_text_for_a_later_date(mock_xml, monkeypatch):
+    async def newest(title, date):
+        return "2026-10-07"
+    monkeypatch.setattr(srv, "_resolve_date", newest)
+    note = "so this compares with the text as of 2026-10-07, not 2026-10-10."
+    mock_xml(lambda path, params: _BEFORE if "2026-09-01" in path else _AFTER)
+    for changes_only in (False, True):
+        r = _run(srv.compare_versions("1.1", "2026-09-01", "2026-10-10", changes_only=changes_only))
+        assert r["identical"] is False and r["after"]["date"] == "2026-10-07"
+        assert r["note"].endswith(note)
+    mock_xml(lambda path, params: _BEFORE)
+    assert _run(srv.compare_versions("1.1", "2026-09-01", "2026-10-10"))["note"].endswith(note)
+    with pytest.raises(ValueError, match="nothing to compare yet"):
+        _run(srv.compare_versions("1.1", "2026-10-08", "2026-10-10"))
+
+
 def test_compare_versions_drops_full_texts_when_too_long(mock_xml):
     big = _fixture("t48_2.101.xml")
     smaller = big.replace("<P><I>Supplies</I> means", "<P><I>Supplies</I> now means", 1)

@@ -2083,12 +2083,18 @@ async def compare_versions(
         chapter = _check_title48_chapter(chapter, section_id)
 
     latest = await _resolve_date(title_number)
+    later = ""
     if date_after > latest:
-        raise UserInputError(
-            f"date_after ({date_after}) exceeds the latest available eCFR snapshot "
-            f"({latest}) for title {title_number}. Choose a date on or before {latest}; "
-            "an unavailable snapshot does not mean the section was removed."
+        if date_before >= latest:
+            raise UserInputError(
+                f"date_before ({date_before}) must be earlier than eCFR's newest text for title "
+                f"{title_number}, dated {latest} (eCFR runs a few days behind); there is nothing to compare yet."
+            )
+        later = (
+            f"eCFR's latest text for title {title_number} is dated {latest} (eCFR runs a few days behind), "
+            f"so this compares with the text as of {latest}, not {date_after}."
         )
+        date_after = latest
 
     params: dict[str, str] = {}
     if chapter:
@@ -2145,7 +2151,7 @@ async def compare_versions(
             result["before"] = {"date": date_before, "present": not added}
             result["after"] = {"date": date_after, "present": added}
             result["texts_omitted"] = True
-        return result
+        return _add_note(result, later)
     changes = _text_changes(before, after)
     result: dict[str, Any] = {
         "section": section_id,
@@ -2162,7 +2168,7 @@ async def compare_versions(
             f"history entry between these dates may be a re-issue or a link notice only."
         )
     if not changes_only and _xml_text.size_of(result) <= _xml_text.PAGE_CHARS:
-        return result
+        return _add_note(result, later)
     # Too long to send (or not wanted): keep the changes, drop the full texts.
     for side in (before, after):
         for key in ("paragraphs", "tables", "notes", "examples", "citations", "editorial_notes",
@@ -2200,7 +2206,7 @@ async def compare_versions(
             f" Only the first {len(kept)} of {len(changes)} changes fit; compare two "
             f"dates closer together (get_version_history lists the amendment dates)."
         )
-    return result
+    return _add_note(result, later)
 
 
 def _text_changes(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:

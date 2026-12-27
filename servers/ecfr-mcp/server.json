@@ -8,13 +8,13 @@
     "source": "github",
     "subfolder": "servers/ecfr-mcp"
   },
-  "version": "1.1.32",
+  "version": "1.1.33",
   "websiteUrl": "https://1102tools.com",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "ecfr-mcp",
-      "version": "1.1.32",
+      "version": "1.1.33",
       "transport": {
         "type": "stdio"
       }

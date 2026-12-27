@@ -1114,7 +1114,7 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
   const sectionId = coerceCfrStr(a.section_id, "section_id", {stripPrefixes: true, stripCites: true});
   if (!sectionId) throw new ToolError("section_id is required. Pass a section like '15.305', not a whole part.");
   const dateBefore = validateDate(a.date_before, "date_before");
-  const dateAfter = validateDate(a.date_after, "date_after");
+  let dateAfter = validateDate(a.date_after, "date_after");
   if (dateBefore === null || dateAfter === null) {
     throw new ToolError("Both date_before and date_after are required YYYY-MM-DD dates.");
   }
@@ -1128,9 +1128,18 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
   if (title === 48) chapter = checkTitle48Chapter(chapter, sectionId);
 
   const latest = await resolveDateLive(fetchFn, title);
+  let later = "";
   if (dateAfter > latest) {
-    throw new ToolError(`date_after (${dateAfter}) exceeds the latest available eCFR snapshot (${latest}) for title ${title}. Choose a date on or before ${latest}; an unavailable snapshot does not mean the section was removed.`);
+    if (dateBefore >= latest) {
+      throw new ToolError(`date_before (${dateBefore}) must be earlier than eCFR's newest text for title ${title}, dated ${latest} (eCFR runs a few days behind); there is nothing to compare yet.`);
+    }
+    later = `eCFR's latest text for title ${title} is dated ${latest} (eCFR runs a few days behind), so this compares with the text as of ${latest}, not ${dateAfter}.`;
+    dateAfter = latest;
   }
+  const noted = (answer: Obj): Py => {
+    if (later) answer.note = answer.note ? `${answer.note} ${later}` : later;
+    return answer as Py;
+  };
 
   const baseParams: Record<string, string> = {};
   if (chapter) baseParams.chapter = chapter;
@@ -1175,7 +1184,7 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
       result.after = {date: dateAfter, present: added};
       result.texts_omitted = true;
     }
-    return result as Py;
+    return noted(result);
   }
 
   const {changes, coarse} = textChanges(before, after);
@@ -1194,7 +1203,7 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
   if (!changes.length) {
     result.note = `The parsed text is the same on ${dateBefore} and ${dateAfter}. A version history entry between these dates may be a re-issue or a link notice only.`;
   }
-  if (!a.changes_only && sizeOf(result) <= PAGE_CHARS) return result as Py;
+  if (!a.changes_only && sizeOf(result) <= PAGE_CHARS) return noted(result);
 
   const dropKeys = ["paragraphs", "tables", "notes", "examples", "citations", "editorial_notes", "images", "table_note", "hierarchy_metadata", "sections"];
   for (const side of [before, after]) {
@@ -1226,7 +1235,7 @@ async function compareVersions(fetchFn: FetchFn, raw: Record<string, unknown>): 
     result.changes_truncated = true;
     result.note += ` Only the first ${kept.length} of ${changes.length} changes fit; compare two dates closer together (get_version_history lists the amendment dates).`;
   }
-  return result as Py;
+  return noted(result);
 }
 
 // ---------- Live fallbacks for the 8 copy tools ----------

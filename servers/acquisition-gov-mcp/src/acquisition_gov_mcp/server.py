@@ -580,6 +580,10 @@ async def _indexed_parts(excluding: int) -> list[int]:
     return sorted({item["part"] for item in parts} - {excluding})
 
 
+# The Department of Defense's other name since September 2025; Acquisition.gov posts its documents under Defense.
+_WAR_NAMES = {"department of war", "dept of war", "war department", "dow", "department of war dow"}
+
+
 def _matching_agency_names(parts, query, extra=()):
     """Match posted labels consistently, including explicit acronym variants.
 
@@ -593,7 +597,8 @@ def _matching_agency_names(parts, query, extra=()):
         return set()
     # Match whole normalized words/phrases: "State" must not match "States".
     # Partial agency names still work, and explicit acronym aliases expand below.
-    direct = {name for name in names if f" {needle} " in f" {normalize(name)} "}
+    needles = [needle, "department of defense"] if needle in _WAR_NAMES else [needle]
+    direct = {name for name in names if any(f" {n} " in f" {normalize(name)} " for n in needles)}
     def acronym(name):
         match = re.search(
             r"(?:\(([A-Za-z][A-Za-z0-9]{1,9})\)|(?:^|\s)((?:Do[A-Z]|[A-Z][A-Z0-9]{1,9})))$",
