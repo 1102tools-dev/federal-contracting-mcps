@@ -18,6 +18,7 @@ import {
   type AttachmentsBucket,
   type RawAttachmentBundle,
 } from "./attachments.ts";
+import {changedWords} from "./word-diff.ts";
 
 // Hosted SAM.gov tools query separate D1 mirrors of public opportunities,
 // entity registrations and exclusions. No SAM.gov API key is used.
@@ -2352,16 +2353,30 @@ const NOTICE_BATCHES: BatchSpec[] = [
 ];
 const ATTACHMENT_ARGS = ["attachment_index", "attachment_filename", "attachment_offset", "attachment_max_chars"];
 export const ARCHIVED_NOTICE_DOWN = "The 6-year archive of older SAM.gov notices is temporarily unavailable, so this notice can't be looked up there right now. Active notices still work.";
+/** Cuts each description edit in a tool answer down to the words that changed. The Explorer calls
+ *  getOpportunity itself and keeps the stored diff. */
+export function trimChangeHistory(answer: Row): Row {
+  const history = answer.revision_history as Row[] | undefined;
+  const edited = history?.filter(c => typeof c.description_diff === "string") ?? [];
+  if (!edited.length) return answer;
+  const length = (v: Row | undefined) => typeof v?.description_length === "number" ? v.description_length : undefined;
+  const texts = changedWords(edited.map(c => ({
+    diff: c.description_diff, oldLength: length(c.old_values), newLength: length(c.new_values),
+  })), answer.description);
+  const byChange = new Map(edited.map((c, i) => [c, texts[i]]));
+  return {...answer, revision_history: history!.map(c => byChange.has(c) ? {...c, description_diff: byChange.get(c)} : c)};
+}
+
 /** get_opportunity as the tool runs it: one notice, or up to MAX_BATCH_NOTICES in one call (no attachment text). */
 export async function getOpportunities(db: Database, args: Args, now = new Date(), historyDb?: Database, historyDbOlder?: Database, attachmentsR2?: AttachmentsBucket): Promise<Row> {
   const batch = batchRequest(args, NOTICE_BATCHES);
-  if (!batch) return getOpportunity(db, args, now, historyDb, historyDbOlder, attachmentsR2);
+  if (!batch) return trimChangeHistory(await getOpportunity(db, args, now, historyDb, historyDbOlder, attachmentsR2) as Row);
   const used = ATTACHMENT_ARGS.filter(k => args[k] !== undefined && args[k] !== null);
   if (used.length) throw new ToolError(`${used.join(", ")} ${used.length === 1 ? "works" : "work"} with one notice only. Read attachment text with a single notice_id call.`);
   // A notice only the archive could answer reports its own error while the archive is down; the others still answer.
   let archiveDown = false;
   const lookUp = async (one: Args): Promise<Row> => {
-    const run = () => getOpportunity(db, one, now, historyDb, historyDbOlder, attachmentsR2) as Promise<Row>;
+    const run = async () => trimChangeHistory(await getOpportunity(db, one, now, historyDb, historyDbOlder, attachmentsR2) as Row);
     try {
       return await run().catch(async error => {
         if (!(error instanceof HistoryOriginError) || !originUnreachable(error)) throw error;
