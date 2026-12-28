@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
+import {handleExplorerApi} from "../src/explorer-api.ts";
 import {agencyPredicate, exactArchivedAgency, searchOpportunities, summarizeOpportunities, type Database} from "../src/tools.ts";
 
 function sqliteDb(schemaFile: string, seen?: string[]): {raw: DatabaseSync; db: Database} {
@@ -93,4 +94,19 @@ test("archived agency searches, keyword searches and counts seek the names inste
   // Earlier versions are not in the name list, so they are still matched as text.
   const all: any = await searchOpportunities(act, {include_archived: true, agency: "DLA Aviation", include_earlier_versions: true}, NOW, hist.db);
   assert.equal(all.archived_matches, 4);
+});
+
+test("SAM Explorer seeks the archived names too, with the same totals", async () => {
+  const {act, hist, sql} = fixture();
+  const get = async (path: string): Promise<any> => {
+    const url = new URL(`https://sam.1102tools.com/api/explorer/${path}`);
+    const res = await handleExplorerApi(new Request(url), url, act, [hist.db], null, "test");
+    assert.equal(res.status, 200, path);
+    return path.startsWith("export") ? res.text() : res.json();
+  };
+  assert.equal((await get("search?agency=DLA+Aviation&scope=archived")).total_matches, 2);
+  assert.equal((await get("overview?agency=DLA+Aviation&scope=archived&naics_codes=541512")).archived_matches ?? 0, 0);
+  assert.equal((await get("export.csv?agency=Bureau+of+Prisons&scope=archived")).trim().split("\r\n").length, 2);
+  assert.ok(sql.some(q => q.includes("INDEXED BY arch_subtier_posted") && q.includes("o.sub_tier IN")));
+  assert.ok(!sql.some(q => /LIKE \?/.test(q)), "no LIKE scan of the archive");
 });

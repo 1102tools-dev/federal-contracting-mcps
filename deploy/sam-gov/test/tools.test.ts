@@ -1193,12 +1193,12 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   }
 
   // 4. 3,000-row search cap and export.csv parity, Excel safety, and cache hit headers
-  assert.equal(dlBody.max_window, 3000);
+  assert.equal(dlBody.max_window, 5000);
   const ok2999 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?offset=2999&limit=1"), env);
   assert.equal(ok2999.status, 200);
-  const bad3000 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?offset=3000&limit=1"), env);
-  assert.equal(bad3000.status, 400);
-  const badCsvLimit = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?limit=3001"), env);
+  const bad5000 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/search?offset=5000&limit=1"), env);
+  assert.equal(bad5000.status, 400);
+  const badCsvLimit = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?limit=5001"), env);
   assert.equal(badCsvLimit.status, 400);
 
   const csvAct = database(true, [
@@ -1247,8 +1247,8 @@ test("Explorer API validates bad filters with 400, excludes archived rows from o
   // Silent Edits offset cap matches MAX_SEARCH_WINDOW - 1 (2,999)
   const chg2500 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/changes?offset=2500&limit=25"), csvEnv);
   assert.equal(chg2500.status, 200);
-  const chg3000 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/changes?offset=3000&limit=25"), csvEnv);
-  assert.equal(chg3000.status, 400);
+  const chg5000 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/changes?offset=5000&limit=25"), csvEnv);
+  assert.equal(chg5000.status, 400);
 
   const csvRes2 = await worker.fetch(new Request("https://sam.1102tools.com/api/explorer/export.csv?agency=ARMY&limit=5"), csvEnv);
   assert.equal(csvRes2.headers.get("X-1102tools-Cache"), "hit");

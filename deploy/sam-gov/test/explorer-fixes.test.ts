@@ -143,7 +143,7 @@ test("D2: a NAICS code outside one database's top 15 still carries that database
   assert.equal(body.facets.naics[0].value, "334516");
 });
 
-test("D4 + D9: cached CSV keeps its byte-order mark; pages never run past the 3,000 window", async () => {
+test("D4 + D9: cached CSV keeps its byte-order mark; pages never run past the 5,000 window", async () => {
   const store = new Map<string, Response>();
   const cache = {
     async match(k: Request) { const r = store.get(k.url); return r ? r.clone() : undefined; },
@@ -157,10 +157,10 @@ test("D4 + D9: cached CSV keeps its byte-order mark; pages never run past the 3,
   assert.deepEqual([...secondBytes.slice(0, 3)], [0xef, 0xbb, 0xbf]);
   assert.equal(secondBytes.length, first.length);
 
-  const res = await get(env, "search?scope=active&offset=2999&limit=50");
+  const res = await get(env, "search?scope=active&offset=4999&limit=50");
   assert.equal(res.status, 200);
   const body: any = await res.json();
-  assert.ok(body.offset + body.returned <= 3000);
+  assert.ok(body.offset + body.returned <= 5000);
 });
 
 test("SAM-4/EXP-6: duplicate notice_types and set_aside_codes do not double-count archived rollups", async () => {
@@ -289,7 +289,7 @@ test("Silent Edits P0 + P1 #4 + P2: /changes uses covering index deferred-rowid 
   const kwBody: any = await kwRes.json();
   assert.equal(kwBody.total, 2);
   assert.equal(kwBody.returned, 1);
-  assert.equal(kwBody.max_window, 3000);
+  assert.equal(kwBody.max_window, 5000);
   assert.equal(kwBody.has_more, true);
   assert.equal(kwBody.changes[0].solicitation_number, "GSA-MAS-2");
   assert.ok(seen.some(sql => /INDEXED BY chg_fts_cover/i.test(sql)), "FTS query must use chg_fts_cover covering index");

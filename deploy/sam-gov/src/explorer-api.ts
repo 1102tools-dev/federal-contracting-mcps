@@ -1,4 +1,5 @@
-import {activeFilterIndex, agencyKnownNowhere, agencyListPredicate, agencyMissNote, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, solicitationMatchSql, solicitationNumberForms, ToolError, type Database, trimChangeHistory} from "./tools.ts";
+import {archivedAgencyTriples} from "./agency-suggest.ts";
+import {activeFilterIndex, agencyKnownNowhere, agencyListPredicate, agencyMissNote, agencyPredicate, archivedOnSamDate, canonicalDepartment, canonicalSubTier, exactArchivedAgency, type ExactAgency, expandAgencyTerms, ftsQuery, getDataStatus, getOpportunity, notArchivedOnSamClause, NOTICE_TYPES, parentSubTierForOfficeAgency, resolveAgencyTerms, SET_ASIDE_CODES, solicitationMatchSql, solicitationNumberForms, ToolError, type Database, trimChangeHistory} from "./tools.ts";
 import {isAuthenticatedMonitor} from "../../shared/edge.ts";
 import {easternDate} from "./data-freshness.ts";
 import {FEW_MATCHES, keywordSuggestions} from "./keyword-variants.ts";
@@ -152,7 +153,7 @@ function parseIntParam(raw: string | null, fieldName: string, fallback: number, 
 
 const SET_ASIDE_WITH_UNSPEC = [...SET_ASIDE_CODES, "(Unspecified)"];
 const SOL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9/_.-]{2,63}$/;
-const MAX_SEARCH_WINDOW = 3000;
+const MAX_SEARCH_WINDOW = 5000;
 
 export interface FilterInput {
   scope: "both" | "active" | "archived";
@@ -166,6 +167,8 @@ export interface FilterInput {
   agency_terms?: string[];
   /** Set by resolveFilterAgency when no current or archived agency name has the agency text: nothing to scan. */
   agency_nowhere?: boolean;
+  /** The agency text as the archive's own names, so archive queries seek an index instead of reading every notice. */
+  agency_exact?: ExactAgency;
   /** One state code, or several joined by commas (any of them). */
   office_state?: string;
   place_of_performance_state?: string;
@@ -238,6 +241,15 @@ async function resolveFilterAgency(db: Database, f: FilterInput, historyDbs: Dat
   if (f.agency && f.agency_terms.length) {
     const shards = f.scope === "active" ? [] : historyDbs;
     f.agency_nowhere = await agencyKnownNowhere(db, f.agency_terms, shards);
+    const text = f.agency_terms[0];
+    // % and _ are wildcards in the Explorer's agency text, which exact names cannot follow.
+    if (shards.length && !f.agency_nowhere && f.agency_terms.length === 1 && !/[%_]/.test(text)
+      && !canonicalDepartment(f.agency) && !canonicalSubTier(f.agency) && !parentSubTierForOfficeAgency(f.agency)) {
+      try {
+        const triples = (await Promise.all(shards.map((h, i) => archivedAgencyTriples(h, i)))).flat();
+        f.agency_exact = exactArchivedAgency(text, triples);
+      } catch { /* the names could not be read: match the text as before */ }
+    }
   }
   return f;
 }
@@ -264,6 +276,7 @@ function facetFromSql(q: SqlParts, f: FilterInput, archivedTable: boolean): stri
   if (canonicalSubTier(f.agency) || parentSubTierForOfficeAgency(f.agency)) {
     return "archived_opportunities o INDEXED BY arch_subtier_posted";
   }
+  if (f.agency_exact) return `archived_opportunities o INDEXED BY ${f.agency_exact.index}`;
   if (!f.agency) {
     if (f.office_state) return "archived_opportunities o INDEXED BY arch_state_posted";
     if (f.place_of_performance_state) return "archived_opportunities o INDEXED BY arch_pop_state_posted";
@@ -413,7 +426,7 @@ function buildSql(f: FilterInput, now: Date, archivedTable: boolean, archiveDay 
       where.push("1 = 0");
       emptyMatch = true;
     } else {
-      const ap = agencyListPredicate(f.agency_terms ?? [f.agency]);
+      const ap = (archivedTable ? f.agency_exact : undefined) ?? agencyListPredicate(f.agency_terms ?? [f.agency]);
       where.push(ap.sql);
       params.push(...ap.params);
     }
@@ -1137,7 +1150,7 @@ async function queryMergedSearch(
       ? targetDb.prepare(
           `WITH cand AS MATERIALIZED (
              SELECT o.rowid AS _rid, COALESCE(o.posted_date, '') AS _pd
-             FROM archived_opportunities o INDEXED BY arch_facets${q.whereSql}
+             FROM archived_opportunities o INDEXED BY ${f.agency_exact?.index ?? "arch_facets"}${q.whereSql}
            ),
            totals AS (
              SELECT COUNT(_rid) AS _n FROM cand
@@ -1531,7 +1544,7 @@ function formatMdCurrency(val: unknown): string {
   });
 }
 
-/** Handles GET /api/explorer/export.csv — RFC 4180 UTF-8 (with BOM) CSV export of up to 3,000 matching notices. */
+/** Handles GET /api/explorer/export.csv — RFC 4180 UTF-8 (with BOM) CSV export of up to 5,000 matching notices. */
 async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null): Promise<CsvExportPayload> {
   const f = await resolveFilterAgency(db, parseFilters(sp), historyDbs);
   const sort = resolveExplorerSort(sp, f);
@@ -1581,7 +1594,7 @@ async function handleExportCsv(db: Database, historyDbs: Database[], sp: URLSear
   };
 }
 
-/** Handles GET /api/explorer/export.md — LLM- and notebook-ready Markdown export of up to 3,000 matching notices. */
+/** Handles GET /api/explorer/export.md — LLM- and notebook-ready Markdown export of up to 5,000 matching notices. */
 async function handleExportMd(db: Database, historyDbs: Database[], sp: URLSearchParams, now: Date, memStampKey: string | null = null): Promise<MdExportPayload> {
   const f = await resolveFilterAgency(db, parseFilters(sp), historyDbs);
   const sort = resolveExplorerSort(sp, f);
