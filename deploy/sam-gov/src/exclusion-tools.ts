@@ -188,7 +188,7 @@ export async function getPublicDataStatus(db: Database, now = new Date(), exclus
     const updatesThrough = kind === "entities" && typeof row?.updates_through === "string" ? row.updates_through : null;
     const freshness = updatesThrough ? dataFreshness("entity_updates", updatesThrough, now) : dataFreshness(kind as "entities" | "exclusions", row?.file_date, now);
     const caveats = entityCaveats(updatesThrough, {fileDate: row?.file_date, backfillAt: row?.api_backfill_at});
-    const notes = [...freshness.notes, ...(kind === "entities" ? [...caveats, ...(missing > 0 ? [`${missing} malformed source ${missing === 1 ? "row was" : "rows were"} quarantined and ${missing === 1 ? "is" : "are"} missing from this hosted copy; coverage is incomplete.`] : [])] : [...CAVEATS])];
+    const notes = [...freshness.notes, ...(kind === "entities" ? [...caveats, ...(missing > 0 ? [`${missing} malformed source ${missing === 1 ? "row was" : "rows were"} quarantined and ${missing === 1 ? "is" : "are"} missing here; coverage is incomplete.`] : [])] : [...CAVEATS])];
     if (row?.refreshing) notes.push(kind === "entities"
       ? "SAM.gov public entity data is refreshing; try again in about 30 minutes. The listed source describes the last completed refresh."
       : "SAM.gov public exclusions data is refreshing; try again in about 10 minutes. The listed source describes the last completed refresh.");

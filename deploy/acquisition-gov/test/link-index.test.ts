@@ -340,7 +340,7 @@ test("with the origin server down, the Worker answers lists from the link index 
   const body = JSON.parse(await response.text());
   assert.equal(body.result.isError, false, body.result.content[0].text);
   assert.equal(body.result.structuredContent.warnings.at(-1), indexNote(ix.as_of));
-  assert.match(indexNote(ix.as_of), /^The 1102tools copy of Acquisition\.gov is unavailable right now/);
+  assert.match(indexNote(ix.as_of), /^This answer comes from a list of titles, numbers and links as of/);
   assert.ok(body.result.structuredContent.results.length > 0);
   assert.ok(seen.every(url => url.includes("acquisition-gov-origin")), seen.join(" "));
   assert.deepEqual(calls, ["GET"]);

@@ -34,9 +34,9 @@ export const ENTITY_ORIGIN_TIMEOUT_MS = 6_000;
 /** All origin requests of one tool call, its retry included, share this budget, so a slow origin is never sent a
  *  second heavy query while it may still be running the first. */
 export const ENTITY_ORIGIN_BUDGET_MS = 8_000;
-export const ENTITY_ORIGIN_DEGRADED_NOTE = "The daily-updated SAM.gov entity copy is temporarily unavailable, so this answer comes from the monthly public file (degraded): registrations renewed, changed or excluded since that file are not reflected. Confirm on SAM.gov or try again shortly.";
+export const ENTITY_ORIGIN_DEGRADED_NOTE = "Daily SAM.gov registration updates are temporarily unavailable, so this answer comes from the monthly public file (degraded): registrations renewed, changed or excluded since that file are not reflected. Confirm on SAM.gov or try again shortly.";
 
-export const EXCLUSION_ORIGIN_DEGRADED_NOTE = "The origin server's SAM.gov exclusions copy is temporarily unavailable, so this answer comes from the backup copy of SAM.gov's public exclusions file (degraded); it can be a day behind. Check file_date, and confirm on SAM.gov or try again shortly.";
+export const EXCLUSION_ORIGIN_DEGRADED_NOTE = "The latest SAM.gov exclusions update is temporarily unavailable, so this answer comes from an earlier SAM.gov public exclusions file (degraded); it can be a day behind. Check file_date, and confirm on SAM.gov or try again shortly.";
 
 export type OriginDataset = "entities" | "exclusions";
 type OriginEnv = {ENTITY_ORIGIN?: string; EXCLUSION_ORIGIN?: string; HISTORY_ORIGIN_URL?: string; ORIGIN_SECRET?: string};
