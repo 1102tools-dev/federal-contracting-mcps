@@ -16,7 +16,20 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 git fetch -q "$URL" +refs/heads/main:refs/approve/main
 git fetch -q "$URL" '+refs/approvals/main:refs/approve/last' 2>/dev/null || git update-ref -d refs/approve/last
 main=$(git rev-parse refs/approve/main)
-last=$(git rev-parse -q --verify 'refs/approve/last^{commit}' || true)
+# The approval on GitHub counts only if this key made it, as on the origin server.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+echo "origin-approver namespaces=\"git\" $(cut -d' ' -f1,2 "$KEY.pub")" > "$tmp/signers"
+last=""
+if git rev-parse -q --verify refs/approve/last >/dev/null; then
+  if [[ $(git cat-file -t refs/approve/last) == tag && $(git cat-file tag refs/approve/last | sed -n 3p) == 'tag origin-main' ]] \
+    && git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$tmp/signers" -c gpg.program=false -c gpg.x509.program=false \
+      verify-tag refs/approve/last >/dev/null 2>&1; then
+    last=$(git rev-parse 'refs/approve/last^{commit}')
+  else
+    echo "WARNING: the approval on GitHub was not made with this key. The origin server ignores it; find out who put it there." >&2
+  fi
+fi
 target=$(git rev-parse --verify "${1:-$main}^{commit}")
 git merge-base --is-ancestor "$target" "$main" || { echo "$target is not on GitHub's main" >&2; exit 1; }
 if [[ -n $last ]] && git merge-base --is-ancestor "$target" "$last"; then
@@ -33,8 +46,6 @@ fi
 (($#)) || { echo "To sign: scripts/approve_origin.sh ${target:0:9}"; exit 0; }
 
 # ssh-keygen asks this helper for the passphrase; it is never printed or stored.
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 printf '#!/bin/sh\nexec security find-generic-password -s "%s" -w\n' "$PASS_ITEM" > "$tmp/ask"
 chmod 700 "$tmp/ask"
 export SSH_ASKPASS=$tmp/ask SSH_ASKPASS_REQUIRE=force
