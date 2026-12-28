@@ -160,6 +160,47 @@ export async function archivedAgencyNames(historyDb: Database, shard = 0): Promi
   return names;
 }
 
+/** One department / sub-tier / office combination on a latest-version archived notice, as written in the archive. */
+export type AgencyTriple = [department: string | null, sub_tier: string | null, office: string | null];
+
+const tripleMemo = new Map<string, AgencyTriple[]>();
+
+/** Every department / sub-tier / office combination on a latest-version archived notice (about 3,700 in December
+ *  2026), exactly as written, from one archive shard. Kept per archive load like archivedAgencyNames. Throws when
+ *  the shard cannot be read; the caller then searches as before. */
+export async function archivedAgencyTriples(historyDb: Database, shard = 0): Promise<AgencyTriple[]> {
+  const s = await historyDb.prepare("SELECT key, value FROM history_status WHERE key IN ('loaded_at', 'file_date', 'retention_cutoff_posted_date')")
+    .bind().all<{key: string; value: string}>();
+  const loaded = s.results.map(r => `${r.key}=${r.value}`).sort().join("&");
+  if (!loaded) throw new Error("archive shard has no load stamp");
+  const stamp = `shard${shard}&${loaded}`;
+  const hit = tripleMemo.get(stamp);
+  if (hit) return hit;
+  const cache = (globalThis as {caches?: {default?: CacheLike}}).caches?.default;
+  const cacheKey = new Request(`https://explorer-cache.sam.1102tools.com/archived-agency-triples-v1/${encodeURIComponent(stamp)}`);
+  const keep = (triples: AgencyTriple[]) => {
+    if (tripleMemo.size >= 4) tripleMemo.clear();
+    tripleMemo.set(stamp, triples);
+    return triples;
+  };
+  if (cache) {
+    const cached = await cache.match(cacheKey).catch(() => undefined);
+    const triples = cached ? await cached.json().catch(() => null) as AgencyTriple[] | null : null;
+    if (Array.isArray(triples) && triples.length) return keep(triples);
+  }
+  const res = await historyDb.prepare(
+    "SELECT department, sub_tier, office FROM archived_opportunities INDEXED BY arch_facets WHERE is_latest = 1 GROUP BY department, sub_tier, office",
+  ).bind().all<{department: string | null; sub_tier: string | null; office: string | null}>();
+  const triples = res.results.map((r): AgencyTriple => [r.department, r.sub_tier, r.office]);
+  if (!triples.length) throw new Error("archive shard has no agency names");
+  if (cache) {
+    await cache.put(cacheKey, new Response(JSON.stringify(triples), {
+      headers: {"Content-Type": "application/json", "Cache-Control": "public, max-age=86400"},
+    })).catch(() => {});
+  }
+  return keep(triples);
+}
+
 /** Closest current names for agency text that matched nothing; [] when none come close or the list can't be read. */
 export async function agencySuggestions(db: Database, agency: string | undefined): Promise<string[]> {
   if (!agency?.trim()) return [];
