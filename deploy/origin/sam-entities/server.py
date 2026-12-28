@@ -24,12 +24,21 @@ from __future__ import annotations
 import asyncio
 import collections
 import concurrent.futures
+import ctypes
 import json
 import os
-import sqlite3
 import threading
 import time
 from typing import Any
+
+# SQLite counts every allocation under one process-wide lock, so name searches running at the same time wait for
+# each other: six took 8.9 s together, and 0.5 s with the counting off. It can only be turned off before SQLite
+# starts, which importing sqlite3 does. SQLITE_CONFIG_MEMSTATUS is 9.
+try:
+    ctypes.CDLL("libsqlite3.so.0").sqlite3_config(ctypes.c_int(9), ctypes.c_int(0))
+except (OSError, AttributeError):  # another platform's library name: slower, never wrong
+    pass
+import sqlite3  # noqa: E402
 
 from starlette.applications import Starlette
 from starlette.requests import Request
