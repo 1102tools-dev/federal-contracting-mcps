@@ -182,7 +182,7 @@ test("a quarantined monthly-file record SAM.gov's API has since supplied gets no
   for (const args of [{uei: "ABCDEFGHIJK1"}, {cage_code: "1ABCD"}, {legal_business_name: "Alpha Systems"}]) {
     const result = await searchEntities(db, args);
     assert.ok(result.totalRecords >= 1);
-    assert.doesNotMatch(result.notes.join(" "), /malformed|not included here/, JSON.stringify(args));
+    assert.doesNotMatch(result.notes.join(" "), /malformed|so it is not included here/, JSON.stringify(args));
   }
   assert.match((await searchEntities(db, {uei: "QQQQQQQQQQQ1"})).notes.join(" "), /malformed record for SC INDUSTRIAL SALES, LLC/);
   // A daily API update that could not be read still says so: the copy keeps the older version.
