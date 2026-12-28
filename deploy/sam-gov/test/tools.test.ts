@@ -419,7 +419,7 @@ test("a tool call over the per-minute limit gets a readable answer the AI can re
   const body = await response.json() as any;
   assert.equal(body.id, 7);
   assert.equal(body.result.isError, true);
-  assert.match(body.result.content[0].text, /hosted SAM\.gov limit of 120 calls per minute from your connection/);
+  assert.match(body.result.content[0].text, /hosted SAM\.gov limit of 600 calls per minute from your connection/);
 });
 
 test("a passing database failure is retried once without the caller seeing it", async (t) => {

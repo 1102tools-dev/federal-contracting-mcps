@@ -930,7 +930,7 @@ test("Wave 7: /mcp skips RATE_COUNTER DO RPC on L1 cache hits and enforces it on
   const j3: any = await r3.json();
   assert.equal(j3.id, 1);
   assert.equal(j3.result?.isError, true);
-  assert.match(j3.result.content[0].text, /hosted SAM\.gov limit of 120 calls per minute/);
+  assert.match(j3.result.content[0].text, /hosted SAM\.gov limit of 600 calls per minute/);
 });
 
 test("Wave 8: /changes slims description_diff by default (opt-in ?include_diffs=1), uses chg_subtier_detected, and Explorer routes new covering archive indexes + narrows FTS CTE", async () => {

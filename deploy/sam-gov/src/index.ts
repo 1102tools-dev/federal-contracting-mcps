@@ -586,6 +586,13 @@ function withExplorerCors(request: Request, response: Response): Response {
   return new Response(response.body, {status: response.status, headers});
 }
 
+/** Tool calls a minute for one person or address; past it a call waits for its turn. Raised from 120 on
+ *  December 28, 2026: every answer comes from the origin server's own copy, which took 3,000 mixed searches a
+ *  minute with no error and a 95th percentile of 0.09 s. */
+const CALLS_PER_MINUTE = 600;
+/** SAM Explorer page requests a minute for one address, answers already in the edge cache not counted. */
+const EXPLORER_PER_MINUTE = 120;
+
 async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
@@ -598,9 +605,9 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
     return handleAlertsApi(request, url, withNoticesDb(env));
   }
   if (url.pathname.startsWith("/api/explorer/")) {
-    if (request.method !== "OPTIONS" && !await withinLocalLimit(request, env, waitUntil)) return withExplorerCors(request, await rateLimited(request, "SAM.gov", 120));
+    if (request.method !== "OPTIONS" && !await withinLocalLimit(request, env, waitUntil)) return withExplorerCors(request, await rateLimited(request, "SAM.gov", EXPLORER_PER_MINUTE));
     const onExplorerCacheMiss = request.method !== "OPTIONS" && env.RATE_COUNTER
-      ? async () => (await withinExactLimit(request, null, env, 120, waitUntil) ? null : withExplorerCors(request, await rateLimited(request, "SAM.gov", 120)))
+      ? async () => (await withinExactLimit(request, null, env, EXPLORER_PER_MINUTE, waitUntil) ? null : withExplorerCors(request, await rateLimited(request, "SAM.gov", EXPLORER_PER_MINUTE)))
       : undefined;
     const box: BoxFirstTrace = {origin: 0, backup: 0};
     const db = noticesDb(env, readSession(env.DB), box);
@@ -633,7 +640,7 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   }
   const origin = request.headers.get("Origin");
   if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
-  if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "SAM.gov", 120);
+  if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "SAM.gov", CALLS_PER_MINUTE);
   if (url.pathname === "/health") {
     if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
     const {backend: historyBackend} = resolveHistoryDbs(env);
@@ -667,11 +674,11 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   const trace: CallTrace = {requestId: mintRequestId()};
   const bodyBuf = env.RATE_COUNTER ? new TextEncoder().encode(body).buffer : null;
   const onCacheMiss = env.RATE_COUNTER
-    ? () => withinExactLimit(request, bodyBuf, env, 120, waitUntil)
+    ? () => withinExactLimit(request, bodyBuf, env, CALLS_PER_MINUTE, waitUntil)
     : undefined;
   const response = await handleMessage(message as Message, env, trace, waitUntil, onCacheMiss);
   // The body was already read: hand it over, so the answer is a tool error with this request's id.
-  if (trace.rateLimited) return rateLimited(request, "SAM.gov", 120, waitUntil, new TextEncoder().encode(body).buffer as ArrayBuffer);
+  if (trace.rateLimited) return rateLimited(request, "SAM.gov", CALLS_PER_MINUTE, waitUntil, new TextEncoder().encode(body).buffer as ArrayBuffer);
   if (!response) return new Response(null, {status: 202});
   const out = json(response);
   if (trace.cache) out.headers.set("X-1102tools-Cache", trace.cache);
