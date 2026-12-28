@@ -588,9 +588,20 @@ if ((want_extra)) && [[ -n $new_main ]]; then
     se_run=$(docker inspect -f "{{index .Config.Labels \"$LABEL\"}}" "$se_cid" 2>/dev/null || true)
     if [[ $se_run != "$se_tree" ]]; then
       build_tree_image sam-entities
+      # The image it ran stays tagged :prev; older ones go once the new one has started.
+      se_live=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/sam-entities:live" 2>/dev/null || true)
+      if [[ -n $se_live && $se_live != "$se_tree" ]]; then
+        docker tag "mcp-origin/sam-entities:live" "mcp-origin/sam-entities:prev"
+      fi
       docker tag "mcp-origin/sam-entities:$se_tree" "mcp-origin/sam-entities:live"
-      docker compose -f "$ROOT/compose.yaml" --profile entities up -d --no-deps sam-entities \
-        || needs_look "sam-entities: could not start $se_tree"
+      if docker compose -f "$ROOT/compose.yaml" --profile entities up -d --no-deps sam-entities; then
+        old_tags=$(docker image ls --format '{{.Tag}}' "mcp-origin/sam-entities" | grep -vxE "live|prev|$se_tree" || true)
+        if [[ -n $old_tags ]]; then
+          printf '%s\n' "$old_tags" | sed "s|^|mcp-origin/sam-entities:|" | xargs docker image rm -f >/dev/null || true
+        fi
+      else
+        needs_look "sam-entities: could not start $se_tree"
+      fi
     fi
   fi
 
