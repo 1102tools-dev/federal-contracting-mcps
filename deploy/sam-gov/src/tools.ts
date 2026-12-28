@@ -1,5 +1,5 @@
 import {batchRequest, runBatch, MAX_BATCH_NOTICES, type BatchSpec} from "./batch.ts";
-import {agencySuggestionNote, archivedAgencyNames, closestAgencyNames, currentAgencyNames, type NameCount} from "./agency-suggest.ts";
+import {agencySuggestionNote, archivedAgencyNames, archivedAgencyTriples, closestAgencyNames, currentAgencyNames, type AgencyTriple, type NameCount} from "./agency-suggest.ts";
 import {FEW_MATCHES, keywordSuggestions} from "./keyword-variants.ts";
 import {assumedDeadlineOffset, dataFreshness, easternDate, easternTimestamp, easternToUtcIso, isEasternOffsetAt} from "./data-freshness.ts";
 import {ENTITY_TOOL, searchEntities} from "./entity-tools.ts";
@@ -719,6 +719,77 @@ export async function agencyKnownNowhere(db: Database, terms: string[], historyD
   }
 }
 
+/** Most exact names one archive agency predicate may list; broader text is matched with LIKE as before. */
+const MAX_EXACT_AGENCY_NAMES = 200;
+
+/** Whether agencyNamePredicate's LIKE clauses for `agency` match a name: the same spellings, ASCII case only, and
+ *  runs of spaces read as one the same way. */
+function agencyNameTest(agency: string): (name: string | null) => boolean {
+  const fold = (t: string) => t.replace(/[A-Z]/g, c => c.toLowerCase());
+  const terms = expandAgencyTerms(agency).map(term => {
+    const spaced = /\s/.test(term.trim());
+    return {spaced, text: fold(spaced ? term.trim().replace(/\s+/g, " ") : term)};
+  });
+  return name => {
+    if (name === null) return false;
+    const raw = fold(name);
+    const single = raw.replaceAll("  ", " ").replaceAll("  ", " ");
+    return terms.some(t => (t.spaced ? single : raw).includes(t.text));
+  };
+}
+
+/** An archive agency predicate and the covering index it seeks. */
+export interface ExactAgency {sql: string; params: unknown[]; index: "arch_dept_posted" | "arch_subtier_posted"}
+
+/** The same rows as agencyPredicate over latest-version archived notices, written as exact names so SQLite seeks
+ *  arch_dept_posted or arch_subtier_posted. The LIKE form reads all 2.2 million archived notices (about half a
+ *  second of one core for each search); on December 27, 2026 one caller working down a list of agencies filled the
+ *  archive's lane with them and 95 searches ran past the 10-second limit. Undefined (use agencyPredicate) for text
+ *  that already seeks an index and text that matches too many names. */
+export function exactArchivedAgency(agency: string, triples: AgencyTriple[]): ExactAgency | undefined {
+  const located = officeWithState(agency);
+  const texts = located?.office ? [agency, located.office] : [agency];
+  if (texts.some(t => canonicalDepartment(t) || canonicalSubTier(t) || parentSubTierForOfficeAgency(t)
+    || agencyAliasKey(t).trim().toUpperCase() === "USACE")) return undefined;
+  const inList = (column: string, names: Set<unknown>) => `${column} IN (${[...names].map(() => "?").join(", ")})`;
+  const params: unknown[] = [];
+  const parts: string[] = [];
+  const matched = new Set<AgencyTriple>();
+  for (const [i, text] of texts.entries()) {
+    const test = agencyNameTest(text);
+    const names: [string, number, Set<string>][] = [["o.department", 0, new Set()], ["o.sub_tier", 1, new Set()], ["o.office", 2, new Set()]];
+    for (const triple of triples) {
+      for (const [, n, set] of names) {
+        if (!test(triple[n])) continue;
+        set.add(triple[n] as string);
+        matched.add(triple);
+      }
+    }
+    const used = names.filter(([, , set]) => set.size);
+    if (!used.length) continue;
+    const any = `(${used.map(([column, , set]) => inList(column, set)).join(" OR ")})`;
+    params.push(...used.flatMap(([, , set]) => [...set]));
+    if (i === 0) parts.push(any);
+    else {
+      parts.push(`(${any} AND o.office_state = ?)`);
+      params.push(located!.state);
+    }
+  }
+  if (!parts.length) return {sql: "1 = 0", params: [], index: "arch_subtier_posted"};
+  const seeks = ([["arch_dept_posted", "o.department", 0], ["arch_subtier_posted", "o.sub_tier", 1]] as const)
+    .map(([index, column, n]) => ({index, column, n, names: new Set([...matched].map(t => t[n]))}))
+    .filter(s => !s.names.has(null) && s.names.size <= MAX_EXACT_AGENCY_NAMES);
+  // Every notice of those departments (or sub-tiers) matches: the seek alone is the answer.
+  if (parts.length === 1 && !located) {
+    for (const s of seeks) {
+      if (triples.every(t => !s.names.has(t[s.n]) || matched.has(t))) return {sql: inList(s.column, s.names), params: [...s.names], index: s.index};
+    }
+  }
+  const narrow = seeks.at(-1); // by sub-tier unless a matching notice has none
+  if (!narrow || narrow.names.size + params.length > MAX_EXACT_AGENCY_NAMES) return undefined;
+  return {sql: `(${inList(narrow.column, narrow.names)} AND (${parts.join(" OR ")}))`, params: [...narrow.names, ...params], index: narrow.index};
+}
+
 /** Most agencies one comma list may name in the Explorer and in alerts. */
 export const MAX_AGENCY_LIST = 5;
 
@@ -997,7 +1068,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
       // The text is in no current or archived agency name (withAgencyShortCut): nothing to scan for.
       q.where.push("1 = 0");
     } else {
-      const ap = agencyPredicate(agency, undefined, {escapeWildcards: true});
+      const ap = (opts.archivedTable ? archivedAgencyOf(args) : undefined) ?? agencyPredicate(agency, undefined, {escapeWildcards: true});
       q.where.push(ap.sql);
       q.params.push(...ap.params);
     }
@@ -1119,6 +1190,8 @@ function facetFrom(q: Query, args: Args, archivedTable = false, groupBy?: string
   if (canonicalSubTier(agency) || parentSubTierForOfficeAgency(agency)) {
     return "archived_opportunities o INDEXED BY arch_subtier_posted";
   }
+  const exactAgency = archivedAgencyOf(args);
+  if (exactAgency) return `archived_opportunities o INDEXED BY ${exactAgency.index}`;
   const pscList = parsedList(args, "psc_codes");
   const naicsList = parsedList(args, "naics_codes");
   const setAsideList = parsedList(args, "set_aside_codes");
@@ -1172,6 +1245,8 @@ function sortedArchScanFrom(q: Query, args: Args): string {
   if (canonicalSubTier(agency) || parentSubTierForOfficeAgency(agency)) {
     return "archived_opportunities o INDEXED BY arch_subtier_posted";
   }
+  const exactAgency = archivedAgencyOf(args);
+  if (exactAgency) return `archived_opportunities o INDEXED BY ${exactAgency.index}`;
   const pscList = parsedList(args, "psc_codes");
   const naicsList = parsedList(args, "naics_codes");
   const setAsideList = parsedList(args, "set_aside_codes");
@@ -1689,7 +1764,7 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
     (archAgency !== undefined || isPscRangeOnly);
   const coveringWindowIndex = (!bool(args, "include_earlier_versions") && isPscRangeOnly)
     ? "arch_psc_posted"
-    : "arch_facets";
+    : archivedAgencyOf(args)?.index ?? "arch_facets";
   const archNoticeTypes = list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES);
   const useArchMultiTypeUnion =
     !hq.fts &&
@@ -2056,6 +2131,12 @@ async function withSpellingSuggestions<T extends {total_matches: number; notes: 
 /** Set on a copy of the arguments when the agency text matches no known department, sub-tier or office name. */
 const AGENCY_NOWHERE = Symbol("agency matches no known name");
 
+/** Set on a copy of the arguments when the agency text was turned into the archive's own names. */
+const ARCHIVED_AGENCY = Symbol("agency as exact archived names");
+function archivedAgencyOf(args: Args): ExactAgency | undefined {
+  return (args as {[ARCHIVED_AGENCY]?: ExactAgency})[ARCHIVED_AGENCY];
+}
+
 /** Marks args whose agency text matches no current or archived agency name, so the search answers at once with the
  *  closest names instead of scanning every notice for text no notice has (long agency text over the 6-year archive
  *  took about 5-7 s to answer zero). Totals are unchanged: such text matches no notice either way. */
@@ -2064,6 +2145,12 @@ async function withAgencyShortCut(db: Database, args: Args, historyDbs: Database
   if (agency === undefined || bool(args, "include_earlier_versions")) return args;
   const shards = bool(args, "include_archived") ? historyDbs : [];
   if (await agencyKnownNowhere(db, [agency], shards)) return Object.assign({...args}, {[AGENCY_NOWHERE]: true});
+  if (!shards.length || canonicalDepartment(agency) || canonicalSubTier(agency) || parentSubTierForOfficeAgency(agency)) return args;
+  try {
+    const triples = (await Promise.all(shards.map((h, i) => archivedAgencyTriples(h, i)))).flat();
+    const exact = exactArchivedAgency(agency, triples);
+    if (exact) return Object.assign({...args}, {[ARCHIVED_AGENCY]: exact});
+  } catch { /* the names could not be read: match the text as before */ }
   return args;
 }
 
