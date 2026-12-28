@@ -15,9 +15,9 @@ test("a single lookup is not a batch", () => {
   assert.equal(batchRequest({uei: UEI(1)}, SPECS), null);
 });
 
-test("batch limits: 20 UEIs, 10 names, one list, not with the single field", () => {
-  assert.equal(batchRequest({ueis: Array.from({length: 20}, (_, i) => UEI(i))}, SPECS)?.values.length, 20);
-  assert.throws(() => batchRequest({ueis: Array.from({length: 21}, (_, i) => UEI(i))}, SPECS), /at most 20 UEIs/);
+test("batch limits: 50 UEIs, 10 names, one list, not with the single field", () => {
+  assert.equal(batchRequest({ueis: Array.from({length: 50}, (_, i) => UEI(i))}, SPECS)?.values.length, 50);
+  assert.throws(() => batchRequest({ueis: Array.from({length: 51}, (_, i) => UEI(i))}, SPECS), /at most 50 UEIs/);
   assert.throws(() => batchRequest({entity_names: Array.from({length: 11}, (_, i) => `Acme ${i}`)}, SPECS), /at most 10 names/);
   assert.throws(() => batchRequest({ueis: [UEI(1)], entity_names: ["Acme"]}, SPECS), /one list per call/);
   assert.throws(() => batchRequest({ueis: [UEI(1)], uei: UEI(2)}, SPECS), /not both/);
@@ -62,7 +62,7 @@ test("an unexpected failure is not hidden as a per-lookup error", async () => {
 
 test("search_entities and search_exclusions validate the list before any lookup", async () => {
   const db = {prepare() {throw new Error("should not query");}} as any;
-  await assert.rejects(searchEntities(db, {ueis: Array.from({length: 21}, (_, i) => UEI(i))}), /at most 20 UEIs/);
+  await assert.rejects(searchEntities(db, {ueis: Array.from({length: 51}, (_, i) => UEI(i))}), /at most 50 UEIs/);
   await assert.rejects(searchEntities(db, {legal_business_names: Array.from({length: 11}, (_, i) => `Acme ${i}`)}), /at most 10 names/);
   await assert.rejects(searchExclusions(db, {ueis: [UEI(1)], uei: UEI(2)}), /not both/);
 });

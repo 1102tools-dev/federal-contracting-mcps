@@ -93,7 +93,7 @@ test("with the origin server down, reads of acquisition.gov are paced for everyo
     const over = await index.fetch(listParts(), productionEnv(namespace));
     assert.equal(over.headers.get(WALL_HEADER), "failover");
     assert.equal((await over.json() as any).result.content[0].text,
-      "The 1102tools copy of Acquisition.gov is down right now, so answers come straight from acquisition.gov, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
+      "Acquisition.gov answers are coming straight from acquisition.gov right now, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
     assert.equal(site.length, 1);
   });
 });

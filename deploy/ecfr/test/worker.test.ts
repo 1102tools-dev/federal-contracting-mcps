@@ -620,7 +620,7 @@ test("reserved Title 48 chapters say reserved; a single section over 4 MB says i
   assert.doesNotMatch(result.content[0].text, /section=/);
 });
 
-test("/privacy describes the 1102tools server with Cloudflare as the pass-through, in 1102tools voice", async () => {
+test("/privacy describes the 1102tools server, in 1102tools voice", async () => {
   const {worker} = recordingWorker();
   const res = await worker.fetch(new Request("https://ecfr.1102tools.com/privacy"), env());
   assert.equal(res.status, 200);
@@ -629,7 +629,7 @@ test("/privacy describes the 1102tools server with Cloudflare as the pass-throug
   assert.ok(!/\b(we|our|us)\b/i.test(text));
   assert.ok(!/plain\s+english/i.test(text));
   assert.match(text, /encrypted tunnel to a server 1102tools runs/);
-  assert.match(text, /If the 1102tools server is down, Cloudflare answers instead/);
+  assert.ok(!/my copy|own cop(y|ies)|backup|server is down/i.test(text));
 });
 
 test("ECFR-3, ECFR-5, ECFR-8: writing- version skips edge cache, punctuation term rejected, and /health checks D1 meta.version", async () => {

@@ -1647,15 +1647,15 @@ test("archived keyword search folds no-response counts and skips bm25 when not s
   assert.equal(sumFtsQueries.length, 1, "summarize runs a single GROUP BY scan per shard with folded no-response count");
 });
 
-test("SAM-6: include_archived caps offset + limit at 3,000", async () => {
+test("SAM-6: include_archived caps offset + limit at 5,000", async () => {
   const act = database(true, [notice(6001)]);
   const hist = historyDatabase([notice(6101, {posted_date: "2024-06-01", posted_at: "2024-06-01 10:00:00", archived_on: "2024-09-01", source_file: "FY2024.csv"})]);
   await assert.rejects(
-    () => searchOpportunities(act, {include_archived: true, offset: 2950, limit: 100}, NOW, hist),
-    (err: unknown) => err instanceof ToolError && /offset \+ limit up to 3000/.test(err.message),
+    () => searchOpportunities(act, {include_archived: true, offset: 4950, limit: 100}, NOW, hist),
+    (err: unknown) => err instanceof ToolError && /offset \+ limit up to 5000/.test(err.message),
   );
-  // Boundary: offset + limit === 3000 is allowed.
-  const ok = await searchOpportunities(act, {include_archived: true, offset: 2900, limit: 100}, NOW, hist);
+  // Boundary: offset + limit === 5000 is allowed.
+  const ok = await searchOpportunities(act, {include_archived: true, offset: 4900, limit: 100}, NOW, hist);
   assert.equal(ok.returned, 0);
 });
 
@@ -2575,4 +2575,13 @@ test("agency text that matches no SAM.gov name gets the closest real names, neve
   // Nothing close at all still says so instead of a bare zero.
   const nothing = await searchOpportunities(db, {agency: "Zzyzx Qwerty"}, NOW) as any;
   assert.ok(nothing.notes.some((n: string) => /No current SAM\.gov department, sub-tier or office name comes close/.test(n)), JSON.stringify(nothing.notes));
+});
+
+test("raised caps: 50 codes, offset 25,000 and 50,000 characters pass; one more is refused", async () => {
+  const db = database(true, [notice(6001)]);
+  const codes = (n: number) => Array.from({length: n}, (_, i) => String(541000 + i));
+  assert.equal((await searchOpportunities(db, {naics_codes: codes(50), offset: 25000}, NOW)).returned, 0);
+  await assert.rejects(searchOpportunities(db, {naics_codes: codes(51)}, NOW), /at most 50 values/);
+  await assert.rejects(searchOpportunities(db, {offset: 25001}, NOW), /from 0 to 25000/);
+  await assert.rejects(getOpportunity(db, {notice_id: "a".repeat(32), attachment_index: 0, attachment_max_chars: 50001}, NOW), /from 100 to 50000/);
 });

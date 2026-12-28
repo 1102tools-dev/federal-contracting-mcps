@@ -347,7 +347,7 @@ const DEAD_LINK = /^Acquisition\.gov returned HTTP (?:404|410)(?![\p{L}\p{N}_])/
 /** Each listed deviation's stored PDF fetch error, if any (a column of index_deviations queries). */
 const PDF_ERROR = `(SELECT error FROM sources WHERE snapshot = ${CURRENT} AND key = 'pdf:' || index_deviations.url) AS pdf_error`;
 export {PDF_ERROR as PDF_ERROR_SQL};
-const DEAD_LINK_NOTE = "Acquisition.gov answered 'not found' (HTTP 404) for this PDF link when the copy last checked it; "
+const DEAD_LINK_NOTE = "Acquisition.gov answered 'not found' (HTTP 404) for this PDF link when last checked it; "
   + "the document may have moved or been removed, so its text can't be read.";
 
 const agencyFilterOf = (agency: string | null) => (agency !== null && strip(agency) ? casefold(squash(agency)) : null);
@@ -512,7 +512,7 @@ async function listRfoAgencyDeviations(db: Database, args: Args): Promise<Py> {
   const duplicates = matches.length - new Set(matches.map(m => `${m.source_id} ${m.part}`)).size;
   if (duplicates) warnings.push(`The official index contains ${duplicates} duplicate entry or entries; they were preserved.`);
   if (dead) {
-    warnings.push(`${dead} listed link(s) are dead: Acquisition.gov answered 'not found' for the PDF when the copy last checked; `
+    warnings.push(`${dead} listed link(s) are dead: Acquisition.gov answered 'not found' for the PDF when last checked; `
       + "they are marked text_extraction_status 'unavailable'.");
   }
   return {source_url: sourceUrl, retrieved_at: retrievedAt, content_sha256: contentSha256,

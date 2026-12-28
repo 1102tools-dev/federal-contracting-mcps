@@ -31,10 +31,10 @@ export interface Env {
 }
 
 /** The note a pass-through answer carries (src/live.ts), kept here so the origin server never loads live.ts. */
-export const LIVE_NOTE = "The 1102tools copy of Acquisition.gov is unavailable right now, so this was read live from acquisition.gov.";
+export const LIVE_NOTE = "This was read live from acquisition.gov.";
 /** The note an answer from the link index carries (the copy's as-of date). */
 export const indexNote = (asOf: string) =>
-  `The 1102tools copy of Acquisition.gov is unavailable right now, so this answer comes from its saved list of titles, numbers and links as of ${asOf.slice(0, 10)}; acquisition.gov was not contacted.`;
+  `This answer comes from a list of titles, numbers and links as of ${asOf.slice(0, 10)}; acquisition.gov was not contacted.`;
 
 /** A pass-through session (src/live.ts) can answer from the link index alone first. */
 type PassThroughDatabase = Database & {fromSavedIndex?(): Promise<{db: Database; asOf: string} | null>};

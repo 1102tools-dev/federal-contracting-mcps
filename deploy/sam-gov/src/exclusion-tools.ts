@@ -15,7 +15,7 @@ const CAVEATS = [
 
 export const EXCLUSION_TOOL = {
   name: "search_exclusions",
-  description: "Check SAM.gov public exclusion/debarment records by UEI, CAGE, or name. To check a vendor list, pass ueis (up to 20) or entity_names (up to 10) in one call instead of one call per vendor. Filters combine. Searches the dated public extract, which is not a complete exclusion history; inactive or terminated historical records may be absent. Every result identifies the source file and date. No matches in the extract is not a live clearance or eligibility determination; confirm current status on SAM.gov.",
+  description: "Check SAM.gov public exclusion/debarment records by UEI, CAGE, or name. To check a vendor list, pass ueis (up to 50) or entity_names (up to 10) in one call instead of one call per vendor. Filters combine. Searches the dated public extract, which is not a complete exclusion history; inactive or terminated historical records may be absent. Every result identifies the source file and date. No matches in the extract is not a live clearance or eligibility determination; confirm current status on SAM.gov.",
   inputSchema: {
     type: "object",
     properties: {
@@ -188,7 +188,7 @@ export async function getPublicDataStatus(db: Database, now = new Date(), exclus
     const updatesThrough = kind === "entities" && typeof row?.updates_through === "string" ? row.updates_through : null;
     const freshness = updatesThrough ? dataFreshness("entity_updates", updatesThrough, now) : dataFreshness(kind as "entities" | "exclusions", row?.file_date, now);
     const caveats = entityCaveats(updatesThrough, {fileDate: row?.file_date, backfillAt: row?.api_backfill_at});
-    const notes = [...freshness.notes, ...(kind === "entities" ? [...caveats, ...(missing > 0 ? [`${missing} malformed source ${missing === 1 ? "row was" : "rows were"} quarantined and ${missing === 1 ? "is" : "are"} missing from this hosted copy; coverage is incomplete.`] : [])] : [...CAVEATS])];
+    const notes = [...freshness.notes, ...(kind === "entities" ? [...caveats, ...(missing > 0 ? [`${missing} malformed source ${missing === 1 ? "row was" : "rows were"} quarantined and ${missing === 1 ? "is" : "are"} missing here; coverage is incomplete.`] : [])] : [...CAVEATS])];
     if (row?.refreshing) notes.push(kind === "entities"
       ? "SAM.gov public entity data is refreshing; try again in about 30 minutes. The listed source describes the last completed refresh."
       : "SAM.gov public exclusions data is refreshing; try again in about 10 minutes. The listed source describes the last completed refresh.");

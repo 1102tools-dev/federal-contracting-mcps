@@ -205,7 +205,7 @@ test("a registration skipped from SAM.gov's daily API is described as the last g
   assert.ok(daily.notes.some((n: string) => /a newer SAM\.gov update for VOSTOCK LLC \(UEI QQQQQQQQQQQ2\) couldn't be read; this shows the last good version/i.test(n) && /check SAM\.gov/i.test(n)), JSON.stringify(daily.notes));
   assert.ok(!daily.notes.some((n: string) => /malformed record for VOSTOCK/.test(n)));
   const monthly = answer(await handleMessage(call("search_entities", {uei: "QQQQQQQQQQQ1"}), env));
-  assert.ok(monthly.notes.some((n: string) => /public file had a malformed record for SC INDUSTRIAL SALES, LLC \(UEI QQQQQQQQQQQ1\), so it is not in this hosted copy/.test(n)));
+  assert.ok(monthly.notes.some((n: string) => /public file had a malformed record for SC INDUSTRIAL SALES, LLC \(UEI QQQQQQQQQQQ1\), so it is not included here/.test(n)));
 });
 
 // ---- Logs ----

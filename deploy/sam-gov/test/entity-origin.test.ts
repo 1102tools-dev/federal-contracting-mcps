@@ -138,7 +138,7 @@ test("the quarantine note counts only skipped registrations missing from the cop
   const notes = async () => ((await getPublicDataStatus(db, NOW)) as any).entities.notes.join(" ");
   assert.doesNotMatch(await notes(), /quarantined|coverage is incomplete/);
   quarantine("RC9LFKC1MFU3");
-  assert.match(await notes(), /1 malformed source row was quarantined and is missing from this hosted copy; coverage is incomplete\./);
+  assert.match(await notes(), /1 malformed source row was quarantined and is missing here; coverage is incomplete\./);
   quarantine("QQQQQQQQQQQ1");
   assert.match(await notes(), /2 malformed source rows were quarantined and are missing/);
 });

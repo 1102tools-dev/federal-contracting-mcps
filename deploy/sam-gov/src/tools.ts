@@ -102,7 +102,11 @@ const NOTICE_ID = /^[0-9a-f]{32}$/i;
 
 const READ_ONLY = {readOnlyHint: true, destructiveHint: false, openWorldHint: false};
 const dateField = (description: string) => ({type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", description});
-const codeList = (description: string) => ({type: "array", items: {type: "string"}, maxItems: 20, description});
+/** Most NAICS or PSC codes one filter takes. */
+const MAX_CODES = 50;
+/** Furthest a page of results may start or end: active notices (about 22,000 in all), and with the archive included. */
+const MAX_OFFSET = 25_000, MAX_ARCHIVED_FETCH_WINDOW = 5_000;
+const codeList = (description: string) => ({type: "array", items: {type: "string"}, maxItems: MAX_CODES, description});
 
 const FILTERS = {
   keywords: {type: "string", maxLength: 300, description: "Words that must all appear in the title or full description. Put exact phrases in double quotes, e.g. zero trust \"cloud migration\". Word endings are matched loosely (bridge matches bridges)."},
@@ -133,7 +137,7 @@ export const TOOLS = [
         ...FILTERS,
         sort: {type: "string", enum: ["deadline", "newest", "relevance"], default: "deadline", description: "deadline (default for active-only searches): soonest upcoming response deadline first, with award notices, justifications, and undated notices after by newest posted date. newest (default when include_archived is true without keywords): most recently posted first. relevance (default when include_archived is true with keywords): best keyword match first (needs keywords)."},
         limit: {type: "integer", minimum: 1, maximum: 100, default: 25},
-        offset: {type: "integer", minimum: 0, maximum: 10000, default: 0},
+        offset: {type: "integer", minimum: 0, maximum: MAX_OFFSET, default: 0},
       },
       additionalProperties: false,
     },
@@ -152,7 +156,7 @@ export const TOOLS = [
         attachment_index: {type: "integer", minimum: 0, description: "0-based index from the attachments manifest to read extracted text for one attachment."},
         attachment_filename: {type: "string", maxLength: 300, description: "Filename from the attachments manifest to read extracted text for one attachment."},
         attachment_offset: {type: "integer", minimum: 0, default: 0, description: "Character offset into the selected attachment's extracted text (default 0)."},
-        attachment_max_chars: {type: "integer", minimum: 100, maximum: 30000, default: 12000, description: "Maximum characters of extracted attachment text to return per call (default 12000, max 30000)."},
+        attachment_max_chars: {type: "integer", minimum: 100, maximum: MAX_MCP_ATTACHMENT_MAX_CHARS, default: 12000, description: "Maximum characters of extracted attachment text to return per call (default 12000, max 50000)."},
       },
       additionalProperties: false,
     },
@@ -219,7 +223,7 @@ function list(args: Args, key: string, pattern: RegExp, hint: string, allowed?: 
   if (value === undefined || value === null || value === "") return [];
   if (typeof value === "string") value = value.split(",");
   if (!Array.isArray(value)) throw new ToolError(`${key} must be a list.`);
-  if (value.length > 20) throw new ToolError(`${key} accepts at most 20 values.`);
+  if (value.length > MAX_CODES) throw new ToolError(`${key} accepts at most ${MAX_CODES} values.`);
   return [...new Set(value.map(item => {
     const text = String(item).trim();
     const match = allowed?.find(a => a.toLowerCase() === text.toLowerCase()) ?? text;
@@ -1569,7 +1573,7 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
   const includeArchived = bool(args, "include_archived");
   const includePastDeadlines = bool(args, "include_past_deadlines");
   const limit = int(args, "limit", 25, 1, 100);
-  const offset = int(args, "offset", 0, 0, 10000);
+  const offset = int(args, "offset", 0, 0, MAX_OFFSET);
   const q = buildQuery(args, now, {includeArchivedMode: includeArchived});
   const explicitSort = str(args, "sort", 20);
   const sort = explicitSort ?? (includeArchived ? (q.fts ? "relevance" : "newest") : "deadline");
@@ -1695,14 +1699,14 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
       notes.push(`No active notices matched. Try fewer filters, a NAICS prefix,${past}${arch} or a wider date range.${historyDb ? ` Set include_archived to true to search the ${archWindow} archive.` : " Archived notices are not searchable here."}`);
     }
     const rawNext = offset + results.length < total ? offset + results.length : null;
-    if (rawNext !== null && rawNext > 10000) {
-      notes.push("Paging stops at offset 10,000; narrow filters (e.g. posted_from/posted_to, agency, or naics_codes) to inspect older matches.");
+    if (rawNext !== null && rawNext > MAX_OFFSET) {
+      notes.push("Paging stops at offset 25,000; narrow filters (e.g. posted_from/posted_to, agency, or naics_codes) to inspect older matches.");
     }
     return {
       total_matches: total,
       returned: results.length,
       offset,
-      next_offset: rawNext !== null && rawNext <= 10000 ? rawNext : null,
+      next_offset: rawNext !== null && rawNext <= MAX_OFFSET ? rawNext : null,
       data_as_of: asOf,
       ...freshness,
       results,
@@ -1712,7 +1716,6 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
   }
 
   // Cross-DB search across active DB + rolling 6-year archive shards in parallel
-  const MAX_ARCHIVED_FETCH_WINDOW = 3000;
   const fetchWindow = offset + limit;
   if (fetchWindow > MAX_ARCHIVED_FETCH_WINDOW) {
     throw new ToolError(

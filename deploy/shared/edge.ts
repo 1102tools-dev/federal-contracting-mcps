@@ -2249,7 +2249,7 @@ function waitWords(seconds: number): string {
  * marked turned away (logged as wall "failover"); during a cooldown it is a
  * tool error the government caused (wall "source"), logged like other calls. */
 export function failoverRefused(body: ArrayBuffer | null, pace: FailoverPace, refusal: FailoverRefusal, userAgent: string | null = null): Response {
-  const opening = `The 1102tools copy of ${pace.label} is down right now, so answers come straight from ${pace.site}`;
+  const opening = `${pace.label} answers are coming straight from ${pace.site} right now`;
   const rpc = rpcOf(body ? new TextDecoder().decode(body) : null);
   if (refusal.reason === "failover") {
     logTurnedAway(pace.label, "failover", body, userAgent);

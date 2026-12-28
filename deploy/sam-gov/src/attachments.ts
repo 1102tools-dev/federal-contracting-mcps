@@ -82,7 +82,7 @@ export interface AttachmentAllFilesPayload {
 }
 
 export const DEFAULT_MCP_ATTACHMENT_MAX_CHARS = 12_000;
-export const MAX_MCP_ATTACHMENT_MAX_CHARS = 30_000;
+export const MAX_MCP_ATTACHMENT_MAX_CHARS = 50_000;
 export const MAX_EXPLORER_SINGLE_FILE_CHARS = 500_000;
 export const MAX_EXPLORER_ALL_FILES_CHARS = 2_000_000;
 

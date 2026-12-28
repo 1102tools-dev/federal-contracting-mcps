@@ -9,7 +9,7 @@ import {batchRequest, runBatch, MAX_BATCH_NAMES, MAX_BATCH_UEIS, type BatchSpec}
 type Args = Record<string, unknown>;
 type Row = Record<string, any>;
 export const ENTITY_CAVEATS = [
-  "Entities who opted out of public display are not included in the hosted public mirror. No match does not establish that an entity is unregistered.",
+  "Entities who opted out of public display are not included here. No match does not establish that an entity is unregistered.",
   "Confirm current registration status on SAM.gov before relying on this monthly public extract.",
   "Active means the registration is active in this file, not that an SBA certification is current. SBA codes can remain after an 8(a) certification exit date; check certificationExitDate and confirm current certification with SBA before relying on it.",
 ];
@@ -33,7 +33,7 @@ const fromEntityApi = (raw: Row) => raw?.source === "entity_api";
 const stringField = (description: string, maxLength = 200) => ({type: "string", maxLength, description});
 export const ENTITY_TOOL = {
   name: "search_entities",
-  description: "Answer SAM registration and socioeconomic questions: women-owned/WOSB/EDWOSB, veteran-owned/SDVOSB, HUBZone, 8(a), and small business. Search SAM.gov's monthly public file, with registrations SAM.gov changed since updated daily, by UEI, CAGE, name, NAICS and state; filters combine. any_naics includes secondary codes. Search defaults Active; UEI/CAGE includes inactive. Use the labeled business or SBA code filters below. For NAICS-specific small-business status, request assertions or All and check sbaSmallBusiness; 2X means for-profit, not small. Codes and active registration do not prove current SBA certification; check certificationExitDate and confirm SBA/SAM.gov status. Public-display opt-outs are excluded. To check a list of companies, pass ueis (up to 20) or legal_business_names (up to 10) in one call instead of one call per company. Up to 10 records/page.",
+  description: "Answer SAM registration and socioeconomic questions: women-owned/WOSB/EDWOSB, veteran-owned/SDVOSB, HUBZone, 8(a), and small business. Search SAM.gov's monthly public file, with registrations SAM.gov changed since updated daily, by UEI, CAGE, name, NAICS and state; filters combine. any_naics includes secondary codes. Search defaults Active; UEI/CAGE includes inactive. Use the labeled business or SBA code filters below. For NAICS-specific small-business status, request assertions or All and check sbaSmallBusiness; 2X means for-profit, not small. Codes and active registration do not prove current SBA certification; check certificationExitDate and confirm SBA/SAM.gov status. Public-display opt-outs are excluded. To check a list of companies, pass ueis (up to 50) or legal_business_names (up to 10) in one call instead of one call per company. Up to 50 records/page.",
   inputSchema: {
     type: "object", properties: {
       uei: {type: "string", pattern: "^[A-Za-z0-9]{12}$", description: "Exact 12-character UEI."},
@@ -50,7 +50,7 @@ export const ENTITY_TOOL = {
       purpose_of_registration: {type: "string", enum: ["Z1", "Z2", "Z3", "Z4", "Z5"]},
       include_sections: {type: "array", items: {type: "string", enum: ["entityRegistration", "coreData", "assertions", "All"]}, description: "Public sections only. Defaults to entityRegistration + coreData; entityRegistration is always included."},
       page: {type: "integer", minimum: 0, maximum: 1000, default: 0},
-      size: {type: "integer", minimum: 1, maximum: 10, default: 10},
+      size: {type: "integer", minimum: 1, maximum: 50, default: 10},
     }, additionalProperties: false,
   },
   annotations: {title: "Search Entities", readOnlyHint: true, destructiveHint: false, openWorldHint: false},
@@ -111,7 +111,7 @@ function entity(row: Row, sections: Set<string>, now: Date, fileDate?: string | 
   if (registration && registrationExpiredSinceFile(registration.registrationStatus ?? row.registration_status, expiration, now)) {
     registration.registrationStatus = "Inactive";
     registration.registrationStatusNote = updatesThrough
-      ? `Listed as Active in this copy (updated through ${updatesThrough}), but this registration expired on ${String(expiration).slice(0, 10)}; SAM.gov marks a registration Inactive once it expires. A renewal shows here after the next daily update; confirm current status on SAM.gov.`
+      ? `Listed as Active here (updated through ${updatesThrough}), but this registration expired on ${String(expiration).slice(0, 10)}; SAM.gov marks a registration Inactive once it expires. A renewal shows here after the next daily update; confirm current status on SAM.gov.`
       : `Listed as Active in the ${fileDate ?? "monthly"} file, but this registration expired on ${String(expiration).slice(0, 10)}; SAM.gov marks a registration Inactive once it expires. A renewal after the file date appears only in the next monthly file; confirm current status on SAM.gov.`;
   }
   if (registration && !fromEntityApi(raw) && registration.registrationDate) registration.registrationDateNote = REGISTRATION_DATE_NOTE;
@@ -163,7 +163,7 @@ export const SBA_FILE_GAP = {from: "2026-03-18", to: "2026-03-30"};
 export const SBA_GAP_RECORD_NOTE = "SAM.gov's monthly public file leaves out SBA certifications (8(a), HUBZone, WOSB, EDWOSB) for most registrations last updated March 18-30, 2026, as this one was, though SAM.gov shows them. This entity may hold SBA certifications that are not listed here; check SAM.gov or SBA's certification search.";
 export const SBA_GAP_FILTER_NOTE = "SBA-code searches can miss certified firms SAM.gov shows: the monthly public file leaves out SBA certifications for most registrations last updated March 18-30, 2026 (about 500 firms). Counts here run lower than SAM.gov's; check SAM.gov before treating a missing firm as not certified.";
 
-export const LEGACY_EXCEPTION_NOTE = "This NAICS code has size-standard exceptions, and this copy of the monthly file did not keep which standards the entity is small under, so small-business status for this code is not given here. Check the entity's NAICS size-standard answers on SAM.gov.";
+export const LEGACY_EXCEPTION_NOTE = "This NAICS code has size-standard exceptions, and the data here does not say which standards the entity is small under, so small-business status for this code is not given here. Check the entity's NAICS size-standard answers on SAM.gov.";
 
 /** A registration whose exclusionStatusFlag says N while SAM.gov's daily exclusions list has an active exclusion
  *  for its UEI (December 2026: EV5EP3N9F4X9, excluded 2026-12-18; SAM.gov's own entity record also still said N).
@@ -198,7 +198,7 @@ export const TOTAL_RECORDS_NOTE = "More than 1,000 registrations match, so the c
 const QUARANTINE_SQL = "SELECT q.uei, q.cage_code, q.legal_business_name, q.reason, EXISTS(SELECT 1 FROM entities e WHERE e.uei = q.uei) AS present FROM entity_quarantine q ORDER BY q.uei";
 /** Said when the list of skipped records could not be read: the answer may lack a note it should have. Such an
  *  answer is marked incomplete and is not cached. */
-export const QUARANTINE_UNREAD_NOTE = "The list of SAM.gov records left out of this copy (or kept at an older version) could not be read just now, so this answer may be incomplete: a registration missing or out of date here may have no note saying so. Check SAM.gov, or try again shortly.";
+export const QUARANTINE_UNREAD_NOTE = "The list of SAM.gov records left out (or kept at an older version) could not be read just now, so this answer may be incomplete: a registration missing or out of date here may have no note saying so. Check SAM.gov, or try again shortly.";
 
 /** Warn only the searches that match a company whose source record was skipped: a garbled row in SAM.gov's monthly
  *  file (not in this copy), or a daily SAM.gov API update that could not be read (reason entity_api_...; the copy
@@ -211,7 +211,7 @@ function quarantineNotes(rows: Row[], query: {uei?: string, cage?: string, name?
   const unique = [...new Map(hits.map(row => [row.uei, row])).values()].slice(0, 5);
   return unique.map(row => String(row.reason ?? "").startsWith("entity_api_")
     ? `A newer SAM.gov update for ${row.legal_business_name} (UEI ${row.uei}) couldn't be read; this shows the last good version. Check SAM.gov for this registration.`
-    : `SAM.gov's ${fileDate ?? "current"} public file had a malformed record for ${row.legal_business_name} (UEI ${row.uei}), so it is not in this hosted copy. Check SAM.gov for this registration.`);
+    : `SAM.gov's ${fileDate ?? "current"} public file had a malformed record for ${row.legal_business_name} (UEI ${row.uei}), so it is not included here. Check SAM.gov for this registration.`);
 }
 
 /** Whether a failed batch failed on reading the skipped-records list (its table refused or missing), not on the
@@ -239,7 +239,7 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
   const allowed = Object.keys(ENTITY_TOOL.inputSchema.properties);
   const extra = Object.keys(args).filter(k => !allowed.includes(k));
   if (extra.length) throw new ToolError(`Unknown argument${extra.length > 1 ? "s" : ""}: ${extra.join(", ")}. Allowed: ${allowed.join(", ")}.`);
-  const page = integer(args, "page", 0, 0, 1000), size = integer(args, "size", 10, 1, 10);
+  const page = integer(args, "page", 0, 0, 1000), size = integer(args, "size", 10, 1, 50);
   const where: string[] = [], params: unknown[] = [];
   const exact = (column: string, value: string | undefined) => {if (value !== undefined) {where.push(`${column} = ?`); params.push(value);}};
   const uei = text(args, "uei", 12)?.toUpperCase(), cage = text(args, "cage_code", 5)?.toUpperCase();
@@ -677,7 +677,7 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
   if (sba && !snapshot?.api_backfill_at) provenance.notes.push(SBA_GAP_FILTER_NOTE);
   const expiredSinceFile = entityData.filter(e => e.entityRegistration?.registrationStatusNote).length;
   if (expiredSinceFile) {
-    provenance.notes.push(`${expiredSinceFile} registration${expiredSinceFile === 1 ? "" : "s"} on this page ${expiredSinceFile === 1 ? "is" : "are"} listed as Active in ${updatesThrough ? `this copy (updated through ${updatesThrough})` : `the ${snapshot.file_date} file`} but ${expiredSinceFile === 1 ? "has" : "have"} passed ${expiredSinceFile === 1 ? "its" : "their"} registrationExpirationDate since then, so ${expiredSinceFile === 1 ? "it is" : "they are"} shown as Inactive (see registrationStatusNote). The Active filter and totalRecords still follow the file. Confirm current status on SAM.gov.`);
+    provenance.notes.push(`${expiredSinceFile} registration${expiredSinceFile === 1 ? "" : "s"} on this page ${expiredSinceFile === 1 ? "is" : "are"} listed as Active in ${updatesThrough ? `this data (updated through ${updatesThrough})` : `the ${snapshot.file_date} file`} but ${expiredSinceFile === 1 ? "has" : "have"} passed ${expiredSinceFile === 1 ? "its" : "their"} registrationExpirationDate since then, so ${expiredSinceFile === 1 ? "it is" : "they are"} shown as Inactive (see registrationStatusNote). The Active filter and totalRecords still follow the file. Confirm current status on SAM.gov.`);
   }
   return {...(snapshot.total_records === 0 ? {summary: entityNoMatchSummary(snapshot.file_date)} : {}), ...possible, ...totals(snapshot.total_records), entityData, page, size, ...provenance};
 }

@@ -100,7 +100,7 @@ test("with the origin server down, calls to ecfr.gov are paced for everyone toge
     assert.equal(answer.id, 9);
     assert.equal(answer.result.isError, true);
     assert.equal(answer.result.content[0].text,
-      "The 1102tools copy of eCFR is down right now, so answers come straight from eCFR, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
+      "eCFR answers are coming straight from eCFR right now, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
     assert.deepEqual(sent, ["get_cfr_content", "search_cfr"], "the refused call never reached ecfr.gov");
   } finally {
     fetchMock.mock.restore();
@@ -121,7 +121,7 @@ test("a 403 block or 429 from ecfr.gov cools the pass-through down instead of as
       const cooled = await worker.fetch(post("search_cfr", {query: "set-aside"}), e);
       assert.equal(cooled.headers.get(WALL_HEADER), "source");
       assert.match((await cooled.json() as any).result.content[0].text,
-        /^The 1102tools copy of eCFR is down right now, so answers come straight from eCFR, and eCFR is limiting requests for now\. This is on the government's side; try again in about (a minute|\d+ minutes)\.$/);
+        /^eCFR answers are coming straight from eCFR right now, and eCFR is limiting requests for now\. This is on the government's side; try again in about (a minute|\d+ minutes)\.$/);
       assert.equal(sent.length, 1, String(status));
     } finally {
       fetchMock.mock.restore();

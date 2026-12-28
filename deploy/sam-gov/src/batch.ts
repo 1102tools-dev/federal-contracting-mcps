@@ -5,11 +5,11 @@ type Row = Record<string, any>;
 
 /** Most UEIs (exact, one record each) and names (fuzzy, often several records each) one call may look up.
  *  Names stay at 10 so an answer for a whole list stays short enough for the AI to read every record. */
-export const MAX_BATCH_UEIS = 20;
+export const MAX_BATCH_UEIS = 50;
 export const MAX_BATCH_NAMES = 10;
 /** Notices carry full descriptions, so a bundle stays small and leaves attachment text out. */
 export const MAX_BATCH_NOTICES = 5;
-/** Lookups run at the same time, a few at once, so a 20-UEI call doesn't open 20 origin requests together. */
+/** Lookups run at the same time, a few at once, so a 50-UEI call doesn't open 50 origin requests together. */
 const CONCURRENCY = 5;
 /** Fields that describe the data, not one lookup: when every lookup returns the same value, the batch answer
  *  states it once at the top instead of once per lookup. */
