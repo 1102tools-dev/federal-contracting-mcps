@@ -45,11 +45,16 @@ const CAPABILITIES = {
 // admission limits; the Worker has no queue, so the values are fixed.
 const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 55};
 // The per-address limits the privacy notice states: every call counts toward
-// PER_MINUTE, and a call sent on to the Origin also toward LIVE_PER_MINUTE, since
-// the Origin's paced calls to eCFR are shared by everyone.
-const PER_MINUTE = 120;
+// PER_MINUTE, and a call that can go to ecfr.gov also toward LIVE_PER_MINUTE, since
+// the paced calls to eCFR are shared by everyone. PER_MINUTE was 120 until December
+// 28, 2026: the origin server's copy took 3,000 of the heaviest calls a minute with
+// a 95th percentile of 0.03 s. ecfr.gov did not get faster, so the live limits stay.
+const PER_MINUTE = 600;
 const LIVE_PER_MINUTE = 60;
-const LIVE_CALLS = "lookups that go to eCFR live, such as searches, version history and past dates (current regulation text allows 120 a minute)";
+// The same for one Claude or ChatGPT server address whose calls carry no user ID: many people share it.
+const SHARED_ADDRESS_PER_MINUTE = 1500;
+const SHARED_ADDRESS_LIVE_PER_MINUTE = 600;
+const LIVE_CALLS = "lookups that go to eCFR live, such as searches, version history and past dates (current regulation text allows 600 a minute)";
 // With the origin server down, tool calls sent straight to ecfr.gov, for all
 // users together (deploy/shared/edge.ts failoverPace; FAILOVER_PER_MINUTE and
 // FAILOVER_BURST vars override).
@@ -175,7 +180,7 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
         waitUntil,
         onCacheMiss: async () => {
           countedExact = true;
-          if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) throw new RateLimited();
+          if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil, SHARED_ADDRESS_PER_MINUTE)) throw new RateLimited();
         },
       };
       try {
@@ -190,10 +195,10 @@ export function makeWorker(backend: Backend = makeLiveBackend()) {
           body,
           {service: "ecfr", ttl: ECFR_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, variant: modern ? "modern" : "legacy", waitUntil, request},
           async () => {
-            if (!countedExact && !await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) {
+            if (!countedExact && !await withinExactLimit(request, body, env, PER_MINUTE, waitUntil, SHARED_ADDRESS_PER_MINUTE)) {
               return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
             }
-            if (!await withinOriginLimit(request, body, env, LIVE_PER_MINUTE, waitUntil)) {
+            if (!await withinOriginLimit(request, body, env, LIVE_PER_MINUTE, waitUntil, SHARED_ADDRESS_LIVE_PER_MINUTE)) {
               return originLimited(request, body, "eCFR", LIVE_PER_MINUTE, LIVE_CALLS);
             }
             return await backend(request, body, env);
@@ -217,28 +222,30 @@ function forwardHeaders(request: Request): Headers {
   return headers;
 }
 
-function toolName(body: ArrayBuffer): string | null {
+/** Whether the origin server may have to ask ecfr.gov for this call: a live tool, a date, raw XML, or a definition
+ * (a term FAR 2.101 doesn't define is searched for live). Current text by number comes from its copy. */
+export function canGoLive(body: ArrayBuffer): boolean {
   try {
     const message = JSON.parse(new TextDecoder().decode(body));
-    return isObject(message) && message.method === "tools/call" && isObject(message.params) && typeof message.params.name === "string"
-      ? message.params.name : null;
+    if (!isObject(message) || message.method !== "tools/call" || !isObject(message.params) || typeof message.params.name !== "string") return false;
+    const args = isObject(message.params.arguments) ? message.params.arguments : {};
+    return LIVE_TOOLS.has(message.params.name) || message.params.name === "find_far_definition" || Boolean(args.date) || Boolean(args.raw_xml);
   } catch {
-    return null;
+    return false;
   }
 }
 
 async function throughOrigin(request: Request, body: ArrayBuffer, env: Env, backend: Backend, waitUntil?: (p: Promise<unknown>) => void): Promise<Response> {
   const version = request.headers.get("MCP-Protocol-Version");
   const modern = version !== null && !HANDSHAKE_VERSIONS.includes(version);
-  const tool = toolName(body);
   return await withEdgeCache(
     body,
     {service: "ecfr", ttl: ORIGIN_CACHE_TTL, defaultTtl: 3600, release: env.RELEASE_SHA, variant: modern ? "modern" : "legacy", waitUntil, request},
     async () => {
-      if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
+      if (!await withinExactLimit(request, body, env, PER_MINUTE, waitUntil, SHARED_ADDRESS_PER_MINUTE)) return rateLimited(request, "eCFR", PER_MINUTE, waitUntil, body);
       // Calls that read eCFR live count toward the live limit wherever they run.
-      const live = tool !== null && LIVE_TOOLS.has(tool);
-      if (live && !await withinOriginLimit(request, body, env, LIVE_PER_MINUTE, waitUntil)) {
+      const live = canGoLive(body);
+      if (live && !await withinOriginLimit(request, body, env, LIVE_PER_MINUTE, waitUntil, SHARED_ADDRESS_LIVE_PER_MINUTE)) {
         return originLimited(request, body, "eCFR", LIVE_PER_MINUTE, LIVE_CALLS);
       }
       return await originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body}, async () => {

@@ -1967,20 +1967,22 @@ function toolCallIn(body: ArrayBuffer | null): {subject: string | null} | null {
   return {subject: typeof subject === "string" && subject && subject.length <= MAX_SUBJECT_LENGTH ? subject : null};
 }
 
-/** Whether a tool call the Worker is about to send to the Origin is within `perMinute` for its caller. */
+/** Whether a tool call the Worker is about to send to the Origin is within `perMinute` for its caller.
+ * `platformPerMinute` counts a Claude or ChatGPT server address whose call carries no user ID; without it, not counted. */
 export async function withinOriginLimit(
   request: Request,
   body: ArrayBuffer | null,
   env: {AI_LIMITER?: Limiter; RATE_COUNTER?: CounterNamespace},
   perMinute: number,
   waitUntil?: (p: Promise<unknown>) => void,
+  platformPerMinute?: number,
 ): Promise<boolean> {
   const call = toolCallIn(body);
   if (!env.RATE_COUNTER || !call) return true;
   const key = request.headers.get("CF-Connecting-IP") || "unknown";
   const platform = Boolean(env.AI_LIMITER) && await isAiPlatformLive(key, waitUntil);
-  if (platform && !call.subject) return true;
-  if (!platform) return exactHit(env.RATE_COUNTER, await sha256(`origin-address:${key}`), perMinute);
+  if (platform && !call.subject && platformPerMinute === undefined) return true;
+  if (!platform || !call.subject) return exactHit(env.RATE_COUNTER, await sha256(`origin-address:${key}`), platform ? platformPerMinute! : perMinute);
   const within = await exactHit(env.RATE_COUNTER, await sha256(`origin-user:${await sha256(call.subject!)}`), perMinute);
   if (!within) USER_LIMITED.add(request);
   return within;

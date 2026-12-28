@@ -1,6 +1,6 @@
 """The per-location REQUEST_LIMITER refuses at once, with no waiting line, and counts every request (connects, tool
-lists and cache hits too). It must sit far above the exact per-address tool-call limit (120 a minute, 600 on
-SAM.gov, which waits in line), so a classroom on one address waits for its turn instead of being turned away (2026-12-21 sweep: at 240 a
+lists and cache hits too). It must sit far above the exact per-address tool-call limit (120 a minute on
+USAspending, 600 on the others, which wait in line), so a classroom on one address waits for its turn instead of being turned away (2026-12-21 sweep: at 240 a
 minute a class of about 40 could hit it)."""
 import json
 import pathlib
@@ -10,7 +10,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SERVERS = ["sam-gov", "usaspending", "ecfr", "acquisition-gov"]
-EXACT_PER_MINUTE = {"sam-gov": 600, "usaspending": 120, "ecfr": 120, "acquisition-gov": 120}
+EXACT_PER_MINUTE = {"sam-gov": 600, "usaspending": 120, "ecfr": 600, "acquisition-gov": 600}
 
 
 def _limits(text: str) -> list[int]:
@@ -24,7 +24,8 @@ def test_flood_guard_far_above_the_waiting_line(server):
     assert all(n >= 10 * EXACT_PER_MINUTE[server] for n in limits), f"{server}: REQUEST_LIMITER {limits}"
 
 
-def test_sam_ai_platform_guard_far_above_its_shared_line():
-    text = (ROOT / "deploy" / "sam-gov" / "wrangler.jsonc").read_text()
+@pytest.mark.parametrize("server", ["sam-gov", "ecfr", "acquisition-gov"])
+def test_ai_platform_guard_far_above_its_shared_line(server):
+    text = (ROOT / "deploy" / server / "wrangler.jsonc").read_text()
     limits = [int(m) for m in re.findall(r'"name": "AI_LIMITER",\s*"namespace_id": "\d+",\s*"simple": \{\s*"limit": (\d+)', text)]
     assert len(limits) == 2 and all(n >= 10 * 1500 for n in limits), limits
