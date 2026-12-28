@@ -1,5 +1,7 @@
 # MCP request pacing and hosted limits
 
+The hosted limits people meet are published in one place: [1102tools.com/limits](https://1102tools.com/limits). This file covers how the pacing works.
+
 Defaults for release `v1.0.26`, September 13, 2026.
 
 ## Default request pacing
@@ -36,7 +38,7 @@ The default upstream pacing above is the same code in both installation methods.
 | Limit or resource | Local process / stdio installation | 1102tools hosted endpoint, including ChatGPT plugins |
 | --- | --- | --- |
 | Upstream budget and concurrency | Shared by processes using the same pacing directory and pacing identity; independent installations do not share that local counter | Shared by all users of that particular hosted MCP, regardless of their incoming IP addresses |
-| Cloudflare entrance limit | Does not apply to a local process calling the data source directly | 600 HTTP requests per 60 seconds for Claude and ChatGPT addresses (Anthropic's and OpenAI's published outbound ranges) for every other address 20 (USAspending, eCFR, Federal Register) or 10 (GSA CALC+, Regulations.gov), per incoming IP seen by Cloudflare, per Cloudflare location, per MCP service. Over the limit, a tool call returns a readable error with the local-install link |
+| Cloudflare entrance limit | Does not apply to a local process calling the data source directly | Current numbers: [1102tools.com/limits](https://1102tools.com/limits). Counted per incoming IP seen by Cloudflare, per Cloudflare location, per MCP service. Over the limit, a tool call returns a readable error with the local-install link |
 | Hosted backend admission | Does not apply to stdio | 16 processing slots plus 200 FIFO waiting slots: 216 accepted HTTP requests across this service's users |
 | Hosted total request deadline | Does not apply to stdio; the package/client's own timeouts still apply | 55 seconds including upload, queue wait and processing; startup/network time may add latency |
 | Hosted request-body limit | Does not apply to stdio | 65,536 bytes (64 KiB) |
@@ -47,7 +49,7 @@ The four services in the first table have separate hosted budgets, concurrency s
 
 ### Shared IP addresses: two different parts of the request path
 
-1. **AI client to Cloudflare:** the entrance counter (600 a minute for Claude and ChatGPT addresses; 20 for others on USAspending, eCFR and Federal Register, 10 on GSA CALC+ and Regulations.gov) uses the calling IP visible to Cloudflare. If several people share that IP and reach the same Cloudflare location, they share that entrance counter for the same MCP. For a cloud AI service, the calling IP may belong to that service rather than the user's phone or computer. Different incoming IPs still share the hosted backend's upstream budget.
+1. **AI client to Cloudflare:** the entrance counter ([current limits](https://1102tools.com/limits)) uses the calling IP visible to Cloudflare. If several people share that IP and reach the same Cloudflare location, they share that entrance counter for the same MCP. For a cloud AI service, the calling IP may belong to that service rather than the user's phone or computer. Different incoming IPs still share the hosted backend's upstream budget.
 2. **MCP to the government data source:** hosted requests leave through the hosting infrastructure. The data provider may impose additional limits on that outbound traffic. Local users also may share an outbound address through an office, home router or VPN. Separate local pacing files do not create separate agency allowances.
 
 Cloudflare's entrance limit is approximate and location-specific. It is an additional admission check, not a dedicated allowance for each person. [Cloudflare rate-limiting documentation](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
@@ -89,17 +91,13 @@ Pacing identities incorporate the API bucket and credential where applicable. GS
 
 ### Acquisition.gov hosted limits
 
-The Acquisition.gov hosted endpoint answers from a daily copy of Acquisition.gov on the 1102tools origin server, so normally hosted requests make no call to acquisition.gov. When the origin server is down it reads acquisition.gov live, under the failover pace below. Its entrance limit is **600 HTTP requests per 60 seconds** for Claude and ChatGPT addresses and **120** for every other address (the copy has no shared upstream budget to protect), per incoming IP and Cloudflare location. The local package still calls Acquisition.gov one request at a time, with a three-second completion delay. Its hosted HTTP backend uses the same admission line as the other services: 16 processing slots plus 200 FIFO waiting slots, with the same 55-second deadline.
+The Acquisition.gov hosted endpoint answers from a daily copy of Acquisition.gov on the 1102tools origin server, so normally hosted requests make no call to acquisition.gov. When the origin server is down it reads acquisition.gov live, under the failover pace below. Its entrance limit ([current limits](https://1102tools.com/limits)) is per incoming IP and Cloudflare location. The local package still calls Acquisition.gov one request at a time, with a three-second completion delay. Its hosted HTTP backend uses the same admission line as the other services: 16 processing slots plus 200 FIFO waiting slots, with the same 55-second deadline.
 
 ## Hosted failover pace (origin server down)
 
 Normally hosted USAspending, eCFR and Acquisition.gov answer through the 1102tools origin server, which serves most calls from its own copies, so the government sites see little traffic. When the origin server is down, or the government refuses its address, the hosted endpoint falls back to a pass-through: the call goes straight to the government site from Cloudflare's shared addresses. Those calls get one extra limit, counted for **all users of that service together** (not per address, and the same count at every Cloudflare location):
 
-| Hosted MCP | Pass-through calls per minute, all users together | At once (burst) |
-| --- | --- | --- |
-| USAspending | 30 | 5 |
-| eCFR | 60 | 10 |
-| Acquisition.gov | 30 | 5 |
+The current pace for each server is at [1102tools.com/limits](https://1102tools.com/limits).
 
 - **What counts:** a tool call that is actually about to go to the government site, once per call however many upstream requests it makes. Edge-cache hits, answers the origin server gave, argument errors answered before any upstream call, and Acquisition.gov pages the endpoint already holds do not count. While the origin server answers, this limit is never consulted.
 - **Over the pace:** a call waits up to 10 seconds for its turn; past that it gets a readable tool error in the same shape as the per-minute limits: *"The 1102tools copy of USAspending is down right now, so answers come straight from USAspending, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute."* The Capacity dashboard records it as the `failover` limit.
