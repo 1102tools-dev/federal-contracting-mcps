@@ -135,33 +135,21 @@ def _get_connection() -> sqlite3.Connection:
     return _TLS.conn
 
 
-_VERSION: dict[str, Any] = {"conn": None, "inode": None, "opened": 0}
+def _data_version() -> tuple[int, ...]:
+    """What the database file and its -wal file look like now: (inode, modified time and size of each). Any
+    commit changes it: a commit writes to the -wal file, a checkpoint writes to the database file, and a
+    rebuild swaps in a new file. Raises OSError when the database file is missing or unreadable.
 
-
-def _data_version() -> tuple[int, int, int] | None:
-    """(inode, connection number, PRAGMA data_version): changes on every commit, WAL or not, and on a swapped file.
-
-    PRAGMA data_version counts other connections' commits as seen by one connection, so one connection
-    (event-loop thread only) is kept for it and replaced when the file is. It never waits for a lock (this
-    runs on the event loop): None when the file is locked, and then the answer cache is not used. Raises
-    OSError when the file is missing or unreadable."""
-    inode = os.stat(DB_PATH).st_ino
-    conn = _VERSION["conn"]
+    PRAGMA data_version can't be used: the data folder is mounted read-only, so SQLite can't share the
+    -shm file and rebuilds its view of the -wal file on every read, which changes data_version each time
+    (the answer cache then never kept an answer)."""
+    db = os.stat(DB_PATH)
     try:
-        if conn is None or _VERSION["inode"] != inode:
-            if conn is not None:
-                _VERSION["conn"] = None
-                conn.close()
-            conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, isolation_level=None, timeout=0)
-            _VERSION.update(conn=conn, inode=inode, opened=_VERSION["opened"] + 1)
-        return inode, _VERSION["opened"], conn.execute("PRAGMA data_version").fetchone()[0]
-    except sqlite3.Error as exc:
-        if (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            return None
-        if _VERSION["conn"] is conn and conn is not None:
-            _VERSION["conn"] = None
-            conn.close()
-        raise OSError(f"data version unreadable: {type(exc).__name__}") from exc
+        wal = os.stat(f"{DB_PATH}-wal")
+        wal_part = (wal.st_mtime_ns, wal.st_size)
+    except FileNotFoundError:
+        wal_part = (0, 0)
+    return (db.st_ino, db.st_mtime_ns, db.st_size, *wal_part)
 
 
 class AnswerCache:
