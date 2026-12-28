@@ -52,7 +52,9 @@ const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 5
 const PER_MINUTE = 600;
 const LIVE_PER_MINUTE = 60;
 // The same for one Claude or ChatGPT server address whose calls carry no user ID: many people share it.
-const SHARED_ADDRESS_PER_MINUTE = 1500;
+// Raised from 1,500 on December 28, 2026: the server answered 24,000 mixed calls a minute without a load error,
+// with SAM.gov traffic beside it.
+const SHARED_ADDRESS_PER_MINUTE = 3000;
 const SHARED_ADDRESS_LIVE_PER_MINUTE = 600;
 const LIVE_CALLS = "lookups that go to eCFR live, such as searches, version history and past dates (current regulation text allows 600 a minute)";
 // With the origin server down, tool calls sent straight to ecfr.gov, for all

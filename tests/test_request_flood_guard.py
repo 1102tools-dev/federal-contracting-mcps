@@ -24,8 +24,11 @@ def test_flood_guard_far_above_the_waiting_line(server):
     assert all(n >= 10 * EXACT_PER_MINUTE[server] for n in limits), f"{server}: REQUEST_LIMITER {limits}"
 
 
-@pytest.mark.parametrize("server", ["sam-gov", "ecfr", "acquisition-gov"])
+SHARED_PER_MINUTE = {"sam-gov": 1500, "ecfr": 3000, "acquisition-gov": 3000}
+
+
+@pytest.mark.parametrize("server", list(SHARED_PER_MINUTE))
 def test_ai_platform_guard_far_above_its_shared_line(server):
     text = (ROOT / "deploy" / server / "wrangler.jsonc").read_text()
     limits = [int(m) for m in re.findall(r'"name": "AI_LIMITER",\s*"namespace_id": "\d+",\s*"simple": \{\s*"limit": (\d+)', text)]
-    assert len(limits) == 2 and all(n >= 10 * 1500 for n in limits), limits
+    assert len(limits) == 2 and all(n >= 10 * SHARED_PER_MINUTE[server] for n in limits), limits
