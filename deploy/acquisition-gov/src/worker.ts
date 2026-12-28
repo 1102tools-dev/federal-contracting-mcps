@@ -26,8 +26,10 @@ const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 5
 /** Tool calls a minute for one person or address. Raised from 120 on December 28, 2026: every answer comes from the
  * origin server's own copy, which took 3,000 of the heaviest calls a minute with a 95th percentile of 0.02 s. */
 export const PER_MINUTE = 600;
-/** The same for one Claude or ChatGPT server address whose calls carry no user ID: many people share it. */
-export const SHARED_ADDRESS_PER_MINUTE = 1500;
+/** The same for one Claude or ChatGPT server address whose calls carry no user ID: many people share it.
+ * Raised from 1,500 on December 28, 2026: the server answered 24,000 calls a minute without a load error, with SAM.gov
+ * traffic beside it. */
+export const SHARED_ADDRESS_PER_MINUTE = 3000;
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any; result?: unknown; error?: unknown};
 
