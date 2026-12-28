@@ -8,7 +8,7 @@ type Row = Record<string, any>;
 export const MAX_BATCH_UEIS = 50;
 export const MAX_BATCH_NAMES = 10;
 /** Notices carry full descriptions, so a bundle stays small and leaves attachment text out. */
-export const MAX_BATCH_NOTICES = 10;
+export const MAX_BATCH_NOTICES = 5;
 /** Lookups run at the same time, a few at once, so a 50-UEI call doesn't open 50 origin requests together. */
 const CONCURRENCY = 5;
 /** Fields that describe the data, not one lookup: when every lookup returns the same value, the batch answer

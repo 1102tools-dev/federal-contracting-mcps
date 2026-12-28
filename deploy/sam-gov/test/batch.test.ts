@@ -67,11 +67,11 @@ test("search_entities and search_exclusions validate the list before any lookup"
   await assert.rejects(searchExclusions(db, {ueis: [UEI(1)], uei: UEI(2)}), /not both/);
 });
 
-test("get_opportunity bundles up to 10 notices and refuses attachment text in a bundle", async () => {
+test("get_opportunity bundles up to 5 notices and refuses attachment text in a bundle", async () => {
   const {getOpportunities} = await import("../src/tools.ts");
   const db = {prepare() {throw new Error("should not query");}} as any;
   const ids = (n: number) => Array.from({length: n}, (_, i) => i.toString(16).padStart(32, "a"));
-  await assert.rejects(getOpportunities(db, {notice_ids: ids(11)}), /at most 10 notices/);
+  await assert.rejects(getOpportunities(db, {notice_ids: ids(6)}), /at most 5 notices/);
   await assert.rejects(getOpportunities(db, {notice_ids: ids(2), attachment_index: 0}), /attachment_index works with one notice only/);
   await assert.rejects(getOpportunities(db, {notice_ids: ids(1), notice_id: ids(2)[1]}), /not both/);
   await assert.rejects(getOpportunities(db, {solicitation_numbers: ["A", "B"], notice_ids: ids(1)}), /one list per call/);

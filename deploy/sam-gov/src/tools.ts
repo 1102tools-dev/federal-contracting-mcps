@@ -105,7 +105,7 @@ const dateField = (description: string) => ({type: "string", pattern: "^\\d{4}-\
 /** Most NAICS or PSC codes one filter takes. */
 const MAX_CODES = 50;
 /** Furthest a page of results may start or end: active notices (about 22,000 in all), and with the archive included. */
-const MAX_OFFSET = 25_000, MAX_ARCHIVED_FETCH_WINDOW = 10_000;
+const MAX_OFFSET = 25_000, MAX_ARCHIVED_FETCH_WINDOW = 5_000;
 const codeList = (description: string) => ({type: "array", items: {type: "string"}, maxItems: MAX_CODES, description});
 
 const FILTERS = {
@@ -145,7 +145,7 @@ export const TOOLS = [
   },
   {
     name: "get_opportunity",
-    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes tracked field, description, and version-to-version changes when available.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks. To pull several notices, pass notice_ids or solicitation_numbers (up to 10) in one call instead of one call per notice.",
+    description: "Get one SAM.gov notice in full: description, response deadline, set-aside, NAICS and PSC codes, place of performance, contracting office, points of contact, award details for award notices, and the public sam.gov link. Automatically checks both active notices and the rolling 6-year archive, lists related active and archived notices sharing the same solicitation number (earlier stages, amendments, or awards), and includes tracked field, description, and version-to-version changes when available.\n\nPass the 32-character notice ID from search results, or a solicitation number (returns its most recently posted current active notice when one exists, or the latest archived notice when archived, preferring solicitations over award notices and justifications). When extracted solicitation attachments are available, returns a lightweight attachments manifest; pass attachment_index or attachment_filename (with optional attachment_offset and attachment_max_chars) to read extracted text for a specific file in chunks. To pull several notices, pass notice_ids or solicitation_numbers (up to 5) in one call instead of one call per notice.",
     inputSchema: {
       type: "object",
       properties: {
@@ -156,7 +156,7 @@ export const TOOLS = [
         attachment_index: {type: "integer", minimum: 0, description: "0-based index from the attachments manifest to read extracted text for one attachment."},
         attachment_filename: {type: "string", maxLength: 300, description: "Filename from the attachments manifest to read extracted text for one attachment."},
         attachment_offset: {type: "integer", minimum: 0, default: 0, description: "Character offset into the selected attachment's extracted text (default 0)."},
-        attachment_max_chars: {type: "integer", minimum: 100, maximum: MAX_MCP_ATTACHMENT_MAX_CHARS, default: 12000, description: "Maximum characters of extracted attachment text to return per call (default 12000, max 100000)."},
+        attachment_max_chars: {type: "integer", minimum: 100, maximum: MAX_MCP_ATTACHMENT_MAX_CHARS, default: 12000, description: "Maximum characters of extracted attachment text to return per call (default 12000, max 50000)."},
       },
       additionalProperties: false,
     },
