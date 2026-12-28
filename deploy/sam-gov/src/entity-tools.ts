@@ -33,7 +33,7 @@ const fromEntityApi = (raw: Row) => raw?.source === "entity_api";
 const stringField = (description: string, maxLength = 200) => ({type: "string", maxLength, description});
 export const ENTITY_TOOL = {
   name: "search_entities",
-  description: "Answer SAM registration and socioeconomic questions: women-owned/WOSB/EDWOSB, veteran-owned/SDVOSB, HUBZone, 8(a), and small business. Search SAM.gov's monthly public file, with registrations SAM.gov changed since updated daily, by UEI, CAGE, name, NAICS and state; filters combine. any_naics includes secondary codes. Search defaults Active; UEI/CAGE includes inactive. Use the labeled business or SBA code filters below. For NAICS-specific small-business status, request assertions or All and check sbaSmallBusiness; 2X means for-profit, not small. Codes and active registration do not prove current SBA certification; check certificationExitDate and confirm SBA/SAM.gov status. Public-display opt-outs are excluded. To check a list of companies, pass ueis (up to 20) or legal_business_names (up to 10) in one call instead of one call per company. Up to 10 records/page.",
+  description: "Answer SAM registration and socioeconomic questions: women-owned/WOSB/EDWOSB, veteran-owned/SDVOSB, HUBZone, 8(a), and small business. Search SAM.gov's monthly public file, with registrations SAM.gov changed since updated daily, by UEI, CAGE, name, NAICS and state; filters combine. any_naics includes secondary codes. Search defaults Active; UEI/CAGE includes inactive. Use the labeled business or SBA code filters below. For NAICS-specific small-business status, request assertions or All and check sbaSmallBusiness; 2X means for-profit, not small. Codes and active registration do not prove current SBA certification; check certificationExitDate and confirm SBA/SAM.gov status. Public-display opt-outs are excluded. To check a list of companies, pass ueis (up to 50) or legal_business_names (up to 10) in one call instead of one call per company. Up to 50 records/page.",
   inputSchema: {
     type: "object", properties: {
       uei: {type: "string", pattern: "^[A-Za-z0-9]{12}$", description: "Exact 12-character UEI."},
@@ -50,7 +50,7 @@ export const ENTITY_TOOL = {
       purpose_of_registration: {type: "string", enum: ["Z1", "Z2", "Z3", "Z4", "Z5"]},
       include_sections: {type: "array", items: {type: "string", enum: ["entityRegistration", "coreData", "assertions", "All"]}, description: "Public sections only. Defaults to entityRegistration + coreData; entityRegistration is always included."},
       page: {type: "integer", minimum: 0, maximum: 1000, default: 0},
-      size: {type: "integer", minimum: 1, maximum: 10, default: 10},
+      size: {type: "integer", minimum: 1, maximum: 50, default: 10},
     }, additionalProperties: false,
   },
   annotations: {title: "Search Entities", readOnlyHint: true, destructiveHint: false, openWorldHint: false},
@@ -239,7 +239,7 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
   const allowed = Object.keys(ENTITY_TOOL.inputSchema.properties);
   const extra = Object.keys(args).filter(k => !allowed.includes(k));
   if (extra.length) throw new ToolError(`Unknown argument${extra.length > 1 ? "s" : ""}: ${extra.join(", ")}. Allowed: ${allowed.join(", ")}.`);
-  const page = integer(args, "page", 0, 0, 1000), size = integer(args, "size", 10, 1, 10);
+  const page = integer(args, "page", 0, 0, 1000), size = integer(args, "size", 10, 1, 50);
   const where: string[] = [], params: unknown[] = [];
   const exact = (column: string, value: string | undefined) => {if (value !== undefined) {where.push(`${column} = ?`); params.push(value);}};
   const uei = text(args, "uei", 12)?.toUpperCase(), cage = text(args, "cage_code", 5)?.toUpperCase();

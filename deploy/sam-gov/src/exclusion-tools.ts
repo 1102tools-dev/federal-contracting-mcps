@@ -15,7 +15,7 @@ const CAVEATS = [
 
 export const EXCLUSION_TOOL = {
   name: "search_exclusions",
-  description: "Check SAM.gov public exclusion/debarment records by UEI, CAGE, or name. To check a vendor list, pass ueis (up to 20) or entity_names (up to 10) in one call instead of one call per vendor. Filters combine. Searches the dated public extract, which is not a complete exclusion history; inactive or terminated historical records may be absent. Every result identifies the source file and date. No matches in the extract is not a live clearance or eligibility determination; confirm current status on SAM.gov.",
+  description: "Check SAM.gov public exclusion/debarment records by UEI, CAGE, or name. To check a vendor list, pass ueis (up to 50) or entity_names (up to 10) in one call instead of one call per vendor. Filters combine. Searches the dated public extract, which is not a complete exclusion history; inactive or terminated historical records may be absent. Every result identifies the source file and date. No matches in the extract is not a live clearance or eligibility determination; confirm current status on SAM.gov.",
   inputSchema: {
     type: "object",
     properties: {

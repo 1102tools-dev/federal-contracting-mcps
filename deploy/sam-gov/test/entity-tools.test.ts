@@ -28,7 +28,7 @@ function database(loaded = true) {
 test("entity tool has directory title, read-only metadata and bounded paging", () => {
   assert.equal(ENTITY_TOOL.annotations.title, "Search Entities");
   assert.equal(ENTITY_TOOL.annotations.readOnlyHint, true);
-  assert.equal(ENTITY_TOOL.inputSchema.properties.size.maximum, 10);
+  assert.equal(ENTITY_TOOL.inputSchema.properties.size.maximum, 50);
 });
 
 test("socioeconomic questions can map plain language to the correct labeled filters", () => {
@@ -132,7 +132,7 @@ test("paging is stable, SQL bounds results and identifier/NAICS/state filters us
 });
 
 test("invalid arguments fail before querying and SBA codes redirect to the right field", async () => {
-  for (const args of [{uei: "short"}, {cage_code: "too-long"}, {uei: " "}, {size: 11}, {page: 1001}, {page: -1}, {primary_naics: "5415!"}, {registration_status: "A,E"}, {state_code: "1A"}, {sba_business_type_code: "QF"}, {include_sections: ["pointsOfContact"]}, {free_text: "unsupported"}, {legal_business_name: "a\nb"}]) {
+  for (const args of [{uei: "short"}, {cage_code: "too-long"}, {uei: " "}, {size: 51}, {page: 1001}, {page: -1}, {primary_naics: "5415!"}, {registration_status: "A,E"}, {state_code: "1A"}, {sba_business_type_code: "QF"}, {include_sections: ["pointsOfContact"]}, {free_text: "unsupported"}, {legal_business_name: "a\nb"}]) {
     const {db, queries} = database();
     await assert.rejects(searchEntities(db, args));
     assert.equal(queries.length, 0);
