@@ -22,3 +22,9 @@ def test_flood_guard_far_above_the_waiting_line(server):
     limits = _limits((ROOT / "deploy" / server / "wrangler.jsonc").read_text())
     assert limits, f"{server}: no REQUEST_LIMITER found"
     assert all(n >= 10 * EXACT_PER_MINUTE[server] for n in limits), f"{server}: REQUEST_LIMITER {limits}"
+
+
+def test_sam_ai_platform_guard_far_above_its_shared_line():
+    text = (ROOT / "deploy" / "sam-gov" / "wrangler.jsonc").read_text()
+    limits = [int(m) for m in re.findall(r'"name": "AI_LIMITER",\s*"namespace_id": "\d+",\s*"simple": \{\s*"limit": (\d+)', text)]
+    assert len(limits) == 2 and all(n >= 10 * 1500 for n in limits), limits

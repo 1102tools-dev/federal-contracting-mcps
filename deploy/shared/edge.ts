@@ -1870,13 +1870,15 @@ export async function withinLocalLimit(
 }
 
 /** Exact per-minute tool-call tally via RATE_COUNTER DO.
- * Call this only on L1 cache misses (or uncacheable calls) so cache hits skip the DO RPC. */
+ * Call this only on L1 cache misses (or uncacheable calls) so cache hits skip the DO RPC.
+ * `platformPerMinute` is the tally for a Claude or ChatGPT server address whose call carries no user ID. */
 export async function withinExactLimit(
   request: Request,
   body: ArrayBuffer | null,
   env: {AI_LIMITER?: Limiter; RATE_COUNTER?: CounterNamespace},
   perMinute: number,
   waitUntil?: (p: Promise<unknown>) => void,
+  platformPerMinute = PLATFORM_PER_MINUTE,
 ): Promise<boolean> {
   if (!env.RATE_COUNTER || !perMinute) return true;
   const call = toolCallIn(body);
@@ -1886,7 +1888,7 @@ export async function withinExactLimit(
   const user = platform && call.subject ? await sha256(call.subject) : null;
   const within = user !== null
     ? await exactHit(env.RATE_COUNTER, await sha256(`user:${user}`), perMinute)
-    : await exactHit(env.RATE_COUNTER, await sha256(`address:${key}`), platform ? PLATFORM_PER_MINUTE : perMinute);
+    : await exactHit(env.RATE_COUNTER, await sha256(`address:${key}`), platform ? platformPerMinute : perMinute);
   if (!within && user !== null) USER_LIMITED.add(request);
   return within;
 }
