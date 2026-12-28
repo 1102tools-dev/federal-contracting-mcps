@@ -25,7 +25,7 @@
 
 ## Local or hosted
 
-**Hosted** runs on Cloudflare Workers with no account or user API key (works on web, desktop, and phone). **Local** runs on your computer via `uvx` with your own full rate limits and nothing passing through 1102tools. [Compare Local vs Hosted](https://1102tools.com/#local-or-hosted) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy)
+**Hosted** runs on Cloudflare Workers with no account or user API key (works on web, desktop, and phone). **Local** runs on your computer via `uvx` with your own full rate limits and nothing passing through 1102tools. [Compare Local vs Hosted](https://1102tools.com/#local-or-hosted) · [Hosted limits](https://1102tools.com/limits) · [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy)
 
 | MCP | Best for | Claude (hosted) | ChatGPT (hosted) | Local |
 |---|---|---|---|---|
