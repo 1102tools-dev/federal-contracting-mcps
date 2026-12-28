@@ -6,7 +6,7 @@ export {RateCounter} from "../../shared/rate-counter.ts";
 import {ARCHIVED_NOTICE_DOWN, getPartialDataStatus, HANDLERS, TOOLS, ToolError, loadingMarkerFresh, type Database} from "./tools.ts";
 import type {AttachmentsBucket} from "./attachments.ts";
 import {attachmentsBucket, logBackup, noticesDb, noticesOriginEnabled, type BoxFirstTrace} from "./box-first.ts";
-import {createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
+import {ARCHIVE_BUSY_WAIT_MS, createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
 import {createEntityOriginDb, D1_FALLBACK, EntityOriginError, entityOriginFinal, ORIGIN_DEGRADED_NOTES, originEnabled, withOriginFallback, type OriginDataset} from "./entity-origin.ts";
 
 // Stateless MCP over streamable HTTP with JSON responses. Every tool reads the origin server's copies;
@@ -274,7 +274,7 @@ export function resolveHistoryDbs(env: Env): {
   const originSecret = env.ORIGIN_SECRET?.trim();
   if (originUrl && originSecret) {
     return {
-      historyDb: createRemoteHistoryDb(originUrl, originSecret),
+      historyDb: createRemoteHistoryDb(originUrl, originSecret, {busyWaitMs: ARCHIVE_BUSY_WAIT_MS}),
       historyDbOlder: undefined,
       backend: "origin",
     };

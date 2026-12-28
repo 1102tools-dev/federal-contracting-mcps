@@ -10,6 +10,8 @@ export class HistoryOriginError extends Error {
   readonly status?: number;
   /** For a refused query (HTTP 400): the start of the origin's reason, such as "no such table: x". Never logged. */
   readonly detail?: string;
+  /** The origin answered, and every search slot was taken. */
+  busy = false;
 
   constructor(category: HistoryOriginErrorCategory, message: string, status?: number, detail?: string) {
     super(message);
@@ -27,12 +29,17 @@ export interface RemoteSqliteOptions {
   /** One time budget (ms) shared by every request this client sends: each request gets what is left of it, capped
    *  at timeoutMs, and none starts once it is spent. Unset: each request gets timeoutMs. */
   budgetMs?: number;
+  /** How long (ms) a request waits in line, asking again, while the origin answers that every search slot is taken.
+   *  Unset: a busy answer is final. For a database with no backup to turn to. */
+  busyWaitMs?: number;
   /** Extra request headers (the tool call's request ID, which the origin gateway logs as rid). */
   headers?: Record<string, string>;
 }
 
 const REMOTE_STMT = Symbol("remote_sqlite_stmt");
 const DEFAULT_TIMEOUT_MS = 12_000;
+/** Archive searches wait this long for a free search slot. A burst becomes a few seconds' wait instead of an error. */
+export const ARCHIVE_BUSY_WAIT_MS = 10_000;
 
 interface RemoteBoundStatement extends Statement {
   readonly [REMOTE_STMT]: {sql: string; params: unknown[]};
@@ -79,6 +86,25 @@ export function createRemoteHistoryDb(
   const deadline = opts.budgetMs === undefined ? undefined : performance.now() + opts.budgetMs;
 
   async function postQuery(payload: unknown): Promise<any> {
+    const started = performance.now();
+    let waited = false;
+    for (;;) {
+      try {
+        const answer = await postOnce(payload);
+        // Counts only: how long, never who or what.
+        if (waited) console.log(JSON.stringify({event: "waited_in_line", wall: "shared", ms: Math.round(performance.now() - started)}));
+        return answer;
+      } catch (error) {
+        // The origin holds a request about 2 s for a slot before it says it is busy, so each round is a real wait.
+        const pause = 100 + Math.random() * 400;
+        if (!(error instanceof HistoryOriginError) || !error.busy || performance.now() - started + pause >= (opts.busyWaitMs ?? 0)) throw error;
+        waited = true;
+        await new Promise(resolve => setTimeout(resolve, pause));
+      }
+    }
+  }
+
+  async function postOnce(payload: unknown): Promise<any> {
     const left = deadline === undefined ? timeoutMs : Math.ceil(Math.min(timeoutMs, deadline - performance.now()));
     if (left <= 0) throw new HistoryOriginError("history_origin_timeout", "History origin time budget spent.");
     let response: Response;
@@ -107,6 +133,12 @@ export function createRemoteHistoryDb(
       if (response.status === 400) {
         const detail = (await response.text().catch(() => "")).slice(0, 300);
         throw new HistoryOriginError("history_origin_http", `History origin returned HTTP ${response.status}.`, response.status, detail);
+      }
+      if (response.status === 503) {
+        const text = (await response.text().catch(() => "")).slice(0, 300);
+        const error = new HistoryOriginError("history_origin_http", "History origin returned HTTP 503.", 503);
+        error.busy = text.includes("Origin busy");
+        throw error;
       }
       await response.body?.cancel().catch(() => {});
       if (response.status === 504) {
