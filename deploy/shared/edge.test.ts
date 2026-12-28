@@ -2232,7 +2232,7 @@ test("failoverRefused answers in plain words, in the per-minute limits' shape, a
   assert.equal(answer.id, 7);
   assert.equal(answer.result.isError, true);
   assert.equal(answer.result.content[0].text,
-    "The 1102tools copy of USAspending is down right now, so answers come straight from USAspending, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
+    "USAspending answers are coming straight from USAspending right now, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
   assert.deepEqual(JSON.parse(lines[0]), {event: "turned_away", service: "usaspending", wall: "failover", tool: "search_awards", client: "claude"});
   assert.equal(lines.length, 1, "a cooldown answer is logged as a tool call, not turned away");
   // A cooldown is the government's doing: logged like other calls, as an upstream error.
@@ -2317,7 +2317,7 @@ test("originFront paces only the pass-through: the origin server's answers never
     assert.equal((await first.json() as any).result.isError, false);
     const second = await front(post(), env);
     assert.equal(second.headers.get(WALL_HEADER), "failover");
-    assert.match((await second.json() as any).result.content[0].text, /^The 1102tools copy of Acquisition\.gov is down right now, so answers come straight from acquisition\.gov/);
+    assert.match((await second.json() as any).result.content[0].text, /^Acquisition\.gov answers are coming straight from acquisition\.gov right now/);
     // The first pass-through call read the site once; the refused one never did.
     assert.equal(mock.calls.filter(c => c.url === "https://www.acquisition.gov/page").length, 1);
   } finally {
