@@ -1,6 +1,6 @@
 # Hosted HTTP queue verification
 
-> Historical release record. The waiting line was later raised to 200 FIFO waiting slots (16 processing, 216 accepted per service, same 55-second deadline). `tests/test_hosted_admission.py` now checks 216 accepted and request 217 rejected. See [current pacing and queue limits](pacing.md).
+> Historical release record. The waiting line was later raised to 200 FIFO waiting slots (16 processing, 216 accepted per service, same 55-second deadline). `tests/test_hosted_admission.py` now checks 216 accepted and request 217 rejected. See [current pacing](pacing.md) and [current hosted limits](https://1102tools.com/limits).
 
 Release v1.0.26, September 13, 2026. Applies to USAspending, GSA CALC+, eCFR and Federal Register. Acquisition.gov retains its previous admission settings.
 
@@ -8,7 +8,7 @@ Each hosted backend changes from **4 processing / 0 waiting** to **16 processing
 
 ## Offline regression coverage
 
-`tests/test_hosted_admission.py` runs against the canonical implementation and each of its four packaged copies:
+`tests/test_hosted_admission.py` runs against the canonical implementation and each of the four packages that include it:
 
 - 48 accepted requests, with request 49 rejected with HTTP 429 and `Retry-After: 5`.
 - FIFO promotion, immediate slot reuse, and no remaining active/waiting counts after completion.
@@ -16,7 +16,7 @@ Each hosted backend changes from **4 processing / 0 waiting** to **16 processing
 - Total deadline covering waiting and processing, cancellation of unfinished work, and no second response after headers have started.
 - 64 KiB request-body bound, oversized individual/chunked bodies, and disconnect during upload.
 - Slot release after application exceptions and unchanged lifespan forwarding.
-- Byte-for-byte consistency between the shared source and all four installed package copies.
+- Byte-for-byte consistency between the shared source and all four installed packages.
 
 The four package HTTP suites also exercise the real MCP SDK, tool catalog, host/origin guards, body limit and `/health` configuration. Release verification checks the deployed commit, installed package version, unchanged tool contract and exact 16/32/48/55 health metadata.
 

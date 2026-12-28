@@ -4,17 +4,17 @@ Release evidence for October 10, 2026 is in the [release record](../../docs/rele
 
 ## 1.0.30
 
-Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Each answer reports its remaining life in the origin cache as `X-1102tools-Edge-Ttl`, so the edge cache no longer keeps it longer on top of the origin's time.
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Cached answers are no longer kept past their set time.
 
 ## 1.0.26
 
-Round 2 P0-P2 audit maintenance release. Hardens GSA CALC+ server checks, Worker-layer `HourlyBudget`/cooldown coordination across Origin and Container fallback, protocol-era edge cache isolation, and syncs `_pacing.py` and `_admission.py`.
+Round 2 P0-P2 audit maintenance release. Hardens GSA CALC+ server checks, Worker-layer `HourlyBudget`/cooldown coordination, protocol-era edge cache isolation, and syncs `_pacing.py` and `_admission.py`.
 
 ## 1.0.25
 
 Hardened edge, pacing, and response checks from the December 14, 2026 silent-error audit:
 
-- **Hosted edge & rollout safety:** `http.py` now attaches `X-1102tools-Release` on HTTP responses so the Worker detects stale origin builds during rollouts. The Worker passes `request` into `withEdgeCache`, returns JSON-RPC `-32700` on invalid JSON, strips `X-1102tools-Provider-Retry-After` from public responses, preserves `X-1102tools-Cache` on capacity rewrites, and tags `backend_unavailable` logs with `service: "gsa-calc"`.
+- **Hosted edge & rollout safety:** `http.py` now attaches `X-1102tools-Release` on HTTP responses so the Worker detects stale builds during rollouts. The Worker passes `request` into `withEdgeCache`, returns JSON-RPC `-32700` on invalid JSON, strips `X-1102tools-Provider-Retry-After` from public responses, preserves `X-1102tools-Cache` on capacity rewrites, and tags `backend_unavailable` logs with `service: "gsa-calc"`.
 - **Hosted hourly budget:** `vendor_rate_card` reserves 2 budget slots (matching its two upstream calls) and container startup retries no longer double-charge the hourly budget.
 - **Colons & vendor discovery:** `suggest_contains` rejects terms containing `:` instead of letting GSA silently truncate at the colon; `vendor_rate_card` uses verified literal-keyword fallback for colon-containing names, surfaces truncated vendor discovery warnings, uses uncapped `wage_stats.count` when available, preserves `0` distinct titles, tolerates `hits.total.value: null`, and blocks lowercase acronyms like `"saic"` from matching inside longer words like `"MOSAIC"` while keeping prefix matches like `"lockh"`.
 - **Strict input & response checks:** Numeric tool parameters reject booleans before Pydantic coercion; whitespace-only optional filters and control characters in padded filters raise errors; open-ended `experience_min > 999` and `price_min > 999999` are rejected; partial Elasticsearch responses (`timed_out: true` or `_shards.failed > 0`) fail closed without caching; `_title_summary` and `_population_scope` require explicit zero error/other bounds and bucket-sum agreement; corrupt pacing state no longer crashes non-API MCP calls; concurrency slots wait until after cooldown sleep; and 403/WAF error messages match active WAF rules.

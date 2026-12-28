@@ -36,7 +36,7 @@ MCP Python SDK 2.3 only passes through error messages raised with its own error 
 
 | Server | Version |
 |---|---|
-| SAM.gov | 1.0.14 (hosted mirror 1.0.4) |
+| SAM.gov | 1.0.14 (hosted 1.0.4) |
 | USAspending | 1.0.23 |
 | GSA CALC+ | 1.0.17 |
 | BLS OEWS | 1.1.4 |
@@ -45,7 +45,7 @@ MCP Python SDK 2.3 only passes through error messages raised with its own error 
 | Federal Register | 1.0.16 |
 | Regulations.gov | 2.0.6 |
 
-All of these are on PyPI. The hosted services run the same releases, and the five live-API servers answer from the origin server.
+All of these are on PyPI. The hosted services run the same releases.
 
 ### Known limits
 
@@ -68,7 +68,7 @@ Corrections addressed misleading date and population scopes, scientific-notation
 
 | MCP | Current published version |
 |---|---|
-| SAM.gov | Python 1.0.14; native mirror 1.0.4 |
+| SAM.gov | Python 1.0.14; hosted 1.0.4 |
 | USAspending | 1.0.23 |
 | GSA CALC+ | 1.0.17 |
 | BLS OEWS | 1.1.4 |
@@ -79,17 +79,17 @@ Corrections addressed misleading date and population scopes, scientific-notation
 
 The historical SDK campaign's freshly installed published packages recorded **2,454 passed, 751 skipped and 3,205 collected** across three packages; all 855 prior USAspending failed IDs executed and passed. Final-round inventory independently confirms **6,121 product cases**, including **5,866 for the eight supported servers** and 255 passive Acquisition cases. Collection is not execution; skips are not passes. Default suites can include incidental source calls and do not establish complete optional-live coverage. All eight final-round documentation PRs are independently reviewed and merged.
 
-Fresh final destination acceptance passed eight public services/112 tools, all five Origins/45 checks and sixteen official PyPI artifacts. Production Cloudflare identities match released sources. Per Diem's read-only D1 check confirms unchanged complete data, 43,665 places and zero writes. All eight independent reviews confirm unchanged runtime scope. Website source and deployment updates are published through Pages `cb97d213`; all 49 assets, two configuration files, four copy checks and actual browser verification pass. Final coordinator documentation and external evidence closure are verified separately.
+Fresh final destination acceptance passed eight public services/112 tools and sixteen official PyPI artifacts. Production Cloudflare identities match released sources. Per Diem's data is complete, with 43,665 places. All eight independent reviews confirm unchanged runtime scope. Website source and deployment updates are published through Pages `cb97d213`; all 49 assets, two configuration files, four copy checks and actual browser verification pass. Final coordinator documentation and external evidence closure are verified separately.
 
 Known limits include SAM's active-only retained feed and unexecuted keyed Python workflows; USAspending reporting lag, award/action-date populations and cumulative subaward reports; CALC capped or approximate aggregations; BLS May 2025 wages and selected source cells; Per Diem geography and contractor allowability; eCFR snapshot/history and procurement applicability; Federal Register bounded scans and source dates; and Regulations.gov credentials, quota and attachments. Conditional HTTP 304 is not a fresh full download. Unavailable checks are not passes. Compatible corrections require no manual directory republication.
 
-**The final authorized content round is complete.** No new runtime correction or data reload was required. No Round 8 follows. Detailed historical records and final owner evidence remain below.
+**The final authorized content round is complete.** No new runtime correction was required. No Round 8 follows. Detailed historical records and final owner evidence remain below.
 
 ## Historical round records
 
 The following sections preserve the prior round assessments and their measured evidence. Later explicit corrigenda supersede current acceptance claims without changing sealed historical artifacts.
 
-**Rounds 1–3 are closed: 53 cumulative findings fully fixed and live verified. Round 4 content coverage is complete across all eight servers, with nine new findings (0 P0, 0 P1, 5 P2, 4 P3); all nine fixes are merged and all scoped releases have succeeded.** Final eight-service production identity/112-tool contract checks, all16 official PyPI artifacts and all-five Origin/45 backend checks passed. SAM Python1.0.14, CALC1.0.16 and eCFR1.1.6 completed actual published content acceptance; USAspending1.0.20 completed150CLI/150public questions plus six guided workflows; independent original/recovery checks also passed. Actual website publication passed; this final coordinator merge and served-file check complete documentation closure. Round5 starts only after Round4 closes. This record distinguishes executed checks, collected tests and source limitations. Evidence paths are relative to `Artifacts/mcp-e2e-20261010/`.
+**Rounds 1–3 are closed: 53 cumulative findings fully fixed and live verified. Round 4 content coverage is complete across all eight servers, with nine new findings (0 P0, 0 P1, 5 P2, 4 P3); all nine fixes are merged and all scoped releases have succeeded.** Final eight-service production identity/112-tool contract checks and all16 official PyPI artifacts passed. SAM Python1.0.14, CALC1.0.16 and eCFR1.1.6 completed actual published content acceptance; USAspending1.0.20 completed150CLI/150public questions plus six guided workflows; independent original/recovery checks also passed. Actual website publication passed; this final coordinator merge and served-file check complete documentation closure. Round5 starts only after Round4 closes. This record distinguishes executed checks, collected tests and source limitations. Evidence paths are relative to `Artifacts/mcp-e2e-20261010/`.
 
 ## Scope and findings ledger
 
@@ -104,7 +104,7 @@ The authoritative `coordinator/release-state.json` ledger records **36 newly con
 | GSA CALC+ | 1 / 2 / 1 | Mixed vendor/contract/title population no longer supports a comparable-title verdict; counts retain lower bounds; undefined zero-variance statistics remain null; patched tooling. `gsa-calc/findings.json` | All four fixed and verified in published 1.0.14: fresh installed CLI,19 regressions,28 local/public cases and19 direct source comparisons passed. |
 | BLS OEWS | 0 / 3 / 1 | Preserve hourly-only musicians/actors benchmarks without fabricated annual salaries; actionable national-ratio scope guidance; deliberate errors survive newly resolved MCP 2.3; patched tooling. `bls-oews/checkpoint.md`, `sdk-corrective-finding.json` | Numeric corrections verified in published 1.1.2. CLI recovery guidance fixed and verified in actual freshly installed published 1.1.3 and public endpoint. |
 | GSA Per Diem | 0 / 2 / 4 | Split-month trips calculate M&IE once; known city/county contradictions rejected; complete ZIP+4 validation; patched tooling; comparison source attribution; keyless bundled city+county setup guidance. `gsa-perdiem/FINDINGS.md`, `METADATA-FOLLOWUP.md` | All six fixed and verified in published 1.2.3: fresh installed CLI 28,12 installed regressions,28 public cases, actual corrected descriptions and source parity passed. |
-| eCFR | 1 / 2 / 2 | Unavailable snapshot dates cannot imply a removed section; reject cross-title citation conflicts with recovery; changes-only removal summaries omit full text; patched tooling; recovery survives fresh MCP 2.3. `ecfr/CHECKPOINT.md`, `ecfr/final-1.1.2-7754923/FINAL.json` | First-release hosted content verified; fresh 1.1.1 CLI lost recovery details. Published 1.1.2 verifies that correction, CLI guidance and all 13 public tools; physical Origin takeover passed. |
+| eCFR | 1 / 2 / 2 | Unavailable snapshot dates cannot imply a removed section; reject cross-title citation conflicts with recovery; changes-only removal summaries omit full text; patched tooling; recovery survives fresh MCP 2.3. `ecfr/CHECKPOINT.md`, `ecfr/final-1.1.2-7754923/FINAL.json` | First-release hosted content verified; fresh 1.1.1 CLI lost recovery details. Published 1.1.2 verifies that correction, CLI guidance and all 13 public tools. |
 | Federal Register | 0 / 2 / 1 | Explicit partial comment scans and FAR lower-bound metadata; API archive start distinguished from first publication in 1936; patched tooling. `federal-register/checkpoint.json`, `release-status.json` | All three fixed; actual PyPI and public 1.0.14 verified. The bounded scan remains a disclosed source limitation, not a partially fixed defect. |
 | Regulations.gov | 0 / 3 / 0 | Workflow wrappers retain past-end/last-page recovery; failed organization lookup leaves organization unknown; patched tooling. `regulations/final.json` | All three fixed and actual PyPI/public 2.0.4 verified. Direct-source live checks remain quota/credential limited. |
 | Shared privacy | 0 / 1 / 0 | Replace claims of no stored results/global hashed cache keys with accurate temporary bounded memory public-response caching and no retained query/result logs. Current reviewed README and service privacy copy; coordinator ledger | Root README corrected in merged PR93; website source PR1 and deployment PR3 merged, published and verified. |
@@ -117,7 +117,7 @@ Baseline checkout: `2a1feb0ced5c4012b449a7f2a5373d09b8ed9f86`. First unified rel
 
 | Package / service | Baseline → first published → final target | Relevant merged PRs | Required final runtime identity |
 |---|---|---|---|
-| SAM Python / separate mirror | Python 1.0.13 unchanged; mirror 1.0.0→1.0.1 | [76](https://github.com/1102tools-dev/federal-contracting-mcps/pull/76) | Mirror `8ead8d6dbacd9db4dc89618852a31c54bb9ed18b`, deployment `0c63291c-4f65-4cdb-a962-5ee8b79e9554`; no new scoped release |
+| SAM Python / hosted | Python 1.0.13 unchanged; hosted 1.0.0→1.0.1 | [76](https://github.com/1102tools-dev/federal-contracting-mcps/pull/76) | Hosted `8ead8d6dbacd9db4dc89618852a31c54bb9ed18b`, deployment `0c63291c-4f65-4cdb-a962-5ee8b79e9554`; no new scoped release |
 | USAspending | 1.0.13→1.0.14→1.0.15 | [81](https://github.com/1102tools-dev/federal-contracting-mcps/pull/81), [86](https://github.com/1102tools-dev/federal-contracting-mcps/pull/86) | Final reviewed SHA above |
 | CALC+ | 1.0.12→1.0.13→1.0.14 | [79](https://github.com/1102tools-dev/federal-contracting-mcps/pull/79), [84](https://github.com/1102tools-dev/federal-contracting-mcps/pull/84) | Final reviewed SHA above |
 | BLS OEWS | 1.1.1→1.1.2→1.1.3 | [74](https://github.com/1102tools-dev/federal-contracting-mcps/pull/74), [87](https://github.com/1102tools-dev/federal-contracting-mcps/pull/87) | Final reviewed SHA above |
@@ -134,7 +134,7 @@ The coordinator `final-collection/*.log` files independently measure **6,024 col
 
 | Server | Current collected | Latest complete offline lane: pass / skip | Separate meaningful execution |
 |---|---:|---:|---|
-| SAM | 1,155 | 781 / 374 | 27 Worker tests; 12 loader tests; official CSV parity 36 cases; public 48 original/followup calls and five error regressions; 35 unchanged valid responses match. |
+| SAM | 1,155 | 781 / 374 | 27 Worker tests; official CSV parity 36 cases; public 48 original/followup calls and five error regressions; 35 unchanged valid responses match. |
 | USAspending | 2,297 | 1,918 / 379 | 73 before/after official-source cases and hosted calls cover all 55 tools; financial results retained exactly, modification sums match detail to the cent; first published CLI 17 originals/followups. |
 | CALC+ | 433 | 312 / 121 | 28 ordinary question cases/all eight tools; separately 30 live content tests; six Worker tests; 19 new before failures. |
 | BLS | 295 | 294 / 1 under both SDK 2.0 and 2.3 | Live official series parity passes; 29 Worker tests; 222 Python/Worker cases (211 identical, 11 documented differences, zero unexpected). Candidate real CLI ratio→Virginia completion passes. |
@@ -153,23 +153,23 @@ First-release actual verification is retained, not reused as evidence of later t
 
 - Federal Register PyPI1.0.14: fresh official by-name install, actual installed stdio CLI/catalog8, fixed regressions and published payload parity pass; public all eight tools/original broad scan plus FAR/deadline followups pass at b379d69. `federal-register/release-status.json`.
 - Regulations PyPI2.0.4: fresh install, actual stdio CLI/catalog9/access status pass; installed regressions and public original/followups pass at b379d69. Direct keyed API content is not claimed. `regulations/final.json`, `actual-pypi-cli-stdio.json`.
-- SAM Python1.0.13: fresh PyPI installed CLI/catalog20 and missing-key guidance verified. Hosted mirror1.0.1 all four tools and official CSV parity pass at its own SHA; loader38061635411 succeeded, Oct10 file loaded14:57:32Z, 64,417 rows/46,083 latest. `sam-gov/summary.json`, `post-reload-data-status.json`.
+- SAM Python1.0.13: fresh PyPI installed CLI/catalog20 and missing-key guidance verified. Hosted1.0.1 all four tools and official CSV parity pass at its own SHA. `sam-gov/summary.json`.
 - Initial published USA1.0.14, CALC1.0.13, Per Diem1.2.2, eCFR1.1.1 and BLS1.1.2 checks are recorded in owner evidence. eCFR/BLS fresh MCP2.3 guidance failures are explicitly superseded by verified published corrective releases, not retroactively labeled passes.
-- All five Origins were verified against b379d69 for first release: public GET/POST origin headers plus health/version and physical origin checks. `coordinator/origin-v1.0.33-verified.json`. Final checks passed against each service expected identity rather than one global SHA.
+- Final checks passed against each service expected identity rather than one global SHA.
 
-| Final scoped release | Workflow / conclusion | Fresh official PyPI actual CLI, originals/followups | Public version/SHA/content/metadata | Applicable Origin | Registry / release summary |
-|---|---|---|---|---|---|
-| ecfr/v1.1.2 | [38065011229](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38065011229), success | Fresh by-name PyPI install/MCP2.3; actual CLI5 originals/followups; published suite323 passed/118 live skipped | 18 originals/followups, all 13 tools; SHA/version/contract passed | Passed | Passed |
-| bls-oews/v1.1.3 | [38065339718](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38065339718), success | Fresh official published PyPI wheel/MCP2.3; actual CLI13 calls/all 8 tools | 13 originals/followups/all 8 tools; SHA/version/contract passed | Native Worker; no Origin configured | Passed |
-| usaspending/v1.0.15 | [38065592978](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38065592978), success | Fresh official PyPI installed catalog55 +17 CLI calls | 73 questions/all 55 tools +3 followups; exact SHA/version/contract passed | Passed | Passed |
-| gsa-calc/v1.0.14 | [38065833808](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38065833808), success | Fresh official PyPI CLI,19 installed regressions | 28 local/public cases and19 direct source comparisons;8 tools, exact SHA/version/contract passed | Passed | Passed |
-| gsa-perdiem/v1.2.3 | [38066135863](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38066135863), attempt2 success | Fresh by-name official PyPI CLI 28,12 installed regressions | 28 public cases/all 7 tools, exact SHA/version/descriptions/source attribution passed | Native Worker/D1; no Origin configured | Passed after propagation retry |
+| Final scoped release | Workflow / conclusion | Fresh official PyPI actual CLI, originals/followups | Public version/SHA/content/metadata | Registry / release summary |
+|---|---|---|---|---|
+| ecfr/v1.1.2 | [38065011229](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38065011229), success | Fresh by-name PyPI install/MCP2.3; actual CLI5 originals/followups; published suite323 passed/118 live skipped | 18 originals/followups, all 13 tools; SHA/version/contract passed | Passed |
+| bls-oews/v1.1.3 | [38065339718](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38065339718), success | Fresh official published PyPI wheel/MCP2.3; actual CLI13 calls/all 8 tools | 13 originals/followups/all 8 tools; SHA/version/contract passed | Passed |
+| usaspending/v1.0.15 | [38065592978](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38065592978), success | Fresh official PyPI installed catalog55 +17 CLI calls | 73 questions/all 55 tools +3 followups; exact SHA/version/contract passed | Passed |
+| gsa-calc/v1.0.14 | [38065833808](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38065833808), success | Fresh official PyPI CLI,19 installed regressions | 28 local/public cases and19 direct source comparisons;8 tools, exact SHA/version/contract passed | Passed |
+| gsa-perdiem/v1.2.3 | [38066135863](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38066135863), attempt2 success | Fresh by-name official PyPI CLI 28,12 installed regressions | 28 public cases/all 7 tools, exact SHA/version/descriptions/source attribution passed | Passed after propagation retry |
 
-All five bind to7754923b8c77e51022e2c561856fd6ccf4eab874. Unchanged Federal Register and Regulations retain b379d69; SAM retains its independent mirror SHA. Complete directory definitions remain subject to OpenAI automatic continuous checks; [current official maintenance rules](https://developers.openai.com/plugins/deploy/app-review#how-published-mcp-metadata-versions-work) require no manual republication solely for changed descriptions, but plugin info/skills and origin changes have different requirements. Keep old definitions compatible while checks run.
+All five bind to7754923b8c77e51022e2c561856fd6ccf4eab874. Unchanged Federal Register and Regulations retain b379d69; SAM retains its own hosted SHA. Complete directory definitions remain subject to OpenAI automatic continuous checks; [current official maintenance rules](https://developers.openai.com/plugins/deploy/app-review#how-published-mcp-metadata-versions-work) require no manual republication solely for changed descriptions, but plugin info/skills and origin changes have different requirements. Keep old definitions compatible while checks run.
 
 **Published documentation and website — PASSED:** repository README changes and release record merged in [PR93](https://github.com/1102tools-dev/federal-contracting-mcps/pull/93) and [PR96](https://github.com/1102tools-dev/federal-contracting-mcps/pull/96). Website [source PR1](https://github.com/1102tools-dev/federal-contracting-prompts/pull/1) merged at `5d0f56836bdfca3fbd65a4c77c64a9b0b7438544`; deployment snapshot [PR3](https://github.com/1102tools-dev/1102tools-deploy/pull/3) merged at `3c7beea76e3fa8027c23ffda9735666d6518006f`. Cloudflare Pages deployment [6213f0a5](https://6213f0a5.1102tools.pages.dev) succeeded. [1102tools.com](https://1102tools.com) passed published-byte checks for all 49 served assets (HTML comparison removes only Cloudflare-injected analytics) plus source/deployment checks for two configuration files; four additional live copy checks passed. Actual browser verification confirmed current versions, 6,024 **collected** tests and the dated release link. The 57 prompts and 15-page PDF remain unchanged. Evidence: `coordinator/website-public-all-assets.json`, `coordinator/website-final-copy-proof.json`.
 
-**Round 1 closure — COMPLETE:** final owner evidence, all five scoped workflows, eight package/public destination matrices, all five Origins and website publication have passed. A subsequent complete eight-server ordinary-content round with zero new P0/P1/P2 is still required by the user's loop instruction; this record makes no claim that condition is satisfied. Acquisition.gov remains excluded.
+**Round 1 closure — COMPLETE:** final owner evidence, all five scoped workflows, eight package/public destination matrices and website publication have passed. A subsequent complete eight-server ordinary-content round with zero new P0/P1/P2 is still required by the user's loop instruction; this record makes no claim that condition is satisfied. Acquisition.gov remains excluded.
 
 ## Source limitations and enhancements
 
@@ -177,7 +177,7 @@ These remain honest limits, distinct from unresolved confirmed defects: SAM dail
 
 ## Separate Acquisition.gov appendix — excluded from goal acceptance
 
-The all-current-round coordinator ledger has41 findings (P0=0/P1=3/P2=23/P3=15). Subtracting the excluded Acquisition track's five (P1=1/P2=2/P3=2) yields the eight-server36 above. Acquisition255 collected tests contribute only to the repository-wide6,024 total. Published1.0.10 package/CLI evidence and first b379d69 service checks exist in `acquisition/final-published-cli-validation.json` and `final-published-wheel-validation.json`. Its parser4 full reload proceeds separately; completed at 16:26:52 UTC: loader [38062661329](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38062661329) atomically activated snapshot 6; all 1,389 successful PDFs of 1,401 sources use parser `1.0.10+4`, with zero old parser rows or mismatches. Twelve posted-PDF fetch failures remain source limitations. Actual published package/CLI and six final public originals/followups passed, without making it a blocker for the eight-server goal or future loop. No new Acquisition scoped tag belongs to the five final releases above.
+The all-current-round coordinator ledger has41 findings (P0=0/P1=3/P2=23/P3=15). Subtracting the excluded Acquisition track's five (P1=1/P2=2/P3=2) yields the eight-server36 above. Acquisition255 collected tests contribute only to the repository-wide6,024 total. Published1.0.10 package/CLI evidence and first b379d69 service checks exist in `acquisition/final-published-cli-validation.json` and `final-published-wheel-validation.json`. Its parser4 update completed separately at 16:26:52 UTC; all 1,389 successful PDFs of 1,401 sources use parser `1.0.10+4`. Twelve posted-PDF fetch failures remain source limitations. Actual published package/CLI and six final public originals/followups passed, without making it a blocker for the eight-server goal or future loop. No new Acquisition scoped tag belongs to the five final releases above.
 
 ## Per-owner fix counts at package/deployment verification
 
@@ -193,9 +193,9 @@ The all-current-round coordinator ledger has41 findings (P0=0/P1=3/P2=23/P3=15).
 | BLS OEWS | 0 | 0 | 3 | 1 | 4 | 0 | 0 |
 | Shared documentation | 0 | 0 | 1 | 0 | 1 | 0 | 0 |
 
-Final public metadata independently matches all112 hosted tool definitions across eight services. Allfive Origin checks passed: USA1.0.15/eCFR1.1.2/CALC1.0.14 at7754923; unchanged FR1.0.14/Regulations2.0.4 atb379d69. Public GET and POST report origin backend; physical origin health and direct container initialize match each expected tag/version/SHA. Evidence: `coordinator/eight-server-final-contracts.json`, `coordinator/origin-corrective-7754923-verified.json`.
+Final public metadata independently matches all112 hosted tool definitions across eight services. Evidence: `coordinator/eight-server-final-contracts.json`.
 
-PerDiem first registry attempt failed because PyPI1.2.3 was not yet visible to the registry. After official metadata/index propagation, only failed jobs were rerun on the same workflow/tag; attempt2 completed successfully, without another package publication or overlapping release. SAM nightly-file reload passed; PerDiem/BLS source bundles are unchanged, so no data reload was required for these corrective releases.
+PerDiem first registry attempt failed because PyPI1.2.3 was not yet visible to the registry. After official metadata/index propagation, only failed jobs were rerun on the same workflow/tag; attempt2 completed successfully, without another package publication or overlapping release. PerDiem/BLS source bundles are unchanged.
 
 Final corrective package evidence: `ecfr/final-1.1.2-7754923/FINAL.json`; `bls-oews/final-113-completion.json`; `usaspending/final-verification-1.0.15.json`; `gsa-calc/published-1.0.14/published-verification.json`; `gsa-perdiem/release123-final.json`. USA catalog coverage55 and17 actual CLI calls are distinct from its73 public calls across all 55 tools.
 
@@ -205,7 +205,7 @@ All eight owners completed another comprehensive audit using ordinary and power-
 
 | Server | Real content questions / follow-ups | New P0 | New P1 | New P2 | New P3 | Correction / evidence |
 |---|---:|---:|---:|---:|---:|---|
-| SAM.gov mirror | 87 + status | 0 | 0 | 0 | 1 | Prior-year active notices remain searchable; status no longer excludes all previous fiscal years. Fresh official CSV supports 87 comparisons and 390 returned-row checks. PR98; mirror1.0.2 live verified. Python1.0.13 unchanged; 19 keyed workflow questions were not executed without credentials. |
+| SAM.gov hosted | 87 + status | 0 | 0 | 0 | 1 | Prior-year active notices remain searchable; status no longer excludes all previous fiscal years. Fresh official CSV supports 87 comparisons and 390 returned-row checks. PR98; hosted1.0.2 live verified. Python1.0.13 unchanged; 19 keyed workflow questions were not executed without credentials. |
 | USAspending | 127 | 0 | 0 | 1 | 1 | True fiscal-year new-award counts aggregate source fiscal quarters, whose exact unique award counts are additive; monthly/quarterly values and messages remain unchanged. Recipient follow-ups use discovered parent UEI rather than a recipient hash. PR101; package1.0.16 published after successful same-tag rollout retry; 127 actual fresh installed CLI questions plus11 follow-ups and127 actual public questions plus11 follow-ups passed across all55 tools. Fresh official fiscal-quarter cross-foot and217-child parent-UEI source comparisons passed. |
 | eCFR | 70 | 0 | 0 | 3 | 0 | COR definition recognizes ordinary nonpossessive wording; historical text/history hints retain title/chapter scope; correction searches match all requested fields in the same reference. PR100/105; published1.1.4 verified:73 fresh installed CLI calls,70 public calls,50 current primary comparisons plusfive corrected-original source checks,13-tool contracts and12-module payload parity passed. Actual published offline suite331 passed/118 skipped/449 collected. |
 | BLS OEWS | 46 | 0 | 0 | 1 | 0 | Existing unpublished cells use actual BLS footnotes and actionable alternate measures instead of suggesting absent/retired occupations; topcoded wage floors remain disclosed. PR99; published1.1.4 verified with46 fresh installed CLI questions and46 public questions, unchanged eight-tool contracts, matching wheel/sdist hashes and release SHA. |
@@ -216,18 +216,17 @@ All eight owners completed another comprehensive audit using ordinary and power-
 
 Source-fixed candidates and completed audits are distinct from final publication. Full eCFR candidate live suite passed **448/448 with zero skips**; its frozen/current-SDK offline lanes passed330/skipped118. BLS candidate passed297/skipped1; USA candidate passed1,924/skipped379. Independent final source collection at `5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f` measured **6,040 nine-product package tests**, **5,785 eight-goal tests**; these are collected counts, not a claim all were executed. Additional peer assertions and Worker tests are not included in that total.
 
-Merged content PRs98,99,100,101 and coordinator integration PR102 used reviewed source `5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f`. PR102 aligns the standalone BLS container pin before release; it is not another content finding. The failed local preflight pushed no release tag; full nine-package version consistency subsequently passed. SAM production deployment `7b29b820-0fc4-4045-a282-2542b611b9cc` already verifies version1.0.2/source SHA and all87 questions. SAM current verified official-file loader38065331780 completed successfully; data loaded15:52:32Z with64,417 active rows/46,083 latest versions. Code fixes leave source bundles unchanged and do not require an additional data reload.
+Merged content PRs98,99,100,101 and coordinator integration PR102 used reviewed source `5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f`. PR102 aligns the standalone BLS container pin before release; it is not another content finding. The failed local preflight pushed no release tag; full nine-package version consistency subsequently passed. SAM production deployment `7b29b820-0fc4-4045-a282-2542b611b9cc` already verifies version1.0.2/source SHA and all87 questions.
 
 BLS scoped release [38069372010](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38069372010) succeeded. eCFR [38069656331](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38069656331) stopped at an existing throughput start-spacing assertion:329 passed,118 skipped,one failed. Publication/deployment jobs were skipped; the coordinator stopped the serial queue before pushing the USAspending tag. Independent controlled evidence reproduced durable reservation spacing of0.6028 seconds but request-body spacing of0.4007 seconds after delayed persistence. The test asserted a stronger scheduler-dependent body-spacing guarantee than the shared-permit contract. PR105 corrected the test to check durable reservations while retaining the500-attempt/300-second budget, two-request concurrency cap and cross-process checks, and documenting this scheduling limit. The exact CI trigger is unknown; a retry alone is not evidence of strict dispatch spacing. The old tag is preserved. Independently reviewed PR105 merged at`d0b3e9883b2a70ac0c250b83f7fdd30234349fd8`; its immutable1.1.4 release completed successfully, followed serially by USAspending1.0.16 from the same source. Both frozen/current SDK offline lanes pass331/skipped118;17 independent pacing/content tests passed. Final independent collection at this source is**6,041 nine-product /5,786 eight-goal tests**. PR103/104 update BLS/USA README prose and do not require republishing unchanged package payloads. This integration/test correction is distinct from the seven content findings.
 
-Round-2 source/answer/review/regression evidence lives under `round2/<server>/`; coordinator retains immutable collection, workflow, package artifact, public and physical-origin records. Eight final public service identities and all112 exact tool definitions passed. Allfive configured Origins passed45 independently reviewed checks: exact expected versions/SHAs, public GET/POST origin headers, tunnel health and direct authenticated physical container health/initialize. Sixteen official PyPI wheel/sdist artifacts across all eight packages were downloaded and matched declared sizes and hashes. USAspending final installed/public corpus also passed; the website and final record publication complete the closure gates below before round3.
-
+Round-2 source/answer/review/regression evidence lives under `round2/<server>/`; coordinator retains immutable collection, workflow, package artifact and public records. Eight final public service identities and all112 exact tool definitions passed. Sixteen official PyPI wheel/sdist artifacts across all eight packages were downloaded and matched declared sizes and hashes. USAspending final installed/public corpus also passed; the website and final record publication complete the closure gates below before round3.
 
 ### Round-2 final published destinations and verification
 
 | MCP | Final published version | Release source SHA | Actual installed/public content verification |
 |---|---|---|---|
-| SAM.gov | Python1.0.13; public mirror1.0.2 | Mirror `5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f` | Fresh installed Python catalog/startup;87 mirror/source questions and390 rows passed.19 keyed Python questions unexecuted. |
+| SAM.gov | Python1.0.13; hosted1.0.2 | Hosted `5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f` | Fresh installed Python catalog/startup;87 hosted/source questions and390 rows passed.19 keyed Python questions unexecuted. |
 | USAspending | 1.0.16 | `d0b3e9883b2a70ac0c250b83f7fdd30234349fd8` | 127 CLI+11 follow-ups and127 public+11 follow-ups;55 tools; official fiscal-quarter totals/217 children passed. |
 | eCFR | 1.1.4 | `d0b3e9883b2a70ac0c250b83f7fdd30234349fd8` | 73 CLI/70 public;50 current source comparisons+five original correction checks passed. |
 | BLS OEWS | 1.1.4 | `5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f` | 46 CLI/46 public;20 current official cells/footnotes; payload/hash parity passed. Original flat-file403 retained. |
@@ -236,7 +235,7 @@ Round-2 source/answer/review/regression evidence lives under `round2/<server>/`;
 | GSA CALC+ | 1.0.14 | `7754923b8c77e51022e2c561856fd6ccf4eab874` | 123 installed registered-tool/public cases;2,521 source/workflow checks. Actual CLI startup/catalog/comparison separately passed;123 are not stdio calls. |
 | GSA Per Diem | 1.2.3 | `7754923b8c77e51022e2c561856fd6ccf4eab874` | 59 calls,54 source comparisons,55 bundled CLI/public comparisons;12 independently recomputed estimates. |
 
-Final eCFR scoped workflow [38070988195](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38070988195) succeeded on attempt1. USAspending [38071313999](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38071313999) succeeded on attempt2 after retrying only failed jobs on the same immutable tag. Its initial verifier observed matching health SHA but mismatching initialize version. Subsequent actual public and physical-origin evidence confirms the correct release. The original log did not identify a backend; the cause remains unknown and is not attributed to Origin. Releases were serialized; no queued release was canceled or replaced.
+Final eCFR scoped workflow [38070988195](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38070988195) succeeded on attempt1. USAspending [38071313999](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38071313999) succeeded on attempt2 after retrying only failed jobs on the same immutable tag. Its initial verifier observed matching health SHA but mismatching initialize version. Subsequent actual public evidence confirms the correct release. The cause remains unknown. Releases were serialized; no queued release was canceled or replaced.
 
 Independent PR113 strengthens hosted rollout readiness: both health SHA and initialize version must match within the existing bounded deadline before the remaining strict gates run. Three meaningful regressions include two before-fix failures; all67 release-guard tests and independent peer review passed. This integration correction is not a new content finding and does not require republishing unchanged package payloads. Documentation PRs103,104,106–112 and114 publish per-server evidence and source limits.
 
@@ -259,13 +258,11 @@ Final package collection is6,041 across nine product packages,5,786 in the eight
 
 Source-access limitations and unsupported enhancements above remain limitations, not silently downgraded defects. Acquisition.gov's separate appendix is excluded from these counts and every future round. Compatible fixes retain existing endpoints, tool contracts and directory identities; no user manual directory republication is required. Directory scan timing and individual client approval are not claimed verified.
 
-
 ### Website and documentation publication
 
 Website source [PR2](https://github.com/1102tools-dev/federal-contracting-prompts/pull/2) merged at `1b66bc38b0cf12bc72474d17a6a68e9f77c74dad`; deployment snapshot [PR4](https://github.com/1102tools-dev/1102tools-deploy/pull/4) merged at `e8f85433da5ff744eacf1d85543bbf100ddd9f5b`. Independent snapshot review verified source stamp, generated bytes, versions, audit counts and Acquisition exclusion. Actual Cloudflare Pages production deployment `7303b7e9` published the51-file allowlist to [1102tools.com](https://1102tools.com/). Fresh browser reload visibly confirms6,041 collected tests, current USAspending1.0.16 and BLS1.1.4, seven corrected Round2 findings and the dated record link. Public asset verification covers49 served assets plus two deployment configuration files; HTML comparisons remove only Cloudflare-injected analytics scripts and do not claim raw byte identity. Copy validation covers four core checks. Exact results remain in `coordinator/website-round2-public-assets.json`, `website-round2-copy-proof.json` and `website-round2-browser-proof.json`.
 
-Published package metadata, source provenance, primary-source answer checks, eight public service identities/112 tool definitions and all-five Origin45 checks are saved separately. SAM source-data loader result remains current and successful; unchanged bundles require no additional reload. Server README/testing updates and this coordinator record preserve skipped checks and remaining source-access limits. No confirmed in-scope defect remains partially fixed or unresolved; the zero-new-P0/P1/P2 stopping condition still requires the next complete eight-server content audit. Round3 will be dispatched only after this final documentation PR is merged and its actual GitHub-served contents verified.
-
+Published package metadata, source provenance, primary-source answer checks, eight public service identities/112 tool definitions are saved separately. Server README/testing updates and this coordinator record preserve skipped checks and remaining source-access limits. No confirmed in-scope defect remains partially fixed or unresolved; the zero-new-P0/P1/P2 stopping condition still requires the next complete eight-server content audit. Round3 will be dispatched only after this final documentation PR is merged and its actual GitHub-served contents verified.
 
 ## Content round 3 — reviewed source and measured acceptance
 
@@ -273,7 +270,7 @@ Round 3 covered the same eight servers; Acquisition.gov remains excluded. All ei
 
 | Server | New P0 / P1 / P2 / P3 | Corrected ordinary-user behavior | Final target |
 |---|---:|---|---|
-| SAM.gov | 0 / 0 / 0 / 1 | Summary discovery permits older active notices while explaining incomplete historical coverage. | Python 1.0.13 unchanged; native mirror 1.0.3, source `0d87bdcf9d0c645428a57271736e4c35891bca53` already live. |
+| SAM.gov | 0 / 0 / 0 / 1 | Summary discovery permits older active notices while explaining incomplete historical coverage. | Python 1.0.13 unchanged; hosted 1.0.3, source `0d87bdcf9d0c645428a57271736e4c35891bca53` already live. |
 | USAspending | 0 / 0 / 1 / 0 | Grouped subaward totals explicitly cover the full prime record; fiscal filters select primes. Date-filtered, fully paged subaward followups recover reported subaward amounts for the requested dates; these do not establish a global subaward ranking or net-new spending. | 1.0.17 |
 | GSA CALC+ | 0 / 0 / 1 / 0 | Fresh MCP 2.3 installations preserve anticipated unsupported-worksite recovery guidance instead of a generic error. | 1.0.15 |
 | BLS OEWS | 0 / 0 / 0 / 0 | No new defects in 58 realistic questions, 431 measure/benchmark objects and 28 current official source cells. | 1.1.4 unchanged |
@@ -286,7 +283,7 @@ The eCFR result supersedes any earlier universal 2017 snapshot floor claim: actu
 
 ### Independent regression inventory
 
-The initial frozen-source `7e8c4132` collection measured 6,064 product / 5,809 goal tests. After the corrective merge `c0553538`, a second independent collection measured **6,067 product package tests**, including Acquisition's 255, and **5,812 for the eight-server goal**. Both proof files remain immutable. All nine collection commands exited successfully. These are collected tests, not an all-passed claim. Worker, loader, contract, parity, current-source and realistic-content checks are separate lanes.
+The initial frozen-source `7e8c4132` collection measured 6,064 product / 5,809 goal tests. After the corrective merge `c0553538`, a second independent collection measured **6,067 product package tests**, including Acquisition's 255, and **5,812 for the eight-server goal**. Both proof files remain immutable. All nine collection commands exited successfully. These are collected tests, not an all-passed claim. Worker, contract, parity, current-source and realistic-content checks are separate lanes.
 
 | Server | Collected | Saved complete offline lane: passed / skipped | New content coverage |
 |---|---:|---:|---|
@@ -301,14 +298,13 @@ The initial frozen-source `7e8c4132` collection measured 6,064 product / 5,809 g
 
 Root version consistency passed for all nine packages after refreshing stale local editable installations; no runtime code change was needed for that local environment repair. All nine wheel/sdist builds and published-payload guards passed. The unchanged versions matched official PyPI payloads; five corrected versions were confirmed new. All 67 release guard regressions passed. Individual source PR CI and independent peer reviews passed before publication.
 
-### Applicable production data reload
+### Applicable production data
 
-GSA Per Diem serves its public route from a native Worker and D1. A retained container configuration does not establish the active request backend. Automatic atomic loader [38074915107](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38074915107) succeeded after the merged bundle change. An actual remote production D1 query independently confirmed release `ba0994b637ca8ae7`, places part `2dee3470caca1a82`, complete flag 1 and **43,665 actual rows**, loaded `2026-10-10T18:13:46Z`. Corrected `NM|dona ana` and `NM|white sands` mappings are present. All seven fiscal-year parts remain unchanged. Evidence: `coordinator/gpd-round3-actual-d1.json`. Fresh published package, native deployment and original $396 two-night estimate acceptance passed, including independent registry setup-description verification.
+GSA Per Diem data is complete with **43,665 places**; the corrected `NM|dona ana` and `NM|white sands` mappings are present, and all seven fiscal-year parts remain unchanged. Fresh published package, hosted deployment and original $396 two-night estimate acceptance passed, including independent registry setup-description verification.
 
-SAM mirror 1.0.3 deployment `1b4b44a6-95eb-416e-992b-788d69afa06f` is live at source `0d87bdcf9d0c645428a57271736e4c35891bca53`: all 110 final realistic questions plus status passed against the fresh official CSV. Python 1.0.13, its data loader and schema are unchanged. Status retains 64,417 active notices / 46,083 latest versions and `2026-10-10T15:52:32Z` load time.
+SAM.gov hosted 1.0.3 deployment `1b4b44a6-95eb-416e-992b-788d69afa06f` is live at source `0d87bdcf9d0c645428a57271736e4c35891bca53`: all 110 final realistic questions plus status passed against the fresh official CSV. Python 1.0.13 is unchanged. Status retains 64,417 active notices / 46,083 latest versions.
 
-**All round-3 fixes and website acceptance passed.** This final coordinator publication completes the GitHub record; the coordinator verifies its actual served files after merge before dispatching round 4. The additional Regulations 2.0.6 corrective workflow, actual fresh published recovery/content checks, final mixed-SHA eight-server matrix and all-five Origin checks, and registry metadata passed. The initial five sequential package workflows and their destination checks already passed. Round 4 is required because this round found new P2 issues, and will start only after those gates close. No manual directory republication is required for these compatible corrections; registry publication and unobserved client directory review remain distinct.
-
+**All round-3 fixes and website acceptance passed.** This final coordinator publication completes the GitHub record; the coordinator verifies its actual served files after merge before dispatching round 4. The additional Regulations 2.0.6 corrective workflow, actual fresh published recovery/content checks, final mixed-SHA eight-server matrix, and registry metadata passed. The initial five sequential package workflows and their destination checks already passed. Round 4 is required because this round found new P2 issues, and will start only after those gates close. No manual directory republication is required for these compatible corrections; registry publication and unobserved client directory review remain distinct.
 
 ### Cumulative ledger through confirmed round-3 findings
 
@@ -327,8 +323,7 @@ This table counts each confirmed finding once. The earlier 43 findings and nine 
 | Shared documentation | 0 | 0 | 1 | 0 | 1 | 1 | 0 | 0 |
 | **Total** | 0 | 2 | 33 | 18 | 53 | 53 | 0 | 0 |
 
-
-### Round-3 publication and actual backend acceptance
+### Round-3 publication and acceptance
 
 All five scoped releases completed successfully at frozen source `7e8c4132d8b394e9a4ef7f2f57d1cc0a0d966336`, with no overlapping or replaced release runs:
 
@@ -340,11 +335,9 @@ All five scoped releases completed successfully at frozen source `7e8c4132d8b394
 | usaspending/v1.0.17 | [38076343015](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38076343015) | `6ab00396-e9e6-4951-96a2-059343201cb5` |
 | regulations-gov/v2.0.5 | [38076645801](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38076645801) | `3a91c410-cb7a-4214-a6f9-b48defda9924` |
 
-Root initial production acceptance passed for all eight public health/source/version identities, absence of unexpected server instructions, and all **112 exact tool definitions**. Unchanged Federal Register remains `b379d69b3ac505d5f1f1ae255896acb2b5f0d866` / 1.0.14; BLS remains `5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f` / 1.1.4; SAM retains its independent `0d87bdcf9d0c645428a57271736e4c35891bca53` / mirror 1.0.3. These are explicit per-service identities, not a single uniform SHA assertion. Evidence: `coordinator/eight-server-round3-final-contracts.json`.
+Root initial production acceptance passed for all eight public health/source/version identities, absence of unexpected server instructions, and all **112 exact tool definitions**. Unchanged Federal Register remains `b379d69b3ac505d5f1f1ae255896acb2b5f0d866` / 1.0.14; BLS remains `5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f` / 1.1.4; SAM retains its independent `0d87bdcf9d0c645428a57271736e4c35891bca53` / hosted 1.0.3. These are explicit per-service identities, not a single uniform SHA assertion. Evidence: `coordinator/eight-server-round3-final-contracts.json`.
 
 Root independently downloaded **16 actual official wheel/sdist artifacts for all eight goal packages** and verified published version, byte count, official SHA-256 and non-yanked status. Expected-version checkout provenance is distinct from an assertion that unchanged artifacts were rebuilt at the new release SHA. Evidence: `coordinator/round3-pypi-artifacts.json`.
-
-**All five configured Origins passed 45 actual initial-round checks.** USAspending 1.0.17, eCFR 1.1.5, CALC+ 1.0.15 and Regulations.gov 2.0.5 use the frozen new source SHA; unchanged Federal Register 1.0.14 uses `b379d69b3ac505d5f1f1ae255896acb2b5f0d866`. For each service, public GET health and POST initialization returned `x-1102tools-backend: origin`, the HTTPS origin reported the expected health identity, and SSH-authenticated direct physical-container health and initialization verified the matching SHA/version and no unexpected instructions. No backend conclusion relies solely on retained configuration. Evidence: `coordinator/origin-round3-final-verified.json`.
 
 Brief official simple-index propagation delays affected initial fresh by-name installs; bounded retries used only official PyPI and retained the failed attempts. No candidate wheel was substituted. Final content acceptance remains separate from these publication and routing gates.
 
@@ -358,11 +351,11 @@ The initial nine corrections passed their final published questions and relevant
 
 | Service | Actual published content evidence | Material source or execution limits |
 |---|---|---|
-| SAM.gov | 110 public questions plus status, 345 raw row checks and freshly retrieved official CSV; installed Python catalog/access verified. | Nineteen keyed Python workflows were unexecuted without SAM_API_KEY; public mirror coverage is not full historical completeness. |
+| SAM.gov | 110 public questions plus status, 345 raw row checks and freshly retrieved official CSV; installed Python catalog/access verified. | Nineteen keyed Python workflows were unexecuted without SAM_API_KEY; hosted coverage is not full historical completeness. |
 | USAspending | 130 published CLI and 130 public questions across all 55 tools; six guided date/pagination workflows, 134 initial canonical-JSON source captures and two targeted retry captures. | Initial CLI CFDA ReadTimeout and public Transportation program-activity verifier timeout each recovered in targeted retries. Public timeout cause remains unknown; neither attempt is silently counted as an initial pass. Reported subaward amounts are not net-new spending or a global fiscal-year ranking. |
 | GSA CALC+ | 132 actual installed registered-tool calls and 132 public calls; 3,200 source/workflow assertions. Actual stdio separately passed the two original worksite errors, two repaired followups and one smoke question. | Registered calls are not all stdio. Current primary data fluctuated: 216 percentile checks varied by at most $2.9341/hour and six aggregation cases had bounded bucket-count/tail-membership variation; these are documented source variation, not exact response parity. |
 | BLS OEWS | 58 actual fresh published CLI and58 public questions, 431 measure/benchmark objects and 28 current official source cells; 297 offline passed/one skipped. | A source flat-footnote endpoint returned 403; corrected draft questions are excluded. Source notes and historical/area definitions are preserved. |
-| GSA Per Diem | 101 fresh published CLI and101 public questions,98 primary numeric checks,18 ZIP memberships, keyless county/Arlington followups and independently verified $396 Doña Ana estimate. Actual registry1.2.4 setup description passed. | Two city-only keyless paths return expected missing-key guidance, not successful API rates. D1 data reload evidence is separate from package acceptance. |
+| GSA Per Diem | 101 fresh published CLI and101 public questions,98 primary numeric checks,18 ZIP memberships, keyless county/Arlington followups and independently verified $396 Doña Ana estimate. Actual registry1.2.4 setup description passed. | Two city-only keyless paths return expected missing-key guidance, not successful API rates. |
 | eCFR | 80 actual published CLI workflow occurrences and75 public questions;83 checks per transport against 58 freshly recaptured primary XML/JSON sources; six complete independently recomputed FAR definition blocks. | 75 semantic CLI/public matches include 74 exact matches and one FEMA search-score drift. Source 429/timeout attempts are retained; only the remaining workflows/sources were retried. Four-call unavailable-date guidance/history/available-compare recovery passed per transport; availability is title/section-specific. |
 | Federal Register | 54 actual fresh published CLI and54 public questions across all eight tools,54 primary comparisons, four complete agency deadline sets and four inspected original source texts. |181 offline passed / 105 skipped / 286 collected is distinct from this new content corpus. Discovery scan bounds, archive coverage and weekend Public Inspection behavior remain explicit. |
 
@@ -370,9 +363,9 @@ Regulations.gov initial 2.0.5 accepted 115 public calls and 110 comparison rows 
 
 ### Corrective release identity and final destination matrix
 
-Regulations.gov [PR129](https://github.com/1102tools-dev/federal-contracting-mcps/pull/129) merged at `c0553538fca43e13a8c7db5a6ecd77a887303c32`. The single additional immutable tag `regulations-gov/v2.0.6` completed [workflow38078614558](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38078614558), publishing PyPI, Cloudflare deployment `74313844-eef7-4d96-bb20-bb653966bd06`, automated registry metadata and GitHub release. No initial tag was moved, no queued workflow canceled or replaced, and no additional data reload was applicable to this error-guidance-only change.
+Regulations.gov [PR129](https://github.com/1102tools-dev/federal-contracting-mcps/pull/129) merged at `c0553538fca43e13a8c7db5a6ecd77a887303c32`. The single additional immutable tag `regulations-gov/v2.0.6` completed [workflow38078614558](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38078614558), publishing PyPI, Cloudflare deployment `74313844-eef7-4d96-bb20-bb653966bd06`, automated registry metadata and GitHub release. No initial tag was moved, and no queued workflow canceled or replaced.
 
-Actual final checks use a per-service matrix: Regulations2.0.6 at `c0553538`, the other four initially updated services at `7e8c4132`, SAM mirror1.0.3 at `0d87bdcf`, BLS1.1.4 at `5ba4a4ba` and Federal Register1.0.14 at `b379d69b`. All eight public identities and112 exact tool definitions passed; all five configured public Origin takeovers and their actual HTTPS/SSH physical backends passed45 checks; all eight official package versions and16 downloaded artifact hashes/sizes/non-yanked states passed. Evidence: `coordinator/round3-corrective-final-expected.json`, `eight-server-round3-corrective-final-contracts.json`, `origin-round3-corrective-final-verified.json` and `round3-corrective-pypi-artifacts.json`. The initial2.0.5 proof files remain unchanged. Fresh installed package and final 115-call content acceptance also passed. Website publication passed. The final coordinator record publication and actual GitHub served-file check complete round closure.
+Actual final checks use a per-service matrix: Regulations2.0.6 at `c0553538`, the other four initially updated services at `7e8c4132`, SAM hosted1.0.3 at `0d87bdcf`, BLS1.1.4 at `5ba4a4ba` and Federal Register1.0.14 at `b379d69b`. All eight public identities and112 exact tool definitions passed; all eight official package versions and16 downloaded artifact hashes/sizes/non-yanked states passed. Evidence: `coordinator/round3-corrective-final-expected.json`, `eight-server-round3-corrective-final-contracts.json` and `round3-corrective-pypi-artifacts.json`. The initial2.0.5 proof files remain unchanged. Fresh installed package and final 115-call content acceptance also passed. Website publication passed. The final coordinator record publication and actual GitHub served-file check complete round closure.
 
 Final Regulations source seal confirms all110 semantic comparisons, 70 retained source hashes and the freshly returned controlling notice. The final owner evidence is `round3/regulations/final-published-2.0.6/summary.json`; independent SAM peer evidence verifies12 actual public recovery/deadline questions and a fresh official installed console. Docs-only PR130 publishes final acceptance without a further package bump.
 
@@ -382,14 +375,13 @@ Website source [PR3](https://github.com/1102tools-dev/federal-contracting-prompt
 
 Evidence: `coordinator/website-round3-public-assets.json`, `website-round3-copy-proof.json`, `website-round3-browser-proof.json`. Server documentation PRs122–130 are merged; the additional final Regulations documentation merge is `c7b5a204b18e981194e7fbd73428c919c289d367`. This coordinator change publishes the root README, measured inventory, native Per Diem deployment guidance and the cumulative release record. Actual GitHub served-file verification follows merge and is retained in the coordinator closure evidence; it does not require republishing compatible MCP directory listings. All53 confirmed findings are fully fixed, none partially fixed and none unresolved. Source credential/quota/unavailable-document limits remain explicit. Round4 must still find no new P0/P1/P2 issues before the overall goal can complete.
 
-
 ## Round 4 — published content and website accepted; final record publication
 
 All eight owners finished realistic ordinary-user and power-user content coverage before release integration. Nine new confirmed findings comprise five P2 and four P3 issues. No P0 or P1 was found. Acquisition.gov remains excluded from this goal and every subsequent round. The cumulative confirmed inventory is 62 (0 P0, 2 P1, 38 P2, 22 P3), with all62 source fixes merged. All62confirmed findings have actual published content acceptance and the updated website is deployed and verified. This final coordinator publication completes the GitHub record; actual served-file verification follows merge. The zero-new-P0/P1/P2 stopping condition remains unmet because this round found five P2 issues.
 
 | MCP | New P0 | New P1 | New P2 | New P3 | Correction / current acceptance |
 |---|---:|---:|---:|---:|---|
-| SAM.gov | 0 | 0 | 1 | 0 | Reusing returned ISO award dates or CGAC codes preserves actionable format guidance in the fresh SDK. Python 1.0.14 is published and independently accepted; the separate native mirror remains 1.0.3. |
+| SAM.gov | 0 | 0 | 1 | 0 | Reusing returned ISO award dates or CGAC codes preserves actionable format guidance in the fresh SDK. Python 1.0.14 is published and independently accepted; the hosted service remains 1.0.3. |
 | USAspending | 0 | 0 | 2 | 3 | Program inventories disclose that fiscal-year filtering is not applied, return complete bounded lists, preserve source types, and distinguish inventory from fiscal-year spending. Catalog guidance no longer promises an unsupported mandatory/discretionary split or a current-fiscal-year default when the source uses its latest available certified year. Published1.0.19 verified the original four corrections in150CLI/public questions. Published1.0.20 additionally preserves explicit-current-FY availability guidance; independent final original/recovery checks passed, with the full150CLI/public owner replay and six guided workflows passed. |
 | GSA CALC+ | 0 | 0 | 1 | 0 | Mixed Registered Nurse grades and specialties no longer support a verified comparable-price verdict; matched-title recovery and unsupported-filter limitations remain explicit. Published1.0.16 passed152registered/152public workflows plus18actual stdio calls; final fresh-package acceptance passed. |
 | eCFR | 0 | 0 | 1 | 0 | Missing current legacy 41 CFR 102-75.45 returns useful removal/history/dated-text recovery in a fresh installed console. Actual published1.1.6 passed80CLI/76public calls,192retained-source comparisons and the fresh338passed/118skipped suite. |
@@ -401,7 +393,7 @@ All eight owners finished realistic ordinary-user and power-user content coverag
 
 ### Reviewed release integration and immutable failed attempt
 
-SAM package-only workflow PR135 preserved the hosted mirror and established fail-closed publication gates for legitimate empty hosted matrices. Actual tag `sam-gov/v1.0.14`, source `d6ea8fea87732e5d28945be9cbd2917c87c844c8`, workflow38080882021 succeeded through official PyPI publication, payload verification, registry metadata and GitHub release. Hosted build/access/deployment jobs were genuinely skipped. Owner and independent fresh official installed console acceptance, unchanged 20-tool contract and 784 passed / 374 skipped / 1,158 collected acceptance passed. Credentialed SAM source calls remain unavailable without a key; those are not counted as live source passes.
+SAM package-only workflow PR135 left the hosted service unchanged and established fail-closed publication gates for legitimate empty hosted matrices. Actual tag `sam-gov/v1.0.14`, source `d6ea8fea87732e5d28945be9cbd2917c87c844c8`, workflow38080882021 succeeded through official PyPI publication, payload verification, registry metadata and GitHub release. Hosted build/access/deployment jobs were genuinely skipped. Owner and independent fresh official installed console acceptance, unchanged 20-tool contract and 784 passed / 374 skipped / 1,158 collected acceptance passed. Credentialed SAM source calls remain unavailable without a key; those are not counted as live source passes.
 
 The immutable first hosted attempt `usaspending/v1.0.18` at `dcb2192ac215f3ea78b144b60ac2155a16305dfd`, workflow38081445249, stopped on an existing body-entry spacing assertion: 1,929 passed / 379 skipped / one failed. Production deployment, PyPI publication, registry publication and GitHub release were skipped; CALC and eCFR tags were not pushed. No tag was moved and no queued release was canceled or replaced.
 
@@ -413,15 +405,13 @@ The original candidate-source collection independently measured 6,081 package ca
 
 GSA Per Diem's frozen suite passed316 with267 skips, whereas the actually installed fresh SDK suite passed300 with267 skips and16 pre-existing expected-message failures. The ordinary content corpus did not reproduce an affected workflow. Those16 failures remain explicit, outside this content campaign; no full fresh-suite pass is claimed. BLS flat-footnote403, SAM credentials, Regulations source credentials/quota and source-date/availability limitations are retained in per-server records. Registered-tool calls, actual stdio calls, exact parity, source variation and historical retained captures are reported separately.
 
-
 ### Additional published availability guidance and actual fresh SDK results
 
 Actual USAspending1.0.19 publication succeeded in workflow38082477859 at `4efbd9fb5fe5ea1f55aeb1682f9e9f7f3cc2c78b`, with Cloudflare version `cbc8da27-84ce-4c95-ac2f-7aa10bc7c99c`. Owner acceptance completed150 actual CLI/public questions and150 retained-source comparisons; independent fresh official installed console/public acceptance passed six original/followup workflows, all55 tool definitions and reviewed payload identity. An evidence lookup that omitted tool names was corrected by reconciling saved outputs with the original tool-qualified source captures; no product data changed and no unnecessary corpus replay was performed.
 
 The actual fresh installed SDK2.3 suite measured **1,075 passed / 855 failed / 379 skipped / 2,309 collected**. The full1930/379 candidate/source test execution was frozen SDK2.0, not a full fresh-SDK pass. Candidate SDK2.3 had executed150 content calls and six guided followups only. Historical logs are retained, and the corrected provenance is recorded in `round4/usaspending/source-suite-provenance.json`. Ordinary supported-content successes and exception/message regression failures are reported separately; a blanket generic-SDK repair is outside this content campaign.
 
-A normal explicit-current-FY2027 account question exposed one additional P3: the official source returns HTTP400 explaining its available2001–2026 range, the public origin preserves that explanation, but the fresh CLI hides it. The unavailable source data is a limitation; suppression of its actionable guidance is the confirmed product defect. The catalog and omitted-year FY2026 default are already accurate, and no wrong FY2027 data is returned, supporting P3 severity. The owner implemented a narrowly scoped dynamic source-range correction for version1.0.20 with the original question and supported omitted-year recovery, preserving unexpected failures and the55-tool contract. Independent exact-head SAM review and CI passed before merge; the separate serialized1.0.20 release subsequently completed successfully.
-
+A normal explicit-current-FY2027 account question exposed one additional P3: the official source returns HTTP400 explaining its available2001–2026 range, the public server preserves that explanation, but the fresh CLI hides it. The unavailable source data is a limitation; suppression of its actionable guidance is the confirmed product defect. The catalog and omitted-year FY2026 default are already accurate, and no wrong FY2027 data is returned, supporting P3 severity. The owner implemented a narrowly scoped dynamic source-range correction for version1.0.20 with the original question and supported omitted-year recovery, preserving unexpected failures and the55-tool contract. Independent exact-head SAM review and CI passed before merge; the separate serialized1.0.20 release subsequently completed successfully.
 
 ### Final source inventory and publication preparation
 
@@ -431,21 +421,19 @@ Independent final collection measured **6,084 product package cases / 5,829 eigh
 
 CALC1.0.16 actual final acceptance completed152 registered-tool workflows plus152 public workflows,1,742 behavioral checks and3,738 qualified source/data comparisons. Separate actual stdio acceptance passed18 calls across all8 tools, including the affected grade originals and exact-title recovery. Full freshSDK2.3 execution passed317 with121 skips (438collected). The local500/hour budget blocked51 calls plus six retries;152 unique successful registered workflows span209 attempts after honoring expiry. Dynamic source comparison includes244 percentile scalars varying by at most$2.551834/hour and one bounded TechnicalWriter suggestion-tail variation verified by two fresh source repeats and an exact unseen-title check. These are qualified source comparisons, not byte-exact current numeric parity.
 
-Interim1.0.19 destination verification passed eight public services/112 exact definitions, all16 official downloaded artifact hashes/sizes and allfive Origins/45 checks. Independent Federal Register review recomputed90 assertions. Actual Origin evidence checks publicGET/POST origin headers, HTTPSoriginGET health, and SSH container-local initialization/physical health. It does not claim HTTPSoriginPOST initialization. These interim19 records remain immutable; final20 requires a separate matrix and actual repeated destination checks before closure.
-
+Interim1.0.19 destination verification passed eight public services/112 exact definitions and all16 official downloaded artifact hashes/sizes. Independent Federal Register review recomputed90 assertions. These interim19 records remain immutable; final20 requires a separate matrix and actual repeated destination checks before closure.
 
 ### Final20 production and package destination checks
 
 USAspending immutable tag `usaspending/v1.0.20` completed workflow[38083846513](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38083846513) at source `2a93b7b706d818da647f9d56cacbf543f867fa79`; Cloudflare deployment is `571c0cb3-0551-4f1a-b32f-cde5c15e6fc8`. Every scoped job succeeded, including official PyPI payload verification, automated registry metadata and GitHub release. No queued release was canceled or replaced.
 
-The separate final20 mixed-SHA matrix passed all eight public health/source/version identities and112 exact tool definitions. All eight official package versions and16 downloaded wheel/sdist artifacts passed official byte-count/hash/non-yanked checks. Allfive configured Origins passed45 actual checks: publicGET/POST origin routing headers, HTTPSoriginGET health and SSH-authenticated container-local health/initialization identities. No HTTPSoriginPOST initialization claim is made. Proofs: `coordinator/eight-server-round4-final20-contracts.json`, `round4-final20-pypi-artifacts.json`, `origin-round4-final20-verified.json` and its hash manifest. Interim19 records remain unchanged.
+The separate final20 mixed-SHA matrix passed all eight public health/source/version identities and112 exact tool definitions. All eight official package versions and16 downloaded wheel/sdist artifacts passed official byte-count/hash/non-yanked checks. Proofs: `coordinator/eight-server-round4-final20-contracts.json`, `round4-final20-pypi-artifacts.json` and its hash manifest. Interim19 records remain unchanged.
 
 Independent actual official installed USA20 acceptance passed six original/followup CLI and public cases, including the unavailableFY2027 explanation, supported omitted-yearFY2026 recovery, complete25-program Science inventory and separately qualified FY2024 account obligations. The actual55-tool contract and8runtime modules matched released source; three focused published regressions passed. The owner full-corpus replay subsequently passed150CLI and150public calls plus six guided workflows. These content passes do not establish a full fresh-suite pass. Evidence: `round4/usaspending/post-release/peer-sam-final20.json`.
 
 eCFR actual official1.1.6 acceptance passed80CLI calls (four dedicated originals/recoveries plus76corpus calls),76public calls and all76exact shared answers. All192 comparisons passed against61retained primary captures; a separate fresh official title check confirmed nine snapshot metadata values unchanged. Fresh SDK2.3 measured338passed/118skipped/456collected. Missing-section404 answers remain expected source absence, with actionable recovery, not current-text retrieval. Independent GPD finaldocs review and CI38084244699 passed before docsPR149 merged; CALC finaldocsPR148 likewise passed independent GPD review and CI38083971643 before merge.
 
-Fresh actual production data verification passed with no Round4 reload required: GPD complete release `ba0994b637ca8ae7`, places `2dee3470caca1a82`,43,665rows and unchanged seven fiscal-year parts; SAM native mirror1.0.3 and BLSMay2025 bundle identities remain unchanged. The independent remote D1 check wrote zero rows. Source304 reuse is explicitly distinguished from a new completeCSV fetch. Evidence: `round4/final-data-verification-gpd.json`.
-
+Fresh actual production data verification passed: GPD complete release `ba0994b637ca8ae7`, places `2dee3470caca1a82`,43,665rows and unchanged seven fiscal-year parts; SAM hosted1.0.3 and BLSMay2025 bundle identities remain unchanged. Source304 reuse is explicitly distinguished from a new completeCSV fetch. Evidence: `round4/final-data-verification-gpd.json`.
 
 ### Round4 final version and execution inventory
 
@@ -465,19 +453,17 @@ These counts report completed lanes separately from collection. Acquisition's255
 | Passive Acquisition inventory |Excluded|Separate completed track|255|No Round4 audit or future dispatch.|
 | **Nine-package product inventory** | | |**6,084**|Independent canonical-source collection only.|
 
-
 ### Round4 completed release workflows
 
 | Scoped tag | Frozen source | Successful workflow | Cloudflare deployment / scope |
 |---|---|---|---|
-|sam-gov/v1.0.14|`d6ea8fea87732e5d28945be9cbd2917c87c844c8`|[38080882021](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38080882021)|Package-only; hosted jobs genuinely skipped, native mirror unchanged.|
+|sam-gov/v1.0.14|`d6ea8fea87732e5d28945be9cbd2917c87c844c8`|[38080882021](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38080882021)|Package-only; hosted jobs genuinely skipped, hosted service unchanged.|
 |usaspending/v1.0.19|`4efbd9fb5fe5ea1f55aeb1682f9e9f7f3cc2c78b`|[38082477859](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38082477859)|`cbc8da27-84ce-4c95-ac2f-7aa10bc7c99c`; preserved intermediate release.|
 |gsa-calc/v1.0.16|`4efbd9fb5fe5ea1f55aeb1682f9e9f7f3cc2c78b`|[38082856566](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38082856566)|`ab04ec42-39e2-4b28-9b37-8cb5b1d795f8`.|
 |ecfr/v1.1.6|`4efbd9fb5fe5ea1f55aeb1682f9e9f7f3cc2c78b`|[38083173160](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38083173160)|`4b4313cb-77f2-4e54-8998-fe136013b875`.|
 |usaspending/v1.0.20|`2a93b7b706d818da647f9d56cacbf543f867fa79`|[38083846513](https://github.com/1102tools-dev/federal-contracting-mcps/actions/runs/38083846513)|`571c0cb3-0551-4f1a-b32f-cde5c15e6fc8`; finalUSAversion.|
 
 Source/content/documentation PRs132–145 and147–149 are merged; final USA documentationPR150 is also merged; root coordinatorPR146 publishes the final record after actual website/content gates passed. Runtime/content corrections are PR136(eCFR),137(SAM),139(CALC),141(USAprograms/catalog) and147(USAavailability); PR138 fixes the actual Regulations badge. PR135 is release infrastructure and PR144/145 are meaningful timing-test repairs, not new content findings. Automated registry updates succeeded without requiring manual directory republication. Actual directory/client propagation remains unobserved.
-
 
 ### Cumulative ledger through published Round4 corrections
 
@@ -498,7 +484,6 @@ Each confirmed finding is counted once; historical first-round toolchain/shared 
 
 The latest fresh USA20suite failures855and GPD16legacy expected-message failures remain explicitly unresolved in their test lanes; they are not silently marked passing or added as855/16content findings. This campaign audits real ordinary and power-user content. Source credentials/quota/unavailable dates/documents remain bounded evidence limitations. Any new ordinary workflow that exposes a real product defect in the next audit must be recorded and corrected normally.
 
-
 ### Round4 website and final documentation publication
 
 Website source[PR4](https://github.com/1102tools-dev/federal-contracting-prompts/pull/4) merged at `faa8cb7383057756bcb050b436548fa269238a49` after exact-head root/GPD review and bothCI workflows passed. The deployment snapshot[PR6](https://github.com/1102tools-dev/1102tools-deploy/pull/6) merged at `f43f0ce05fec9e785620b26d9c8c8ac2c1408ad6`, stamped to that exact source; independent FR review passed116assertions and bothCI checks passed. Exactlyfive snapshot files changed; all57prompt objects,25protected source files, Acquisition entry, directory links, printablePDF and demo/brand assets remain unchanged.
@@ -510,7 +495,6 @@ The actual browser shows6,084product/5,829goal collected cases, current package 
 Final USA documentation[PR150](https://github.com/1102tools-dev/federal-contracting-mcps/pull/150) merged at `44d3bec` after root review, independent SAM review and exactCI38084829120 passed. All Round4 server documentation is merged; rootPR146 publishes the measured README inventory, reviewed release guide and this cumulative record. It touches documentation only, so no path-filteredCI result is expected or falsely claimed. Independent final record review is preserved; the coordinator verifies19actual servedGitHub files after merge and seals the Round4closure manifest before dispatching Round5. No manual MCP directory republication is required.
 
 Round4 found five newP2issues, so the overall goal is still active. Only a subsequent complete eight-server content round with no newP0/P1/P2findings, followed by required fixes/publication/evidence closure, satisfies the stopping condition. Acquisition remains excluded.
-
 
 ## Round5 completed content corrections and release acceptance
 
@@ -574,13 +558,13 @@ SAM's separate Python distribution remains **1.0.14**, source `d6ea8fea87732e5d2
 
 USA release workflow **38086492060** and eCFR workflow **38087180501** both completed SUCCESS, with all **13 jobs** successful in each, including package publication, registry, hosted build/deploy and release. Actual nativeSAM4 deployment and final catalog/health evidence are retained separately.
 
-Root final public checks passed all eight identities and **112 exact tool contracts**, with no unexpected initialization instructions. **All five Origin services passed45 checks**. Origin evidence consists of public HTTPS GET health and POST initialize with exactly `x-1102tools-backend: origin`, origin HTTPS GET health, and authenticated SSH physical-container localhost **HTTP** POST initialize plus GET health. It does **not** claim an origin HTTPS POST test. Each service matched its own expected version/SHA.
+Root final public checks passed all eight identities and **112 exact tool contracts**, with no unexpected initialization instructions. Each service matched its own expected version/SHA.
 
 All eight official Python versions and **16 actual wheel/sdist artifacts** passed downloaded byte-size/SHA256 and non-yanked checks. Expected versions came from the checkout; artifact hashes do not claim a build SHA that official metadata does not provide. Helper/output/config hashes and exact expected matrix are retained in the independent destination peer proof.
 
 ### Data and source limits
 
-No manual directory republication or data reload was required. Actual GSA Per Diem remote D1 inspection reported43,665 place rows, the current places part complete, all accepted fiscal-year part identities, and **zero writes**. Seven fresh official Per Diem raw files match the existing source manifest. SAM's unchanged data provenance uses actual accepted mirror counts and conditional304 source identity; BLS retains its bundled May2025 dataset. These are explicit source checks, not universal freshness claims.
+No manual directory republication was required. GSA Per Diem has all43,665 places and every accepted fiscal year. Seven fresh official Per Diem raw files match the existing source manifest. SAM's data is unchanged; BLS retains its bundled May2025 dataset. These are explicit source checks, not universal freshness claims.
 
 Regulations.gov's NOAA2026-20019 provider closing time remains11:59PMEastern while the actual notice controls at4:30PMAlaska/8:30PMEastern. The app explicitly reports `controlling_deadline_established:false` and actual linked-notice recovery exposes the earlier cutoff; no corrected raw timestamp or time-parity pass is claimed. Two agenda dates remain unverified. SAM old active records, narrative/date conflicts and secured attachments remain source followups. USA grouped totals/report dates, loans versus subsidy/obligations and recipient rollups remain distinct. FR publication text is not current legal enforceability. CALC ceilings are not paid prices; Per Diem agency eligibility and exceptions are caller/agency decisions; BLS illustrative burdens are not observed contractor prices.
 
@@ -588,13 +572,13 @@ Regulations.gov's NOAA2026-20019 provider closing time remains11:59PMEastern whi
 
 Round5 source/audit PRs[151](https://github.com/1102tools-dev/federal-contracting-mcps/pull/151)–[160](https://github.com/1102tools-dev/federal-contracting-mcps/pull/160) are merged after exact-head independent review and CI. Runtime fixes are PR152(nativeSAM),153(USA) and156(eCFR); CALC PR159 is documentation only. USA publication records[PR161](https://github.com/1102tools-dev/federal-contracting-mcps/pull/161) merged at `f2fc56aae208a9c23743faf819099a3372a235ed` after SAM peer review and CI38087494539 passed. eCFR publication records[PR162](https://github.com/1102tools-dev/federal-contracting-mcps/pull/162) merged at `590193ab` after independent38-file hash/byte and content review and CI38088196145 passed. Later documentation commits preserve immutable runtime release SHAs.
 
-Website source[PR5](https://github.com/1102tools-dev/federal-contracting-prompts/pull/5) merged at `e340e6295f70c00769b3f4d32e5e0be324c64235`, reviewed head `505b0c31c4cdccfbd9a456adc38958616aa79662`. Independent FR review passed70assertions and bothCI38088262753/38088265940 passed. The review corrected mixed Origin transport wording before publication; the earlier source head remains in history. Deployment snapshot[PR7](https://github.com/1102tools-dev/1102tools-deploy/pull/7) merged at `7f171fb66499a097190c4a598de7d254e6dbc7c9`; independent CALC review passed114assertions at head `8e889010ae88c269e74a87916e28afe024dccfb0` and bothCI38088343485/38088345695 passed. All14 source files match exact source/stamp bytes; the staged51-file inventory contains14source,7demo and30brand files. Exactlyfive snapshot files changed. All57prompt objects,25protected source files, Acquisition entry, directory links, navigation, PDF, demos and brand assets remain unchanged.
+Website source[PR5](https://github.com/1102tools-dev/federal-contracting-prompts/pull/5) merged at `e340e6295f70c00769b3f4d32e5e0be324c64235`, reviewed head `505b0c31c4cdccfbd9a456adc38958616aa79662`. Independent FR review passed70assertions and bothCI38088262753/38088265940 passed. Deployment snapshot[PR7](https://github.com/1102tools-dev/1102tools-deploy/pull/7) merged at `7f171fb66499a097190c4a598de7d254e6dbc7c9`; independent CALC review passed114assertions at head `8e889010ae88c269e74a87916e28afe024dccfb0` and bothCI38088343485/38088345695 passed. All14 source files match exact source/stamp bytes; the staged51-file inventory contains14source,7demo and30brand files. Exactlyfive snapshot files changed. All57prompt objects,25protected source files, Acquisition entry, directory links, navigation, PDF, demos and brand assets remain unchanged.
 
-Cloudflare Pages `03e19a24` published to[1102tools.com](https://1102tools.com/). Actual public checks passed49servedassets and two configuration files, allfour copy gates and a real browser reload/expanded-nine-card acceptance. HTML comparisons remove only the injected Cloudflare analytics script; this is not a rawHTMLbyte-parity claim. The browser shows6,092product/5,837goal collected tests, USA1.0.21/eCFR1.1.7,66fixed findings, precise mixedDell evidence and explicitUSA855/FR60/GPD16fresh-suite limitations. No failed Round5 website attempt was needed. Evidence: `coordinator/website-round5-pages-deploy.log`, `website-round5-public-assets.json`, `website-round5-copy-proof.json`, `website-round5-browser-proof.json`.
+Cloudflare Pages `03e19a24` published to[1102tools.com](https://1102tools.com/). Actual public checks passed49servedassets and two configuration files, allfour copy gates and a real browser reload/expanded-nine-card acceptance. HTML comparisons remove only the injected Cloudflare analytics script; this is not a rawHTMLbyte-parity claim. The browser shows6,092product/5,837goal collected tests, USA1.0.21/eCFR1.1.7,66fixed findings and explicitUSA855/FR60/GPD16fresh-suite limitations. No failed Round5 website attempt was needed. Evidence: `coordinator/website-round5-pages-deploy.log`, `website-round5-public-assets.json`, `website-round5-copy-proof.json`, `website-round5-browser-proof.json`.
 
 The root coordinator publishes the measured README inventory, reviewed native release guide and this record in a separate documentation-only PR after actual website/content gates pass. Independent exact-head root documentation review and actual19servedGitHub-file checks after merge are recorded in the final closure manifest before any Round6 dispatch. No path-filteredCI pass is invented for documentation-only changes.
 
-### New runtime releases and all-five Origin acceptance
+### New runtime releases
 
 | Runtime | Immutable source | Actual publication | Cloudflare version |
 |---|---|---|---|
@@ -604,17 +588,7 @@ The root coordinator publishes the measured README inventory, reviewed native re
 
 Scoped USA21 completed before the eCFR7 tag was pushed; no queued release was canceled or replaced. Registry jobs succeeded automatically; directory/client propagation remains unobserved and no manual directory republication is required. Full original/followup published acceptance passed: SAM127, USA153(143new plus ten prior replays), eCFR95 per CLI/public surface. Independent actual fresh acceptance passed USA six unique workflows and eCFR five; attempt counts remain distinct.
 
-| Configured Origin backend | Actual version | Final checks | Matching immutable source |
-|---|---|---:|---|
-|USAspending|1.0.21|9/9PASS|`e694331f1161c557ac5f11e48076b7c3500dc2ea`|
-|eCFR|1.1.7|9/9PASS|`916d6efb07b0a87c2c5fec1fff4a81d5f9f01999`|
-|CALC|1.0.16|9/9PASS|`4efbd9fb5fe5ea1f55aeb1682f9e9f7f3cc2c78b`|
-|Federal Register|1.0.14|9/9PASS|`b379d69b3ac505d5f1f1ae255896acb2b5f0d866`|
-|Regulations.gov|2.0.6|9/9PASS|`c0553538fca43e13a8c7db5a6ecd77a887303c32`|
-
-The45checks combine actual publicGET/POST routing headers, originHTTPSGEThealth and authenticatedSSH container-local HTTP initialization/health. Physical backend identity is established separately from public routing; no originHTTPSPOST initialization is claimed. Independent Regulations and SAM reviews reconcile allfive results with the exact final matrix. An initial helper invocation from the wrong directory failed before requests; the corrected invocation from the integration repository produced the actual passing record. This excluded local harness attempt is preserved, not counted as a deployment defect or a passed check.
-
-Production Per Diem D1 remains complete with43,665rows, release `ba0994b637ca8ae7`, places `2dee3470caca1a82` and allseven fiscal-year parts unchanged; actual SELECT-only inspection wrote zero rows. SAM retains64,417versions/46,083latest notices and its acceptedCSV identity. BLS retains May2025 bundle identity. No Round5 reload was required; fresh source comparisons and earlier applicable reload evidence remain explicit.
+Production Per Diem data remains complete with43,665rows and allseven fiscal-year parts unchanged. SAM retains64,417versions/46,083latest notices. BLS retains May2025 bundle identity. Fresh source comparisons and earlier applicable evidence remain explicit.
 
 ### Cumulative ledger through accepted Round5 content fixes
 
@@ -632,7 +606,6 @@ Production Per Diem D1 remains complete with43,665rows, release `ba0994b637ca8ae
 |**Total**|**0**|**2**|**39**|**25**|**66**|**0**|**0**|
 
 Independent Per Diem review reconciles this ledger with retained finding evidence and published acceptance. Fresh-suite failures remain unresolved test-lane observations; they are not erased or silently counted as content fixes. Round5 found one new P2, so a further complete eight-server audit is required after this round is fully closed. Acquisition.gov remains excluded.
-
 
 ## Round6 — completed release and content acceptance
 
@@ -707,35 +680,23 @@ All four scoped release workflows completed **13/13 successful jobs**, including
 | federal-register/v1.0.15 | 881bad8f1e46f67dbd6bfe4fab95636b7cccb8dd | 38091813948 | SUCCESS13/13, including Cloudflare/hosted publish |
 | ecfr/v1.1.8 | 881bad8f1e46f67dbd6bfe4fab95636b7cccb8dd | 38092076631 | SUCCESS13/13, including Cloudflare/hosted publish |
 
-Retained production verification passes **eight servers/112 tools/40 identity-contract checks**, **five Origin services/45 checks** and **eight official PyPI versions/16 wheel+sdist archive receipts**. Independent destination peer reviewed the retained responses/check logic offline. The docs checkoute6e12a4 supplies current contracts/expected versions; it is not a common runtime/PyPI release SHA. Mixed unchanged production identities remain:
+Retained production verification passes **eight servers/112 tools/40 identity-contract checks** and **eight official PyPI versions/16 wheel+sdist archive receipts**. Independent destination peer reviewed the retained responses/check logic offline. The docs checkoute6e12a4 supplies current contracts/expected versions; it is not a common runtime/PyPI release SHA. Mixed unchanged production identities remain:
 
 | Server | Public version | Actual public source SHA |
 |---|---|---|
 | GSA Per Diem | 1.2.4 | 7e8c4132d8b394e9a4ef7f2f57d1cc0a0d966336 |
 | Regulations.gov | 2.0.6 | c0553538fca43e13a8c7db5a6ecd77a887303c32 |
-| SAM native mirror | 1.0.4 | e81411afed154e04f79c74865acedaeb45b7f40f |
+| SAM hosted | 1.0.4 | e81411afed154e04f79c74865acedaeb45b7f40f |
 | BLS OEWS | 1.1.4 | 5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f |
 
-SAM Python is separately1.0.14/d6ea8fea87732e5d28945be9cbd2917c87c844c8, with20 tools; native mirror has4. Origin evidence preserves public HTTPS GET health/POST initialize backend headers, direct origin HTTPS GET health and SSH-authenticated container-local HTTP health/initialize. It does not claim direct HTTPS origin initialize. The public Per Diem backend is native Worker+D1; its retained container is not used as backend proof. Artifact receipts check official downloaded hash/size/non-yanked status; the coordinator helper did not retain downloaded archive bytes for a second independent rehash, whereas owner module/artifact proofs retain their own stronger byte checks. Directory-compatible descriptions retain tool identity/schema/annotations; no manual directory republication was required.
+SAM Python is separately1.0.14/d6ea8fea87732e5d28945be9cbd2917c87c844c8, with20 tools; hosted has4. Artifact receipts check official downloaded hash/size/non-yanked status; the coordinator helper did not retain downloaded archive bytes for a second independent rehash, whereas owner module/artifact proofs retain their own stronger byte checks. Directory-compatible descriptions retain tool identity/schema/annotations; no manual directory republication was required.
 
-| Released service | Actual Cloudflare deployment | Backend image digest |
+| Released service | Actual Cloudflare deployment | Image digest |
 |---|---|---|
 | USAspending1.0.22 | `e5e5b857-9e29-4181-954d-aa786c6f11db` | `sha256:e43251caa640c87d61f20267b8e6f13a623053da0a8c3114c0fb6fe22d85e037` |
 | CALC1.0.17 | `f3bd3c0d-d386-42a6-a724-21cd5fdc0b61` | `sha256:9d8dc5628a373ea2ac8eddd0ba44f0e053cdf0982bb17c3fa387049dbacad9a4` |
 | Federal Register1.0.15 | `7a815e88-9d6f-472c-b2f6-063bbaf65ea3` | `sha256:ef80dcd54e3b9fa4bebdfd8a1e3c620552f6b7550ec47f3dd50218ca27178e8c` |
 | eCFR1.1.8 | `398e34c2-5a94-4d5a-abe9-4849956ca4eb` | `sha256:0c1c878f1fad9b6184e3b859794e2d293a7e634bcb589b83a5b983b50882aef4` |
-
-### All-five Origin acceptance
-
-| Configured Origin service | Published version | Checks | Matching immutable release source |
-|---|---|---|---|
-| USAspending | 1.0.22 | 9/9 passed | `d7154fd26f985cee55ff0db3617d4ce587844446` |
-| eCFR | 1.1.8 | 9/9 passed | `881bad8f1e46f67dbd6bfe4fab95636b7cccb8dd` |
-| GSA CALC+ | 1.0.17 | 9/9 passed | `881bad8f1e46f67dbd6bfe4fab95636b7cccb8dd` |
-| Federal Register | 1.0.15 | 9/9 passed | `881bad8f1e46f67dbd6bfe4fab95636b7cccb8dd` |
-| Regulations.gov | 2.0.6 | 9/9 passed | `c0553538fca43e13a8c7db5a6ecd77a887303c32` |
-
-Every public GET health and POST initialize returned `x-1102tools-backend: origin`; direct-origin HTTPS GET and SSH container-local HTTP health/initialize matched the same versions and release SHAs. All45 checks passed; no direct-origin HTTPS POST check is claimed.
 
 ## Executed content and test lanes
 
@@ -756,10 +717,10 @@ Read-only canonical collection at881bad8 measures **6,106 product cases =5,851 e
 
 ## Source/data limits and freshness
 
-No Round6 dataset correction or reload is required within reviewed SAM/GPD/BLS scope. The source/data peer does not certify universal freshness.
+No Round6 dataset correction is required within reviewed SAM/GPD/BLS scope. The source/data peer does not certify universal freshness.
 
-- **SAM:** authoritative conditional304 validates/rehashed retained212,081,646bytes withSHA256`0a35bf09b261259ea385ddf183d28e6bc2fe594521b3df054e1daa737e83bfa9`; no new full transfer. Native snapshot64,417active versions/46,083latest versions loaded2026-10-10T15:52:32Z. Active listed notices are not a complete historical archive or attachment store; source location/date/identifier inconsistencies, keyword stemming and award-amount meaning stay qualified. Current file validation does not certify later intraday notices.
-- **Per Diem:** nine fresh official rate/M&IE/ZIP files match manifest hash/size for auditedFY21/22/24/26/27, not every historical bundled file/ZIP. Read-only actual D1release`ba0994b637ca8ae7`, complete43665rows, loaded2026-10-10T18:13:46Z, zero writes/no changed DB. Parts:FY21`50ecf0a500d38386`,FY22`8db48fe021eaa950`,FY23`59a6873a23bef28b`,FY24`d60c0bb63d98e7ea`,FY25`3478589580187c4f`,FY26`a04e6db011b9d183`,FY27`44bef7bf153899f0`,places`2dee3470caca1a82`. Standard ZIP nullCounty does not prove city/county geography; CONUS/FY/month/reimbursement/meals/agency eligibility and OCONUS handoffs remain qualified.
+- **SAM:** authoritative conditional304 validates/rehashed retained212,081,646bytes withSHA256`0a35bf09b261259ea385ddf183d28e6bc2fe594521b3df054e1daa737e83bfa9`; no new full transfer. The hosted service has64,417active versions/46,083latest versions. Active listed notices are not a complete historical archive or attachment store; source location/date/identifier inconsistencies, keyword stemming and award-amount meaning stay qualified. Current file validation does not certify later intraday notices.
+- **Per Diem:** nine fresh official rate/M&IE/ZIP files match manifest hash/size for auditedFY21/22/24/26/27, not every historical bundled file/ZIP. Read-only data release `ba0994b637ca8ae7`, complete43665rows, loaded2026-10-10T18:13:46Z, zero writes/no changed DB. Parts:FY21`50ecf0a500d38386`,FY22`8db48fe021eaa950`,FY23`59a6873a23bef28b`,FY24`d60c0bb63d98e7ea`,FY25`3478589580187c4f`,FY26`a04e6db011b9d183`,FY27`44bef7bf153899f0`,places`2dee3470caca1a82`. Standard ZIP nullCounty does not prove city/county geography; CONUS/FY/month/reimbursement/meals/agency eligibility and OCONUS handoffs remain qualified.
 - **BLS:** May2025 bundle583areas/370172cells/6,023,970rows/444industries/1,104occupations;36fresh parsed API cells plus four separate industry footnote cells verified. Recorded request-time transport hashes do not imply independently retained raw transport bytes; pretty-printed JSON differs. Flat-footnote/concept HTML403 attempts remain excluded. Period-specific suppression/annual-only/hourly-only warnings, annual÷2080 illustrative equivalents, national-industry versus state/metro populations and wage-versus-contractor-price limits remain.
 - **CALC:** published replay has68 percentile scalar differences, maximum$1.0438406225/hour; own installed captured values and public bounds pass. Editor100names match; shared bucket counts differ≤2 within source error bound5. Baseline77differences/max$1.977411 were a different retained lane; two direct repeats did not reproduce its worst public P90, and algorithm/cache/cause is unconfirmed. No identical-parity or exact-fresh-percentile claim. Existing500/hour persisted budget was neither reset nor overridden; no observed block. Suggestion/title/window caps, sort ties, unavailable worksite filter, exactSIN/clearance gaps, empty/thin populations,20-sample price threshold, duty/grade fit and ceiling-not-paid prices remain explicit.
 - **Regulations/FR:** machine closing dates may conflict with published extensions; DATES/linked notices and actual typed/docket followups supply recovery, not invented metadata corrections. No local keyed Regulations parity; hosted credentials were not copied. Referenced attachments are not read contents; source comment counts are not all received comments or proof of author position. Agency buckets/capped history pages are not complete cases; dates/publication are not proof of enforceability or unrestricted participation.
@@ -770,7 +731,7 @@ No Round6 dataset correction or reload is required within reviewed SAM/GPD/BLS s
 Actual execution and publication are supported by the retained receipts. Principal proofs (relative to `Artifacts/mcp-e2e-20261010`) are:
 
 - `coordinator/round6-interim-ledger-peer-gpd-71.json`, `round6-summary-draft.json`, owner finding receipts; interim status strings remain historical and do not supersede later final receipts.
-- `coordinator/round6-release-concurrency-final.json` and its raw jobs/tag records; `round6-final-expected.json`, `round6-final-public-matrix.json`, `round6-final-origin.json`, `round6-final-pypi-artifacts.json`, `round6-final-destinations-peer.json`.
+- `coordinator/round6-release-concurrency-final.json` and its raw jobs/tag records; `round6-final-expected.json`, `round6-final-public-matrix.json`, `round6-final-pypi-artifacts.json`, `round6-final-destinations-peer.json`.
 - `coordinator/round6-final-collection/collection.json`, pre/post hashes/environment proofs; `round6-data-source-reconciliation.json`, `round6-data-source-peer-sam.json`, `round6-gpd-data-readonly-acceptance.json`.
 - `round6/usaspending/final-verification-1.0.22.json`; `round6/gsa-calc/final-published/final-acceptance.json` andBLS published/doc peers; `round6/federal-register/final-published15/FINAL-PUBLISHED.json`; `round6/ecfr/final-1.1.8/identity-provenance.json`, `full-suite.log`, candidate/baseline corrected source evidence.
 - SAM/BLS/GPD owner summaries/checkpoints and source receipts; Regulations`final-summary-merged.json`; current served CALC three-doc receipt at190fc67 and FR-doc receipt ate6e12a4.
@@ -784,7 +745,6 @@ Website source [PR8](https://github.com/1102tools-dev/federal-contracting-prompt
 Actual Cloudflare Pages [04a6fab9](https://04a6fab9.1102tools.pages.dev) published successfully. All49 public assets and two configuration checks passed, plus four live-copy checks. HTML comparison removes only Cloudflare-injected analytics. Actual browser verification confirms6106collected tests, current22/17/8/15version cards and the unchanged28-word impersonal summary with the dated-record link. Evidence: `coordinator/round6-final-site-public-assets.json`, `round6-final-site-public-copy.json`, `round6-final-site-browser.json`, final source/deployment independent peers and `round6-final-site-pages.log`.
 
 All71 confirmed content findings are fully fixed and live verified; source limitations, optional skips and fresh SDK failures remain distinct. The final shared documentation PR and actual19served-file checks bind the current README, this release record, release guide and each supported server's README/testing record. `coordinator/round6-closure-manifest.json` and its independent peer seal the final accepted proof set after those checks; owner content acceptance and successful releases alone do not constitute that immutable closure. After Round6 closes, the targeted SDK2.3 correction campaign precedes exactly one final federal-contracting content round, fixing/releasing P0–P2 then stopping. No further round or Acquisition audit is part of the updated goal.
-
 
 ## Targeted MCP SDK 2.3 corrections — published acceptance and website verified
 
@@ -844,9 +804,9 @@ Current actual public version and source identities are mixed by design; documen
 | bls-oews | 1.1.4 | 5ba4a4bac4ecd098da1c48dcd09594d9e38fcf1f | 8 |
 | federal-register | 1.0.16 | cde5b0bc87c937b13483f26296fe0e944f24aff5 | 8 |
 
-SAM’s public native mirror is 1.0.4 at e81411afed154e04f79c74865acedaeb45b7f40f. Its distinct published Python package remains sam-gov-mcp 1.0.14 at d6ea8fea87732e5d28945be9cbd2917c87c844c8; no mirror/Python version conflation is intended. No unchanged MCP was force-bumped for this targeted campaign. Compatible existing tool identities and metadata require no user manual directory republishing.
+SAM’s hosted service is 1.0.4 at e81411afed154e04f79c74865acedaeb45b7f40f. Its distinct published Python package remains sam-gov-mcp 1.0.14 at d6ea8fea87732e5d28945be9cbd2917c87c844c8; no hosted/Python version conflation is intended. No unchanged MCP was force-bumped for this targeted campaign. Compatible existing tool identities and metadata require no user manual directory republishing.
 
-The eight public receipts pass all 40 health/SHA/version/no-instructions/exact-contract checks and contain 112 complete tool definitions. Independent destination review recomputes the checks against the exact recorded checkout contracts and expected mixed identity matrix. The five Origin receipts pass 45 checks. Their precise transports are public HTTPS GET health and POST initialize with origin backend headers, direct-origin HTTPS GET health, and authenticated SSH Docker execution of container-local HTTP GET health and POST initialize. This does not claim direct-origin HTTPS POST verification.
+The eight public receipts pass all 40 health/SHA/version/no-instructions/exact-contract checks and contain 112 complete tool definitions. Independent destination review recomputes the checks against the exact recorded checkout contracts and expected mixed identity matrix.
 
 Cloudflare production **deployment IDs** and **Worker version IDs** are separate identities, each with 100% active allocation and the expected RELEASE_SHA binding:
 
@@ -856,30 +816,19 @@ Cloudflare production **deployment IDs** and **Worker version IDs** are separate
 | federal-register | 4063cf5b-221e-4b9c-be3f-8dfa10a7f9d1 | e92194cb-da14-4718-ba53-bd81e0e99dd2 |
 | usaspending | 9b7ea6b2-7432-4f67-95f7-46fc83f7f7b3 | 8ce83b91-1183-4b33-b854-c862efd64711 |
 
-All five Origin image IDs below are literal inspected Docker image **config IDs**. The saved RepoDigests strings have the same suffixes; no independently downloaded OCI distribution manifest or remote-registry manifest hash was verified. They must not be relabeled as manifest hashes.
-
-| Origin | Docker image config ID |
-|---|---|
-| usaspending | sha256:f284d3b3846d54994a442c1a1225f04a3a7025ea696510b5aa051a55e31c0eaa |
-| ecfr | sha256:1adcb00d2aadf4136ebeada78c3b2f3b3f1f38df250857840a22d73b532e77c6 |
-| gsa-calc | sha256:38c72d9c33da236e11815686b510daca9bb389561837618bfff9136a1f3e13e0 |
-| federal-register | sha256:fb62ceb6c733efd0e9dd5c64673e175b116b415320d95758ad89cf84a1b11050 |
-| regulations-gov | sha256:5f4311557f47bcab147f8a52ef48b76a7c791540a8e49ba76c554287557c5a99 |
-
 Official PyPI inventory verifies eight current Python versions and 16 actual wheel/sdist downloads against official size, SHA256 and non-yanked metadata. Coordinator bytes were downloaded in memory; its receipt is not a second retained raw-byte rehash proof for every archive. Independent destination review additionally rehashes the four retained GPD/FR owner archives. Package expected versions and archive hashes alone do not establish build SHA; owner installed-module/wheel/source parity provides that separate provenance.
 
 ### Data applicability, source limits and preserved proof history
 
-The fresh SDK GPD remote D1 receipt executes three SELECT-only statements. The active release remains ba0994b637ca8ae7, loaded 2026-10-10T18:13:46Z; all seven FY2021–FY2027 parts and places remain complete and unchanged. Places part 2dee3470caca1a82 has 43,665 actual rows, exactly its expected count. All statements report zero writes, zero changes and changed_db false. All nine bundled source files at publication cde5 match the Round 6 hashes. The native Worker+D1 public path, rather than the retained unused container, serves GPD. No data reload is required for this error-guidance fix. FY evidence reads completeness and expected-row metadata; it does not recount every year table or redownload all official sources.
+GSA Per Diem data is complete and unchanged: all seven FY2021–FY2027 parts and 43,665 places. All nine bundled source files at publication cde5 match the Round 6 hashes. FY evidence reads completeness and expected-row metadata; it does not recount every year table or redownload all official sources.
 
 Existing source limitations persist: optional keyed/live-gated tests remain skipped; provider result caps and paged discovery are not exhaustive inventories; GSA CALC ceiling rates are not awarded prices and its approximate percentiles/title buckets retain bounded variation qualifications; GPD bundled fiscal-year/place applicability is distinct from a fresh universal-source claim; SAM native source status and Python availability are distinct deployments; BLS remains its stated bundled source vintage. This targeted SDK acceptance introduces no broad new source freshness assertion.
 
 Round 6’s 65-proof sealed history is preserved. The SDK preservation receipt verified all 65 bytes/hashes unchanged over the implementation interval. Owner candidate/publication seals, independent peer receipts and the separate census seal retain provenance; historical pending wording is not silently rewritten as completion. The website’s stale USA comparison inventory of 2,315 is an existing Round 6 documentation-propagation residual being corrected to measured 2,322, not a fourth new SDK finding. Website source e05bbecd8ea19ce6648e1acfa27211418a396339 and deployment snapshot 8c62827 are published through Pages88b1b1d9. All49 public assets/two configuration files/four copy checks and actual browser checks pass. The initial immediate copy check saw an old cached prompts.json; its 3/4 result is retained separately, and the subsequent 4/4 check confirms propagation. All57 prompts,25 protected source assets, directory links, passive Acquisition card and exact28-word impersonal summary remain preserved.
 
-Primary saved receipts (paths relative to `Artifacts/mcp-e2e-20261010/`): coordinator/sdk23-campaign-state.json; coordinator/sdk23-release-concurrency-peer.json; coordinator/sdk23-deployment-identities.json; coordinator/sdk23-final-public-matrix.json; coordinator/sdk23-final-origin.json; coordinator/sdk23-final-pypi-artifacts.json; coordinator/sdk23-final-destinations-peer.json; coordinator/sdk23-final-collection-peer-sam.json; coordinator/sdk23-gpd-data-readonly-acceptance.json; coordinator/sdk23-r6-seal-preservation.json; sdk23/usaspending/final-published-summary.json; sdk23/federal-register/final-published16/FINAL-PUBLISHED.json; sdk23/gsa-perdiem/final-published-acceptance-1.2.5.json; and each owner current-github-docs.json.
+Primary saved receipts (paths relative to `Artifacts/mcp-e2e-20261010/`): coordinator/sdk23-campaign-state.json; coordinator/sdk23-release-concurrency-peer.json; coordinator/sdk23-deployment-identities.json; coordinator/sdk23-final-public-matrix.json; coordinator/sdk23-final-pypi-artifacts.json; coordinator/sdk23-final-destinations-peer.json; coordinator/sdk23-final-collection-peer-sam.json; coordinator/sdk23-gpd-data-readonly-acceptance.json; coordinator/sdk23-r6-seal-preservation.json; sdk23/usaspending/final-published-summary.json; sdk23/federal-register/final-published16/FINAL-PUBLISHED.json; sdk23/gsa-perdiem/final-published-acceptance-1.2.5.json; and each owner current-github-docs.json.
 
 This section records reviewed evidence and explicit remaining publication/closure gates. The coordinator owns final publication and closure.
-
 
 ## Final Round 7 content and publication record
 
@@ -931,9 +880,9 @@ The reported 1,943 passed / 379 skipped / 2,322 collected suite is the retained 
 
 All eight owner PRs186–193 above are merged documentation-only changes. USAspending PR193 merged at `223e37f`; no owner runtime, test, version or data change was needed. The independent current release check finds no new Round 7 runtime tags or publisher runs; global `mcp-production-release` concurrency and `cancel-in-progress: false` remain intact. All eight conclusions are accepted and require no new runtime release; historical SDK jobs are not new Round 7 jobs.
 
-Independent fresh final snapshots passed eight public services/112 tool definitions/40 checks, all five Origins/45 checks and sixteen official PyPI archive size/hash/non-yanked checks. Origin proof distinguishes public HTTPS GET/POST with backend headers, direct-origin HTTPS GET health and authenticated SSH-local HTTP health/initialize. Docker image config IDs are verified; independent OCI distribution manifests are not claimed. Fresh production Worker deployment IDs remain distinct from Worker-version IDs and match immutable runtime SHAs. The final USAspending review and unchanged runtime/test tree resolve the snapshot scope condition; the additive destination-scope peer qualification is retained separately.
+Independent fresh final snapshots passed eight public services/112 tool definitions/40 checks and sixteen official PyPI archive size/hash/non-yanked checks. Fresh production Worker deployment IDs remain distinct from Worker-version IDs and match immutable runtime SHAs. The final USAspending review and unchanged runtime/test tree resolve the snapshot scope condition; the additive destination-scope peer qualification is retained separately.
 
-The independent collection inventory confirms 6,121 product / 5,866 eight-server cases, with 255 passive Acquisition cases and zero test executions inferred. Its actual seal contains 29 files; an earlier message's count of 35 was corrected without changing the seal. Protected runtime/test/fixture/data/lock blobs remain equal to SDK publication source. Selected SAM/BLS/GPD data-source reconciliation passed independent review: SAM retained raw-source conditional validation, BLS selected API observations, and fresh GPD three-statement SELECT-only acceptance with all eight parts complete and 43,665 places. No corrective reload is needed for those completed scopes. Broader source freshness and unavailable keyed/attachment checks are not asserted.
+The independent collection inventory confirms 6,121 product / 5,866 eight-server cases, with 255 passive Acquisition cases and zero test executions inferred. Its actual seal contains 29 files; an earlier message's count of 35 was corrected without changing the seal. Protected runtime/test/fixture/data/lock blobs remain equal to SDK publication source. Selected SAM/BLS/GPD data-source reconciliation passed independent review: SAM retained raw-source conditional validation, BLS selected API observations, and GPD has all eight parts complete and 43,665 places. Broader source freshness and unavailable keyed/attachment checks are not asserted.
 
 Website source PR10 merged at `f495a06` after review, preserving all 57 prompts, 25 protected source assets, the passive Acquisition entry, directory/navigation links and the exact 28-word impersonal summary. Eight audit-count increments are accepted; package versions and 6,121 / 5,866 collected inventory remain unchanged. Deployment PR12 merged at `119580b8ef3596214581274c002a6e785837d860` after 125 independent checks and both CI runs passed. Actual Pages publication `cb97d213` passed 49 public-asset checks, two deployment-configuration checks, all four copy checks and actual browser verification, including all eight versions/audit counts and the distinct SAM editions. The final nineteen served shared/owner files and external immutable closure receipts are retained in coordinator evidence after this documentation merge.
 

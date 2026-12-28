@@ -14,7 +14,7 @@ Fixes silent county, ZIP, comparison, M&IE and hosted caching edge cases found d
 - **ZIP lookups with `county`:** Pairs Standard Rate matches with their state so multi-state ZIPs no longer collide across state lines, and keeps sub-county carve-out destinations (Cambridge, Santa Monica, Hershey) when queried by their Census county.
 - **Unbundled years & 1-NSA states:** Normalizes unbundled `county` filters (stripping `County`/`Parish`, folding accents and rejecting punctuation-only values), preserves ambiguous candidates for unbundled years and single-NSA states, and skips non-positive M&IE tiers while computing 75% first/last-day rates when `FirstLastDay` is blank or zero.
 - **Comparisons & error handling:** Rejects unknown keys inside `compare_locations` rows, stops truncating per-row errors at 200 characters, handles infinite numeric strings without `OverflowError`, and guards zero hourly caps in local pacing.
-- **Hosted service:** Fixes D1 retry promise eviction and year-cache eviction races, isolates `2026-07-28` vs legacy edge-cache variants, skips edge caching on `compare_locations` per-row errors, aligns `2026-07-28` method handling and lone-surrogate checks, and reserves hourly upstream quota only after slot wait succeeds.
+- **Hosted service:** Fixes retry and year-cache races, isolates `2026-07-28` vs legacy edge-cache variants, skips edge caching on `compare_locations` per-row errors, aligns `2026-07-28` method handling and lone-surrogate checks, and reserves hourly upstream quota only after slot wait succeeds.
 
 ## 1.2.8
 

@@ -50,7 +50,7 @@ Live tests need a free [api.data.gov key](https://api.data.gov/signup/) and are 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`2.0.12`)
 
 - Audited `deploy/regulations-gov/src/` and `servers/regulations-gov-mcp/src/` (L1 error/degraded cache bypass, key stripping/redaction, 950/hr Durable Object budget, input guards) and probed all 9 hosted tools live (including `get_access_status` uncached 0-cost, `far_case_history`, and strict boolean validation).
-- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py regulations-gov` ok, Origin ok).
+- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py regulations-gov` ok).
 
 - **2026-12-14 Round 2 P0–P2 Audit Maintenance (`2.0.12`):** Added Worker-layer hourly budget coordination (`deploy/regulations-gov/src/hourly-budget.ts`), hardened `http.py`, `server.py`, and `deploy/regulations-gov/src/index.ts`, and synced `_pacing.py` and `_admission.py`. Added Round 2 regression tests (now consolidated in `tests/test_audit_regressions.py`) and expanded Worker tests. Verified offline Python **223 passed, 119 skipped, 0 failed**, Worker **8 passed, 0 failed**, and `check_hosted_contract.py regulations-gov` (9/9 unchanged).
 

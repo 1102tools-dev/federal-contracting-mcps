@@ -67,17 +67,17 @@ For Claude Desktop (`claude_desktop_config.json`), ChatGPT Desktop (Settings →
 
 For security and engineering teams evaluating 1102tools:
 
-- **MIT-licensed, auditable end to end:** All nine Python packages (`servers/`), Cloudflare Workers (`deploy/`), data loaders (`scripts/`), and release workflows (`.github/workflows/`) are public in this repo.
+- **MIT-licensed, auditable end to end:** All nine Python packages (`servers/`), Cloudflare Workers (`deploy/`), scripts (`scripts/`), and release workflows (`.github/workflows/`) are public in this repo.
 - **Zero-trust local option:** Every server is published on PyPI (`uvx`) and runs 100% locally with zero traffic touching 1102tools.
 - **Zero query or IP logging on hosted:** Operational telemetry in [`deploy/shared/edge.ts`](deploy/shared/edge.ts) logs only `{service, tool, client, status, result, ms, param_names}`. Never search terms, parameter values, results, user IDs, or IP addresses.
 - **Supply-chain provenance:** PyPI packages publish directly from SHA-pinned GitHub Actions via PyPI Trusted Publishing (OIDC) with no manual uploads. Worker deploys verify `release_sha`, `tools-contract.json` parity, and live lookups before completing.
-- **Hardened edge & failover:** Cloudflare Workers with D1 read-replication and R2 storage, Origin with automatic Container failover and circuit breakers, streaming byte-bounded body readers, fail-closed protocol-versioned caching, and Durable Object / D1 upstream budget coordination.
+- **Hardened edge:** Cloudflare Workers with streaming byte-bounded body readers, fail-closed protocol-versioned caching, and coordinated upstream request budgets.
 
 Full threat model and vulnerability reporting: **[SECURITY.md](SECURITY.md)** · **[Privacy](https://1102tools.com/privacy)**
 
 ## Testing
 
-Over **6,000 automated offline tests** across the nine Python packages, Cloudflare Workers, shared edge/pacing layers, and data loaders, plus verified tool-schema checks (`tools-contract.json`), live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
+Over **6,000 automated offline tests** across the nine Python packages, Cloudflare Workers, and shared edge/pacing layers, plus verified tool-schema checks (`tools-contract.json`), live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
 
 Testing records: **[TESTING.md](TESTING.md)** (master summary & audit index) · [SAM.gov](servers/sam-gov-mcp/testing.md) · [USAspending](servers/usaspending-gov-mcp/testing.md) · [GSA CALC+](servers/gsa-calc-mcp/testing.md) · [BLS OEWS](servers/bls-oews-mcp/testing.md) · [GSA Per Diem](servers/gsa-perdiem-mcp/testing.md) · [eCFR](servers/ecfr-mcp/testing.md) · [Federal Register](servers/federal-register-mcp/testing.md) · [Regulations.gov](servers/regulations-gov-mcp/testing.md) · [Acquisition.gov](servers/acquisition-gov-mcp/testing.md)
 

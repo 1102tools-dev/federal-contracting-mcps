@@ -2,7 +2,7 @@
 
 Run from the repository with:
 uv run --frozen --project servers/acquisition-gov-mcp python scripts/reparse_and_publish_acquisition_gov.py
-See docs/acquisition-gov-raw-cache.md. No download mode is provided.
+No download mode is provided.
 """
 from __future__ import annotations
 

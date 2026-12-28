@@ -15,8 +15,8 @@ groups related regression suites and historical audit rounds; see
 | `test_live_audit.py` | Round 6 live audit (WAF, casings, live semantics) | 235 | 235 live |
 | **Total** | | **1,218** | **374 live** |
 
-These totals cover this Python package only. The keyless hosted mirror in
-`deploy/sam-gov` has its own 292-test Worker suite and 121-test Origin sync/origin suite documented in
+These totals cover this Python package only. The keyless hosted edition in
+`deploy/sam-gov` has its own 292-test Worker suite documented in
 [../testing.md](../testing.md).
 
 Live tests need `SAM_LIVE_TESTS=1` plus `SAM_API_KEY`, are paced 2-4 s apart

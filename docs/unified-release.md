@@ -6,8 +6,7 @@ services selected by its release scope from the same canonical checkout.
 **Hosted fixes no longer need a tag.** Every merge to main deploys the sam-gov,
 ecfr and acquisition-gov Workers whose inputs changed
 (`.github/workflows/hosted-fast-deploy.yml`, about two minutes: `npm run check`,
-deploy, a 60-second `/health` check, rollback on failure), and the origin server
-follows the Worker's `worker_release_sha` on main. A release tag still runs the
+deploy, a 60-second `/health` check, rollback on failure). A release tag still runs the
 full pipeline below for PyPI and the MCP registry, and skips its hosted deploy
 when the Worker already runs that commit or a newer one
 (`scripts/hosted_live_gate.py`). usaspending, whose Worker runs a per-release
@@ -122,8 +121,8 @@ city is not already cached. It opens one issue while anything fails
 and closes it when all services pass again. Each failure gets a one-line
 headline that says what broke and whether it is our service or the government
 API behind it (`UpstreamDown` for an upstream HTTP 5xx or timeout). GitHub
-emails every failed run, so this and the scheduled SAM.gov and Acquisition.gov
-loads never fail a run by themselves (job-level `continue-on-error`);
+emails every failed run, so scheduled runs never fail by themselves
+(job-level `continue-on-error`);
 `.github/workflows/outage-alert.yml` (`scripts/outage_alert.py`) fails it only
 to alert, through a job named with the headline or with the failed step and its
 error line: when a problem starts, then 30 minutes, 1, 2, 5 and 12 hours apart
@@ -156,17 +155,7 @@ changed tool metadata also rolls back reviewed directory metadata. Never attempt
 to undo a PyPI publication by overwriting a package version; ship a corrective
 patch.
 
-## Current public backends and data acceptance
-
-Production routing must be verified separately from retained image/application configuration. SAM.gov, BLS OEWS and GSA Per Diem serve native Worker implementations; Per Diem reads its atomically loaded D1 snapshot. The five configured Origins are USAspending, eCFR, Federal Register, GSA CALC+ and Regulations.gov. For each origin, final acceptance requires actual public GET and POST origin headers, matching release SHA and initialization version, and direct physical-container evidence. Unchanged services keep their own verified release identities.
-
-For Per Diem, changes to bundled geography require the automatic D1 loader as well as the native code release. Verify the active release/part IDs, complete flag and actual row count in production D1, then rerun the original lookup and estimate against the public endpoint. A successful image build or retained container application is not proof that public requests use that container. Bundled ZIP, state, M&IE and city-plus-county lookups, estimates and comparisons require no caller API key for available fiscal years; city-only/API and unbundled-year workflows require one locally. The older container deployment description below records that compatibility path, rather than the active native Per Diem route.
-
 ## Operator-keyed services
-
-### Retained container compatibility path
-
-The following describes the container implementations. Regulations.gov remains on its configured Origin; GSA Per Diem currently uses the native route described above.
 
 GSA Per Diem and Regulations.gov call api.data.gov with a key held by 1102tools, one key per service. Each key is stored as a Worker secret (`PERDIEM_API_KEY` on `gsa-perdiem-mcp`, `REGULATIONS_GOV_API_KEY` on `regulations-gov-mcp`) and passed to the container at start. Secrets persist across deploys; rotate one with `wrangler secret put <NAME> --name <worker>` (a running container keeps the old value until it restarts, which happens after two idle minutes or on the next deploy). Both images set a hosted flag (`PERDIEM_HOSTED=1`, `REGULATIONS_HOSTED=1`): the server refuses to start without its key rather than serving without it (neither server has a DEMO_KEY fallback), and reports `hosted_publisher_key`, which release verification and the health check both require. The servers cap upstream calls at 950 per rolling hour, and hosted containers cache identical responses in memory (up to a day for Per Diem; 15 minutes and 24 MiB for Regulations.gov; the cache is lost when an idle container sleeps), so release verification's repeated call reaches upstream once per key.
 
@@ -179,59 +168,29 @@ From 1.1.0, GSA Per Diem answers ZIP, state, and M&IE lookups for bundled fiscal
 A `v*` tag push (for example `v1.0.33`) releases every package and hosted service. A scoped tag `<slug>/v<version>` (for example `gsa-perdiem/v1.1.0`, slugs from `deploy/services.json`) releases only that service and its package. A manual dispatch on a release tag can also set `services` to comma-separated slugs. `scripts/release_plan.py` scopes the build, deploy, PyPI, and registry jobs; unrelated services are not rebuilt or redeployed.
 
 `sam-gov/v<version>` selects only `sam-gov-mcp` and its Python registry manifest.
-Use the Python package version, not the separately versioned native opportunities
-mirror. This scope preserves the existing Trusted Publisher workflow and does
-not deploy the native SAM mirror or any other service. An empty hosted matrix
+Use the Python package version, not the separately versioned hosted SAM.gov
+service. This scope preserves the existing Trusted Publisher workflow and does
+not deploy the hosted SAM.gov service or any other service. An empty hosted matrix
 must produce skipped hosted build, Cloudflare access and deployment jobs;
 failed, canceled or unexpectedly skipped safety/package jobs prevent publication.
 The production concurrency group retains `cancel-in-progress: false`. Wait for
 each release to finish before pushing the next scoped tag.
 
-### Native SAM mirror releases
+### Hosted SAM.gov releases
 
-The native opportunities mirror has its own runtime version and four-tool
-contract. A native correction does not require republishing the unchanged
-Python package. From `deploy/sam-gov` at the reviewed merge commit, use the
-existing production command with that immutable source identity:
+The hosted SAM.gov service has its own version and tool contract. A hosted
+correction does not require republishing the unchanged Python package.
 
-```sh
-npm run deploy -- --var RELEASE_SHA:<reviewed-merge-sha>
-```
-
-Verify actual public health, initialization, tool definitions, original content
-questions and the active D1 snapshot. A catalog-only correction needs no data
-reload. Preserve names, compatible schemas and annotations; no manual directory
-republication is required. Record directory/client propagation separately if
-it was observed.
+Verify actual public health, initialization, tool definitions and original
+content questions. Preserve names, compatible schemas and annotations; no manual
+directory republication is required. Record directory/client propagation
+separately if it was observed.
 
 Record frozen release tests and fresh published-package tests as separate
 lanes, including their actual Python/SDK versions, failures and optional skips.
 Collected case counts establish inventory, not passing coverage. Keep source
 limitations and caller exclusions separate from confirmed content defects.
 
+## October 10 release record
 
-## Historical October 10 Round6 verification checkpoint
-
-The four reviewed scoped releases completed serially: USAspending1.0.22 at `d7154fd26f985cee55ff0db3617d4ce587844446`, then CALC1.0.17, Federal Register1.0.15 and eCFR1.1.8 at `881bad8f1e46f67dbd6bfe4fab95636b7cccb8dd`. Each completed13 successful jobs; actual current remote tag targets match the workflow SHAs. The workflow retains global `mcp-production-release` concurrency with `cancel-in-progress: false`; subsequent tags were pushed only after prior completion. Documentation commits do not replace immutable runtime identities.
-
-Actual current public contracts passed all eight services/112 tools; all five Origin services passed45 checks. Origin evidence comprises public HTTPS GET health/POST initialize with backend headers, direct-origin HTTPS GET health, and authenticated SSH container-local HTTP health/initialize. Direct-origin HTTPS POST is not claimed. All16 official wheel/sdist artifacts passed downloaded SHA256/size/non-yanked checks. Full owner content acceptance and actual website publication passed; served shared documentation and final closure remain separate gates. Website source7c910eaf and snapshot81ed741f published through Pages04a6fab9, with49public assets/two configuration/four copy checks plus actual browser verification passed.
-
-The next authorized phase resolves the retained fresh SDK2.3 USAspending855, Federal Register60 and Per Diem16 failures after Round6 closes. Then exactly one final federal-contracting content round fixes/releases P0–P2 findings and stops. Acquisition.gov remains excluded; no additional audit loop is required by the current goal. See the [dated release record](releases/2026-10-10-content-audit.md) for current acceptance and source qualifications.
-
-
-## October 10 SDK correction checkpoint
-
-Round6 is closed. The subsequent reviewed SDK correction releases completed serially, with13 successful jobs each: GSA Per Diem1.2.5 and Federal Register1.0.16 at `cde5b0bc87c937b13483f26296fe0e944f24aff5`, then USAspending1.0.23 at `ac050ab90808dda721ed4c58df09e5c79f6b16af`. The workflow retains `mcp-production-release` concurrency and `cancel-in-progress: false`. Documentation-only merges preserve these immutable runtime identities.
-
-Fresh official PyPI installations with SDK2.3 pass321/190/1943 tests respectively, with267/105/379 explicitly skipped; all855 prior USAspending failed IDs execute and pass. Its default suite includes incidental source calls, so this is not an entirely offline or full optional-live run. Repository inventory6121 includes5866 eight-server cases and255 passive Acquisition cases; collection is not execution. Current public112-tool contracts, all-five Origin45checks and actual Cloudflare production release identities pass. Fresh read-only Per Diem D1 acceptance confirms unchanged complete data and zero writes; no reload is needed. Website source e05bbecd and snapshot8c62827 published through Pages88b1b1d9;49 assets/two configuration/four copy checks and actual browser verification pass. Coordinator-documentation and evidence closure remain pending.
-
-After SDK closure, exactly one final federal-contracting content round will fix and release confirmed P0–P2 findings, then stop. No additional round is authorized. Acquisition.gov remains excluded. The dated release record distinguishes original questions, actual published acceptance, skipped checks and source limitations.
-
-
-## Current final content-round checkpoint
-
-The Round 6 and SDK correction campaigns have completed independent evidence closure. All eight owners completed the final Round 7 federal-contracting content audit, independent content/source review, exact-head CI and documentation-only merges PRs186–193. They found zero new confirmed P0–P3 defects and changed no runtime, package version, test or data. USAspending's 142 distinct combinations across all 55 tools include 132 new inputs and ten controls; its 151 attempts per lane include two excluded collector calls and retained initial failures followed by four successful exact recoveries. Source and successful recovery acceptance remain distinct from first-attempt success. No subsequent content round is authorized.
-
-The independently checked inventory is 6,121 collected product cases, including 5,866 for the eight goal servers and 255 passive Acquisition cases. Collection establishes inventory, not execution. USAspending's 1,943 passed / 379 skipped / 2,322 collected suite is retained actual SDK-campaign execution, not a new Round 7 suite run. Fresh read-only Per Diem D1 acceptance confirms 43,665 places, eight complete active parts and zero writes; no corrective reload is needed. Historical SDK release jobs preserve immutable package sources and are not new Round 7 publication jobs.
-
-Website source PR10 merged at `f495a06` and deployment PR12 at `119580b8`; Pages `cb97d213` is published. All 49 public assets, two configurations, four copy checks and actual browser verification pass. Final destination applicability, collection, ledger and selected data acceptance passed. The final coordinator-document merge, nineteen served files and external immutable closure receipts are verified separately. No new runtime release or data reload was required. The final content round is complete; no Round 8 follows. See the [dated record](releases/2026-10-10-content-audit.md) for measured owner coverage, current versions, source bounds and final acceptance.
+The October 10, 2026 release rounds, their versions and their acceptance results are in the [dated release record](releases/2026-10-10-content-audit.md).

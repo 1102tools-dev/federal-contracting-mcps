@@ -14,60 +14,21 @@
 - lookup_piid takes piids: up to 20 contract numbers in one call, each answered in order under lookups.
 - search_awards, get_award_count, spending_over_time and spending_by_category take recipient_names: up to 10 names, matched as any of them, in one request.
 
-## 1.0.57 — 2026-12-20
-
-- Hosted: search_awards answers from the copy (12 of 12 compared answers matched live). When the copy is already busy, a question goes live after 1 second instead of waiting the full limit.
-
 ## 1.0.56 — 2026-12-20
 
 - Hosted privacy notice says what the local version trades off.
 
-## 1.0.55 — 2026-12-20
-
-- Hosted: spending_by_transaction answers from the copy when live's rows are fully determined (8 of 8 matched live side by side); ties at a page edge, long text-sorted pages and slow searches go to live.
-
-## 1.0.54 — 2026-12-20
-
-- Hosted: autocomplete_naics answers from the copy when every match fits the limit (12 of 12 matched live side by side); otherwise it goes to live.
-
 ## 1.0.53 — 2026-12-20
 
-- Hosted: answers that asked USAspending carry X-1102tools-Source-Ms (USAspending's own time) and X-1102tools-Wait-Ms (the wait for a pacer turn), for the public speed card.
-
-## 1.0.52 — 2026-12-20
-
-- Hosted: privacy notice says the copy answers many questions, not most.
-
-## 1.0.51 — 2026-12-20
-
-- Hosted: privacy notice says most answers now come from the 1102tools copy of USAspending's public award records, so those searches are never sent to USAspending.
-
-## 1.0.50 — 2026-12-20
-
-- Hosted: autocomplete_cfda answers from the 1102tools copy, using USAspending's own assistance listing rows saved and checked against live (118 answers checked, 0 differ); searches whose order the copy cannot prove still go to USAspending live.
+- Hosted: answers carry X-1102tools-Source-Ms (USAspending's own time) and X-1102tools-Wait-Ms (the wait for a pacer turn), for the public speed card.
 
 ## 1.0.49 — 2026-12-20
 
-- Hosted: grants, loans, direct payments and other assistance answer from the 1102tools copy in the tools already served from it (award counts, spending over time and by category, award search), refreshed daily; the copy's grants answers matched live USAspending in a side-by-side check.
-- Hosted: autocomplete_glossary and autocomplete_funding_agency answer from the copy; anything whose order the copy cannot prove still goes to USAspending live.
-- Hosted: sub-agency breakdowns in spending_by_category now always come from USAspending live (the copy had been returning them without codes and ids).
-
-## 1.0.48 — 2026-12-20
-
-- Hosted: while the 1102tools copy is down, answers that come straight from USAspending are paced for all users together (30 a minute), and a refusal from USAspending pauses them briefly with a plain message instead of retrying.
-
-## 1.0.47 — 2026-12-20
-
-- Hosted: agency lookup (autocomplete_awarding_agency), PSC lookup by code (autocomplete_psc) and the agency list (list_toptier_agencies) answer from the 1102tools copy of USAspending, after matching live answers. PSC description searches still read USAspending live.
+- Hosted: sub-agency breakdowns in spending_by_category carry their codes and ids again.
 
 ## 1.0.46 — 2026-12-19
 
 - Errors read as plain words with a next step, without HTTP codes, raw API responses or Python details: a wrong or missing argument says which setting and what it accepts; a missing award says to find it with search_awards or lookup_piid; a refusal from USAspending says it is on the government's side; an unexpected failure no longer shows its internal text; an unknown tool name says so plainly.
-- Hosted: the government source's status for an error goes to the Worker in a header, so a refusal of the origin server's address (403) still falls back to Cloudflare.
-
-## 1.0.45 — 2026-12-19
-
-- Hosted: when USAspending refuses the origin server's own address (HTTP 403 Access Denied), calls are answered through Cloudflare instead of returning the error.
 
 ## 1.0.44 — 2026-12-19
 
@@ -75,15 +36,11 @@
 
 ## 1.0.43
 
-Hosted only (tools, the PyPI package and local installs are unchanged): 120 tool calls a minute per connection address (was 20), and calls past that wait in line up to 30 seconds before any refusal, so a class sharing one school address waits a moment instead of being turned away.
-
-## 1.0.42
-
-Hosted only (tools, the PyPI package's answers and local installs are unchanged): when the origin's local contracts copy fails (an HTTP error or an unreadable reply) and the live API answers instead, the server writes one line to stderr naming the error type, never the request. Copy failures were only counted before.
+Hosted only (tools, the PyPI package and local installs are unchanged): a class sharing one school address waits in line a moment instead of being turned away.
 
 ## 1.0.41
 
-Hosted only (tools and local behavior unchanged): answers from the local copy carry an X-1102tools-Data-Version header, so the edge cache drops answers older than the copy's newest data after a nightly rebuild.
+Hosted only (tools and local behavior unchanged): cached answers are dropped as soon as newer data is available.
 
 Release evidence for October 10, 2026 is in the [release record](../../docs/releases/2026-10-10-content-audit.md).
 
@@ -97,17 +54,11 @@ Hosted only: usaspending.1102tools.com now offers 23 tools, the ones people use 
 
 ## 1.0.38
 
-Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Each answer reports its remaining life in the origin cache as `X-1102tools-Edge-Ttl`, so the edge cache no longer keeps it longer on top of the origin's time; `awards_last_updated` is kept at the edge at most 60 seconds.
-
-The hosted server checks its answer cache before asking the local copy (keyed by the copy's data version, with copy and live answers kept apart), waits at most 4 seconds for the copy on `search_awards` and `spending_over_time`, and sends a timed-out question straight to the live API for 6 hours or until the copy changes.
-
-## 1.0.34
-
-The hosted server can answer some calls from a local copy of USAspending's contract records, falling back to the live API whenever the copy cannot answer exactly. It ships switched off: no tool uses the copy until the origin server lists it. The local install and PyPI package are unchanged, and tool names, inputs and answers are unchanged.
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store. Cached answers are no longer kept past their set time; `awards_last_updated` is kept at the edge at most 60 seconds.
 
 ## 1.0.32
 
-Polish release. Strips leading/trailing whitespace in `_validate_date()` and aligns hosted Worker `HEAD` docs, `Allow: GET` on `/health` 405, `withinLocalLimit` ordering with JSON-RPC `id`, `sanitizeForwardHeaders`, and `logToolCall` on unavailable fallbacks.
+Polish release. Strips leading/trailing whitespace in `_validate_date()` and aligns hosted Worker `HEAD` docs, `Allow: GET` on `/health` 405, `withinLocalLimit` ordering with JSON-RPC `id`, `sanitizeForwardHeaders`, and `logToolCall` on unavailable answers.
 
 ## 1.0.31
 

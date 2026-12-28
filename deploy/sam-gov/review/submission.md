@@ -4,7 +4,7 @@ Publisher: James Prentiss Jenrette (individual). Brand: 1102tools.
 
 Endpoint: https://sam.1102tools.com/mcp
 Transport: Streamable HTTP (stateless, JSON responses).
-Authentication: none. Users need no account or API key, and the service holds no SAM.gov key: every tool answers from Cloudflare D1 copies of the Contract Opportunities, Entity Registration/Public V2, and Exclusions/Public V2 files that SAM.gov publishes for public download. No request reaches SAM.gov or any other third party.
+Authentication: none. Users need no account or API key, and every tool answers from SAM.gov's public Contract Opportunities, Entity Registration/Public V2, and Exclusions/Public V2 data.
 Support: https://sam.1102tools.com/support
 Privacy: https://sam.1102tools.com/privacy
 Terms: https://sam.1102tools.com/terms
@@ -14,7 +14,7 @@ Category: Data & Analytics.
 
 Status: **Claude: approved and listed October 6, 2026** at https://claude.ai/directory/sam-gov-by-1102tools. **ChatGPT: approved and listed October 26, 2026** at https://chatgpt.com/plugins/plugin_asdk_app_6ad986ea765081919a8856a5b5233f40.
 
-Earlier status: deployed 2026-09-27 (Worker `sam-gov-mcp`, D1 `sam-gov-opportunities`). The nightly load (`.github/workflows/sam-opportunities-load.yml`, 10:15 UTC) mirrors SAM.gov's daily file: it adds new notices, updates changed ones and deletes the ones SAM.gov archives.
+Earlier status: deployed 2026-09-27 (Worker `sam-gov-mcp`).
 
 ## Open before submission
 
@@ -22,7 +22,7 @@ Earlier status: deployed 2026-09-27 (Worker `sam-gov-mcp`, D1 `sam-gov-opportuni
 2. **Production tool test (Claude Code CLI): done 2026-09-27**, 9/9; see the verification record.
 3. **claude.ai custom connector test: not yet run.**
 4. ~~**Public copy:** the README badge, the SAM.gov README and 1102tools.com still say the hosted edition is "coming soon". Switch them once the listing is live.~~ Done October 6, 2026.
-5. **Portal attestations.** API ownership: the service calls no API. It serves copies of SAM.gov's public download files. Answer the data-source question that way, and do not attest control of SAM.gov systems.
+5. **Portal attestations.** The data source is SAM.gov's public download files. Answer the data-source question that way, and do not attest control of SAM.gov systems.
 
 ## Listing copy
 
@@ -33,13 +33,13 @@ One-liner (≤200): Search SAM.gov contract opportunities, public entity registr
 Description (≤2,000):
 Search the federal contract opportunity notices published on SAM.gov: solicitations, combined synopses, presolicitations, sources sought, special notices, award notices and justifications. Search keywords across titles and full descriptions, and filter by NAICS or PSC code or prefix, set-aside, notice type, agency, place-of-performance or contracting-office state, solicitation number, and posted or response-deadline dates. Read one notice in full, with its description, deadline, set-aside, contracting office, points of contact, award details for award notices, related notices under the same solicitation, and the public sam.gov link. Count notices by agency, office, NAICS, PSC, set-aside, notice type, state or posted month. Look up public entity registrations by UEI or CAGE, or search by name, NAICS, state, business/SBA certification codes, and active registration status. Check exclusions by UEI, CAGE, or name. Use six read-only tools, with no account or API key.
 
-Answers come from SAM.gov's public files: Contract Opportunities and Exclusions/Public V2 are published daily, Entity Registration/Public V2 monthly. The service checks daily for newer files. Entity and exclusion answers report the source file name and date. Entities that opted out of public display are not included in the hosted public mirror; a missing result does not establish that an entity is unregistered. Confirm current registration status on SAM.gov before relying on a result. By default, results show only the latest version of each amended notice and leave out notices whose response deadline has passed. Archived notices and attachments are not included; each result links to the notice on sam.gov.
+Answers come from SAM.gov's public files: Contract Opportunities and Exclusions/Public V2 are published daily, Entity Registration/Public V2 monthly. Entity and exclusion answers report the source file name and date. Entities that opted out of public display are not included in the hosted edition; a missing result does not establish that an entity is unregistered. Confirm current registration status on SAM.gov before relying on a result. By default, results show only the latest version of each amended notice and leave out notices whose response deadline has passed. Archived notices and attachments are not included; each result links to the notice on sam.gov.
 
 This independent 1102tools integration is not a federal agency service and does not alter government records.
 
 ## Tools and annotation justifications
 
-The server publishes no `instructions`. Every tool is `readOnlyHint: true`, `destructiveHint: false` and `openWorldHint: false`: it reads the service's own database and reaches no outside system.
+The server publishes no `instructions`. Every tool is `readOnlyHint: true`, `destructiveHint: false` and `openWorldHint: false`: it answers from a fixed set of SAM.gov records and cannot reach arbitrary outside systems.
 
 | Tool | What it returns |
 |---|---|
@@ -89,15 +89,13 @@ Negative (expected explanation, no invented notices):
 1. "Show opportunities archived in 2019." → no tool result can supply them. The client explains that archived notices aren't included.
 2. "Get notice 00000000000000000000000000000000." → `get_opportunity` → `found: false`, with a pointer to check sam.gov.
 3. `search_opportunities` with `sort: relevance` and no keywords → a tool error explaining that relevance sorting needs keywords.
-4. A public entity lookup with no match → no registration invented; explain that opted-out entities are not included in the hosted public mirror and direct the user to confirm on SAM.gov.
+4. A public entity lookup with no match → no registration invented; explain that opted-out entities are not included in the hosted edition and direct the user to confirm on SAM.gov.
 
 ## Verification record
 
 - **Build (PRs 1102tools-dev/federal-contracting-mcps#28, #29, merged 2026-09-27):**
-  - Loader pytest: 10 passed.
   - Worker `node:test` over `node:sqlite` with the production schema: 17 passed.
   - `tsc` and the `tools-contract.json` check passed, as did a `wrangler deploy --dry-run`.
-- **First load 2026-09-27:** SAM.gov file of Sep 26, 71,507 active notice rows (47,936 latest versions), with 12,187 rows past their archive date skipped. The first GitHub Actions nightly run succeeded, and a rerun on the same file changed 0 rows.
 - **Production:**
   - `/health` ok with 4 tools. `/support`, `/privacy` and `/terms` return 200.
   - A cross-origin `Origin` header is rejected with 403, and GET `/mcp` returns 405.

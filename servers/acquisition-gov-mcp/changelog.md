@@ -25,18 +25,6 @@
 
 - Hosted privacy notice says what the local version trades off.
 
-## 1.0.32 — 2026-12-20
-
-- Hosted: privacy notice says Cloudflare keeps a list of public Acquisition.gov document links (refreshed every 6 hours, no searches) to link the right PDF while the 1102tools server is down.
-
-## 1.0.31 — 2026-12-20
-
-- Hosted: while the 1102tools copy is down, lists, deviation links and lookups answer from a saved index of titles and links (refreshed every six hours) without contacting acquisition.gov; only reading a page's text goes live, paced for all users together (30 a minute), with a brief pause if acquisition.gov refuses.
-
-## 1.0.30 — 2026-12-19
-
-- Hosted only (the PyPI package and local installs are unchanged; tools unchanged): when the 1102tools server is down, the hosted server no longer answers "temporarily unavailable". It reads acquisition.gov live and answers every tool the way the copy does, with a note that the answer was read live. The index, part pages and guidance pages are read and parsed exactly as the copy parses them. PDFs (agency deviations and the deviation guidance) aren't read then: the answer gives the document's details and says its text isn't available right now, with the official PDF link.
-
 ## 1.0.29 — 2026-12-19
 
 - Releases the 1.0.28 changes below (1.0.28 stopped at its release check and was never published). When a PDF page has both a generic "couldn't be read" warning and a more specific one for the same page, only the specific one is shown.
@@ -51,23 +39,19 @@
 
 ## 1.0.26
 
-PDF pages without a usable text layer are no longer reported as complete. The hosted copy reads them from the page image with OCR (pypdfium2 renders, tesseract reads): scans, letters drawn as vector outlines, Type3 fonts with no character map, and print-to-PDF memos whose text layer drops phrases drawn as shapes. OCR'd text is labeled with a parser notice, and the status is partial. The copy's origin server requires OCR and fails the load without it. The PyPI package does not OCR; it reports a page that draws 100 or more letters as shapes as partial, with a warning, instead of complete.
+PDF pages without a usable text layer are no longer reported as complete. The hosted server reads them from the page image with OCR (pypdfium2 renders, tesseract reads): scans, letters drawn as vector outlines, Type3 fonts with no character map, and print-to-PDF memos whose text layer drops phrases drawn as shapes. OCR'd text is labeled with a parser notice, and the status is partial. The PyPI package does not OCR; it reports a page that draws 100 or more letters as shapes as partial, with a warning, instead of complete.
 
 ## 1.0.25
 
-Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the Worker replays the handshake from the edge cache keyed by release, answers ping at the edge, checks the Origin's data version, and logs when the Worker and Origin run different releases.
-
-## 1.0.24
-
-Hosted copy only (the PyPI package is unchanged): the copy's parser version now follows the code that parses pages and PDFs, not the package version, so a release that changes only the server or the Worker no longer re-parses every stored PDF from a raw cache that can be up to a week older than the copy.
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the Worker replays the handshake from the edge cache keyed by release, and answers ping at the edge.
 
 ## 1.0.23
 
-Hosted only (the PyPI package and local installs are unchanged): the Worker answers MCP notifications at the edge, replays the handshake (initialize, tools/list) for each release, keeps serving from the Origin while it rebuilds onto a new release, and caps freshness answers at 60 seconds at the edge.
+Hosted only (the PyPI package and local installs are unchanged): the Worker answers MCP notifications at the edge, replays the handshake (initialize, tools/list) for each release, and caps freshness answers at 60 seconds at the edge.
 
 ## 1.0.19
 
-Round 2 P0-P2 audit maintenance release. Hardens HTML/PDF extraction, PDF worker guards, Acquisition.gov Worker tools/routing, D1 loader validation, and shared `_pacing.py`.
+Round 2 P0-P2 audit maintenance release. Hardens HTML/PDF extraction, PDF worker guards, Acquisition.gov Worker tools/routing, and shared `_pacing.py`.
 
 ## 1.0.18
 
@@ -75,7 +59,7 @@ Silent-error and speed optimization release (Round 12):
 
 - **Speed:** Added a bounded 5-minute in-memory LRU cache for the RFO index, HTML parts, and PDFs (dropping repeat/pagination calls from ~3.6s+ to <10ms), enabled bounded gzip decompression for HTML downloads (cutting Part 52 transfer ~6x), narrowed page-level date scanning to the leading 8 KB, and made `curl` fallback a 5-minute cooldown instead of permanent.
 - **Reliability & silent errors:** Failed closed if `.agency-deviations` disappears from the index or if `get_rfo_guidance` HTML receives an unrecognized 200 error/WAF page; checked HTTP status, `Retry-After` rate limits, redirects, and `Content-Type` before reading compressed response bodies; isolated `_has_outlined_text` errors so valid PDF text is never wiped; fixed `"0 selected page(s)"` warnings and `unextractable` status on all-outlined PDFs; fixed 3 PDF date-extraction edge cases (`Oct. 1, 2025`, `Sept. 30, 2025`, non-date lines before letterhead dates, and `EffectiveRelative` overwriting valid explicit dates); matched mixed-case acronyms (`DoD`, `DoE`, `DoI`, `DoS`); ensured upstream/HTML errors raise `ToolError` subclasses visible under MCP SDK 2.3; and restored Python 3.10 compatibility in `http.py`.
-- **Hosted & pipeline:** Isolated `2025-11-25` vs. `2026-07-28` edge caches (with 10-min TTL and no caching of error payloads), overlapped exact rate limiting with D1 reads, cut `list_rfo_agency_deviations(part=N)` to 1 D1 round-trip, dropped the unused `headings_key` index, fixed O(N²) `PdfReader` parsing, batched D1 loader/publisher calls, eliminated 4× SHA-256 + 1,480× manifest rewrites on unchanged Origin syncs, enabled HTML conditional GETs, and wired all 8 pipeline test suites into CI.
+- **Hosted & pipeline:** Isolated `2025-11-25` vs. `2026-07-28` edge caches (with 10-min TTL and no caching of error payloads), made `list_rfo_agency_deviations(part=N)` faster, and fixed O(N²) `PdfReader` parsing.
 
 ## 1.0.17
 
@@ -94,10 +78,6 @@ Clearer error messages: when the government's API is down, slow or limiting requ
 
 - Use current PDF revision dates and warn with the official PDF link when outlined text cannot be extracted.
 
-## 1.0.13 — 2026-10-10
-
-- Add a separate raw-file test cache, conditional PDF downloads, offline re-parsing, and parsed-snapshot publishing without changing serving caches.
-
 ## 1.0.12 — 2026-10-10
 
 - Fix FAR-prefixed section lookup, agency-name matching, DOE PDF extraction, and HHS/NASA deviation dates and applicability.
@@ -109,7 +89,7 @@ Clearer error messages: when the government's API is down, slow or limiting requ
 ## 1.0.10 — 2026-10-10
 
 - Recognize direct line-start effective-date sentences such as DoD’s “Effective February 1, 2026”, without accepting quoted or historical mid-sentence dates.
-- Bump snapshot parser format to 4 and make interrupted-load reuse require a current-parser doc ID; retry staged fetch errors even with a zero revalidation budget.
+- Retry fetch errors even with a zero revalidation budget.
 
 - Recognize explicit GMT/UTC signing timestamps on standalone letterhead date lines. GSA's Part 19 supplement begins with `2/20/2026 | 11:48:46 GMT`; the older attached original must not supply its September 2025 issuance date.
 - Add six package regressions for current supplement, original-only ranges, narrative references and malformed timestamps; add Worker and Python/Worker parity cases. Tool definitions remain unchanged.
@@ -119,7 +99,7 @@ Clearer error messages: when the government's API is down, slow or limiting requ
 
 - Agency deviation dates: "Issued" now counts only as a label at the start of a line. Mid-sentence it is almost always about another document, so about 154 deviations reported the date of a document they quote (most often OMB memo M-25-26, 2025-05-02, or an executive order) as their own. NASA PCD 25-48A (RFO Part 19) now reads 2026-02-20, its letterhead date.
 - When no date is labeled, the issuance date is the first date standing alone on its line (the memo letterhead), including dates in capitals or without a comma. Of 1,390 recorded deviation PDFs, 364 gain a date this way; 74 that only had a wrongly quoted date now report none, with the existing "dates not stated" warning.
-- The hosted Worker reads the same rule from the D1 snapshot (loader format 3; snapshots from before it still work).
+- The hosted server follows the same rule.
 
 ## 1.0.8 — 2026-09-13
 
