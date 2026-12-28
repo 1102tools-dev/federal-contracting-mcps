@@ -590,6 +590,8 @@ function withExplorerCors(request: Request, response: Response): Response {
  *  December 28, 2026: every answer comes from the origin server's own copy, which took 3,000 mixed searches a
  *  minute with no error and a 95th percentile of 0.09 s. */
 const CALLS_PER_MINUTE = 600;
+/** Tool calls a minute for one Claude or ChatGPT server address whose calls carry no user ID: many people share it. */
+const SHARED_ADDRESS_PER_MINUTE = 1500;
 /** SAM Explorer page requests a minute for one address, answers already in the edge cache not counted. */
 const EXPLORER_PER_MINUTE = 600;
 
@@ -674,7 +676,7 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   const trace: CallTrace = {requestId: mintRequestId()};
   const bodyBuf = env.RATE_COUNTER ? new TextEncoder().encode(body).buffer : null;
   const onCacheMiss = env.RATE_COUNTER
-    ? () => withinExactLimit(request, bodyBuf, env, CALLS_PER_MINUTE, waitUntil)
+    ? () => withinExactLimit(request, bodyBuf, env, CALLS_PER_MINUTE, waitUntil, SHARED_ADDRESS_PER_MINUTE)
     : undefined;
   const response = await handleMessage(message as Message, env, trace, waitUntil, onCacheMiss);
   // The body was already read: hand it over, so the answer is a tool error with this request's id.

@@ -2401,3 +2401,26 @@ test("what the caller typed never reaches the log line", async () => {
   assert.deepEqual(records.map(r => r.mistake), ["unknown_setting", "wrong_type", "bad_format", "no_match", "unknown_tool", "other", "unknown_tool", "no_match"]);
   assert.deepEqual(records.map(r => r.setting ?? null), [null, "part", "generated_award_id", "section", null, null, null, "section"]);
 });
+
+test("withinExactLimit takes a server's own tally for Claude and ChatGPT addresses alike", async () => {
+  const seen: number[] = [];
+  const ns: CounterNamespace = {
+    idFromName: (name: string) => name,
+    get: () => ({fetch: async (_url: string, init?: RequestInit) => {
+      seen.push(JSON.parse(String(init?.body)).limit);
+      return new Response(null, {status: 204});
+    }}),
+  };
+  const open = {limit: async () => ({success: true})};
+  const call = (ip: string, subject?: string) => {
+    const body = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: {name: "t", arguments: {}, ...(subject ? {_meta: {"openai/subject": subject}} : {})}})).buffer as ArrayBuffer;
+    const request = new Request("https://x.1102tools.com/mcp", {method: "POST", headers: {"CF-Connecting-IP": ip}, body});
+    return withinExactLimit(request, body, {AI_LIMITER: open, RATE_COUNTER: ns}, 600, undefined, 1500);
+  };
+  await call("160.79.106.12"); // Claude
+  await call("3.140.2.201"); // ChatGPT, no user ID
+  await call("3.140.2.201", "user-1"); // ChatGPT user
+  await call("8.8.8.8");
+  assert.deepEqual(seen, [1500, 1500, 600, 600]);
+});
