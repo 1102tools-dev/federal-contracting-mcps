@@ -61,7 +61,7 @@
       "name": "REQUEST_LIMITER",
       "namespace_id": "110267",
       "simple": {
-        "limit": 1200,
+        "limit": 6000,
         "period": 60
       }
     },
@@ -169,7 +169,7 @@
           "name": "REQUEST_LIMITER",
           "namespace_id": "110267",
           "simple": {
-            "limit": 1200,
+            "limit": 6000,
             "period": 60
           }
         },
