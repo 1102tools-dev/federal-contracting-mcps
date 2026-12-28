@@ -44,12 +44,12 @@ Live tests are paced automatically. See [tests/README.md](tests/README.md) for w
 
 - **Worker HTTP edge polish (`deploy/federal-register/src/index.ts`):** Added `HEAD` support on `publicDocs` (`/privacy`, `/terms`, `/support`, `/.well-known/*` returning `200` with null body), added `Allow: GET` on `/health` HTTP 405, and preserved `X-1102tools-Cache` alongside `X-1102tools-Backend` when `explainCapacity` rewrites capacity responses.
 - **Python MCP polish (`servers/federal-register-mcp/src/federal_register_mcp/server.py`):** Trimmed surrounding whitespace in `_validate_date()`, added `presidential_document_type` to `get_facet_counts` docstring and missing-filter error message, added a guidance `note` when `far_case_history` returns `truncated=True`, and added `_validate_no_control_chars` / `_clamp_str_len(maximum=200)` validation to `list_agencies(query=...)`.
-- **Verification:** Added `test_polish_date_strip_facet_error_list_agencies_and_far_case_note` in `tests/test_validation.py` and Worker edge assertions in `deploy/federal-register/test/index.test.ts`. Offline Python: **229 passed, 105 skipped, 0 failed** (`334` total); Worker `deploy/federal-register` (`npm test` + `tsc --noEmit`): **8 passed, 0 failed**. Deployed Worker to production, rebuilt `origin-host` origin container (`24cfef5`), published `federal-register-mcp` `1.0.24` to PyPI / MCP Registry, and verified live `HEAD /privacy` (200), `POST /health` (405 `Allow: GET`), padded ISO dates, and `initialize`/`tools/list` (8 tools).
+- **Verification:** Added `test_polish_date_strip_facet_error_list_agencies_and_far_case_note` in `tests/test_validation.py` and Worker edge assertions in `deploy/federal-register/test/index.test.ts`. Offline Python: **229 passed, 105 skipped, 0 failed** (`334` total); Worker `deploy/federal-register` (`npm test` + `tsc --noEmit`): **8 passed, 0 failed**. Deployed Worker to production, published `federal-register-mcp` `1.0.24` to PyPI / MCP Registry, and verified live `HEAD /privacy` (200), `POST /health` (405 `Allow: GET`), padded ISO dates, and `initialize`/`tools/list` (8 tools).
 
 ### 2026-12-15 8-MCP Read-Only P0/P1 Sweep (`1.0.23`)
 
 - Audited `deploy/federal-register/src/` and `servers/federal-register-mcp/src/` (Eastern-date L1 cache keys, error/degraded cache bypass, path-traversal and filter guards) and probed all 8 hosted tools across 19 live MCP calls (string-bool coercion, batch partial errors, FAR case history, and invalid-input rejections).
-- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py federal-register` ok, Origin ok).
+- **Result:** **0 P0 / 0 P1 confirmed** (`check_hosted_health.py federal-register` ok).
 
 ### 2026-12-14 Round 2 P0–P2 Audit Maintenance (`1.0.23`)
 

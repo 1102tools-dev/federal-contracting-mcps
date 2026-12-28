@@ -9,8 +9,6 @@ Release evidence for October 10, 2026 is in the [release record](../../docs/rele
 ## 1.1.32 — 2026-12-21
 - search_cfr and find_far_definition headings are plain text (no highlight tags).
 - get_cfr_structure and list_sections_in_part say when a part is reserved.
-- The copy loader asks for compression itself; old setup code removed.
-- Loader keeps going when one title fails; refreshed AI-platform address ranges.
 
 ## 1.1.31 — 2026-12-21
 
@@ -24,22 +22,9 @@ Release evidence for October 10, 2026 is in the [release record](../../docs/rele
 
 - Hosted privacy notice says what the local version trades off.
 
-## 1.1.29 — 2026-12-20
-
-- Hosted: privacy notice says corrections and recent changes come from lists the 1102tools server saves from eCFR hourly.
-
-## 1.1.28 — 2026-12-20
-
-- Hosted: find_recent_changes and get_corrections answer from lists the 1102tools copy saves from eCFR (refreshed hourly, used while under 26 hours old and while eCFR has issued nothing newer), so they no longer call ecfr.gov on every request; anything outside the saved lists still reads eCFR live.
-
-## 1.1.27 — 2026-12-20
-
-- Hosted: while the 1102tools copy is down, answers that come straight from ecfr.gov are paced for all users together (60 a minute), and a refusal from ecfr.gov pauses them briefly with a plain message instead of retrying.
-
 ## 1.1.26 — 2026-12-19
 
 - Errors read as plain words with a next step, without HTTP codes, raw API responses or request echoes: a missing section names the section, title and date and what to check; a wrong or missing argument says which setting and what it accepts; an impossible date (like February 30) says so; a refusal from eCFR says it is on the government's side; an unexpected failure no longer shows internal details; an unknown tool name says so plainly.
-- Hosted: eCFR's status for an error goes to the Worker in a header (logs, and the fallback when eCFR refuses the origin server's address); a crash on the origin server falls back instead of reaching users.
 
 ## 1.1.25 — 2026-12-19
 
@@ -47,23 +32,23 @@ Release evidence for October 10, 2026 is in the [release record](../../docs/rele
 
 ## 1.1.24
 
-Hosted only (tools, the PyPI package and local installs are unchanged): up to 60 lookups a minute per connection address can go to eCFR live (was 20); calls past that wait in line up to 30 seconds before any refusal.
+Hosted only (tools, the PyPI package and local installs are unchanged): more lookups a minute per connection address, and calls past that wait in line before any refusal.
 
 ## 1.1.23
 
-Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the Worker replays the handshake from the edge cache keyed by release, answers ping at the edge, checks the Origin's data version, and logs when the Worker and Origin run different releases.
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the Worker replays the handshake from the edge cache keyed by release, and answers ping at the edge.
 
 ## 1.1.22
 
-Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store, and supports serving a stand-in answer without keeping it (vendored `_response_cache.py` kept in sync).
+Hosted only (the PyPI package and local installs are unchanged; tools unchanged): the shared response cache finds expired entries without scanning every entry on each store.
 
 ## 1.1.17
 
-Round 2 P0-P2 audit maintenance release. Hardens eCFR definitions, live Worker RPC/fallback handling, D1 loader validation, Python 3.10-compatible `_admission.py` request timeout handling (synced across all hosted packages), and shared `_pacing.py`.
+Round 2 P0-P2 audit maintenance release. Hardens eCFR definitions, live Worker RPC handling, Python 3.10-compatible `_admission.py` request timeout handling (synced across all hosted packages), and shared `_pacing.py`.
 
 ## 1.1.16
 
-Silent-error checkup across all 13 tools in both the Python package and hosted Cloudflare Worker. Both now reject empty 200 XML responses, propagate upstream 429/5xx errors in `find_far_definition` fallbacks, validate Title 48 chapter/part conflicts, cited-title mismatches, and inverted date ranges, key `search_cfr(current_only=True)` by `(title, section)`, and summarize omitted table/note/example diffs plus `citations`/`authority`/`source` edits in `compare_versions`. Python raises `ToolError` subclasses for 4xx responses (surviving MCP SDK 2.3+) and fixes HTML-entity XML caching; the hosted Worker aligns 429/5xx error wording with `Retry-After`, isolates Edge L1 cache by MCP protocol era, avoids double-counting rate limits on forwarded D1 calls, forwards explicit newer dates live, expands HTML named entities, and updates `parity.py` and `/privacy`. Tools are unchanged.
+Silent-error checkup across all 13 tools in both the Python package and hosted Cloudflare Worker. Both now reject empty 200 XML responses, propagate upstream 429/5xx errors in `find_far_definition` fallbacks, validate Title 48 chapter/part conflicts, cited-title mismatches, and inverted date ranges, key `search_cfr(current_only=True)` by `(title, section)`, and summarize omitted table/note/example diffs plus `citations`/`authority`/`source` edits in `compare_versions`. Python raises `ToolError` subclasses for 4xx responses (surviving MCP SDK 2.3+) and fixes HTML-entity XML caching; the hosted Worker aligns 429/5xx error wording with `Retry-After`, isolates Edge L1 cache by MCP protocol era, avoids double-counting rate limits, honors explicit newer dates, expands HTML named entities, and updates `parity.py` and `/privacy`. Tools are unchanged.
 
 ## 1.1.15
 

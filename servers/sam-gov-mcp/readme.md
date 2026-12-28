@@ -25,7 +25,7 @@ Also free on the web: [SAM.gov Explorer](https://1102tools.com/sam-explorer) · 
 | Extra data | — | Contract awards (FPDS), FFATA subawards, Federal Hierarchy, PSC lookup |
 | Best for | Daily capture, archive research, quick vetting on web, desktop, or phone | Full FAR 9.104-1 checks, reps & certs, contract award mods, and your own API limits |
 
-Hosted answers include source file names and dates. Extracted attachment text covers public active SAM.gov PDF, DOCX, XLSX, and ZIP files in a rolling 90-day window (including Tesseract OCR on scanned PDFs); external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and opted-out entities are not in the hosted public mirror. Always confirm official solicitation documents, current registration, SBA certification status, and deadlines on SAM.gov.
+Hosted answers include source file names and dates. Extracted attachment text covers public active SAM.gov PDF, DOCX, XLSX, and ZIP files in a rolling 90-day window (including Tesseract OCR on scanned PDFs); external-portal notices (such as Navy PIEE/NECO or DLA DIBBS), Login.gov/CUI-restricted attachments, and opted-out entities are not in the hosted edition. Always confirm official solicitation documents, current registration, SBA certification status, and deadlines on SAM.gov.
 
 ## What you can ask
 

@@ -438,7 +438,7 @@ def check_sam_native(base=SAM_NATIVE_BASE, now=None):
         noted = f" (job reports: {att.get('last_error')}; the Origin's own alarm emails it)"
     elif not att.get("newest_posted_date"):
         raise DataStale("SAM attachments newest extracted notice missing freshness date (status from the old "
-                        "crontab sync.py? finish the cutover in deploy/origin/sam-attachments/README.md)")
+                        "crontab sync.py?)")
     if noted:
         att_freshness = f"as of {att.get('newest_posted_date')}{noted}"
     else:

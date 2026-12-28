@@ -10,4 +10,4 @@ Records are saved slices of SAM.gov's public download files, with no sensitive/F
 
 Entity fixture BOF/EOF counts are adjusted to the slice size; row values are preserved. Exclusions retain the real header and CSV row values.
 
-Sources: `https://sam.gov/api/prod/fileextractservices/v1/api/listfiles?domain=Entity%20Registration/Public%20V2&privacy=Public` and the corresponding `Exclusions/Public V2` listing. Loaders pick the newest expected public filename by modification date, download without a SAM API key, and report the extract date encoded in the filename.
+Sources: `https://sam.gov/api/prod/fileextractservices/v1/api/listfiles?domain=Entity%20Registration/Public%20V2&privacy=Public` and the corresponding `Exclusions/Public V2` listing.
