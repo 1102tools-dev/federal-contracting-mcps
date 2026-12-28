@@ -866,3 +866,26 @@ test("Round 3 P1: arch_deadline_posted covers COUNT+nr/facets and arch_rid_facet
   assert.equal(expFtsBody.archived_matches, 1);
   assert.ok(seenHistSql.some(s => s.includes("INDEXED BY arch_rid_facets")), "Explorer FTS+deadline must use arch_rid_facets");
 });
+
+test("an archive search waits in line while every search slot is taken, and only then", async () => {
+  const client = (answers: (() => Response)[], busyWaitMs?: number) => {
+    let calls = 0;
+    const db = createRemoteHistoryDb("https://o.example", "s", {busyWaitMs, fetchImpl: (async () => answers[Math.min(calls++, answers.length - 1)]()) as typeof fetch});
+    return {ask: () => db.prepare("SELECT 1").bind().all(), calls: () => calls};
+  };
+  const busy = () => Response.json({error: "Origin busy; try again shortly."}, {status: 503});
+  const ok = () => Response.json({results: [{n: 1}]});
+  const burst = client([busy, busy, ok], 10_000);
+  assert.deepEqual(await burst.ask(), {results: [{n: 1}]});
+  assert.equal(burst.calls(), 3);
+  // Still busy when the wait is spent: the busy answer goes out as before.
+  const nonstop = client([busy], 1_200);
+  await assert.rejects(nonstop.ask, (e: unknown) => e instanceof HistoryOriginError && e.status === 503);
+  assert.ok(nonstop.calls() >= 2);
+  // A client with a backup to turn to does not wait, and no other failure is asked twice.
+  for (const [answer, wait] of [[busy, undefined], [() => Response.json({error: "Database unavailable: OperationalError"}, {status: 503}), 10_000], [() => new Response("", {status: 504}), 10_000]] as const) {
+    const once = client([answer], wait);
+    await assert.rejects(once.ask);
+    assert.equal(once.calls(), 1);
+  }
+});
