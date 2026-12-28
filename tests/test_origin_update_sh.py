@@ -502,6 +502,20 @@ def test_update_sh_keeps_the_attachments_job_script_in_sync() -> None:
 # --- The Origin follows the Worker ------------------------------------------------
 
 
+def test_update_sh_clears_old_sam_entities_images_and_keeps_one_spare() -> None:
+    """Every sam-entities change built a new image and none was ever removed. Now the one it ran is kept as
+    :prev and older ones go, but only after the new one has started."""
+    source = (ROOT / "deploy/origin/update.sh").read_text(encoding="utf-8")
+    block = source[source.index("build_tree_image sam-entities\n"):source.index("# The copies run only with the compose")]
+    tag_prev = block.index('docker tag "mcp-origin/sam-entities:live" "mcp-origin/sam-entities:prev"')
+    tag_live = block.index('docker tag "mcp-origin/sam-entities:$se_tree" "mcp-origin/sam-entities:live"')
+    started = block.index("up -d --no-deps sam-entities; then")
+    removed = block.index("xargs docker image rm -f")
+    assert tag_prev < tag_live < started < removed
+    assert 'grep -vxE "live|prev|$se_tree"' in block
+    assert 'needs_look "sam-entities: could not start $se_tree"' in block
+
+
 def _state(env_paths: dict[str, Path]) -> dict:
     return json.loads(env_paths["state_file"].read_text(encoding="utf-8"))
 
