@@ -200,6 +200,7 @@ def test_shr3_recovers_when_live_tag_matches_but_running_container_is_stale(tmp_
     env = os.environ.copy()
     env["PATH"] = f"{env_paths['bin_dir']}:{env['PATH']}"
     env["MCP_ORIGIN_ROOT"] = str(env_paths["root"])
+    env["MCP_ORIGIN_SIGNERS"] = "none"
 
     res = subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=env, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
@@ -227,6 +228,7 @@ def test_shr3_retries_gateway_recreate_after_mid_run_compose_failure(tmp_path: P
     env = os.environ.copy()
     env["PATH"] = f"{env_paths['bin_dir']}:{env['PATH']}"
     env["MCP_ORIGIN_ROOT"] = str(env_paths["root"])
+    env["MCP_ORIGIN_SIGNERS"] = "none"
 
     # Run 1 syncs gateway.conf.template to disk, then fails during docker compose up.
     r1 = subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=env, capture_output=True, text=True)
@@ -293,6 +295,7 @@ def test_copy_syncs_never_fetch_and_update_sh_fetches_their_blobs(tmp_path: Path
     env = os.environ.copy()
     env["PATH"] = f"{env_paths['bin_dir']}:{env['PATH']}"
     env["MCP_ORIGIN_ROOT"] = str(env_paths["root"])
+    env["MCP_ORIGIN_SIGNERS"] = "none"
     res = subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=env, capture_output=True, text=True)
     assert "blobs for the copy syncs" in res.stdout, res.stderr
 
@@ -306,6 +309,7 @@ def test_copy_syncs_never_fetch_and_update_sh_fetches_their_blobs(tmp_path: Path
     subprocess.run(["git", "-C", str(work), "commit", "-qam", "v2"], check=True)
     subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "main"], check=True)
     subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin"], check=True)
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "refs/incoming/main"], check=True)
     res = _stage(repo, src)
     assert res.returncode == 0 and "staged last time" in res.stderr
     assert (src / "scripts" / "load_x.py").read_text() == "print('v1')\n"
@@ -320,6 +324,7 @@ def _env(env_paths: dict[str, Path]) -> dict[str, str]:
     env = os.environ.copy()
     env["PATH"] = f"{env_paths['bin_dir']}:{env['PATH']}"
     env["MCP_ORIGIN_ROOT"] = str(env_paths["root"])
+    env["MCP_ORIGIN_SIGNERS"] = "none"
     return env
 
 
@@ -843,3 +848,121 @@ def test_ecfr_refresh_skipped_for_the_lock_writes_no_stamp(tmp_path: Path) -> No
     res = subprocess.run(["bash", str(script), "refresh"], env=env, capture_output=True, text=True)
     assert res.returncode == 0 and "skipped" in res.stdout and "no last-ok-refresh stamp" in res.stdout
     assert not (data / "last-ok-refresh").exists()
+
+
+def _signed_setup(tmp_path: Path) -> tuple[dict[str, Path], dict[str, str], Path]:
+    env_paths = _setup_fake_origin(tmp_path)
+    key = tmp_path / "approver"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    signers = tmp_path / "allowed_signers"
+    signers.write_text('origin-approver namespaces="git" ' + key.with_suffix(".pub").read_text(encoding="utf-8"),
+                       encoding="utf-8")
+    sha = _signed_git(env_paths["work"], "rev-parse", "HEAD")
+    state = json.loads(env_paths["state_file"].read_text(encoding="utf-8"))
+    state["images"] = {f"mcp-origin/usaspending:{sha}": sha, "mcp-origin/usaspending:live": sha}
+    state["containers"]["usaspending"] = {"sha": sha, "status": "running"}
+    env_paths["state_file"].write_text(json.dumps(state), encoding="utf-8")
+    return env_paths, {**_env(env_paths), "MCP_ORIGIN_SIGNERS": str(signers)}, key
+
+
+def _signed_git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _push_gateway(env_paths: dict[str, Path], text: str) -> str:
+    work = env_paths["work"]
+    (work / "deploy" / "origin" / "gateway.conf.template").write_text(text, encoding="utf-8")
+    _signed_git(work, "commit", "-qam", text.strip())
+    _signed_git(work, "push", "-q", "origin", "main")
+    return _signed_git(work, "rev-parse", "HEAD")
+
+
+def _approve(env_paths: dict[str, Path], key: Path | None, commit: str, name: str = "origin-main") -> None:
+    work = env_paths["work"]
+    sign = ["-s"] if key else ["-a"]
+    conf = ["-c", "gpg.format=ssh", "-c", f"user.signingkey={key}.pub"] if key else []
+    _signed_git(work, *conf, "tag", "-f", *sign, "-m", "approve", name, commit)
+    _signed_git(work, "push", "-q", "-f", "origin", f"refs/tags/{name}:refs/approvals/main")
+    _signed_git(work, "tag", "-d", name)
+
+
+def _signed_run(env: dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(UPDATE_SH), "usaspending"], env=env, capture_output=True, text=True)
+
+
+def _signed_installed(env_paths: dict[str, Path]) -> str:
+    return (env_paths["root"] / "gateway.conf.template").read_text(encoding="utf-8")
+
+
+def test_only_a_signed_commit_is_installed(tmp_path: Path) -> None:
+    env_paths, env, key = _signed_setup(tmp_path)
+    stranger = tmp_path / "stranger"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(stranger)], check=True)
+    assert _signed_run(env).returncode == 0
+    assert _signed_installed(env_paths) == "gateway v1\n"
+
+    bad = _push_gateway(env_paths, "gateway v2\n")
+    for approve in (lambda: None, lambda: _approve(env_paths, None, bad), lambda: _approve(env_paths, stranger, bad),
+                    lambda: _approve(env_paths, key, bad, "something-else"),
+                    lambda: _signed_git(env_paths["work"], "push", "-q", "-f", "origin", f"{bad}:refs/approvals/main")):
+        approve()
+        res = _signed_run(env)
+        assert res.returncode == 0, res.stderr
+        assert "is not signed yet" in res.stdout
+        assert _signed_installed(env_paths) == "gateway v1\n"
+
+    _approve(env_paths, key, bad)
+    res = _signed_run(env)
+    assert res.returncode == 0, res.stderr
+    assert "main: accepted signed commit" in res.stdout
+    assert _signed_installed(env_paths) == "gateway v2\n"
+
+
+def test_an_old_approval_put_back_does_not_roll_back(tmp_path: Path) -> None:
+    env_paths, env, key = _signed_setup(tmp_path)
+    old = _push_gateway(env_paths, "gateway v2\n")
+    new = _push_gateway(env_paths, "gateway v3\n")
+    _approve(env_paths, key, new)
+    _signed_run(env)
+    _approve(env_paths, key, old)
+    assert _signed_run(env).returncode == 0
+    assert _signed_installed(env_paths) == "gateway v3\n"
+
+
+def test_a_release_tag_on_an_unsigned_commit_is_not_built(tmp_path: Path) -> None:
+    env_paths, env, key = _signed_setup(tmp_path)
+    bad = _push_gateway(env_paths, "gateway v2\n")
+    _signed_git(env_paths["work"], "tag", "usaspending/v9.9.9")
+    _signed_git(env_paths["work"], "push", "-q", "origin", "usaspending/v9.9.9")
+    state = json.loads(env_paths["state_file"].read_text(encoding="utf-8"))
+    state["worker"] = {"usaspending": bad}
+    env_paths["state_file"].write_text(json.dumps(state), encoding="utf-8")
+    assert _signed_run(env).returncode == 0
+    assert "docker build" not in env_paths["calls_log"].read_text(encoding="utf-8")
+    _approve(env_paths, key, bad)
+    assert f"usaspending: live on {bad}" in _signed_run(env).stdout
+
+
+def test_unsigned_changes_are_reported_but_badges_are_not(tmp_path: Path) -> None:
+    env_paths, env, _ = _signed_setup(tmp_path)
+    env["MCP_ORIGIN_UNSIGNED_WAIT_MINUTES"] = "0"
+    work = env_paths["work"]
+    (work / "badges").mkdir()
+    (work / "badges" / "x.json").write_text("{}\n", encoding="utf-8")
+    _signed_git(work, "add", ".")
+    _signed_git(work, "commit", "-qm", "badges")
+    _signed_git(work, "push", "-q", "origin", "main")
+    assert _signed_run(env).returncode == 0
+    _push_gateway(env_paths, "gateway v2\n")
+    assert _signed_run(env).returncode == 3
+    attention = env_paths["root"] / ".applied-config" / "attention"
+    assert "not signed" in attention.read_text(encoding="utf-8")
+
+
+def test_a_missing_key_file_installs_nothing_new(tmp_path: Path) -> None:
+    env_paths, env, key = _signed_setup(tmp_path)
+    _signed_run(env)
+    _approve(env_paths, key, _push_gateway(env_paths, "gateway v2\n"))
+    env["MCP_ORIGIN_SIGNERS"] = str(tmp_path / "nowhere")
+    assert _signed_run(env).returncode == 3
+    assert _signed_installed(env_paths) == "gateway v1\n"

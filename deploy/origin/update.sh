@@ -48,6 +48,14 @@
 #   the apt packages in host-packages.txt (install-host-packages.sh: missing ones only),
 #   the systemd units (install-units.sh: changed units only, daemon-reload,
 #   never stops a running sync) come from main.
+# - Only signed commits count as "main" here. A merge on GitHub changes nothing
+#   on this host until the owner's key signs it (scripts/approve_origin.sh
+#   pushes a signed tag object to refs/approvals/main). Fetches land in
+#   refs/incoming/main; accept_main moves refs/remotes/origin/main, the only
+#   ref everything below (and copy-src.sh) reads, and only to a commit that
+#   a key in $SIGNERS signed and that descends from the one it has. Release
+#   tags count only on commits of that signed history. The key itself is never
+#   on this host or on GitHub.
 # - Itself: a changed update.sh on main runs once as a trial and replaces this
 #   file only if that run finishes; one that fails its trial 3 times (while
 #   this version does the same work fine) is not tried again until main
@@ -72,6 +80,10 @@ RELEASE_DIR=$ROOT/release
 ORIGIN_ENV_FILE=${MCP_ORIGIN_ENV_FILE:-/etc/mcp-origin/origin.env}
 HEALTH_URL=${MCP_ORIGIN_HEALTH_URL:-http://127.0.0.1:8790/health}
 COPY_DATA=${MCP_ORIGIN_COPY_DATA:-/var/lib}
+# Public keys allowed to approve main (ssh allowed_signers format; root-owned).
+# Missing = nothing new is accepted. "none" turns the check off (tests only).
+SIGNERS=${MCP_ORIGIN_SIGNERS:-/etc/mcp-origin/allowed_signers}
+UNSIGNED_WAIT_MINUTES=${MCP_ORIGIN_UNSIGNED_WAIT_MINUTES:-60}
 LABEL=org.1102tools.release-sha
 # The copies update.sh builds and keeps running (compose profile "copy").
 copies=(usaspending-copy)
@@ -119,7 +131,66 @@ fi
 
 # --prune-tags: a deleted or re-pointed tag is never released from a stale copy.
 fetch_main() { git -C "$REPO" fetch -q --prune --prune-tags --tags --force origin; }
+# Never into refs/remotes/origin: a plain "git fetch" must not move it either.
+want_refspecs=$'+refs/heads/main:refs/incoming/main\n+refs/approvals/*:refs/approvals/*'
+if [[ $(git -C "$REPO" config --get-all remote.origin.fetch || true) != "$want_refspecs" ]]; then
+  git -C "$REPO" config --replace-all remote.origin.fetch '+refs/heads/main:refs/incoming/main'
+  git -C "$REPO" config --add remote.origin.fetch '+refs/approvals/*:refs/approvals/*'
+fi
 fetch_main || { sleep 5; fetch_main; }
+
+# BEGIN accept_main
+# approved_commit: the commit named by refs/approvals/main, if a key in $SIGNERS
+# signed it as "origin-main". Prints nothing otherwise.
+approved_commit() {
+  local out
+  [[ $(git -C "$REPO" cat-file -t refs/approvals/main 2>/dev/null) == tag ]] || return 0
+  out=$(git -C "$REPO" cat-file tag refs/approvals/main | sed -n 3p)
+  [[ $out == 'tag origin-main' ]] || return 0
+  # gpg.program/x509: only ssh keys listed in $SIGNERS can count.
+  out=$(git -C "$REPO" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$SIGNERS" -c gpg.ssh.program=ssh-keygen \
+    -c gpg.program=false -c gpg.x509.program=false verify-tag refs/approvals/main 2>&1) || return 0
+  grep -q '^Good "git" signature for origin-approver with ' <<< "$out" || return 0
+  git -C "$REPO" rev-parse 'refs/approvals/main^{commit}' 2>/dev/null || true
+}
+
+accept_main() {
+  local incoming current approved first_at now since=$STAMP_DIR/unsigned-since
+  incoming=$(git -C "$REPO" rev-parse -q --verify refs/incoming/main || true)
+  current=$(git -C "$REPO" rev-parse -q --verify refs/remotes/origin/main || true)
+  if [[ $SIGNERS == none ]]; then
+    [[ -z $incoming ]] || git -C "$REPO" update-ref refs/remotes/origin/main "$incoming"
+    return 0
+  fi
+  approved=""
+  [[ ! -s $SIGNERS ]] || approved=$(approved_commit)
+  # Forward only: an old approval put back cannot take this host backwards.
+  if [[ -n $approved && $approved != "$current" ]] \
+    && { [[ -z $current ]] || git -C "$REPO" merge-base --is-ancestor "$current" "$approved"; }; then
+    git -C "$REPO" update-ref refs/remotes/origin/main "$approved"
+    echo "main: accepted signed commit ${approved:0:7} (was ${current:0:7})"
+    current=$approved
+  fi
+  if [[ ! -s $SIGNERS ]]; then
+    needs_look "main: no approval key at $SIGNERS; nothing new is installed"
+  fi
+  # Badge-only commits (test-count-badges.yml) are nothing to install.
+  if [[ -z $incoming || $incoming == "$current" ]] \
+    || { [[ -n $current ]] && git -C "$REPO" diff-tree -r --quiet "$current" "$incoming" -- . ':(exclude)badges'; }; then
+    rm -f "$since"
+    return 0
+  fi
+  now=$(date +%s)
+  first_at=$(cat "$since" 2>/dev/null || true)
+  [[ $first_at =~ ^[0-9]+$ ]] || { first_at=$now; echo "$now" > "$since"; }
+  if (((now - first_at) / 60 >= UNSIGNED_WAIT_MINUTES)); then
+    needs_look "main: GitHub has changes that are not signed; not installed (if they are yours, run scripts/approve_origin.sh)"
+  else
+    echo "main: ${incoming:0:7} is not signed yet; staying on ${current:0:7}"
+  fi
+}
+# END accept_main
+accept_main
 new_main=$(git -C "$REPO" rev-parse origin/main 2>/dev/null || true)
 
 # Self-update, before anything else. main's version first runs once as a trial
@@ -178,7 +249,7 @@ if [[ -n $new_main && $SELF == "$INSTALLED" && -z ${MCP_ORIGIN_UPDATE_TRIAL:-} ]
 fi
 
 release_tag() {
-  git -C "$REPO" for-each-ref --sort=-creatordate --count=1 \
+  git -C "$REPO" for-each-ref --sort=-creatordate --count=1 ${new_main:+--merged="$new_main"} \
     --format='%(refname:short)' 'refs/tags/v*' "refs/tags/$1/"
 }
 
