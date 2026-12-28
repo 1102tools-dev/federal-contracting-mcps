@@ -511,6 +511,27 @@ class WalReaderTests(unittest.TestCase):
                 self.assertEqual(self.count(client), (99, 'hit'))
 
     @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'file modes do not bind root')
+    def test_answer_cache_keeps_answers_in_a_read_only_folder(self):
+        # As in the query server's container. PRAGMA data_version changed on every read there, so nothing was ever kept.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, _ = build(tmp, FakeClient({'A': [], 'E': []}))
+            folder = db_path.parent
+            try:
+                for path in folder.iterdir():
+                    path.chmod(0o444)
+                folder.chmod(0o555)
+                _server, client = self.server_for(db_path)
+                with client:
+                    first, how = self.count(client)
+                    self.assertEqual(how, 'miss')
+                    self.assertEqual(self.count(client), (first, 'hit'))
+                    self.assertEqual(self.count(client), (first, 'hit'))
+            finally:
+                folder.chmod(0o755)
+                for path in folder.iterdir():
+                    path.chmod(0o644)
+
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'file modes do not bind root')
     def test_read_only_server_answers_during_a_long_write(self):
         import subprocess
         import time
