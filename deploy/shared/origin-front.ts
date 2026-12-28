@@ -27,6 +27,7 @@ export interface FrontOptions {
   service: string;      // edge-cache namespace and log name, e.g. "bls-oews"
   label: string;        // human name in limit messages, e.g. "BLS OEWS"
   perMinute: number;    // the per-address limit the privacy notice states
+  platformPerMinute?: number; // for a Claude or ChatGPT server address without a user ID (edge.ts PLATFORM_PER_MINUTE)
   ttl?: Record<string, number>;
   defaultTtl: number;
   tools: number;        // reported by the pass-through's /health
@@ -104,7 +105,7 @@ export function originFront<E extends OriginEnv & {RELEASE_SHA?: string}>(
       {service: options.service, ttl: options.ttl ?? {}, defaultTtl: options.defaultTtl, release: `${env.RELEASE_SHA || "development"}:origin`,
         variant: modern ? "modern" : "legacy", request, waitUntil},
       async () => {
-        if (!await withinExactLimit(request, body, limits, options.perMinute, waitUntil)) {
+        if (!await withinExactLimit(request, body, limits, options.perMinute, waitUntil, options.platformPerMinute)) {
           return rateLimited(request, options.label, options.perMinute, waitUntil, body);
         }
         return originFirst(env, "/mcp", {method: "POST", headers: forwardHeaders(request), body}, async () => {

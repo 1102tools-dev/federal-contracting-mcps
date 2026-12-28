@@ -213,7 +213,7 @@ test("HTTP edge: health, docs, origin, rate limit, methods, body limits, message
   assert.equal(limited.headers.get(TURNED_AWAY_HEADER), "1");
   const turned = await limited.json() as any;
   assert.equal(turned.result.isError, true);
-  assert.match(turned.result.content[0].text, /^You've reached the hosted Acquisition\.gov limit of 120 calls per minute from your connection\. /);
+  assert.match(turned.result.content[0].text, /^You've reached the hosted Acquisition\.gov limit of 600 calls per minute from your connection\. /);
   assert.equal((await worker.fetch(new Request(`${url}/mcp`), env())).status, 405);
   assert.equal((await worker.fetch(post("{"), env())).status, 400);
   assert.equal((await worker.fetch(post("x".repeat(70000)), env())).status, 413);
@@ -584,7 +584,7 @@ test("exact RATE_COUNTER limit rejection works when overlapped with D1", async (
   assert.equal(res.headers.get(TURNED_AWAY_HEADER), "1");
   const body = await res.json() as any;
   assert.equal(body.result.isError, true);
-  assert.match(body.result.content[0].text, /limit of 120 calls per minute/);
+  assert.match(body.result.content[0].text, /limit of 600 calls per minute/);
 });
 
 test("ACQ-8 & ACQ-9: SECTION_CITE resists ReDoS and /health returns 503 when D1 meta.current is missing or failing", async () => {

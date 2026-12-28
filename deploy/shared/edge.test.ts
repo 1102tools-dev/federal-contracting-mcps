@@ -2424,3 +2424,21 @@ test("withinExactLimit takes a server's own tally for Claude and ChatGPT address
   await call("8.8.8.8");
   assert.deepEqual(seen, [1500, 1500, 600, 600]);
 });
+
+test("withinOriginLimit counts a shared Claude or ChatGPT address only when given its own limit", async () => {
+  const seen: number[] = [];
+  const ns: CounterNamespace = {
+    idFromName: (name: string) => name,
+    get: () => ({fetch: async (_url: string, init?: RequestInit) => {
+      seen.push(JSON.parse(String(init?.body)).limit);
+      return new Response(null, {status: 204});
+    }}),
+  };
+  const env = {AI_LIMITER: {limit: async () => ({success: true})}, RATE_COUNTER: ns};
+  const body = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "t", arguments: {}}})).buffer as ArrayBuffer;
+  const from = (ip: string) => new Request("https://x.1102tools.com/mcp", {method: "POST", headers: {"CF-Connecting-IP": ip}, body});
+  await withinOriginLimit(from("160.79.106.12"), body, env, 60);
+  await withinOriginLimit(from("160.79.106.12"), body, env, 60, undefined, 600);
+  await withinOriginLimit(from("8.8.8.8"), body, env, 60, undefined, 600);
+  assert.deepEqual(seen, [600, 60]);
+});

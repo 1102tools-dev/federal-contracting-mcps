@@ -24,7 +24,7 @@ import {pyInt} from "../src/text.ts";
 import {LIVE_TOOLS, TOOLS} from "../src/tools.ts";
 import {alternateNamed, checkTitle48Chapter, coerceCfrStr, validateDate} from "../src/validate.ts";
 import {answerKey, resetVersionCache} from "../src/rpc.ts";
-import {callTool, handleMessage, makeWorker} from "../src/worker.ts";
+import {canGoLive, callTool, handleMessage, makeWorker} from "../src/worker.ts";
 import {d1} from "./d1.ts";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -283,7 +283,7 @@ test("a forwarded request goes on exactly as sent; local answers are tagged d1",
   assert.equal(sent.length, 2);
 });
 
-test("every call counts toward 120 a minute; calls sent to the Origin also toward 60", async () => {
+test("every call counts toward 600 a minute; calls sent to the Origin also toward 60", async () => {
   const counter = new MinuteCounter();
   const RATE_COUNTER = {
     idFromName: (name: string) => name,
@@ -303,12 +303,12 @@ test("every call counts toward 120 a minute; calls sent to the Origin also towar
   assert.match(text, /^You've reached the hosted eCFR limit of 60 calls per minute from your connection for lookups that go to eCFR live/);
   assert.equal(over.headers.get(TURNED_AWAY_HEADER), "1");
   assert.equal(sent.length, 60);
-  // The copy still answers: those calls only count toward 120 (61 used so far).
-  for (let i = 0; i < 59; i++) {
+  // The copy still answers: those calls only count toward 600 (61 used so far).
+  for (let i = 0; i < 539; i++) {
     assert.equal((await worker.fetch(from(toolCall("get_latest_date", {})), limited)).headers.get("X-1102tools-Backend"), "d1");
   }
   const capped = await worker.fetch(from(toolCall("get_latest_date", {})), limited);
-  assert.match((await capped.json() as any).result.content[0].text, /limit of 120 calls per minute from your connection/);
+  assert.match((await capped.json() as any).result.content[0].text, /limit of 600 calls per minute from your connection/);
   // Another address has its own tallies.
   const other = await worker.fetch(post(toolCall("search_cfr", {query: "set-aside"}), {"CF-Connecting-IP": "8.8.4.4"}), limited);
   assert.equal(await other.text(), '{"forwarded":true}');
@@ -350,7 +350,7 @@ test("HTTP edge: health, docs, origin, rate limit, methods, body limits, message
   const limited = await worker.fetch(post(toolCall("get_latest_date", {}, 3)), env(false));
   assert.equal(limited.status, 200);
   assert.equal(limited.headers.get(TURNED_AWAY_HEADER), "1");
-  assert.match((await limited.json() as any).result.content[0].text, /^You've reached the hosted eCFR limit of 120 calls per minute from your connection\. /);
+  assert.match((await limited.json() as any).result.content[0].text, /^You've reached the hosted eCFR limit of 600 calls per minute from your connection\. /);
   assert.equal((await worker.fetch(new Request(`${url}/mcp`), env())).status, 405);
   assert.equal((await worker.fetch(post("{"), env())).status, 400);
   assert.equal((await worker.fetch(post("x".repeat(70000)), env())).status, 413);
@@ -573,11 +573,11 @@ test("forwarded D1 calls do not double-count RATE_COUNTER and invalid LIVE_TOOLS
   const limited = env(true, db, {RATE_COUNTER});
   const from = (body: unknown) => post(body, {"CF-Connecting-IP": "1.2.3.4"});
 
-  // Forwarded D1 tool (past date) must charge the 120/min exact counter ONCE (plus 1 live 60/min counter), not twice.
+  // Forwarded D1 tool (past date) must charge the 600/min exact counter ONCE (plus 1 live 60/min counter), not twice.
   const res = await worker.fetch(from(toolCall("get_cfr_content", {section: "15.305", date: "2025-01-01"})), limited);
   assert.equal(res.status, 200);
   assert.equal(sent.length, 1);
-  assert.equal(hits.filter(h => h.limit === 120).length, 1, "120/min counter must be incremented once, not twice");
+  assert.equal(hits.filter(h => h.limit === 600).length, 1, "600/min counter must be incremented once, not twice");
   assert.equal(hits.filter(h => h.limit === 60).length, 1, "60/min live counter must be incremented once");
 
   // Invalid LIVE_TOOLS arguments fail validateArgs before charging any rate limit.
@@ -912,4 +912,14 @@ test("the origin server sends the copy's data version and caps the edge lifetime
   const version = new SqliteCopy(path).version();
   assert.match(version!, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   assert.equal(new SqliteCopy(join(dir, "missing.sqlite")).version(), null);
+});
+
+test("calls that can reach ecfr.gov keep the live limit; current text by number does not count toward it", () => {
+  const go = (name: string, args: Record<string, unknown>) => canGoLive(new TextEncoder().encode(JSON.stringify(toolCall(name, args))).buffer as ArrayBuffer);
+  assert.equal(go("get_cfr_content", {section: "15.305"}), false);
+  assert.equal(go("lookup_far_clause", {section_ids: ["52.212-4"], date: null}), false);
+  assert.equal(go("get_cfr_content", {section: "15.305", date: "2025-01-01"}), true);
+  assert.equal(go("get_cfr_content", {section: "15.305", raw_xml: true}), true);
+  assert.equal(go("find_far_definition", {term: "offeror"}), true);
+  assert.equal(go("search_cfr", {query: "set-aside"}), true);
 });

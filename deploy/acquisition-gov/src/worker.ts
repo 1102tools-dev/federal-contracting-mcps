@@ -23,6 +23,12 @@ const CAPABILITIES = {
 // admission limits; a Worker has no queue, so the values are fixed.
 const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 55};
 
+/** Tool calls a minute for one person or address. Raised from 120 on December 28, 2026: every answer comes from the
+ * origin server's own copy, which took 3,000 of the heaviest calls a minute with a 95th percentile of 0.02 s. */
+export const PER_MINUTE = 600;
+/** The same for one Claude or ChatGPT server address whose calls carry no user ID: many people share it. */
+export const SHARED_ADDRESS_PER_MINUTE = 1500;
+
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any; result?: unknown; error?: unknown};
 
 const json = (body: Py, status = 200, extraHeaders?: Record<string, string>) =>
@@ -100,7 +106,7 @@ export default {
     if (origin && origin !== url.origin) return new Response("Origin not allowed", {status: 403});
     if (url.pathname === "/health") {
       if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
-      if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "Acquisition.gov", 120, waitUntil);
+      if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "Acquisition.gov", PER_MINUTE, waitUntil);
       try {
         const {results} = await env.DB.prepare("SELECT value FROM meta WHERE key = 'current'").all();
         const row = results[0] as {value?: string} | undefined;
@@ -120,7 +126,7 @@ export default {
     // Long-lived 2026-07-28 listen streams, as the Worker served them before.
     const listen = listenAtEdge(request.headers, body);
     if (listen) return listen;
-    if (!await withinLocalLimit(request, env, waitUntil, body)) return rateLimited(request, "Acquisition.gov", 120, waitUntil, body);
+    if (!await withinLocalLimit(request, env, waitUntil, body)) return rateLimited(request, "Acquisition.gov", PER_MINUTE, waitUntil, body);
     if (!(request.headers.get("Content-Type") ?? "").toLowerCase().startsWith("application/json")) {
       return new Response("Invalid Content-Type header", {status: 400});
     }
@@ -170,12 +176,12 @@ export default {
     const answerD1 = async (): Promise<Response> => {
       // Every tool is read-only; overlap the RATE_COUNTER DO check with D1 reads.
       const [allowed, response] = await Promise.all([
-        withinExactLimit(request, body, env, 120, waitUntil),
+        withinExactLimit(request, body, env, PER_MINUTE, waitUntil, SHARED_ADDRESS_PER_MINUTE),
         execute(),
       ]);
       if (!allowed) {
         await response.body?.cancel();
-        return rateLimited(request, "Acquisition.gov", 120, waitUntil, body);
+        return rateLimited(request, "Acquisition.gov", PER_MINUTE, waitUntil, body);
       }
       return tagBackend(response);
     };
