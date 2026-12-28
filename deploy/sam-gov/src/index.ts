@@ -591,7 +591,7 @@ function withExplorerCors(request: Request, response: Response): Response {
  *  minute with no error and a 95th percentile of 0.09 s. */
 const CALLS_PER_MINUTE = 600;
 /** SAM Explorer page requests a minute for one address, answers already in the edge cache not counted. */
-const EXPLORER_PER_MINUTE = 120;
+const EXPLORER_PER_MINUTE = 600;
 
 async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
