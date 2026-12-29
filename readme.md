@@ -4,7 +4,7 @@
 
 **The core GovCon research tools that normally sit behind a paid subscription, free, open source, and ready right now at [1102tools.com](https://1102tools.com). No login, no paywall, no tracking.**
 
-- **4 free hosted MCP servers** in the Claude and ChatGPT directories (or run locally): SAM.gov, USAspending, eCFR, and Acquisition.gov. GSA CALC+, BLS OEWS, GSA Per Diem, Federal Register, and Regulations.gov still run locally but are no longer supported.
+- **Free hosted MCP servers:** SAM.gov, USAspending, eCFR, and Acquisition.gov are in the Claude and ChatGPT directories, or run locally. [Grants.gov](#hosted-only-grantsgov) is hosted only and added by its address. GSA CALC+, BLS OEWS, GSA Per Diem, Federal Register, and Regulations.gov still run locally but are no longer supported.
 - **[SAM.gov Explorer](https://1102tools.com/sam-explorer):** 6 years of history, plus 90 days of active attachments (PDF, DOCX, XLSX, ZIP with OCR), closed Sources Sought, sole-source J&As, and daily silent edits.
 - **[Daily SAM.gov Email Alerts](https://1102tools.com/sam-alerts):** one digest a day for new and updated opportunities matching your filters.
 - **[Prompt Guide (PDF)](https://1102tools.com/downloads/1102tools-prompt-guide.pdf):** ready-to-run capture, pricing, teaming, and FAR workflows.
@@ -36,6 +36,16 @@
 
 *SAM.gov hosted has 6 keyless tools (6 years of history, plus 90 days of active attachments, daily edits, entities, exclusions). Local adds 14 more tools (live APIs, reps & certs, integrity, contract awards) with a free SAM.gov key. [Compare editions](servers/sam-gov-mcp#two-editions-hosted-or-full).*
 
+### Hosted only: Grants.gov
+
+Grants.gov is a separate track for people who apply for federal grants. It has no local version and isn't in the Claude or ChatGPT directory, so you add it by its address. No account or API key.
+
+| MCP | Best for | Who it's for | Address | Hosted |
+|---|---|---|---|---|
+| [Grants.gov](https://1102tools.com/mcp/grants-gov) | Open, forecasted, closed, and archived federal grant opportunities | University research and sponsored-programs offices, nonprofits, and state, local, and tribal governments | `https://grants-gov.1102tools.com/mcp` | [Setup](servers/grants-gov-mcp#hosted-setup-no-key-no-install) (4 tools) |
+
+*Pair it with USAspending: find an open grant here, then see who has won awards from that program by its assistance listing (CFDA) number. [More for universities](https://1102tools.com/universities).*
+
 ### Local only (no longer supported)
 
 These servers are no longer hosted or maintained. They still work as a free local install in the Claude or ChatGPT desktop app.
@@ -50,7 +60,7 @@ These servers are no longer hosted or maintained. They still work as a free loca
 
 ### Local setup
 
-Give this page to Claude or ChatGPT and ask it to set up any server for you, or install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and add the server:
+Give this page to Claude or ChatGPT and ask it to set up any server that has a Local version, or install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and add the server:
 
 ```sh
 # local OS / Linux
@@ -67,8 +77,8 @@ For Claude Desktop (`claude_desktop_config.json`), ChatGPT Desktop (Settings →
 
 For security and engineering teams evaluating 1102tools:
 
-- **MIT-licensed, auditable end to end:** All nine Python packages (`servers/`), Cloudflare Workers (`deploy/`), scripts (`scripts/`), and release workflows (`.github/workflows/`) are public in this repo.
-- **Zero-trust local option:** Every server is published on PyPI (`uvx`) and runs 100% locally with zero traffic touching 1102tools.
+- **MIT-licensed, auditable end to end:** All Python packages (`servers/`), Cloudflare Workers (`deploy/`), scripts (`scripts/`), and release workflows (`.github/workflows/`) are public in this repo.
+- **Zero-trust local option:** Every server except Grants.gov, which is hosted only, is published on PyPI (`uvx`) and runs 100% locally with zero traffic touching 1102tools.
 - **Zero query or IP logging on hosted:** Operational telemetry in [`deploy/shared/edge.ts`](deploy/shared/edge.ts) logs only `{service, tool, client, status, result, ms, param_names}`. Never search terms, parameter values, results, user IDs, or IP addresses.
 - **Supply-chain provenance:** PyPI packages publish directly from SHA-pinned GitHub Actions via PyPI Trusted Publishing (OIDC) with no manual uploads. Worker deploys verify `release_sha`, `tools-contract.json` parity, and live lookups before completing.
 - **Hardened edge:** Cloudflare Workers with streaming byte-bounded body readers, fail-closed protocol-versioned caching, and coordinated upstream request budgets.
@@ -77,7 +87,7 @@ Full threat model and vulnerability reporting: **[SECURITY.md](SECURITY.md)** ·
 
 ## Testing
 
-Over **6,000 automated offline tests** across the nine Python packages, Cloudflare Workers, and shared edge/pacing layers, plus verified tool-schema checks (`tools-contract.json`), live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
+Over **6,000 automated offline tests** across the Python packages, Cloudflare Workers, and shared edge/pacing layers, plus verified tool-schema checks (`tools-contract.json`), live-source parity tests, daily CI runs against the newest MCP SDK, and 30-minute production health checks.
 
 Testing records: **[TESTING.md](TESTING.md)** (master summary & audit index) · [SAM.gov](servers/sam-gov-mcp/testing.md) · [USAspending](servers/usaspending-gov-mcp/testing.md) · [GSA CALC+](servers/gsa-calc-mcp/testing.md) · [BLS OEWS](servers/bls-oews-mcp/testing.md) · [GSA Per Diem](servers/gsa-perdiem-mcp/testing.md) · [eCFR](servers/ecfr-mcp/testing.md) · [Federal Register](servers/federal-register-mcp/testing.md) · [Regulations.gov](servers/regulations-gov-mcp/testing.md) · [Acquisition.gov](servers/acquisition-gov-mcp/testing.md)
 
