@@ -174,11 +174,11 @@ test("edge cache: kept per era, never past midnight US Eastern, never an error o
     await worker.fetch(toolCall("search_grants", {limit: 0}), env());
     await worker.fetch(toolCall("search_grants", {keywords: "unicorns"}), env());
     assert.equal(store.size, 2);
-    // Five minutes before midnight US Eastern, an answer is kept five minutes at most.
+    // Five minutes before midnight US Eastern, an answer is kept until a minute before it.
     mock.timers.setTime(Date.parse("2026-12-30T04:55:00Z"));
     const late = await worker.fetch(toolCall("search_grants", {keywords: "solar"}), env());
-    assert.equal(late.headers.get(EDGE_TTL_HEADER), "300");
-    assert.equal([...store.values()].at(-1)!.headers.get("Cache-Control"), "public, max-age=300");
+    assert.equal(late.headers.get(EDGE_TTL_HEADER), "240");
+    assert.equal([...store.values()].at(-1)!.headers.get("Cache-Control"), "public, max-age=240");
   } finally {
     mock.timers.setTime(NOON);
     if (previous === undefined) delete (globalThis as any).caches;

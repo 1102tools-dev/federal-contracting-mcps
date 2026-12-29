@@ -146,6 +146,9 @@ test("agency matches names, codes and departments, with the offices under them",
   for (const [agency, expected] of cases) assert.deepEqual(await sorted({agency, statuses: ALL}), expected, agency);
   const answer = await data("search_grants", {agency: "NIH"});
   assert.ok(answer.notes.includes("agency 'NIH' matched National Institutes of Health, Department of Health and Human Services (HHS-NIH11)."));
+  // Several agencies: each is named with its code, and the note says how to narrow.
+  assert.ok((await data("search_grants", {agency: "Office"})).notes.includes("agency 'Office' matched Golden Field Office, Department of Energy (DOE-GFO); "
+    + "Office of Science, Department of Energy - Office of Science (PAMS-SC). For only one of these, use its code."));
   const none = await data("search_grants", {agency: "Atlantis"});
   assert.equal(none.total_matches, 0);
   assert.ok(none.notes.includes("No agency name or code matched 'Atlantis'. Try a department name, a sub-agency name or a code such as HHS-NIH11. Top-level codes: DOE, DOI, HHS, PAMS."));
@@ -194,8 +197,8 @@ test("date, award and cost-sharing filters, inclusive at both ends", async () =>
 });
 
 test("sorts, and the default for each kind of search", async () => {
-  // Upcoming dates, then none (forecasts by their estimate), then past dates, latest first.
-  assert.deepEqual(await ids({sort: "closing_soonest", statuses: ALL}), [101, 104, 102, 110, 105, 106, 103, 107, 108, 109, 112, 111]);
+  // Upcoming dates, forecasts by their estimate, none, forecasts past their estimate, then past dates, latest first.
+  assert.deepEqual(await ids({sort: "closing_soonest", statuses: ALL}), [101, 104, 102, 105, 106, 103, 110, 107, 108, 109, 112, 111]);
   assert.deepEqual(await ids({sort: "newest"}), [105, 104, 102, 101, 103, 106]);
   assert.deepEqual(await ids({sort: "largest_award"}), [104, 102, 101, 105, 103, 106]);
   assert.equal((await ids({sort: "relevance", keywords: "cancer research"}))[0], 102);
@@ -239,7 +242,7 @@ test("get_grant returns the whole record", async () => {
   const grant = await data("get_grant", {opportunity_id: 101});
   assert.deepEqual([grant.opportunity_number, grant.status, grant.description, grant.eligibility_text, grant.cost_sharing, grant.version, grant.opportunity_category, grant.data_as_of],
     ["PAR-26-001", "posted", "Studies of schools and clinics in rural counties.", "Foreign institutions may apply.", false, "Synopsis 2", "Discretionary", TODAY]);
-  assert.deepEqual(grant.contact, {text: "Program office", email: "grants@example.gov", email_label: "Help desk", name: null, phone: null});
+  assert.deepEqual(grant.contact, {text: "Program office", email: "grants@example.gov", email_label: "Help desk", name: null, phone: null, note: grant.contact.note});
   assert.deepEqual(grant.more_information, {url: "https://example.gov/par-26-001", text: "Full announcement"});
   assert.ok(!("forecast" in grant));
   const standing = await data("get_grant", {opportunity_id: "103"});
@@ -282,8 +285,8 @@ const groups = async (args: Record<string, unknown>) => {
 test("summaries by each field", async () => {
   assert.deepEqual(await groups({group_by: "status", statuses: ALL}), [["archived", "archived", 5], ["posted", "posted", 4], ["forecasted", "forecasted", 2], ["closed", "closed", 1]]);
   assert.deepEqual(await groups({group_by: "agency"}), [["HHS", "Department of Health and Human Services", 4], ["DOE", "Department of Energy", 2]]);
-  assert.deepEqual(await groups({group_by: "sub_agency"}), [["HHS-FDA", "Food and Drug Administration", 2], ["HHS-NIH11", "National Institutes of Health", 2],
-    ["DOE", "Department of Energy", 1], ["DOE-GFO", "Golden Field Office", 1]]);
+  assert.deepEqual(await groups({group_by: "sub_agency"}), [["DOE", "Department of Energy", 2], ["HHS-FDA", "Food and Drug Administration", 2],
+    ["HHS-NIH11", "National Institutes of Health", 2], ["DOE-GFO", "Golden Field Office", 1]]);
   assert.deepEqual(await groups({group_by: "funding_instrument"}), [["G", "Grant", 4], ["CA", "Cooperative Agreement", 3]]);
   assert.deepEqual(await groups({group_by: "category"}), [["HL", "Health", 4], ["EN", "Energy", 2], ["ED", "Education", 1], ["FN", "Food and Nutrition", 1]]);
   assert.deepEqual((await groups({group_by: "eligibility"})).map((g: any) => [g[0], g[2]]), [["06", 3], ["23", 2], ["12", 1], ["20", 1], ["22", 1], ["99", 1]]);
@@ -299,7 +302,7 @@ test("summaries say what is not shown, not listed or counted twice, and take the
     "Showing 1 of 4 groups; other_count is the total of the rest. Raise top (up to 100) or narrow the filters to see more."]);
   const agency = await data("summarize_grants", {group_by: "agency", statuses: ["archived"]});
   assert.equal(agency.total_matches, 5);
-  assert.equal(agency.notes[0], "1 matching opportunity gives no agency and is in no group.");
+  assert.equal(agency.notes[1], "1 matching opportunity gives no agency and is in no group.");
   assert.deepEqual(await groups({group_by: "status", keywords: "research", agency: "NIH", statuses: ALL}), [["posted", "posted", 2]]);
   const none = await data("summarize_grants", {group_by: "category", keywords: "unicorns"});
   assert.deepEqual([none.total_matches, none.distinct_values, none.groups, none.other_count], [0, 0, [], 0]);

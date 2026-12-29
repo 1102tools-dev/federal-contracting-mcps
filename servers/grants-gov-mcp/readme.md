@@ -58,11 +58,12 @@ The data comes from Grants.gov's public daily file. Each answer includes the fil
 
 **Included**
 - Opportunity records for grants, cooperative agreements, and other assistance: open, forecasted, closed, and archived
-- Descriptions, eligibility, CFDA numbers, award amounts as the agency entered them, cost sharing, and agency contacts
+- Descriptions, eligibility, CFDA numbers, award amounts as the agency entered them, cost sharing, and the agency's contact text and email (separate contact names and phone numbers for forecasts only)
 - Estimated dates for forecasts, which agencies can change
 
 **Not included**
-- Attachments and application packages, which are on the opportunity's Grants.gov page
+- Attachments and application packages, which are on the opportunity's Grants.gov page. Keywords are not matched against attachments
+- The end of very long titles and descriptions, which the file cuts off. The full text is on the opportunity's Grants.gov page
 - Award results. Use [USAspending MCP](https://1102tools.com/mcp/usaspending) for past awards
 - Changes made on Grants.gov after the current file came out
 

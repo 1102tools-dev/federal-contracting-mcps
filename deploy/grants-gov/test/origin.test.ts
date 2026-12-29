@@ -11,7 +11,7 @@ import {join} from "node:path";
 import {beforeEach, mock, test} from "node:test";
 import {fileURLToPath} from "node:url";
 import {TURNED_AWAY_HEADER, resetOriginProbes} from "../../shared/edge.ts";
-import {SqliteCopy} from "../../shared/origin-node.ts";
+import {SqliteCopy, originAnswerHeaders} from "../../shared/origin-node.ts";
 import {RateCounter} from "../../shared/rate-counter.ts";
 import index from "../src/index.ts";
 import {loadVersion} from "../src/origin.ts";
@@ -297,6 +297,92 @@ test("one Worker instance finding the origin server down spares the others the w
     await withFetch(answered("other"), async () => {
       assert.equal((await elsewhere(call("search_grants", {keywords: "arts"}))).headers.get("X-1102tools-Backend"), "backup");
       assert.ok(![...kept.keys()].some(url => url.includes("origin-state")));
+    });
+  } finally {
+    delete (globalThis as any).caches;
+    mock.timers.reset();
+  }
+});
+
+/** A cache that keeps answers for their max-age, as Cloudflare's does. */
+function timedCache() {
+  const kept = new Map<string, {body: string; headers: [string, string][]; until: number}>();
+  return {
+    match: async (key: Request) => { const hit = kept.get(key.url); return hit && hit.until > Date.now() ? new Response(hit.body, {headers: hit.headers}) : undefined; },
+    put: async (key: Request, value: Response) => {
+      const seconds = Number(/max-age=(\d+)/.exec(value.headers.get("Cache-Control") ?? "")![1]);
+      kept.set(key.url, {body: await value.text(), headers: [...value.headers], until: Date.now() + 1000 * seconds});
+    },
+  };
+}
+const at = (time: string) => mock.timers.setTime(Date.parse(time));
+/** Grant 101 closes on 2026-12-29: posted that day, closed the next. */
+const statusOf101 = async (shared: any) =>
+  (await (await index.fetch(call("get_grant", {opportunity_id: 101}), shared, ctx)).json() as any).result.structuredContent.status;
+
+test("midnight, origin server up: a call that starts before it and ends after is not kept with yesterday's statuses (it was, for an hour)", async () => {
+  mock.timers.enable({apis: ["Date"], now: NOON});
+  (globalThis as any).caches = {default: timedCache()};
+  try {
+    // The origin server's own answer, as src/origin.ts sends it. Midnight passes while it reads the grant.
+    const sqlite = d1(buildDatabase());
+    let slow = true;
+    const DB = {prepare: sqlite.prepare, batch: async (statements: any[]) => {
+      const results = await sqlite.batch(statements);
+      if (slow) at("2026-12-30T05:00:00.050Z");
+      return results;
+    }};
+    const own = {DB, REQUEST_LIMITER: {limit: async () => ({success: true})}, RELEASE_SHA: "abc123"} as any;
+    const origin = async (url: string, init: RequestInit) => {
+      const caches = (globalThis as any).caches;
+      delete (globalThis as any).caches; // the origin server has no edge cache
+      try {
+        const answer = await worker.fetch(new Request(url, init), own, ctx);
+        const headers = Object.fromEntries(answer.headers);
+        originAnswerHeaders(headers, {edgeTtl: 3600});
+        return new Response(await answer.text(), {status: answer.status, headers: {...headers, "X-1102tools-Release": "abc123"}});
+      } finally {
+        (globalThis as any).caches = caches;
+      }
+    };
+    const shared = env();
+    await withFetch(origin, async () => {
+      at("2026-12-30T04:59:59.950Z");
+      assert.equal(await statusOf101(shared), "posted");
+      slow = false;
+      at("2026-12-30T05:00:01Z");
+      assert.equal(await statusOf101(shared), "closed");
+    });
+    // Kept close to midnight, an answer is gone by then, however long it took to arrive.
+    (globalThis as any).caches = {default: timedCache()};
+    await withFetch(origin, async () => {
+      at("2026-12-30T04:00:30Z");
+      assert.equal(await statusOf101(shared), "posted");
+      at("2026-12-30T04:58:00Z");
+      assert.equal(await statusOf101(shared), "posted");
+      at("2026-12-30T05:00:00Z");
+      assert.equal(await statusOf101(shared), "closed");
+    });
+  } finally {
+    delete (globalThis as any).caches;
+    mock.timers.reset();
+  }
+});
+
+test("midnight, D1 answering: an answer used again from the inner cache keeps its midnight limit (the outer cache held it a minute)", async () => {
+  mock.timers.enable({apis: ["Date"], now: NOON});
+  (globalThis as any).caches = {default: timedCache()};
+  try {
+    const shared = env({DB: d1(buildDatabase())});
+    await withFetch(down, async () => {
+      for (const time of ["2026-12-30T04:57:00Z", "2026-12-30T04:58:30Z", "2026-12-30T04:59:50Z"]) {
+        at(time);
+        assert.equal(await statusOf101(shared), "posted", time);
+      }
+      for (const time of ["2026-12-30T05:00:00Z", "2026-12-30T05:00:40Z"]) {
+        at(time);
+        assert.equal(await statusOf101(shared), "closed", time);
+      }
     });
   } finally {
     delete (globalThis as any).caches;
