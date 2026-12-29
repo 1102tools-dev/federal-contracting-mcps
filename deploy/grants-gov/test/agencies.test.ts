@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {test} from "node:test";
 import {byDepartment, byOffice, matchAgencies, type Agency} from "../src/agencies.ts";
-import {FILED_UNDER, NAMES, PART_OF} from "../src/agency-names.ts";
+import {FILED_ELSEWHERE, FILED_UNDER, NAMES, PART_OF} from "../src/agency-names.ts";
 
 const LIST: Agency[] = (JSON.parse(readFileSync(new URL("agency-list.json", import.meta.url), "utf8")) as [string, string | null, string, string][])
   .map(([code, name, top, topName]) => ({code, name, top, topName}));
 const under = (code: string, parent: string) => parent.endsWith("*") ? code.startsWith(parent.slice(0, -1)) : code === parent || code.startsWith(`${parent}-`);
 const all = (...parents: string[]) => LIST.map(agency => agency.code).filter(code => parents.some(parent => under(code, parent)));
+const EDUCATION = all("ED", "DOL-OPE", "DOL-OESE", "DOL-OCTAE", "HHS-OPE", "HHS-OESE");
 const codes = (text: string) => matchAgencies(text, LIST).codes;
 
 test("every agency is found by its code and by its name in the file, with every office under it", () => {
@@ -28,10 +29,12 @@ test("every listed full name and abbreviation means exactly its agency's codes, 
     for (const name of names) assert.deepEqual(codes(name), all(...parents), name);
   }
   for (const [parents, offices] of FILED_UNDER) {
-    for (const text of offices.flat()) {
-      const match = matchAgencies(text, LIST);
-      assert.deepEqual(match.codes, all(...parents), text);
-      assert.match(match.remarks[0], /^Grants\.gov files .+ opportunities under this agency, so all of the agency's are included\. To narrow, add ".+" to keywords\.$/);
+    for (const office of offices) {
+      for (const text of [office.short, office.name, ...office.also ?? []]) {
+        const match = matchAgencies(text, LIST);
+        assert.deepEqual([match.codes, match.whole, match.named], [all(...parents), [], []], text);
+        assert.deepEqual(match.unfiled.map(unfiled => [unfiled.office.short, unfiled.codes]), [[office.short, match.codes]], text);
+      }
     }
   }
 });
@@ -54,7 +57,7 @@ test("an agency filed under several codes is found under all of them (NOAA gave 
 
 test("common spellings of a department or agency are read (each gave zero or a part)", () => {
   const cases: [string, string[]][] = [
-    ["US Department of Education", ["ED"]], ["U.S. Department of Education", ["ED"]], ["United States Department of Education", ["ED"]], ["Education Department", ["ED"]],
+    ["US Department of Education", EDUCATION], ["U.S. Department of Education", EDUCATION], ["United States Department of Education", EDUCATION], ["Education Department", EDUCATION],
     ["Department of Interior", all("DOI")], ["Interior Dept.", all("DOI")], ["the Department of the Interior", all("DOI")], ["Justice Department", all("USDOJ")],
     ["National Institutes of Health (NIH)", all("HHS-NIH11")], ["NIH (National Institutes of Health)", all("HHS-NIH11")], ["National Institute of Health", all("HHS-NIH11")],
     ["HHS-NIH", all("HHS-NIH11")], ["HHS/NIH", all("HHS-NIH11")], ["N.I.H.", all("HHS-NIH11")],
@@ -79,7 +82,8 @@ test("a short name means the well-known agency, not letters inside other codes (
   // Country codes: State's mission to Italy is not the International Trade Administration.
   assert.deepEqual(codes("ITA"), ["DOC-ITA"]);
   // A code that reads as another department's abbreviation says so.
-  assert.deepEqual(matchAgencies("USDOT", LIST), {codes: all("USDOT"), named: [{code: "USDOT", name: "Department of the Treasury", top: "USDOT", topName: "Department of the Treasury"}],
+  const treasury = matchAgencies("USDOT", LIST);
+  assert.deepEqual({codes: treasury.codes, named: treasury.named, remarks: treasury.remarks}, {codes: all("USDOT"), named: [{code: "USDOT", name: "Department of the Treasury", top: "USDOT", topName: "Department of the Treasury"}],
     remarks: ["On Grants.gov the code USDOT is the Department of the Treasury. For the Department of Transportation, use DOT."]});
   assert.deepEqual(matchAgencies("Treasury", LIST).remarks, []);
 });
@@ -99,10 +103,70 @@ test("groups by department and by office count what a search for each one finds"
     assert.equal(count, total(codes(name)), name);
     assert.ok(!(code in PART_OF), code);
   }
-  assert.equal(departments.reduce((sum, group) => sum + group.count, 0), total([...counts.keys()]), "each code is in one department");
+  assert.equal(departments.reduce((sum, group) => sum + group.count, 0), total([...counts.keys(), ...FILED_ELSEWHERE.ED]), "each code is in one department, but Education's under others in two");
   const offices = byOffice(counts, LIST);
   assert.deepEqual(offices.filter(({code, count}) => count !== total(codes(code))), []);
   assert.equal(new Set(offices.map(({codes}) => codes.join())).size, offices.length);
   const parent = (code: string) => offices.find(office => office.code === code)!.part_of;
-  assert.deepEqual(["USAID-KEN", "HHS-SAMHS-SAMHSA", "USDOJ-OJP-BJA", "USDOJ-OJP", "PAMS-SC", "USAID", "HHS-NIH11"].map(parent), ["USAID", "HHS-SAMHS", "USDOJ-OJP", "USDOJ", "DOE", null, null]);
+  assert.deepEqual(["USAID-KEN", "HHS-SAMHS-SAMHSA", "USDOJ-OJP-BJA", "USDOJ-OJP", "PAMS-SC", "USAID", "HHS-NIH11", "DOL-OPE", "HHS-OESE"].map(parent), ["USAID", "HHS-SAMHS", "USDOJ-OJP", "USDOJ", "DOE", null, null, null, null], "an office filed under Labor is not part of Education");
+});
+
+test("the Department of Education includes its offices filed under Labor and HHS, which stay under those too (Upward Bound was missed)", () => {
+  assert.equal(EDUCATION.length, 6);
+  for (const text of ["ED", "Education", "Department of Education", "Department of Education (ED)"]) {
+    const match = matchAgencies(text, LIST);
+    assert.deepEqual([match.whole, match.named.map(agency => agency.code)], [EDUCATION, ["ED"]], text);
+  }
+  for (const [text, code] of [["Labor", "DOL-OPE"], ["HHS", "HHS-OESE"], ["DOL-OPE", "DOL-OPE"], ["Office of Postsecondary Education, Department of Labor", "DOL-OPE"]]) assert.ok(codes(text).includes(code), text);
+  assert.deepEqual(codes("DOL-OPE"), ["DOL-OPE"]);
+  // The offices' older records are under ED itself.
+  assert.deepEqual(matchAgencies("OPE", LIST).remarks, ['Older OPE opportunities are filed under the Department of Education itself; to reach them, search agency ED with "Office of Postsecondary Education" in keywords.']);
+});
+
+test("words such as grants after an agency are no part of its name (NSF grants gave zero)", () => {
+  for (const [text, name] of [["NSF grants", "NSF"], ["USDA grants", "USDA"], ["NIH funding opportunities", "NIH"], ["Department of Education grant programs", "ED"], ["DHS grants", "DHS"], ["VA programs", "VA"], ["Forest Service funding", "USDA-FS"]]) {
+    assert.deepEqual(codes(text), codes(name), text);
+  }
+  // Names that end so are read whole.
+  for (const [text, code] of [["Veterans Legacy Grants Program", "VA-VLGP"], ["Office of Justice Programs", "USDOJ-OJP"], ["Department of Justice - Office of Justice Programs", "USDOJ-OJP"], ["Global Programs", "USDA-FAS-GP"]]) {
+    assert.deepEqual(codes(text), all(code), text);
+  }
+});
+
+test("two agencies in one text give both (NIH and NSF gave zero)", () => {
+  const union = (...names: string[]) => LIST.map(agency => agency.code).filter(code => names.some(name => codes(name).includes(code)));
+  for (const [text, ...names] of [["NIH and NSF", "NIH", "NSF"], ["NSF/NIH", "NIH", "NSF"], ["NIH, CDC", "NIH", "CDC"], ["NIH, CDC, and NSF grants", "NIH", "CDC", "NSF"], ["Department of Education, Department of Labor", "ED", "DOL"],
+    ["Department of Labor and Health and Human Services", "DOL", "HHS"], ["Fish and Wildlife Service or the Forest Service", "DOI-FWS", "USDA-FS"], ["State/USDA", "DOS", "USDA"]]) {
+    const match = matchAgencies(text, LIST);
+    assert.deepEqual([match.whole, match.list, match.unmatched], [union(...names), true, []], text);
+  }
+  // One within the other: "and" gives all of the wider one, a comma or slash the narrower one.
+  assert.deepEqual([codes("HHS and NIH"), codes("HHS/NIH"), codes("NIH, HHS")], [codes("HHS"), codes("NIH"), codes("NIH")]);
+  const part = matchAgencies("NIH and Narnia", LIST);
+  assert.deepEqual([part.whole, part.list, part.unmatched], [codes("NIH"), true, ["Narnia"]]);
+  // A name with "and" or a comma in it is one name.
+  for (const {code, name} of LIST) if (name) assert.equal(matchAgencies(name, LIST).list, false, code);
+  for (const [, names] of NAMES) for (const name of names) assert.equal(matchAgencies(name, LIST).list, false, name);
+});
+
+test("a long list is not matched part by part for seconds", () => {
+  const start = performance.now();
+  for (const text of ["NIH,".repeat(50), "x y z,".repeat(33), "a and b ".repeat(25)]) matchAgencies(text, LIST);
+  assert.ok(performance.now() - start < 3000);
+});
+
+test("words that many agencies share match none of them (service gave 32 agencies)", () => {
+  for (const text of ["service", "Services", "department", "Federal", "office", "National Institute", "grants", "US"]) {
+    const match = matchAgencies(text, LIST);
+    assert.deepEqual([match.codes, match.general], [[], true], text);
+  }
+  assert.deepEqual([matchAgencies("Atlantis", LIST).general, matchAgencies("???", LIST).general], [false, false]);
+  assert.deepEqual(matchAgencies("NIH or service", LIST).unmatched, ["service"]);
+});
+
+test("other names people use: DHHS and the Veterans Administration (zero before, or another office)", () => {
+  assert.deepEqual(codes("DHHS"), codes("HHS"));
+  assert.deepEqual(codes("Veterans Administration"), all("VA"));
+  assert.deepEqual(codes("Veterans Benefits Administration"), ["VA-OTED"]);
+  assert.deepEqual(codes("USGS"), ["DOI-USGS1"]);
 });

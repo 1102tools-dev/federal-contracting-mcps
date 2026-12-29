@@ -3,7 +3,8 @@
 // (schema.sql). A grant's status is not stored: it is worked out on every call
 // from today's date in US Eastern time.
 import CONTRACT from "../tools-contract.json" with {type: "json"};
-import {PARTIAL, byDepartment, byOffice, listed as listedAgencies, matchAgencies, type Agency} from "./agencies.ts";
+import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
+import {FILED_ELSEWHERE} from "./agency-names.ts";
 import {DataMissing, ToolError, quoted, validateArgs} from "./args.ts";
 import {keywordQuery} from "./keywords.ts";
 import {note, type Note} from "./notes.ts";
@@ -194,9 +195,59 @@ interface Query {
   notes: Note[];
   /** With a minimum award ceiling: every other condition, to count what the missing ceilings left out. */
   unpriced: Condition[] | null;
+  /** The agencies matched, if any were asked for. */
+  agency: Match | null;
 }
 
 const NO_CEILING = {sql: "(g.award_ceiling IS NULL OR g.award_ceiling = 0)", params: []};
+
+const inCodes = (codes: string[]): Condition => ({sql: "g.agency_code IN (SELECT value FROM json_each(?))", params: [JSON.stringify(codes)]});
+
+/** The opportunities of an office with no code: under its parent's codes, those that name it or have one of its listings. */
+function unfiledSql({office, codes}: Unfiled): Condition {
+  const words = (text: string) => `"${text.replace(/[^\p{L}\p{N}]+/gu, " ").trim()}"`;
+  const named = [office.short, office.name, ...office.also ?? []].map(words).join(" OR ");
+  const own = inCodes(codes);
+  return {sql: `${own.sql} AND g.id IN (SELECT rowid FROM grants_fts WHERE grants_fts MATCH ?${office.listings ? " UNION SELECT grant_id FROM grant_cfda WHERE number IN (SELECT value FROM json_each(?))" : ""})`,
+    params: [...own.params, named, ...(office.listings ? [JSON.stringify(office.listings)] : [])]};
+}
+
+function agencySql(match: Match): Condition {
+  const any = [...(match.whole.length || !match.unfiled.length ? [inCodes(match.whole)] : []), ...match.unfiled.map(unfiledSql)];
+  return any.length === 1 ? any[0] : {sql: `(${any.map(({sql}) => `(${sql})`).join(" OR ")})`, params: any.flatMap(({params}) => params)};
+}
+
+function agencyNotes(text: string, match: Match, ref: Reference): Note[] {
+  const asked = `agency ${quoted(text)}`;
+  if (match.general) {
+    return [note("agency_too_general", `${asked} is too general, so it matched nothing: many agencies have such words in their names. Give a full name, an abbreviation or a code, e.g. Forest Service, NIH or HHS-FDA.`)];
+  }
+  if (!match.codes.length) {
+    const top = [...(ref.labels.get("top_agency")?.keys() ?? [])].sort();
+    return [note("agency_not_matched", `No agency name or code matched ${quoted(text)}. Try a department name, a sub-agency name or a code such as HHS-NIH11.`
+      + (top.length ? ` Top-level codes: ${top.join(", ")}.` : ""))];
+  }
+  const {named, whole, unfiled, remarks} = match;
+  const notes: Note[] = [];
+  const offices = whole.length > named.length ? `, with the offices under ${named.length === 1 ? "it" : "them"}` : "";
+  if (match.list) {
+    const names = [...(named.length ? [listedAgencies(named) + offices] : []), ...unfiled.map(({office}) => office.name)];
+    notes.push(note("agency_list", [`${asked} was read as a list, and opportunities from any agency in it are included: ${names.join("; ")}.`,
+      ...(match.unmatched.length ? [`Nothing matched ${match.unmatched.map(quoted).join(" or ")}.`] : []), ...remarks].join(" ")));
+  } else if (named.length) {
+    notes.push(note(remarks.includes(PARTIAL) ? "agency_partial_name" : named.length > 1 ? "agency_ambiguous" : "agency_matched", [`${asked} matched ${listedAgencies(named)}${offices}.`,
+      ...(named.length > 1 ? ["For only one of these, use its code."] : []), ...remarks].join(" ")));
+  }
+  for (const {office, agencies} of unfiled) {
+    const {length} = office.listings ?? [];
+    const test = `name it${office.listings ? ` or have its assistance listing${length > 1 ? "s" : ""} (${office.listings.join(", ")})` : ""}`;
+    const own = !named.length && !match.list ? remarks.map(remark => ` ${remark}`).join("") : "";
+    notes.push(note("agency_without_code", `${office.name} (${office.short}) has no agency code on Grants.gov. ${agencies.length
+      ? `Its opportunities are filed under ${listedAgencies(agencies)}; those that ${test} are included. Any that do not are missing: for everything filed there, use ${agencies.length > 1 ? "those codes" : "that code"}.`
+      : `Opportunities of any agency that ${test} are included.`}${own}`));
+  }
+  return notes;
+}
 
 function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: boolean): Query {
   const notes: Note[] = [];
@@ -218,18 +269,11 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   const status = statusSql(statuses, today);
   if (status) conditions.push(status);
 
+  let agency: Match | null = null;
   if (args.agency !== null && args.agency.trim() !== "") {
-    const matched = matchAgencies(args.agency, ref.agencies);
-    where("g.agency_code IN (SELECT value FROM json_each(?))", JSON.stringify(matched.codes));
-    if (!matched.codes.length) {
-      const top = [...(ref.labels.get("top_agency")?.keys() ?? [])].sort();
-      notes.push(note("agency_not_matched", `No agency name or code matched ${quoted(args.agency)}. Try a department name, a sub-agency name or a code such as HHS-NIH11.`
-        + (top.length ? ` Top-level codes: ${top.join(", ")}.` : "")));
-    } else {
-      const more = matched.codes.length > matched.named.length;
-      notes.push(note(matched.remarks.includes(PARTIAL) ? "agency_partial_name" : matched.named.length > 1 ? "agency_ambiguous" : "agency_matched", [`agency ${quoted(args.agency)} matched ${listedAgencies(matched.named)}${more ? `, with the offices under ${matched.named.length === 1 ? "it" : "them"}` : ""}.`,
-        ...(matched.named.length > 1 ? ["For only one of these, use its code."] : []), ...matched.remarks].join(" ")));
-    }
+    agency = matchAgencies(args.agency, ref.agencies);
+    conditions.push(agencySql(agency));
+    notes.push(...agencyNotes(args.agency, agency, ref));
   }
   if (args.assistance_listing !== null && args.assistance_listing.trim() !== "") {
     const listing = args.assistance_listing.trim().toUpperCase().replace(/^(?:CFDA|ALN)\s*/, "");
@@ -265,7 +309,7 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   const unpriced = args.min_award_ceiling > 0 ? [...conditions, NO_CEILING] : null;
   if (unpriced) where("g.award_ceiling >= ?", args.min_award_ceiling);
   if (defaultStatuses) notes.push(note("default_statuses", 'Only open (posted) and forecasted opportunities are included; set statuses to include "closed" or "archived" ones.'));
-  return {match, conditions, statuses, notes, unpriced};
+  return {match, conditions, statuses, notes, unpriced, agency};
 }
 
 /** "WHERE ..." and its values, keywords included as a condition on g.id. */
@@ -304,6 +348,20 @@ function overdueCount(db: Database, query: Query, today: string, sort: string): 
       + `${sort === "closing_soonest" ? `; ${n === 1 ? "it comes" : "they come"} after the opportunities with dates still ahead` : ""}.`),
   }];
 }
+
+/** Opportunities of the department asked for that Grants.gov files under another one's codes. */
+function elsewhereCount(db: Database, query: Query): Extra[] {
+  const whole = new Set(query.agency?.whole);
+  return Object.entries(FILED_ELSEWHERE).filter(([top]) => whole.has(top)).map(([top, all]) => {
+    const codes = all.filter(code => whole.has(code));
+    const where = whereSql(query, [...query.conditions, inCodes(codes)]);
+    return {
+      statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
+      note: n => note("agency_filed_elsewhere", `${n} of the matches ${n === 1 ? "is a" : "are"} ${ELSEWHERE_NAMES[top]} ${n === 1 ? "opportunity" : "opportunities"} that Grants.gov files under other departments' codes (${codes.join(", ")}).`),
+    };
+  });
+}
+const ELSEWHERE_NAMES: Record<string, string> = {ED: "Department of Education"};
 
 const extraNotes = (extras: Extra[], results: {results: Row[]}[]) =>
   extras.flatMap((extra, i) => results[i].results[0].n > 0 ? [extra.note(results[i].results[0].n)] : []);
@@ -441,7 +499,7 @@ async function searchGrants(db: Database, raw: Record<string, unknown>): Promise
     ? db.prepare(`SELECT g.id FROM grants_fts JOIN grants g ON g.id = grants_fts.rowid WHERE ${["grants_fts MATCH ?", ...query.conditions.map(c => c.sql)].join(" AND ")} ORDER BY ${order.sql} LIMIT ? OFFSET ?`)
       .bind(query.match, ...query.conditions.flatMap(c => c.params), limit, offset)
     : db.prepare(`SELECT g.id FROM grants g${where.sql} ORDER BY ${order.sql} LIMIT ? OFFSET ?`).bind(...where.params, ...order.params, limit, offset);
-  const extras = [...unpricedCount(db, query), ...overdueCount(db, query, today, sort)];
+  const extras = [...elsewhereCount(db, query), ...unpricedCount(db, query), ...overdueCount(db, query, today, sort)];
   const [count, ids, ...counted] = await db.batch([db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params), page, ...extras.map(extra => extra.statement)]);
   const total = count.results[0].n as number;
   const found = await readGrants(db, ids.results.map(row => row.id), SUMMARY_COLUMNS);
@@ -558,7 +616,7 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
   // "+" keeps the planner on the filters' indexes rather than walking the grouped column's; with no filter that walk is the fast way.
   const value = group.side || !where.sql ? group.value : `+(${group.value})`;
   const own = group.value === STATUS_CASE ? [today, today] : [];
-  const extras = unpricedCount(db, query);
+  const extras = [...elsewhereCount(db, query), ...unpricedCount(db, query)];
   const [count, grouped, ...counted] = await db.batch([
     db.prepare(group.side
       ? `SELECT COUNT(*) AS n, COUNT(*) - COALESCE(SUM(EXISTS (SELECT 1 FROM ${group.side} x WHERE x.grant_id = g.id)), 0) AS blank FROM grants g${where.sql}`
@@ -570,9 +628,13 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
   const total = count.results[0].n as number;
   const counts = new Map(grouped.results.filter(row => row.value !== null).map(row => [row.value as string, row.n as number]));
   const offices = args.group_by === "sub_agency" ? byOffice(counts, ref.agencies) : null;
+  const departments = args.group_by === "agency" ? byDepartment(counts, ref.agencies) : null;
+  const whole = offices ?? departments;
+  // Opportunities counted under the department they belong to and the one they are filed under.
+  const twice = countedTwice(whole ?? []).reduce((sum, code) => sum + (counts.get(code) ?? 0), 0);
   const rows: {value: string; label: string; count: number; part_of?: string | null}[] = offices
     ? offices.map(({code, name, count, part_of}) => ({value: code, label: name, count, part_of}))
-    : args.group_by === "agency" ? byDepartment(counts, ref.agencies).map(({code, name, count}) => ({value: code, label: name, count}))
+    : departments ? departments.map(({code, name, count}) => ({value: code, label: name, count}))
     : [...counts].map(([value, count]) => ({value, label: group.kind ? labelOf(ref, group.kind, value) : value, count}));
   // Years newest first; everything else largest first.
   const byYear = args.group_by === "posted_year";
@@ -580,22 +642,24 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
   const shown = rows.slice(0, args.top);
   const blank = (count.results[0].blank as number) + (grouped.results.find(row => row.value === null)?.n ?? 0);
   let other = rows.slice(args.top).reduce((sum, row) => sum + row.count, 0);
-  if (offices) {
+  if (whole) {
     // These groups overlap, so what none of the shown ones holds is counted by code.
     const values = new Set(shown.map(row => row.value));
-    const covered = new Set(offices.filter(office => values.has(office.code)).flatMap(office => office.codes));
+    const covered = new Set(whole.filter(group => values.has(group.code)).flatMap(group => group.codes));
     other = [...counts].reduce((sum, [code, n]) => sum + (covered.has(code) ? 0 : n), 0);
   }
   const notes = [...query.notes, ...extraNotes(extras, counted)];
   if (rows.length > shown.length) {
-    notes.unshift(note("more_groups", `Showing ${shown.length} of ${rows.length} groups; other_count is ${offices ? "how many opportunities are in none of them" : "the total of the rest"}. Raise top (up to 100) or narrow the filters to see more.`));
+    notes.unshift(note("more_groups", `Showing ${shown.length} of ${rows.length} groups; other_count is ${whole ? "how many opportunities are in none of them" : "the total of the rest"}. Raise top (up to 100) or narrow the filters to see more.`));
   }
   if (blank > 0) notes.unshift(note("in_no_group", `${blank} matching ${blank === 1 ? "opportunity gives" : "opportunities give"} no ${group.what} and ${blank === 1 ? "is" : "are"} in no group.`));
   if (group.side) notes.unshift(note("counted_under_each", "An opportunity that lists several values is counted under each, so the counts can add up to more than total_matches."));
-  if (args.group_by === "agency") notes.unshift(note("whole_departments", "Each group is a whole department or independent agency, with every office under it. No opportunity is in two groups."));
+  if (args.group_by === "agency") notes.unshift(note("whole_departments", "Each group is a whole department or independent agency, with every office under it. "
+    + (twice ? `${plural(twice, "Department of Education opportunity that Grants.gov files under another department is", "Department of Education opportunities that Grants.gov files under other departments are")} counted in both groups; no other is in two.` : "No opportunity is in two groups.")));
   if (offices) {
-    notes.unshift(note("groups_overlap", "Each count includes the offices under that agency, and is what search_grants finds for its code with the same filters. "
-      + "Groups overlap: an opportunity is also counted in the group named in part_of, so don't add the counts together; total_matches is the total."));
+    notes.unshift(note("groups_overlap", `Each count includes the offices under that agency${query.agency?.unfiled.length ? "" : ", and is what search_grants finds for its code with the same filters"}. `
+      + "Groups overlap: an opportunity is also counted in the group named in part_of, so don't add the counts together; total_matches is the total."
+      + (twice ? " The Department of Education's count includes its opportunities that Grants.gov files under other departments." : "")));
   }
   notes.unshift(...staleNotes(ref.fileDate, today));
   return {

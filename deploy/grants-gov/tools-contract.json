@@ -66,12 +66,12 @@
         "keywords": {
           "type": "string",
           "maxLength": 300,
-          "description": "Words that must all appear in the title, description, opportunity number, agency name or assistance listing number. Put exact phrases in double quotes, e.g. rural \"mental health\". Word endings are matched loosely (school matches schools)."
+          "description": "Words that must all appear in the title, description, opportunity number, agency name or assistance listing number. Put phrases in double quotes, e.g. rural \"mental health\". A word also finds its plural or singular but few other endings; for all of them end it with *, e.g. educat*. Put a minus before a word to leave it out, e.g. cancer -lung."
         },
         "agency": {
           "type": "string",
           "maxLength": 200,
-          "description": "Agency name, abbreviation or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. An abbreviation or full name means that agency; other text is matched as whole words against agency and department names. Offices under a matching agency are included. The answer's notes name the agencies matched."
+          "description": "Agency name, abbreviation or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. An abbreviation or full name means that agency; other text is matched as whole words against agency and department names. Offices under a matching agency are included. An office with no code, such as an NIH institute, is found by the opportunities that name it or have its assistance listing. \"NIH and NSF\" means both. The answer's notes name the agencies matched."
         },
         "assistance_listing": {
           "type": "string",
@@ -195,7 +195,7 @@
       "readOnlyHint": true,
       "title": "Summarize grant opportunities"
     },
-    "description": "Count Grants.gov opportunities grouped by agency, sub-agency, funding instrument, applicant type, funding category, status, posted year or assistance listing. Accepts the same filters as search_grants, e.g. open opportunities for small businesses by agency, or NIH opportunities by posted year with statuses set to all four.\n\nCounts are of opportunities, not awards or dollars. An opportunity that lists several values (applicant types, categories, instruments, assistance listings) is counted under each, and sub-agency groups can overlap; total_matches is always the total. Keywords are not matched against attachments. The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
+    "description": "Count Grants.gov opportunities grouped by agency, sub-agency, funding instrument, applicant type, funding category, status, posted year or assistance listing. Accepts the same filters as search_grants, e.g. open opportunities for small businesses by agency, or NIH opportunities by posted year with statuses set to all four.\n\nCounts are of opportunities, not awards or dollars. An opportunity that lists several values (applicant types, categories, instruments, assistance listings) is counted under each, and agency and sub-agency groups can overlap; total_matches is always the total. Keywords are not matched against attachments. The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -216,12 +216,12 @@
         "keywords": {
           "type": "string",
           "maxLength": 300,
-          "description": "Words that must all appear in the title, description, opportunity number, agency name or assistance listing number. Put exact phrases in double quotes, e.g. rural \"mental health\". Word endings are matched loosely (school matches schools)."
+          "description": "Words that must all appear in the title, description, opportunity number, agency name or assistance listing number. Put phrases in double quotes, e.g. rural \"mental health\". A word also finds its plural or singular but few other endings; for all of them end it with *, e.g. educat*. Put a minus before a word to leave it out, e.g. cancer -lung."
         },
         "agency": {
           "type": "string",
           "maxLength": 200,
-          "description": "Agency name, abbreviation or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. An abbreviation or full name means that agency; other text is matched as whole words against agency and department names. Offices under a matching agency are included. The answer's notes name the agencies matched."
+          "description": "Agency name, abbreviation or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. An abbreviation or full name means that agency; other text is matched as whole words against agency and department names. Offices under a matching agency are included. An office with no code, such as an NIH institute, is found by the opportunities that name it or have its assistance listing. \"NIH and NSF\" means both. The answer's notes name the agencies matched."
         },
         "assistance_listing": {
           "type": "string",

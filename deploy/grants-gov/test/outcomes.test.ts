@@ -35,13 +35,19 @@ function fullDatabase(): DatabaseSync {
   for (let id = 7000; id < 7060; id++) addGrant(db, {id, number: "SAME-1", title: "Same", post_date: "2026-12-02"});
   addGrant(db, {id: 8000, number: "LATE", title: "Late forecast", record_type: "forecast", post_date: "2019-01-01", est_close_date: "2019-06-15"});
   addGrant(db, {id: 8001, number: "LONG", title: "x".repeat(255), description: `${"word ".repeat(3599)}Patri`, post_date: "2026-12-02"});
+  const add = (id: number, agency_code: string, agency_name: string, top_agency_code: string, top_agency_name: string) =>
+    addGrant(db, {id, number: `A-${id}`, title: "Agency", agency_code, agency_name, top_agency_code, top_agency_name, post_date: "2026-12-02"});
+  add(8002, "ED", "Department of Education", "ED", "Department of Education");
+  add(8003, "DOL-OPE", "Office of Postsecondary Education", "DOL", "Department of Labor");
+  add(8004, "DOI-BOR", "Water Office", "DOI", "Department of the Interior");
+  add(8005, "DOI-USGS1", "Water Survey", "DOI", "Department of the Interior");
   db.exec("COMMIT");
   return db;
 }
 
 const search = (args: object): [string, object] => ["search_grants", args];
 const CALLS: [string, object][] = [
-  search({}), search({keywords: "", agency: " ", assistance_listing: ""}), search({agency: "Atlantis"}), search({agency: "NIH"}), search({agency: "Office"}), search({agency: "Oceani"}),
+  search({}), search({keywords: "", agency: " ", assistance_listing: ""}), search({agency: "Atlantis"}), search({agency: "NIH"}), search({agency: "Water"}), search({agency: "Office"}), search({agency: "ED"}), search({agency: "NCI"}), search({agency: "NIH and DOE"}), search({agency: "Oceani"}),
   search({agency: "Bureau of Oce"}), search({agency: "'quoted' \"both\"\nlines"}),
   search({keywords: "grants for cancer"}), search({keywords: "cancer -lung"}), search({keywords: "cancer OR lung | heart NEAR brain"}), search({keywords: "cancer|lung"}),
   ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer'].map(keywords => search({keywords})),

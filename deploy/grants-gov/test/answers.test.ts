@@ -3,7 +3,7 @@
 // old file. From the first bug-hunt round (servers/grants-gov-mcp/testing.md).
 import assert from "node:assert/strict";
 import {after, before, mock, test} from "node:test";
-import {maybeCut} from "../src/tools.ts";
+import {TOOLS, maybeCut} from "../src/tools.ts";
 import {callTool} from "../src/worker.ts";
 import {d1} from "./d1.ts";
 import {NOON, TODAY, addGrant, buildDatabase} from "./fixture.ts";
@@ -138,5 +138,84 @@ test("a file two or more days old is called out of date; the day-old one of a no
   assert.equal((await at("2026-12-31T05:01:00Z", "get_data_status")).warning, warning);
   for (const [name, args] of [["search_grants", {}], ["summarize_grants", {group_by: "status"}], ["get_grant", {opportunity_id: 101}], ["get_grant", {opportunity_number: "DUP-1"}]] as const) {
     assert.ok((await at("2026-12-31T05:01:00Z", name, args)).notes.includes(warning), name);
+  }
+});
+
+const HHS = {top_agency_code: "HHS", top_agency_name: "Department of Health and Human Services"};
+const NIH = {agency_code: "HHS-NIH11", agency_name: "National Institutes of Health", ...HHS};
+const ED = {top_agency_code: "ED", top_agency_name: "Department of Education"};
+const LABOR = {top_agency_code: "DOL", top_agency_name: "Department of Labor"};
+const found = async (agency: string, sqlite: ReturnType<typeof buildDatabase>) =>
+  (await data("search_grants", {agency, statuses: ALL}, sqlite)).results.map((g: any) => g.opportunity_id).sort((a: number, b: number) => a - b);
+
+test("Education's opportunities filed under Labor are found under both, counted in both, and the answer says so (they were missed)", async () => {
+  const sqlite = buildDatabase();
+  addGrant(sqlite, {id: 501, number: "ED-1", title: "Reading", agency_code: "ED", agency_name: "Department of Education", ...ED, post_date: "2026-12-01"});
+  addGrant(sqlite, {id: 502, number: "ED-2", title: "Upward Bound", agency_code: "DOL-OPE", agency_name: "Office of Postsecondary Education", ...LABOR, post_date: "2026-12-01"});
+  addGrant(sqlite, {id: 503, number: "L-1", title: "Mine safety", agency_code: "DOL-MSHA", agency_name: "Mine Safety and Health Administration", ...LABOR, post_date: "2026-12-01"});
+  assert.deepEqual([await found("Department of Education", sqlite), await found("DOL", sqlite), await found("DOL-OPE", sqlite)], [[501, 502], [502, 503], [502]]);
+  const answer = await data("search_grants", {agency: "ED"}, sqlite);
+  assert.ok(answer.notes.includes("1 of the matches is a Department of Education opportunity that Grants.gov files under other departments' codes (DOL-OPE)."));
+  assert.ok(!says(await data("search_grants", {agency: "ED", keywords: "reading"}, sqlite), /files under other departments/), "none among the matches");
+  const departments = await data("summarize_grants", {group_by: "agency", statuses: ALL}, sqlite);
+  const count = (code: string) => departments.groups.find((g: any) => g.value === code).count;
+  assert.deepEqual([count("ED"), count("DOL")], [2, 2]);
+  assert.ok(departments.notes.includes("Each group is a whole department or independent agency, with every office under it. "
+    + "1 Department of Education opportunity that Grants.gov files under another department is counted in both groups; no other is in two."));
+  // What no shown group holds: HHS 5, DOE 4, then DOI and DOL or ED.
+  const top = await data("summarize_grants", {group_by: "agency", statuses: ALL, top: 4}, sqlite);
+  assert.deepEqual([top.distinct_values, top.groups.map((g: any) => g.value), top.other_count], [5, ["HHS", "DOE", "DOI", "DOL"], 1]);
+  const offices = await data("summarize_grants", {group_by: "sub_agency", statuses: ALL}, sqlite);
+  assert.deepEqual(offices.groups.filter((g: any) => /^(?:ED|DOL)/.test(g.value)).map((g: any) => [g.value, g.count, g.part_of]), [["ED", 2, null], ["DOL-MSHA", 1, null], ["DOL-OPE", 1, null]]);
+  assert.ok(says(offices, /The Department of Education's count includes its opportunities that Grants\.gov files under other departments\.$/));
+});
+
+test("an NIH institute given as agency finds the opportunities that name it or have its listing (the note's advice found 0 of 11)", async () => {
+  const sqlite = buildDatabase();
+  for (const [id, title, cfda] of [[511, "Notice from NIGMS", []], [512, "National Institute of General Medical Sciences awards", []], [513, "Fellowships", ["93.242", "93.859"]], [514, "Other", ["93.242"]]] as const) {
+    addGrant(sqlite, {id, number: `N-${id}`, title, ...NIH, post_date: "2026-12-01", cfda: [...cfda]});
+  }
+  addGrant(sqlite, {id: 515, number: "F-1", title: "With NIGMS", agency_code: "HHS-FDA", agency_name: "Food and Drug Administration", ...HHS, post_date: "2026-12-01"});
+  for (const agency of ["NIGMS", "National Institute of General Medical Sciences", "NIH NIGMS"]) assert.deepEqual(await found(agency, sqlite), [511, 512, 513], agency);
+  assert.deepEqual(await found("NIGMS and FDA", sqlite), [103, 105, 511, 512, 513, 515]);
+  assert.ok((await data("search_grants", {agency: "NIGMS"}, sqlite)).notes.includes("National Institute of General Medical Sciences (NIGMS) has no agency code on Grants.gov. "
+    + "Its opportunities are filed under National Institutes of Health, Department of Health and Human Services (HHS-NIH11); those that name it or have its assistance listing (93.859) are included. "
+    + "Any that do not are missing: for everything filed there, use that code."));
+  const groups = await data("summarize_grants", {agency: "NIGMS", group_by: "sub_agency", statuses: ALL}, sqlite);
+  assert.deepEqual([groups.groups[0].count, says(groups, /finds for its code/)], [3, false]);
+});
+
+test("an office that is only named in the text is found there: EERE, Office of Minority Health, CESU (each gave zero)", async () => {
+  const sqlite = buildDatabase();
+  const add = (id: number, title: string, agency_code: string, top_agency_code: string) => addGrant(sqlite, {id, number: `T-${id}`, title, agency_code, agency_name: agency_code, top_agency_code, top_agency_name: top_agency_code, post_date: "2026-12-01"});
+  add(521, "The Office of Energy Efficiency and Renewable Energy, wind", "DOE-GFO", "DOE");
+  add(522, "EERE vehicles", "DOE-NETL", "DOE");
+  add(523, "EERE Exchange", "DOE-ARPAE", "DOE");
+  add(524, "Office of Minority Health lupus program", "HHS-OPHS", "HHS");
+  add(525, "Titles X", "HHS-OPHS", "HHS");
+  add(526, "Cooperative Ecosystem Studies Unit, Great Basin", "DOI-NPS", "DOI");
+  add(527, "CESUs", "DOD-COE", "DOD");
+  assert.deepEqual([await found("EERE", sqlite), await found("Office of Energy Efficiency & Renewable Energy", sqlite)], [[521, 522], [521, 522]]);
+  assert.deepEqual([await found("Office of Minority Health", sqlite), await found("CESU", sqlite), await found("CESUs", sqlite)], [[524], [526, 527], [526, 527]]);
+  assert.ok((await data("search_grants", {agency: "CESU"}, sqlite)).notes.includes("Cooperative Ecosystem Studies Units (CESU) has no agency code on Grants.gov. Opportunities of any agency that name it are included."));
+});
+
+test("a list of agencies and a name too general are said to be read so", async () => {
+  const both = await data("search_grants", {agency: "NIH and DOE", statuses: ALL});
+  assert.equal(both.total_matches, 7);
+  assert.ok(both.notes.includes("agency 'NIH and DOE' was read as a list, and opportunities from any agency in it are included: Department of Energy (DOE); "
+    + "National Institutes of Health, Department of Health and Human Services (HHS-NIH11), with the offices under them."));
+  assert.ok(says(await data("search_grants", {agency: "NIH and Narnia"}), / Nothing matched 'Narnia'\.$/));
+  const general = await data("search_grants", {agency: "service"});
+  assert.equal(general.total_matches, 0);
+  assert.ok(general.notes.includes("agency 'service' is too general, so it matched nothing: many agencies have such words in their names. Give a full name, an abbreviation or a code, e.g. Forest Service, NIH or HHS-FDA."));
+});
+
+test("the descriptions say how keywords and agencies are read now", async () => {
+  for (const name of ["search_grants", "summarize_grants"]) {
+    const {keywords, agency} = TOOLS.find(tool => tool.name === name)!.inputSchema.properties as any;
+    assert.doesNotMatch(keywords.description, /matched loosely/);
+    for (const text of ["plural or singular", "educat*", "cancer -lung"]) assert.ok(keywords.description.includes(text), text);
+    assert.match(agency.description, /"NIH and NSF" means both/);
   }
 });
