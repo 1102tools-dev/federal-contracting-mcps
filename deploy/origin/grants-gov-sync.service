@@ -1,5 +1,5 @@
 [Unit]
-Description=Load Grants.gov's public daily file into the origin server's Grants.gov copy
+Description=Load Grants.gov's public daily file into the origin server's Grants.gov copy, and what changed into D1
 Wants=network-online.target
 After=network-online.target
 # Off until the copy is set up: its data folder must exist. A new timer installed by
@@ -18,8 +18,12 @@ Group=origin
 WorkingDirectory=/var/lib/grants-gov-copy
 # update.sh keeps /opt/mcp-origin/sync/load_grants_gov.py at main's scripts/load_grants_gov.py.
 # It builds a new file beside the live one and renames it into place, so a run that fails or is
-# killed leaves the live database as it was. No keys: the file is public.
-ExecStart=/usr/bin/python3 -I /opt/mcp-origin/sync/load_grants_gov.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite
+# killed leaves the live database as it was. The file is public and needs no key; the D1 token
+# (the one sam-history-sync uses) is for the last step, which writes only the opportunities that
+# changed to the Worker's D1 copy. That step failing, or the token missing, fails the run only
+# after the live database is in place; the next run catches up.
+EnvironmentFile=-/etc/sam-history/d1.env
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/sync/load_grants_gov.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --d1 --d1-status /var/lib/grants-gov-copy/d1-status.json
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=grants-gov-sync
