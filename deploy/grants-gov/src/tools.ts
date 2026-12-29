@@ -3,9 +3,10 @@
 // (schema.sql). A grant's status is not stored: it is worked out on every call
 // from today's date in US Eastern time.
 import CONTRACT from "../tools-contract.json" with {type: "json"};
-import {byDepartment, byOffice, listed as listedAgencies, matchAgencies, type Agency} from "./agencies.ts";
+import {PARTIAL, byDepartment, byOffice, listed as listedAgencies, matchAgencies, type Agency} from "./agencies.ts";
 import {DataMissing, ToolError, quoted, validateArgs} from "./args.ts";
 import {keywordQuery} from "./keywords.ts";
+import {note, type Note} from "./notes.ts";
 import type {Py} from "./pyjson.ts";
 
 type Row = Record<string, any>;
@@ -50,9 +51,9 @@ const daysBehind = (fileDate: string, today: string) => Math.round((Date.parse(t
 const STALE_DAYS = 2;
 
 /** A sentence for an answer from an old file; none on a normal day. */
-function staleNotes(fileDate: string, today: string): string[] {
+function staleNotes(fileDate: string, today: string): Note[] {
   const days = daysBehind(fileDate, today);
-  return days < STALE_DAYS ? [] : [`This data is out of date: it is from Grants.gov's file of ${fileDate}, ${days} days ago, and a new file normally comes out every day. Newer opportunities and changes are missing; check Grants.gov.`];
+  return days < STALE_DAYS ? [] : [note("data_out_of_date", `This data is out of date: it is from Grants.gov's file of ${fileDate}, ${days} days ago, and a new file normally comes out every day. Newer opportunities and changes are missing; check Grants.gov.`)];
 }
 
 function dateArg(value: string | null, field: string): string | null {
@@ -190,7 +191,7 @@ interface Query {
   match: string | null;
   conditions: Condition[];
   statuses: string[];
-  notes: string[];
+  notes: Note[];
   /** With a minimum award ceiling: every other condition, to count what the missing ceilings left out. */
   unpriced: Condition[] | null;
 }
@@ -198,14 +199,14 @@ interface Query {
 const NO_CEILING = {sql: "(g.award_ceiling IS NULL OR g.award_ceiling = 0)", params: []};
 
 function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: boolean): Query {
-  const notes: string[] = [];
+  const notes: Note[] = [];
   const conditions: Condition[] = [];
   const where = (sql: string, ...params: unknown[]) => conditions.push({sql, params});
   const listed = (table: string, codes: string[]) =>
     where(`g.id IN (SELECT grant_id FROM ${table} WHERE code IN (${codes.map(() => "?").join(", ")}))`, ...codes);
 
-  for (const field of ["keywords", "agency", "assistance_listing"]) {
-    if (args[field] !== null && args[field].trim() === "") notes.push(`${field} was blank, so it was left out of the search.`);
+  for (const [field, code] of [["keywords", "keywords_blank"], ["agency", "agency_blank"], ["assistance_listing", "listing_blank"]] as const) {
+    if (args[field] !== null && args[field].trim() === "") notes.push(note(code, `${field} was blank, so it was left out of the search.`));
   }
   let match: string | null = null;
   if (args.keywords !== null && args.keywords.trim() !== "") {
@@ -222,12 +223,12 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
     where("g.agency_code IN (SELECT value FROM json_each(?))", JSON.stringify(matched.codes));
     if (!matched.codes.length) {
       const top = [...(ref.labels.get("top_agency")?.keys() ?? [])].sort();
-      notes.push(`No agency name or code matched ${quoted(args.agency)}. Try a department name, a sub-agency name or a code such as HHS-NIH11.`
-        + (top.length ? ` Top-level codes: ${top.join(", ")}.` : ""));
+      notes.push(note("agency_not_matched", `No agency name or code matched ${quoted(args.agency)}. Try a department name, a sub-agency name or a code such as HHS-NIH11.`
+        + (top.length ? ` Top-level codes: ${top.join(", ")}.` : "")));
     } else {
       const more = matched.codes.length > matched.named.length;
-      notes.push([`agency ${quoted(args.agency)} matched ${listedAgencies(matched.named)}${more ? `, with the offices under ${matched.named.length === 1 ? "it" : "them"}` : ""}.`,
-        ...(matched.named.length > 1 ? ["For only one of these, use its code."] : []), ...matched.remarks].join(" "));
+      notes.push(note(matched.remarks.includes(PARTIAL) ? "agency_partial_name" : matched.named.length > 1 ? "agency_ambiguous" : "agency_matched", [`agency ${quoted(args.agency)} matched ${listedAgencies(matched.named)}${more ? `, with the offices under ${matched.named.length === 1 ? "it" : "them"}` : ""}.`,
+        ...(matched.named.length > 1 ? ["For only one of these, use its code."] : []), ...matched.remarks].join(" ")));
     }
   }
   if (args.assistance_listing !== null && args.assistance_listing.trim() !== "") {
@@ -245,7 +246,7 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
     const codes = codesFor(ref, "eligibility", "eligibility", "applicant type", args.eligibility);
     listed("grant_eligibility", codes);
     if (!codes.includes("99") && ref.labels.get("eligibility")?.has("99")) {
-      notes.push('Unrestricted opportunities, open to any type of applicant, are filed under code 99 and are not included here unless they also list a type asked for; add "99" to eligibility to include them.');
+      notes.push(note("unrestricted_left_out", 'Unrestricted opportunities, open to any type of applicant, are filed under code 99 and are not included here unless they also list a type asked for; add "99" to eligibility to include them.'));
     }
   }
   if (args.categories) listed("grant_category", codesFor(ref, "category", "categories", "funding category", args.categories));
@@ -257,13 +258,13 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   if (closingFrom) where("g.close_date >= ?", closingFrom);
   if (closingTo) where("g.close_date <= ?", closingTo);
   if (closingFrom || closingTo) {
-    notes.push(`closing_from and closing_to leave out opportunities with no close date${statuses.includes("forecasted") ? ", including forecasts, which have only an estimated one" : ""}.`);
+    notes.push(note("no_close_date_left_out", `closing_from and closing_to leave out opportunities with no close date${statuses.includes("forecasted") ? ", including forecasts, which have only an estimated one" : ""}.`));
   }
   if (args.cost_sharing !== null) where("g.cost_sharing = ?", args.cost_sharing ? 1 : 0);
   // A minimum of 0 is no minimum. Last, so every other condition is in `unpriced`.
   const unpriced = args.min_award_ceiling > 0 ? [...conditions, NO_CEILING] : null;
   if (unpriced) where("g.award_ceiling >= ?", args.min_award_ceiling);
-  if (defaultStatuses) notes.push('Only open (posted) and forecasted opportunities are included; set statuses to include "closed" or "archived" ones.');
+  if (defaultStatuses) notes.push(note("default_statuses", 'Only open (posted) and forecasted opportunities are included; set statuses to include "closed" or "archived" ones.'));
   return {match, conditions, statuses, notes, unpriced};
 }
 
@@ -279,7 +280,7 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 /** Counts that go in the notes, read in the same batch as the answer. */
 interface Extra {
   statement: Statement;
-  note(n: number): string;
+  note(n: number): Note;
 }
 
 /** What a minimum award ceiling left out for having none. */
@@ -288,7 +289,7 @@ function unpricedCount(db: Database, query: Query): Extra[] {
   const where = whereSql(query, query.unpriced);
   return [{
     statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
-    note: n => `min_award_ceiling left out ${plural(n, "opportunity that matches", "opportunities that match")} the other filters but ${n === 1 ? "gives" : "give"} no award ceiling (blank or $0).`,
+    note: n => note("min_ceiling_left_out_blanks", `min_award_ceiling left out ${plural(n, "opportunity that matches", "opportunities that match")} the other filters but ${n === 1 ? "gives" : "give"} no award ceiling (blank or $0).`),
   }];
 }
 
@@ -299,8 +300,8 @@ function overdueCount(db: Database, query: Query, today: string, sort: string): 
     {sql: "g.record_type = 'forecast' AND g.est_close_date < ? AND (g.archive_date IS NULL OR g.archive_date >= ?)", params: [today, today]}]);
   return [{
     statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
-    note: n => `${plural(n, "forecast here has an estimated close date that has", "forecasts here have estimated close dates that have")} already passed. Grants.gov still lists ${n === 1 ? "it as a forecast" : "them as forecasts"}`
-      + `${sort === "closing_soonest" ? `; ${n === 1 ? "it comes" : "they come"} after the opportunities with dates still ahead` : ""}.`,
+    note: n => note("forecast_dates_passed", `${plural(n, "forecast here has an estimated close date that has", "forecasts here have estimated close dates that have")} already passed. Grants.gov still lists ${n === 1 ? "it as a forecast" : "them as forecasts"}`
+      + `${sort === "closing_soonest" ? `; ${n === 1 ? "it comes" : "they come"} after the opportunities with dates still ahead` : ""}.`),
   }];
 }
 
@@ -365,14 +366,15 @@ const cut = (text: string, length: number): string => {
 
 function summary({row, lists}: {row: Row; lists: Record<string, string[]>}, ref: Reference, today: string): Record<string, Py> {
   const status = statusOf(row, today);
-  const notes: string[] = [];
+  const notes: Note[] = [];
   if (row.record_type === "forecast") {
-    notes.push(`This is a forecast, not an open opportunity. Estimated posting date: ${row.est_post_date ?? "not given"}. Estimated close date: ${row.est_close_date ?? "not given"}.`
-      + (status === "forecasted" && row.est_close_date !== null && row.est_close_date < today ? " That estimated close date has already passed, so this forecast may be out of date." : ""));
+    const passed = status === "forecasted" && row.est_close_date !== null && row.est_close_date < today;
+    notes.push(note(passed ? "forecast_dates_passed" : "is_forecast", `This is a forecast, not an open opportunity. Estimated posting date: ${row.est_post_date ?? "not given"}. Estimated close date: ${row.est_close_date ?? "not given"}.`
+      + (passed ? " That estimated close date has already passed, so this forecast may be out of date." : "")));
   } else if (row.close_date === null) {
-    notes.push(`No close date is given.${row.close_date_explanation ? ` The posting says: ${cut(row.close_date_explanation, 300)}` : ""}`);
+    notes.push(note("no_close_date", `No close date is given.${row.close_date_explanation ? ` The posting says: ${cut(row.close_date_explanation, 300)}` : ""}`));
   }
-  if (maybeCut("title", row.title)) notes.push("The title may be cut off: Grants.gov's daily file limits its length. The full title is on the opportunity's Grants.gov page (link).");
+  if (maybeCut("title", row.title)) notes.push(note("text_may_be_cut", "The title may be cut off: Grants.gov's daily file limits its length. The full title is on the opportunity's Grants.gov page (link)."));
   return {
     opportunity_id: row.id,
     opportunity_number: row.number,
@@ -421,8 +423,8 @@ function orderSql(sort: string, today: string): Condition {
 
 /** Below this many keyword matches, an answer says what the keywords are not matched against. */
 const FEW_MATCHES = 10;
-const ATTACHMENTS_NOTE = "Keywords here are matched against titles, descriptions, opportunity numbers, agency names and assistance listing numbers, not attachments. "
-  + "Grants.gov's own search also reads attachments, so it can find more: https://www.grants.gov/search-grants";
+const ATTACHMENTS_NOTE = note("attachments_not_searched", "Keywords here are matched against titles, descriptions, opportunity numbers, agency names and assistance listing numbers, not attachments. "
+  + "Grants.gov's own search also reads attachments, so it can find more: https://www.grants.gov/search-grants");
 
 async function searchGrants(db: Database, raw: Record<string, unknown>): Promise<Py> {
   const args = validateArgs("search_grants", raw);
@@ -449,9 +451,9 @@ async function searchGrants(db: Database, raw: Record<string, unknown>): Promise
   const end = offset + found.length;
   const more = found.length > 0 && end < total;
   const nextOffset = more && end <= MAX_OFFSET ? end : null;
-  if (nextOffset !== null) notes.unshift(`Showing ${offset + 1} through ${end} of ${total}; call again with offset=${end} for more.`);
-  else if (more) notes.unshift(`Showing ${offset + 1} through ${end} of ${total}. Paging stops at offset ${MAX_OFFSET}; narrow the filters to see the rest.`);
-  else if (!found.length && total > 0) notes.unshift(`offset ${offset} is past the last of ${total} matches.`);
+  if (nextOffset !== null) notes.unshift(note("more_pages", `Showing ${offset + 1} through ${end} of ${total}; call again with offset=${end} for more.`));
+  else if (more) notes.unshift(note("paging_limit", `Showing ${offset + 1} through ${end} of ${total}. Paging stops at offset ${MAX_OFFSET}; narrow the filters to see the rest.`));
+  else if (!found.length && total > 0) notes.unshift(note("offset_past_end", `offset ${offset} is past the last of ${total} matches.`));
   return {
     total_matches: total, returned: found.length, offset, next_offset: nextOffset, sort, data_as_of: ref.fileDate,
     results: found.map(grant => summary(grant, ref, today)), notes,
@@ -482,8 +484,8 @@ async function getGrant(db: Database, raw: Record<string, unknown>): Promise<Py>
   const ids: number[] = number === null ? [args.opportunity_id] : await idsForNumber(db, number);
   if (ids.length > 1) {
     const found = await readGrants(db, ids.slice(0, MAX_NUMBER_MATCHES), SUMMARY_COLUMNS);
-    const notes = [...staleNotes(ref.fileDate, today), `${ids.length} records have this opportunity number. Call get_grant again with one record's opportunity_id.`];
-    if (ids.length > found.length) notes.push(`Only the newest ${found.length} are listed.`);
+    const notes = [...staleNotes(ref.fileDate, today), note("number_shared", `${ids.length} records have this opportunity number. Call get_grant again with one record's opportunity_id.`)];
+    if (ids.length > found.length) notes.push(note("number_list_cut", `Only the newest ${found.length} are listed.`));
     return {total_matches: ids.length, returned: found.length, data_as_of: ref.fileDate, results: found.map(grant => summary(grant, ref, today)), notes};
   }
   const [grant] = await readGrants(db, ids, "g.*");
@@ -493,12 +495,12 @@ async function getGrant(db: Database, raw: Record<string, unknown>): Promise<Py>
   }
   const {row} = grant;
   const {notes, ...fields} = summary(grant, ref, today);
-  if (row.opportunity_category_explanation) (notes as string[]).push(`Opportunity category explanation: ${row.opportunity_category_explanation}`);
+  if (row.opportunity_category_explanation) (notes as Note[]).push(note("category_explanation", `Opportunity category explanation: ${row.opportunity_category_explanation}`));
   const cutOff = Object.keys(TEXT_LIMITS).filter(column => column !== "title" && maybeCut(column, row[column]));
   if (cutOff.length) {
-    (notes as string[]).push(`${cutOff.map(column => FIELD_NAMES[column] ?? column).join(", ")} may be cut off: Grants.gov's daily file limits the length of each text. The full text is on the opportunity's Grants.gov page: ${pageOf(row.id)}`);
+    (notes as Note[]).push(note("text_may_be_cut", `${cutOff.map(column => FIELD_NAMES[column] ?? column).join(", ")} may be cut off: Grants.gov's daily file limits the length of each text. The full text is on the opportunity's Grants.gov page: ${pageOf(row.id)}`));
   }
-  (notes as string[]).unshift(...staleNotes(ref.fileDate, today));
+  (notes as Note[]).unshift(...staleNotes(ref.fileDate, today));
   return {
     ...fields,
     description: row.description,
@@ -509,7 +511,7 @@ async function getGrant(db: Database, raw: Record<string, unknown>): Promise<Py>
     version: row.version,
     opportunity_category: row.opportunity_category === null ? null : labelOf(ref, "opportunity_category", row.opportunity_category),
     contact: {text: row.contact_text, email: row.contact_email, email_label: row.contact_email_label, name: row.contact_name, phone: row.contact_phone,
-      ...(row.record_type !== "forecast" && row.contact_name === null && row.contact_phone === null ? {note: `Grants.gov's daily file has separate contact name and phone fields for forecasts only. If text does not give them, see the opportunity's Grants.gov page: ${pageOf(row.id)}`} : {})},
+      ...(row.record_type !== "forecast" && row.contact_name === null && row.contact_phone === null ? {note: note("contact_not_in_file", `Grants.gov's daily file has separate contact name and phone fields for forecasts only. If text does not give them, see the opportunity's Grants.gov page: ${pageOf(row.id)}`)} : {})},
     more_information: {url: row.more_info_url, text: row.more_info_text},
     ...(row.record_type === "forecast" ? {forecast: {
       fiscal_year: row.fiscal_year,
@@ -586,14 +588,14 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
   }
   const notes = [...query.notes, ...extraNotes(extras, counted)];
   if (rows.length > shown.length) {
-    notes.unshift(`Showing ${shown.length} of ${rows.length} groups; other_count is ${offices ? "how many opportunities are in none of them" : "the total of the rest"}. Raise top (up to 100) or narrow the filters to see more.`);
+    notes.unshift(note("more_groups", `Showing ${shown.length} of ${rows.length} groups; other_count is ${offices ? "how many opportunities are in none of them" : "the total of the rest"}. Raise top (up to 100) or narrow the filters to see more.`));
   }
-  if (blank > 0) notes.unshift(`${blank} matching ${blank === 1 ? "opportunity gives" : "opportunities give"} no ${group.what} and ${blank === 1 ? "is" : "are"} in no group.`);
-  if (group.side) notes.unshift("An opportunity that lists several values is counted under each, so the counts can add up to more than total_matches.");
-  if (args.group_by === "agency") notes.unshift("Each group is a whole department or independent agency, with every office under it. No opportunity is in two groups.");
+  if (blank > 0) notes.unshift(note("in_no_group", `${blank} matching ${blank === 1 ? "opportunity gives" : "opportunities give"} no ${group.what} and ${blank === 1 ? "is" : "are"} in no group.`));
+  if (group.side) notes.unshift(note("counted_under_each", "An opportunity that lists several values is counted under each, so the counts can add up to more than total_matches."));
+  if (args.group_by === "agency") notes.unshift(note("whole_departments", "Each group is a whole department or independent agency, with every office under it. No opportunity is in two groups."));
   if (offices) {
-    notes.unshift("Each count includes the offices under that agency, and is what search_grants finds for its code with the same filters. "
-      + "Groups overlap: an opportunity is also counted in the group named in part_of, so don't add the counts together; total_matches is the total.");
+    notes.unshift(note("groups_overlap", "Each count includes the offices under that agency, and is what search_grants finds for its code with the same filters. "
+      + "Groups overlap: an opportunity is also counted in the group named in part_of, so don't add the counts together; total_matches is the total."));
   }
   notes.unshift(...staleNotes(ref.fileDate, today));
   return {

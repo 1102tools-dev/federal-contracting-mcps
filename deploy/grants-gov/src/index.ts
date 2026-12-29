@@ -2,6 +2,7 @@ import {ORIGIN_BREAKER_MS, ORIGIN_RELEASE_HEADER, withToolCallLog, type EdgeAnsw
 import {originFront, passThroughEnv, viaOrigin} from "../../shared/origin-front.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {DataMissing} from "./args.ts";
+import {withOutcome} from "./outcomes.ts";
 import {failureReason, readData} from "./rpc.ts";
 import {TOOLS, type Database} from "./tools.ts";
 import worker, {ADMISSION, PER_MINUTE, SHARED_ADDRESS_PER_MINUTE, type Env} from "./worker.ts";
@@ -111,4 +112,4 @@ async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promis
   return path === "/health" ? health(response, env) : response;
 }
 
-export default {fetch: withToolCallLog("grants-gov", serve)} satisfies ExportedHandler<Env>;
+export default {fetch: withToolCallLog("grants-gov", withOutcome(serve))} satisfies ExportedHandler<Env>;

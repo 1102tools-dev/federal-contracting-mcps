@@ -1,6 +1,6 @@
 # Grants.gov MCP: Testing
 
-229 regression tests run offline on every change: 87 for the hosted Worker (`deploy/grants-gov/test`) and 142 for the daily loader (`tests/test_grants_gov_loader.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
+236 regression tests run offline on every change: 94 for the hosted Worker (`deploy/grants-gov/test`) and 142 for the daily loader (`tests/test_grants_gov_loader.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
 
 ## What is tested
 
@@ -10,6 +10,7 @@
 - **Counts.** Each group of `summarize_grants` by agency or sub-agency must equal what `search_grants` finds for it.
 - **Answers that say what is missing.** Texts the file cuts off, contact fields it leaves out, filters that drop records, and an old file.
 - **The hosted service.** Both MCP protocol versions, limits, cached answers and their midnight limit, and what happens when a database cannot be read.
+- **What the call log keeps.** Filter names, note codes and a rough count from fixed lists; a test sends marked values through every tool and checks that none reach the log.
 - **The loader.** Reading the daily file, refusing a bad one, and swapping it in whole.
 
 ## How to run the tests
@@ -39,6 +40,12 @@ uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_
 - Whole numbers too large to be exact are refused as "must be a whole number".
 
 ## History
+
+### 2026-12-29 Outcome Counts
+
+The call log now says, for each call, which filters were used (names only), which kinds of note the answer carried and roughly how many opportunities matched, so repeated trouble can be found without keeping what anyone typed. Every note in the code has a fixed code (`deploy/grants-gov/src/notes.ts`), and a note without one fails the type check or `outcomes.test.ts`. The privacy notice says what is kept. Answers are unchanged.
+
+- **Verification:** 7 new tests. Worker 94 passed, loader 142 passed, shared edge 86 passed, type check and dry run clean.
 
 ### 2026-12-29 Bug-Hunt Round 1
 
