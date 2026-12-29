@@ -20,6 +20,9 @@ export interface Match {
   remarks: string[];
 }
 
+/** The remark when no name matched and these only have a word that starts with the text. */
+export const PARTIAL = "No agency has that exact name; these have a word that starts with it.";
+
 /** The spelling both sides are compared in: lower case, no punctuation, no "the", "and" or leading "U.S.", no
  * plural s on longer words, "X Department" as "department of X", and an embassy as the mission the file has. */
 function normal(text: string): string {
@@ -149,7 +152,7 @@ class Names {
     if (!found && plain.length >= 3 && !/^\s*[A-Z]{1,6}\s*$/.test(text)) {
       const start = /[^s]s\W*$/i.test(text) && !plain.endsWith("s") ? `${plain}s` : plain;
       found = this.hit(({agency, name}) => [name, normal(agency.topName ?? "")].some(each => ` ${each}`.includes(` ${start}`)),
-        ["No agency has that exact name; these have a word that starts with it."]);
+        [PARTIAL]);
     }
     if (!found) return {codes: [], named: [], remarks: []};
     const named = this.outermost(found.codes);

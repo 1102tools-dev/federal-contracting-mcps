@@ -1,0 +1,196 @@
+// What the tool-call log keeps about a call (src/outcomes.ts, src/notes.ts): filter
+// names, note codes and a rough count, all from fixed lists. Nothing a caller typed
+// and nothing from an answer may ever be in it.
+import assert from "node:assert/strict";
+import {readFileSync, readdirSync} from "node:fs";
+import type {DatabaseSync} from "node:sqlite";
+import {after, before, beforeEach, mock, test} from "node:test";
+import {resetDataVersions, resetOriginProbes} from "../../shared/edge.ts";
+import index from "../src/index.ts";
+import {keywordQuery} from "../src/keywords.ts";
+import {NOTES, UNLABELED, note, noteCode} from "../src/notes.ts";
+import {FILTERS, SCOPE_HEADER, SIZES, outcome} from "../src/outcomes.ts";
+import {publicDocs} from "../src/public-docs.ts";
+import {TOOLS} from "../src/tools.ts";
+import worker, {callTool} from "../src/worker.ts";
+import {d1} from "./d1.ts";
+import {NOON, addGrant, buildDatabase} from "./fixture.ts";
+
+before(() => mock.timers.enable({apis: ["Date"], now: NOON}));
+after(() => mock.timers.reset());
+beforeEach(() => { resetOriginProbes(); resetDataVersions(); });
+
+const ALL = ["posted", "forecasted", "closed", "archived"];
+const request = (name: string, args: unknown) => JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name, arguments: args}});
+const answer = (data: unknown, isError = false) => JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [], isError, ...(isError ? {} : {structuredContent: data})}});
+
+/** Every note an answer carries. */
+const notesOf = (data: any): string[] => [data.warning, data.contact?.note, ...(data.notes ?? []), ...(data.results ?? []).flatMap((r: any) => r.notes)].filter(Boolean);
+
+/** The hand-made records, with ones added for the notes they do not bring about. */
+function fullDatabase(): DatabaseSync {
+  const db = buildDatabase();
+  db.exec("BEGIN");
+  for (let id = 1000; id < 6200; id++) addGrant(db, {id, number: `N-${id}`, title: "Filler", post_date: "2026-12-02"});
+  for (let id = 7000; id < 7060; id++) addGrant(db, {id, number: "SAME-1", title: "Same", post_date: "2026-12-02"});
+  addGrant(db, {id: 8000, number: "LATE", title: "Late forecast", record_type: "forecast", post_date: "2019-01-01", est_close_date: "2019-06-15"});
+  addGrant(db, {id: 8001, number: "LONG", title: "x".repeat(255), description: `${"word ".repeat(3599)}Patri`, post_date: "2026-12-02"});
+  db.exec("COMMIT");
+  return db;
+}
+
+const search = (args: object): [string, object] => ["search_grants", args];
+const CALLS: [string, object][] = [
+  search({}), search({keywords: "", agency: " ", assistance_listing: ""}), search({agency: "Atlantis"}), search({agency: "NIH"}), search({agency: "Office"}), search({agency: "Oceani"}),
+  search({agency: "Bureau of Oce"}), search({agency: "'quoted' \"both\"\nlines"}),
+  search({keywords: "grants for cancer"}), search({keywords: "cancer -lung"}), search({keywords: "cancer OR lung | heart NEAR brain"}), search({keywords: "cancer|lung"}),
+  ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer'].map(keywords => search({keywords})),
+  search({eligibility: ["06"]}), search({closing_from: "2026-12-29"}), search({min_award_ceiling: 1}), search({limit: 1}), search({offset: 5000, limit: 100, statuses: ALL}),
+  search({offset: 50, keywords: "cancer"}), search({statuses: ["forecasted"]}), search({keywords: "LONG"}),
+  ...[101, 103, 105, 8000, 8001].map((opportunity_id): [string, object] => ["get_grant", {opportunity_id}]), ["get_grant", {opportunity_number: "SAME-1"}], ["get_grant", {opportunity_number: "dup-1"}],
+  ...["agency", "sub_agency", "eligibility", "status", "posted_year"].map((group_by): [string, object] => ["summarize_grants", {group_by, top: 1, statuses: ALL}]),
+  ["get_data_status", {}],
+];
+
+test("every note has a code: all answers' notes are counted, each under its own code, and every code is one a note can have", async () => {
+  const env = {DB: d1(fullDatabase())} as any;
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  const log = mock.method(console, "log", (line: string) => { lines.push(line); });
+  try {
+    for (const time of [NOON, NOON + 3 * 86_400_000]) {
+      mock.timers.setTime(time);
+      for (const [name, args] of CALLS) {
+        const {isError, structuredContent, content} = await callTool(name, args as any, env) as any;
+        assert.equal(isError, false, content[0].text);
+        for (const text of notesOf(structuredContent)) {
+          assert.notEqual(noteCode(text), UNLABELED, `no code in src/notes.ts for: ${text}`);
+          seen.add(noteCode(text));
+        }
+      }
+    }
+  } finally {
+    log.mock.restore();
+    mock.timers.setTime(NOON);
+  }
+  // note() logs a line when a note's words no longer fit the code it was made with.
+  assert.deepEqual(lines, []);
+  assert.deepEqual([...seen].sort(), Object.keys(NOTES).sort(), "add a call here that brings about the new note");
+});
+
+test("a note can only be made with a code, and one whose words don't fit it is reported by code alone", () => {
+  for (const file of readdirSync(new URL("../src/", import.meta.url))) {
+    if (file === "notes.ts") continue;
+    const source = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /\bas Note\b(?!\[)|note: ["'`]|notes\.(?:push|unshift)\(["'`\[(]/, `${file}: make notes with note(code, text)`);
+    for (const [, code] of source.matchAll(/\b(?:note|say)\("([^"]*)"/g)) assert.ok(Object.hasOwn(NOTES, code), code);
+  }
+  const lines: string[] = [];
+  const log = mock.method(console, "log", (line: string) => { lines.push(line); });
+  try {
+    assert.equal(note("default_statuses", "New words about secretword."), "New words about secretword.");
+  } finally { log.mock.restore(); }
+  assert.deepEqual(lines, ['{"event":"note_miscounted","code":"default_statuses"}']);
+  assert.equal(noteCode("New words about secretword."), UNLABELED);
+});
+
+test("what a note quotes never decides its code", () => {
+  for (const text of ["was ignored in keywords: every word must match", "This data is out of date: ", "For only one of these, use its code."]) {
+    for (const made of keywordQuery(`cancer -"${text}"`).notes) assert.equal(noteCode(made), "keywords_exclusion");
+    assert.equal(noteCode(`No agency name or code matched '${text}'.`), "agency_not_matched");
+    assert.equal(noteCode(`No close date is given. The posting says: ${text}`), "no_close_date");
+  }
+});
+
+test("the label: a rough count, filters by name, and note codes, each only where it applies", () => {
+  const {inputSchema} = TOOLS.find(tool => tool.name === "search_grants")!;
+  assert.deepEqual(FILTERS.search_grants, Object.keys(inputSchema.properties).filter(name => !["limit", "offset", "sort"].includes(name)).sort());
+  assert.deepEqual(FILTERS.summarize_grants, FILTERS.search_grants);
+  assert.deepEqual(Object.keys(FILTERS), ["search_grants", "summarize_grants"]);
+  const size = (total_matches: number) => outcome(request("search_grants", {}), answer({total_matches, notes: []}));
+  assert.deepEqual([0, 1, 9, 10, 99, 100, 90000].map(size), ["0", "1-9", "1-9", "10-99", "10-99", "100+", "100+"].map(s => `size=${s};filters=none`));
+  assert.equal(outcome(request("search_grants", {statuses: ["posted"], keywords: "x", agency: null, assistance_listing: "  ", limit: 5, sort: "newest", madeup: "x"}),
+    answer({total_matches: 3, notes: ["Not required in keywords: \"a\".", "brand new wording"], results: [{notes: ["No close date is given."]}, {notes: ["No close date is given."]}]})),
+  "size=1-9;filters=keywords,statuses;notes=keywords_filler_dropped,no_close_date,unlabeled");
+  assert.equal(outcome(request("search_grants", {keywords: "x"}), answer(null, true)), "filters=keywords", "a refused call");
+  assert.equal(outcome(request("get_grant", {opportunity_id: 1}), answer({notes: []})), null);
+  assert.equal(outcome(request("nope", {keywords: "x"}), answer(null, true)), null);
+  assert.equal(outcome(request("constructor", {}), answer(null, true)), null);
+  for (const odd of ["", "{", "[]", "null", '{"method":"tools/call"}', '{"method":"tools/call","params":7}', '{"method":"tools/list"}']) assert.equal(outcome(odd, odd), null, odd);
+  assert.equal(outcome(request("search_grants", ["keywords"]), "not json"), "filters=none");
+});
+
+/** Runs calls through the production Worker over an origin server with this database; returns the log lines. */
+async function logged(calls: [string, unknown][], options: {up?: boolean; cache?: boolean; headers?: Record<string, string>; extra?: Record<string, string>} = {}) {
+  const lines: any[] = [];
+  const own = {DB: d1(fullDatabase()), REQUEST_LIMITER: {limit: async () => ({success: true})}, RELEASE_SHA: "abc123"} as any;
+  const fetchMock = mock.method(globalThis, "fetch", (async (url: string, init: RequestInit) => {
+    if (options.up === false) throw new TypeError("fetch failed");
+    const response = await worker.fetch(new Request(url, init), own);
+    return new Response(response.body, {status: response.status, headers: {...Object.fromEntries(response.headers), "X-1102tools-Release": "abc123", ...options.extra}});
+  }) as any);
+  const log = mock.method(console, "log", (line: string) => { lines.push(JSON.parse(line)); });
+  const previous = (globalThis as any).caches;
+  const store = new Map<string, Response>();
+  if (options.cache) (globalThis as any).caches = {default: {match: async (key: Request) => store.get(key.url)?.clone(), put: async (key: Request, value: Response) => { store.set(key.url, value.clone()); }}};
+  const answers: any[] = [];
+  try {
+    const env = {...own, ORIGIN_URL: `https://outcomes-${Math.random()}.test`, ORIGIN_SECRET: "s3cret", OWN_CALLS_SECRET: "mine"};
+    for (const [name, args] of calls) {
+      const response = await index.fetch(new Request("https://grants-gov.1102tools.com/mcp", {method: "POST",
+        headers: {"Content-Type": "application/json", Accept: "application/json", "User-Agent": "Claude-User", ...options.headers}, body: request(name, args)}), env, {waitUntil() {}, passThroughOnException() {}} as any);
+      answers.push(await response.json());
+    }
+  } finally {
+    fetchMock.mock.restore();
+    log.mock.restore();
+    if (previous === undefined) delete (globalThis as any).caches;
+    else (globalThis as any).caches = previous;
+  }
+  return {lines: lines.filter(line => line.event === "tool_call"), all: lines, answers, own};
+}
+
+test("the log line has the label whichever side answers, on a kept answer too, and the answer is unchanged", async () => {
+  const call: [string, unknown] = ["search_grants", {keywords: "grants for cancer", agency: "NIH"}];
+  const label = "size=1-9;filters=agency,keywords;notes=agency_matched,attachments_not_searched,default_statuses,keywords_filler_dropped";
+  const {lines, answers, own} = await logged([call, call], {cache: true, extra: {[SCOPE_HEADER]: "from=elsewhere"}});
+  assert.deepEqual(lines.map(line => [line.backend, line.cache, line.result, line.scope]), [["origin", "miss", "ok", label], ["edge-cache", "hit", "ok", label]]);
+  const direct = await callTool("search_grants", call[1] as any, own);
+  for (const {result} of answers) assert.deepEqual(result, JSON.parse(JSON.stringify(direct)));
+  const backup = await logged([call, ["search_grants", {limit: 0, agency: "NIH"}], ["get_data_status", {}]], {up: false});
+  assert.deepEqual(backup.lines.map(line => [line.backend, line.result, line.mistake, line.setting, line.scope]),
+    [["backup", "ok", undefined, undefined, label], ["backup", "bad_input", "out_of_range", "limit", "filters=agency"], ["backup", "ok", undefined, undefined, undefined]]);
+  const own2 = await logged([call], {headers: {"X-1102tools-Own": "mine"}});
+  assert.deepEqual([own2.lines[0].client, own2.lines[0].scope], ["1102tools", label], "the owner's own calls stay marked as such");
+});
+
+test("nothing typed and nothing from an answer is ever logged: every word of the label is from a fixed list", async () => {
+  const typed = ["Zyxwort", "8675309", "2027-03-14", "19.471"];
+  const calls: [string, unknown][] = [
+    ...CALLS,
+    ["search_grants", {keywords: 'Zyxwort -"Zyxwort" the Zyx*wort', agency: "Zyxwort", posted_from: "2027-03-14", closing_to: "2027-03-14", min_award_ceiling: 8675309, assistance_listing: "19.471"}],
+    ["search_grants", {Zyxwort: "Zyxwort", "keywords=Zyxwort;notes": 1, eligibility: ["Zyxwort"], sort: "Zyxwort"}],
+    ["search_grants", {keywords: ["Zyxwort"], agency: {Zyxwort: 1}, categories: "Zyxwort", statuses: [8675309], cost_sharing: "Zyxwort"}],
+    ["summarize_grants", {group_by: "Zyxwort", keywords: "Zyxwort"}], ["summarize_grants", {group_by: "agency", agency: "Zyxwort"}],
+    ["get_grant", {opportunity_number: "Zyxwort"}], ["get_grant", {opportunity_id: 8675309}], ["get_data_status", {Zyxwort: 1}], ["Zyxwort", {keywords: "Zyxwort"}],
+  ];
+  const {lines, all} = await logged(calls);
+  assert.equal(lines.length, calls.length);
+  const words = {size: SIZES as readonly string[], filters: [...FILTERS.search_grants, "none"], notes: [...Object.keys(NOTES), UNLABELED]};
+  for (const {scope} of lines) {
+    for (const part of scope?.split(";") ?? []) {
+      const [kind, list] = part.split("=");
+      for (const word of list.split(",")) assert.ok(words[kind as keyof typeof words].includes(word), `${kind}: ${word}`);
+    }
+  }
+  assert.ok(lines.some(line => line.scope?.includes("agency_not_matched")));
+  // The rest of the record too, apart from the request's random ID and the times.
+  const kept = JSON.stringify(all.map(({rid, ms, origin_ms, server_ms, ...line}) => line));
+  for (const text of typed) assert.ok(!kept.includes(text), text);
+  // Titles, agencies, numbers and links of the records.
+  for (const text of ["Cancer research", "National Institutes", "PAR-26", "grants.gov/", "example.gov"]) assert.ok(!kept.includes(text), text);
+});
+
+test("the privacy notice says these labels are kept, and never what was entered", () => {
+  assert.ok(publicDocs["/privacy"].includes("roughly how many results it found, which filters were used (by name, such as agency, never what was entered), which standard notes the answer carried"));
+});

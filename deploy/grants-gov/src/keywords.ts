@@ -7,6 +7,7 @@
 // "organization". A word's plural or singular, and the joined, hyphenated and spaced
 // spellings of a compound, are added here, to the query.
 import {ToolError} from "./args.ts";
+import {note, type Note, type NoteCode} from "./notes.ts";
 
 // ---------- plurals ----------
 
@@ -146,11 +147,11 @@ interface Term {
 }
 
 /** `stemmed`: the index in use still holds word stems (one built before the index held whole words). */
-export function keywordQuery(keywords: string, stemmed = false): {match: string; notes: string[]} {
+export function keywordQuery(keywords: string, stemmed = false): {match: string; notes: Note[]} {
   const terms: Term[] = [];
   const ignored = new Set<string>();
-  const notes: string[] = [];
-  const note = (text: string) => { if (!notes.includes(text)) notes.push(text); };
+  const notes: Note[] = [];
+  const say = (code: NoteCode, text: string) => { if (!notes.some(made => made === text)) notes.push(note(code, text)); };
   let not = false; // the next term is one to leave out
   let group = false; // inside "-( ... )" or "NOT ( ... )"
   const add = (text: string, quoted: boolean, prefix: boolean, excluded: boolean, hyphenated = false) => {
@@ -160,7 +161,7 @@ export function keywordQuery(keywords: string, stemmed = false): {match: string;
     if (not && !quoted && parts.length === 1 && FILLER.has(parts[0].toLowerCase())) return;
     let star = prefix;
     if (star && parts.join("").length < 3) {
-      note(`* was ignored after ${JSON.stringify(parts.join(" "))}: it needs at least three letters or digits before it.`);
+      say("keywords_symbol_ignored", `* was ignored after ${JSON.stringify(parts.join(" "))}: it needs at least three letters or digits before it.`);
       star = false;
     }
     terms.push({parts, shown: parts.join(" ") + (star ? "*" : ""), quoted, hyphenated, prefix: star, excluded: excluded || not || group});
@@ -184,7 +185,7 @@ export function keywordQuery(keywords: string, stemmed = false): {match: string;
     if (excluded) word = word.slice(1);
     const field = word.match(FIELD);
     if (field) {
-      note(`${field[0]} was ignored in keywords: words are looked for in the title, description, opportunity number, agency name and assistance listing number together.`);
+      say("keywords_symbol_ignored", `${field[0]} was ignored in keywords: words are looked for in the title, description, opportunity number, agency name and assistance listing number together.`);
       word = word.slice(field[0].length);
       if (!word) {
         not ||= excluded;
@@ -192,14 +193,14 @@ export function keywordQuery(keywords: string, stemmed = false): {match: string;
       }
     }
     if (excluded && /^\p{N}/u.test(word)) {
-      note(`${JSON.stringify(typed)} was read as ${JSON.stringify(word)}, a number to look for; write NOT ${word} to leave it out.`);
+      say("keywords_symbol_ignored", `${JSON.stringify(typed)} was read as ${JSON.stringify(word)}, a number to look for; write NOT ${word} to leave it out.`);
       excluded = false;
     }
     for (const piece of word.split(":")) {
       if (/^(?:AND|OR|NOT|NEAR|or|not)$/.test(piece)) {
         // Models often write "a AND b"; every word is already required.
         if (piece === "NOT") not = true;
-        else if (piece === "not") note('"not" was left out of the search. To leave out a word, write -word or NOT word.');
+        else if (piece === "not") say("keywords_symbol_ignored", '"not" was left out of the search. To leave out a word, write -word or NOT word.');
         else if (piece !== "AND" && !group) ignored.add(piece.toUpperCase());
         continue;
       }
@@ -208,13 +209,13 @@ export function keywordQuery(keywords: string, stemmed = false): {match: string;
       for (const part of joined) {
         const bare = part.replace(/^[^\p{L}\p{N}*]+|[^\p{L}\p{N}\p{M}*]+$/gu, "").replace(/['\u2019]s$/iu, "");
         const inner = bare.replace(/\*+$/, "");
-        if (/[*?^~]/.test(inner)) note("*, ?, ^ and ~ were ignored inside or before a word in keywords; only a * at the end of a word works, for every word that starts that way.");
+        if (/[*?^~]/.test(inner)) say("keywords_symbol_ignored", "*, ?, ^ and ~ were ignored inside or before a word in keywords; only a * at the end of a word works, for every word that starts that way.");
         add(inner, false, inner !== bare, excluded, HYPHENATED.test(inner));
       }
     }
   }
-  if (not) note("NOT was ignored at the end of keywords: no word follows it.");
-  if ((text.match(/["\u201c\u201d]/g)?.length ?? 0) % 2) note("A quotation mark in keywords has no partner, so the words after it were not read as a phrase.");
+  if (not) say("keywords_symbol_ignored", "NOT was ignored at the end of keywords: no word follows it.");
+  if ((text.match(/["\u201c\u201d]/g)?.length ?? 0) % 2) say("keywords_symbol_ignored", "A quotation mark in keywords has no partner, so the words after it were not read as a phrase.");
 
   const wanted = terms.filter(term => !term.excluded);
   const left = terms.filter(term => term.excluded);
@@ -230,7 +231,7 @@ export function keywordQuery(keywords: string, stemmed = false): {match: string;
   if (!kept.length) kept = wanted;
   const small = [...new Set(wanted.filter(term => !kept.includes(term)).map(term => term.shown.toLowerCase()))].filter(word => word !== "and");
   if (small.length) {
-    note(`Not required in keywords: ${small.map(word => JSON.stringify(word)).join(", ")}. Every opportunity could carry ${small.length > 1 ? "such words" : "such a word"}; put a word in double quotes to require it.`);
+    say("keywords_filler_dropped", `Not required in keywords: ${small.map(word => JSON.stringify(word)).join(", ")}. Every opportunity could carry ${small.length > 1 ? "such words" : "such a word"}; put a word in double quotes to require it.`);
   }
 
   const query = (list: Term[]): string[] => {
@@ -254,10 +255,10 @@ export function keywordQuery(keywords: string, stemmed = false): {match: string;
     // One NOT over all of them: a chain of NOTs nests, and FTS5 limits the depth.
     const terms = left.flatMap(term => alternatives(term.parts, term.quoted ? null : otherSpelling(term.parts, term.hyphenated), term.prefix, stemmed));
     match = `(${match}) NOT ${anyOf([...new Set(terms)])}`;
-    note(`Opportunities that mention ${[...new Set(left.map(term => JSON.stringify(term.shown)))].join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.`);
+    say("keywords_exclusion", `Opportunities that mention ${[...new Set(left.map(term => JSON.stringify(term.shown)))].join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.`);
   }
   if (ignored.size) {
-    notes.unshift(`${[...ignored].join(" and ")} ${ignored.size === 1 ? "was" : "were"} ignored in keywords: every word must match. Run separate searches for alternatives.`);
+    notes.unshift(note("keywords_or_ignored", `${[...ignored].join(" and ")} ${ignored.size === 1 ? "was" : "were"} ignored in keywords: every word must match. Run separate searches for alternatives.`));
   }
   return {match, notes};
 }
