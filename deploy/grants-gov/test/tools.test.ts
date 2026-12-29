@@ -132,10 +132,10 @@ test("keywords: every word, phrases, word endings, numbers, listings, other spel
 test("nothing typed in keywords is read as query syntax", async () => {
   for (const keywords of ['"unclosed', "title:rural", "rural*", "(rural", "rural)", "^rural", "-rural", "a\u0000b", "'; DROP TABLE grants; --", "NEAR(a b)", '""rural""', "{x} : y", "+", '"', "AND"]) {
     const result = await call("search_grants", {keywords});
-    if (result.isError) assert.match(result.content[0].text, /keywords has no searchable words/, keywords);
+    if (result.isError) assert.match(result.content[0].text, /keywords (?:has no searchable words|only says what to leave out)/, keywords);
   }
-  assert.equal(keywordQuery('rural "mental health" B2').match, '"rural" AND "mental health" AND "B2"');
-  assert.equal(keywordQuery("co-operative").match, '("co operative" OR "cooperative")');
+  assert.equal(keywordQuery('rural "mental health" B2').match, '("rural" OR "rurals") AND ("mental health" OR "mental healths") AND "B2"');
+  assert.equal(keywordQuery("co-operative").match, '("co operative" OR "co operatives" OR "cooperative" OR "cooperatives")');
   assert.equal(await errorText("search_grants", {keywords: "?!"}), "keywords has no searchable words. Use words or numbers, e.g. rural health.");
 });
 

@@ -33,6 +33,7 @@ CREATE TABLE grant_cfda        (grant_id INTEGER NOT NULL, number TEXT NOT NULL,
 CREATE TABLE labels (kind TEXT NOT NULL, code TEXT NOT NULL, label TEXT NOT NULL, PRIMARY KEY (kind, code)) WITHOUT ROWID;
   -- kind: instrument | category | eligibility | opportunity_category | top_agency
 CREATE VIRTUAL TABLE grants_fts USING fts5(title, description, number, agency_name, cfda,
-  content='', contentless_delete=0, tokenize='porter unicode61 remove_diacritics 2');   -- rowid = grants.id
+  content='', contentless_delete=0, tokenize='unicode61 remove_diacritics 2');   -- rowid = grants.id
+  -- Whole words as written: src/keywords.ts adds plurals to each query, and knows an older index of word stems when it meets one.
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
   -- keys: file_date (YYYY-MM-DD), loaded_at (ISO UTC), total, current ('1' once a load is complete)
