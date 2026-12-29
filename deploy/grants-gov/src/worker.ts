@@ -3,7 +3,7 @@ import {MODERN_VERSION, executeModern, validateModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
 import {SERVER_INFO, accepts, callTool, isObject, validId, type Env} from "./rpc.ts";
-import {TOOLS, secondsLeftToday} from "./tools.ts";
+import {TOOLS, easternToday, secondsLeftToday} from "./tools.ts";
 
 export {callTool, type Env};
 
@@ -27,6 +27,17 @@ export const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_sec
 export const PER_MINUTE = 3000;
 /** The same for one Claude or ChatGPT server address whose calls carry no user ID: many people share it. */
 export const SHARED_ADDRESS_PER_MINUTE = 15000;
+
+/** An answer is dropped from every cache this long before midnight US Eastern (seconds): it can take up to
+ * the call deadline to reach the cache that keeps it, whose clock is its own. */
+const MIDNIGHT_MARGIN = 60;
+
+/** Keeps an answer from outliving the US Eastern day that began before `midnight` (ms), whose statuses it gives. */
+function capAt(midnight: number, response: Response): Response {
+  const left = Math.max(0, Math.floor((midnight - Date.now()) / 1000) - MIDNIGHT_MARGIN);
+  if (left < 3600) response.headers.set(EDGE_TTL_HEADER, String(left));
+  return response;
+}
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any; result?: unknown; error?: unknown};
 
@@ -158,6 +169,10 @@ export default {
       execute = async () => json(await handleMessage(message, env));
     }
 
+    // Statuses change at midnight US Eastern. Its time is worked out here, before any
+    // date is read, so a call that runs past midnight is not kept as the new day's.
+    const started = new Date();
+    const midnight = started.getTime() - started.getMilliseconds() + secondsLeftToday(started) * 1000;
     const answer = async (): Promise<Response> => {
       // Every tool is read-only; so the call count and the answer run side by side.
       const [allowed, response] = await Promise.all([
@@ -168,21 +183,21 @@ export default {
         await response.body?.cancel();
         return rateLimited(request, "Grants.gov", PER_MINUTE, waitUntil, body);
       }
-      // Statuses change at midnight US Eastern: no answer is kept past it.
-      const left = secondsLeftToday();
-      if (left < 3600) response.headers.set(EDGE_TTL_HEADER, String(left));
-      return response;
+      return capAt(midnight, response);
     };
-    return withEdgeCache(
+    const response = await withEdgeCache(
       body,
       {
         service: "grants-gov",
         ttl: 600,
-        release: env.RELEASE_SHA || SERVER_INFO.version,
+        // The day is part of the key, so an answer is only ever used again on the day it is for.
+        release: `${env.RELEASE_SHA || SERVER_INFO.version}:${easternToday(started)}`,
         variant: isModern ? MODERN_VERSION : "handshake",
         waitUntil,
       },
       answer,
     );
+    // A kept answer comes back without its limit, and the cache in front (shared/origin-front.ts) needs it.
+    return response.headers.get("X-1102tools-Cache") === "hit" ? capAt(midnight, response) : response;
   },
 } satisfies ExportedHandler<Env>;

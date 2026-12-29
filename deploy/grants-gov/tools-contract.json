@@ -27,7 +27,7 @@
       "readOnlyHint": true,
       "title": "Get a grant opportunity"
     },
-    "description": "Get one Grants.gov opportunity in full: description, status and dates, who can apply, funding instruments and categories, assistance listings, award amounts, cost sharing, agency contact, links, and estimated dates for a forecast.\n\nPass opportunity_id from search_grants results, or an opportunity_number. When several records have the same number, the answer lists them so one can be read by its opportunity_id. Attachments and application packages are not included; they are on the opportunity's Grants.gov page (link). The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
+    "description": "Get one Grants.gov opportunity in full: description, status and dates, who can apply, funding instruments and categories, assistance listings, award amounts, cost sharing, contact text and email, links, and estimated dates for a forecast.\n\nPass opportunity_id from search_grants results, or an opportunity_number. When several records have the same number, the answer lists them so one can be read by its opportunity_id. Attachments and application packages are not included, and the file has separate contact name and phone fields for forecasts only; for the rest, see the opportunity's Grants.gov page (link). The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -59,7 +59,7 @@
       "readOnlyHint": true,
       "title": "Search grant opportunities"
     },
-    "description": "Search federal grant opportunities (grants, cooperative agreements and other assistance) posted on Grants.gov, by keywords, agency, assistance listing, applicant type, category, status, dates, award size and cost sharing.\n\nAll filters combine. By default it covers opportunities open for applications and forecasts; set statuses to include closed or archived ones. Results come up to 100 per call with the total match count; use offset to page. Each result gives dates, eligibility, award amounts (0 usually means the agency stated none) and its Grants.gov link. Use get_grant for the full description and contacts, and summarize_grants for counts.\n\nThe data comes from Grants.gov's public daily file; data_as_of gives the file's date. It holds opportunity records only, not attachments, application packages or award results.",
+    "description": "Search federal grant opportunities (grants, cooperative agreements and other assistance) posted on Grants.gov, by keywords, agency, assistance listing, applicant type, category, status, dates, award size and cost sharing.\n\nAll filters combine. By default it covers opportunities open for applications and forecasts; set statuses to include closed or archived ones. Results come up to 100 per call with the total match count; use offset to page. Each result gives dates, eligibility, award amounts (0 usually means the agency stated none) and its Grants.gov link. Use get_grant for the full description and contacts, and summarize_grants for counts.\n\nThe data comes from Grants.gov's public daily file; data_as_of gives the file's date. It holds opportunity records only, not attachments, application packages or award results. Keywords are not matched against attachments; Grants.gov's own search does read them, so it can find more.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -71,7 +71,7 @@
         "agency": {
           "type": "string",
           "maxLength": 200,
-          "description": "Agency name or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. Matched as whole words against agency names, department names and agency codes; offices under a matching agency are included. The answer's notes name the agencies matched."
+          "description": "Agency name, abbreviation or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. An abbreviation or full name means that agency; other text is matched as whole words against agency and department names. Offices under a matching agency are included. The answer's notes name the agencies matched."
         },
         "assistance_listing": {
           "type": "string",
@@ -147,7 +147,7 @@
         "min_award_ceiling": {
           "type": "integer",
           "minimum": 0,
-          "description": "Lowest award ceiling to include, in whole dollars. Opportunities whose ceiling is blank or 0 are left out."
+          "description": "Lowest award ceiling to include, in whole dollars. 0 sets no minimum. Any higher minimum leaves out opportunities whose ceiling is blank or $0, and the answer's notes say how many."
         },
         "cost_sharing": {
           "type": "boolean",
@@ -161,7 +161,7 @@
             "closing_soonest",
             "largest_award"
           ],
-          "description": "relevance: best keyword match first (needs keywords). newest: most recently posted first. closing_soonest: next close date first, then opportunities with no close date, then past close dates. largest_award: highest award ceiling first. Default: relevance with keywords; otherwise closing_soonest, or newest when closed or archived opportunities are included."
+          "description": "relevance: best keyword match first (needs keywords). newest: most recently posted first. closing_soonest: next close date first, then forecasts by estimated close date, then opportunities with no close date, then forecasts whose estimated close date has passed, then past close dates. largest_award: highest award ceiling first. Default: relevance with keywords; otherwise closing_soonest, or newest when closed or archived opportunities are included."
         },
         "limit": {
           "type": "integer",
@@ -195,7 +195,7 @@
       "readOnlyHint": true,
       "title": "Summarize grant opportunities"
     },
-    "description": "Count Grants.gov opportunities grouped by agency, sub-agency, funding instrument, applicant type, funding category, status, posted year or assistance listing. Accepts the same filters as search_grants, e.g. open opportunities for small businesses by agency, or NIH opportunities by posted year with statuses set to all four.\n\nCounts are of opportunities, not awards or dollars. An opportunity that lists several values (applicant types, categories, instruments, assistance listings) is counted under each. The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
+    "description": "Count Grants.gov opportunities grouped by agency, sub-agency, funding instrument, applicant type, funding category, status, posted year or assistance listing. Accepts the same filters as search_grants, e.g. open opportunities for small businesses by agency, or NIH opportunities by posted year with statuses set to all four.\n\nCounts are of opportunities, not awards or dollars. An opportunity that lists several values (applicant types, categories, instruments, assistance listings) is counted under each, and sub-agency groups can overlap; total_matches is always the total. Keywords are not matched against attachments. The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -211,7 +211,7 @@
             "posted_year",
             "assistance_listing"
           ],
-          "description": "Field to group counts by. agency is the department or independent agency; sub_agency is the office that posted the opportunity."
+          "description": "Field to group counts by. agency is the whole department or independent agency, with every office under it. sub_agency is each agency code that posted opportunities, with the offices under it, so those groups can overlap (part_of names the group that holds one)."
         },
         "keywords": {
           "type": "string",
@@ -221,7 +221,7 @@
         "agency": {
           "type": "string",
           "maxLength": 200,
-          "description": "Agency name or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. Matched as whole words against agency names, department names and agency codes; offices under a matching agency are included. The answer's notes name the agencies matched."
+          "description": "Agency name, abbreviation or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. An abbreviation or full name means that agency; other text is matched as whole words against agency and department names. Offices under a matching agency are included. The answer's notes name the agencies matched."
         },
         "assistance_listing": {
           "type": "string",
@@ -297,7 +297,7 @@
         "min_award_ceiling": {
           "type": "integer",
           "minimum": 0,
-          "description": "Lowest award ceiling to include, in whole dollars. Opportunities whose ceiling is blank or 0 are left out."
+          "description": "Lowest award ceiling to include, in whole dollars. 0 sets no minimum. Any higher minimum leaves out opportunities whose ceiling is blank or $0, and the answer's notes say how many."
         },
         "cost_sharing": {
           "type": "boolean",
