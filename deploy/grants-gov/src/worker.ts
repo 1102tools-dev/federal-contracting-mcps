@@ -10,7 +10,7 @@ export {callTool, type Env};
 // Stateless MCP over streamable HTTP with JSON responses, in both protocol
 // eras: initialize-handshake versions here, 2026-07-28 in modern.ts. The origin
 // server runs this over its database (src/origin.ts); the Worker in front
-// (src/index.ts) runs it only when that server is down.
+// (src/index.ts) runs it over D1 only while that server cannot answer.
 
 const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const CAPABILITIES = {
