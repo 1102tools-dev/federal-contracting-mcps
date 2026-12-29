@@ -1,6 +1,6 @@
 """Scheduled production check for every hosted MCP service.
 
-For each service in deploy/services.json (USAspending, eCFR, Acquisition.gov):
+For each service in deploy/services.json (USAspending, eCFR, Acquisition.gov, Grants.gov):
 /health is ok, initialize answers, and one representative tool call succeeds
 upstream. SAM.gov (its own Worker + D1, archive and attachments on the Origin)
 is checked by check_sam_native. Prints a Markdown report; exits 1 if any check
@@ -11,7 +11,7 @@ Services with an "origin" run on the Origin server (deploy/origin). The Worker
 uses it when it runs the Worker's release or the one before it (so a release
 does not fall back while the Origin rebuilds), and otherwise falls back per
 FALLBACK, which decides how bad that is:
-  - "unavailable" (none today; deploy/shared/origin-front.ts backup: false):
+  - "unavailable" (Grants.gov; deploy/shared/origin-front.ts backup: false):
     no fallback, every tool call is answered "temporarily unavailable", so the
     run fails at once.
   - "pass-through" (eCFR, Acquisition.gov): the Worker asks the government
@@ -41,7 +41,7 @@ Data freshness:
     date, limit EXCLUSIONS_MAX_AGE_HOURS. (Counting from midnight, as the Worker's
     stale flag does, would fail every day from 12:00 UTC until the new file loads.)
   - SAM entities: the monthly file within ENTITIES_MAX_AGE_DAYS.
-  - eCFR, Acquisition.gov, and https://1102tools.com/data/usage.json (updated by
+  - eCFR, Acquisition.gov, Grants.gov (its daily file's date), and https://1102tools.com/data/usage.json (updated by
     the Origin) within their windows.
   - SAM loads (sam-loads): the newest sam-opportunities-load run whose load job
     succeeded is at most SAM_LOAD_MAX_AGE_HOURS old (needs GH_TOKEN with actions:
@@ -85,7 +85,7 @@ COPY_PIIDS = [
     'HHSN31600002', 'SECHQ116C0032',
 ]
 UPSTREAM = {"usaspending": "USAspending.gov", "usaspending-copy": "USAspending.gov", "ecfr": "eCFR.gov",
-            "acquisition-gov": "Acquisition.gov", "sam-gov": "SAM.gov"}
+            "acquisition-gov": "Acquisition.gov", "grants-gov": "Grants.gov", "sam-gov": "SAM.gov"}
 SAM_NATIVE_BASE = "https://sam.1102tools.com"
 USAGE_DATA_URL = "https://1102tools.com/data/usage.json"
 # SAM posts the daily opportunities file ~04:30 UTC and it loads by ~06:20, so a loaded_at older
@@ -100,11 +100,12 @@ ENTITIES_MAX_AGE_DAYS = 40
 SAM_LOAD_MAX_AGE_HOURS = 5  # loads every 2 hours
 SAM_LOAD_WORKFLOW = "sam-opportunities-load.yml"
 ACQUISITION_MAX_AGE_HOURS = 48
+GRANTS_GOV_MAX_FILE_AGE_DAYS = 3  # posted daily
 ECFR_MAX_AGE_DAYS = 10
 USAGE_MAX_AGE_HOURS = 36
 # What users get when a service's Worker does not use its Origin (deploy/shared/origin-front.ts
 # backup: false, and the Workers' own pass-through); every other Origin service falls back to a container.
-FALLBACK = {"acquisition-gov": "pass-through", "ecfr": "pass-through"}
+FALLBACK = {"acquisition-gov": "pass-through", "ecfr": "pass-through", "grants-gov": "unavailable"}
 FALLBACK_TEXT = {"unavailable": "users get \"temporarily unavailable\"",
                  "pass-through": "the Worker asks the government API itself",
                  "container": "a paid container serves"}
@@ -128,7 +129,7 @@ class ServiceDown(RuntimeError):
 
 
 class DataStale(RuntimeError):
-    """Hosted data (SAM opportunities and archive, eCFR, Acquisition.gov, usage.json) is older than its freshness window."""
+    """Hosted data (SAM opportunities and archive, eCFR, Acquisition.gov, Grants.gov, usage.json) is older than its freshness window."""
 
 
 class OriginDown(RuntimeError):
@@ -271,6 +272,8 @@ def check(slug, service):
         detail += "; " + _check_date_age_days("eCFR", (data or {}).get("up_to_date_as_of"), ECFR_MAX_AGE_DAYS)
     if slug == "acquisition-gov":
         detail += "; " + _check_age_hours("Acquisition.gov", (data or {}).get("retrieved_at"), ACQUISITION_MAX_AGE_HOURS)
+    if slug == "grants-gov":
+        detail += "; " + _check_date_age_days("Grants.gov", (data or {}).get("file_date"), GRANTS_GOV_MAX_FILE_AGE_DAYS)
     return detail
 
 
