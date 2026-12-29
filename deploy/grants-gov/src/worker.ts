@@ -24,9 +24,9 @@ const CAPABILITIES = {
 export const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_seconds: 55};
 
 /** Tool calls a minute for one person or address. */
-export const PER_MINUTE = 600;
+export const PER_MINUTE = 3000;
 /** The same for one Claude or ChatGPT server address whose calls carry no user ID: many people share it. */
-export const SHARED_ADDRESS_PER_MINUTE = 3000;
+export const SHARED_ADDRESS_PER_MINUTE = 15000;
 
 type Message = {jsonrpc?: unknown; id?: unknown; method?: unknown; params?: any; result?: unknown; error?: unknown};
 

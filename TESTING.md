@@ -1,13 +1,13 @@
 # Testing & Verification
 
-This repository runs over **6,000 automated offline tests** across nine local Python MCP packages (`servers/`), their Cloudflare Workers (`deploy/`), shared edge and pacing layers (`deploy/shared/`, `shared/`), and scripts (`scripts/`, `tests/`).
+This repository runs over **6,000 automated offline tests** across the local Python MCP packages (`servers/`), their Cloudflare Workers (`deploy/`), shared edge and pacing layers (`deploy/shared/`, `shared/`), and scripts (`scripts/`, `tests/`).
 
 ## Verification layers
 
 - **Offline regression suites:** Deterministic Python (`pytest`) and Cloudflare Worker (`node --test` against mock bindings) tests run on every change without touching live government APIs.
 - **Schema contract parity:** Each hosted Worker pins `tools-contract.json` and verifies exact tool names, descriptions, and parameter schemas against its local Python server (`scripts/check_hosted_contract.py`).
 - **Daily CI against the newest MCP SDK:** Automated workflows run offline suites against current MCP SDK releases so upstream SDK changes do not silently mask tool errors.
-- **Live health checks (every 30 minutes):** `scripts/check_hosted_health.py` checks `/health`, deployed `release_sha`, data freshness, and live tool lookups across all five hosted endpoints.
+- **Live health checks (every 30 minutes):** `scripts/check_hosted_health.py` checks `/health`, deployed `release_sha`, data freshness, and live tool lookups across the hosted endpoints.
 - **Adversarial audits:** Periodic read-only P0/P1 code audits, live edge probes, and security red-team checks.
 
 ## Dated Audit & Verification Log

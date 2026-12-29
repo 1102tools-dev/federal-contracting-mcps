@@ -10,7 +10,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SERVERS = ["sam-gov", "usaspending", "ecfr", "acquisition-gov", "grants-gov"]
-EXACT_PER_MINUTE = {"sam-gov": 600, "usaspending": 120, "ecfr": 600, "acquisition-gov": 600, "grants-gov": 600}
+EXACT_PER_MINUTE = {"sam-gov": 600, "usaspending": 120, "ecfr": 600, "acquisition-gov": 600, "grants-gov": 3000}
 
 
 def _limits(text: str) -> list[int]:
@@ -24,7 +24,7 @@ def test_flood_guard_far_above_the_waiting_line(server):
     assert all(n >= 10 * EXACT_PER_MINUTE[server] for n in limits), f"{server}: REQUEST_LIMITER {limits}"
 
 
-SHARED_PER_MINUTE = {"sam-gov": 1500, "ecfr": 3000, "acquisition-gov": 3000, "grants-gov": 3000}
+SHARED_PER_MINUTE = {"sam-gov": 1500, "ecfr": 3000, "acquisition-gov": 3000, "grants-gov": 15000}
 
 
 @pytest.mark.parametrize("server", list(SHARED_PER_MINUTE))

@@ -104,7 +104,7 @@ test("public pages need no origin server", async () => {
   });
 });
 
-test("the exact limit: 600 calls a minute, 30 seconds of calls held in line, and the next is turned away before the origin server sees it", async () => {
+test("the exact limit: 3000 calls a minute, 30 seconds of calls held in line, and the next is turned away before the origin server sees it", async () => {
   const objects = new Map<string, RateCounter>();
   const asked: {id: string; input: string; body: string}[] = [];
   const hit = (id: string, input: string, body: string) => {
@@ -121,12 +121,12 @@ test("the exact limit: 600 calls a minute, 30 seconds of calls held in line, and
       const shared = env({RATE_COUNTER});
       assert.equal((await index.fetch(call("get_data_status"), shared, ctx)).headers.get(TURNED_AWAY_HEADER), null);
       const [first] = asked;
-      assert.equal(JSON.parse(first.body).limit, 600);
-      // The rest of the minute's calls, and the 300 that wait in line, straight to the counter.
-      for (let i = 1; i < 900; i++) assert.equal((await hit(first.id, first.input, first.body)).status, 204, String(i));
+      assert.equal(JSON.parse(first.body).limit, 3000);
+      // The rest of the minute's calls, and the 1,500 that wait in line, straight to the counter.
+      for (let i = 1; i < 4500; i++) assert.equal((await hit(first.id, first.input, first.body)).status, 204, String(i));
       const over = await index.fetch(call("get_data_status"), shared, ctx);
       assert.equal(over.headers.get(TURNED_AWAY_HEADER), "1");
-      assert.match((await over.json() as any).result.content[0].text, /limit of 600 calls per minute/);
+      assert.match((await over.json() as any).result.content[0].text, /limit of 3000 calls per minute/);
       assert.equal(urls.filter(url => url.endsWith("/mcp")).length, 1, urls.join());
     });
   } finally {

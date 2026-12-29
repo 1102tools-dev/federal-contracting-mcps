@@ -2442,3 +2442,14 @@ test("withinOriginLimit counts a shared Claude or ChatGPT address only when give
   await withinOriginLimit(from("8.8.8.8"), body, env, 60, undefined, 600);
   assert.deepEqual(seen, [600, 60]);
 });
+
+test("a hosted-only server's limit, busy and down messages don't point to a local install", async () => {
+  const body = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_grants", arguments: {}}})).buffer as ArrayBuffer;
+  const request = new Request("https://grants-gov.example/mcp", {method: "POST", headers: {"CF-Connecting-IP": "203.0.113.77"}});
+  const limited = await (await rateLimited(request, "Grants.gov", 3000, undefined, body)).json() as any;
+  assert.equal(limited.result.content[0].text, "You've reached the hosted Grants.gov limit of 3000 calls per minute from your connection. Wait 60 seconds, then try again.");
+  const down = await explainUnavailable(body, "Grants.gov").json() as any;
+  assert.equal(down.result.content[0].text, "The hosted Grants.gov server is temporarily unavailable. Wait 60 seconds, then try again.");
+  const other = await explainUnavailable(body, "eCFR").json() as any;
+  assert.match(other.result.content[0].text, /install it locally/);
+});
