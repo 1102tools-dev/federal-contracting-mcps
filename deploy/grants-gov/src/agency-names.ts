@@ -4,11 +4,17 @@
 // agencies.ts reads both sides of this list with the same normalizing, so
 // case, dots, "&", "the", "U.S." and plurals need no entries of their own.
 
+/** Offices of one department that Grants.gov also files under others' codes since 2026. Every opportunity under these codes has an
+ * Education assistance listing (84). A search for the department has them; so has one for the department they are filed under. */
+export const FILED_ELSEWHERE: Record<string, string[]> = {ED: ["DOL-OCTAE", "DOL-OESE", "DOL-OPE", "HHS-OESE", "HHS-OPE"]};
+
 /** Codes to search, each with everything under it, and the names that mean them. A code ending in * is a start of a code. */
 export const NAMES: [codes: string[], names: string[]][] = [
   // Departments and agencies filed under more than one top-level code, or under one that is not their abbreviation.
-  [["HHS", "ARPAH"], ["HHS", "Department of Health and Human Services", "Health and Human Services"]],
+  [["HHS", "ARPAH"], ["HHS", "DHHS", "Department of Health and Human Services", "Health and Human Services"]],
   [["DOE", "PAMS"], ["DOE", "Energy", "Department of Energy"]],
+  [["ED", ...FILED_ELSEWHERE.ED], ["ED", "Education", "Department of Education"]],
+  [["VA"], ["VA", "Veterans Affairs", "Department of Veterans Affairs", "Veterans Administration"]],
   [["USDOJ"], ["DOJ", "Justice", "Department of Justice"]],
   [["USDOT"], ["Treasury", "Department of the Treasury"]],
   [["DOD"], ["DOW", "War", "Department of War", "Defense", "Department of Defense"]],
@@ -161,26 +167,58 @@ export const NAMES: [codes: string[], names: string[]][] = [
   [["NASA-GRC"], ["GRC"]],
 ];
 
-/** Well-known offices with no code of their own: Grants.gov files their opportunities under the codes given. */
-export const FILED_UNDER: [codes: string[], offices: [abbreviation: string, name: string][]][] = [
+export interface Office {
+  short: string;
+  name: string;
+  /** Other ways its name is written. */
+  also?: string[];
+  /** Assistance listings that are this office's alone, checked against the opportunities that have only one listing. */
+  listings?: string[];
+}
+
+/** Well-known offices with no code of their own. Grants.gov files their opportunities under the codes given, so
+ * those that name the office, or have one of its listings, are the ones to find. "*" is every code. */
+export const FILED_UNDER: [codes: string[], offices: Office[]][] = [
   [["HHS-NIH11"], [
-    ["NCI", "National Cancer Institute"], ["NEI", "National Eye Institute"], ["NHLBI", "National Heart, Lung, and Blood Institute"],
-    ["NHGRI", "National Human Genome Research Institute"], ["NIA", "National Institute on Aging"], ["NIAAA", "National Institute on Alcohol Abuse and Alcoholism"],
-    ["NIAID", "National Institute of Allergy and Infectious Diseases"], ["NIAMS", "National Institute of Arthritis and Musculoskeletal and Skin Diseases"],
-    ["NIBIB", "National Institute of Biomedical Imaging and Bioengineering"], ["NICHD", "Eunice Kennedy Shriver National Institute of Child Health and Human Development"],
-    ["NIDCD", "National Institute on Deafness and Other Communication Disorders"], ["NIDCR", "National Institute of Dental and Craniofacial Research"],
-    ["NIDDK", "National Institute of Diabetes and Digestive and Kidney Diseases"], ["NIDA", "National Institute on Drug Abuse"],
-    ["NIEHS", "National Institute of Environmental Health Sciences"], ["NIGMS", "National Institute of General Medical Sciences"],
-    ["NIMH", "National Institute of Mental Health"], ["NIMHD", "National Institute on Minority Health and Health Disparities"],
-    ["NINDS", "National Institute of Neurological Disorders and Stroke"], ["NINR", "National Institute of Nursing Research"],
-    ["NLM", "National Library of Medicine"], ["FIC", "Fogarty International Center"], ["NCATS", "National Center for Advancing Translational Sciences"],
-    ["NCCIH", "National Center for Complementary and Integrative Health"],
+    {short: "NCI", name: "National Cancer Institute", listings: ["93.393", "93.394", "93.395", "93.396", "93.397", "93.398", "93.399"]},
+    {short: "NEI", name: "National Eye Institute", listings: ["93.867"]},
+    {short: "NHLBI", name: "National Heart, Lung, and Blood Institute", listings: ["93.837", "93.838", "93.839", "93.840"]},
+    {short: "NHGRI", name: "National Human Genome Research Institute", listings: ["93.172"]},
+    {short: "NIA", name: "National Institute on Aging", listings: ["93.866"]},
+    {short: "NIAAA", name: "National Institute on Alcohol Abuse and Alcoholism", listings: ["93.273", "93.891"]},
+    {short: "NIAID", name: "National Institute of Allergy and Infectious Diseases", listings: ["93.855", "93.856"]},
+    {short: "NIAMS", name: "National Institute of Arthritis and Musculoskeletal and Skin Diseases", listings: ["93.846"]},
+    {short: "NIBIB", name: "National Institute of Biomedical Imaging and Bioengineering", listings: ["93.286"]},
+    {short: "NICHD", name: "National Institute of Child Health and Human Development", also: ["Eunice Kennedy Shriver National Institute of Child Health and Human Development"], listings: ["93.865"]},
+    {short: "NIDCD", name: "National Institute on Deafness and Other Communication Disorders", listings: ["93.173"]},
+    {short: "NIDCR", name: "National Institute of Dental and Craniofacial Research", listings: ["93.121"]},
+    {short: "NIDDK", name: "National Institute of Diabetes and Digestive and Kidney Diseases", listings: ["93.847", "93.849"]},
+    {short: "NIDA", name: "National Institute on Drug Abuse", also: ["National Institute of Drug Abuse"], listings: ["93.279"]},
+    {short: "NIEHS", name: "National Institute of Environmental Health Sciences", listings: ["93.113", "93.142", "93.143"]},
+    {short: "NIGMS", name: "National Institute of General Medical Sciences", listings: ["93.859"]},
+    {short: "NIMH", name: "National Institute of Mental Health", listings: ["93.242"]},
+    {short: "NIMHD", name: "National Institute on Minority Health and Health Disparities", listings: ["93.307"]},
+    {short: "NINDS", name: "National Institute of Neurological Disorders and Stroke", listings: ["93.853"]},
+    {short: "NINR", name: "National Institute of Nursing Research", listings: ["93.361"]},
+    {short: "NLM", name: "National Library of Medicine", listings: ["93.879"]},
+    {short: "FIC", name: "Fogarty International Center", listings: ["93.989"]},
+    {short: "NCATS", name: "National Center for Advancing Translational Sciences", listings: ["93.350"]},
+    {short: "NCCIH", name: "National Center for Complementary and Integrative Health", listings: ["93.213"]},
   ]],
-  [["ED"], [["IES", "Institute of Education Sciences"], ["OSERS", "Office of Special Education and Rehabilitative Services"]]],
-  [["DOC-NOAA", "DOC-DOCNOAAERA"], [["NWS", "National Weather Service"], ["NMFS", "National Marine Fisheries Service"]]],
-  [["DOD-AMC"], [["ARO", "Army Research Office"], ["ARL", "Army Research Laboratory"]]],
-  [["NARA"], [["NHPRC", "National Historical Publications and Records Commission"]]],
+  [["HHS-OPHS"], [{short: "OMH", name: "Office of Minority Health"}]],
+  [["HHS-ACL", "ED"], [{short: "NIDILRR", name: "National Institute on Disability, Independent Living, and Rehabilitation Research"}]],
+  [["ED"], [{short: "IES", name: "Institute of Education Sciences"}, {short: "OSERS", name: "Office of Special Education and Rehabilitative Services"}]],
+  [["DOE-GFO", "DOE-NETL", "DOE-01"], [{short: "EERE", name: "Office of Energy Efficiency and Renewable Energy", also: ["Energy Efficiency and Renewable Energy"]}]],
+  [["DOC-NOAA", "DOC-DOCNOAAERA"], [{short: "NWS", name: "National Weather Service"}, {short: "NMFS", name: "National Marine Fisheries Service"}]],
+  [["DOD-AMC"], [{short: "ARO", name: "Army Research Office"}, {short: "ARL", name: "Army Research Laboratory"}]],
+  [["NARA"], [{short: "NHPRC", name: "National Historical Publications and Records Commission"}]],
+  // A network of many agencies and universities.
+  [["*"], [{short: "CESU", name: "Cooperative Ecosystem Studies Units", also: ["CESUs", "Cooperative Ecosystem Studies Unit", "Cooperative Ecosystem Studies"]}]],
 ];
+
+/** Words that many agencies have in their names. Text of these alone names none of them. */
+export const GENERAL = new Set(("administration agency agencies branch bureau center command commission corporation council department directorate division federal "
+  + "foundation government institute institutes national office offices program programs service services").split(" "));
 
 /** A code that reads as another agency's abbreviation, and what is said about it. */
 export const MISREAD: [code: string, remark: string] =
@@ -189,6 +227,8 @@ export const MISREAD: [code: string, remark: string] =
 /** Agencies whose older records are filed elsewhere, and what is said when one is searched. */
 export const REMARKS: Record<string, string> = {
   "DOC-NOAA": "Hundreds of older NOAA opportunities are filed only under the Department of Commerce itself; to reach them, search agency DOC with NOAA in keywords.",
+  ...Object.fromEntries([["OCTAE", "Office of Career, Technical, and Adult Education"], ["OESE", "Office of Elementary and Secondary Education"], ["OPE", "Office of Postsecondary Education"]]
+    .flatMap(([short, name]) => ["DOL", "HHS"].map(top => [`${top}-${short}`, `Older ${short} opportunities are filed under the Department of Education itself; to reach them, search agency ED with "${name}" in keywords.`]))),
 };
 
 /** Top-level codes that belong to another one's department or agency, for counts by agency. */

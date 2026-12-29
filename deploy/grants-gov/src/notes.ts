@@ -13,6 +13,10 @@ export const NOTES = {
   // Agencies
   agency_blank: /^agency was blank, /,
   agency_not_matched: /^No agency name or code matched /,
+  agency_too_general: /^agency ['"][^]*['"] is too general, so it matched nothing: /,
+  agency_without_code: /^[A-Z][^()]* \([A-Z]+\) has no agency code on Grants\.gov\. /,
+  agency_filed_elsewhere: /^\d+ of the matches (?:is a|are) [A-Za-z ]+ opportunit(?:y|ies) that Grants\.gov files under other departments' codes /,
+  agency_list: /^agency ['"][^]*['"] was read as a list, and opportunities from any agency in it are included: /,
   agency_partial_name: /^agency ['"][^]* No agency has that exact name; these have a word that starts with it\./,
   agency_ambiguous: /^agency ['"][^]* For only one of these, use its code\./,
   agency_matched: /^agency ['"][^]* matched /,
@@ -44,7 +48,7 @@ export const NOTES = {
   number_shared: /^\d+ records have this opportunity number\./,
   number_list_cut: /^Only the newest \d+ are listed\./,
   // Groups
-  groups_overlap: /^Each count includes the offices under that agency, /,
+  groups_overlap: /^Each count includes the offices under that agency[,.] /,
   whole_departments: /^Each group is a whole department or independent agency, /,
   counted_under_each: /^An opportunity that lists several values is counted under each, /,
   in_no_group: /^\d+ matching opportunit(?:y gives|ies give) no /,

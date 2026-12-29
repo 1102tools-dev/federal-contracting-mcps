@@ -147,8 +147,12 @@ test("agency matches names, codes and departments, with the offices under them",
   const answer = await data("search_grants", {agency: "NIH"});
   assert.ok(answer.notes.includes("agency 'NIH' matched National Institutes of Health, Department of Health and Human Services (HHS-NIH11)."));
   // Several agencies: each is named with its code, and the note says how to narrow.
-  assert.ok((await data("search_grants", {agency: "Office"})).notes.includes("agency 'Office' matched Golden Field Office, Department of Energy (DOE-GFO); "
-    + "Office of Science, Department of Energy - Office of Science (PAMS-SC). For only one of these, use its code."));
+  const water = buildDatabase();
+  for (const [id, agency_code, agency_name] of [[401, "DOI-BOR", "Water Office"], [402, "DOI-USGS1", "Water Survey"]] as const) {
+    addGrant(water, {id, number: `W-${id}`, title: "Wells", agency_code, agency_name, top_agency_code: "DOI", top_agency_name: "Department of the Interior", post_date: "2026-12-01"});
+  }
+  assert.ok((await data("search_grants", {agency: "Water"}, d1(water))).notes.includes("agency 'Water' matched Water Office, Department of the Interior (DOI-BOR); "
+    + "Water Survey, Department of the Interior (DOI-USGS1). For only one of these, use its code."));
   const none = await data("search_grants", {agency: "Atlantis"});
   assert.equal(none.total_matches, 0);
   assert.ok(none.notes.includes("No agency name or code matched 'Atlantis'. Try a department name, a sub-agency name or a code such as HHS-NIH11. Top-level codes: DOE, DOI, HHS, PAMS."));
