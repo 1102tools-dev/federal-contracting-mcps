@@ -4205,7 +4205,7 @@ _track_running_tool_on_all_tools()
 # Hosted edition (usaspending.1102tools.com)
 # ---------------------------------------------------------------------------
 #
-# The hosted server offers the 23 tools people use; the local package (stdio,
+# The hosted server offers the 24 tools people use; the local package (stdio,
 # this module's main()) keeps every tool. Only the hosted HTTP app (http.py)
 # turns the hosted edition on, per request, so nothing a local user sets can
 # hide tools. A hosted call to a tool that is no longer offered (an old saved
