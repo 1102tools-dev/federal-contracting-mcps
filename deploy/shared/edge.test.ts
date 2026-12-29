@@ -4,7 +4,7 @@ import {test} from "node:test";
 import {readFileSync} from "node:fs";
 import {FailoverBudget, MinuteCounter, PacedCounter, RateCounter, WAIT_HEADER} from "./rate-counter.ts";
 import {originFront} from "./origin-front.ts";
-import {WALL_HEADER, UPSTREAM_STATUS_HEADER, ORIGIN_FAILURE_HEADER, upstreamBlocked, exactCount, logTurnedAway, callResult, mistakeIn, SETTING_NAMES, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache, FAILOVER_BLOCK_SECONDS, FAILOVER_COOLDOWN_SECONDS, FAILOVER_MAX_COOLDOWN_SECONDS, failoverFetch, failoverPace, failoverRefused, failoverTurn, noteFailoverPushback, resetFailover} from "./edge.ts";
+import {WALL_HEADER, UPSTREAM_STATUS_HEADER, ORIGIN_FAILURE_HEADER, upstreamBlocked, upstreamStatus, exactCount, logTurnedAway, callResult, mistakeIn, SETTING_NAMES, clientApp, programName, fetchWithRetry, isContainerFailure, isOriginFailure, listenAtEdge, logToolCall, explainUnavailable, TURNED_AWAY_HEADER, type CounterNamespace, originFirst, resetOriginProbes, isAiPlatform, toolName, withEdgeCache, withToolCallLog, withinLimit, withinLocalLimit, withinExactLimit, withinOriginLimit, originLimited, rateLimited, explainCapacity, isAiPlatformLive, resetLiveRanges, OPENAI_RANGES_URL, metaKeys, chatgptUser, readBounded, MAX_BODY_BYTES, MAX_RESULT_BYTES, isAuthenticatedMonitor, markOwnCall, sanitizeForwardHeaders, REQUEST_ID_HEADER, FALLBACK_EDGE_TTL, FRESHNESS_EDGE_TTL, HANDSHAKE_TTL_MS, originReleaseFit, DATA_VERSION_HEADER, resetDataVersions, type EdgeAnswerCache, FAILOVER_BLOCK_SECONDS, FAILOVER_COOLDOWN_SECONDS, FAILOVER_MAX_COOLDOWN_SECONDS, failoverFetch, failoverPace, failoverRefused, failoverTurn, noteFailoverPushback, resetFailover} from "./edge.ts";
 
 // Tests never reach openai.com: the live AI-platform list download fails unless a test mocks it.
 const networkFetch = globalThis.fetch;
@@ -2232,7 +2232,7 @@ test("failoverRefused answers in plain words, in the per-minute limits' shape, a
   assert.equal(answer.id, 7);
   assert.equal(answer.result.isError, true);
   assert.equal(answer.result.content[0].text,
-    "USAspending answers are coming straight from USAspending right now, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
+    "The hosted USAspending server is undergoing maintenance and is operating at a reduced rate. Try again in about a minute.");
   assert.deepEqual(JSON.parse(lines[0]), {event: "turned_away", service: "usaspending", wall: "failover", tool: "search_awards", client: "claude"});
   assert.equal(lines.length, 1, "a cooldown answer is logged as a tool call, not turned away");
   // A cooldown is the government's doing: logged like other calls, as an upstream error.
@@ -2240,8 +2240,8 @@ test("failoverRefused answers in plain words, in the per-minute limits' shape, a
   assert.equal(cooling.headers.get(WALL_HEADER), "source");
   assert.equal(cooling.headers.get("Retry-After"), "150");
   const text = await cooling.text();
-  assert.match(JSON.parse(text).result.content[0].text, /USAspending is limiting requests for now\. This is on the government's side; try again in about 3 minutes\.$/);
-  assert.deepEqual(callResult(text), {result: "upstream_error", upstream: 429});
+  assert.equal(JSON.parse(text).result.content[0].text, "The hosted USAspending server is undergoing maintenance and is operating at a reduced rate. Try again in about 3 minutes.");
+  assert.deepEqual(callResult(text, upstreamStatus(cooling.headers)), {result: "upstream_error", upstream: 429});
   // Anything but a tool call gets a JSON-RPC error.
   const list = failoverRefused(new TextEncoder().encode('{"jsonrpc":"2.0","id":1,"method":"tools/list"}').buffer as ArrayBuffer, pace, {reason: "failover", retryAfter: 60});
   assert.equal(list.status, 429);
@@ -2317,7 +2317,7 @@ test("originFront paces only the pass-through: the origin server's answers never
     assert.equal((await first.json() as any).result.isError, false);
     const second = await front(post(), env);
     assert.equal(second.headers.get(WALL_HEADER), "failover");
-    assert.match((await second.json() as any).result.content[0].text, /^Acquisition\.gov answers are coming straight from acquisition\.gov right now/);
+    assert.match((await second.json() as any).result.content[0].text, /^The hosted Acquisition\.gov server is undergoing maintenance and is operating at a reduced rate\./);
     // The first pass-through call read the site once; the refused one never did.
     assert.equal(mock.calls.filter(c => c.url === "https://www.acquisition.gov/page").length, 1);
   } finally {
