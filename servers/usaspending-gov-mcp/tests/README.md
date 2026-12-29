@@ -13,7 +13,7 @@ parametrized cases, organized into 15 topic modules. See [../testing.md](../test
 | `test_content_and_scope.py` | Content corrections and scope guidance (1.0.13–1.0.22: E2E scope, fiscal-year new awards, cumulative subawards, federal-account programs/FYs, retired NAICS, award date windows) | 134 | 4 |
 | `test_errors_and_sdk.py` | Government-side error wording / rate-limit guidance (1.0.27) and MCP SDK 2.3 input-error guidance (1.0.23) | 20 | 0 |
 | `test_hosted.py` | Hosted HTTP application (`X-1102tools-Release`), hosted response cache, and tool profile selection | 17 | 0 |
-| `test_hosted_edition.py` | Hosted edition tool list (23 tools hosted, 55 local) and hosted-only behavior | 39 | 0 |
+| `test_hosted_edition.py` | Hosted edition tool list (24 tools hosted, 55 local) and hosted-only behavior | 39 | 0 |
 | `test_copy.py` | Hosted local contracts copy answering before the live API | 32 | 0 |
 | `test_edge_ttl.py` | Edge cache cap for the freshness tool | 1 | 0 |
 | `test_plain_errors.py` | Plain-words errors (2026-12-19): government refusals and the upstream-status header, 404/400 wording, no codes, argument problems | 15 | 0 |

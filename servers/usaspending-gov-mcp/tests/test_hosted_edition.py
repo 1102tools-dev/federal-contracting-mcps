@@ -1,4 +1,4 @@
-"""Hosted edition: usaspending.1102tools.com lists 23 tools; the local package keeps all 55."""
+"""Hosted edition: usaspending.1102tools.com lists 24 tools; the local package keeps all 55."""
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +22,7 @@ EXPECTED_HOSTED = {
     "get_idv_amounts", "get_recipient_profile", "get_idv_activity", "autocomplete_psc",
     "autocomplete_awarding_agency", "autocomplete_naics", "get_award_funding",
     "get_recipient_children", "get_award_subaward_count", "list_toptier_agencies",
+    "autocomplete_cfda",
 }
 
 
@@ -37,16 +38,16 @@ def _rpc(client, method, params=None):
                        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
 
 
-def test_hosted_lists_exactly_the_23():
-    assert HOSTED_TOOLS == EXPECTED_HOSTED and len(EXPECTED_HOSTED) == 23
+def test_hosted_lists_exactly_the_24():
+    assert HOSTED_TOOLS == EXPECTED_HOSTED and len(EXPECTED_HOSTED) == 24
     with TestClient(create_app()) as client:
         tools = _rpc(client, "tools/list").json()["result"]["tools"]
         assert {t["name"] for t in tools} == EXPECTED_HOSTED
-        assert client.get("/health").json()["tools"] == 23
+        assert client.get("/health").json()["tools"] == 24
 
 
 def test_local_lists_all_55_and_is_unchanged_by_the_hosted_app():
-    assert len(_local_names()) == 55 and len(CUT) == 32
+    assert len(_local_names()) == 55 and len(CUT) == 31
     with TestClient(create_app()) as client:
         _rpc(client, "tools/list")
     assert len(_local_names()) == 55

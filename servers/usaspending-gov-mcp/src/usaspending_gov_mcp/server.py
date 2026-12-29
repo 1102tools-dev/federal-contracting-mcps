@@ -4237,6 +4237,7 @@ HOSTED_TOOLS = frozenset(
         "get_recipient_children",
         "get_award_subaward_count",
         "list_toptier_agencies",
+        "autocomplete_cfda",
     }
 )
 LOCAL_INSTALL_URL = (
@@ -4249,7 +4250,6 @@ _hosted_edition: ContextVar[bool] = ContextVar("usaspending_hosted_edition", def
 # offer. Each pattern must still match (tests check), so a docstring edit
 # cannot quietly bring a hidden tool back into the hosted list.
 _HOSTED_DESCRIPTION_EDITS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\s*autocomplete_cfda\(\)\s+finds\s+numbers\s+by\s+program\s+name\."), ""),
     (re.compile(r";\s*see\s+get_def_codes_reference\(\)(?:\s+for\s+the\s+list)?"), ""),
     (re.compile(r"\s+and\s+get_agency_sub_agencies\(\)\s+for\s+exact\s+names\."),
      " and autocomplete_awarding_agency() for exact names."),
