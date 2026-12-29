@@ -67,7 +67,7 @@ MAX_SHRINK = 0.20
 MAX_SKIPPED = 0.01
 
 # The D1 copy. The same id is in deploy/grants-gov/wrangler.jsonc, twice.
-D1_ID = "00000000-0000-0000-0000-000000000000"
+D1_ID = "200b9121-4348-4128-8a3d-54e626473986"
 D1_API = "https://api.cloudflare.com/client/v4/accounts/{}/d1/database/{}/query"
 MAX_CHANGES = 4_000  # opportunities in one run; an ordinary day changes well under 100
 MAX_ROWS = 250_000  # rows written in one run, as D1 bills them (index entries count)

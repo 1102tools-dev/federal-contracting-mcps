@@ -14,7 +14,7 @@
     {
       "binding": "DB",
       "database_name": "grants-gov",
-      "database_id": "00000000-0000-0000-0000-000000000000"
+      "database_id": "200b9121-4348-4128-8a3d-54e626473986"
     }
   ],
   "durable_objects": {
@@ -79,7 +79,7 @@
         {
           "binding": "DB",
           "database_name": "grants-gov",
-          "database_id": "00000000-0000-0000-0000-000000000000"
+          "database_id": "200b9121-4348-4128-8a3d-54e626473986"
         }
       ],
       "durable_objects": {
