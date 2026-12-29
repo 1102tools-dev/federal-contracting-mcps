@@ -4,15 +4,17 @@
 // so. No request ever goes to Grants.gov. Also the origin entry itself, over HTTP.
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
-import {mkdtempSync, rmSync} from "node:fs";
+import {mkdtempSync, renameSync, rmSync} from "node:fs";
 import {createServer, type AddressInfo} from "node:net";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {beforeEach, mock, test} from "node:test";
 import {fileURLToPath} from "node:url";
 import {TURNED_AWAY_HEADER, resetOriginProbes} from "../../shared/edge.ts";
+import {SqliteCopy} from "../../shared/origin-node.ts";
 import {RateCounter} from "../../shared/rate-counter.ts";
 import index from "../src/index.ts";
+import {loadVersion} from "../src/origin.ts";
 import worker from "../src/worker.ts";
 import {d1} from "./d1.ts";
 import {NOON, buildDatabase} from "./fixture.ts";
@@ -361,9 +363,42 @@ test("the origin entry serves the database file over HTTP with its release and d
     assert.equal((await res.json() as any).result.structuredContent.opportunity_id, 101);
     assert.equal(res.headers.get("X-1102tools-Release"), "abc123");
     assert.ok(Number(res.headers.get("X-1102tools-Edge-Ttl")) <= 3600);
-    assert.match(res.headers.get("X-1102tools-Data-Version") ?? "", /^\d{4}-\d{2}-\d{2}T/);
+    assert.equal(res.headers.get("X-1102tools-Data-Version"), "2026-12-29T11:00:00Z");
   } finally {
     server.kill();
     rmSync(folder, {recursive: true, force: true});
   }
+});
+
+test("after the daily swap, answers still read from the old file keep the old data version", () => {
+  const folder = mkdtempSync(join(tmpdir(), "grants-gov-swap-"));
+  const path = join(folder, "grants-gov.sqlite");
+  buildDatabase(path).close();
+  mock.timers.enable({apis: ["Date"], now: NOON});
+  try {
+    const copy = new SqliteCopy(path);
+    const version = loadVersion(copy);
+    const loadedAt = () => (copy.get().prepare("SELECT value FROM meta WHERE key = 'loaded_at'").get() as any).value;
+    assert.equal(version.version(), "2026-12-29T11:00:00Z");
+    // The next day's file, built beside the live one and renamed into place.
+    const next = buildDatabase(join(folder, "next.sqlite"));
+    next.prepare("UPDATE meta SET value = '2026-12-30T10:31:00Z' WHERE key = 'loaded_at'").run();
+    next.close();
+    renameSync(join(folder, "next.sqlite"), path);
+    // The open connection reads the old file until its next check, a minute at most.
+    mock.timers.tick(30_000);
+    assert.deepEqual([loadedAt(), version.version()], ["2026-12-29T11:00:00Z", "2026-12-29T11:00:00Z"]);
+    mock.timers.tick(31_000);
+    assert.deepEqual([loadedAt(), version.version()], ["2026-12-30T10:31:00Z", "2026-12-30T10:31:00Z"]);
+  } finally {
+    mock.timers.reset();
+    rmSync(folder, {recursive: true, force: true});
+  }
+});
+
+test("a database with no load time, or one that cannot be read, has no data version", () => {
+  const db = buildDatabase();
+  db.prepare("DELETE FROM meta WHERE key = 'loaded_at'").run();
+  assert.equal(loadVersion({get: () => db}).version(), null);
+  assert.equal(loadVersion({get: () => { throw new Error("no file"); }}).version(), null);
 });
