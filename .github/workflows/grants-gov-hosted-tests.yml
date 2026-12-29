@@ -1,0 +1,50 @@
+name: Grants.gov hosted tests
+
+# The hosted Grants.gov server (hosted only: no Python package) answers from
+# Grants.gov's public daily file. This checks the file's loader offline and the
+# Worker's types, tests and bundle.
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/grants-gov/**'
+      - 'deploy/shared/**'
+      - 'scripts/load_grants_gov.py'
+      - 'tests/test_grants_gov_loader.py'
+      - 'tests/fixtures/grants_gov/**'
+      - '.github/workflows/grants-gov-hosted-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/grants-gov/**'
+      - 'deploy/shared/**'
+      - 'scripts/load_grants_gov.py'
+      - 'tests/test_grants_gov_loader.py'
+      - 'tests/fixtures/grants_gov/**'
+      - '.github/workflows/grants-gov-hosted-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Loader
+        run: uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_loader.py
+      - name: Worker typecheck and tests
+        working-directory: deploy/grants-gov
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm test
+          node --test ../shared/edge.test.ts
+      - name: Deploy dry run
+        working-directory: deploy/grants-gov
+        run: npx wrangler deploy --dry-run --env production --outdir "$RUNNER_TEMP/grants-gov-dist"

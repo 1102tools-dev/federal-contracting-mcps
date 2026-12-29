@@ -42,6 +42,8 @@ check runs on the origin server itself and looks for:
   successful run for ENTITIES_MAX_RUN_AGE_HOURS, entity updates more than
   ENTITIES_MAX_UPDATE_AGE_DAYS behind, or an exclusions file older than
   EXCLUSIONS_MAX_FILE_AGE_DAYS
+- Grants.gov copy, once loaded: its daily file (meta file_date) more than
+  GRANTS_GOV_MAX_FILE_AGE_DAYS old
 - SAM.gov API key (shared by the entity updates and the attachments job): expiring within
   SAM_KEY_WARN_DAYS days, or expired. The date is SAM_API_KEY_EXPIRES from this check's
   environment, else key_expires from either job's status.json (each reads it from the
@@ -105,6 +107,7 @@ ENTITIES_MAX_UPDATE_AGE_DAYS = 2  # updates_through is the last finished SAM.gov
 # SAM.gov posts the exclusions file dated D at about 12:15-16:15 UTC on D, and a date counts from the end of
 # its day, so the loaded file is normally under 1 day old. Past this the hosted exclusion search is stale too.
 EXCLUSIONS_MAX_FILE_AGE_DAYS = 1
+GRANTS_GOV_MAX_FILE_AGE_DAYS = 3  # posted daily about 09:40 UTC; a date counts from the end of its day
 # Both jobs stop when the SAM.gov API key expires; SAM.gov sends no reminder, so warn this far ahead.
 SAM_KEY_WARN_DAYS = 30
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
@@ -527,6 +530,23 @@ def ecfr_lists_problems(var: Path, now: dt.datetime) -> tuple[list[str], list[st
     return [], []
 
 
+def grants_gov_problems(var: Path, now: dt.datetime) -> list[str]:
+    """The Grants.gov copy's file date; nothing before the first load."""
+    path = var / "grants-gov-copy" / "db" / "grants-gov.sqlite"
+    if not path.exists():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        try:
+            row = con.execute("SELECT value FROM meta WHERE key = 'file_date'").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        return [f"grants-gov copy: unreadable ({type(e).__name__})"]
+    problem = stale("grants-gov copy", row[0] if row else None, now, GRANTS_GOV_MAX_FILE_AGE_DAYS)
+    return [problem] if problem else []
+
+
 def disabled_files(var: Path) -> list[str]:
     return [f"{d}: DISABLED file present" for d in DATA_DIRS if (var / d / "DISABLED").exists()]
 
@@ -597,6 +617,7 @@ def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict, list[str
         problems += found
         warnings += warned
     problems += stamped_problems(VAR, now)
+    problems += grants_gov_problems(VAR, now)
     problems += disabled_files(VAR)
     problems += compare_problems(VAR, now)
     for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), entities_problems(ENTITIES_STATUS, now),
@@ -686,6 +707,7 @@ AREAS = (
     ("usaspending", "USAspending data update", "The last good copy stays in place."),
     ("ecfr", "eCFR data update", "Answers can fall back to eCFR.gov."),
     ("acquisition-gov", "Acquisition.gov data update", "Lookups still answer, from the last good copy."),
+    ("grants-gov", "Grants.gov data update", "Lookups still answer, from the last good copy."),
     ("mcp-origin-update", "Automatic server updates", "New releases may not be going live."),
 )
 USASPENDING_LIVE = "Nobody using it is affected: answers are coming straight from USAspending.gov."

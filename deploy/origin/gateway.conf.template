@@ -117,6 +117,31 @@ server {
     location / { return 404; }
 }
 
+# Grants.gov (compose profile "grants-gov"). Resolved per request through a variable, so the
+# gateway starts and every other server keeps answering on a host where it does not run.
+server {
+    listen 8080;
+    server_name grants-gov-origin.1102tools.com;
+    server_tokens off;
+    access_log /dev/stdout trace;
+
+    if ($http_x_origin_auth = "") { return 403; }
+    if ($http_x_origin_auth != "${ORIGIN_SECRET}") { return 403; }
+
+    location = /health {
+        limit_except GET { deny all; }
+        set $grants_gov http://grants-gov:8080;
+        proxy_pass $grants_gov/health;
+    }
+
+    location = /mcp {
+        set $grants_gov http://grants-gov:8080;
+        proxy_pass $grants_gov/mcp;
+    }
+
+    location / { return 404; }
+}
+
 server {
     listen 8080;
     server_name ecfr-origin.1102tools.com;

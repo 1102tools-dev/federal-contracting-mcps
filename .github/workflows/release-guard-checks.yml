@@ -74,7 +74,7 @@ jobs:
         run: uv run --project servers/acquisition-gov-mcp pytest -q servers/acquisition-gov-mcp/tests
       - name: Check hosted tool contracts (a changed tool description must update its baseline in the same PR)
         run: |
-          for slug in $(python -c 'import json,pathlib; d=json.load(open("deploy/services.json")); print(" ".join(s for s in d if pathlib.Path(f"deploy/{s}/tools-contract.json").exists()))'); do
+          for slug in $(python -c 'import json,pathlib; d=json.load(open("deploy/services.json")); print(" ".join(s for s in d if "package" in d[s] and pathlib.Path(f"deploy/{s}/tools-contract.json").exists()))'); do
             package=$(python -c "import json; print(json.load(open('deploy/services.json'))['$slug']['package'])")
             uv run --python 3.12 --frozen --project "servers/$package" python scripts/check_hosted_contract.py "$slug"
           done

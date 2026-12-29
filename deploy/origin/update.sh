@@ -3,7 +3,8 @@
 # of main (hosted-fast-deploy.yml) or a newer release tag covers it,
 # and keeps the Origin's own files synced from origin/main. Runs every minute
 # (mcp-origin-update.timer). Usage:
-#   update.sh [slug ...]       (default: all three, sam-history and the copies)
+#   update.sh [slug ...]       (default: all three, sam-history, the copies and,
+#                               once created here, grants-gov)
 #
 # - Servers: the same commit as the Cloudflare container, the newest `v*` or
 #   `<slug>/v*` tag (what publish-pypi.yml releases). The Origin follows the
@@ -34,6 +35,8 @@
 #   loader from it (copy-src.sh), so loaders and schemas match the running server.
 # - sam-entities: once created on the host (compose profile "entities"), rebuilt from
 #   the tree of deploy/origin/sam-entities on main and restarted when that changes.
+# - grants-gov: once created on the host (compose profile "grants-gov"), follows its
+#   Worker like the servers above, but never a release tag (it has no package).
 # - sam-history and usaspending-copy: built from the tree of deploy/origin/<dir>
 #   on main, labelled with that tree hash. The copy keeps one :prev image; if it
 #   does not get healthy it goes back to it (and that tree is not tried again).
@@ -279,8 +282,9 @@ worker_release() {
 # newest `v*` or `<slug>/v*` tag, as before (built early, switched once the
 # Worker runs it). Prints nothing if there is neither.
 release_target() {
-  local tag sha="" seen
-  tag=$(release_tag "$1")
+  local tag="" sha="" seen
+  # grants-gov is hosted only: `v*` tags release packages and never its Worker.
+  [[ $1 == grants-gov ]] || tag=$(release_tag "$1")
   if [[ -n $tag ]]; then sha=$(git -C "$REPO" rev-parse "$tag^{commit}"); fi
   seen=$(worker_release "$1")
   if [[ -n $seen && $seen != "$sha" && -n $new_main ]] \
@@ -411,6 +415,11 @@ worker_ready() {
   return 1
 }
 
+# Grants.gov's server is outside the default compose profile: a run of everything includes it only
+# once it has been created on this host (docker compose --profile grants-gov up -d --no-deps grants-gov).
+gg_cid=$(docker compose -f "$ROOT/compose.yaml" --profile grants-gov ps -a -q grants-gov 2>/dev/null || true)
+if [[ -n $gg_cid ]] && ((! $#)); then slugs+=(grants-gov); fi
+
 deploy_list=()
 verify_list=()
 release_ok=()
@@ -426,7 +435,9 @@ for slug in ${slugs[@]+"${slugs[@]}"}; do
     continue
   fi
   live_sha=$(docker image inspect -f "{{index .Config.Labels \"$LABEL\"}}" "mcp-origin/$slug:live" 2>/dev/null || true)
-  cid=$(docker compose -f "$ROOT/compose.yaml" ps -q "$slug" 2>/dev/null || true)
+  profile=()
+  [[ $slug != grants-gov ]] || profile=(--profile grants-gov)
+  cid=$(docker compose -f "$ROOT/compose.yaml" ${profile[@]+"${profile[@]}"} ps -q "$slug" 2>/dev/null || true)
   running_sha=""
   running_state=""
   if [[ -n $cid ]]; then
@@ -494,6 +505,7 @@ if [[ -n $new_main ]]; then
     "scripts/sam_exclusion_extract.py:sam_exclusion_extract.py" \
     "scripts/sam_entity_api.py:sam_entity_api.py" \
     "scripts/sync_sam_name_index.py:sync_sam_name_index.py" \
+    "scripts/load_grants_gov.py:load_grants_gov.py" \
     "deploy/origin/install-units.sh:install-units.sh" \
     "deploy/origin/install-host-packages.sh:install-host-packages.sh" \
     "deploy/origin/host-packages.txt:host-packages.txt"; do
@@ -646,6 +658,9 @@ if ((${#deploy_list[@]} || config_changed)); then
   docker compose -f "$ROOT/compose.yaml" up -d --quiet-pull
   if ((gateway_changed)); then
     docker compose -f "$ROOT/compose.yaml" up -d --force-recreate --no-deps gateway
+  fi
+  if [[ -n $gg_cid || " $* " == *" grants-gov "* ]]; then
+    docker compose -f "$ROOT/compose.yaml" --profile grants-gov up -d --no-deps grants-gov || needs_look "grants-gov: could not be started"
   fi
 fi
 

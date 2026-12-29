@@ -8,6 +8,10 @@ release builds, deploys, and publishes only those services and their packages.
 The sam-gov scope publishes only its Python package and registry manifest; its
 independently versioned native mirror is not part of this workflow.
 
+A hosted-only service (no "package" in deploy/services.json: grants-gov) is in no
+release: it has nothing to publish, and its Worker deploys from main only
+(hosted-fast-deploy.yml).
+
 An all-service tag's version is the repository release number (v1.0.33 follows
 v1.0.32); it does not name any one package version. It cannot be narrowed to
 some hosted services: the Origin (deploy/origin/update.sh) rebuilds every
@@ -42,7 +46,8 @@ def _package_version(package_dir: str) -> str:
 
 
 def plan(services: str, ref: str = "") -> dict:
-    hosted_all = json.loads((ROOT / "deploy/services.json").read_text())
+    hosted_all = {s: service for s, service in json.loads((ROOT / "deploy/services.json").read_text()).items()
+                  if "package" in service}
     dirs_all = sorted(p.name for p in (ROOT / "servers").iterdir() if (p / "pyproject.toml").exists())
     scoped_packages = {s: service["package"] for s, service in hosted_all.items()}
     scoped_packages.update(PACKAGE_ONLY)

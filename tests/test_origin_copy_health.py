@@ -4,6 +4,7 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import sqlite3
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +91,29 @@ def test_stamped_copies_and_disabled_files(tmp_path: Path) -> None:
     assert ch.stamped_problems(tmp_path, now)[0] == "ecfr copy: no successful refresh recorded"
     (tmp_path / "ecfr-copy" / "DISABLED").touch()
     assert ch.disabled_files(tmp_path) == ["ecfr-copy: DISABLED file present"]
+
+
+def test_grants_gov_file_older_than_three_days(tmp_path: Path) -> None:
+    now = dt.datetime(2026, 12, 29, 12, tzinfo=dt.timezone.utc)
+    assert ch.grants_gov_problems(tmp_path, now) == []  # not loaded yet
+    path = tmp_path / "grants-gov-copy" / "db" / "grants-gov.sqlite"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"not a database, long enough to be read as one" * 20)
+    assert ch.grants_gov_problems(tmp_path, now) == ["grants-gov copy: unreadable (DatabaseError)"]
+    path.unlink()
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+    con.commit()
+    assert ch.grants_gov_problems(tmp_path, now) == ["grants-gov copy: no data date"]
+    con.execute("INSERT INTO meta VALUES ('file_date', '2026-12-26')")
+    con.commit()
+    assert ch.grants_gov_problems(tmp_path, now) == []
+    con.execute("UPDATE meta SET value = '2026-12-25'")
+    con.commit()
+    con.close()
+    problems = ch.grants_gov_problems(tmp_path, now)
+    assert problems == ["grants-gov copy: data from 2026-12-25, 3.5 days old"]
+    assert ch.area(problems[0])[0] == ch.area("unit grants-gov-sync.service failed")[0] == "Grants.gov data update"
 
 
 def test_decide_alerts_on_new_problems_reminds_and_clears_quietly() -> None:
