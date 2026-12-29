@@ -287,11 +287,21 @@ def test_a_changed_format_is_refused(db_path, tmp_path, capsys):
 ISO = lambda text: re.sub(r"(Date>)(\d\d)(\d\d)(\d{4})<", r"\1\4-\2-\3<", text)  # noqa: E731
 CHANGED_FORMATS = {
     "dates as YYYY-MM-DD": (ISO, ["post_date: 11 of 11 values could not be read", "close_date: "]),
-    "close date renamed": (lambda text: text.replace("CloseDate>", "ClosingDate>"), ["close_date: ", "opportunities lost their value"]),
+    "close date renamed": (lambda text: text.replace("CloseDate>", "ClosingDate>"), ["close_date: ", "synopsis records lost their value"]),
     "forecast tag renamed": (lambda text: text.replace("ForecastDetail_1_0", "ForecastDetail_2_0"), ["0 forecast records, 2 in the live database"]),
     "USD 500000 and Yes.": (
         lambda text: re.sub(r"(CostSharingOrMatchingRequirement>)(Yes|No)<", r"\1\2.<", re.sub(r"(Award(?:Ceiling|Floor)>)\$?(\d)", r"\1USD \2", text)),
-        ["cost_sharing: 10 of 10 values could not be read", "cost_sharing: 10 of 10 opportunities lost their value"]),
+        ["cost_sharing: 10 of 10 values could not be read", "synopsis records lost their value", "cost_sharing: 2 of 2 forecast records lost their value"]),
+    "description renamed": (lambda text: text.replace("Description>", "SynopsisDescription>"),
+                            ["description: 8 of 8 synopsis records lost their value", "description: 2 of 2 forecast records lost their value"]),
+    "assistance listings renamed": (lambda text: text.replace("CFDANumbers>", "AssistanceListingNumbers>"),
+                                    ["assistance_listing: ", "synopsis records lost their value"]),
+    "a forecast date renamed": (lambda text: text.replace("EstimatedSynopsisCloseDate>", "EstimatedCloseDate>"),
+                                ["est_close_date: 2 of 2 forecast records lost their value"]),
+    "forecast dates as MM/DD/YYYY": (lambda text: re.sub(r"(<Estimated\w*Date>)(\d\d)(\d\d)(\d{4})<", r"\1\2/\3/\4<", text),
+                                     ["est_close_date: 2 of 2 values could not be read", "est_award_date: 2 of 2 forecast records lost their value"]),
+    "category codes spelled out": (lambda text: re.sub(r"(<OpportunityCategory>\w)<", r"\1.<", text),
+                                   ["opportunity_category: ", "values could not be read"]),
 }
 
 
@@ -310,6 +320,21 @@ def test_a_file_whose_format_changed_is_refused_not_loaded_with_blank_fields(db_
         assert message in str(why.value), why.value
     assert loader.main(["--db", str(db_path), "--file", str(altered), "--force"]) == 0
     assert "loaded because of --force" in capsys.readouterr().out
+
+
+def test_the_format_check_covers_every_stored_field():
+    stored = {column for column, _ in loader.FIELDS.values()} - {"number", "title"}
+    assert set(loader.KEY_FIELDS) == stored | {"instrument", "category", "eligibility", "assistance_listing"}
+
+
+def test_forecasts_that_are_posted_may_lose_their_estimated_dates(db_path, tmp_path, monkeypatch):
+    monkeypatch.setattr(loader, "MIN_ODD", 2)
+    loader.load(db_path, FIXTURE)
+    posted = edition(tmp_path, "20261229", edit=lambda text: re.sub(
+        r"\s*<Estimated(\w*)>[^<]*</Estimated\1>", "", text).replace("ForecastDetail", "SynopsisDetail"))
+    with pytest.raises(loader.Refused) as why:
+        loader.load(db_path, posted)
+    assert "0 forecast records" in str(why.value) and "lost their value" not in str(why.value), why.value
 
 
 def test_the_first_load_refuses_unreadable_values_too(db_path, tmp_path, monkeypatch, capsys):

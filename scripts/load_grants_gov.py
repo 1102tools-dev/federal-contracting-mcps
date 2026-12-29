@@ -72,8 +72,10 @@ MIN_GRANTS = 50_000
 MAX_SHRINK = 0.20
 MAX_SKIPPED = 0.01
 # The file of 2026-12-29 had no unreadable value in any typed or coded field.
-MAX_UNREADABLE = 0.001  # of a key field's values
-MAX_NEWLY_BLANK = 0.01  # of the opportunities where the live database has a value
+MAX_UNREADABLE = 0.001  # of a field's values
+# Of the records of one type where the live database has a value. There are under 1,000 forecasts, so one
+# agency's edits can be several percent of them.
+MAX_NEWLY_BLANK = {"synopsis": 0.01, "forecast": 0.10}
 MAX_TYPE_CHANGE = 2  # times as many, or as few, synopses or forecasts as the live database
 MIN_ODD = 10  # fewer values than this are never a change of format
 
@@ -375,11 +377,12 @@ FIELDS = {
     "AdditionalInformationURL": ("more_info_url", line),
     "AdditionalInformationText": ("more_info_text", line),
 }
-# A change of format in one of these stops the load: name -> (in the file, "it has a value" in SQL).
+# A change of format in one of these stops the load: name -> (in the file, "it has a value" in SQL). They are all
+# the fields stored, but for number and title: a record without those is skipped (MAX_SKIPPED).
 KEY_FIELDS = {
-    **{column: (name, f"{{0}}.{column} IS NOT NULL") for name, (column, _) in FIELDS.items() if column in (
-        "post_date", "close_date", "archive_date", "award_ceiling", "award_floor", "cost_sharing", "agency_code", "agency_name")},
-    **{kind: (name, f"EXISTS (SELECT 1 FROM {{1}}.{table} WHERE grant_id = {{0}}.id)") for name, (table, kind) in REPEATED.items() if kind},
+    **{column: (name, f"{{0}}.{column} IS NOT NULL") for name, (column, _) in FIELDS.items() if column not in ("number", "title")},
+    **{kind or "assistance_listing": (name, f"EXISTS (SELECT 1 FROM {{1}}.{table} WHERE grant_id = {{0}}.id)")
+       for name, (table, kind) in REPEATED.items()},
 }
 COLUMNS = ["id", "record_type", "top_agency_code", "top_agency_name", *(column for column, _ in FIELDS.values())]
 
@@ -552,6 +555,7 @@ def load_rows(db: sqlite3.Connection, source: Path) -> dict:
                     if text and not text.isspace():
                         given[name] += 1
                         unreadable[name] += read in TYPED and row[column] is None
+                        unreadable[name] += column == "opportunity_category" and row[column] not in LABELS[column]
                 elif name == "OpportunityID":
                     opportunity_id = integer(text)
                 else:
@@ -609,8 +613,9 @@ def live_state(path: Path) -> tuple[dt.date | None, int, bool]:
 
 
 def format_problems(path: Path, counts: dict, live: Path | None) -> list[str]:
-    """What suggests the file's format changed: values of a key field that cannot be read, or that are
-    blank where the live database has them, or far more or fewer of a record type. Logs each field's figures."""
+    """What suggests the file's format changed: values of a field that cannot be read, or that are blank where
+    the live database has them for the same records (synopses and forecasts apart, so that a field only forecasts
+    have is not lost among the synopses), or far more or fewer of a record type. Logs each field's figures."""
     problems = []
     typed = [name for name, (_, read) in FIELDS.items() if read in TYPED]
     if others := [f"{name} {counts['unreadable'][name]:,}" for name in typed if counts["unreadable"][name]]:
@@ -620,17 +625,21 @@ def format_problems(path: Path, counts: dict, live: Path | None) -> list[str]:
             db.execute("ATTACH ? AS live", (f"{live.resolve().as_uri()}?mode=ro",))
         fields = [(name, element, sql.format("g", "main"), sql.format("l", "live")) for name, (element, sql) in KEY_FIELDS.items()]
         filled = db.execute(f"SELECT {', '.join(f'total({now})' for _, _, now, _ in fields)} FROM main.grants g").fetchone()
-        was = db.execute("SELECT " + ", ".join(f"total({then}), total({then} AND NOT {now})" for _, _, now, then in fields)
-                         + " FROM live.grants l JOIN main.grants g ON g.id = l.id").fetchone() if live else [0] * 2 * len(fields)
+        # Same type only: a forecast that became a synopsis has rightly lost its estimated dates.
+        was = {row[0]: row[1:] for row in db.execute(
+            "SELECT l.record_type, " + ", ".join(f"total({then}), total({then} AND NOT {now})" for _, _, now, then in fields)
+            + " FROM live.grants l JOIN main.grants g ON g.id = l.id AND g.record_type = l.record_type GROUP BY 1")} if live else {}
         for i, (name, element, _, _) in enumerate(fields):
             values, unreadable = counts["values"][element], counts["unreadable"][element]
-            before, blank = int(was[2 * i]), int(was[2 * i + 1])
+            lost = {kind: (int(row[2 * i]), int(row[2 * i + 1])) for kind, row in was.items()}
+            before, blank = (sum(pair[n] for pair in lost.values()) for n in (0, 1))
             log(f"field {name}: {int(filled[i]):,} opportunities have it, {unreadable:,} of {values:,} values unreadable"
                 + (f", {blank:,} of {before:,} newly blank" if live else ""))
             if unreadable >= MIN_ODD and unreadable > values * MAX_UNREADABLE:
                 problems.append(f"{name}: {unreadable:,} of {values:,} values could not be read")
-            if blank >= MIN_ODD and blank > before * MAX_NEWLY_BLANK:
-                problems.append(f"{name}: {blank:,} of {before:,} opportunities lost their value")
+            for kind, (had, gone) in lost.items():
+                if gone >= MIN_ODD and gone > had * MAX_NEWLY_BLANK[kind]:
+                    problems.append(f"{name}: {gone:,} of {had:,} {kind} records lost their value")
         types = "SELECT record_type, count(*) FROM {}.grants GROUP BY 1"
         now, then = dict(db.execute(types.format("main"))), dict(db.execute(types.format("live"))) if live else {}
     for name in RECORDS.values():

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import type {DatabaseSync} from "node:sqlite";
 import {test} from "node:test";
-import {keywordQuery, pluralForms} from "../src/keywords.ts";
+import {keywordQuery, pluralForms, SAME_SUBJECT} from "../src/keywords.ts";
 import {callTool} from "../src/worker.ts";
 import {d1} from "./d1.ts";
 import {addGrant, buildDatabase} from "./fixture.ts";
@@ -149,7 +149,7 @@ test("the index in use is looked at on every call: one rebuilt under the same lo
 
 test("no keywords cause a syntax error, on either index", async () => {
   const pieces = ["cancer", "NOT", "AND", "OR", "NEAR", "not", "or", "of", "-", "\u2212", "*", '"', "\u201c", "(", ")", "|", "/", ":", "title:", "^", "~", "?", "+", "&", "'s", "'", "\\", "{", "}", "[", "]", ",", ".", ";", " ", " ", " ", "K12", "non",
-    "profit", "health", "care", "93.1", "\u65e5\u672c", "\u0301", "\u{1e900}", "\u0000", "e\u0301", "1", "a", "--", "<", "=", "%", "_", "$"];
+    "profit", "health", "care", "93.1", "\u65e5\u672c", "\u0301", "\u{1e900}", "\u0000", "e\u0301", "1", "a", "--", "<", "=", "%", "_", "$", "AI/AN", "Phase", "I", "I/II", "501c3", "Ph.D.", "what", "for", "grants", "nurse", "10.310", "ALN", "NOT A REQUEST"];
   let seed = 7;
   const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
   const sqlite = [library(), stemIndex(library())].map(db => db.prepare("SELECT count(*) FROM grants_fts WHERE grants_fts MATCH ?"));
@@ -167,4 +167,125 @@ test("no keywords cause a syntax error, on either index", async () => {
       assert.doesNotThrow(() => statement.all(match), JSON.stringify([keywords, match]));
     }
   }
+});
+
+// ---------- round 2 ----------
+
+/** A database of these titles, ids from 1, whose own search is `find`. */
+function titled(...titles: string[]) {
+  const db = library();
+  db.exec("DELETE FROM grants; DROP TABLE grants_fts");
+  db.exec(OLD_INDEX.replace("porter ", ""));
+  titles.forEach((title, i) => addGrant(db, {id: i + 1, number: `N-${1001 + i}`, title, post_date: "2026-12-01", cfda: title.startsWith("Listed") ? ["10.310"] : []}));
+  const DB = d1(db);
+  return async (keywords: string, wanted: number[]) => {
+    const found = await search(keywords, DB);
+    assert.deepEqual(found.ids, wanted, `${keywords}: ${keywordQuery(keywords).match}`);
+    return found.notes;
+  };
+}
+
+test("AI/AN, HIV/AIDS, K/T and 9/11 are one term each, not two words", async () => {
+  const find = titled("AI/AN health", "AI for health", "HIV/AIDS care", "HIV care and aids to living", "K/T boundary", "K maps and T cells", "9/11 responders", "11 projects in 9 states", "Study of lung cancer", "AIAN health");
+  for (const keywords of ["AI/AN health", "ai/an health", "health AI/AN", '"AI/AN" health']) await find(keywords, keywords.includes('"') ? [1] : [1, 10]);
+  assert.doesNotMatch(await find("AI/AN", [1, 10]), /Not required/);
+  for (const keywords of ["HIV/AIDS", "hiv/aids"]) await find(keywords, [3]);
+  await find("K/T", [5]);
+  await find("9/11", [7]);
+  assert.match(await find("health -AI/AN", [2]), /mention "AI AN" were left out/);
+  // Longer words and two agencies are still separate words, and "and/or" is no name.
+  await find("cancer/lung", [9]);
+  assert.equal(keywordQuery("NIH/NSF").match, '("NIH" OR "nihs") AND ("NSF" OR "nsfs")');
+  assert.equal(keywordQuery("cancer and/or lung").match, keywordQuery("cancer or lung").match);
+});
+
+test("a dash inside a pasted title leaves nothing out, and every such title finds its own grant", async () => {
+  const titles = ["BJA FY 2026 Invited to Apply -Byrne Discretionary Community Project Grants/Byrne Discretionary Grants Program", "Rural Communities Opioid Response Program (RCORP)-Technical Assistance",
+    'The "Bridge"-Building Program', "Notice of Intent --Recreational Assistants", "Family Planning -(Florida)-Statewide", "Learning Center -The American Center", "Research \u2013 Phase\u2014Two", "Youth \u2013Led -\u2013Work",
+    "THIS IS NOT A REQUEST FOR APPLICATIONS- Trail Study", "Research (Clinical Trial NOT Allowed)", "TEST - DO NOT APPLY TO THIS"];
+  const find = titled(...titles);
+  for (const [i, title] of titles.entries()) {
+    // " -Word" and " -(Word" are how a word is left out, so those two titles still say it.
+    if (i === 4 || i === 7) assert.match((await search(title)).notes, /were left out/);
+    else assert.doesNotMatch(await find(title, [i + 1]), /left out/, title);
+  }
+  for (const keywords of ["program -technical", "program NOT technical", "-technical program", "program (-technical)", "PROGRAM NOT TECHNICAL"]) assert.match(await find(keywords, [1, 3]), /mention "technical" were left out/i, keywords);
+});
+
+test("Phase I, Title I, Part B and Type 1 keep their numeral or letter, beside its word", async () => {
+  const find = titled("SBIR Phase I", "SBIR Phase II, part I decided", "Title I schools", "Title for schools I like", "Part B services", "Part of plan B services", "Type 1 diabetes", "Type 2 diabetes, 1 year", "Phases I and II", "Phase I/II trial",
+    "World War I letters", "World War II letters, I think", "Grades K-12", "Track A", "A track record");
+  assert.doesNotMatch(await find("SBIR Phase I", [1]), /Not required/);
+  await find("phase i", [1, 9, 10]);
+  await find("phase 1", [1, 9, 10]);
+  await find("SBIR Phase II", [2]);
+  await find("Phase I/II", [10]);
+  await find("Title I schools", [3]);
+  await find("Part B", [5]);
+  for (const keywords of ["Type 1 diabetes", "Type I diabetes"]) await find(keywords, [7]);
+  await find("World War I", [11]);
+  for (const keywords of ["grades K-12", "grade K 12"]) await find(keywords, [13]);
+  await find("Track A", [14]);
+  assert.match(await find("I track", [14, 15]), /"i"/);
+});
+
+test("arts does not match state-of-the-art, nor works work", async () => {
+  const find = titled("State-of-the-art laboratories", "Arts education", "The art of teaching", "Public works", "Public work");
+  await find("arts", [2]);
+  await find('"the arts"', []);
+  await find("art", [1, 2, 3]);
+  await find("public works", [4]);
+  await find("state-of-the-art", [1]);
+  for (const word of ["news", "physics", "economics", "mathematics", "arts", "works"]) assert.deepEqual(pluralForms(word), [word]);
+});
+
+test("words for one subject find each other both ways, each pair in the list", async () => {
+  const words = SAME_SUBJECT.flat();
+  assert.equal(new Set(words).size, words.length, "no word is in two entries");
+  const find = titled(...SAME_SUBJECT.flat());
+  for (const group of SAME_SUBJECT) {
+    const ids = group.map(word => words.indexOf(word) + 1).sort((a, b) => a - b);
+    for (const word of group) await find(word, ids);
+  }
+  for (const [a, b] of [["genetics", "genetic"], ["pediatrics", "pediatric"], ["diagnostics", "diagnostic"], ["nurse", "nursing"], ["farm", "farmers"], ["disabled", "disabilities"], ["tribe", "tribal"], ["homeless", "homelessness"]]) {
+    assert.ok(SAME_SUBJECT.some(group => group.includes(a) && group.includes(b)), `${a}, ${b}`);
+  }
+  // Quotes ask for the word itself, and a minus leaves out only what its note names.
+  await find('"nursing"', [words.indexOf("nursing") + 1]);
+  assert.match(keywordQuery("hospital -nursing").match, /NOT \("nursing" OR "nursings"\)$/);
+  for (const [a, b] of [["education", "educational"], ["economics", "economic"], ["biology", "biological"], ["geology", "geological"], ["community", "communication"], ["organic", "organization"]]) {
+    assert.doesNotMatch(keywordQuery(a).match, new RegExp(`"${b}"`));
+    assert.doesNotMatch(keywordQuery(b).match, new RegExp(`"${a}"`));
+  }
+});
+
+test("a question finds what its subject finds, and a note names the words not required", async () => {
+  const find = titled("Rural hospitals", "Museums for all", "Libraries", "STEM outreach", "Opioid prevention", "Search and rescue", "Open science", "World Health Organization (WHO) centers", "Centers", "Ocean currents", "Small farm loans");
+  for (const [keywords, wanted] of [["What grants are available for rural hospitals?", 1], ["looking for funding opportunities for museums", 2], ["upcoming grants for libraries", 3], ["current federal grants for libraries", 3],
+    ["I am looking for grants to fund STEM outreach", 4], ["show me grants about opioid prevention", 5], ["Are there any open grants for museums?", 2], ["How can I get money for my small farm?", 11], ["what funding is currently open for libraries", 3]] as const) {
+    assert.match(await find(keywords, [wanted]), /^Not required in keywords: "/m, keywords);
+  }
+  assert.match(await find("What grants are available for rural hospitals?", [1]), /Not required in keywords: "what", "grants", "are", "available", "for"\./);
+  // The same words as a subject stay.
+  for (const [keywords, wanted] of [["search and rescue", [6]], ["open science", [7]], ["WHO centers", [8]], ["ocean current", [10]], ['"available" museums', []]] as const) {
+    assert.doesNotMatch(await find(keywords, [...wanted]), /Not required/, keywords);
+  }
+});
+
+test("501c3 and 501(c)(3), PhD and Ph.D., 3D and 3-D, H1B and H-1B find each other", async () => {
+  const find = titled("For a 501(c)(3)", "For a 501c3", "For a 501c(3)", "For a 501(c)(4)", "PhD training", "Ph.D. training", "3D printing", "3-D printing", "H-1B skills", "PreK teachers", "Pre-K teachers");
+  for (const keywords of ["501c3", "501(c)(3)", "501 c 3", "501(c)3", "501c(3)", "501 (c) (3)", '"501(c)(3)"', "501C3s", "(501c3)"]) await find(keywords, [1, 2, 3]);
+  await find("501c4", [4]);
+  assert.match(await find("a -(501c3) training", [5, 6]), /left out/);
+  for (const keywords of ["PhD", "Ph.D.", "Ph D", "PhDs", "ph.d", "Ph.D.s"]) await find(keywords, [5, 6]);
+  for (const keywords of ["3D", "3-D"]) await find(keywords, [7, 8]);
+  for (const keywords of ["H1B", "H-1B"]) await find(keywords, [9]);
+  for (const keywords of ["prek", "pre-k"]) await find(keywords, [10, 11]);
+});
+
+test("ALN 10.310 and CFDA 10.310 find by assistance listing number", async () => {
+  const find = titled("Listed", "Assistance for 10 people");
+  for (const keywords of ["ALN 10.310", "CFDA 10.310", "CFDA number 10.310", "Assistance Listing 10.310", "ALN #10.310", "10.310"]) await find(keywords, [1]);
+  assert.match(await find("ALN 10.310", [1]), /Not required in keywords: "aln"\./);
+  await find("assistance", [2]);
 });
