@@ -16,7 +16,10 @@ export interface Statement {
 export interface Database {
   prepare(sql: string): Statement;
   batch<T = Row>(statements: Statement[]): Promise<{results: T[]}[]>;
+  /** D1 only: reads from the nearest copy, never older than what the session has read already. */
+  withSession?(start: SessionStart): Database;
 }
+export type SessionStart = "first-unconstrained" | "first-primary";
 
 /** The reviewed tool definitions, unchanged. */
 export const TOOLS = CONTRACT;
@@ -67,8 +70,25 @@ interface Reference {
   agencies: Agency[];
 }
 
+/** Every agency code and its names, stepping from code to code in the grants_agency index and reading one record for each.
+ * A GROUP BY reads every record, in every new Worker instance: seconds on a D1 that has been idle. */
+export const AGENCIES_SQL = "WITH RECURSIVE codes(code) AS (SELECT MIN(agency_code) FROM grants "
+  + "UNION ALL SELECT (SELECT MIN(agency_code) FROM grants WHERE agency_code > codes.code) FROM codes WHERE codes.code IS NOT NULL) "
+  + "SELECT g.agency_code AS code, g.agency_name AS name, g.top_agency_code AS top, g.top_agency_name AS topName "
+  + "FROM codes JOIN grants g ON g.id = (SELECT id FROM grants WHERE agency_code = codes.code LIMIT 1) ORDER BY 1";
+
 /** One load's labels and agency list, kept until the file is loaded again. */
 const references = new WeakMap<object, Reference>();
+/** The database each session reads, so its reference is kept for the next session too. */
+const databases = new WeakMap<object, Database>();
+
+/** One call's session: its dates, labels and rows then never go back in time from one query to the next. A database without sessions is used as is. */
+export function session(db: Database, start: SessionStart): Database {
+  const opened = db.withSession?.(start);
+  if (!opened) return db;
+  databases.set(opened, db);
+  return opened;
+}
 
 async function reference(db: Database): Promise<Reference> {
   const {results} = await db.prepare("SELECT key, value FROM meta").all();
@@ -76,12 +96,12 @@ async function reference(db: Database): Promise<Reference> {
   if (meta.current !== "1" || !meta.file_date) throw new DataMissing();
   const fileDate = meta.file_date;
   const loadedAt = meta.loaded_at ?? "";
-  const kept = references.get(db);
+  const owner = databases.get(db) ?? db;
+  const kept = references.get(owner);
   if (kept && kept.fileDate === fileDate && kept.loadedAt === loadedAt) return kept;
   const [labelRows, agencyRows] = await db.batch([
     db.prepare("SELECT kind, code, label FROM labels"),
-    db.prepare("SELECT agency_code AS code, MAX(agency_name) AS name, MAX(top_agency_code) AS top, MAX(top_agency_name) AS topName "
-      + "FROM grants WHERE agency_code IS NOT NULL GROUP BY agency_code"),
+    db.prepare(AGENCIES_SQL),
   ]);
   const labels = new Map<string, Map<string, string>>();
   for (const {kind, code, label} of labelRows.results) {
@@ -89,7 +109,7 @@ async function reference(db: Database): Promise<Reference> {
     labels.get(kind)!.set(code, label);
   }
   const loaded = {fileDate, loadedAt, labels, agencies: agencyRows.results as Agency[]};
-  references.set(db, loaded);
+  references.set(owner, loaded);
   return loaded;
 }
 
