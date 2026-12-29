@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.62 — 2026-12-28
+
+- Hosted server only: the privacy notice says 24 hosted tools, matching the tool list since 1.0.61.
+
 ## 1.0.61 — 2026-12-28
 
 - Hosted server: `autocomplete_cfda` is back, so a grant search can find an assistance listing (CFDA) number from a program name. The hosted server now offers 24 tools; the local version still has all 55.
