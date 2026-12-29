@@ -967,7 +967,7 @@ const NO_MATCH_TEXT = /^(no (record|result|match|data|document|entit|opportunit|
 // The tool rejected the request itself: a missing filter, a wrong value or type.
 const BAD_INPUT = /validation error|input should be|requires at least one|require(s)? attachment_index|is required|are required|must be (one of|'|between|a |an |the |at least|at most|on or before|true or false|deadline\b|\d)|must (include|provide|supply|specify|use|contain a meaningful)|invalid |not a valid|is not a |unknown (tool|parameter|argument|field)|unexpected keyword|missing (required )?(argument|parameter|field)|expected (a |an |one of)|too (long|short|many)|is longer than \d+ characters|accepts at most \d+ values|out of range|not supported|unsupported|supports only |use one of|pass (either |notice_id|it as )|did you mean|cannot be empty|contains (a )?control character|was passed as an empty array|exceeds maximum|is after |takes a uei or duns|not an idv piid|predates the federal register|yyyy-mm-dd|is silently ignored|silently ignored by|contains only empty|cannot be combined with|50-page limit|cfr_part requires|max 20 documents|cannot contain|colon|has no searchable words|needs keywords|doesn't take (a setting|settings) called|isn't a real calendar date|must be text\b|there's no tool named|must be (from|earlier|numeric|>=|<=|faq)|must (come from|select|not contain)|is not (an idv|an assistance|an ecfr agency|accepted)|unknown award_type|matches (multiple|at least|\d+ (awards|idvs))|matches \d+\+ idvs|passed as an empty list|takes at most|exceeds (\d+ chars|the latest available)|needs (piid|a time window|chapter)|, not both|is greater than|only exist on|is in title \d|contains a null byte|leave chapter out|reaches past result|nothing to compare|has no words left|in roman numerals|appendix names must|must contain \d|may retrieve at most|greater than or equal|is outside the source|contains (a )?(null|tab|newline)|list at most \d|one list per call|paging supports|with one notice only/i;
 const NOT_FOUND = /\bnot found\b|\bhas no (award|section|part|record|subpart|appendix) |could not be found|couldn't be found|does not exist|doesn't exist|no such |no (document|docket|comment|award|record|entity|section|part|opportunity|notice|extracted attachment) (with|for|matching|matches|found)|is not in the ecfr text|has no (version history|available (content|text snapshot)|rfo model page)|no appendix named|is reserved: |cannot resolve a date|is not present in the current/i;
-const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error|refused this request)|isn't responding right now|refused this request|is limiting requests for now/i;
+const GOVERNMENT_DOWN = /government's .{1,60} API (isn't responding|is limiting|is rate limiting|rate limited|returned an error|refused this request)|isn't responding right now|refused this request/i;
 
 // --- What went wrong with a refused request ----------------------------------
 //
@@ -2247,18 +2247,21 @@ function waitWords(seconds: number): string {
 
 /** The plain-words answer for a turned-away pass-through call. Over the pace it is
  * marked turned away (logged as wall "failover"); during a cooldown it is a
- * tool error the government caused (wall "source"), logged like other calls. */
+ * tool error the government caused (wall "source"), logged like other calls.
+ * Both read the same to the user; only the wait differs. The cooldown answer
+ * carries the upstream status header so callResult still counts it as the
+ * government's 429. */
 export function failoverRefused(body: ArrayBuffer | null, pace: FailoverPace, refusal: FailoverRefusal, userAgent: string | null = null): Response {
-  const opening = `${pace.label} answers are coming straight from ${pace.site} right now`;
+  const opening = `The hosted ${pace.label} server is undergoing maintenance and is operating at a reduced rate.`;
   const rpc = rpcOf(body ? new TextDecoder().decode(body) : null);
   if (refusal.reason === "failover") {
     logTurnedAway(pace.label, "failover", body, userAgent);
-    return explain(rpc, `${opening}, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.`,
+    return explain(rpc, `${opening} Try again in about a minute.`,
       429, {[TURNED_AWAY_HEADER]: "1", [WALL_HEADER]: "failover", "Cache-Control": "no-store"});
   }
   const seconds = Math.max(1, refusal.retryAfter);
-  return explain(rpc, `${opening}, and ${pace.site} is limiting requests for now. This is on the government's side; try again in ${waitWords(seconds)}.`,
-    503, {[WALL_HEADER]: "source", "Retry-After": String(seconds), "Cache-Control": "no-store"});
+  return explain(rpc, `${opening} Try again in ${waitWords(seconds)}.`,
+    503, {[WALL_HEADER]: "source", [UPSTREAM_STATUS_HEADER]: "429", "Retry-After": String(seconds), "Cache-Control": "no-store"});
 }
 
 /** A fetch for a pass-through that reads the government site page by page

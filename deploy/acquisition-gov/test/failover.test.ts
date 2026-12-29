@@ -93,7 +93,7 @@ test("with the origin server down, reads of acquisition.gov are paced for everyo
     const over = await index.fetch(listParts(), productionEnv(namespace));
     assert.equal(over.headers.get(WALL_HEADER), "failover");
     assert.equal((await over.json() as any).result.content[0].text,
-      "Acquisition.gov answers are coming straight from acquisition.gov right now, which we pace to stay within its limits. Too many people are asking at once; try again in about a minute.");
+      "The hosted Acquisition.gov server is undergoing maintenance and is operating at a reduced rate. Try again in about a minute.");
     assert.equal(site.length, 1);
   });
 });
@@ -110,7 +110,7 @@ test("a 403 block or 429 from acquisition.gov cools the pass-through down instea
       assert.equal((await refused.json() as any).result.isError, true);
       const cooled = await index.fetch(listParts(), env);
       assert.equal(cooled.headers.get(WALL_HEADER), "source");
-      assert.match((await cooled.json() as any).result.content[0].text, /acquisition\.gov is limiting requests for now\. This is on the government's side/);
+      assert.match((await cooled.json() as any).result.content[0].text, /^The hosted Acquisition\.gov server is undergoing maintenance and is operating at a reduced rate\. Try again in about (a minute|\d+ minutes)\.$/);
       assert.equal(site.length, 1, String(status));
     });
   }
