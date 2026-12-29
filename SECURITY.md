@@ -13,7 +13,7 @@ Include:
 
 ## Data Boundary & Threat Model
 
-- **Public federal data only:** Every server reads public U.S. government records. Four are hosted and maintained: SAM.gov, USAspending, eCFR and Acquisition.gov. The GSA CALC+, BLS OEWS, GSA Per Diem, Federal Register and Regulations.gov packages still run locally but are no longer maintained. There are no user accounts, passwords, or private tenant databases.
+- **Public federal data only:** Every server reads public U.S. government records. SAM.gov, USAspending, eCFR, Acquisition.gov and Grants.gov are hosted and maintained. The GSA CALC+, BLS OEWS, GSA Per Diem, Federal Register and Regulations.gov packages still run locally but are no longer maintained. There are no user accounts, passwords, or private tenant databases.
 - **No query, payload, or IP logging:** On hosted Cloudflare Workers, operational telemetry in [`deploy/shared/edge.ts`](deploy/shared/edge.ts) (`logToolCall`) records only `{service, tool, client, status, result, ms, param_names}`. Search terms, parameter values, tool results, user IDs, and IP addresses are never stored.
 - **Email alerts exception:** For users who opt into daily SAM.gov Explorer email alerts, `ALERTS_DB` stores only the email address and chosen search filters; unsubscribing deletes both (bounced/complaint addresses are retained only as a suppression hash/record so they are never emailed again).
 - **CUI & sensitive prompts:** Whether CUI or proprietary data can enter an AI chat is governed by the user's AI client and organizational policy. For zero traffic to pass through 1102tools infrastructure, use the **Local** PyPI packages via `uvx` — every package runs 100% locally.
