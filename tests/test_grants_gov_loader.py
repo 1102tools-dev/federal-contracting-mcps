@@ -173,7 +173,8 @@ def test_a_new_code_or_element_is_reported_not_dropped(db_path, tmp_path, capsys
 
 
 @pytest.mark.parametrize("query, wanted", [
-    ("wildfires", [1001]),                    # stemmed title
+    ("wildfire", [1001]),                     # a word of the title
+    ("wildfires", []),                        # as written: src/keywords.ts asks for plurals too
     ("resume", [1007]),                       # accents ignored
     ('"93.103"', [1001]),                     # assistance listing
     ('"TEST-DOI-002"', [1002]),               # opportunity number
@@ -279,6 +280,55 @@ def test_a_changed_format_is_refused(db_path, tmp_path, capsys):
     renamed = edition(tmp_path, "20261229", edit=lambda text: text.replace("OpportunityNumber>TEST-1009", "Number>TEST-1009"))
     renamed.write_text(re.sub(r"<Number>(TEST-1009)</OpportunityNumber>", r"<Number>\1</Number>", renamed.read_text()))
     refused(db_path, renamed, "could not be read", capsys)
+
+
+# --- A change in the file's format ------------------------------------------------
+
+ISO = lambda text: re.sub(r"(Date>)(\d\d)(\d\d)(\d{4})<", r"\1\4-\2-\3<", text)  # noqa: E731
+CHANGED_FORMATS = {
+    "dates as YYYY-MM-DD": (ISO, ["post_date: 11 of 11 values could not be read", "close_date: "]),
+    "close date renamed": (lambda text: text.replace("CloseDate>", "ClosingDate>"), ["close_date: ", "opportunities lost their value"]),
+    "forecast tag renamed": (lambda text: text.replace("ForecastDetail_1_0", "ForecastDetail_2_0"), ["0 forecast records, 2 in the live database"]),
+    "USD 500000 and Yes.": (
+        lambda text: re.sub(r"(CostSharingOrMatchingRequirement>)(Yes|No)<", r"\1\2.<", re.sub(r"(Award(?:Ceiling|Floor)>)\$?(\d)", r"\1USD \2", text)),
+        ["cost_sharing: 10 of 10 values could not be read", "cost_sharing: 10 of 10 opportunities lost their value"]),
+}
+
+
+@pytest.mark.parametrize("change", CHANGED_FORMATS)
+def test_a_file_whose_format_changed_is_refused_not_loaded_with_blank_fields(db_path, tmp_path, monkeypatch, capsys, change):
+    monkeypatch.setattr(loader, "MIN_ODD", 2)  # the fixture has 11 records
+    edit, messages = CHANGED_FORMATS[change]
+    loader.load(db_path, FIXTURE)
+    capsys.readouterr()
+    altered = edition(tmp_path, "20261229", edit=edit)
+    assert altered.read_text() != edition(tmp_path, "20261230").read_text()
+    refused(db_path, altered, "the file's format may have changed", capsys)
+    with pytest.raises(loader.Refused) as why:
+        loader.load(db_path, altered)
+    for message in messages:
+        assert message in str(why.value), why.value
+    assert loader.main(["--db", str(db_path), "--file", str(altered), "--force"]) == 0
+    assert "loaded because of --force" in capsys.readouterr().out
+
+
+def test_the_first_load_refuses_unreadable_values_too(db_path, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(loader, "MIN_ODD", 2)
+    refused(db_path, edition(tmp_path, "20261229", edit=ISO), "could not be read", capsys)
+
+
+def test_an_ordinary_day_passes_the_format_check_and_logs_each_field(db_path, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(loader, "MIN_ODD", 2)
+    loader.load(db_path, FIXTURE)
+    capsys.readouterr()
+    # One record loses its close date, as when an agency makes a deadline open-ended.
+    normal = edition(tmp_path, "20261229", edit=lambda text: re.sub(r"\s*<CloseDate>\d+</CloseDate>", "", text, count=1))
+    assert loader.load(db_path, normal) is True
+    out = capsys.readouterr().out
+    for field in loader.KEY_FIELDS:
+        assert f"field {field}: " in out, field
+    assert re.search(r"field close_date: \d+ opportunities have it, 0 of \d+ values unreadable, 1 of \d+ newly blank", out), out
+    assert "record type forecast: 2 (was 2)" in out
 
 
 def test_a_search_index_that_does_not_match_is_refused_even_when_forced(db_path, tmp_path):
@@ -701,3 +751,114 @@ def test_the_http_client_retries_and_never_shows_the_token(monkeypatch):
     with pytest.raises(loader.D1Error) as caught:
         client.query("SELECT 1")
     assert "no such table" in str(caught.value) and "test-token" not in str(caught.value) and len(asked) == 3
+
+
+# --- A keyword index of the older kind (word stems) -------------------------------
+
+
+@pytest.fixture
+def stems(db_path):
+    """A live database and a D1 copy made when the index still held word stems."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(loader, "SCHEMA", loader.SCHEMA.replace("tokenize='unicode61", "tokenize='porter unicode61"))
+        loader.load(db_path, FIXTURE)
+        fake = FakeD1()
+        loader.sync_d1(db_path, fake.client(), first=True)
+    assert found(fake.db, "studying") and found_live(db_path, "studying")  # "Studies"
+    return fake
+
+
+def found(db, word):
+    return [row[0] for row in db.execute("SELECT rowid FROM grants_fts WHERE grants_fts MATCH ?", (word,))]
+
+
+def found_live(path, word):
+    return column(path, "SELECT rowid FROM grants_fts WHERE grants_fts MATCH ?", word)
+
+
+def test_the_index_holds_whole_words_so_organic_is_not_organization(db_path, tmp_path):
+    loader.load(db_path, edition(tmp_path, "20261228", edit=lambda text: text.replace("Coastal", "Organization", 1)))
+    assert found_live(db_path, "organization") == [1001] and found_live(db_path, "organic") == []
+
+
+def test_the_next_run_makes_an_older_index_again_from_the_same_days_file(stems, db_path, tmp_path, site, capsys):
+    site.files["GrantsDBExtract20261228v2.zip"] = zipped(shutil.copy(FIXTURE, tmp_path / FIXTURE.name)).read_bytes()
+    assert loader.load(db_path, edition(tmp_path, "20261227")) is False  # never an older day's
+    assert loader.load(db_path) is True
+    assert "keyword index is of an older kind" in capsys.readouterr().out
+    assert found_live(db_path, "studying") == [] and only_the_database(db_path)
+    assert loader.load(db_path) is False  # once
+
+
+def test_a_daily_run_keeps_an_older_d1_index_whole_and_only_check_fails(stems, db_path, tmp_path, capsys):
+    loader.load(db_path, changed_edition(tmp_path))
+    assert loader.sync_d1(db_path, stems.client()) == "2026-12-29"
+    assert "run once with --rebuild-index" in capsys.readouterr().out
+    assert found(stems.db, "zebrafish") == [1001] and found(stems.db, "studying")
+    with pytest.raises(loader.D1Error, match="--rebuild-index"):
+        loader.sync_d1(db_path, stems.client(), only_check=True)
+
+
+def test_rebuilding_d1s_index_gives_the_live_databases_answers_once(stems, db_path, capsys):
+    loader.load(db_path, FIXTURE)
+    loader.sync_d1(db_path, stems.client(), rebuild=True)
+    same(stems, db_path)
+    assert found(stems.db, "studying") == []
+    assert "the new keyword index is in use, 11 opportunities" in capsys.readouterr().out
+    client = stems.client()
+    loader.sync_d1(db_path, client, rebuild=True)
+    assert client.written == 0 and "nothing to rebuild" in capsys.readouterr().out
+    loader.sync_d1(db_path, client, only_check=True)
+
+
+def test_the_daily_changes_go_into_a_rebuilt_index(stems, db_path, tmp_path):
+    loader.load(db_path, FIXTURE)
+    loader.sync_d1(db_path, stems.client(), rebuild=True)
+    loader.load(db_path, changed_edition(tmp_path))
+    loader.sync_d1(db_path, stems.client())
+    same(stems, db_path)
+
+
+@pytest.mark.parametrize("changes_between", [False, True])
+@pytest.mark.parametrize("commit_first", [False, True])
+@pytest.mark.parametrize("request_number", range(1, 14))
+def test_a_half_finished_rebuild_is_never_served_and_is_finished_later(stems, db_path, tmp_path, monkeypatch, request_number, commit_first, changes_between):
+    monkeypatch.setattr(loader, "INDEX_BATCH", 3)
+    loader.load(db_path, FIXTURE)
+    loader.sync_d1(db_path, stems.client())
+    stems.fail_at, stems.commit_first = len(stems.requests) + request_number, commit_first
+    with contextlib.suppress(loader.D1Error):  # a swap whose answer alone was lost is noticed and is no failure
+        loader.sync_d1(db_path, stems.client(), rebuild=True)
+    stems.fail_at = None
+    # Either the old index, whole, or the new one, whole.
+    assert stems.db.execute("SELECT count(*) FROM grants_fts_docsize").fetchone()[0] == RECORDS
+    assert found(stems.db, "research") and found(stems.db, "wildfire") == [1001]
+    if changes_between:  # an ordinary daily run comes first
+        loader.load(db_path, changed_edition(tmp_path))
+        loader.sync_d1(db_path, stems.client())
+    loader.sync_d1(db_path, stems.client(), rebuild=True)
+    same(stems, db_path)
+    assert not [name for (name,) in stems.db.execute("SELECT name FROM sqlite_master") if "_new" in name]
+
+
+def test_a_rebuild_request_sent_twice_adds_nothing_twice(stems, db_path, monkeypatch):
+    monkeypatch.setattr(loader, "INDEX_BATCH", 4)
+    loader.load(db_path, FIXTURE)
+    client = stems.client()
+    once = client.post
+
+    def twice(body):
+        if b"INSERT INTO grants_fts_new" in body:
+            once(body)
+        return once(body)
+
+    client.post = twice
+    loader.sync_d1(db_path, client, rebuild=True)
+    same(stems, db_path)
+
+
+def test_a_rebuild_that_writes_too_much_stops_with_the_old_index_in_use(stems, db_path, monkeypatch):
+    monkeypatch.setattr(loader, "REBUILD_MAX_ROWS", 0)
+    with pytest.raises(loader.Refused, match="is as it was"):
+        loader.sync_d1(db_path, stems.client(), rebuild=True)
+    assert found(stems.db, "studying")

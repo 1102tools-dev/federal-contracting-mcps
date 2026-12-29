@@ -68,6 +68,8 @@ interface Reference {
   loadedAt: string;
   labels: Map<string, Map<string, string>>;
   agencies: Agency[];
+  /** The keyword index holds word stems: one built before it held whole words (keywords.ts). */
+  stemmed: boolean;
 }
 
 /** Every agency code and its names, stepping from code to code in the grants_agency index and reading one record for each.
@@ -91,14 +93,15 @@ export function session(db: Database, start: SessionStart): Database {
 }
 
 async function reference(db: Database): Promise<Reference> {
-  const {results} = await db.prepare("SELECT key, value FROM meta").all();
+  const {results} = await db.prepare("SELECT key, value FROM meta UNION ALL SELECT 'index', sql FROM sqlite_master WHERE name = 'grants_fts'").all();
   const meta = Object.fromEntries(results.map(row => [row.key, row.value])) as Record<string, string | undefined>;
   if (meta.current !== "1" || !meta.file_date) throw new DataMissing();
   const fileDate = meta.file_date;
   const loadedAt = meta.loaded_at ?? "";
+  const stemmed = /porter/.test(meta.index ?? "");
   const owner = databases.get(db) ?? db;
   const kept = references.get(owner);
-  if (kept && kept.fileDate === fileDate && kept.loadedAt === loadedAt) return kept;
+  if (kept && kept.fileDate === fileDate && kept.loadedAt === loadedAt && kept.stemmed === stemmed) return kept;
   const [labelRows, agencyRows] = await db.batch([
     db.prepare("SELECT kind, code, label FROM labels"),
     db.prepare(AGENCIES_SQL),
@@ -108,7 +111,7 @@ async function reference(db: Database): Promise<Reference> {
     if (!labels.has(kind)) labels.set(kind, new Map());
     labels.get(kind)!.set(code, label);
   }
-  const loaded = {fileDate, loadedAt, labels, agencies: agencyRows.results as Agency[]};
+  const loaded = {fileDate, loadedAt, labels, agencies: agencyRows.results as Agency[], stemmed};
   references.set(owner, loaded);
   return loaded;
 }
@@ -188,7 +191,7 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
 
   let match: string | null = null;
   if (args.keywords !== null && args.keywords.trim() !== "") {
-    const parsed = keywordQuery(args.keywords);
+    const parsed = keywordQuery(args.keywords, ref.stemmed);
     match = parsed.match;
     notes.push(...parsed.notes);
   }

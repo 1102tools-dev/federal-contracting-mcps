@@ -5,12 +5,15 @@ Grants.gov posts one zip a day (about 09:40 UTC) holding every opportunity as XM
 finds the newest one, reads it as a stream (the XML is never unpacked to disk or held in
 memory), writes a new SQLite file beside the live one and renames it into place, so
 readers only ever see a complete database. A run that finds nothing newer than the live
-database does nothing. The new file is refused, and the live one left alone, when it is
-too small, much smaller than the live one, or fails its integrity checks.
+database does nothing, unless the live one's keyword index is of an older kind: then the same
+day's file is loaded again. The new file is refused, and the live one left alone, when it is
+too small, much smaller than the live one, fails its integrity checks, or looks as if
+Grants.gov changed the file's format (dates or amounts that cannot be read, fields gone
+blank, forecasts gone).
 
     python3 load_grants_gov.py --db /path/grants-gov.sqlite
     ... --file GrantsDBExtractYYYYMMDDv2.zip   load a local zip or XML; no network
-    ... --force   load even if that date is loaded, and accept a small or shrunken file
+    ... --force   load even if that date is loaded, and accept a small, shrunken or oddly read file
 
 --d1 then brings Cloudflare's D1 copy, which the Worker answers from while the origin server
 cannot, to the same rows. Only differences are written: opportunities added, changed (their
@@ -20,6 +23,8 @@ A run that would change more than MAX_CHANGES opportunities, or write more than 
 rows, is refused. These work on D1 alone and load no file:
 
     ... --first-load    make the tables in an empty database and fill it; run again to resume
+    ... --rebuild-index make D1's keyword index again, after a change to how it splits words;
+                        built beside the one in use and swapped in whole; run again to resume
     ... --check         compare D1 with the live database; exit 1 when they differ
     ... --allow-large   one run without the ceilings, for a change known to be that large
 
@@ -49,6 +54,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from xml.etree import ElementTree
@@ -65,6 +71,11 @@ MAX_XML_BYTES = 4 << 30
 MIN_GRANTS = 50_000
 MAX_SHRINK = 0.20
 MAX_SKIPPED = 0.01
+# The file of 2026-12-29 had no unreadable value in any typed or coded field.
+MAX_UNREADABLE = 0.001  # of a key field's values
+MAX_NEWLY_BLANK = 0.01  # of the opportunities where the live database has a value
+MAX_TYPE_CHANGE = 2  # times as many, or as few, synopses or forecasts as the live database
+MIN_ODD = 10  # fewer values than this are never a change of format
 
 # The D1 copy. The same id is in deploy/grants-gov/wrangler.jsonc, twice.
 D1_ID = "200b9121-4348-4128-8a3d-54e626473986"
@@ -72,10 +83,12 @@ D1_API = "https://api.cloudflare.com/client/v4/accounts/{}/d1/database/{}/query"
 MAX_CHANGES = 4_000  # opportunities in one run; an ordinary day changes well under 100
 MAX_ROWS = 250_000  # rows written in one run, as D1 bills them (index entries count)
 FIRST_LOAD_MAX_ROWS = 5_000_000
+REBUILD_MAX_ROWS = 3_000_000
 BATCH_GRANTS = 400
 BATCH_BYTES = 800_000  # D1 takes at most 2,000,000 bytes in one value
 VALUE_BYTES = 1_900_000
 HASH_PAGE = 20_000
+INDEX_BATCH = 2_000  # opportunities in one transaction of a keyword index rebuild
 
 SCHEMA = """
 CREATE TABLE grants (
@@ -109,7 +122,7 @@ CREATE TABLE grant_eligibility (grant_id INTEGER NOT NULL, code TEXT NOT NULL, P
 CREATE TABLE grant_cfda        (grant_id INTEGER NOT NULL, number TEXT NOT NULL, PRIMARY KEY (grant_id, number)) WITHOUT ROWID;
 CREATE TABLE labels (kind TEXT NOT NULL, code TEXT NOT NULL, label TEXT NOT NULL, PRIMARY KEY (kind, code)) WITHOUT ROWID;
 CREATE VIRTUAL TABLE grants_fts USING fts5(title, description, number, agency_name, cfda,
-  content='', contentless_delete=0, tokenize='porter unicode61 remove_diacritics 2');
+  content='', contentless_delete=0, tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 """
 
@@ -323,6 +336,9 @@ def yes_no(value: str | None) -> int | None:
     return {"yes": 1, "y": 1, "true": 1, "no": 0, "n": 0, "false": 0}.get((value or "").strip().lower())
 
 
+TYPED = (iso_date, integer, yes_no)  # these give None for text they cannot read
+
+
 # XML element -> (column, how to read it)
 FIELDS = {
     "OpportunityNumber": ("number", line),
@@ -358,6 +374,12 @@ FIELDS = {
     "GrantorContactPhoneNumber": ("contact_phone", line),
     "AdditionalInformationURL": ("more_info_url", line),
     "AdditionalInformationText": ("more_info_text", line),
+}
+# A change of format in one of these stops the load: name -> (in the file, "it has a value" in SQL).
+KEY_FIELDS = {
+    **{column: (name, f"{{0}}.{column} IS NOT NULL") for name, (column, _) in FIELDS.items() if column in (
+        "post_date", "close_date", "archive_date", "award_ceiling", "award_floor", "cost_sharing", "agency_code", "agency_name")},
+    **{kind: (name, f"EXISTS (SELECT 1 FROM {{1}}.{table} WHERE grant_id = {{0}}.id)") for name, (table, kind) in REPEATED.items() if kind},
 }
 COLUMNS = ["id", "record_type", "top_agency_code", "top_agency_name", *(column for column, _ in FIELDS.values())]
 
@@ -458,12 +480,12 @@ def fetch(url: str, target: Path) -> bool:
     raise Refused(f"download failed {TRIES} times: {problem}")
 
 
-def download_newest(work: Path, live: dt.date | None, force: bool) -> tuple[Path, dt.date] | None:
-    """The newest posted file, or None when the live database already holds it."""
+def download_newest(work: Path, live: dt.date | None, force: bool, again: bool = False) -> tuple[Path, dt.date] | None:
+    """The newest posted file, or None when the live database already holds it (unless that day is wanted again)."""
     today = eastern_today()
     for back in range(DAYS_BACK + 1):
         day = today - dt.timedelta(days=back)
-        if live and day <= live and not force:
+        if live and not force and (day < live or (day == live and not again)):
             return None
         target = work / URL.format(day).rpartition("/")[2]
         if fetch(URL.format(day), target):
@@ -475,7 +497,7 @@ def download_newest(work: Path, live: dt.date | None, force: bool) -> tuple[Path
 
 
 def build(source: Path, date: dt.date, target: Path) -> dict:
-    """Write a complete database for source at target. Returns {'total', 'skipped'}."""
+    """Write a complete database for source at target. Returns load_rows()'s counts."""
     db = sqlite3.connect(target, isolation_level=None)
     try:
         # A private file until the rename: no journal, and one fsync at the end (swap_in).
@@ -508,6 +530,8 @@ def load_rows(db: sqlite3.Connection, source: Path) -> dict:
     skipped = 0
     unknown: set[str] = set()
     unlabeled: set[str] = set()
+    given: Counter[str] = Counter()  # element -> values in the file that are not blank
+    unreadable: Counter[str] = Counter()  # ... and could not be read: not a date, a number, yes or no, or a known code
     with open_xml(source) as stream:
         for record_type, elements in records(stream):
             row: dict = {"record_type": record_type}
@@ -518,11 +542,16 @@ def load_rows(db: sqlite3.Connection, source: Path) -> dict:
                     table, kind = REPEATED[name]
                     if code := line(text):
                         many[table][code] = None
+                        given[name] += 1
                         if kind and code not in LABELS[kind]:
                             unlabeled.add(f"{kind} {code}")
+                            unreadable[name] += 1
                 elif name in FIELDS:
                     column, read = FIELDS[name]
                     row[column] = read(text)
+                    if text and not text.isspace():
+                        given[name] += 1
+                        unreadable[name] += read in TYPED and row[column] is None
                 elif name == "OpportunityID":
                     opportunity_id = integer(text)
                 else:
@@ -550,29 +579,70 @@ def load_rows(db: sqlite3.Connection, source: Path) -> dict:
         log(f"warning: new elements in the file, not stored: {', '.join(sorted(unknown)[:20])}")
     if unlabeled:
         log(f"warning: codes with no label: {', '.join(sorted(unlabeled)[:20])}")
-    return {"total": len(seen), "skipped": skipped}
+    return {"total": len(seen), "skipped": skipped, "values": given, "unreadable": unreadable}
 
 
 # --- Check and swap ---------------------------------------------------------------
 
 
-def live_state(path: Path) -> tuple[dt.date | None, int]:
-    """File date and grant count of the live database; (None, 0) when there is none to read."""
+def splits_words_as_now(index_sql: str) -> bool:
+    """Whether a keyword index, by the statement that made it, splits words the way SCHEMA's does."""
+    tokenizer = re.compile(r"tokenize\s*=\s*'([^']*)'")
+    return tokenizer.findall(index_sql) == tokenizer.findall(SCHEMA)
+
+
+def live_state(path: Path) -> tuple[dt.date | None, int, bool]:
+    """File date and grant count of the live database, and whether its keyword index is current;
+    (None, 0, True) when there is none to read."""
     if not path.exists():
-        return None, 0
+        return None, 0, True
     try:
         with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)) as db:
             meta = dict(db.execute("SELECT key, value FROM meta"))
             if meta.get("current") != "1":
-                return None, 0
-            return dt.date.fromisoformat(meta["file_date"]), int(meta["total"])
+                return None, 0, True
+            index = db.execute("SELECT sql FROM sqlite_master WHERE name = 'grants_fts'").fetchone()
+            return dt.date.fromisoformat(meta["file_date"]), int(meta["total"]), bool(index) and splits_words_as_now(index[0])
     except (sqlite3.Error, KeyError, ValueError) as error:
         log(f"warning: the live database cannot be read ({error}); building a new one")
-        return None, 0
+        return None, 0, True
 
 
-def check(path: Path, counts: dict, live_total: int, force: bool) -> None:
-    """Raise Refused unless the new database is fit to serve. force skips the size checks only."""
+def format_problems(path: Path, counts: dict, live: Path | None) -> list[str]:
+    """What suggests the file's format changed: values of a key field that cannot be read, or that are
+    blank where the live database has them, or far more or fewer of a record type. Logs each field's figures."""
+    problems = []
+    typed = [name for name, (_, read) in FIELDS.items() if read in TYPED]
+    if others := [f"{name} {counts['unreadable'][name]:,}" for name in typed if counts["unreadable"][name]]:
+        log(f"warning: values that could not be read: {', '.join(others)}")
+    with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        if live:
+            db.execute("ATTACH ? AS live", (f"{live.resolve().as_uri()}?mode=ro",))
+        fields = [(name, element, sql.format("g", "main"), sql.format("l", "live")) for name, (element, sql) in KEY_FIELDS.items()]
+        filled = db.execute(f"SELECT {', '.join(f'total({now})' for _, _, now, _ in fields)} FROM main.grants g").fetchone()
+        was = db.execute("SELECT " + ", ".join(f"total({then}), total({then} AND NOT {now})" for _, _, now, then in fields)
+                         + " FROM live.grants l JOIN main.grants g ON g.id = l.id").fetchone() if live else [0] * 2 * len(fields)
+        for i, (name, element, _, _) in enumerate(fields):
+            values, unreadable = counts["values"][element], counts["unreadable"][element]
+            before, blank = int(was[2 * i]), int(was[2 * i + 1])
+            log(f"field {name}: {int(filled[i]):,} opportunities have it, {unreadable:,} of {values:,} values unreadable"
+                + (f", {blank:,} of {before:,} newly blank" if live else ""))
+            if unreadable >= MIN_ODD and unreadable > values * MAX_UNREADABLE:
+                problems.append(f"{name}: {unreadable:,} of {values:,} values could not be read")
+            if blank >= MIN_ODD and blank > before * MAX_NEWLY_BLANK:
+                problems.append(f"{name}: {blank:,} of {before:,} opportunities lost their value")
+        types = "SELECT record_type, count(*) FROM {}.grants GROUP BY 1"
+        now, then = dict(db.execute(types.format("main"))), dict(db.execute(types.format("live"))) if live else {}
+    for name in RECORDS.values():
+        n, before = now.get(name, 0), then.get(name, 0)
+        log(f"record type {name}: {n:,}" + (f" (was {before:,})" if live else ""))
+        if live and abs(n - before) >= MIN_ODD and not before / MAX_TYPE_CHANGE <= n <= before * MAX_TYPE_CHANGE:
+            problems.append(f"{n:,} {name} records, {before:,} in the live database")
+    return problems
+
+
+def check(path: Path, counts: dict, live_total: int, force: bool, live: Path | None = None) -> None:
+    """Raise Refused unless the new database is fit to serve. force skips the size and format checks only."""
     with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
         result = db.execute("PRAGMA integrity_check").fetchone()[0]
         if result != "ok":
@@ -581,7 +651,10 @@ def check(path: Path, counts: dict, live_total: int, force: bool) -> None:
         indexed = db.execute("SELECT count(*) FROM grants_fts").fetchone()[0]
     if total != counts["total"] or indexed != total:
         raise Refused(f"{total:,} grants stored, {indexed:,} in the search index, {counts['total']:,} read")
+    odd = format_problems(path, counts, live)
     if force:
+        if odd:
+            log(f"warning: loaded because of --force, although {'; '.join(odd)}")
         return
     if total < MIN_GRANTS:
         raise Refused(f"only {total:,} grants (at least {MIN_GRANTS:,} expected)")
@@ -589,6 +662,8 @@ def check(path: Path, counts: dict, live_total: int, force: bool) -> None:
         raise Refused(f"{total:,} grants, more than {MAX_SHRINK:.0%} fewer than the live {live_total:,}")
     if counts["skipped"] > total * MAX_SKIPPED:
         raise Refused(f"{counts['skipped']:,} records could not be read; the file's format may have changed")
+    if odd:
+        raise Refused(f"the file's format may have changed: {'; '.join(odd)}. If the file is right, run once with --force")
 
 
 def fsync(path: Path) -> None:
@@ -630,23 +705,25 @@ def load(db_path: Path, source: Path | None = None, force: bool = False) -> bool
         if work.exists():
             log("removing what a stopped run left behind")
             shutil.rmtree(work)
-        live_date, live_total = live_state(db_path)
+        live_date, live_total, current = live_state(db_path)
+        if not current:
+            log(f"the live database's keyword index is of an older kind; loading {live_date} again if no newer file is posted")
         date = file_date(source) if source else None
-        if date and live_date and date <= live_date and not force:
+        if date and live_date and not force and (date < live_date or (date == live_date and current)):
             log(f"nothing to do: {live_date} is loaded, the file is {date}")
             return False
         work.mkdir()
         os.environ["SQLITE_TMPDIR"] = str(work)  # index sorts
         try:
             if source is None:
-                found = download_newest(work, live_date, force)
+                found = download_newest(work, live_date, force, again=not current)
                 if found is None:
                     log(f"nothing to do: {live_date} is the newest file")
                     return False
                 source, date = found
             new = work / db_path.name
             counts = build(source, date, new)
-            check(new, counts, live_total, force)
+            check(new, counts, live_total, force, db_path if live_date else None)
             size = new.stat().st_size
             swap_in(new, db_path)
         finally:
@@ -665,8 +742,9 @@ RECORD_SQL = f"SELECT {', '.join(COLUMNS)}, " + ", ".join(
     f"(SELECT json_group_array({column}) FROM (SELECT {column} FROM {table} WHERE grant_id = g.id ORDER BY {column}))"
     for table, column in SIDES) + " FROM grants g"
 LISTED = "(SELECT value FROM json_each(?))"
-FTS_VALUES = ("g.id, g.title, g.description, g.number, g.agency_name, (SELECT group_concat(number, ' ') FROM "
-              f"(SELECT number FROM grant_cfda WHERE grant_id = g.id ORDER BY number)) FROM grants g WHERE g.id IN {LISTED}")
+FTS_ROWS = ("g.id, g.title, g.description, g.number, g.agency_name, (SELECT group_concat(number, ' ') FROM "
+            "(SELECT number FROM grant_cfda WHERE grant_id = g.id ORDER BY number)) FROM grants g")
+FTS_VALUES = f"{FTS_ROWS} WHERE g.id IN {LISTED}"
 FTS_COLUMNS = "rowid, title, description, number, agency_name, cfda"
 # The index holds no text of its own, so a row leaves it by its stored text, before that is deleted.
 REMOVE = (f"INSERT INTO grants_fts (grants_fts, {FTS_COLUMNS}) SELECT 'delete', {FTS_VALUES}",
@@ -677,6 +755,13 @@ ADD_GRANTS = (f"INSERT INTO grants ({', '.join(COLUMNS)}) SELECT "
               + ", ".join(f"value ->> {i}" for i in range(len(COLUMNS))) + " FROM json_each(?)")
 ADD_PAIRS = "INSERT INTO {} SELECT value ->> 0, value ->> 1 FROM json_each(?)"
 ADD_FTS = f"INSERT INTO grants_fts ({FTS_COLUMNS}) SELECT {FTS_VALUES}"
+# A keyword index being rebuilt. The server reads only grants_fts, so it never sees this one until it is whole.
+NEW_INDEX = "grants_fts_new"
+MAKE_NEW_INDEX = re.search(r"CREATE VIRTUAL TABLE grants_fts .*?(?=;)", SCHEMA, re.S)[0].replace("grants_fts", NEW_INDEX)
+# From where it stands, so a request sent twice adds nothing the second time.
+FILL_NEW_INDEX = (f"INSERT INTO {NEW_INDEX} ({FTS_COLUMNS}) SELECT {FTS_ROWS} "
+                  f"WHERE g.id > (SELECT coalesce(max(id), 0) FROM {NEW_INDEX}_docsize) AND g.id <= CAST(? AS INTEGER) ORDER BY g.id")
+SWAP_INDEX = ("DROP TABLE grants_fts", f"ALTER TABLE {NEW_INDEX} RENAME TO grants_fts")
 COUNTS_SQL = "SELECT " + ", ".join(f"(SELECT count(*) FROM {table}) AS {table}"
                                    for table in ("grants", *(table for table, _ in SIDES), "labels", "grants_fts_docsize"))
 GRANT_INDEXES = len(re.findall(r" ON grants ", INDEXES))
@@ -835,14 +920,57 @@ def d1_differences(d1: D1, live: sqlite3.Connection, hashes: dict[int, str]) -> 
     return out
 
 
-def sync_d1(path: Path, d1: D1, *, first: bool = False, large: bool = False, only_check: bool = False) -> str:
-    """Make D1 match the live database (or only compare them). Returns the file date both then hold."""
+def d1_tables(d1: D1) -> dict[str, str]:
+    return {row["name"]: row["sql"] or "" for row in d1.query("SELECT name, sql FROM sqlite_master WHERE type = 'table'")}
+
+
+def rebuild_index(d1: D1, ids: list[int]) -> None:
+    """Make D1's keyword index again from the rows D1 holds, beside the one in use, and swap it in whole."""
+    tables = d1_tables(d1)
+    if splits_words_as_now(tables["grants_fts"]) and NEW_INDEX not in tables:
+        log("D1: the keyword index is current; nothing to rebuild")
+        return
+    before = d1.written
+    if NEW_INDEX in tables and not splits_words_as_now(tables[NEW_INDEX]):
+        d1.query(f"DROP TABLE {NEW_INDEX}")
+        del tables[NEW_INDEX]
+    if NEW_INDEX not in tables:
+        d1.query(MAKE_NEW_INDEX)
+    done = d1.query(f"SELECT coalesce(max(id), 0) AS last FROM {NEW_INDEX}_docsize")[0]["last"]
+    left = [i for i in ids if i > done]
+    log(f"D1: {'resuming' if done else 'starting'} a new keyword index, {len(left):,} opportunities to go; searches keep the one in use")
+    shown = time.monotonic()
+    for start in range(0, len(left), INDEX_BATCH):
+        d1.query(FILL_NEW_INDEX, str(left[start:start + INDEX_BATCH][-1]))
+        if d1.written - before > REBUILD_MAX_ROWS:
+            raise Refused(f"{d1.written - before:,} rows written to D1, over the limit of {REBUILD_MAX_ROWS:,}; stopped, "
+                          "and the keyword index in use is as it was")
+        if time.monotonic() - shown > 10:
+            shown = time.monotonic()
+            log(f"D1: {min(start + INDEX_BATCH, len(left)):,} of {len(left):,} opportunities, {d1.written - before:,} rows written")
+    held = d1.query(f"SELECT count(*) AS n FROM {NEW_INDEX}_docsize")[0]["n"]
+    if held != len(ids):
+        d1.query(f"DROP TABLE {NEW_INDEX}")
+        raise D1Error(f"the new keyword index held {held:,} opportunities, not {len(ids):,}; it was dropped and the one in use is as it was")
+    try:
+        d1.run([(sql, []) for sql in SWAP_INDEX])  # one transaction
+    except D1Error:
+        # The answer may have been lost after the swap was made.
+        tables = d1_tables(d1)
+        if NEW_INDEX in tables or not splits_words_as_now(tables["grants_fts"]):
+            raise
+    log(f"D1: the new keyword index is in use, {held:,} opportunities, {d1.written - before:,} rows written")
+
+
+def sync_d1(path: Path, d1: D1, *, first: bool = False, large: bool = False, only_check: bool = False, rebuild: bool = False) -> str:
+    """Make D1 match the live database (or only compare them), then rebuild its keyword index if asked to.
+    Returns the file date both then hold."""
     started = time.monotonic()
     os.environ.pop("SQLITE_TMPDIR", None)  # load()'s, gone by now
     with only_run(path.parent), live_copy(path) as live:
         date = live.execute("SELECT value FROM meta WHERE key = 'file_date'").fetchone()[0]
         hashes = {record[0]: digest(record) for record in live.execute(f"{RECORD_SQL} ORDER BY g.id")}
-        tables = {row["name"] for row in d1.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        tables = d1_tables(d1)
         finished = "grant_sync" in tables and bool(d1.query("SELECT value FROM meta WHERE key = 'current' AND value = '1'"))
         if not finished and not first:
             raise Refused("D1 has no finished load; run once with --first-load")
@@ -868,7 +996,8 @@ def sync_d1(path: Path, d1: D1, *, first: bool = False, large: bool = False, onl
             if estimate > cap:
                 raise Refused(f"about {estimate:,} rows would be written to D1, over the limit of {cap:,}; nothing written")
             before, done, sent, shown = d1.written, 0, 0, time.monotonic()
-            pending: list = []
+            # An unfinished new keyword index would miss these changes: it goes with the first of them.
+            pending: list = [(f"DROP TABLE IF EXISTS {NEW_INDEX}", [])] if NEW_INDEX in tables and write + remove else []
             for count, statements in write_batches(live, write, remove, hashes):
                 if pending:
                     d1.run(pending)
@@ -887,7 +1016,16 @@ def sync_d1(path: Path, d1: D1, *, first: bool = False, large: bool = False, onl
                 d1.run(pending)
             if first:
                 d1.query("ANALYZE")  # the query planner's statistics, which the live database has too
+        if rebuild:
+            rebuild_index(d1, sorted(hashes))
         problems = d1_differences(d1, live, hashes)
+        if not splits_words_as_now(d1_tables(d1)["grants_fts"]):
+            # It answers as before, so a daily run goes on; only a check asked for says it is wrong.
+            old = "the keyword index is of an older kind; run once with --rebuild-index"
+            if only_check:
+                problems.append(old)
+            else:
+                log(f"warning: D1: {old}")
     if problems:
         raise D1Error("D1 does not match the live database: " + "; ".join(problems))
     log(f"D1 matches: {date}, {len(hashes):,} grants, {d1.written:,} rows written, {time.monotonic() - started:.0f} s")
@@ -917,11 +1055,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", type=Path, required=True, help="the live database; replaced whole")
     parser.add_argument("--file", type=Path, help="load this zip or XML instead of downloading")
     parser.add_argument("--force", action="store_true",
-                        help="load even if that date is loaded, and accept a small or shrunken file")
+                        help="load even if that date is loaded, and accept a small, shrunken or oddly read file")
     d1 = parser.add_mutually_exclusive_group()
     d1.add_argument("--d1", action="store_true", help="after the load, write what changed to the D1 copy")
     d1.add_argument("--first-load", action="store_true", help="fill an empty D1 database from the live one; resumes")
     d1.add_argument("--allow-large", action="store_true", help="write what changed to D1 without the usual ceilings")
+    d1.add_argument("--rebuild-index", action="store_true", help="make D1's keyword index again; resumes")
     d1.add_argument("--check", action="store_true", help="only compare D1 with the live database")
     parser.add_argument("--d1-id", default=D1_ID, help="another D1 database")
     parser.add_argument("--d1-status", type=Path, help="write the D1 step's outcome here as JSON")
@@ -930,7 +1069,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     path = args.db.absolute()
     failed = 0
-    if not (args.first_load or args.allow_large or args.check):
+    if not (args.first_load or args.allow_large or args.rebuild_index or args.check):
         try:
             load(path, args.file, args.force)
         except (Refused, OSError, sqlite3.Error, ElementTree.ParseError, zipfile.BadZipFile, zlib.error, EOFError) as error:
@@ -940,7 +1079,7 @@ def main(argv: list[str] | None = None) -> int:
             return failed
     # Also after a failed load: D1 may still be behind the live database.
     return max(failed, d1_step(path, args.d1_status, lambda: D1(args.d1_id),
-                               first=args.first_load, large=args.allow_large, only_check=args.check))
+                               first=args.first_load, large=args.allow_large, only_check=args.check, rebuild=args.rebuild_index))
 
 
 if __name__ == "__main__":
