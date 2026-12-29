@@ -1,0 +1,8 @@
+**
+!deploy/shared/
+!deploy/shared/*.ts
+deploy/shared/*.test.ts
+!deploy/grants-gov/package.json
+!deploy/grants-gov/tools-contract.json
+!deploy/grants-gov/src/
+!deploy/grants-gov/src/**

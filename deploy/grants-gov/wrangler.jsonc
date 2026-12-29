@@ -1,0 +1,98 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "grants-gov-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-13",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "account_id": "846d3e41e48446abcd3570c0959f9fb5",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      {
+        "class_name": "RateCounter",
+        "name": "RATE_COUNTER"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "RateCounter"
+      ]
+    }
+  ],
+  // CONFIRM BEFORE THE FIRST DEPLOY: 110279 and 110280 are the next numbers no other Worker
+  // in this repository uses. They must not be in use elsewhere in the account.
+  "ratelimits": [
+    {
+      "name": "REQUEST_LIMITER",
+      "namespace_id": "110279",
+      "simple": {
+        "limit": 6000,
+        "period": 60
+      }
+    },
+    {
+      "name": "AI_LIMITER",
+      "namespace_id": "110280",
+      "simple": {
+        "limit": 30000,
+        "period": 60
+      }
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    },
+    "traces": {
+      "enabled": false
+    }
+  },
+  "env": {
+    "production": {
+      "name": "grants-gov-mcp",
+      "workers_dev": false,
+      "routes": [
+        {
+          "pattern": "grants-gov.1102tools.com",
+          "custom_domain": true
+        }
+      ],
+      "durable_objects": {
+        "bindings": [
+          {
+            "class_name": "RateCounter",
+            "name": "RATE_COUNTER"
+          }
+        ]
+      },
+      "ratelimits": [
+        {
+          "name": "REQUEST_LIMITER",
+          "namespace_id": "110279",
+          "simple": {
+            "limit": 6000,
+            "period": 60
+          }
+        },
+        {
+          "name": "AI_LIMITER",
+          "namespace_id": "110280",
+          "simple": {
+            "limit": 30000,
+            "period": 60
+          }
+        }
+      ],
+      "vars": {
+        "ORIGIN_URL": "https://grants-gov-origin.1102tools.com"
+      }
+    }
+  }
+}
