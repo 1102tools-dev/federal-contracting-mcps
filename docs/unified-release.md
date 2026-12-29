@@ -30,7 +30,8 @@ does not publish website content or submit directory listings.
 - `deploy/services.json` lists the eight hosted services, package paths, existing
   application names, endpoints, and tool counts. Other packages only go to PyPI.
   A service with no `package` there (grants-gov) is hosted only: no release tag
-  covers it, and its Worker ships only from merges to main.
+  covers it, and its Worker ships only from merges to main. While its origin server
+  cannot answer, that Worker answers from a D1 copy of the same data.
 - `deploy/<service>/` owns the Worker wrapper, frozen container build, and npm lock.
 - Keep the existing `publish-pypi.yml` filename: PyPI Trusted Publishers refer to it.
 - Patch package versions, manifests, and Docker install pins for changed packages.

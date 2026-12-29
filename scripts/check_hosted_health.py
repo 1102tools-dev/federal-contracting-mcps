@@ -11,9 +11,10 @@ Services with an "origin" run on the Origin server (deploy/origin). The Worker
 uses it when it runs the Worker's release or the one before it (so a release
 does not fall back while the Origin rebuilds), and otherwise falls back per
 FALLBACK, which decides how bad that is:
-  - "unavailable" (Grants.gov; deploy/shared/origin-front.ts backup: false):
-    no fallback, every tool call is answered "temporarily unavailable", so the
-    run fails at once.
+  - "backup" (Grants.gov): the Worker answers from its D1 copy of the same data;
+    warns, and fails once it lasts ORIGIN_GRACE_HOURS. When D1 cannot answer
+    either (/health 503) it is "unavailable": every tool call is answered
+    "temporarily unavailable", so the run fails at once.
   - "pass-through" (eCFR, Acquisition.gov): the Worker asks the government
     source itself; degraded, so it warns, and fails once it lasts ORIGIN_GRACE_HOURS.
   - "container" (USAspending): a paid Cloudflare container serves; warns, and
@@ -101,12 +102,14 @@ SAM_LOAD_MAX_AGE_HOURS = 5  # loads every 2 hours
 SAM_LOAD_WORKFLOW = "sam-opportunities-load.yml"
 ACQUISITION_MAX_AGE_HOURS = 48
 GRANTS_GOV_MAX_FILE_AGE_DAYS = 3  # posted daily
+GRANTS_GOV_BACKUP_MAX_LAG_DAYS = 1  # the D1 copy behind the Origin's
 ECFR_MAX_AGE_DAYS = 10
 USAGE_MAX_AGE_HOURS = 36
-# What users get when a service's Worker does not use its Origin (deploy/shared/origin-front.ts
-# backup: false, and the Workers' own pass-through); every other Origin service falls back to a container.
-FALLBACK = {"acquisition-gov": "pass-through", "ecfr": "pass-through", "grants-gov": "unavailable"}
+# What users get when a service's Worker does not use its Origin (its D1 copy, or the
+# Workers' own pass-through); every other Origin service falls back to a container.
+FALLBACK = {"acquisition-gov": "pass-through", "ecfr": "pass-through", "grants-gov": "backup"}
 FALLBACK_TEXT = {"unavailable": "users get \"temporarily unavailable\"",
+                 "backup": "the Worker answers from its D1 copy",
                  "pass-through": "the Worker asks the government API itself",
                  "container": "a paid container serves"}
 ORIGIN_GRACE_HOURS = 1
@@ -199,6 +202,20 @@ def _check_date_age_days(label, date_str, max_days, now=None, *, working_days=Fa
     return f"as of {parsed.isoformat()}"
 
 
+def _check_backup(label, backup, serving_date, max_lag_days):
+    """The Worker's D1 copy (/health "backup") is loaded and holds a file close to the one being served."""
+    backup = backup if isinstance(backup, dict) else {}
+    if backup.get("status") != "ok":
+        raise DataStale(f"{label} cannot take over: {backup.get('status') or 'not reported by /health'}")
+    try:
+        lag = (date.fromisoformat(serving_date[:10]) - date.fromisoformat(backup["file_date"])).days
+    except (KeyError, TypeError, ValueError) as e:
+        raise DataStale(f"{label} has no readable file date") from e
+    if lag > max_lag_days:
+        raise DataStale(f"{label} holds the {backup['file_date']} file, {lag} days behind (limit {max_lag_days}d)")
+    return f"D1 backup {backup['file_date']}"
+
+
 def _check_posted_age_hours(label, date_str, posted_hour, max_hours, now=None):
     """Age of a daily file counted from the hour (UTC) it is normally posted on its file date."""
     if not isinstance(date_str, str) or not date_str.strip():
@@ -274,6 +291,7 @@ def check(slug, service):
         detail += "; " + _check_age_hours("Acquisition.gov", (data or {}).get("retrieved_at"), ACQUISITION_MAX_AGE_HOURS)
     if slug == "grants-gov":
         detail += "; " + _check_date_age_days("Grants.gov", (data or {}).get("file_date"), GRANTS_GOV_MAX_FILE_AGE_DAYS)
+        detail += "; " + _check_backup("Grants.gov D1 backup", health.get("backup"), data["file_date"], GRANTS_GOV_BACKUP_MAX_LAG_DAYS)
     return detail
 
 
@@ -347,6 +365,8 @@ def origin_problem(slug, status, backend, body):
         return {"kind": "previous", "users": "the Origin serves the previous release",
                 "why": f"Origin still on the previous release {_short(body.get('release_sha'))} "
                        f"(Worker release {_short(worker)})"}
+    if policy == "backup" and status != 200:
+        policy = "unavailable"  # D1 cannot answer either
     origin = body.get("origin") if isinstance(body.get("origin"), dict) else {}
     reason = origin.get("reason")
     worker = worker or body.get("release_sha")

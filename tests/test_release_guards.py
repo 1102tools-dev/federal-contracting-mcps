@@ -418,10 +418,10 @@ def test_grants_gov_health_fails_on_an_old_file(monkeypatch):
     hc = _health_check()
     today = datetime.now(timezone.utc).date()
 
-    def answer(file_date):
+    def answer(file_date, backup):
         def stub(url, payload=None, *, timeout_seconds=65):
             if url.endswith('/health'):
-                return {'status': 'ok', 'release_sha': 'aa64047'}
+                return {'status': 'ok', 'release_sha': 'aa64047', **({'backup': backup} if backup else {})}
             if payload['method'] == 'initialize':
                 return {'result': {'serverInfo': {'version': '1.0.0'}}}
             assert payload['params']['name'] == 'get_data_status'
@@ -429,12 +429,34 @@ def test_grants_gov_health_fails_on_an_old_file(monkeypatch):
         monkeypatch.setattr(hc._verify, 'request', stub)
         return hc.check('grants-gov', {'endpoint': 'https://grants-gov.example/mcp'})
 
-    assert answer(str(today - timedelta(days=2))).endswith(f'as of {today - timedelta(days=2)}')
-    for old in (str(today - timedelta(days=5)), None):
+    def day(back):
+        return str(today - timedelta(days=back))
+
+    def held(back):
+        return {'status': 'ok', 'file_date': day(back)}
+
+    assert answer(day(2), held(2)).endswith(f'as of {day(2)}; D1 backup {day(2)}')
+    assert answer(day(0), held(1))
+    for old in (day(5), None):
         with pytest.raises(hc.DataStale):
-            answer(old)
-    # No pass-through: off its Origin, users get an outage, so the check fails at once.
-    assert hc.origin_problem('grants-gov', 503, 'none', {'origin': {'reason': 'origin_unreachable'}})['kind'] == 'unavailable'
+            answer(old, held(0))
+    # The D1 backup must be able to take over, with a file at most a day behind.
+    for backup in (held(2), {'status': 'not_loaded'}, {'status': 'unavailable'}, {'status': 'ok'}, None):
+        with pytest.raises(hc.DataStale, match='D1 backup'):
+            answer(day(0), backup)
+    # Off its Origin, D1 answers: a warning first. With D1 not answering either, users get an outage.
+    off = {'origin': {'reason': 'origin_unreachable'}}
+    assert hc.origin_problem('grants-gov', 200, 'backup', off)['kind'] == 'backup'
+    assert hc.origin_problem('grants-gov', 503, 'backup', off)['kind'] == 'unavailable'
+    failures, warnings = hc.judge_origins({'grants-gov': hc.origin_problem('grants-gov', 200, 'backup', off)}, {})
+    assert not failures and 'D1 copy' in warnings['grants-gov']
+
+
+def test_grants_gov_loader_and_worker_name_the_same_d1_database():
+    worker = (ROOT / 'deploy/grants-gov/wrangler.jsonc').read_text()
+    ids = re.findall(r'"binding": "DB",\s*"database_name": "grants-gov",\s*"database_id": "([0-9a-f-]{36})"', worker)
+    loader = re.search(r'^D1_ID = "([0-9a-f-]{36})"$', (ROOT / 'scripts/load_grants_gov.py').read_text(), re.M)
+    assert len(ids) == 2 and set(ids) == {loader[1]}
 
 
 def test_monitor_reads_why_each_worker_is_off_its_origin(monkeypatch):
