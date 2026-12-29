@@ -4,7 +4,7 @@
 // statuses, result decorations and json.dumps formatting. Long-lived
 // subscriptions/listen streams are served by deploy/shared/edge.ts first.
 import {dumpsPython, parseJson, type Py} from "./pyjson.ts";
-import {INSTRUCTIONS, SERVER_INFO, accepts, callTool, isObject, validId, type Env} from "./rpc.ts";
+import {SERVER_INFO, accepts, callTool, isObject, validId, type Env} from "./rpc.ts";
 import {TOOLS} from "./tools.ts";
 
 export const MODERN_VERSION = "2026-07-28";
@@ -146,7 +146,7 @@ async function dispatch(method: string, params: Record<string, any>, env: Env): 
   checkParams(method, params);
   switch (method) {
     case "server/discover":
-      return cached({capabilities: DISCOVER_CAPABILITIES, instructions: INSTRUCTIONS, supportedVersions: [MODERN_VERSION]});
+      return cached({capabilities: DISCOVER_CAPABILITIES, supportedVersions: [MODERN_VERSION]});
     case "tools/list":
       return cached({tools: TOOLS as Py});
     case "prompts/list":

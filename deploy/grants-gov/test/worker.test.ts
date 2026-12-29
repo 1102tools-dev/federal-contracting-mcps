@@ -6,7 +6,6 @@ import {after, before, mock, test} from "node:test";
 import {EDGE_TTL_HEADER, TURNED_AWAY_HEADER} from "../../shared/edge.ts";
 import {dumps} from "../src/pyjson.ts";
 import {publicDocs} from "../src/public-docs.ts";
-import {INSTRUCTIONS} from "../src/rpc.ts";
 import {TOOLS} from "../src/tools.ts";
 import worker, {handleMessage} from "../src/worker.ts";
 import {d1} from "./d1.ts";
@@ -43,7 +42,7 @@ test("tools/list is the reviewed contract, verbatim, in both eras", async () => 
 test("initialize handshake, with each supported version and an unknown one", async () => {
   const init = (protocolVersion: string) => handleMessage({jsonrpc: "2.0", id: 1, method: "initialize", params: {protocolVersion, capabilities: {}, clientInfo: {name: "t", version: "1"}}}, env()) as any;
   assert.equal(dumps(await init("2025-11-25")), `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{},"prompts":{"listChanged":false},"resources":{"listChanged":false,"subscribe":false},`
-    + `"tools":{"listChanged":false}},"instructions":${JSON.stringify(INSTRUCTIONS)},"protocolVersion":"2025-11-25","serverInfo":{"name":"grants-gov","version":"${VERSION}"}}}`);
+    + `"tools":{"listChanged":false}},"protocolVersion":"2025-11-25","serverInfo":{"name":"grants-gov","version":"${VERSION}"}}}`);
   assert.equal((await init("2024-11-05")).result.protocolVersion, "2024-11-05");
   assert.equal((await init("1999-01-01")).result.protocolVersion, "2025-11-25");
   assert.equal((await handleMessage({jsonrpc: "2.0", id: 1, method: "initialize", params: {}}, env()) as any).error.code, -32602);
@@ -59,7 +58,7 @@ test("initialize handshake, with each supported version and an unknown one", asy
 test("2026-07-28: discover, tool calls, tool errors, header checks and listen streams", async () => {
   const stamp = {"io.modelcontextprotocol/serverInfo": {name: "grants-gov", version: VERSION}};
   const discover = await (await worker.fetch(modern("server/discover"), env())).json() as any;
-  assert.deepEqual([discover.result.supportedVersions, discover.result.instructions, discover.result._meta], [["2026-07-28"], INSTRUCTIONS, stamp]);
+  assert.deepEqual([discover.result.supportedVersions, discover.result.instructions, discover.result._meta], [["2026-07-28"], undefined, stamp]);
   const result = JSON.parse(await (await worker.fetch(modern("tools/call", {name: "get_grant", arguments: {opportunity_id: 101}}), env())).text()).result;
   assert.deepEqual(Object.keys(result), ["content", "isError", "resultType", "structuredContent", "_meta"]);
   assert.deepEqual([result.structuredContent.opportunity_number, result._meta], ["PAR-26-001", stamp]);

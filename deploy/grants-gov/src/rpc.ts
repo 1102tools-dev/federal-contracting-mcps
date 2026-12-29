@@ -6,11 +6,6 @@ import {dumps, type Py} from "./pyjson.ts";
 import {HANDLERS, type Database} from "./tools.ts";
 
 export const SERVER_INFO = {name: "grants-gov", version: PACKAGE.version as string};
-export const INSTRUCTIONS = "Search and read federal grant opportunities posted on Grants.gov. "
-  + "search_grants finds opportunities (open and forecasted ones unless statuses says otherwise), get_grant returns one in full, "
-  + "summarize_grants counts them by agency, eligibility, category and other fields, and get_data_status gives the file date and totals. "
-  + "The data comes from Grants.gov's public daily file; data_as_of in each answer is that file's date. "
-  + "It holds opportunity records only: no attachments, application packages or award results. Applications are submitted on Grants.gov.";
 
 export interface Env {
   /** The origin server's SQLite file (src/origin.ts); the Worker itself has no database. */

@@ -2,7 +2,7 @@ import {EDGE_TTL_HEADER, MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded,
 import {MODERN_VERSION, executeModern, validateModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
-import {INSTRUCTIONS, SERVER_INFO, accepts, callTool, isObject, validId, type Env} from "./rpc.ts";
+import {SERVER_INFO, accepts, callTool, isObject, validId, type Env} from "./rpc.ts";
 import {TOOLS, secondsLeftToday} from "./tools.ts";
 
 export {callTool, type Env};
@@ -61,7 +61,6 @@ export async function handleMessage(message: Message, env: Env): Promise<Py> {
       const requested = params.protocolVersion;
       return result({
         capabilities: CAPABILITIES,
-        instructions: INSTRUCTIONS,
         protocolVersion: HANDSHAKE_VERSIONS.includes(requested) ? requested : HANDSHAKE_VERSIONS[0],
         serverInfo: {...SERVER_INFO},
       });
