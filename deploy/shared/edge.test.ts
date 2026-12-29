@@ -2333,9 +2333,9 @@ const wrongIn = (words: string) => {
   return [result, mistakeIn(body, result)?.mistake ?? null, mistakeIn(body, result)?.setting ?? null];
 };
 
-test("SETTING_NAMES is exactly the setting names of the four hosted servers", () => {
+test("SETTING_NAMES is exactly the setting names of the five hosted servers", () => {
   const names = new Set<string>();
-  for (const slug of ["sam-gov", "usaspending", "ecfr", "acquisition-gov"]) {
+  for (const slug of ["sam-gov", "usaspending", "ecfr", "acquisition-gov", "grants-gov"]) {
     const contract = JSON.parse(readFileSync(new URL(`../${slug}/tools-contract.json`, import.meta.url), "utf8"));
     const tools = Object.values(contract.tools ?? contract) as Array<{inputSchema?: {properties?: object}; input_schema?: {properties?: object}}>;
     for (const tool of tools) for (const name of Object.keys((tool.inputSchema ?? tool.input_schema)?.properties ?? {})) names.add(name);
