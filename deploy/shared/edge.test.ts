@@ -2333,9 +2333,9 @@ const wrongIn = (words: string) => {
   return [result, mistakeIn(body, result)?.mistake ?? null, mistakeIn(body, result)?.setting ?? null];
 };
 
-test("SETTING_NAMES is exactly the setting names of the four hosted servers", () => {
+test("SETTING_NAMES is exactly the setting names of the five hosted servers", () => {
   const names = new Set<string>();
-  for (const slug of ["sam-gov", "usaspending", "ecfr", "acquisition-gov"]) {
+  for (const slug of ["sam-gov", "usaspending", "ecfr", "acquisition-gov", "grants-gov"]) {
     const contract = JSON.parse(readFileSync(new URL(`../${slug}/tools-contract.json`, import.meta.url), "utf8"));
     const tools = Object.values(contract.tools ?? contract) as Array<{inputSchema?: {properties?: object}; input_schema?: {properties?: object}}>;
     for (const tool of tools) for (const name of Object.keys((tool.inputSchema ?? tool.input_schema)?.properties ?? {})) names.add(name);
@@ -2441,4 +2441,15 @@ test("withinOriginLimit counts a shared Claude or ChatGPT address only when give
   await withinOriginLimit(from("160.79.106.12"), body, env, 60, undefined, 600);
   await withinOriginLimit(from("8.8.8.8"), body, env, 60, undefined, 600);
   assert.deepEqual(seen, [600, 60]);
+});
+
+test("a hosted-only server's limit, busy and down messages don't point to a local install", async () => {
+  const body = new TextEncoder().encode(JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_grants", arguments: {}}})).buffer as ArrayBuffer;
+  const request = new Request("https://grants-gov.example/mcp", {method: "POST", headers: {"CF-Connecting-IP": "203.0.113.77"}});
+  const limited = await (await rateLimited(request, "Grants.gov", 3000, undefined, body)).json() as any;
+  assert.equal(limited.result.content[0].text, "You've reached the hosted Grants.gov limit of 3000 calls per minute from your connection. Wait 60 seconds, then try again.");
+  const down = await explainUnavailable(body, "Grants.gov").json() as any;
+  assert.equal(down.result.content[0].text, "The hosted Grants.gov server is temporarily unavailable. Wait 60 seconds, then try again.");
+  const other = await explainUnavailable(body, "eCFR").json() as any;
+  assert.match(other.result.content[0].text, /install it locally/);
 });

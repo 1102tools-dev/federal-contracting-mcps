@@ -2,7 +2,7 @@ name: Hosted fast deploy
 
 # The default way hosted fixes ship: every push to main deploys, within about
 # two minutes, each hosted Worker whose inputs changed since the commit it runs
-# (scripts/hosted_live_gate.py FAST_LANE): sam-gov, ecfr, acquisition-gov.
+# (scripts/hosted_live_gate.py FAST_LANE): sam-gov, ecfr, acquisition-gov, grants-gov.
 # The Origin server follows the Worker's /health worker_release_sha on main
 # (deploy/origin/update.sh), so no tag is needed.
 #
@@ -23,7 +23,7 @@ on:
         description: 'Worker to deploy from this commit of main'
         required: true
         type: choice
-        options: [sam-gov, ecfr, acquisition-gov]
+        options: [sam-gov, ecfr, acquisition-gov, grants-gov]
 
 permissions:
   contents: read

@@ -34,6 +34,7 @@ FAST_LANE = {
     'ecfr': ['deploy/ecfr', 'deploy/shared', 'servers/ecfr-mcp/server.json'],
     'acquisition-gov': ['deploy/acquisition-gov', 'deploy/shared', 'servers/acquisition-gov-mcp/server.json',
                         'servers/acquisition-gov-mcp/src/acquisition_gov_mcp/deviation_overrides.json'],
+    'grants-gov': ['deploy/grants-gov', 'deploy/shared'],
 }
 
 

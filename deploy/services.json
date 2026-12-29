@@ -24,5 +24,11 @@
     "endpoint": "https://acquisition-gov.1102tools.com/mcp",
     "tools": 5,
     "origin": "https://acquisition-gov-origin.1102tools.com"
+  },
+  "grants-gov": {
+    "worker": "grants-gov-mcp",
+    "endpoint": "https://grants-gov.1102tools.com/mcp",
+    "tools": 4,
+    "origin": "https://grants-gov-origin.1102tools.com"
   }
 }

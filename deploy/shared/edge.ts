@@ -981,21 +981,23 @@ export type Mistake = "unknown_setting" | "unknown_tool" | "missing" | "wrong_ty
 
 /** Every setting name in the four hosted servers' tools-contract.json files (a test keeps them equal). */
 export const SETTING_NAMES: ReadonlySet<string> = new Set(`
-  agency agency_slugs any_naics appendix attachment_filename attachment_index attachment_max_chars
-  attachment_offset award_amount_max award_amount_min award_id award_ids award_type awarding_agency
-  awarding_subagency business_type_code cage_code category changes_only chapter child_type classification
-  contract_pricing_type_codes country current_only cursor date date_after date_before date_type deadline_from
-  deadline_to def_codes depth detail entity_name entity_names exclude_retired excluding_agency_code
-  exclusion_program extent_competed_type_codes funding_agency generated_award_id generated_idv_id group group_by
-  heading hide_edge_cases include_archived include_earlier_versions include_past_deadlines include_sections
-  keyword keywords last_modified_after last_modified_before legal_business_name legal_business_names limit
-  max_characters max_matches naics_codes notice_id notice_ids notice_types office_state offset order page
-  page_end page_start part part_number per_page piid piids place_of_performance_state posted_from posted_to
-  primary_naics program_numbers psc_codes purpose_of_registration query raw_xml recipient_hash recipient_name
-  recipient_names recipient_uei registration_status resource sba_business_type_code search_text section
-  section_id set_aside_codes set_aside_type_codes since_date since_year size solicitation_number
-  solicitation_numbers sort source_id state_code state_province subchapter subpart summary_only term
-  time_period_end time_period_start title title_number top uei uei_or_duns ueis until_date updated_since year
+  agency agency_slugs any_naics appendix assistance_listing attachment_filename attachment_index
+  attachment_max_chars attachment_offset award_amount_max award_amount_min award_id award_ids award_type
+  awarding_agency awarding_subagency business_type_code cage_code categories category changes_only chapter
+  child_type classification closing_from closing_to contract_pricing_type_codes cost_sharing country
+  current_only cursor date date_after date_before date_type deadline_from deadline_to def_codes depth detail
+  eligibility entity_name entity_names exclude_retired excluding_agency_code exclusion_program
+  extent_competed_type_codes funding_agency funding_instruments generated_award_id generated_idv_id group
+  group_by heading hide_edge_cases include_archived include_earlier_versions include_past_deadlines
+  include_sections keyword keywords last_modified_after last_modified_before legal_business_name
+  legal_business_names limit max_characters max_matches min_award_ceiling naics_codes notice_id notice_ids
+  notice_types office_state offset opportunity_id opportunity_number order page page_end page_start part
+  part_number per_page piid piids place_of_performance_state posted_from posted_to primary_naics program_numbers
+  psc_codes purpose_of_registration query raw_xml recipient_hash recipient_name recipient_names recipient_uei
+  registration_status resource sba_business_type_code search_text section section_id set_aside_codes
+  set_aside_type_codes since_date since_year size solicitation_number solicitation_numbers sort source_id
+  state_code state_province statuses subchapter subpart summary_only term time_period_end time_period_start
+  title title_number top uei uei_or_duns ueis until_date updated_since year
 `.trim().split(/\s+/));
 
 const MISTAKES: Array<[Mistake, RegExp]> = [
@@ -1189,6 +1191,7 @@ const SERVICE_SLUGS: Record<string, string> = {
   "SAM.gov": "sam-gov", "USAspending": "usaspending", "Federal Register": "federal-register",
   "Regulations.gov": "regulations-gov", "GSA CALC+": "gsa-calc", "GSA Per Diem": "gsa-perdiem",
   "eCFR": "ecfr", "BLS OEWS": "bls-oews", "Acquisition.gov": "acquisition-gov",
+  "Grants.gov": "grants-gov",
 };
 
 /** Logs a call that a limit answered before any server work, which logToolCall never sees.
@@ -1925,6 +1928,10 @@ export async function withinLimit(
 
 const WAIT = "Wait 60 seconds, then try again.";
 const LOCAL_INSTALL = "For no shared limit, install it locally: https://1102tools.com/#local-or-hosted";
+/** Servers with no local version: their messages don't point to one. */
+const HOSTED_ONLY = new Set(["Grants.gov"]);
+/** What follows "try again" for this server: where to install it locally, when it can be. */
+const afterWait = (service: string) => HOSTED_ONLY.has(service) ? WAIT : `${WAIT} ${LOCAL_INSTALL}`;
 
 /** A message the AI can relay: a tool call gets a readable tool error, anything else a JSON-RPC error. */
 function explain(rpc: {id: unknown; method: string}, message: string, status: number, extra: Record<string, string> = {}): Response {
@@ -1991,7 +1998,7 @@ export async function withinOriginLimit(
 /** The answer for a call over withinOriginLimit; `what` names the calls that limit covers. */
 export function originLimited(request: Request, body: ArrayBuffer | null, service: string, perMinute: number, what: string): Response {
   const who = USER_LIMITED.has(request) ? "per person" : "from your connection";
-  const message = `You've reached the hosted ${service} limit of ${perMinute} calls per minute ${who} for ${what}. ${WAIT} ${LOCAL_INSTALL}`;
+  const message = `You've reached the hosted ${service} limit of ${perMinute} calls per minute ${who} for ${what}. ${afterWait(service)}`;
   logTurnedAway(service, "person", body, request.headers.get("User-Agent"));
   return explain(rpcOf(body ? new TextDecoder().decode(body) : null), message, 429, {[TURNED_AWAY_HEADER]: "1", [WALL_HEADER]: "person"});
 }
@@ -2009,10 +2016,10 @@ export async function rateLimited(
   // an AI platform's address carries many people, so it just reads as busy.
   const wall: Wall = USER_LIMITED.has(request) ? "person" : await isAiPlatformLive(key, waitUntil) ? "platform" : "person";
   const message = USER_LIMITED.has(request)
-    ? `You've reached the hosted ${service} limit of ${perMinute} calls per minute per person. ${WAIT} ${LOCAL_INSTALL}`
+    ? `You've reached the hosted ${service} limit of ${perMinute} calls per minute per person. ${afterWait(service)}`
     : wall === "platform"
     ? busyMessage(service)
-    : `You've reached the hosted ${service} limit of ${perMinute} calls per minute from your connection. ${WAIT} ${LOCAL_INSTALL}`;
+    : `You've reached the hosted ${service} limit of ${perMinute} calls per minute from your connection. ${afterWait(service)}`;
   // Only small bodies are read; when the caller already read the body, reuse it.
   let text: string | null = null;
   if (body !== undefined) {
@@ -2036,12 +2043,12 @@ export async function rateLimited(
   return explain(rpcOf(text), message, 429, {[TURNED_AWAY_HEADER]: "1", [WALL_HEADER]: wall});
 }
 
-const busyMessage = (service: string) => `The hosted ${service} server is busy right now. ${WAIT} ${LOCAL_INSTALL}`;
+const busyMessage = (service: string) => `The hosted ${service} server is busy right now. ${afterWait(service)}`;
 
 /** The readable answer when the hosted server itself is down, after its retry. */
 export function explainUnavailable(body: ArrayBuffer | null, service: string): Response {
   const text = body ? new TextDecoder().decode(body) : null;
-  return explain(rpcOf(text), `The hosted ${service} server is temporarily unavailable. ${WAIT} ${LOCAL_INSTALL}`, 503, {[WALL_HEADER]: "down"});
+  return explain(rpcOf(text), `The hosted ${service} server is temporarily unavailable. ${afterWait(service)}`, 503, {[WALL_HEADER]: "down"});
 }
 
 /** A backend's "busy" (429), queue deadline (504) or container failure (plain-text

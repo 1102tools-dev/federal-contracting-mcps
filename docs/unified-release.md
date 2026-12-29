@@ -4,7 +4,7 @@ A versioned GitHub release builds the Python packages and the eight hosted MCP
 services selected by its release scope from the same canonical checkout.
 
 **Hosted fixes no longer need a tag.** Every merge to main deploys the sam-gov,
-ecfr and acquisition-gov Workers whose inputs changed
+ecfr, acquisition-gov and grants-gov Workers whose inputs changed
 (`.github/workflows/hosted-fast-deploy.yml`, about two minutes: `npm run check`,
 deploy, a 60-second `/health` check, rollback on failure). A release tag still runs the
 full pipeline below for PyPI and the MCP registry, and skips its hosted deploy
@@ -29,6 +29,8 @@ does not publish website content or submit directory listings.
 - `servers/` is the source for both local packages and hosted services.
 - `deploy/services.json` lists the eight hosted services, package paths, existing
   application names, endpoints, and tool counts. Other packages only go to PyPI.
+  A service with no `package` there (grants-gov) is hosted only: no release tag
+  covers it, and its Worker ships only from merges to main.
 - `deploy/<service>/` owns the Worker wrapper, frozen container build, and npm lock.
 - Keep the existing `publish-pypi.yml` filename: PyPI Trusted Publishers refer to it.
 - Patch package versions, manifests, and Docker install pins for changed packages.

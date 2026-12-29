@@ -413,6 +413,30 @@ def test_keyless_service_403_reports_upstream_down_not_rejected_key(monkeypatch)
         'USAspending.gov is down on its end (list_toptier_agencies gets HTTP 403); our usaspending server is fine')
 
 
+def test_grants_gov_health_fails_on_an_old_file(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    hc = _health_check()
+    today = datetime.now(timezone.utc).date()
+
+    def answer(file_date):
+        def stub(url, payload=None, *, timeout_seconds=65):
+            if url.endswith('/health'):
+                return {'status': 'ok', 'release_sha': 'aa64047'}
+            if payload['method'] == 'initialize':
+                return {'result': {'serverInfo': {'version': '1.0.0'}}}
+            assert payload['params']['name'] == 'get_data_status'
+            return {'result': {'structuredContent': {'file_date': file_date}}}
+        monkeypatch.setattr(hc._verify, 'request', stub)
+        return hc.check('grants-gov', {'endpoint': 'https://grants-gov.example/mcp'})
+
+    assert answer(str(today - timedelta(days=2))).endswith(f'as of {today - timedelta(days=2)}')
+    for old in (str(today - timedelta(days=5)), None):
+        with pytest.raises(hc.DataStale):
+            answer(old)
+    # No pass-through: off its Origin, users get an outage, so the check fails at once.
+    assert hc.origin_problem('grants-gov', 503, 'none', {'origin': {'reason': 'origin_unreachable'}})['kind'] == 'unavailable'
+
+
 def test_monitor_reads_why_each_worker_is_off_its_origin(monkeypatch):
     hc = _health_check()
     services = {slug: {'endpoint': f'https://{slug}.example/mcp', 'origin': f'https://{slug}-origin.example'}
@@ -1263,6 +1287,8 @@ def test_hosted_fast_lane_plans_only_workers_whose_inputs_changed(monkeypatch):
     monkeypatch.setattr(gate, 'changed', lambda base, sha, paths: 'deploy/ecfr' in paths and base == live)
     read = lambda url: {'worker_release_sha': live, 'release_sha': live}
     assert gate.plan(new, None, read) == ['ecfr']
+    monkeypatch.setattr(gate, 'changed', lambda base, sha, paths: 'deploy/grants-gov' in paths and base == live)
+    assert gate.plan(new, None, read) == ['grants-gov']
     assert 'usaspending' not in gate.FAST_LANE  # its container image ships only from publish-pypi.yml
 
 

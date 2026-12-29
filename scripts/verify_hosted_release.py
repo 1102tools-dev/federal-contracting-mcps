@@ -4,7 +4,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 # The hosted services still running. GSA Per Diem, BLS OEWS, GSA CALC+, Regulations.gov and
 # Federal Register are retired (their Workers only say so), so they have no case here.
-CASES={'usaspending':('list_toptier_agencies',{}),'ecfr':('get_latest_date',{}),'acquisition-gov':('list_rfo_parts',{'part':10})}
+CASES={'usaspending':('list_toptier_agencies',{}),'ecfr':('get_latest_date',{}),'acquisition-gov':('list_rfo_parts',{'part':10}),'grants-gov':('get_data_status',{})}
 
 def request(url,payload=None,*,timeout_seconds=65):
     # Marks 1102tools' own checks so servers count their cache use apart from real users.
