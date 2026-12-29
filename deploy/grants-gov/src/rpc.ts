@@ -8,7 +8,7 @@ import {HANDLERS, type Database} from "./tools.ts";
 export const SERVER_INFO = {name: "grants-gov", version: PACKAGE.version as string};
 
 export interface Env {
-  /** The origin server's SQLite file (src/origin.ts); the Worker itself has no database. */
+  /** On the origin server its SQLite file (src/origin.ts); in the Worker the D1 copy it answers from while that server is down. */
   DB: Database;
   REQUEST_LIMITER: {limit(options: {key: string}): Promise<{success: boolean}>};
   AI_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
@@ -19,7 +19,7 @@ export interface Env {
   ORIGIN_URL?: string;
   ORIGIN_SECRET?: string;
   MONITOR_SECRET?: string;
-  // Set when the origin server is down: there is no database to read.
+  // Set when the origin server is down and no D1 is bound: there is no database to read.
   PASS_THROUGH?: boolean;
 }
 

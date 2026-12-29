@@ -6,6 +6,8 @@ import contextlib
 import datetime as dt
 import http.server
 import importlib.util
+import io
+import json
 import re
 import shutil
 import sqlite3
@@ -408,7 +410,9 @@ def test_a_download_that_keeps_failing_leaves_the_live_database(db_path, site, c
 def test_the_unit_runs_the_script_as_installed(db_path):
     unit = (ROOT / "deploy/origin/grants-gov-sync.service").read_text()
     assert ("ExecStart=/usr/bin/python3 -I /opt/mcp-origin/sync/load_grants_gov.py "
-            "--db /var/lib/grants-gov-copy/db/grants-gov.sqlite\n") in unit
+            "--db /var/lib/grants-gov-copy/db/grants-gov.sqlite --d1 "
+            "--d1-status /var/lib/grants-gov-copy/d1-status.json\n") in unit
+    assert "\nEnvironmentFile=-/etc/sam-history/d1.env\n" in unit  # optional: the load itself needs no key
     for setting in ("User=origin", "Group=origin", "OnFailure=origin-copy-check.service", "ProtectSystem=strict",
                     "ReadWritePaths=/var/lib/grants-gov-copy", "ConditionPathIsDirectory=/var/lib/grants-gov-copy/db"):
         assert f"\n{setting}\n" in unit, setting
@@ -420,3 +424,280 @@ def test_the_unit_runs_the_script_as_installed(db_path):
                           capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "loaded 2026-12-28: 11 grants" in done.stdout
+
+
+# --- The D1 copy ------------------------------------------------------------------
+
+
+class FakeD1:
+    """The D1 HTTP API over SQLite: one transaction a request, string parameters, D1's size limits."""
+
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.requests = []
+        self.fail_at = None  # the request that gets no answer
+        self.commit_first = False  # ... although it was carried out
+
+    def post(self, body):
+        batch = json.loads(body)["batch"]
+        self.requests.append(batch)
+        lost = self.fail_at == len(self.requests)
+        if lost and not self.commit_first:
+            raise loader.D1Error("no answer")
+        results = []
+        self.db.execute("BEGIN")
+        try:
+            for statement in batch:
+                assert len(statement["sql"].encode()) <= 100_000 and len(statement["params"]) <= 100
+                assert all(isinstance(p, str) and len(p.encode()) <= 2_000_000 for p in statement["params"])
+                before = self.db.total_changes
+                found = [dict(row) for row in self.db.execute(statement["sql"], statement["params"])]
+                results.append({"results": found, "meta": {"rows_written": self.db.total_changes - before}})
+        except sqlite3.Error as error:
+            self.db.execute("ROLLBACK")
+            return {"success": False, "errors": [str(error)]}
+        self.db.execute("COMMIT")
+        if lost:
+            raise loader.D1Error("no answer")
+        return {"success": True, "result": results}
+
+    def client(self):
+        return loader.D1(post=self.post)
+
+
+TABLES = ("grants", "grant_instrument", "grant_category", "grant_eligibility", "grant_cfda", "labels", "meta")
+WORDS = ("research", "title : wildfire", "smoke AND studies", '"93 103"', "zebrafish", "agency_name : health")
+
+
+def content(db):
+    """Every row the server reads, and what the keyword index answers, scores included."""
+    out = {table: sorted(map(repr, (tuple(row) for row in db.execute(f"SELECT * FROM {table}")))) for table in TABLES}
+    out["fts"] = [[(row[0], round(row[1], 9)) for row in db.execute(
+        "SELECT rowid, bm25(grants_fts, 10.0, 1.0, 5.0, 3.0, 3.0) FROM grants_fts WHERE grants_fts MATCH ? ORDER BY rowid", (word,))]
+        for word in WORDS]
+    out["indexed"] = db.execute("SELECT count(*) FROM grants_fts_docsize").fetchone()[0]
+    return out
+
+
+def same(d1, path):
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as live:
+        assert content(d1.db) == content(live)
+
+
+def sent(d1, since=0):
+    """The opportunity ids written since a request, from the rows put in grant_sync."""
+    return sorted(pair[0] for batch in d1.requests[since:] for statement in batch
+                  if statement["sql"].startswith("INSERT INTO grant_sync") for pair in json.loads(statement["params"][0]))
+
+
+@pytest.fixture
+def d1(db_path):
+    """A D1 copy that matches the fixture's load."""
+    loader.load(db_path, FIXTURE)
+    fake = FakeD1()
+    assert loader.sync_d1(db_path, fake.client(), first=True) == "2026-12-28"
+    return fake
+
+
+def changed_edition(tmp_path, date="20261229"):
+    """The next day: one record's title, number and listings changed, the last record gone, one new."""
+    def edit(text):
+        first = re.search(r"    <OpportunitySynopsisDetail_1_0>.*?</OpportunitySynopsisDetail_1_0>\n", text, re.S)[0]
+        assert "<OpportunityID>1001<" in first
+        new = first.replace(">1001<", ">9001<").replace("TEST-NIH-001", "TEST-NEW-001")
+        amended = first.replace("Coastal", "Zebrafish").replace("93.846", "10.001")
+        assert new != first and amended.count("Zebrafish") and "10.001" in amended
+        return text.replace(first, amended + new)
+    return edition(tmp_path, date, keep=RECORDS - 1, edit=edit)
+
+
+def test_first_load_fills_d1_with_the_same_rows_and_search_index(d1, db_path):
+    same(d1, db_path)
+    built = {row[0] for row in d1.db.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")}
+    assert built == set(re.findall(r"CREATE INDEX (\w+)", loader.INDEXES))
+
+
+def test_a_run_with_no_changes_writes_nothing(d1, db_path):
+    client = d1.client()
+    loader.sync_d1(db_path, client)
+    assert client.written == 0
+
+
+def test_only_the_changed_opportunities_are_written(d1, db_path, tmp_path, capsys):
+    gone = set(column(db_path, "SELECT id FROM grants"))
+    loader.load(db_path, changed_edition(tmp_path))
+    gone -= set(column(db_path, "SELECT id FROM grants"))
+    assert len(gone) == 1
+    before = len(d1.requests)
+    assert loader.sync_d1(db_path, d1.client()) == "2026-12-29"
+    assert sent(d1, before) == [1001, 9001]
+    assert "1 opportunities to add, 1 to change, 1 to remove" in capsys.readouterr().out
+    same(d1, db_path)
+    assert content(d1.db)["fts"][WORDS.index("zebrafish")]  # the new title is found
+    assert d1.db.execute("SELECT count(*) FROM grants_fts WHERE grants_fts MATCH 'title : coastal'").fetchone()[0] == 1  # only 9001's
+
+
+def test_a_changed_listed_value_alone_is_a_change(d1, db_path, tmp_path):
+    loader.load(db_path, edition(tmp_path, "20261229", edit=lambda text: text.replace("93.846", "10.001", 1)))
+    before = len(d1.requests)
+    loader.sync_d1(db_path, d1.client())
+    assert len(sent(d1, before)) == 1
+    same(d1, db_path)
+
+
+def test_a_changed_label_is_written(d1, db_path, monkeypatch, tmp_path):
+    monkeypatch.setitem(loader.LABELS["instrument"], "G", "Grant (renamed)")
+    monkeypatch.delitem(loader.LABELS["category"], "OZ")
+    loader.load(db_path, edition(tmp_path, "20261229"))
+    before = len(d1.requests)
+    loader.sync_d1(db_path, d1.client())
+    assert sent(d1, before) == []
+    same(d1, db_path)
+
+
+@pytest.mark.parametrize("commit_first", [False, True])
+def test_an_interrupted_first_load_is_not_served_and_resumes(db_path, monkeypatch, commit_first):
+    monkeypatch.setattr(loader, "BATCH_GRANTS", 3)
+    loader.load(db_path, FIXTURE)
+    fake = FakeD1()
+    fake.fail_at, fake.commit_first = 7, commit_first
+    with pytest.raises(loader.D1Error):
+        loader.sync_d1(db_path, fake.client(), first=True)
+    held = {row[0] for row in fake.db.execute("SELECT grant_id FROM grant_sync")}
+    assert 0 < len(held) < RECORDS
+    assert fake.db.execute("SELECT count(*) FROM meta").fetchone()[0] == 0  # the Worker sees no finished load
+    with pytest.raises(loader.Refused, match="--first-load"):
+        loader.sync_d1(db_path, fake.client())
+    before = len(fake.requests)
+    loader.sync_d1(db_path, fake.client(), first=True)
+    assert set(sent(fake, before)).isdisjoint(held)
+    same(fake, db_path)
+
+
+@pytest.mark.parametrize("commit_first", [False, True])
+@pytest.mark.parametrize("request_number", range(1, 9))
+def test_an_interrupted_daily_run_is_finished_by_the_next(d1, db_path, tmp_path, monkeypatch, request_number, commit_first):
+    monkeypatch.setattr(loader, "BATCH_GRANTS", 1)
+    loader.load(db_path, changed_edition(tmp_path))
+    d1.fail_at, d1.commit_first = len(d1.requests) + request_number, commit_first
+    with pytest.raises(loader.D1Error):
+        loader.sync_d1(db_path, d1.client())
+    d1.fail_at = None
+    loader.sync_d1(db_path, d1.client())
+    same(d1, db_path)
+
+
+def test_a_batch_sent_twice_gives_the_same_rows(d1, db_path, tmp_path):
+    """A request whose answer was lost is sent again."""
+    loader.load(db_path, changed_edition(tmp_path))
+    client = d1.client()
+    once = client.post
+
+    def twice(body):
+        once(body)
+        return once(body)
+
+    client.post = twice
+    loader.sync_d1(db_path, client)
+    same(d1, db_path)
+
+
+def test_too_many_changes_are_refused_with_nothing_written(d1, db_path, tmp_path, monkeypatch):
+    loader.load(db_path, changed_edition(tmp_path))
+    before = content(d1.db)
+    monkeypatch.setattr(loader, "MAX_CHANGES", 2)
+    client = d1.client()
+    for first in (False, True):  # --first-load lifts no ceiling on a finished copy
+        with pytest.raises(loader.Refused, match="--allow-large"):
+            loader.sync_d1(db_path, client, first=first)
+    monkeypatch.setattr(loader, "MAX_CHANGES", 100)
+    monkeypatch.setattr(loader, "MAX_ROWS", 20)
+    with pytest.raises(loader.Refused, match="rows would be written"):
+        loader.sync_d1(db_path, client)
+    assert client.written == 0 and content(d1.db) == before
+    loader.sync_d1(db_path, client, large=True)
+    same(d1, db_path)
+
+
+def test_a_run_that_writes_more_than_it_planned_is_stopped(d1, db_path, tmp_path, monkeypatch):
+    loader.load(db_path, changed_edition(tmp_path))
+    monkeypatch.setattr(loader, "BATCH_GRANTS", 1)
+    monkeypatch.setattr(loader, "MAX_ROWS", 1_000)
+    client = d1.client()
+    real = client.post
+
+    def costly(body):
+        answer = real(body)
+        for result in answer["result"]:
+            result["meta"]["rows_written"] *= 100
+        return answer
+
+    client.post = costly
+    with pytest.raises(loader.Refused, match="stopped"):
+        loader.sync_d1(db_path, client)
+
+
+def test_check_finds_what_differs_and_writes_nothing(d1, db_path, tmp_path):
+    client = d1.client()
+    loader.sync_d1(db_path, client, only_check=True)
+    d1.db.execute("DELETE FROM grant_cfda WHERE grant_id = 1001")
+    with pytest.raises(loader.D1Error, match="grant_cfda: "):
+        loader.sync_d1(db_path, client, only_check=True)
+    loader.load(db_path, changed_edition(tmp_path))
+    with pytest.raises(loader.D1Error, match="1 opportunities missing.*1 opportunities extra.*1 opportunities different.*meta"):
+        loader.sync_d1(db_path, client, only_check=True)
+    assert client.written == 0
+
+
+def test_d1_failing_leaves_the_new_live_database_and_fails_the_run(d1, db_path, tmp_path, monkeypatch, capsys):
+    status = tmp_path / "d1-status.json"
+    real = loader.D1
+    monkeypatch.setattr(loader, "D1", lambda _id: real(post=d1.post))
+    args = ["--db", str(db_path), "--d1", "--d1-status", str(status)]
+    assert loader.main([*args, "--file", str(FIXTURE)]) == 0  # nothing new to load: D1 is still compared
+    assert json.loads(status.read_text())["file_date"] == "2026-12-28"
+    d1.fail_at = len(d1.requests) + 1
+    assert loader.main([*args, "--file", str(changed_edition(tmp_path))]) == 1
+    assert "D1 FAILED, the live database is not affected" in capsys.readouterr().out
+    assert column(db_path, "SELECT value FROM meta WHERE key = 'file_date'") == ["2026-12-29"]
+    note = json.loads(status.read_text())
+    assert (note["ok"], note["file_date"]) == (False, "2026-12-28") and "no answer" in note["why"]
+    # The next run, with nothing to load, catches up.
+    assert loader.main([*args, "--file", str(FIXTURE)]) == 0
+    assert json.loads(status.read_text())["file_date"] == "2026-12-29"
+    same(d1, db_path)
+
+
+def test_without_credentials_or_a_database_id_the_load_still_happens(db_path, monkeypatch, capsys):
+    monkeypatch.delenv("CLOUDFLARE_D1_TOKEN", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    args = ["--db", str(db_path), "--file", str(FIXTURE), "--d1", "--d1-id"]
+    assert loader.main([*args, "0" * 8 + "-0000-0000-0000-" + "0" * 12]) == 1
+    assert "database id is not set" in capsys.readouterr().out
+    assert loader.main([*args, "12345678-0000-0000-0000-" + "0" * 12]) == 1
+    assert "are not set" in capsys.readouterr().out
+    assert column(db_path, "SELECT count(*) FROM grants") == [RECORDS]
+
+
+def test_the_http_client_retries_and_never_shows_the_token(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct")
+    monkeypatch.setenv("CLOUDFLARE_D1_TOKEN", "test-token")
+    asked = []
+
+    def answer(request, timeout):
+        asked.append(request)
+        if len(asked) == 1:
+            raise loader.urllib.error.HTTPError(request.full_url, 503, "busy", {}, io.BytesIO(b"busy"))
+        if len(asked) == 2:
+            return io.BytesIO(b'{"success": true, "result": [{"results": [{"n": 1}], "meta": {"rows_written": 0}}]}')
+        raise loader.urllib.error.HTTPError(request.full_url, 400, "bad", {}, io.BytesIO(b"no such table"))
+
+    monkeypatch.setattr(loader.urllib.request, "urlopen", answer)
+    client = loader.D1("12345678-0000-0000-0000-000000000000")
+    assert client.query("SELECT 1 AS n") == [{"n": 1}]
+    assert asked[0].full_url == "https://api.cloudflare.com/client/v4/accounts/acct/d1/database/12345678-0000-0000-0000-000000000000/query"
+    assert asked[0].get_header("Authorization") == "Bearer test-token"
+    with pytest.raises(loader.D1Error) as caught:
+        client.query("SELECT 1")
+    assert "no such table" in str(caught.value) and "test-token" not in str(caught.value) and len(asked) == 3

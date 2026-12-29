@@ -43,7 +43,8 @@ check runs on the origin server itself and looks for:
   ENTITIES_MAX_UPDATE_AGE_DAYS behind, or an exclusions file older than
   EXCLUSIONS_MAX_FILE_AGE_DAYS
 - Grants.gov copy, once loaded: its daily file (meta file_date) more than
-  GRANTS_GOV_MAX_FILE_AGE_DAYS old
+  GRANTS_GOV_MAX_FILE_AGE_DAYS old, or its D1 backup (d1-status.json, written by
+  load_grants_gov.py) more than GRANTS_GOV_D1_MAX_LAG_DAYS behind it
 - SAM.gov API key (shared by the entity updates and the attachments job): expiring within
   SAM_KEY_WARN_DAYS days, or expired. The date is SAM_API_KEY_EXPIRES from this check's
   environment, else key_expires from either job's status.json (each reads it from the
@@ -108,6 +109,7 @@ ENTITIES_MAX_UPDATE_AGE_DAYS = 2  # updates_through is the last finished SAM.gov
 # its day, so the loaded file is normally under 1 day old. Past this the hosted exclusion search is stale too.
 EXCLUSIONS_MAX_FILE_AGE_DAYS = 1
 GRANTS_GOV_MAX_FILE_AGE_DAYS = 3  # posted daily about 09:40 UTC; a date counts from the end of its day
+GRANTS_GOV_D1_MAX_LAG_DAYS = 1
 # Both jobs stop when the SAM.gov API key expires; SAM.gov sends no reminder, so warn this far ahead.
 SAM_KEY_WARN_DAYS = 30
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
@@ -531,7 +533,7 @@ def ecfr_lists_problems(var: Path, now: dt.datetime) -> tuple[list[str], list[st
 
 
 def grants_gov_problems(var: Path, now: dt.datetime) -> list[str]:
-    """The Grants.gov copy's file date; nothing before the first load."""
+    """The Grants.gov copy's file date, and how far its D1 backup is behind; nothing before the first load."""
     path = var / "grants-gov-copy" / "db" / "grants-gov.sqlite"
     if not path.exists():
         return []
@@ -544,7 +546,19 @@ def grants_gov_problems(var: Path, now: dt.datetime) -> list[str]:
     except sqlite3.Error as e:
         return [f"grants-gov copy: unreadable ({type(e).__name__})"]
     problem = stale("grants-gov copy", row[0] if row else None, now, GRANTS_GOV_MAX_FILE_AGE_DAYS)
-    return [problem] if problem else []
+    problems = [problem] if problem else []
+    status = var / "grants-gov-copy" / "d1-status.json"
+    if row and status.exists():  # none before the first run that writes D1
+        try:
+            held = json.loads(status.read_text()).get("file_date")
+            lag = (dt.date.fromisoformat(row[0]) - dt.date.fromisoformat(held)).days if held else None
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            return [*problems, f"grants-gov D1 backup: status unreadable ({type(e).__name__})"]
+        if lag is None:
+            problems.append("grants-gov D1 backup: never matched this server's copy")
+        elif lag > GRANTS_GOV_D1_MAX_LAG_DAYS:
+            problems.append(f"grants-gov D1 backup: holds the {held} file, {lag} days behind this server's copy")
+    return problems
 
 
 def disabled_files(var: Path) -> list[str]:
@@ -707,6 +721,8 @@ AREAS = (
     ("usaspending", "USAspending data update", "The last good copy stays in place."),
     ("ecfr", "eCFR data update", "Answers can fall back to eCFR.gov."),
     ("acquisition-gov", "Acquisition.gov data update", "Lookups still answer, from the last good copy."),
+    ("grants-gov D1 backup", "Grants.gov backup on Cloudflare", "Nobody is affected: the server is answering. If it went down now, "
+                                                               "answers would come from older data or not at all."),
     ("grants-gov", "Grants.gov data update", "Lookups still answer, from the last good copy."),
     ("mcp-origin-update", "Automatic server updates", "New releases may not be going live."),
 )

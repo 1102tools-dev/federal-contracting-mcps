@@ -8,6 +8,15 @@
   ],
   "account_id": "846d3e41e48446abcd3570c0959f9fb5",
   "workers_dev": true,
+  // Used only while the origin server cannot answer (src/index.ts). scripts/load_grants_gov.py
+  // keeps it matching the origin server's database.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "grants-gov",
+      "database_id": "200b9121-4348-4128-8a3d-54e626473986"
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
@@ -62,6 +71,15 @@
         {
           "pattern": "grants-gov.1102tools.com",
           "custom_domain": true
+        }
+      ],
+      // Used only while the origin server cannot answer (src/index.ts). scripts/load_grants_gov.py
+      // keeps it matching the origin server's database.
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "grants-gov",
+          "database_id": "200b9121-4348-4128-8a3d-54e626473986"
         }
       ],
       "durable_objects": {

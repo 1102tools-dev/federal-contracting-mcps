@@ -12,6 +12,19 @@ too small, much smaller than the live one, or fails its integrity checks.
     ... --file GrantsDBExtractYYYYMMDDv2.zip   load a local zip or XML; no network
     ... --force   load even if that date is loaded, and accept a small or shrunken file
 
+--d1 then brings Cloudflare's D1 copy, which the Worker answers from while the origin server
+cannot, to the same rows. Only differences are written: opportunities added, changed (their
+hash differs from the one D1 keeps in grant_sync) or removed. The live database is already in
+place by then, so a D1 failure costs it nothing; the run exits 1 and the next one catches up.
+A run that would change more than MAX_CHANGES opportunities, or write more than MAX_ROWS
+rows, is refused. These work on D1 alone and load no file:
+
+    ... --first-load    make the tables in an empty database and fill it; run again to resume
+    ... --check         compare D1 with the live database; exit 1 when they differ
+    ... --allow-large   one run without the ceilings, for a change known to be that large
+
+D1 needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_D1_TOKEN.
+
 Everything temporary lives in <db>.work, removed when the run ends and, after a killed
 run, when the next one starts. Python standard library only (SQLite 3.43 or newer).
 """
@@ -21,8 +34,10 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import html
 import http.client
+import json
 import os
 import re
 import shutil
@@ -34,6 +49,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import zlib
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
@@ -49,6 +65,17 @@ MAX_XML_BYTES = 4 << 30
 MIN_GRANTS = 50_000
 MAX_SHRINK = 0.20
 MAX_SKIPPED = 0.01
+
+# The D1 copy. The same id is in deploy/grants-gov/wrangler.jsonc, twice.
+D1_ID = "200b9121-4348-4128-8a3d-54e626473986"
+D1_API = "https://api.cloudflare.com/client/v4/accounts/{}/d1/database/{}/query"
+MAX_CHANGES = 4_000  # opportunities in one run; an ordinary day changes well under 100
+MAX_ROWS = 250_000  # rows written in one run, as D1 bills them (index entries count)
+FIRST_LOAD_MAX_ROWS = 5_000_000
+BATCH_GRANTS = 400
+BATCH_BYTES = 800_000  # D1 takes at most 2,000,000 bytes in one value
+VALUE_BYTES = 1_900_000
+HASH_PAGE = 20_000
 
 SCHEMA = """
 CREATE TABLE grants (
@@ -516,7 +543,7 @@ def load_rows(db: sqlite3.Connection, source: Path) -> dict:
                 db.executemany(f"INSERT INTO {table} VALUES (?, ?)", [(opportunity_id, value) for value in values])
             db.execute("INSERT INTO grants_fts (rowid, title, description, number, agency_name, cfda) VALUES (?, ?, ?, ?, ?, ?)",
                        (opportunity_id, row["title"], row.get("description"), row["number"], row.get("agency_name"),
-                        " ".join(many["grant_cfda"])))
+                        " ".join(sorted(many["grant_cfda"]))))  # sorted, as the D1 copy reads them back
     if skipped:
         log(f"warning: skipped {skipped:,} records with a repeated id or no id, number or title")
     if unknown:
@@ -629,21 +656,291 @@ def load(db_path: Path, source: Path | None = None, force: bool = False) -> bool
     return True
 
 
+# --- The D1 copy ------------------------------------------------------------------
+
+SIDES = (("grant_instrument", "code"), ("grant_category", "code"), ("grant_eligibility", "code"), ("grant_cfda", "number"))
+SYNC_TABLE = "CREATE TABLE grant_sync (grant_id INTEGER PRIMARY KEY, hash TEXT NOT NULL);"
+# One opportunity as [columns..., instruments, categories, eligibility, listings], the last four as JSON.
+RECORD_SQL = f"SELECT {', '.join(COLUMNS)}, " + ", ".join(
+    f"(SELECT json_group_array({column}) FROM (SELECT {column} FROM {table} WHERE grant_id = g.id ORDER BY {column}))"
+    for table, column in SIDES) + " FROM grants g"
+LISTED = "(SELECT value FROM json_each(?))"
+FTS_VALUES = ("g.id, g.title, g.description, g.number, g.agency_name, (SELECT group_concat(number, ' ') FROM "
+              f"(SELECT number FROM grant_cfda WHERE grant_id = g.id ORDER BY number)) FROM grants g WHERE g.id IN {LISTED}")
+FTS_COLUMNS = "rowid, title, description, number, agency_name, cfda"
+# The index holds no text of its own, so a row leaves it by its stored text, before that is deleted.
+REMOVE = (f"INSERT INTO grants_fts (grants_fts, {FTS_COLUMNS}) SELECT 'delete', {FTS_VALUES}",
+          *(f"DELETE FROM {table} WHERE grant_id IN {LISTED}" for table, _ in SIDES),
+          f"DELETE FROM grants WHERE id IN {LISTED}",
+          f"DELETE FROM grant_sync WHERE grant_id IN {LISTED}")
+ADD_GRANTS = (f"INSERT INTO grants ({', '.join(COLUMNS)}) SELECT "
+              + ", ".join(f"value ->> {i}" for i in range(len(COLUMNS))) + " FROM json_each(?)")
+ADD_PAIRS = "INSERT INTO {} SELECT value ->> 0, value ->> 1 FROM json_each(?)"
+ADD_FTS = f"INSERT INTO grants_fts ({FTS_COLUMNS}) SELECT {FTS_VALUES}"
+COUNTS_SQL = "SELECT " + ", ".join(f"(SELECT count(*) FROM {table}) AS {table}"
+                                   for table in ("grants", *(table for table, _ in SIDES), "labels", "grants_fts_docsize"))
+GRANT_INDEXES = len(re.findall(r" ON grants ", INDEXES))
+
+
+class D1Error(Exception):
+    """D1 could not be read or written."""
+
+
+class D1:
+    """The D1 HTTP API. run() is one transaction, so a request sent again after a lost answer finds
+    either all of it done or none, and every write here gives the same rows when done twice."""
+
+    def __init__(self, database: str = D1_ID, post: Callable[[bytes], dict] | None = None):
+        self.post = post or self._http
+        self.written = 0
+        if post is None:
+            if not re.fullmatch(r"[0-9a-f-]{36}", database) or not database.strip("0-"):
+                raise D1Error("the D1 database id is not set (D1_ID)")
+            account, self.token = (os.environ.get(name, "").strip() for name in ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_TOKEN"))
+            if not (account and self.token):
+                raise D1Error("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_D1_TOKEN are not set")
+            self.url = D1_API.format(account, database)
+
+    def _http(self, body: bytes) -> dict:
+        request = urllib.request.Request(self.url, data=body, method="POST", headers={
+            "Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "User-Agent": USER_AGENT})
+        problem = ""
+        for attempt in range(TRIES):
+            if attempt:
+                time.sleep(RETRY_SECONDS / 3 * attempt)
+            try:
+                with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                    return json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                problem = f"HTTP {error.code}: {error.read()[:300].decode('utf-8', 'replace')}"
+                if error.code not in (429, 500, 502, 503, 504):
+                    break
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                problem = f"{type(error).__name__}: {error}"
+        raise D1Error(problem)
+
+    def run(self, statements: list[tuple[str, list[str]]]) -> list[list[dict]]:
+        """Each statement's rows. Parameters are strings: the API takes no other kind."""
+        answer = self.post(json.dumps({"batch": [{"sql": sql, "params": params} for sql, params in statements]},
+                                      ensure_ascii=False).encode())
+        results = answer.get("result")
+        if not answer.get("success") or not isinstance(results, list) or len(results) != len(statements):
+            raise D1Error(f"D1 refused a query: {json.dumps(answer.get('errors'))[:300]}")
+        for result in results:
+            written = (result.get("meta") or {}).get("rows_written")
+            if not isinstance(written, int):
+                raise D1Error("D1 did not say how many rows it wrote; stopping")
+            self.written += written
+        return [result.get("results") or [] for result in results]
+
+    def query(self, sql: str, *params: str) -> list[dict]:
+        return self.run([(sql, list(params))])[0]
+
+
+def compact(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def digest(record: tuple) -> str:
+    """One opportunity's hash: every column and listed value, with the columns' names."""
+    return hashlib.sha256(compact([COLUMNS, record]).encode()).hexdigest()[:32]
+
+
+def d1_schema() -> list[tuple[str, list[str]]]:
+    return [(sql.strip(), []) for sql in (SCHEMA + INDEXES + SYNC_TABLE).split(";") if sql.strip()]
+
+
+def d1_hashes(d1: D1) -> dict[int, str]:
+    found: dict[int, str] = {}
+    last = -1
+    while True:
+        page = d1.query(f"SELECT grant_id, hash FROM grant_sync WHERE grant_id > CAST(? AS INTEGER) ORDER BY grant_id LIMIT {HASH_PAGE}", str(last))
+        found.update((row["grant_id"], row["hash"]) for row in page)
+        if len(page) < HASH_PAGE:
+            return found
+        last = page[-1]["grant_id"]
+
+
+def write_batches(live: sqlite3.Connection, write: list[int], remove: list[int], hashes: dict[int, str]) -> Iterator[tuple[int, list]]:
+    """(opportunities, statements) for each transaction. Whatever was there under the same ids goes first."""
+    for start in range(0, len(remove), BATCH_GRANTS):
+        ids = remove[start:start + BATCH_GRANTS]
+        yield len(ids), [(sql, [compact(ids)]) for sql in REMOVE]
+
+    def batch(records: list[tuple]) -> tuple[int, list]:
+        ids = compact([record[0] for record in records])
+        statements = [(sql, [ids]) for sql in REMOVE]
+        statements.append((ADD_GRANTS, [compact([record[:len(COLUMNS)] for record in records])]))
+        for i, (table, _) in enumerate(SIDES):
+            pairs = [(record[0], value) for record in records for value in json.loads(record[len(COLUMNS) + i])]
+            statements.append((ADD_PAIRS.format(table), [compact(pairs)]))
+        statements += [(ADD_FTS, [ids]), (ADD_PAIRS.format("grant_sync"), [compact([(r[0], hashes[r[0]]) for r in records])])]
+        return len(records), statements
+
+    records: list[tuple] = []
+    size = 0
+    for grant_id in write:
+        record = live.execute(f"{RECORD_SQL} WHERE g.id = ?", (grant_id,)).fetchone()
+        length = len(compact(record).encode())
+        if length > VALUE_BYTES:
+            raise Refused(f"opportunity {grant_id} is too large for D1 ({length:,} bytes)")
+        if records and (len(records) == BATCH_GRANTS or size + length > BATCH_BYTES):
+            yield batch(records)
+            records, size = [], 0
+        records.append(record)
+        size += length
+    if records:
+        yield batch(records)
+
+
+def table_changes(d1: D1, live: sqlite3.Connection, table: str, columns: tuple[str, ...], keys: int) -> list[tuple[str, list[str]]]:
+    """Statements that bring a small table (labels, meta) to the live database's rows."""
+    names = ", ".join(columns)
+    ours = {tuple(row) for row in live.execute(f"SELECT {names} FROM {table}")}
+    theirs = {tuple(row[column] for column in columns) for row in d1.query(f"SELECT {names} FROM {table}")}
+    kept = {row[:keys] for row in ours}
+    gone = [row[:keys] for row in theirs if row[:keys] not in kept]
+    where = " AND ".join(f"{column} = ?" for column in columns[:keys])
+    return [(f"DELETE FROM {table} WHERE {where}", list(key)) for key in sorted(gone)] + [
+        (f"INSERT OR REPLACE INTO {table} ({names}) VALUES ({', '.join('?' * len(columns))})", list(row)) for row in sorted(ours - theirs)]
+
+
+@contextlib.contextmanager
+def live_copy(path: Path) -> Iterator[sqlite3.Connection]:
+    """The live database as it is now, for the whole block, even if it is replaced meanwhile."""
+    with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=30)) as db:
+        db.execute("BEGIN")
+        if dict(db.execute("SELECT key, value FROM meta")).get("current") != "1":
+            raise Refused("the live database is not a finished load")
+        yield db
+
+
+def d1_differences(d1: D1, live: sqlite3.Connection, hashes: dict[int, str]) -> list[str]:
+    """What differs between D1 and the live database; empty when they match."""
+    out = []
+    theirs = d1_hashes(d1)
+    missing, extra = hashes.keys() - theirs.keys(), theirs.keys() - hashes.keys()
+    changed = [i for i in hashes.keys() & theirs.keys() if hashes[i] != theirs[i]]
+    for what, ids in (("missing", missing), ("extra", extra), ("different", changed)):
+        if ids:
+            out.append(f"{len(ids):,} opportunities {what} (such as {', '.join(map(str, sorted(ids)[:5]))})")
+    cursor = live.execute(COUNTS_SQL)
+    ours = dict(zip((column[0] for column in cursor.description), cursor.fetchone()))
+    counts = d1.query(COUNTS_SQL)[0]
+    out += [f"{table}: {counts[table]:,} rows, the live database {n:,}" for table, n in ours.items() if counts[table] != n]
+    for table, columns, keys in (("labels", ("kind", "code", "label"), 2), ("meta", ("key", "value"), 1)):
+        changes = table_changes(d1, live, table, columns, keys)
+        if changes:
+            out.append(f"{table}: {len(changes)} rows differ")
+    return out
+
+
+def sync_d1(path: Path, d1: D1, *, first: bool = False, large: bool = False, only_check: bool = False) -> str:
+    """Make D1 match the live database (or only compare them). Returns the file date both then hold."""
+    started = time.monotonic()
+    os.environ.pop("SQLITE_TMPDIR", None)  # load()'s, gone by now
+    with only_run(path.parent), live_copy(path) as live:
+        date = live.execute("SELECT value FROM meta WHERE key = 'file_date'").fetchone()[0]
+        hashes = {record[0]: digest(record) for record in live.execute(f"{RECORD_SQL} ORDER BY g.id")}
+        tables = {row["name"] for row in d1.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        finished = "grant_sync" in tables and bool(d1.query("SELECT value FROM meta WHERE key = 'current' AND value = '1'"))
+        if not finished and not first:
+            raise Refused("D1 has no finished load; run once with --first-load")
+        if "grant_sync" not in tables:
+            d1.run(d1_schema())
+            log("D1: made the tables")
+        if not only_check:
+            theirs = d1_hashes(d1)
+            remove = sorted(theirs.keys() - hashes.keys())
+            write = [i for i in hashes if theirs.get(i) != hashes[i]]
+            changed = sum(i in theirs for i in write)
+            sides = sum(live.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table, _ in SIDES)
+            # A row and its index entries; two for each listed value; grant_sync; about two in the search index.
+            each = 1 + GRANT_INDEXES + 2 * sides / max(1, len(hashes)) + 1 + 2
+            estimate = round(each * (len(write) + changed + len(remove)))
+            log(f"D1: {len(write) - changed:,} opportunities to add, {changed:,} to change, {len(remove):,} to remove; "
+                f"about {estimate:,} rows to write")
+            unusual = large or not finished
+            cap = FIRST_LOAD_MAX_ROWS if unusual else MAX_ROWS
+            if not unusual and len(write) + len(remove) > MAX_CHANGES:
+                raise Refused(f"{len(write) + len(remove):,} opportunities would change in D1, over the limit of {MAX_CHANGES:,}; "
+                              "nothing written. If that is right, run once with --allow-large")
+            if estimate > cap:
+                raise Refused(f"about {estimate:,} rows would be written to D1, over the limit of {cap:,}; nothing written")
+            before, done, sent, shown = d1.written, 0, 0, time.monotonic()
+            pending: list = []
+            for count, statements in write_batches(live, write, remove, hashes):
+                if pending:
+                    d1.run(pending)
+                    done += sent
+                    if d1.written - before > cap:
+                        raise Refused(f"{d1.written - before:,} rows written to D1, over the limit of {cap:,}; stopped, "
+                                      "and what is written stays")
+                    if time.monotonic() - shown > 10:
+                        shown = time.monotonic()
+                        log(f"D1: {done:,} of {len(write) + len(remove):,} opportunities, {d1.written - before:,} rows written")
+                pending, sent = statements, count
+            # With the last opportunities, so an ordinary day's changes and its new date arrive together.
+            pending = pending + table_changes(d1, live, "labels", ("kind", "code", "label"), 2) + table_changes(
+                d1, live, "meta", ("key", "value"), 1)
+            if pending:
+                d1.run(pending)
+            if first:
+                d1.query("ANALYZE")  # the query planner's statistics, which the live database has too
+        problems = d1_differences(d1, live, hashes)
+    if problems:
+        raise D1Error("D1 does not match the live database: " + "; ".join(problems))
+    log(f"D1 matches: {date}, {len(hashes):,} grants, {d1.written:,} rows written, {time.monotonic() - started:.0f} s")
+    return date
+
+
+def d1_step(path: Path, status: Path | None, connect: Callable[[], D1], **how) -> int:
+    """sync_d1 as the last step of a run: a failure is reported, never raised."""
+    try:
+        note: dict = {"ok": True, "file_date": sync_d1(path, connect(), **how)}
+    except (Refused, D1Error, OSError, sqlite3.Error, KeyError, ValueError) as error:
+        note = {"ok": False, "why": f"{type(error).__name__}: {error}"}
+        log(f"D1 FAILED, the live database is not affected: {note['why']}")
+    if status:
+        # copy-health.py reads this; after a failure the last date D1 was known to hold stays.
+        with contextlib.suppress(OSError, ValueError):
+            note = {"file_date": json.loads(status.read_text()).get("file_date"), **note}
+        note["checked_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new = status.with_name(f"{status.name}.new")
+        new.write_text(json.dumps(note) + "\n")
+        os.replace(new, status)
+    return 0 if note["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Load Grants.gov's daily file into a SQLite database.")
+    parser = argparse.ArgumentParser(description="Load Grants.gov's daily file into a SQLite database and its D1 copy.")
     parser.add_argument("--db", type=Path, required=True, help="the live database; replaced whole")
     parser.add_argument("--file", type=Path, help="load this zip or XML instead of downloading")
     parser.add_argument("--force", action="store_true",
                         help="load even if that date is loaded, and accept a small or shrunken file")
+    d1 = parser.add_mutually_exclusive_group()
+    d1.add_argument("--d1", action="store_true", help="after the load, write what changed to the D1 copy")
+    d1.add_argument("--first-load", action="store_true", help="fill an empty D1 database from the live one; resumes")
+    d1.add_argument("--allow-large", action="store_true", help="write what changed to D1 without the usual ceilings")
+    d1.add_argument("--check", action="store_true", help="only compare D1 with the live database")
+    parser.add_argument("--d1-id", default=D1_ID, help="another D1 database")
+    parser.add_argument("--d1-status", type=Path, help="write the D1 step's outcome here as JSON")
     args = parser.parse_args(argv)
     # systemd stops a run with SIGTERM: leave through the finally blocks so nothing stays behind.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    try:
-        load(args.db.absolute(), args.file, args.force)
-    except (Refused, OSError, sqlite3.Error, ElementTree.ParseError, zipfile.BadZipFile, zlib.error, EOFError) as error:
-        log(f"FAILED, the live database is unchanged: {type(error).__name__}: {error}")
-        return 1
-    return 0
+    path = args.db.absolute()
+    failed = 0
+    if not (args.first_load or args.allow_large or args.check):
+        try:
+            load(path, args.file, args.force)
+        except (Refused, OSError, sqlite3.Error, ElementTree.ParseError, zipfile.BadZipFile, zlib.error, EOFError) as error:
+            log(f"FAILED, the live database is unchanged: {type(error).__name__}: {error}")
+            failed = 1
+        if not args.d1:
+            return failed
+    # Also after a failed load: D1 may still be behind the live database.
+    return max(failed, d1_step(path, args.d1_status, lambda: D1(args.d1_id),
+                               first=args.first_load, large=args.allow_large, only_check=args.check))
 
 
 if __name__ == "__main__":

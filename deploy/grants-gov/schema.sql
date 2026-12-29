@@ -1,3 +1,6 @@
+-- The origin server's database and its D1 copy. scripts/load_grants_gov.py holds these same statements
+-- (tests/test_grants_gov_loader.py compares them) plus the indexes, and makes both; in D1 it adds
+-- grant_sync (grant_id, hash), its record of what is there. The Worker never reads that table.
 CREATE TABLE grants (
   id INTEGER PRIMARY KEY,            -- OpportunityID
   number TEXT NOT NULL,              -- OpportunityNumber

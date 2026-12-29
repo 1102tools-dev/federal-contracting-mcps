@@ -116,6 +116,27 @@ def test_grants_gov_file_older_than_three_days(tmp_path: Path) -> None:
     assert ch.area(problems[0])[0] == ch.area("unit grants-gov-sync.service failed")[0] == "Grants.gov data update"
 
 
+def test_grants_gov_d1_backup_more_than_a_day_behind(tmp_path: Path) -> None:
+    now = dt.datetime(2026, 12, 29, 12, tzinfo=dt.timezone.utc)
+    path = tmp_path / "grants-gov-copy" / "db" / "grants-gov.sqlite"
+    path.parent.mkdir(parents=True)
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+    con.execute("INSERT INTO meta VALUES ('file_date', '2026-12-29')")
+    con.commit()
+    con.close()
+    assert ch.grants_gov_problems(tmp_path, now) == []  # D1 not set up yet
+    status = tmp_path / "grants-gov-copy" / "d1-status.json"
+    for held, problems in (("2026-12-29", []), ("2026-12-28", []),
+                           ("2026-12-27", ["grants-gov D1 backup: holds the 2026-12-27 file, 2 days behind this server's copy"]),
+                           (None, ["grants-gov D1 backup: never matched this server's copy"])):
+        status.write_text(json.dumps({"ok": held is not None, "file_date": held}))
+        assert ch.grants_gov_problems(tmp_path, now) == problems
+    assert ch.area("grants-gov D1 backup: holds")[0] == "Grants.gov backup on Cloudflare"
+    status.write_text("{")
+    assert ch.grants_gov_problems(tmp_path, now) == ["grants-gov D1 backup: status unreadable (JSONDecodeError)"]
+
+
 def test_decide_alerts_on_new_problems_reminds_and_clears_quietly() -> None:
     p = ["usaspending-copy: data from 2026-12-10, 8.0 days old"]
     assert ch.decide(p, {}, NOW) == "alert"
