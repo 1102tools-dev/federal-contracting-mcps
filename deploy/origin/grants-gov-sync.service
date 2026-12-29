@@ -1,0 +1,39 @@
+[Unit]
+Description=Load Grants.gov's public daily file into the origin server's Grants.gov copy
+Wants=network-online.target
+After=network-online.target
+# Off until the copy is set up: its data folder must exist. A new timer installed by
+# update.sh therefore starts nothing on a host that does not have it.
+ConditionPathIsDirectory=/var/lib/grants-gov-copy/db
+# Check at once instead of at the next copy check; it reports this unit as failed.
+OnFailure=origin-copy-check.service
+
+[Service]
+# Background work stays on the small cores; the servers have the big ones (compose.yaml).
+AllowedCPUs=12-19
+Type=oneshot
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+User=origin
+Group=origin
+WorkingDirectory=/var/lib/grants-gov-copy
+# update.sh keeps /opt/mcp-origin/sync/load_grants_gov.py at main's scripts/load_grants_gov.py.
+# It builds a new file beside the live one and renames it into place, so a run that fails or is
+# killed leaves the live database as it was. No keys: the file is public.
+ExecStart=/usr/bin/python3 -I /opt/mcp-origin/sync/load_grants_gov.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=grants-gov-sync
+# An 80 MB download and under a minute of work; the time is for slow downloads and retries.
+TimeoutStartSec=1h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=1G
+UMask=0022
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/grants-gov-copy
