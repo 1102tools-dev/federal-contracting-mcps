@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.61 — 2026-12-28
+
+- Hosted server: `autocomplete_cfda` is back, so a grant search can find an assistance listing (CFDA) number from a program name. The hosted server now offers 24 tools; the local version still has all 55.
+
 ## 1.0.60 — 2026-12-27
 
 - Hosted server only: a failed call's log line names the setting that was wrong and the type of mistake, never what was entered. The privacy notice says so, and says the hosted server asks USAspending.gov for every answer.
