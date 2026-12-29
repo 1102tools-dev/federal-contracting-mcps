@@ -634,6 +634,69 @@ def test_origin_follows_a_worker_deployed_from_main_without_a_tag(tmp_path: Path
     assert _state(env_paths)["containers"]["usaspending"]["sha"] == sha3
 
 
+def test_grants_gov_is_left_alone_until_created_then_follows_its_worker_and_no_tag(tmp_path: Path) -> None:
+    env_paths = _setup_fake_origin(tmp_path)
+    work = env_paths["work"]
+    env = {**_env(env_paths), "MCP_ORIGIN_HEALTH_TRIES": "1"}
+
+    def run(*slugs: str) -> subprocess.CompletedProcess:
+        env_paths["calls_log"].write_text("", encoding="utf-8")
+        return subprocess.run(["bash", str(UPDATE_SH), *slugs], env=env, capture_output=True, text=True, timeout=300)
+
+    def commit(note: str) -> str:
+        (work / "deploy" / "grants-gov" / "Dockerfile").write_text(f"FROM scratch\n# {note}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-qm", note], check=True)
+        subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "main"], check=True)
+        return subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+
+    # A `v*` tag from before grants-gov existed: building it would fail.
+    subprocess.run(["git", "-C", str(work), "tag", "v1.0.0"], check=True)
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "v1.0.0"], check=True)
+    (work / "deploy" / "grants-gov").mkdir()
+    (work / "deploy" / "origin" / "sam-history").mkdir()  # a run of everything builds it too
+    (work / "deploy" / "origin" / "sam-history" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    main1 = commit("one")
+
+    # Never created on this host: nothing about it is built or started.
+    res = run()
+    assert res.returncode == 0, res.stderr
+    calls = env_paths["calls_log"].read_text()
+    assert "mcp-origin/grants-gov" not in calls and "up -d --no-deps grants-gov" not in calls
+    assert "grants-gov" not in _state(env_paths)["containers"]
+
+    # Created, but not in services.json yet (or its Worker is unreachable): not changed, and the run is fine.
+    state = _state(env_paths)
+    state["images"]["mcp-origin/grants-gov:live"] = main1
+    state["containers"]["grants-gov"] = {"sha": main1, "status": "running"}
+    env_paths["state_file"].write_text(json.dumps(state), encoding="utf-8")
+    res = run()
+    assert res.returncode == 0, res.stderr
+    assert "grants-gov: no release tag and no Worker release on main; not changed" in res.stdout
+
+    services = json.loads((work / "deploy" / "services.json").read_text())
+    services["grants-gov"] = {"endpoint": "https://grants-gov.1102tools.com/mcp"}
+    (work / "deploy" / "services.json").write_text(json.dumps(services), encoding="utf-8")
+    main2 = commit("two")
+    _set_state(env_paths, worker={"grants-gov": main2})
+    res = run()
+    assert res.returncode == 0, res.stderr
+    assert f"grants-gov: live on {main2}" in res.stdout
+    assert "--profile grants-gov up -d --no-deps grants-gov" in env_paths["calls_log"].read_text()
+    state = _state(env_paths)
+    assert state["containers"]["grants-gov"]["sha"] == main2
+    assert state["images"]["mcp-origin/grants-gov:prev"] == main1
+
+    # A newer `v*` tag does not move it: only its Worker does.
+    commit("three")
+    subprocess.run(["git", "-C", str(work), "tag", "v1.0.1"], check=True)
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "v1.0.1"], check=True)
+    res = run("grants-gov")
+    assert res.returncode == 0, res.stderr
+    assert "building" not in res.stdout
+    assert _state(env_paths)["containers"]["grants-gov"]["sha"] == main2
+
+
 def test_origin_never_accepts_a_release_whose_health_check_failed(tmp_path: Path) -> None:
     env_paths = _setup_fake_origin(tmp_path)
     root = env_paths["root"]

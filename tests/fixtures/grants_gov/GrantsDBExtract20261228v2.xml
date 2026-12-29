@@ -1,0 +1,238 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Grants xsi:schemaLocation="http://apply.grants.gov/system/OpportunityDetail-V1.0 https://apply07.grants.gov/apply/system/schemas/OpportunityDetail-V1.0.xsd" xmlns="http://apply.grants.gov/system/OpportunityDetail-V1.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+    <!-- Made-up records in the layout of Grants.gov's daily file. -->
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1001</OpportunityID>
+        <OpportunityTitle>Coastal   Wildfire Smoke &amp;amp; Health Research</OpportunityTitle>
+        <OpportunityNumber>TEST-NIH-001</OpportunityNumber>
+        <OpportunityCategory>D</OpportunityCategory>
+        <FundingInstrumentType>G</FundingInstrumentType>
+        <FundingInstrumentType>CA</FundingInstrumentType>
+        <CategoryOfFundingActivity>HL</CategoryOfFundingActivity>
+        <CategoryOfFundingActivity>ENV</CategoryOfFundingActivity>
+        <CategoryOfFundingActivity>HL</CategoryOfFundingActivity>
+        <CFDANumbers>93.103</CFDANumbers>
+        <CFDANumbers>93.846</CFDANumbers>
+        <EligibleApplicants>06</EligibleApplicants>
+        <EligibleApplicants>20</EligibleApplicants>
+        <EligibleApplicants>25</EligibleApplicants>
+        <AdditionalInformationOnEligibility>Who may apply:&lt;ul&gt;&lt;li&gt;Universities&lt;/li&gt;&lt;li&gt;See the &lt;a href=&quot;https://example.gov/guide&quot;&gt;Guide&lt;/a&gt;&lt;/li&gt;&lt;/ul&gt;</AdditionalInformationOnEligibility>
+        <AgencyCode>HHS-NIH11</AgencyCode>
+        <AgencyName>National Institutes of Health</AgencyName>
+        <PostDate>12012026</PostDate>
+        <CloseDate>02152027</CloseDate>
+        <LastUpdatedDate>12022026</LastUpdatedDate>
+        <AwardCeiling>500000</AwardCeiling>
+        <AwardFloor>0</AwardFloor>
+        <EstimatedTotalProgramFunding>120000000000</EstimatedTotalProgramFunding>
+        <ExpectedNumberOfAwards>10</ExpectedNumberOfAwards>
+        <Description>Studies of smoke.    Applicants need p &amp;lt; 0.05 &amp;amp; a plan.&amp;lt;br/&amp;gt;Second line.&lt;p&gt;Third&amp;nbsp;line &amp;ndash; end.&lt;/p&gt;</Description>
+        <Version>Synopsis 2</Version>
+        <CostSharingOrMatchingRequirement>No</CostSharingOrMatchingRequirement>
+        <ArchiveDate>03172027</ArchiveDate>
+        <GrantorContactEmail>contact@example.gov</GrantorContactEmail>
+        <GrantorContactEmailDescription>Program contact </GrantorContactEmailDescription>
+        <GrantorContactText>Pat Example &amp;lt;pat@example.gov&amp;gt;&amp;lt;br/&amp;gt;555-0100&amp;lt;br/&amp;gt;</GrantorContactText>
+        <AdditionalInformationURL>https://example.gov/view?a=1&amp;section=2&amp;copy=3</AdditionalInformationURL>
+        <AdditionalInformationText>Full announcement</AdditionalInformationText>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1002</OpportunityID>
+        <OpportunityTitle>Notice with no close or archive date</OpportunityTitle>
+        <OpportunityNumber>TEST-DOI-002</OpportunityNumber>
+        <OpportunityCategory>O</OpportunityCategory>
+        <OpportunityCategoryExplanation>Notice of intent</OpportunityCategoryExplanation>
+        <FundingInstrumentType>O</FundingInstrumentType>
+        <CategoryOfFundingActivity>O</CategoryOfFundingActivity>
+        <CategoryExplanation>Cultural Resources</CategoryExplanation>
+        <CFDANumbers>15.945</CFDANumbers>
+        <EligibleApplicants>99</EligibleApplicants>
+        <AgencyCode>DOI-NPS</AgencyCode>
+        <AgencyName>National Park Service</AgencyName>
+        <PostDate>11302026</PostDate>
+        <LastUpdatedDate>11302026</LastUpdatedDate>
+        <CloseDateExplanation>Applications are accepted all year.</CloseDateExplanation>
+        <Description>Trail work.</Description>
+        <Version>Synopsis 1</Version>
+        <CostSharingOrMatchingRequirement>Yes</CostSharingOrMatchingRequirement>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1003</OpportunityID>
+        <OpportunityTitle>No agency, bad date and bad amount</OpportunityTitle>
+        <OpportunityNumber>TEST-003</OpportunityNumber>
+        <PostDate>13452020</PostDate>
+        <LastUpdatedDate>01022020</LastUpdatedDate>
+        <AwardCeiling>none</AwardCeiling>
+        <Description> &amp;lt;br/&amp;gt; </Description>
+        <Version>Synopsis 1</Version>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1004</OpportunityID>
+        <OpportunityTitle>Treasury program</OpportunityTitle>
+        <OpportunityNumber>TEST-1004</OpportunityNumber>
+        <OpportunityCategory>M</OpportunityCategory>
+        <FundingInstrumentType>PC</FundingInstrumentType>
+        <CategoryOfFundingActivity>T</CategoryOfFundingActivity>
+        <CFDANumbers>21.015</CFDANumbers>
+        <EligibleApplicants>00</EligibleApplicants>
+        <AgencyCode>USDOT-GCR</AgencyCode>
+        <AgencyName>RESTORE Act Program</AgencyName>
+        <PostDate>06012015</PostDate>
+        <CloseDate>07012015</CloseDate>
+        <LastUpdatedDate>06012015</LastUpdatedDate>
+        <Description>Treasury program description.</Description>
+        <Version>Synopsis 1</Version>
+        <CostSharingOrMatchingRequirement>No</CostSharingOrMatchingRequirement>
+        <ArchiveDate>08012015</ArchiveDate>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1005</OpportunityID>
+        <OpportunityTitle>Rail program</OpportunityTitle>
+        <OpportunityNumber>TEST-1005</OpportunityNumber>
+        <OpportunityCategory>M</OpportunityCategory>
+        <FundingInstrumentType>G</FundingInstrumentType>
+        <CategoryOfFundingActivity>T</CategoryOfFundingActivity>
+        <CFDANumbers>20.301</CFDANumbers>
+        <EligibleApplicants>00</EligibleApplicants>
+        <AgencyCode>DOT-FRA</AgencyCode>
+        <AgencyName>Federal Railroad Administration</AgencyName>
+        <PostDate>06012015</PostDate>
+        <CloseDate>07012015</CloseDate>
+        <LastUpdatedDate>06012015</LastUpdatedDate>
+        <Description>Rail program description.</Description>
+        <Version>Synopsis 1</Version>
+        <CostSharingOrMatchingRequirement>No</CostSharingOrMatchingRequirement>
+        <ArchiveDate>08012015</ArchiveDate>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1006</OpportunityID>
+        <OpportunityTitle>Unlisted agency</OpportunityTitle>
+        <OpportunityNumber>TEST-1006</OpportunityNumber>
+        <OpportunityCategory>M</OpportunityCategory>
+        <FundingInstrumentType>G</FundingInstrumentType>
+        <CategoryOfFundingActivity>T</CategoryOfFundingActivity>
+        <CFDANumbers>99.999</CFDANumbers>
+        <EligibleApplicants>00</EligibleApplicants>
+        <AgencyCode>ZZTOP</AgencyCode>
+        <AgencyName>Unlisted Agency</AgencyName>
+        <PostDate>06012015</PostDate>
+        <CloseDate>07012015</CloseDate>
+        <LastUpdatedDate>06012015</LastUpdatedDate>
+        <Description>Unlisted agency description.</Description>
+        <Version>Synopsis 1</Version>
+        <CostSharingOrMatchingRequirement>No</CostSharingOrMatchingRequirement>
+        <ArchiveDate>08012015</ArchiveDate>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1007</OpportunityID>
+        <OpportunityTitle>Résumé of mathematics</OpportunityTitle>
+        <OpportunityNumber>TEST-1007</OpportunityNumber>
+        <OpportunityCategory>M</OpportunityCategory>
+        <FundingInstrumentType>CA</FundingInstrumentType>
+        <CategoryOfFundingActivity>T</CategoryOfFundingActivity>
+        <CFDANumbers>47.049</CFDANumbers>
+        <EligibleApplicants>00</EligibleApplicants>
+        <AgencyCode>NSF</AgencyCode>
+        <AgencyName>U.S. National Science Foundation</AgencyName>
+        <PostDate>06012015</PostDate>
+        <CloseDate>07012015</CloseDate>
+        <LastUpdatedDate>06012015</LastUpdatedDate>
+        <Description>Résumé of mathematics description.</Description>
+        <Version>Synopsis 1</Version>
+        <CostSharingOrMatchingRequirement>No</CostSharingOrMatchingRequirement>
+        <ArchiveDate>08012015</ArchiveDate>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1008</OpportunityID>
+        <OpportunityTitle>Water in Kenya</OpportunityTitle>
+        <OpportunityNumber>TEST-1008</OpportunityNumber>
+        <OpportunityCategory>M</OpportunityCategory>
+        <FundingInstrumentType>G</FundingInstrumentType>
+        <CategoryOfFundingActivity>T</CategoryOfFundingActivity>
+        <CFDANumbers>98.001</CFDANumbers>
+        <EligibleApplicants>00</EligibleApplicants>
+        <AgencyCode>USAID-KEN</AgencyCode>
+        <AgencyName>Kenya USAID-Nairobi</AgencyName>
+        <PostDate>06012015</PostDate>
+        <CloseDate>07012015</CloseDate>
+        <LastUpdatedDate>06012015</LastUpdatedDate>
+        <Description>Water in Kenya description.</Description>
+        <Version>Synopsis 1</Version>
+        <CostSharingOrMatchingRequirement>No</CostSharingOrMatchingRequirement>
+        <ArchiveDate>08012015</ArchiveDate>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunitySynopsisDetail_1_0>
+        <OpportunityID>1009</OpportunityID>
+        <OpportunityTitle>Reading</OpportunityTitle>
+        <OpportunityNumber>TEST-1009</OpportunityNumber>
+        <OpportunityCategory>M</OpportunityCategory>
+        <FundingInstrumentType>G</FundingInstrumentType>
+        <CategoryOfFundingActivity>T</CategoryOfFundingActivity>
+        <CFDANumbers>84.371</CFDANumbers>
+        <EligibleApplicants>00</EligibleApplicants>
+        <AgencyCode>ED</AgencyCode>
+        <AgencyName>Department of Education</AgencyName>
+        <PostDate>06012015</PostDate>
+        <CloseDate>07012015</CloseDate>
+        <LastUpdatedDate>06012015</LastUpdatedDate>
+        <Description>Reading description.</Description>
+        <Version>Synopsis 1</Version>
+        <CostSharingOrMatchingRequirement>No</CostSharingOrMatchingRequirement>
+        <ArchiveDate>08012015</ArchiveDate>
+    </OpportunitySynopsisDetail_1_0>
+    <OpportunityForecastDetail_1_0>
+        <OpportunityID>2001</OpportunityID>
+        <OpportunityTitle>Forecast 2001</OpportunityTitle>
+        <OpportunityNumber>TEST-F-2001</OpportunityNumber>
+        <OpportunityCategory>C</OpportunityCategory>
+        <FundingInstrumentType>CA</FundingInstrumentType>
+        <CategoryOfFundingActivity>ISS</CategoryOfFundingActivity>
+        <CFDANumbers>93.600</CFDANumbers>
+        <EligibleApplicants>12</EligibleApplicants>
+        <EligibleApplicants>13</EligibleApplicants>
+        <AgencyCode>HHS-ACF-OHS</AgencyCode>
+        <AgencyName>Administration for Children and Families - OHS</AgencyName>
+        <PostDate>12102026</PostDate>
+        <LastUpdatedDate>12102026</LastUpdatedDate>
+        <EstimatedSynopsisPostDate>03012027</EstimatedSynopsisPostDate>
+        <FiscalYear>2027</FiscalYear>
+        <EstimatedSynopsisCloseDate>05012027</EstimatedSynopsisCloseDate>
+        <EstimatedSynopsisCloseDateExplanation>Due by 11:59 p.m.</EstimatedSynopsisCloseDateExplanation>
+        <EstimatedAwardDate>08012027</EstimatedAwardDate>
+        <EstimatedProjectStartDate>09012027</EstimatedProjectStartDate>
+        <EstimatedTotalProgramFunding>4000000</EstimatedTotalProgramFunding>
+        <Description>Early learning.</Description>
+        <Version>Forecast 1</Version>
+        <CostSharingOrMatchingRequirement>Yes</CostSharingOrMatchingRequirement>
+        <GrantorContactName>Sam Example</GrantorContactName>
+        <GrantorContactPhoneNumber>(555) 555-0101</GrantorContactPhoneNumber>
+    </OpportunityForecastDetail_1_0>
+    <OpportunityForecastDetail_1_0>
+        <OpportunityID>2002</OpportunityID>
+        <OpportunityTitle>Forecast 2002</OpportunityTitle>
+        <OpportunityNumber>TEST-F-2002</OpportunityNumber>
+        <OpportunityCategory>C</OpportunityCategory>
+        <FundingInstrumentType>CA</FundingInstrumentType>
+        <CategoryOfFundingActivity>ISS</CategoryOfFundingActivity>
+        <CFDANumbers>93.600</CFDANumbers>
+        <EligibleApplicants>12</EligibleApplicants>
+        <EligibleApplicants>13</EligibleApplicants>
+        <AgencyCode>HHS-ACF-OHS</AgencyCode>
+        <AgencyName>Administration for Children and Families - OHS</AgencyName>
+        <PostDate>12102026</PostDate>
+        <LastUpdatedDate>12102026</LastUpdatedDate>
+        <EstimatedSynopsisPostDate>03012027</EstimatedSynopsisPostDate>
+        <FiscalYear>2027</FiscalYear>
+        <EstimatedSynopsisCloseDate>05012027</EstimatedSynopsisCloseDate>
+        <EstimatedSynopsisCloseDateExplanation>Due by 11:59 p.m.</EstimatedSynopsisCloseDateExplanation>
+        <EstimatedAwardDate>08012027</EstimatedAwardDate>
+        <EstimatedProjectStartDate>09012027</EstimatedProjectStartDate>
+        <EstimatedTotalProgramFunding>4000000</EstimatedTotalProgramFunding>
+        <Description>Early learning.</Description>
+        <Version>Forecast 1</Version>
+        <CostSharingOrMatchingRequirement>Yes</CostSharingOrMatchingRequirement>
+        <GrantorContactName>Sam Example</GrantorContactName>
+        <GrantorContactPhoneNumber>(555) 555-0101</GrantorContactPhoneNumber>
+        <ArchiveDate>01312026</ArchiveDate>
+    </OpportunityForecastDetail_1_0>
+</Grants>

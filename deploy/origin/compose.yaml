@@ -10,7 +10,7 @@ x-server: &server
   dns: [1.1.1.1, 9.9.9.9]
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
-  # Memory limits are sized for the 64 GB origin server and add up to about 49 GB, which leaves room for the
+  # Memory limits are sized for the 64 GB origin server and add up to about 50 GB, which leaves room for the
   # system and the background syncs (6 GB each).
   # Room for a 256 MiB answer cache (MCP_RESPONSE_CACHE_MB) on top of the server.
   mem_limit: 1536m
@@ -90,6 +90,36 @@ services:
       - /var/lib/acquisition-gov-copy/db:/data:ro
     environment:
       ANSWER_CACHE_MB: "64"
+    mem_limit: 1g
+    cpus: 2.0
+    cpuset: "0-11"
+    cpu_shares: 2048
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/', {signal: AbortSignal.timeout(3000)}).then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+  # Grants.gov opportunities from its public daily file (grants-gov-sync.timer), read-only.
+  # Started only with the "grants-gov" profile, after the first load and the first build, so the
+  # stack comes up without it; from then on update.sh keeps it on its Worker's commit:
+  #   docker compose --profile grants-gov up -d --no-deps grants-gov
+  grants-gov:
+    image: mcp-origin/grants-gov:live
+    profiles: [grants-gov]
+    restart: unless-stopped
+    networks: [mcp]
+    dns: [1.1.1.1, 9.9.9.9]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=16m]
+    volumes:
+      - {type: bind, source: /var/lib/grants-gov-copy/db, target: /data, read_only: true, bind: {create_host_path: false}}
+    environment:
+      COPY_DB: /data/grants-gov.sqlite
     mem_limit: 1g
     cpus: 2.0
     cpuset: "0-11"

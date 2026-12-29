@@ -1,0 +1,115 @@
+// Tool argument checks against tools-contract.json: types, choices, ranges and
+// unknown settings, each refused in a plain sentence that says what to send.
+// The sentences follow the other hosted servers' wording, which the shared
+// tool-call log reads to count the kind of mistake (deploy/shared/edge.ts).
+import CONTRACT from "../tools-contract.json" with {type: "json"};
+import {PyFloat, parseJson, repr} from "./pyjson.ts";
+
+/** Deliberate tool errors: "Error executing tool <name>: <message>". */
+export class ToolError extends Error {}
+
+/** The database holds no finished load: retrying the same read won't help. */
+export class DataMissing extends Error {}
+
+export interface Schema {
+  type: "string" | "integer" | "boolean" | "array";
+  enum?: string[];
+  items?: Schema;
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+  maxLength?: number;
+  maxItems?: number;
+}
+
+const INT_TEXT = /^[+-]?\d{1,15}$/;
+
+/** A value quoted back, cut when long. */
+export function quoted(value: unknown): string {
+  const text = [...repr(value)];
+  return text.length <= 60 ? text.join("") : `${text.slice(0, 40).join("")}...${text.slice(-15).join("")}`;
+}
+
+const wrong = (loc: string, kind: string, value: unknown) => new ToolError(`'${loc}' must be ${kind} (got ${quoted(value)}).`);
+
+/** "Closed", "Cooperative Agreement" and "closing-soonest" as the choice's own spelling. */
+const choiceKey = (text: string) => text.trim().toLowerCase().replace(/[\s-]+/g, "_");
+
+function check(value: unknown, schema: Schema, loc: string): unknown {
+  switch (schema.type) {
+    case "string": {
+      if (typeof value !== "string") throw wrong(loc, "text", value);
+      if (schema.enum) {
+        const match = schema.enum.find(choice => choice === choiceKey(value));
+        if (!match) throw wrong(loc, `one of: ${schema.enum.join(", ")}`, value);
+        return match;
+      }
+      if (schema.maxLength !== undefined && value.length > schema.maxLength) {
+        throw new ToolError(`'${loc}' is longer than ${schema.maxLength} characters. Shorten it.`);
+      }
+      return value;
+    }
+    case "integer": {
+      const number = typeof value === "string" && INT_TEXT.test(value.trim()) ? Number(value) : value instanceof PyFloat ? value.value : value;
+      if (typeof number !== "number" || !Number.isSafeInteger(number)) throw wrong(loc, "a whole number", value);
+      const {minimum, maximum} = schema;
+      if (minimum !== undefined && maximum !== undefined && (number < minimum || number > maximum)) throw wrong(loc, `between ${minimum} and ${maximum}`, value);
+      if (minimum !== undefined && number < minimum) throw wrong(loc, `at least ${minimum}`, value);
+      return number;
+    }
+    case "boolean": {
+      const flag = typeof value === "string" ? ({true: true, false: false} as Record<string, boolean>)[value.trim().toLowerCase()] : value;
+      if (typeof flag !== "boolean") throw wrong(loc, "true or false", value);
+      return flag;
+    }
+    case "array": {
+      let list = value;
+      if (typeof value === "string") {
+        // A list sent as JSON text, or one bare value.
+        list = [value];
+        try {
+          const parsed = parseJson(value);
+          if (Array.isArray(parsed)) list = parsed;
+        } catch {}
+      }
+      if (!Array.isArray(list)) throw wrong(loc, "a list", value);
+      if (!list.length) throw new ToolError(`'${loc}' was passed as an empty list. Leave it out for no filter.`);
+      if (schema.maxItems !== undefined && list.length > schema.maxItems) throw new ToolError(`'${loc}' accepts at most ${schema.maxItems} values.`);
+      return [...new Set(list.map(item => check(item, schema.items!, loc)))];
+    }
+  }
+}
+
+export function unknownToolMessage(name: string): string {
+  return `There's no tool named ${quoted(name)} on this server. Check the tool list for the right name.`;
+}
+
+/** Checked arguments with defaults filled in, or a ToolError naming what is wrong.
+ * null counts as left out, as clients that send every setting expect. */
+export function validateArgs(name: string, args: Record<string, unknown>): Record<string, any> {
+  const schema = CONTRACT.find(tool => tool.name === name)!.inputSchema as unknown as {properties: Record<string, Schema>; required?: string[]};
+  const accepted = Object.keys(schema.properties);
+  const extras = Object.keys(args).filter(key => !Object.hasOwn(schema.properties, key)).sort();
+  const problems: string[] = [];
+  const out: Record<string, any> = {};
+  for (const [key, property] of Object.entries(schema.properties)) {
+    const value = args[key];
+    if (value === undefined || value === null) {
+      if (schema.required?.includes(key)) problems.push(`'${key}' is required${property.enum ? `: one of ${property.enum.join(", ")}` : ""}.`);
+      else out[key] = property.default ?? null;
+      continue;
+    }
+    try {
+      out[key] = check(value, property, key);
+    } catch (error) {
+      if (!(error instanceof ToolError)) throw error;
+      problems.push(error.message);
+    }
+  }
+  if (extras.length) {
+    problems.push(`${name} doesn't take ${extras.length === 1 ? "a setting" : "settings"} called ${extras.slice(0, 10).map(quoted).join(", ")}. `
+      + (accepted.length ? `It accepts: ${[...accepted].sort().join(", ")}.` : "It takes no settings."));
+  }
+  if (problems.length) throw new ToolError(problems.join(" "));
+  return out;
+}

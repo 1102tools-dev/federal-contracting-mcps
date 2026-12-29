@@ -1,0 +1,13 @@
+[Unit]
+Description=Load Grants.gov's daily file every morning, with a second try
+
+[Timer]
+# Grants.gov posts the file about 09:40 UTC. The second run does nothing when the first loaded it.
+OnCalendar=*-*-* 10:30:00 UTC
+OnCalendar=*-*-* 16:30:00 UTC
+Persistent=true
+RandomizedDelaySec=120s
+Unit=grants-gov-sync.service
+
+[Install]
+WantedBy=timers.target

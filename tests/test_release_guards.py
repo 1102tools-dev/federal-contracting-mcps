@@ -126,6 +126,8 @@ def test_hosted_servers_send_no_instructions():
     services = json.loads((ROOT / "deploy/services.json").read_text())
     offenders = []
     for slug, service in services.items():
+        if "package" not in service:
+            continue  # hosted only: no local package to read
         path = ROOT / "servers" / service["package"] / "src" / service["module"] / "server.py"
         calls = [node for node in ast.walk(ast.parse(path.read_text()))
                  if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None)) == "MCPServer"]
@@ -174,7 +176,8 @@ def test_release_plan_all_covers_every_package_and_service():
     plan = _release_plan().plan('all')
     hosted = json.loads(plan['hosted'])
     packages = json.loads(plan['packages'])
-    assert set(hosted) == set(json.loads((ROOT / 'deploy/services.json').read_text()))
+    services = json.loads((ROOT / 'deploy/services.json').read_text())
+    assert set(hosted) == {slug for slug, service in services.items() if 'package' in service}
     assert {p['dir'] for p in packages} == {p.name for p in (ROOT / 'servers').iterdir() if (p / 'pyproject.toml').exists()}
     for p in packages:
         name = tomllib_name(ROOT / 'servers' / p['dir'] / 'pyproject.toml')
@@ -185,6 +188,19 @@ def test_release_plan_all_covers_every_package_and_service():
 def tomllib_name(path):
     import tomllib
     return tomllib.loads(path.read_text())['project']['name']
+
+
+def test_hosted_only_service_is_in_no_release(tmp_path, monkeypatch):
+    rp = _release_plan()
+    services = json.loads((ROOT / 'deploy/services.json').read_text())
+    services['hosted-only'] = {'worker': 'x-mcp', 'endpoint': 'https://x.example/mcp', 'tools': 4}
+    (tmp_path / 'deploy').mkdir()
+    (tmp_path / 'deploy/services.json').write_text(json.dumps(services))
+    (tmp_path / 'servers').symlink_to(ROOT / 'servers')
+    monkeypatch.setattr(rp, 'ROOT', tmp_path)
+    assert 'hosted-only' not in json.loads(rp.plan('all', 'refs/tags/v1.0.33')['hosted'])
+    with pytest.raises(SystemExit, match='Unknown release scope'):
+        rp.plan('all', 'refs/tags/hosted-only/v1.0.0')
 
 
 def test_release_plan_scopes_single_service():
@@ -744,6 +760,14 @@ def test_persistent_old_initialization_version_times_out_within_deadline(tmp_pat
     assert state["clock"] == 25
     assert state["tools_lists"] == 0
     assert all(0 < timeout <= 25 for timeout in state["timeouts"])
+
+
+def test_hosted_only_service_is_verified_by_its_commit(tmp_path, monkeypatch, capsys):
+    state = setup_service(tmp_path, monkeypatch, ["1.4.0"])
+    (tmp_path / "deploy/services.json").write_text(json.dumps({"demo": {"endpoint": "https://example.test/mcp"}}))
+    verifier.main()
+    assert state["initializations"] == 1 and state["tools_lists"] == 1
+    assert "Verified demo: 1.4.0, commit new-sha" in capsys.readouterr().out
 
 
 def test_ready_version_still_rejects_unexpected_instructions(tmp_path, monkeypatch):

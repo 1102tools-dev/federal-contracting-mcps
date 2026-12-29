@@ -1,0 +1,327 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": true,
+      "title": "Get Grants.gov data status"
+    },
+    "description": "Report the date of the Grants.gov file in use, when it was loaded, how many opportunities it holds by status, the first posting year, the source and its limitations. Use it to judge how current results are.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "get_data_statusArguments",
+      "type": "object"
+    },
+    "name": "get_data_status",
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "get_data_statusDictOutput",
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": true,
+      "title": "Get a grant opportunity"
+    },
+    "description": "Get one Grants.gov opportunity in full: description, status and dates, who can apply, funding instruments and categories, assistance listings, award amounts, cost sharing, agency contact, links, and estimated dates for a forecast.\n\nPass opportunity_id from search_grants results, or an opportunity_number. When several records have the same number, the answer lists them so one can be read by its opportunity_id. Attachments and application packages are not included; they are on the opportunity's Grants.gov page (link). The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "opportunity_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Grants.gov opportunity ID, the number at the end of its Grants.gov link."
+        },
+        "opportunity_number": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Funding opportunity number, e.g. PAR-25-123. Upper or lower case both work. Use instead of opportunity_id."
+        }
+      },
+      "title": "get_grantArguments",
+      "type": "object"
+    },
+    "name": "get_grant",
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "get_grantDictOutput",
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": true,
+      "title": "Search grant opportunities"
+    },
+    "description": "Search federal grant opportunities (grants, cooperative agreements and other assistance) posted on Grants.gov, by keywords, agency, assistance listing, applicant type, category, status, dates, award size and cost sharing.\n\nAll filters combine. By default it covers opportunities open for applications and forecasts; set statuses to include closed or archived ones. Results come up to 100 per call with the total match count; use offset to page. Each result gives dates, eligibility, award amounts (0 usually means the agency stated none) and its Grants.gov link. Use get_grant for the full description and contacts, and summarize_grants for counts.\n\nThe data comes from Grants.gov's public daily file; data_as_of gives the file's date. It holds opportunity records only, not attachments, application packages or award results.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "keywords": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Words that must all appear in the title, description, opportunity number, agency name or assistance listing number. Put exact phrases in double quotes, e.g. rural \"mental health\". Word endings are matched loosely (school matches schools)."
+        },
+        "agency": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Agency name or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. Matched as whole words against agency names, department names and agency codes; offices under a matching agency are included. The answer's notes name the agencies matched."
+        },
+        "assistance_listing": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "One assistance listing (CFDA) number, e.g. \"93.103\", or a prefix, e.g. \"93\" for every listing that starts with 93."
+        },
+        "funding_instruments": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "grant",
+              "cooperative_agreement",
+              "procurement_contract",
+              "other"
+            ]
+          },
+          "maxItems": 4,
+          "description": "Funding instruments to include; an opportunity that lists any of them matches."
+        },
+        "eligibility": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "maxItems": 20,
+          "description": "Applicant types, as codes or full names; an opportunity that lists any of them matches. Codes: 00 state governments, 01 county governments, 02 city or township governments, 04 special district governments, 05 independent school districts, 06 public and state controlled universities and colleges, 07 federally recognized tribal governments, 08 public and Indian housing authorities, 11 other tribal organizations, 12 nonprofits with 501(c)(3) status, 13 nonprofits without 501(c)(3) status, 20 private universities and colleges, 21 individuals, 22 for-profit organizations other than small businesses, 23 small businesses, 25 others (explained in the opportunity's eligibility_text), 99 unrestricted. Most unrestricted opportunities are listed under 99 only, so add 99 to include them. For all universities use [\"06\", \"20\"]."
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "maxItems": 30,
+          "description": "Funding activity categories, as codes or full names; an opportunity that lists any of them matches. Common codes: AG agriculture, AR arts, BC business and commerce, CD community development, CP consumer protection, DPR disaster prevention and relief, ED education, ELT employment, labor and training, EN energy, ENV environment, FN food and nutrition, HL health, HO housing, HU humanities, IS information and statistics, ISS income security and social services, LJL law, justice and legal services, NR natural resources, RD regional development, ST science and technology and other research and development, T transportation, O other. An unknown value returns the full list."
+        },
+        "statuses": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "posted",
+              "forecasted",
+              "closed",
+              "archived"
+            ]
+          },
+          "maxItems": 4,
+          "default": [
+            "posted",
+            "forecasted"
+          ],
+          "description": "posted: open for applications. forecasted: announced as planned, not open yet. closed: close date has passed. archived: archive date has passed. Default: posted and forecasted. Include closed and archived for past opportunities (back to 2004)."
+        },
+        "posted_from": {
+          "type": "string",
+          "description": "Earliest posted date, YYYY-MM-DD."
+        },
+        "posted_to": {
+          "type": "string",
+          "description": "Latest posted date, YYYY-MM-DD."
+        },
+        "closing_from": {
+          "type": "string",
+          "description": "Earliest close date, YYYY-MM-DD. Opportunities with no close date, including forecasts, are left out."
+        },
+        "closing_to": {
+          "type": "string",
+          "description": "Latest close date, YYYY-MM-DD. Opportunities with no close date, including forecasts, are left out."
+        },
+        "min_award_ceiling": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Lowest award ceiling to include, in whole dollars. Opportunities whose ceiling is blank or 0 are left out."
+        },
+        "cost_sharing": {
+          "type": "boolean",
+          "description": "true: only opportunities that require cost sharing or matching. false: only those that do not."
+        },
+        "sort": {
+          "type": "string",
+          "enum": [
+            "relevance",
+            "newest",
+            "closing_soonest",
+            "largest_award"
+          ],
+          "description": "relevance: best keyword match first (needs keywords). newest: most recently posted first. closing_soonest: next close date first, then opportunities with no close date, then past close dates. largest_award: highest award ceiling first. Default: relevance with keywords; otherwise closing_soonest, or newest when closed or archived opportunities are included."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25,
+          "description": "Results per call, 1 to 100."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000,
+          "default": 0,
+          "description": "Matches to skip, for paging: use the next_offset of the previous answer."
+        }
+      },
+      "title": "search_grantsArguments",
+      "type": "object"
+    },
+    "name": "search_grants",
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "search_grantsDictOutput",
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": true,
+      "title": "Summarize grant opportunities"
+    },
+    "description": "Count Grants.gov opportunities grouped by agency, sub-agency, funding instrument, applicant type, funding category, status, posted year or assistance listing. Accepts the same filters as search_grants, e.g. open opportunities for small businesses by agency, or NIH opportunities by posted year with statuses set to all four.\n\nCounts are of opportunities, not awards or dollars. An opportunity that lists several values (applicant types, categories, instruments, assistance listings) is counted under each. The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "group_by": {
+          "type": "string",
+          "enum": [
+            "agency",
+            "sub_agency",
+            "funding_instrument",
+            "eligibility",
+            "category",
+            "status",
+            "posted_year",
+            "assistance_listing"
+          ],
+          "description": "Field to group counts by. agency is the department or independent agency; sub_agency is the office that posted the opportunity."
+        },
+        "keywords": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Words that must all appear in the title, description, opportunity number, agency name or assistance listing number. Put exact phrases in double quotes, e.g. rural \"mental health\". Word endings are matched loosely (school matches schools)."
+        },
+        "agency": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Agency name or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. Matched as whole words against agency names, department names and agency codes; offices under a matching agency are included. The answer's notes name the agencies matched."
+        },
+        "assistance_listing": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "One assistance listing (CFDA) number, e.g. \"93.103\", or a prefix, e.g. \"93\" for every listing that starts with 93."
+        },
+        "funding_instruments": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "grant",
+              "cooperative_agreement",
+              "procurement_contract",
+              "other"
+            ]
+          },
+          "maxItems": 4,
+          "description": "Funding instruments to include; an opportunity that lists any of them matches."
+        },
+        "eligibility": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "maxItems": 20,
+          "description": "Applicant types, as codes or full names; an opportunity that lists any of them matches. Codes: 00 state governments, 01 county governments, 02 city or township governments, 04 special district governments, 05 independent school districts, 06 public and state controlled universities and colleges, 07 federally recognized tribal governments, 08 public and Indian housing authorities, 11 other tribal organizations, 12 nonprofits with 501(c)(3) status, 13 nonprofits without 501(c)(3) status, 20 private universities and colleges, 21 individuals, 22 for-profit organizations other than small businesses, 23 small businesses, 25 others (explained in the opportunity's eligibility_text), 99 unrestricted. Most unrestricted opportunities are listed under 99 only, so add 99 to include them. For all universities use [\"06\", \"20\"]."
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "maxItems": 30,
+          "description": "Funding activity categories, as codes or full names; an opportunity that lists any of them matches. Common codes: AG agriculture, AR arts, BC business and commerce, CD community development, CP consumer protection, DPR disaster prevention and relief, ED education, ELT employment, labor and training, EN energy, ENV environment, FN food and nutrition, HL health, HO housing, HU humanities, IS information and statistics, ISS income security and social services, LJL law, justice and legal services, NR natural resources, RD regional development, ST science and technology and other research and development, T transportation, O other. An unknown value returns the full list."
+        },
+        "statuses": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "posted",
+              "forecasted",
+              "closed",
+              "archived"
+            ]
+          },
+          "maxItems": 4,
+          "default": [
+            "posted",
+            "forecasted"
+          ],
+          "description": "posted: open for applications. forecasted: announced as planned, not open yet. closed: close date has passed. archived: archive date has passed. Default: posted and forecasted. Include closed and archived for past opportunities (back to 2004)."
+        },
+        "posted_from": {
+          "type": "string",
+          "description": "Earliest posted date, YYYY-MM-DD."
+        },
+        "posted_to": {
+          "type": "string",
+          "description": "Latest posted date, YYYY-MM-DD."
+        },
+        "closing_from": {
+          "type": "string",
+          "description": "Earliest close date, YYYY-MM-DD. Opportunities with no close date, including forecasts, are left out."
+        },
+        "closing_to": {
+          "type": "string",
+          "description": "Latest close date, YYYY-MM-DD. Opportunities with no close date, including forecasts, are left out."
+        },
+        "min_award_ceiling": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Lowest award ceiling to include, in whole dollars. Opportunities whose ceiling is blank or 0 are left out."
+        },
+        "cost_sharing": {
+          "type": "boolean",
+          "description": "true: only opportunities that require cost sharing or matching. false: only those that do not."
+        },
+        "top": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25,
+          "description": "Number of groups to return, largest first; for posted_year, the most recent years first."
+        }
+      },
+      "title": "summarize_grantsArguments",
+      "type": "object",
+      "required": [
+        "group_by"
+      ]
+    },
+    "name": "summarize_grants",
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "summarize_grantsDictOutput",
+      "type": "object"
+    }
+  }
+]

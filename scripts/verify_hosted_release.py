@@ -18,7 +18,8 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('slug');p.add_argument('--sha',required=True);p.add_argument('--base');p.add_argument('--no-upstream',action='store_true');p.add_argument('--wait-seconds',type=int,default=600);args=p.parse_args()
     service=json.loads((ROOT/'deploy/services.json').read_text())[args.slug]
     base=args.base or service['endpoint'].removesuffix('/mcp')
-    version=tomllib.loads((ROOT/'servers'/service['package']/'pyproject.toml').read_text())['project']['version']
+    # A hosted-only service has no package to take the version from: the commit alone says what runs.
+    version=tomllib.loads((ROOT/'servers'/service['package']/'pyproject.toml').read_text())['project']['version'] if 'package' in service else None
     def rpc(method,params,*,timeout_seconds=65):
         data=request(base+'/mcp',{'jsonrpc':'2.0','id':1,'method':method,'params':params},timeout_seconds=timeout_seconds)
         if data.get('error') or data.get('result',{}).get('isError'):raise RuntimeError('MCP returned an error for '+method)
@@ -33,7 +34,7 @@ def main():
                 remaining=deadline-time.monotonic()
                 if remaining<=0:raise SystemExit('Hosted service did not report expected release commit and package version before the deadline')
                 init=rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'1102tools-release-check','version':'1'}},timeout_seconds=min(65,remaining))
-                if init['serverInfo']['version']==version and time.monotonic()<=deadline:break
+                if version in (None,init['serverInfo']['version']) and time.monotonic()<=deadline:break
         except (ValueError,RuntimeError):pass
         remaining=deadline-time.monotonic()
         if remaining<=0:raise SystemExit('Hosted service did not report expected release commit and package version before the deadline')
@@ -41,7 +42,7 @@ def main():
     # Either line is accepted while the origin server moves to the 200-slot release.
     assert health.get("admission") in ({"processing":16,"waiting":200,"total":216,"deadline_seconds":55},
                                        {"processing":16,"waiting":32,"total":48,"deadline_seconds":55}), "Hosted admission configuration differs"
-    assert init['serverInfo']['version']==version,'Deployed package version differs'
+    assert version in (None,init['serverInfo']['version']),'Deployed package version differs'
     assert not init.get('instructions'),'Server instructions changed from the published baseline'
     actual=rpc('tools/list',{})['tools']
     expected=json.loads((ROOT/'deploy'/args.slug/'tools-contract.json').read_text())
@@ -83,5 +84,5 @@ def main():
             assert listing['results'],'NSF Part 1 deviation fixture unavailable upstream'
             pdf=tool('get_rfo_agency_deviation',{'source_id':listing['results'][0]['source_id'],'page_start':1,'page_end':2})
             assert pdf['text_extraction_status']=='complete' and pdf['page_numbered_text'],'Real PDF extraction incomplete'
-    print(f"Verified {args.slug}: {version}, commit {args.sha}, {len(actual)} tools")
+    print(f"Verified {args.slug}: {init['serverInfo']['version']}, commit {args.sha}, {len(actual)} tools")
 if __name__=='__main__':main()
