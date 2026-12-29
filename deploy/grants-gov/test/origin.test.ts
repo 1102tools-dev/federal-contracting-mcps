@@ -196,13 +196,110 @@ test("/health says which side answers and what D1 holds", async () => {
     assert.deepEqual([up.status, up.backend, up.body.status, up.body.mode, up.body.origin_release, up.body.backup], [200, "origin", "ok", undefined, "current", loaded]);
     // A D1 that cannot answer is reported, and is no outage.
     const broken = await health(env({DB: {prepare() { throw new Error("D1_ERROR"); }}}));
-    assert.deepEqual([broken.status, broken.body.status, broken.body.backup], [200, "ok", {status: "unavailable"}]);
+    assert.deepEqual([broken.status, broken.body.status, broken.body.backup], [200, "ok", {status: "unavailable", reason: "d1_error"}]);
   });
   await withFetch(down, async () => {
     const off = await health(env({DB: d1(buildDatabase())}));
     assert.deepEqual([off.status, off.backend, off.body.status, off.body.mode, off.body.origin.reason, off.body.release_sha, off.body.backup],
       [200, "backup", "ok", "d1_backup", "origin_unreachable", "abc123", loaded]);
   });
+});
+
+/** A D1 that turns queries away `times` times, with the message the real one gives, and then answers. */
+const overloaded = (times: number) => {
+  const db = d1(buildDatabase());
+  let left = times;
+  const turn = () => { if (left-- > 0) throw new Error("D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window."); };
+  const statement = (inner: any): any => ({...inner, bind: (...values: unknown[]) => statement(inner.bind(...values)), all: async () => { turn(); return inner.all(); }});
+  return {prepare: (sql: string) => statement(db.prepare(sql)), batch: async (statements: any[]) => { turn(); return db.batch(statements); }};
+};
+
+test("a D1 that is overloaded for a moment still answers calls, and /health does not call it down", async () => {
+  await withFetch(down, async (_urls, logged) => {
+    const res = await index.fetch(call("search_grants", {keywords: "research"}), env({DB: overloaded(3)}), ctx);
+    const {result} = await res.json() as any;
+    assert.deepEqual([result.isError, result.structuredContent?.data_as_of], [false, "2026-12-29"]);
+    const health = await index.fetch(new Request(`${URL_BASE}/health`), env({DB: overloaded(2)}), ctx);
+    assert.deepEqual([health.status, (await health.json() as any).mode], [200, "d1_backup"]);
+    // One that stays overloaded is reported, by name.
+    const stuck = await index.fetch(call("get_data_status"), env({DB: overloaded(99)}), ctx);
+    assert.equal((await stuck.json() as any).result.content[0].text, UNAVAILABLE("get_data_status"));
+    assert.deepEqual(logged.filter(line => line.event === "tool_failed"), [{event: "tool_failed", tool: "get_data_status", reason: "d1_overloaded"}]);
+  });
+});
+
+/** A D1 with a copy nearby: which of the two each session starts on, and what each holds. */
+const replicated = (near: ReturnType<typeof d1>, primary: ReturnType<typeof d1>) => {
+  const starts: string[] = [];
+  const refuse = () => { throw new Error("read outside a session"); };
+  return {starts, prepare: refuse, batch: refuse, withSession: (start: string) => { starts.push(start); return start === "first-primary" ? primary : near; }};
+};
+
+test("each call reads the nearest D1 copy in one session of its own, and its date is that copy's", async () => {
+  const yesterday = buildDatabase();
+  yesterday.exec("UPDATE meta SET value = '2026-12-28' WHERE key = 'file_date'");
+  const near = d1(yesterday), primary = d1(buildDatabase());
+  const DB = replicated(near, primary);
+  await withFetch(down, async () => {
+    const shared = env({DB});
+    for (const [name, args] of [["search_grants", {agency: "HHS"}], ["get_grant", {opportunity_id: 101}], ["summarize_grants", {group_by: "agency"}], ["get_data_status", {}]] as const) {
+      const {result} = await (await index.fetch(call(name, args), shared, ctx)).json() as any;
+      assert.deepEqual([result.isError, result.structuredContent.data_as_of], [false, "2026-12-28"], name);
+    }
+    assert.deepEqual(DB.starts, Array(4).fill("first-unconstrained"));
+    assert.equal(primary.log.length, 0);
+    assert.equal(near.log.filter(({sql}) => sql.includes("FROM labels")).length, 1, "labels and agencies are kept from one session to the next");
+  });
+});
+
+test("a copy that has not received the finished load yet sends the call and /health to the primary", async () => {
+  const behind = buildDatabase();
+  behind.exec("DELETE FROM meta");
+  const DB = replicated(d1(behind), d1(buildDatabase()));
+  await withFetch(down, async () => {
+    const {result} = await (await index.fetch(call("get_data_status"), env({DB}), ctx)).json() as any;
+    assert.deepEqual([result.isError, result.structuredContent?.file_date], [false, "2026-12-29"]);
+    const health = await index.fetch(new Request(`${URL_BASE}/health`), env({DB}), ctx);
+    assert.deepEqual([health.status, (await health.json() as any).backup], [200, {status: "ok", file_date: "2026-12-29"}]);
+    assert.deepEqual(DB.starts, ["first-unconstrained", "first-primary", "first-unconstrained", "first-primary"]);
+  });
+});
+
+test("one Worker instance finding the origin server down spares the others the wait, for 30 seconds", async () => {
+  const kept = new Map<string, {body: string; until: number}>();
+  const cache = {
+    match: async (key: Request) => { const hit = kept.get(key.url); return hit && hit.until > Date.now() ? new Response(hit.body) : undefined; },
+    put: async (key: Request, value: Response) => {
+      kept.set(key.url, {body: await value.text(), until: Date.now() + 1000 * Number(/max-age=(\d+)/.exec(value.headers.get("Cache-Control") ?? "")![1])});
+    },
+  };
+  mock.timers.enable({apis: ["Date"], now: NOON});
+  (globalThis as any).caches = {default: cache};
+  try {
+    const shared = env({DB: d1(buildDatabase())});
+    // Each instance has a breaker of its own: clearing it stands for the next call reaching another one.
+    const elsewhere = async (request: Request) => { resetOriginProbes(); return index.fetch(request, shared, ctx); };
+    await withFetch(down, async urls => {
+      for (const keywords of ["research", "health", "water"]) assert.equal((await elsewhere(call("search_grants", {keywords}))).headers.get("X-1102tools-Backend"), "backup");
+      const health = await elsewhere(new Request(`${URL_BASE}/health`));
+      const body = await health.json() as any;
+      assert.deepEqual([health.status, body.mode, body.origin], [200, "d1_backup", {reason: "circuit_open"}]);
+      assert.equal(urls.length, 1, "only the first call asks the origin server");
+    });
+    mock.timers.tick(31_000);
+    await withFetch(originServer(), async () => {
+      assert.equal((await elsewhere(call("search_grants", {keywords: "energy"}))).headers.get("X-1102tools-Backend"), "origin");
+    });
+    // An origin server on another release is up: nothing is noted, so its release is still checked.
+    kept.clear();
+    await withFetch(answered("other"), async () => {
+      assert.equal((await elsewhere(call("search_grants", {keywords: "arts"}))).headers.get("X-1102tools-Backend"), "backup");
+      assert.ok(![...kept.keys()].some(url => url.includes("origin-state")));
+    });
+  } finally {
+    delete (globalThis as any).caches;
+    mock.timers.reset();
+  }
 });
 
 test("public pages need no origin server", async () => {

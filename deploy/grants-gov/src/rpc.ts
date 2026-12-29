@@ -3,7 +3,7 @@
 import PACKAGE from "../package.json" with {type: "json"};
 import {DataMissing, ToolError, unknownToolMessage} from "./args.ts";
 import {dumps, type Py} from "./pyjson.ts";
-import {HANDLERS, type Database} from "./tools.ts";
+import {HANDLERS, session, type Database, type SessionStart} from "./tools.ts";
 
 export const SERVER_INFO = {name: "grants-gov", version: PACKAGE.version as string};
 
@@ -36,24 +36,57 @@ export const validId = (id: unknown) =>
 // Result keys in alphabetical order, as the SDK writes them: content (text, type), isError, structuredContent.
 const textResult = (text: string, isError: boolean) => ({content: [{text, type: "text"}], isError});
 
+/** Pauses before each new try. D1 turns queries away for a few seconds when it is overloaded, so asking again at once fails too. */
+const PAUSES = {overloaded: [300, 700, 1500], other: [300]};
+
+/** What went wrong, as a category: error text can carry arguments or SQL. */
+export function failureReason(error: unknown): string {
+  if (error instanceof DataMissing) return "no_data";
+  if (!(error instanceof Error)) return "unknown";
+  if (/overloaded|too many (?:requests|resources)|7429/i.test(error.message)) return "d1_overloaded";
+  if (/D1.*(?:timeout|timed out|reset)|exceeded timeout/i.test(error.message)) return "d1_timeout";
+  if (/network connection lost|internal error/i.test(error.message)) return "d1_connection";
+  return error.message.startsWith("D1_") ? "d1_error" : error.name.slice(0, 40);
+}
+
+/** Runs a read again after a pause when it fails unexpectedly. Missing data and
+ * deliberate tool errors are final, since the same read gives the same answer. */
+async function withRetry<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof ToolError || error instanceof DataMissing) throw error;
+      const pause = PAUSES[failureReason(error) === "d1_overloaded" ? "overloaded" : "other"][attempt];
+      if (pause === undefined) throw error;
+      await new Promise(resolve => setTimeout(resolve, pause * (0.8 + Math.random() * 0.4)));
+    }
+  }
+}
+
+/** A read of the database, from the nearest D1 copy (as SAM.gov reads). A copy can be a
+ * little behind: one that shows no finished load yet is checked against the primary. */
+export async function readData<T>(db: Database, read: (db: Database) => Promise<T>): Promise<T> {
+  const from = (start: SessionStart) => withRetry(() => read(session(db, start)));
+  try {
+    return await from("first-unconstrained");
+  } catch (error) {
+    if (!(error instanceof DataMissing) || !db.withSession) throw error;
+    return from("first-primary");
+  }
+}
+
 /** tools/call result, shaped like the Python SDK's CallToolResult. */
 export async function callTool(name: string, args: Record<string, unknown>, env: Env): Promise<{[key: string]: Py}> {
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return textResult(unknownToolMessage(name), true);
-  // An unexpected failure gets one quiet retry; missing data and deliberate
-  // tool errors don't, since the same read gives the same answer.
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const data = await handler(env.DB, args);
-      return {content: [{text: dumps(data, 2), type: "text"}], isError: false, structuredContent: data};
-    } catch (error) {
-      if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);
-      if (attempt < 2 && !env.PASS_THROUGH && !(error instanceof DataMissing)) continue;
-      // A category only: error text can carry arguments or SQL.
-      const reason = env.PASS_THROUGH ? "origin_down" : error instanceof DataMissing ? "no_data" : error instanceof Error ? error.name.slice(0, 40) : "unknown";
-      console.log(JSON.stringify({event: "tool_failed", tool: name, reason}));
-      return textResult(`Error executing tool ${name}: ${UNAVAILABLE}`, true);
-    }
+  try {
+    const data = await (env.PASS_THROUGH ? handler(env.DB, args) : readData(env.DB, db => handler(db, args)));
+    return {content: [{text: dumps(data, 2), type: "text"}], isError: false, structuredContent: data};
+  } catch (error) {
+    if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);
+    console.log(JSON.stringify({event: "tool_failed", tool: name, reason: env.PASS_THROUGH ? "origin_down" : failureReason(error)}));
+    return textResult(`Error executing tool ${name}: ${UNAVAILABLE}`, true);
   }
 }
 

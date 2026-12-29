@@ -7,7 +7,7 @@ import {callResult, mistakeIn} from "../../shared/edge.ts";
 import {matchAgencies} from "../src/agencies.ts";
 import {keywordQuery} from "../src/keywords.ts";
 import {dumps} from "../src/pyjson.ts";
-import {TOOLS, easternToday, secondsLeftToday} from "../src/tools.ts";
+import {AGENCIES_SQL, TOOLS, easternToday, secondsLeftToday} from "../src/tools.ts";
 import {callTool} from "../src/worker.ts";
 import {d1} from "./d1.ts";
 import {GRANTS, NOON, TODAY, addGrant, buildDatabase} from "./fixture.ts";
@@ -38,6 +38,18 @@ const errorText = async (name: string, args: Record<string, unknown>) => {
   assert.ok(result.content[0].text.startsWith(prefix));
   return result.content[0].text.slice(prefix.length) as string;
 };
+
+// ---------- agency list ----------
+
+test("the agency list steps through the index, one record for each code, and never reads the whole table", () => {
+  const sqlite = buildDatabase();
+  sqlite.exec("CREATE INDEX grants_agency ON grants (agency_code, archive_date, record_type, close_date)"); // the loader's
+  assert.deepEqual(sqlite.prepare(AGENCIES_SQL).all(), sqlite.prepare("SELECT agency_code AS code, MAX(agency_name) AS name, MAX(top_agency_code) AS top, "
+    + "MAX(top_agency_name) AS topName FROM grants WHERE agency_code IS NOT NULL GROUP BY agency_code ORDER BY 1").all());
+  const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${AGENCIES_SQL}`).all().map(row => String(row.detail));
+  assert.ok(plan.some(step => step.includes("grants_agency")), plan.join("; "));
+  assert.ok(!plan.some(step => /^SCAN (?:g|grants)\b/.test(step)), plan.join("; "));
+});
 
 // ---------- status ----------
 
