@@ -203,6 +203,17 @@ test("the scanned note depends on the page labels, whatever the file is called o
   }
 });
 
+test("a PDF is judged by its reader only for what its text says itself, and never waits to be read again in a note", () => {
+  const scanned = {filename: "Amendment 0002.pdf", status: "ok_ocr", pdf_pages: 2, scanned_pages: 2, text: "--- Page 1 ---\nStatement of work\n\n--- Page 2 ---\nPrices"};
+  // Read by the older reader, tried again or not: the note on the file, and nothing on the reader.
+  const note = ["[2 of this file's 2 pages were read from images, and this text does not say which. Check figures against the original file.]"];
+  for (const file of [{}, {extractor_version: 2}, {extractor_version: 2, reread_tried: 3}]) assert.deepEqual(notesOf({...scanned, ...file}), note);
+  // The newer reader keeps a page's own few words when its image says no more: such a page has no label and needs no note.
+  for (const status of ["ok_ocr", "ok_ocr_noisy", "ok_ocr_partial", "partly_unreadable"]) assert.equal(notesOf({...scanned, status, extractor_version: 3}), undefined, status);
+  assert.deepEqual(notesOf({...scanned, status: "ok", scanned_pages: 0, extractor_version: 2, text: SF30}), [CHECKBOX_NOTE]);
+  assert.equal(notesOf({...scanned, status: "ok", scanned_pages: 0, extractor_version: 3, text: `${CHECKBOX_NOTE}\n${SF30}`}), undefined);
+});
+
 test("a file of the newer reader gets no second note, only what was cut at its end", () => {
   for (const text of [SF30, `${CHECKBOX_NOTE}\n${SF30}`, sheet("Items", 1001), `=== Sheet: A ===\n1 | 2`]) assert.equal(notesOf({filename: "f.docx", extractor_version: 3, text}), undefined);
   assert.equal(notesOf({filename: "f.pdf", extractor_version: 3, status: "ok_ocr", pdf_pages: 5, scanned_pages: 2, text: PAGES}), undefined);

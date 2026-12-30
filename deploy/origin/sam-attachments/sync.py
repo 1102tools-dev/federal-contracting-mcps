@@ -5,7 +5,7 @@ Streams active SAM.gov attachments into RAM (/tmp), extracts text (PDF/DOCX/DOC/
 gzips one JSON bundle per notice directly to Cloudflare R2. The files themselves are kept as long as their text
 when the unit names a folder for them (Originals), else dropped once read.
 After the newly posted notices, a retry queue re-reads stale files and finishes time-limited notices
-(see README.md, "Retry queue"). Word, Excel and RTF files are read by attachment_reader.py, beside this file.
+(see README.md, "Retry queue"). PDF, Word, Excel and RTF files are read by attachment_reader.py, beside this file.
 
 Run by sam-attachments-sync.timer (every 4 hours) as sam-attachments-sync.service; see README.md.
 Data (state.sqlite, .env, status.json, sync.lock) lives in $SAM_ATTACHMENTS_DIR
@@ -87,13 +87,23 @@ EXIT_UNHEALTHY = 3
 #      portfolio members listed when skipped, retry queue and resume after the per-notice time limit.
 EXTRACTOR_VERSION = 2
 # Word, Excel and RTF files are read by attachment_reader.py instead, which has its own number; a file of these kinds
-# that an older reader read is read again once ("reader3" on the retry queue, reread_notice). PDFs stay at 2: that
-# reader changes more in them than has been checked. "undo" puts back the text from before (from blobs_prev, so within
-# PREVIOUS_DAYS), has the bundles rebuilt from it, and reads these kinds as before; it asks SAM.gov nothing.
+# that an older reader read is read again once ("reader3" on the retry queue, reread_notice). "undo" puts back the text
+# from before (from blobs_prev, so within PREVIOUS_DAYS), has the bundles rebuilt from it, and reads these kinds as
+# before; it asks SAM.gov nothing.
 REREAD_MODE = os.environ.get("SAM_ATTACHMENTS_REREAD", "on")
 READERS = {} if REREAD_MODE == "undo" else dict.fromkeys((".docx", ".xlsx", ".xlsm", ".xls", ".rtf", ".doc"), 3)
-NEWEST_READER = max([EXTRACTOR_VERSION, *READERS.values()])
 REREAD = "reader3"  # why such a file is on the queue (blobs.requeue)
+# PDFs, too, are read by attachment_reader.py. Struck-out wording stays in their text, with no note (Source.strikes there):
+# on drawings that reader takes other lines for strikes. Of the PDFs an older reader read, only these are read again:
+# the ones named as an amendment, a revision or a marked-up copy, and the ones whose text has a gap that it closes
+# (blob_requeue_reason). They wait until no Word or Excel file is left to read again (reread_kind). "undo" does for PDFs
+# what it does in REREAD_MODE for all kinds.
+PDF_REREAD_MODE = os.environ.get("SAM_ATTACHMENTS_PDF_REREAD", "on")
+PDF_READER = EXTRACTOR_VERSION if "undo" in (REREAD_MODE, PDF_REREAD_MODE) else 3
+PDF_REREAD = "reader3_pdf"
+REREADS = {REREAD: "word_excel", PDF_REREAD: "pdf_amendments"}  # in the order they are worked, never two at once
+AMENDED_NAME = re.compile(r"amend|\bamd|_amd|\ba0{2,}\d|mod(ification)?[ _-]?\d|revis|red-?_? ?line|track(ed)?[ _-]*changes|mark(ed)?[ _-]?up|strike", re.I)
+NEWEST_READER = max([EXTRACTOR_VERSION, PDF_READER, *READERS.values()])
 WHOLE = {"ok", "ok_cut", "ok_ocr", "ok_ocr_noisy"}  # statuses of a file that was read; ok_cut says in its text what was left out
 # What that reader does with struck-out and deleted wording in Word and RTF files: "leave_out" (a note at the top of the
 # text says so) or "keep" (as any other wording, and no note). With "keep" the files whose text has the note are read again
@@ -104,6 +114,7 @@ WORD_STRIKES = os.environ.get("SAM_ATTACHMENTS_WORD_STRIKES", "leave_out")
 REPAIR_REV = 1
 READING = f"{REPAIR_REV}:{WORD_STRIKES}"
 MAX_LOST_WORDS = 0.02  # of the older text's distinct words; a new reading that lacks more does not replace it (lost_wording)
+MAX_LOST_PDF_WORDS = 0.02  # the same for PDFs
 RETENTION_DAYS = 90
 # The retry queue (notices with files to re-read, or links not read yet) runs after the newly posted
 # notices, inside its own time budget, and asks SAM.gov's public pages (never the API key) at most about
@@ -297,11 +308,16 @@ def _put_back(conn: sqlite3.Connection, prev_id: int, sha: str) -> None:
     queue_rebundle(conn, sha)
 
 
+_IS_PDF = "(COALESCE(pdf_pages, 0) > 0 OR COALESCE(ext, '') = '.pdf')"  # for a row of blobs
+
+
 def undo_reread(ctx: "RunContext", deadline: float) -> None:
-    """Puts back every file attachment_reader.py read again as it was right before (REREAD_MODE "undo")."""
+    """Puts back every file attachment_reader.py read again as it was right before (REREAD_MODE "undo"), or only the PDFs
+    (PDF_REREAD_MODE)."""
     conn, stats = ctx.conn, ctx.stats
+    which = "" if REREAD_MODE == "undo" else f" AND b.sha256 IN (SELECT sha256 FROM blobs WHERE {_IS_PDF})"
     due = conn.execute("SELECT MAX(p.id), b.sha256 FROM blobs b JOIN blobs_prev p ON p.sha256 = b.sha256 "
-                       "AND COALESCE(p.extractor_version, 1) <= ? WHERE b.extractor_version > ? GROUP BY b.sha256",
+                       f"AND COALESCE(p.extractor_version, 1) <= ? WHERE b.extractor_version > ?{which} GROUP BY b.sha256",
                        (EXTRACTOR_VERSION, EXTRACTOR_VERSION)).fetchall()
     for prev_id, sha in due:
         if time.time() > deadline or queue_is_quiet():
@@ -337,7 +353,7 @@ def repair_reread(ctx: "RunContext", deadline: float) -> None:
                             (sha, EXTRACTOR_VERSION)).fetchone()
         old = strip_nul(gzip.decompress(prev[1]).decode("utf-8", "replace")) if prev and prev[1] else ""
         noted = WORD_STRIKES == "keep" and note in text
-        lost = bool(old) and (status not in WHOLE or not text.strip() or lost_wording(old, text) is not None)
+        lost = is_worse(old, text, status, bool(row[1])) is not None
         outcome = None
         if status == "ok_cut" or noted or lost:
             try:
@@ -353,7 +369,7 @@ def repair_reread(ctx: "RunContext", deadline: float) -> None:
                 new = strip_nul(new)
                 if why_older_stays(old, new, st, data, name):
                     outcome = "put_back" if noted or lost else "same"  # else the text held is a good one
-                elif st not in WHOLE or version <= EXTRACTOR_VERSION or (new, st) == (text, status):
+                elif (st not in WHOLE and not lost) or version <= EXTRACTOR_VERSION or (new, st) == (text, status):
                     outcome = "same"
                 else:
                     outcome = "read_again"
@@ -613,13 +629,46 @@ _NEWLY_READ_EXTS = {".doc", ".xls", ".pptx", ".rtf", ".xlsm"}
 
 def reader_of(filename: str | None, pdf_pages: int | None = None) -> int:
     """The number of the reader for a file of this name. One with PDF pages is a PDF, whatever its name."""
-    return EXTRACTOR_VERSION if pdf_pages else READERS.get(Path(filename or "").suffix.lower(), EXTRACTOR_VERSION)
+    ext = Path(filename or "").suffix.lower()
+    return PDF_READER if pdf_pages or ext == ".pdf" else READERS.get(ext, EXTRACTOR_VERSION)
 
 
 def _reader_sql() -> str:
     """reader_of for a row of blobs."""
-    whens = " ".join(f"WHEN '{ext}' THEN {number}" for ext, number in READERS.items())
-    return f"(CASE WHEN COALESCE(pdf_pages, 0) = 0 THEN CASE ext {whens} ELSE {EXTRACTOR_VERSION} END ELSE {EXTRACTOR_VERSION} END)" if whens else str(EXTRACTOR_VERSION)
+    whens = " ".join(f"WHEN ext = '{ext}' THEN {number}" for ext, number in READERS.items())
+    return f"(CASE WHEN {_IS_PDF} THEN {PDF_READER} {whens} ELSE {EXTRACTOR_VERSION} END)"
+
+
+def _older_pdf_gap(st: str, text_chars: int | None, pdf_pages: int | None, scanned_pages: int | None, text: str | None,
+                   version: int | None, attempts: int | None) -> str | None:
+    """What the text an older reader gave a PDF lacks that reading it again can give, or None."""
+    if text and (UNREADABLE_PAGE_TEXT in text or "[Unreadable text (a font with no character map)" in text):
+        return "unreadable"
+    if text and any(is_viewer_message(page) for page in _pages(text)):
+        return "placeholder"
+    if (version or 1) >= EXTRACTOR_VERSION:
+        return f"retry:{st}" if st in _SAME_VERSION_RETRY and (attempts or 0) < MAX_BLOB_ATTEMPTS else None
+    if st == "ok" and not text_chars:
+        return "empty"
+    if st.startswith("ok") and text is not None:
+        if is_stale_unreadable_blob(".pdf", st, text):
+            return "unreadable"
+        if pages_never_read(pdf_pages, scanned_pages, text):
+            return "pages_never_read"
+        if st == "ok_ocr" and ocr_pages_missing(pdf_pages, text):
+            return "ocr_pages_missing"
+    return f"status:{st}" if st in _RETRY_STATUSES or st.startswith(_RETRY_PREFIXES) else None
+
+
+def _pages(text: str) -> list[str]:
+    """The text of each page of a PDF's text, or the whole when it has no page markers."""
+    pages = _PAGE_MARKER_RE.split(text)
+    return [page.strip() for page in (pages[1:] if len(pages) > 1 else pages)]
+
+
+def is_viewer_message(page: str) -> bool:
+    """is_viewer_placeholder, also for the message of forms made with an older Adobe Reader ("requires Adobe Reader 8")."""
+    return is_viewer_placeholder(page) or (len(page) < 2000 and bool(re.search(r"requires\s+Adobe\s+Reader\s+\d", page, re.I)))
 
 
 def blob_requeue_reason(filename: str | None, status: str | None, text_chars: int | None, pdf_pages: int | None,
@@ -629,12 +678,19 @@ def blob_requeue_reason(filename: str | None, status: str | None, text_chars: in
     come back when their status says they were not fully read, or when their text shows an older extractor's
     gap; the current extractor's files only for OCR that may succeed later, MAX_BLOB_ATTEMPTS times. What the
     current extractor stores never matches again, so this cannot loop. `text` None skips the text checks.
-    "reader3" (READERS): text an older reader made, to be read again once; `tried` says that was done."""
+    "reader3" (READERS) and "reader3_pdf" (PDF_READER): text an older reader made, to be read again once; `tried` says that
+    was done."""
     st = status or ""
     ext = Path(filename or "").suffix.lower()
     if is_transient_status(st):
         return "transient"
-    newer = f"reader{want}" if (want := reader_of(filename, pdf_pages)) > EXTRACTOR_VERSION else None
+    if (pdf_pages or ext == ".pdf") and PDF_READER > EXTRACTOR_VERSION and (version or 1) < PDF_READER:
+        if (tried or 1) >= PDF_READER:
+            return None  # the older text stayed
+        gap = _older_pdf_gap(st, text_chars, pdf_pages, scanned_pages, text, version, attempts)
+        return PDF_REREAD if gap or AMENDED_NAME.search(filename or "") else None
+    want = EXTRACTOR_VERSION if pdf_pages else READERS.get(ext, EXTRACTOR_VERSION)
+    newer = REREAD if want > EXTRACTOR_VERSION else None
     if newer:
         if max(version or 1, tried or 1) >= want:
             return None
@@ -1626,49 +1682,78 @@ def attachment_reader():
 
 
 def read_file(data: bytes, name: str, *, keep_strikes: bool | None = None) -> tuple[str, int, int, str, int]:
-    """(text, pages, scanned pages, status, the reader's number) of one downloaded file. Not in extract_text_from_bytes:
-    the Grants.gov job calls that, and its text must stay as it is. keep_strikes: None is WORD_STRIKES."""
+    """(text, pages, scanned pages, status, the reader's number) of one downloaded file, by attachment_reader.py or
+    else by this file's own reader (extract_text_from_bytes). keep_strikes: None is WORD_STRIKES."""
     kind = real_ext(data, Path(name).suffix.lower())
-    if kind != ".pdf" and (kind in READERS or reader_of(name) > EXTRACTOR_VERSION):
+    if (PDF_READER if kind == ".pdf" else max(READERS.get(kind, 0), reader_of(name))) > EXTRACTOR_VERSION:
         keep = WORD_STRIKES == "keep" if keep_strikes is None else keep_strikes
         return tuple(attachment_reader().read(data, name, "SAM.gov", word_strikes=not keep))
     return *extract_text_from_bytes(data, name), EXTRACTOR_VERSION
 
 
 _SHEET_HEAD = re.compile(r"(?m)^=== Sheet: (.*) ===$")
+_PDF_NOTES = re.compile(r"(?m)^--- .* ---[ \t]*$|^\[(?:This page (?:was read from an image|only tells viewers)|Dynamic \(XFA\) form|Unreadable text removed)[^\n]*\]$")
+PDF_PARTLY = {"ok_ocr_partial", "partly_unreadable"}  # read, but not every page; the text says which are missing
 _OLD_NOTES = re.compile(r"(?m)^=== Text boxes, content controls and nested tables ===$|^\.\.\. \[truncated.*$|^=== Sheet: .* ===$")
 
 
-def lost_wording(old: str, new: str) -> str | None:
-    """What a new reading of a Word or Excel file lacks of its older text, or None: a sheet, or more than MAX_LOST_WORDS of
+def pdf_wording(text: str, new: str = "") -> str:
+    """The older text of a PDF without what a new reading is there to replace: pages of letter codes, also ones that are so in
+    part when `new` has read them from their image, the message to open the file in Adobe Reader, and the older reader's notes."""
+    parts = _PAGE_SPLIT.split(hide_coded_pages(text))
+    now = _PAGE_SPLIT.split(new)
+    from_image = {mark for mark, page in zip(now[1::2], now[2::2]) if page.lstrip().startswith(IMAGE_PAGE_TEXT)}
+    reader = attachment_reader()
+    kept = [page for mark, page in zip(["", *parts[1::2]], parts[::2]) if not is_viewer_message(page.strip())
+            and not (mark in from_image and reader.is_unreadable(page, reader.SOURCES["SAM.gov"]))]
+    return _PDF_NOTES.sub("", "\n".join(kept))
+
+
+def lost_wording(old: str, new: str, pdf: bool = False) -> str | None:
+    """What a new reading of a file lacks of its older text, or None: a sheet, or more than MAX_LOST_WORDS of
     the distinct words. A word is there when its letters are, whatever stands around or within it. How often a word comes
     does not count (the older reader repeated merged cells), nor do its own notes, nor the numbers of a workbook, which the
-    new reader shows by their format."""
-    if sheets := set(_SHEET_HEAD.findall(old)) - set(_SHEET_HEAD.findall(new)):
+    new reader shows by their format. A PDF is judged by its words and numbers without pdf_wording's exceptions, and by
+    another share, as OCR does not read a page the same way every time."""
+    share = MAX_LOST_PDF_WORDS if pdf else MAX_LOST_WORDS
+    if pdf:
+        old = pdf_wording(old, new)
+    elif sheets := set(_SHEET_HEAD.findall(old)) - set(_SHEET_HEAD.findall(new)):
         return f"{len(sheets)} sheet{'s' if len(sheets) > 1 else ''}"
     word = r"[^\W\d_]{2,}" if _SHEET_HEAD.search(old) else r"[^\W_]{2,}"
     plain = unicodedata.normalize("NFKC", new).casefold()
     words = set(re.findall(word, unicodedata.normalize("NFKC", _OLD_NOTES.sub("", old)).casefold()))
     missing = words - set(re.findall(word, plain))
-    if len(missing) > MAX_LOST_WORDS * len(words):
+    if len(missing) > share * len(words):
         letters = re.sub(r"[\W_]+", "", plain)
         missing = {one for one in missing if one not in letters}
-    return f"{len(missing)} of {len(words)} words" if len(missing) > MAX_LOST_WORDS * len(words) else None
+    return f"{len(missing)} of {len(words)} words" if len(missing) > share * len(words) else None
+
+
+def is_worse(old: str, new: str, status: str, pdf: bool) -> str | None:
+    """Why a new reading (its text and status) is worse than the older text, or None: it failed, is empty or lacks wording."""
+    if not old:
+        return None
+    if pdf and not status.startswith(_RETRY_PREFIXES) and not re.search(r"\w", pdf_wording(old)):
+        return None  # there is nothing to lose
+    if status not in WHOLE and not (pdf and status in PDF_PARTLY) or not new.strip():
+        return status
+    lost = lost_wording(old, new, pdf)
+    return f"it lacks {lost}" if lost else None
 
 
 def why_older_stays(old: str, new: str, status: str, data: bytes, name: str) -> str | None:
     """Why the text an older reader gave a file is kept instead of a new reading, or None. It is when there is some and the new
     reading failed or is empty, was cut and is shorter, or lacks wording (lost_wording). What the new one leaves out
     because it is struck out in the file is not lost: a marked-up file is judged by its text with that in it."""
-    if not old:
-        return None
-    if status not in WHOLE or not new.strip() or (status == "ok_cut" and len(new) < len(old)):
+    if is_transient_status(status) or (old and status == "ok_cut" and len(new) < len(old)):
         return status
-    lost = lost_wording(old, new)
-    if lost and attachment_reader().STRUCK_FILE in new:
+    pdf = real_ext(data, Path(name).suffix.lower()) == ".pdf"
+    worse = is_worse(old, new, status, pdf)
+    if worse and not pdf and attachment_reader().STRUCK_FILE in new:
         text, _pages, _scanned, st, _version = read_file(data, name, keep_strikes=True)
-        lost = lost_wording(old, text) if st in WHOLE else lost
-    return f"it lacks {lost}" if lost else None
+        worse = is_worse(old, text, st, pdf) if st in WHOLE else worse
+    return worse
 
 
 # --- Corrections to stored text ------------------------------------------------------------------------------
@@ -2231,15 +2316,27 @@ def queue_coverage(conn: sqlite3.Connection, now: datetime) -> dict:
     }
 
 
-def reread_status(conn: sqlite3.Connection, now: datetime) -> dict:
-    """How far reading Word and Excel files again has come, in distinct files that a notice still holds or held.
+def reread_kind(conn: sqlite3.Connection) -> str | None:
+    """Which files are read again now, as a key of REREADS: the first kind of which a file waits in a notice that can be queued."""
+    return next((why for why in REREADS if conn.execute(
+        "SELECT 1 FROM blobs b JOIN notice_files nf ON nf.sha256 = b.sha256 JOIN notices n ON n.notice_id = nf.notice_id "
+        "WHERE b.requeue=? AND nf.gone IS NULL AND n.indexed = 1 AND n.posted_date >= ? LIMIT 1", (why, _retention_cutoff())).fetchone()), None)
+
+
+def reread_status(conn: sqlite3.Connection, now: datetime, why: str | None = None) -> dict:
+    """How far reading files again has come for one kind (REREADS; without `why` the one at work, else the last one that was),
+    in distinct files that a notice still holds or held.
     distinct_done counts every one that is settled; kept_old and not_downloadable are the ones among them whose text
     stayed that of the older reader, because the new reading failed or gave less, or SAM.gov no longer gives the file."""
-    ended = dict(conn.execute("SELECT reread, COUNT(*) FROM blobs WHERE reread IS NOT NULL GROUP BY reread"))
+    counts: dict[str, dict[str, int]] = {}
+    for pdf, how, count in conn.execute(f"SELECT {_IS_PDF}, reread, COUNT(*) FROM blobs WHERE reread IS NOT NULL GROUP BY 1, 2"):
+        counts.setdefault(PDF_REREAD if pdf else REREAD, {})[how] = count
+    why = why or reread_kind(conn) or (PDF_REREAD if PDF_REREAD in counts else REREAD)
+    ended = counts.get(why, {})
     done = sum(ended.values())
     left = conn.execute("SELECT COUNT(DISTINCT b.sha256) FROM blobs b JOIN notice_files nf ON nf.sha256 = b.sha256 "
-                        f"WHERE b.requeue = '{REREAD}'").fetchone()[0]
-    return {"kind": "word_excel" if done + left else None, "distinct_total": done + left, "distinct_done": done,
+                        "WHERE b.requeue = ?", (why,)).fetchone()[0]
+    return {"kind": REREADS[why] if done + left else None, "distinct_total": done + left, "distinct_done": done,
             "kept_old": ended.get("kept_old", 0), "not_downloadable": ended.get("not_downloadable", 0),
             "paused_until": reread_paused_until(conn, now)}
 
@@ -2380,6 +2477,7 @@ class RunContext:
         self.total_gz_bytes = 0
         self.processed: set[str] = set()
         self.originals = Originals()
+        self.reread_until: float | None = None  # while files are read again (reread_notice): no further one is started then
         self.t0 = time.time()
 
     def pace(self, interval: float) -> None:
@@ -2439,11 +2537,13 @@ def reusable_blob(conn: sqlite3.Connection, sha: str, item_name: str, stats: Cou
     if not row:
         return None
     text = _blob_text(row)
-    if row[7] and (row[5] or 1) < EXTRACTOR_VERSION:
+    if row[7] and (row[5] or 1) < EXTRACTOR_VERSION and reader_of(item_name, row[1]) == EXTRACTOR_VERSION:
         reason = row[8]  # judged before its text was corrected, which hides what is judged
     else:
         reason = blob_requeue_reason(item_name, row[3], row[0], row[1], row[2], text, row[5], row[6], row[10])
-    if reason and not (older and reason == REREAD):
+        if reason is None and row[8] == PDF_REREAD and PDF_READER > max(row[5] or 1, row[10] or 1):
+            reason = PDF_REREAD  # for its name in another notice
+    if reason and not (older and reason in REREADS):
         if stats is not None:
             stats[f"blob_reextract_{reason.split(':')[0]}"] += 1
         return None
@@ -2471,6 +2571,7 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
     notice_links, and whether any extraction failed for a temporary reason."""
     conn, stats = ctx.conn, ctx.stats
     files, items, transient = [], [], False
+    read_any = False
     for item_name, item_bytes in unpacked:
         if not item_bytes:
             stats["zip_skipped"] += 1
@@ -2485,14 +2586,22 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
             items.append({"filename": item_name, "sha256": sha})
             continue
         old = _blob_row(conn, sha)
+        if old and read_any and ctx.reread_until is not None and time.time() > ctx.reread_until:
+            continue  # it goes on waiting; a zip can hold hundreds
+        read_any = True
         text, pages, scanned, st, version = read_file(item_bytes, item_name)
         text = strip_nul(text)
         stats["unique_extracted"] += 1
         want = reader_of(item_name, pages or (old[1] if old else None))
         rereading = old is not None and want > EXTRACTOR_VERSION and (old[5] or 1) < want
-        if rereading and (why := st if is_transient_status(st) else why_older_stays(_blob_text(old), text, st, item_bytes, item_name)):
-            settle_reread(conn, sha, want, "kept_old")
-            stats["reread_kept_old"] += 1
+        # Else it is a PDF this reader read in part, tried again.
+        judged = rereading or (old is not None and version > EXTRACTOR_VERSION)
+        if judged and (why := why_older_stays(_blob_text(old), text, st, item_bytes, item_name)):
+            if rereading:
+                settle_reread(conn, sha, want, "kept_old")
+                stats["reread_kept_old"] += 1
+            else:
+                conn.execute("UPDATE blobs SET attempts=COALESCE(attempts, 0) + 1, requeue=NULL, checked=NULL WHERE sha256=?", (sha,))
             print(f"  [REREAD] kept the older text of {sha[:12]} ({old[0] or 0:,} characters): {why}; {len(text):,} characters", flush=True)
             files.append(_cached_entry(item_name, sha, _blob_row(conn, sha)))
             items.append({"filename": item_name, "sha256": sha})
@@ -2507,13 +2616,15 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
             continue
         attempts = (int(old[6] or 0) + 1) if old and (old[5] or 1) == version else 1
         t_gz = gzip.compress(text.encode("utf-8")) if text else b""
+        ended = "done" if rereading else None
         if old:
             save_previous(conn, sha)
+            ended = ended or conn.execute("SELECT reread FROM blobs WHERE sha256=?", (sha,)).fetchone()[0]
         conn.execute(
             "INSERT OR REPLACE INTO blobs (sha256, filename, ext, raw_bytes, text_chars, pdf_pages, scanned_pages, status, "
             "text_gz, extractor_version, attempts, requeue, checked, tried, reread, reading) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?)",
             (sha, item_name, Path(item_name).suffix.lower(), len(item_bytes), len(text), pages, scanned, st, t_gz,
-             version, attempts, want, "done" if rereading else None, READING if version > EXTRACTOR_VERSION else None),
+             version, attempts, want, ended, READING if version > EXTRACTOR_VERSION else None),
         )
         if rereading:
             stats["reread_done"] += 1
@@ -2850,18 +2961,19 @@ def settle_reread(conn: sqlite3.Connection, sha: str, reader: int, how: str) -> 
     queue_rebundle(conn, sha)
 
 
-def waiting_files(conn: sqlite3.Connection, nid: str) -> dict[str, str]:
-    """The notice's files that wait for the newer reader: {sha256: name}."""
+def waiting_files(conn: sqlite3.Connection, nid: str, why: str | None) -> dict[str, str]:
+    """The notice's files of the kind now read again (reread_kind) that wait for the newer reader: {sha256: name}."""
     return dict(conn.execute("SELECT nf.sha256, nf.filename FROM notice_files nf JOIN blobs b ON b.sha256 = nf.sha256 "
-                             "WHERE nf.notice_id=? AND b.requeue=? AND nf.gone IS NULL ORDER BY nf.rowid DESC", (nid, REREAD)))
+                             "WHERE nf.notice_id=? AND b.requeue=? AND nf.gone IS NULL ORDER BY nf.rowid DESC", (nid, why)))
 
 
-def reread_notice(ctx: RunContext, nid: str, deadline: float) -> str:
+def reread_notice(ctx: RunContext, nid: str, deadline: float, why: str) -> str:
     """Downloads and reads again the files of a finished notice that wait for the newer reader, and only those; each
     distinct file once, whatever number of notices hold it. Changes the cache alone: rebundle_local puts the text in
-    every bundle that holds the file, and all else in a bundle stays. Each link that gave a file before is asked first,
-    then the notice's list of attachments; a file neither gives any more is marked gone. Returns "done", "stopped" (time,
-    quiet hours, throttled) or "failed" (a temporary failure: the rest is tried again in a later run). Whether SAM.gov
+    every bundle that holds the file, and all else in a bundle stays. A kept original is read without a download; for the
+    other files each link that gave a file before is asked first, then the notice's list of attachments; a file neither
+    gives any more is marked gone. Returns "done", "stopped" (time, quiet hours, throttled) or "failed" (a temporary
+    failure: the rest is tried again in a later run). Whether SAM.gov
     has archived the notice is not asked: its files can still be there, and its bundle is still served."""
     conn, stats = ctx.conn, ctx.stats
     asked, failed = set(), False
@@ -2877,7 +2989,19 @@ def reread_notice(ctx: RunContext, nid: str, deadline: float) -> str:
         failed |= transient and not any(e.get("status") == "transient_head_http_400" for e in skipped)
         conn.commit()
 
-    waiting = waiting_files(conn, nid)
+    ctx.reread_until = deadline
+    if ctx.originals.folder is not None:
+        for sha, name in waiting_files(conn, nid, why).items():
+            if stopped():
+                return "stopped"
+            try:
+                data = ctx.originals.get(sha)
+            except OSError:
+                data = None
+            if data is not None:
+                extract_items(ctx, [(name, data)], [])
+                conn.commit()
+    waiting = waiting_files(conn, nid, why)
     for key, items in conn.execute("SELECT link_key, items_json FROM notice_links WHERE notice_id=? AND done=1 ORDER BY rowid", (nid,)).fetchall():
         held = {item["sha256"] for item in json.loads(items or "[]")}
         if "/" in key or not held & waiting.keys():  # a key with a slash is an address, not a resource id
@@ -2885,7 +3009,7 @@ def reread_notice(ctx: RunContext, nid: str, deadline: float) -> str:
         if stopped():
             return "stopped"
         read(public_download_url(key))
-        waiting = waiting_files(conn, nid)
+        waiting = waiting_files(conn, nid, why)
     if waiting and not failed:
         if stopped():
             return "stopped"
@@ -2902,13 +3026,13 @@ def reread_notice(ctx: RunContext, nid: str, deadline: float) -> str:
             if not links and "/" in name:
                 links = [link["url"] for link in listed if (link["name"] or "").lower().endswith(".zip")]
             for url in links:
-                if url in asked or sha not in waiting_files(conn, nid):
+                if url in asked or sha not in waiting_files(conn, nid, why):
                     continue
                 if stopped():
                     return "stopped"
                 read(url)
-        waiting = waiting_files(conn, nid)
-    if ctx.tripped:
+        waiting = waiting_files(conn, nid, why)
+    if ctx.tripped or (waiting and stopped()):  # the time can end within a zip
         return "stopped"
     if waiting and failed:
         return "failed"
@@ -2923,8 +3047,8 @@ def mark_gone(conn: sqlite3.Connection, nid: str, shas) -> None:
 def settle_gone(ctx: RunContext) -> None:
     """Files that wait for the newer reader and that none of their notices gives any more keep their text for good."""
     conn = ctx.conn
-    for sha, in conn.execute("SELECT b.sha256 FROM blobs b JOIN notice_files nf ON nf.sha256 = b.sha256 WHERE b.requeue=? "
-                             "GROUP BY b.sha256 HAVING COUNT(*) = COUNT(nf.gone)", (REREAD,)).fetchall():
+    for sha, in conn.execute("SELECT b.sha256 FROM blobs b JOIN notice_files nf ON nf.sha256 = b.sha256 WHERE b.requeue IN (?, ?) "
+                             "GROUP BY b.sha256 HAVING COUNT(*) = COUNT(nf.gone)", tuple(REREADS)).fetchall():
         settle_reread(conn, sha, NEWEST_READER, "not_downloadable")
         ctx.stats["reread_not_downloadable"] += 1
     conn.commit()
@@ -2935,7 +3059,7 @@ def run_queue(ctx: RunContext, budget_s: float) -> None:
     oldest queued first, then finished ones to read again, newest posted first (REREAD_SQL). Three throttles in a row
     while reading again pause that for the next REREAD_PAUSE_RUNS runs and are not a failed run; on unfinished
     notices they trip the breaker as in the search. Starts no notice while queue_is_quiet().
-    Word and Excel files that wait for the newer reader come before anything else of their notice (reread_notice).
+    Files that wait for the newer reader (one kind at a time, reread_kind) come before anything else of their notice (reread_notice).
     A notice leaves the queue when it is complete, archived or deleted on SAM.gov, past the 90-day window, or
     after MAX_QUEUE_IDLE_ATTEMPTS runs in a row with no progress. Each attempt reads at least one new link."""
     conn, stats = ctx.conn, ctx.stats
@@ -2957,6 +3081,7 @@ def run_queue(ctx: RunContext, budget_s: float) -> None:
         stats[f"queue_dropped_{why}"] += 1
 
     rereading = False
+    why = reread_kind(conn)
     for nid, posted, attempts, reread, reason in due:
         if ctx.tripped or time.time() > deadline:
             break
@@ -2971,13 +3096,14 @@ def run_queue(ctx: RunContext, budget_s: float) -> None:
             conn.commit()
             continue
         if reread and conn.execute("SELECT 1 FROM notices WHERE notice_id=?", (nid,)).fetchone():
-            before = len(waiting_files(conn, nid))
-            outcome = reread_notice(ctx, nid, deadline) if before else "done"  # none: read with another notice
+            before = len(waiting_files(conn, nid, why))
+            outcome = reread_notice(ctx, nid, deadline, why) if before else "done"  # none: read with another notice
+            ctx.reread_until = None
             if outcome == "stopped":
                 conn.commit()
                 continue  # nothing else can start either
             if outcome == "failed":
-                left = waiting_files(conn, nid)
+                left = waiting_files(conn, nid, why)
                 attempts = 0 if len(left) < before else attempts + 1
                 if attempts < MAX_QUEUE_IDLE_ATTEMPTS:
                     nxt = (datetime.now(timezone.utc) + timedelta(hours=QUEUE_RETRY_HOURS * attempts)).isoformat() if attempts else None
@@ -2985,7 +3111,7 @@ def run_queue(ctx: RunContext, budget_s: float) -> None:
                     conn.commit()
                     continue
                 mark_gone(conn, nid, left)
-            if reason == f"file:{REREAD}":  # else it is here for another file, too
+            if (reason or "").removeprefix("file:") in REREADS:  # else it is here for another file, too
                 conn.execute("DELETE FROM requeue WHERE notice_id=?", (nid,))
                 stats["queue_completed"] += 1
                 conn.commit()
@@ -3038,7 +3164,7 @@ def run_queue(ctx: RunContext, budget_s: float) -> None:
         ctx.tripped, ctx.consec_429 = False, 0
     settle_gone(ctx)
     if stats["reread_done"] or stats["reread_kept_old"] or stats["reread_not_downloadable"]:
-        st = reread_status(conn, datetime.now(timezone.utc))
+        st = reread_status(conn, datetime.now(timezone.utc), why)
         print(f"  [REREAD] {st['kind']}: read again {stats['reread_done']}, kept the older text of {stats['reread_kept_old']}, no longer "
               f"downloadable {stats['reread_not_downloadable']} | all: {st['distinct_done']}/{st['distinct_total']} distinct files", flush=True)
 
@@ -3054,12 +3180,17 @@ def refresh_blob_flags(ctx: RunContext, budget_s: float = FLAG_BUDGET_SECONDS) -
         if time.time() >= deadline:
             break
         for sha in due[start:start + 500]:
-            fn, st, chars, pages, scanned, t_gz, version, attempts, tried, reader = conn.execute(
-                "SELECT filename, status, text_chars, pdf_pages, scanned_pages, text_gz, extractor_version, attempts, tried, "
+            fn, st, chars, pages, scanned, t_gz, version, attempts, tried, flagged, reader = conn.execute(
+                "SELECT filename, status, text_chars, pdf_pages, scanned_pages, text_gz, extractor_version, attempts, tried, requeue, "
                 f"{_reader_sql()} FROM blobs WHERE sha256=?", (sha,)).fetchone()
-            needs_text = (version or 1) < EXTRACTOR_VERSION and (st or "").startswith("ok") and (fn or "").lower().endswith(".pdf")
+            pdf = bool(pages) or (fn or "").lower().endswith(".pdf")
+            needs_text = pdf and (version or 1) < max(EXTRACTOR_VERSION, PDF_READER) and (st or "").startswith(("ok", "partly"))
             text = strip_nul(gzip.decompress(t_gz).decode("utf-8", "replace")) if (needs_text and t_gz) else None
+            if pdf:  # its name in another notice counts, too
+                fn = next((name for name, in conn.execute("SELECT filename FROM notice_files WHERE sha256=?", (sha,)) if AMENDED_NAME.search(name or "")), fn)
             reason = blob_requeue_reason(fn, st, chars, pages, scanned, text, version, attempts, tried)
+            if reason is None and pdf and flagged and max(version or 1, tried or 1) < PDF_READER > EXTRACTOR_VERSION:
+                reason = PDF_REREAD  # judged before its text was corrected, which can hide the gap
             if reason is None and st == "ok_ocr" and (version or 1) < EXTRACTOR_VERSION and text and pages and (scanned or 0) >= pages:
                 noisy = noisy_ocr_pages(text)
                 if noisy and len(noisy) * 2 >= len(_PAGE_MARKER_RE.findall(text)):
@@ -3226,17 +3357,18 @@ def index_legacy_bundles(ctx: RunContext, budget_s: float) -> None:
 def enqueue_flagged(ctx: RunContext) -> None:
     """Queues indexed notices holding a file flagged for re-extraction (blobs.requeue), e.g. after an extractor
     upgrade. Notices dropped from the queue for lack of progress get one more chance per extractor version."""
-    conn = ctx.conn
+    conn, why = ctx.conn, reread_kind(ctx.conn)
     conn.execute("DELETE FROM requeue WHERE state='dropped' AND reason='idle' AND COALESCE(version, 0) < ?", (EXTRACTOR_VERSION,))
     # Why a notice was dropped does not matter to a newer reader: its files may still be there (reread_notice).
     conn.execute("DELETE FROM requeue WHERE state='dropped' AND notice_id IN (SELECT nf.notice_id FROM blobs b "
-                 "JOIN notice_files nf ON nf.sha256 = b.sha256 WHERE b.requeue=? AND nf.gone IS NULL)", (REREAD,))
+                 "JOIN notice_files nf ON nf.sha256 = b.sha256 WHERE b.requeue=? AND nf.gone IS NULL)", (why,))
+    # Of the files to read again only the kind whose turn it is.
     cur = conn.execute(
         "INSERT OR IGNORE INTO requeue (notice_id, reason, queued_at, posted_date, attempts, state, version) "
-        f"SELECT nf.notice_id, 'file:' || COALESCE(MIN(NULLIF(b.requeue, '{REREAD}')), '{REREAD}'), ?, n.posted_date, 0, 'pending', ? FROM notice_files nf "
+        f"SELECT nf.notice_id, 'file:' || COALESCE(MIN(CASE WHEN b.requeue NOT IN {tuple(REREADS)} THEN b.requeue END), MIN(b.requeue)), ?, n.posted_date, 0, 'pending', ? FROM notice_files nf "
         "JOIN blobs b ON b.sha256 = nf.sha256 JOIN notices n ON n.notice_id = nf.notice_id "
-        f"WHERE b.requeue IS NOT NULL AND (b.requeue != '{REREAD}' OR nf.gone IS NULL) AND n.indexed = 1 AND n.posted_date >= ? GROUP BY nf.notice_id",
-        (_now_iso(), NEWEST_READER, _retention_cutoff()))
+        f"WHERE (b.requeue NOT IN {tuple(REREADS)} OR (b.requeue = ? AND nf.gone IS NULL)) AND n.indexed = 1 AND n.posted_date >= ? GROUP BY nf.notice_id",
+        (_now_iso(), NEWEST_READER, why, _retention_cutoff()))
     ctx.stats["queue_added_flagged"] += max(0, cur.rowcount or 0)
     conn.commit()
 
@@ -3363,9 +3495,9 @@ def fix_stored_text(ctx: RunContext) -> None:
     RETOUCH_BUDGET_SECONDS goes on in the next run. Comes last in a run, asks SAM.gov nothing and keeps the quiet hours."""
     conn, stats = ctx.conn, ctx.stats
     deadline = min(time.time() + RETOUCH_BUDGET_SECONDS, ctx.t0 + RETOUCH_LATEST_SECONDS)
-    if REREAD_MODE == "undo":
+    if "undo" in (REREAD_MODE, PDF_REREAD_MODE):
         undo_reread(ctx, deadline)
-    else:
+    if REREAD_MODE != "undo":
         maintenance_step("repair", repair_reread, ctx, deadline)
     (undo_retouch if RETOUCH_MODE == "undo" else retouch_stored)(ctx, deadline)
     # Not while files are left to correct: a bundle would be rebuilt once for each.
@@ -3445,7 +3577,7 @@ def run_sync(days: int):
     load_env()
     if WORD_STRIKES not in ("leave_out", "keep"):
         raise SystemExit(f"SAM_ATTACHMENTS_WORD_STRIKES is {WORD_STRIKES!r}; it can be leave_out or keep")
-    if READERS:
+    if NEWEST_READER > EXTRACTOR_VERSION:
         attachment_reader()  # a run without it would fail on every file
     api_key = os.environ["SAM_API_KEY"].strip()
     cf_token = os.environ["CLOUDFLARE_API_TOKEN"].strip()
