@@ -116,16 +116,16 @@ test("with one opportunity named, the filters say whether it fits", async () => 
   const fits = {opportunity_id: 101, eligibility: ["universities"], posted_to: "2026-11-01", closing_to: "2026-12-31", min_award_ceiling: 1, max_award_ceiling: 500_000};
   assert.deepEqual(ids(await search(fits)), [101]);
   for (const [args, pattern] of [
-    [{opportunity_id: 101, eligibility: ["23"]}, /the other filters leave out every opportunity/],
-    [{opportunity_number: "PAR-26-001", closing_from: "2027"}, /the other filters leave out every opportunity/],
-    [{opportunity_id: 101, max_award_ceiling: 499_999}, /the other filters leave out every opportunity/],
-    [{opportunity_id: 201, eligibility: ["06"]}, /lists only "Others" \(code 25\)/],
-    [{opportunity_id: 103, eligibility: ["06"]}, /filed as Unrestricted \(code 99\)/],
-    [{opportunity_id: 201, min_award_ceiling: 1}, /^min_award_ceiling left out 1 opportunity that matches/],
+    [{opportunity_id: 101, eligibility: ["23"]}, /^This opportunity does not match the eligibility filter, .* The applicant types it lists: 06 \(/],
+    [{opportunity_number: "PAR-26-001", closing_from: "2027"}, /^This opportunity does not match the closing_from filter, /],
+    [{opportunity_id: 101, max_award_ceiling: 499_999}, /^This opportunity does not match the max_award_ceiling filter, so its attachments were not searched and nothing is shown\. To search/],
+    [{opportunity_id: 201, eligibility: ["06"]}, /lists: 25 \(Others .*eligibility_text in get_grant says who the others are\./],
+    [{opportunity_id: 103, eligibility: ["06"]}, /lists: 99 \(Unrestricted /],
+    [{opportunity_id: 201, min_award_ceiling: 1}, /the min_award_ceiling filter, .* It gives no award ceiling \(blank, \$0, or a placeholder/],
   ] as [Record<string, unknown>, RegExp][]) {
     const answer = await search(args);
     assert.deepEqual([answer.total_matches, answer.results], [0, []], JSON.stringify(args));
-    assert.equal(answer.notes.filter((text: string) => /leave out every|left out|not included/.test(text)).length, 1, JSON.stringify(answer.notes));
+    assert.equal(answer.notes.filter((text: string) => /leave out every|left out|not included|does not match/.test(text)).length, 1, JSON.stringify(answer.notes));
     assert.ok(answer.notes.some((text: string) => pattern.test(text)), JSON.stringify(answer.notes));
   }
 });

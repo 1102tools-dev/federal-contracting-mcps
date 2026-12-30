@@ -23,7 +23,7 @@ export const NOTES = {
   // Keywords
   keywords_blank: /^keywords was blank, /,
   keywords_filler_dropped: /^Not required in keywords: /,
-  keywords_exclusion: /^(?:Opportunities|Attachments) that mention "[^]* were left out/,
+  keywords_exclusion: /^(?:Opportunities|Attachments|Passages) that mention "[^]* were left out|^No passage found mentions "/,
   keywords_or_ignored: /^(?:OR|NEAR|\|)(?: and (?:OR|NEAR|\|))* (?:was|were) ignored in keywords: every word must match\./,
   keywords_symbol_ignored: new RegExp([
     /^\* was ignored after "/, /^(?:\*, )?\?, \^ and ~ were ignored /, /^(?:A dash with a space after it|! before a word) was ignored in keywords, /, /^Symbols are not searched, so /, /^[A-Za-z_]+: was ignored in keywords: /, /^"[^"]*" was read as "[^"]*", a number to look for; /,
@@ -34,7 +34,7 @@ export const NOTES = {
   keywords_none_matched: /^Nothing matched: every word in keywords is required/,
   attachments_not_searched: /^Keywords here are matched against titles, [^]*, not attachments\./,
   // Other filters
-  filters_none_matched: /^The keywords match (?:\d+ opportunit(?:y|ies)(?: with the statuses searched)?|attachments), but /,
+  filters_none_matched: /^This opportunity does not match the [a-z_, ]+ filters?, |^The keywords match (?:\d+ opportunit(?:y|ies)(?: with the statuses searched)?|attachments), but /,
   eligibility_read_as: /^eligibility was read as: /,
   instruments_read_as: /^funding_instruments was read as: /,
   dates_read_as: /^(?:posted|closing)_(?:from|to) '\d{4}' was read as /,
@@ -73,6 +73,7 @@ export const NOTES = {
   record_left_out: /^The rest of this opportunity's record is left out when attachment_offset is above 0\. /,
   attachment_more_text: /^Characters \d+ through \d+ of \d+; /,
   words_not_found: /^Not found in any of this opportunity's attachments that have text: /,
+  words_left_out: /^Found only in passages that were left out: /,
   attachments_without_text: /^\d+ of this opportunity's \d+ attachments? (?:has|have) no text here, so /,
   more_passages: /^Showing \d+ of \d+ passages\. /,
   attachments_shared: /^\d+ opportunit(?:y matches|ies match) only through (?:a file that is|files that are) also attached /,

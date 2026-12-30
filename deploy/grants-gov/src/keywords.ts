@@ -396,9 +396,12 @@ const PERCENT_SIGN = /\d%[^\p{L}\p{N}]*$/u;
 const asPercent = (parts: string[]): string => `${parts.join(" ")} percent`;
 
 const AMOUNT = "\\d(?:[\\d,.]*\\d)?";
-/** A symbol that changes what is meant: "$500", ">50", "10%", "65+", "C++", "C#", "@home", "nih@", "#STEM", "#100". Not the "&" of "R&D", whose
- * parts are looked for side by side, nor the "#" of "CFDA #84.215" or "FOA# PAR-25-243". */
-const SYMBOL = new RegExp(`(?<![\\p{L}\\p{N}])((?:[<>\u2264\u2265]=? ?)?[$\u20ac\u00a3\u00a5] ?|[<>\u2264\u2265]=? ?)?(${AMOUNT})(\\p{L}*)( ?%(?![\\p{L}\\p{N}])|\\+(?![\\p{L}\\p{N}]))?`
+/** A word with an "&" stuck to one side of it: "&health", "health&". */
+const AMP_WORD = "[\\p{L}\\p{N}](?:[\\p{L}\\p{N}\\p{M}'\u2019.-]*[\\p{L}\\p{N}\\p{M}])?";
+/** A symbol that changes what is meant: "$500", ">50", "10%", "65+", "C++", "C#", "@home", "nih@", "#STEM", "#100", "&health". Not the "&" of "R&D", whose
+ * parts are looked for side by side, nor that of "health & safety", nor the "#" of "CFDA #84.215" or "FOA# PAR-25-243". */
+const SYMBOL = new RegExp(`(?<![^\\s("\u201c\u201d])&+(${AMP_WORD})(?![\\p{L}\\p{N}\\p{M}&])|(?<![${MINUS}\\p{L}\\p{N}\\p{M}&'\u2019._/])(${AMP_WORD})&+(?![^\\s)"\u201c\u201d])`
+  + `|(?<![\\p{L}\\p{N}])((?:[<>\u2264\u2265]=? ?)?[$\u20ac\u00a3\u00a5] ?|[<>\u2264\u2265]=? ?)?(${AMOUNT})(\\p{L}*)( ?%(?![\\p{L}\\p{N}])|\\+(?![\\p{L}\\p{N}]))?`
   + "|(?<![\\p{L}\\p{N}])(\\p{L}[\\p{L}\\p{N}]*)(?:\\+{2,}|\\+(?![\\p{L}\\p{N}])|(?<=(?<![\\p{L}\\p{N}])\\p{L}{1,2})#(?![\\p{L}\\p{N}]))"
   + "|(?<![^\\s(])[@#](\\p{L}+)(?![\\p{L}\\p{N}-]*\\d)|(?<![^\\s(])#(\\d+)(?![\\p{L}\\p{N}]|[-.,]\\d|-\\p{L})|(?<![\\p{L}\\p{N}._-])(\\p{L}[\\p{L}\\p{N}]*)@(?![\\p{L}\\p{N}])", "gu");
 
@@ -408,8 +411,8 @@ function droppedSymbols(keywords: string): {typed: string; as: string[]}[] {
   for (const [segment] of keywords.matchAll(/["\u201c\u201d][^"\u201c\u201d]*["\u201c\u201d]|[^"\u201c\u201d]+/g)) {
     // In a longer phrase "10%" is also looked for as "10 percent", beside the same words.
     const phrase = /^["\u201c\u201d]/.test(segment) && segment.slice(1, -1).replace(/(?<=\d) %/g, "%").trim().includes(" ");
-    for (const [typed, before, amount, unit, after, word, tag, count, name] of segment.matchAll(SYMBOL)) {
-      if (amount === undefined) found.set(typed, [word ?? tag ?? count ?? name]);
+    for (const [typed, joined, joining, before, amount, unit, after, word, tag, count, name] of segment.matchAll(SYMBOL)) {
+      if (amount === undefined) found.set(typed, [joined ?? joining ?? word ?? tag ?? count ?? name]);
       else if (after?.includes("%") && !unit && !phrase) found.set(typed, [amount, `${amount} percent`]);
       else if (before || after?.startsWith("+")) found.set(typed, [amount + unit]);
     }
@@ -467,10 +470,11 @@ interface Term {
 
 /** `searched`: what the notes say is searched; every word must be in one attachment, and a word left out leaves out the attachment.
  * `ifNone`: notes for an answer with no matches.
- * `each`: every word or phrase is looked for by itself (one opportunity's attachments); `words` has each one, as typed, and its query.
+ * `each`: every word or phrase is looked for by itself (one opportunity's attachments); `words` has each one, as typed, and its query, and
+ * `without` those to leave out, which the caller does and says.
  * `percents`: the numbers asked for as a percentage, which texts are to be ranked by, since the index has no "%".
  * `stemmed`: the index in use still holds word stems (one built before the index held whole words). */
-export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities", each = false): {match: string; notes: Note[]; ifNone: Note[]; percents: string[]; words: {word: string; match: string}[]} {
+export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities", each = false): {match: string; notes: Note[]; ifNone: Note[]; percents: string[]; words: {word: string; match: string}[]; without: {words: string[]; match: string} | null} {
   const terms: Term[] = [];
   const ignored = new Set<string>();
   const notes: Note[] = [];
@@ -501,11 +505,11 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
 
   const typedPhrases = doubleQuoted(keywords);
   if (typedPhrases.phrases.length) say("keywords_read_as", `Words in single quotes were read as a phrase: ${typedPhrases.phrases.map(phrase => JSON.stringify(phrase)).join(", ")}.`);
-  let without = "";
+  let noCost = "";
   const text = outside(typedPhrases.text.replace(/(?<![\p{L}\p{N}])NEAR(?:\/\d+(?![\p{L}\p{N}])|\s*\(([^()]*?),\s*\d+\s*\))/gu, (_, inside?: string) => (inside === undefined ? "NEAR" : `NEAR (${inside})`)),
     part => part.replace(BARE_IM, "I'm").replace(BARE_NOT, "$1n't"))
     // In quotes, "no cost sharing" is a phrase to look for.
-    .replace(NO_COST_SHARE, (match, no?: string) => { without ||= no?.toLowerCase() ?? ""; return no ? "" : match; })
+    .replace(NO_COST_SHARE, (match, no?: string) => { noCost ||= no?.toLowerCase() ?? ""; return no ? "" : match; })
     .replace(STANDARD_FORM, (_, a, b, c, letter) => `SF-${a ?? b ?? c}${letter}`)
     // Not "a.i.", which is also how a rule numbers its paragraphs: the word "AI" is looked for.
     .replace(/(?<![\p{L}\p{N}.])A\.I(?:\.(?![\p{L}\p{N}])|(?![\p{L}\p{N}.]))/giu, "AI")
@@ -632,8 +636,8 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     if (text !== SYMBOLS_IGNORED_AFTER || !notes.some(made => made === SYMBOLS_IGNORED)) say("keywords_symbol_ignored", text);
   }
   // "Which grants don't require cost sharing" asks the same.
-  if (without || (COST_WORDS.test(text) && notes.some(made => /^"(?:not|\p{L}+n't)" was left out/u.test(made)))) {
-    say("keywords_cost_sharing", `${without ? `"${without}" was left out of the search. ` : ""}Keywords find ${searched === "attachments" ? "attachments" : "opportunities"} that mention cost sharing or matching, required or not. For those that do not require it, set cost_sharing to false in search_grants.`);
+  if (noCost || (COST_WORDS.test(text) && notes.some(made => /^"(?:not|\p{L}+n't)" was left out/u.test(made)))) {
+    say("keywords_cost_sharing", `${noCost ? `"${noCost}" was left out of the search. ` : ""}Keywords find ${searched === "attachments" ? "attachments" : "opportunities"} that mention cost sharing or matching, required or not. For those that do not require it, set cost_sharing to false in search_grants.`);
   }
 
   const isIT = (term: Term) => plain(term) === "IT" && !term.prefix;
@@ -696,13 +700,14 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     return [...new Set(out)];
   };
   let match = query(kept).join(" AND ");
+  let without: {words: string[]; match: string} | null = null;
   if (left.length) {
     // One NOT over all of them: a chain of NOTs nests, and FTS5 limits the depth.
     const terms = left.flatMap(term => alternatives(term.parts, term.others, term.prefix, stemmed, {heads: term.quoted || term.hyphenated}));
     const leftOut = anyOf([...new Set(terms)]);
     match = `(${match}) NOT ${leftOut}`;
-    for (const [word, own] of words) words.set(word, `(${own}) NOT ${leftOut}`);
-    say("keywords_exclusion", `${searched === "attachments" ? "Attachments" : "Opportunities"} that mention ${[...new Set(left.map(term => JSON.stringify(term.shown)))].join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.${searched === "attachments" ? " Another attachment of the same opportunity may still mention it." : ""}`);
+    without = {words: [...new Set(left.map(term => term.shown))], match: leftOut};
+    if (!each) say("keywords_exclusion", `${searched === "attachments" ? "Attachments" : "Opportunities"} that mention ${without.words.map(word => JSON.stringify(word)).join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.${searched === "attachments" ? " Another attachment of the same opportunity may still mention it." : ""}`);
   }
   // Looked for one by one, alternatives need no OR.
   if (ignored.size && !each) {
@@ -711,5 +716,5 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   const ifNone = kept.length > 1 && !each ? [note("keywords_none_matched", `Nothing matched: every word in keywords is required${searched === "attachments" ? ", all in one attachment" : ""}. Try fewer words.`)] : [];
   if (technology.length) ifNone.push(note("keywords_read_as", `IT in keywords was read as information technology and looked for right beside its neighbor: ${technology.join(" or ")}.`));
   return {match, notes, ifNone, percents: [...new Set(kept.flatMap(({percent, number}) => (percent && number ? [number] : [])))],
-    words: [...words].map(([word, match]) => ({word, match}))};
+    words: [...words].map(([word, match]) => ({word, match})), without};
 }
