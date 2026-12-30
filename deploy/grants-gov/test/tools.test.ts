@@ -101,7 +101,7 @@ test("a search result has every field, with labels for codes", async () => {
     funding_instruments: ["Grant"], categories: ["Education", "Health"],
     eligibility: ["Public and State controlled institutions of higher education",
       "Nonprofits having a 501(c)(3) status with the IRS, other than institutions of higher education", "Private institutions of higher education"],
-    assistance_listings: ["93.103", "93.242"], award_ceiling: 500000, award_floor: 100000, total_program_funding: 5000000, expected_awards: 10,
+    assistance_listings: ["93.103", "93.242"], award_ceiling: 500000, award_floor: 100000, total_program_funding: 5000000, expected_awards: 10, cost_sharing: false,
     link: "https://www.grants.gov/search-results-detail/101", notes: [],
   });
 });
@@ -181,6 +181,23 @@ test("funding instruments, eligibility and categories: any listed value matches,
   assert.deepEqual(await sorted({categories: ["fn", "Energy"]}), [103, 104, 106]);
   assert.ok((await data("search_grants", {eligibility: ["23"]})).notes.some((n: string) => n.includes('add "99" to eligibility')));
   assert.ok(!(await data("search_grants", {eligibility: ["23", "99"]})).notes.some((n: string) => n.includes("99")));
+});
+
+test("applicant types as numbers and everyday names are read, and a note says how; names that could be several are refused with the list", async () => {
+  for (const [value, codes] of [[7, ["07"]], ["6", ["06"]], [["universities"], ["06", "20"]], [["Colleges and Universities"], ["06", "20"]], [["nonprofits"], ["12", "13"]], [["non-profit organizations"], ["12", "13"]], [["not-for-profits"], ["12", "13"]],
+    [["501(c)(3)"], ["12"]], [["small business"], ["23"]], [["for-profit"], ["22", "23"]], [["businesses"], ["22", "23"]], [["other"], ["25"]], [[6, "small businesses"], ["06", "23"]]] as const) {
+    // The fixture has no labels for tribes and some others, so only codes it has are read.
+    const known = codes.filter(code => ["06", "12", "20", "22", "23", "25"].includes(code));
+    if (!known.length) continue;
+    const answer = await data("search_grants", {eligibility: value, statuses: ["posted", "forecasted", "closed", "archived"], limit: 100});
+    const same = await data("search_grants", {eligibility: known, statuses: ["posted", "forecasted", "closed", "archived"], limit: 100});
+    assert.deepEqual(answer.results, same.results, JSON.stringify(value));
+    assert.ok(answer.notes.some((text: string) => text.startsWith("eligibility was read as: ")), JSON.stringify(value));
+    assert.ok(!same.notes.some((text: string) => /was read as/.test(text)));
+  }
+  const {notes} = await data("search_grants", {eligibility: ["universities", "Small businesses"]});
+  assert.ok(notes.includes("eligibility was read as: 'universities' as 06 (Public and State controlled institutions of higher education) and 20 (Private institutions of higher education)."));
+  for (const name of ["schools", "governments", "farmers"]) assert.match(await errorText("search_grants", {eligibility: [name]}), /is not a known applicant type\. Use one of these codes or names: /);
 });
 
 test("an unknown applicant type or category lists the valid ones", async () => {
@@ -346,7 +363,8 @@ test("wrong types, ranges, choices, dates and settings are refused in plain sent
     [{sort: "best"}, "'sort' must be one of: relevance, newest, closing_soonest, largest_award (got 'best')."],
     [{keywords: 7}, "'keywords' must be text (got 7)."],
     [{keywords: "x".repeat(301)}, "'keywords' is longer than 300 characters. Shorten it."],
-    [{eligibility: [6]}, "'eligibility' must be text (got 6)."],
+    [{eligibility: [6.5]}, "'eligibility' must be text (got 6.5)."],
+    [{categories: [6]}, "'categories' must be text (got 6)."],
     [{posted_from: "12/01/2026"}, "posted_from must use YYYY-MM-DD format, e.g. 2026-04-16 (got '12/01/2026')."],
     [{closing_to: "2026-02-30"}, "closing_to='2026-02-30' isn't a real calendar date. Check the month and day (YYYY-MM-DD)."],
     [{posted_from: "2026-12-02", posted_to: "2026-12-01"}, "posted_from must be on or before posted_to (got 2026-12-02 and 2026-12-01)."],
@@ -409,8 +427,8 @@ test("values are always bound, calls are a few queries, and labels are read once
   const start = local.log.length;
   await call("search_grants", {keywords: "zebra", agency: "NIH", eligibility: ["06"], posted_from: "2001-02-03", assistance_listing: "93.777"}, local);
   const statements = local.log.slice(start);
-  // The fifth counts what the applicant types leave out.
-  assert.ok(statements.length <= 5, String(statements.length));
+  // The fifth counts what the applicant types leave out, and the sixth, only when nothing matched, what the keywords find alone.
+  assert.ok(statements.length <= 6, String(statements.length));
   for (const {sql} of statements) assert.doesNotMatch(sql, /zebra|NIH|2001-02-03|93\.777/);
   sqlite.exec("UPDATE labels SET label = 'Wellness' WHERE code = 'HL'");
   assert.equal((await data("search_grants", {keywords: "cancer"}, local)).results[0].categories[0], "Health");

@@ -164,7 +164,17 @@ function numberForms(text: string): string[] {
 }
 
 /** Short terms written several ways, as the index splits each: "PhD" and "Ph.D.", "3D" and "3-D", "H1B" and "H-1B", "PreK" and "Pre-K". */
-const SHORT_FORMS = [["phd", "ph d"], ["3d", "3 d"], ["h1b", "h 1b"], ["prek", "pre k"]];
+const SHORT_FORMS = [["phd", "ph d"], ["3d", "3 d"], ["h1b", "h 1b"], ["prek", "pre k"], ["us", "u s"], ["dc", "d c"], ["cfr", "c f r"]];
+
+/** "Not for profit" is "nonprofit"; "for profit" alone is not. */
+const NONPROFIT = /(?<=[" ])(?:non ?profit|not for profit)(?=s?[" ])/i;
+
+/** A federal standard form, which announcements write "SF-424", "SF424", "Form 424", "Standard Form 424" and "Standard Form (SF) 424".
+ * "Form" alone names one only with these numbers: Form 990 is another agency's. */
+const GRANT_FORMS = "424|425|428|429|270|271|3881|lll";
+const STANDARD_FORM = new RegExp("(?<![\\p{L}\\p{N}\\p{M}-])(?:standard forms? (?:\\(?sf\\)?[- ]?)?(\\d{2,4}|lll)|(?:forms? )?sf[- ]?(\\d{2,4}|lll)|forms? (" + GRANT_FORMS + "))([a-z]?)(?![\\p{L}\\p{N}\\p{M}*]|-[\\p{L}\\p{N}])", "giu");
+const SF_NUMBER = /(?<=[" ])sf ?((?:\d{2,4}|lll)[a-z]?)(?=[" ])(?! \d)/i;
+const isGrantForm = new RegExp(`^(?:${GRANT_FORMS})[a-z]?$`, "i");
 
 /** One subject in two words: "cost share" and "cost sharing" find each other, in a longer phrase too. "Matching" is another word. */
 const COST_SHARE = /(?<=")cost ?shar(?:e|es|ed|ing)(?=[" ])|(?<= )cost shar(?:e|es|ed|ing)(?=[" ])/i;
@@ -175,6 +185,9 @@ function spelled(string: string): string[] {
   if (COST_SHARE.test(string)) return COST_SHARES.map(form => string.replace(COST_SHARE, form));
   if (string.endsWith("*")) return [string];
   const tax = string.match(/(?<=[" ])501c(\d{1,2})(?=[" ])/);
+  const form = string.match(SF_NUMBER);
+  if (form) return [`sf ${form[1]}`, `sf${form[1]}`, `${isGrantForm.test(form[1]) ? "" : "standard "}form ${form[1]}`].map(text => string.replace(form[0], text));
+  if (NONPROFIT.test(string)) return ["nonprofit", "non profit", "not for profit"].map(text => string.replace(NONPROFIT, text));
   if (tax) return [`501 c ${tax[1]}`, tax[0], `501c ${tax[1]}`, `501 c${tax[1]}`].map(form => string.replace(tax[0], form));
   for (const forms of SHORT_FORMS) {
     const found = string.match(new RegExp(`(?<=[" ])(?:${forms.join("|")})(?=[" ])`, "i"));
@@ -216,12 +229,28 @@ const ASKING = new Set("what which who whom whose how where when why any there a
 /** Typed in capitals among other words, these are names: the WHO. */
 const NAMES = /^(?:WHO|CAN|AM|ME|DO|IT)$/;
 /** Left out only in keywords that begin or end as a question or a request, since each can be a subject. */
-const REQUEST = new Set("find show give tell list get help need want like know apply applying exist exists offer offered currently please seeking fund funds money it".split(" "));
+const REQUEST = new Set("find show give tell list get help need want like know apply applying exist exists offer offered currently please seeking fund funds money it all some more trying interested hoping".split(" "));
 /** What is asked for when nothing else is: "how to apply", "what does it fund". */
 const ASKED = /^(?:apply|applying|funds?|money|help)$/i;
 const REQUEST_START = /^(?:what|which|who|whom|where|when|how|why|can|could|do|does|is|are|find|show|give|tell|i|we|please|looking|searching|seeking)$/i;
+/** Words that begin a request only when it goes on to grants: "list grants for", "help me find", but "help desk", "list of species". */
+const MAYBE_REQUEST = /^(?:help|list|get|need)$/i;
+const ON_THE_WAY = /^(?:me|us|my|our|with|a|an|the|any|all|some|more|of|to|open|upcoming|current|currently|available|active|new|federal|government)$/i;
+function asksFor(words: string[]): boolean {
+  if (REQUEST_START.test(words[0]) || (/^(?:search|look)$/i.test(words[0]) && /^for$/i.test(words[1] ?? ""))) return true;
+  if (!MAYBE_REQUEST.test(words[0])) return false;
+  const next = words.slice(1).find(word => !ON_THE_WAY.test(word)) ?? "";
+  return GRANT_WORD.test(next) || /^find(?:ing)?$/i.test(next) || (!/^help$/i.test(words[0]) && !/^of$/i.test(words[1] ?? "") && words.some(word => GRANT_WORD.test(word)));
+}
+/** "Grants I can apply for", "grants to apply for museums": about applying for any grant. Not "invited to apply" or "apply machine learning". */
+const canApply = (words: string[], i: number) => /^apply(?:ing)?$/i.test(words[i]) && (i === words.length - 1 || /^(?:for|to|by)$/i.test(words[i + 1]))
+  && (/^(?:i|we|can|could|may|might|should|would|will)$/i.test(words[i - 1] ?? "") || (/^to$/i.test(words[i - 1] ?? "") && /^(?:grants?|funding|opportunity|opportunities|able|how)$/i.test(words[i - 2] ?? "")));
+/** What the search leaves out as a status, not a subject: "open museum grants", "museum grants open". */
+const STATUS_WORD = /^(?:open|upcoming|currently)$/i;
+/** With "open" in front, a subject. */
+const OPEN_SUBJECT = /^(?:access|air|architectures?|burning|burns?|data|design|education|educational|field|government|hardware|hearts?|innovation|knowledge|label|lands?|math|mathematics|minds?|ocean|oceans|pedagogy|pits?|publishing|radio|ran|research|resources?|schol[a-z]*|sciences?|sea|seas|skies|sky|societ(?:y|ies)|software|sourced?|sourcing|spaces?|standards?|streets?|systems?|technolog(?:y|ies)|text|textbooks?|topics?|water|waters|web|world)$/i;
 /** Left out in front of "grants", "funding" or "opportunities": "upcoming grants for libraries". */
-const WHICH_GRANTS = /^(?:upcoming|current|open|active|new|latest|recent|federal|government)$/i;
+const WHICH_GRANTS = /^(?:all|upcoming|current|open|active|new|latest|recent|federal|government)$/i;
 /** Left out in front of an assistance listing number: "ALN 10.310". */
 const LISTING_WORD = /^(?:alns?|cfdas?|assistance|listings?|numbers?|no)$/i;
 /** Left out in front of an opportunity number: "grant number R26AS00349", "FOA PAR-25-243". */
@@ -244,11 +273,19 @@ const LONG_NUMERAL = /^(?:sections? \d{3,4}|(?:parts?|forms?) \d{3})$/i;
 const isNumeral = (label: string, word: string) => NUMERAL.test(word) || LONG_NUMERAL.test(`${label} ${word}`);
 /** What follows the pronoun: "which form I need". */
 const AFTER_I = /^(?:am|need|want|have|can|could|should|would|will|must|may|do|did|use|fill|file|submit|apply|like)$/i;
+/** "Phase I-II" is phases I and II. */
+const RANGE = /^[ivx]{1,4}[-\u2010-\u2013][ivx]{1,4}$/i;
 const ROMAN = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
 /** A numeral with its Roman or ordinary form: "I" and "1". */
 function numerals(numeral: string): string[] {
   const other = ROMAN[Number(numeral) - 1] ?? (ROMAN.indexOf(numeral.toLowerCase()) + 1 || null);
   return other === null ? [numeral] : [numeral, String(other)];
+}
+
+/** The other ways a text gives a section or part of a law: "Sec. 504", "Sections 503 and 504", and for a part "2 CFR 200", "2 CFR \u00a7 200.306". */
+function otherSections(label: string, number: string): string[] {
+  if (/^sections?$/i.test(label)) return [`"sec ${number}"`, `NEAR("sections" "${number}", 4)`];
+  return /^parts?$/i.test(label) ? [`"cfr ${number}"`, `"c f r ${number}"`, `NEAR("parts" "${number}", 4)`] : [];
 }
 
 /** A filler word that means something beside its neighbor: "hepatitis A", "Phase I", "land grant", "opportunity zones". */
@@ -263,7 +300,8 @@ function meaningful(word: string, before: string, after: string, mixedCase: bool
 /** Whether each of `words` ("" for a phrase or a compound) is one the search does not require. */
 function fillers(words: string[], listing: boolean[], numbered: boolean[], mixedCase: boolean, question: boolean): boolean[] {
   const small = (word: string) => FILLER.has(word.toLowerCase()) || (ASKING.has(word.toLowerCase()) && !(mixedCase && NAMES.test(word)));
-  const request = question || REQUEST_START.test(words[0]) || (/^(?:search|look)$/i.test(words[0]) && /^for$/i.test(words[1] ?? ""));
+  const request = question || asksFor(words);
+  const asking = (word: string) => word !== "" && (small(word) || (REQUEST.has(word.toLowerCase()) && !(mixedCase && NAMES.test(word))));
   const out: boolean[] = [];
   // From the end, since a word can depend on what follows: "current federal grants".
   for (let i = words.length - 1; i >= 0; i--) {
@@ -275,6 +313,9 @@ function fillers(words: string[], listing: boolean[], numbered: boolean[], mixed
     else if (NUMBER_WORD.test(word) && !last && (numbered[i + 1] || (out[i + 1] && NUMBER_WORD.test(after)))) out[i] = true;
     else if (WHICH_GRANTS.test(word) && out[i + 1] && (GRANT_WORD.test(after) || WHICH_GRANTS.test(after))) out[i] = true;
     else if (/^(?:search|searching|look|looking)$/i.test(word)) out[i] = /^for$/i.test(after);
+    else if (canApply(words, i)) out[i] = true;
+    else if (STATUS_WORD.test(word) && (GRANT_WORD.test(before) || (words.slice(0, i).every(asking) && words.slice(i + 1).some(next => GRANT_WORD.test(next)) && !(/^open$/i.test(word) && OPEN_SUBJECT.test(after))))) out[i] = true;
+    else if (/^now$/i.test(word) && STATUS_WORD.test(before)) out[i] = true;
     else if (request && /^(?:open|upcoming|current)$/i.test(word)) out[i] = last || small(after);
     else if (request && word === "us") out[i] = /^(?:show|give|tell|help)$/i.test(before);
     else out[i] = request && REQUEST.has(word.toLowerCase()) && !(mixedCase && NAMES.test(word));
@@ -288,6 +329,8 @@ function slashed(text: string): string[] | null {
   const parts = text.split("/");
   if (parts.length < 2 || !parts.every(part => /^[\p{L}\p{N}]{1,4}$/u.test(part)) || parts.some(part => /^(?:and|or|not)$/i.test(part))) return null;
   if (parts.every(part => /^\p{N}+$/u.test(part)) || /^hiv\/aids$/i.test(text)) return parts;
+  // "STEM/AI" is two words as well.
+  if (parts.every(part => /^\p{L}{2,}$/u.test(part) && !FILLER.has(part.toLowerCase())) && parts.some(part => part.length > 3)) return null;
   return parts.some(part => part.length < 3) && !parts.every(part => FILLER.has(part.toLowerCase())) ? parts : null;
 }
 
@@ -315,6 +358,33 @@ const CONTRACTED = /^(i|you|we|they|it|that|there|who|what|how|where)['\u2018\u2
 /** "don't", "doesn't", "can't": a "not" in a sentence. */
 const CONTRACTED_NOT = /^\p{L}+n['\u2018\u2019\u02bc]t$/iu;
 
+/** Without their apostrophe. "Im" only before what follows it in a request. */
+const BARE_IM = /(?<![\p{L}\p{N}])[Ii]m(?= (?:a|an|the|in|with|looking|searching|seeking|trying|interested|hoping|applying|working|new)(?![\p{L}\p{N}]))/gu;
+const BARE_NOT = /(?<![\p{L}\p{N}])(do|does|did|is|are|ca|wo|could|should|would)nt(?![\p{L}\p{N}])/giu;
+/** Text outside double quotes, changed. */
+const outside = (text: string, change: (part: string) => string): string => text.replace(/["\u201c\u201d][^"\u201c\u201d]*["\u201c\u201d]|[^"\u201c\u201d]+/g, part => (/^["\u201c\u201d]/.test(part) ? part : change(part)));
+
+/** Two words or more in single quotes: a phrase, as in double ones. Not the apostrophes of "farmers' and ranchers'". */
+const SINGLE_QUOTED = /(?<![^\s(\-])['\u2018\u2019](?=[^\s'\u2018\u2019])((?:[^'\u2018\u2019]|(?<=\p{L})['\u2018\u2019](?=\p{L}))*\s(?:[^'\u2018\u2019]|(?<=\p{L})['\u2018\u2019](?=\p{L}))*)(?<=\S)['\u2018\u2019](?![\p{L}\p{N}])/gu;
+/** Keywords with those phrases in double quotes, and the phrases. */
+export function doubleQuoted(keywords: string): {text: string; phrases: string[]} {
+  const phrases: string[] = [];
+  return {text: outside(keywords, part => part.replace(SINGLE_QUOTED, (_, phrase: string) => { phrases.push(phrase.trim()); return `"${phrase}"`; })), phrases};
+}
+
+/** A search for grants without cost sharing. "No" and "without" are in nearly every text, so they find nothing of the kind. */
+const COST = "(?:(?:non[- ]?federal )?(?:cost[- ]?)(?:shar(?:e|es|ing)|match(?:ing)?)|matching (?:funds?|funding|requirements?)|match requirements?)(?![\\p{L}\\p{N}])";
+const NO_COST_SHARE = new RegExp(`["\u201c\u201d][^"\u201c\u201d]*["\u201c\u201d]|(?<![\\p{L}\\p{N}-])(no|without)(?: (?:a|any|required|mandatory))* (?=["\u201c]?${COST})`, "giu");
+const COST_WORDS = new RegExp(`(?<![\\p{L}\\p{N}-])${COST}`, "iu");
+
+/** Other ways to write an opportunity number: "PAR25-243" is "PAR-25-243". */
+const numberSpelling = (parts: string[]): string[] => {
+  const match = parts.length === 2 && /^\d{3,4}$/.test(parts[1]) ? parts[0].match(/^(\p{L}{2,4})(\d{2})$/u) : null;
+  return match ? [`${match[1]} ${match[2]} ${parts[1]}`] : [];
+};
+/** A term with symbols that do nothing inside it taken out: "cancer^2" is "cancer", "can*cer" is "cancer". */
+const plainSymbols = (text: string): string => text.replace(/(?<=\p{L})[\^~]\d+(?:\.\d+)?(?![\p{L}\p{N}])/gu, "").replace(/(?<=\p{L})[*^~]+(?=\p{L})/gu, "");
+
 interface Term {
   parts: string[];
   /** Other ways to write it, as text. */
@@ -325,6 +395,8 @@ interface Term {
   hyphenated: boolean;
   /** One name with a slash in it. */
   slashed: boolean;
+  /** Two Roman numerals with a dash: "I-II". */
+  range: boolean;
   prefix: boolean;
   excluded: boolean;
   /** Left out by a minus, not by NOT. */
@@ -342,7 +414,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   const notes: Note[] = [];
   const say = (code: NoteCode, text: string) => { if (!notes.some(made => made === text)) notes.push(note(code, text)); };
   let not = false; // the next term is one to leave out
-  let group = false; // inside "-( ... )" or "NOT ( ... )"
+  let group = 0; // how many parentheses deep inside "-( ... )" or "NOT ( ... )"
   let at = 0;
   const add = (text: string, quoted: boolean, prefix: boolean, minus: boolean, hyphenated = false) => {
     at++;
@@ -355,12 +427,26 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       say("keywords_symbol_ignored", `* was ignored after ${JSON.stringify(parts.join(" "))}: it needs at least three letters or digits before it.`);
       star = false;
     }
-    const spellings = quoted ? phraseSpellings(text) : [otherSpelling(parts, hyphenated) ?? []].flat();
-    terms.push({parts, others: [...spellings, ...numberForms(text)], shown: parts.join(" ") + (star ? "*" : ""), quoted, hyphenated, slashed: !quoted && text.includes(SLASH), prefix: star, excluded: minus || not || group, minus: minus && !not && !group, at});
+    const slashed = !quoted && text.includes(SLASH);
+    const range = !quoted && RANGE.test(text);
+    const spellings = quoted ? phraseSpellings(text) : range ? [] : [otherSpelling(parts, hyphenated) ?? []].flat();
+    // "PI/PD" is "PD/PI"; "AN AI" is not "AI/AN".
+    if (slashed && parts.length === 2 && parts.every(part => /^\p{L}+$/u.test(part) && !FILLER.has(part.toLowerCase()))) spellings.push(`${parts[1]} ${parts[0]}`);
+    terms.push({parts, others: [...spellings, ...numberForms(text), ...numberSpelling(parts)], shown: parts.join(" ") + (star ? "*" : ""), quoted, hyphenated, slashed, range, prefix: star, excluded: minus || not || group > 0, minus: minus && !not && !group, at});
     not = false;
   };
 
-  const text = keywords.replace(SLASHED, match => slashed(match)?.join(SLASH) ?? match)
+  const typedPhrases = doubleQuoted(keywords);
+  if (typedPhrases.phrases.length) say("keywords_read_as", `Words in single quotes were read as a phrase: ${typedPhrases.phrases.map(phrase => JSON.stringify(phrase)).join(", ")}.`);
+  let without = "";
+  const text = outside(typedPhrases.text.replace(/(?<![\p{L}\p{N}])NEAR(?:\/\d+(?![\p{L}\p{N}])|\s*\(([^()]*?),\s*\d+\s*\))/gu, (_, inside?: string) => (inside === undefined ? "NEAR" : `NEAR (${inside})`)),
+    part => part.replace(BARE_IM, "I'm").replace(BARE_NOT, "$1n't"))
+    // In quotes, "no cost sharing" is a phrase to look for.
+    .replace(NO_COST_SHARE, (match, no?: string) => { without ||= no?.toLowerCase() ?? ""; return no ? "" : match; })
+    .replace(STANDARD_FORM, (_, a, b, c, letter) => `SF-${a ?? b ?? c}${letter}`)
+    // Not "a.i.", which is also how a rule numbers its paragraphs: the word "AI" is looked for.
+    .replace(/(?<![\p{L}\p{N}.])A\.I(?:\.(?![\p{L}\p{N}])|(?![\p{L}\p{N}.]))/giu, "AI")
+    .replace(SLASHED, match => slashed(match)?.join(SLASH) ?? match)
     // "501(c)(3)", "501c(3)" and "501 c 3" are one term, as are "Ph.D." and "Ph D".
     .replace(/(?<![\p{L}\p{N}.])501 ?(?:\(c\)|c) ?(?:\((\d{1,2})\)|(\d{1,2}))(?:'?s)?(?![\p{L}\p{N}])/giu, (_, a, b) => `501c${a ?? b}`)
     .replace(/(?<![\p{L}\p{N}])ph(?:\. ?| )d(?:\.?s)?(?![\p{L}\p{N}])/giu, "PhD")
@@ -369,7 +455,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     .replace(/(?<=\d)[- ](?:percent|per cent|pct)(?![\p{L}\p{N}])/giu, " percent")
     // "CFDA#84.215" and "No.84.215".
     .replace(/(?<=\p{L})#(?=[\p{L}\p{N}]*\d)|(?<=(?<![\p{L}\p{N}])(?:no|nos|num))\.(?=[\p{L}\p{N}]*\d)/giu, " ")
-    .replace(/(?<![\p{L}\p{N}])not for profit(?![\p{L}\p{N}])/giu, match => match.replaceAll(" ", "-"))
+    .replace(/(?<![\p{L}\p{N}])not for profits?(?![\p{L}\p{N}])/giu, match => match.replaceAll(" ", "-"))
     .replace(KEPT, match => match.replace(" ", "-"));
   const asTyped = (part: string) => part.replaceAll(SLASH, "/").replaceAll(COMMA, ",");
   // A minus leaves a word out only at the start or after a space: in "(RCORP)-Technical" it is a dash.
@@ -377,17 +463,18 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   for (const {index, 1: minus, 2: phrase, 3: star, 4: mark, 5: typed} of text.matchAll(TOKEN)) {
     if (phrase !== undefined) {
       const inside = phrase.replace(/[*\s]+$/, "");
+      const ending = phrase.slice(inside.length);
       const starred = [...new Set([...inside.matchAll(/([\p{L}\p{N}\p{M}]+)\*+(?=\s)/gu)].map(([, word]) => JSON.stringify(word)))];
       if (starred.length) say("keywords_symbol_ignored", `* was ignored after ${starred.join(", ")}: in double quotes it works only at the end of the last word.`);
       if (/(?<![\p{L}\p{N}\p{M}*])\*|\*(?=[\p{L}\p{N}\p{M}])/u.test(inside)) say("keywords_symbol_ignored", SYMBOLS_IGNORED);
-      add(phrase, true, star !== "" || phrase.trimEnd().endsWith("*"), minus !== "" && opens(index));
+      add(plainSymbols(inside) + ending, true, star !== "" || phrase.trimEnd().endsWith("*"), minus !== "" && opens(index));
       continue;
     }
     if (mark) {
       at++;
       if (mark === "|" && !group) ignored.add("|");
-      if (mark.endsWith("(") && (not || (mark.length > 1 && opens(index)))) [group, not] = [true, false];
-      if (mark === ")") group = false;
+      if (mark.endsWith("(") && (group || not || (mark.length > 1 && opens(index)))) [group, not] = [group + 1, false];
+      if (mark === ")" && group) group--;
       continue;
     }
     let word = typed;
@@ -430,7 +517,8 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
         }
         const inner = bare.replace(/\*+$/, "");
         if (/[*?^~]/.test(inner)) say("keywords_symbol_ignored", SYMBOLS_IGNORED);
-        add(inner, false, inner !== bare, excluded, HYPHENATED.test(inner) || inner.includes(SLASH));
+        const clean = plainSymbols(inner);
+        add(clean, false, inner !== bare, excluded, HYPHENATED.test(clean) || clean.includes(SLASH));
       }
     }
   }
@@ -464,19 +552,27 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   if (!kept.length) kept = wanted;
   const small = [...new Set(wanted.filter(term => !kept.includes(term)).map(term => term.shown.toLowerCase()))].filter(word => word !== "and");
   if (small.length) {
-    say("keywords_filler_dropped", `Not required in keywords: ${small.map(word => JSON.stringify(word)).join(", ")}. Such words say little about what an opportunity is for; put a word in double quotes to require it.`);
+    const status = small.some(word => STATUS_WORD.test(word) || word === "current") ? " To search by status, use the statuses setting." : "";
+    say("keywords_filler_dropped", `Not required in keywords: ${small.map(word => JSON.stringify(word)).join(", ")}. Such words say little about what an opportunity is for; put a word in double quotes to require it.${status}`);
+  }
+  // "Which grants don't require cost sharing" asks the same.
+  if (without || (COST_WORDS.test(text) && notes.some(made => /^"(?:not|\p{L}+n't)" was left out/u.test(made)))) {
+    say("keywords_cost_sharing", `${without ? `"${without}" was left out of the search. ` : ""}Keywords find ${searched === "attachments" ? "attachments" : "opportunities"} that mention cost sharing or matching, required or not. For those that do not require it, set cost_sharing to false in search_grants.`);
   }
 
   const isIT = (term: Term) => plain(term) === "IT" && !term.prefix;
+  /** How IT was read, for an answer with no matches. */
+  const technology: string[] = [];
   const query = (list: Term[]): string[] => {
     const out: string[] = [];
     for (let i = 0; i < list.length; i++) {
-      const {parts, others, quoted, prefix} = list[i];
+      const {parts, others, quoted, hyphenated, prefix} = list[i];
       const next = list[i + 1];
       // "Phase I" and "Phase I/II": the word and its numeral side by side.
       if (next && !next.quoted && !next.prefix && next.at === list[i].at + 1 && isLabel(plain(list[i])) && next.parts.every(part => isNumeral(parts[0], part))
-        && (next.parts.length === 1 || next.slashed) && !(/^k$/i.test(plain(next)) && plain(list[i + 2]) === "12")) {
-        const beside = (numerals: string[]) => anyOf(pluralForms(parts[0]).flatMap(label => numerals.map(numeral => `"${label} ${numeral}"`)));
+        && (next.parts.length === 1 || next.slashed || next.range) && !(/^k$/i.test(plain(next)) && plain(list[i + 2]) === "12")) {
+        const beside = (numerals: string[]) => anyOf([...pluralForms(parts[0]).flatMap(label => numerals.map(numeral => `"${label} ${numeral}"`)),
+          ...(LONG_NUMERAL.test(`${parts[0]} ${next.parts[0]}`) ? otherSections(parts[0], next.parts[0]) : [])]);
         const each = next.parts.map(numerals);
         out.push(each.length > 1 ? `(${beside([next.parts.join(" ")])} OR (${each.map(beside).join(" AND ")}))` : beside(each[0]));
         i++;
@@ -485,13 +581,15 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       // "health IT": beside a neighbor, since "it" alone is in every text.
       if (isIT(list[i])) {
         const beside = [list[i - 1], next].flatMap((near, side) => (near && plain(near) && !near.prefix && Math.abs(near.at - list[i].at) === 1
-          ? pluralForms(plain(near)).map(form => (side ? `"IT ${form}"` : `"${form} IT"`)) : []));
+          ? [...pluralForms(plain(near)), ...near.others].flatMap(form => ["IT", "information technology"].map(it => (side ? `"${it} ${form}"` : `"${form} ${it}"`))) : []));
         if (beside.length) {
+          const [near, side] = plain(list[i - 1]) && beside[0].endsWith('IT"') ? [plain(list[i - 1]), 0] : [plain(next), 1];
+          technology.push(...["IT", "information technology"].map(it => JSON.stringify(side ? `${it} ${near}` : `${near} ${it}`)));
           out.push(anyOf(beside));
           continue;
         }
       }
-      const own = anyOf(alternatives(parts, others, prefix, stemmed, {related: !quoted, heads: quoted}));
+      const own = anyOf(alternatives(parts, others, prefix, stemmed, {related: !quoted, heads: quoted || hyphenated}));
       // Two words side by side that are one compound: "health care" also finds "healthcare".
       const [first, second] = [plain(list[i]), plain(next)];
       const pair = first && second && !prefix && wanted.indexOf(next) === wanted.indexOf(list[i]) + 1 ? (first + second).toLowerCase() : "";
@@ -506,7 +604,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   let match = query(kept).join(" AND ");
   if (left.length) {
     // One NOT over all of them: a chain of NOTs nests, and FTS5 limits the depth.
-    const terms = left.flatMap(term => alternatives(term.parts, term.others, term.prefix, stemmed, {heads: term.quoted}));
+    const terms = left.flatMap(term => alternatives(term.parts, term.others, term.prefix, stemmed, {heads: term.quoted || term.hyphenated}));
     match = `(${match}) NOT ${anyOf([...new Set(terms)])}`;
     say("keywords_exclusion", `${searched === "attachments" ? "Attachments" : "Opportunities"} that mention ${[...new Set(left.map(term => JSON.stringify(term.shown)))].join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.${searched === "attachments" ? " Another attachment of the same opportunity may still mention it." : ""}`);
   }
@@ -514,5 +612,6 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     notes.unshift(note("keywords_or_ignored", `${[...ignored].join(" and ")} ${ignored.size === 1 ? "was" : "were"} ignored in keywords: every word must match. Run separate searches for alternatives.`));
   }
   const ifNone = kept.length > 1 ? [note("keywords_none_matched", `Nothing matched: every word in keywords is required${searched === "attachments" ? ", all in one attachment" : ""}. Try fewer words.`)] : [];
+  if (technology.length) ifNone.push(note("keywords_read_as", `IT in keywords was read as information technology and looked for right beside its neighbor: ${technology.join(" or ")}.`));
   return {match, notes, ifNone};
 }

@@ -43,7 +43,7 @@ const COLUMNS = ["position", "source", "folder", "name", "description", "mime", 
 /** Shown only for the files that have them: a file made before they were added has none. */
 const DETAILS = ["amendment", "marked_up", "page_state", "page_state_note", "replaced_by", "replaced_by_url"] as const;
 /** The layouts of the attachments file, its status and its bundles this code reads; one that names none is the first. */
-const LAYOUTS = ["1", "2"];
+const LAYOUTS = ["1", "2", "3"];
 
 const number = (value: unknown): number | null => (value === undefined || value === null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value));
 const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
@@ -138,7 +138,7 @@ function versions(files: Row[]): Map<Row, {rank: number | null; marked: boolean}
 }
 
 /** An opportunity's files as they are shown and numbered: the newest announcement first, then the older ones, then the rest,
- * newest first in each folder. A followed page stays right after the file that points to it. */
+ * newest day first in each folder and as Grants.gov lists them within a day. A followed page stays right after the file that points to it. */
 function inOrder(rows: Row[]): Row[] {
   const groups: Row[][] = [];
   for (const row of [...rows].sort((a, b) => a.position - b.position)) {
@@ -148,11 +148,11 @@ function inOrder(rows: Row[]): Row[] {
   }
   const about = versions(groups.map(([head]) => head));
   const place = (folder: unknown) => (ANNOUNCEMENT.includes(folder as string) ? 0 : 1);
-  const time = (row: Row): string => row.created_at ?? row.created ?? "";
+  const day = (row: Row): string => row.created ?? row.created_at?.slice(0, 10) ?? "";
   groups.sort(([a], [b]) => {
     const [x, y] = [about.get(a)!, about.get(b)!];
     return (x.rank ?? Infinity) - (y.rank ?? Infinity) || place(a.folder) - place(b.folder) || Number(x.marked) - Number(y.marked)
-      || (x.rank === null ? time(b).localeCompare(time(a)) : 0) || a.position - b.position;
+      || (x.rank === null ? day(b).localeCompare(day(a)) : 0) || a.position - b.position;
   });
   return groups.flatMap(group => group.map(row => {
     const {rank, marked} = about.get(group[0])!;
@@ -160,7 +160,41 @@ function inOrder(rows: Row[]): Row[] {
   })).map((row, position) => ({...row, position}));
 }
 
+/** When the file was last changed, where that is known and is not the day it was added. */
+const updated = (file: Row) => (file.updated && file.updated !== file.created ? {updated: file.updated as string} : {});
 const older = (file: Row): boolean => file.rank > 1;
+/** The followed page of an opportunity that says the announcement has expired, was archived or was replaced; null when another page does not. */
+export function outdatedPage(files: Row[]): Row | null {
+  const pages = files.filter(({source}) => source !== "grants_gov");
+  return pages.length && pages.every(({page_state}) => page_state) ? pages[0] : null;
+}
+const PAGE_STATES: Record<string, string> = {expired: "has expired", replaced: "has been replaced", archived: "is archived"};
+/** What that page says, for an opportunity Grants.gov still lists. */
+export function pageNote(page: Row, status: string): Note {
+  const other = page.replaced_by ? `${page.replaced_by}${page.replaced_by_url ? ` (${page.replaced_by_url})` : ""}` : null;
+  const says = PAGE_STATES[page.page_state] ?? "is no longer current";
+  return note("page_out_of_date", `The agency's own page for this announcement (${page.url ?? "see its attachments"}) says it ${says}${other === null ? "" : page.page_state === "replaced" ? ` by ${other}` : ` and gives ${other} as its replacement`}. `
+    + `Grants.gov still lists this opportunity as ${status === "forecasted" ? "a forecast" : "open"}, so check the agency's page${other === null ? "" : " and the replacement"} before applying.`);
+}
+/** Those pages, for some opportunities. An answer is complete without them, so a read that fails only says so to `failed`. */
+export async function outdatedPages(env: AttachmentsEnv & {ATTACHMENTS_FAILED?: () => void}, ids: number[]): Promise<Map<number, Row>> {
+  const db = env.ATTACHMENTS_DB;
+  if (!db || !ids.length) return new Map();
+  const result = await attempt("pages", async () => {
+    const [meta, rows] = await db.batch([db.prepare(META), db.prepare("SELECT * FROM attachments WHERE opportunity_id IN (SELECT value FROM json_each(?)) AND source <> 'grants_gov'").bind(JSON.stringify(ids))]);
+    loadedRun(meta.results);
+    return rows.results;
+  });
+  if (result.state !== "ok") {
+    if (result.state !== "none") env.ATTACHMENTS_FAILED?.();
+    return new Map();
+  }
+  return new Map(ids.flatMap((id): [number, Row][] => {
+    const page = outdatedPage(inOrder(result.value.filter(row => row.opportunity_id === id)));
+    return page ? [[id, page]] : [];
+  }));
+}
+
 /** The newest announcement of an opportunity that has older ones too, or null; the page it points to rather than the pointer. */
 function newest(files: Row[]): Row | null {
   if (!files.some(older)) return null;
@@ -275,8 +309,9 @@ function choose(files: Row[], args: Row): {file: Row; notes: Note[]} {
     `${found.length} attachments of this opportunity have this name, at positions ${found.map(({position}) => position).join(", ")}; this is the one at ${file.position}. Use attachment_index for another.`)]};
 }
 
-/** Whether a call asks for one attachment's text; refuses settings that need one. */
+/** Whether a call asks for one attachment's text; refuses settings that need one. A blank name beside an index is one left out. */
 export function asksForText(args: Row): boolean {
+  if (args.attachment_filename !== null && !args.attachment_filename.trim() && (args.attachment_index !== null || args.attachment_filename === "")) args.attachment_filename = null;
   if (args.attachment_index !== null && args.attachment_filename !== null) throw new ToolError("Pass attachment_index or attachment_filename, not both.");
   if (args.attachment_filename !== null && !args.attachment_filename.trim()) throw new ToolError("attachment_filename cannot be empty. Use a name from the attachments list, or attachment_index.");
   const asked = args.attachment_index !== null || args.attachment_filename !== null;
@@ -289,8 +324,8 @@ export function asksForText(args: Row): boolean {
 const DEFAULT_CHARS = 12_000;
 
 /** get_grant's attachments, the text asked for, and the notes on both. */
-export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; status: string; lastUpdated: string | null; page: string}, args: Row, wanted: boolean):
-  Promise<{fields: Record<string, Py>; notes: Note[]; failed: boolean}> {
+export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; status: string; lastUpdated: string | null; page: string; moreInformation: boolean}, args: Row, wanted: boolean):
+  Promise<{fields: Record<string, Py>; notes: Note[]; first?: Note; failed: boolean}> {
   const {state, run, files, absent, textOf} = await openAttachments(env, grant.id);
   const none: Record<string, Py> = wanted ? {attachment_text: null} : {};
   if (state !== "ok") return {fields: {attachments: null, ...none}, notes: [unread(state)], failed: state !== "none"};
@@ -302,9 +337,12 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
   if (open && run?.fileDate && grant.lastUpdated !== null && grant.lastUpdated >= run.fileDate) {
     notes.push(note("attachments_may_be_behind", `This opportunity was updated on ${grant.lastUpdated}, and its attachments may not have been read since. ${files.length ? "Newer ones may be missing here; see" : "If it has any, they are on"} its Grants.gov page: ${grant.page}`));
   } else if (!files.length) {
-    notes.push(open ? note("attachments_none", `No attachments were found for this opportunity when they were last checked. The full announcement may be on the agency's own site: see more_information and the Grants.gov page: ${grant.page}`)
+    notes.push(open ? note("attachments_none", `No attachments were found for this opportunity when they were last checked. The full announcement may be on the agency's own site: see ${grant.moreInformation ? "more_information and the" : "the"} Grants.gov page: ${grant.page}`)
       : note("attachments_not_covered", `Attachments are read for open and forecasted opportunities only, so none are here for this one. See its Grants.gov page: ${grant.page}`));
   }
+  const outdated = open ? outdatedPage(files) : null;
+  // What a reader is to know before anything else.
+  const first = outdated ? pageNote(outdated, grant.status) : undefined;
   const current = newest(files);
   if (current) {
     notes.push(note("attachment_versions", `This opportunity has more than one version of its announcement. The newest is the attachment at position ${current.position}: ${current.name}${current.created ? `, added ${current.created}` : ""}. `
@@ -314,23 +352,24 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
     ...Object.fromEntries(COLUMNS.map(column => [column, file[column] ?? null])),
     ...(file.folder_name && file.folder_name !== file.folder ? {folder_name: file.folder_name} : {}),
     ...Object.fromEntries(DETAILS.flatMap(column => (file[column] ? [[column, column === "marked_up" ? true : file[column]]] : []))),
+    ...updated(file),
     ...(older(file) ? {older_version: true} : {}),
   }));
   const attachments = {total: files.length, read_at: run?.readAt ?? null, files: list} as Py;
-  if (!wanted || !files.length) return {fields: {attachments, ...none}, notes, failed: false};
+  if (!wanted || !files.length) return {fields: {attachments, ...none}, notes, first, failed: false};
 
   const {file, notes: chosen} = choose(files, args);
   notes.push(...chosen);
   const about = {position: file.position, name: file.name, status: file.status};
   const read = file.status === "text" ? await attempt("text", () => textOf(file.position)) : null;
   if (read && (read.state !== "ok" || read.value === null)) {
-    return {fields: {attachments, attachment_text: null}, notes: [...notes, UNREADABLE()], failed: true};
+    return {fields: {attachments, attachment_text: null}, notes: [...notes, UNREADABLE()], first, failed: true};
   }
   if (!read) {
     const next = files[files.indexOf(file) + 1];
     const followed = file.status === "pointer" && next && next.source !== "grants_gov" && next.status === "text" ? ` The text of that page is the attachment at position ${next.position}.` : "";
     notes.push(note("attachment_has_no_text", `This attachment has no text here: ${whyNoText(file)}.${followed || ` Open the original${file.url ? `: ${file.url}` : ` on its Grants.gov page: ${grant.page}`}`}`));
-    return {fields: {attachments, attachment_text: {...about, reason: file.reason ?? null, text: null}}, notes, failed: false};
+    return {fields: {attachments, attachment_text: {...about, reason: file.reason ?? null, text: null}}, notes, first, failed: false};
   }
   const whole = (read as {value: string}).value;
   const total = lengthOf(whole);
@@ -342,7 +381,7 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
   else if (next !== null) notes.push(note("attachment_more_text", `Characters ${offset + 1} through ${end} of ${total}; ${total - end} remain. For the next part, call again with attachment_offset=${end}.`));
   return {fields: {attachments, attachment_text: {
     ...about, total_chars: total, offset, returned_chars: lengthOf(shown), remaining_chars: Math.max(0, total - end), next_offset: next, text: shown,
-  }}, notes, failed: false};
+  }}, notes, first, failed: false};
 }
 
 // ---------- get_data_status ----------
@@ -438,6 +477,10 @@ type Words = Map<string, {snippet: string; offset: number | null}>;
 export interface Shown {
   files: Row[];
   newest: Row | null;
+  /** Its matching files that are not among those. */
+  others: number[];
+  /** The followed page that says it is out of date. */
+  outdated: Row | null;
 }
 
 /** What to show for one page of results: each one's best matches, older versions of the announcement after the rest and
@@ -457,7 +500,8 @@ export async function shownMatches(db: Database, match: string, phrases: string 
       });
       const byMatch = (a: Row, b: Row) => a.score - b.score || a.position - b.position;
       matching.sort((a, b) => Number(older(a)) - Number(older(b)) || (older(a) ? a.position - b.position : Number(a.marked) - Number(b.marked) || byMatch(a, b)));
-      return [id, {files: matching.slice(0, FILES_SHOWN), newest: newest(listed)}];
+      return [id, {files: matching.slice(0, FILES_SHOWN), newest: newest(listed),
+        others: matching.slice(FILES_SHOWN).map(({position}) => position as number).sort((a, b) => a - b), outdated: outdatedPage(listed)}];
     }));
     const ids = [...new Set([...shown.values()].flatMap(({files}) => files.map(file => file.file_id as string)))];
     const read = async (query: string, wanted: string[]): Promise<Row[]> => (wanted.length ? (await db.prepare(
@@ -483,7 +527,7 @@ function passage({text, snippet}: Row): {snippet: string; offset: number | null}
 
 export function shownFiles({files}: Shown, words: Words, others: Map<string, number>): Py {
   return files.map(file => ({
-    position: file.position, name: file.name, folder: file.folder, source: file.source, created: file.created ?? null, chars: file.chars,
+    position: file.position, name: file.name, folder: file.folder, source: file.source, created: file.created ?? null, ...updated(file), chars: file.chars,
     ...(file.marked_up ? {marked_up: true} : {}), ...(file.page_state ? {page_state: file.page_state} : {}), ...(older(file) ? {older_version: true} : {}),
     match_offset: words.get(file.file_id)?.offset ?? null, snippet: words.get(file.file_id)?.snippet ?? null,
     ...(others.get(file.file_id)! > 1 ? {also_attached_to: others.get(file.file_id)! - 1} : {}),

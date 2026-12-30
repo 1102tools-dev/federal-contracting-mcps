@@ -333,6 +333,99 @@ test("what a page says of itself is shown", async () => {
   assert.equal((await search({keywords: "text"}, env)).results[0].attachments[0].page_state, "expired");
 });
 
+const PAGE = {source: "nih_guide", text: "Text."};
+test("an open opportunity whose own page says it is out of date says so first in get_grant, and on its row in every search", async () => {
+  const rows = [
+    {...PAGE, opportunity_id: 101, name: "Old", url: "https://grants.nih.gov/a", page_state: "expired", replaced_by: "PAR-25-148", replaced_by_url: "https://grants.nih.gov/b"},
+    {...PAGE, opportunity_id: 102, name: "Older", url: "https://nsf.gov/c", source: "nsf", page_state: "replaced", replaced_by: "NSF 26-525", replaced_by_url: null},
+    {...PAGE, opportunity_id: 103, name: "Oldest", url: "https://nsf.gov/d", source: "nsf", page_state: "archived"},
+    {...PAGE, opportunity_id: 104, name: "Current", url: "https://grants.nih.gov/e", page_state: null},
+    {...PAGE, opportunity_id: 105, name: "Expired", url: "https://grants.nih.gov/f", page_state: "expired"}, {...PAGE, opportunity_id: 105, name: "Its successor", url: "https://grants.nih.gov/g", page_state: null},
+  ];
+  const still = (id: string) => `Grants.gov still lists this opportunity as open, so check the agency's page${id} before applying.`;
+  const expected: Record<number, string> = {
+    101: `The agency's own page for this announcement (https://grants.nih.gov/a) says it has expired and gives PAR-25-148 (https://grants.nih.gov/b) as its replacement. ${still(" and the replacement")}`,
+    102: `The agency's own page for this announcement (https://nsf.gov/c) says it has been replaced by NSF 26-525. ${still(" and the replacement")}`,
+    103: `The agency's own page for this announcement (https://nsf.gov/d) says it is archived. ${still("")}`,
+  };
+  const env = over(rows, {schema_version: "2"});
+  const read = buildBucket(buildAttachments(":memory:", rows as any, {schema_version: "2"}));
+  const pageNotes = (notes: string[] = []) => notes.filter(text => /own page/.test(text));
+  for (const id of [101, 102, 103, 104, 105]) {
+    const wanted = expected[id] ? [expected[id]] : [];
+    for (const from of [env, {DB: main, ATTACHMENTS: read}]) {
+      const {notes} = await data("get_grant", {opportunity_id: id}, from);
+      assert.deepEqual(pageNotes(notes), wanted);
+      if (wanted.length) assert.equal(notes[0], wanted[0]);
+    }
+    for (const [name, args] of [["search_grants", {}], ["search_attachments", {keywords: "text"}]] as const) {
+      const row = (await data(name, args, env)).results.find((result: any) => result.opportunity_id === id);
+      assert.deepEqual(pageNotes(row.notes), wanted, `${name} ${id}`);
+    }
+  }
+  // A forecast is called one, and a search is whole when attachments are not there or cannot be read.
+  assert.match((await data("get_grant", {opportunity_id: 105}, over([rows[4]], {schema_version: "2"}))).notes[0], /still lists this opportunity as a forecast,/);
+  const plain = await data("search_grants", {}, {DB: main});
+  assert.deepEqual(await data("search_grants", {}, over([{...PAGE, opportunity_id: 101, name: "First layout"}])), plain);
+  await quiet(async () => {
+    let failed = 0;
+    const broken = {DB: main, ATTACHMENTS_DB: {batch: () => { throw new Error("unreadable"); }}, ATTACHMENTS_FAILED: () => { failed++; }};
+    assert.deepEqual(await data("search_grants", {}, broken), plain);
+    assert.equal(failed, 1, "that answer is not kept");
+  });
+});
+
+test("the third layout is read, with the day a file was changed shown when it is not the day it was added", async () => {
+  const row = {opportunity_id: 102, name: "Edited.pdf", text: "Deadline.", created: "2026-11-01"};
+  const env = over([{...row, updated: "2026-12-05"}, {...row, name: "Same.pdf", text: "Deadline too.", updated: "2026-11-01"}, {...row, name: "Never.pdf", text: "Deadline three.", updated: null}], {schema_version: "3"});
+  const byName = (files: any[]) => Object.fromEntries(files.map(({name, updated}) => [name, updated]));
+  const wanted = {"Edited.pdf": "2026-12-05", "Same.pdf": undefined, "Never.pdf": undefined};
+  assert.deepEqual(byName((await data("get_grant", {opportunity_id: 102}, env)).attachments.files), wanted);
+  assert.deepEqual(byName((await search({keywords: "deadline"}, env)).results[0].attachments), wanted);
+});
+
+test("files added on one day keep Grants.gov's order, newest day first", async () => {
+  const names = ["Appendix A.pdf", "Appendix B.pdf", "Appendix C.pdf"];
+  const rows = [...names.map((name, i) => ({opportunity_id: 101, name, folder: "Other Supporting Documents", created: "2026-12-01", created_at: `2026-12-01T12:00:0${i}Z`, text: name})),
+    {opportunity_id: 101, name: "Later.pdf", folder: "Other Supporting Documents", created: "2026-12-02", created_at: "2026-12-02T09:00:00Z", text: "Later"}];
+  assert.deepEqual((await data("get_grant", {opportunity_id: 101}, over(rows, {schema_version: "2"}))).attachments.files.map((f: any) => f.name), ["Later.pdf", ...names]);
+});
+
+test("matching files past those shown are named by position, and each result says who can apply and whether cost sharing is required", async () => {
+  const rows = [1, 2, 3, 4, 5].map(i => ({opportunity_id: 101, name: `${i}.pdf`, text: `Deadline ${"word ".repeat(i)}`}));
+  const [result] = (await search({keywords: "deadline"}, over(rows))).results;
+  assert.deepEqual([result.matching_attachments, result.attachments.length, result.other_matching_positions], [5, 3, [3, 4]]);
+  assert.deepEqual([result.eligibility.length, result.eligibility[0], result.cost_sharing], [3, "Public and State controlled institutions of higher education", false]);
+  assert.ok(!("other_matching_positions" in (await search({keywords: "deadline"}, over(rows.slice(0, 3)))).results[0]));
+});
+
+test("a blank attachment_filename counts as left out", async () => {
+  assert.equal((await data("get_grant", {opportunity_id: 101, attachment_index: 0, attachment_filename: ""})).attachment_text.position, 0);
+  assert.equal((await data("get_grant", {opportunity_id: 101, attachment_index: 0, attachment_filename: " "})).attachment_text.position, 0);
+  assert.ok(!("attachment_text" in await data("get_grant", {opportunity_id: 101, attachment_filename: ""})));
+});
+
+test("more_information is pointed to only when it holds something", async () => {
+  const db = buildDatabase();
+  addGrant(db, {id: 903, number: "MORE", title: "More", post_date: "2026-12-01", more_info_url: "https://example.gov"});
+  addGrant(db, {id: 904, number: "NONE", title: "None", post_date: "2026-12-01", more_info_url: " "});
+  const none = async (opportunity_id: number) => (await data("get_grant", {opportunity_id}, {DB: d1(db), ATTACHMENTS_DB: attachmentsD1()})).notes.find((text: string) => /^No attachments/.test(text));
+  assert.match(await none(903), /: see more_information and the Grants\.gov page: https/);
+  assert.match(await none(904), /: see the Grants\.gov page: https/);
+});
+
+test("an attachment search for Education says which matches are filed under another department, as search_grants does", async () => {
+  const db = buildDatabase();
+  const add = (id: number, agency_code: string, agency_name: string, top_agency_code: string) => addGrant(db, {id, number: `E-${id}`, title: "School", agency_code, agency_name, top_agency_code, top_agency_name: agency_name, post_date: "2026-12-02"});
+  add(905, "ED", "Department of Education", "ED");
+  add(906, "DOL-OPE", "Office of Postsecondary Education", "DOL");
+  add(907, "DOL-OPE", "Office of Postsecondary Education", "DOL");
+  const env = {DB: d1(db), ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", [905, 906].map(opportunity_id => ({opportunity_id, name: "a.pdf", text: `School ${opportunity_id}`}))))};
+  const answer = await search({keywords: "school", agency: "ED"}, env);
+  assert.equal(answer.total_matches, 2);
+  assert.ok(says(answer, /^1 of the matches is a Department of Education opportunity that Grants\.gov files under other departments' codes /));
+});
+
 // ---------- not read yet, not there, or laid out differently ----------
 
 test("an opportunity new in today's file, which attachments were not read for yet, does not say it has none", async () => {
@@ -368,7 +461,7 @@ test("a bundle missing from R2 reads as not readable right now, unless the statu
 });
 
 test("a file or bundle laid out in a way this code does not know says attachments are being updated, and the answer is not kept", async () => {
-  const newer = buildAttachments(":memory:", ATTACHMENTS, {schema_version: "3"});
+  const newer = buildAttachments(":memory:", ATTACHMENTS, {schema_version: "4"});
   await quiet(async lines => {
     for (const env of [{DB: main, ATTACHMENTS_DB: attachmentsD1(newer)}, {DB: main, ATTACHMENTS: buildBucket(newer)}]) {
       let kept = true;
@@ -385,7 +478,7 @@ test("a file or bundle laid out in a way this code does not know says attachment
     assert.deepEqual([...new Set(lines)], ['{"event":"attachments_failed","where":"layout"}']);
   });
   // The next layout is read already, and one that names none is the first.
-  for (const change of ["UPDATE meta SET value = '2' WHERE key = 'schema_version'", "DELETE FROM meta WHERE key = 'schema_version'"]) {
+  for (const change of ["UPDATE meta SET value = '2' WHERE key = 'schema_version'", "UPDATE meta SET value = '3' WHERE key = 'schema_version'", "DELETE FROM meta WHERE key = 'schema_version'"]) {
     const db = buildAttachments();
     db.exec(change);
     assert.equal((await data("get_grant", {opportunity_id: 101}, {DB: main, ATTACHMENTS_DB: attachmentsD1(db)})).attachments.total, 5);
@@ -407,7 +500,7 @@ test("/health says how fresh attachments are, and both copies give the same time
   const gone = {status: "missing", last_read_at: null, based_on_file_date: null};
   assert.deepEqual(await health({DB: main}), gone);
   await quiet(async () => {
-    assert.deepEqual(await health({DB: main, ATTACHMENTS_DB: attachmentsD1(at({schema_version: "3"}))}), gone);
+    assert.deepEqual(await health({DB: main, ATTACHMENTS_DB: attachmentsD1(at({schema_version: "4"}))}), gone);
     assert.deepEqual(await health({DB: main, ATTACHMENTS_DB: {prepare() { throw new Error("gone"); }}}), gone);
   });
 });
