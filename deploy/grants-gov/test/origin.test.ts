@@ -30,6 +30,8 @@ const post = (body: unknown, headers: Record<string, string> = {}) => new Reques
   headers: {"Content-Type": "application/json", Accept: "application/json, text/event-stream", "CF-Connecting-IP": "198.51.100.7", ...headers}, body: JSON.stringify(body)});
 const call = (name: string, args: Record<string, unknown> = {}) => post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name, arguments: args}});
 const UNAVAILABLE = (name: string) => `Error executing tool ${name}: Grants.gov data is temporarily unavailable. Try again shortly.`;
+/** Attachment search is the origin server's alone, so it is refused without trying to read D1. */
+const SEARCH_UNAVAILABLE = "Error executing tool search_attachments: Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments.";
 
 /** Runs with fetch replaced and the log held; returns the URLs asked for and the log lines. */
 async function withFetch<T>(fake: (url: string, init: RequestInit) => Promise<Response>, run: (urls: string[], logged: any[]) => Promise<T>): Promise<T> {
@@ -71,7 +73,7 @@ test("with the origin server down and no D1 to read, every tool says temporarily
     for (const [name, args] of [["search_grants", {}], ["get_grant", {opportunity_id: 1}], ["summarize_grants", {group_by: "agency"}], ["search_attachments", {keywords: "x"}], ["get_data_status", {}]] as const) {
       const res = await index.fetch(call(name, args), env(), ctx);
       const {result} = await res.json() as any;
-      assert.deepEqual([res.status, res.headers.get("X-1102tools-Backend"), result.isError, result.content[0].text], [200, "backup", true, UNAVAILABLE(name)]);
+      assert.deepEqual([res.status, res.headers.get("X-1102tools-Backend"), result.isError, result.content[0].text], [200, "backup", true, name === "search_attachments" ? SEARCH_UNAVAILABLE : UNAVAILABLE(name)]);
     }
     const modern = post({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "get_data_status", arguments: {},
       _meta: {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}},

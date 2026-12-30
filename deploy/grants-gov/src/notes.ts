@@ -42,7 +42,7 @@ export const NOTES = {
   others_left_out: /^\d+ more opportunit(?:y matches|ies match) the rest of this search but lists? only "Others" /,
   unrestricted_left_out: /^\d+ more opportunit(?:y matches|ies match) the rest of this search but (?:is|are) filed as Unrestricted /,
   no_close_date_left_out: /^closing_from and closing_to leave out opportunities with no close date/,
-  min_ceiling_left_out_blanks: /^min_award_ceiling left out \d+ /,
+  min_ceiling_left_out_blanks: /^(?:min_award_ceiling|max_award_ceiling|min_award_ceiling and max_award_ceiling) left out \d+ /,
   award_ceiling_placeholder: /^Grants\.gov has \$[\d,]+ as the award (?:ceiling|floor)(?: and \$1 as the award floor)?, which looks? like (?:a placeholder|placeholders), /,
   placeholder_ceilings_last: /^\d+ of the matches (?:has|have) an award ceiling that looks like a placeholder/,
   default_statuses: /^Only open \(posted\) and forecasted opportunities are included; /,

@@ -50,7 +50,7 @@ Tell your AI whether your school is public or private. Grants.gov lists them as 
 |---|---|
 | `search_grants` | Search opportunities by keyword, agency, CFDA number, applicant type, category, status, dates, award ceiling, and cost sharing |
 | `get_grant` | Read one opportunity in full: description, dates, who can apply, award amounts, cost sharing, agency contact, its Grants.gov link, and the text of its attachments |
-| `search_attachments` | Search inside the attachments of open and forecasted opportunities, such as full announcements and instructions |
+| `search_attachments` | Search inside the attachments of open and forecasted opportunities, such as full announcements and instructions, by keyword, agency, applicant type, dates, and award ceiling, or check one opportunity's attachments for several words at once |
 | `summarize_grants` | Count opportunities by agency, applicant type, category, status, posted year, or CFDA number |
 | `get_data_status` | Check the date of the Grants.gov file in use, how many opportunities it holds, and its limitations |
 

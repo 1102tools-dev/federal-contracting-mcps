@@ -210,7 +210,7 @@ test("ten common words on three million characters in 15 files stay well under t
 test("the settings as described, and what the log keeps of a call: the filter's name and the notes' codes", async () => {
   const {inputSchema: {properties}} = TOOLS.find(({name}) => name === "search_attachments")! as any;
   assert.deepEqual([properties.max_passages.default, properties.max_passages.minimum, properties.max_passages.maximum], [20, 1, 100]);
-  assert.deepEqual(FILTERS.search_attachments, ["agency", "keywords", "opportunity_id", "opportunity_number", "statuses"]);
+  assert.deepEqual(FILTERS.search_attachments, ["agency", "closing_from", "closing_to", "eligibility", "keywords", "max_award_ceiling", "min_award_ceiling", "opportunity_id", "opportunity_number", "posted_from", "posted_to", "statuses"]);
   const args = {keywords: WORDS, opportunity_id: 102, max_passages: 1};
   const label = outcome(JSON.stringify({method: "tools/call", params: {name: "search_attachments", arguments: args}}), JSON.stringify({result: await call(args)}));
   assert.equal(label, "size=1-9;filters=keywords,opportunity_id;notes=attachment_text_only,attachments_without_text,more_passages,words_not_found");

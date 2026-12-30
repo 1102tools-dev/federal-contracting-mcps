@@ -256,13 +256,17 @@ interface Query {
   ifNone: Note[];
   /** The condition for the statuses, which is among the conditions too. */
   status: Condition | null;
-  /** With a minimum award ceiling: every other condition, to count what the missing ceilings left out. */
+  /** With a minimum or maximum award ceiling: every other condition, to count what the missing ceilings left out. */
   unpriced: Condition[] | null;
+  /** The settings that ask for those ceilings, as the note names them. */
+  ceilings: string;
   /** The agencies matched, if any were asked for. */
   agency: Match | null;
+  /** Only these opportunities are looked at, one by one: their ids, as a JSON list. */
+  among?: string;
 }
 
-const NO_CEILING = {sql: `(g.award_ceiling IS NULL OR g.award_ceiling = 0 OR ${PLACEHOLDER_SQL})`, params: []};
+const NO_CEILING = `(g.award_ceiling IS NULL OR g.award_ceiling = 0 OR ${PLACEHOLDER_SQL})`;
 
 const inCodes = (codes: string[]): Condition => ({sql: "g.agency_code IN (SELECT value FROM json_each(?))", params: [JSON.stringify(codes)]});
 
@@ -312,12 +316,31 @@ function agencyNotes(text: string, match: Match, ref: Reference): Note[] {
   return notes;
 }
 
-function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: boolean): Query {
+interface Ranges {
+  posted: [string | null, string | null];
+  closing: [string | null, string | null];
+  /** 0 is no limit. */
+  least: number;
+  most: number;
+}
+
+/** The dates and award ceilings asked for, checked. */
+function rangesOf(args: Row, readAs: Note[] = []): Ranges {
+  const posted = dateRange(args, "posted_from", "posted_to", readAs);
+  const closing = dateRange(args, "closing_from", "closing_to", readAs);
+  const [least, most] = [args.min_award_ceiling ?? 0, args.max_award_ceiling ?? 0];
+  if (most > 0 && least > most) throw new ToolError(`min_award_ceiling must not be more than max_award_ceiling (got ${least} and ${most}).`);
+  return {posted, closing, least, most};
+}
+
+/** `picked`: the opportunities are few and known (`among`), so each one's codes are looked up rather than every opportunity with a code. */
+function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: boolean, picked = false): Query {
   const notes: Note[] = [];
   const conditions: Condition[] = [];
   const where = (sql: string, ...params: unknown[]) => conditions.push({sql, params});
   const listed = (table: string, codes: string[]) =>
-    where(`g.id IN (SELECT grant_id FROM ${table} WHERE code IN (${codes.map(() => "?").join(", ")}))`, ...codes);
+    where(picked ? `EXISTS (SELECT 1 FROM ${table} x WHERE x.grant_id = g.id AND x.code IN (${codes.map(() => "?").join(", ")}))`
+      : `g.id IN (SELECT grant_id FROM ${table} WHERE code IN (${codes.map(() => "?").join(", ")}))`, ...codes);
 
   for (const [field, code] of [["keywords", "keywords_blank"], ["agency", "agency_blank"], ["assistance_listing", "listing_blank"]] as const) {
     if (args[field] !== null && args[field].trim() === "") notes.push(note(code, `${field} was blank, so it was left out of the search.`));
@@ -365,28 +388,35 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   }
   if (args.categories) listed("grant_category", codesFor(ref, "category", "categories", "funding category", args.categories));
 
-  const [postedFrom, postedTo] = dateRange(args, "posted_from", "posted_to", notes);
+  const {posted: [postedFrom, postedTo], closing: [closingFrom, closingTo], least, most} = rangesOf(args, notes);
   if (postedFrom) where("g.post_date >= ?", postedFrom);
   if (postedTo) where("g.post_date <= ?", postedTo);
-  const [closingFrom, closingTo] = dateRange(args, "closing_from", "closing_to", notes);
   if (closingFrom || closingTo) {
     const forecasts = statuses.includes("forecasted");
     conditions.push(closingSql(closingFrom, closingTo, forecasts, today));
     notes.push(note("no_close_date_left_out", `closing_from and closing_to leave out opportunities with no close date.${forecasts ? " Forecasts have only an estimated close date, which can change; those whose estimate is in the range are included." : ""}`));
   }
   if (args.cost_sharing !== null) where("g.cost_sharing = ?", args.cost_sharing ? 1 : 0);
-  // A minimum of 0 is no minimum. Last, so every other condition is in `unpriced`.
-  const unpriced = args.min_award_ceiling > 0 ? [...conditions, NO_CEILING] : null;
-  if (unpriced) where(`${STATED_SQL} AND g.award_ceiling >= ?`, args.min_award_ceiling);
+  // Last, so every other condition is in `unpriced`. "+" keeps the planner off the ceilings' index, which holds every archived
+  // opportunity too: without those, the statuses' own index reads far fewer rows.
+  const ceiling = (sql: string) => statuses.includes("archived") ? sql : sql.replaceAll("g.award_ceiling", "+g.award_ceiling");
+  const unpriced = least > 0 || most > 0 ? [...conditions, {sql: ceiling(NO_CEILING), params: []}] : null;
+  if (unpriced) where(ceiling(STATED_SQL));
+  if (least > 0) where(ceiling("g.award_ceiling >= ?"), least);
+  if (most > 0) where(ceiling("g.award_ceiling <= ?"), most);
+  const ceilings = [...(least > 0 ? ["min_award_ceiling"] : []), ...(most > 0 ? ["max_award_ceiling"] : [])].join(" and ");
   if (defaultStatuses) notes.push(note("default_statuses", 'Only open (posted) and forecasted opportunities are included; set statuses to include "closed" or "archived" ones.'));
-  return {match, percents, conditions, statuses, status, notes, ifNone, unpriced, agency};
+  return {match, percents, conditions, statuses, status, notes, ifNone, unpriced, ceilings, agency};
 }
 
-/** "WHERE ..." and its values, keywords included as a condition on g.id. */
+/** The opportunities to look at, as g. With `among`, CROSS JOIN reads those alone, whatever the planner thinks of the filters. */
+const fromSql = ({among}: Query): string => among === undefined ? "FROM grants g" : "FROM json_each(?) j CROSS JOIN grants g ON g.id = j.value";
+
+/** "WHERE ..." and the values of fromSql and it, keywords included as a condition on g.id. */
 function whereSql(query: Query, conditions = query.conditions): Condition {
   const all = [...conditions];
   if (query.match !== null) all.push({sql: "g.id IN (SELECT rowid FROM grants_fts WHERE grants_fts MATCH ?)", params: [query.match]});
-  return {sql: all.length ? ` WHERE ${all.map(c => c.sql).join(" AND ")}` : "", params: all.flatMap(c => c.params)};
+  return {sql: all.length ? ` WHERE ${all.map(c => c.sql).join(" AND ")}` : "", params: [...(query.among === undefined ? [] : [query.among]), ...all.flatMap(c => c.params)]};
 }
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
@@ -408,7 +438,7 @@ function applicantCount(db: Database, query: Query): Extra[] {
   const where = whereSql(query, query.conditions.filter(({applicants}) => !applicants));
   return [{
     statement: db.prepare(`SELECT (SELECT CASE WHEN MAX(e.code IN (${codes.map(() => "?").join(", ")})) THEN '' WHEN MAX(e.code = '99') THEN '99' WHEN COUNT(*) = 1 THEN MAX(e.code) ELSE '' END `
-      + `FROM grant_eligibility e WHERE e.grant_id = g.id) AS only, COUNT(*) AS n FROM grants g${where.sql} GROUP BY 1`).bind(...codes, ...where.params),
+      + `FROM grant_eligibility e WHERE e.grant_id = g.id) AS only, COUNT(*) AS n ${fromSql(query)}${where.sql} GROUP BY 1`).bind(...codes, ...where.params),
     notes: rows => {
       const left = (code: string): number => rows.find(({only}) => only === code)?.n ?? 0;
       const [others, unrestricted] = [left("25"), left("99")];
@@ -422,13 +452,13 @@ function applicantCount(db: Database, query: Query): Extra[] {
   }];
 }
 
-/** What a minimum award ceiling left out for having none. */
+/** What a minimum or maximum award ceiling left out for having none. */
 function unpricedCount(db: Database, query: Query): Extra[] {
   if (!query.unpriced) return [];
   const where = whereSql(query, query.unpriced);
   return [{
-    statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
-    note: n => note("min_ceiling_left_out_blanks", `min_award_ceiling left out ${plural(n, "opportunity that matches", "opportunities that match")} the other filters but ${n === 1 ? "gives" : "give"} no award ceiling (blank, $0, or a placeholder such as $1 or $999,999,999).`),
+    statement: db.prepare(`SELECT COUNT(*) AS n ${fromSql(query)}${where.sql}`).bind(...where.params),
+    note: n => note("min_ceiling_left_out_blanks", `${query.ceilings} left out ${plural(n, "opportunity that matches", "opportunities that match")} the other filters but ${n === 1 ? "gives" : "give"} no award ceiling (blank, $0, or a placeholder such as $1 or $999,999,999).`),
   }];
 }
 
@@ -461,7 +491,7 @@ function elsewhereCount(db: Database, query: Query): Extra[] {
     const codes = all.filter(code => whole.has(code));
     const where = whereSql(query, [...query.conditions, inCodes(codes)]);
     return {
-      statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
+      statement: db.prepare(`SELECT COUNT(*) AS n ${fromSql(query)}${where.sql}`).bind(...where.params),
       note: n => note("agency_filed_elsewhere", `${n} of the matches ${n === 1 ? "is a" : "are"} ${ELSEWHERE_NAMES[top]} ${n === 1 ? "opportunity" : "opportunities"} that Grants.gov files under other departments' codes (${codes.join(", ")}).`),
     };
   });
@@ -787,7 +817,10 @@ async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv
 
 /** buildQuery's filters, all left out. */
 const NO_FILTERS = {keywords: null, agency: null, assistance_listing: null, funding_instruments: null, eligibility: null, categories: null,
-  posted_from: null, posted_to: null, closing_from: null, closing_to: null, min_award_ceiling: null, cost_sharing: null};
+  posted_from: null, posted_to: null, closing_from: null, closing_to: null, min_award_ceiling: null, max_award_ceiling: null, cost_sharing: null};
+/** The filters of search_attachments; `keywords` is for the attachments. */
+const attachmentFilters = ({agency, eligibility, statuses, posted_from, posted_to, closing_from, closing_to, min_award_ceiling, max_award_ceiling}: Row): Row =>
+  ({...NO_FILTERS, agency, eligibility, statuses, posted_from, posted_to, closing_from, closing_to, min_award_ceiling, max_award_ceiling});
 
 /** What is in quotes in some keywords, as a query that any of it matches, or null. A phrase to leave out can be among
  * them: no attachment found has it, so it changes nothing. */
@@ -830,6 +863,7 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
   const {limit, offset} = args;
   const {words, notes: keywordNotes, ifNone} = keywordQuery(args.keywords, false, "attachments", true);
   if (words.length > MAX_WORDS) throw new ToolError(`keywords has ${words.length} words and phrases. For one opportunity, use at most ${MAX_WORDS} in a call.`);
+  rangesOf(args);
   if (!env.ATTACHMENTS_DB) {
     // Before the first read: D1 bills by rows read.
     env.ATTACHMENTS_FAILED?.();
@@ -845,16 +879,19 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
     const [{row}] = grants;
     throw new ToolError(`The text of attachments covers open and forecasted opportunities only, and this one is ${statusOf(row, today)}. Open its attachments on its Grants.gov page: ${pageOf(row.id)}`);
   }
+  const query = buildQuery(attachmentFilters(args), ref, today, false, true);
   const read = await insideAttachments(env.ATTACHMENTS_DB, words, open.map(({row}) => row.id));
   if (read.state !== "ok") {
     if (read.state !== "none") env.ATTACHMENTS_FAILED?.();
     throw searchFailed(read.state);
   }
-  const query = buildQuery({...NO_FILTERS, agency: args.agency, statuses: args.statuses}, ref, today, false);
-  const where = whereSql(query);
-  const {results} = await db.prepare(`SELECT g.id FROM json_each(?) j JOIN grants g ON g.id = j.value${where.sql}`).bind(JSON.stringify(open.map(({row}) => row.id)), ...where.params).all();
-  const kept = new Set(results.map(({id}) => id));
   const found = read.inside.filter(({matching}) => matching.length);
+  const filtered = {...query, among: JSON.stringify(found.map(({id}) => id))};
+  const where = whereSql(filtered);
+  const extras = [...applicantCount(db, filtered), ...unpricedCount(db, filtered)];
+  const [{results}, ...counted] = await db.batch([db.prepare(`SELECT g.id ${fromSql(filtered)}${where.sql}`).bind(...where.params), ...extras.map(({statement}) => statement)]);
+  const extra = extraNotes(extras, counted);
+  const kept = new Set(results.map(({id}) => id));
   const matches = found.filter(({id}) => kept.has(id));
   const total = matches.length;
   const page = matches.slice(offset, offset + limit);
@@ -881,8 +918,8 @@ async function searchInside(db: Database, args: Row, one: {id: number | null; nu
       return n ? [note("attachments_without_text", `${n} of this opportunity's ${plural(files.length, "attachment", "attachments")} ${n === 1 ? "has" : "have"} no text here, so ${n === 1 ? "it was" : "they were"} not searched: `
         + `${n === 1 ? "position" : "positions"} ${[...(n > 2 ? [positions.slice(0, -2).join(", ")] : []), positions.slice(-2).join(" and ")].join(", ")}. Open ${n === 1 ? "it" : "them"} on its Grants.gov page: ${pageOf(id)}`)] : [];
     }),
-    ...keywordNotes, ...query.notes, ...(found.length ? [] : ifNone),
-    ...(found.length && !total && !noAgency(query) ? [note("filters_none_matched", "The keywords match attachments, but the other filters leave out every opportunity that has them. Change or remove a filter rather than the keywords.")] : []),
+    ...keywordNotes, ...query.notes, ...extra, ...(found.length ? [] : ifNone),
+    ...(found.length && !total && !extra.length && !noAgency(query) ? [note("filters_none_matched", "The keywords match attachments, but the other filters leave out every opportunity that has them. Change or remove a filter rather than the keywords.")] : []),
     ...versionNotes(versioned),
     TEXT_ONLY,
   ];
@@ -909,23 +946,25 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   if (args.max_passages !== DEFAULT_PASSAGES) throw new ToolError("max_passages requires opportunity_id or opportunity_number.");
   // The attachments' own index always holds whole words.
   const {match, notes: keywordNotes, ifNone} = keywordQuery(args.keywords, false, "attachments");
-  const today = easternToday();
-  const ref = await reference(db);
+  rangesOf(args);
   if (!env.ATTACHMENTS_DB) {
-    // For as long as the origin server cannot answer, which can be a minute.
+    // For as long as the origin server cannot answer, which can be a minute. Before the first read: D1 bills by rows read.
     env.ATTACHMENTS_FAILED?.();
     throw searchFailed("failed");
   }
+  const today = easternToday();
+  const ref = await reference(db);
+  const query = buildQuery(attachmentFilters(args), ref, today, false, true);
   const hits = await findAttachments(env.ATTACHMENTS_DB, match);
   if (hits.state !== "ok") {
     if (hits.state !== "none") env.ATTACHMENTS_FAILED?.();
     throw searchFailed(hits.state);
   }
-  const query = buildQuery({...NO_FILTERS, agency: args.agency, statuses: args.statuses}, ref, today, false);
-  const ids = JSON.stringify([...hits.found.keys()]);
-  const elsewhere = elsewhereCount(db, {...query, conditions: [...query.conditions, {sql: "g.id IN (SELECT value FROM json_each(?))", params: [ids]}]});
-  const [{results}, ...counted] = await db.batch([db.prepare(`SELECT g.id FROM json_each(?) j JOIN grants g ON g.id = j.value${whereSql(query).sql}`).bind(ids, ...whereSql(query).params),
-    ...elsewhere.map(({statement}) => statement)]);
+  const filtered = {...query, among: JSON.stringify([...hits.found.keys()])};
+  const where = whereSql(filtered);
+  const extras = [...elsewhereCount(db, filtered), ...applicantCount(db, filtered), ...unpricedCount(db, filtered)];
+  const [{results}, ...counted] = await db.batch([db.prepare(`SELECT g.id ${fromSql(filtered)}${where.sql}`).bind(...where.params), ...extras.map(({statement}) => statement)]);
+  const extra = extraNotes(extras, counted);
   const ranked = rank(new Map(results.map(({id}) => [id as number, hits.found.get(id)!])));
   const total = ranked.length;
   const page = ranked.slice(offset, offset + limit);
@@ -942,13 +981,13 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const nextOffset = page.length && end < total && end <= MAX_OFFSET ? end : null;
   const versioned = [...matches.shown.values()].filter(({newest}) => newest).length;
   const repeats = ranked.filter(({repeat}) => repeat).length;
-  const none = total || noAgency(query) ? [] : !hits.found.size ? ifNone
+  const none = total || extra.length || noAgency(query) ? [] : !hits.found.size ? ifNone
     : [note("filters_none_matched", "The keywords match attachments, but the other filters leave out every opportunity that has them. Change or remove a filter rather than the keywords.")];
   const notes = [
     ...staleNotes(ref.fileDate, today),
     ...(nextOffset !== null ? [note("more_pages", `Showing ${offset + 1} through ${end} of ${total}; call again with offset=${end} for more.`)] : []),
     ...(!page.length && total ? [note("offset_past_end", `offset ${offset} is past the last of ${total} matches.`)] : []),
-    ...keywordNotes, ...query.notes, ...extraNotes(elsewhere, counted), ...none,
+    ...keywordNotes, ...query.notes, ...extra, ...none,
     ...(repeats ? [note("attachments_shared", `${plural(repeats, "opportunity matches only through a file that is also attached to one", "opportunities match only through files that are also attached to ones")} ranked higher, such as a standard form; ${repeats === 1 ? "it comes" : "they come"} last.`)] : []),
     ...versionNotes(versioned),
     TEXT_ONLY,
