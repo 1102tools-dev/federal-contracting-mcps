@@ -22,7 +22,10 @@ export interface Schema {
   maxItems?: number;
 }
 
-const INT_TEXT = /^[+-]?\d{1,15}$/;
+const INT_TEXT = /^[+-]?\d+$/;
+
+/** Funding instruments as the search setting names them, and the code Grants.gov has for each, which summarize_grants gives. */
+export const INSTRUMENTS: Record<string, string> = {grant: "G", cooperative_agreement: "CA", procurement_contract: "PC", other: "O"};
 
 /** A value quoted back, cut when long. */
 export function quoted(value: unknown): string {
@@ -35,6 +38,13 @@ const wrong = (loc: string, kind: string, value: unknown) => new ToolError(`'${l
 /** "Closed", "Cooperative Agreement" and "closing-soonest" as the choice's own spelling. */
 const choiceKey = (text: string) => text.trim().toLowerCase().replace(/[\s-]+/g, "_");
 
+/** What to send in place of an empty list: leaving a setting out is no filter only when it has no default. */
+function emptyList(loc: string, schema: Schema): string {
+  const [usual, all] = [schema.default as string[] | undefined, schema.items?.enum ?? []];
+  if (!usual) return "Leave it out for no filter.";
+  return `Leave it out to search ${usual.join(" and ")} opportunities${all.length > usual.length ? `, or list every one to search all ${loc}: ${JSON.stringify(all).replaceAll(",", ", ")}` : ", which are all it takes"}.`;
+}
+
 function check(value: unknown, schema: Schema, loc: string): unknown {
   switch (schema.type) {
     case "string": {
@@ -42,6 +52,9 @@ function check(value: unknown, schema: Schema, loc: string): unknown {
       if (loc === "eligibility" && typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
       if (typeof value !== "string") throw wrong(loc, "text", value);
       if (schema.enum) {
+        // Kept as the code, so the answer can say how it was read.
+        const code = value.trim().toUpperCase();
+        if (loc === "funding_instruments" && Object.values(INSTRUMENTS).includes(code)) return code;
         const match = schema.enum.find(choice => choice === choiceKey(value));
         if (!match) throw wrong(loc, `one of: ${schema.enum.join(", ")}`, value);
         return match;
@@ -52,11 +65,12 @@ function check(value: unknown, schema: Schema, loc: string): unknown {
       return value;
     }
     case "integer": {
-      const number = typeof value === "string" && INT_TEXT.test(value.trim()) ? Number(value) : value instanceof PyFloat ? value.value : value;
-      if (typeof number !== "number" || !Number.isSafeInteger(number)) throw wrong(loc, "a whole number", value);
+      const number = (typeof value === "string" && INT_TEXT.test(value.trim())) || typeof value === "bigint" ? Number(value) : value instanceof PyFloat ? value.value : value;
+      if (typeof number !== "number" || !(Number.isInteger(number) || Math.abs(number) === Infinity)) throw wrong(loc, "a whole number", value);
       const {minimum, maximum} = schema;
       if (minimum !== undefined && maximum !== undefined && (number < minimum || number > maximum)) throw wrong(loc, `between ${minimum} and ${maximum}`, value);
       if (minimum !== undefined && number < minimum) throw wrong(loc, `at least ${minimum}`, value);
+      if (!Number.isSafeInteger(number)) throw new ToolError(`'${loc}' is out of range: the number is too ${number > 0 ? "large" : "small"} (got ${quoted(value)}).`);
       return number;
     }
     case "boolean": {
@@ -75,7 +89,7 @@ function check(value: unknown, schema: Schema, loc: string): unknown {
         } catch {}
       }
       if (!Array.isArray(list)) throw wrong(loc, "a list", value);
-      if (!list.length) throw new ToolError(`'${loc}' was passed as an empty list. Leave it out for no filter.`);
+      if (!list.length) throw new ToolError(`'${loc}' was passed as an empty list. ${emptyList(loc, schema)}`);
       if (schema.maxItems !== undefined && list.length > schema.maxItems) throw new ToolError(`'${loc}' accepts at most ${schema.maxItems} values.`);
       return [...new Set(list.map(item => check(item, schema.items!, loc)))];
     }

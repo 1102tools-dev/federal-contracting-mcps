@@ -43,6 +43,7 @@ function fullDatabase(): DatabaseSync {
   add(8004, "DOI-BOR", "Water Office", "DOI", "Department of the Interior");
   add(8005, "DOI-USGS1", "Water Survey", "DOI", "Department of the Interior");
   addGrant(db, {id: 8006, number: "OTHERS", title: "Others only", post_date: "2026-12-02", eligibility: ["25"]});
+  addGrant(db, {id: 8007, number: "FILLED", title: "Placeholder ceiling", post_date: "2026-12-02", award_ceiling: 999_999_999});
   db.exec("COMMIT");
   return db;
 }
@@ -54,6 +55,7 @@ const CALLS: [string, object][] = [
   search({keywords: "grants for cancer"}), search({keywords: "cancer -lung"}), search({keywords: "cancer OR lung | heart NEAR brain"}), search({keywords: "cancer|lung"}),
   ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer', "don't stop cancer", '"cancer* research"', "cancer zebra", "cancer 'lung care'", "no cost sharing"].map(keywords => search({keywords})),
   search({keywords: "cancer", agency: "DOE"}), search({eligibility: ["universities"]}),
+  search({funding_instruments: ["G"], posted_from: "2026"}), search({sort: "largest_award"}), search({keywords: "10% cancer"}),
   search({eligibility: ["06"]}), search({closing_from: "2026-12-29"}), search({min_award_ceiling: 1}), search({limit: 1}), search({offset: 5000, limit: 100, statuses: ALL}),
   search({offset: 50, keywords: "cancer"}), search({statuses: ["forecasted"]}), search({keywords: "LONG"}),
   ...[101, 103, 105, 8000, 8001].map((opportunity_id): [string, object] => ["get_grant", {opportunity_id}]), ["get_grant", {opportunity_number: "SAME-1"}], ["get_grant", {opportunity_number: "dup-1"}],

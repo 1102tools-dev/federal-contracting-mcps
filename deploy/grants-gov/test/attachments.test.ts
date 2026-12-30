@@ -457,7 +457,9 @@ test("a bundle missing from R2 reads as not readable right now, unless the statu
   assert.deepEqual([answer.attachments.total, kept], [0, true]);
   assert.ok(says(answer, /^No attachments were found/));
   // An archived opportunity is never covered, whatever is missing.
-  assert.ok(says((await at(109, {opportunity_ids: undefined})).answer, /^Attachments are read for open and forecasted/));
+  assert.ok(says(await data("get_grant", {opportunity_id: 109}, {DB: main, ATTACHMENTS: buildBucket(undefined, {opportunity_ids: undefined} as any)}), /^Attachments are read for open and forecasted/));
+  const asked = await call("get_grant", {opportunity_id: 109, attachment_index: 0}, {DB: main, ATTACHMENTS: buildBucket(undefined, {opportunity_ids: undefined} as any)});
+  assert.match(asked.content[0].text, /attachment_index supports only open and forecasted opportunities/);
 });
 
 test("a file or bundle laid out in a way this code does not know says attachments are being updated, and the answer is not kept", async () => {
