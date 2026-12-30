@@ -209,7 +209,7 @@ test("an unknown applicant type or category lists the valid ones", async () => {
 test("date, award and cost-sharing filters, inclusive at both ends", async () => {
   assert.deepEqual(await sorted({posted_from: "2026-12-01", posted_to: "2026-12-15"}), [102, 104]);
   assert.deepEqual(await sorted({closing_from: TODAY, closing_to: "2027-01-10"}), [101, 104]);
-  assert.ok((await data("search_grants", {closing_to: "2027-01-10"})).notes[0].endsWith("including forecasts, which have only an estimated one."));
+  assert.ok((await data("search_grants", {closing_to: "2027-01-10"})).notes[0].endsWith("those whose estimate is in the range are included."));
   assert.deepEqual(await sorted({min_award_ceiling: 500000}), [101, 102, 104]);
   assert.deepEqual(await sorted({cost_sharing: true}), [103, 104]);
   assert.deepEqual(await sorted({cost_sharing: false}), [101, 102, 105], "106 doesn't say");

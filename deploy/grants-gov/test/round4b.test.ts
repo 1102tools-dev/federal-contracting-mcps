@@ -158,3 +158,32 @@ test("the note on versions gives the day a file was replaced, not only the day i
   assert.match(await at({created: "2026-07-09", updated: "2026-10-09"}), /^This opportunity has more than one version of its announcement\. The newest is the attachment at position 0: Revised\.pdf, added 2026-07-09 and updated 2026-10-09\. Those marked/);
   assert.match(await at({created: "2026-10-09", updated: null}), /: Revised\.pdf, added 2026-10-09\. Those marked/);
 });
+
+test("closing_from and closing_to find forecasts by their estimated close date, marked as estimated (every forecast was left out)", async () => {
+  const sqlite = buildDatabase();
+  const add = (id: number, more: object) => addGrant(sqlite, {id, number: `C-${id}`, title: "Planned", record_type: "forecast", post_date: "2026-12-01", ...more});
+  add(601, {est_close_date: "2027-01-15", est_post_date: "2027-01-02"});
+  add(602, {est_close_date: "2027-03-31", archive_date: "2027-12-01"});
+  add(603, {est_close_date: "2027-01-20", archive_date: "2026-12-01"}); // archived
+  add(604, {});
+  const find = async (args: object) => await data("search_grants", {closing_from: "2027-01-01", closing_to: "2027-04-01", ...args}, sqlite);
+  const answer = await find({sort: "closing_soonest"});
+  // Close dates first, then forecasts by their estimates.
+  assert.deepEqual(ids(answer), [104, 102, 601, 602, 105]);
+  assert.ok(answer.notes.includes("closing_from and closing_to leave out opportunities with no close date. Forecasts have only an estimated close date, which can change; those whose estimate is in the range are included."));
+  const forecast = answer.results[2];
+  assert.deepEqual([forecast.close_date, forecast.estimated_post_date, forecast.estimated_close_date], [null, "2027-01-02", "2027-01-15"]);
+  assert.match(forecast.notes[0], /^This is a forecast, not an open opportunity\. .*Estimated close date: 2027-01-15\.$/);
+  assert.ok(!("estimated_close_date" in answer.results[0]), "a posted opportunity has none");
+  // Posted opportunities are found as before, and forecasts only where they are asked for.
+  const posted = await find({statuses: ["posted"]});
+  assert.deepEqual(ids(posted), [104, 102]);
+  assert.ok(posted.notes.includes("closing_from and closing_to leave out opportunities with no close date."));
+  assert.deepEqual(ids(await find({statuses: ["forecasted"]})), [601, 602, 105]);
+  assert.deepEqual(ids(await find({statuses: ["forecasted"], closing_from: null, closing_to: "2027-02-01"})), [601]);
+  assert.deepEqual(ids(await find({statuses: ALL})).sort(), [102, 104, 105, 601, 602]);
+  assert.equal((await data("summarize_grants", {group_by: "status", closing_from: "2027-01-01", closing_to: "2027-04-01"}, sqlite)).total_matches, 5);
+  // The whole record has them in its forecast object only.
+  const record = await data("get_grant", {opportunity_id: 601}, sqlite);
+  assert.ok(!("estimated_close_date" in record) && record.forecast.estimated_close_date === "2027-01-15");
+});

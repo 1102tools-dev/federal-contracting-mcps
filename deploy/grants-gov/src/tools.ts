@@ -229,6 +229,16 @@ function statusSql(statuses: string[], today: string): Condition | null {
 
 // ---------- shared filters ----------
 
+/** The condition for closing_from and closing_to. A forecast has no close date, so its estimated one counts, while it is still a
+ * forecast. Each part of the OR starts from the columns of an index, so no combination of statuses reads the whole table. */
+function closingSql(from: string | null, to: string | null, forecasts: boolean, today: string): Condition {
+  const range = (column: string) => [...(from ? [`g.${column} >= ?`] : []), ...(to ? [`g.${column} <= ?`] : [])].join(" AND ");
+  const dates = [from, to].filter(date => date !== null);
+  if (!forecasts) return {sql: range("close_date"), params: dates};
+  const estimated = `g.record_type = 'forecast' AND ${range("est_close_date")}`;
+  return {sql: `((${range("close_date")}) OR (g.archive_date IS NULL AND ${estimated}) OR (g.archive_date >= ? AND ${estimated}))`, params: [...dates, ...dates, today, ...dates]};
+}
+
 interface Query {
   match: string | null;
   conditions: Condition[];
@@ -350,10 +360,10 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   if (postedFrom) where("g.post_date >= ?", postedFrom);
   if (postedTo) where("g.post_date <= ?", postedTo);
   const [closingFrom, closingTo] = dateRange(args, "closing_from", "closing_to", notes);
-  if (closingFrom) where("g.close_date >= ?", closingFrom);
-  if (closingTo) where("g.close_date <= ?", closingTo);
   if (closingFrom || closingTo) {
-    notes.push(note("no_close_date_left_out", `closing_from and closing_to leave out opportunities with no close date${statuses.includes("forecasted") ? ", including forecasts, which have only an estimated one" : ""}.`));
+    const forecasts = statuses.includes("forecasted");
+    conditions.push(closingSql(closingFrom, closingTo, forecasts, today));
+    notes.push(note("no_close_date_left_out", `closing_from and closing_to leave out opportunities with no close date.${forecasts ? " Forecasts have only an estimated close date, which can change; those whose estimate is in the range are included." : ""}`));
   }
   if (args.cost_sharing !== null) where("g.cost_sharing = ?", args.cost_sharing ? 1 : 0);
   // A minimum of 0 is no minimum. Last, so every other condition is in `unpriced`.
@@ -547,6 +557,8 @@ function summary({row, lists}: {row: Row; lists: Record<string, string[]>}, ref:
     top_agency: row.top_agency_name ?? row.top_agency_code,
     posted_date: row.post_date,
     close_date: row.close_date,
+    // As get_grant's forecast object names them.
+    ...(row.record_type === "forecast" ? {estimated_post_date: row.est_post_date, estimated_close_date: row.est_close_date} : {}),
     archive_date: row.archive_date,
     last_updated: row.last_updated,
     funding_instruments: lists.instrument.map(code => labelOf(ref, "instrument", code)),
@@ -675,7 +687,8 @@ async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv
     throw new ToolError(`No opportunity with ${asked} is in Grants.gov's public daily file of ${ref.fileDate}. Check it against search_grants results.`);
   }
   const {row} = grant;
-  const {notes, ...fields} = summary(grant, ref, today);
+  // Its forecast object has the estimated dates.
+  const {notes, estimated_post_date: _posting, estimated_close_date: _closing, ...fields} = summary(grant, ref, today);
   if (row.opportunity_category_explanation) (notes as Note[]).push(note("category_explanation", `Opportunity category explanation: ${row.opportunity_category_explanation}`));
   const cutOff = Object.keys(TEXT_LIMITS).filter(column => column !== "title" && maybeCut(column, row[column]));
   if (cutOff.length) {
