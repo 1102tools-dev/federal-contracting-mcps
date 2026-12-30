@@ -1,6 +1,6 @@
 # SAM.gov MCP (`sam-gov-mcp`)
 
-[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![hosted: 6 tools](https://img.shields.io/badge/hosted-6%20tools-007a59?labelColor=172f2a)](#two-editions-hosted-or-full) [![local: 20 tools](https://img.shields.io/badge/local-20%20tools-007a59?labelColor=172f2a)](#two-editions-hosted-or-full)
+[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](license) [![hosted: 7 tools](https://img.shields.io/badge/hosted-7%20tools-007a59?labelColor=172f2a)](#two-editions-hosted-or-full) [![local: 20 tools](https://img.shields.io/badge/local-20%20tools-007a59?labelColor=172f2a)](#two-editions-hosted-or-full)
 
 <!-- mcp-name: com.1102tools/sam-gov-mcp -->
 
@@ -17,7 +17,7 @@ Also free on the web: [SAM.gov Explorer](https://1102tools.com/sam-explorer) · 
 
 ## Two editions: hosted or full
 
-| | Hosted (6 tools) | Local full edition (20 tools) |
+| | Hosted (7 tools) | Local full edition (20 tools) |
 |---|---|---|
 | API key | None | Free SAM.gov key (`SAM_API_KEY`, expires every 90 days) |
 | Opportunities | 6 years of history, plus 90 days of active attachments (extracted text from public PDF, DOCX, XLSX, and ZIP files, including OCR on scanned PDFs), J&As, award notices, daily edit history | Live SAM.gov Opportunities API (active notices only; no 6-year archive or attachment text) |
@@ -36,9 +36,10 @@ Hosted answers include source file names and dates. Extracted attachment text co
 
 ## Tools
 
-### Hosted (6 tools, no key)
+### Hosted (7 tools, no key)
 
 - **Opportunities:** `search_opportunities`, `get_opportunity`, `summarize_opportunities`
+- **Attachments:** `search_attachments`
 - **Entities & exclusions:** `search_entities`, `search_exclusions`
 - **Freshness:** `get_data_status`
 

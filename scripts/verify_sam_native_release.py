@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 USER_AGENT = "1102tools-sam-native-release-verification/1.0"
 TOOL_NAMES = {
-    "search_opportunities", "get_opportunity", "get_data_status",
+    "search_opportunities", "get_opportunity", "search_attachments", "get_data_status",
     "search_entities", "search_exclusions", "summarize_opportunities",
 }
 
@@ -56,7 +56,7 @@ def call(base, name, arguments):
 
 
 def verify_contract(actual, expected):
-    assert len(actual) == len(expected) == 6, "Expected exactly six native tools"
+    assert len(actual) == len(expected) == 7, "Expected exactly seven native tools"
     assert {tool["name"] for tool in actual} == TOOL_NAMES, "Native tool names differ"
     assert sorted(actual, key=lambda t: t["name"]) == sorted(expected, key=lambda t: t["name"]), "Published definitions differ"
     for tool in actual:
@@ -80,7 +80,7 @@ def verify_provenance(result, status):
 def verify(base, sha, version, contract):
     health = request(base + "/health")
     assert health.get("status") == "ok" and health.get("release_sha") == sha, "Release SHA differs"
-    assert health.get("tools") == 6, "Health does not report six tools"
+    assert health.get("tools") == 7, "Health does not report seven tools"
     init = rpc(base, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "sam-native-release-check", "version": "1"}})
     assert init["serverInfo"]["version"] == version, "Native server version differs"
     tools = rpc(base, "tools/list", {})["tools"]
