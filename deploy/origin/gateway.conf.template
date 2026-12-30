@@ -195,6 +195,12 @@ server {
         proxy_pass http://sam_history;
     }
 
+    # The search index over attachment text.
+    location = /attachments-index/query {
+        limit_except POST { deny all; }
+        proxy_pass http://sam_history;
+    }
+
     location ^~ /attachments/ {
         limit_except GET { deny all; }
         proxy_pass http://sam_history;

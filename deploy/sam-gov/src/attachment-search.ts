@@ -1,0 +1,424 @@
+// Searches of attachment text, in the index the origin server keeps (deploy/origin/sam_attachments_index.py). Not used by any
+// tool yet. insideNotice looks in one notice's attachments and acrossNotices in those of every notice that passes the filters.
+// The index has no copy on Cloudflare: while the origin server cannot answer, a search answers {state: "unavailable"}.
+import {boxHealth, noticesOriginEnabled} from "./box-first.ts";
+import {ToolError, type Database} from "./public-types.ts";
+import {createRemoteHistoryDb, HistoryOriginError, originUnreachable} from "./remote-sqlite.ts";
+
+type Row = Record<string, any>;
+type BoxEnv = Parameters<typeof noticesOriginEnabled>[0];
+
+/** The index's layout this code reads (SCHEMA_VERSION in the job). */
+const SCHEMA_VERSION = "1";
+/** Longer than any search takes; the origin server gives up a little sooner. */
+export const INDEX_TIMEOUT_MS = 5_000;
+/** A passage's id is its text's number times this, plus its place in the text. */
+const PER_TEXT_BITS = 16;
+/** Around each match. Spelled out, since a text can hold any single character. MATCH_OPEN and MATCH_CLOSE in the server. */
+export const MARKS = ["[1102tools:<]", "[1102tools:>]"] as const;
+const [OPEN_MARK, CLOSE_MARK] = MARKS;
+
+/** PLACEHOLDER, for the supervisor to word before a tool shows it: what a tool says when a search is "unavailable".
+ * Grants.gov's own is searchFailed in deploy/grants-gov/src/attachments.ts. */
+export const ATTACHMENT_SEARCH_UNAVAILABLE = "[PLACEHOLDER: attachment search unavailable]";
+
+/** The index, or undefined when there is none to ask now. */
+export function attachmentIndexDb(env: BoxEnv, headers?: Record<string, string>): Database | undefined {
+  if (!noticesOriginEnabled(env) || Date.now() < boxHealth.downUntil) return undefined;
+  return createRemoteHistoryDb(env.HISTORY_ORIGIN_URL!.trim().replace(/\/+$/, "") + "/attachments-index", env.ORIGIN_SECRET!, {
+    timeoutMs: INDEX_TIMEOUT_MS, fetchImpl: env.NOTICES_ORIGIN_FETCH, headers,
+  });
+}
+
+// ---------- what is looked for ----------
+
+export interface Terms {
+  /** Each word or phrase as typed, and its FTS5 query. A caller may widen a query with spellings of its own: '("a" OR "b")'. */
+  words: {word: string; match: string}[];
+  /** What to leave out, as typed, and one query for all of it. */
+  without: {words: string[]; match: string} | null;
+}
+
+/** Words and "exact phrases", with a minus or NOT before one to leave out. The index holds whole words as written, without
+ * case or accents, so a word finds only itself. Every term is a quoted string: nothing typed is read as query syntax. */
+export function attachmentTerms(keywords: string): Terms {
+  const words = new Map<string, string>();
+  const without = new Map<string, string>();
+  let not = false;
+  for (const [, dash, phrase, typed] of keywords.matchAll(/(?:(?<!\S)([-\u2212\u2013\u2014]+))?["\u201c\u201d]([^"\u201c\u201d]*)["\u201c\u201d]|([^\s"\u201c\u201d]+)/g)) {
+    if (typed === "NOT" || typed === "AND") {
+      not = typed === "NOT";
+      continue;
+    }
+    const minus = phrase === undefined && /^[-\u2212\u2013\u2014]+[\p{L}]/u.test(typed);
+    const text = (phrase ?? typed).replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim();
+    if (!text) continue;
+    (dash || minus || not ? without : words).set(text, `"${text}"`);
+    not = false;
+  }
+  if (!words.size) throw new ToolError(without.size ? "keywords only says what to leave out. Add at least one word to look for, e.g. cybersecurity -hardware." : "keywords has no searchable words.");
+  return {words: [...words].map(([word, match]) => ({word, match})), without: without.size ? {words: [...without.keys()], match: anyOf([...without.values()])} : null};
+}
+
+const anyOf = (matches: string[]): string => (matches.length > 1 ? `(${matches.join(" OR ")})` : matches[0]);
+const allOf = (matches: string[]): string => matches.map(match => `(${match})`).join(" AND ");
+
+// ---------- asking ----------
+
+export interface Unavailable {
+  state: "unavailable";
+  /** For a log line: a category, never request text. */
+  reason: string;
+}
+
+/** The index was replaced between two questions about it. */
+class Changed extends Error {}
+
+async function attempt<T extends object>(db: Database | undefined, ask: (db: Database) => Promise<T>): Promise<({state: "ok"} & T) | Unavailable> {
+  if (!db) return {state: "unavailable", reason: "attachment_index_off"};
+  for (let tries = 1; ; tries++) {
+    try {
+      return {state: "ok", ...await ask(db)};
+    } catch (error) {
+      if (error instanceof Changed && tries < 3) continue;
+      if (error instanceof Changed) return {state: "unavailable", reason: "attachment_index_changed"};
+      if (!(error instanceof HistoryOriginError)) throw error;
+      // As for the notices: when the server is not there at all, the next requests do not wait to find out.
+      if (originUnreachable(error)) boxHealth.downUntil = Date.now() + 10_000;
+      return {state: "unavailable", reason: error.category.replace("history_origin", "attachment_index")};
+    }
+  }
+}
+
+const META = "SELECT key, value FROM meta";
+/** When the index last changed. */
+function updatedAt(rows: Row[]): string | null {
+  const meta = new Map(rows.map(({key, value}) => [key, value]));
+  if (meta.get("schema_version") !== SCHEMA_VERSION) throw new HistoryOriginError("history_origin", "The attachment index has another layout.");
+  return meta.get("updated_at") ?? null;
+}
+
+// ---------- passages ----------
+
+/** The most characters from the first match of a passage to its last, and those shown before and after them, as on Grants.gov. */
+const PASSAGE_CHARS = 240;
+const [BEFORE, AFTER] = [60, 100];
+
+const tidy = (words: string): string => words.replace(/[\s\u0000-\u001f\u007f]+/g, " ").replace(/[._]{4,}/g, "...").trim();
+
+/** Where some matches are in a text, with some of the text on each side, whole words only. */
+function around(text: string, from: number, to: number): [number, number] {
+  let [start, end] = [Math.max(0, from - BEFORE), Math.min(text.length, to + AFTER)];
+  if (start && /\S/.test(text[start - 1])) {
+    const gap = text.slice(start, from).search(/\s/);
+    start = gap < 0 ? from : start + gap;
+  }
+  start += text.slice(start, from).match(/^\s*/)![0].length;
+  if (end < text.length && /\S/.test(text[end])) {
+    const gap = text.slice(to, end).search(/\s\S*$/);
+    end = gap < 0 ? to : to + gap;
+  }
+  return [start, end];
+}
+
+// ---------- inside one notice ----------
+
+export interface InsidePassage {
+  /** null for a file without page numbers, and for what comes before the first page. */
+  page: number | null;
+  /** Where the snippet starts, as get_opportunity's attachment_offset counts. */
+  match_offset: number;
+  words: string[];
+  snippet: string;
+}
+export interface InsideFile {
+  /** get_opportunity's attachment_index. */
+  attachment_index: number;
+  filename: string;
+  status: string | null;
+  chars: number;
+  passages_found: number;
+  /** Passages not counted there because they show a word to leave out. */
+  passages_left_out: number;
+  /** How often each word is in the file, passages left out included. */
+  matches_by_word: Record<string, number>;
+  passages: InsidePassage[];
+}
+export interface Inside {
+  index_updated_at: string | null;
+  /** False: the notice has no attachments in the index (none posted, not read yet, or posted before what it covers). */
+  indexed: boolean;
+  /** Files with passages, in the notice's order. */
+  files: InsideFile[];
+  passages_total: number;
+  passages_shown: number;
+  passages_left_out: number;
+  /** Different texts looked in; the same file attached twice is one, listed where it comes first. */
+  files_searched: number;
+  /** Files not searched, since they have no text. */
+  without_text: {attachment_index: number; filename: string; status: string | null}[];
+  /** Words that are in none of the files. */
+  words_not_found: string[];
+}
+
+interface Passage {
+  id: number;
+  page: number | null;
+  at: number;
+  from: number;
+  to: number;
+  words: Set<string>;
+}
+
+/** Every passage with any of the words in one notice's attachments. Each word is a search of its own (at most 10 in a call).
+ * A minus leaves out passages that show the word, not whole files. */
+export async function insideNotice(db: Database | undefined, asked: {noticeId: string; terms: Terms; perFile?: number; most?: number}): Promise<({state: "ok"} & Inside) | Unavailable> {
+  const {terms, perFile = 20, most = 60} = asked;
+  const notice = asked.noticeId.toLowerCase();
+  if (terms.words.length > 10) throw new RangeError("insideNotice takes at most 10 words");
+  return attempt(db, async db => {
+    const matches = [...terms.words.map(({match}) => match), ...(terms.without ? [terms.without.match] : [])];
+    const [meta, known, listed, ...found] = await db.batch!([
+      db.prepare(META).bind(),
+      db.prepare("SELECT notice_id FROM notices WHERE notice_id = ?").bind(notice),
+      db.prepare("SELECT file, filename, status, chars, text_id FROM notice_files WHERE notice_id = ? ORDER BY file").bind(notice),
+      ...matches.map(match => db.prepare(
+        `SELECT p.id, p.page, p.at, match_spans(highlight(passages_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}'), p.own) AS spans `
+        + "FROM passages_fts CROSS JOIN passages p ON p.id = passages_fts.rowid WHERE passages_fts MATCH ? "
+        + `AND passages_fts.rowid >> ${PER_TEXT_BITS} IN (SELECT text_id FROM notice_files WHERE notice_id = ?) ORDER BY passages_fts.rowid`).bind(match, notice)),
+    ]);
+    const index_updated_at = updatedAt(meta.results);
+    const files = new Map<number, Row>();
+    for (const row of listed.results) if (row.text_id !== null && !files.has(row.text_id)) files.set(row.text_id, row);
+
+    const spansOf = (row: Row): [number, number][] => {
+      const flat: number[] = JSON.parse(row.spans);
+      return Array.from({length: flat.length / 2}, (_, i) => [flat[2 * i], flat[2 * i + 1]]);
+    };
+    const parts = new Map<number, {row: Row; spans: {from: number; to: number; word: string}[]}>();
+    const counts = new Map<number, Map<string, number>>();
+    const textOf = (id: number) => Math.floor(id / 2 ** PER_TEXT_BITS);
+    terms.words.forEach(({word}, i) => {
+      for (const row of found[i].results) {
+        const spans = spansOf(row);
+        const text = textOf(row.id);
+        if (!counts.has(text)) counts.set(text, new Map());
+        counts.get(text)!.set(word, (counts.get(text)!.get(word) ?? 0) + spans.length);
+        if (!parts.has(row.id)) parts.set(row.id, {row, spans: []});
+        for (const [from, to] of spans) parts.get(row.id)!.spans.push({from, to, word});
+      }
+    });
+    const unwanted = new Map((terms.without ? found[terms.words.length].results : []).map((row): [number, [number, number][]] => [row.id, spansOf(row)]));
+
+    const passages = new Map<number, Passage[]>();
+    const leftOut = new Map<number, number>();
+    for (const [id, {row, spans}] of [...parts].sort(([a], [b]) => a - b)) {
+      const text = textOf(id);
+      const own: Passage[] = [];
+      // Matches close together are one passage.
+      for (const {from, to, word} of spans.sort((a, b) => a.from - b.from || a.to - b.to)) {
+        const last = own.at(-1);
+        if (last && to - last.from <= PASSAGE_CHARS) {
+          last.to = Math.max(last.to, to);
+          last.words.add(word);
+        } else own.push({id, page: row.page, at: row.at, from, to, words: new Set([word])});
+      }
+      const out = unwanted.get(id) ?? [];
+      const kept = own.filter(({from, to}) => !out.some(([start, end]) => start >= from - BEFORE && end <= to + AFTER));
+      if (!passages.has(text)) passages.set(text, []);
+      passages.get(text)!.push(...kept);
+      leftOut.set(text, (leftOut.get(text) ?? 0) + own.length - kept.length);
+    }
+    const chosen = choose([...files.keys()].flatMap(text => (passages.get(text)?.length ? [passages.get(text)!] : [])), perFile, most);
+
+    const ids = [...new Set([...chosen].map(({id}) => id))];
+    const texts = new Map<number, string>();
+    if (ids.length) {
+      const {results} = await db.prepare("SELECT id, unpack(packed) AS text FROM passages WHERE id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids)).all<Row>();
+      for (const {id, text} of results) texts.set(id, text);
+      if (texts.size < ids.length) throw new Changed();
+    }
+    const words = terms.words.map(({word}) => word);
+    const shown: InsideFile[] = [];
+    for (const [text, row] of files) {
+      const all = passages.get(text) ?? [];
+      if (!all.length) continue;
+      shown.push({
+        attachment_index: row.file, filename: row.filename, status: row.status, chars: row.chars,
+        passages_found: all.length, passages_left_out: leftOut.get(text) ?? 0,
+        matches_by_word: Object.fromEntries(words.map(word => [word, counts.get(text)?.get(word) ?? 0])),
+        passages: all.filter(passage => chosen.has(passage)).map(({id, page, at, from, to, words: has}) => {
+          const whole = texts.get(id)!;
+          const [start, end] = around(whole, from, to);
+          return {page, match_offset: at + start, words: words.filter(word => has.has(word)), snippet: `${start ? "..." : ""}${tidy(whole.slice(start, end))}${end < whole.length ? "..." : ""}`};
+        }),
+      });
+    }
+    const total = shown.reduce((sum, file) => sum + file.passages_found, 0);
+    return {
+      index_updated_at, indexed: known.results.length > 0, files: shown, passages_total: total, passages_shown: chosen.size,
+      passages_left_out: [...leftOut.values()].reduce((sum, n) => sum + n, 0), files_searched: files.size,
+      without_text: listed.results.filter(({text_id}) => text_id === null).map(({file, filename, status}) => ({attachment_index: file, filename, status})),
+      words_not_found: words.filter(word => ![...counts.values()].some(count => count.get(word))),
+    };
+  });
+}
+
+/** Which passages to show: one of each file, then one for each word a file has, then those with the most of the words. */
+function choose(files: Passage[][], perFile: number, most: number): Set<Passage> {
+  const chosen = new Set<Passage>();
+  const count = new Map<Passage[], number>();
+  const take = (file: Passage[], passage: Passage) => {
+    const n = count.get(file) ?? 0;
+    if (chosen.size >= most || n >= perFile || chosen.has(passage)) return;
+    chosen.add(passage);
+    count.set(file, n + 1);
+  };
+  const best = files.map(file => ({file, passages: [...file].sort((a, b) => b.words.size - a.words.size || a.id - b.id || a.from - b.from)}));
+  for (const {file, passages} of best) take(file, passages[0]);
+  for (const {file, passages} of best) {
+    const missing = new Set(passages.flatMap(({words}) => [...words]));
+    for (const passage of passages) if (chosen.has(passage)) for (const word of passage.words) missing.delete(word);
+    for (const word of missing) take(file, passages.find(({words}) => words.has(word))!);
+  }
+  const rest = best.flatMap(({file, passages}, place) => passages.map(passage => ({file, passage, place})));
+  rest.sort((a, b) => b.passage.words.size - a.passage.words.size || a.place - b.place);
+  for (const {file, passage} of rest) take(file, passage);
+  return chosen;
+}
+
+// ---------- across notices ----------
+
+/** Conditions on the notice, `o`: where and params of buildQuery (tools.ts), given the arguments of search_opportunities
+ * without keywords. For archived notices, with {archivedTable: true}. */
+export interface Filters {
+  where: string[];
+  params: unknown[];
+}
+export interface AcrossFile {
+  attachment_index: number;
+  filename: string;
+  status: string | null;
+  chars: number;
+  /** Pages (or parts of a file without pages) that have any of the words. */
+  pages_found: number;
+  page: number | null;
+  match_offset: number | null;
+  snippet: string;
+}
+export interface AcrossNotice {
+  notice_id: string;
+  /** Found among the archived notices. */
+  archived: boolean;
+  /** Its matching files are all attached to a notice listed before it too, such as a standard form. These come last. */
+  repeat: boolean;
+  /** The words are all in one file but never on one page. These come after those that have them together. */
+  apart: boolean;
+  matching_files: number;
+  files: AcrossFile[];
+  /** attachment_index of the matching files not listed. */
+  other_matching_files: number[];
+}
+export interface Across {
+  index_updated_at: string | null;
+  /** Notices that match, all pages of results together. */
+  total: number;
+  repeats: number;
+  /** "newest": too many pages have the words for a ranking to mean anything, so notices are by posted date. */
+  order: "best" | "newest";
+  notices: AcrossNotice[];
+}
+
+/** Pages with the words beyond which notices are not ranked by them. A word on that many says little, and scoring each
+ * page of them takes most of a second. */
+export const RANKED_PAGES = 100_000;
+const FILES_SHOWN = 3;
+const SNIPPET_WORDS = 32;
+const CUT = "[1102tools:cut]";
+
+const text = (id: string) => `${id} >> ${PER_TEXT_BITS}`;
+
+/** The texts that have every word and none to leave out. */
+function wantedSql(terms: Terms, within = ""): {sql: string; params: unknown[]} {
+  const has = `SELECT ${text("rowid")} FROM passages_fts WHERE passages_fts MATCH ?${within}`;
+  return {
+    sql: `SELECT DISTINCT * FROM (${terms.words.map(() => has).join(" INTERSECT ")}${terms.without ? ` EXCEPT ${has}` : ""})`,
+    params: [...terms.words.map(({match}) => match), ...(terms.without ? [terms.without.match] : [])],
+  };
+}
+
+/** Notices with a file that has every word and phrase, one result for each, best first. A minus leaves out files that have the
+ * word; another file of the same notice may still match. `active` and `archived` are the filters for the notices SAM.gov
+ * lists as active and for those it has archived; leave one out to leave those notices out. */
+export async function acrossNotices(db: Database | undefined, asked: {terms: Terms; active?: Filters; archived?: Filters; limit: number; offset: number; filesShown?: number; rankedPages?: number}): Promise<({state: "ok"} & Across) | Unavailable> {
+  const {terms, active, archived, limit, offset, filesShown = FILES_SHOWN, rankedPages = RANKED_PAGES} = asked;
+  const all = allOf(terms.words.map(({match}) => match));
+  const any = anyOf(terms.words.map(({match}) => match));
+  const wanted = wantedSql(terms);
+  const among = (table: string, flag: number, {where, params}: Filters, also: string[] = []) => ({
+    sql: `SELECT o.notice_id, o.posted_date, ${flag} FROM notices x CROSS JOIN ${table} o ON o.notice_id = x.notice_id${[...where, ...also].length ? ` WHERE ${[...where, ...also].join(" AND ")}` : ""}`, params,
+  });
+  const lists = [
+    ...(active ? [among("opportunities", 0, active)] : []),
+    // On the day a notice is archived both can have it.
+    ...(archived ? [among("archived_opportunities", 1, archived, active ? ["NOT EXISTS (SELECT 1 FROM opportunities a WHERE a.notice_id = x.notice_id)"] : [])] : []),
+  ];
+  if (!lists.length) throw new RangeError("acrossNotices needs the filters of active or archived notices");
+  // The joins are written in the order they are to run in (CROSS JOIN, and + to keep an index out of it): SQLite cannot know
+  // how many texts a word is in, and its own guesses took seconds.
+  const search = (from: number, count: number) => (db: Database) => db.prepare(`
+    WITH wanted(t) AS MATERIALIZED (${wanted.sql}),
+      eligible(n, d, a) AS MATERIALIZED (${lists.map(({sql}) => sql).join(" UNION ALL ")}),
+      own(t, n, d, a) AS MATERIALIZED (SELECT DISTINCT nf.text_id, e.n, e.d, e.a FROM eligible e CROSS JOIN notice_files nf ON nf.notice_id = e.n WHERE +nf.text_id IN (SELECT t FROM wanted)),
+      size(total, pages) AS MATERIALIZED (SELECT (SELECT count(DISTINCT n) FROM own),
+        (SELECT count(id) FROM (SELECT rowid AS id FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM own) LIMIT ?))),
+      hits(id, s) AS MATERIALIZED (SELECT rowid, bm25(passages_fts) FROM passages_fts WHERE passages_fts MATCH ? AND (SELECT pages FROM size) <= ? AND ${text("rowid")} IN (SELECT t FROM own)),
+      scored(t, n, d, a, s) AS MATERIALIZED (SELECT t, n, d, a, NULL FROM own UNION ALL SELECT ${text("id")}, NULL, NULL, NULL, min(s) FROM hits GROUP BY 1),
+      claimed(t, n, d, a, s, k) AS MATERIALIZED (SELECT t, n, d, a, min(s) OVER (PARTITION BY t), row_number() OVER (PARTITION BY t ORDER BY n IS NULL, d DESC, n) FROM scored),
+      ranked(n, d, a, s, r, files) AS MATERIALIZED (SELECT n, d, a, min(s), min(k) > 1, count(t) FROM claimed WHERE n IS NOT NULL GROUP BY n)
+    SELECT n AS notice_id, a AS archived, s AS score, r AS repeated, files, (SELECT total FROM size) AS total, (SELECT pages FROM size) AS pages, (SELECT sum(r) FROM ranked) AS repeats
+    FROM ranked ORDER BY r, s IS NULL, s, d DESC, n LIMIT ? OFFSET ?`)
+    .bind(...wanted.params, ...lists.flatMap(({params}) => params), all, rankedPages + 1, all, rankedPages, count, from);
+
+  return attempt(db, async db => {
+    const [meta, {results}] = await db.batch!([db.prepare(META).bind(), search(offset, limit)(db)]);
+    const index_updated_at = updatedAt(meta.results);
+    // Past the last result, the totals are still wanted.
+    const totals = results[0] ?? (offset ? (await search(0, 1)(db).all<Row>()).results[0] : undefined);
+    const order = totals && totals.pages > rankedPages ? "newest" as const : "best" as const;
+    const answer = {index_updated_at, total: totals?.total ?? 0, repeats: totals?.repeats ?? 0, order};
+    if (!results.length) return {...answer, notices: []};
+
+    const within = ` AND ${text("rowid")} IN (SELECT t FROM listed)`;
+    const again = wantedSql(terms, within);
+    const {results: rows} = await db.prepare(`
+      WITH listed(n, t, file) AS MATERIALIZED (SELECT nf.notice_id, nf.text_id, min(nf.file) FROM json_each(?) j CROSS JOIN notice_files nf ON nf.notice_id = j.value WHERE nf.text_id IS NOT NULL GROUP BY 1, 2),
+        wanted(t) AS MATERIALIZED (${again.sql}),
+        hits(id, s) AS MATERIALIZED (SELECT rowid, bm25(passages_fts) FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted)),
+        best(id, t, s, pages, k) AS MATERIALIZED (SELECT id, ${text("id")}, s, count(id) OVER (PARTITION BY ${text("id")}), row_number() OVER (PARTITION BY ${text("id")} ORDER BY s, id) FROM hits),
+        placed(n, file, id, pages, k) AS MATERIALIZED (SELECT l.n, l.file, b.id, b.pages, row_number() OVER (PARTITION BY l.n ORDER BY b.s, l.file) FROM best b CROSS JOIN listed l ON l.t = b.t WHERE b.k = 1),
+        shown(id, snip) AS MATERIALIZED (SELECT i.id, snippet(passages_fts, 0, '', '', '${CUT}', ${SNIPPET_WORDS}) FROM (SELECT DISTINCT id FROM placed WHERE k <= ?) i CROSS JOIN passages_fts ON passages_fts.rowid = i.id WHERE passages_fts MATCH ?)
+      SELECT p.n AS notice_id, p.file, p.pages, f.filename, f.status, f.chars, s.snip, q.page, q.at, CASE WHEN s.id IS NOT NULL THEN unpack(q.packed) END AS text
+      FROM placed p CROSS JOIN notice_files f ON f.notice_id = p.n AND f.file = p.file LEFT JOIN shown s ON s.id = p.id AND p.k <= ? LEFT JOIN passages q ON q.id = s.id
+      ORDER BY p.n, p.k`)
+      .bind(JSON.stringify(results.map(({notice_id}) => notice_id)), ...again.params, any, filesShown, any, filesShown).all<Row>();
+    return {...answer, notices: results.map((found): AcrossNotice => {
+      const files = rows.filter(({notice_id}) => notice_id === found.notice_id);
+      if (!files.length) throw new Changed();
+      return {
+        notice_id: found.notice_id, archived: Boolean(found.archived), repeat: Boolean(found.repeated), apart: order === "best" && found.score === null, matching_files: files.length,
+        files: files.filter(({snip}) => snip !== null).map(row => ({
+          attachment_index: row.file, filename: row.filename, status: row.status, chars: row.chars, pages_found: row.pages, page: row.page, ...snippetAt(row),
+        })),
+        other_matching_files: files.filter(({snip}) => snip === null).map(({file}) => file as number).sort((a, b) => a - b),
+      };
+    })};
+  });
+}
+
+function snippetAt({text, snip, at}: Row): {match_offset: number | null; snippet: string} {
+  const [start, end] = [snip.startsWith(CUT), snip.endsWith(CUT)];
+  const words: string = snip.slice(start ? CUT.length : 0, end ? -CUT.length : undefined);
+  const place = text.indexOf(words);
+  return {match_offset: place < 0 ? null : at + place, snippet: `${start ? "..." : ""}${tidy(words)}${end ? "..." : ""}`};
+}

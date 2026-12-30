@@ -1,0 +1,372 @@
+"""The search index over the text of SAM.gov attachments. sam-attachments-sync updates it at the end of every run (update)
+and sam-history/server.py answers from it, read-only (/attachments-index/query; deploy/sam-gov/src/attachment-search.ts).
+
+It is a file of its own beside the served bundles (sam-attachments.sqlite) and is made only from them, so it can be deleted
+at any time: the next runs build it again. Nothing of it goes to Cloudflare.
+
+  texts         every different text once: many notices attach the same file
+  passages      a page of a text, or up to PASSAGE_CHARS of one without pages; id = text * 65536 + its number, so one text's
+                passages are a range of ids. The text is compressed; the view passages_text reads it (unpack)
+  passages_fts  the words of every passage as written (whole words, no stems), as in the Grants.gov attachments index
+  notice_files  every attachment of every notice, numbered as get_opportunity numbers them, with its text, if any
+  notices       what each notice's bundle was when it was indexed (stamp)
+
+What decides whether a text is indexed again is the text itself (its hash), so a file that is read again, corrected or put
+back is followed by itself. The words are those get_opportunity shows (served_text), so offsets are the same.
+
+Readers never wait for the writer: a new file is prepared beside the served one and put in its place by a rename. The first
+build takes several runs, goes on where it stopped, and is served only once every notice is in it.
+"""
+import contextlib
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import time
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterator
+
+SCHEMA_VERSION = "1"  # raised when what is stored changes: the index is then built anew while the old one is served
+NAME = "sam-attachments-index"
+PASSAGE_CHARS = 8000
+OVERLAP_CHARS = 300  # of the next passage, after a cut that is not the end of a page, so no phrase is lost at it
+PER_TEXT = 1 << 16
+TOKENIZER = "unicode61 remove_diacritics 2"
+MIN_FREE_BYTES = 20 * 10**9
+COMMIT_NOTICES = 50
+COPY_BYTES = 32 * 1024 * 1024
+
+SCHEMA = f"""
+-- AUTOINCREMENT: the number of a text that is gone never names another one.
+CREATE TABLE texts (id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE, chars INTEGER NOT NULL, passages INTEGER NOT NULL);
+CREATE TABLE passages (
+  id INTEGER PRIMARY KEY,
+  page INTEGER,            -- the page it is on, for a file with page numbers
+  at INTEGER NOT NULL,     -- where it starts in the attachment's text, as attachment_offset counts
+  own INTEGER NOT NULL,    -- its length without what it repeats of the next one
+  packed BLOB NOT NULL
+);
+CREATE VIEW passages_text AS SELECT id, unpack(packed) AS text FROM passages;
+CREATE VIRTUAL TABLE passages_fts USING fts5(text, content='passages_text', content_rowid='id', tokenize='{TOKENIZER}');
+CREATE TABLE notice_files (
+  notice_id TEXT NOT NULL, file INTEGER NOT NULL, filename TEXT, status TEXT, chars INTEGER NOT NULL, text_id INTEGER,
+  PRIMARY KEY (notice_id, file)
+) WITHOUT ROWID;
+CREATE INDEX notice_files_text ON notice_files(text_id);
+CREATE TABLE notices (notice_id TEXT PRIMARY KEY, stamp TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+"""
+
+
+def pack(text: str) -> bytes:
+    return zlib.compress(text.encode("utf-8"), 6)
+
+
+def unpack(packed: bytes) -> str:
+    return zlib.decompress(packed).decode("utf-8")
+
+
+def connect(path: Path, *, write: bool = False) -> sqlite3.Connection:
+    db = sqlite3.connect(path if write else f"{path.resolve().as_uri()}?mode=ro", uri=not write, isolation_level=None, timeout=30)
+    db.create_function("unpack", 1, unpack, deterministic=True)
+    return db
+
+
+# ---------- text ----------
+
+# What JavaScript's trim() removes.
+_SPACE = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_PAGE = re.compile(r"^---\s*Page\s+(\d+)\s*---[ \t]*$", re.M)
+_NOTES = re.compile(r"^(?:--- \[|=== Form content \()", re.M)  # the job's own, after the last page
+_REMOVED = "[Unreadable text removed: this page's font has no character map"
+_WORD = re.compile(r"[^\W_]")
+
+
+def served_text(text: str | None) -> str:
+    """A stored text as get_opportunity shows it (cleanAttachmentText in deploy/sam-gov/src/attachments.ts). The pages it
+    would hide as unreadable were already replaced by the job's corrections."""
+    text = re.sub("\r\n?", "\n", (text or "").replace("\0", ""))
+    text = re.sub("[\uf0a7\uf0b7\uf076]", "\u2022", text)
+    text = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", text)).strip(_SPACE)
+    if _REMOVED in text and not any(page.strip(_SPACE) and not page.lstrip(_SPACE).startswith(_REMOVED) for page in _PAGE.split(text)[::2]):
+        return ""
+    # A lone half of a character pair cannot be stored.
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def units(text: str) -> int:
+    """The length JavaScript gives a text."""
+    return len(text) if text.isascii() else len(text.encode("utf-16-le")) // 2
+
+
+def _cut(text: str, start: int, end: int) -> int:
+    """Where to end a passage that starts at start: at a blank line, a line's end or a space, late in it."""
+    limit = start + PASSAGE_CHARS
+    if limit >= end:
+        return end
+    for mark in ("\n\n", "\n", " "):
+        at = text.rfind(mark, start + PASSAGE_CHARS * 3 // 5, limit)
+        if at >= 0:
+            return at + len(mark)
+    return limit
+
+
+def passages_of(text: str) -> Iterator[tuple[int | None, int, int, str]]:
+    """(page, at, own, text) of every passage with a letter or digit in it."""
+    marks = list(_PAGE.finditer(text))
+    notes = _NOTES.search(text, marks[-1].end()) if marks else None
+    last = notes.start() if notes else len(text)
+    parts = [(None, 0, marks[0].start() if marks else len(text))]
+    parts += [(int(mark[1]), mark.end(), marks[i + 1].start() if i + 1 < len(marks) else last) for i, mark in enumerate(marks)]
+    if notes:
+        parts.append((None, last, len(text)))
+    ascii_only = text.isascii()
+    counted = at = 0
+    for page, start, end in parts:
+        while start < end and text[start] in _SPACE:
+            start += 1
+        while start < end:
+            stop = _cut(text, start, end)
+            own = text[start:stop]
+            more = ""
+            if stop < end:
+                more = text[stop:min(end, stop + OVERLAP_CHARS)]
+                # Not half a word: it would be found as one.
+                if stop + OVERLAP_CHARS < end and _WORD.match(text[stop + OVERLAP_CHARS]):
+                    more = re.sub(r"[^\W_]+\Z", "", more)
+            if ascii_only:
+                at = start
+            else:
+                at, counted = at + units(text[counted:start]), start
+            if _WORD.search(own):
+                yield page, at, units(own), own + more
+            start = stop
+
+
+# ---------- building ----------
+
+def _is_current(path: Path) -> bool:
+    """Whether path is a whole index of this version."""
+    if not path.exists():
+        return False
+    try:
+        with contextlib.closing(connect(path)) as db:
+            return dict(db.execute("SELECT key, value FROM meta")).get("schema_version") == SCHEMA_VERSION
+    except sqlite3.Error:
+        return False
+
+
+def _discard(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+
+def _copy(source: Path, target: Path) -> None:
+    """In pieces with a pause after each, so that the disk stays free for others."""
+    with open(source, "rb") as read, open(target, "wb") as write:
+        while piece := read.read(COPY_BYTES):
+            write.write(piece)
+            os.fsync(write.fileno())
+            time.sleep(0.02)
+
+
+def _create(path: Path) -> None:
+    with contextlib.closing(connect(path, write=True)) as db:
+        db.execute("PRAGMA page_size = 8192")
+        db.executescript(f"BEGIN;{SCHEMA}INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}');COMMIT;")
+
+
+class _Writer:
+    def __init__(self, path: Path) -> None:
+        self.db = connect(path, write=True)
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.execute("PRAGMA synchronous = NORMAL")
+        self.db.execute("PRAGMA cache_size = -262144")
+        self.db.execute("INSERT INTO passages_fts (passages_fts, rank) VALUES ('hashsize', 67108864)")
+        self.next_text = (self.db.execute("SELECT max(seq) FROM sqlite_sequence WHERE name = 'texts'").fetchone()[0] or 0) + 1
+        self.texts_added = self.texts_removed = 0
+
+    def text_id(self, text: str) -> int:
+        digest = hashlib.sha256(text.encode("utf-8")).digest()[:16]
+        row = self.db.execute("SELECT id FROM texts WHERE hash = ?", (digest,)).fetchone()
+        if row:
+            return row[0]
+        number, self.next_text = self.next_text, self.next_text + 1
+        count = 0
+        for count, (page, at, own, words) in enumerate(passages_of(text), 1):
+            if count > PER_TEXT:
+                raise ValueError(f"a text of {len(text)} characters has too many passages")
+            rowid = number * PER_TEXT + count - 1
+            self.db.execute("INSERT INTO passages VALUES (?, ?, ?, ?, ?)", (rowid, page, at, own, pack(words)))
+            self.db.execute("INSERT INTO passages_fts (rowid, text) VALUES (?, ?)", (rowid, words))
+        self.db.execute("INSERT INTO texts VALUES (?, ?, ?, ?)", (number, digest, units(text), count))
+        self.texts_added += 1
+        return number
+
+    def drop_unused(self, texts: set[int]) -> None:
+        for number in texts:
+            if self.db.execute("SELECT 1 FROM notice_files WHERE text_id = ? LIMIT 1", (number,)).fetchone():
+                continue
+            among = (number * PER_TEXT, (number + 1) * PER_TEXT)
+            self.db.execute("INSERT INTO passages_fts (passages_fts, rowid, text) "
+                            "SELECT 'delete', id, text FROM passages_text WHERE id >= ? AND id < ?", among)
+            self.db.execute("DELETE FROM passages WHERE id >= ? AND id < ?", among)
+            self.db.execute("DELETE FROM texts WHERE id = ?", (number,))
+            self.texts_removed += 1
+
+    def put(self, notice_id: str, stamp: str | None, files: list[dict]) -> None:
+        """Replaces a notice (stamp None: takes it out)."""
+        before = {row[0] for row in self.db.execute("SELECT DISTINCT text_id FROM notice_files WHERE notice_id = ? AND text_id IS NOT NULL", (notice_id,))}
+        rows = []
+        for number, file in enumerate(files):
+            text = served_text(file.get("text"))
+            rows.append((notice_id, number, file.get("filename"), file.get("status"), units(text), self.text_id(text) if text else None))
+        self.db.execute("DELETE FROM notice_files WHERE notice_id = ?", (notice_id,))
+        self.db.executemany("INSERT INTO notice_files VALUES (?, ?, ?, ?, ?, ?)", rows)
+        if stamp is None:
+            self.db.execute("DELETE FROM notices WHERE notice_id = ?", (notice_id,))
+        else:
+            self.db.execute("INSERT OR REPLACE INTO notices VALUES (?, ?)", (notice_id, stamp))
+        self.drop_unused(before - {row[5] for row in rows})
+
+
+_KEY = re.compile(r"notices/([0-9a-f]{32})\.json\.gz")
+
+
+def _served(bundles: Path) -> dict[str, tuple[str, str]]:
+    """notice: (key, stamp) of every bundle served. The bodies are not read for it."""
+    with contextlib.closing(sqlite3.connect(f"{bundles.resolve().as_uri()}?mode=ro", uri=True, timeout=30)) as db:
+        return {match[1]: (key, f"{updated_at}:{size}") for key, updated_at, size in db.execute(
+            "SELECT key, updated_at, length(body) FROM objects WHERE body IS NOT NULL") if (match := _KEY.fullmatch(key))}
+
+
+def _due(path: Path, served: dict[str, tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """The notices to index, last changed first, and those to take out."""
+    held: dict[str, str] = {}
+    if path.exists():
+        with contextlib.closing(connect(path)) as db:
+            held = dict(db.execute("SELECT notice_id, stamp FROM notices"))
+    # A stamp that is not a time ("waiting for R2") says nothing about what the bundle holds.
+    changed = [notice for notice, (_key, stamp) in served.items() if held.get(notice) != stamp or not stamp.startswith("2")]
+    changed.sort(key=lambda notice: served[notice][1], reverse=True)
+    return changed, [notice for notice in held if notice not in served]
+
+
+def _bundle(bundles: sqlite3.Connection, key: str) -> list[dict]:
+    row = bundles.execute("SELECT body FROM objects WHERE key = ?", (key,)).fetchone()
+    return (json.loads(gzip.decompress(row[0])).get("files") or []) if row and row[0] else []
+
+
+def counts(path: Path) -> dict | None:
+    """What an index holds; None when there is none to read."""
+    if not path.exists():
+        return None
+    try:
+        with contextlib.closing(connect(path)) as db:
+            notices, files, with_text = db.execute(
+                "SELECT (SELECT count(*) FROM notices), count(*), count(text_id) FROM notice_files").fetchone()
+            updated = db.execute("SELECT value FROM meta WHERE key = 'updated_at'").fetchone()
+            return {"notices": notices, "files": files, "files_with_text": with_text, "updated_at": updated and updated[0]}
+    except sqlite3.Error:
+        return None
+
+
+def status(bundles: Path) -> dict:
+    """The `index` block of status.json. total and left are notices; serving is false until the first build is whole."""
+    live, building = bundles.with_name(f"{NAME}.sqlite"), bundles.with_name(f"{NAME}.building")
+    serving = _is_current(live)
+    held = counts(live if serving else building) or {"notices": 0, "files": 0, "files_with_text": 0, "updated_at": None}
+    out = {"serving": serving, "notices_indexed": held["notices"], "files_indexed": held["files"], "files_with_text": held["files_with_text"],
+           "notices_total": None, "notices_left": None, "last_updated": held["updated_at"], "mb": None}
+    path = live if serving else building
+    if path.exists():
+        out["mb"] = round(path.stat().st_size / 1e6)
+    if bundles.exists():
+        served = _served(bundles)
+        changed, gone = _due(path, served)
+        out |= {"notices_total": len(served), "notices_left": len(changed) + len(gone)}
+    return out
+
+
+def remove(bundles: Path) -> None:
+    live = bundles.with_name(f"{NAME}.sqlite")
+    _discard(live)
+    _discard(bundles.with_name(f"{NAME}.building"))
+    live.with_suffix(".checked").unlink(missing_ok=True)
+
+
+def update(bundles: Path, *, budget_s: float, stop: Callable[[], bool] = lambda: False) -> str:
+    """Brings the index in step with the served bundles, for at most budget_s seconds or until stop() says so; the rest
+    is for the next run. Returns the line for the journal."""
+    began = time.monotonic()
+    if not bundles.exists():
+        return "no served bundles to index"
+    live, building, checked = bundles.with_name(f"{NAME}.sqlite"), bundles.with_name(f"{NAME}.building"), bundles.with_name(f"{NAME}.checked")
+    out_of_time = lambda: time.monotonic() - began > budget_s or stop()
+    served = _served(bundles)
+    serving = _is_current(live)
+    if serving:
+        changed, gone = _due(live, served)
+        if not changed and not gone:
+            _discard(building)
+            checked.touch()
+            return f"in step: {len(served)} notices"
+    if out_of_time():
+        return "not updated: no time left in this run"
+    size = live.stat().st_size if serving else 0
+    if shutil.disk_usage(bundles.parent).free < MIN_FREE_BYTES + size:
+        raise OSError(f"less than {MIN_FREE_BYTES / 1e9:.0f} GB free; the index was not updated")
+    if serving:
+        # One left by a run that was stopped is behind the served one, or no further.
+        _discard(building)
+        _copy(live, building)
+    elif not _is_current(building):
+        _discard(building)
+        _create(building)
+    changed, gone = _due(building, served)
+
+    writer = _Writer(building)
+    done = failed = 0
+    try:
+        with contextlib.closing(sqlite3.connect(f"{bundles.resolve().as_uri()}?mode=ro", uri=True, timeout=30, isolation_level=None)) as source:
+            writer.db.execute("BEGIN")
+            for number, notice in enumerate([*gone, *changed], 1):
+                if out_of_time():
+                    break
+                writer.db.execute("SAVEPOINT notice")
+                next_text = writer.next_text
+                try:
+                    key, stamp = served.get(notice, (None, None))
+                    writer.put(notice, stamp, _bundle(source, key) if key else [])
+                    done += 1
+                except (OSError, EOFError, ValueError, zlib.error, AttributeError) as error:  # the bundle, not the index
+                    writer.db.execute("ROLLBACK TO notice")
+                    writer.next_text = next_text
+                    failed += 1
+                    print(f"  [WARN] {notice} was not indexed: {type(error).__name__}: {error}", flush=True)
+                writer.db.execute("RELEASE notice")
+                if number % COMMIT_NOTICES == 0:
+                    writer.db.execute("COMMIT")
+                    writer.db.execute("BEGIN")
+            left = len(changed) + len(gone) - done
+            writer.db.execute("INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)", (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
+            writer.db.execute("COMMIT")
+        # Whole but for bundles that cannot be read. An update is served as far as it came: each notice in it is whole.
+        ready = serving or left == failed
+        if ready:
+            writer.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.db.execute("PRAGMA journal_mode = DELETE")
+    finally:
+        writer.db.close()
+    if ready:
+        with open(building, "rb") as file:
+            os.fsync(file.fileno())
+        os.replace(building, live)
+        checked.touch()
+    return (f"{'updated' if serving else 'built' if ready else 'building'}: {done} notices ({writer.texts_added} texts in, {writer.texts_removed} out), "
+            f"{failed} failed, {left} left of {len(served)}, {(live if ready else building).stat().st_size / 1e6:.0f} MB, {time.monotonic() - began:.0f} s")

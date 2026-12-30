@@ -2329,6 +2329,7 @@ def write_sync_status(
         "repair": repair_status(conn),
         "retouch": retouch_status(conn),
         "originals": (originals or Originals()).status(),
+        "index": search_index_status(),
     }
     try:
         (BASE_DIR / "status.json").write_bytes(json.dumps(payload, indent=2).encode("utf-8"))
@@ -2341,7 +2342,7 @@ def write_sync_status(
     return payload
 
 
-LOCAL_STATUS = ("reread", "repair", "retouch", "originals")  # in status.json only
+LOCAL_STATUS = ("reread", "repair", "retouch", "originals", "index")  # in status.json only
 
 _RESOURCE_ID_RE = re.compile(r"/files/([0-9a-fA-F]{32})(?:/|$|\?)")
 
@@ -3399,6 +3400,39 @@ def retouch_dry_run(db: Path) -> dict:
     return {name: {"attachments": a, "distinct_files": d, "bundles": len(n)} for name, (a, d, n) in counts.items()}
 
 
+# The search index over the served text (sam_attachments_index.py). off: left as it is; remove: deleted.
+SEARCH_INDEX_MODE = os.environ.get("SAM_ATTACHMENTS_SEARCH_INDEX", "on")
+SEARCH_INDEX_BUDGET_SECONDS = float(os.environ.get("SAM_ATTACHMENTS_SEARCH_INDEX_BUDGET_SECONDS", "900"))
+SEARCH_INDEX_LATEST_SECONDS = 10800  # after a run's start: a long run leaves the rest for the next one
+
+
+@functools.cache
+def search_index():
+    """sam_attachments_index.py: beside this file on the server, one folder up in the repo."""
+    here = Path(__file__).resolve().parent
+    path = next(p for p in (here / "sam_attachments_index.py", here.parent / "sam_attachments_index.py") if p.is_file())
+    spec = importlib.util.spec_from_file_location("sam_attachments_index", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def update_search_index(t0: float) -> None:
+    if SEARCH_INDEX_MODE == "remove":
+        search_index().remove(SERVING_DB)
+    elif SEARCH_INDEX_MODE == "on":
+        line = search_index().update(SERVING_DB, budget_s=SEARCH_INDEX_BUDGET_SECONDS,
+                                     stop=lambda: queue_is_quiet() or time.time() > t0 + SEARCH_INDEX_LATEST_SECONDS)
+        print(f"  [SEARCH INDEX] {line}", flush=True)
+
+
+def search_index_status() -> dict:
+    try:
+        return {"mode": SEARCH_INDEX_MODE, **search_index().status(SERVING_DB)}
+    except Exception as e:
+        return {"mode": SEARCH_INDEX_MODE, "error": f"{type(e).__name__}: {e}"[:200]}
+
+
 def maintenance_step(name: str, fn, *args) -> None:
     """Runs one queue upkeep step; a failure is logged and retried next run, never ends the run."""
     try:
@@ -3508,6 +3542,7 @@ def run_sync(days: int):
         maintenance_step("undo copies", prune_previous, conn)
         maintenance_step("originals", lambda: ctx.originals.prune(
             {row[0] for row in conn.execute("SELECT sha256 FROM notice_files WHERE sha256 IS NOT NULL")}))
+        maintenance_step("search index", update_search_index, ctx.t0)
         # A failure here propagates: the crash handler writes ok:false and the unit fails.
         payload = write_sync_status(
             status_r2, cf_account, r2_bucket, cf_token, conn,
