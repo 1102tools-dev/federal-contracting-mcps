@@ -618,11 +618,10 @@ def test_a_zip_gives_its_documents_and_what_was_left_out() -> None:
 # --- Beside the jobs ------------------------------------------------------------------
 
 
-def test_it_is_installed_beside_the_jobs_and_neither_uses_it_yet() -> None:
+def test_it_is_installed_before_the_jobs_and_grants_gov_does_not_use_it() -> None:
     updater = (ROOT / "deploy/origin/update.sh").read_text()
     pair = '"deploy/origin/attachment_reader.py:attachment_reader.py"'
     assert updater.count(pair) == 1 and updater.index(pair) < updater.index('"deploy/origin/sam-attachments/sync.py:')
     source = (ROOT / "deploy/origin/attachment_reader.py").read_text()
     assert not re.search(r"^\s*(?:import|from) (?:httpx|urllib|requests|socket|sqlite3)|sync\.py|/opt/|/var/", source, re.M)
-    for name in ("sam-attachments", "grants-gov-attachments"):
-        assert "attachment_reader" not in (ROOT / f"deploy/origin/{name}/sync.py").read_text()
+    assert "attachment_reader" not in (ROOT / "deploy/origin/grants-gov-attachments/sync.py").read_text()

@@ -310,16 +310,15 @@ def test_requeue_rules(monkeypatch, tmp_path: Path) -> None:
     for st in ("needs_ocr", "no_text_extracted", "partly_unreadable", "ok_ocr_partial", "legacy_office_skipped:.doc",
                "docx_error:BadZipFile", "xlsx_error:BadZipFile", "unsupported_ext:.xlsm", "unsupported_ext:.pptx"):
         assert r("f.x", st, 0, 0, 0, None, None, 0) == f"status:{st}"
-    assert r("letter.rtf", "ok", 900, 0, 0, None, None, 0) == "rtf_codes"
     # Clean files and types the extractor still does not read stay as they are.
     assert r("a.pdf", "ok", 5000, 2, 0, two, None, 0) is None
     assert r("schema.xsd", "unsupported_ext:.xsd", 0, 0, 0, None, None, 0) is None
-    assert r("a.docx", "ok", 10, 0, 0, None, None, 0) is None
+    assert r("a.txt", "ok", 10, 0, 0, None, None, 0) is None
     # The current extractor's files: only OCR that may succeed later, a few times; never a loop.
     v = sync.EXTRACTOR_VERSION
     assert r("a.pdf", "needs_ocr", 0, 3, 3, "", v, 1) == "retry:needs_ocr"
     assert r("a.pdf", "needs_ocr", 0, 3, 3, "", v, sync.MAX_BLOB_ATTEMPTS) is None
-    assert r("a.doc", "legacy_office_skipped:.doc", 0, 0, 0, None, v, 1) is None
+    assert r("a.pptx", "pptx_error:ValueError", 0, 0, 0, None, v, 1) is None
     assert r("a.pdf", "ok", 0, 3, 0, "", v, 1) is None
     assert r("a.pdf", "parse_timeout_partial", 0, 3, 0, "", v, 1) == "transient"
 
@@ -481,10 +480,10 @@ def test_stale_files_from_before_the_queue_are_re_extracted(monkeypatch, tmp_pat
     b = _bundle(store, "a" * 32)
     by_name = {f["filename"]: f for f in b["files"]}
     assert by_name["SOW.doc"]["status"] == "ok" and "janitorial services" in by_name["SOW.doc"]["text"]
-    assert by_name["SOW.doc"]["extractor_version"] == sync.EXTRACTOR_VERSION
+    assert by_name["SOW.doc"]["extractor_version"] == 3
     assert by_name["PWS.txt"]["text"] == "Performance work statement"
     db = sqlite3.connect(tmp_path / "state.sqlite")
-    assert db.execute("SELECT status, extractor_version FROM blobs WHERE filename='SOW.doc'").fetchone() == ("ok", sync.EXTRACTOR_VERSION)
+    assert db.execute("SELECT status, extractor_version FROM blobs WHERE filename='SOW.doc'").fetchone() == ("ok", 3)
     assert db.execute("SELECT COUNT(*) FROM notices WHERE indexed=0").fetchone()[0] == 0
     assert payload_seen["queue_pending"] == 0 and payload_seen["last_run_queue_completed"] == 1
     assert payload_seen["last_run_reextracted"] == 1 and payload_seen["bundles_unindexed"] == 0

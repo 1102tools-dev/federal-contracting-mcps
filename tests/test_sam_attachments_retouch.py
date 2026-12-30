@@ -186,7 +186,7 @@ def _stored(sync, monkeypatch, tmp_path: Path):
         served.execute("INSERT INTO objects VALUES (?, 'then', ?)", (key, store[key]))
         conn.execute("INSERT INTO notices (notice_id, posted_date, links_hash, files_extracted, gz_bytes, r2_key, updated_at, complete, indexed) VALUES (?,?,'h',?,1,?,'then',1,1)",
                      (nid, TODAY, len(files), key))
-        conn.executemany("INSERT INTO notice_files VALUES (?,?,?)", [(nid, FILES[i][0], f"sha{i}") for i in held])
+        conn.executemany("INSERT INTO notice_files (notice_id, filename, sha256) VALUES (?,?,?)", [(nid, FILES[i][0], f"sha{i}") for i in held])
     conn.commit()
 
     class NoSam:

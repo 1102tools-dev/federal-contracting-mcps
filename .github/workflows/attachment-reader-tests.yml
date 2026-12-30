@@ -1,7 +1,7 @@
 name: Attachment reader tests
 
-# The attachment reader that both attachment jobs will share, against small
-# files the tests make. The runner has no Tesseract, so the OCR tests skip.
+# The attachment reader, against small files the tests make, and the SAM.gov
+# job reading its stored Word and Excel files again with it. The runner has no Tesseract, so the OCR tests skip.
 
 on:
   pull_request:
@@ -12,6 +12,8 @@ on:
       - 'deploy/origin/update.sh'
       - 'scripts/load_grants_gov.py'
       - 'tests/test_attachment_reader.py'
+      - 'tests/test_sam_attachments_reread.py'
+      - 'tests/test_sam_attachments_queue.py'
       - '.github/workflows/attachment-reader-tests.yml'
   push:
     branches: [main]
@@ -22,6 +24,8 @@ on:
       - 'deploy/origin/update.sh'
       - 'scripts/load_grants_gov.py'
       - 'tests/test_attachment_reader.py'
+      - 'tests/test_sam_attachments_reread.py'
+      - 'tests/test_sam_attachments_queue.py'
       - '.github/workflows/attachment-reader-tests.yml'
 
 permissions:
@@ -37,4 +41,4 @@ jobs:
         run: |
           # The libraries the attachment jobs' units install.
           python3 -m pip install -q pytest pymupdf python-docx openpyxl olefile xlrd httpx
-          python3 -m pytest -q tests/test_attachment_reader.py
+          python3 -m pytest -q tests/test_attachment_reader.py tests/test_sam_attachments_reread.py
