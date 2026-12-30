@@ -40,6 +40,8 @@ export interface AttachmentManifestItem {
   pdf_pages: number;
   scanned_pages: number;
   status: string;
+  /** What this file's text cannot show (attachmentTextNotes); left out when there is nothing to say. */
+  notes?: string[];
 }
 
 export interface AttachmentManifest {
@@ -65,6 +67,7 @@ export interface AttachmentFileSlice {
   returned_chars: number;
   has_more: boolean;
   next_offset: number | null;
+  notes?: string[];
   text: string;
 }
 
@@ -102,7 +105,7 @@ interface BundleCacheEntry {
 
 const bundleMemCache = new Map<string, BundleCacheEntry>();
 let bundleMemCacheBytes = 0;
-const cleanedTextCache = new WeakMap<RawAttachmentBundle, Map<number, CleanedAttachmentText>>();
+const cleanedTextCache = new WeakMap<RawAttachmentBundle, Map<number, CleanedFile>>();
 
 function hasEdgeRuntime(): boolean {
   return Boolean((globalThis as {caches?: {default?: unknown}}).caches?.default);
@@ -158,15 +161,18 @@ function setCachedBundle(key: string, bundle: RawAttachmentBundle | null, bytes:
   bundleMemCacheBytes += bytes;
 }
 
-function getCleanedFile(bundle: RawAttachmentBundle, index: number, raw: string | undefined | null): CleanedAttachmentText {
+type CleanedFile = CleanedAttachmentText & {notes: string[]};
+
+function getCleanedFile(bundle: RawAttachmentBundle, index: number, raw: string | undefined | null): CleanedFile {
   let perBundle = cleanedTextCache.get(bundle);
   if (!perBundle) {
-    perBundle = new Map<number, CleanedAttachmentText>();
+    perBundle = new Map<number, CleanedFile>();
     cleanedTextCache.set(bundle, perBundle);
   }
   const cached = perBundle.get(index);
   if (cached !== undefined) return cached;
-  const cleaned = cleanAttachmentTextDetailed(raw);
+  const text = cleanAttachmentTextDetailed(raw);
+  const cleaned = {...text, notes: attachmentTextNotes(bundle.files![index], text.text)};
   perBundle.set(index, cleaned);
   return cleaned;
 }
@@ -234,24 +240,59 @@ export function isUnreadableText(text: string): boolean {
   return ctrl / n >= 0.04 || pua / n >= 0.3;
 }
 
+// Some fonts store each letter a fixed number of character codes down: "5HPRYH DQG VDOYDJH" is "Remove and salvage"
+// 29 down, and a second family is 28 down. No other shift was found in 27,000 stored PDFs (December 2026).
+const LETTER_SHIFTS = [28, 29];
+const COMMON_WORDS = new Set(("the and for with that this from any not are will shall have been must which other all has may was " +
+  "were its their such under each page date name number contract contractor section type system price item description " +
+  "quantity unit total government project work office service services agency requirements required drawing notes").split(" "));
+const shiftDown = (word: string, by: number) => String.fromCharCode(...[...word].map(ch => ch.charCodeAt(0) - by));
+const SHIFTED_WORDS = LETTER_SHIFTS.map(by => new Map([...COMMON_WORDS].flatMap(word =>
+  [word, word[0].toUpperCase() + word.slice(1), word.toUpperCase()].map(w => [shiftDown(w, by), word] as const))));
+// "the", "and" or "for" shifted: a coded page of text has one and few other pages do, so most files stop here.
+const SHIFTED_HINT = /WKH|DQG|IRU|7KH|\$QG|\)RU|7\+\(|\$1'|\)25|XLI|ERH|JSV|8LI|%RH|\*SV|8,\)|%2\(|\*36/;
+
+/** True when most common words on a page appear only after shifting its letters back. Drawings, part lists and
+ *  equipment tables have few words either way, so they stay. */
+function isShiftedText(text: string): boolean {
+  if (!SHIFTED_HINT.test(text)) return false;
+  const words = text.split(/[\s\u0001-\u001f]+/);
+  const plain = words.filter(w => COMMON_WORDS.has(w.replace(/[.,;:()]/g, "").toLowerCase())).length;
+  return SHIFTED_WORDS.some(shifted => {
+    const found = words.flatMap(w => shifted.get(w) ?? []);
+    return found.length > plain && new Set(found).size >= 3;
+  });
+}
+
+/** True when a page's letters stand for other letters: shifted text, or words that are mostly no words (no vowel, or
+ *  five consonants in a row) on a page that also has control characters, which drawings and tables do not. */
+export function isCodedText(text: string): boolean {
+  if (isShiftedText(text)) return true;
+  const control = text.match(/[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g)?.length ?? 0;
+  if (!control || control < 0.01 * text.replace(/\s/g, "").length) return false;
+  const words = text.match(/[A-Za-z\u00c0-\u024f]{4,}/g) ?? [];
+  const good = words.filter(w => !/^[b-df-hj-np-tv-xz]+$/i.test(w) && !/[b-df-hj-np-tv-xz]{5}/i.test(w)).length;
+  return words.length >= 20 && good < 0.75 * words.length;
+}
+
 /** Cleans extracted text and replaces pages of glyph codes with a marker; a file whose every page is
  *  glyph codes comes back empty, so it is labeled no_text_extracted. */
 export function cleanAttachmentTextDetailed(raw: string | undefined | null): CleanedAttachmentText {
   if (!raw) return {text: "", unreadable_pages: 0, page_markers: 0};
   const base = raw.replace(/\u0000/g, "").replace(/\r\n?/g, "\n").replace(/[\uf0a7\uf0b7\uf076]/g, "•");
   // Most files have no control, private-use or unassigned characters: nothing to judge page by page.
-  const parts = SUSPECT.test(base) || VIEWER_PLACEHOLDER.test(base) ? base.split(PAGE_MARKER_SPLIT) : [base];
+  const parts = SUSPECT.test(base) || SHIFTED_HINT.test(base) || VIEWER_PLACEHOLDER.test(base) ? base.split(PAGE_MARKER_SPLIT) : [base];
   let unreadable = 0;
   let readable = 0;
   if (parts.length === 1) {
     const fixed = fixSymbolFontText(parts[0]);
-    if (isUnreadableText(fixed) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
+    if (isUnreadableText(fixed) || isCodedText(fixed) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
     parts[0] = fixed;
   } else {
     // parts: [before first marker, marker, page text, marker, page text, ...]
     for (let i = 2; i < parts.length; i += 2) {
       const fixed = fixSymbolFontText(parts[i]);
-      if (isUnreadableText(fixed)) {
+      if (isUnreadableText(fixed) || isCodedText(fixed)) {
         unreadable++;
         parts[i] = `\n${UNREADABLE_PAGE_TEXT}\n\n`;
       } else if (isViewerPlaceholder(fixed)) {
@@ -370,6 +411,67 @@ export function attachmentDisplayStatus(status: string | undefined, chars: numbe
   return st;
 }
 
+export const CHECKBOX_NOTE = "[This form has checkboxes. This text lists every option and does not show which boxes are checked. Open the original file to see the selections.]";
+
+// The printed title of SF 30, SF 1449 and DD Form 254, and a heading found only on the form itself. A file is one of these
+// forms when the title is near its start and the heading is there too; a document that only names a form has no heading.
+const CHECKBOX_FORMS: Array<[title: RegExp, heading: RegExp]> = [
+  [/AMENDMENT\s+OF\s+SOLICITATION\s*\/\s*MODIFICATION\s+OF\s+CONTRACT/i,
+    /THIS\s+ITEM\s+(?:ONLY\s+)?APPLIES\s+(?:ONLY\s+)?TO\s+(?:AMENDMENTS\s+OF\s+SOLICITATIONS|MODIFICATIONS?\s+OF\s+CONTRACTS)/i],
+  [/SOLICITATION\s*\/\s*CONTRACT\s*\/\s*ORDER\s+FOR\s+COMMERCIAL/i, /OFFEROR\s+TO\s+COMPLETE\s+BLOCKS|METHOD\s+OF\s+SOLICITATION/i],
+  [/CONTRACT\s+SECURITY\s+CLASSIFICATION\s+SPECIFICATION/i, /THIS\s+SPECIFICATION\s+IS\s+FOR/i],
+];
+// A mark kept beside an option ("[X] is extended", "X UNRESTRICTED OR"): that text does show what is checked. So does the
+// form data the attachments job lists for a dynamic form.
+const SHOWN_MARK = /(?:[\u2611\u2612\u2713\u2714\u2718]|\[ ?x ?\]|(?<![\w(])_*x_*)[ \t]*(?:is\s+(?:not\s+)?extended|is\s+not\s*,|is\s+required\s+to\s+sign|the\s+above\s+number|unrestricted|set\s+aside|see\s+addendum)/i;
+const FORM_DATA = "=== Form content (dynamic XFA form";
+
+function hasFlattenedCheckboxes(text: string): boolean {
+  const start = text.slice(0, 20_000);
+  return CHECKBOX_FORMS.some(([title, heading]) => {
+    const at = start.search(title);
+    return at >= 0 && at < 6000 && heading.test(start);
+  }) && !SHOWN_MARK.test(start) && !text.includes(FORM_DATA);
+}
+
+/** What the attachments job left out of a long workbook, from the marks it wrote in the text. It also marks a sheet whose
+ *  rows are formatted but empty, so a sheet counts only when nine tenths of the rows it read hold something. */
+function leftOutOfWorkbook(text: string): string {
+  if (!text.includes("\n... [truncated")) return "";
+  const cut = new Map<string, string[]>();
+  const parts = text.split(/^=== Sheet: (.*) ===$/m);
+  for (let i = 1; i < parts.length; i += 2) {
+    const mark = /^\.\.\. \[truncated >([\d,]+) rows\]$/m.exec(parts[i + 1]);
+    if (!mark) continue;
+    const limit = Number(mark[1].replace(/,/g, ""));
+    let lines = parts[i + 1].slice(0, mark.index).split("\n").filter(line => line.trim());
+    // More lines than rows read: some cells hold several lines, so count only lines that start a row of cells.
+    if (lines.length > limit + 1) lines = lines.filter(line => line.includes(" | "));
+    if (lines.length >= 0.9 * limit) cut.set(mark[1], [...(cut.get(mark[1]) ?? []), parts[i].trim()]);
+  }
+  const out = [...cut].map(([rows, sheets]) => sheets.length === 1
+    ? `rows after ${rows} on sheet ${sheets[0]}`
+    : `rows after ${rows} on ${sheets.length} sheets (${sheets.slice(0, 5).join("; ")}${sheets.length > 5 ? `; and ${sheets.length - 5} more` : ""})`);
+  const omitted = /^\.\.\. \[truncated: (\d+) additional sheets omitted/m.exec(text);
+  if (omitted) out.push(omitted[1] === "1" ? "the last sheet" : `the last ${omitted[1]} sheets`);
+  return out.join(", and ");
+}
+
+/** Notes on what a file's text cannot show: pages read by OCR, checkboxes on flattened forms, and rows or sheets of a
+ *  long workbook that were not read. */
+export function attachmentTextNotes(file: RawAttachmentFile, text: string): string[] {
+  if (!text) return [];
+  const notes: string[] = [];
+  // Only a status of ok_ocr... says OCR gave text; scanned_pages alone also counts pages it found blank.
+  if (file.status?.startsWith("ok_ocr") && file.scanned_pages && file.pdf_pages) {
+    notes.push(`[${file.scanned_pages} of this file's ${file.pdf_pages} pages were read from images, and this text does not say which. Check figures against the original file.]`);
+  }
+  if (hasFlattenedCheckboxes(text)) notes.push(CHECKBOX_NOTE);
+  const leftOut = leftOutOfWorkbook(text);
+  if (leftOut) notes.push(`[This file is too long to be read whole. Left out: ${leftOut}. Open the original on SAM.gov.]`);
+  return notes;
+}
+
 /** Builds a lightweight manifest (no file text). */
 export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNoticeId?: string): AttachmentManifest {
   const files = Array.isArray(bundle.files) ? bundle.files : [];
@@ -384,6 +486,7 @@ export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNot
     files: files.map((f, index) => {
       const cleaned = f.text !== undefined ? getCleanedFile(bundle, index, f.text) : undefined;
       const chars = cleaned ? cleaned.text.length : (typeof f.chars === "number" ? f.chars : 0);
+      const notes = cleaned?.notes ?? [];
       return {
         index,
         filename: f.filename,
@@ -391,6 +494,7 @@ export function buildAttachmentManifest(bundle: RawAttachmentBundle, fallbackNot
         pdf_pages: typeof f.pdf_pages === "number" ? f.pdf_pages : 0,
         scanned_pages: typeof f.scanned_pages === "number" ? f.scanned_pages : 0,
         status: attachmentDisplayStatus(f.status, chars, cleaned?.unreadable_pages ?? 0, cleaned ? pagesNeverRead(f, cleaned) : 0),
+        ...(notes.length ? {notes} : {}),
       };
     }),
     skipped,
@@ -438,6 +542,7 @@ export function extractAttachmentFileSlice(
   const slice = offset < totalChars ? cleaned.slice(offset, offset + maxChars) : "";
   const nextPos = offset + slice.length;
   const hasMore = nextPos < totalChars;
+  const notes = getCleanedFile(bundle, index, file.text).notes;
   return {
     index,
     filename: file.filename,
@@ -453,6 +558,7 @@ export function extractAttachmentFileSlice(
     returned_chars: slice.length,
     has_more: hasMore,
     next_offset: hasMore ? nextPos : null,
+    ...(notes.length ? {notes} : {}),
     text: slice,
   };
 }
