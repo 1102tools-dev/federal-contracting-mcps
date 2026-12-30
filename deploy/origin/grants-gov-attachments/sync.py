@@ -18,15 +18,15 @@ only ever see a complete one. Then each opportunity's bundle goes to R2, the sec
     ... --allow-large      one run without the guards against losing much at once
 
 What is listed: opportunities that are new, whose last-updated date in the daily file moved, that were last
-listed on the very day they were updated (a file can be added after the listing), or that have a file to try
-again. Of what is listed, only attachments with a new id, size or date are downloaded. A download is held in
+listed on the very day they were updated (a file can be added after the listing), that have a file to try
+again, or that have no row although their link is one to follow. Of what is listed, only attachments with a new id, size or date are downloaded. A download is held in
 memory and dropped once its text is out. The same bytes in several opportunities are stored once.
 
 Text goes when its attachment goes, and everything of an opportunity goes when Grants.gov archives it or it
 leaves the daily file. A closed one keeps its text until then, and is not asked about again.
 
-Pointers: NIH's small redirect files are followed to the NIH Guide page, and a National Science Foundation
-opportunity without files to the nsf.gov page it links to. Both sites' robots.txt is respected. A page that
+Pointers: NIH's small redirect files are followed to the NIH Guide page. An opportunity without files is
+followed to the NIH Guide page it links to, or, for the National Science Foundation's, to the nsf.gov page. Both sites' robots.txt is respected. A page that
 cannot be read stays a pointer with its link. No other link is followed.
 
 At most one request a second. MAX_429 answers of 429 in a row from Grants.gov, or MAX_FAILURES failures in a
@@ -587,6 +587,15 @@ class Run:
         parts = urlsplit(link)
         return parts.scheme in ("http", "https") and parts.netloc.lower() in hosts and bool(source == "nsf" or path.match(parts.path))
 
+    @classmethod
+    def link_source(cls, wanted: dict) -> str | None:
+        """The site whose page stands in for an opportunity's files when it has none; None: its link is not followed.
+        The Guide also carries announcements of other agencies (FDA), so there the link decides, not the agency."""
+        link = wanted["link"]
+        if link and cls.site_of(link, "nih_guide"):
+            return "nih_guide"
+        return "nsf" if link and wanted["agency"] == "NSF" and cls.site_of(link, "nsf") else None
+
     def fetch_page(self, link: str, source: str) -> dict:
         """The page a pointer names: {url, title, data} or {reason, again}."""
         hosts, path = SITES[source]
@@ -665,8 +674,8 @@ class Run:
             if row["status"] == "pointer" and self.site_of(row["link"], "nih_guide"):
                 rows.append(self.read_page(row["link"], "nih_guide", wanted["number"], prior.get(("nih_guide", row["link"])), last_try))
         link = wanted["link"]
-        if not rows and wanted["agency"] == "NSF" and link and self.site_of(link, "nsf"):
-            rows.append(self.read_page(link, "nsf", wanted["number"], prior.get(("nsf", link)), last_try))
+        if not rows and (source := self.link_source(wanted)):
+            rows.append(self.read_page(link, source, wanted["number"], prior.get((source, link)), last_try))
         again = any(row["pending"] for row in rows)
         attempts = attempts + 1 if again else 0
         next_try = iso(self.now() + dt.timedelta(hours=RETRY_HOURS * attempts)) if again else None
@@ -718,6 +727,7 @@ def read_daily(path: Path, today: str) -> tuple[str, dict[int, dict], set[int]]:
 def plan(state: sqlite3.Connection, wanted: dict[int, dict], kept: set[int], now: dt.datetime, full_since: str | None) -> tuple[list[dict], list[int]]:
     """(opportunities to list, each with why; held ones to remove)."""
     held = {row[0]: row[1:] for row in state.execute("SELECT id, last_updated, link, listed_at, next_try_at FROM opportunities")}
+    with_rows = {row[0] for row in state.execute("SELECT DISTINCT opportunity_id FROM attachments")}
     todo = []
     for number, one in wanted.items():
         if number not in held:
@@ -728,6 +738,8 @@ def plan(state: sqlite3.Connection, wanted: dict[int, dict], kept: set[int], now
                 why = "changed"
             elif next_try and next_try <= iso(now):
                 why = "retry"
+            elif number not in with_rows and Run.link_source(one):
+                why = "link"  # listed before links like this one were followed: following always leaves a row
             elif full_since and listed_at < full_since:
                 why = "full"
             elif updated and updated >= parse_iso(listed_at).astimezone(EASTERN).date().isoformat():
@@ -735,7 +747,7 @@ def plan(state: sqlite3.Connection, wanted: dict[int, dict], kept: set[int], now
             else:
                 continue
         todo.append(one | {"why": why})
-    order = ("changed", "new", "retry", "recheck", "full")
+    order = ("changed", "new", "retry", "link", "recheck", "full")
     return sorted(todo, key=lambda one: order.index(one["why"])), sorted(set(held) - kept)
 
 
