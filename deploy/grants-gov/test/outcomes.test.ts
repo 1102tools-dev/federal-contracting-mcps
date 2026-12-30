@@ -66,8 +66,9 @@ const CALLS: [string, object][] = [
   ...[{attachment_index: 0}, {attachment_index: 2}, {attachment_filename: "ANNOUNCEMENT.pdf"}, {attachment_index: 1, attachment_offset: 90_000}].map((args): [string, object] => ["get_grant", {opportunity_id: 101, ...args}]),
   ["get_grant", {opportunity_id: 106}], ["get_grant", {opportunity_id: 109}],
   ...["lobbying certification", "telehealth -lung", "telehealth zebra"].map((keywords): [string, object] => ["search_attachments", {keywords}]),
+  ["search_attachments", {keywords: "telehealth zebra", opportunity_id: 102, max_passages: 1}],
 ];
-/** Where attachments are read from: a finished run, one with two versions of an announcement, one laid out in a way not known, one from before opportunity 101 changed, none yet, a file that fails, and no file to search. */
+/** Where attachments are read from: a finished run, one with two versions of an announcement, one whose own page has expired, one with a file to search inside, one laid out in a way not known, one from before opportunity 101 changed, none yet, a file that fails, and no file to search. */
 const fail = () => { throw new Error("unreadable"); };
 const REVISED = [{opportunity_id: 101, name: "NOFO.pdf", folder: "Full Announcement", created: "2026-11-01", text: "Lobbying certification."},
   {opportunity_id: 101, name: "NOFO Amendment 1.pdf", folder: "Revised Full Announcement", created: "2026-12-01", text: "Lobbying certification, amended."},
@@ -75,7 +76,9 @@ const REVISED = [{opportunity_id: 101, name: "NOFO.pdf", folder: "Full Announcem
 const EXPIRED = [{opportunity_id: 101, name: "PAR.html", status: "pointer", reason: "points_to_other_site"},
   {opportunity_id: 101, name: "Expired PAR", source: "nih_guide", url: "https://grants.nih.gov/par", text: "Lobbying certification, expired.", page_state: "expired"},
   {opportunity_id: 101, name: "ANNOUNCEMENT.pdf", text: "Telehealth."}];
-const SOURCES = [{ATTACHMENTS_DB: attachmentsD1()}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", REVISED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", EXPIRED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {schema_version: "4"}))},
+const LONGER = [{opportunity_id: 102, name: "NOFO.pdf", text: `Telehealth. ${"Filler words. ".repeat(40)}Telehealth.`}, {opportunity_id: 102, name: "Map.png", status: "skipped", reason: "image"},
+  ...["ANNOUNCEMENT.pdf", "Terms.pdf", "Forms.pdf"].map(name => ({opportunity_id: 101, name, text: "Telehealth."}))];
+const SOURCES = [{ATTACHMENTS_DB: attachmentsD1()}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", REVISED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", EXPIRED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", LONGER))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {schema_version: "4"}))},
   {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {daily_file_date: "2026-11-01"}))},
   {ATTACHMENTS_DB: attachmentsD1(new DatabaseSync(":memory:"))}, {ATTACHMENTS_DB: {prepare: fail, batch: fail}}, {}];
 
@@ -142,7 +145,7 @@ test("the label: a rough count, filters by name, and note codes, each only where
   const {inputSchema} = TOOLS.find(tool => tool.name === "search_grants")!;
   assert.deepEqual(FILTERS.search_grants, Object.keys(inputSchema.properties).filter(name => !["limit", "offset", "sort"].includes(name)).sort());
   assert.deepEqual(FILTERS.summarize_grants, FILTERS.search_grants);
-  assert.deepEqual(FILTERS.search_attachments, ["agency", "keywords", "statuses"]);
+  assert.deepEqual(FILTERS.search_attachments, ["agency", "keywords", "opportunity_id", "opportunity_number", "statuses"]);
   assert.deepEqual(Object.keys(FILTERS), ["search_attachments", "search_grants", "summarize_grants"]);
   const size = (total_matches: number) => outcome(request("search_grants", {}), answer({total_matches, notes: []}));
   assert.deepEqual([0, 1, 9, 10, 99, 100, 90000].map(size), ["0", "1-9", "1-9", "10-99", "10-99", "100+", "100+"].map(s => `size=${s};filters=none`));
@@ -209,13 +212,13 @@ test("nothing typed and nothing from an answer is ever logged: every word of the
     ["search_grants", {Zyxwort: "Zyxwort", "keywords=Zyxwort;notes": 1, eligibility: ["Zyxwort"], sort: "Zyxwort"}],
     ["search_grants", {keywords: ["Zyxwort"], agency: {Zyxwort: 1}, categories: "Zyxwort", statuses: [8675309], cost_sharing: "Zyxwort"}],
     ["summarize_grants", {group_by: "Zyxwort", keywords: "Zyxwort"}], ["summarize_grants", {group_by: "agency", agency: "Zyxwort"}],
-    ["search_attachments", {keywords: 'Zyxwort -"Zyxwort"', agency: "Zyxwort"}], ["search_attachments", {keywords: "telehealth", Zyxwort: "Zyxwort"}],
+    ["search_attachments", {keywords: 'Zyxwort -"Zyxwort"', agency: "Zyxwort"}], ["search_attachments", {keywords: "telehealth", Zyxwort: "Zyxwort"}], ["search_attachments", {keywords: "Zyxwort 8675309", opportunity_id: 102}], ["search_attachments", {keywords: "Zyxwort", opportunity_number: "Zyxwort"}],
     ["get_grant", {opportunity_id: 101, attachment_filename: "Zyxwort"}], ["get_grant", {opportunity_id: 101, attachment_index: 8675309}],
     ["get_grant", {opportunity_number: "Zyxwort"}], ["get_grant", {opportunity_id: 8675309}], ["get_data_status", {Zyxwort: 1}], ["Zyxwort", {keywords: "Zyxwort"}],
   ];
   const {lines, all} = await logged(calls);
   assert.equal(lines.length, calls.length);
-  const words = {size: SIZES as readonly string[], filters: [...FILTERS.search_grants, "none"], notes: [...Object.keys(NOTES), UNLABELED]};
+  const words = {size: SIZES as readonly string[], filters: [...FILTERS.search_grants, ...FILTERS.search_attachments, "none"], notes: [...Object.keys(NOTES), UNLABELED]};
   for (const {scope} of lines) {
     for (const part of scope?.split(";") ?? []) {
       const [kind, list] = part.split("=");

@@ -467,9 +467,10 @@ interface Term {
 
 /** `searched`: what the notes say is searched; every word must be in one attachment, and a word left out leaves out the attachment.
  * `ifNone`: notes for an answer with no matches.
+ * `each`: every word or phrase is looked for by itself (one opportunity's attachments); `words` has each one, as typed, and its query.
  * `percents`: the numbers asked for as a percentage, which texts are to be ranked by, since the index has no "%".
  * `stemmed`: the index in use still holds word stems (one built before the index held whole words). */
-export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities"): {match: string; notes: Note[]; ifNone: Note[]; percents: string[]} {
+export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities", each = false): {match: string; notes: Note[]; ifNone: Note[]; percents: string[]; words: {word: string; match: string}[]} {
   const terms: Term[] = [];
   const ignored = new Set<string>();
   const notes: Note[] = [];
@@ -638,8 +639,10 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   const isIT = (term: Term) => plain(term) === "IT" && !term.prefix;
   /** How IT was read, for an answer with no matches. */
   const technology: string[] = [];
+  const words = new Map<string, string>();
   const query = (list: Term[]): string[] => {
     const out: string[] = [];
+    const name = (word: string) => { if (!words.has(word)) words.set(word, out.at(-1)!); };
     for (let i = 0; i < list.length; i++) {
       const {parts, others, quoted, hyphenated, prefix} = list[i];
       const next = list[i + 1];
@@ -648,8 +651,9 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
         && (next.parts.length === 1 || next.slashed || next.range) && !(/^k$/i.test(plain(next)) && plain(list[i + 2]) === "12")) {
         const beside = (numerals: string[]) => anyOf([...pluralForms(parts[0]).flatMap(label => numerals.map(numeral => `"${label} ${numeral}"`)),
           ...(LONG_NUMERAL.test(`${parts[0]} ${next.parts[0]}`) ? otherSections(parts[0], next.parts[0]) : [])]);
-        const each = next.parts.map(numerals);
-        out.push(each.length > 1 ? `(${beside([next.parts.join(" ")])} OR (${each.map(beside).join(" AND ")}))` : beside(each[0]));
+        const numbered = next.parts.map(numerals);
+        out.push(numbered.length > 1 ? `(${beside([next.parts.join(" ")])} OR (${numbered.map(beside).join(" AND ")}))` : beside(numbered[0]));
+        name(`${list[i].shown} ${next.shown}`);
         i++;
         continue;
       }
@@ -661,18 +665,33 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
           const [near, side] = plain(list[i - 1]) && beside[0].endsWith('IT"') ? [plain(list[i - 1]), 0] : [plain(next), 1];
           technology.push(...["IT", "information technology"].map(it => JSON.stringify(side ? `${it} ${near}` : `${near} ${it}`)));
           out.push(anyOf(beside));
+          name(side ? `IT ${near}` : `${near} IT`);
           continue;
         }
       }
-      const own = anyOf(alternatives(parts, others, prefix, stemmed, {related: !quoted, heads: quoted || hyphenated}));
+      const forms = alternatives(parts, others, prefix, stemmed, {related: !quoted, heads: quoted || hyphenated});
+      const own = anyOf(forms);
       // Two words side by side that are one compound: "health care" also finds "healthcare".
       const [first, second] = [plain(list[i]), plain(next)];
       const pair = first && second && !prefix && wanted.indexOf(next) === wanted.indexOf(list[i]) + 1 ? (first + second).toLowerCase() : "";
       if (pair && (/^\p{L}\p{N}{2,}$/u.test(pair) ? !/^[ai]$/i.test(first) : apart(pair)?.startsWith(`${first.toLowerCase()} `))) {
+        if (each) {
+          // Each of the two by itself, and the compound for both.
+          const compound = alternatives([pair], [], next.prefix, stemmed);
+          out.push(anyOf([...new Set([...forms, ...compound])]));
+          name(list[i].shown);
+          out.push(anyOf([...new Set([...alternatives(next.parts, [], next.prefix, stemmed, {related: true}), ...compound])]));
+          name(next.shown);
+          i++;
+          continue;
+        }
         i++;
         const both = `${own} AND ${anyOf(alternatives(next.parts, [], next.prefix, stemmed, {related: true}))}`;
         out.push(`((${both}) OR ${alternatives([pair], [], next.prefix, stemmed).join(" OR ")})`);
-      } else out.push(own);
+      } else {
+        out.push(own);
+        name(list[i].shown);
+      }
     }
     return [...new Set(out)];
   };
@@ -680,13 +699,17 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   if (left.length) {
     // One NOT over all of them: a chain of NOTs nests, and FTS5 limits the depth.
     const terms = left.flatMap(term => alternatives(term.parts, term.others, term.prefix, stemmed, {heads: term.quoted || term.hyphenated}));
-    match = `(${match}) NOT ${anyOf([...new Set(terms)])}`;
+    const leftOut = anyOf([...new Set(terms)]);
+    match = `(${match}) NOT ${leftOut}`;
+    for (const [word, own] of words) words.set(word, `(${own}) NOT ${leftOut}`);
     say("keywords_exclusion", `${searched === "attachments" ? "Attachments" : "Opportunities"} that mention ${[...new Set(left.map(term => JSON.stringify(term.shown)))].join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.${searched === "attachments" ? " Another attachment of the same opportunity may still mention it." : ""}`);
   }
-  if (ignored.size) {
+  // Looked for one by one, alternatives need no OR.
+  if (ignored.size && !each) {
     notes.unshift(note("keywords_or_ignored", `${[...ignored].join(" and ")} ${ignored.size === 1 ? "was" : "were"} ignored in keywords: every word must match. Run separate searches for alternatives.`));
   }
-  const ifNone = kept.length > 1 ? [note("keywords_none_matched", `Nothing matched: every word in keywords is required${searched === "attachments" ? ", all in one attachment" : ""}. Try fewer words.`)] : [];
+  const ifNone = kept.length > 1 && !each ? [note("keywords_none_matched", `Nothing matched: every word in keywords is required${searched === "attachments" ? ", all in one attachment" : ""}. Try fewer words.`)] : [];
   if (technology.length) ifNone.push(note("keywords_read_as", `IT in keywords was read as information technology and looked for right beside its neighbor: ${technology.join(" or ")}.`));
-  return {match, notes, ifNone, percents: [...new Set(kept.flatMap(({percent, number}) => (percent && number ? [number] : [])))]};
+  return {match, notes, ifNone, percents: [...new Set(kept.flatMap(({percent, number}) => (percent && number ? [number] : [])))],
+    words: [...words].map(([word, match]) => ({word, match}))};
 }

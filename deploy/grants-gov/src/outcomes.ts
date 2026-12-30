@@ -13,7 +13,7 @@ import {isObject} from "./rpc.ts";
 export const SCOPE_HEADER = "X-1102tools-Scope";
 
 /** Settings that shape the answer rather than narrow it. */
-const NOT_FILTERS = ["group_by", "limit", "offset", "sort", "top"];
+const NOT_FILTERS = ["group_by", "limit", "max_passages", "offset", "sort", "top"];
 /** The filters of each tool that has them, in alphabetical order. */
 export const FILTERS: Record<string, string[]> = Object.fromEntries(TOOLS.filter(tool => /^(?:search|summarize)_/.test(tool.name))
   .map(tool => [tool.name, Object.keys(tool.inputSchema.properties).filter(name => !NOT_FILTERS.includes(name)).sort()]));
