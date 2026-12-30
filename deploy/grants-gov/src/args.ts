@@ -23,6 +23,8 @@ export interface Schema {
 }
 
 const INT_TEXT = /^[+-]?\d+$/;
+/** A line break, a tab, a NUL and the like say nothing in any setting: each is read as a space. */
+export const spaced = (text: string): string => text.replace(/\p{Cc}/gu, " ");
 
 /** Funding instruments as the search setting names them, and the code Grants.gov has for each, which summarize_grants gives. */
 export const INSTRUMENTS: Record<string, string> = {grant: "G", cooperative_agreement: "CA", procurement_contract: "PC", other: "O"};
@@ -45,7 +47,8 @@ function emptyList(loc: string, schema: Schema): string {
   return `Leave it out to search ${usual.join(" and ")} opportunities${all.length > usual.length ? `, or list every one to search all ${loc}: ${JSON.stringify(all).replaceAll(",", ", ")}` : ", which are all it takes"}.`;
 }
 
-function check(value: unknown, schema: Schema, loc: string): unknown {
+function check(given: unknown, schema: Schema, loc: string): unknown {
+  const value = typeof given === "string" && schema.type !== "array" ? spaced(given) : given;
   switch (schema.type) {
     case "string": {
       // Applicant type codes are numbers with two digits: 7 is "07".

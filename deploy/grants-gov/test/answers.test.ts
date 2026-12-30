@@ -27,7 +27,7 @@ test("closing_soonest lists forecasts whose estimated date has passed after thos
   }
   const answer = await data("search_grants", {statuses: ["forecasted"]}, sqlite);
   assert.deepEqual(answer.results.map((g: any) => g.opportunity_id), [203, 105, 106, 202, 201]);
-  assert.ok(answer.notes.includes("2 forecasts here have estimated close dates that have already passed. Grants.gov still lists them as forecasts; they come after the opportunities with dates still ahead."));
+  assert.ok(answer.notes.includes("2 of the matches are forecasts whose estimated close dates have already passed. Grants.gov still lists them as forecasts; they come after the opportunities with dates still ahead."));
   const passed = " That estimated close date has already passed, so this forecast may be out of date.";
   assert.deepEqual(answer.results.map((g: any) => g.notes[0].endsWith(passed)), [false, false, false, true, true]);
   // Open opportunities with no close date stay ahead of them, and posted ones alone sort as before.
@@ -71,7 +71,7 @@ test("min_award_ceiling 0 leaves nothing out, and a higher one says how many had
     assert.deepEqual([none.total_matches, says(none, /ceiling/)], [6, false]);
     const some = await data(tool, {...extra, min_award_ceiling: 1});
     assert.equal(some.total_matches, 4);
-    assert.ok(some.notes.includes("min_award_ceiling left out 2 opportunities that match the other filters but give no award ceiling (blank or $0)."));
+    assert.ok(some.notes.includes("min_award_ceiling left out 2 opportunities that match the other filters but give no award ceiling (blank, $0, or a placeholder such as $1 or $999,999,999)."));
   }
   assert.ok(!says(await data("search_grants", {min_award_ceiling: 1, keywords: "solar"}), /left out/));
 });

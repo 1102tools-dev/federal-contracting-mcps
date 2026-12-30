@@ -26,7 +26,7 @@ export const NOTES = {
   keywords_exclusion: /^(?:Opportunities|Attachments) that mention "[^]* were left out/,
   keywords_or_ignored: /^(?:OR|NEAR|\|)(?: and (?:OR|NEAR|\|))* (?:was|were) ignored in keywords: every word must match\./,
   keywords_symbol_ignored: new RegExp([
-    /^\* was ignored after "/, /^\*, \?, \^ and ~ were ignored /, /^[A-Za-z_]+: was ignored in keywords: /, /^"[^"]*" was read as "[^"]*", a number to look for; /,
+    /^\* was ignored after "/, /^(?:\*, )?\?, \^ and ~ were ignored /, /^(?:A dash with a space after it|! before a word) was ignored in keywords, /, /^Symbols are not searched, so /, /^[A-Za-z_]+: was ignored in keywords: /, /^"[^"]*" was read as "[^"]*", a number to look for; /,
     /^Symbols beside a word or number are not searched: /, /^"(?:not|\p{L}+n't)" was left out of the search\./u, /^NOT was ignored at the end of keywords: /, /^A quotation mark in keywords has no partner, /,
   ].map(pattern => pattern.source).join("|"), "u"),
   keywords_read_as: /^Words in single quotes were read as a phrase: |^IT in keywords was read as information technology /,
@@ -43,7 +43,7 @@ export const NOTES = {
   unrestricted_left_out: /^\d+ more opportunit(?:y matches|ies match) the rest of this search but (?:is|are) filed as Unrestricted /,
   no_close_date_left_out: /^closing_from and closing_to leave out opportunities with no close date/,
   min_ceiling_left_out_blanks: /^min_award_ceiling left out \d+ /,
-  award_ceiling_placeholder: /^Grants\.gov has \$[\d,]+ as the award ceiling, which looks like a placeholder, /,
+  award_ceiling_placeholder: /^Grants\.gov has \$[\d,]+ as the award (?:ceiling|floor)(?: and \$1 as the award floor)?, which looks? like (?:a placeholder|placeholders), /,
   placeholder_ceilings_last: /^\d+ of the matches (?:has|have) an award ceiling that looks like a placeholder/,
   default_statuses: /^Only open \(posted\) and forecasted opportunities are included; /,
   // Paging
@@ -51,7 +51,7 @@ export const NOTES = {
   more_pages: /^Showing \d+ through \d+ of \d+; call again /,
   offset_past_end: /^offset \d+ is past the last of /,
   // One opportunity
-  forecast_dates_passed: /^\d+ forecasts? here (?:has an|have) estimated close dates? |^This is a forecast, not an open opportunity\.[^]* That estimated close date has already passed, /,
+  forecast_dates_passed: /^\d+ of the matches (?:is a forecast|are forecasts) whose estimated close dates? |^This is a forecast, not an open opportunity\.[^]* That estimated close date has already passed, /,
   is_forecast: /^This is a forecast, not an open opportunity\./,
   no_close_date: /^No close date is given\./,
   category_explanation: /^Opportunity category explanation: /,

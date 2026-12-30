@@ -33,6 +33,13 @@ const refused = async (args: Record<string, unknown>, name = "get_grant") => {
   return result.content[0].text.replace(`Error executing tool ${name}: `, "");
 };
 const search = async (args: Record<string, unknown>, env: object = origin) => data("search_attachments", args, env);
+/** The text of a call that is an error because attachments cannot be read, which is nobody's mistake. */
+const failed = async (name: string, args: Record<string, unknown>, env: object) => {
+  const result = await call(name, args, env);
+  assert.deepEqual([result.isError, result.structuredContent], [true, undefined], JSON.stringify(result));
+  assert.equal(callResult(JSON.stringify({jsonrpc: "2.0", id: 1, result})).result, "tool_error");
+  return result.content[0].text as string;
+};
 const says = (answer: any, pattern: RegExp) => answer.notes.some((note: string) => pattern.test(note));
 /** Holds console.log; returns its lines. */
 async function quiet<T>(run: (lines: string[]) => Promise<T>): Promise<T> {
@@ -444,13 +451,14 @@ test("an opportunity new in today's file, which attachments were not read for ye
 test("a bundle missing from R2 reads as not readable right now, unless the status shows there are none", async () => {
   const at = async (opportunity_id: number, status: object, without?: number) => {
     let kept = true;
-    const answer = await data("get_grant", {opportunity_id, attachment_index: 0}, {DB: main, ATTACHMENTS: buildBucket(undefined, status as any, without), ATTACHMENTS_FAILED: () => { kept = false; }});
-    return {answer, kept};
+    const env = {DB: main, ATTACHMENTS: buildBucket(undefined, status as any, without), ATTACHMENTS_FAILED: () => { kept = false; }};
+    return {answer: await data("get_grant", {opportunity_id}, env), kept, env};
   };
   // 101 has a bundle and it is gone; 106 has none; with no list in the status, neither can be told.
   for (const [id, status, without] of [[101, {}, 101], [101, {opportunity_ids: undefined}, 101], [106, {opportunity_ids: undefined}, undefined]] as const) {
-    const {answer, kept} = await at(id, status, without);
-    assert.deepEqual([answer.attachments, answer.attachment_text, kept], [null, null, false]);
+    const {answer, kept, env} = await at(id, status, without);
+    assert.deepEqual([answer.attachments, kept], [null, false]);
+    assert.match(await failed("get_grant", {opportunity_id: id, attachment_index: 0}, env), /: Attachments could not be read just now\. Try again shortly/);
     assert.ok(says(answer, /^Attachments could not be read just now\./) && !says(answer, /^No attachments were found/));
   }
   const {answer, kept} = await at(106, {});
@@ -468,15 +476,16 @@ test("a file or bundle laid out in a way this code does not know says attachment
     for (const env of [{DB: main, ATTACHMENTS_DB: attachmentsD1(newer)}, {DB: main, ATTACHMENTS: buildBucket(newer)}]) {
       let kept = true;
       const call = {...env, ATTACHMENTS_FAILED: () => { kept = false; }};
-      const grant = await data("get_grant", {opportunity_id: 101, attachment_index: 0}, call);
-      assert.deepEqual([grant.attachments, grant.attachment_text, kept], [null, null, false]);
+      const grant = await data("get_grant", {opportunity_id: 101}, call);
+      assert.deepEqual([grant.attachments, kept], [null, false]);
+      assert.match(await failed("get_grant", {opportunity_id: 101, attachment_index: 0}, call), /: Attachments are being updated, .* Try again shortly/);
       const status = (await data("get_data_status", {}, call)).attachments;
       assert.equal(status.loaded, false);
       for (const text of [grant.notes.at(-1), status.note]) {
         assert.equal(text, "Attachments are being updated, so they cannot be listed, read or searched for the moment. Try again shortly, or see the opportunity's Grants.gov page.");
       }
     }
-    assert.ok(says(await search({keywords: "telehealth"}, {DB: main, ATTACHMENTS_DB: attachmentsD1(newer)}), /^Attachments are being updated, /));
+    assert.match(await failed("search_attachments", {keywords: "telehealth"}, {DB: main, ATTACHMENTS_DB: attachmentsD1(newer)}), /: Attachments are being updated, /);
     assert.deepEqual([...new Set(lines)], ['{"event":"attachments_failed","where":"layout"}']);
   });
   // The next layout is read already, and one that names none is the first.
@@ -516,13 +525,12 @@ test("a missing, empty or unfinished attachments file reads as not loaded yet, a
   const env = {DB: main, ATTACHMENTS_DB: sqliteD1(() => copy.get())};
   const version = bothVersions({version: () => "2026-12-29T11:00:00Z"}, loadVersion(copy, "last_run_at"));
   const unloaded = async () => quiet(async lines => {
-    const grant = await data("get_grant", {opportunity_id: 101, attachment_index: 0}, env);
-    assert.deepEqual([grant.attachments, grant.attachment_text, grant.description], [null, null, "Studies of schools and clinics in rural counties."]);
-    const answer = await search({keywords: "telehealth"}, env);
-    assert.deepEqual([answer.total_matches, answer.results], [null, []]);
+    const grant = await data("get_grant", {opportunity_id: 101}, env);
+    assert.deepEqual([grant.attachments, grant.description], [null, "Studies of schools and clinics in rural counties."]);
+    for (const [name, args] of [["search_attachments", {keywords: "telehealth"}], ["get_grant", {opportunity_id: 101, attachment_index: 0}]] as const) assert.match(await failed(name, args, env), /: Attachments are not loaded yet, /);
     const {attachments} = await data("get_data_status", {}, env);
     assert.equal(attachments.loaded, false);
-    for (const note of [grant.notes.at(-1), answer.notes[0], attachments.note]) assert.match(note, /^Attachments are not loaded yet, /);
+    for (const note of [grant.notes.at(-1), attachments.note]) assert.match(note, /^Attachments are not loaded yet, /);
     assert.equal(version.version(), "2026-12-29T11:00:00Z");
     assert.deepEqual(lines, []);
   });
@@ -549,14 +557,14 @@ test("a missing, empty or unfinished attachments file reads as not loaded yet, a
   }
 });
 
-test("an attachments file that cannot be read fails no call, and the log says where and nothing typed", async () => {
+test("an attachments file that cannot be read fails only what asks for its text, and the log says where and nothing typed", async () => {
   const fail = () => { throw new Error("disk secretword"); };
   const env = {DB: main, ATTACHMENTS_DB: {prepare: () => ({bind: fail, all: fail}), batch: fail}};
   await quiet(async lines => {
     const grant = await data("get_grant", {opportunity_id: 101}, env);
     assert.deepEqual([grant.opportunity_id, grant.attachments], [101, null]);
     assert.ok(says(grant, /^Attachments could not be read just now\./));
-    assert.ok(says(await search({keywords: "secretword"}, env), /^Attachment search is unavailable right now\./));
+    assert.equal(await failed("search_attachments", {keywords: "secretword"}, env), "Error executing tool search_attachments: Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments.");
     assert.equal((await data("get_data_status", {}, env)).attachments.loaded, false);
     assert.deepEqual([...new Set(lines)].map(line => JSON.parse(line)), [{event: "attachments_failed", where: "database"}, {event: "attachments_failed", where: "search"}]);
   });
@@ -578,9 +586,8 @@ test("get_grant's attachments are the same read from R2 as from the attachments 
 
 test("search_attachments is unavailable there, says so, and reads nothing", async () => {
   const bucket = buildBucket();
-  const answer = await search({keywords: "telehealth"}, {DB: main, ATTACHMENTS: bucket});
-  assert.deepEqual([answer.total_matches, answer.results, answer.notes], [null, [],
-    ["Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments."]]);
+  assert.equal(await failed("search_attachments", {keywords: "telehealth"}, {DB: main, ATTACHMENTS: bucket}),
+    "Error executing tool search_attachments: Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments.");
   assert.deepEqual(bucket.log, []);
   assert.equal((await call("search_attachments", {keywords: "telehealth", limit: 0}, backup)).isError, true, "a mistake is still named");
 });
@@ -618,7 +625,8 @@ test("through the production Worker with the origin server down: R2 answers get_
   const ask = async (name: string, args: object) => {
     const response = await index.fetch(new Request("https://grants-gov.1102tools.com/mcp", {method: "POST", headers: {"Content-Type": "application/json", Accept: "application/json"},
       body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name, arguments: args}})}), env, {waitUntil() {}, passThroughOnException() {}} as any);
-    return {backend: response.headers.get("X-1102tools-Backend"), answer: (await response.json() as any).result.structuredContent};
+    const {result} = await response.json() as any;
+    return {backend: response.headers.get("X-1102tools-Backend"), answer: result.structuredContent, error: result.isError ? result.content[0].text : null};
   };
   try {
     await quiet(async () => {
@@ -628,7 +636,7 @@ test("through the production Worker with the origin server down: R2 answers get_
       assert.deepEqual([again.backend, again.answer.attachments.total], ["backup", 5]);
       // During a release the origin server is back in a minute: this answer must not outlast it.
       const kept = store.size;
-      assert.ok(says((await ask("search_attachments", {keywords: "telehealth"})).answer, /^Attachment search is unavailable/));
+      assert.match((await ask("search_attachments", {keywords: "telehealth"})).error, /: Attachment search is unavailable/);
       const unavailable = await worker.fetch(new Request("https://grants-gov.1102tools.com/mcp", {method: "POST", headers: {"Content-Type": "application/json", Accept: "application/json"},
         body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_attachments", arguments: {keywords: "lung"}}})}), {...env, ORIGIN_URL: undefined});
       assert.equal(unavailable.headers.get("X-1102tools-No-Edge-Cache"), "1");

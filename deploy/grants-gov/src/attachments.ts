@@ -3,8 +3,9 @@
 // (ATTACHMENTS_DB, src/origin.ts), which also has the word index search_attachments uses.
 // The Worker, answering while that server cannot, reads one opportunity's bundle
 // from R2 (ATTACHMENTS) and has no index, so it cannot search. A file or a
-// bucket that is missing, empty or failing never fails a call: the answer says so.
-import {ToolError, quoted} from "./args.ts";
+// bucket that is missing, empty or failing fails only a call that asks for what is
+// in it: a search, or one attachment's text. Any other answer says so in a note.
+import {ToolError, quoted, spaced} from "./args.ts";
 import {note, type Note} from "./notes.ts";
 import type {Py} from "./pyjson.ts";
 import type {Database} from "./tools.ts";
@@ -256,8 +257,14 @@ const NOT_LOADED = () => note("attachments_not_loaded", "Attachments are not loa
 const UNREADABLE = () => note("attachments_unavailable", "Attachments could not be read just now. Try again shortly, or see the opportunity's Grants.gov page. The rest of this answer is complete.");
 const UPDATING = () => note("attachments_updating", "Attachments are being updated, so they cannot be listed, read or searched for the moment. Try again shortly, or see the opportunity's Grants.gov page.");
 /** What an answer without attachments says about why. */
-export const unread = (state: Exclude<State, "ok">): Note => (state === "none" ? NOT_LOADED() : state === "updating" ? UPDATING() : UNREADABLE());
-export const SEARCH_UNAVAILABLE = () => note("attachment_search_unavailable", "Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments.");
+const unread = (state: Exclude<State, "ok">): Note => (state === "none" ? NOT_LOADED() : state === "updating" ? UPDATING() : UNREADABLE());
+/** An attachment search that cannot be answered. An answer with no results would read as one that found nothing. */
+export const searchFailed = (state: Exclude<State, "ok">): ToolError => new ToolError(state === "failed"
+  ? note("attachment_search_unavailable", "Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments.") : unread(state));
+const askedBy = (args: Row): string => (args.attachment_index !== null ? "attachment_index" : "attachment_filename");
+/** The same for one attachment's text. */
+const textFailed = (state: Exclude<State, "ok">, args: Row, page: string): ToolError =>
+  new ToolError(`${unread(state).replace(" The rest of this answer is complete.", "")} That page is ${page} (leave out ${askedBy(args)} to read the rest of the record here).`);
 
 /** Why an attachment has no text, by the fixed reason stored with it; any other reason gets the general sentence. */
 const REASONS: Record<string, string> = {
@@ -291,7 +298,7 @@ const WIDE = /[\ud800-\udfff]/;
 export const lengthOf = (value: string): number => (WIDE.test(value) ? [...value].length : value.length);
 const part = (value: string, from: number, count: number): string => (WIDE.test(value) ? [...value].slice(from, from + count).join("") : value.slice(from, from + count));
 
-const nameKey = (name: string) => name.normalize("NFC").trim().toLowerCase();
+const nameKey = (name: string) => spaced(name).normalize("NFC").trim().toLowerCase();
 
 /** The file asked for, by its position or name; a refusal that lists what there is. */
 function choose(files: Row[], args: Row): {file: Row; notes: Note[]} {
@@ -333,14 +340,18 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
   Promise<{fields: Record<string, Py>; notes: Note[]; first?: Note; failed: boolean}> {
   const {state, run, files, absent, textOf} = await openAttachments(env, grant.id);
   const none: Record<string, Py> = wanted ? {attachment_text: null} : {};
-  if (state !== "ok") return {fields: {attachments: null, ...none}, notes: [unread(state)], failed: state !== "none"};
+  const without = (why: Exclude<State, "ok">) => {
+    if (wanted) throw textFailed(why, args, grant.page);
+    return {fields: {attachments: null}, notes: [unread(why)], failed: why !== "none"};
+  };
+  if (state !== "ok") return without(state);
   const notes: Note[] = [];
   const open = grant.status === "posted" || grant.status === "forecasted";
   // A bundle that should be there, or may be, is not an opportunity without attachments.
-  if (absent && absent.expected !== false && (open || absent.expected)) return {fields: {attachments: null, ...none}, notes: [UNREADABLE()], failed: true};
+  if (absent && absent.expected !== false && (open || absent.expected)) return without("failed");
   // As for a position that is not there: what was asked for cannot be given.
   if (wanted && !open && !files.length) {
-    const setting = args.attachment_index !== null ? "attachment_index" : "attachment_filename";
+    const setting = askedBy(args);
     throw new ToolError(`${setting} supports only open and forecasted opportunities: the text of attachments covers those only, and this one is ${grant.status}. `
       + `Open its attachments on its Grants.gov page: ${grant.page} (leave out ${setting} to read the rest of the record here).`);
   }
@@ -366,16 +377,15 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
     ...updated(file),
     ...(older(file) ? {older_version: true} : {}),
   }));
-  const attachments = {total: files.length, read_at: run?.readAt ?? null, files: list} as Py;
+  // An empty list for an opportunity whose attachments are not read is not one that has none.
+  const attachments = {total: files.length, ...(open || files.length ? {} : {covered: false}), read_at: run?.readAt ?? null, files: list} as Py;
   if (!wanted || !files.length) return {fields: {attachments, ...none}, notes, first, failed: false};
 
   const {file, notes: chosen} = choose(files, args);
   notes.push(...chosen);
   const about = {position: file.position, name: file.name, status: file.status};
   const read = file.status === "text" ? await attempt("text", () => textOf(file.position)) : null;
-  if (read && (read.state !== "ok" || read.value === null)) {
-    return {fields: {attachments, attachment_text: null}, notes: [...notes, UNREADABLE()], first, failed: true};
-  }
+  if (read && (read.state !== "ok" || read.value === null)) throw textFailed("failed", args, grant.page);
   if (!read) {
     const next = files[files.indexOf(file) + 1];
     const followed = file.status === "pointer" && next && next.source !== "grants_gov" && next.status === "text" ? ` The text of that page is the attachment at position ${next.position}.` : "";

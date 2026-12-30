@@ -174,7 +174,11 @@
               "grant",
               "cooperative_agreement",
               "procurement_contract",
-              "other"
+              "other",
+              "G",
+              "CA",
+              "PC",
+              "O"
             ]
           },
           "maxItems": 4,
@@ -324,7 +328,11 @@
               "grant",
               "cooperative_agreement",
               "procurement_contract",
-              "other"
+              "other",
+              "G",
+              "CA",
+              "PC",
+              "O"
             ]
           },
           "maxItems": 4,
