@@ -3,11 +3,11 @@
 import PACKAGE from "../package.json" with {type: "json"};
 import {DataMissing, ToolError, unknownToolMessage} from "./args.ts";
 import {dumps, type Py} from "./pyjson.ts";
-import {HANDLERS, session, type Database, type SessionStart} from "./tools.ts";
+import {HANDLERS, session, type Database, type SessionStart, type ToolEnv} from "./tools.ts";
 
 export const SERVER_INFO = {name: "grants-gov", version: PACKAGE.version as string};
 
-export interface Env {
+export interface Env extends ToolEnv {
   /** On the origin server its SQLite file (src/origin.ts); in the Worker the D1 copy it answers from while that server is down. */
   DB: Database;
   REQUEST_LIMITER: {limit(options: {key: string}): Promise<{success: boolean}>};
@@ -81,7 +81,7 @@ export async function callTool(name: string, args: Record<string, unknown>, env:
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return textResult(unknownToolMessage(name), true);
   try {
-    const data = await (env.PASS_THROUGH ? handler(env.DB, args) : readData(env.DB, db => handler(db, args)));
+    const data = await (env.PASS_THROUGH ? handler(env.DB, args, env) : readData(env.DB, db => handler(db, args, env)));
     return {content: [{text: dumps(data, 2), type: "text"}], isError: false, structuredContent: data};
   } catch (error) {
     if (error instanceof ToolError) return textResult(`Error executing tool ${name}: ${error.message}`, true);

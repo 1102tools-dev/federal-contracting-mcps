@@ -11,7 +11,8 @@ import worker, {ADMISSION, PER_MINUTE, SHARED_ADDRESS_PER_MINUTE, type Env} from
 // which runs this same code over its own database (src/origin.ts). While it
 // cannot answer (down, unreachable, unhealthy or on another release), this
 // Worker answers from D1, which scripts/load_grants_gov.py keeps matching that
-// database. A circuit breaker (edge.ts originFirst) tries the origin server
+// database; the text of attachments then comes from R2, and they cannot be
+// searched (attachments.ts). A circuit breaker (edge.ts originFirst) tries the origin server
 // again after 30 seconds, so the way back needs nobody; it is one Worker
 // instance's own, so the outage is also noted for the others (originDown).
 // The caller's limits are counted before either is asked. Grants.gov itself is

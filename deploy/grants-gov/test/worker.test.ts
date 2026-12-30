@@ -31,7 +31,7 @@ const modern = (method: string, params: Record<string, unknown> = {}, headers: R
 
 test("tools/list is the reviewed contract, verbatim, in both eras", async () => {
   const contract = JSON.parse(read("../tools-contract.json"));
-  assert.deepEqual(contract.map((t: any) => t.name), ["get_data_status", "get_grant", "search_grants", "summarize_grants"]);
+  assert.deepEqual(contract.map((t: any) => t.name), ["get_data_status", "get_grant", "search_attachments", "search_grants", "summarize_grants"]);
   const list = await (await worker.fetch(post({jsonrpc: "2.0", id: 1, method: "tools/list"}), env())).json() as any;
   assert.equal(JSON.stringify(list.result.tools), JSON.stringify(contract));
   const listed = await (await worker.fetch(modern("tools/list"), env())).json() as any;
@@ -87,7 +87,7 @@ test("2026-07-28: discover, tool calls, tool errors, header checks and listen st
 test("health: ok, not loaded, unreadable, and GET only", async () => {
   const health = await worker.fetch(new Request(`${URL_BASE}/health`), env());
   assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), {status: "ok", tools: 4, release_sha: "abc123", admission: ADMISSION});
+  assert.deepEqual(await health.json(), {status: "ok", tools: 5, release_sha: "abc123", admission: ADMISSION});
   assert.equal((await (await worker.fetch(new Request(`${URL_BASE}/health`), {...env(), RELEASE_SHA: undefined})).json() as any).release_sha, "development");
   const unfinished = buildDatabase();
   unfinished.exec("UPDATE meta SET value = '0' WHERE key = 'current'");

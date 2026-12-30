@@ -3,7 +3,7 @@
 // and nothing from an answer may ever be in it.
 import assert from "node:assert/strict";
 import {readFileSync, readdirSync} from "node:fs";
-import type {DatabaseSync} from "node:sqlite";
+import {DatabaseSync} from "node:sqlite";
 import {after, before, beforeEach, mock, test} from "node:test";
 import {resetDataVersions, resetOriginProbes} from "../../shared/edge.ts";
 import index from "../src/index.ts";
@@ -13,6 +13,7 @@ import {FILTERS, SCOPE_HEADER, SIZES, outcome} from "../src/outcomes.ts";
 import {publicDocs} from "../src/public-docs.ts";
 import {TOOLS} from "../src/tools.ts";
 import worker, {callTool} from "../src/worker.ts";
+import {attachmentsD1, buildAttachments} from "./attachments-fixture.ts";
 import {d1} from "./d1.ts";
 import {NOON, addGrant, buildDatabase} from "./fixture.ts";
 
@@ -25,7 +26,7 @@ const request = (name: string, args: unknown) => JSON.stringify({jsonrpc: "2.0",
 const answer = (data: unknown, isError = false) => JSON.stringify({jsonrpc: "2.0", id: 1, result: {content: [], isError, ...(isError ? {} : {structuredContent: data})}});
 
 /** Every note an answer carries. */
-const notesOf = (data: any): string[] => [data.warning, data.contact?.note, ...(data.notes ?? []), ...(data.results ?? []).flatMap((r: any) => r.notes)].filter(Boolean);
+const notesOf = (data: any): string[] => [data.warning, data.contact?.note, data.attachments?.note, ...(data.notes ?? []), ...(data.results ?? []).flatMap((r: any) => r.notes)].filter(Boolean);
 
 /** The hand-made records, with ones added for the notes they do not bring about. */
 function fullDatabase(): DatabaseSync {
@@ -56,18 +57,27 @@ const CALLS: [string, object][] = [
   ...[101, 103, 105, 8000, 8001].map((opportunity_id): [string, object] => ["get_grant", {opportunity_id}]), ["get_grant", {opportunity_number: "SAME-1"}], ["get_grant", {opportunity_number: "dup-1"}],
   ...["agency", "sub_agency", "eligibility", "status", "posted_year"].map((group_by): [string, object] => ["summarize_grants", {group_by, top: 1, statuses: ALL}]),
   ["get_data_status", {}],
+  ...[{attachment_index: 0}, {attachment_index: 2}, {attachment_filename: "ANNOUNCEMENT.pdf"}, {attachment_index: 1, attachment_offset: 90_000}].map((args): [string, object] => ["get_grant", {opportunity_id: 101, ...args}]),
+  ["get_grant", {opportunity_id: 106}], ["get_grant", {opportunity_id: 109}],
+  ...["lobbying certification", "telehealth -lung"].map((keywords): [string, object] => ["search_attachments", {keywords}]),
 ];
+/** Where attachments are read from: a finished run, one from before opportunity 101 changed, none yet, a file that fails, and no file to search. */
+const fail = () => { throw new Error("unreadable"); };
+const SOURCES = [{ATTACHMENTS_DB: attachmentsD1()}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {daily_file_date: "2026-11-01"}))},
+  {ATTACHMENTS_DB: attachmentsD1(new DatabaseSync(":memory:"))}, {ATTACHMENTS_DB: {prepare: fail, batch: fail}}, {}];
 
 test("every note has a code: all answers' notes are counted, each under its own code, and every code is one a note can have", async () => {
-  const env = {DB: d1(fullDatabase())} as any;
+  const DB = d1(fullDatabase());
   const seen = new Set<string>();
   const lines: string[] = [];
   const log = mock.method(console, "log", (line: string) => { lines.push(line); });
   try {
     for (const time of [NOON, NOON + 3 * 86_400_000]) {
       mock.timers.setTime(time);
-      for (const [name, args] of CALLS) {
-        const {isError, structuredContent, content} = await callTool(name, args as any, env) as any;
+      const calls = [...CALLS.map(call => [call, SOURCES[0]] as const),
+        ...SOURCES.slice(1).flatMap(source => CALLS.filter(([name]) => /^get_|attachments/.test(name)).map(call => [call, source] as const))];
+      for (const [[name, args], source] of calls) {
+        const {isError, structuredContent, content} = await callTool(name, args as any, {DB, ...source} as any) as any;
         assert.equal(isError, false, content[0].text);
         for (const text of notesOf(structuredContent)) {
           assert.notEqual(noteCode(text), UNLABELED, `no code in src/notes.ts for: ${text}`);
@@ -80,7 +90,7 @@ test("every note has a code: all answers' notes are counted, each under its own 
     mock.timers.setTime(NOON);
   }
   // note() logs a line when a note's words no longer fit the code it was made with.
-  assert.deepEqual(lines, []);
+  assert.deepEqual(lines.filter(line => !line.startsWith('{"event":"attachments_failed","where":')), []);
   assert.deepEqual([...seen].sort(), Object.keys(NOTES).sort(), "add a call here that brings about the new note");
 });
 
@@ -112,7 +122,8 @@ test("the label: a rough count, filters by name, and note codes, each only where
   const {inputSchema} = TOOLS.find(tool => tool.name === "search_grants")!;
   assert.deepEqual(FILTERS.search_grants, Object.keys(inputSchema.properties).filter(name => !["limit", "offset", "sort"].includes(name)).sort());
   assert.deepEqual(FILTERS.summarize_grants, FILTERS.search_grants);
-  assert.deepEqual(Object.keys(FILTERS), ["search_grants", "summarize_grants"]);
+  assert.deepEqual(FILTERS.search_attachments, ["agency", "keywords", "statuses"]);
+  assert.deepEqual(Object.keys(FILTERS), ["search_attachments", "search_grants", "summarize_grants"]);
   const size = (total_matches: number) => outcome(request("search_grants", {}), answer({total_matches, notes: []}));
   assert.deepEqual([0, 1, 9, 10, 99, 100, 90000].map(size), ["0", "1-9", "1-9", "10-99", "10-99", "100+", "100+"].map(s => `size=${s};filters=none`));
   assert.equal(outcome(request("search_grants", {statuses: ["posted"], keywords: "x", agency: null, assistance_listing: "  ", limit: 5, sort: "newest", madeup: "x"}),
@@ -129,7 +140,7 @@ test("the label: a rough count, filters by name, and note codes, each only where
 /** Runs calls through the production Worker over an origin server with this database; returns the log lines. */
 async function logged(calls: [string, unknown][], options: {up?: boolean; cache?: boolean; headers?: Record<string, string>; extra?: Record<string, string>} = {}) {
   const lines: any[] = [];
-  const own = {DB: d1(fullDatabase()), REQUEST_LIMITER: {limit: async () => ({success: true})}, RELEASE_SHA: "abc123"} as any;
+  const own = {DB: d1(fullDatabase()), ATTACHMENTS_DB: attachmentsD1(), REQUEST_LIMITER: {limit: async () => ({success: true})}, RELEASE_SHA: "abc123"} as any;
   const fetchMock = mock.method(globalThis, "fetch", (async (url: string, init: RequestInit) => {
     if (options.up === false) throw new TypeError("fetch failed");
     const response = await worker.fetch(new Request(url, init), own);
@@ -178,6 +189,8 @@ test("nothing typed and nothing from an answer is ever logged: every word of the
     ["search_grants", {Zyxwort: "Zyxwort", "keywords=Zyxwort;notes": 1, eligibility: ["Zyxwort"], sort: "Zyxwort"}],
     ["search_grants", {keywords: ["Zyxwort"], agency: {Zyxwort: 1}, categories: "Zyxwort", statuses: [8675309], cost_sharing: "Zyxwort"}],
     ["summarize_grants", {group_by: "Zyxwort", keywords: "Zyxwort"}], ["summarize_grants", {group_by: "agency", agency: "Zyxwort"}],
+    ["search_attachments", {keywords: 'Zyxwort -"Zyxwort"', agency: "Zyxwort"}], ["search_attachments", {keywords: "telehealth", Zyxwort: "Zyxwort"}],
+    ["get_grant", {opportunity_id: 101, attachment_filename: "Zyxwort"}], ["get_grant", {opportunity_id: 101, attachment_index: 8675309}],
     ["get_grant", {opportunity_number: "Zyxwort"}], ["get_grant", {opportunity_id: 8675309}], ["get_data_status", {Zyxwort: 1}], ["Zyxwort", {keywords: "Zyxwort"}],
   ];
   const {lines, all} = await logged(calls);
@@ -194,7 +207,7 @@ test("nothing typed and nothing from an answer is ever logged: every word of the
   const kept = JSON.stringify(all.map(({rid, ms, origin_ms, server_ms, ...line}) => line));
   for (const text of typed) assert.ok(!kept.includes(text), text);
   // Titles, agencies, numbers and links of the records.
-  for (const text of ["Cancer research", "National Institutes", "PAR-26", "grants.gov/", "example.gov"]) assert.ok(!kept.includes(text), text);
+  for (const text of ["Announcement.pdf", "elehealth", "Lobbying", "Cancer research", "National Institutes", "PAR-26", "grants.gov/", "example.gov"]) assert.ok(!kept.includes(text), text);
 });
 
 test("the privacy notice says these labels are kept, and never what was entered", () => {

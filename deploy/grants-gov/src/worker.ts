@@ -144,6 +144,9 @@ export default {
     // Validate protocol headers, JSON body, and envelope BEFORE edge cache lookup
     // so cache hits never bypass header/envelope checks or cross protocol eras.
     let execute: () => Promise<Response>;
+    // An answer that says attachments could not be read is for this caller only.
+    let keep = true;
+    env = {...env, ATTACHMENTS_FAILED: () => { keep = false; }};
     if (isModern) {
       const checked = validateModern(request, body);
       if (!checked.ok) return checked.response;
@@ -183,6 +186,7 @@ export default {
         await response.body?.cancel();
         return rateLimited(request, "Grants.gov", PER_MINUTE, waitUntil, body);
       }
+      if (!keep) response.headers.set("X-1102tools-No-Edge-Cache", "1");
       return capAt(midnight, response);
     };
     const response = await withEdgeCache(

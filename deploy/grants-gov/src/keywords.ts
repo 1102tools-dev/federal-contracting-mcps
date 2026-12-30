@@ -244,8 +244,9 @@ interface Term {
   at: number;
 }
 
-/** `stemmed`: the index in use still holds word stems (one built before the index held whole words). */
-export function keywordQuery(keywords: string, stemmed = false): {match: string; notes: Note[]} {
+/** `searched`: what the notes say is searched; every word must be in one attachment, and a word left out leaves out the attachment.
+ * `stemmed`: the index in use still holds word stems (one built before the index held whole words). */
+export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities"): {match: string; notes: Note[]} {
   const terms: Term[] = [];
   const ignored = new Set<string>();
   const notes: Note[] = [];
@@ -297,7 +298,7 @@ export function keywordQuery(keywords: string, stemmed = false): {match: string;
     }
     const field = word.match(FIELD);
     if (field) {
-      say("keywords_symbol_ignored", `${field[0]} was ignored in keywords: words are looked for in the title, description, opportunity number, agency name and assistance listing number together.`);
+      say("keywords_symbol_ignored", `${field[0]} was ignored in keywords: words are looked for in ${searched === "attachments" ? "the text of attachments" : "the title, description, opportunity number, agency name and assistance listing number together"}.`);
       word = word.slice(field[0].length);
       if (!word) {
         not ||= excluded;
@@ -387,7 +388,7 @@ export function keywordQuery(keywords: string, stemmed = false): {match: string;
     // One NOT over all of them: a chain of NOTs nests, and FTS5 limits the depth.
     const terms = left.flatMap(term => alternatives(term.parts, term.quoted ? null : otherSpelling(term.parts, term.hyphenated), term.prefix, stemmed));
     match = `(${match}) NOT ${anyOf([...new Set(terms)])}`;
-    say("keywords_exclusion", `Opportunities that mention ${[...new Set(left.map(term => JSON.stringify(term.shown)))].join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.`);
+    say("keywords_exclusion", `${searched === "attachments" ? "Attachments" : "Opportunities"} that mention ${[...new Set(left.map(term => JSON.stringify(term.shown)))].join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.${searched === "attachments" ? " Another attachment of the same opportunity may still mention it." : ""}`);
   }
   if (ignored.size) {
     notes.unshift(note("keywords_or_ignored", `${[...ignored].join(" and ")} ${ignored.size === 1 ? "was" : "were"} ignored in keywords: every word must match. Run separate searches for alternatives.`));

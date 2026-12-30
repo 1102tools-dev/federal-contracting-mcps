@@ -1,6 +1,6 @@
 # Grants.gov MCP: Testing
 
-262 regression tests run offline on every change: 113 for the hosted Worker (`deploy/grants-gov/test`) and 149 for the daily loader (`tests/test_grants_gov_loader.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
+281 regression tests run offline on every change: 132 for the hosted Worker (`deploy/grants-gov/test`) and 149 for the daily loader (`tests/test_grants_gov_loader.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
 
 ## What is tested
 
@@ -9,6 +9,7 @@
 - **Keywords.** Whole words with their plural or singular, a reviewed list of words for one subject, compound spellings, terms with a slash or a numeral, filler words and questions, pasted titles, symbols, and odd input, on both kinds of keyword index.
 - **Counts.** Each group of `summarize_grants` by agency or sub-agency must equal what `search_grants` finds for it.
 - **Answers that say what is missing.** Texts the file cuts off, contact fields it leaves out, filters that drop records, and an old file.
+- **Attachments.** The list and text of each opportunity's attachments, paging to the last character, search with snippets, one file attached to many opportunities, and what is said before any are loaded, when they cannot be read, and when they cannot be searched.
 - **The hosted service.** Both MCP protocol versions, limits, cached answers and their midnight limit, and what happens when a database cannot be read.
 - **What the call log keeps.** Filter names, note codes and a rough count from fixed lists; a test sends marked values through every tool and checks that none reach the log.
 - **The loader.** Reading the daily file, refusing a bad one or one whose format changed in any stored field, and swapping it in whole.
@@ -27,6 +28,7 @@ uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_
 - **Education's programs under other departments.** Since March 2026 Grants.gov files some Department of Education programs under Labor and HHS codes. They are found, and counted by `summarize_grants`, under both departments, and the answer says so.
 - **Pasted titles.** 143 of 83,823 titles, none of them open, do not find their own opportunity when pasted whole. Each has a dash attached to the front of a word after a space ("Social and Economic Development Strategies -SEDS"), which is how a word is left out; the note names the word.
 - **Words, not phrases.** Every word must appear, anywhere in the opportunity, so "land grant" finds 1,558 and "land grant" in double quotes 285. Two spaced words also find more than their joined spelling ("health care" 6,456, "healthcare" 3,553).
+- **Words in attachments.** `search_attachments` needs every word in one attachment, anywhere in it, so words of an unquoted search can be far apart in a long announcement; double quotes keep them together. It covers open and forecasted opportunities, and many have no attachment with text.
 - **Related words.** Only plurals and a short reviewed list find each other. "education" does not find "educational", nor "environment" "environmental"; `environment*` finds both.
 - **Shared letters.** A short name goes to the well-known agency (NEA to the National Endowment for the Arts); the answer names the other offices with those letters and their codes. `USDOT` is the Treasury's code on Grants.gov and is read as that, with a note.
 
@@ -51,6 +53,15 @@ uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_
 - The loader accepts a file that is missing exactly half the forecasts, agency codes written with dots, and a renamed field on a first load, when there is no earlier data to compare with.
 
 ## History
+
+### 2026-12-29 Attachment Text and Search
+
+`get_grant` lists an opportunity's attachments and reads one a part at a time, and a new tool, `search_attachments`, searches inside them. Files are read on a schedule, never when someone asks.
+
+- **Search.** Keywords are read by the same code as in `search_grants`. The best match comes first. A file attached to several opportunities, such as a standard form, counts for one of them, and those that match only by it come last, with a note.
+- **When something is missing.** Before any attachments are loaded, or when they cannot be read, the opportunity is still answered in full and a note says so. An answer that says they could not be read is not cached.
+- **Checked on real text:** 1,112 attachments of 438 open and forecasted opportunities (957 distinct texts, up to 693,901 characters), on a laptop. 20 searches took 5 to 45 ms each, 150 ms for "the". Every attachment, read in parts of 50,000 characters, came back whole.
+- **Verification:** 19 new tests (`attachments.test.ts`). Worker 132 passed, shared edge 86 passed, type check and dry run clean.
 
 ### 2026-12-29 Bug-Hunt Round 2
 

@@ -15,7 +15,7 @@ export const SCOPE_HEADER = "X-1102tools-Scope";
 /** Settings that shape the answer rather than narrow it. */
 const NOT_FILTERS = ["group_by", "limit", "offset", "sort", "top"];
 /** The filters of each tool that has them, in alphabetical order. */
-export const FILTERS: Record<string, string[]> = Object.fromEntries(TOOLS.filter(tool => /^(?:search|summarize)_grants$/.test(tool.name))
+export const FILTERS: Record<string, string[]> = Object.fromEntries(TOOLS.filter(tool => /^(?:search|summarize)_/.test(tool.name))
   .map(tool => [tool.name, Object.keys(tool.inputSchema.properties).filter(name => !NOT_FILTERS.includes(name)).sort()]));
 
 export const SIZES = ["0", "1-9", "10-99", "100+"] as const;
@@ -38,10 +38,10 @@ function filtersIn(call: Record<string, any>): string[] | null {
   return FILTERS[name].filter(filter => Object.hasOwn(args, filter) && args[filter] !== null && !(typeof args[filter] === "string" && !args[filter].trim()));
 }
 
-/** Every note in an answer: its own, its opportunities', the contact's and the data status warning. */
+/** Every note in an answer: its own, its opportunities', the contact's, and the data status's warning and attachments note. */
 function notesIn(data: Record<string, any>): string[] {
   const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-  return [data.warning, data.contact?.note, ...list(data.notes), ...list(data.results).flatMap(result => list((result as any)?.notes))]
+  return [data.warning, data.contact?.note, data.attachments?.note, ...list(data.notes), ...list(data.results).flatMap(result => list((result as any)?.notes))]
     .filter(text => typeof text === "string");
 }
 

@@ -1,10 +1,11 @@
-// The four Grants.gov tools, answered from the SQLite database that
+// The Grants.gov tools, answered from the SQLite database that
 // scripts/load_grants_gov.py builds from Grants.gov's public daily file
-// (schema.sql). A grant's status is not stored: it is worked out on every call
+// (schema.sql), with the text of attachments from attachments.ts. A grant's status is not stored: it is worked out on every call
 // from today's date in US Eastern time.
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
 import {FILED_ELSEWHERE} from "./agency-names.ts";
+import {SEARCH_UNAVAILABLE, NOT_LOADED, asksForText, attachmentFields, attachmentStatus, findAttachments, rank, shownFiles, snippets, type AttachmentsEnv} from "./attachments.ts";
 import {DataMissing, ToolError, quoted, validateArgs} from "./args.ts";
 import {keywordQuery} from "./keywords.ts";
 import {note, type Note} from "./notes.ts";
@@ -22,6 +23,9 @@ export interface Database {
   withSession?(start: SessionStart): Database;
 }
 export type SessionStart = "first-unconstrained" | "first-primary";
+
+/** Where attachments are read from, and what to call when a read of them fails, so the answer is not kept. */
+export type ToolEnv = AttachmentsEnv & {ATTACHMENTS_FAILED?: () => void};
 
 /** The reviewed tool definitions, unchanged. */
 export const TOOLS = CONTRACT;
@@ -482,7 +486,7 @@ function orderSql(sort: string, today: string): Condition {
 /** Below this many keyword matches, an answer says what the keywords are not matched against. */
 const FEW_MATCHES = 10;
 const ATTACHMENTS_NOTE = note("attachments_not_searched", "Keywords here are matched against titles, descriptions, opportunity numbers, agency names and assistance listing numbers, not attachments. "
-  + "Grants.gov's own search also reads attachments, so it can find more: https://www.grants.gov/search-grants");
+  + "Grants.gov's own search also reads attachments, so it can find more (https://www.grants.gov/search-grants), and search_attachments here reads those of open and forecasted opportunities.");
 
 async function searchGrants(db: Database, raw: Record<string, unknown>): Promise<Py> {
   const args = validateArgs("search_grants", raw);
@@ -532,8 +536,9 @@ async function idsForNumber(db: Database, number: string): Promise<number[]> {
   return (exact.length ? exact : results.filter(row => bare(row.number) === bare(number))).map(row => row.id);
 }
 
-async function getGrant(db: Database, raw: Record<string, unknown>): Promise<Py> {
+async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv = {}): Promise<Py> {
   const args = validateArgs("get_grant", raw);
+  const wanted = asksForText(args);
   const number = args.opportunity_number?.trim() || null;
   if (args.opportunity_id !== null && number !== null) throw new ToolError("Pass opportunity_id or opportunity_number, not both.");
   if (args.opportunity_id === null && number === null) throw new ToolError("opportunity_id or opportunity_number is required.");
@@ -558,6 +563,9 @@ async function getGrant(db: Database, raw: Record<string, unknown>): Promise<Py>
   if (cutOff.length) {
     (notes as Note[]).push(note("text_may_be_cut", `${cutOff.map(column => FIELD_NAMES[column] ?? column).join(", ")} may be cut off: Grants.gov's daily file limits the length of each text. The full text is on the opportunity's Grants.gov page: ${pageOf(row.id)}`));
   }
+  const attached = await attachmentFields(env, {id: row.id, status: fields.status as string, lastUpdated: row.last_updated, page: pageOf(row.id)}, args, wanted);
+  if (attached.failed) env.ATTACHMENTS_FAILED?.();
+  (notes as Note[]).push(...attached.notes);
   (notes as Note[]).unshift(...staleNotes(ref.fileDate, today));
   return {
     ...fields,
@@ -579,7 +587,68 @@ async function getGrant(db: Database, raw: Record<string, unknown>): Promise<Py>
       estimated_award_date: row.est_award_date,
       estimated_project_start_date: row.est_project_start_date,
     }} : {}),
+    ...attached.fields,
     data_as_of: ref.fileDate,
+    notes,
+  };
+}
+
+// ---------- search_attachments ----------
+
+/** buildQuery's filters, all left out. */
+const NO_FILTERS = {keywords: null, agency: null, assistance_listing: null, funding_instruments: null, eligibility: null, categories: null,
+  posted_from: null, posted_to: null, closing_from: null, closing_to: null, min_award_ceiling: null, cost_sharing: null};
+
+async function searchAttachments(db: Database, raw: Record<string, unknown>, env: ToolEnv = {}): Promise<Py> {
+  const args = validateArgs("search_attachments", raw);
+  const {limit, offset} = args;
+  // The attachments' own index always holds whole words.
+  const {match, notes: keywordNotes} = keywordQuery(args.keywords, false, "attachments");
+  const today = easternToday();
+  const ref = await reference(db);
+  const nothing = (made: Note): Py => ({total_matches: null, returned: 0, offset, next_offset: null, attachments_read_at: null, data_as_of: ref.fileDate, results: [], notes: [made]});
+  if (!env.ATTACHMENTS_DB) return nothing(SEARCH_UNAVAILABLE());
+  const hits = await findAttachments(env.ATTACHMENTS_DB, match);
+  if (hits.state !== "ok") {
+    if (hits.state === "failed") env.ATTACHMENTS_FAILED?.();
+    return nothing(hits.state === "none" ? NOT_LOADED() : SEARCH_UNAVAILABLE());
+  }
+  const query = buildQuery({...NO_FILTERS, agency: args.agency, statuses: args.statuses}, ref, today, false);
+  const {results} = await db.prepare(`SELECT g.id FROM json_each(?) j JOIN grants g ON g.id = j.value${whereSql(query).sql}`)
+    .bind(JSON.stringify([...hits.found.keys()]), ...whereSql(query).params).all();
+  const ranked = rank(new Map(results.map(({id}) => [id as number, hits.found.get(id)!])));
+  const total = ranked.length;
+  const page = ranked.slice(offset, offset + limit);
+  const [grants, words] = await Promise.all([readGrants(db, page.map(({id}) => id), SUMMARY_COLUMNS), snippets(env.ATTACHMENTS_DB, match, page)]);
+  if (!words) {
+    env.ATTACHMENTS_FAILED?.();
+    return nothing(SEARCH_UNAVAILABLE());
+  }
+  // How many opportunities have each file, whatever the filters.
+  const holders = new Map<string, number>();
+  for (const files of hits.found.values()) for (const {file_id} of files) holders.set(file_id, (holders.get(file_id) ?? 0) + 1);
+
+  const end = offset + page.length;
+  const nextOffset = page.length && end < total && end <= MAX_OFFSET ? end : null;
+  const repeats = ranked.filter(({repeat}) => repeat).length;
+  const notes = [
+    ...staleNotes(ref.fileDate, today),
+    ...(nextOffset !== null ? [note("more_pages", `Showing ${offset + 1} through ${end} of ${total}; call again with offset=${end} for more.`)] : []),
+    ...(!page.length && total ? [note("offset_past_end", `offset ${offset} is past the last of ${total} matches.`)] : []),
+    ...keywordNotes, ...query.notes,
+    ...(repeats ? [note("attachments_shared", `${plural(repeats, "opportunity matches only through a file that is also attached to one", "opportunities match only through files that are also attached to ones")} ranked higher, such as a standard form; ${repeats === 1 ? "it comes" : "they come"} last.`)] : []),
+    note("attachment_text_only", "Only the text of attachments is searched here, and many opportunities, most forecasts among them, have none. For titles and descriptions, use search_grants."),
+  ];
+  return {
+    total_matches: total, returned: page.length, offset, next_offset: nextOffset, attachments_read_at: hits.run.readAt, data_as_of: ref.fileDate,
+    results: page.flatMap((found): Py[] => {
+      const row = grants.find(grant => grant.row.id === found.id)?.row;
+      return row ? [{
+        opportunity_id: row.id, opportunity_number: row.number, title: row.title, status: statusOf(row, today), agency: row.agency_name, agency_code: row.agency_code,
+        close_date: row.close_date, ...(row.record_type === "forecast" ? {estimated_close_date: row.est_close_date} : {}), link: pageOf(row.id),
+        matching_attachments: found.files.length, attachments: shownFiles(found, words, holders),
+      }] : [];
+    }),
     notes,
   };
 }
@@ -669,7 +738,7 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
 
 // ---------- get_data_status ----------
 
-async function getDataStatus(db: Database, raw: Record<string, unknown>): Promise<Py> {
+async function getDataStatus(db: Database, raw: Record<string, unknown>, env: ToolEnv = {}): Promise<Py> {
   validateArgs("get_data_status", raw);
   const today = easternToday();
   const ref = await reference(db);
@@ -680,6 +749,8 @@ async function getDataStatus(db: Database, raw: Record<string, unknown>): Promis
   const counts = Object.fromEntries(statuses.results.map(row => [row.status, row.n as number]));
   const {first, last} = posted.results[0];
   const [warning] = staleNotes(ref.fileDate, today);
+  const attached = await attachmentStatus(env);
+  if (attached.failed) env.ATTACHMENTS_FAILED?.();
   return {
     ...(warning ? {warning} : {}),
     file_date: ref.fileDate,
@@ -689,15 +760,17 @@ async function getDataStatus(db: Database, raw: Record<string, unknown>): Promis
     status_date: today,
     first_posting_year: first === null ? null : Number(first.slice(0, 4)),
     latest_posted_date: last,
+    attachments: attached.status,
     source: "Grants.gov's public daily file of all opportunity records (https://www.grants.gov/xml-extract)",
     limitations: [
-      "Opportunity records only: no attachments, no application packages and no award results.",
+      "Opportunity records and the text of attachments only: no application packages and no award results.",
+      "Attachments are read for open and forecasted opportunities, on a schedule, so one added since last_read_at may not be here yet. Some have no text that can be read; get_grant says which and why.",
       "The file comes out once a day, so changes made on Grants.gov since file_date may not be here yet. Check the opportunity's Grants.gov page before relying on a date.",
       "Statuses are worked out from each record's dates and today's date in US Eastern time, and can differ by a few records from Grants.gov's own counts.",
       "Award amounts are shown as agencies entered them; 0 usually means no amount was stated.",
       "The file has separate contact name and phone fields for forecasts only. For posted, closed and archived opportunities, see the contact text or the opportunity's Grants.gov page.",
       "The file limits the length of titles, descriptions and other long texts, and cuts off the rest. The full text is on the opportunity's Grants.gov page.",
-      "Keywords are not matched against attachments, which Grants.gov's own search does read.",
+      "search_grants and summarize_grants do not match keywords against attachments; search_attachments does, for open and forecasted opportunities. Grants.gov's own search reads attachments of all opportunities.",
       "Forecasts carry estimated dates and amounts that agencies change.",
       "Applications are submitted on Grants.gov.",
     ],
@@ -705,9 +778,10 @@ async function getDataStatus(db: Database, raw: Record<string, unknown>): Promis
   };
 }
 
-export const HANDLERS: Record<string, (db: Database, args: Record<string, unknown>) => Promise<Py>> = {
+export const HANDLERS: Record<string, (db: Database, args: Record<string, unknown>, env: ToolEnv) => Promise<Py>> = {
   get_data_status: getDataStatus,
   get_grant: getGrant,
+  search_attachments: searchAttachments,
   search_grants: searchGrants,
   summarize_grants: summarizeGrants,
 };

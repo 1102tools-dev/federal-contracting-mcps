@@ -322,7 +322,8 @@ test("get_data_status reports the file, the totals and the limits", async () => 
   const status = await data("get_data_status");
   assert.deepEqual([status.file_date, status.loaded_at, status.total_opportunities, status.totals_by_status, status.first_posting_year, status.latest_posted_date],
     [TODAY, "2026-12-29T11:00:00Z", 12, {posted: 4, forecasted: 2, closed: 1, archived: 5}, 2010, "2026-12-20"]);
-  assert.ok(status.limitations.some((l: string) => /no attachments, no application packages and no award results/.test(l)));
+  assert.ok(status.limitations.some((l: string) => /no application packages and no award results/.test(l)));
+  assert.ok(!status.limitations.some((l: string) => /no attachments/.test(l)));
   assert.ok(status.limitations.includes("Applications are submitted on Grants.gov."));
   assert.equal(await errorText("get_data_status", {verbose: true}), "get_data_status doesn't take a setting called 'verbose'. It takes no settings.");
 });
