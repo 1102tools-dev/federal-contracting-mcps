@@ -67,6 +67,7 @@ const CALLS: [string, object][] = [
   ["get_grant", {opportunity_id: 106}], ["get_grant", {opportunity_id: 109}],
   ...["lobbying certification", "telehealth -lung", "telehealth zebra"].map((keywords): [string, object] => ["search_attachments", {keywords}]),
   ["search_attachments", {keywords: "telehealth zebra", opportunity_id: 102, max_passages: 1}],
+  ["search_attachments", {keywords: "telehealth -services", opportunity_id: 102}],
 ];
 /** Where attachments are read from: a finished run, one with two versions of an announcement, one whose own page has expired, one with a file to search inside, one laid out in a way not known, one from before opportunity 101 changed, none yet, a file that fails, and no file to search. */
 const fail = () => { throw new Error("unreadable"); };

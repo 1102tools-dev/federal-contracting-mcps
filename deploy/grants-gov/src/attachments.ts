@@ -577,11 +577,15 @@ interface Passage {
 interface Matching {
   file: Row;
   text: string;
+  /** Those to choose from: none has a word to leave out. */
   passages: Passage[];
+  /** How many more there were, left out for having one. */
+  leftOut: number;
+  /** How often each word is in the text, wherever the others are. */
+  matches: Map<string, number>;
 }
 /** One opportunity's attachments, and every passage of theirs that has any of the words. */
 export interface Inside {
-  id: number;
   files: Row[];
   /** The different texts looked in. */
   searched: number;
@@ -617,37 +621,50 @@ function together(spans: {from: number; to: number; word: string}[]): Passage[] 
   return passages;
 }
 
-/** Every passage with any of the words, in the attachments of some opportunities; only their own texts are read. */
-export async function insideAttachments(db: Database, words: {word: string; match: string}[], ids: number[]): Promise<{state: "ok"; run: Run; inside: Inside[]} | {state: Exclude<State, "ok">}> {
+/** Every passage with any of the words, in one opportunity's attachments; only their own texts are read. `without`: a query for the
+ * words to leave out. A passage that shows one is left out, and not the whole attachment: an announcement of 100 pages has nearly every word somewhere. */
+export async function insideAttachments(db: Database, words: {word: string; match: string}[], without: string | null, id: number): Promise<{state: "ok"; run: Run; inside: Inside} | {state: Exclude<State, "ok">}> {
   const result = await attempt("search", async () => {
-    const list = JSON.stringify(ids);
     // One batch, so the list, the texts and the run are of the same file.
-    const [meta, rows, ...marked] = await db.batch([db.prepare(META), db.prepare("SELECT * FROM attachments WHERE opportunity_id IN (SELECT value FROM json_each(?))").bind(list),
-      ...words.map(({match}) => db.prepare(`SELECT f.file_id, highlight(files_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}') AS marked FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
-        + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id IN (SELECT value FROM json_each(?))))").bind(match, list))]);
+    const [meta, rows, ...marked] = await db.batch([db.prepare(META), db.prepare("SELECT * FROM attachments WHERE opportunity_id = ?").bind(id),
+      ...[...words.map(({match}) => match), ...(without === null ? [] : [without])].map(match => db.prepare(`SELECT f.file_id, highlight(files_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}') AS marked FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
+        + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id = ?))").bind(match, id))]);
     const run = loadedRun(meta.results);
-    const texts = new Map<string, {text: string; spans: {from: number; to: number; word: string}[]}>();
+    const texts = new Map<string, {text: string; spans: {from: number; to: number; word: string}[]; matches: Map<string, number>}>();
+    const unwanted = new Map<string, [number, number][]>();
     marked.forEach(({results}, i) => {
       for (const row of results) {
         const {text, spans} = marks(row.marked);
-        if (!texts.has(row.file_id)) texts.set(row.file_id, {text, spans: []});
-        const all = texts.get(row.file_id)!.spans;
-        for (const [from, to] of spans) all.push({from, to, word: words[i].word});
+        if (i === words.length) {
+          unwanted.set(row.file_id, spans);
+          continue;
+        }
+        const {word} = words[i];
+        if (!texts.has(row.file_id)) texts.set(row.file_id, {text, spans: [], matches: new Map()});
+        const found = texts.get(row.file_id)!;
+        found.matches.set(word, spans.length);
+        for (const [from, to] of spans) found.spans.push({from, to, word});
       }
     });
-    const found = new Map([...texts].map(([id, {text, spans}]) => [id, {text, passages: together(spans)}]));
-    return {run, inside: ids.map((id): Inside => {
-      const files = inOrder(rows.results.filter(row => row.opportunity_id === id));
-      const seen = new Set<string>();
-      // The same file listed twice under one opportunity is read once.
-      const read = files.filter(({status, file_id}) => status === "text" && !seen.has(file_id) && seen.add(file_id));
-      return {
-        id, files, searched: read.length,
-        // A pointer whose page was read is that page.
-        withoutText: files.filter(({status, source}, i) => status !== "text" && !(status === "pointer" && source === "grants_gov" && files[i + 1]?.source !== "grants_gov" && files[i + 1]?.status === "text")),
-        matching: read.flatMap(file => (found.has(file.file_id) ? [{file, ...found.get(file.file_id)!}] : [])),
-      };
-    })};
+    const found = new Map([...texts].map(([file, {text, spans, matches}]) => {
+      const all = together(spans);
+      const out = unwanted.get(file) ?? [];
+      const passages = out.length ? all.filter(passage => {
+        const [start, end] = around(text, passage);
+        return !out.some(([from, to]) => from >= start && to <= end);
+      }) : all;
+      return [file, {text, matches, passages, leftOut: all.length - passages.length}];
+    }));
+    const files = inOrder(rows.results);
+    const seen = new Set<string>();
+    // The same file listed twice under one opportunity is read once.
+    const read = files.filter(({status, file_id}) => status === "text" && !seen.has(file_id) && seen.add(file_id));
+    return {run, inside: {
+      files, searched: read.length,
+      // A pointer whose page was read is that page.
+      withoutText: files.filter(({status, source}, i) => status !== "text" && !(status === "pointer" && source === "grants_gov" && files[i + 1]?.source !== "grants_gov" && files[i + 1]?.status === "text")),
+      matching: read.flatMap(file => (found.has(file.file_id) ? [{file, ...found.get(file.file_id)!}] : [])),
+    }};
   });
   return result.state === "ok" ? {state: "ok", ...result.value} : result;
 }
@@ -678,16 +695,17 @@ export function choosePassages(all: Matching[], most: number): {chosen: Set<Pass
   return {chosen, total: rest.length};
 }
 
-/** The matching attachments of one opportunity as an answer gives them, in get_grant's order. */
-export function insideFiles({matching}: Inside, words: string[], chosen: Set<Passage>): Py {
-  return matching.map(({file, text, passages}) => {
+/** The attachments of one opportunity that have passages to show, as an answer gives them, in get_grant's order. */
+export function insideFiles(matching: Matching[], words: string[], chosen: Set<Passage>): Py {
+  return matching.map(({file, text, passages, leftOut, matches}) => {
     const wide = WIDE.test(text);
     let [at, characters] = [0, 0];
     return {
       position: file.position, name: file.name, folder: file.folder, source: file.source, created: file.created ?? null, ...updated(file), chars: file.chars,
       ...(file.marked_up ? {marked_up: true} : {}), ...(file.page_state ? {page_state: file.page_state} : {}), ...(older(file) ? {older_version: true} : {}),
       passages_found: passages.length,
-      passages_by_word: Object.fromEntries(words.map(word => [word, passages.filter(passage => passage.words.has(word)).length])),
+      ...(leftOut ? {passages_left_out: leftOut} : {}),
+      matches_by_word: Object.fromEntries(words.map(word => [word, matches.get(word) ?? 0])),
       passages: passages.filter(passage => chosen.has(passage)).map(passage => {
         const [start, end] = around(text, passage);
         // Counted on from the passage before, so a long text is gone through once.

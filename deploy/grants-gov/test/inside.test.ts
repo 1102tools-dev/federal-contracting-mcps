@@ -60,7 +60,7 @@ test("several words in one call: every passage of each attachment that has any o
   assert.deepEqual(grant.attachments_without_text, [{position: 3, name: "Map.png", reason: "image"}, {position: 4, name: "Locked.pdf", reason: "password_protected"}]);
   // The file listed twice is there once; the one with none of the words is not.
   assert.deepEqual(attachments.map((file: any) => [file.position, file.name, file.passages_found]), [[0, "NOFO.pdf", 4], [1, "Budget.xlsx", 1]]);
-  assert.deepEqual(attachments[0].passages_by_word, {indirect: 2, subaward: 2, tuition: 0, "letter of intent": 1});
+  assert.deepEqual(attachments[0].matches_by_word, {indirect: 2, subaward: 2, tuition: 0, "letter of intent": 1});
   assert.deepEqual(attachments[0].passages.map((passage: any) => passage.words), [["indirect"], ["subaward"], ["letter of intent"], ["indirect", "subaward"]], "in the order of the text");
   assert.match(attachments[0].passages[2].snippet, /^\.\.\..*A letter of intent is due May 1\..*\.\.\.$/);
   assert.ok(!("snippet" in attachments[0]) && !("match_offset" in attachments[0]));
@@ -100,12 +100,12 @@ test("words side by side are looked for one by one, a quoted phrase as a phrase,
   assert.deepEqual(words("health care Phase I subaward*"), ["health", "care", "Phase I", "subaward*"]);
   assert.deepEqual(words("tuition OR tuition"), ["tuition"]);
   const rows = files([{opportunity_id: 102, name: "a", text: `Letter to those of good intent. ${gap(20)}Healthcare.`}, {opportunity_id: 102, name: "b", text: "Letters of intent."}, {opportunity_id: 102, name: "c", text: "A letter of intent for clinical trials."}]);
-  const by = async (keywords: string) => { const {results, notes} = await search({keywords, opportunity_id: 102}, rows); return [results.flatMap((r: any) => r.attachments.map((file: any) => [file.name, file.passages_by_word])), notes.slice(0, -1)]; };
+  const by = async (keywords: string) => { const {results, notes} = await search({keywords, opportunity_id: 102}, rows); return [results.flatMap((r: any) => r.attachments.map((file: any) => [file.name, file.matches_by_word])), notes.slice(0, -1)]; };
   assert.deepEqual(await by('"letter of intent"'), [[["b", {"letter of intent": 1}], ["c", {"letter of intent": 1}]], []]);
   assert.deepEqual(await by("health care"), [[["a", {health: 1, care: 1}]], []], "the compound is both");
   assert.deepEqual(await by("clinical OR healthcare"), [[["a", {clinical: 0, healthcare: 1}], ["c", {clinical: 1, healthcare: 0}]], []], "no note says OR was ignored: any word will do");
   assert.deepEqual(await by('"letter of intent" -clinical'), [[["b", {"letter of intent": 1}]],
-    ['Attachments that mention "clinical" were left out. Another attachment of the same opportunity may still mention it.']]);
+    ['Passages that mention "clinical" were left out: 1 of the 2 found. With one opportunity, a minus leaves out passages, not whole attachments, and matches_by_word still counts the words in them.']]);
 });
 
 test("too many passages: each attachment and each word has one, the best come first, and a note says how many there are", async () => {
@@ -148,29 +148,25 @@ test("refusals: more than ten words, max_passages by itself, both ways of naming
   for (const max_passages of [0, 101]) assert.equal((await refused({keywords: "a", opportunity_id: 102, max_passages}))[0], `'max_passages' must be between 1 and 100 (got ${max_passages}).`);
 });
 
-test("by number, in any case; one that several records have finds the open and forecasted ones, each by itself", async () => {
+test("by number, in any case; one that several records have is refused with their IDs and statuses", async () => {
   assert.deepEqual(await search({keywords: WORDS, opportunity_number: " par-26-002 "}), await search({keywords: WORDS, opportunity_id: 102}));
   const sqlite = buildDatabase();
   addGrant(sqlite, {id: 201, number: "TWO-1", title: "Posting", post_date: "2026-12-10", close_date: "2027-03-01"});
   addGrant(sqlite, {id: 202, number: "TWO-1", title: "Forecast", record_type: "forecast", post_date: "2026-06-01", est_close_date: "2027-03-01"});
   addGrant(sqlite, {id: 203, number: "TWO-1", title: "Last year's", post_date: "2025-01-01", close_date: "2025-03-01"});
   const rows = files([{opportunity_id: 201, name: "a", text: "Tuition and indirect costs."}, {opportunity_id: 202, name: "b", text: "Tuition."}, {opportunity_id: 203, name: "c", text: "Tuition."}]);
-  const args = {keywords: "tuition indirect zebra", opportunity_number: "TWO-1"};
-  const answer = await search(args, rows, sqlite);
-  assert.deepEqual([answer.total_matches, answer.results.map((r: any) => [r.opportunity_id, r.status, r.words_not_found])], [2, [[201, "posted", ["zebra"]], [202, "forecasted", ["indirect", "zebra"]]]]);
-  assert.equal(answer.notes[0], 'Not found in any of this opportunity\'s attachments that have text: "zebra".');
-  const first = await search({...args, limit: 1}, rows, sqlite);
-  assert.deepEqual([first.next_offset, first.results.length, first.notes[0]], [1, 1, "Showing 1 through 1 of 2; call again with offset=1 for more."]);
-  assert.deepEqual((await search({...args, offset: 1}, rows, sqlite)).results, answer.results.slice(1));
-  const planned = await search({...args, statuses: ["forecasted"]}, rows, sqlite);
-  assert.deepEqual(planned.results.map((r: any) => r.opportunity_id), [202]);
+  const args = {keywords: "tuition indirect zebra", opportunity_number: "TWO-1", statuses: ["posted"], limit: 1};
+  const refusal = await call(args, rows, sqlite);
+  assert.equal(refusal.content[0].text, "Error executing tool search_attachments: 3 records have this opportunity number, so opportunity_id is required: 201 (posted), 202 (forecasted), 203 (closed). Call search_attachments again with the opportunity_id of an open or forecasted one.");
+  const one = await search({keywords: args.keywords, opportunity_id: 202}, rows, sqlite);
+  assert.deepEqual(one.results.map((r: any) => [r.opportunity_id, r.status, r.words_not_found]), [[202, "forecasted", ["indirect", "zebra"]]]);
 });
 
 test("the other filters still apply, and an answer they empty says so", async () => {
   assert.equal((await search({keywords: "indirect", opportunity_id: 102, agency: "NIH"})).total_matches, 1);
   const none = await search({keywords: "indirect", opportunity_id: 102, statuses: ["forecasted"]});
   assert.equal(none.total_matches, 0);
-  assert.ok(none.notes.includes("The keywords match attachments, but the other filters leave out every opportunity that has them. Change or remove a filter rather than the keywords."));
+  assert.ok(none.notes.includes("This opportunity does not match the statuses filter, so its attachments were not searched and nothing is shown. To search them, leave out that filter."));
 });
 
 test("without the attachments file it is unavailable as ever, before anything is read from D1", async () => {
