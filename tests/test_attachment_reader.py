@@ -16,6 +16,7 @@ import shutil
 import struct
 import sys
 import time
+import types
 import zipfile
 from pathlib import Path
 
@@ -435,6 +436,34 @@ def test_a_file_that_takes_too_long_gives_no_text(monkeypatch) -> None:
     started = time.monotonic()
     assert sam(word("a"), "a.docx", limits=reader.Limits(parse_seconds=0.5)) == ("", 0, 0, "parse_timeout", 3)
     assert time.monotonic() - started < 10
+
+
+def test_a_long_scan_has_few_page_pictures_waiting(monkeypatch) -> None:
+    waiting, most = [], [0]
+    submit = reader.ThreadPoolExecutor.submit
+
+    def counted(pool, *work):
+        job = submit(pool, *work)
+        waiting.append(job)
+        most[0] = max(most[0], sum(not one.done() for one in waiting))
+        return job
+
+    monkeypatch.setattr(reader.ThreadPoolExecutor, "submit", counted)
+    monkeypatch.setattr(reader, "OCR_AVAILABLE", True)
+    monkeypatch.setattr(reader, "ocr_png_bytes", lambda *_: (time.sleep(0.02), WORDS)[1])
+    text, pages, scanned, status = reader.pdf_text(pdf(*[""] * 60), reader.SOURCES["SAM.gov"], False, reader.Limits(), lambda *_: None)
+    assert (pages, scanned, status, len(waiting)) == (60, 60, "ok_ocr", 60) and text.count(reader.OCR_PAGE) == 60
+    assert most[0] <= 2 * reader.OCR_WORKERS
+    # Large drawings go two at a time, and one that is over the limit by itself is still read.
+    for wide, at_once in ((48, 2), (200, 1)):
+        waiting.clear()
+        most[0] = 0
+        doc = pymupdf.open()
+        for _ in range(4):
+            doc.new_page(width=wide * 72, height=36 * 72)
+        monkeypatch.setattr(pymupdf.Page, "get_pixmap", lambda *_a, **_k: types.SimpleNamespace(tobytes=lambda _kind: b""))
+        read = reader.pdf_text(doc.tobytes(), reader.SOURCES["SAM.gov"], False, reader.Limits(), lambda *_: None)
+        assert read[0].count(reader.OCR_PAGE) == 4 and most[0] == at_once
 
 
 def test_a_pdf_whose_ocr_hangs_gives_its_text_layer_and_says_what_is_missing(monkeypatch) -> None:

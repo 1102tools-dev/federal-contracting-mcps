@@ -173,8 +173,9 @@ def test_which_files_are_read_again(sync) -> None:
         assert [reason(name, v) for v in (None, 1, 2, 3)] == ["reader3"] * 3 + [None], name
         assert reason(name, 2, tried=3) is None and reason(name, None, tried=3) is None
         assert reason(name, 2, status="encrypted_office_file", chars=0) == "reader3"
-    for name in ("a.pdf", "b.pptx", "c.txt", "d.html", "e.zip", "f", "docx"):
+    for name in ("b.pptx", "c.txt", "d.html", "e.zip", "f", "docx"):
         assert reason(name, 2) is None and sync.reader_of(name) == 2, name
+    assert reason("a.pdf", 2) is None and sync.reader_of("a.pdf") == 3
     assert reason("really a pdf.docx", 2, pages=3) is None
     assert reason("a.docx", None, status="docx_error:BadZipFile", chars=0) == "status:docx_error:BadZipFile"  # never read at all: as before
     # The same in SQL.
@@ -347,11 +348,10 @@ def test_files_in_zips(sync, monkeypatch) -> None:
 
 
 def test_a_dropped_notice_and_one_with_another_file_to_read(sync, monkeypatch) -> None:
-    pdf = _pdf("The whole page. ")
     sam, store, conn = _stored(sync, monkeypatch, {
         A: (3, [_file("SOW.docx", _word("A"), _old_text("A"))]),
-        B: (4, [_file("SOW.docx", _word("B"), _old_text("B")), _file("Plan.pdf", pdf, "", version=None)])})
-    conn.execute("UPDATE blobs SET checked=NULL, text_rev=NULL WHERE filename='Plan.pdf'")
+        B: (4, [_file("SOW.docx", _word("B"), _old_text("B")), _file("Slides.pptx", b"PK broken", "", status="pptx_error:BadZipFile", version=None)])})
+    conn.execute("UPDATE blobs SET checked=NULL, text_rev=NULL WHERE filename='Slides.pptx'")
     conn.execute("INSERT INTO requeue (notice_id, reason, state, version) VALUES (?, 'inactive', 'dropped', 2)", (A,))
     sam.notices[A]["archived"] = sam.notices[B]["archived"] = True
     status = _runs(sync, conn, 2)
@@ -384,14 +384,12 @@ def test_which_reader_reads_a_new_file(sync, monkeypatch) -> None:
     pdf = _pdf("A plain page. ")
     rtf = rb"{\rtf1 The new date}"
     for name, data, version, words in (("a.docx", _word("Words"), 3, _new_text("Words")), ("b.xlsx", _book(), 3, "Navy Yard"), ("c.xls", PRICING_XLS, 3, "Janitorial"), ("d.doc", SOW_DOC, 3, "STATEMENT OF WORK"),
-                                       ("e.rtf", rtf, 3, "The new date"), ("really rtf.doc", rtf, 3, "The new date"), ("f.pdf", pdf, 2, "A plain page."), ("really a pdf.docx", pdf, 2, "A plain page."),
+                                       ("e.rtf", rtf, 3, "The new date"), ("really rtf.doc", rtf, 3, "The new date"), ("f.pdf", pdf, 3, "A plain page."), ("really a pdf.docx", pdf, 3, "A plain page."),
                                        ("g.txt", b"Text", 2, "Text"), ("h.html", b"<p>Text</p>", 2, "<p>")):
         text, _pages, _scanned, status, reader = sync.read_file(data, name)
         assert (status, reader) == ("ok", version) and words in text, name
         assert seen == ([(name, "SAM.gov")] if version == 3 else []), name
         seen.clear()
-    # What a PDF gives is, to the byte, what it gave: the reader's own function, and nothing after it.
-    assert sync.read_file(pdf, "f.pdf") == (*sync.extract_text_from_bytes(pdf, "f.pdf"), 2)
     assert sync.attachment_reader().SOURCES["SAM.gov"].strikes is False
 
 
@@ -402,7 +400,7 @@ def test_pdfs_with_a_word_name_are_not_asked_for_again_and_again(sync, monkeypat
     sam.files |= {_rid(1): ("Page.docx", pdf), _rid(2): ("Broken.docx", broken)}
     status = _runs(sync, conn, 3)
     assert sorted(sam.downloads) == ["Broken.docx", "Page.docx"] and status["reread"] == NOTHING and status["files_to_reextract"] == 0
-    assert [f["extractor_version"] for f in _bundle(store, NEW)["files"]] == [2, 2]
+    assert [f["extractor_version"] for f in _bundle(store, NEW)["files"]] == [3, 3]
 
 
 def test_a_workbook_too_long_is_stored_with_its_note(sync, monkeypatch) -> None:
@@ -426,6 +424,7 @@ def test_it_can_be_undone(sync, monkeypatch) -> None:
     asked = len(sam.requests)
     monkeypatch.setattr(sync, "REREAD_MODE", "undo")
     monkeypatch.setattr(sync, "READERS", {})
+    monkeypatch.setattr(sync, "PDF_READER", 2)
     monkeypatch.setattr(sync, "NEWEST_READER", 2)
     status = _runs(sync, conn, 2)
     assert {nid: _bundle(store, nid) for nid in (A, B, C)} == before and len(sam.requests) == asked
@@ -435,7 +434,8 @@ def test_it_can_be_undone(sync, monkeypatch) -> None:
     spec = importlib.util.spec_from_file_location("sam_attachments_sync_undo", SYNC)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert (module.READERS, module.NEWEST_READER, module._reader_sql(), module.reader_of("a.docx")) == ({}, 2, "2", 2)
+    assert (module.READERS, module.PDF_READER, module.NEWEST_READER, module.reader_of("a.docx"), module.reader_of("a.pdf")) == ({}, 2, 2, 2, 2)
+    assert module.init_db().execute(f"SELECT DISTINCT {module._reader_sql()} FROM blobs").fetchall() == [(2,)]
 
 
 def test_undoing_the_corrections_leaves_text_read_again(sync, monkeypatch) -> None:
@@ -466,6 +466,7 @@ def test_corrected_and_read_again_and_both_undone(sync, monkeypatch, corrected_f
     assert _saved_texts(conn) == ([raw, fixed] if corrected_first else [raw])
     monkeypatch.setattr(sync, "REREAD_MODE", "undo")
     monkeypatch.setattr(sync, "READERS", {})
+    monkeypatch.setattr(sync, "PDF_READER", 2)
     monkeypatch.setattr(sync, "NEWEST_READER", 2)
     # Only the new reading: the corrected text of the older reader. Both: the text as it was first read.
     _runs(sync, conn, 2)
@@ -483,7 +484,7 @@ def test_both_undone_at_once(sync, monkeypatch) -> None:
     assert sync.retouch_blob(conn, conn.execute("SELECT sha256 FROM blobs").fetchone()[0])[2] == ["joined_letters"]
     _runs(sync, conn)
     assert _texts(store, A) == [_new_text("The office")]
-    for name, value in {"REREAD_MODE": "undo", "READERS": {}, "NEWEST_READER": 2, "RETOUCH_MODE": "undo"}.items():
+    for name, value in {"REREAD_MODE": "undo", "READERS": {}, "PDF_READER": 2, "NEWEST_READER": 2, "RETOUCH_MODE": "undo"}.items():
         monkeypatch.setattr(sync, name, value)
     _runs(sync, conn)
     assert _texts(store, A) == [raw]
@@ -513,7 +514,7 @@ def test_a_run_without_the_reader_changes_nothing(sync, monkeypatch, tmp_path: P
         module.run_sync(7)
     assert not (tmp_path / "state.sqlite").exists()
     # The Grants.gov job loads this file and never needs it.
-    assert re.search(r"\n    if READERS:\n        attachment_reader\(\)", SYNC.read_text())
+    assert re.search(r"\n    if NEWEST_READER > EXTRACTOR_VERSION:\n        attachment_reader\(\)", SYNC.read_text())
 
 
 # --- When the older text stays, and the repair of what was read before ------------
@@ -674,3 +675,222 @@ def test_the_setting_in_the_unit(sync, monkeypatch) -> None:
     monkeypatch.setattr(sync, "WORD_STRIKES", "off")
     with pytest.raises(SystemExit, match="leave_out or keep"):
         sync.run_sync(7)
+
+
+# --- PDFs ---------------------------------------------------------------------------
+
+ADOBE_8 = "--- Page 1 ---\nThis form requires Adobe Reader 8 or higher."
+
+
+def _drawn(*pages: str, struck: bool = False) -> bytes:
+    """A PDF with one paragraph a page; struck: with a line through the first words of each."""
+    doc = pymupdf.open()
+    for text in pages:
+        page = doc.new_page()
+        page.insert_text((50, 100), text)
+        if struck:
+            page.draw_line((50, 97), (50 + pymupdf.get_text_length("December 4, 2026"), 97))
+    return doc.tobytes()
+
+
+def _form() -> bytes:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((50, 60), "Offeror name and the terms of this amendment, to be filled in by the offeror")
+    page.insert_text((80, 160), "Offers are extended")
+    for name, kind, rect, value in (("name", pymupdf.PDF_WIDGET_TYPE_TEXT, (50, 80, 300, 100), "Acme Pumps"), ("ext", pymupdf.PDF_WIDGET_TYPE_CHECKBOX, (50, 148, 64, 162), True)):
+        widget = pymupdf.Widget()
+        widget.field_name, widget.field_type, widget.rect, widget.field_value = name, kind, pymupdf.Rect(rect), value
+        page.add_widget(widget)
+    return doc.tobytes()
+
+
+def _page(text: str) -> str:
+    return f"--- Page 1 ---\n{text}"
+
+
+TERMS = "The offeror shall deliver every pump named in this amendment to the depot by the date below"
+
+
+def test_which_pdfs_are_read_again(sync) -> None:
+    def reason(name: str, text: str = _page(TERMS), version: int | None = 2, *, status: str = "ok", pages: int = 1, scanned: int = 0, tried: int | None = None, attempts: int = 1):
+        return sync.blob_requeue_reason(name, status, len(text), pages, scanned, text, version, attempts, tried)
+
+    for name in ("Amendment 0002.pdf", "Sol_140FF027Q0093_Amd_0001.pdf", "AMD 1.pdf", "A0001 Drawings.PDF", "SF30 Mod 3.pdf", "PWS revised.pdf", "PWS_redline.pdf", "Specs.zip/Amended/01.pdf", "Amendment.docx"):
+        assert [reason(name, version=v) for v in (None, 2, 3)] == [sync.PDF_REREAD] * 2 + [None], name
+        assert reason(name, tried=3) is None, name
+    for name in ("PWS.pdf", "Damde.pdf", "Model 5.pdf"):
+        assert reason(name) is reason(name, version=None) is None, name
+    # A gap in the text that the new reader closes, whatever the name.
+    for text in (ADOBE_8, _page(sync.UNREADABLE_PAGE_TEXT), f"{_page(TERMS)}\n\n--- [Unreadable text (a font with no character map) on page 2 was not recovered \u2014 open original on SAM.gov] ---"):
+        assert reason("a.pdf", text) == reason("a.pdf", text, None) == sync.PDF_REREAD and reason("a.pdf", text, 3) is None, text
+    assert reason("a.pdf", "", None) == reason("a.pdf", _page("Two"), None, pages=9) == sync.PDF_REREAD
+    assert reason("a.pdf", status="needs_ocr") == sync.PDF_REREAD and reason("a.pdf", status="needs_ocr", attempts=3) is None
+    assert reason("a.pdf", version=3, status="ok_ocr_partial") == "retry:ok_ocr_partial"  # as before, a few times
+
+
+def test_pdfs_wait_for_word_and_excel(sync, monkeypatch, capsys) -> None:
+    sam, store, conn = _stored(sync, monkeypatch, {
+        A: (3, [_file("SOW.docx", _word("One"), _old_text("One"))]),
+        B: (9, [_file("Amendment 1.pdf", _drawn(TERMS + " one"), _page(TERMS + " one"))]),
+        C: (4, [_file("Amendment 2.pdf", _drawn(TERMS + " two"), _page(TERMS + " two"), version=None), _file("PWS.pdf", _drawn(TERMS), _page(TERMS))])})
+    conn.execute("UPDATE blobs SET checked=NULL")
+    status = _runs(sync, conn)
+    # The run that ends the first kind starts nothing of the second, and says what comes next.
+    assert sam.downloads == ["SOW.docx"]
+    assert status["reread"] == {"kind": "pdf_amendments", "distinct_total": 2, "distinct_done": 0, "kept_old": 0, "not_downloadable": 0, "paused_until": None}
+    assert "[REREAD] word_excel: read again 1, kept the older text of 0, no longer downloadable 0 | all: 1/1 distinct files" in capsys.readouterr().out
+    status = _runs(sync, conn)
+    assert sam.downloads == ["SOW.docx", "Amendment 2.pdf", "Amendment 1.pdf"]  # newest posted first, and only the amendments
+    assert status["reread"] == {**NOTHING, "kind": "pdf_amendments", "distinct_total": 2, "distinct_done": 2}
+    assert "[REREAD] pdf_amendments: read again 2, kept the older text of 0, no longer downloadable 0 | all: 2/2 distinct files" in capsys.readouterr().out
+    assert [f["extractor_version"] for f in _bundle(store, C)["files"]] == [3, 2] and _bundle(store, B)["files"][0]["extractor_version"] == 3
+    assert _runs(sync, conn, 2)["reread"]["distinct_done"] == 2 and len(sam.downloads) == 3
+
+
+def test_a_word_file_that_cannot_be_asked_for_does_not_hold_up_pdfs(sync, monkeypatch) -> None:
+    sam, _store, conn = _stored(sync, monkeypatch, {A: (3, [_file("SOW.docx", _word("One"), _old_text("One"))]), B: (9, [_file("Amendment 1.pdf", _drawn(TERMS), _page(TERMS))])})
+    conn.execute("UPDATE blobs SET checked=NULL")
+    conn.execute("DELETE FROM notices WHERE notice_id=?", (A,))
+    _runs(sync, conn, 1)
+    assert sam.downloads == ["Amendment 1.pdf"]
+
+
+def test_a_pdf_with_the_new_reader(sync) -> None:
+    text, pages, scanned, status, reader = sync.read_file(_form(), "SF30.pdf")
+    assert (pages, scanned, status, reader) == (1, 0, "ok", 3) and "Acme Pumps" in text and "\u2612 Offers are extended" in text
+    # Struck-out wording stays, and nothing is said of it.
+    struck = _drawn("December 4, 2026 January 8, 2027 is the date offers are due under this amendment", struck=True)
+    text = sync.read_file(struck, "Amendment 1.pdf")[0]
+    assert "December 4, 2026 January 8, 2027" in text and not re.search("struck|crossed|marked-up", text, re.I)
+    module = sync.attachment_reader()
+    assert module.STRUCK_FILE in module.read(struck, "a.pdf", "Grants.gov").text  # that mark is one the reader knows
+
+
+def test_gaps_are_closed_also_in_archived_notices(sync, monkeypatch) -> None:
+    sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("GSA 1364.pdf", _form(), ADOBE_8)]), B: (4, [_file("Plan.pdf", _drawn(TERMS), "", version=None)])})
+    conn.execute("UPDATE blobs SET checked=NULL")
+    conn.execute("INSERT INTO requeue (notice_id, reason, state, version) VALUES (?, 'inactive', 'dropped', 2)", (B,))
+    sam.notices[B]["archived"] = True
+    status = _runs(sync, conn)
+    assert "Acme Pumps" in _texts(store, A)[0] and TERMS in _texts(store, B)[0] and status["reread"]["distinct_done"] == 2
+    assert _saved_texts(conn) == [ADOBE_8, ""]
+
+
+@pytest.mark.parametrize("text, status, kept", [
+    ("", "parse_timeout", True), (_page("The offeror shall"), "parse_timeout_partial", True), ("", "worker_error:out_of_memory", True), ("", "needs_ocr", True),
+    ("", "pdf_error:FileDataError", True), (_page("The offeror shall deliver every pump"), "ok", True), (_page(TERMS), "ok", False), (_page(TERMS), "ok_ocr_partial", False)])
+def test_when_a_pdf_keeps_its_older_text(sync, monkeypatch, text, status, kept) -> None:
+    old = _page(TERMS.replace("offeror", "off-\neror"))
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("Amendment 1.pdf", _drawn(TERMS), old)])})
+    conn.execute("UPDATE blobs SET checked=NULL")
+    monkeypatch.setattr(sync, "read_file", lambda _data, _name, **_k: (text, 1, 0, status, 3))
+    counts = _runs(sync, conn)["reread"]
+    assert _texts(store, A) == [old if kept else text] and counts["kept_old"] == kept and counts["distinct_done"] == 1
+    assert _saved_texts(conn) == ([] if kept else [old])
+
+
+def test_what_counts_as_lost_wording_in_a_pdf(sync) -> None:
+    lost = lambda old, new: sync.lost_wording(old, new, True)  # noqa: E731
+    label, two = sync.IMAGE_PAGE_TEXT, f"{_page(TERMS)}\n\n--- Page 2 ---\n"
+    assert lost(_page("The speci\ufb01c of-\nfice"), _page("The specific office")) is None
+    assert lost(two + "See the drawings on sheet nine", _page(TERMS)) and lost(_page("Due 14 May 2027"), _page("Due May 2027"))
+    # What is to be replaced: the message, letter codes and notes. Codes on part of a page only once its image was read.
+    assert lost(two + "This form requires Adobe Reader 8 or higher.", _page(TERMS)) is None
+    assert lost(f"{two}{sync.UNREADABLE_PAGE_TEXT}\n\n--- [OCR did not finish on page 7 \u2014 open original on SAM.gov] ---", _page(TERMS)) is None
+    coded = f"{two}{TERMS}, and see the drawings for all other items\n5HPRYH DQG VDOYDJH WKH KHDGJDWHV IRU WKH"
+    assert lost(coded, f"{two}{label}\n{TERMS} Remove and salvage the headgates") is None and lost(coded, two + sync.UNREADABLE_PAGE_TEXT)
+
+
+def test_a_partial_reading_tried_again(sync, monkeypatch) -> None:
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("Amendment 1.pdf", _drawn(TERMS), _page(TERMS))])})
+    conn.execute("UPDATE blobs SET checked=NULL")
+    answers = iter([(_page(TERMS + " and more"), 1, 1, "ok_ocr_partial", 3), (_page("The"), 1, 1, "ok_ocr_partial", 3), ("", 0, 0, "parse_timeout", 3)])
+    monkeypatch.setattr(sync, "read_file", lambda *_a, **_k: next(answers))
+    # Read in part, then tried twice more: a worse reading replaces nothing, and the file still counts as read again.
+    status = _runs(sync, conn, 5)
+    assert next(answers, None) is None and _texts(store, A) == [_page(TERMS + " and more")]
+    assert status["reread"]["distinct_done"] == status["reread"]["distinct_total"] == 1 and status["queue_pending"] == status["files_to_reextract"] == 0
+
+
+def test_a_long_zip_stops_at_the_deadline_and_goes_on(sync, monkeypatch) -> None:
+    members = {f"Amendment {n}__pdf": _drawn(f"{TERMS} {n}") for n in range(4)}
+    package = _zip(**members)
+    sam, store, conn = _stored(sync, monkeypatch, {A: (3, [(f"Package.zip/{name.replace('__', '.')}", _page(f"{TERMS} {n}"), "ok", 2, "Package.zip", package, data)
+                                                          for n, (name, data) in enumerate(members.items())])})
+    sam.files = {_rid(1): ("Package.zip", package)}
+    sam.notices[A]["rids"] = [_rid(1)]
+    conn.execute("UPDATE blobs SET checked=NULL")
+    now, real = [1_000_000.0], sync.read_file
+    monkeypatch.setattr(sync.time, "time", lambda: now[0])
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: (now.__setitem__(0, now[0] + 2000), real(*a, **k))[1])  # each takes over half an hour
+    assert _runs(sync, conn)["reread"]["distinct_done"] == 2
+    status = _runs(sync, conn)
+    assert status["reread"]["distinct_done"] == 4 and status["reread"]["not_downloadable"] == 0
+    assert [f["extractor_version"] for f in _bundle(store, A)["files"]] == [3] * 4 and sam.downloads == ["Package.zip"] * 2
+
+
+def test_a_kept_original_is_not_downloaded(sync, monkeypatch, tmp_path: Path) -> None:
+    data = _drawn(TERMS)
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    (folder / _sha(data)).write_bytes(data)
+    monkeypatch.setattr(sync, "ORIGINALS_DIR", str(folder))
+    monkeypatch.setattr(sync, "ORIGINALS_CAP_BYTES", 10**9)
+    monkeypatch.setattr(sync, "_root_device", lambda: -1)
+    sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("Amendment 1.pdf", data, _page(TERMS))])})
+    conn.execute("UPDATE blobs SET checked=NULL")
+    assert _runs(sync, conn)["reread"]["distinct_done"] == 1 and not sam.requests
+    assert _bundle(store, A)["files"][0]["extractor_version"] == 3
+
+
+def test_pdfs_alone_can_be_undone(sync, monkeypatch, tmp_path: Path) -> None:
+    old = _page(TERMS.replace("this amendment", "this amend-\nment"))
+    sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("SOW.docx", _word("One"), _old_text("One")), _file("Amendment 1.pdf", _drawn(TERMS), old)])})
+    conn.execute("UPDATE blobs SET checked=NULL")
+    _runs(sync, conn, 2)
+    assert _texts(store, A) == [_new_text("One"), _page(TERMS)]
+    asked = len(sam.requests)
+    monkeypatch.setattr(sync, "PDF_REREAD_MODE", "undo")
+    monkeypatch.setattr(sync, "PDF_READER", 2)
+    status = _runs(sync, conn, 2)
+    assert _texts(store, A) == [_new_text("One"), old] and len(sam.requests) == asked and status["queue_pending"] == 0
+    assert status["reread"] == {**NOTHING, "kind": "word_excel", "distinct_total": 1, "distinct_done": 1}
+    monkeypatch.setenv("SAM_ATTACHMENTS_PDF_REREAD", "undo")
+    spec = importlib.util.spec_from_file_location("sam_attachments_sync_undo_pdf", SYNC)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert (module.PDF_READER, module.NEWEST_READER, module.reader_of("a.pdf"), module.reader_of("a.docx")) == (2, 3, 2, 3)
+    assert module.read_file(_drawn(TERMS), "a.pdf")[4] == 2
+
+
+def test_the_repair_for_pdfs(sync, monkeypatch, tmp_path: Path) -> None:
+    data = _drawn(TERMS)
+    # One that lost wording is read again from its original; without the original the older text comes back; a whole one stays.
+    conn, store, sam = _pdfs_read_before(sync, monkeypatch, tmp_path, {
+        "Amendment 1.pdf": (data, _page(TERMS), _page("The offeror shall"), True), "Amendment 2.pdf": (_drawn(TERMS + " two"), _page(TERMS + " two"), _page("The"), False),
+        "Amendment 3.pdf": (_drawn(TERMS + " three"), _page(TERMS + " three"), _page(TERMS + " three"), True)})
+    status = _runs(sync, conn)
+    assert status["repair"] == {"left": 0, "read_again": 1, "put_back": 1, "same": 0, "no_original": 0, "word_strikes": "leave_out"} and not sam.requests
+    assert _texts(store, A) == [_page(TERMS), _page(TERMS + " two"), _page(TERMS + " three")]
+    assert [f["extractor_version"] for f in _bundle(store, A)["files"]] == [3, 2, 3]
+    assert _runs(sync, conn)["repair"]["left"] == 0 and not sam.requests
+
+
+def _pdfs_read_before(sync, monkeypatch, tmp_path: Path, files: dict[str, tuple[bytes, str, str, bool]]):
+    """PDFs the new reader read under an earlier READING: {name: (the file, older text, text held, whether its original is kept)}."""
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    monkeypatch.setattr(sync, "ORIGINALS_DIR", str(folder))
+    monkeypatch.setattr(sync, "ORIGINALS_CAP_BYTES", 10**9)
+    monkeypatch.setattr(sync, "_root_device", lambda: -1)
+    sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file(name, data, old) for name, (data, old, _new, _kept) in files.items()])})
+    for _name, (data, _old, new, kept) in files.items():
+        if kept:
+            (folder / _sha(data)).write_bytes(data)
+        sync.save_previous(conn, _sha(data))
+        conn.execute("UPDATE blobs SET text_gz=?, text_chars=?, extractor_version=3, tried=3, checked=3, reread='done', reading='0' WHERE sha256=?",
+                     (gzip.compress(new.encode()), len(new), _sha(data)))
+        sync.queue_rebundle(conn, _sha(data))
+    conn.commit()
+    return conn, store, sam

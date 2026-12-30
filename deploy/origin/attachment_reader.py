@@ -1,8 +1,7 @@
 """Reads the text of an attachment: PDF, Word, Excel, PowerPoint, RTF, HTML and plain text.
 
-For the two attachment jobs (SAM.gov and Grants.gov). The SAM.gov job reads Word, Excel and RTF files with it, and
-has its own reader for PDFs; the Grants.gov job reads every file with it. It makes no network requests, writes no files
-and knows nothing of the jobs.
+For the two attachment jobs (SAM.gov and Grants.gov). The SAM.gov job reads PDF, Word, Excel and RTF files with it; the
+Grants.gov job reads every file with it. It makes no network requests, writes no files and knows nothing of the jobs.
 
     read(data, name, "SAM.gov")   -> Read(text, pages, scanned, status, reader)
     unpack(data, name, skipped)   -> the documents inside a zip or PDF portfolio, or the file itself
@@ -94,6 +93,7 @@ class Read(NamedTuple):
 
 
 OCR_WORKERS = 8
+OCR_POINTS = 200_000_000  # of the pictures in OCR at one time, over 3 GB; a drawing of 36 by 48 inches has 69 million
 SPARE_SECONDS = 15  # past its own OCR deadline, before a reading process is stopped
 OCR_AVAILABLE = shutil.which("tesseract") is not None
 MAX_FILE_BYTES = 100 * 1024 * 1024  # of a file in a zip or portfolio
@@ -846,14 +846,20 @@ def pdf_text(data: bytes, source: Source, strikes: bool, limits: Limits, partial
 
         deadline = time.monotonic() + limits.ocr_seconds
         targets = to_ocr[:limits.ocr_pages]
-        jobs, unfinished, noisy = [], [], []
+        jobs, sizes, unfinished, noisy = [], [], [], []
         finished = used = 0
         with ThreadPoolExecutor(max_workers=min(OCR_WORKERS, len(targets))) as pool:
             for i in targets:
+                # A few pages at a time, and fewer of large drawings: OCR takes some 16 bytes for each point of a picture.
+                points = doc[i].rect.width * doc[i].rect.height * (200 / 72) ** 2
+                while (busy := [size for size, job in sizes if not job.done()]) and time.monotonic() < deadline and (
+                        len(busy) >= 2 * OCR_WORKERS or sum(busy) + points > OCR_POINTS):
+                    time.sleep(0.02)
                 if time.monotonic() >= deadline:
                     break
                 picture = doc[i].get_pixmap(dpi=200).tobytes("png")
                 jobs.append((i, pool.submit(lambda png: ocr_png_bytes(png, min(limits.ocr_page_seconds, deadline - time.monotonic())), picture)))
+                sizes.append((points, jobs[-1][1]))
             for i, job in jobs:
                 text = job.result()
                 if text is None:

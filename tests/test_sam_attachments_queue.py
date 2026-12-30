@@ -302,11 +302,13 @@ def test_requeue_rules(monkeypatch, tmp_path: Path) -> None:
     sync = _load(monkeypatch, tmp_path)
     r = sync.blob_requeue_reason
     two = "--- Page 1 ---\nSOLICITATION\n\n--- Page 2 ---\nSECTION B"
-    # Older extractor (no version stored): everything that was not fully read comes back once.
-    assert r("a.pdf", "ok", 0, 3, 0, "", None, 0) == "empty"
-    assert r("a.pdf", "ok", 50, 110, 0, two, None, 0) == "pages_never_read"
-    assert r("a.pdf", "ok", 50, 1, 0, "--- Page 1 ---\n" + "\x01\x02\x03\x04" * 20, None, 0) == "unreadable"
-    assert r("a.pdf", "ok_ocr", 50, 20, 20, two, None, 0) == "ocr_pages_missing"
+    # Older extractor (no version stored): everything that was not fully read comes back once. A PDF waits for its turn
+    # (test_sam_attachments_reread.py), whatever the gap.
+    for reader, gaps in ((sync.PDF_READER, [sync.PDF_REREAD] * 4), (2, ["empty", "pages_never_read", "unreadable", "ocr_pages_missing"])):
+        monkeypatch.setattr(sync, "PDF_READER", reader)
+        assert [r("a.pdf", "ok", 0, 3, 0, "", None, 0), r("a.pdf", "ok", 50, 110, 0, two, None, 0),
+                r("a.pdf", "ok", 50, 1, 0, "--- Page 1 ---\n" + "\x01\x02\x03\x04" * 20, None, 0),
+                r("a.pdf", "ok_ocr", 50, 20, 20, two, None, 0)] == gaps
     for st in ("needs_ocr", "no_text_extracted", "partly_unreadable", "ok_ocr_partial", "legacy_office_skipped:.doc",
                "docx_error:BadZipFile", "xlsx_error:BadZipFile", "unsupported_ext:.xlsm", "unsupported_ext:.pptx"):
         assert r("f.x", st, 0, 0, 0, None, None, 0) == f"status:{st}"
@@ -498,7 +500,7 @@ def test_queue_drops_archived_notices_and_budget_limits_each_run(monkeypatch, tm
     store: dict = {}
     posted = (dt.date.today() - dt.timedelta(days=30)).isoformat()
     for i, nid in enumerate(("c" * 32, "d" * 32)):
-        _seed_legacy(sync, tmp_path, store, nid, posted, [(f"Scan{i}.pdf", "needs_ocr", f"%PDF{i}".encode(), "")])
+        _seed_legacy(sync, tmp_path, store, nid, posted, [(f"Old{i}.pptx", "pptx_error:ValueError", f"%PPT{i}".encode(), "")])
     sam = FakeSam(sync, {}, {"c" * 32: {"rids": [], "archived": True}})  # d is gone from SAM.gov (404)
     _setup_run(sync, monkeypatch, sam, r2=store)
     sync.run_sync(7)
