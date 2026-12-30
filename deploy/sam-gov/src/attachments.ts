@@ -19,6 +19,8 @@ export interface RawAttachmentFile {
   text?: string;
   /** Extractor version that read the file (absent before version 2, 2026-12-21). */
   extractor_version?: number;
+  /** Set once the attachments job has corrected the stored text (its TEXT_REV). */
+  text_rev?: number;
 }
 
 export interface RawAttachmentBundle {
@@ -189,8 +191,12 @@ export interface CleanedAttachmentText {
   page_markers: number;
 }
 
-/** Shown in place of a page whose stored text was glyph codes. */
+/** Shown in place of a page whose stored text was glyph codes; the attachments job stores it for such pages too. */
 export const UNREADABLE_PAGE_TEXT = "[Unreadable text removed: this page's font has no character map, so its text did not extract. Open the original on SAM.gov.]";
+
+/** At the head of every page of a fully scanned file, from the attachments job (IMAGE_PAGE_TEXT). */
+export const IMAGE_PAGE_TEXT = "[This page was read from an image. Check figures against the original file.]";
+const IMAGE_PAGE = /^---\s*Page\s+\d+\s*---[ \t]*\n\[This page was read from an image\. Check figures against the original file\.\]$/m;
 
 /** Shown in place of a page whose stored text is only a viewer's "open this in Adobe Reader" message. */
 export const VIEWER_PLACEHOLDER_PAGE_TEXT = "[This page only tells viewers to open the file in Adobe Reader (a dynamic form or PDF portfolio), so its content did not extract. Open the original on SAM.gov.]";
@@ -275,24 +281,28 @@ export function isCodedText(text: string): boolean {
   return words.length >= 20 && good < 0.75 * words.length;
 }
 
+const isRemovedPage = (text: string) => text.trimStart().startsWith(UNREADABLE_PAGE_TEXT);
+
 /** Cleans extracted text and replaces pages of glyph codes with a marker; a file whose every page is
  *  glyph codes comes back empty, so it is labeled no_text_extracted. */
 export function cleanAttachmentTextDetailed(raw: string | undefined | null): CleanedAttachmentText {
   if (!raw) return {text: "", unreadable_pages: 0, page_markers: 0};
   const base = raw.replace(/\u0000/g, "").replace(/\r\n?/g, "\n").replace(/[\uf0a7\uf0b7\uf076]/g, "•");
   // Most files have no control, private-use or unassigned characters: nothing to judge page by page.
-  const parts = SUSPECT.test(base) || SHIFTED_HINT.test(base) || VIEWER_PLACEHOLDER.test(base) ? base.split(PAGE_MARKER_SPLIT) : [base];
+  const parts = SUSPECT.test(base) || SHIFTED_HINT.test(base) || VIEWER_PLACEHOLDER.test(base) || base.includes(UNREADABLE_PAGE_TEXT) ? base.split(PAGE_MARKER_SPLIT) : [base];
   let unreadable = 0;
   let readable = 0;
   if (parts.length === 1) {
     const fixed = fixSymbolFontText(parts[0]);
-    if (isUnreadableText(fixed) || isCodedText(fixed) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
+    if (isRemovedPage(fixed) || isUnreadableText(fixed) || isCodedText(fixed) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
     parts[0] = fixed;
   } else {
     // parts: [before first marker, marker, page text, marker, page text, ...]
     for (let i = 2; i < parts.length; i += 2) {
       const fixed = fixSymbolFontText(parts[i]);
-      if (isUnreadableText(fixed) || isCodedText(fixed)) {
+      if (isRemovedPage(fixed)) {
+        unreadable++;
+      } else if (isUnreadableText(fixed) || isCodedText(fixed)) {
         unreadable++;
         parts[i] = `\n${UNREADABLE_PAGE_TEXT}\n\n`;
       } else if (isViewerPlaceholder(fixed)) {
@@ -463,7 +473,8 @@ export function attachmentTextNotes(file: RawAttachmentFile, text: string): stri
   if (!text) return [];
   const notes: string[] = [];
   // Only a status of ok_ocr... says OCR gave text; scanned_pages alone also counts pages it found blank.
-  if (file.status?.startsWith("ok_ocr") && file.scanned_pages && file.pdf_pages) {
+  // Pages that say so themselves need no note on the file.
+  if (file.status?.startsWith("ok_ocr") && file.scanned_pages && file.pdf_pages && !IMAGE_PAGE.test(text)) {
     notes.push(`[${file.scanned_pages} of this file's ${file.pdf_pages} pages were read from images, and this text does not say which. Check figures against the original file.]`);
   }
   if (hasFlattenedCheckboxes(text)) notes.push(CHECKBOX_NOTE);
