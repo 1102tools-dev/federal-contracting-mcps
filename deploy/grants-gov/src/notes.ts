@@ -70,6 +70,7 @@ export const NOTES = {
   attachment_has_no_text: /^This attachment has no text here: /,
   attachment_name_shared: /^\d+ attachments of this opportunity have this name, /,
   attachment_offset_past_end: /^attachment_offset \d+ is past the end of this attachment, /,
+  record_left_out: /^The rest of this opportunity's record is left out when attachment_offset is above 0\. /,
   attachment_more_text: /^Characters \d+ through \d+ of \d+; /,
   words_not_found: /^Not found in any of this opportunity's attachments that have text: /,
   attachments_without_text: /^\d+ of this opportunity's \d+ attachments? (?:has|have) no text here, so /,

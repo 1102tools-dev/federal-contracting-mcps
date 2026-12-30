@@ -338,7 +338,10 @@ const DEFAULT_CHARS = 12_000;
 export const noAttachments = (page: string, moreInformation: boolean): Note =>
   note("attachments_none", `No attachments were found for this opportunity when they were last checked. The full announcement may be on the agency's own site: see ${moreInformation ? "more_information and the" : "the"} Grants.gov page: ${page}`);
 
-/** get_grant's attachments, the text asked for, and the notes on both. */
+/** Whether a call asks for a part of an attachment after the first: its caller has the record already, or a search result. */
+export const laterPart = (args: Row): boolean => args.attachment_offset > 0;
+
+/** get_grant's attachments, the text asked for, and the notes on both. A later part has no list, and only the notes that bear on its text. */
 export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; status: string; lastUpdated: string | null; page: string; moreInformation: boolean}, args: Row, wanted: boolean):
   Promise<{fields: Record<string, Py>; notes: Note[]; first?: Note; failed: boolean}> {
   const {state, run, files, absent, textOf} = await openAttachments(env, grant.id);
@@ -368,8 +371,10 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
   const outdated = open ? outdatedPage(files) : null;
   // What a reader is to know before anything else.
   const first = outdated ? pageNote(outdated, grant.status) : undefined;
+  const later = wanted && laterPart(args);
   const current = newest(files);
-  if (current) {
+  // A later part says so only of an older version: the rest are not in its answer.
+  if (current && (!later || older(choose(files, args).file))) {
     notes.push(note("attachment_versions", `This opportunity has more than one version of its announcement. The newest is the attachment at position ${current.position}: ${current.name}${dated(current)}. `
       + "Those marked older_version came before it: dates, amounts and rules in them may have changed since, so check the newest first. Some amendments only add to an older version."));
   }
@@ -381,19 +386,22 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
     ...(older(file) ? {older_version: true} : {}),
   }));
   // An empty list for an opportunity whose attachments are not read is not one that has none.
-  const attachments = {total: files.length, ...(open || files.length ? {} : {covered: false}), read_at: run?.readAt ?? null, files: list} as Py;
-  if (!wanted || !files.length) return {fields: {attachments, ...none}, notes, first, failed: false};
+  const listed: Record<string, Py> = later ? {} : {attachments: {total: files.length, ...(open || files.length ? {} : {covered: false}), read_at: run?.readAt ?? null, files: list} as Py};
+  if (!wanted || !files.length) return {fields: {...listed, ...none}, notes, first, failed: false};
 
   const {file, notes: chosen} = choose(files, args);
   notes.push(...chosen);
-  const about = {position: file.position, name: file.name, status: file.status};
+  const about = {position: file.position, name: file.name, status: file.status,
+    // What the list says of it, for a part without one.
+    ...(later ? {folder: file.folder ?? null, url: file.url ?? null, created: file.created ?? null, ...updated(file),
+      ...(file.marked_up ? {marked_up: true} : {}), ...(file.page_state ? {page_state: file.page_state} : {}), ...(older(file) ? {older_version: true} : {})} : {})};
   const read = file.status === "text" ? await attempt("text", () => textOf(file.position)) : null;
   if (read && (read.state !== "ok" || read.value === null)) throw textFailed("failed", args, grant.page);
   if (!read) {
     const next = files[files.indexOf(file) + 1];
     const followed = file.status === "pointer" && next && next.source !== "grants_gov" && next.status === "text" ? ` The text of that page is the attachment at position ${next.position}.` : "";
     notes.push(note("attachment_has_no_text", `This attachment has no text here: ${whyNoText(file)}.${followed || ` Open the original${file.url ? `: ${file.url}` : ` on its Grants.gov page: ${grant.page}`}`}`));
-    return {fields: {attachments, attachment_text: {...about, reason: file.reason ?? null, text: null}}, notes, first, failed: false};
+    return {fields: {...listed, attachment_text: {...about, reason: file.reason ?? null, text: null}}, notes, first, failed: false};
   }
   const whole = (read as {value: string}).value;
   const total = lengthOf(whole);
@@ -403,7 +411,7 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
   const next = shown && end < total ? end : null;
   if (!shown && total) notes.push(note("attachment_offset_past_end", `attachment_offset ${offset} is past the end of this attachment, which has ${total} characters.`));
   else if (next !== null) notes.push(note("attachment_more_text", `Characters ${offset + 1} through ${end} of ${total}; ${total - end} remain. For the next part, call again with attachment_offset=${end}.`));
-  return {fields: {attachments, attachment_text: {
+  return {fields: {...listed, attachment_text: {
     ...about, total_chars: total, offset, returned_chars: lengthOf(shown), remaining_chars: Math.max(0, total - end), next_offset: next, text: shown,
   }}, notes, first, failed: false};
 }
