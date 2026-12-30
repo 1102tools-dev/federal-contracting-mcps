@@ -432,7 +432,8 @@ def read_one(data: bytes, name: str) -> tuple[str, str]:
     # message a fillable form (SF-424B among them) shows a reader that cannot open it.
     if len(text or "") < 600 and "requires Adobe Reader" in (text or ""):
         return "", "fillable_form"
-    if status in (sam.NO_TEXT_STATUS, "needs_ocr"):
+    # "needs_ocr" also marks a file whose few words are all it has; page markers and notes are not words.
+    if status == sam.NO_TEXT_STATUS or (status == "needs_ocr" and not re.sub(r"(?m)^--- .* ---$", "", text or "").strip()):
         return "", status
     return clean_text(text or ""), status
 

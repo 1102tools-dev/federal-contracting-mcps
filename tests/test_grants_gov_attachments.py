@@ -193,6 +193,17 @@ def test_a_scanned_page_is_read_with_ocr() -> None:
     assert "hatchery" in job.read_file(doc.tobytes(), "scan.pdf")["text"]
 
 
+@pytest.mark.parametrize("ocr", ["missing", "finds nothing"])
+def test_a_short_line_of_text_stays_when_ocr_adds_nothing(monkeypatch, ocr) -> None:
+    monkeypatch.setattr(job.sam, "OCR_AVAILABLE", ocr != "missing")
+    monkeypatch.setattr(job.sam, "ocr_png_bytes", lambda *_: "")
+    read = job.read_file(pdf("Amendment 1: due date moved."), "a.pdf")
+    assert read["status"] == "text" and "due date moved" in read["text"]
+    assert job.read_file(pdf(""), "blank.pdf")["reason"] == "no_text_found"
+    monkeypatch.setattr(job.sam, "ocr_png_bytes", lambda *_: None)  # OCR did not finish: only its note is left
+    assert job.read_file(pdf(""), "blank.pdf")["reason"] == "no_text_found"
+
+
 def test_html_loses_tags_scripts_and_styles_and_keeps_lines_and_cells() -> None:
     text, title, refresh = job.read_html(
         b"<html><head><title>My &amp; page</title><style>p {x}</style></head><body><script>var a = '<p>no</p>';</script>"
