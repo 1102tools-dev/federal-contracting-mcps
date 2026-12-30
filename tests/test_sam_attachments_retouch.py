@@ -242,9 +242,14 @@ def test_restore_previous_has_its_bundles_rebuilt(sync, monkeypatch, tmp_path: P
 
 def test_the_work_stops_at_its_time_and_goes_on_in_the_next_run(sync, monkeypatch, tmp_path: Path) -> None:
     conn, served, _store, context = _stored(sync, monkeypatch, tmp_path)
-    clock = [1000.0]
-    ticking = lambda: clock.__setitem__(0, clock[0] + 100) or clock[0]  # noqa: E731
-    monkeypatch.setattr(sync.time, "time", ticking)
+    # Each file and each upload takes 400 of the run's 900 seconds.
+    clock, correct, upload = [1000.0], sync.retouch_blob, sync.upload_to_r2
+
+    def takes_time(work):
+        return lambda *a, **k: clock.__setitem__(0, clock[0] + 400) or work(*a, **k)
+    monkeypatch.setattr(sync.time, "time", lambda: clock[0])
+    monkeypatch.setattr(sync, "retouch_blob", takes_time(correct))
+    monkeypatch.setattr(sync, "upload_to_r2", takes_time(upload))
     seen = []
     for _run in range(40):
         ctx = context()
@@ -254,11 +259,11 @@ def test_the_work_stops_at_its_time_and_goes_on_in_the_next_run(sync, monkeypatc
         assert not (ctx.stats["rebundled"] and st["done"] < st["total"])  # no bundle before the last file
         if st["done"] == st["total"] and st["bundles_done"] == st["bundles_total"]:
             break
-    assert len(seen) > 1 and seen == sorted(seen) and seen[-1] == (4, 2)
+    assert seen == [(3, 0), (4, 2)]
     # A run that has gone on for long leaves it to the next one.
     monkeypatch.setattr(sync, "RETOUCH_MODE", "undo")
     ctx = context()
-    ctx.t0 = clock[0] - sync.RETOUCH_LATEST_SECONDS
+    ctx.t0 = clock[0] - sync.RETOUCH_LATEST_SECONDS - 1
     sync.fix_stored_text(ctx)
     assert not ctx.stats["retouched"]
 
