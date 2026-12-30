@@ -1,4 +1,5 @@
 import {EDGE_TTL_HEADER, MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
+import {attachmentHealth} from "./attachments.ts";
 import {MODERN_VERSION, executeModern, validateModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
 import {dumps, parseJson, type Py} from "./pyjson.ts";
@@ -116,15 +117,18 @@ export default {
     if (url.pathname === "/health") {
       if (request.method !== "GET") return new Response(null, {status: 405, headers: {Allow: "GET"}});
       if (!await withinLocalLimit(request, env, waitUntil)) return rateLimited(request, "Grants.gov", PER_MINUTE, waitUntil);
+      let fileDate: string | null;
       try {
-        const {results} = await env.DB.prepare("SELECT value FROM meta WHERE key = 'current'").all();
-        if (results[0]?.value !== "1") {
+        const {results} = await env.DB.prepare("SELECT key, value FROM meta WHERE key IN ('current', 'file_date')").all();
+        const meta = Object.fromEntries(results.map(row => [row.key, row.value]));
+        fileDate = meta.file_date ?? null;
+        if (meta.current !== "1") {
           return json({status: "error", detail: "database not initialized", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}, 503);
         }
       } catch {
         return json({status: "error", detail: "database unavailable", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION}, 503);
       }
-      return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION});
+      return json({status: "ok", tools: TOOLS.length, release_sha: env.RELEASE_SHA || "development", admission: ADMISSION, attachments: await attachmentHealth(env, fileDate)});
     }
     if (request.method !== "POST") return new Response("Use POST for stateless MCP requests.", {status: 405, headers: {Allow: "POST"}});
     if (Number(request.headers.get("Content-Length") ?? "0") > MAX_BODY_BYTES) return tooLarge();

@@ -2,6 +2,7 @@ import {ORIGIN_BREAKER_MS, ORIGIN_RELEASE_HEADER, withToolCallLog, type EdgeAnsw
 import {originFront, passThroughEnv, viaOrigin} from "../../shared/origin-front.ts";
 export {RateCounter} from "../../shared/rate-counter.ts";
 import {DataMissing} from "./args.ts";
+import {attachmentHealth} from "./attachments.ts";
 import {withOutcome} from "./outcomes.ts";
 import {failureReason, readData} from "./rpc.ts";
 import {TOOLS, type Database} from "./tools.ts";
@@ -86,7 +87,8 @@ async function health(response: Response, env: Env): Promise<Response> {
   headers.delete("Content-Length");
   if (backend === "origin") return new Response(JSON.stringify({...body, backup}), {status: response.status, headers});
   const up = backup.status === "ok";
-  return new Response(JSON.stringify({...body, status: up ? "ok" : "error", mode: up ? "d1_backup" : "down", backup}), {status: up ? 200 : 503, headers});
+  const attachments = await attachmentHealth(env, up ? backup.file_date : null);
+  return new Response(JSON.stringify({...body, status: up ? "ok" : "error", mode: up ? "d1_backup" : "down", attachments, backup}), {status: up ? 200 : 503, headers});
 }
 
 async function serve(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
