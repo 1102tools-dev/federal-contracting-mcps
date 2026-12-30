@@ -5,7 +5,7 @@
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
 import {FILED_ELSEWHERE} from "./agency-names.ts";
-import {asksForText, attachmentFields, attachmentStatus, findAttachments, outdatedPages, pageNote, rank, searchFailed, shownFiles, shownMatches, updated, type AttachmentsEnv} from "./attachments.ts";
+import {asksForText, attachmentFields, attachmentStatus, choosePassages, findAttachments, insideAttachments, insideFiles, newest, noAttachments, outdatedPage, outdatedPages, pageNote, rank, searchFailed, shownFiles, shownMatches, updated, type AttachmentsEnv, type Inside} from "./attachments.ts";
 import {DataMissing, INSTRUMENTS, ToolError, quoted, validateArgs} from "./args.ts";
 import {doubleQuoted, keywordQuery} from "./keywords.ts";
 import {listingTitles} from "./listings.ts";
@@ -707,12 +707,21 @@ async function idsForNumber(db: Database, number: string): Promise<number[]> {
   return (exact.length ? exact : results.filter(row => bare(row.number) === bare(number))).map(row => row.id);
 }
 
+/** The one opportunity a call names, by opportunity_id or opportunity_number; null when by neither. */
+function named(args: Row): {id: number | null; number: string | null} | null {
+  const number: string | null = args.opportunity_number?.trim() || null;
+  if (args.opportunity_id !== null && number !== null) throw new ToolError("Pass opportunity_id or opportunity_number, not both.");
+  return args.opportunity_id === null && number === null ? null : {id: args.opportunity_id, number};
+}
+const notInFile = (id: number | null, number: string | null, ref: Reference): ToolError =>
+  new ToolError(`No opportunity with ${number === null ? `ID ${id}` : `number ${quoted(number)}`} is in Grants.gov's public daily file of ${ref.fileDate}. Check it against search_grants results.`);
+
 async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv = {}): Promise<Py> {
   const args = validateArgs("get_grant", raw);
   const wanted = asksForText(args);
-  const number = args.opportunity_number?.trim() || null;
-  if (args.opportunity_id !== null && number !== null) throw new ToolError("Pass opportunity_id or opportunity_number, not both.");
-  if (args.opportunity_id === null && number === null) throw new ToolError("opportunity_id or opportunity_number is required.");
+  const asked = named(args);
+  if (!asked) throw new ToolError("opportunity_id or opportunity_number is required.");
+  const {number} = asked;
   const today = easternToday();
   const ref = await reference(db);
   const ids: number[] = number === null ? [args.opportunity_id] : await idsForNumber(db, number);
@@ -723,10 +732,7 @@ async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv
     return {total_matches: ids.length, returned: found.length, data_as_of: ref.fileDate, results: await summaries(found, ref, today, env), notes};
   }
   const [grant] = await readGrants(db, ids, "g.*");
-  if (!grant) {
-    const asked = number === null ? `ID ${args.opportunity_id}` : `number ${quoted(number)}`;
-    throw new ToolError(`No opportunity with ${asked} is in Grants.gov's public daily file of ${ref.fileDate}. Check it against search_grants results.`);
-  }
+  if (!grant) throw notInFile(args.opportunity_id, number, ref);
   const {row} = grant;
   const {notes, ...fields} = summary(grant, ref, today);
   if (row.opportunity_category_explanation) (notes as Note[]).push(note("category_explanation", `Opportunity category explanation: ${row.opportunity_category_explanation}`));
@@ -784,10 +790,109 @@ function refuseUncovered(statuses: unknown): void {
   }
 }
 
+const TEXT_ONLY = note("attachment_text_only", "Only the text of attachments is searched here, and many opportunities, most forecasts among them, have none. For titles and descriptions, use search_grants.");
+/** For the opportunities listed that have older versions of their announcement too. */
+const versionNotes = (n: number): Note[] => (n ? [note("attachment_versions", `${n} of the opportunities listed here ${n === 1 ? "has more than one version of its announcement" : "have more than one version of their announcement"}. newest_announcement names the newest, and matches marked older_version came before it: `
+  + "dates, amounts and rules in them may have changed since, so check the newest first. Some amendments only add to an older version.")] : []);
+
+/** What a result of search_attachments says of its opportunity. */
+function attachedTo({row, lists}: {row: Row; lists: Record<string, string[]>}, about: {newest: Row | null; outdated: Row | null}, matching: number, ref: Reference, today: string): Record<string, Py> {
+  return {
+    opportunity_id: row.id, opportunity_number: row.number, title: row.title, status: statusOf(row, today), agency: row.agency_name, agency_code: row.agency_code,
+    close_date: row.close_date, ...(row.record_type === "forecast" ? {estimated_close_date: row.est_close_date} : {}), eligibility: lists.eligibility.map(code => labelOf(ref, "eligibility", code)), cost_sharing: costSharing(row), link: pageOf(row.id),
+    ...(about.outdated ? {notes: [pageNote(about.outdated, statusOf(row, today))]} : {}),
+    matching_attachments: matching,
+    ...(about.newest ? {newest_announcement: {position: about.newest.position, name: about.newest.name, created: about.newest.created ?? null, ...updated(about.newest)}} : {}),
+  };
+}
+
+/** Words and phrases looked for in one call inside one opportunity: each is a search of its own. */
+const MAX_WORDS = 10;
+/** As in tools-contract.json. */
+const DEFAULT_PASSAGES = 20;
+
+/** search_attachments for one opportunity: every passage that has any of the words, by word, and which words are nowhere in it. */
+async function searchInside(db: Database, args: Row, one: {id: number | null; number: string | null}, env: ToolEnv): Promise<Py> {
+  const {limit, offset} = args;
+  const {words, notes: keywordNotes, ifNone} = keywordQuery(args.keywords, false, "attachments", true);
+  if (words.length > MAX_WORDS) throw new ToolError(`keywords has ${words.length} words and phrases. For one opportunity, use at most ${MAX_WORDS} in a call.`);
+  if (!env.ATTACHMENTS_DB) {
+    // Before the first read: D1 bills by rows read.
+    env.ATTACHMENTS_FAILED?.();
+    throw searchFailed("failed");
+  }
+  const today = easternToday();
+  const ref = await reference(db);
+  const grants = await readGrants(db, one.number === null ? [one.id!] : (await idsForNumber(db, one.number)).slice(0, MAX_NUMBER_MATCHES), `${SUMMARY_COLUMNS}, g.more_info_url, g.more_info_text`);
+  if (!grants.length) throw notInFile(one.id, one.number, ref);
+  // A number can be that of a posting, its forecast and closed ones before them.
+  const open = grants.filter(({row}) => OPEN.includes(statusOf(row, today)));
+  if (!open.length) {
+    const [{row}] = grants;
+    throw new ToolError(`The text of attachments covers open and forecasted opportunities only, and this one is ${statusOf(row, today)}. Open its attachments on its Grants.gov page: ${pageOf(row.id)}`);
+  }
+  const read = await insideAttachments(env.ATTACHMENTS_DB, words, open.map(({row}) => row.id));
+  if (read.state !== "ok") {
+    if (read.state !== "none") env.ATTACHMENTS_FAILED?.();
+    throw searchFailed(read.state);
+  }
+  const query = buildQuery({...NO_FILTERS, agency: args.agency, statuses: args.statuses}, ref, today, false);
+  const where = whereSql(query);
+  const {results} = await db.prepare(`SELECT g.id FROM json_each(?) j JOIN grants g ON g.id = j.value${where.sql}`).bind(JSON.stringify(open.map(({row}) => row.id)), ...where.params).all();
+  const kept = new Set(results.map(({id}) => id));
+  const found = read.inside.filter(({matching}) => matching.length);
+  const matches = found.filter(({id}) => kept.has(id));
+  const total = matches.length;
+  const page = matches.slice(offset, offset + limit);
+  const {chosen, total: passages} = choosePassages(page.flatMap(({matching}) => matching), args.max_passages);
+  const missing = (all: Inside[]) => words.map(({word}) => word).filter(word => !all.some(({matching}) => matching.some(file => file.passages.some(passage => passage.words.has(word)))));
+
+  const end = offset + page.length;
+  const nextOffset = page.length && end < total ? end : null;
+  const absent = missing(read.inside);
+  const versioned = page.filter(({files}) => newest(files)).length;
+  const notes = [
+    ...staleNotes(ref.fileDate, today),
+    ...(nextOffset !== null ? [note("more_pages", `Showing ${offset + 1} through ${end} of ${total}; call again with offset=${end} for more.`)] : []),
+    ...(!page.length && total ? [note("offset_past_end", `offset ${offset} is past the last of ${total} matches.`)] : []),
+    ...(chosen.size < passages ? [note("more_passages", `Showing ${chosen.size} of ${passages} passages. Raise max_passages, or search for fewer words or a longer phrase, to see the rest.`)] : []),
+    ...(absent.length && read.inside.some(({searched}) => searched) ? [note("words_not_found", `Not found in any of this opportunity's attachments that have text: ${absent.map(word => JSON.stringify(word)).join(", ")}.`)] : []),
+    ...read.inside.flatMap(({id, files, withoutText}): Note[] => {
+      if (!files.length) {
+        const {row} = open.find(({row}) => row.id === id)!;
+        return [noAttachments(pageOf(id), Boolean(row.more_info_url?.trim() || row.more_info_text?.trim()))];
+      }
+      const n = withoutText.length;
+      const positions = withoutText.map(({position}) => position as number);
+      return n ? [note("attachments_without_text", `${n} of this opportunity's ${plural(files.length, "attachment", "attachments")} ${n === 1 ? "has" : "have"} no text here, so ${n === 1 ? "it was" : "they were"} not searched: `
+        + `${n === 1 ? "position" : "positions"} ${[...(n > 2 ? [positions.slice(0, -2).join(", ")] : []), positions.slice(-2).join(" and ")].join(", ")}. Open ${n === 1 ? "it" : "them"} on its Grants.gov page: ${pageOf(id)}`)] : [];
+    }),
+    ...keywordNotes, ...query.notes, ...(found.length ? [] : ifNone),
+    ...(found.length && !total && !noAgency(query) ? [note("filters_none_matched", "The keywords match attachments, but the other filters leave out every opportunity that has them. Change or remove a filter rather than the keywords.")] : []),
+    ...versionNotes(versioned),
+    TEXT_ONLY,
+  ];
+  return {
+    total_matches: total, returned: page.length, offset, next_offset: nextOffset, attachments_read_at: read.run.readAt, data_as_of: ref.fileDate,
+    results: page.map((inside): Py => ({
+      ...attachedTo(open.find(({row}) => row.id === inside.id)!, {newest: newest(inside.files), outdated: outdatedPage(inside.files)}, inside.matching.length, ref, today),
+      words_not_found: missing([inside]),
+      attachments_searched: inside.searched,
+      attachments_without_text: inside.withoutText.map(({position, name, reason}) => ({position, name, reason: reason ?? null})),
+      attachments: insideFiles(inside, words.map(({word}) => word), chosen),
+    })),
+    notes,
+  };
+}
+
 async function searchAttachments(db: Database, raw: Record<string, unknown>, env: ToolEnv = {}): Promise<Py> {
   refuseUncovered(raw.statuses);
   const args = validateArgs("search_attachments", raw);
   const {limit, offset} = args;
+  const one = named(args);
+  if (one) return searchInside(db, args, one, env);
+  // The default, sent by clients that send every setting, asks for nothing.
+  if (args.max_passages !== DEFAULT_PASSAGES) throw new ToolError("max_passages requires opportunity_id or opportunity_number.");
   // The attachments' own index always holds whole words.
   const {match, notes: keywordNotes, ifNone} = keywordQuery(args.keywords, false, "attachments");
   const today = easternToday();
@@ -831,9 +936,8 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
     ...(!page.length && total ? [note("offset_past_end", `offset ${offset} is past the last of ${total} matches.`)] : []),
     ...keywordNotes, ...query.notes, ...extraNotes(elsewhere, counted), ...none,
     ...(repeats ? [note("attachments_shared", `${plural(repeats, "opportunity matches only through a file that is also attached to one", "opportunities match only through files that are also attached to ones")} ranked higher, such as a standard form; ${repeats === 1 ? "it comes" : "they come"} last.`)] : []),
-    ...(versioned ? [note("attachment_versions", `${versioned} of the opportunities listed here ${versioned === 1 ? "has more than one version of its announcement" : "have more than one version of their announcement"}. newest_announcement names the newest, and matches marked older_version came before it: `
-      + "dates, amounts and rules in them may have changed since, so check the newest first. Some amendments only add to an older version.")] : []),
-    note("attachment_text_only", "Only the text of attachments is searched here, and many opportunities, most forecasts among them, have none. For titles and descriptions, use search_grants."),
+    ...versionNotes(versioned),
+    TEXT_ONLY,
   ];
   return {
     total_matches: total, returned: page.length, offset, next_offset: nextOffset, attachments_read_at: hits.run.readAt, data_as_of: ref.fileDate,
@@ -841,13 +945,8 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
       const grant = grants.find(({row}) => row.id === found.id);
       const shown = matches.shown.get(found.id)!;
       if (!grant) return [];
-      const {row, lists} = grant;
       return [{
-        opportunity_id: row.id, opportunity_number: row.number, title: row.title, status: statusOf(row, today), agency: row.agency_name, agency_code: row.agency_code,
-        close_date: row.close_date, ...(row.record_type === "forecast" ? {estimated_close_date: row.est_close_date} : {}), eligibility: lists.eligibility.map(code => labelOf(ref, "eligibility", code)), cost_sharing: costSharing(row), link: pageOf(row.id),
-        ...(shown.outdated ? {notes: [pageNote(shown.outdated, statusOf(row, today))]} : {}),
-        matching_attachments: found.files.length,
-        ...(shown.newest ? {newest_announcement: {position: shown.newest.position, name: shown.newest.name, created: shown.newest.created ?? null, ...updated(shown.newest)}} : {}),
+        ...attachedTo(grant, shown, found.files.length, ref, today),
         attachments: shownFiles(shown, matches.words, holders),
         ...(shown.others.length ? {other_matching_positions: shown.others} : {}),
       }];

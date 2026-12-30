@@ -2348,6 +2348,9 @@ test("a failed call is labeled with its type of mistake and our own setting name
   for (const [words, expected] of [
     ["sort='award_amount' is not a field USAspending can sort contracts by. Use one of: Award ID.", ["bad_input", "not_a_choice", "sort"]],
     ["generated_award_id='N1' is not a valid generated award id.", ["bad_input", "bad_format", "generated_award_id"]],
+    ["max_passages requires opportunity_id or opportunity_number.", ["bad_input", "missing", "max_passages"]],
+    ["keywords has 14 words and phrases. For one opportunity, use at most 10 in a call.", ["bad_input", "too_many", null]],
+    ["The text of attachments covers open and forecasted opportunities only, and this one is closed. Open its attachments on its Grants.gov page: https://www.grants.gov/search-results-detail/1", ["bad_input", "other", null]],
     ["date_after (2026-12-27) exceeds the latest available eCFR snapshot (2026-12-22) for title 48.", ["bad_input", "dates", "date_after"]],
     ["date_before (2026-12-27) must be earlier than date_after (2025-01-01).", ["bad_input", "dates", "date_before"]],
     ["part must be from 1 through 53. Got 60.", ["bad_input", "out_of_range", "part"]],

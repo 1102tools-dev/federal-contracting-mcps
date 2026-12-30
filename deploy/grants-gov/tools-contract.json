@@ -82,14 +82,31 @@
       "readOnlyHint": true,
       "title": "Search inside grant attachments"
     },
-    "description": "Search the text of the files attached to open and forecasted Grants.gov opportunities: full announcements, instructions, forms and other documents, with the NIH and NSF announcement pages some opportunities point to. Use it for details that titles and descriptions leave out, e.g. page limits, indirect cost rates, letters of intent or cost sharing rules.\n\nResults are opportunities, best match first, each with its best-matching attachments, a snippet around the match, and where it is. To read on, call get_grant with the opportunity_id, attachment_index set to the attachment's position, and attachment_offset set to its match_offset.\n\nOnly attachment text is searched, and many opportunities have none; use search_grants for titles and descriptions and for closed or archived opportunities.",
+    "description": "Search the text of the files attached to open and forecasted Grants.gov opportunities: full announcements, instructions, forms and other documents, with the NIH and NSF announcement pages some opportunities point to. Use it for details that titles and descriptions leave out, e.g. page limits, indirect cost rates, letters of intent or cost sharing rules.\n\nResults are opportunities, best match first, each with its best-matching attachments, a snippet around the match, and where it is. To check one opportunity's attachments for several words at once, pass its opportunity_id or opportunity_number: the answer then gives the passages in each attachment that have any of them, and says which words were not found. To read on, call get_grant with the opportunity_id, attachment_index set to the attachment's position, and attachment_offset set to its match_offset.\n\nOnly attachment text is searched, and many opportunities have none; use search_grants for titles and descriptions and for closed or archived opportunities.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "keywords": {
           "type": "string",
           "maxLength": 300,
-          "description": "Words that must all appear in one attachment, anywhere in it. Put phrases in double quotes, e.g. \"letter of intent\". A word also finds its plural or singular but few other endings; for all of them end it with *, e.g. subaward*. Put a minus before a word to leave out attachments that have it, e.g. broadband -satellite."
+          "description": "Words that must all appear in one attachment, anywhere in it; with opportunity_id or opportunity_number, each word or phrase is looked for separately. Put phrases in double quotes, e.g. \"letter of intent\". A word also finds its plural or singular but few other endings; for all of them end it with *, e.g. subaward*. Put a minus before a word to leave out attachments that have it, e.g. broadband -satellite."
+        },
+        "opportunity_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Search only this opportunity's attachments: its Grants.gov opportunity ID, from search_grants or an earlier answer."
+        },
+        "opportunity_number": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Search only this opportunity's attachments: its funding opportunity number, e.g. PAR-25-123. Upper or lower case both work. Use instead of opportunity_id."
+        },
+        "max_passages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20,
+          "description": "Most passages to return from each attachment. Works only with opportunity_id or opportunity_number. Default 20."
         },
         "agency": {
           "type": "string",

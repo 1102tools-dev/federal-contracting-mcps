@@ -71,6 +71,9 @@ export const NOTES = {
   attachment_name_shared: /^\d+ attachments of this opportunity have this name, /,
   attachment_offset_past_end: /^attachment_offset \d+ is past the end of this attachment, /,
   attachment_more_text: /^Characters \d+ through \d+ of \d+; /,
+  words_not_found: /^Not found in any of this opportunity's attachments that have text: /,
+  attachments_without_text: /^\d+ of this opportunity's \d+ attachments? (?:has|have) no text here, so /,
+  more_passages: /^Showing \d+ of \d+ passages\. /,
   attachments_shared: /^\d+ opportunit(?:y matches|ies match) only through (?:a file that is|files that are) also attached /,
   attachment_text_only: /^Only the text of attachments is searched here, /,
   // Groups

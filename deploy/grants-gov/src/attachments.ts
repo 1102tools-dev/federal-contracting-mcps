@@ -202,7 +202,7 @@ export async function outdatedPages(env: AttachmentsEnv & {ATTACHMENTS_FAILED?: 
 }
 
 /** The newest announcement of an opportunity that has older ones too, or null; the page it points to rather than the pointer. */
-function newest(files: Row[]): Row | null {
+export function newest(files: Row[]): Row | null {
   if (!files.some(older)) return null;
   const current = files.filter(({rank}) => rank === 1);
   return current.find(({status, marked}) => status === "text" && !marked) ?? current[0] ?? null;
@@ -335,6 +335,9 @@ export function asksForText(args: Row): boolean {
 }
 const DEFAULT_CHARS = 12_000;
 
+export const noAttachments = (page: string, moreInformation: boolean): Note =>
+  note("attachments_none", `No attachments were found for this opportunity when they were last checked. The full announcement may be on the agency's own site: see ${moreInformation ? "more_information and the" : "the"} Grants.gov page: ${page}`);
+
 /** get_grant's attachments, the text asked for, and the notes on both. */
 export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; status: string; lastUpdated: string | null; page: string; moreInformation: boolean}, args: Row, wanted: boolean):
   Promise<{fields: Record<string, Py>; notes: Note[]; first?: Note; failed: boolean}> {
@@ -359,7 +362,7 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
   if (open && run?.fileDate && grant.lastUpdated !== null && grant.lastUpdated >= run.fileDate) {
     notes.push(note("attachments_may_be_behind", `This opportunity was updated on ${grant.lastUpdated}, and its attachments may not have been read since. ${files.length ? "Newer ones may be missing here; see" : "If it has any, they are on"} its Grants.gov page: ${grant.page}`));
   } else if (!files.length) {
-    notes.push(open ? note("attachments_none", `No attachments were found for this opportunity when they were last checked. The full announcement may be on the agency's own site: see ${grant.moreInformation ? "more_information and the" : "the"} Grants.gov page: ${grant.page}`)
+    notes.push(open ? noAttachments(grant.page, grant.moreInformation)
       : note("attachments_not_covered", `Attachments are read for open and forecasted opportunities only, so none are here for this one. See its Grants.gov page: ${grant.page}`));
   }
   const outdated = open ? outdatedPage(files) : null;
@@ -538,12 +541,169 @@ export async function shownMatches(db: Database, match: string, phrases: string 
 }
 const PHRASE_WEIGHT = 8;
 
+/** Words from a text as one line. */
+const tidy = (words: string): string => words.replace(/[\s\u0000-\u001f\u007f]+/g, " ").replace(/[._]{4,}/g, "...").trim();
+
 function passage({text, snippet}: Row): {snippet: string; offset: number | null} {
   const [start, end] = [snippet.startsWith(CUT), snippet.endsWith(CUT)];
   const words: string = snippet.slice(start ? CUT.length : 0, end ? -CUT.length : undefined);
   const at = text.indexOf(words);
-  const plain = words.replace(/[\s\u0000-\u001f\u007f]+/g, " ").replace(/[._]{4,}/g, "...").trim();
-  return {snippet: `${start ? "..." : ""}${plain}${end ? "..." : ""}`, offset: at < 0 ? null : lengthOf(text.slice(0, at))};
+  return {snippet: `${start ? "..." : ""}${tidy(words)}${end ? "..." : ""}`, offset: at < 0 ? null : lengthOf(text.slice(0, at))};
+}
+
+// ---------- search inside one opportunity ----------
+
+/** Passages an answer has room for, unless more are asked for of each attachment. */
+const PASSAGES_SHOWN = 60;
+/** The most characters from the first match of a passage to its last, and those shown before and after them. */
+const PASSAGE_CHARS = 240;
+const [BEFORE, AFTER] = [60, 100];
+/** Around each match. Spelled out, as CUT is. */
+const [OPEN_MARK, CLOSE_MARK] = ["[1102tools:<]", "[1102tools:>]"];
+
+interface Passage {
+  from: number;
+  to: number;
+  words: Set<string>;
+}
+interface Matching {
+  file: Row;
+  text: string;
+  passages: Passage[];
+}
+/** One opportunity's attachments, and every passage of theirs that has any of the words. */
+export interface Inside {
+  id: number;
+  files: Row[];
+  /** The different texts looked in. */
+  searched: number;
+  withoutText: Row[];
+  matching: Matching[];
+}
+
+/** A text's matches, by word: where highlight() put its marks. */
+function marks(marked: string): {text: string; spans: [number, number][]} {
+  const [head, ...rest] = marked.split(OPEN_MARK);
+  const plain = [head];
+  const spans: [number, number][] = [];
+  let at = head.length;
+  for (const piece of rest) {
+    const length = piece.indexOf(CLOSE_MARK);
+    spans.push([at, at + length]);
+    plain.push(piece.slice(0, length), piece.slice(length + CLOSE_MARK.length));
+    at += piece.length - CLOSE_MARK.length;
+  }
+  return {text: plain.join(""), spans};
+}
+
+/** Matches close together are one passage. */
+function together(spans: {from: number; to: number; word: string}[]): Passage[] {
+  const passages: Passage[] = [];
+  for (const {from, to, word} of spans.sort((a, b) => a.from - b.from || a.to - b.to)) {
+    const last = passages.at(-1);
+    if (last && to - last.from <= PASSAGE_CHARS) {
+      last.to = Math.max(last.to, to);
+      last.words.add(word);
+    } else passages.push({from, to, words: new Set([word])});
+  }
+  return passages;
+}
+
+/** Every passage with any of the words, in the attachments of some opportunities; only their own texts are read. */
+export async function insideAttachments(db: Database, words: {word: string; match: string}[], ids: number[]): Promise<{state: "ok"; run: Run; inside: Inside[]} | {state: Exclude<State, "ok">}> {
+  const result = await attempt("search", async () => {
+    const list = JSON.stringify(ids);
+    // One batch, so the list, the texts and the run are of the same file.
+    const [meta, rows, ...marked] = await db.batch([db.prepare(META), db.prepare("SELECT * FROM attachments WHERE opportunity_id IN (SELECT value FROM json_each(?))").bind(list),
+      ...words.map(({match}) => db.prepare(`SELECT f.file_id, highlight(files_fts, 0, '${OPEN_MARK}', '${CLOSE_MARK}') AS marked FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
+        + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT file_id FROM attachments WHERE opportunity_id IN (SELECT value FROM json_each(?))))").bind(match, list))]);
+    const run = loadedRun(meta.results);
+    const texts = new Map<string, {text: string; spans: {from: number; to: number; word: string}[]}>();
+    marked.forEach(({results}, i) => {
+      for (const row of results) {
+        const {text, spans} = marks(row.marked);
+        if (!texts.has(row.file_id)) texts.set(row.file_id, {text, spans: []});
+        const all = texts.get(row.file_id)!.spans;
+        for (const [from, to] of spans) all.push({from, to, word: words[i].word});
+      }
+    });
+    const found = new Map([...texts].map(([id, {text, spans}]) => [id, {text, passages: together(spans)}]));
+    return {run, inside: ids.map((id): Inside => {
+      const files = inOrder(rows.results.filter(row => row.opportunity_id === id));
+      const seen = new Set<string>();
+      // The same file listed twice under one opportunity is read once.
+      const read = files.filter(({status, file_id}) => status === "text" && !seen.has(file_id) && seen.add(file_id));
+      return {
+        id, files, searched: read.length,
+        // A pointer whose page was read is that page.
+        withoutText: files.filter(({status, source}, i) => status !== "text" && !(status === "pointer" && source === "grants_gov" && files[i + 1]?.source !== "grants_gov" && files[i + 1]?.status === "text")),
+        matching: read.flatMap(file => (found.has(file.file_id) ? [{file, ...found.get(file.file_id)!}] : [])),
+      };
+    })};
+  });
+  return result.state === "ok" ? {state: "ok", ...result.value} : result;
+}
+
+/** Which passages to show, `most` of each attachment at the most: one of each attachment, then one for each word it has, then those
+ * with the most of the words, older versions and marked-up copies after the rest each time. */
+export function choosePassages(all: Matching[], most: number): {chosen: Set<Passage>; total: number} {
+  const chosen = new Set<Passage>();
+  const room = Math.max(PASSAGES_SHOWN, most);
+  const lists = [...all].sort((a, b) => Number(older(a.file) || a.file.marked) - Number(older(b.file) || b.file.marked));
+  const count = new Map<Matching, number>();
+  const take = (list: Matching, passage: Passage) => {
+    const n = count.get(list) ?? 0;
+    if (chosen.size >= room || n >= most || chosen.has(passage)) return;
+    chosen.add(passage);
+    count.set(list, n + 1);
+  };
+  const best = lists.map(list => ({list, passages: [...list.passages].sort((a, b) => b.words.size - a.words.size || a.from - b.from)}));
+  for (const {list, passages} of best) take(list, passages[0]);
+  for (const {list, passages} of best) {
+    for (const word of new Set(passages.flatMap(({words}) => [...words]))) {
+      if (!passages.some(passage => chosen.has(passage) && passage.words.has(word))) take(list, passages.find(({words}) => words.has(word))!);
+    }
+  }
+  const rest = best.flatMap(({list, passages}, place) => passages.map(passage => ({list, passage, place})));
+  rest.sort((a, b) => b.passage.words.size - a.passage.words.size || a.place - b.place);
+  for (const {list, passage} of rest) take(list, passage);
+  return {chosen, total: rest.length};
+}
+
+/** The matching attachments of one opportunity as an answer gives them, in get_grant's order. */
+export function insideFiles({matching}: Inside, words: string[], chosen: Set<Passage>): Py {
+  return matching.map(({file, text, passages}) => {
+    const wide = WIDE.test(text);
+    let [at, characters] = [0, 0];
+    return {
+      position: file.position, name: file.name, folder: file.folder, source: file.source, created: file.created ?? null, ...updated(file), chars: file.chars,
+      ...(file.marked_up ? {marked_up: true} : {}), ...(file.page_state ? {page_state: file.page_state} : {}), ...(older(file) ? {older_version: true} : {}),
+      passages_found: passages.length,
+      passages_by_word: Object.fromEntries(words.map(word => [word, passages.filter(passage => passage.words.has(word)).length])),
+      passages: passages.filter(passage => chosen.has(passage)).map(passage => {
+        const [start, end] = around(text, passage);
+        // Counted on from the passage before, so a long text is gone through once.
+        characters += start >= at && wide ? lengthOf(text.slice(at, start)) : start >= at ? start - at : -lengthOf(text.slice(start, at));
+        at = start;
+        return {match_offset: characters, words: words.filter(word => passage.words.has(word)), snippet: `${start ? "..." : ""}${tidy(text.slice(start, end))}${end < text.length ? "..." : ""}`};
+      }),
+    };
+  }) as Py;
+}
+
+/** A passage with some of the text on each side, whole words only. */
+function around(text: string, {from, to}: Passage): [number, number] {
+  let [start, end] = [Math.max(0, from - BEFORE), Math.min(text.length, to + AFTER)];
+  if (start && /\S/.test(text[start - 1])) {
+    const gap = text.slice(start, from).search(/\s/);
+    start = gap < 0 ? from : start + gap;
+  }
+  start += text.slice(start, from).match(/^\s*/)![0].length;
+  if (end < text.length && /\S/.test(text[end])) {
+    const gap = text.slice(to, end).search(/\s\S*$/);
+    end = gap < 0 ? to : to + gap;
+  }
+  return [start, end];
 }
 
 export function shownFiles({files}: Shown, words: Words, others: Map<string, number>): Py {
