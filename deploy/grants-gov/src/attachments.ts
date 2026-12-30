@@ -161,7 +161,12 @@ function inOrder(rows: Row[]): Row[] {
 }
 
 /** When the file was last changed, where that is known and is not the day it was added. */
-const updated = (file: Row) => (file.updated && file.updated !== file.created ? {updated: file.updated as string} : {});
+export const updated = (file: Row) => (file.updated && file.updated !== file.created ? {updated: file.updated as string} : {});
+/** The same for a sentence. A file replaced under its old entry keeps the date it was first added. */
+const dated = (file: Row): string => {
+  const dates = [...(file.created ? [`added ${file.created}`] : []), ...Object.values(updated(file)).map(day => `updated ${day}`)];
+  return dates.length ? `, ${dates.join(" and ")}` : "";
+};
 const older = (file: Row): boolean => file.rank > 1;
 /** The followed page of an opportunity that says the announcement has expired, was archived or was replaced; null when another page does not. */
 export function outdatedPage(files: Row[]): Row | null {
@@ -333,6 +338,12 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
   const open = grant.status === "posted" || grant.status === "forecasted";
   // A bundle that should be there, or may be, is not an opportunity without attachments.
   if (absent && absent.expected !== false && (open || absent.expected)) return {fields: {attachments: null, ...none}, notes: [UNREADABLE()], failed: true};
+  // As for a position that is not there: what was asked for cannot be given.
+  if (wanted && !open && !files.length) {
+    const setting = args.attachment_index !== null ? "attachment_index" : "attachment_filename";
+    throw new ToolError(`${setting} supports only open and forecasted opportunities: the text of attachments covers those only, and this one is ${grant.status}. `
+      + `Open its attachments on its Grants.gov page: ${grant.page} (leave out ${setting} to read the rest of the record here).`);
+  }
   // A daily file holds changes up to the day before its date, so one dated the day of the run's file came after it.
   if (open && run?.fileDate && grant.lastUpdated !== null && grant.lastUpdated >= run.fileDate) {
     notes.push(note("attachments_may_be_behind", `This opportunity was updated on ${grant.lastUpdated}, and its attachments may not have been read since. ${files.length ? "Newer ones may be missing here; see" : "If it has any, they are on"} its Grants.gov page: ${grant.page}`));
@@ -345,7 +356,7 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
   const first = outdated ? pageNote(outdated, grant.status) : undefined;
   const current = newest(files);
   if (current) {
-    notes.push(note("attachment_versions", `This opportunity has more than one version of its announcement. The newest is the attachment at position ${current.position}: ${current.name}${current.created ? `, added ${current.created}` : ""}. `
+    notes.push(note("attachment_versions", `This opportunity has more than one version of its announcement. The newest is the attachment at position ${current.position}: ${current.name}${dated(current)}. `
       + "Those marked older_version came before it: dates, amounts and rules in them may have changed since, so check the newest first. Some amendments only add to an older version."));
   }
   const list = files.map(file => ({

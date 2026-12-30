@@ -274,9 +274,9 @@ def test_listing_order_is_by_folder_then_id_and_dates_are_iso(setup) -> None:
     setup.site.add(1, 11, "a1.txt", b"a1")
     assert setup.run() == 0
     assert setup.read("SELECT position, attachment_id, folder, created, mime, chars FROM attachments") == [
-        (0, "11", "Full Announcement", "2026-12-01", "application/octet-stream", 2), (1, "12", "Full Announcement", "2026-12-01", "text/html", 2),
-        (2, "21", "Revised Full Announcement", "2026-12-01", "application/octet-stream", 1),
-        (3, "30", "Other Supporting Documents", "2026-12-01", "application/octet-stream", 1)]
+        (0, "11", "Full Announcement", "2026-12-01", "text/plain", 2), (1, "12", "Full Announcement", "2026-12-01", "text/html", 2),
+        (2, "21", "Revised Full Announcement", "2026-12-01", "text/plain", 1),
+        (3, "30", "Other Supporting Documents", "2026-12-01", "text/plain", 1)]
 
 
 def test_open_and_forecasted_only(setup) -> None:
@@ -655,13 +655,14 @@ def test_the_served_file_has_the_agreed_schema_and_answers_searches(setup) -> No
         ("reason", text, False, 0), ("file_id", text, False, 0), ("chars", "INTEGER", False, 0),
         ("folder_name", text, False, 0), ("created_at", text, False, 0), ("amendment", "INTEGER", False, 0),
         ("marked_up", "INTEGER", True, 0), ("announcement_rank", "INTEGER", False, 0), ("page_state", text, False, 0),
-        ("page_state_note", text, False, 0), ("replaced_by", text, False, 0), ("replaced_by_url", text, False, 0)]
+        ("page_state_note", text, False, 0), ("replaced_by", text, False, 0), ("replaced_by_url", text, False, 0),
+        ("updated", text, False, 0), ("updated_at", text, False, 0), ("ocr_pages", "INTEGER", False, 0)]
     assert columns["meta"] == [("key", text, False, 1), ("value", text, True, 0)]
     assert setup.read("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'attachments_file'") == [(1,)]
     index = setup.read("SELECT sql FROM sqlite_master WHERE name = 'files_fts'")[0][0]
     assert "content='files'" in index and "content_rowid='rowid'" in index and job.loader.splits_words_as_now(index)
     assert dict(setup.read("SELECT key, value FROM meta")) == {
-        "schema_version": "2", "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": "1", "last_full_listing_at": "2026-12-29T11:00:00Z",
+        "schema_version": "3", "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": "1", "last_full_listing_at": "2026-12-29T11:00:00Z",
         "opportunities_with_text": "1", "files_with_text": "1", "daily_file_date": "2026-12-29"}
     assert setup.rows(1) == [("10", "grants_gov", "text", None), ("11", "grants_gov", "skipped", "image")]
     find = ("SELECT a.position, snippet(files_fts, 0, '[', ']', '', 8) FROM files_fts JOIN files f ON f.rowid = files_fts.rowid "
@@ -683,7 +684,7 @@ def test_the_bundle_has_every_column_but_the_file_id_and_the_text(setup) -> None
     assert [(one["position"], one["status"], one["text"]) for one in bundle["attachments"]] == [(0, "text", "some text"), (1, "skipped", None)]
     assert not (setup.r2 / "opportunities/2.json.gz").exists()  # no attachments, no bundle
     assert json.loads((setup.r2 / "_status.json").read_text()) == {
-        "opportunity_ids": [1], "schema_version": "2", "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": True, "opportunities": 1, "files_with_text": 1, "daily_file_date": "2026-12-29"}
+        "opportunity_ids": [1], "schema_version": "3", "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": True, "opportunities": 1, "files_with_text": 1, "daily_file_date": "2026-12-29"}
 
 
 def test_a_bundle_that_was_not_written_fails_the_run_after_the_swap_and_is_written_next_time(setup, monkeypatch) -> None:
@@ -881,14 +882,31 @@ def test_hidden_email_addresses_are_shown() -> None:
 # --- Round 3: what is kept of a listing or a page ---------------------------------
 
 
+def words(topic: str, count: int = 200) -> str:
+    """Wording of its own for each topic, long enough to be told from another."""
+    return " ".join(f"{topic}{i % 7} item{i} of" for i in range(count))
+
+
+NOFO = words("salmon")
+
+
+def ranks(setup, *files: tuple, number: int = 1) -> list[int | None]:
+    """The announcement_rank of files given as (name, text, day of December 2026, {more of the listing})."""
+    setup.grant(number)
+    for i, (name, text, day, *more) in enumerate(files):
+        setup.site.add(number, 100 + i, name, text.encode(), **({"createdDate": f"Dec {day:02d}, 2026 10:00:00 AM EST", "fileDescription": ""} | (more[0] if more else {})))
+    assert setup.run() == 0
+    return [row[0] for row in setup.read("SELECT announcement_rank FROM attachments ORDER BY CAST(attachment_id AS INTEGER)")]
+
+
 def test_folder_amendment_and_which_version_is_newest(setup) -> None:
     setup.grant(1)
     add = setup.site.add
-    add(1, 10, "NOFO Final.pdf", pdf("one"), createdDate="Nov 17, 2026 01:02:53 PM EST", fileDescription="NOFO", folder_name="NOFO FY 26")
+    add(1, 10, "NOFO Final.txt", f"{NOFO} one".encode(), createdDate="Nov 17, 2026 01:02:53 PM EST", fileDescription="NOFO", folder_name="NOFO FY 26")
     add(1, 11, "Application Template.docx", word("two"), createdDate="Nov 17, 2026 01:03:52 PM EST", folder_name="NOFO FY 26")
-    add(1, 12, "NOFO-Amended 12.8.2026.pdf", pdf("three"), "Revised Full Announcement", createdDate="Dec 09, 2026 06:43:48 AM EST", folder_name="Amended_12.8.26")
-    add(1, 13, "NOFO- Amendment 2 12.11.2026.pdf", pdf("four"), createdDate="Dec 11, 2026 02:17:40 PM EST", folder_name="Relief AMENDMENT 2")
-    add(1, 14, "NOFO- Amendment 2 Redline.pdf", pdf("five"), createdDate="Dec 11, 2026 02:19:57 PM EST", folder_name="Relief AMENDMENT 2")
+    add(1, 12, "NOFO-Amended 12.8.2026.txt", f"{NOFO} three".encode(), "Revised Full Announcement", createdDate="Dec 09, 2026 06:43:48 AM EST", folder_name="Amended_12.8.26")
+    add(1, 13, "NOFO- Amendment 2 12.11.2026.txt", f"{NOFO} four".encode(), createdDate="Dec 11, 2026 02:17:40 PM EST", folder_name="Relief AMENDMENT 2")
+    add(1, 14, "NOFO- Amendment 2 Redline.txt", f"{NOFO} five".encode(), createdDate="Dec 11, 2026 02:19:57 PM EST", folder_name="Relief AMENDMENT 2")
     add(1, 15, "PROGRAM FAQ.pdf", pdf("six"), createdDate="Dec 29, 2026 01:41:20 PM EST", folder_name="FAQ")
     assert setup.run() == 0
     rows = {row[0]: row[1:] for row in setup.read(
@@ -1015,6 +1033,210 @@ def test_a_page_read_again_shows_the_addresses_although_it_was_read_today(setup)
     setup.run()
     as_before(setup)
     assert setup.run() == 0 and "a@n" in setup.read("SELECT text FROM files")[0][0]
+
+
+# --- Round 4: which files are versions of the announcement -------------------------
+
+
+@pytest.mark.parametrize("files, expected", [
+    # Two versions in one folder: only the date tells them apart.
+    ([("Foa_Content_A_2.txt", f"{NOFO} new", 20), ("Foa_Content_A.txt", f"{NOFO} old", 1)], [1, 2]),
+    # Words that name a side document elsewhere do not hide a new version, nor does a number that looks like a form's.
+    ([("Planning NOFO_FINAL.txt", f"{NOFO} old", 1), ("Planning NOFO - Updates.txt", f"{NOFO} new", 20, {"fileDescription": "NOFO with EDGE application instructions"})], [2, 1]),
+    ([("MURI N0001426SF002.txt", NOFO, 1), ("MURI N0001426SF002_Amendment1.txt", f"{NOFO} new", 20)], [2, 1]),
+    # A short first notice, then the announcement under the same name.
+    ([("Signed BUILD NOFO-11.30.2026.txt", words("salmon", 30), 1), ("BUILD NOFO.txt", NOFO, 20, {"fileDescription": "BUILD NOFO - UPDATED"})], [2, 1]),
+    # Not versions: a notice under it, a topic list, an addendum, forms, a short amendment, sources sought.
+    ([("BAA.txt", NOFO, 1), ("BAA Special Notice Announcement.txt", words("trout"), 20), ("All Topics Document for BAA.txt", words("cod"), 21),
+      ("BAA Addendum M.txt", words("eel"), 22), ("ED_900.txt", words("form"), 23), ("BAA Amendment 0007.txt", "The due date is moved.", 24),
+      ("BAA Sources Sought Notice.txt", words("crab"), 25)], [1, None, None, None, None, None, None]),
+    # Part 2 is no older version of Part 1, and a part with one version has nothing to say.
+    ([("NOFO_Part 2.txt", words("trout"), 1), ("NOFO.txt", NOFO, 1), ("NOFO_Part 1_Modification 000001.txt", f"{NOFO} new", 20)], [None, 2, 1]),
+    # Each part has its versions.
+    ([("NOFO Part 1.txt", NOFO, 1), ("NOFO Part 2.txt", words("trout"), 1), ("NOFO Part 1 Amendment 1.txt", f"{NOFO} new", 20),
+      ("NOFO Part 2 Amendment 1.txt", f"{words('trout')} new", 20)], [2, 2, 1, 1]),
+    # The same announcement as Word and PDF is one version.
+    ([("NOFO.txt", NOFO, 1), ("NOFO.html", NOFO, 1)], [1, 1]),
+    # Replaced in place: the later date counts.
+    ([("NOFO a.txt", f"{NOFO} a", 1, {"lastUpdatedDate": "Dec 20, 2026 10:00:00 AM EST"}), ("NOFO b.txt", f"{NOFO} b", 10)], [1, 2]),
+    # Numbers and dates at odds: nothing is said.
+    ([("NOFO Amendment 2.txt", f"{NOFO} a", 1), ("NOFO Amendment 1.txt", f"{NOFO} b", 10)], [None, None]),
+    # No file is called an announcement.
+    ([("Safety Guidance.txt", words("a"), 1), ("Schematics.txt", words("b"), 20)], [None, None]),
+    # The only file is it, whatever its name.
+    ([("Application instructions.txt", NOFO, 1)], [1]),
+])
+def test_only_versions_of_the_announcement_are_ranked(setup, files, expected) -> None:
+    assert ranks(setup, *files) == expected
+
+
+def test_a_file_replaced_in_place_is_read_again_and_says_when(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.txt", b"due May 1")
+    setup.site.add(1, 11, "b.txt", b"untouched", lastUpdatedDate="Dec 01, 2026 10:05:00 AM EST")
+    setup.run()
+    assert setup.read("SELECT updated, updated_at FROM attachments ORDER BY attachment_id") == [(None, None), (None, "2026-12-01T15:05:00Z")]
+    setup.site.files[10] = (b"due May 2", setup.site.files[10][1] | {"lastUpdatedDate": "Dec 29, 2026 09:00:00 AM EST"})  # the same size
+    setup.next_day()
+    setup.grant(1, last_updated="2026-12-30")
+    assert setup.run() == 0 and setup.site.count("/download/") == 1 and setup.text(10) == "due May 2"
+    assert setup.read("SELECT created, updated, updated_at FROM attachments WHERE attachment_id = '10'") == [("2026-12-01", "2026-12-29", "2026-12-29T14:00:00Z")]
+    assert setup.bundle(1)["attachments"][0]["updated"] == "2026-12-29"
+
+
+def test_the_same_bytes_under_two_names_have_one_length(setup, monkeypatch) -> None:
+    data = pdf("The same announcement under two names, long enough to be read as text.")
+    setup.grant(1)
+    setup.site.add(1, 10, "a", data)
+    setup.site.add(1, 11, "a.pdf", data)
+    monkeypatch.setitem(job.READERS, "", 1)
+    read, lengths = job.read_file, iter((5, 9))
+    monkeypatch.setattr(job, "read_file", lambda *file: read(*file) | {"text": "x" * next(lengths)})
+    assert setup.run() == 0
+    assert setup.read("SELECT chars FROM attachments") == [(9,), (9,)]
+
+
+def test_a_listed_type_that_says_nothing_is_taken_from_the_name() -> None:
+    assert job.file_type("application/octet-stream", "a.PDF") == "application/pdf" and job.file_type(None, "a.docx").endswith("wordprocessingml.document")
+    assert job.file_type("Application/PDF; x", "a.docx") == "application/pdf"
+    assert job.file_type("application/octet-stream", "a.bin") == "application/octet-stream"
+
+
+# --- Round 4: text ----------------------------------------------------------------
+
+
+def saved(doc) -> bytes:
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
+def test_a_page_read_from_an_image_says_so_and_is_counted(setup, monkeypatch) -> None:
+    if not shutil.which("tesseract"):
+        pytest.skip("tesseract is not installed")
+    monkeypatch.setattr(job, "shared_ocr", lambda png, *more: "Awards are $500,000 for each of the projects in this scanned announcement.")
+    doc = pymupdf.open(stream=pdf("An ordinary page with enough words that nobody takes it for a scan of anything. " * 3))
+    picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 300, 300))
+    picture.clear_with(90)
+    scan = doc.new_page()
+    scan.insert_image(scan.rect, pixmap=picture)
+    setup.grant(1)
+    setup.site.add(1, 10, "a.pdf", doc.tobytes())
+    setup.site.add(1, 11, "b.txt", b"plain")
+    assert setup.run() == 0
+    first, _, second = setup.text(10).partition("--- Page 2 ---")
+    assert job.OCR_PAGE not in first and second.strip().startswith(f"{job.OCR_PAGE}\nAwards are $500,000")
+    assert setup.read("SELECT ocr_pages FROM attachments ORDER BY attachment_id") == [(1,), (0,)]
+
+
+def test_a_page_whose_letters_stand_for_others_is_unreadable() -> None:
+    page_ = "Register in the system before you submit and keep the registration active for the whole period of award. " * 6
+    coded = page_.translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "cdefghijklmnopqrstuvwxyzab"))
+    assert job.is_unreadable(coded) and not job.is_unreadable(page_)
+    assert not job.is_unreadable("Las solicitudes deben presentarse antes del cierre de la convocatoria para organizaciones. " * 6)
+
+
+def test_footnotes_equations_and_diagrams_in_word() -> None:
+    w, m = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"', 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    doc, office = docx.Document(), "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    def part(name: str, kind: str, xml: str) -> str:
+        return doc.part.relate_to(Part(PackURI(name), "application/xml", xml.encode(), doc.part.package), f"{office}/{kind}")
+
+    part("/word/footnotes.xml", "footnotes", f'<w:footnotes {w}><w:footnote w:type="separator" w:id="0"><w:p/></w:footnote>'
+         '<w:footnote w:id="1"><w:p><w:r><w:t>Within 45 business days.</w:t></w:r></w:p></w:footnote></w:footnotes>')
+    diagram = part("/word/diagrams/data1.xml", "diagramData", '<d:dataModel xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                   '<d:ptLst><d:pt type="doc"/><d:pt><d:t><a:p><a:r><a:t>Phase 1: apply</a:t></a:r></a:p></d:t></d:pt><d:pt type="pres"/></d:ptLst></d:dataModel>')
+    line = doc.add_paragraph("An emergency application")
+    line._p.append(docx.oxml.parse_xml(f'<w:r {w}><w:footnoteReference w:id="1"/></w:r>'))
+    line.add_run(" may be sent.")
+    doc.add_paragraph("Stability ")._p.append(docx.oxml.parse_xml(
+        f'<m:oMath {m}><m:r><m:t>3\u00d7</m:t></m:r><m:sSup><m:e><m:r><m:t>10</m:t></m:r></m:e><m:sup><m:r><m:t>-10</m:t></m:r></m:sup></m:sSup>'
+        '<m:r><m:t>/</m:t></m:r><m:rad><m:deg/><m:e><m:r><m:t>t</m:t></m:r></m:e></m:rad></m:oMath>'))
+    doc.add_paragraph("Rate ")._p.append(docx.oxml.parse_xml(
+        f'<w:r {w}><w:object><o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" ProgID="Equation.DSMT4"/></w:object></w:r>'))
+    doc.add_paragraph("Steps")._p.append(docx.oxml.parse_xml(
+        f'<w:r {w}><w:drawing><d:relIds xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:r="{office}" r:dm="{diagram}"/></w:drawing></w:r>'))
+    assert job.read_file(saved(doc), "a.docx")["text"].split("\n") == [
+        "An emergency application[footnote 1] may be sent.", "[Footnote 1: Within 45 business days.]", "Stability 3\u00d710^(-10)/sqrt(t)",
+        f"Rate {job.EQUATION}", "Steps", "Phase 1: apply"]
+
+
+def test_a_sheet_keeps_its_columns_formats_and_says_what_is_hidden(monkeypatch) -> None:
+    book = openpyxl.Workbook()
+    for row in (["Topic", None, "Open", "Share", "Due", "Cost"], [], ["One", None, None, 0.25, dt.datetime(2026, 12, 31), 1234.5], ["Two", None, "yes", None, None, None]):
+        book.active.append(row)
+    book.active["D3"].number_format, book.active["E3"].number_format, book.active["F3"].number_format = "0%", "m/d/yyyy", '"$"#,##0.00'
+    hidden = book.create_sheet("Lists")
+    hidden["A1"], hidden.sheet_state = "choice", "hidden"
+    text = job.read_file(saved(book), "a.xlsx")["text"]
+    assert text == ("=== Sheet: Sheet ===\nTopic | Open | Share | Due | Cost\nOne | | 25% | 2026-12-31 | $1,234.50\nTwo | yes\n\n"
+                    f"=== Sheet: Lists ===\n{job.HIDDEN_SHEET}\nchoice")
+    monkeypatch.setattr(job, "MAX_WORKBOOK_CHARS", 300)  # blanks are not what fills a text
+    book = openpyxl.Workbook()
+    for i in range(1, 30):
+        book.active.cell(i, i, "x")
+    assert "Blank cells of this sheet are left out" in job.read_file(saved(book), "a.xlsx")["text"]
+
+
+@pytest.mark.parametrize("value, code, expected", [
+    (0.155, "0%", "15.5%"), (0.5, "0.00%", "50.00%"), (1500, "#,##0", "1,500"), (-20, '"$"#,##0_);("$"#,##0)', "-$20"), (3.0, "General", "3"),
+    (0.1 + 0.2, None, "0.3"), (2026, "0", "2026"), (dt.datetime(2026, 5, 1, 17, 0), "m/d/yy h:mm", "2026-05-01 17:00"), (True, None, "TRUE"), ("00123", "@", "00123")])
+def test_a_cell_is_shown_by_its_format(value, code, expected) -> None:
+    assert job.shown(value, code) == expected
+
+
+def test_wording_put_over_struck_wording_stands_in_its_place() -> None:
+    doc = pymupdf.open(stream=lined(("until 5:00PM Eastern Time, ", 0), ("4", 1), (" July 2027.", 0)))
+    x = 50 + pymupdf.get_text_length("until 5:00PM Eastern Time, ", fontsize=12)
+    doc[0].insert_text((x - 3, 92), "12", fontsize=10)
+    text = job.read_file(doc.tobytes(), "redline.pdf")["text"]
+    assert "Eastern Time, 12 July 2027." in text and text.count("12") == 1 and "prefer that one" in text.split("\n")[0]
+
+
+def test_letters_struck_within_a_word_go_when_the_line_fits_them() -> None:
+    assert re.search(r"www\.nre\.navy", job.read_file(lined(("www.", 0), ("onr", 1), ("nre.navy", 0)), "a.pdf")["text"])
+
+
+def test_split_words_are_joined_and_compounds_are_not() -> None:
+    text = "An organiza-\ntion and a long-\nterm plan. Regula-\ntion. A cost-\nshare. Sub-\nrecipients pay subrecipients. Visit a-b.gov/long-\nterm. non-\nfederal pre-\naward"
+    assert job.join_split_words(text) == ("An organization\nand a long-\nterm plan. Regulation.\nA cost-\nshare. Subrecipients\npay subrecipients. "
+                                          "Visit a-b.gov/long-\nterm. non-\nfederal pre-\naward")
+
+
+def test_signs_of_symbol_fonts_are_plain() -> None:
+    assert job.clean_text("\uf0b7 one\n \uf0a7\ttwo\n\uf02d three\n\uf0fc four\n\uf06f five\n\u03bf six\n\x98 seven\n\u25aa eight") == (
+        "\u2022 one\n \u2022\ttwo\n- three\n\u2713 four\n\u2610 five\n\u2022 six\n\u2022 seven\n\u25aa eight")
+    assert job.clean_text("Tab 1 \uf02d Forms") == "Tab 1 - Forms"
+    assert job.clean_text("the angle \u03bf is") == "the angle \u03bf is"
+
+
+def test_a_menu_beside_every_page_is_kept_once() -> None:
+    menu = "1. Review\n2. Get Ready\n3. Prepare\n4. Learn\n5. Submit"
+    head = "HRSA-27-1\nHealth Program\nFiscal Year 2027\nDraft"
+    text = "".join(f"--- Page {i} ---\n{head}\nPage {i} has its own words\n{menu}\n" for i in range(1, 8))
+    done = job.drop_menus(text)
+    assert done.count("2. Get Ready") == 1 and done.index("2. Get Ready") < done.index("--- Page 2") and done.count(head) == 7
+    assert all(f"Page {i} has its own words" in done for i in range(1, 8))
+    steps = "".join(f"--- Page {i} ---\nWords {i}\n" + (menu if i == 3 else "") + "\n" for i in range(1, 8))
+    assert job.drop_menus(steps) == steps
+
+
+def test_table_rows_with_paragraphs_in_their_cells_stay_whole() -> None:
+    table = ("<table><tr><th><p>New</p></th><th><p>Renewal /<br>Resubmission</p></th><th><p>Start</p></th></tr>"
+             "<tr><td><p>February 5, 2026</p></td><td><p>March 5, 2026 *</p></td><td><p>July 2026</p></td></tr></table>")
+    assert [line for line in job.read_html(table.encode())[0].split("\n") if line] == ["New | Renewal / Resubmission | Start", "February 5, 2026 | March 5, 2026 * | July 2026"]
+    long = "Words of a page laid out with a table. " * 20
+    assert job.read_html(f"<table><tr><td>menu</td><td><p>{long}</p><p>Next</p></td></tr></table>".encode())[0].split("\n")[-1] == "Next"
+
+
+def test_the_ends_of_followed_pages_are_left_out() -> None:
+    nih = "The wording.\nWeekly TOC for this Announcement\nNIH Funding Opportunities and Notices\nDepartment of Health"
+    assert job.without_page_ends(nih) == "The wording."
+    assert job.without_page_ends("The wording.\nShare\nShare on FacebookShare on X (formerly known as Twitter)Share on LinkedInEmail") == "The wording."
+    assert job.without_page_ends("Share on Facebook what you learn.") == "Share on Facebook what you learn."
 
 
 # --- Round 3: guard rails ---------------------------------------------------------

@@ -5,9 +5,10 @@
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
 import {FILED_ELSEWHERE} from "./agency-names.ts";
-import {SEARCH_UNAVAILABLE, asksForText, attachmentFields, attachmentStatus, findAttachments, outdatedPages, pageNote, rank, shownFiles, shownMatches, unread, type AttachmentsEnv} from "./attachments.ts";
-import {DataMissing, ToolError, quoted, validateArgs} from "./args.ts";
+import {SEARCH_UNAVAILABLE, asksForText, attachmentFields, attachmentStatus, findAttachments, outdatedPages, pageNote, rank, shownFiles, shownMatches, unread, updated, type AttachmentsEnv} from "./attachments.ts";
+import {DataMissing, INSTRUMENTS, ToolError, quoted, validateArgs} from "./args.ts";
 import {doubleQuoted, keywordQuery} from "./keywords.ts";
+import {listingTitles} from "./listings.ts";
 import {note, type Note} from "./notes.ts";
 import type {Py} from "./pyjson.ts";
 
@@ -34,7 +35,8 @@ const MAX_OFFSET = 5000;
 const MAX_NUMBER_MATCHES = 50;
 const OPEN = ["posted", "forecasted"];
 const STATUSES = ["posted", "forecasted", "closed", "archived"];
-const INSTRUMENTS: Record<string, string> = {grant: "G", cooperative_agreement: "CA", procurement_contract: "PC", other: "O"};
+/** Award ceilings entered to fill the field: $0, $1 and all nines. From eight nines up; $99,999 and $999,999 are real limits ("under $100,000"). */
+const PLACEHOLDERS = [1, 99_999_999, 999_999_999, 9_999_999_999, 99_999_999_999, 999_999_999_999];
 
 // ---------- dates ----------
 
@@ -61,9 +63,15 @@ function staleNotes(fileDate: string, today: string): Note[] {
   return days < STALE_DAYS ? [] : [note("data_out_of_date", `This data is out of date: it is from Grants.gov's file of ${fileDate}, ${days} days ago, and a new file normally comes out every day. Newer opportunities and changes are missing; check Grants.gov.`)];
 }
 
-function dateArg(value: string | null, field: string): string | null {
+/** A year alone, as summarize_grants gives it, is its first day for a _from setting and its last for a _to one; `readAs` says so. */
+function dateArg(value: string | null, field: string, readAs: Note[]): string | null {
   if (value === null) return null;
-  const text = value.trim();
+  let text = value.trim();
+  if (/^(?:19|20)\d{2}$/.test(text)) {
+    const year = text;
+    text = `${year}-${field.endsWith("_from") ? "01-01" : "12-31"}`;
+    readAs.push(note("dates_read_as", `${field} ${quoted(year)} was read as ${text}.`));
+  }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) throw new ToolError(`${field} must use YYYY-MM-DD format, e.g. 2026-04-16 (got ${quoted(value)}).`);
   const parsed = new Date(`${text}T00:00:00Z`);
   if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== text) {
@@ -72,8 +80,8 @@ function dateArg(value: string | null, field: string): string | null {
   return text;
 }
 
-function dateRange(args: Row, from: string, to: string): [string | null, string | null] {
-  const range: [string | null, string | null] = [dateArg(args[from], from), dateArg(args[to], to)];
+function dateRange(args: Row, from: string, to: string, readAs: Note[]): [string | null, string | null] {
+  const range: [string | null, string | null] = [dateArg(args[from], from, readAs), dateArg(args[to], to, readAs)];
   if (range[0] && range[1] && range[0] > range[1]) throw new ToolError(`${from} must be on or before ${to} (got ${range[0]} and ${range[1]}).`);
   return range;
 }
@@ -221,6 +229,16 @@ function statusSql(statuses: string[], today: string): Condition | null {
 
 // ---------- shared filters ----------
 
+/** The condition for closing_from and closing_to. A forecast has no close date, so its estimated one counts, while it is still a
+ * forecast. Each part of the OR starts from the columns of an index, so no combination of statuses reads the whole table. */
+function closingSql(from: string | null, to: string | null, forecasts: boolean, today: string): Condition {
+  const range = (column: string) => [...(from ? [`g.${column} >= ?`] : []), ...(to ? [`g.${column} <= ?`] : [])].join(" AND ");
+  const dates = [from, to].filter(date => date !== null);
+  if (!forecasts) return {sql: range("close_date"), params: dates};
+  const estimated = `g.record_type = 'forecast' AND ${range("est_close_date")}`;
+  return {sql: `((${range("close_date")}) OR (g.archive_date IS NULL AND ${estimated}) OR (g.archive_date >= ? AND ${estimated}))`, params: [...dates, ...dates, today, ...dates]};
+}
+
 interface Query {
   match: string | null;
   conditions: Condition[];
@@ -323,7 +341,12 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
     const start = listing.length === 2 ? `${listing}.` : listing;
     where("g.id IN (SELECT grant_id FROM grant_cfda WHERE number >= ? AND number < ?)", start, `${start}~`);
   }
-  if (args.funding_instruments) listed("grant_instrument", args.funding_instruments.map((name: string) => INSTRUMENTS[name]));
+  if (args.funding_instruments) {
+    const names = Object.keys(INSTRUMENTS);
+    const given: string[] = args.funding_instruments.filter((value: string) => !names.includes(value));
+    if (given.length) notes.push(note("instruments_read_as", `funding_instruments was read as: ${given.map(code => `${quoted(code)} as ${names.find(name => INSTRUMENTS[name] === code)}`).join("; ")}.`));
+    listed("grant_instrument", [...new Set<string>(args.funding_instruments.map((value: string) => INSTRUMENTS[value] ?? value))]);
+  }
   if (args.eligibility) {
     const readAs: string[] = [];
     const codes = codesFor(ref, "eligibility", "eligibility", "applicant type", args.eligibility, readAs);
@@ -333,14 +356,14 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   }
   if (args.categories) listed("grant_category", codesFor(ref, "category", "categories", "funding category", args.categories));
 
-  const [postedFrom, postedTo] = dateRange(args, "posted_from", "posted_to");
+  const [postedFrom, postedTo] = dateRange(args, "posted_from", "posted_to", notes);
   if (postedFrom) where("g.post_date >= ?", postedFrom);
   if (postedTo) where("g.post_date <= ?", postedTo);
-  const [closingFrom, closingTo] = dateRange(args, "closing_from", "closing_to");
-  if (closingFrom) where("g.close_date >= ?", closingFrom);
-  if (closingTo) where("g.close_date <= ?", closingTo);
+  const [closingFrom, closingTo] = dateRange(args, "closing_from", "closing_to", notes);
   if (closingFrom || closingTo) {
-    notes.push(note("no_close_date_left_out", `closing_from and closing_to leave out opportunities with no close date${statuses.includes("forecasted") ? ", including forecasts, which have only an estimated one" : ""}.`));
+    const forecasts = statuses.includes("forecasted");
+    conditions.push(closingSql(closingFrom, closingTo, forecasts, today));
+    notes.push(note("no_close_date_left_out", `closing_from and closing_to leave out opportunities with no close date.${forecasts ? " Forecasts have only an estimated close date, which can change; those whose estimate is in the range are included." : ""}`));
   }
   if (args.cost_sharing !== null) where("g.cost_sharing = ?", args.cost_sharing ? 1 : 0);
   // A minimum of 0 is no minimum. Last, so every other condition is in `unpriced`.
@@ -397,6 +420,16 @@ function unpricedCount(db: Database, query: Query): Extra[] {
   return [{
     statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
     note: n => note("min_ceiling_left_out_blanks", `min_award_ceiling left out ${plural(n, "opportunity that matches", "opportunities that match")} the other filters but ${n === 1 ? "gives" : "give"} no award ceiling (blank or $0).`),
+  }];
+}
+
+/** With the largest awards first, the matches moved to the end for a placeholder ceiling. */
+function placeholderCount(db: Database, query: Query, sort: string): Extra[] {
+  if (sort !== "largest_award") return [];
+  const where = whereSql(query, [...query.conditions, {sql: `g.award_ceiling IN (${PLACEHOLDERS.join(", ")})`, params: []}]);
+  return [{
+    statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
+    note: n => note("placeholder_ceilings_last", `${n} of the matches ${n === 1 ? "has an award ceiling that looks like a placeholder" : "have an award ceiling that looks like a placeholder"}, such as $1 or $999,999,999, so ${n === 1 ? "it was" : "they were"} sorted as not stated, after every stated ceiling.`),
   }];
 }
 
@@ -510,6 +543,8 @@ function summary({row, lists}: {row: Row; lists: Record<string, string[]>}, ref:
   } else if (row.close_date === null) {
     notes.push(note("no_close_date", `No close date is given.${row.close_date_explanation ? ` The posting says: ${cut(row.close_date_explanation, 300)}` : ""}`));
   }
+  const filled = PLACEHOLDERS.includes(row.award_ceiling);
+  if (filled) notes.push(note("award_ceiling_placeholder", `Grants.gov has $${row.award_ceiling.toLocaleString("en-US")} as the award ceiling, which looks like a placeholder, so award_ceiling is null here: none stated.`));
   if (maybeCut("title", row.title)) notes.push(note("text_may_be_cut", "The title may be cut off: Grants.gov's daily file limits its length. The full title is on the opportunity's Grants.gov page (link)."));
   return {
     opportunity_id: row.id,
@@ -522,13 +557,16 @@ function summary({row, lists}: {row: Row; lists: Record<string, string[]>}, ref:
     top_agency: row.top_agency_name ?? row.top_agency_code,
     posted_date: row.post_date,
     close_date: row.close_date,
+    // As get_grant's forecast object names them.
+    ...(row.record_type === "forecast" ? {estimated_post_date: row.est_post_date, estimated_close_date: row.est_close_date} : {}),
     archive_date: row.archive_date,
     last_updated: row.last_updated,
     funding_instruments: lists.instrument.map(code => labelOf(ref, "instrument", code)),
     categories: lists.category.map(code => labelOf(ref, "category", code)),
     eligibility: lists.eligibility.map(code => labelOf(ref, "eligibility", code)),
     assistance_listings: lists.cfda,
-    award_ceiling: row.award_ceiling,
+    // Null is the one way to say that none is stated.
+    award_ceiling: filled ? null : row.award_ceiling || null,
     award_floor: row.award_floor,
     total_program_funding: row.total_funding,
     expected_awards: row.expected_awards,
@@ -558,7 +596,11 @@ function orderSql(sort: string, today: string): Condition {
     // Title, description, number, agency name, assistance listing.
     case "relevance": return {sql: "bm25(grants_fts, 10.0, 1.0, 5.0, 3.0, 3.0), g.id DESC", params: []};
     case "newest": return {sql: "g.post_date DESC, g.id DESC", params: []};
-    case "largest_award": return {sql: "g.award_ceiling DESC, g.total_funding DESC, g.id DESC", params: []};
+    // Ceilings that are stated, then placeholders and $0, then blank ones.
+    case "largest_award": {
+      const stated = `CASE WHEN g.award_ceiling > 0 AND g.award_ceiling NOT IN (${PLACEHOLDERS.join(", ")}) THEN g.award_ceiling END`;
+      return {sql: `${stated} DESC, g.award_ceiling IS NULL, g.total_funding DESC, g.id DESC`, params: []};
+    }
     // Upcoming dates first, then forecasts by an estimated date still ahead, then those with no date,
     // then forecasts whose estimated date has passed and past dates, latest first in each.
     default: return {
@@ -590,7 +632,7 @@ async function searchGrants(db: Database, raw: Record<string, unknown>, env: Too
     ? db.prepare(`SELECT g.id FROM grants_fts JOIN grants g ON g.id = grants_fts.rowid WHERE ${["grants_fts MATCH ?", ...query.conditions.map(c => c.sql)].join(" AND ")} ORDER BY ${order.sql} LIMIT ? OFFSET ?`)
       .bind(query.match, ...query.conditions.flatMap(c => c.params), limit, offset)
     : db.prepare(`SELECT g.id FROM grants g${where.sql} ORDER BY ${order.sql} LIMIT ? OFFSET ?`).bind(...where.params, ...order.params, limit, offset);
-  const extras = [...elsewhereCount(db, query), ...applicantCount(db, query), ...unpricedCount(db, query), ...overdueCount(db, query, today, sort)];
+  const extras = [...elsewhereCount(db, query), ...applicantCount(db, query), ...unpricedCount(db, query), ...overdueCount(db, query, today, sort), ...placeholderCount(db, query, sort)];
   const [count, ids, ...counted] = await db.batch([db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params), page, ...extras.map(extra => extra.statement)]);
   const total = count.results[0].n as number;
   const found = await readGrants(db, ids.results.map(row => row.id), SUMMARY_COLUMNS);
@@ -645,7 +687,8 @@ async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv
     throw new ToolError(`No opportunity with ${asked} is in Grants.gov's public daily file of ${ref.fileDate}. Check it against search_grants results.`);
   }
   const {row} = grant;
-  const {notes, ...fields} = summary(grant, ref, today);
+  // Its forecast object has the estimated dates.
+  const {notes, estimated_post_date: _posting, estimated_close_date: _closing, ...fields} = summary(grant, ref, today);
   if (row.opportunity_category_explanation) (notes as Note[]).push(note("category_explanation", `Opportunity category explanation: ${row.opportunity_category_explanation}`));
   const cutOff = Object.keys(TEXT_LIMITS).filter(column => column !== "title" && maybeCut(column, row[column]));
   if (cutOff.length) {
@@ -765,7 +808,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
         close_date: row.close_date, ...(row.record_type === "forecast" ? {estimated_close_date: row.est_close_date} : {}), eligibility: lists.eligibility.map(code => labelOf(ref, "eligibility", code)), cost_sharing: costSharing(row), link: pageOf(row.id),
         ...(shown.outdated ? {notes: [pageNote(shown.outdated, statusOf(row, today))]} : {}),
         matching_attachments: found.files.length,
-        ...(shown.newest ? {newest_announcement: {position: shown.newest.position, name: shown.newest.name, created: shown.newest.created ?? null}} : {}),
+        ...(shown.newest ? {newest_announcement: {position: shown.newest.position, name: shown.newest.name, created: shown.newest.created ?? null, ...updated(shown.newest)}} : {}),
         attachments: shownFiles(shown, matches.words, holders),
         ...(shown.others.length ? {other_matching_positions: shown.others} : {}),
       }];
@@ -830,6 +873,10 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
   const byYear = args.group_by === "posted_year";
   rows.sort((a, b) => (byYear ? 0 : b.count - a.count) || (byYear ? (a.value < b.value ? 1 : -1) : a.value < b.value ? -1 : 1));
   const shown = rows.slice(0, args.top);
+  if (args.group_by === "assistance_listing") {
+    const titles = await listingTitles(db, shown.map(row => row.value));
+    for (const row of shown) row.label = titles.get(row.value) ?? row.label;
+  }
   const blank = (count.results[0].blank as number) + (grouped.results.find(row => row.value === null)?.n ?? 0);
   let other = rows.slice(args.top).reduce((sum, row) => sum + row.count, 0);
   if (whole) {
@@ -889,7 +936,7 @@ async function getDataStatus(db: Database, raw: Record<string, unknown>, env: To
       "Attachments are read for open and forecasted opportunities, on a schedule, so one added since last_read_at may not be here yet. Some have no text that can be read; get_grant says which and why.",
       "The file comes out once a day, so changes made on Grants.gov since file_date may not be here yet. Check the opportunity's Grants.gov page before relying on a date.",
       "Statuses are worked out from each record's dates and today's date in US Eastern time, and can differ by a few records from Grants.gov's own counts.",
-      "Award amounts are shown as agencies entered them; 0 usually means no amount was stated.",
+      "Award amounts are shown as agencies entered them, and 0 usually means no amount was stated. An award_ceiling of null means none is stated: agencies leave it blank, or enter $0 or a placeholder such as $1 or $999,999,999.",
       "The file has separate contact name and phone fields for forecasts only. For posted, closed and archived opportunities, see the contact text or the opportunity's Grants.gov page.",
       "The file limits the length of titles, descriptions and other long texts, and cuts off the rest. The full text is on the opportunity's Grants.gov page.",
       "search_grants and summarize_grants do not match keywords against attachments; search_attachments does, for open and forecasted opportunities. Grants.gov's own search reads attachments of all opportunities.",

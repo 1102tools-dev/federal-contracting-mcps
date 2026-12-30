@@ -27,7 +27,7 @@ export const NOTES = {
   keywords_or_ignored: /^(?:OR|NEAR|\|)(?: and (?:OR|NEAR|\|))* (?:was|were) ignored in keywords: every word must match\./,
   keywords_symbol_ignored: new RegExp([
     /^\* was ignored after "/, /^\*, \?, \^ and ~ were ignored /, /^[A-Za-z_]+: was ignored in keywords: /, /^"[^"]*" was read as "[^"]*", a number to look for; /,
-    /^"(?:not|\p{L}+n't)" was left out of the search\./u, /^NOT was ignored at the end of keywords: /, /^A quotation mark in keywords has no partner, /,
+    /^Symbols beside a word or number are not searched: /, /^"(?:not|\p{L}+n't)" was left out of the search\./u, /^NOT was ignored at the end of keywords: /, /^A quotation mark in keywords has no partner, /,
   ].map(pattern => pattern.source).join("|"), "u"),
   keywords_read_as: /^Words in single quotes were read as a phrase: |^IT in keywords was read as information technology /,
   keywords_cost_sharing: /^(?:"(?:no|without)" was left out of the search\. )?Keywords find (?:opportunities|attachments) that mention cost sharing or matching, /,
@@ -36,11 +36,15 @@ export const NOTES = {
   // Other filters
   filters_none_matched: /^The keywords match (?:\d+ opportunit(?:y|ies)(?: with the statuses searched)?|attachments), but /,
   eligibility_read_as: /^eligibility was read as: /,
+  instruments_read_as: /^funding_instruments was read as: /,
+  dates_read_as: /^(?:posted|closing)_(?:from|to) '\d{4}' was read as /,
   listing_blank: /^assistance_listing was blank, /,
   others_left_out: /^\d+ more opportunit(?:y matches|ies match) the rest of this search but lists? only "Others" /,
   unrestricted_left_out: /^\d+ more opportunit(?:y matches|ies match) the rest of this search but (?:is|are) filed as Unrestricted /,
   no_close_date_left_out: /^closing_from and closing_to leave out opportunities with no close date/,
   min_ceiling_left_out_blanks: /^min_award_ceiling left out \d+ /,
+  award_ceiling_placeholder: /^Grants\.gov has \$[\d,]+ as the award ceiling, which looks like a placeholder, /,
+  placeholder_ceilings_last: /^\d+ of the matches (?:has|have) an award ceiling that looks like a placeholder/,
   default_statuses: /^Only open \(posted\) and forecasted opportunities are included; /,
   // Paging
   paging_limit: /^Showing \d+ through \d+ of \d+\. Paging stops at offset /,

@@ -3,12 +3,15 @@
 // built before (word stems), which a database keeps until it is next built.
 import assert from "node:assert/strict";
 import type {DatabaseSync} from "node:sqlite";
-import {test} from "node:test";
+import {after, before, mock, test} from "node:test";
 import {keywordQuery, pluralForms, SAME_SUBJECT} from "../src/keywords.ts";
 import {callTool} from "../src/worker.ts";
 import {attachmentsD1, buildAttachments} from "./attachments-fixture.ts";
 import {d1} from "./d1.ts";
-import {addGrant, buildDatabase} from "./fixture.ts";
+import {NOON, addGrant, buildDatabase} from "./fixture.ts";
+
+before(() => mock.timers.enable({apis: ["Date"], now: NOON}));
+after(() => mock.timers.reset());
 
 const TITLES: Record<number, string> = {
   1: "Organic farming", 2: "Strengthening an organization", 3: "Communications equipment", 4: "Community gardens", 5: "Universal design", 6: "University teaching",
@@ -208,8 +211,8 @@ test("a dash inside a pasted title leaves nothing out, and every such title find
     "THIS IS NOT A REQUEST FOR APPLICATIONS- Trail Study", "Research (Clinical Trial NOT Allowed)", "TEST - DO NOT APPLY TO THIS"];
   const find = titled(...titles);
   for (const [i, title] of titles.entries()) {
-    // " -Word" and " -(Word" are how a word is left out, so those two titles still say it.
-    if (i === 4 || i === 7) assert.match((await search(title)).notes, /were left out/);
+    // " -Word", " --Word" and " -(Word" are how a word is left out, so those three titles still say it.
+    if (i === 3 || i === 4 || i === 7) assert.match((await search(title)).notes, /were left out/);
     else assert.doesNotMatch(await find(title, [i + 1]), /left out/, title);
   }
   for (const keywords of ["program -technical", "program NOT technical", "-technical program", "program (-technical)", "PROGRAM NOT TECHNICAL"]) assert.match(await find(keywords, [1, 3]), /mention "technical" were left out/i, keywords);
