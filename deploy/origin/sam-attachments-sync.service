@@ -19,9 +19,19 @@ Group=origin
 Environment=SAM_ATTACHMENTS_DIR=/var/lib/sam-attachments
 WorkingDirectory=/var/lib/sam-attachments
 # update.sh keeps /opt/mcp-origin/sync/sam-attachments-sync.py at main's deploy/origin/sam-attachments/sync.py.
-# uv keeps the extraction libraries in a cache of this job's own (CacheDirectory). olefile and xlrd
+# uv keeps Python and the extraction libraries in a cache of this job's own (CacheDirectory). olefile and xlrd
 # (pure Python) read Word and Excel 97-2003 files; without them those files are labeled skipped, never read.
-ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/sam-attachments-sync.py --days 7
+# Both are fixed, so that a new release never changes what is read: Python by its number, the libraries and what they
+# need by UV_EXCLUDE_NEWER (raise the date to update them). They are fetched once, by the first run after a change here,
+# with a few tries; from then on no run needs the network for them. If that fails, the run fails before it touches
+# anything, and the next one goes on with what was fetched.
+Environment="UV_RUN=--no-project --python 3.12.13 --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx"
+Environment=UV_EXCLUDE_NEWER=2026-12-30T09:00:00Z
+Environment=UV_PYTHON_INSTALL_DIR=/var/cache/sam-attachments/python
+Environment=UV_PYTHON_PREFERENCE=only-managed
+Environment=UV_HTTP_TIMEOUT=120
+ExecStartPre=-/bin/sh -c 't="python3 -c pass"; uv run --offline $UV_RUN $t 2>/dev/null && exit; for n in 1 2 3 4 5; do uv run $UV_RUN $t && exit; sleep 60; done'
+ExecStart=/usr/local/bin/uv run --offline $UV_RUN python3 /opt/mcp-origin/sync/sam-attachments-sync.py --days 7
 # Exit 3: the run finished but status.json says ok:false (nothing uploaded from changed notices, the
 # newest extracted posted date too old, the 429 circuit breaker, or R2 failures). The unit fails so it alerts.
 StandardOutput=journal
@@ -33,7 +43,10 @@ TimeoutStartSec=3h30min
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
-MemoryMax=4G
+# Runs have peaked at 6.2 GB, file cache included. Over 6 GB the job gives back cache and slows down; at 8 GB
+# something is killed.
+MemoryHigh=6G
+MemoryMax=8G
 # A file that takes too much memory ends the process reading it, not the run.
 OOMPolicy=continue
 UMask=0022

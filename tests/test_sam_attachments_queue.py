@@ -891,8 +891,16 @@ def test_the_units_name_the_folders_the_jobs_open() -> None:
                             ("grants-gov-attachments-sync", "grants-gov", "/var/lib/grants-gov-copy/attachments /var/lib/grants-gov-copy/db")):
         text = (origin / f"{unit}.service").read_text()
         folder = f"/mnt/fast/attachment-originals/{name}"
-        for line in ("MemoryMax=4G", "OOMPolicy=continue", "AllowedCPUs=12-19", "Nice=10", "ProtectSystem=strict", "ProtectHome=true",
+        for line in ("OOMPolicy=continue", "AllowedCPUs=12-19", "Nice=10", "ProtectSystem=strict", "ProtectHome=true",
                      f"BindPaths={own}", f"BindPaths=-{folder}", f"Environment=ATTACHMENT_ORIGINALS_DIR={folder}"):
             assert f"\n{line}\n" in text, (unit, line)
         assert re.search(r"^Wants=.* attachment-originals-folders\.service$", text, re.M) and re.search(r"^After=.* attachment-originals-folders\.service", text, re.M)
         assert folder in maker
+
+
+def test_the_sam_unit_fixes_its_python_and_libraries_and_runs_without_the_network() -> None:
+    text = (ROOT / "deploy/origin/sam-attachments-sync.service").read_text()
+    for line in ("MemoryHigh=6G", "MemoryMax=8G", "Environment=UV_PYTHON_INSTALL_DIR=/var/cache/sam-attachments/python", "Environment=UV_PYTHON_PREFERENCE=only-managed"):
+        assert f"\n{line}\n" in text
+    assert "--python 3.12.13 " in text and re.search(r"^Environment=UV_EXCLUDE_NEWER=\d{4}-\d\d-\d\dT", text, re.M)
+    assert "\nExecStart=/usr/local/bin/uv run --offline $UV_RUN python3 /opt/mcp-origin/sync/sam-attachments-sync.py --days 7\n" in text
