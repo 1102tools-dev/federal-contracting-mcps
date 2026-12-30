@@ -82,7 +82,7 @@
       "readOnlyHint": true,
       "title": "Search inside grant attachments"
     },
-    "description": "Search the text of the files attached to open and forecasted Grants.gov opportunities: full announcements, instructions, forms and other documents, with the NIH and NSF announcement pages some opportunities point to. Use it for details that titles and descriptions leave out, e.g. page limits, indirect cost rates, letters of intent or cost sharing rules.\n\nResults are opportunities, best match first, each with its best-matching attachments, a snippet around the match, and where it is. To check one opportunity's attachments for several words at once, pass its opportunity_id or opportunity_number: the answer then gives the passages in each attachment that have any of them, and says which words were not found. To read on, call get_grant with the opportunity_id, attachment_index set to the attachment's position, and attachment_offset set to its match_offset.\n\nOnly attachment text is searched, and many opportunities have none; use search_grants for titles and descriptions and for closed or archived opportunities.",
+    "description": "Search the text of the files attached to open and forecasted Grants.gov opportunities: full announcements, instructions, forms and other documents, with the NIH and NSF announcement pages some opportunities point to. Use it for details that titles and descriptions leave out, e.g. page limits, indirect cost rates, letters of intent or cost sharing rules. Results can be limited by agency, applicant type, posted and close dates, and award ceiling.\n\nResults are opportunities, best match first, each with its best-matching attachments, a snippet around the match, and where it is. To check one opportunity's attachments for several words at once, pass its opportunity_id or opportunity_number: the answer then gives the passages in each attachment that have any of them, and says which words were not found. To read on, call get_grant with the opportunity_id, attachment_index set to the attachment's position, and attachment_offset set to its match_offset.\n\nOnly attachment text is searched, and many opportunities have none; use search_grants for titles and descriptions and for closed or archived opportunities.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -113,6 +113,15 @@
           "maxLength": 200,
           "description": "Agency name, abbreviation or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. An abbreviation or full name means that agency; other text is matched as whole words against agency and department names. Offices under a matching agency are included. An office with no code, such as an NIH institute, is found by the opportunities that name it or have its assistance listing. \"NIH and NSF\" means both. The answer's notes name the agencies matched."
         },
+        "eligibility": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "maxItems": 20,
+          "description": "Applicant types, as codes or full names; an opportunity that lists any of them matches. Codes: 00 state governments, 01 county governments, 02 city or township governments, 04 special district governments, 05 independent school districts, 06 public and state controlled universities and colleges, 07 federally recognized tribal governments, 08 public and Indian housing authorities, 11 other tribal organizations, 12 nonprofits with 501(c)(3) status, 13 nonprofits without 501(c)(3) status, 20 private universities and colleges, 21 individuals, 22 for-profit organizations other than small businesses, 23 small businesses, 25 others (explained in the opportunity's eligibility_text), 99 unrestricted. Most unrestricted opportunities are listed under 99 only, so add 99 to include them. For all universities use [\"06\", \"20\"]."
+        },
         "statuses": {
           "type": "array",
           "items": {
@@ -128,6 +137,32 @@
             "forecasted"
           ],
           "description": "posted: open for applications. forecasted: announced as planned, not open yet; few have attachments. Default: both."
+        },
+        "posted_from": {
+          "type": "string",
+          "description": "Earliest posted date, YYYY-MM-DD."
+        },
+        "posted_to": {
+          "type": "string",
+          "description": "Latest posted date, YYYY-MM-DD."
+        },
+        "closing_from": {
+          "type": "string",
+          "description": "Earliest close date, YYYY-MM-DD. Opportunities with no close date are left out; forecasts count by their estimated close date."
+        },
+        "closing_to": {
+          "type": "string",
+          "description": "Latest close date, YYYY-MM-DD. Opportunities with no close date are left out; forecasts count by their estimated close date."
+        },
+        "min_award_ceiling": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Lowest award ceiling to include, in whole dollars. 0 sets no minimum. Any higher minimum leaves out opportunities whose ceiling is blank, $0 or a placeholder, and the answer's notes say how many."
+        },
+        "max_award_ceiling": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Highest award ceiling to include, in whole dollars. 0 sets no maximum. Any higher maximum leaves out opportunities whose ceiling is blank, $0 or a placeholder, and the answer's notes say how many."
         },
         "limit": {
           "type": "integer",
@@ -256,7 +291,12 @@
         "min_award_ceiling": {
           "type": "integer",
           "minimum": 0,
-          "description": "Lowest award ceiling to include, in whole dollars. 0 sets no minimum. Any higher minimum leaves out opportunities whose ceiling is blank or $0, and the answer's notes say how many."
+          "description": "Lowest award ceiling to include, in whole dollars. 0 sets no minimum. Any higher minimum leaves out opportunities whose ceiling is blank, $0 or a placeholder, and the answer's notes say how many."
+        },
+        "max_award_ceiling": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Highest award ceiling to include, in whole dollars. 0 sets no maximum. Any higher maximum leaves out opportunities whose ceiling is blank, $0 or a placeholder, and the answer's notes say how many."
         },
         "cost_sharing": {
           "type": "boolean",
@@ -410,7 +450,12 @@
         "min_award_ceiling": {
           "type": "integer",
           "minimum": 0,
-          "description": "Lowest award ceiling to include, in whole dollars. 0 sets no minimum. Any higher minimum leaves out opportunities whose ceiling is blank or $0, and the answer's notes say how many."
+          "description": "Lowest award ceiling to include, in whole dollars. 0 sets no minimum. Any higher minimum leaves out opportunities whose ceiling is blank, $0 or a placeholder, and the answer's notes say how many."
+        },
+        "max_award_ceiling": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Highest award ceiling to include, in whole dollars. 0 sets no maximum. Any higher maximum leaves out opportunities whose ceiling is blank, $0 or a placeholder, and the answer's notes say how many."
         },
         "cost_sharing": {
           "type": "boolean",

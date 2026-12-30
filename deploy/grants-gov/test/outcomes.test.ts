@@ -145,7 +145,7 @@ test("the label: a rough count, filters by name, and note codes, each only where
   const {inputSchema} = TOOLS.find(tool => tool.name === "search_grants")!;
   assert.deepEqual(FILTERS.search_grants, Object.keys(inputSchema.properties).filter(name => !["limit", "offset", "sort"].includes(name)).sort());
   assert.deepEqual(FILTERS.summarize_grants, FILTERS.search_grants);
-  assert.deepEqual(FILTERS.search_attachments, ["agency", "keywords", "opportunity_id", "opportunity_number", "statuses"]);
+  assert.deepEqual(FILTERS.search_attachments, ["agency", "closing_from", "closing_to", "eligibility", "keywords", "max_award_ceiling", "min_award_ceiling", "opportunity_id", "opportunity_number", "posted_from", "posted_to", "statuses"]);
   assert.deepEqual(Object.keys(FILTERS), ["search_attachments", "search_grants", "summarize_grants"]);
   const size = (total_matches: number) => outcome(request("search_grants", {}), answer({total_matches, notes: []}));
   assert.deepEqual([0, 1, 9, 10, 99, 100, 90000].map(size), ["0", "1-9", "1-9", "10-99", "10-99", "100+", "100+"].map(s => `size=${s};filters=none`));

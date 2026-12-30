@@ -376,7 +376,7 @@ test("wrong types, ranges, choices, dates and settings are refused in plain sent
     [{closing_to: "2026-02-30"}, "closing_to='2026-02-30' isn't a real calendar date. Check the month and day (YYYY-MM-DD)."],
     [{posted_from: "2026-12-02", posted_to: "2026-12-01"}, "posted_from must be on or before posted_to (got 2026-12-02 and 2026-12-01)."],
     [{limit: 0, stauses: []}, "'limit' must be between 1 and 100 (got 0). search_grants doesn't take a setting called 'stauses'. It accepts: agency, assistance_listing, categories, "
-      + "closing_from, closing_to, cost_sharing, eligibility, funding_instruments, keywords, limit, min_award_ceiling, offset, posted_from, posted_to, sort, statuses."],
+      + "closing_from, closing_to, cost_sharing, eligibility, funding_instruments, keywords, limit, max_award_ceiling, min_award_ceiling, offset, posted_from, posted_to, sort, statuses."],
   ];
   for (const [args, expected] of cases) {
     assert.equal(await errorText("search_grants", args), expected);
