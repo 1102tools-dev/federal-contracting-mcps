@@ -5,7 +5,7 @@
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
 import {FILED_ELSEWHERE} from "./agency-names.ts";
-import {SEARCH_UNAVAILABLE, NOT_LOADED, asksForText, attachmentFields, attachmentStatus, findAttachments, rank, shownFiles, snippets, type AttachmentsEnv} from "./attachments.ts";
+import {SEARCH_UNAVAILABLE, asksForText, attachmentFields, attachmentStatus, findAttachments, rank, shownFiles, shownMatches, unread, type AttachmentsEnv} from "./attachments.ts";
 import {DataMissing, ToolError, quoted, validateArgs} from "./args.ts";
 import {keywordQuery} from "./keywords.ts";
 import {note, type Note} from "./notes.ts";
@@ -168,6 +168,8 @@ const STATUS_CASE = "CASE WHEN g.archive_date < ? THEN 'archived' WHEN g.record_
 interface Condition {
   sql: string;
   params: unknown[];
+  /** The codes of the applicant types it is for, if it is that filter. */
+  applicants?: string[];
 }
 
 /** The condition for a set of statuses, written so the date indexes can serve it; null when every status is asked for. */
@@ -197,7 +199,7 @@ interface Query {
   conditions: Condition[];
   statuses: string[];
   notes: Note[];
-  /** Notes for an answer with no matches. */
+  /** Notes for keywords that match nothing. */
   ifNone: Note[];
   /** With a minimum award ceiling: every other condition, to count what the missing ceilings left out. */
   unpriced: Condition[] | null;
@@ -296,9 +298,7 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   if (args.eligibility) {
     const codes = codesFor(ref, "eligibility", "eligibility", "applicant type", args.eligibility);
     listed("grant_eligibility", codes);
-    if (!codes.includes("99") && ref.labels.get("eligibility")?.has("99")) {
-      notes.push(note("unrestricted_left_out", 'Unrestricted opportunities, open to any type of applicant, are filed under code 99 and are not included here unless they also list a type asked for; add "99" to eligibility to include them.'));
-    }
+    conditions.at(-1)!.applicants = codes;
   }
   if (args.categories) listed("grant_category", codesFor(ref, "category", "categories", "funding category", args.categories));
 
@@ -331,7 +331,32 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 /** Counts that go in the notes, read in the same batch as the answer. */
 interface Extra {
   statement: Statement;
-  note(n: number): Note;
+  /** Its note for the count, when that is not 0. */
+  note?(n: number): Note;
+  /** For a statement that counts more than one thing. */
+  notes?(rows: Row[]): Note[];
+}
+
+/** What the applicant types asked for left out though it may be open to them: opportunities that list only "Others", whose
+ * text says who can apply, and unrestricted ones. Every opportunity the other filters find is looked at once, by its ID. */
+function applicantCount(db: Database, query: Query): Extra[] {
+  const codes = query.conditions.find(({applicants}) => applicants)?.applicants;
+  if (!codes || (codes.includes("25") && codes.includes("99"))) return [];
+  const where = whereSql(query, query.conditions.filter(({applicants}) => !applicants));
+  return [{
+    statement: db.prepare(`SELECT (SELECT CASE WHEN MAX(e.code IN (${codes.map(() => "?").join(", ")})) THEN '' WHEN MAX(e.code = '99') THEN '99' WHEN COUNT(*) = 1 THEN MAX(e.code) ELSE '' END `
+      + `FROM grant_eligibility e WHERE e.grant_id = g.id) AS only, COUNT(*) AS n FROM grants g${where.sql} GROUP BY 1`).bind(...codes, ...where.params),
+    notes: rows => {
+      const left = (code: string): number => rows.find(({only}) => only === code)?.n ?? 0;
+      const [others, unrestricted] = [left("25"), left("99")];
+      return [
+        ...(others ? [note("others_left_out", `${plural(others, "more opportunity matches the rest of this search but lists", "more opportunities match the rest of this search but list")} only "Others" (code 25) as who can apply, so ${others === 1 ? "it is" : "they are"} not included. `
+          + `The eligibility text often admits the type asked for: add "25" to eligibility to include ${others === 1 ? "it" : "them"}, then read eligibility_text in get_grant, or the announcement, to see who can apply.`)] : []),
+        ...(unrestricted ? [note("unrestricted_left_out", `${plural(unrestricted, "more opportunity matches the rest of this search but is", "more opportunities match the rest of this search but are")} filed as Unrestricted (code 99), open to any type of applicant, so ${unrestricted === 1 ? "it is" : "they are"} not included; `
+          + `add "99" to eligibility to include ${unrestricted === 1 ? "it" : "them"}.`)] : []),
+      ];
+    },
+  }];
 }
 
 /** What a minimum award ceiling left out for having none. */
@@ -371,7 +396,9 @@ function elsewhereCount(db: Database, query: Query): Extra[] {
 const ELSEWHERE_NAMES: Record<string, string> = {ED: "Department of Education"};
 
 const extraNotes = (extras: Extra[], results: {results: Row[]}[]) =>
-  extras.flatMap((extra, i) => results[i].results[0].n > 0 ? [extra.note(results[i].results[0].n)] : []);
+  extras.flatMap(({note, notes}, i) => notes?.(results[i].results) ?? (results[i].results[0].n > 0 ? [note!(results[i].results[0].n)] : []));
+/** Advice on the keywords when nothing matched, unless `extra` says what another filter left out: then they did match. */
+const noneNotes = (query: Query, total: number, extra: Note[]): Note[] => (total || extra.length ? [] : query.ifNone);
 
 // ---------- text the file cuts off ----------
 
@@ -506,13 +533,13 @@ async function searchGrants(db: Database, raw: Record<string, unknown>): Promise
     ? db.prepare(`SELECT g.id FROM grants_fts JOIN grants g ON g.id = grants_fts.rowid WHERE ${["grants_fts MATCH ?", ...query.conditions.map(c => c.sql)].join(" AND ")} ORDER BY ${order.sql} LIMIT ? OFFSET ?`)
       .bind(query.match, ...query.conditions.flatMap(c => c.params), limit, offset)
     : db.prepare(`SELECT g.id FROM grants g${where.sql} ORDER BY ${order.sql} LIMIT ? OFFSET ?`).bind(...where.params, ...order.params, limit, offset);
-  const extras = [...elsewhereCount(db, query), ...unpricedCount(db, query), ...overdueCount(db, query, today, sort)];
+  const extras = [...elsewhereCount(db, query), ...applicantCount(db, query), ...unpricedCount(db, query), ...overdueCount(db, query, today, sort)];
   const [count, ids, ...counted] = await db.batch([db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params), page, ...extras.map(extra => extra.statement)]);
   const total = count.results[0].n as number;
   const found = await readGrants(db, ids.results.map(row => row.id), SUMMARY_COLUMNS);
 
-  const notes = [...staleNotes(ref.fileDate, today), ...query.notes, ...extraNotes(extras, counted)];
-  if (!total) notes.push(...query.ifNone);
+  const extra = extraNotes(extras, counted);
+  const notes = [...staleNotes(ref.fileDate, today), ...query.notes, ...extra, ...noneNotes(query, total, extra)];
   if (query.match !== null && total < FEW_MATCHES) notes.push(ATTACHMENTS_NOTE);
   const end = offset + found.length;
   const more = found.length > 0 && end < total;
@@ -603,7 +630,23 @@ async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv
 const NO_FILTERS = {keywords: null, agency: null, assistance_listing: null, funding_instruments: null, eligibility: null, categories: null,
   posted_from: null, posted_to: null, closing_from: null, closing_to: null, min_award_ceiling: null, cost_sharing: null};
 
+/** What is in quotes in some keywords, as a query that any of it matches, or null. A phrase to leave out can be among
+ * them: no attachment found has it, so it changes nothing. */
+function quotedPart(keywords: string): string | null {
+  const phrases = [...keywords.matchAll(/["\u201c\u201d]([^"\u201c\u201d]*)["\u201c\u201d]/g)].map(([, phrase]) => phrase).filter(phrase => /[\p{L}\p{N}]/u.test(phrase));
+  return phrases.length ? phrases.map(phrase => `(${keywordQuery(`"${phrase}"`, false, "attachments").match})`).join(" OR ") : null;
+}
+
+/** Statuses whose attachments are not read, asked for in whatever form: said before the check that would only list the others. */
+function refuseUncovered(statuses: unknown): void {
+  if ((typeof statuses === "string" || Array.isArray(statuses)) && /\b(?:closed|archived)\b/i.test(String(statuses))) {
+    throw new ToolError("'statuses' must be one of: posted, forecasted. The text of attachments covers open and forecasted opportunities only. "
+      + "For a closed or archived one, find it with search_grants and open its attachments on its Grants.gov page (link).");
+  }
+}
+
 async function searchAttachments(db: Database, raw: Record<string, unknown>, env: ToolEnv = {}): Promise<Py> {
+  refuseUncovered(raw.statuses);
   const args = validateArgs("search_attachments", raw);
   const {limit, offset} = args;
   // The attachments' own index always holds whole words.
@@ -611,11 +654,15 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const today = easternToday();
   const ref = await reference(db);
   const nothing = (made: Note): Py => ({total_matches: null, returned: 0, offset, next_offset: null, attachments_read_at: null, data_as_of: ref.fileDate, results: [], notes: [made]});
-  if (!env.ATTACHMENTS_DB) return nothing(SEARCH_UNAVAILABLE());
+  if (!env.ATTACHMENTS_DB) {
+    // For as long as the origin server cannot answer, which can be a minute.
+    env.ATTACHMENTS_FAILED?.();
+    return nothing(SEARCH_UNAVAILABLE());
+  }
   const hits = await findAttachments(env.ATTACHMENTS_DB, match);
   if (hits.state !== "ok") {
-    if (hits.state === "failed") env.ATTACHMENTS_FAILED?.();
-    return nothing(hits.state === "none" ? NOT_LOADED() : SEARCH_UNAVAILABLE());
+    if (hits.state !== "none") env.ATTACHMENTS_FAILED?.();
+    return nothing(hits.state === "failed" ? SEARCH_UNAVAILABLE() : unread(hits.state));
   }
   const query = buildQuery({...NO_FILTERS, agency: args.agency, statuses: args.statuses}, ref, today, false);
   const {results} = await db.prepare(`SELECT g.id FROM json_each(?) j JOIN grants g ON g.id = j.value${whereSql(query).sql}`)
@@ -623,8 +670,8 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const ranked = rank(new Map(results.map(({id}) => [id as number, hits.found.get(id)!])));
   const total = ranked.length;
   const page = ranked.slice(offset, offset + limit);
-  const [grants, words] = await Promise.all([readGrants(db, page.map(({id}) => id), SUMMARY_COLUMNS), snippets(env.ATTACHMENTS_DB, match, page)]);
-  if (!words) {
+  const [grants, matches] = await Promise.all([readGrants(db, page.map(({id}) => id), SUMMARY_COLUMNS), shownMatches(env.ATTACHMENTS_DB, match, quotedPart(args.keywords), page)]);
+  if (!matches) {
     env.ATTACHMENTS_FAILED?.();
     return nothing(SEARCH_UNAVAILABLE());
   }
@@ -634,6 +681,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
 
   const end = offset + page.length;
   const nextOffset = page.length && end < total && end <= MAX_OFFSET ? end : null;
+  const versioned = [...matches.shown.values()].filter(({newest}) => newest).length;
   const repeats = ranked.filter(({repeat}) => repeat).length;
   const notes = [
     ...staleNotes(ref.fileDate, today),
@@ -641,16 +689,21 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
     ...(!page.length && total ? [note("offset_past_end", `offset ${offset} is past the last of ${total} matches.`)] : []),
     ...keywordNotes, ...query.notes, ...(total ? [] : ifNone),
     ...(repeats ? [note("attachments_shared", `${plural(repeats, "opportunity matches only through a file that is also attached to one", "opportunities match only through files that are also attached to ones")} ranked higher, such as a standard form; ${repeats === 1 ? "it comes" : "they come"} last.`)] : []),
+    ...(versioned ? [note("attachment_versions", `${versioned} of the opportunities listed here ${versioned === 1 ? "has more than one version of its announcement" : "have more than one version of their announcement"}. newest_announcement names the newest, and matches marked older_version came before it: `
+      + "dates, amounts and rules in them may have changed since, so check the newest first. Some amendments only add to an older version.")] : []),
     note("attachment_text_only", "Only the text of attachments is searched here, and many opportunities, most forecasts among them, have none. For titles and descriptions, use search_grants."),
   ];
   return {
     total_matches: total, returned: page.length, offset, next_offset: nextOffset, attachments_read_at: hits.run.readAt, data_as_of: ref.fileDate,
     results: page.flatMap((found): Py[] => {
       const row = grants.find(grant => grant.row.id === found.id)?.row;
+      const shown = matches.shown.get(found.id)!;
       return row ? [{
         opportunity_id: row.id, opportunity_number: row.number, title: row.title, status: statusOf(row, today), agency: row.agency_name, agency_code: row.agency_code,
         close_date: row.close_date, ...(row.record_type === "forecast" ? {estimated_close_date: row.est_close_date} : {}), link: pageOf(row.id),
-        matching_attachments: found.files.length, attachments: shownFiles(found, words, holders),
+        matching_attachments: found.files.length,
+        ...(shown.newest ? {newest_announcement: {position: shown.newest.position, name: shown.newest.name, created: shown.newest.created ?? null}} : {}),
+        attachments: shownFiles(shown, matches.words, holders),
       }] : [];
     }),
     notes,
@@ -689,7 +742,7 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
   // "+" keeps the planner on the filters' indexes rather than walking the grouped column's; with no filter that walk is the fast way.
   const value = group.side || !where.sql ? group.value : `+(${group.value})`;
   const own = group.value === STATUS_CASE ? [today, today] : [];
-  const extras = [...elsewhereCount(db, query), ...unpricedCount(db, query)];
+  const extras = [...elsewhereCount(db, query), ...applicantCount(db, query), ...unpricedCount(db, query)];
   const [count, grouped, ...counted] = await db.batch([
     db.prepare(group.side
       ? `SELECT COUNT(*) AS n, COUNT(*) - COALESCE(SUM(EXISTS (SELECT 1 FROM ${group.side} x WHERE x.grant_id = g.id)), 0) AS blank FROM grants g${where.sql}`
@@ -721,7 +774,8 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
     const covered = new Set(whole.filter(group => values.has(group.code)).flatMap(group => group.codes));
     other = [...counts].reduce((sum, [code, n]) => sum + (covered.has(code) ? 0 : n), 0);
   }
-  const notes = [...query.notes, ...extraNotes(extras, counted), ...(total ? [] : query.ifNone)];
+  const extra = extraNotes(extras, counted);
+  const notes = [...query.notes, ...extra, ...noneNotes(query, total, extra)];
   if (rows.length > shown.length) {
     notes.unshift(note("more_groups", `Showing ${shown.length} of ${rows.length} groups; other_count is ${whole ? "how many opportunities are in none of them" : "the total of the rest"}. Raise top (up to 100) or narrow the filters to see more.`));
   }

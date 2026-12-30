@@ -466,6 +466,24 @@ test("nothing found for several words: a note says every word is required, in al
   }
 });
 
+test("nothing found because of another filter: the note on what that left out is given, not advice on keywords that did match", async () => {
+  const DB = d1(buildDatabase());
+  const ask = async (name: string, args: object) => (await callTool(name, args as any, {DB} as any) as any).structuredContent;
+  for (const [name, more] of [["search_grants", {}], ["summarize_grants", {group_by: "agency"}]] as const) {
+    // "food safety" is one unrestricted opportunity; "planned grid" has no ceiling.
+    for (const [args, pattern] of [[{keywords: "food safety", eligibility: ["06"]}, /1 more opportunity matches the rest of this search but is filed as Unrestricted/], [{keywords: "planned grid", min_award_ceiling: 5}, /^min_award_ceiling left out 1 /m]] as const) {
+      const {total_matches, notes} = await ask(name, {...args, ...more});
+      assert.equal(total_matches, 0);
+      assert.match(notes.join("\n"), pattern);
+      assert.doesNotMatch(notes.join("\n"), /Nothing matched/);
+    }
+    // The same filters with keywords nothing has.
+    const {notes} = await ask(name, {keywords: "food zebra", eligibility: ["06"], ...more});
+    assert.match(notes.join("\n"), /^Nothing matched: every word in keywords is required\. Try fewer words\.$/m);
+    assert.doesNotMatch(notes.join("\n"), /more opportunit/);
+  }
+});
+
 test("a phrase of many compounds stays a small query, and runs", () => {
   const sqlite = library().prepare("SELECT count(*) FROM grants_fts WHERE grants_fts MATCH ?");
   for (const keywords of [`"${"non-profit K-12 health care of 25,000 ".repeat(8).slice(0, 298)}"`, '"non-a of cost share" '.repeat(13), '"SF-424 10%" '.repeat(23)]) {

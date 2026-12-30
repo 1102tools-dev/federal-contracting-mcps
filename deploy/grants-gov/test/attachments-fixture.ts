@@ -16,6 +16,9 @@ CREATE INDEX attachments_file ON attachments(file_id);
 CREATE VIRTUAL TABLE files_fts USING fts5(text, content='files', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`;
 
+/** What the second layout of the file adds to each attachment. */
+const LATER = ["folder_name", "created_at", "amendment", "marked_up", "announcement_rank", "page_state", "page_state_note", "replaced_by", "replaced_by_url"];
+
 export const READ_AT = "2026-12-29T11:40:00Z";
 /** A standard form attached to several opportunities, short enough to outrank every announcement that has its words. */
 export const FORM = "Assurances for non-construction programs. Lobbying certification.";
@@ -48,6 +51,8 @@ export const ATTACHMENTS: Attachment[] = [
 export function buildAttachments(path = ":memory:", rows = ATTACHMENTS, meta: Record<string, string> = {}): DatabaseSync {
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
+  // Columns of the second layout, when the rows have them.
+  for (const column of new Set(rows.flatMap(Object.keys))) if (LATER.includes(column)) db.exec(`ALTER TABLE attachments ADD COLUMN ${column}`);
   const next = new Map<number, number>();
   for (const {text, ...row} of rows) {
     const position = next.get(row.opportunity_id) ?? 0;
@@ -66,16 +71,18 @@ export function buildAttachments(path = ":memory:", rows = ATTACHMENTS, meta: Re
 
 export const attachmentsD1 = (db = buildAttachments()) => sqliteD1(() => db);
 
-/** The bucket the same run writes; `log` lists the objects read. */
-export function buildBucket(db = buildAttachments()): Bucket & {log: string[]} {
+/** The bucket the same run writes; `log` lists the objects read. `status`: more for its status, or changes to it; `without`: a bundle that is not there. */
+export function buildBucket(db = buildAttachments(), status: Record<string, unknown> = {}, without?: number): Bucket & {log: string[]} {
   const objects = new Map<string, Uint8Array>();
   const meta = Object.fromEntries((db.prepare("SELECT key, value FROM meta").all() as any[]).map(({key, value}) => [key, value]));
-  objects.set("_status.json", Buffer.from(JSON.stringify({last_run_at: meta.last_run_at, last_run_ok: meta.last_run_ok === "1", opportunities: 5, files_with_text: 8, daily_file_date: meta.daily_file_date})));
   const rows = db.prepare("SELECT a.*, f.text FROM attachments a LEFT JOIN files f USING (file_id) ORDER BY opportunity_id, position").all() as any[];
   for (const id of new Set(rows.map(row => row.opportunity_id as number))) {
     const attachments = rows.filter(row => row.opportunity_id === id).map(({file_id: _, ...row}) => row);
     objects.set(`opportunities/${id}.json.gz`, gzipSync(JSON.stringify({opportunity_id: id, updated_at: meta.last_run_at, attachments})));
   }
+  objects.set("_status.json", Buffer.from(JSON.stringify({last_run_at: meta.last_run_at, last_run_ok: meta.last_run_ok === "1", opportunities: 5, files_with_text: 8, daily_file_date: meta.daily_file_date,
+    schema_version: meta.schema_version, opportunity_ids: [...new Set(rows.map(row => row.opportunity_id))], ...status})));
+  objects.delete(`opportunities/${without}.json.gz`);
   const log: string[] = [];
   return {log, get: async key => {
     log.push(key);

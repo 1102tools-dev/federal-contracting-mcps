@@ -42,6 +42,7 @@ function fullDatabase(): DatabaseSync {
   add(8003, "DOL-OPE", "Office of Postsecondary Education", "DOL", "Department of Labor");
   add(8004, "DOI-BOR", "Water Office", "DOI", "Department of the Interior");
   add(8005, "DOI-USGS1", "Water Survey", "DOI", "Department of the Interior");
+  addGrant(db, {id: 8006, number: "OTHERS", title: "Others only", post_date: "2026-12-02", eligibility: ["25"]});
   db.exec("COMMIT");
   return db;
 }
@@ -61,9 +62,13 @@ const CALLS: [string, object][] = [
   ["get_grant", {opportunity_id: 106}], ["get_grant", {opportunity_id: 109}],
   ...["lobbying certification", "telehealth -lung", "telehealth zebra"].map((keywords): [string, object] => ["search_attachments", {keywords}]),
 ];
-/** Where attachments are read from: a finished run, one from before opportunity 101 changed, none yet, a file that fails, and no file to search. */
+/** Where attachments are read from: a finished run, one with two versions of an announcement, one laid out in a way not known, one from before opportunity 101 changed, none yet, a file that fails, and no file to search. */
 const fail = () => { throw new Error("unreadable"); };
-const SOURCES = [{ATTACHMENTS_DB: attachmentsD1()}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {daily_file_date: "2026-11-01"}))},
+const REVISED = [{opportunity_id: 101, name: "NOFO.pdf", folder: "Full Announcement", created: "2026-11-01", text: "Lobbying certification."},
+  {opportunity_id: 101, name: "NOFO Amendment 1.pdf", folder: "Revised Full Announcement", created: "2026-12-01", text: "Lobbying certification, amended."},
+  {opportunity_id: 101, name: "ANNOUNCEMENT.pdf", text: "Telehealth."}];
+const SOURCES = [{ATTACHMENTS_DB: attachmentsD1()}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", REVISED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {schema_version: "3"}))},
+  {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {daily_file_date: "2026-11-01"}))},
   {ATTACHMENTS_DB: attachmentsD1(new DatabaseSync(":memory:"))}, {ATTACHMENTS_DB: {prepare: fail, batch: fail}}, {}];
 
 test("every note has a code: all answers' notes are counted, each under its own code, and every code is one a note can have", async () => {

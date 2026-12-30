@@ -33,7 +33,8 @@ export const NOTES = {
   attachments_not_searched: /^Keywords here are matched against titles, [^]*, not attachments\./,
   // Other filters
   listing_blank: /^assistance_listing was blank, /,
-  unrestricted_left_out: /^Unrestricted opportunities, open to any type of applicant, are filed under code 99 /,
+  others_left_out: /^\d+ more opportunit(?:y matches|ies match) the rest of this search but lists? only "Others" /,
+  unrestricted_left_out: /^\d+ more opportunit(?:y matches|ies match) the rest of this search but (?:is|are) filed as Unrestricted /,
   no_close_date_left_out: /^closing_from and closing_to leave out opportunities with no close date/,
   min_ceiling_left_out_blanks: /^min_award_ceiling left out \d+ /,
   default_statuses: /^Only open \(posted\) and forecasted opportunities are included; /,
@@ -51,10 +52,12 @@ export const NOTES = {
   // Attachments
   attachments_not_loaded: /^Attachments are not loaded yet, /,
   attachments_unavailable: /^Attachments could not be read just now\./,
+  attachments_updating: /^Attachments are being updated, /,
   attachment_search_unavailable: /^Attachment search is unavailable right now\./,
   attachments_none: /^No attachments were found for this opportunity /,
   attachments_not_covered: /^Attachments are read for open and forecasted opportunities only, /,
-  attachments_may_be_behind: /^This opportunity was updated on [\d-]+, after its attachments were last checked, /,
+  attachments_may_be_behind: /^This opportunity was updated on [\d-]+, and its attachments may not have been read since\. /,
+  attachment_versions: /^This opportunity has more than one version of its announcement\. |^\d+ of the opportunities listed here (?:has|have) more than one version of (?:its|their) announcement\. /,
   attachment_has_no_text: /^This attachment has no text here: /,
   attachment_name_shared: /^\d+ attachments of this opportunity have this name, /,
   attachment_offset_past_end: /^attachment_offset \d+ is past the end of this attachment, /,
