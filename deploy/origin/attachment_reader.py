@@ -1,7 +1,7 @@
 """Reads the text of an attachment: PDF, Word, Excel, PowerPoint, RTF, HTML and plain text.
 
-For the two attachment jobs (SAM.gov and Grants.gov). Neither uses it yet: each still has its own reader, and this
-file only sits beside them. It makes no network requests, writes no files and knows nothing of the jobs.
+For the two attachment jobs (SAM.gov and Grants.gov). The SAM.gov job reads Word, Excel and RTF files with it; its PDFs
+and the Grants.gov job still have their own readers. It makes no network requests, writes no files and knows nothing of the jobs.
 
     read(data, name, "SAM.gov")   -> Read(text, pages, scanned, status, reader)
     unpack(data, name, skipped)   -> the documents inside a zip or PDF portfolio, or the file itself

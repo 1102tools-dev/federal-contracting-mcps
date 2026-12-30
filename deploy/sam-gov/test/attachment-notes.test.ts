@@ -4,11 +4,13 @@ import {gzipSync} from "node:zlib";
 import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
 import {
+  buildAttachmentAllFiles,
   buildAttachmentManifest,
   CHECKBOX_NOTE,
   cleanAttachmentTextDetailed,
   extractAttachmentFileSlice,
   IMAGE_PAGE_TEXT,
+  OLDER_READER_NOTE,
   UNREADABLE_PAGE_TEXT,
   type RawAttachmentFile,
 } from "../src/attachments.ts";
@@ -172,6 +174,53 @@ test("a short sheet marked truncated gets no note", () => {
   assert.equal(notesOf({text: "=== Sheet: Items ===\nItem | 5 | EA"}), undefined);
 });
 
+test("a Word or Excel file still on the older reader says so, judged by its own version", () => {
+  assert.equal(OLDER_READER_NOTE, "[This file was read by an older reader and is waiting to be read again. Tables may appear after the other text, text in boxes or form fields may be missing, and spreadsheet values may not line up with their headings.]");
+  const text = "Statement of work";
+  for (const filename of ["a.docx", "B.DOCX", "c.doc", "d.xls", "e.xlsx", "f.xlsm", "g.rtf", "x.zip/h.docx"]) {
+    for (const extractor_version of [undefined, 1, 2]) assert.deepEqual(notesOf({filename, extractor_version, text}), [OLDER_READER_NOTE], filename);
+    assert.equal(notesOf({filename, extractor_version: 3, text}), undefined);
+    // Tried and kept: SAM.gov no longer has the file, or the new reading failed. It is not waiting.
+    assert.equal(notesOf({filename, extractor_version: 2, reread_tried: 3, text}), undefined);
+    assert.equal(notesOf({filename, extractor_version: 2, status: "encrypted_office_file", text: ""}), undefined);
+  }
+  for (const filename of ["a.pdf", "b.pptx", "c.txt", "d.html", "docx", "e.xlsb"]) assert.equal(notesOf({filename, extractor_version: 2, text}), undefined, filename);
+  assert.equal(notesOf({filename: "really a pdf.docx", extractor_version: 2, pdf_pages: 3, text}), undefined);
+  // One bundle with files of both readers.
+  const files = [2, 3, 2].map((extractor_version, i) => ({filename: `${i}.docx`, status: "ok", extractor_version, text}));
+  assert.deepEqual(buildAttachmentManifest({notice_id: "a", files}).files.map(f => f.notes), [[OLDER_READER_NOTE], undefined, [OLDER_READER_NOTE]]);
+  // What else such a text cannot show is still said.
+  assert.deepEqual(notesOf({filename: "Items.xlsx", extractor_version: 2, text: sheet("Items", 1001)}), [OLDER_READER_NOTE, ...tooLong("rows after 1,000 on sheet Items")]);
+});
+
+test("the scanned note depends on the page labels, whatever the file is called or which reader read it", () => {
+  const scanned = {status: "ok_ocr", pdf_pages: 2, scanned_pages: 2, extractor_version: 2};
+  const plain = "--- Page 1 ---\nStatement of work\n\n--- Page 2 ---\nPrices";
+  const labeled = plain.replace(/(--- Page \d ---\n)/g, `$1${IMAGE_PAGE_TEXT}\n`);
+  for (const filename of ["a.pdf", "really a pdf.docx"]) {
+    assert.equal(notesOf({...scanned, filename, text: plain})?.length, 1, filename);
+    assert.equal(notesOf({...scanned, filename, text: labeled, text_rev: 1}), undefined, filename);
+  }
+});
+
+test("a file of the newer reader gets no second note, only what was cut at its end", () => {
+  for (const text of [SF30, `${CHECKBOX_NOTE}\n${SF30}`, sheet("Items", 1001), `=== Sheet: A ===\n1 | 2`]) assert.equal(notesOf({filename: "f.docx", extractor_version: 3, text}), undefined);
+  assert.equal(notesOf({filename: "f.pdf", extractor_version: 3, status: "ok_ocr", pdf_pages: 5, scanned_pages: 2, text: PAGES}), undefined);
+  const [cut] = tooLong("2,957 rows of the sheet Items; 1 row of the sheet More");
+  const file = {filename: "Items.xlsx", extractor_version: 3, status: "ok_cut", text: `=== Sheet: Items ===\n${"Item | 5\n".repeat(200)}\n${cut}`};
+  assert.deepEqual(notesOf(file), [cut]);
+  const bundle = {notice_id: "a", files: [file]};
+  assert.equal(buildAttachmentManifest(bundle).files[0].status, "ok_cut");
+  // Not beside the part of the text that ends with it.
+  const whole = extractAttachmentFileSlice(bundle, {index: 0}, {maxChars: 100_000})!;
+  assert.ok(whole.text.endsWith(cut) && whole.notes === undefined && !whole.has_more);
+  const [all] = buildAttachmentAllFiles(bundle).files;
+  assert.ok(all.text.endsWith(cut) && all.notes === undefined);
+  assert.deepEqual(buildAttachmentAllFiles(bundle, undefined, 500).files[0].notes, [cut]);
+  // The words of the note within a text that is not cut are only words.
+  assert.equal(notesOf({...file, status: "ok"}), undefined);
+});
+
 test("get_opportunity gives the same notes from the origin server and from Cloudflare", async () => {
   const id = "ab".repeat(16);
   const raw = new DatabaseSync(":memory:");
@@ -209,6 +258,6 @@ test("get_opportunity gives the same notes from the origin server and from Cloud
   assert.ok(asked.origin >= 2 && asked.r2 >= 2, JSON.stringify(asked));
   assert.deepEqual(answers[0], answers[1]);
   const [manifest, text] = answers[0];
-  assert.deepEqual(manifest.attachments.files.map((f: any) => f.notes?.length), [2, 1, undefined]);
+  assert.deepEqual(manifest.attachments.files.map((f: any) => f.notes?.length), [2, 2, undefined]);
   assert.equal(text.attachment_text.notes[1], CHECKBOX_NOTE);
 });

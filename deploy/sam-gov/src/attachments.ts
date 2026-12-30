@@ -21,6 +21,8 @@ export interface RawAttachmentFile {
   extractor_version?: number;
   /** Set once the attachments job has corrected the stored text (its TEXT_REV). */
   text_rev?: number;
+  /** The newest reader tried on the file, when its text stayed that of an older one: it is not waiting to be read again. */
+  reread_tried?: number;
 }
 
 export interface RawAttachmentBundle {
@@ -501,11 +503,29 @@ function leftOutOfWorkbook(text: string): string {
   return out.join(", and ");
 }
 
-/** Notes on what a file's text cannot show: pages read by OCR, checkboxes on flattened forms, and rows or sheets of a
- *  long workbook that were not read. */
+export const OLDER_READER_NOTE = "[This file was read by an older reader and is waiting to be read again. Tables may appear after the other text, text in boxes or form fields may be missing, and spreadsheet values may not line up with their headings.]";
+
+// The attachments job reads these kinds with a newer reader, which puts its own notes in the text (attachment_reader.py;
+// READERS in the job). Judged by each file's own version: a bundle can hold files of both.
+const NEWER_READER = 3;
+const NEWER_READER_KINDS = /\.(?:docx?|xlsx?|xlsm|rtf)$/i;
+const CUT_NOTE = /\[This file is too long to be read whole\. Left out: [^\n]*\]$/;
+
+function waitsForNewerReader(file: RawAttachmentFile): boolean {
+  return NEWER_READER_KINDS.test(file.filename) && !file.pdf_pages && (file.reread_tried ?? 0) < NEWER_READER;
+}
+
+/** Notes on what a file's text cannot show: pages read by OCR, checkboxes on flattened forms, rows or sheets of a
+ *  long workbook that were not read, and a file still to be read again. */
 export function attachmentTextNotes(file: RawAttachmentFile, text: string): string[] {
   if (!text) return [];
+  if ((file.extractor_version ?? 1) >= NEWER_READER) {
+    // Its text says all this itself, but what was cut only at the very end, which a first part does not reach.
+    const cut = file.status === "ok_cut" ? CUT_NOTE.exec(text) : null;
+    return cut ? [cut[0]] : [];
+  }
   const notes: string[] = [];
+  if (waitsForNewerReader(file)) notes.push(OLDER_READER_NOTE);
   // Only a status of ok_ocr... says OCR gave text; scanned_pages alone also counts pages it found blank.
   // Pages that say so themselves need no note on the file.
   if (file.status?.startsWith("ok_ocr") && file.scanned_pages && file.pdf_pages && !IMAGE_PAGE.test(text)) {
@@ -587,7 +607,7 @@ export function extractAttachmentFileSlice(
   const slice = offset < totalChars ? cleaned.slice(offset, offset + maxChars) : "";
   const nextPos = offset + slice.length;
   const hasMore = nextPos < totalChars;
-  const notes = getCleanedFile(bundle, index, file.text).notes;
+  const notes = getCleanedFile(bundle, index, file.text).notes.filter(note => !slice.includes(note));
   return {
     index,
     filename: file.filename,
@@ -618,21 +638,26 @@ export function buildAttachmentAllFiles(
   const rawFiles = Array.isArray(bundle.files) ? bundle.files : [];
   let remaining = Math.max(0, maxTotalChars);
   let anyTruncated = false;
-  const files = manifest.files.map((item, idx) => {
+  const files = manifest.files.map(({notes, ...entry}, idx) => {
+    // A note the text shown here ends with is not given twice.
+    const withText = (text: string, truncated: boolean) => {
+      const others = notes?.filter(note => !text.includes(note));
+      return {...entry, ...(others?.length ? {notes: others} : {}), text, truncated};
+    };
     if (remaining === 0) {
       const hasAnyText = Boolean(rawFiles[idx]?.text && rawFiles[idx]!.text!.trim().length > 0);
       if (hasAnyText) anyTruncated = true;
-      return {...item, text: "", truncated: hasAnyText};
+      return withText("", hasAnyText);
     }
     const cleaned = getCleanedFileText(bundle, idx, rawFiles[idx]?.text);
     if (cleaned.length <= remaining) {
       remaining -= cleaned.length;
-      return {...item, text: cleaned, truncated: false};
+      return withText(cleaned, false);
     }
     anyTruncated = true;
     const text = cleaned.slice(0, remaining);
     remaining = 0;
-    return {...item, text, truncated: true};
+    return withText(text, true);
   });
   return {
     ...manifest,
