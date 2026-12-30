@@ -1,0 +1,690 @@
+"""The Grants.gov attachments job (deploy/origin/grants-gov-attachments/sync.py), against a made-up Grants.gov.
+
+Needs the libraries its unit installs (pymupdf, python-docx, openpyxl, olefile, xlrd, httpx). No network.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import gzip
+import importlib.util
+import io
+import json
+import re
+import shutil
+import sqlite3
+import zipfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+for library in ("pymupdf", "docx", "openpyxl", "httpx"):
+    pytest.importorskip(library)
+import docx
+import httpx
+import openpyxl
+import pymupdf
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("gg_attachments", ROOT / "deploy/origin/grants-gov-attachments/sync.py")
+job = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(job)
+
+DAY1 = dt.datetime(2026, 12, 29, 11, 0, tzinfo=dt.timezone.utc)
+WORDS = "Applicants must describe the hatchery plan. " * 20
+NIH_LINK = "http://grants.nih.gov/grants/guide/pa-files/PAR-1.html"
+NIH_POINTER = (f"<html><head><meta http-equiv=\"refresh\" content=\"0; URL='{NIH_LINK}'\" /><title>PAR-1</title></head>"
+               "<body></body></html>").encode()
+NSF_LINK = "http://www.nsf.gov/publications/pub_summ.jsp?ods_key=nsf1"
+NSF_PAGE = "/funding/opportunities/abc/nsf1/solicitation"
+
+
+def pdf(text: str) -> bytes:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_textbox((50, 50, 550, 750), text)
+    return doc.tobytes()
+
+
+def word(text: str) -> bytes:
+    doc, out = docx.Document(), io.BytesIO()
+    doc.add_paragraph(text)
+    doc.save(out)
+    return out.getvalue()
+
+
+def sheet(*cells: str) -> bytes:
+    book, out = openpyxl.Workbook(), io.BytesIO()
+    book.active.append(cells)
+    book.save(out)
+    return out.getvalue()
+
+
+def zipped(**files: bytes) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for name, data in files.items():
+            archive.writestr(name.replace("__", "."), data)
+    return out.getvalue()
+
+
+class Site:
+    """Grants.gov, the NIH Guide and nsf.gov."""
+
+    def __init__(self):
+        self.files: dict[int, tuple[bytes, dict]] = {}
+        self.folders: dict[int, dict[str, list[int]]] = {}
+        self.pages: dict[str, httpx.Response | tuple] = {}
+        self.robots = {"grants.nih.gov": "User-agent: *\nDisallow: /search/\n", "www.nsf.gov": "User-agent: *\nDisallow: /pubs/*\n"}
+        self.asked: list[str] = []
+        self.broken: dict[str, int] = {}  # part of a URL: the status to answer with
+
+    def add(self, opportunity: int, number: int, name: str, data: bytes, folder: str = "Full Announcement", **more) -> None:
+        self.files[number] = (data, {"id": number, "opportunityId": opportunity, "fileName": name, "fileDescription": f"About {name}",
+                                     "mimeType": "application/octet-stream", "fileLobSize": len(data),
+                                     "createdDate": "Dec 01, 2026 10:00:00 AM EST", **more})
+        self.folders.setdefault(opportunity, {}).setdefault(folder, []).append(number)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        self.asked.append(url)
+        assert request.headers["user-agent"] == job.USER_AGENT
+        for part, status in self.broken.items():
+            if part in url or part in request.content.decode("latin-1"):
+                return httpx.Response(status)
+        if url == job.LISTING_URL:
+            number = json.loads(request.content)["opportunityId"]
+            folders = [{"id": i, "folderType": kind, "synopsisAttachments": [self.files[n][1] for n in numbers]}
+                       for i, (kind, numbers) in enumerate(self.folders.get(number, {}).items())]
+            return httpx.Response(200, json={"errorcode": 0, "data": {"id": number, "synopsisAttachmentFolders": folders}})
+        if found := re.fullmatch(re.escape(job.DOWNLOAD_URL).replace(r"\{\}", r"(\d+)"), url):
+            return httpx.Response(200, content=self.files[int(found[1])][0])
+        parts = urlsplit(url)
+        assert parts.scheme == "https"
+        if parts.path == "/robots.txt":
+            return httpx.Response(200, text=self.robots[parts.netloc])
+        page = self.pages.get(parts.netloc + parts.path)
+        if page is None:
+            return httpx.Response(404)
+        return httpx.Response(302, headers={"location": page[1]}) if page[0] == 302 else httpx.Response(200, html=page[1])
+
+    def count(self, part: str) -> int:
+        return sum(part in url for url in self.asked)
+
+
+class Setup:
+    def __init__(self, tmp_path: Path):
+        self.site, self.now = Site(), DAY1
+        self.db = tmp_path / "db" / "grants-gov.sqlite"
+        self.folder, self.r2 = tmp_path / "attachments", tmp_path / "r2"
+        self.db.parent.mkdir()
+        self.folder.mkdir()
+        self.served = self.db.with_name(job.SERVED_NAME)
+        self.slept: list[float] = []
+        db = sqlite3.connect(self.db)
+        db.executescript(job.loader.SCHEMA)
+        db.executemany("INSERT INTO meta VALUES (?, ?)", [("current", "1"), ("file_date", "2026-12-29")])
+        db.commit()
+        db.close()
+
+    def grant(self, number: int, **values) -> None:
+        row = {"id": number, "number": f"OPP-{number}", "title": "T", "record_type": "synopsis", "last_updated": "2026-12-01"} | values
+        self.sql(f"INSERT OR REPLACE INTO grants ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", *row.values())
+
+    def sql(self, statement: str, *values) -> None:
+        with sqlite3.connect(self.db) as db:
+            db.execute(statement, values)
+
+    def next_day(self, days: int = 1) -> None:
+        self.now += dt.timedelta(days=days)
+        self.sql("UPDATE meta SET value = ? WHERE key = 'file_date'", self.now.date().isoformat())
+
+    def run(self, **options) -> int:
+        self.site.asked.clear()
+        args = argparse.Namespace(**{"db": self.db, "limit": None, "ids": None, "full": False, "allow_large": False, "dry_run": False} | options)
+        with httpx.Client(transport=httpx.MockTransport(self.site), headers={"User-Agent": job.USER_AGENT}) as client:
+            web = job.Web(client, sleep=self.slept.append, clock=lambda: 0.0, now=lambda: self.now)
+            return job.sync(args, self.folder, self.served, web, lambda: job.Folder(self.r2), lambda: self.now)
+
+    def check(self) -> int:
+        return job.check(None, self.folder, self.served, lambda: job.Folder(self.r2))
+
+    def read(self, statement: str, *values) -> list[tuple]:
+        db = sqlite3.connect(f"{self.served.as_uri()}?mode=ro", uri=True)
+        try:
+            return db.execute(statement, values).fetchall()
+        finally:
+            db.close()
+
+    def rows(self, number: int) -> list[tuple]:
+        return self.read("SELECT attachment_id, source, status, reason FROM attachments WHERE opportunity_id = ? ORDER BY position", number)
+
+    def bundle(self, number: int) -> dict:
+        return json.loads(gzip.decompress((self.r2 / f"opportunities/{number}.json.gz").read_bytes()))
+
+    def status(self) -> dict:
+        return json.loads((self.folder / "status.json").read_text())
+
+
+@pytest.fixture
+def setup(tmp_path):
+    return Setup(tmp_path)
+
+
+# --- Reading files ----------------------------------------------------------------
+
+
+def test_each_type_gives_its_text() -> None:
+    for name, data in (("a.pdf", pdf("salmon hatchery")), ("a.docx", word("salmon hatchery")), ("a.xlsx", sheet("salmon hatchery", "5")),
+                       ("a.txt", b"salmon hatchery"), ("a.rtf", rb"{\rtf1\ansi salmon hatchery}"),
+                       ("a.html", b"<html><body><p>salmon <b>hatchery</b></p></body></html>"), ("no extension", pdf("salmon hatchery"))):
+        read = job.read_file(data, name)
+        assert read["status"] == "text" and "salmon hatchery" in read["text"], name
+
+
+def test_a_scanned_page_is_read_with_ocr() -> None:
+    if not shutil.which("tesseract"):
+        pytest.skip("tesseract is not installed")
+    source = pymupdf.open(stream=pdf("Salmon hatchery grants for the coast. " * 8), filetype="pdf")
+    picture = source[0].get_pixmap(dpi=200).tobytes("png")
+    doc = pymupdf.open()
+    doc.new_page().insert_image((0, 0, 595, 842), stream=picture)
+    assert "hatchery" in job.read_file(doc.tobytes(), "scan.pdf")["text"]
+
+
+@pytest.mark.parametrize("ocr", ["missing", "finds nothing"])
+def test_a_short_line_of_text_stays_when_ocr_adds_nothing(monkeypatch, ocr) -> None:
+    monkeypatch.setattr(job.sam, "OCR_AVAILABLE", ocr != "missing")
+    monkeypatch.setattr(job.sam, "ocr_png_bytes", lambda *_: "")
+    read = job.read_file(pdf("Amendment 1: due date moved."), "a.pdf")
+    assert read["status"] == "text" and "due date moved" in read["text"]
+    assert job.read_file(pdf(""), "blank.pdf")["reason"] == "no_text_found"
+    monkeypatch.setattr(job.sam, "ocr_png_bytes", lambda *_: None)  # OCR did not finish: only its note is left
+    assert job.read_file(pdf(""), "blank.pdf")["reason"] == "no_text_found"
+
+
+def test_html_loses_tags_scripts_and_styles_and_keeps_lines_and_cells() -> None:
+    text, title, refresh = job.read_html(
+        b"<html><head><title>My &amp; page</title><style>p {x}</style></head><body><script>var a = '<p>no</p>';</script>"
+        b"<h1>One</h1><p>Two&nbsp;words <a href='x'>here</a></p><table><tr><td>A</td><td>B</td></tr></table><pre>x\ny</pre></body></html>")
+    assert (title, refresh) == ("My & page", None)
+    assert [line for line in text.split("\n") if line] == ["One", "Two words here", "A | B", "x", "y"]
+
+
+def test_a_web_page_gives_its_main_part_and_an_unclosed_tag_does_not_swallow_a_file() -> None:
+    page = f"<body><nav>menu</nav><div>banner</div><main><p>{WORDS}</p></main><footer>foot</footer></body>".encode()
+    assert job.read_html(page, page=True)[0] == WORDS.strip()
+    assert "hatchery" in job.read_html(f"<body><svg><p>{WORDS * 8}</p></body>".encode())[0]
+
+
+def test_a_zip_is_one_text_with_each_document_named_and_what_was_left_out_said() -> None:
+    read = job.read_file(zipped(plan__docx=word("salmon"), budget__xlsx=sheet("cost"), photo__jpg=b"\xff\xd8\xff"), "all.zip")
+    assert read["status"] == "text"
+    for part in ("=== File: plan.docx ===\nsalmon", "=== File: budget.xlsx ===", "cost", "=== File: photo.jpg ===\n[not read: image]"):
+        assert part in read["text"]
+
+
+@pytest.mark.parametrize("name, data, expected", [
+    ("a.zip", zipped(photo__jpg=b"\xff\xd8\xff"), ("no_text", "no_text_found")),
+    ("a.zip", b"PK\x03\x04 broken", ("failed", "unreadable")),
+    ("a.pdf", b"%PDF-1.4 broken /Encrypt", ("skipped", "password_protected")),
+    ("a.docx", word(""), ("no_text", "no_text_found")),
+    ("a.xyz", b"\x00\x01", ("skipped", "unsupported_type")),
+    ("a.pdf", b"", ("no_text", "empty")),
+    ("form.pdf", pdf("The document you are trying to load requires Adobe Reader 8 or higher."), ("no_text", "fillable_form")),
+])
+def test_a_file_without_text_says_why(name, data, expected) -> None:
+    read = job.read_file(data, name)
+    assert (read["status"], read["reason"]) == expected
+
+
+def test_notes_from_the_shared_extractor_name_grants_gov() -> None:
+    assert job.clean_text("--- [OCR did not finish on page 2 \u2014 open original on SAM.gov] ---\x00") == \
+        "--- [OCR did not finish on page 2 \u2014 open the original on Grants.gov] ---"
+
+
+# --- The listing ------------------------------------------------------------------
+
+
+def test_only_a_proper_answer_can_say_there_are_no_attachments() -> None:
+    good = {"errorcode": 0, "data": {"id": 1, "synopsisAttachmentFolders": []}}
+    assert job.listed_files(1, good) == []
+    for bad in ({}, {"errorcode": 1, "data": {"id": 1}}, good | {"data": {}}, good | {"data": {"id": 2, "synopsisAttachmentFolders": []}},
+                good | {"data": {"id": 1}}, good | {"data": None}):
+        with pytest.raises(ValueError):
+            job.listed_files(1, bad)
+
+
+def test_listing_order_is_by_folder_then_id_and_dates_are_iso(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 30, "c.txt", b"c", "Other Supporting Documents")
+    setup.site.add(1, 21, "b.txt", b"b", "Revised Full Announcement")
+    setup.site.add(1, 12, "a2.txt", b"a2", mimeType="text/html;charset=UTF-8")
+    setup.site.add(1, 11, "a1.txt", b"a1")
+    assert setup.run() == 0
+    assert setup.read("SELECT position, attachment_id, folder, created, mime, chars FROM attachments") == [
+        (0, "11", "Full Announcement", "2026-12-01", "application/octet-stream", 2), (1, "12", "Full Announcement", "2026-12-01", "text/html", 2),
+        (2, "21", "Revised Full Announcement", "2026-12-01", "application/octet-stream", 1),
+        (3, "30", "Other Supporting Documents", "2026-12-01", "application/octet-stream", 1)]
+
+
+def test_open_and_forecasted_only(setup) -> None:
+    setup.grant(1)
+    setup.grant(2, record_type="forecast", close_date="2026-01-01")
+    setup.grant(3, close_date="2026-12-28")
+    setup.grant(4, archive_date="2026-12-28")
+    setup.grant(5, close_date="2026-12-29", archive_date="2026-12-29")
+    for number in range(1, 6):
+        setup.site.add(number, number, "a.txt", b"text %d" % number)
+    assert setup.run() == 0
+    assert [row[0] for row in setup.read("SELECT opportunity_id FROM attachments")] == [1, 2, 5]
+    assert setup.site.count(job.LISTING_URL) == 3
+
+
+def test_a_second_run_downloads_only_what_is_new_and_drops_what_is_gone(setup) -> None:
+    for number in (1, 2):
+        setup.grant(number)
+        setup.site.add(number, number * 10, "a.txt", b"first text %d" % number)
+    setup.site.add(1, 11, "b.txt", b"second text")
+    assert setup.run() == 0
+    assert setup.status()["stats"]["downloads"] == 3
+    # The same daily file: nothing to do, not one request, and the job counts as well.
+    setup.now += dt.timedelta(hours=6)
+    assert setup.run() == 0 and setup.site.asked == []
+    assert setup.status()["last_ok_at"] == "2026-12-29T17:00:00Z" and setup.status()["stats"]["downloads"] == 3
+    # Next day nothing changed: no requests, and the served file says the new date.
+    setup.next_day()
+    assert setup.run() == 0 and setup.site.asked == []
+    assert setup.read("SELECT value FROM meta WHERE key = 'daily_file_date'") == [("2026-12-30",)]
+    # Opportunity 1: one file gone, one new, one replaced under its own id.
+    setup.next_day()
+    setup.grant(1, last_updated="2026-12-30")
+    setup.site.folders[1] = {}
+    setup.site.add(1, 11, "b.txt", b"second text, longer")
+    setup.site.add(1, 12, "c.txt", b"third text")
+    assert setup.run() == 0
+    assert setup.site.count(job.LISTING_URL) == 1 and setup.site.count("/download/") == 2
+    assert [row[0] for row in setup.rows(1)] == ["11", "12"]
+    assert sorted(row[0] for row in setup.read("SELECT text FROM files")) == ["first text 2", "second text, longer", "third text"]
+    state = sqlite3.connect(setup.folder / "state.sqlite")
+    assert state.execute("SELECT count(*) FROM files").fetchone() == (3,)  # the old texts are gone here too
+    assert [one["text"] for one in setup.bundle(1)["attachments"]] == ["second text, longer", "third text"]
+    assert setup.check() == 0
+
+
+def test_listed_again_when_last_listed_on_the_day_it_was_updated(setup) -> None:
+    setup.grant(1, last_updated="2026-12-29")
+    assert setup.run() == 0
+    setup.site.add(1, 10, "late.txt", b"added that afternoon")
+    setup.next_day()
+    assert setup.run() == 0
+    assert setup.rows(1) == [("10", "grants_gov", "text", None)]
+    setup.next_day()
+    assert setup.run() == 0 and setup.site.asked == []
+
+
+def test_every_opportunity_is_listed_again_each_week(setup) -> None:
+    for number in (1, 2):
+        setup.grant(number)
+        setup.site.add(number, number, "a.txt", b"text")
+    setup.run()
+    setup.next_day(6)
+    setup.run()
+    assert setup.site.asked == []
+    del setup.site.folders[2]
+    setup.next_day()
+    assert setup.run() == 0
+    assert setup.site.count(job.LISTING_URL) == 2 and setup.site.count("/download/") == 0
+    assert setup.rows(2) == [] and not (setup.r2 / "opportunities/2.json.gz").exists()
+
+
+def test_the_same_bytes_are_one_text(setup) -> None:
+    for number in (1, 2):
+        setup.grant(number)
+        setup.site.add(number, number, f"form{number}.txt", b"standard form")
+    setup.run()
+    assert setup.read("SELECT count(*), count(DISTINCT file_id) FROM attachments") == [(2, 1)]
+    assert setup.read("SELECT count(*) FROM files") == [(1,)]
+
+
+def test_archived_or_gone_opportunities_are_deleted_and_closed_ones_kept(setup) -> None:
+    for number in (1, 2, 3, 4):
+        setup.grant(number)
+        setup.site.add(number, number, "a.txt", b"text %d" % number)
+    setup.run()
+    setup.next_day()
+    setup.grant(1, archive_date="2026-12-29")
+    setup.sql("DELETE FROM grants WHERE id = 2")
+    setup.grant(3, close_date="2026-12-29", last_updated="2026-12-29")  # closed: kept, and not asked about
+    assert setup.run() == 0 and setup.site.asked == []
+    assert [row[0] for row in setup.read("SELECT opportunity_id FROM attachments")] == [3, 4]
+    assert sorted(path.name for path in (setup.r2 / "opportunities").iterdir()) == ["3.json.gz", "4.json.gz"]
+    assert setup.read("SELECT count(*) FROM files") == [(2,)]
+    assert setup.check() == 0
+
+
+# --- Pointers ---------------------------------------------------------------------
+
+
+def page(text: str, title: str) -> str:
+    return f"<html><head><title>{title}</title></head><body><nav>menu</nav><main><p>{text}</p></main></body></html>"
+
+
+def test_an_nih_pointer_is_followed_and_both_rows_are_kept(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "PAR-1.html", NIH_POINTER)
+    setup.site.add(1, 11, "after.txt", b"after", "Other Supporting Documents")
+    url = NIH_LINK.replace("http:", "https:")
+    setup.site.pages["grants.nih.gov/grants/guide/pa-files/PAR-1.html"] = (200, page(WORDS, "PAR-1: Hatcheries"))
+    assert setup.run() == 0
+    assert setup.rows(1) == [("10", "grants_gov", "pointer", "points_to_other_site"), (url, "nih_guide", "text", None), ("11", "grants_gov", "text", None)]
+    assert setup.read("SELECT name, url, folder, mime FROM attachments WHERE source = 'nih_guide'") == [("PAR-1: Hatcheries", url, None, "text/html")]
+    # The weekly listing reads the page again; the same words under other markup are no change.
+    before = setup.read("SELECT file_id FROM files ORDER BY 1")
+    setup.next_day(7)
+    setup.site.pages["grants.nih.gov/grants/guide/pa-files/PAR-1.html"] = (200, page(WORDS, "PAR-1: Hatcheries") + "<!-- 2 -->")
+    assert setup.run() == 0
+    assert setup.site.count("PAR-1.html") == 1 and setup.site.count("/download/") == 0
+    assert setup.read("SELECT file_id FROM files ORDER BY 1") == before
+
+
+def test_a_pointer_elsewhere_is_shown_and_not_followed(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "x.html", NIH_POINTER.replace(b"grants.nih.gov", b"example.org"))
+    assert setup.run() == 0
+    assert setup.rows(1) == [("10", "grants_gov", "pointer", "points_to_other_site")]
+    assert setup.read("SELECT url FROM attachments") == [(NIH_LINK.replace("grants.nih.gov", "example.org"),)]
+    assert setup.site.count("example.org") == 0
+
+
+def nsf(setup, link=NSF_LINK) -> None:
+    setup.grant(1, top_agency_code="NSF", more_info_url=link)
+    setup.site.pages["www.nsf.gov/publications/pub_summ.jsp"] = (302, NSF_PAGE)
+    setup.site.pages[f"www.nsf.gov{NSF_PAGE}"] = (200, page(WORDS, "NSF 1: Hatcheries | NSF - U.S. National Science Foundation"))
+
+
+def test_an_nsf_opportunity_without_files_gets_its_page(setup) -> None:
+    nsf(setup)
+    setup.grant(2, top_agency_code="DOC", more_info_url=NSF_LINK)
+    assert setup.run() == 0
+    assert setup.rows(1) == [(f"https://www.nsf.gov{NSF_PAGE}", "nsf", "text", None)] and setup.rows(2) == []
+    assert setup.read("SELECT name FROM attachments") == [("NSF 1: Hatcheries",)]
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda site: site.pages.update({"www.nsf.gov/publications/pub_summ.jsp": (302, "/pubs/2026/nsf1.htm")}), "blocked_by_site_rules"),
+    (lambda site: site.pages.update({"www.nsf.gov/publications/pub_summ.jsp": (302, "https://example.org/x")}), "points_to_other_site"),
+    (lambda site: site.pages.update({"www.nsf.gov/publications/pub_summ.jsp": (302, "/funding/opportunities")}), "page_not_read"),
+    (lambda site: site.pages.update({f"www.nsf.gov{NSF_PAGE}": (200, "<p>short</p>")}), "page_not_read"),
+    (lambda site: site.pages.clear(), "page_not_read"),
+    (lambda site: site.broken.update({"solicitation": 503}), "page_not_read"),
+    (lambda site: site.broken.update({"www.nsf.gov/robots": 503}), "page_not_read"),
+])
+def test_a_page_that_cannot_be_read_stays_a_pointer_with_its_link(setup, change, reason) -> None:
+    nsf(setup)
+    change(setup.site)
+    assert setup.run() == 0
+    assert setup.rows(1) == [(NSF_LINK, "nsf", "pointer", reason)]
+    assert setup.read("SELECT url FROM attachments") == [(NSF_LINK,)]
+    assert setup.site.count("/pubs/") == 0 and setup.site.count("example.org") == 0
+
+
+def test_text_of_a_page_stays_while_its_site_is_down(setup) -> None:
+    nsf(setup)
+    setup.run()
+    setup.site.broken["www.nsf.gov"] = 503
+    setup.next_day(7)
+    assert setup.run() == 0
+    assert setup.rows(1)[0][2] == "text"
+    setup.site.broken.clear()
+    setup.next_day()
+    assert setup.run() == 0 and setup.site.count("solicitation") == 1  # from the retry queue
+
+
+def test_robots_rules() -> None:
+    rules = job.Robots("User-agent: other\nDisallow: /\n\nUser-agent: *\nDisallow: /pubs/*\nDisallow: /events?*\nDisallow: /a/\n"
+                       "Allow: /a/ok\nDisallow: /*.pdf$ # files\nDisallow:\n")
+    for path, allowed in (("/pubs/2026/x.htm", False), ("/funding/pubs/x", True), ("/events?page=1", False), ("/events", True),
+                          ("/a/x", False), ("/a/ok.html", True), ("/x/y.pdf", False), ("/x/y.pdf?z", True), ("/", True)):
+        assert rules.allows(f"https://www.nsf.gov{path}") is allowed, path
+    assert not job.Robots(f"User-agent: {job.USER_AGENT.split('/')[0]}\nDisallow: /\n\nUser-agent: *\nAllow: /").allows("https://x/y")
+
+
+# --- Trouble ----------------------------------------------------------------------
+
+
+def test_a_failed_download_is_tried_again_with_growing_waits_then_left(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.txt", b"text")
+    setup.site.broken["/download/10"] = 404
+    assert setup.run() == 0
+    assert setup.rows(1) == [("10", "grants_gov", "failed", "download_failed")]
+    tried = 1
+    for _ in range(9):  # a third of a day apart: every try comes later than the one before
+        setup.now += dt.timedelta(hours=8)
+        setup.run()
+        tried += setup.site.count("/download/")
+    assert 3 <= tried <= job.MAX_ATTEMPTS
+    setup.site.broken.clear()
+    setup.next_day(7)
+    assert setup.run() == 0 and setup.rows(1)[0][2] == "text"
+
+
+def test_a_cut_off_download_is_not_taken_for_the_file(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.txt", b"text", fileLobSize=400)
+    assert setup.run() == 0
+    assert setup.rows(1) == [("10", "grants_gov", "failed", "download_failed")]
+
+
+def test_repeated_429s_stop_the_run_and_the_served_file_stays_then_the_next_run_goes_on(setup) -> None:
+    for number in range(1, 5):
+        setup.grant(number)
+        setup.site.add(number, number, "a.txt", b"text %d" % number)
+    setup.run()
+    before = setup.served.read_bytes()
+    setup.next_day()
+    for number in range(1, 5):
+        setup.grant(number, last_updated="2026-12-29")
+        setup.site.add(number, number + 10, "b.txt", b"more %d" % number)
+    setup.site.broken['"opportunityId":3'] = 429
+    assert setup.run() == job.EXIT_UNHEALTHY
+    assert setup.site.count(job.LISTING_URL) == 2 + job.MAX_429
+    assert setup.served.read_bytes() == before
+    assert not setup.status()["ok"] and "429" in setup.status()["problems"][0]
+    assert json.loads((setup.r2 / "_status.json").read_text())["last_run_ok"] is False
+    setup.site.broken.clear()
+    setup.now += dt.timedelta(hours=6)
+    assert setup.run() == 0
+    assert setup.site.count(job.LISTING_URL) == 2  # 3 and 4 only
+    assert setup.read("SELECT count(*) FROM attachments") == [(8,)]
+
+
+def test_requests_are_a_second_apart_and_none_go_out_during_the_daily_load(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.txt", b"text")
+    setup.run()
+    assert setup.slept == [job.REQUEST_SECONDS]  # two requests, on a clock that stands still
+    setup.slept.clear()
+    setup.now = DAY1.replace(hour=10, minute=30)
+    setup.run(full=True)
+    assert 20 * 60 in setup.slept
+
+
+def test_a_run_that_would_lose_much_is_refused(setup) -> None:
+    for number in range(1, 41):
+        setup.grant(number)
+        setup.site.add(number, number, "a.txt", b"text %d" % number)
+    setup.run()
+    before = setup.served.read_bytes()
+    setup.next_day()
+    setup.sql("DELETE FROM grants WHERE id > 10")
+    assert setup.run() == job.EXIT_UNHEALTHY and "would be removed" in setup.status()["problems"][0]
+    assert setup.served.read_bytes() == before
+    for number in range(11, 41):
+        setup.grant(number)
+    setup.site.folders.clear()  # Grants.gov suddenly lists nothing for anyone
+    assert setup.run(full=True) == job.EXIT_UNHEALTHY and "would lose their text" in setup.status()["problems"][0]
+    assert setup.served.read_bytes() == before
+    assert setup.run(full=True, allow_large=True) == 0 and setup.read("SELECT count(*) FROM attachments") == [(0,)]
+
+
+def test_dry_run_asks_and_writes_nothing(setup) -> None:
+    setup.grant(1)
+    assert setup.run(dry_run=True) == 0
+    assert setup.site.asked == [] and not setup.served.exists() and not (setup.folder / "status.json").exists()
+
+
+def test_a_limited_run_is_partial_and_the_next_one_finishes(setup) -> None:
+    for number in (1, 2, 3):
+        setup.grant(number)
+        setup.site.add(number, number, "a.txt", b"text %d" % number)
+    assert setup.run(limit=1) == 0 and setup.status()["partial"]
+    assert setup.run() == 0
+    assert not setup.status()["partial"] and setup.read("SELECT count(*) FROM attachments") == [(3,)]
+
+
+# --- What is served ---------------------------------------------------------------
+
+
+def test_the_served_file_is_swapped_in_whole(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.txt", b"old words")
+    setup.run()
+    reader = sqlite3.connect(f"{setup.served.as_uri()}?mode=ro", uri=True)
+    assert reader.execute("SELECT text FROM files").fetchall() == [("old words",)]
+    inode = setup.served.stat().st_ino
+    setup.next_day()
+    setup.grant(1, last_updated="2026-12-29")
+    setup.site.add(1, 11, "b.txt", b"new words")
+    setup.run()
+    assert setup.served.stat().st_ino != inode
+    assert reader.execute("SELECT text FROM files").fetchall() == [("old words",)]  # a reader keeps the file it opened
+    reader.close()
+    assert sorted(setup.read("SELECT text FROM files")) == [("new words",), ("old words",)]
+    assert sorted(path.name for path in setup.db.parent.iterdir()) == sorted([setup.db.name, setup.served.name])
+
+
+def test_the_served_file_has_the_agreed_schema_and_answers_searches(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.pdf", pdf("The caf\u00e9 hatcheries need cost sharing."))
+    setup.site.add(1, 11, "photo.jpg", b"\xff\xd8\xff")
+    setup.run()
+    assert setup.site.count("/download/11") == 0
+    columns = {table: [(name, kind, bool(required), key) for _, name, kind, required, _, key in setup.read(f"PRAGMA table_info({table})")]
+               for table in ("files", "attachments", "meta")}
+    text = "TEXT"
+    assert columns["files"] == [("file_id", text, False, 1), ("chars", "INTEGER", True, 0), ("text", text, True, 0)]
+    assert columns["attachments"] == [
+        ("opportunity_id", "INTEGER", True, 1), ("position", "INTEGER", True, 2), ("attachment_id", text, True, 0), ("source", text, True, 0),
+        ("folder", text, False, 0), ("name", text, True, 0), ("description", text, False, 0), ("mime", text, False, 0),
+        ("size_bytes", "INTEGER", False, 0), ("created", text, False, 0), ("url", text, False, 0), ("status", text, True, 0),
+        ("reason", text, False, 0), ("file_id", text, False, 0), ("chars", "INTEGER", False, 0)]
+    assert columns["meta"] == [("key", text, False, 1), ("value", text, True, 0)]
+    assert setup.read("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'attachments_file'") == [(1,)]
+    index = setup.read("SELECT sql FROM sqlite_master WHERE name = 'files_fts'")[0][0]
+    assert "content='files'" in index and "content_rowid='rowid'" in index and job.loader.splits_words_as_now(index)
+    assert dict(setup.read("SELECT key, value FROM meta")) == {
+        "schema_version": "1", "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": "1", "last_full_listing_at": "2026-12-29T11:00:00Z",
+        "opportunities_with_text": "1", "files_with_text": "1", "daily_file_date": "2026-12-29"}
+    assert setup.rows(1) == [("10", "grants_gov", "text", None), ("11", "grants_gov", "skipped", "image")]
+    find = ("SELECT a.position, snippet(files_fts, 0, '[', ']', '', 8) FROM files_fts JOIN files f ON f.rowid = files_fts.rowid "
+            "JOIN attachments a USING (file_id) WHERE files_fts MATCH ?")
+    assert "[cost sharing]" in setup.read(find, '"cost sharing"')[0][1]
+    assert setup.read(find, "cafe") and not setup.read(find, "hatchery")  # accents folded; whole words, no stems
+
+
+def test_the_bundle_has_every_column_but_the_file_id_and_the_text(setup) -> None:
+    setup.grant(1)
+    setup.grant(2)
+    setup.site.add(1, 10, "a.txt", b"some text")
+    setup.site.add(1, 11, "b.jpg", b"\xff\xd8\xff")
+    setup.run()
+    bundle = setup.bundle(1)
+    assert set(bundle) == {"opportunity_id", "updated_at", "attachments"} and bundle["opportunity_id"] == 1
+    for one in bundle["attachments"]:
+        assert set(one) == set(job.COLUMNS) - {"file_id"} | {"text"}
+    assert [(one["position"], one["status"], one["text"]) for one in bundle["attachments"]] == [(0, "text", "some text"), (1, "skipped", None)]
+    assert not (setup.r2 / "opportunities/2.json.gz").exists()  # no attachments, no bundle
+    assert json.loads((setup.r2 / "_status.json").read_text()) == {
+        "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": True, "opportunities": 1, "files_with_text": 1, "daily_file_date": "2026-12-29"}
+
+
+def test_a_bundle_that_was_not_written_fails_the_run_after_the_swap_and_is_written_next_time(setup, monkeypatch) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.txt", b"text")
+    put = job.Folder.put
+    monkeypatch.setattr(job.Folder, "put", lambda self, key, *rest: key == "_status.json" and put(self, key, *rest))
+    assert setup.run() == job.EXIT_UNHEALTHY
+    assert setup.rows(1) and "R2" in setup.status()["problems"][0]
+    assert setup.check() == 1
+    monkeypatch.setattr(job.Folder, "put", put)
+    assert setup.run() == 0 and setup.bundle(1)["attachments"][0]["text"] == "text"
+    assert setup.check() == 0
+
+
+def test_a_full_run_writes_missing_bundles_and_removes_strays(setup) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.txt", b"text")
+    setup.run()
+    (setup.r2 / "opportunities/1.json.gz").rename(setup.r2 / "opportunities/99.json.gz")
+    assert setup.check() == 1
+    assert setup.run(full=True) == 0
+    assert [path.name for path in (setup.r2 / "opportunities").iterdir()] == ["1.json.gz"]
+
+
+def test_only_the_cloudflare_values_are_taken_from_the_shared_file(tmp_path) -> None:
+    env = tmp_path / ".env"
+    env.write_text("SAM_API_KEY=x\nR2_BUCKET=another\nCLOUDFLARE_API_TOKEN='t'\nCLOUDFLARE_ACCOUNT_ID=a\n")
+    bucket = job.Bucket(env, None)
+    assert (bucket.account, bucket.token) == ("a", "t")
+    env.write_text("CLOUDFLARE_API_TOKEN=t\n")
+    with pytest.raises(job.Refused, match="CLOUDFLARE_ACCOUNT_ID not set"):
+        job.Bucket(env, None)
+
+
+def test_create_bucket_makes_it_once(tmp_path) -> None:
+    env, made = tmp_path / ".env", []
+    env.write_text("CLOUDFLARE_API_TOKEN=t\nCLOUDFLARE_ACCOUNT_ID=a\n")
+
+    def cloud(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            made.append(json.loads(request.content)["name"])
+            return httpx.Response(200, json={"success": True})
+        if request.url.path.endswith("/objects"):
+            return httpx.Response(200, json={"success": True, "result": [], "result_info": {}})
+        return httpx.Response(200 if made else 404, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(cloud)) as client:
+        assert job.Bucket(env, client).create() and job.Bucket(env, client).create()
+    assert made == ["1102tools-grants-gov-attachments"]
+
+
+# --- On the server ----------------------------------------------------------------
+
+
+def test_the_units_and_the_updater_agree_on_the_paths() -> None:
+    origin = ROOT / "deploy" / "origin"
+    unit = (origin / "grants-gov-attachments-sync.service").read_text()
+    assert "/opt/mcp-origin/sync/grants-gov-attachments-sync.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite" in unit
+    assert "User=origin" in unit and "OnFailure=origin-copy-check.service" in unit
+    assert re.search(r"^After=.*grants-gov-sync\.service", unit, re.M)
+    updater = (origin / "update.sh").read_text()
+    for pair in ("deploy/origin/grants-gov-attachments/sync.py:grants-gov-attachments-sync.py",
+                 "deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py", "scripts/load_grants_gov.py:load_grants_gov.py"):
+        assert f'"{pair}"' in updater
+    assert f"/var/lib/grants-gov-copy/db/{job.SERVED_NAME}" in (origin / "ram-pin.py").read_text()
+    starts = re.findall(r"OnCalendar=\*-\*-\* (\d\d:\d\d)", (origin / "grants-gov-attachments-sync.timer").read_text())
+    loads = re.findall(r"OnCalendar=\*-\*-\* (\d\d:\d\d)", (origin / "grants-gov-sync.timer").read_text())
+    assert starts == ["11:00", "17:00"] and loads == ["10:30", "16:30"]
+
+
+def test_the_scripts_are_found_side_by_side_as_the_server_has_them(tmp_path) -> None:
+    for source, name in (("deploy/origin/grants-gov-attachments/sync.py", "grants-gov-attachments-sync.py"),
+                         ("deploy/origin/sam-attachments/sync.py", "sam-attachments-sync.py"), ("scripts/load_grants_gov.py", "load_grants_gov.py")):
+        shutil.copy(ROOT / source, tmp_path / name)
+    found = importlib.util.spec_from_file_location("installed", tmp_path / "grants-gov-attachments-sync.py")
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)
+    assert Path(module.sam.__file__).parent == Path(module.loader.__file__).parent == tmp_path

@@ -1,0 +1,14 @@
+[Unit]
+Description=Fetch Grants.gov attachments after each try at the daily file
+
+[Timer]
+# grants-gov-sync.timer loads the file at 10:30 and 16:30 UTC. The second run does nothing when the first
+# one finished and nothing waits to be tried again.
+OnCalendar=*-*-* 11:00:00 UTC
+OnCalendar=*-*-* 17:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120s
+Unit=grants-gov-attachments-sync.service
+
+[Install]
+WantedBy=timers.target

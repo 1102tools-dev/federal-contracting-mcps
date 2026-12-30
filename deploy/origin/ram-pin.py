@@ -25,6 +25,7 @@ FILES = (
     "/var/lib/ecfr-copy/db/ecfr.sqlite",
     "/var/lib/acquisition-gov-copy/db/acquisition-gov.sqlite",
     "/var/lib/grants-gov-copy/db/grants-gov.sqlite",
+    "/var/lib/grants-gov-copy/db/grants-gov-attachments.sqlite",
 )
 RESERVE_BYTES = 12 * 1024 ** 3  # for the servers themselves, the syncs (6 GB each) and the system
 CHECK_SECONDS = 60

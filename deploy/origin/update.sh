@@ -506,6 +506,7 @@ if [[ -n $new_main ]]; then
     "scripts/sam_entity_api.py:sam_entity_api.py" \
     "scripts/sync_sam_name_index.py:sync_sam_name_index.py" \
     "scripts/load_grants_gov.py:load_grants_gov.py" \
+    "deploy/origin/grants-gov-attachments/sync.py:grants-gov-attachments-sync.py" \
     "deploy/origin/install-units.sh:install-units.sh" \
     "deploy/origin/install-host-packages.sh:install-host-packages.sh" \
     "deploy/origin/host-packages.txt:host-packages.txt"; do

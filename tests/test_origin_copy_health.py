@@ -137,6 +137,24 @@ def test_grants_gov_d1_backup_more_than_a_day_behind(tmp_path: Path) -> None:
     assert ch.grants_gov_problems(tmp_path, now) == ["grants-gov D1 backup: status unreadable (JSONDecodeError)"]
 
 
+def test_grants_gov_attachments_job_failed_or_stopped(tmp_path: Path) -> None:
+    now = dt.datetime(2026, 12, 31, 12, tzinfo=dt.timezone.utc)
+    assert ch.grants_gov_attachments_problems(tmp_path, now) == []  # before its first run
+    status = tmp_path / "grants-gov-copy" / "attachments" / "status.json"
+    status.parent.mkdir(parents=True)
+    for held, problems in (
+            ({"ok": True, "last_ok_at": "2026-12-30T11:20:00Z"}, []),
+            ({"ok": True, "last_ok_at": "2026-12-29T09:00:00Z"}, ["grants-gov-attachments: last good run 2026-12-29T09:00:00Z"]),
+            ({"ok": False, "last_ok_at": "2026-12-30T11:20:00Z", "problems": ["Stop: HTTP 429"]},
+             ["grants-gov-attachments: last run failed: Stop: HTTP 429"])):
+        status.write_text(json.dumps(held))
+        assert ch.grants_gov_attachments_problems(tmp_path, now) == problems
+    status.write_text("{")
+    problems = ch.grants_gov_attachments_problems(tmp_path, now)
+    assert problems == ["grants-gov-attachments: status.json unreadable (JSONDecodeError)"]
+    assert ch.area(problems[0])[0] == ch.area("unit grants-gov-attachments-sync.service failed")[0] == "Grants.gov attachments"
+
+
 def test_decide_alerts_on_new_problems_reminds_and_clears_quietly() -> None:
     p = ["usaspending-copy: data from 2026-12-10, 8.0 days old"]
     assert ch.decide(p, {}, NOW) == "alert"
