@@ -1,5 +1,5 @@
 // Production (src/index.ts): every call goes to the origin server. While it
-// cannot answer, the Worker answers from D1, with the same limits; with D1 not
+// cannot answer, the Worker answers from D1, with lower limits; with D1 not
 // loaded either, tool calls answer "temporarily unavailable" and /health says
 // so. No request ever goes to Grants.gov. Also the origin entry itself, over HTTP.
 import assert from "node:assert/strict";
@@ -398,6 +398,142 @@ test("public pages need no origin server", async () => {
   });
 });
 
+const LIMITS_PAGE = "Wait 60 seconds, then try again. The limits are at https://1102tools.com/limits";
+const TOO_MANY = `You've reached the hosted Grants.gov limit on calls per minute from your connection. ${LIMITS_PAGE}`;
+const TOO_MANY_PERSON = `You've reached the hosted Grants.gov limit on calls per minute per person. ${LIMITS_PAGE}`;
+const TOO_MANY_SHARED = `The hosted Grants.gov limit on calls per minute from a shared connection has been reached. ${LIMITS_PAGE}`;
+const SHARED_ADDRESS = "160.79.106.12";
+/** The exact counter as it runs, with what it was asked; fill() uses up `calls` of one tally. */
+function counters() {
+  const objects = new Map<string, RateCounter>();
+  const asked: {id: string; input: string; body: string; limit: number}[] = [];
+  const hit = (id: string, input: string, body: string) => {
+    if (!objects.has(id)) objects.set(id, new RateCounter());
+    return objects.get(id)!.fetch(new Request(input, {method: "POST", body}));
+  };
+  return {
+    asked,
+    limits: () => asked.map(({limit}) => limit),
+    fill: async ({id, input, body}: {id: string; input: string; body: string}, calls: number) => {
+      for (let i = 0; i < calls; i++) assert.equal((await hit(id, input, body)).status, 204, String(i));
+    },
+    RATE_COUNTER: {idFromName: (name: string) => name, get: (id: string) => ({fetch: (input: string, init?: RequestInit) => {
+      const body = String(init?.body);
+      asked.push({id, input, body, limit: JSON.parse(body).limit});
+      return hit(id, input, body);
+    }})},
+  };
+}
+const NOT_LIMITED = {limit: async () => ({success: true})};
+const from = (ip: string, keywords: string, meta?: Record<string, unknown>) => post({jsonrpc: "2.0", id: 1, method: "tools/call",
+  params: {name: "search_grants", arguments: {keywords}, ...(meta ? {_meta: meta} : {})}}, {"CF-Connecting-IP": ip});
+const textOf = async (response: Response) => (await response.json() as any).result.content[0].text as string;
+
+test("lower limits while D1 answers: 600 calls a minute, the next refused before D1 is read, and the normal limit again once the origin server answers", async () => {
+  mock.timers.enable({apis: ["Date"], now: NOON});
+  try {
+    const db = d1(buildDatabase());
+    const counter = counters();
+    const shared = env({RATE_COUNTER: counter.RATE_COUNTER, DB: db});
+    const ask = (keywords: string, ip = "198.51.100.7") => index.fetch(from(ip, keywords), shared, ctx);
+    await withFetch(originServer(), async () => {
+      for (const keywords of ["research", "health"]) assert.equal((await ask(keywords)).headers.get("X-1102tools-Backend"), "origin");
+      assert.deepEqual(counter.limits(), [3000, 3000], "with the origin server up there is one count and no other request");
+    });
+    counter.asked.length = 0;
+    await withFetch(down, async () => {
+      assert.equal((await ask("research")).headers.get("X-1102tools-Backend"), "backup");
+      assert.deepEqual(counter.limits(), [3000, 600]);
+      assert.notEqual(counter.asked[0].body.match(/"key":"(\w+)"/)![1], counter.asked[1].body.match(/"key":"(\w+)"/)![1], "a count of its own");
+      // The rest of the 600, and the 300 that wait in line for up to 30 seconds.
+      await counter.fill(counter.asked[1], 899);
+      const read = db.log.length;
+      const over = await ask("health");
+      assert.deepEqual([over.status, over.headers.get(TURNED_AWAY_HEADER), over.headers.get("Retry-After")], [200, "1", "60"]);
+      assert.equal(await textOf(over), TOO_MANY);
+      assert.equal(db.log.length, read, "a call over the limit reads nothing");
+      assert.equal((await ask("health", "198.51.100.8")).headers.get(TURNED_AWAY_HEADER), null, "another address has its own count");
+      // Nothing but tool calls is counted.
+      counter.asked.length = 0;
+      assert.equal((await index.fetch(post({jsonrpc: "2.0", id: 1, method: "tools/list"}), shared, ctx)).status, 200);
+      const health = await index.fetch(new Request(`${URL_BASE}/health`), shared, ctx);
+      assert.doesNotMatch(await health.text(), /limit|600/);
+      assert.deepEqual(counter.limits(), []);
+    });
+    // 30 seconds on, the origin server is asked again, and the lower limit is out of the way.
+    mock.timers.tick(31_000);
+    await withFetch(originServer(), async () => {
+      const back = await ask("health");
+      assert.deepEqual([back.headers.get("X-1102tools-Backend"), back.headers.get(TURNED_AWAY_HEADER)], ["origin", null]);
+      assert.deepEqual(counter.limits(), [3000]);
+    });
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("lower limits while D1 answers: 3000 for a shared address, 600 for one ChatGPT user on it", async () => {
+  mock.timers.enable({apis: ["Date"], now: NOON});
+  try {
+    const counter = counters();
+    const shared = env({RATE_COUNTER: counter.RATE_COUNTER, AI_LIMITER: NOT_LIMITED, DB: d1(buildDatabase())});
+    const user = {"openai/subject": "someone"};
+    // The published address ranges cannot be fetched here either: the built-in ones are used.
+    await withFetch(down, async () => {
+      assert.equal((await index.fetch(from(SHARED_ADDRESS, "research"), shared, ctx)).headers.get(TURNED_AWAY_HEADER), null);
+      assert.deepEqual(counter.limits(), [15000, 3000]);
+      await counter.fill(counter.asked[1], 4499);
+      const over = await index.fetch(from(SHARED_ADDRESS, "health"), shared, ctx);
+      assert.equal(over.headers.get(TURNED_AWAY_HEADER), "1");
+      assert.equal(await textOf(over), TOO_MANY_SHARED);
+      counter.asked.length = 0;
+      assert.equal((await index.fetch(from(SHARED_ADDRESS, "research", user), shared, ctx)).headers.get(TURNED_AWAY_HEADER), null);
+      assert.deepEqual(counter.limits(), [3000, 600]);
+      await counter.fill(counter.asked[1], 899);
+      assert.equal(await textOf(await index.fetch(from(SHARED_ADDRESS, "health", user), shared, ctx)), TOO_MANY_PERSON);
+    });
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("lower limits while D1 answers: an answer kept at the edge is still given, and a refusal is never kept", async () => {
+  mock.timers.enable({apis: ["Date"], now: NOON});
+  (globalThis as any).caches = {default: timedCache()};
+  try {
+    const db = d1(buildDatabase());
+    const counter = counters();
+    const shared = env({RATE_COUNTER: counter.RATE_COUNTER, DB: db});
+    const ask = (keywords: string) => index.fetch(from("198.51.100.7", keywords), shared, ctx);
+    await withFetch(down, async () => {
+      const first = await textOf(await ask("research"));
+      await counter.fill(counter.asked[1], 899);
+      assert.equal(await textOf(await ask("health")), TOO_MANY);
+      const read = db.log.length;
+      assert.equal(await textOf(await ask("research")), first);
+      // Past the minute the front keeps D1's answers, the Worker's own cache has it: still no read, so not counted.
+      mock.timers.tick(61_000);
+      counter.asked.length = 0;
+      assert.equal(await textOf(await ask("research")), first);
+      assert.equal(db.log.length, read);
+      assert.deepEqual(counter.limits(), [3000]);
+      const answer = await ask("health");
+      assert.equal(answer.headers.get(TURNED_AWAY_HEADER), null, "the refusal was not kept");
+    });
+  } finally {
+    delete (globalThis as any).caches;
+    mock.timers.reset();
+  }
+});
+
+test("a counter that cannot be reached blocks no one while D1 answers", async () => {
+  const RATE_COUNTER = {idFromName: (name: string) => name, get: () => ({fetch: async () => { throw new Error("unreachable"); }})};
+  await withFetch(down, async () => {
+    const answer = await index.fetch(from("198.51.100.7", "research"), env({RATE_COUNTER, DB: d1(buildDatabase())}), ctx);
+    assert.equal(answer.headers.get(TURNED_AWAY_HEADER), null);
+  });
+});
+
 for (const [side, network] of [["origin server", answered()], ["D1 copy", down]] as const) test(`the exact limit with the ${side} answering: 3000 calls a minute, 30 seconds of calls held in line, and the next is turned away before either sees it`, async () => {
   const objects = new Map<string, RateCounter>();
   const asked: {id: string; input: string; body: string}[] = [];
@@ -423,7 +559,7 @@ for (const [side, network] of [["origin server", answered()], ["D1 copy", down]]
       assert.equal(read > 0, side === "D1 copy");
       const over = await index.fetch(call("get_data_status"), shared, ctx);
       assert.equal(over.headers.get(TURNED_AWAY_HEADER), "1");
-      assert.match((await over.json() as any).result.content[0].text, /limit of 3000 calls per minute/);
+      assert.match((await over.json() as any).result.content[0].text, /^You've reached the hosted Grants\.gov limit on calls per minute from your connection\./);
       assert.equal(urls.filter(url => url.endsWith("/mcp")).length, 1, urls.join());
       assert.equal(db.log.length, read, "a call over the limit reads nothing");
     });

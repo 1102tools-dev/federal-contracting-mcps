@@ -16,8 +16,9 @@ import worker, {ADMISSION, PER_MINUTE, SHARED_ADDRESS_PER_MINUTE, type Env} from
 // searched (attachments.ts). A circuit breaker (edge.ts originFirst) tries the origin server
 // again after 30 seconds, so the way back needs nobody; it is one Worker
 // instance's own, so the outage is also noted for the others (originDown).
-// The caller's limits are counted before either is asked. Grants.gov itself is
-// never read.
+// The caller's limits are counted before either is asked, and a call that comes
+// to read D1 also counts toward a lower one (worker.ts FAILOVER_PER_MINUTE).
+// Grants.gov itself is never read.
 
 /** How long /health waits for D1. */
 const BACKUP_CHECK_MS = 3000;
@@ -48,8 +49,8 @@ const front = originFront<Env>(
   {service: "grants-gov", label: "Grants.gov", perMinute: PER_MINUTE, platformPerMinute: SHARED_ADDRESS_PER_MINUTE, defaultTtl: 3600,
     tools: TOOLS.length, admission: ADMISSION},
   worker.fetch,
-  // Limits are already counted by the front; the database stays.
-  env => env.DB ? passThroughEnv(env, {DB: env.DB, PASS_THROUGH: false}) : passThroughEnv(env),
+  // Limits are already counted by the front; the database stays, with the lower limits on reading it.
+  env => env.DB ? passThroughEnv(env, {DB: env.DB, PASS_THROUGH: false, FAILOVER_LIMITS: {AI_LIMITER: env.AI_LIMITER, RATE_COUNTER: env.RATE_COUNTER}}) : passThroughEnv(env),
 );
 
 type Backup = {status: "ok"; file_date: string} | {status: "not_loaded"} | {status: "unavailable"; reason: string};

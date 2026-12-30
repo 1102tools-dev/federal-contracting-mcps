@@ -151,7 +151,7 @@ test("limits: the platform's coarse one and the exact per-minute count", async (
   assert.equal((await worker.fetch(post({}), env(false))).status, 429);
   const coarse = await worker.fetch(toolCall(), env(false));
   assert.deepEqual([coarse.status, coarse.headers.get(TURNED_AWAY_HEADER)], [200, "1"]);
-  assert.match((await coarse.json() as any).result.content[0].text, /^You've reached the hosted Grants\.gov limit of 3000 calls per minute from your connection\. /);
+  assert.match((await coarse.json() as any).result.content[0].text, /^You've reached the hosted Grants\.gov limit on calls per minute from your connection\. Wait 60 seconds, then try again\. The limits are at https:\/\/1102tools\.com\/limits$/);
   const asked: any[] = [];
   const counter = (status: number) => ({idFromName: (name: string) => name, get: () => ({fetch: async (_url: string, init?: RequestInit) => {
     asked.push(JSON.parse(String(init?.body)));
