@@ -193,6 +193,8 @@ function totals(count: number) {
 }
 export const TOTAL_RECORDS_NOTE = "More than 1,000 registrations match, so the count stops at 1,000. Every match is still searchable: results come in the same order, and later pages continue past 1,000. To narrow it, add a state, a NAICS code or more of the company name.";
 
+const TOTAL_RECORDS_CAPPED_NOTE = "totalRecords stops at 1,000: more registrations may match, and pages past 1,000 still return them. Narrow the filters for an exact count.";
+
 /** present: the registration is in the copy anyway (SAM.gov's API has since supplied a record the monthly file
  *  garbled), so it needs no "not in this copy" note. */
 const QUARANTINE_SQL = "SELECT q.uei, q.cage_code, q.legal_business_name, q.reason, EXISTS(SELECT 1 FROM entities e WHERE e.uei = q.uei) AS present FROM entity_quarantine q ORDER BY q.uei";
@@ -657,7 +659,7 @@ async function searchEntitiesOnce(db: Database, args: Args, now: Date, nameIndex
     file_name: snapshot?.file_name ?? null, file_date: snapshot?.file_date ?? null,
     ...(updatesThrough ? {updates_through: updatesThrough} : {}),
     source_url: snapshot?.source_url ?? null,
-    notes: [...freshness.notes, ...entityCaveats(updatesThrough, {fileDate: snapshot?.file_date, backfillAt: snapshot?.api_backfill_at}), ...skipped, ...(incomplete ? [QUARANTINE_UNREAD_NOTE] : [])],
+    notes: [...freshness.notes, ...entityCaveats(updatesThrough, {fileDate: snapshot?.file_date, backfillAt: snapshot?.api_backfill_at}), ...skipped, ...(incomplete ? [QUARANTINE_UNREAD_NOTE] : []), ...(Number(snapshot?.total_records) > TOTAL_RECORDS_CAP ? [TOTAL_RECORDS_CAPPED_NOTE] : [])],
     ...(incomplete ? {incomplete: true} : {}),
   };
   if (!snapshot?.file_date) return {summary: entityNoMatchSummary(null), status: "not_loaded", totalRecords: 0, entityData: [], page, size, ...provenance};

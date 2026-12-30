@@ -157,15 +157,15 @@ test("fix 3: get_opportunity propagates R2 errors on attachment reads and emits 
   assert.equal(manifestRes.notes.some((n: string) => /No extracted attachments are available/i.test(n)), false);
 });
 
-test("fix 4: search_opportunities warns when OR/NOT operators are dropped or symbols stripped to 1 char", async () => {
+test("fix 4: search_opportunities warns when OR is dropped or symbols stripped to 1 char", async () => {
   const {raw, db} = sqliteDb("schema.sql");
   seedActive(raw);
   raw.prepare(`INSERT INTO opportunities (notice_id, solicitation_number, title, notice_type, posted_date, posted_at, response_deadline, response_deadline_utc, is_latest, description, row_hash)
     VALUES ('${"1".repeat(32)}', 'SOL-1', 'Cloud AWS C++', 'Solicitation', '2026-12-10', '2026-12-10 10:00:00', '2026-12-30T17:00:00Z', '2026-12-30T17:00:00Z', 1, 'cloud aws c programming', 'h1')`).run();
   const now = new Date("2026-12-14T12:00:00Z");
 
-  const notRes = await searchOpportunities(db, {keywords: "cloud NOT aws"}, now);
-  assert.ok(notRes.notes.some(n => /Boolean operator \(NOT\).*ignored.*AND/i.test(n)));
+  const orRes = await searchOpportunities(db, {keywords: "cloud OR aws"}, now);
+  assert.ok(orRes.notes.some(n => /Boolean operator \(OR\).*ignored.*AND/i.test(n)));
 
   const andRes = await searchOpportunities(db, {keywords: "cloud AND aws"}, now);
   assert.equal(andRes.notes.some(n => /Boolean operator/i.test(n)), false);

@@ -318,24 +318,68 @@ function designatorTerm(parts: string[], other: string[] | undefined, word: stri
   return `(${out.join(" OR ")})`;
 }
 
-/** Turn user keywords into an FTS5 query: every word and quoted phrase must match. */
+/** A dash (or minus sign) right before a word or quoted phrase, at the start of keywords or after a space. */
+const LEADING_MINUS = /^[-\u2212\u2013\u2014]+(?=[^\s-\u2212\u2013\u2014])/;
+const SENTENCE_NOT_NOTE = "NOT was read as part of a sentence in keywords, so no word was left out for it. To leave out a word, write -word or NOT word.";
+/** NOT in a sentence ("THIS IS NOT A SOLICITATION", "DO NOT BID"), not a word to leave out. */
+const SENTENCE_NOT_BEFORE = /^(?:DO|DOES|DID|IS|ARE|WAS|WILL|SHALL|MAY|MUST|CAN|SHOULD)$/i;
+const SMALL_WORD = /^(?:an?|the|of|for|to|in|on|at|by|with|from|and)$/i;
+
+/** Turn user keywords into an FTS5 query: every word and quoted phrase must match, and a word or phrase after a
+ *  minus or NOT must not ("cybersecurity -hardware" required "hardware" until December 2026: 2,765 notices, the
+ *  same as "cybersecurity hardware"). A minus inside a word is part of it ("W912CN-27-Q-A011", "follow-on"). */
 function parseFtsQuery(
   keywords: string,
   opts: {keepOperatorWords?: boolean; prefixDigitTokens?: boolean} = {},
-): {match: string | undefined; droppedOperators: string[]; strippedTokens: string[]} {
-  const terms: string[] = [];
+): {match: string | undefined; droppedOperators: string[]; strippedTokens: string[]; excluded: string[]; exclusionNotes: string[]} {
+  const wanted: {term: string; text: string}[] = [];
+  const left: {term: string; text: string; minus: boolean}[] = [];
   const droppedOperators: string[] = [];
   const strippedTokens: string[] = [];
-  for (const [, phrase, word] of keywords.matchAll(/"([^"]*)"|(\S+)/g)) {
+  const exclusionNotes: string[] = [];
+  const say = (note: string) => {if (!exclusionNotes.includes(note)) exclusionNotes.push(note);};
+  let not = false, group = false, previous = "";
+  // NOT (a OR b) and -(a b) leave out each word inside; other parentheses are dropped with the punctuation.
+  const input = opts.keepOperatorWords ? keywords
+    : keywords.replace(/(?<!\S)(?:NOT\s*|[-\u2212\u2013\u2014]+)\(([^()]*)\)/g, "NOT ( $1 ) ");
+  for (const [, dash, phrase, typed] of input.matchAll(/(?:(?<!\S)([-\u2212\u2013\u2014]+))?"([^"]*)"|(\S+)/g)) {
+    // The Explorer and saved alerts offer no exclusion: they search every word.
+    let minus = !opts.keepOperatorWords && (phrase !== undefined ? Boolean(dash) : LEADING_MINUS.test(typed));
+    const word = phrase === undefined && minus ? typed.replace(LEADING_MINUS, "") : typed;
+    if (not && typed === "(") [group, not] = [true, false];
+    else if (typed === ")") group = false;
     const text = (phrase ?? word).replace(/[^\p{L}\p{N}\s]+/gu, " ").trim();
     if (!text) continue;
+    const before = previous;
+    previous = phrase === undefined ? text : "";
+    if (!opts.keepOperatorWords && phrase === undefined && text === "NOT") {
+      if (SENTENCE_NOT_BEFORE.test(before)) say(SENTENCE_NOT_NOTE);
+      else not = true;
+      continue;
+    }
+    if (not && phrase === undefined && /^(?:an?|the)$/i.test(text)) {
+      not = false;
+      say(SENTENCE_NOT_NOTE);
+    }
     // The MCP tool drops upper-case operator words (models often write "a AND b");
     // the Explorer offers no boolean search, so it searches them as words.
     if (!phrase && !opts.keepOperatorWords && /^(AND|OR|NOT|NEAR)$/.test(text)) {
-      if (text !== "AND" && !droppedOperators.includes(text)) droppedOperators.push(text);
+      if (text !== "AND" && !group && !droppedOperators.includes(text)) droppedOperators.push(text);
       continue;
     }
-    if (!phrase && word && /[^\p{L}\p{N}\s]/u.test(word) && text.length === 1 && word.length > 1) {
+    if (minus && !not && !group && phrase === undefined && /^\p{N}/u.test(text)) {
+      // "F -35", "-20 degrees": a number to look for, as before.
+      say(`${JSON.stringify(typed)} was read as ${JSON.stringify(text)}, a number to look for; write NOT ${word} to leave it out.`);
+      minus = false;
+    }
+    const excluded = minus || not || group;
+    const minusOnly = minus && !not && !group;
+    not = false;
+    const add = (term: string) => {
+      if (excluded) left.push({term, text, minus: minusOnly});
+      else wanted.push({term, text});
+    };
+    if (!excluded && !phrase && word && /[^\p{L}\p{N}\s]/u.test(word) && text.length === 1 && word.length > 1) {
       if (!strippedTokens.includes(word)) strippedTokens.push(word);
     }
     // A bare compound code with a digit also matches longer forms: "F-35" finds "F-35A".
@@ -345,17 +389,33 @@ function parseFtsQuery(
     const other = phrase ? undefined : otherSpelling(parts, word);
     const designator = phrase ? undefined : designatorTerm(parts, other, word);
     if (designator) {
-      terms.push(designator);
+      add(designator);
       continue;
     }
     const prefixFor = (p: string[]) => !phrase && opts.prefixDigitTokens && p.length > 1 && /\p{N}/u.test(text) &&
       p[p.length - 1].length >= 2 ? "*" : "";
     const term = `"${parts.join(" ")}"${prefixFor(parts)}`;
-    terms.push(other ? `(${term} OR "${other.join(" ")}"${prefixFor(other.length > 1 ? other : parts)})` : term);
+    add(other ? `(${term} OR "${other.join(" ")}"${prefixFor(other.length > 1 ? other : parts)})` : term);
   }
+  if (not) say("NOT was ignored at the end of keywords: no word follows it.");
+  // A pasted title ("Medical Supplies -Medical Gloves", "Repairs -The Annex"): a word asked for as well, or a small
+  // word, is not one to leave out.
+  const same = (a: {text: string}, b: {text: string}) => a.text.toLowerCase() === b.text.toLowerCase();
+  const out = left.filter(t => {
+    if (!t.minus || !(SMALL_WORD.test(t.text) || wanted.some(w => same(w, t)))) return true;
+    if (!wanted.some(w => same(w, t))) wanted.push(t);
+    return false;
+  });
+  if (out.length && !wanted.length) throw new ToolError("keywords only says what to leave out. Add at least one word to look for, e.g. cybersecurity -hardware.");
+  const terms = wanted.map(t => t.term);
+  const excluded = [...new Set(out.map(t => t.text))];
+  if (excluded.length) say(`Notices that mention ${excluded.map(t => JSON.stringify(t)).join(" or ")} in the title or description were left out, with those that hold a word of the same root.`);
   // FTS5 does not take an implicit AND next to a parenthesized group: '("c130" OR "c 130") "x"' is a syntax error.
   const joiner = terms.some(t => t.startsWith("(")) ? " AND " : " ";
-  return {match: terms.length ? terms.join(joiner) : undefined, droppedOperators, strippedTokens};
+  const match = terms.length ? terms.join(joiner) : undefined;
+  // One NOT over all of them: a chain of NOTs nests, and FTS5 limits the depth.
+  return {match: match && out.length ? `(${match}) NOT (${[...new Set(out.map(t => t.term))].join(" OR ")})` : match,
+    droppedOperators, strippedTokens, excluded, exclusionNotes};
 }
 
 export function ftsQuery(
@@ -373,6 +433,8 @@ interface Query {
   params: unknown[];
   fts: boolean;
   notes: string[];
+  /** Where the archive-day rule (notArchivedOnSamClause) sits in where and params, when the search applies it. */
+  archiveCut?: {where: number; param: number};
 }
 
 interface QueryOptions {
@@ -974,7 +1036,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   const q: Query = {from: `${table} o`, where: [], params: [], fts: false, notes: []};
   const keywords = str(args, "keywords");
   if (keywords !== undefined) {
-    const {match, droppedOperators, strippedTokens} = parseFtsQuery(keywords);
+    const {match, droppedOperators, strippedTokens, exclusionNotes} = parseFtsQuery(keywords);
     if (!match) throw new ToolError("keywords has no searchable words.");
     q.from = `${ftsTable} JOIN ${table} o ON o.rowid = ${ftsTable}.rowid`;
     q.where.push(`${ftsTable} MATCH ?`);
@@ -986,6 +1048,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     if (strippedTokens.length) {
       q.notes.push(`Special characters were stripped from keyword token${strippedTokens.length > 1 ? "s" : ""} (${strippedTokens.join(", ")}), which may broaden matches.`);
     }
+    q.notes.push(...exclusionNotes);
   }
   const types = list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES);
   if (keywords !== undefined && types.some(t => NO_RESPONSE_TYPES.includes(t))) q.notes.push(KEYWORD_AWARDEE_NOTE);
@@ -1061,6 +1124,7 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     // as active until the next file moves it to the archive (December 2026: SPMYM4-27-Q-0866, archive date
     // 2026-12-21, archived on SAM.gov at 01:07 Eastern, still served all day as an open solicitation).
     const cut = notArchivedOnSamClause(now);
+    q.archiveCut = {where: q.where.length, param: q.params.length};
     q.where.push(cut.sql);
     q.params.push(...cut.params);
   }
@@ -1092,6 +1156,25 @@ function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
     q.notes.push("Notices whose response deadline has passed and undated notices posted over a year ago are excluded (award notices and justifications are kept). A notice whose deadline is before its posted date, a SAM.gov data error, is kept like an undated notice if it was posted within the past year. Set include_past_deadlines to true to include them.");
   }
   return q;
+}
+
+/** The active-only count and, in the same pass, how many otherwise matching notices the archive-day rule hides
+ *  (archive_day): the rule moves from the WHERE clause into the counted columns. `hidden` is its opposite. */
+function countWithArchiveDay(q: Query, now: Date): {where: string; params: unknown[]; hidden: string; n: string} {
+  if (!q.archiveCut) return {where: whereSql(q), params: q.params, hidden: "0", n: "COUNT(*) AS n"};
+  const {where, param} = q.archiveCut;
+  const hidden = `o.archive_date <= '${easternDate(now)}'`;
+  const day = `COUNT(CASE WHEN ${hidden} THEN 1 END)`;
+  return {
+    where: whereSql({...q, where: q.where.filter((_, i) => i !== where)}),
+    params: q.params.filter((_, i) => i !== param),
+    hidden, n: `COUNT(*) - ${day} AS n, ${day} AS archive_day`,
+  };
+}
+
+function archiveDayNote(n: number): string | undefined {
+  if (!n) return undefined;
+  return `${n} more matching ${n === 1 ? "notice is" : "notices are"} left out because ${n === 1 ? "its archive date has" : "their archive dates have"} come (award notices and justifications too): SAM.gov archives a notice early on that date. Set include_archived to true to see ${n === 1 ? "it" : "them"}, along with notices archived earlier.`;
 }
 
 const whereSql = (q: Query) => (q.where.length ? " WHERE " + q.where.join(" AND ") : "");
@@ -1331,9 +1414,9 @@ function officeStateHint(state: string | undefined, rows: Row[] | undefined): st
  * justifications, which take no responses. Count them so answers can say so. */
 const NO_RESPONSE_SQL_LIST = NO_RESPONSE_TYPES.map(t => `'${t.replace(/'/g, "''")}'`).join(", ");
 
-function noResponseSelect(args: Args, skip = false): string {
+function noResponseSelect(args: Args, skip = false, hidden = "0"): string {
   if (skip || list(args, "notice_types", /./, "a SAM.gov notice type", NOTICE_TYPES).length) return "";
-  return `, COALESCE(SUM(CASE WHEN o.notice_type IN (${NO_RESPONSE_SQL_LIST}) THEN 1 ELSE 0 END), 0) AS nr`;
+  return `, COALESCE(SUM(CASE ${hidden === "0" ? "" : `WHEN ${hidden} THEN 0 `}WHEN o.notice_type IN (${NO_RESPONSE_SQL_LIST}) THEN 1 ELSE 0 END), 0) AS nr`;
 }
 
 function noResponseNote(n: number, total: number): string | undefined {
@@ -1671,8 +1754,9 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
   if (!includeArchived || !historyDb) {
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
+    const counted = countWithArchiveDay(q, now);
     const {asOf, incomplete, results: [count, page, officeRows]} = await readSnapshot(db, now, [
-      db.prepare(`SELECT COUNT(*) AS n${noRespSelect} FROM ${facetFrom(q, args, false)}${where}`).bind(...q.params),
+      db.prepare(`SELECT ${counted.n}${noResponseSelect(args, false, counted.hidden)} FROM ${facetFrom(q, args, false)}${counted.where}`).bind(...counted.params),
       buildActiveRowsStmt(where, limit, offset, false),
       office?.statement,
     ]);
@@ -1681,7 +1765,8 @@ async function searchOpportunitiesOnce(db: Database, args: Args, now = new Date(
     const hint = officeStateHint(office?.state, officeRows);
     const noResponse = Number(count?.[0]?.nr ?? 0);
     const {notes: freshnessNotes, ...freshness} = opportunityFreshness(asOf, now, incomplete);
-    const notes = [...q.notes, ...freshnessNotes];
+    const archiveDay = archiveDayNote(Number(count?.[0]?.archive_day ?? 0));
+    const notes = [...q.notes, ...(archiveDay ? [archiveDay] : []), ...freshnessNotes];
     if (includeArchived && !historyDb) notes.push("Archived notice history is not configured on this instance; showing active notices only.");
     const typeNote = noResponseNote(noResponse, total);
     if (typeNote) notes.push(typeNote);
@@ -2107,7 +2192,9 @@ async function withSpellingSuggestions<T extends {total_matches: number; notes: 
   const kw = typeof args.keywords === "string" ? args.keywords : "";
   if (!kw.trim() || result.total_matches >= FEW_MATCHES) return result;
   if (result.notes.some(n => /read as a solicitation number/.test(n))) return result;
-  const suggestions = keywordSuggestions(kw);
+  // A suggestion must leave out the same words the keywords do.
+  const leftOut = (text: string) => parseFtsQuery(text).excluded.join("\n");
+  const suggestions = keywordSuggestions(kw).filter(text => leftOut(text) === leftOut(kw));
   if (!suggestions.length) return result;
   const archived = bool(args, "include_archived");
   const shown: string[] = [];
@@ -2520,9 +2607,13 @@ export async function getOpportunity(
     // Prefer the solicitation (or other current notice) over the award
     // notices and justifications that share its number.
     const awardFirst = `notice_type IN (${NO_RESPONSE_TYPES.map(() => "?").join(", ")})`;
-    activeHit = `SELECT * FROM opportunities WHERE solicitation_number = ? COLLATE NOCASE ORDER BY is_latest DESC, ${awardFirst}, posted_at DESC LIMIT 1`;
-    histHit = `SELECT * FROM archived_opportunities WHERE solicitation_number = ? COLLATE NOCASE ORDER BY is_latest DESC, ${awardFirst}, posted_at DESC LIMIT 1`;
-    hitParams = [sol, ...NO_RESPONSE_TYPES];
+    // The number as typed first, then its other spellings, with and without dashes, as search_opportunities reads it.
+    const forms = solicitationNumberForms(sol);
+    const match = solicitationMatchSql("solicitation_number", forms.length);
+    const asTyped = forms.length > 1 ? "solicitation_number = ? COLLATE NOCASE DESC, " : "";
+    activeHit = `SELECT * FROM opportunities WHERE ${match} ORDER BY ${asTyped}is_latest DESC, ${awardFirst}, posted_at DESC LIMIT 1`;
+    histHit = `SELECT * FROM archived_opportunities WHERE ${match} ORDER BY ${asTyped}is_latest DESC, ${awardFirst}, posted_at DESC LIMIT 1`;
+    hitParams = [...forms, ...(asTyped ? [sol] : []), ...NO_RESPONSE_TYPES];
   } else {
     throw new ToolError("Pass notice_id or solicitation_number.");
   }
@@ -2692,9 +2783,18 @@ export async function getOpportunity(
   const olderRes = olderSettled.status === "fulfilled" ? olderSettled.value : null;
   let degradedShards = (histSettled.status === "rejected" ? 1 : 0) + (olderSettled.status === "rejected" ? 1 : 0);
 
-  const actRow = activeRes.results[0];
-  const histRow = histBatch?.[0]?.results?.[0];
-  const olderRow = olderRes?.results?.[0];
+  let actRow = activeRes.results[0];
+  let histRow = histBatch?.[0]?.results?.[0];
+  let olderRow = olderRes?.results?.[0];
+  if (id === undefined && sol !== undefined) {
+    // A notice filed under the number as typed, active or archived, is the answer; one filed under another
+    // spelling of it only when there is none.
+    const typed = (r: Row | undefined): boolean => String(r?.solicitation_number ?? "").toUpperCase() === sol.toUpperCase();
+    if ([actRow, histRow, olderRow].some(r => r?.notice_id && typed(r))) {
+      const keep = <T extends Row | undefined>(r: T): T => !r?.notice_id || typed(r) ? r : {...r, notice_id: null};
+      [actRow, histRow, olderRow] = [keep(actRow), keep(histRow), keep(olderRow)];
+    }
+  }
   let changeRows = (histBatch?.[1]?.results ?? []) as Row[];
   // If active missed and an archive shard failed, propagate the archive error rather than returning a false not-found.
   if (!actRow?.notice_id && !histRow?.notice_id && !olderRow?.notice_id) {
@@ -3013,9 +3113,10 @@ async function summarizeOpportunitiesOnce(db: Database, args: Args, now = new Da
     const where = whereSql(q);
     const office = officeStateQuery(db, args, now);
     const actFacetFrom = facetFrom(q, args, false);
+    const counted = countWithArchiveDay(q, now);
     const {asOf, incomplete, results: [groupRows, countRows, officeRows]} = await readSnapshot(db, now, [
       db.prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM ${actFacetFrom}${where} GROUP BY value ORDER BY ${byMonth ? "value DESC" : "count DESC, value"} LIMIT ?`).bind(...q.params, top),
-      db.prepare(`SELECT COUNT(*) AS n, COUNT(DISTINCT ${column}) + MAX(${column} IS NULL) AS g${noRespSelect} FROM ${actFacetFrom}${where}`).bind(...q.params),
+      db.prepare(`SELECT ${counted.n}, COUNT(DISTINCT CASE WHEN ${counted.hidden} THEN NULL ELSE ${column} END) + MAX(CASE WHEN ${counted.hidden} THEN 0 ELSE ${column} IS NULL END) AS g${noResponseSelect(args, groupBy === "notice_type", counted.hidden)} FROM ${actFacetFrom}${counted.where}`).bind(...counted.params),
       office?.statement,
     ]);
     const groups = (groupRows ?? []) as {value: string | null; count: number}[];
@@ -3037,7 +3138,7 @@ async function summarizeOpportunitiesOnce(db: Database, args: Args, now = new Da
       other_count: total - shown,
       data_as_of: asOf,
       ...freshness,
-      notes: [...q.notes, ...freshnessNotes, ...[archUnavailable, typeNote, monthNote, hint, total === 0 ? (await agencyMissNote(db, [str(args, "agency", 200) ?? ""]))?.note : undefined].filter((n): n is string => !!n)],
+      notes: [...q.notes, ...[archiveDayNote(Number(count?.archive_day ?? 0))].filter((n): n is string => !!n), ...freshnessNotes, ...[archUnavailable, typeNote, monthNote, hint, total === 0 ? (await agencyMissNote(db, [str(args, "agency", 200) ?? ""]))?.note : undefined].filter((n): n is string => !!n)],
       source: SOURCE,
     };
   }
