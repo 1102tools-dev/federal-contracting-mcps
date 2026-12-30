@@ -146,13 +146,25 @@ def test_grants_gov_attachments_job_failed_or_stopped(tmp_path: Path) -> None:
             ({"ok": True, "last_ok_at": "2026-12-30T11:20:00Z"}, []),
             ({"ok": True, "last_ok_at": "2026-12-29T09:00:00Z"}, ["grants-gov-attachments: last good run 2026-12-29T09:00:00Z"]),
             ({"ok": False, "last_ok_at": "2026-12-30T11:20:00Z", "problems": ["Stop: HTTP 429"]},
-             ["grants-gov-attachments: last run failed: Stop: HTTP 429"])):
+             ["grants-gov-attachments: last run failed: Stop: HTTP 429"]),
+            # Going now; then the same status once no run can still be going: it was killed.
+            ({"ok": False, "last_ok_at": "2026-12-30T11:20:00Z", "running_since": "2026-12-31T11:00:00Z", "problems": ["the run did not finish"]}, []),
+            ({"ok": False, "last_ok_at": "2026-12-28T11:20:00Z", "running_since": "2026-12-31T11:00:00Z", "problems": ["the run did not finish"]},
+             ["grants-gov-attachments: last good run 2026-12-28T11:20:00Z"]),
+            ({"ok": False, "last_ok_at": "2026-12-30T17:20:00Z", "running_since": "2026-12-31T07:00:00Z", "problems": ["the run did not finish"]},
+             ["grants-gov-attachments: last run failed: the run did not finish"]),
+            # One opportunity failing now and then is not reported; the same one run after run is.
+            ({"ok": True, "last_ok_at": "2026-12-31T11:20:00Z", "failing": [
+                {"opportunity": 7, "runs": 4, "error": "ValueError: bad", "since": "2026-12-29T11:00:00Z"},
+                {"opportunity": 8, "runs": 3, "error": "x", "since": "2026-12-30T11:00:00Z"}]},
+             ["grants-gov-attachments: opportunity 7 keeps failing (since 2026-12-29): ValueError: bad"])):
         status.write_text(json.dumps(held))
         assert ch.grants_gov_attachments_problems(tmp_path, now) == problems
     status.write_text("{")
     problems = ch.grants_gov_attachments_problems(tmp_path, now)
     assert problems == ["grants-gov-attachments: status.json unreadable (JSONDecodeError)"]
     assert ch.area(problems[0])[0] == ch.area("unit grants-gov-attachments-sync.service failed")[0] == "Grants.gov attachments"
+    assert ch.area("unit grants-gov-attachments-copy-check.service failed")[0] == "Grants.gov attachments backup"
 
 
 def test_decide_alerts_on_new_problems_reminds_and_clears_quietly() -> None:

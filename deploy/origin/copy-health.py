@@ -46,7 +46,10 @@ check runs on the origin server itself and looks for:
   GRANTS_GOV_MAX_FILE_AGE_DAYS old, or its D1 backup (d1-status.json, written by
   load_grants_gov.py) more than GRANTS_GOV_D1_MAX_LAG_DAYS behind it
 - Grants.gov attachments job (grants-gov-attachments-sync.service), after its first run:
-  status.json ok:false, or no good run for GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS
+  status.json ok:false (a run still going is given GRANTS_GOV_ATTACHMENTS_RUN_HOURS), no good run
+  for GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS, or one opportunity that failed
+  GRANTS_GOV_ATTACHMENTS_FAILING_RUNS runs in a row. Its daily comparison with the copy on Cloudflare
+  (grants-gov-attachments-copy-check.service) shows here as a failed unit
 - SAM.gov API key (shared by the entity updates and the attachments job): expiring within
   SAM_KEY_WARN_DAYS days, or expired. The date is SAM_API_KEY_EXPIRES from this check's
   environment, else key_expires from either job's status.json (each reads it from the
@@ -113,6 +116,8 @@ EXCLUSIONS_MAX_FILE_AGE_DAYS = 1
 GRANTS_GOV_MAX_FILE_AGE_DAYS = 3  # posted daily about 09:40 UTC; a date counts from the end of its day
 GRANTS_GOV_D1_MAX_LAG_DAYS = 1
 GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS = 50  # one good run a day, after the daily file
+GRANTS_GOV_ATTACHMENTS_RUN_HOURS = 4.5  # its unit ends a run after 4
+GRANTS_GOV_ATTACHMENTS_FAILING_RUNS = 4  # two days of runs
 # Both jobs stop when the SAM.gov API key expires; SAM.gov sends no reminder, so warn this far ahead.
 SAM_KEY_WARN_DAYS = 30
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
@@ -573,13 +578,19 @@ def grants_gov_attachments_problems(var: Path, now: dt.datetime) -> list[str]:
         status = json.loads(path.read_text())
         days = age_days(status.get("last_ok_at"), now)
         why = "; ".join(str(problem)[:200] for problem in status.get("problems") or [])
+        failing = [one for one in status.get("failing") or [] if one.get("runs", 0) >= GRANTS_GOV_ATTACHMENTS_FAILING_RUNS]
     except (OSError, ValueError, TypeError, AttributeError) as e:
         return [f"grants-gov-attachments: status.json unreadable ({type(e).__name__})"]
-    if status.get("ok") is not True:
-        return [f"grants-gov-attachments: last run failed: {why or 'no reason given'}"]
-    if days is None or days * 24 > GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS:
-        return [f"grants-gov-attachments: last good run {status.get('last_ok_at') or 'unknown'}"]
-    return []
+    out = []
+    for one in failing:
+        out.append(f"grants-gov-attachments: opportunity {one.get('opportunity')} keeps failing "
+                   f"(since {str(one.get('since'))[:10]}): {str(one.get('error'))[:160]}")
+    going = age_days(status.get("running_since"), now)
+    if status.get("ok") is not True and (going is None or going * 24 > GRANTS_GOV_ATTACHMENTS_RUN_HOURS):
+        out.insert(0, f"grants-gov-attachments: last run failed: {why or 'no reason given'}")
+    elif days is None or days * 24 > GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS:
+        out.insert(0, f"grants-gov-attachments: last good run {status.get('last_ok_at') or 'unknown'}")
+    return out
 
 
 def disabled_files(var: Path) -> list[str]:
@@ -745,6 +756,8 @@ AREAS = (
     ("acquisition-gov", "Acquisition.gov data update", "Lookups still answer, from the last good copy."),
     ("grants-gov D1 backup", "Grants.gov backup on Cloudflare", "Nobody is affected: the server is answering. If it went down now, "
                                                                "answers would come from older data or not at all."),
+    ("grants-gov-attachments-copy-check", "Grants.gov attachments backup", "Nobody is affected: the server is answering. The copy on "
+                                          "Cloudflare that stands in for it does not match."),
     ("grants-gov-attachments", "Grants.gov attachments", "Searches still work. New or changed attachments may be missing until the next good run."),
     ("grants-gov", "Grants.gov data update", "Lookups still answer, from the last good copy."),
     ("mcp-origin-update", "Automatic server updates", "New releases may not be going live."),

@@ -1,0 +1,12 @@
+[Unit]
+Description=Compare the Grants.gov attachments with their copy on Cloudflare every day
+
+[Timer]
+# After the day's first run (11:00 UTC); one that is still going is waited for.
+OnCalendar=*-*-* 12:30:00 UTC
+Persistent=true
+RandomizedDelaySec=120s
+Unit=grants-gov-attachments-copy-check.service
+
+[Install]
+WantedBy=timers.target
