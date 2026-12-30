@@ -14,6 +14,7 @@ import concurrent.futures
 import contextlib
 import ctypes
 import errno
+import hashlib
 import json
 import mmap
 import os
@@ -107,6 +108,11 @@ NOTICES_ALLOWED_TABLES = frozenset({
 # The index, and the notices beside it, whose columns the filters are about.
 INDEX_ALLOWED_TABLES = NOTICES_ALLOWED_TABLES | {
     "archived_opportunities",
+    "archived_opportunities_fts",
+    "archived_opportunities_fts_data",
+    "archived_opportunities_fts_idx",
+    "archived_opportunities_fts_docsize",
+    "archived_opportunities_fts_config",
     "texts",
     "passages",
     "passages_text",
@@ -258,6 +264,34 @@ def _match_spans(marked: str, own: int) -> str:
     return json.dumps(spans, separators=(",", ":"))
 
 
+_LETTERS = re.compile(r"[^\W\d_]+")
+# A box that is not ticked, then at most a number and four words up to the match: "[ ] (2) Women-owned small business".
+_UNTICKED = re.compile(r"(?:[\u2610\u25a1\u25fb\uf06f]|\[\s*\]|\(\s+\)|(?<!_)_{2,}+)[\s(]*(?:\(?\d+\)?[\s,.]*)?(?:[\w.,()/-]+\s+){0,4}\Z")
+# How far back a box is looked for. Forms have lines of thousands of underscores and dots.
+UNTICKED_CHARS = 200
+# Inside a file path, a web address or an email address: C:\Drawings\..., agency.example.com, help@example.com.
+_ADDRESS_BEFORE, _ADDRESS_AFTER = re.compile(r"(?:[\\@_]|\w\.)\Z"), re.compile(r"[\\@_]|\.\w")
+WORDS_EACH_SIDE, WORDS_ONE_SIDE = 4, 8
+
+
+def _wording(marked: str) -> str:
+    """What tells whether two passages say the same around their first match, from a snippet() with MATCH_OPEN and MATCH_CLOSE.
+    First "x" when the match is an option of a form whose box is not ticked, or part of a path or an address, else a space.
+    Then one to three keys of 12 characters: of the 4 words on each side, the 8 before and the 8 after (left out where there
+    are fewer). Words are letters only, without case, so numbers, dates and punctuation make no difference."""
+    before, _, rest = marked.partition(MATCH_OPEN)
+    after = rest.partition(MATCH_CLOSE)[2].replace(MATCH_OPEN, "").replace(MATCH_CLOSE, "")
+    aside = _UNTICKED.search(before[-UNTICKED_CHARS:]) or _ADDRESS_BEFORE.search(before[-2:]) or _ADDRESS_AFTER.match(after)
+    left, right = _LETTERS.findall(before.lower()), _LETTERS.findall(after.lower())
+    runs = [["b", *left[-WORDS_EACH_SIDE:], "#", *right[:WORDS_EACH_SIDE]]]
+    if len(left) >= WORDS_ONE_SIDE:
+        runs.append(["l", *left[-WORDS_ONE_SIDE:]])
+    if len(right) >= WORDS_ONE_SIDE:
+        runs.append(["r", *right[:WORDS_ONE_SIDE]])
+    keys = "".join(hashlib.blake2b(" ".join(run).encode("utf-8", "replace"), digest_size=6).hexdigest() for run in runs)
+    return ("x" if aside else " ") + keys
+
+
 def _index_connection() -> sqlite3.Connection:
     """A connection to the attachment index with the notices (and the archive) attached. A new one for each request: the
     job puts a whole new file in place, and one kept open would hold on to the old one."""
@@ -276,6 +310,7 @@ def _index_connection() -> sqlite3.Connection:
             conn.execute(f"PRAGMA mmap_size = {MMAP_SIZE_BYTES}")
         conn.create_function("unpack", 1, _unpack, deterministic=True)
         conn.create_function("match_spans", 2, _match_spans, deterministic=True)
+        conn.create_function("wording", 1, _wording, deterministic=True)
         conn.set_authorizer(_authorizer(INDEX_ALLOWED_TABLES))
     except BaseException:
         conn.close()

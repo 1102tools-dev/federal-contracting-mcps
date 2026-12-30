@@ -1,6 +1,7 @@
 // fixtures/attachment-index/index.sqlite is made by the job's own code from bundles.json there
 // (tests/test_sam_attachments_index.py, which also checks that it is what that code makes).
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import {readFileSync} from "node:fs";
 import {DatabaseSync} from "node:sqlite";
 import {beforeEach, test} from "node:test";
@@ -13,15 +14,27 @@ import {buildQuery} from "../src/tools.ts";
 
 const at = (path: string) => new URL(path, import.meta.url);
 const [A, B, C, D, E] = [..."abcde"].map(letter => letter.repeat(32));
+const [N1, N2, N3, N4, N5, N6, N7, N8] = [..."12345678"].map(digit => digit.repeat(32));
 const bundles = JSON.parse(readFileSync(at("fixtures/attachment-index/bundles.json"), "utf8"));
 const shownText = (notice: string, file: number) => cleanAttachmentText(bundles[notice].files[file].text);
 
-/** The origin server's connection (_index_connection in deploy/origin/sam-history/server.py). */
-function origin(): Database & {asked: string[]; sqlite: DatabaseSync} {
+/** _wording in deploy/origin/sam-history/server.py, whose own cases are in tests/test_sam_attachments_index.py. */
+function wording(marked: string): string {
+  const [before, ...rest] = marked.split(MARKS[0]);
+  const after = rest.join("").split(MARKS[1]).slice(1).join("");
+  const words = (part: string) => part.toLowerCase().match(/\p{L}+/gu) ?? [];
+  const [left, right] = [words(before), words(after)];
+  const runs = [["b", ...left.slice(-4), "#", ...right.slice(0, 4)], ...(left.length < 8 ? [] : [["l", ...left.slice(-8)]]), ...(right.length < 8 ? [] : [["r", ...right.slice(0, 8)]])];
+  return (/\[\s*\]\s*(?:\(\d+\)\s*)?(?:\S+\s+){0,4}$/.test(before) ? "x" : " ") + runs.map(run => createHash("sha256").update(run.join(" ")).digest("hex").slice(0, 12)).join("");
+}
+
+/** The origin server's connection (_index_connection in deploy/origin/sam-history/server.py). Titles are "x" but for these. */
+function origin(titles: Record<string, string> = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
   const sqlite = new DatabaseSync(":memory:");
   const [open, close] = MARKS;
   sqlite.exec("PRAGMA trusted_schema = ON");
   sqlite.function("unpack", {deterministic: true}, packed => inflateSync(packed as Uint8Array).toString());
+  sqlite.function("wording", {deterministic: true}, marked => wording(String(marked)));
   sqlite.function("match_spans", {deterministic: true}, (marked, own) => {
     const spans: number[] = [];
     let place = 0;
@@ -36,10 +49,11 @@ function origin(): Database & {asked: string[]; sqlite: DatabaseSync} {
   sqlite.exec(`ATTACH '${at("fixtures/attachment-index/index.sqlite").pathname}' AS idx; ATTACH ':memory:' AS active; ATTACH ':memory:' AS archive`);
   for (const [name, file] of [["active", "../schema.sql"], ["archive", "../history-schema.sql"]]) {
     const table = name === "active" ? "opportunities" : "archived_opportunities";
-    sqlite.exec(readFileSync(at(file), "utf8").match(new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\([\\s\\S]*?\\n\\);`))![0].replace("EXISTS ", `EXISTS ${name}.`));
+    for (const kind of [`TABLE IF NOT EXISTS ${table} \\(`, `VIRTUAL TABLE IF NOT EXISTS ${table}_fts USING`])
+      sqlite.exec(readFileSync(at(file), "utf8").match(new RegExp(`CREATE ${kind}[\\s\\S]*?\\n\\);`))![0].replace("EXISTS ", `EXISTS ${name}.`));
   }
   const add = (table: string, id: string, naics: string, posted: string) => {
-    const row: Record<string, string | number> = {notice_id: id, is_latest: 1, naics_code: naics, posted_date: posted};
+    const row: Record<string, string | number> = {notice_id: id, is_latest: 1, naics_code: naics, posted_date: posted, title: titles[id] ?? "x"};
     const names = sqlite.prepare(`SELECT name, "notnull" AS needed FROM pragma_table_info('${table}')`).all().filter(({name, needed}) => needed || String(name) in row).map(({name}) => String(name));
     sqlite.prepare(`INSERT INTO ${table} (${names}) VALUES (${names.map(() => "?")})`).run(...names.map(name => row[name] ?? "x"));
   };
@@ -49,6 +63,8 @@ function origin(): Database & {asked: string[]; sqlite: DatabaseSync} {
   add("archived_opportunities", C, "541512", "2026-12-01");
   add("archived_opportunities", D, "541512", "2026-10-01");
   add("opportunities", E, "541512", "2026-12-10");
+  for (const [i, id] of [N1, N2, N3, N4, N5, N6, N7, N8].entries()) add("opportunities", id, `11${i + 1}000`, `2026-12-${20 - i}`);
+  for (const table of ["opportunities", "archived_opportunities"]) sqlite.exec(`INSERT INTO ${table}_fts (${table}_fts) VALUES ('rebuild')`);
   const asked: string[] = [];
   const statement = (sql: string, values: any[]) => ({all: async () => {asked.push(sql); return {results: sqlite.prepare(sql).all(...values)};}});
   return {asked, sqlite, prepare: sql => ({bind: (...values) => statement(sql, values) as any}), batch: async all => Promise.all(all.map(one => one.all()))};
@@ -131,12 +147,10 @@ test("across notices: one result each, with its files, pages and places", async 
   assert.deepEqual((await across("hovercraft")).notices, []);
 });
 
-test("across notices: every word in one file, those on one page first; a minus leaves out files", async () => {
+test("across notices: every word in one file; a minus leaves out files", async () => {
   // form.txt has both words, and is attached to three notices.
   assert.deepEqual(ids(await across("contractor insurance")).sort(), [A, B, E]);
   assert.deepEqual(ids(await across("architecture insurance")), []);  // A has them, in two files
-  const apart = await across("quantum submarine");
-  assert.deepEqual([ids(apart), apart.notices[0].apart], [[C], true]);
   assert.deepEqual(ids(await across('"small business" -women')), [E]);  // in its letter; its form has the word
   assert.deepEqual(ids(await across("contractor -insurance")), [A]);
 });
@@ -168,6 +182,75 @@ test("across notices: a word on too many pages to rank by gives the newest first
   assert.deepEqual([found.order, found.total, found.notices.map(({notice_id, repeat, apart}) => [notice_id, repeat, apart])],
     ["newest", 3, [[B, false, false], [A, false, false], [E, true, false]]]);
   assert.ok(found.notices[1].files[0].snippet.includes("contractor"));
+  assert.deepEqual(ids(await across("contractor", {rankedPages: 1}, origin({[A]: "Contractor"}))), [B, A, E]);
+});
+
+test("across notices: words only on different pages are left out and counted, unless the title has half of them", async () => {
+  // C has "quantum" on page 1 and "submarine" on page 2.
+  const none = await across("quantum submarine");
+  assert.deepEqual([none.notices, none.total, none.repeats, none.apart_left_out, none.order], [[], 0, 0, 1, "best"]);
+  const both = await across("quantum submarine", {archived: {where: [`o.notice_id = '${D}'`], params: []}});
+  assert.deepEqual([ids(both), both.total, both.apart_left_out], [[D], 1, 1]);  // D has them together
+  const past = await across("quantum submarine", {archived: {where: [`o.notice_id = '${D}'`], params: []}, offset: 1});
+  assert.deepEqual([past.notices, past.total, past.apart_left_out], [[], 1, 1]);
+  const titled = await across("quantum submarine", {}, origin({[C]: "Submarines"}));
+  assert.deepEqual(titled.notices.map(({notice_id, apart, same_wording}) => [notice_id, apart, same_wording]), [[C, true, null]]);
+  assert.deepEqual([titled.total, titled.apart_left_out], [1, 0]);
+  assert.equal((await across("quantum submarine contractor", {}, origin({[C]: "Submarines"}))).total, 0);
+  assert.equal((await across("quantum computing submarine", {}, origin({[C]: "Submarines"}))).apart_left_out, 1);  // a third is too few
+});
+
+test("across notices: one result for each wording comes first, and notices with nothing of their own last", async () => {
+  // Notices 1 to 6, and four that are in the index only, have the same clause in files that differ. 5 and 6 also have a
+  // page of their own, 5's with an empty box, and 7 has only its own words.
+  const found = await across("drone");
+  assert.deepEqual([found.total, found.repeats], [7, 3]);
+  assert.deepEqual(found.notices.map(({notice_id, repeat, same_wording}) => [notice_id, repeat, same_wording]),
+    [[N7, false, 0], [N6, false, 0], [N1, false, 9], [N5, false, 0], [N2, true, 9], [N3, true, 9], [N4, true, 9]]);
+  const own = (id: string) => found.notices.find(({notice_id}) => notice_id === id)!;
+  // Shown by the page that is its own, not by the clause, even where the clause scores higher (5).
+  assert.deepEqual([own(N5).files[0].page, own(N6).files[0].page], [2, 2]);
+  assert.match(own(N6).files[0].snippet, /radio tower/);
+  // Notices the filters leave out still count as having the wording.
+  const [one] = (await across("drone", {active: filters({naics_codes: ["112"]})})).notices;
+  assert.deepEqual([one.notice_id, one.repeat, one.same_wording], [N2, false, 9]);
+});
+
+test("across notices: the title, words close together, and boxes that are not ticked decide the order", async () => {
+  // Left alone, the newer or shorter one is first: the word counts the same in both.
+  assert.deepEqual(ids(await across("glider", {}, origin({[N7]: "Glider hangar"}))), [N7, N8]);
+  assert.deepEqual(ids(await across("glider", {}, origin({[N8]: "Canopies for gliders"}))), [N8, N7]);
+  assert.deepEqual(ids(await across("kiln brick")), [N1, N2]);
+  assert.deepEqual(ids(await across("kiln brick", {}, origin({[N2]: "Kiln brick"}))), [N2, N1]);
+  assert.deepEqual(ids(await across("trampoline")), [N4, N3]);  // 3 is newer, with an empty box
+});
+
+test("across notices: an archived notice's title counts too", async () => {
+  const words = {archived: filters({}, true)};
+  assert.deepEqual(ids(await across('"zero trust architecture"', words, origin({[A]: "Zero trust architecture"}))), [A, D]);
+  assert.deepEqual(ids(await across('"zero trust architecture"', words, origin({[D]: "Zero trust architecture"}))), [D, A]);
+  // Another notice's title is not taken for it, though rows of the two tables have the same numbers.
+  const plain = await across('"zero trust architecture"', words);
+  for (const other of [B, C]) assert.deepEqual(ids(await across('"zero trust architecture"', words, origin({[other]: "Zero trust architecture"}))), ids(plain));
+});
+
+test("across notices: past the pages that are compared, notices are still listed, never taken for words apart", async () => {
+  const found = await across("drone", {comparedPages: 1});
+  assert.deepEqual([found.total, found.apart_left_out, found.notices.filter(({apart}) => apart).length], [7, 0, 0]);
+  assert.equal(found.notices.filter(({same_wording}) => same_wording === null).length, 6);
+  // The pages of notices that pass the filters go first.
+  assert.notEqual((await across("drone", {comparedPages: 1, active: filters({naics_codes: ["112"]})})).notices[0].same_wording, null);
+  const several = await across("covered drone", {comparedPages: 1});
+  assert.deepEqual([several.total, several.apart_left_out], [6, 0]);
+});
+
+test("across notices: at most 10 words, as typed", async () => {
+  const words = (n: number) => Array.from({length: n}, (_, i) => `word${i}`).join(" ");
+  // New versions of SQLite refuse a query that reads its steps too often, and it must not grow with the words.
+  assert.equal((await across(`${words(10)} -other`, {active: filters({naics_codes: ["11"], agency: "NASA"}), archived: filters({}, true)})).total, 0);
+  await assert.rejects(across(words(11)), RangeError);
+  const terms = {words: [{word: "drone", match: '("drone" OR "drones")'}], without: null};
+  await assert.rejects(acrossNotices(origin(), {terms, active: every, limit: 1, offset: 0}), RangeError);
 });
 
 test("across notices: files past those shown are named", async () => {
@@ -188,6 +271,10 @@ test("the origin server not answering is said, never shown as no matches", async
   assert.deepEqual([asked, boxHealth.downUntil], [["https://origin.test/notices/query attachments-index", "https://origin.test/notices/query attachments-index"], 0]);
   // A server from before the index has no such tables.
   for (const found of await ask(env(() => Response.json({error: "no such table: meta"}, {status: 400})))) assert.equal(found.state, "unavailable");
+  // Nor does one from before the ranking know this function; notice searches still go to it.
+  asked = [];
+  const [, ranked] = await ask(env(() => Response.json({error: "no such function: wording"}, {status: 400})));
+  assert.deepEqual([ranked.state, asked.length, boxHealth.downUntil], ["unavailable", 2, 0]);
   // Busy: it waits in line.
   let busy = 1;
   const waited = await insideNotice(attachmentIndexDb(env(() => (busy-- > 0 ? Response.json({error: "Origin busy; try again shortly."}, {status: 503})
