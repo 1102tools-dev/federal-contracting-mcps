@@ -2,7 +2,8 @@
 """
 SAM.gov Active Attachments -> Cloudflare R2 Extractor (Origin server).
 Streams active SAM.gov attachments into RAM (/tmp), extracts text (PDF/DOCX/DOC/XLSX/XLS/PPTX/RTF/TXT/ZIP),
-gzips one JSON bundle per notice directly to Cloudflare R2, and deletes raw binaries immediately.
+gzips one JSON bundle per notice directly to Cloudflare R2. The files themselves are kept as long as their text
+when the unit names a folder for them (Originals), else dropped once read.
 After the newly posted notices, a retry queue re-reads stale files and finishes time-limited notices
 (see README.md, "Retry queue").
 
@@ -85,7 +86,7 @@ EXTRACTOR_VERSION = 2
 RETENTION_DAYS = 90
 # The retry queue (notices with files to re-read, or links not read yet) runs after the newly posted
 # notices, inside its own time budget, and asks SAM.gov's public pages (never the API key) at most about
-# once a second. Oldest queued first.
+# once a second (order: run_queue).
 QUEUE_BUDGET_SECONDS = float(os.environ.get("SAM_ATTACHMENTS_QUEUE_BUDGET_SECONDS", "3600"))
 QUEUE_REQUEST_INTERVAL = 1.0
 QUEUE_RETRY_HOURS = 4          # a queued notice that made no progress waits this long times its attempts
@@ -97,6 +98,17 @@ INDEX_BUDGET_SECONDS = float(os.environ.get("SAM_ATTACHMENTS_INDEX_BUDGET_SECOND
 INDEX_REQUEST_INTERVAL = 0.3
 FLAG_BUDGET_SECONDS = 300
 SAM_PUBLIC_OPPS = "https://sam.gov/api/prod/opps"
+QUEUE_QUIET_UTC = os.environ.get("SAM_ATTACHMENTS_QUEUE_QUIET_UTC", "")  # "10:15-11:30": the queue starts no notice then
+RUN_HOURS = 4                  # between two runs (sam-attachments-sync.timer)
+REREAD_PAUSE_RUNS = 3          # runs without re-reading after SAM.gov throttled it
+# Queued to be read or bundled again although it was finished; everything else queued is unfinished.
+REREAD_SQL = "(COALESCE(reason, '') LIKE 'file:%' OR COALESCE(reason, '') = 'rebundle')"
+PREVIOUS_DAYS = 30             # how long replaced text is kept in blobs_prev
+# Original files (class Originals). Both attachments jobs use these; each unit names its own folder and limit.
+ORIGINALS_DIR = os.environ.get("ATTACHMENT_ORIGINALS_DIR", "")
+ORIGINALS_CAP_BYTES = int(float(os.environ.get("ATTACHMENT_ORIGINALS_CAP_GB") or 0) * 1e9)
+ORIGINALS_MIN_FREE = 0.20      # of the volume; below it none are added (the disk warning is at 15%)
+ORIGINALS_GRACE_DAYS = 7       # one whose notice is not recorded yet (a failed upload) is not pruned before this
 # A SAM search that ends this many notices short of its own total is an error, not a quiet success.
 SEARCH_SHORTFALL_LIMIT = 25
 
@@ -192,6 +204,118 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS blobs_requeue ON blobs(requeue) WHERE requeue IS NOT NULL")
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    # What a cached file's row was before it was replaced (save_previous).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS blobs_prev (
+            id INTEGER PRIMARY KEY, saved_at TEXT NOT NULL, sha256 TEXT NOT NULL, filename TEXT, ext TEXT, raw_bytes INTEGER,
+            text_chars INTEGER, pdf_pages INTEGER, scanned_pages INTEGER, status TEXT, text_gz BLOB,
+            extractor_version INTEGER, attempts INTEGER
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS blobs_prev_saved ON blobs_prev(saved_at)")
+
+
+_PREV_COLUMNS = ("sha256, filename, ext, raw_bytes, text_chars, pdf_pages, scanned_pages, status, text_gz, "
+                 "extractor_version, attempts")
+
+
+def save_previous(conn: sqlite3.Connection, sha: str) -> None:
+    """Keeps a cached file's text, status and reader version. Call before replacing them, in the same transaction."""
+    conn.execute(f"INSERT INTO blobs_prev (saved_at, {_PREV_COLUMNS}) SELECT ?, {_PREV_COLUMNS} FROM blobs WHERE sha256=?",
+                 (_now_iso(), sha))
+
+
+def restore_previous(conn: sqlite3.Connection, since: str) -> list[str]:
+    """Puts back every cached file replaced at or after `since` (ISO, UTC) as it was then, and returns their hashes.
+    Bundles are not rebuilt. What is replaced here is saved too, and doing it twice changes nothing more."""
+    rows = conn.execute("SELECT MIN(id), sha256 FROM blobs_prev WHERE saved_at >= ? GROUP BY sha256", (since,)).fetchall()
+    for prev_id, sha in rows:
+        save_previous(conn, sha)
+        conn.execute(f"INSERT OR REPLACE INTO blobs ({_PREV_COLUMNS}) SELECT {_PREV_COLUMNS} FROM blobs_prev WHERE id=?", (prev_id,))
+    conn.commit()
+    return [sha for _id, sha in rows]
+
+
+def prune_previous(conn: sqlite3.Connection) -> None:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=PREVIOUS_DAYS)).isoformat()
+    conn.execute("DELETE FROM blobs_prev WHERE saved_at < ?", (cutoff,))
+    conn.commit()
+
+
+def _root_device() -> int:
+    return os.stat("/").st_dev
+
+
+class Originals:
+    """Downloaded files as they came, one per content hash, in a folder on the data volume that only the job's user
+    can read. Off without a folder. Nothing here ends a run: when a file cannot be added (the limit, too little free
+    space, a write error, or the folder is missing or on the system disk) the rest of the run adds none, the journal
+    says why, and status() says keeping: false."""
+
+    def __init__(self, folder: str | None = None, cap_bytes: int | None = None) -> None:
+        folder = ORIGINALS_DIR if folder is None else folder
+        self.cap_bytes = ORIGINALS_CAP_BYTES if cap_bytes is None else cap_bytes
+        self.folder = None
+        self.keeping = False
+        self.kept = self.bytes = 0
+        if not folder:
+            return
+        try:
+            if os.stat(folder).st_dev == _root_device():
+                raise OSError("the folder is on the system disk")
+            for entry in os.scandir(folder):
+                if not entry.name.startswith("."):
+                    self.kept += 1
+                    self.bytes += entry.stat().st_size
+            self.folder, self.keeping = Path(folder), True
+        except OSError as e:
+            self._stop(str(e))
+
+    def _stop(self, why: str) -> None:
+        self.keeping = False
+        print(f"  [ORIGINALS] none are added in this run: {why}", flush=True)
+
+    def keep(self, data: bytes, sha: str) -> None:
+        if not self.keeping:
+            return
+        path, new = self.folder / sha, self.folder / f".{sha}.new"
+        try:
+            if path.exists():
+                os.utime(path)
+                return
+            if self.bytes + len(data) > self.cap_bytes:
+                return self._stop(f"the limit of {self.cap_bytes / 1e9:.0f} GB is reached")
+            disk = shutil.disk_usage(self.folder)
+            if disk.free - len(data) < ORIGINALS_MIN_FREE * disk.total:
+                return self._stop(f"under {ORIGINALS_MIN_FREE:.0%} of the volume is free")
+            with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(new, path)
+            self.kept += 1
+            self.bytes += len(data)
+        except OSError as e:
+            self._stop(f"{type(e).__name__}: {e}")
+
+    def prune(self, held: set[str]) -> None:
+        """Removes files whose text is no longer held (held: the hashes that are), and half-written ones."""
+        if self.folder is None:
+            return
+        cutoff = time.time() - ORIGINALS_GRACE_DAYS * 86400
+        try:
+            for entry in list(os.scandir(self.folder)):
+                if entry.name.startswith("."):
+                    os.unlink(entry.path)
+                elif entry.name not in held and (info := entry.stat()).st_mtime < cutoff:
+                    os.unlink(entry.path)
+                    self.kept -= 1
+                    self.bytes -= info.st_size
+        except OSError as e:
+            print(f"  [ORIGINALS] not pruned: {type(e).__name__}: {e}", flush=True)
+
+    def status(self) -> dict:
+        return {"kept": self.kept, "bytes": self.bytes, "cap_bytes": self.cap_bytes, "keeping": self.keeping}
 
 
 def extract_filename(headers: httpx.Headers, fallback: str) -> str:
@@ -1523,7 +1647,8 @@ def health_problems(stats: dict, newest: str | None, now: datetime, *, tripped: 
         problems.append(f"processed {changed} changed notices but uploaded 0 ({why})")
     if check_run and int(stats.get("search_shortfall", 0)) > SEARCH_SHORTFALL_LIMIT:
         problems.append(f"SAM search ended early: {stats['search_shortfall']} notices of the window were never returned")
-    if check_run and int(stats.get("queue_due", 0)) and not int(stats.get("queue_tried", 0)) and not tripped:
+    if (check_run and int(stats.get("queue_due", 0)) and not int(stats.get("queue_tried", 0)) and not tripped
+            and not stats.get("queue_quiet")):
         problems.append(f"retry queue has {stats['queue_due']} notices due but tried none")
     lag = posted_lag_days(newest, now)
     if lag is None:
@@ -1565,6 +1690,15 @@ def queue_coverage(conn: sqlite3.Connection, now: datetime) -> dict:
     }
 
 
+def reread_status(conn: sqlite3.Connection, now: datetime) -> dict:
+    """How far a re-read of files already read has come. Whoever starts one records its kind and counts as JSON in
+    meta 'reread'; until then the kind is null and the counts are 0."""
+    out = {"kind": None, "distinct_total": 0, "distinct_done": 0, "kept_old": 0, "not_downloadable": 0}
+    row = conn.execute("SELECT value FROM meta WHERE key='reread'").fetchone()
+    stored = json.loads(row[0]) if row else {}
+    return {**{k: stored.get(k, v) for k, v in out.items()}, "paused_until": reread_paused_until(conn, now)}
+
+
 def write_sync_status(
     r2_client: httpx.Client,
     cf_account: str,
@@ -1577,8 +1711,9 @@ def write_sync_status(
     tripped: bool = False,
     last_error: str | None = None,
     check_run: bool = True,
+    originals: Originals | None = None,
 ) -> dict:
-    """Write status.json (and R2 _status.json). ok is False when health_problems finds anything or
+    """Write status.json (and R2 _status.json, which is public: without LOCAL_STATUS). ok is False when health_problems finds anything or
     last_error is set; last_error then lists every problem. check_run=False skips the per-run test
     (for --write-status-only and crashed runs, which have no run counters)."""
     row_n = conn.execute(
@@ -1636,17 +1771,21 @@ def write_sync_status(
         "last_run_queue_completed": int(st.get("queue_completed", 0)),
         "last_run_reextracted": int(st.get("blobs_reextracted", 0)),
         "last_run_indexed": int(st.get("bundles_indexed", 0)),
+        "reread": reread_status(conn, now),
+        "originals": (originals or Originals()).status(),
     }
-    raw = json.dumps(payload, indent=2).encode("utf-8")
     try:
-        (BASE_DIR / "status.json").write_bytes(raw)
+        (BASE_DIR / "status.json").write_bytes(json.dumps(payload, indent=2).encode("utf-8"))
     except Exception:
         pass
+    raw = json.dumps({k: v for k, v in payload.items() if k not in LOCAL_STATUS}, indent=2).encode("utf-8")
     save_for_serving("_status.json", raw, "")
     if not upload_to_r2(r2_client, cf_account, r2_bucket, cf_token, "_status.json", raw, content_type="application/json"):
         print("  [WARN] could not upload _status.json to R2", flush=True)
     return payload
 
+
+LOCAL_STATUS = ("reread", "originals")  # in status.json only
 
 _RESOURCE_ID_RE = re.compile(r"/files/([0-9a-fA-F]{32})(?:/|$|\?)")
 
@@ -1683,6 +1822,7 @@ class RunContext:
         self.total_raw_bytes = 0
         self.total_gz_bytes = 0
         self.processed: set[str] = set()
+        self.originals = Originals()
         self.t0 = time.time()
 
     def pace(self, interval: float) -> None:
@@ -1748,6 +1888,7 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
             skipped.append({"filename": item_name, "status": "zip_skipped"})
             continue
         sha = hashlib.sha256(item_bytes).hexdigest()
+        ctx.originals.keep(item_bytes, sha)
         cached = reusable_blob(conn, sha, item_name, stats)
         if cached:
             stats["dedupe_hits"] += 1
@@ -1767,6 +1908,8 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
         else:
             attempts = (int(old[6] or 0) + 1) if old and (old[5] or 1) == EXTRACTOR_VERSION else 1
             t_gz = gzip.compress(text.encode("utf-8")) if text else b""
+            if old:
+                save_previous(conn, sha)
             conn.execute(
                 "INSERT OR REPLACE INTO blobs (sha256, filename, ext, raw_bytes, text_chars, pdf_pages, scanned_pages, status, "
                 "text_gz, extractor_version, attempts, requeue, checked) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
@@ -2078,8 +2221,22 @@ def fetch_public_notice(ctx: RunContext, nid: str) -> dict | None:
             "type": data2.get("type") or "", "posted": (d.get("postedDate") or "")[:10]}
 
 
+def queue_is_quiet(now: datetime | None = None) -> bool:
+    """Whether it is the time of day (QUEUE_QUIET_UTC) in which the queue starts no notice."""
+    start, _, end = QUEUE_QUIET_UTC.partition("-")
+    return start <= f"{now or datetime.now(timezone.utc):%H:%M}" < end
+
+
+def reread_paused_until(conn: sqlite3.Connection, now: datetime) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key='reread_paused_until'").fetchone()
+    return row[0] if row and row[0] > now.isoformat() else None
+
+
 def run_queue(ctx: RunContext, budget_s: float) -> None:
-    """Works the retry queue, oldest queued first, within budget_s, at most about one SAM.gov request a second.
+    """Works the retry queue within budget_s, at most about one SAM.gov request a second: unfinished notices first,
+    oldest queued first, then finished ones to read again, newest posted first (REREAD_SQL). Three throttles in a row
+    while reading again pause that for the next REREAD_PAUSE_RUNS runs and are not a failed run; on unfinished
+    notices they trip the breaker as in the search. Starts no notice while queue_is_quiet().
     A notice leaves the queue when it is complete, archived or deleted on SAM.gov, past the 90-day window, or
     after MAX_QUEUE_IDLE_ATTEMPTS runs in a row with no progress. Each attempt reads at least one new link."""
     conn, stats = ctx.conn, ctx.stats
@@ -2087,18 +2244,28 @@ def run_queue(ctx: RunContext, budget_s: float) -> None:
     now = _now_iso()
     cutoff = _retention_cutoff()
     due = conn.execute(
-        "SELECT notice_id, posted_date, attempts FROM requeue WHERE state='pending' AND (next_try_at IS NULL OR next_try_at <= ?) "
-        "ORDER BY queued_at, rowid", (now,)).fetchall()
+        f"SELECT notice_id, posted_date, attempts, {REREAD_SQL} AS reread FROM requeue "
+        "WHERE state='pending' AND (next_try_at IS NULL OR next_try_at <= ?) "
+        "ORDER BY reread, CASE WHEN reread THEN posted_date END DESC, queued_at, rowid", (now,)).fetchall()
     due = [row for row in due if row[0] not in ctx.processed]  # already read by the search this run
+    if paused := reread_paused_until(conn, datetime.now(timezone.utc)):
+        print(f"  [QUEUE] reading again is paused until {paused[:16]}Z", flush=True)
+        due = [row for row in due if not row[3]]
     stats["queue_due"] = len(due)
 
     def drop(nid: str, why: str) -> None:
         conn.execute("UPDATE requeue SET state='dropped', reason=?, version=? WHERE notice_id=?", (why, EXTRACTOR_VERSION, nid))
         stats[f"queue_dropped_{why}"] += 1
 
-    for nid, posted, attempts in due:
+    rereading = False
+    for nid, posted, attempts, reread in due:
         if ctx.tripped or time.time() > deadline:
             break
+        if queue_is_quiet():
+            stats["queue_quiet"] = 1
+            print(f"  [QUEUE] stopped for the quiet hours ({QUEUE_QUIET_UTC} UTC)", flush=True)
+            break
+        rereading = bool(reread)
         stats["queue_tried"] += 1
         if posted and str(posted)[:10] < cutoff:
             drop(nid, "expired")
@@ -2143,6 +2310,14 @@ def run_queue(ctx: RunContext, budget_s: float) -> None:
                 conn.execute("UPDATE requeue SET attempts=?, next_try_at=? WHERE notice_id=?", (attempts, nxt, nid))
         conn.commit()
 
+    if ctx.tripped and rereading:
+        # Half an interval more than the runs to skip, so that the one after them is not held up by a few seconds.
+        until = datetime.fromtimestamp(ctx.t0, timezone.utc) + timedelta(hours=RUN_HOURS * (REREAD_PAUSE_RUNS + 0.5))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('reread_paused_until', ?)", (until.isoformat(),))
+        conn.commit()
+        print(f"  [QUEUE] throttled while reading again; paused until {until:%Y-%m-%d %H:%M}Z", flush=True)
+        ctx.tripped, ctx.consec_429 = False, 0
+
 
 def refresh_blob_flags(ctx: RunContext, budget_s: float = FLAG_BUDGET_SECONDS) -> None:
     """Works out, once per extractor version, which cached files should be read again (blobs.requeue), and
@@ -2164,6 +2339,7 @@ def refresh_blob_flags(ctx: RunContext, budget_s: float = FLAG_BUDGET_SECONDS) -
                 noisy = noisy_ocr_pages(text)
                 if noisy and len(noisy) * 2 >= len(_PAGE_MARKER_RE.findall(text)):
                     new_text = text + "\n\n" + noisy_ocr_note(noisy)
+                    save_previous(conn, sha)
                     conn.execute("UPDATE blobs SET status='ok_ocr_noisy', text_gz=?, text_chars=? WHERE sha256=?",
                                  (gzip.compress(new_text.encode("utf-8")), len(new_text), sha))
                     stats["blobs_relabeled_noisy"] += 1
@@ -2437,12 +2613,16 @@ def run_sync(days: int):
             prune_old_attachments(status_r2, cf_account, r2_bucket, cf_token, conn, retention_days=RETENTION_DAYS)
         except Exception as pe:
             print(f"  [WARN] prune failed: {pe}", flush=True)
+        maintenance_step("undo copies", prune_previous, conn)
+        maintenance_step("originals", lambda: ctx.originals.prune(
+            {row[0] for row in conn.execute("SELECT sha256 FROM notice_files WHERE sha256 IS NOT NULL")}))
         # A failure here propagates: the crash handler writes ok:false and the unit fails.
         payload = write_sync_status(
             status_r2, cf_account, r2_bucket, cf_token, conn,
             days_window=days,
             stats=stats,
             tripped=ctx.tripped,
+            originals=ctx.originals,
         )
     if not payload["ok"]:
         print(f"=== UNHEALTHY: {payload['last_error']} ===", flush=True)

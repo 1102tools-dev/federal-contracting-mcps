@@ -21,7 +21,9 @@ only ever see a complete one. Then each opportunity's bundle goes to R2, the sec
 What is listed: opportunities that are new, whose last-updated date in the daily file moved, that were last
 listed on the very day they were updated (a file can be added after the listing), that have a file to try
 again, or that have no row although their link is one to follow. Of what is listed, only attachments with a new
-id, size, date or update time are downloaded. A download is held in memory and dropped once its text is out. The same bytes in several opportunities are stored once.
+id, size, date or update time are downloaded. A download is held in memory while it is read; one whose text is held
+is also kept as it came, when the unit names a folder for that (sam.Originals), and goes when its text goes. The
+same bytes in several opportunities are stored once.
 
 Read again although nothing changed: files and pages an older reader read (READERS), and everything listed before
 LABELS. The first run after such a change does it, at the usual pace, and one that is stopped goes on from there.
@@ -1350,8 +1352,9 @@ def reader_of(name: str) -> int:
 
 
 class Run:
-    def __init__(self, state: sqlite3.Connection, web: Web, now=now_utc):
+    def __init__(self, state: sqlite3.Connection, web: Web, now=now_utc, originals=None):
         self.state, self.web, self.now = state, web, now
+        self.originals = originals or sam.Originals()
         self.pages: dict[str, dict] = {}  # by link: what this run read
         self.stats: Counter = Counter()
 
@@ -1422,6 +1425,7 @@ class Run:
         file_id = hashlib.sha256(data).hexdigest()
         if (held := self.text_of(file_id, reader)) is not None:
             self.stats["texts_reused"] += 1
+            self.originals.keep(data, file_id)
             return row | self.outcome({"status": "text", "text": held}, reader, file_id)
         try:
             read = read_file(data, row["name"])
@@ -1433,6 +1437,8 @@ class Run:
         if last_try:
             read["again"] = False
         done = row | self.outcome(read, reader, file_id)
+        if done["file_id"]:
+            self.originals.keep(data, file_id)
         if done["status"] == "pointer":
             with contextlib.suppress(ValueError):
                 done["link"] = urljoin(row["url"], done["link"])
@@ -1962,6 +1968,7 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
     status = {key: before.get(key) for key in ("last_ok_at", "daily_file_date", "opportunities", "opportunities_with_text", "files_with_text")}
     status |= {"ok": False, "partial": False, "last_run_at": iso(started), "problems": []}
     stats: Counter = Counter()
+    originals = sam.Originals()
     state = open_state(folder)
     try:
         if not args.dry_run:
@@ -1993,7 +2000,7 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
         remove(state, gone)
         if not (args.limit or args.ids):
             set_meta(state, "full_since", full_since)  # a run that is stopped goes on with the same one
-        run = Run(state, web, now)
+        run = Run(state, web, now, originals)
         stats["removed"] = len(gone)
         cut = todo[:args.limit] if args.limit else todo
         partial = len(cut) < len(todo) or bool(args.ids)
@@ -2013,6 +2020,7 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
             set_meta(state, "full_since", None)
         with state:
             state.execute("DELETE FROM files WHERE file_id NOT IN (SELECT file_id FROM attachments WHERE file_id IS NOT NULL)")
+        originals.prune({row[0] for row in state.execute("SELECT file_id FROM files")})
         web.pause_for_daily_load()
         counts = publish(state, served, {"last_run_at": iso(now()), "last_run_ok": "1", "daily_file_date": file_date,
                                          "last_full_listing_at": get_meta(state, "last_full_listing_at") or ""}, kept, args.allow_large)
@@ -2037,6 +2045,7 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
         status["last_ok_at"] = iso(now())
     status["stats"] = dict(stats)
     status["seconds"] = round(time.monotonic() - clock)
+    status["originals"] = originals.status()
     try:
         # One "last read" time for both copies: when the served texts were published, also after a run that failed.
         meta = served_meta(served)

@@ -14,6 +14,7 @@ import gzip
 import importlib.util
 import io
 import json
+import re
 import sqlite3
 import sys
 import types
@@ -620,3 +621,286 @@ def test_new_text_is_saved_for_serving_first_and_survives_an_r2_failure(monkeypa
     rows = {k: (u, b) for k, u, b in con.execute("SELECT * FROM objects")}
     updated = sqlite3.connect(tmp_path / "state.sqlite").execute("SELECT updated_at FROM notices").fetchone()[0]
     assert rows[key] == (updated, store[key]) and rows["_status.json"][1] == store["_status.json"]
+
+
+# --- Job safety: quiet hours, throttling, order, undo copies, original files ------------------------------------
+
+def _queue(sync, monkeypatch, notices: dict[str, tuple[str, str]], search: list[dict] | None = None):
+    """Queued notices, each {nid: (reason, posted date)} with one text file on SAM.gov, in the order given."""
+    files = {_rid(i): (f"File {nid[0]}.txt", f"Text of {nid[0]}".encode()) for i, nid in enumerate(notices)}
+    sam = FakeSam(sync, files, {nid: {"rids": [_rid(i)]} for i, nid in enumerate(notices)})
+    store = _setup_run(sync, monkeypatch, sam, search=search)
+    conn = sync.init_db()
+    for nid, (reason, posted) in notices.items():
+        sync.enqueue(conn, nid, reason, posted)
+    conn.commit()
+    return sam, store, conn
+
+
+def _days_ago(n: int) -> str:
+    return (dt.date.today() - dt.timedelta(days=n)).isoformat()
+
+
+def _throttle(sam: FakeSam, monkeypatch, nid: str | None = None) -> None:
+    real = sam.get
+    monkeypatch.setattr(sam, "get", lambda url, **k: Resp(429) if "/v2/opportunities/" in url and (nid is None or nid in url) else real(url, **k))
+
+
+def test_quiet_hours(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    at = lambda clock: sync.queue_is_quiet(dt.datetime.fromisoformat(f"2026-12-30T{clock}+00:00"))  # noqa: E731
+    assert not at("10:30:00")  # no window unless the unit names one
+    unit = (ROOT / "deploy/origin/sam-attachments-sync.service").read_text()
+    assert "\nEnvironment=SAM_ATTACHMENTS_QUEUE_QUIET_UTC=10:15-11:30\n" in unit
+    monkeypatch.setattr(sync, "QUEUE_QUIET_UTC", "10:15-11:30")
+    assert [at(t) for t in ("10:14:59", "10:15:00", "11:29:59", "11:30:00", "00:00:00")] == [False, True, True, False, False]
+
+
+def test_the_queue_starts_nothing_in_quiet_hours_and_that_is_no_alarm(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    today = dt.date.today().isoformat()
+    opp = {"noticeId": "n" * 32, "resourceLinks": [sync.public_download_url(_rid(0))], "postedDate": today}
+    sam, store, _conn = _queue(sync, monkeypatch, {"a" * 32: ("transient", today)}, search=[opp])
+    monkeypatch.setattr(sync, "queue_is_quiet", lambda: True)
+    status = sync.run_sync(7)
+    assert status["ok"] and status["last_run_queue_tried"] == 0 and status["queue_pending"] == 1
+    assert list(k for k in store if k.startswith("notices/")) == [f"notices/{'n' * 32}.json.gz"]  # new notices go on
+    # The alarm itself is as it was.
+    now = dt.datetime.now(dt.timezone.utc)
+    assert sync.health_problems({"queue_due": 1}, today, now) == ["retry queue has 1 notices due but tried none"]
+    assert sync.health_problems({"queue_due": 1, "queue_quiet": 1}, today, now) == []
+    monkeypatch.setattr(sync, "queue_is_quiet", lambda: False)
+    _setup_run(sync, monkeypatch, sam, r2=store)
+    assert sync.run_sync(7)["queue_pending"] == 0
+
+
+def test_the_quiet_hours_stop_a_queue_that_is_going(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    _sam, store, _conn = _queue(sync, monkeypatch, {c * 32: ("transient", _days_ago(1)) for c in "abc"})
+    asked = iter([False, True])
+    monkeypatch.setattr(sync, "queue_is_quiet", lambda: next(asked))
+    status = sync.run_sync(7)
+    assert status["ok"] and status["last_run_queue_completed"] == 1 and status["queue_pending"] == 2
+
+
+def test_unfinished_notices_come_first_then_rereads_newest_first(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    sam, _store, _conn = _queue(sync, monkeypatch, {
+        "a" * 32: ("file:reader3", _days_ago(40)), "b" * 32: ("rebundle", _days_ago(2)), "c" * 32: ("time_capped", _days_ago(50)),
+        "d" * 32: ("file:reader3", _days_ago(10)), "e" * 32: ("transient", _days_ago(1))})
+    sync.run_sync(7)
+    assert sam.downloads == [f"File {c}.txt" for c in "cebda"]
+
+
+def test_a_throttled_reread_pauses_rereads_for_three_runs_only(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    old, new = "a" * 32, "b" * 32
+    sam, store, conn = _queue(sync, monkeypatch, {old: ("file:reader3", _days_ago(9)), new: ("file:reader3", _days_ago(3)), "c" * 32: ("file:reader3", _days_ago(5))})
+    # A day with something posted, so that the lag is no problem of its own.
+    conn.execute("INSERT INTO notices (notice_id, posted_date, indexed) VALUES ('x', ?, 1)", (dt.date.today().isoformat(),))
+    conn.commit()
+    with monkeypatch.context() as m:
+        _throttle(sam, m)
+        status = sync.run_sync(7)
+    assert status["ok"] and status["last_error"] is None and status["last_run_429s"] == 3
+    until = dt.datetime.fromisoformat(status["reread"]["paused_until"])
+    hours = (until - dt.datetime.now(dt.timezone.utc)).total_seconds() / 3600
+    assert 12 < hours < 16  # past the third 4-hourly run from now, before the fourth
+    # The next run reads what is new and what is unfinished, and no re-read; no alarm for the ones that wait.
+    sync.enqueue(conn, "d" * 32, "transient", _days_ago(1))
+    conn.commit()
+    sam.notices["d" * 32] = {"rids": [_rid(7)]}
+    sam.files[_rid(7)], sam.files[_rid(8)] = ("File d.txt", b"Text of d"), ("New.txt", b"New text")
+    opp = {"noticeId": "n" * 32, "resourceLinks": [sync.public_download_url(_rid(8))], "postedDate": dt.date.today().isoformat()}
+    _setup_run(sync, monkeypatch, sam, search=[opp], r2=store)
+    status = sync.run_sync(7)
+    assert sam.downloads == ["New.txt", "File d.txt"] and status["ok"] and status["queue_pending"] == 3
+    status = sync.run_sync(7)
+    assert status["ok"] and status["last_run_queue_tried"] == 0
+    # Once the time is over they go on.
+    conn.execute("UPDATE meta SET value=? WHERE key='reread_paused_until'", ("2026-01-01T00:00:00+00:00",))
+    conn.execute("UPDATE requeue SET next_try_at=NULL")
+    conn.commit()
+    status = sync.run_sync(7)
+    assert status["queue_pending"] == 0 and status["reread"]["paused_until"] is None
+
+
+def test_a_throttle_on_an_unfinished_notice_still_fails_the_run(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    sam, _store, _conn = _queue(sync, monkeypatch, {c * 32: ("transient", _days_ago(1)) for c in "abc"} | {"d" * 32: ("file:reader3", _days_ago(1))})
+    _throttle(sam, monkeypatch)
+    status = sync.run_sync(7)
+    assert not status["ok"] and "circuit_breaker_tripped" in status["last_error"] and status["reread"]["paused_until"] is None
+    assert status["last_run_queue_tried"] == 3
+
+
+def _cached(conn, sha: str) -> tuple:
+    status, text, version = conn.execute("SELECT status, text_gz, extractor_version FROM blobs WHERE sha256=?", (sha,)).fetchone()
+    return status, gzip.decompress(text).decode() if text else "", version
+
+
+def test_replaced_text_is_saved_first_can_be_put_back_and_is_pruned(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    store: dict = {}
+    raw = b"The full text"
+    conn = _seed_legacy(sync, tmp_path, store, "a" * 32, _days_ago(5), [("Plan.txt", "ok_ocr_partial", raw, "Half the text")])
+    sha = __import__("hashlib").sha256(raw).hexdigest()
+    sam = FakeSam(sync, {_rid(0): ("Plan.txt", raw)}, {"a" * 32: {"rids": [_rid(0)]}})
+    _setup_run(sync, monkeypatch, sam, r2=store)
+    before = sync._now_iso()
+    sync.run_sync(7)
+    assert _cached(conn, sha) == ("ok", "The full text", sync.EXTRACTOR_VERSION)
+    saved = conn.execute("SELECT sha256, status, text_gz, extractor_version, filename, raw_bytes FROM blobs_prev").fetchall()
+    assert [(r[0], r[1], gzip.decompress(r[2]).decode(), *r[3:]) for r in saved] == [(sha, "ok_ocr_partial", "Half the text", None, "Plan.txt", 10)]
+    # Replaced once more: the text from before `since` comes back, not the one in between; twice is the same.
+    sync.save_previous(conn, sha)
+    conn.execute("UPDATE blobs SET text_gz=? WHERE sha256=?", (gzip.compress(b"Third"), sha))
+    for _ in range(2):
+        assert sync.restore_previous(conn, before) == [sha]
+        assert _cached(conn, sha) == ("ok_ocr_partial", "Half the text", None)
+    assert sync.restore_previous(conn, sync._now_iso()) == []
+    assert conn.execute("SELECT COUNT(*) FROM blobs_prev").fetchone()[0] == 4
+    # Kept 30 days.
+    ago = lambda days: (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()  # noqa: E731
+    conn.execute("UPDATE blobs_prev SET saved_at=? WHERE id=1", (ago(31),))
+    conn.execute("UPDATE blobs_prev SET saved_at=? WHERE id=2", (ago(29),))
+    sync.prune_previous(conn)
+    assert [r[0] for r in conn.execute("SELECT id FROM blobs_prev ORDER BY id")] == [2, 3, 4]
+
+
+def test_relabeled_drawing_text_is_saved_first(monkeypatch, tmp_path: Path) -> None:
+    sync = _load(monkeypatch, tmp_path)
+    text = "--- Page 1 ---\n" + "\n".join("| ~ i | = ae \u2014 : r" for _ in range(40))
+    conn = _seed_legacy(sync, tmp_path, {}, "a" * 32, _days_ago(5), [("Drawing.pdf", "ok_ocr", b"%PDFd", text)])
+    conn.execute("UPDATE blobs SET pdf_pages=1, scanned_pages=1")
+    sync.refresh_blob_flags(types.SimpleNamespace(conn=conn, stats=__import__("collections").Counter()))
+    assert conn.execute("SELECT status FROM blobs").fetchone()[0] == "ok_ocr_noisy"
+    (status, saved), = conn.execute("SELECT status, text_gz FROM blobs_prev").fetchall()
+    assert status == "ok_ocr" and gzip.decompress(saved).decode() == text
+
+
+@pytest.fixture
+def originals(monkeypatch, tmp_path: Path):
+    """The job's module and a folder that passes for one on the data volume with most of it free."""
+    sync = _load(monkeypatch, tmp_path)
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    monkeypatch.setattr(sync, "_root_device", lambda: -1)
+    monkeypatch.setattr(sync.shutil, "disk_usage", lambda _p: types.SimpleNamespace(total=1000, used=100, free=900))
+    return sync, folder
+
+
+def test_an_original_is_kept_once_whole_and_private(originals) -> None:
+    sync, folder = originals
+    keep = sync.Originals(str(folder), 100)
+    keep.keep(b"abc", "s1")
+    keep.keep(b"abc", "s1")
+    assert (folder / "s1").read_bytes() == b"abc" and (folder / "s1").stat().st_mode & 0o777 == 0o600
+    assert [p.name for p in folder.iterdir()] == ["s1"]
+    assert keep.status() == sync.Originals(str(folder), 100).status() == {"kept": 1, "bytes": 3, "cap_bytes": 100, "keeping": True}
+
+
+def test_originals_stop_at_the_limit_or_when_space_runs_low_or_cannot_be_written(originals, monkeypatch) -> None:
+    sync, folder = originals
+    keep = sync.Originals(str(folder), 5)
+    for name in ("s1", "s2", "s3"):
+        keep.keep(b"abc", name)
+    assert keep.status() == {"kept": 1, "bytes": 3, "cap_bytes": 5, "keeping": False}
+    monkeypatch.setattr(sync.shutil, "disk_usage", lambda _p: types.SimpleNamespace(total=1000, used=798, free=202))
+    keep = sync.Originals(str(folder), 100)
+    keep.keep(b"ab", "s2")
+    assert keep.keeping and keep.kept == 2
+    keep.keep(b"abc", "s3")
+    assert not keep.keeping and keep.kept == 2
+    monkeypatch.setattr(sync.shutil, "disk_usage", lambda _p: types.SimpleNamespace(total=1000, used=100, free=900))
+    keep = sync.Originals(str(folder), 100)
+    monkeypatch.setattr(sync.os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    keep.keep(b"abc", "s3")
+    assert not keep.keeping and not (folder / "s3").exists()
+    keep.prune({"s1", "s2"})
+    assert sorted(p.name for p in folder.iterdir()) == ["s1", "s2"]  # the half-written one is gone
+
+
+def test_originals_never_go_to_the_system_disk(originals, monkeypatch) -> None:
+    sync, folder = originals
+    off = {"kept": 0, "bytes": 0, "cap_bytes": 100, "keeping": False}
+    monkeypatch.setattr(sync, "_root_device", lambda: folder.stat().st_dev)
+    for where in (str(folder), str(folder / "missing"), ""):
+        keep = sync.Originals(where, 100)
+        keep.keep(b"abc", "s1")
+        keep.prune(set())
+        assert keep.status() == off
+    assert list(folder.iterdir()) == []
+
+
+def test_originals_go_when_their_text_goes(originals) -> None:
+    sync, folder = originals
+    keep = sync.Originals(str(folder), 100)
+    for name in ("held", "gone", "new"):
+        keep.keep(b"abc", name)
+    long_ago = sync.time.time() - 8 * 86400
+    for name in ("held", "gone"):
+        sync.os.utime(folder / name, (long_ago, long_ago))
+    keep.prune({"held"})  # "new" may belong to a notice whose upload failed
+    assert sorted(p.name for p in folder.iterdir()) == ["held", "new"]
+    assert (keep.kept, keep.bytes) == (2, 6)
+
+
+def test_a_run_keeps_originals_and_prunes_them_with_the_notice(originals, monkeypatch, tmp_path: Path) -> None:
+    sync, folder = originals
+    monkeypatch.setattr(sync, "ORIGINALS_DIR", str(folder))
+    monkeypatch.setattr(sync, "ORIGINALS_CAP_BYTES", 10_000)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Inner.txt", "Inside")
+    files = {_rid(0): ("A.txt", b"Same"), _rid(1): ("B.txt", b"Same"), _rid(2): ("C.zip", buf.getvalue())}
+    opp = {"noticeId": "n" * 32, "resourceLinks": [sync.public_download_url(r) for r in files], "postedDate": dt.date.today().isoformat()}
+    uploads: dict = {}
+    _setup_run(sync, monkeypatch, FakeSam(sync, files, {}), search=[opp], r2=uploads)
+    status = sync.run_sync(7)
+    assert sorted(p.read_bytes() for p in folder.iterdir()) == [b"Inside", b"Same"]
+    assert status["originals"] == {"kept": 2, "bytes": 10, "cap_bytes": 10_000, "keeping": True}
+    # What is public says nothing of either.
+    public = json.loads(uploads["_status.json"])
+    assert public == {k: v for k, v in status.items() if k not in ("reread", "originals")}
+    assert json.loads((tmp_path / "status.json").read_text()) == status
+    assert status["reread"] == {"kind": None, "distinct_total": 0, "distinct_done": 0, "kept_old": 0, "not_downloadable": 0, "paused_until": None}
+    conn = sync.init_db()
+    conn.execute("UPDATE notices SET posted_date=?", (_days_ago(91),))
+    conn.commit()
+    for p in folder.iterdir():
+        sync.os.utime(p, (0, 0))
+    _setup_run(sync, monkeypatch, FakeSam(sync, {}, {}), r2=uploads)
+    assert sync.run_sync(7)["originals"]["kept"] == 0 and list(folder.iterdir()) == []
+
+
+def test_a_run_that_cannot_keep_originals_is_still_fine(originals, monkeypatch) -> None:
+    sync, folder = originals
+    monkeypatch.setattr(sync, "ORIGINALS_DIR", str(folder / "missing"))
+    opp = {"noticeId": "n" * 32, "resourceLinks": [sync.public_download_url(_rid(0))], "postedDate": dt.date.today().isoformat()}
+    store = _setup_run(sync, monkeypatch, FakeSam(sync, {_rid(0): ("A.txt", b"Text")}, {}), search=[opp])
+    status = sync.run_sync(7)
+    assert status["ok"] and status["originals"]["keeping"] is False and _bundle(store, "n" * 32)["files"][0]["text"] == "Text"
+
+
+def test_the_units_name_the_folders_the_jobs_open() -> None:
+    origin = ROOT / "deploy/origin"
+    maker = (origin / "attachment-originals-folders.service").read_text()
+    assert "\nConditionPathIsMountPoint=/mnt/fast\n" in maker and " -m 0700 " in maker
+    for unit, name, own in (("sam-attachments-sync", "sam-gov", "/var/lib/sam-attachments /var/lib/sam-history/db"),
+                            ("grants-gov-attachments-sync", "grants-gov", "/var/lib/grants-gov-copy/attachments /var/lib/grants-gov-copy/db")):
+        text = (origin / f"{unit}.service").read_text()
+        folder = f"/mnt/fast/attachment-originals/{name}"
+        for line in ("OOMPolicy=continue", "AllowedCPUs=12-19", "Nice=10", "ProtectSystem=strict", "ProtectHome=true",
+                     f"BindPaths={own}", f"BindPaths=-{folder}", f"Environment=ATTACHMENT_ORIGINALS_DIR={folder}"):
+            assert f"\n{line}\n" in text, (unit, line)
+        assert re.search(r"^Wants=.* attachment-originals-folders\.service$", text, re.M) and re.search(r"^After=.* attachment-originals-folders\.service", text, re.M)
+        assert folder in maker
+
+
+def test_the_sam_unit_fixes_its_python_and_libraries_and_runs_without_the_network() -> None:
+    text = (ROOT / "deploy/origin/sam-attachments-sync.service").read_text()
+    for line in ("MemoryHigh=6G", "MemoryMax=8G", "Environment=UV_PYTHON_INSTALL_DIR=/var/cache/sam-attachments/python", "Environment=UV_PYTHON_PREFERENCE=only-managed"):
+        assert f"\n{line}\n" in text
+    assert "--python 3.12.13 " in text and re.search(r"^Environment=UV_EXCLUDE_NEWER=\d{4}-\d\d-\d\dT", text, re.M)
+    assert "\nExecStart=/usr/local/bin/uv run --offline $UV_RUN python3 /opt/mcp-origin/sync/sam-attachments-sync.py --days 7\n" in text
