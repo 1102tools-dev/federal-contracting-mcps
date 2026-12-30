@@ -1,5 +1,6 @@
 """Hardened read-only SQLite HTTP query server for SAM.gov notices: the 6-year archive (/query), the
-active notices (/notices/query) and attachment text (/attachments/<key>).
+active notices (/notices/query), attachment text (/attachments/<key>) and the search index over that text
+(/notices/query with the header X-Database: attachments-index; built by sam_attachments_index.py).
 
 sam-history-sync loads the notices and the archive from the same SAM.gov file; sam-attachments-sync saves
 the attachment text. A copy not confirmed within COPY_MAX_AGE_SECONDS (its jobs have been failing, or this
@@ -21,6 +22,7 @@ import sqlite3
 import sys
 import threading
 import time
+import zlib
 from typing import Any
 
 from starlette.applications import Starlette
@@ -31,11 +33,16 @@ from starlette.routing import Route
 DB_PATH = os.environ.get("SAM_HISTORY_DB", "/data/sam-history.sqlite")
 NOTICES_DB_PATH = os.environ.get("SAM_NOTICES_DB", os.path.join(os.path.dirname(DB_PATH), "sam-notices.sqlite"))
 ATTACHMENTS_DB_PATH = os.environ.get("SAM_ATTACHMENTS_DB", os.path.join(os.path.dirname(DB_PATH), "sam-attachments.sqlite"))
+INDEX_DB_PATH = os.environ.get("SAM_ATTACHMENTS_INDEX_DB", os.path.join(os.path.dirname(DB_PATH), "sam-attachments-index.sqlite"))
 COPY_MAX_AGE_SECONDS = float(os.environ.get("SAM_COPY_MAX_AGE_SECONDS", str(36 * 3600)))
 RELEASE_SHA = os.environ.get("RELEASE_SHA", "development")
 QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "10.0"))
 MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_MAX_CONCURRENT", "8"))
 FAST_MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_FAST_MAX_CONCURRENT", "8"))
+# Attachment searches run one at a time, beside the slots of the archive and the notices: with one, notice searches keep
+# their speed however many are asked for (measured: 95 in 100 within 2.4 ms, 2.1 without any; with four, 4.6).
+INDEX_MAX_CONCURRENT = int(os.environ.get("SAM_INDEX_MAX_CONCURRENT", "1"))
+INDEX_TIMEOUT_SECONDS = float(os.environ.get("SAM_INDEX_TIMEOUT_SECONDS", "4.0"))
 MAX_BATCH_STMTS = 16
 MAX_PARAMS = 500
 MAX_ROWS_PER_STMT = 50_000
@@ -97,6 +104,23 @@ NOTICES_ALLOWED_TABLES = frozenset({
     "load_status",
 })
 
+# The index, and the notices beside it, whose columns the filters are about.
+INDEX_ALLOWED_TABLES = NOTICES_ALLOWED_TABLES | {
+    "archived_opportunities",
+    "texts",
+    "passages",
+    "passages_text",
+    "passages_fts",
+    "passages_fts_data",
+    "passages_fts_idx",
+    "passages_fts_docsize",
+    "passages_fts_config",
+    "notice_files",
+    "notices",
+    "meta",
+    "json_each",
+}
+
 BLOCKED_FUNCTIONS = frozenset({
     "load_extension",
     "fts3_tokenizer",
@@ -106,9 +130,11 @@ BLOCKED_FUNCTIONS = frozenset({
 
 _EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT, thread_name_prefix="sqlite")
 _FAST_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=FAST_MAX_CONCURRENT, thread_name_prefix="sqlite-fast")
+_INDEX_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=INDEX_MAX_CONCURRENT, thread_name_prefix="sqlite-index")
 _HEALTH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="health")
 _SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT)
 _FAST_SEMAPHORE = asyncio.Semaphore(FAST_MAX_CONCURRENT)
+_INDEX_SEMAPHORE = asyncio.Semaphore(INDEX_MAX_CONCURRENT)
 _TLS = threading.local()
 
 _HEAVY_SQL_RE = re.compile(
@@ -151,6 +177,29 @@ class QueryTimeoutError(Exception):
     """Query exceeded QUERY_TIMEOUT_SECONDS (maps to HTTP 504)."""
 
 
+def _authorizer(allowed: frozenset[str]) -> Any:
+    """Lets a connection read these tables and nothing else."""
+    def authorizer(action: int, arg1: str | None, arg2: str | None, _db: str | None, _trigger: str | None) -> int:
+        if action == sqlite3.SQLITE_TRANSACTION:
+            return sqlite3.SQLITE_OK if getattr(_TLS, "allow_tx", False) else sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA:
+            # SQLite FTS5 internally checks read-only PRAGMA data_version when opening a cursor.
+            return sqlite3.SQLITE_OK if (arg1 == "data_version" and arg2 is None) else sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_SELECT:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            if arg1 in allowed:
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION:
+            if arg2 and arg2.lower() in BLOCKED_FUNCTIONS:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    return authorizer
+
+
 def _get_connection(notices: bool = False) -> sqlite3.Connection:
     """This thread's connection to the archive, or to the active notices copy."""
     path = NOTICES_DB_PATH if notices else DB_PATH
@@ -178,27 +227,59 @@ def _get_connection(notices: bool = False) -> sqlite3.Connection:
     if MMAP_SIZE_BYTES > 0:
         conn.execute(f"PRAGMA mmap_size = {MMAP_SIZE_BYTES}")
 
-    def authorizer(action: int, arg1: str | None, arg2: str | None, _db: str | None, _trigger: str | None) -> int:
-        if action == sqlite3.SQLITE_TRANSACTION:
-            return sqlite3.SQLITE_OK if getattr(_TLS, "allow_tx", False) else sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_PRAGMA:
-            # SQLite FTS5 internally checks read-only PRAGMA data_version when opening a cursor.
-            return sqlite3.SQLITE_OK if (arg1 == "data_version" and arg2 is None) else sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_SELECT:
-            return sqlite3.SQLITE_OK
-        if action == sqlite3.SQLITE_READ:
-            if arg1 in allowed:
-                return sqlite3.SQLITE_OK
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_FUNCTION:
-            if arg2 and arg2.lower() in BLOCKED_FUNCTIONS:
-                return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
-        return sqlite3.SQLITE_DENY
-
-    conn.set_authorizer(authorizer)
+    conn.set_authorizer(_authorizer(allowed))
     setattr(_TLS, conn_slot, conn)
     setattr(_TLS, inode_slot, cur_inode)
+    _TLS.allow_tx = False
+    return conn
+
+
+MATCH_OPEN, MATCH_CLOSE = "[1102tools:<]", "[1102tools:>]"  # MARKS in deploy/sam-gov/src/attachment-search.ts
+
+
+def _unpack(packed: bytes) -> str:
+    """A passage's text (pack in sam_attachments_index.py)."""
+    return zlib.decompress(packed).decode("utf-8")
+
+
+def _match_spans(marked: str, own: int) -> str:
+    """Where a passage's matches are, as JSON [from, to, from, to, ...], from its text with highlight()'s marks. Counted as
+    JavaScript counts. A match that starts at or after own belongs to the next passage."""
+    head, *rest = marked.split(MATCH_OPEN)
+    units = len if marked.isascii() else (lambda text: len(text.encode("utf-16-le")) // 2)
+    at, spans = units(head), []
+    for piece in rest:
+        match, _, after = piece.partition(MATCH_CLOSE)
+        if at >= own:
+            break
+        end = at + units(match)
+        spans += (at, end)
+        at = end + units(after)
+    return json.dumps(spans, separators=(",", ":"))
+
+
+def _index_connection() -> sqlite3.Connection:
+    """A connection to the attachment index with the notices (and the archive) attached. A new one for each request: the
+    job puts a whole new file in place, and one kept open would hold on to the old one."""
+    conn = sqlite3.connect(f"file:{INDEX_DB_PATH}?mode=ro", uri=True, isolation_level=None)
+    try:
+        conn.execute("ATTACH DATABASE ? AS active", (f"file:{NOTICES_DB_PATH}?mode=ro",))
+        if os.path.exists(DB_PATH):
+            conn.execute("ATTACH DATABASE ? AS archive", (f"file:{DB_PATH}?mode=ro",))
+        conn.execute("PRAGMA query_only = ON")
+        # The index reads its text through a view that calls unpack, which SQLite otherwise refuses in a schema.
+        conn.execute("PRAGMA trusted_schema = ON")
+        conn.execute("PRAGMA busy_timeout = 2000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute(f"PRAGMA cache_size = {CACHE_SIZE_KIB}")
+        if MMAP_SIZE_BYTES > 0:
+            conn.execute(f"PRAGMA mmap_size = {MMAP_SIZE_BYTES}")
+        conn.create_function("unpack", 1, _unpack, deterministic=True)
+        conn.create_function("match_spans", 2, _match_spans, deterministic=True)
+        conn.set_authorizer(_authorizer(INDEX_ALLOWED_TABLES))
+    except BaseException:
+        conn.close()
+        raise
     _TLS.allow_tx = False
     return conn
 
@@ -267,6 +348,8 @@ class _AnswerCache:
 _ANSWERS = _AnswerCache(ANSWER_CACHE_ENTRIES, ANSWER_CACHE_BYTES)
 # Its own cache: a cache is emptied whenever its database changes, and the two change at different times.
 _NOTICE_ANSWERS = _AnswerCache(ANSWER_CACHE_ENTRIES, ANSWER_CACHE_BYTES)
+
+_INDEX_ANSWERS = _AnswerCache(ANSWER_CACHE_ENTRIES, ANSWER_CACHE_BYTES // 4)
 
 
 def _copy_current(path: str) -> bool:
@@ -551,9 +634,17 @@ def _validate_statement(item: Any) -> tuple[str, list[Any]]:
     return sql, params
 
 
+def _run_index_sync(statements: list[tuple[str, list[Any]]], is_batch: bool) -> list[dict[str, Any]]:
+    with contextlib.closing(_index_connection()) as conn:
+        return _run_on(conn, statements, is_batch, INDEX_TIMEOUT_SECONDS)
+
+
 def _run_statements_sync(statements: list[tuple[str, list[Any]]], is_batch: bool, notices: bool = False) -> list[dict[str, Any]]:
-    conn = _get_connection(notices)
-    deadline = time.monotonic() + QUERY_TIMEOUT_SECONDS
+    return _run_on(_get_connection(notices), statements, is_batch, QUERY_TIMEOUT_SECONDS)
+
+
+def _run_on(conn: sqlite3.Connection, statements: list[tuple[str, list[Any]]], is_batch: bool, seconds: float) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + seconds
     timed_out = False
 
     def progress() -> int:
@@ -652,6 +743,7 @@ def _health_sync() -> dict[str, Any]:
                     "answer_cache": {"entries": len(_NOTICE_ANSWERS), "bytes": _NOTICE_ANSWERS._bytes,
                                      "hits": _NOTICE_ANSWERS.hits, "misses": _NOTICE_ANSWERS.misses}},
         "attachments": {"current": _copy_current(ATTACHMENTS_DB_PATH)},
+        "attachments_index": {"current": _copy_current(INDEX_DB_PATH)},
         "warmer": dict(_WARM_STATE),
         "pinned_bytes": _PIN_STATE["pinned_bytes"],
         "pinned_ranges": _PIN_STATE["pinned_ranges"],
@@ -707,12 +799,27 @@ async def query(request: Request) -> Response:
 
 
 async def notices_query(request: Request) -> Response:
+    # On this path, which the gateway already sends here, so the index needs no route of its own there.
+    if request.headers.get("x-database") == "attachments-index":
+        return await index_query(request)
     started = time.monotonic()
     request.state.db = "notices"
     if _copy_current(NOTICES_DB_PATH):
         response = await _query(request, notices=True)
     else:
         response = JSONResponse({"error": "The notices copy is not current."}, status_code=503)
+    log_request(request, response, started)
+    return response
+
+
+async def index_query(request: Request) -> Response:
+    """Searches of the attachment index. 503 while there is none or it is not kept up: there is no other copy of it."""
+    started = time.monotonic()
+    request.state.db = "attachments-index"
+    if _copy_current(INDEX_DB_PATH) and _copy_current(NOTICES_DB_PATH):
+        response = await _query(request, index=True)
+    else:
+        response = JSONResponse({"error": "The attachment index is not current."}, status_code=503)
     log_request(request, response, started)
     return response
 
@@ -746,8 +853,16 @@ async def attachment(request: Request) -> Response:
     return response
 
 
-async def _query(request: Request, notices: bool = False) -> Response:
-    answers, path = (_NOTICE_ANSWERS, NOTICES_DB_PATH) if notices else (_ANSWERS, DB_PATH)
+def _version(index: bool, path: str) -> Any:
+    """Changes with every change to what a query can read."""
+    if not index:
+        return _data_version(path)
+    return tuple(_data_version(one) for one in (path, NOTICES_DB_PATH, DB_PATH) if os.path.exists(one))
+
+
+async def _query(request: Request, notices: bool = False, index: bool = False) -> Response:
+    answers, path = ((_INDEX_ANSWERS, INDEX_DB_PATH) if index else (_NOTICE_ANSWERS, NOTICES_DB_PATH) if notices
+                     else (_ANSWERS, DB_PATH))
     raw = await request.body()
     if len(raw) > MAX_REQUEST_BYTES:
         return JSONResponse({"error": "Request body too large."}, status_code=413)
@@ -773,7 +888,7 @@ async def _query(request: Request, notices: bool = False) -> Response:
     request.state.statements = len(stmts)
     cache_key = json.dumps([is_batch, stmts], separators=(",", ":"))
     try:
-        version: Any = _data_version(path)
+        version: Any = _version(index, path)
     except OSError:
         version = None
     if version is not None:
@@ -782,10 +897,12 @@ async def _query(request: Request, notices: bool = False) -> Response:
             return Response(content=cached, status_code=200, media_type="application/json",
                             headers={"X-Answer-Cache": "hit"})
 
-    fast = _is_fast_query(stmts)
-    request.state.lane = "fast" if fast else "heavy"
-    sem = _FAST_SEMAPHORE if fast else _SEMAPHORE
-    executor = _FAST_EXECUTOR if fast else _EXECUTOR
+    if index:
+        request.state.lane, sem, executor = "index", _INDEX_SEMAPHORE, _INDEX_EXECUTOR
+    elif _is_fast_query(stmts):
+        request.state.lane, sem, executor = "fast", _FAST_SEMAPHORE, _FAST_EXECUTOR
+    else:
+        request.state.lane, sem, executor = "heavy", _SEMAPHORE, _EXECUTOR
     try:
         await asyncio.wait_for(sem.acquire(), timeout=2.0)
     except TimeoutError:
@@ -793,7 +910,8 @@ async def _query(request: Request, notices: bool = False) -> Response:
 
     loop = asyncio.get_running_loop()
     try:
-        outputs = await loop.run_in_executor(executor, _run_statements_sync, stmts, is_batch, notices)
+        outputs = await (loop.run_in_executor(executor, _run_index_sync, stmts, is_batch) if index
+                         else loop.run_in_executor(executor, _run_statements_sync, stmts, is_batch, notices))
     except ClientQueryError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except QueryTimeoutError:
@@ -811,7 +929,7 @@ async def _query(request: Request, notices: bool = False) -> Response:
     if version is not None:
         try:
             # Store only when no commit landed while the query ran.
-            if _data_version(path) == version:
+            if _version(index, path) == version:
                 answers.put(version, cache_key, body)
         except OSError:
             pass

@@ -499,6 +499,7 @@ if [[ -n $new_main ]]; then
     "deploy/origin/sam-notices-copy.py:sam-notices-copy.py" \
     "deploy/origin/sam-copy-match.py:sam-copy-match.py" \
     "deploy/origin/attachment_reader.py:attachment_reader.py" \
+    "deploy/origin/sam_attachments_index.py:sam_attachments_index.py" \
     "deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py" \
     "deploy/origin/sam-entities/sync.py:sam-entities-sync.py" \
     "scripts/load_sam_public.py:load_sam_public.py" \

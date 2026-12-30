@@ -1030,7 +1030,7 @@ export function solicitationMatchSql(column: string, count: number): string {
   return count <= 1 ? one : `(${Array.from({length: count}, () => one).join(" OR ")})`;
 }
 
-function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
+export function buildQuery(args: Args, now: Date, opts: QueryOptions = {}): Query {
   const table = opts.archivedTable ? "archived_opportunities" : "opportunities";
   const ftsTable = opts.archivedTable ? "archived_opportunities_fts" : "opportunities_fts";
   const q: Query = {from: `${table} o`, where: [], params: [], fts: false, notes: []};
