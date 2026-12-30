@@ -57,6 +57,8 @@ Environment=UV_NO_CONFIG=1
 Environment=HOME=/var/cache/sam-attachments
 # The daily Grants.gov load, its attachments job and the USAspending update have this time to themselves.
 Environment=SAM_ATTACHMENTS_QUEUE_QUIET_UTC=10:15-11:30
+# Struck-out and deleted wording in Word and RTF files: leave_out (with a note in the text) or keep (WORD_STRIKES in the job).
+Environment=SAM_ATTACHMENTS_WORD_STRIKES=leave_out
 # Kept as long as their text; class Originals in sam-attachments/sync.py says when none are added.
 Environment=ATTACHMENT_ORIGINALS_DIR=/mnt/fast/attachment-originals/sam-gov
 Environment=ATTACHMENT_ORIGINALS_CAP_GB=200

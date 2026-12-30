@@ -95,6 +95,15 @@ READERS = {} if REREAD_MODE == "undo" else dict.fromkeys((".docx", ".xlsx", ".xl
 NEWEST_READER = max([EXTRACTOR_VERSION, *READERS.values()])
 REREAD = "reader3"  # why such a file is on the queue (blobs.requeue)
 WHOLE = {"ok", "ok_cut", "ok_ocr", "ok_ocr_noisy"}  # statuses of a file that was read; ok_cut says in its text what was left out
+# What that reader does with struck-out and deleted wording in Word and RTF files: "leave_out" (a note at the top of the
+# text says so) or "keep" (as any other wording, and no note). With "keep" the files whose text has the note are read again
+# from the kept originals (repair_reread); going back changes only what is read from then on.
+WORD_STRIKES = os.environ.get("SAM_ATTACHMENTS_WORD_STRIKES", "leave_out")
+# Files read by that reader are looked at once more, without a download, when this number or WORD_STRIKES changes
+# (repair_reread; blobs.reading holds both as they were for a file). 1: long workbooks that lost sheets, 2026-12-30.
+REPAIR_REV = 1
+READING = f"{REPAIR_REV}:{WORD_STRIKES}"
+MAX_LOST_WORDS = 0.02  # of the older text's distinct words; a new reading that lacks more does not replace it (lost_wording)
 RETENTION_DAYS = 90
 # The retry queue (notices with files to re-read, or links not read yet) runs after the newly posted
 # notices, inside its own time budget, and asks SAM.gov's public pages (never the API key) at most about
@@ -218,6 +227,10 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     # tried: the newest reader that was tried on the file, also when its text stayed that of an older one. reread: how
     # reading it again ended (done, kept_old, not_downloadable).
     _add_columns(conn, "blobs", {"tried": "INTEGER", "reread": "TEXT"})
+    # reading: how attachment_reader.py read the text (READING). repair: what repair_reread did with the file.
+    _add_columns(conn, "blobs", {"reading": "TEXT", "repair": "TEXT"})
+    conn.execute("CREATE INDEX IF NOT EXISTS blobs_reading ON blobs(extractor_version, reading)")
+    conn.execute("CREATE INDEX IF NOT EXISTS blobs_repair ON blobs(repair) WHERE repair IS NOT NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS blobs_reread ON blobs(reread) WHERE reread IS NOT NULL")
     # notices: complete=0 while links are still unread (time limit, temporary errors); such notices are kept
     # (and pruned at 90 days) instead of having no row. indexed=1 once notice_files lists its files.
@@ -302,6 +315,78 @@ def undo_reread(ctx: "RunContext", deadline: float) -> None:
         print(f"  [REREAD] put back {stats['reread_undone']} of {len(due)} files", flush=True)
 
 
+def repair_reread(ctx: "RunContext", deadline: float) -> None:
+    """Looks once at every file attachment_reader.py read before REPAIR_REV or under another WORD_STRIKES, and reads again,
+    from the kept originals alone, the ones that this changes: workbooks cut for length, text that lacks wording of the
+    older text (why_older_stays), and with "keep" text with the note on struck-out wording. The older text is put back when
+    the new reading is no better, or when the original is not kept (without an older text the file stays as it is)."""
+    conn, stats = ctx.conn, ctx.stats
+    due = conn.execute("SELECT sha256 FROM blobs WHERE extractor_version > ? AND reading IS NOT ?", (EXTRACTOR_VERSION, READING)).fetchall()
+    if not due:
+        return
+    if ctx.originals.folder is None:
+        print(f"  [REPAIR] {len(due)} files to look at, but the folder of kept originals cannot be read", flush=True)
+        return
+    note = attachment_reader().STRUCK_FILE
+    for sha, in due:
+        if time.time() > deadline or queue_is_quiet():
+            break
+        row = _blob_row(conn, sha)
+        name, text, status = row[9], _blob_text(row), row[3]
+        prev = conn.execute("SELECT id, text_gz FROM blobs_prev WHERE sha256=? AND COALESCE(extractor_version, 1) <= ? ORDER BY id DESC LIMIT 1",
+                            (sha, EXTRACTOR_VERSION)).fetchone()
+        old = strip_nul(gzip.decompress(prev[1]).decode("utf-8", "replace")) if prev and prev[1] else ""
+        noted = WORD_STRIKES == "keep" and note in text
+        lost = bool(old) and (status not in WHOLE or not text.strip() or lost_wording(old, text) is not None)
+        outcome = None
+        if status == "ok_cut" or noted or lost:
+            try:
+                data = ctx.originals.get(sha)
+            except OSError as e:
+                stats["repair_failed"] += 1
+                print(f"  [WARN] the original of {sha[:12]} could not be read: {type(e).__name__}: {e}", flush=True)
+                continue
+            if data is None:
+                outcome = "put_back" if old and (noted or lost) else "no_original"
+            else:
+                new, pages, scanned, st, version = read_file(data, name)
+                new = strip_nul(new)
+                if why_older_stays(old, new, st, data, name):
+                    outcome = "put_back" if noted or lost else "same"  # else the text held is a good one
+                elif st not in WHOLE or version <= EXTRACTOR_VERSION or (new, st) == (text, status):
+                    outcome = "same"
+                else:
+                    outcome = "read_again"
+                    save_previous(conn, sha)
+                    conn.execute("UPDATE blobs SET text_gz=?, text_chars=?, pdf_pages=?, scanned_pages=?, status=?, extractor_version=? WHERE sha256=?",
+                                 (gzip.compress(new.encode("utf-8")), len(new), pages, scanned, st, version, sha))
+                    queue_rebundle(conn, sha)
+        if outcome == "put_back":
+            _put_back(conn, prev[0], sha)
+            settle_reread(conn, sha, NEWEST_READER, "kept_old")
+            retouch_blob(conn, sha)
+        conn.execute("UPDATE blobs SET reading=?, repair=COALESCE(?, repair) WHERE sha256=?", (READING, outcome, sha))
+        stats["repair_looked_at"] += 1
+        if outcome:
+            stats[f"repair_{outcome}"] += 1
+            print(f"  [REPAIR] {sha[:12]} ({status}, {len(text):,} characters): {outcome.replace('_', ' ')}", flush=True)
+        if outcome or stats["repair_looked_at"] % 100 == 0:
+            conn.commit()
+    conn.commit()
+    st = repair_status(conn)
+    print(f"  [REPAIR] looked at {stats['repair_looked_at']} of {len(due)} files: read again from the kept originals {stats['repair_read_again']}, older "
+          f"text put back {stats['repair_put_back']}, unchanged {stats['repair_same']}, no original {stats['repair_no_original']} | all: left to look at {st['left']}, "
+          f"read again {st['read_again']}, put back {st['put_back']}", flush=True)
+
+
+def repair_status(conn: sqlite3.Connection) -> dict:
+    """What repair_reread has done, in distinct files, and how many it has still to look at."""
+    ended = dict(conn.execute("SELECT repair, COUNT(*) FROM blobs WHERE repair IS NOT NULL GROUP BY repair"))
+    left = 0 if REREAD_MODE == "undo" else conn.execute("SELECT COUNT(*) FROM blobs WHERE extractor_version > ? AND reading IS NOT ?",
+                                                        (EXTRACTOR_VERSION, READING)).fetchone()[0]
+    return {"left": left, **{how: ended.get(how, 0) for how in ("read_again", "put_back", "same", "no_original")}, "word_strikes": WORD_STRIKES}
+
+
 def queue_rebundle(conn: sqlite3.Connection, sha: str) -> None:
     """Has the bundles that hold a file rebuilt from the cache (rebundle_local)."""
     conn.execute("INSERT INTO rebundles (notice_id, done) SELECT DISTINCT notice_id, 0 FROM notice_files WHERE sha256=? "
@@ -369,6 +454,14 @@ class Originals:
             self.bytes += len(data)
         except OSError as e:
             self._stop(f"{type(e).__name__}: {e}")
+
+    def get(self, sha: str) -> bytes | None:
+        """A kept file, or None when it is not here or not whole."""
+        try:
+            data = (self.folder / sha).read_bytes()
+        except FileNotFoundError:
+            return None
+        return data if hashlib.sha256(data).hexdigest() == sha else None
 
     def prune(self, held: set[str]) -> None:
         """Removes files whose text is no longer held (held: the hashes that are), and half-written ones."""
@@ -1532,13 +1625,50 @@ def attachment_reader():
     return module
 
 
-def read_file(data: bytes, name: str) -> tuple[str, int, int, str, int]:
+def read_file(data: bytes, name: str, *, keep_strikes: bool | None = None) -> tuple[str, int, int, str, int]:
     """(text, pages, scanned pages, status, the reader's number) of one downloaded file. Not in extract_text_from_bytes:
-    the Grants.gov job calls that, and its text must stay as it is."""
+    the Grants.gov job calls that, and its text must stay as it is. keep_strikes: None is WORD_STRIKES."""
     kind = real_ext(data, Path(name).suffix.lower())
     if kind != ".pdf" and (kind in READERS or reader_of(name) > EXTRACTOR_VERSION):
-        return tuple(attachment_reader().read(data, name, "SAM.gov"))
+        keep = WORD_STRIKES == "keep" if keep_strikes is None else keep_strikes
+        return tuple(attachment_reader().read(data, name, "SAM.gov", word_strikes=not keep))
     return *extract_text_from_bytes(data, name), EXTRACTOR_VERSION
+
+
+_SHEET_HEAD = re.compile(r"(?m)^=== Sheet: (.*) ===$")
+_OLD_NOTES = re.compile(r"(?m)^=== Text boxes, content controls and nested tables ===$|^\.\.\. \[truncated.*$|^=== Sheet: .* ===$")
+
+
+def lost_wording(old: str, new: str) -> str | None:
+    """What a new reading of a Word or Excel file lacks of its older text, or None: a sheet, or more than MAX_LOST_WORDS of
+    the distinct words. A word is there when its letters are, whatever stands around or within it. How often a word comes
+    does not count (the older reader repeated merged cells), nor do its own notes, nor the numbers of a workbook, which the
+    new reader shows by their format."""
+    if sheets := set(_SHEET_HEAD.findall(old)) - set(_SHEET_HEAD.findall(new)):
+        return f"{len(sheets)} sheet{'s' if len(sheets) > 1 else ''}"
+    word = r"[^\W\d_]{2,}" if _SHEET_HEAD.search(old) else r"[^\W_]{2,}"
+    plain = unicodedata.normalize("NFKC", new).casefold()
+    words = set(re.findall(word, unicodedata.normalize("NFKC", _OLD_NOTES.sub("", old)).casefold()))
+    missing = words - set(re.findall(word, plain))
+    if len(missing) > MAX_LOST_WORDS * len(words):
+        letters = re.sub(r"[\W_]+", "", plain)
+        missing = {one for one in missing if one not in letters}
+    return f"{len(missing)} of {len(words)} words" if len(missing) > MAX_LOST_WORDS * len(words) else None
+
+
+def why_older_stays(old: str, new: str, status: str, data: bytes, name: str) -> str | None:
+    """Why the text an older reader gave a file is kept instead of a new reading, or None. It is when there is some and the new
+    reading failed or is empty, was cut and is shorter, or lacks wording (lost_wording). What the new one leaves out
+    because it is struck out in the file is not lost: a marked-up file is judged by its text with that in it."""
+    if not old:
+        return None
+    if status not in WHOLE or not new.strip() or (status == "ok_cut" and len(new) < len(old)):
+        return status
+    lost = lost_wording(old, new)
+    if lost and attachment_reader().STRUCK_FILE in new:
+        text, _pages, _scanned, st, _version = read_file(data, name, keep_strikes=True)
+        lost = lost_wording(old, text) if st in WHOLE else lost
+    return f"it lacks {lost}" if lost else None
 
 
 # --- Corrections to stored text ------------------------------------------------------------------------------
@@ -2196,6 +2326,7 @@ def write_sync_status(
         "last_run_reextracted": int(st.get("blobs_reextracted", 0)),
         "last_run_indexed": int(st.get("bundles_indexed", 0)),
         "reread": reread_status(conn, now),
+        "repair": repair_status(conn),
         "retouch": retouch_status(conn),
         "originals": (originals or Originals()).status(),
     }
@@ -2210,7 +2341,7 @@ def write_sync_status(
     return payload
 
 
-LOCAL_STATUS = ("reread", "retouch", "originals")  # in status.json only
+LOCAL_STATUS = ("reread", "repair", "retouch", "originals")  # in status.json only
 
 _RESOURCE_ID_RE = re.compile(r"/files/([0-9a-fA-F]{32})(?:/|$|\?)")
 
@@ -2358,12 +2489,10 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
         stats["unique_extracted"] += 1
         want = reader_of(item_name, pages or (old[1] if old else None))
         rereading = old is not None and want > EXTRACTOR_VERSION and (old[5] or 1) < want
-        if rereading and (is_transient_status(st) or (old[0] and (
-                st not in WHOLE or not text.strip() or (st == "ok_cut" and len(text) < old[0])))):
-            # What is held is better than a failed or empty reading, or one that had to leave out more.
+        if rereading and (why := st if is_transient_status(st) else why_older_stays(_blob_text(old), text, st, item_bytes, item_name)):
             settle_reread(conn, sha, want, "kept_old")
             stats["reread_kept_old"] += 1
-            print(f"  [REREAD] kept the older text of {sha[:12]} ({old[0] or 0:,} characters): {st}, {len(text):,} characters", flush=True)
+            print(f"  [REREAD] kept the older text of {sha[:12]} ({old[0] or 0:,} characters): {why}; {len(text):,} characters", flush=True)
             files.append(_cached_entry(item_name, sha, _blob_row(conn, sha)))
             items.append({"filename": item_name, "sha256": sha})
             continue
@@ -2381,9 +2510,9 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
             save_previous(conn, sha)
         conn.execute(
             "INSERT OR REPLACE INTO blobs (sha256, filename, ext, raw_bytes, text_chars, pdf_pages, scanned_pages, status, "
-            "text_gz, extractor_version, attempts, requeue, checked, tried, reread) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?)",
+            "text_gz, extractor_version, attempts, requeue, checked, tried, reread, reading) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?)",
             (sha, item_name, Path(item_name).suffix.lower(), len(item_bytes), len(text), pages, scanned, st, t_gz,
-             version, attempts, want, "done" if rereading else None),
+             version, attempts, want, "done" if rereading else None, READING if version > EXTRACTOR_VERSION else None),
         )
         if rereading:
             stats["reread_done"] += 1
@@ -3229,12 +3358,14 @@ def rebundle_local(ctx: RunContext, deadline: float) -> None:
 
 
 def fix_stored_text(ctx: RunContext) -> None:
-    """Corrects stored text (or undoes that, RETOUCH_MODE), then rebuilds the bundles it is in; what does not fit in
+    """Repairs what attachment_reader.py read wrong (repair_reread), corrects stored text (or undoes that, RETOUCH_MODE), then rebuilds the bundles it is in; what does not fit in
     RETOUCH_BUDGET_SECONDS goes on in the next run. Comes last in a run, asks SAM.gov nothing and keeps the quiet hours."""
     conn, stats = ctx.conn, ctx.stats
     deadline = min(time.time() + RETOUCH_BUDGET_SECONDS, ctx.t0 + RETOUCH_LATEST_SECONDS)
     if REREAD_MODE == "undo":
         undo_reread(ctx, deadline)
+    else:
+        maintenance_step("repair", repair_reread, ctx, deadline)
     (undo_retouch if RETOUCH_MODE == "undo" else retouch_stored)(ctx, deadline)
     # Not while files are left to correct: a bundle would be rebuilt once for each.
     if time.time() <= deadline:
@@ -3278,6 +3409,8 @@ def maintenance_step(name: str, fn, *args) -> None:
 
 def run_sync(days: int):
     load_env()
+    if WORD_STRIKES not in ("leave_out", "keep"):
+        raise SystemExit(f"SAM_ATTACHMENTS_WORD_STRIKES is {WORD_STRIKES!r}; it can be leave_out or keep")
     if READERS:
         attachment_reader()  # a run without it would fail on every file
     api_key = os.environ["SAM_API_KEY"].strip()

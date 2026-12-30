@@ -861,7 +861,7 @@ def test_a_run_keeps_originals_and_prunes_them_with_the_notice(originals, monkey
     assert status["originals"] == {"kept": 2, "bytes": 10, "cap_bytes": 10_000, "keeping": True}
     # What is public says nothing of either.
     public = json.loads(uploads["_status.json"])
-    assert public == {k: v for k, v in status.items() if k not in ("reread", "originals", "retouch")}
+    assert public == {k: v for k, v in status.items() if k not in ("reread", "repair", "originals", "retouch")}
     assert json.loads((tmp_path / "status.json").read_text()) == status
     assert status["reread"] == {"kind": None, "distinct_total": 0, "distinct_done": 0, "kept_old": 0, "not_downloadable": 0, "paused_until": None}
     conn = sync.init_db()

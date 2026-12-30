@@ -222,6 +222,21 @@ def test_deleted_and_struck_wording_in_word_is_left_out() -> None:
     assert re.fullmatch(re.escape(reader.STRUCK_FILE) + r"\nDue\s+July 3", sam(saved(doc), "a.docx").text)
 
 
+def test_deleted_and_struck_wording_can_be_kept() -> None:
+    doc = docx.Document()
+    line = doc.add_paragraph("Due ")
+    line.add_run("May 1 ").font.strike = True
+    line._p.append(docx.oxml.parse_xml(f"<w:del {W}><w:r><w:delText xml:space='preserve'>June 2 </w:delText></w:r></w:del>"))
+    line._p.append(docx.oxml.parse_xml(f"<w:ins {W}><w:r><w:t>July 3</w:t></w:r></w:ins>"))
+    table = doc.add_table(1, 1)
+    table.cell(0, 0).text = "Old row"
+    table.rows[0]._tr.get_or_add_trPr().append(docx.oxml.parse_xml(f"<w:del {W}/>"))
+    assert sam(saved(doc), "a.docx", word_strikes=False).text == "Due May 1 June 2 July 3\nOld row"
+    assert sam(saved(doc), "a.docx", word_strikes=True) == sam(saved(doc), "a.docx") and "July 3" in sam(saved(doc), "a.docx").text
+    rtf = rb"{\rtf1\ansi Due {\strike May 1 }{\deleted June 2 }{\revised July 3}}"
+    assert sam(rtf, "a.rtf", word_strikes=False).text == "Due May 1 June 2 July 3"
+
+
 def test_an_old_word_file_says_what_cannot_be_told(monkeypatch) -> None:
     head, table = old_word("Offers are due May 4.\rBring two copies.")
     assert reader.word97_text(head, table) == "Offers are due May 4.\nBring two copies."
@@ -267,8 +282,19 @@ def test_rows_past_a_thousand_are_read_and_nothing_false_is_said() -> None:
 def test_a_workbook_past_the_limit_says_what_is_left_out() -> None:
     read = sam(workbook([[f"Item {i}", i] for i in range(500)], Far=[["first"], ["last"]]), "a.xlsx", limits=reader.Limits(workbook_chars=1000))
     kept = read.text.count("Item")
-    assert read.status == "ok_cut" and 0 < kept < 500
-    assert read.text.endswith(f"\n\n[This file is too long to be read whole. Left out: {500 - kept} rows of the sheet Sheet; 2 rows of the sheet Far. Open the original on SAM.gov.]")
+    assert read.status == "ok_cut" and 0 < kept < 500 and "\n\n=== Sheet: Far ===\nfirst\nlast\n\n" in read.text
+    assert read.text.endswith(f"\n\n[This file is too long to be read whole. Left out: {500 - kept} rows of the sheet Sheet. Open the original on SAM.gov.]")
+
+
+def test_long_sheets_share_the_limit_and_short_ones_are_whole() -> None:
+    long = [[f"Item {i}", i] for i in range(500)]
+    read = sam(workbook([["a", None, "c"], [None, "b", None]], One=long, Two=long, Wide=[["x" * 900], ["y"]], Last=[["end"]]), "a.xlsx", limits=reader.Limits(workbook_chars=2000))
+    parts = read.text.split("\n\n")
+    assert [part.split("\n")[0] for part in parts[:-1]] == [f"=== Sheet: {name} ===" for name in ("Sheet", "One", "Two", "Wide", "Last")]
+    assert parts[0].endswith("a | | c\n| b") and parts[4].endswith("\nend")  # blanks keep their places in a sheet that is whole
+    one, two = parts[1].count("Item"), parts[2].count("Item")
+    assert one == two > 20 and parts[3].endswith("x" * 900)  # the first row is there however long it is
+    assert parts[5] == f"[This file is too long to be read whole. Left out: {500 - one} rows of the sheet One; {500 - two} rows of the sheet Two; 1 row of the sheet Wide. Open the original on SAM.gov.]"
 
 
 def test_a_sheet_that_is_larger_than_it_says_is_read_whole() -> None:

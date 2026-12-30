@@ -17,7 +17,8 @@ an exception:
     ok_ocr_noisy            most of those pages look like drawings
     ok_ocr_partial, partly_unreadable, parse_timeout_partial
                             some pages are missing; the text says which
-    ok_cut                  longer than the limits allow; the text ends with what was left out (SAM.gov only)
+    ok_cut                  longer than the limits allow; the text ends with what was left out (SAM.gov only, where every
+                            sheet of a long workbook has its share)
     needs_ocr, no_text_extracted, empty_form
                             nothing to read; the text is empty or only says why
     parse_timeout, worker_error:..., pdf_error:... and the like
@@ -43,7 +44,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import NamedTuple
@@ -62,6 +63,7 @@ class Source:
     menus: bool      # keep a menu that stands beside every page of a PDF once
     html: bool       # give a web page's text; False keeps its source as it is
     corrected: bool  # with what the Grants.gov job's reader does not do; False keeps its text as it is
+    word_strikes: bool = True  # leave out what is struck out or deleted in a Word or RTF file
 
 
 SOURCES = {
@@ -926,13 +928,13 @@ def _word_field(element) -> str:
 
 def word_text(data: bytes, source: Source) -> str:
     """A Word file's text in the order of the document: tables, text boxes, diagrams and content controls where they
-    stand, footnotes and endnotes after the paragraph they belong to. Deleted and struck-out wording is left out,
-    inserted wording is in. `source.corrected` also reads checkbox and list fields, and signs of symbol fonts."""
+    stand, footnotes and endnotes after the paragraph they belong to. Deleted and struck-out wording is left out (or, without
+    `source.word_strikes`, in as any other), inserted wording is in. `source.corrected` also reads checkbox and list fields, and signs of symbol fonts."""
     w, fallback = _W, _MC_FALLBACK
     document = Document(io.BytesIO(data))
     notes = _word_notes(document)
     numbers = {"footnote": 0, "endnote": 0}
-    left_out = {f"{w}del", f"{w}moveFrom", fallback}
+    left_out = {f"{w}moveFrom", fallback} | ({f"{w}del"} if source.word_strikes else set())  # what was moved stands where it went
     dropped = False
 
     def is_on(run, name: str) -> bool:
@@ -952,10 +954,10 @@ def word_text(data: bytes, source: Source) -> str:
                     dropped = dropped or child.tag == f"{w}del" and any(e.text for e in child.iter(f"{w}delText"))
                 elif child.tag == f"{w}txbxContent":
                     boxes.append(child)
-                elif child.tag == f"{w}r" and (is_on(child, "strike") or is_on(child, "dstrike")):
+                elif source.word_strikes and child.tag == f"{w}r" and (is_on(child, "strike") or is_on(child, "dstrike")):
                     struck.append((len(words), "".join(e.text or "" for e in child.iter(f"{w}t"))))
                     words.append("")
-                elif child.tag == f"{w}t":
+                elif child.tag in (f"{w}t", f"{w}delText"):  # the second only within a deletion
                     words.append(child.text or "")
                 elif child.tag == f"{w}tab":
                     words.append("\t")
@@ -1010,7 +1012,7 @@ def word_text(data: bytes, source: Source) -> str:
     def rows(table) -> list[str]:
         lines = []
         for row in _within(table, f"{w}tr", left_out):
-            if row.find(f"{w}trPr/{w}del") is not None:
+            if source.word_strikes and row.find(f"{w}trPr/{w}del") is not None:
                 continue
             cells = ["\n".join(blocks(cell)) for cell in _within(row, f"{w}tc", left_out)]
             if line := " | ".join(cell for cell in cells if cell):
@@ -1160,11 +1162,13 @@ def workbook_text(sheets: Iterable[tuple[str, bool, Iterable[list[str]]]], sourc
     """Every (name, whether hidden, rows) of a workbook, up to `most` characters; what is left out after that is
     counted. A blank cell keeps its place, so that a value stays under its heading; a column that is blank in the
     whole sheet, a blank row, and the blank end of a row are left out."""
+    if source.corrected:
+        return shared_workbook_text(sheets, source, most)
     parts, size, unread = [], 0, []
     for name, hidden, rows in sheets:
-        kept, more, used = [], 0, set()
+        kept, more = [], 0
         for cells in rows:
-            filled = [i for i, cell in enumerate(cells) if cell]
+            filled = _filled(cells)
             if not filled:
                 continue
             length = sum(len(cells[i]) + 3 for i in filled)
@@ -1173,22 +1177,121 @@ def workbook_text(sheets: Iterable[tuple[str, bool, Iterable[list[str]]]], sourc
                 size = most  # from here on nothing is added: a later short row would look like the next one
                 continue
             size += length
-            used.update(filled)
             kept.append(cells[:filled[-1] + 1])
-        columns = sorted(used)
-        blanks = sum(sum(1 for i in columns if i < len(cells) and not cells[i]) for cells in kept)
-        if size + 2 * blanks > most:  # so sparse that the blanks alone would fill the text
-            lines = [" | ".join(cell for cell in cells if cell) for cells in kept]
-            lines.insert(0, BLANKS_LEFT_OUT)
-        else:
-            size += 2 * blanks
-            lines = [re.sub(r" {2,}", " ", " | ".join(cells[i] for i in columns if i < len(cells))).strip() for cells in kept]
+        blanks = _blanks(kept)
+        aligned = size + 2 * blanks <= most  # else so sparse that the blanks alone would fill the text
+        size += 2 * blanks if aligned else 0
         if kept:
-            parts.append(f"=== Sheet: {name} ===\n" + (f"{HIDDEN_SHEET}\n" if hidden else "") + "\n".join(lines))
+            parts.append(_sheet_text(name, hidden, kept, aligned))
         if more:
-            unread.append(f"{more:,} row{'s' if more > 1 else ''} of the sheet {name}")
+            unread.append(_rows_left_out(name, more))
     if unread:
         parts.append(too_long('; '.join(unread), source))
+    return "\n\n".join(parts)
+
+
+def _filled(cells: list[str]) -> list[int]:
+    return [i for i, cell in enumerate(cells) if cell]
+
+
+def _blanks(rows: list[list[str]]) -> int:
+    """The blank cells that stand between values once the columns blank in the whole sheet are gone."""
+    columns = {i for cells in rows for i in _filled(cells)}
+    return sum(sum(1 for i in columns if i < len(cells) and not cells[i]) for cells in rows)
+
+
+def _sheet_text(name: str, hidden: bool, rows: list[list[str]], aligned: bool) -> str:
+    if aligned:
+        columns = sorted({i for cells in rows for i in _filled(cells)})
+        lines = [re.sub(r" {2,}", " ", " | ".join(cells[i] for i in columns if i < len(cells))).strip() for cells in rows]
+    else:
+        lines = [BLANKS_LEFT_OUT, *(" | ".join(cell for cell in cells if cell) for cells in rows)]
+    return f"=== Sheet: {name} ===\n" + (f"{HIDDEN_SHEET}\n" if hidden else "") + "\n".join(lines)
+
+
+def _rows_left_out(name: str, count: int) -> str:
+    return f"{count:,} row{'s' if count > 1 else ''} of the sheet {name}"
+
+
+@dataclass
+class _Sheet:
+    name: str
+    hidden: bool
+    rows: list[list[str]]
+    lengths: list[int]  # of each row, without its blanks
+    more: int = 0       # rows left out
+
+    def cut(self, most: int) -> None:
+        """Keeps the rows from the top that fit in `most` characters, and the first one always."""
+        size = 0
+        for n, length in enumerate(self.lengths):
+            size += length
+            if n and size > most:
+                self.more += len(self.rows) - n
+                del self.rows[n:], self.lengths[n:]
+                return
+
+
+def _fair_share(lengths: list[int], most: int) -> int:
+    """The most characters one sheet may have so that all fit in `most`: a shorter sheet is whole, and the longer ones
+    share what it leaves."""
+    for n, length in enumerate(sorted(lengths)):
+        share = most // (len(lengths) - n)
+        if length > share:
+            return share
+        most -= length
+    return max(lengths, default=0)
+
+
+def shared_workbook_text(sheets: Iterable[tuple[str, bool, Iterable[list[str]]]], source: Source, most: int) -> str:
+    """workbook_text with `most` shared by the sheets (_fair_share), so that a long one takes no other's place and every
+    sheet with content is there."""
+    held: list[_Sheet] = []
+    for name, hidden, rows in sheets:
+        sheet, size = _Sheet(name, hidden, [], []), 0
+        for cells in rows:
+            filled = _filled(cells)
+            if not filled:
+                continue
+            length = sum(len(cells[i]) + 3 for i in filled)
+            if sheet.rows and size + length > most:
+                sheet.more += 1
+                size = most  # a later short row would look like the next one
+                continue
+            size += length
+            sheet.rows.append(cells[:filled[-1] + 1])
+            sheet.lengths.append(length)
+        if sheet.rows:
+            held.append(sheet)
+            # At once, so that no more than twice `most` is ever held: a share only gets smaller with more sheets.
+            share = _fair_share([sum(one.lengths) for one in held], most)
+            for one in held:
+                one.cut(share)
+    sizes = [sum(sheet.lengths) for sheet in held]
+    blanks = [2 * _blanks(sheet.rows) for sheet in held]
+    aligned = [not blank for blank in blanks]
+    if any(sheet.more for sheet in held):
+        # A sheet that fits its share with its blanks keeps them; the longer ones give up rows for that.
+        def taken(share: int) -> int:
+            return sum(size + blank if not sheet.more and size + blank <= share else min(size, share)
+                       for sheet, size, blank in zip(held, sizes, blanks))
+
+        low, high = 0, most
+        while low < high:
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if taken(middle) <= most else (low, middle - 1)
+        aligned = [not blank or (not sheet.more and size + blank <= low) for sheet, size, blank in zip(held, sizes, blanks)]
+        for sheet in held:
+            sheet.cut(low)
+    else:
+        spare = most - sum(sizes)
+        for n in sorted(range(len(held)), key=blanks.__getitem__):  # else so sparse that the blanks alone would fill the text
+            if blanks[n] <= spare:
+                aligned[n] = True
+                spare -= blanks[n]
+    parts = [_sheet_text(sheet.name, sheet.hidden, sheet.rows, whole) for sheet, whole in zip(held, aligned)]
+    if unread := [_rows_left_out(sheet.name, sheet.more) for sheet in held if sheet.more]:
+        parts.append(too_long("; ".join(unread), source))
     return "\n\n".join(parts)
 
 
@@ -1344,7 +1447,8 @@ RTF_STRUCK = {"strike", "striked", "deleted"}
 
 
 def rtf_to_text(data: bytes, source: Source) -> str:
-    """Plain text of an RTF document; for `source.corrected` without what is struck out or deleted in it."""
+    """Plain text of an RTF document; for `source.corrected` without what is struck out or deleted in it, unless
+    `source.word_strikes` is off."""
     s = data.decode("latin-1")
     out: list[str] = []
     stack: list[tuple[bool, int, frozenset[str]]] = []
@@ -1416,7 +1520,7 @@ def rtf_to_text(data: bytes, source: Source) -> str:
                 pass
             elif not skip and word in _RTF_CHARS:
                 add(_RTF_CHARS[word], always=True)
-            elif source.corrected and word in RTF_STRUCK:
+            elif source.corrected and source.word_strikes and word in RTF_STRUCK:
                 marks = marks - {word} if arg == "0" else marks | {word}
             elif word == "plain":
                 marks = frozenset()
@@ -1763,10 +1867,12 @@ def _memory(pid: int) -> int:
         return 0
 
 
-def read(data: bytes, name: str, source: str, *, strikes: bool | None = None, limits: Limits = Limits()) -> Read:
-    """The text of one document. `strikes` turns the leaving out of struck-out wording in PDFs on or off; None is the
-    source's own setting. A PDF whose OCR hangs still gives its text layer, as parse_timeout_partial."""
+def read(data: bytes, name: str, source: str, *, strikes: bool | None = None, word_strikes: bool | None = None, limits: Limits = Limits()) -> Read:
+    """The text of one document. `strikes` turns the leaving out of struck-out wording in PDFs on or off, `word_strikes`
+    that in Word and RTF files; None is the source's own setting. A PDF whose OCR hangs still gives its text layer, as parse_timeout_partial."""
     rules = SOURCES[source]
+    if word_strikes is not None:
+        rules = replace(rules, word_strikes=word_strikes)
     context = multiprocessing.get_context("fork")
     answers = context.Queue(maxsize=2)
     child = context.Process(target=_work, args=(data, named(name, data), rules, rules.strikes if strikes is None else strikes, limits, answers))
