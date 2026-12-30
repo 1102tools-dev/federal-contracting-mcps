@@ -380,7 +380,7 @@ def test_which_reader_reads_a_new_file(sync, monkeypatch) -> None:
     pytest.importorskip("xlrd")
     seen = []
     real = sync.attachment_reader().read
-    monkeypatch.setattr(sync.attachment_reader(), "read", lambda data, name, source: (seen.append((name, source)), real(data, name, source))[1])
+    monkeypatch.setattr(sync.attachment_reader(), "read", lambda data, name, source, **k: (seen.append((name, source)), real(data, name, source, **k))[1])
     pdf = _pdf("A plain page. ")
     rtf = rb"{\rtf1 The new date}"
     for name, data, version, words in (("a.docx", _word("Words"), 3, _new_text("Words")), ("b.xlsx", _book(), 3, "Navy Yard"), ("c.xls", PRICING_XLS, 3, "Janitorial"), ("d.doc", SOW_DOC, 3, "STATEMENT OF WORK"),
@@ -408,8 +408,8 @@ def test_pdfs_with_a_word_name_are_not_asked_for_again_and_again(sync, monkeypat
 def test_a_workbook_too_long_is_stored_with_its_note(sync, monkeypatch) -> None:
     module = sync.attachment_reader()
     real = module.read
-    monkeypatch.setattr(module, "read", lambda data, name, source: real(data, name, source, limits=module.Limits(workbook_chars=48)))
-    _sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("Prices.xlsx", _book(), "Short")])})
+    monkeypatch.setattr(module, "read", lambda data, name, source, **k: real(data, name, source, limits=module.Limits(workbook_chars=48), **k))
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("Prices.xlsx", _book(), "CLIN")])})
     assert _runs(sync, conn)["reread"]["kept_old"] == 0
     entry, = _bundle(store, A)["files"]
     assert entry["status"] == "ok_cut" and entry["text"].endswith("[This file is too long to be read whole. Left out: 1 row of the sheet Sheet. Open the original on SAM.gov.]")
@@ -514,3 +514,163 @@ def test_a_run_without_the_reader_changes_nothing(sync, monkeypatch, tmp_path: P
     assert not (tmp_path / "state.sqlite").exists()
     # The Grants.gov job loads this file and never needs it.
     assert re.search(r"\n    if READERS:\n        attachment_reader\(\)", SYNC.read_text())
+
+
+# --- When the older text stays, and the repair of what was read before ------------
+
+
+def _sheets(**sheets) -> bytes:
+    book = openpyxl.Workbook()
+    book.remove(book.active)
+    for title, rows in sheets.items():
+        sheet = book.create_sheet(title)
+        for row in rows:
+            sheet.append(row)
+    return _saved(book)
+
+
+def _marked(stays: str, struck: str) -> bytes:
+    doc = docx.Document()
+    doc.add_paragraph(stays).add_run(struck).font.strike = True
+    return _saved(doc)
+
+
+def _limited(sync, monkeypatch, chars: int) -> None:
+    module = sync.attachment_reader()
+    real = module.read
+    monkeypatch.setattr(module, "read", lambda data, name, source, **k: real(data, name, source, limits=module.Limits(workbook_chars=chars), **k))
+
+
+def test_what_counts_as_lost_wording(sync) -> None:
+    lost = sync.lost_wording
+    many = " ".join(f"word{chr(97 + i % 26)}{chr(97 + i // 26)}" for i in range(100))
+    assert lost(many, many) is None and lost(f"{many} {many}", many) is None  # a merged cell that came more than once
+    assert lost(many, many.rsplit(" ", 2)[0]) is None  # two in a hundred
+    assert lost(many, many.rsplit(" ", 3)[0]) == "3 of 100 words"
+    assert lost("The of\ufb01ce is data driven", "the office is data-driven") is None
+    assert lost("fourteen days", "four-\nteen days") is None
+    assert lost("Due\n=== Text boxes, content controls and nested tables ===\nMay", "Due\nMay") is None
+    assert lost("=== Sheet: A ===\nPump | 0.25\n... [truncated >1,000 rows]", "=== Sheet: A ===\nPump | 25%") is None
+    assert lost("=== Sheet: A ===\nPump\n\n=== Sheet: B ===\nPump", "=== Sheet: A ===\nPump") == "1 sheet"
+    assert lost("Rate 14", "Rate") == "1 of 2 words"
+
+
+def test_a_reading_that_lacks_wording_does_not_replace_the_older_text(sync, monkeypatch) -> None:
+    data, old = _word("Work"), _old_text("Work") + "\nand some wording this reading has lost"
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("SOW.docx", data, old)])})
+    assert _runs(sync, conn, 2)["reread"]["kept_old"] == 1
+    assert _texts(store, A) == [old] and _saved_texts(conn) == []
+
+
+def test_struck_wording_is_not_lost_wording(sync, monkeypatch) -> None:
+    marked = _marked("Offers are due July 3", " or on some much earlier day")
+    old = "Offers are due July 3 or on some much earlier day"
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("a.docx", marked, old), _file("b.docx", _marked("Bids are due", " today"), "Bids are due today and signed by an officer")])})
+    assert _runs(sync, conn)["reread"]["kept_old"] == 1
+    assert _texts(store, A) == [f"{sync.attachment_reader().STRUCK_FILE}\nOffers are due July 3", "Bids are due today and signed by an officer"]
+
+
+def test_a_file_without_text_before_and_after_gets_its_true_status(sync, monkeypatch) -> None:
+    _sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file("Map.docx", _word_without_text(), "", status="ok", version=None)])})
+    assert _runs(sync, conn)["reread"]["kept_old"] == 0
+    assert _bundle(store, A)["files"][0]["status"] == "no_text_extracted"
+
+
+def _word_without_text() -> bytes:
+    return _saved(docx.Document())
+
+
+def _read_before(sync, monkeypatch, tmp_path: Path, files: dict[str, tuple[bytes, str, str, str]], *, kept=None):
+    """A state in which the new reader read files before the repair existed: {name: (its bytes, older text, the text it
+    has now, status)}, all in notice A. kept: the names whose originals are kept (all)."""
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    monkeypatch.setattr(sync, "ORIGINALS_DIR", str(folder))
+    monkeypatch.setattr(sync, "ORIGINALS_CAP_BYTES", 10**9)
+    monkeypatch.setattr(sync, "_root_device", lambda: -1)
+    sam, store, conn = _stored(sync, monkeypatch, {A: (3, [_file(name, data, now, status=status, version=3) for name, (data, _old, now, status) in files.items()])})
+    for name, (data, old, _now, _status) in files.items():
+        if old is not None:
+            conn.execute("INSERT INTO blobs_prev (saved_at, sha256, filename, ext, text_chars, status, text_gz, extractor_version) VALUES (?,?,?,?,?,'ok',?,2)",
+                         (sync._now_iso(), _sha(data), name, Path(name).suffix, len(old), gzip.compress(old.encode())))
+        if kept is None or name in kept:
+            (folder / _sha(data)).write_bytes(data)
+    conn.execute("UPDATE blobs SET tried=3, reread='done'")
+    conn.commit()
+    return sam, store, conn
+
+
+LONG = {"Items": [[f"Item {i}", i] for i in range(300)], "Units": [["Each"], ["Box"]]}
+LONG_OLD = "=== Sheet: Items ===\nItem 0 | 0\n\n=== Sheet: Units ===\nEach\nBox"
+LONG_NOW = "=== Sheet: Items ===\nItem 0 | 0\nItem 1 | 1\n\n[This file is too long to be read whole. Left out: 298 rows of the sheet Items; 2 rows of the sheet Units. Open the original on SAM.gov.]"
+
+
+def test_the_repair_reads_kept_originals_and_downloads_nothing(sync, monkeypatch, tmp_path: Path, capsys) -> None:
+    good = _word("Good")
+    sam, store, conn = _read_before(sync, monkeypatch, tmp_path, {
+        "Prices.xlsx": (_sheets(**LONG), LONG_OLD, LONG_NOW, "ok_cut"), "good.docx": (good, _old_text("Good"), _new_text("Good"), "ok"),
+        "lost.docx": (_word("Lost"), _old_text("Lost"), "", "no_text_extracted"), "new.docx": (_word("New"), None, _new_text("New"), "ok")})
+    _limited(sync, monkeypatch, 1000)
+    status = _runs(sync, conn)
+    assert status["repair"] == {"left": 0, "read_again": 2, "put_back": 0, "same": 0, "no_original": 0, "word_strikes": "leave_out"}
+    assert sam.downloads == [] and "looked at 4 of 4 files: read again from the kept originals 2" in capsys.readouterr().out
+    prices, *rest = _texts(store, A)
+    assert "=== Sheet: Units ===\nEach\nBox" in prices and "Item 20 |" in prices and re.search(r"Left out: \d+ rows of the sheet Items\. Open", prices)
+    assert rest == [_new_text("Good"), _new_text("Lost"), _new_text("New")]
+    assert _saved_texts(conn)[-2:] == [LONG_NOW, ""]
+    # Once more changes nothing and says nothing.
+    held, before = list(conn.iterdump()), dict(store)
+    again = _runs(sync, conn)
+    assert again["repair"] == status["repair"] and "[REPAIR]" not in capsys.readouterr().out
+    assert [line for line in conn.iterdump()] == held and {k: v for k, v in store.items() if "notices/" in k} == {k: v for k, v in before.items() if "notices/" in k}
+
+
+def test_without_its_original_the_older_text_is_put_back(sync, monkeypatch, tmp_path: Path) -> None:
+    sam, store, conn = _read_before(sync, monkeypatch, tmp_path, {
+        "Prices.xlsx": (_sheets(**LONG), LONG_OLD, LONG_NOW, "ok_cut"), "One.xlsx": (_sheets(Items=[["a"]]), "=== Sheet: Items ===\na", "=== Sheet: Items ===\na | b", "ok_cut")}, kept=())
+    status = _runs(sync, conn, 2)
+    assert status["repair"] == {"left": 0, "read_again": 0, "put_back": 1, "same": 0, "no_original": 1, "word_strikes": "leave_out"}
+    assert _texts(store, A) == [LONG_OLD, "=== Sheet: Items ===\na | b"] and sam.downloads == []  # the second lacks nothing of its older text
+    entry = _bundle(store, A)["files"][0]
+    assert (entry["extractor_version"], entry["reread_tried"], status["reread"]["kept_old"], status["files_to_reextract"]) == (2, 3, 1, 0)
+
+
+def test_a_repair_that_reads_no_better_puts_the_older_text_back(sync, monkeypatch, tmp_path: Path) -> None:
+    _sam, store, conn = _read_before(sync, monkeypatch, tmp_path, {"lost.docx": (_word("Lost"), _old_text("Lost"), "", "no_text_extracted"),
+                                                                   "cut.xlsx": (_book(), "=== Sheet: Sheet ===\nCLIN", "=== Sheet: Sheet ===\nCLIN | Site", "ok_cut")})
+    monkeypatch.setattr(sync.attachment_reader(), "read", lambda *_a, **_k: ("", 0, 0, "parse_timeout", 3))
+    status = _runs(sync, conn, 2)
+    assert (status["repair"]["put_back"], status["repair"]["same"]) == (1, 1)
+    assert _texts(store, A) == [_old_text("Lost"), "=== Sheet: Sheet ===\nCLIN | Site"]
+
+
+def test_the_repair_waits_for_its_folder_its_time_and_the_quiet_hours(sync, monkeypatch, tmp_path: Path) -> None:
+    _sam, store, conn = _read_before(sync, monkeypatch, tmp_path, {"Prices.xlsx": (_sheets(**LONG), LONG_OLD, LONG_NOW, "ok_cut")})
+    _limited(sync, monkeypatch, 1000)
+    for name, value in {"ORIGINALS_DIR": str(tmp_path / "not mounted"), "RETOUCH_BUDGET_SECONDS": -1, "QUEUE_QUIET_UTC": "00:00-24:00"}.items():
+        with monkeypatch.context() as m:
+            m.setattr(sync, name, value)
+            assert _runs(sync, conn)["repair"]["left"] == 1, name
+        assert _texts(store, A) == [LONG_NOW]
+    assert _runs(sync, conn)["repair"]["read_again"] == 1
+
+
+@pytest.mark.parametrize("setting", ["leave_out", "keep"])
+def test_struck_wording_as_set(sync, monkeypatch, tmp_path: Path, setting) -> None:
+    note = sync.attachment_reader().STRUCK_FILE
+    marked, whole = _marked("Due July 3", " not May 1"), "Due July 3 not May 1"
+    monkeypatch.setattr(sync, "WORD_STRIKES", setting)
+    monkeypatch.setattr(sync, "READING", f"{sync.REPAIR_REV}:{setting}")
+    _sam, store, conn = _read_before(sync, monkeypatch, tmp_path, {"a.docx": (marked, whole, f"{note}\nDue July 3", "ok")})
+    status = _runs(sync, conn, 2)
+    assert status["repair"]["read_again"] == (setting == "keep") and status["repair"]["left"] == 0
+    assert _texts(store, A) == [whole if setting == "keep" else f"{note}\nDue July 3"]
+    assert sync.read_file(marked, "a.docx")[0] == _texts(store, A)[0]
+
+
+def test_the_setting_in_the_unit(sync, monkeypatch) -> None:
+    unit = (SYNC.parents[1] / "sam-attachments-sync.service").read_text()
+    assert "\nEnvironment=SAM_ATTACHMENTS_WORD_STRIKES=leave_out\n" in unit and sync.WORD_STRIKES == "leave_out"
+    monkeypatch.setattr(sync, "WORD_STRIKES", "off")
+    with pytest.raises(SystemExit, match="leave_out or keep"):
+        sync.run_sync(7)
