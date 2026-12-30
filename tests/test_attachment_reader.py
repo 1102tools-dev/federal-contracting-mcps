@@ -1,15 +1,16 @@
 """The attachment reader (deploy/origin/attachment_reader.py), against small files made here.
 
-First what it corrects for SAM.gov, one test per fault; then what it takes over from the Grants.gov job
-(deploy/origin/grants-gov-attachments/sync.py), whose text it must give unchanged.
+First what it corrects for SAM.gov, one test per fault; then what the Grants.gov job
+(deploy/origin/grants-gov-attachments/sync.py) reads with it, whose text must stay as recorded.
 
-Needs pymupdf, python-docx, openpyxl, olefile, xlrd and httpx (for the job). No network.
+Needs pymupdf, python-docx, openpyxl, olefile and xlrd. No network.
 """
 from __future__ import annotations
 
 import datetime as dt
 import importlib.util
 import io
+import json
 import re
 import shutil
 import struct
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-for library in ("pymupdf", "docx", "openpyxl", "httpx"):
+for library in ("pymupdf", "docx", "openpyxl"):
     pytest.importorskip(library)
 import docx
 import openpyxl
@@ -38,7 +39,6 @@ def load(name: str, path: str):
 
 
 reader = load("attachment_reader", "deploy/origin/attachment_reader.py")
-job = load("gg_attachments_for_reader", "deploy/origin/grants-gov-attachments/sync.py")
 SAM, GRANTS = reader.SOURCES["SAM.gov"], reader.SOURCES["Grants.gov"]
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 WORDS = "The contractor shall inspect each pump in the plant and record the result. " * 6
@@ -339,7 +339,7 @@ def test_the_coded_letter_rule_finds_moved_codes_and_nothing_else() -> None:
                  "1005-01-128-9936 RFL,M4 EA 12 WPN SYS BRKT MTG NSN PN 9349000 QTY SRL CNTRL PNL HRNS ASSY " * 9,  # an equipment list
                  "EPBX ESR FAR GPS IBT GSM FTS GFE EMT ENTR EPS Electronic Digital Private Branch Exchange"):  # "GPS" and "IBT" are "for" and "has", moved by one
         assert not reader.is_unreadable(good, SAM), good[:40]
-    assert reader.is_lettered("MDP PNL XFMR SWGR CNTRL BRKT DWGS HRNS ASSY MTGS " * 9)  # the Grants.gov job's rule took them for coded
+    assert reader.is_lettered("MDP PNL XFMR SWGR CNTRL BRKT DWGS HRNS ASSY MTGS " * 9)  # Grants.gov's rule took them for coded
 
 
 @pytest.mark.parametrize("bad", [CODED, "".join(chr(1 + i % 25) for i in range(400))])
@@ -519,26 +519,31 @@ FILES = {
 }
 
 
+# What the Grants.gov job gave when it still had its own reader (December 2026): {file: [text, status]}, without OCR.
+# A stored file is not read again when this reader changes, so a change here makes old and new files differ.
+RECORDED = json.loads((ROOT / "tests/fixtures/grants_gov/attachment_texts.json").read_text())
+
+
 @pytest.mark.parametrize("name", FILES)
-def test_grants_gov_text_is_what_its_job_gives(name) -> None:
-    named = job.named(name, FILES[name])
+def test_grants_gov_text_is_as_recorded(monkeypatch, name) -> None:
+    monkeypatch.setattr(reader, "OCR_AVAILABLE", False)
     read = grants(FILES[name], name)
-    assert (read.text, read.status) == job.read_one(FILES[name], named)
+    assert [read.text, read.status] == RECORDED[name]
 
 
-def test_a_long_workbook_is_cut_as_the_grants_gov_job_cuts_it(monkeypatch) -> None:
-    monkeypatch.setattr(job, "MAX_WORKBOOK_CHARS", 1000)
+def test_a_long_workbook_is_cut_as_recorded() -> None:
     read = grants(FILES["long.xlsx"], "long.xlsx", limits=reader.Limits(workbook_chars=1000))
-    assert (read.text, read.status) == job.read_one(FILES["long.xlsx"], "long.xlsx") and read.text.endswith("Open the original on Grants.gov.]")
+    assert [read.text, read.status] == RECORDED["long.xlsx, cut at 1000"] and read.text.endswith("Open the original on Grants.gov.]")
 
 
 @needs_ocr
-def test_the_grants_gov_job_and_this_read_a_scan_alike() -> None:
+def test_a_scanned_page_among_others_for_grants_gov() -> None:
     doc = pymupdf.open(stream=pdf(WORDS))
     picture = pymupdf.open(stream=pdf("Salmon hatchery grants for the coast. " * 8))[0].get_pixmap(dpi=200).tobytes("png")
     doc.new_page().insert_image((0, 0, 595, 842), stream=picture)
     read = grants(doc.tobytes(), "scan.pdf")
-    assert (read.text, read.status) == job.read_one(doc.tobytes(), "scan.pdf") and reader.OCR_PAGE in read.text
+    first, _, second = read.text.partition("--- Page 2 ---")
+    assert read.status == "ok_ocr" and reader.OCR_PAGE not in first and second.startswith(f"\n{reader.OCR_PAGE}\n") and "hatchery" in second
 
 
 def test_the_ends_of_struck_wording_and_what_takes_its_place() -> None:
@@ -644,10 +649,9 @@ def test_a_zip_gives_its_documents_and_what_was_left_out() -> None:
 # --- Beside the jobs ------------------------------------------------------------------
 
 
-def test_it_is_installed_before_the_jobs_and_grants_gov_does_not_use_it() -> None:
+def test_it_is_installed_before_the_jobs() -> None:
     updater = (ROOT / "deploy/origin/update.sh").read_text()
     pair = '"deploy/origin/attachment_reader.py:attachment_reader.py"'
-    assert updater.count(pair) == 1 and updater.index(pair) < updater.index('"deploy/origin/sam-attachments/sync.py:')
+    assert updater.count(pair) == 1 and updater.index(pair) < min(updater.index(f'"deploy/origin/{job}/sync.py:') for job in ("sam-attachments", "grants-gov-attachments"))
     source = (ROOT / "deploy/origin/attachment_reader.py").read_text()
     assert not re.search(r"^\s*(?:import|from) (?:httpx|urllib|requests|socket|sqlite3)|sync\.py|/opt/|/var/", source, re.M)
-    assert "attachment_reader" not in (ROOT / "deploy/origin/grants-gov-attachments/sync.py").read_text()

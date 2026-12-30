@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import functools
 import gzip
 import importlib.util
 import io
@@ -30,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("gg_attachments", ROOT / "deploy/origin/grants-gov-attachments/sync.py")
 job = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(job)
+reader = job.attachment_reader
 
 DAY1 = dt.datetime(2026, 12, 29, 11, 0, tzinfo=dt.timezone.utc)
 WORDS = "Applicants must describe the hatchery plan. " * 20
@@ -38,6 +40,14 @@ NIH_POINTER = (f"<html><head><meta http-equiv=\"refresh\" content=\"0; URL='{NIH
                "<body></body></html>").encode()
 NSF_LINK = "http://www.nsf.gov/publications/pub_summ.jsp?ods_key=nsf1"
 NSF_PAGE = "/funding/opportunities/abc/nsf1/solicitation"
+
+
+def clean_text(text: str) -> str:
+    return reader.clean_text(text, job.SOURCE)
+
+
+def is_unreadable(text: str) -> bool:
+    return reader.is_unreadable(text, job.SOURCE)
 
 
 def pdf(text: str) -> bytes:
@@ -205,17 +215,17 @@ def test_a_scanned_page_is_read_with_ocr() -> None:
 
 @pytest.mark.parametrize("ocr", ["missing", "finds nothing"])
 def test_a_short_line_of_text_stays_when_ocr_adds_nothing(monkeypatch, ocr) -> None:
-    monkeypatch.setattr(job.sam, "OCR_AVAILABLE", ocr != "missing")
-    monkeypatch.setattr(job.sam, "ocr_png_bytes", lambda *_: "")
+    monkeypatch.setattr(reader, "OCR_AVAILABLE", ocr != "missing")
+    monkeypatch.setattr(reader, "ocr_png_bytes", lambda *_: "")
     read = job.read_file(pdf("Amendment 1: due date moved."), "a.pdf")
     assert read["status"] == "text" and "due date moved" in read["text"]
     assert job.read_file(pdf(""), "blank.pdf")["reason"] == "no_text_found"
-    monkeypatch.setattr(job.sam, "ocr_png_bytes", lambda *_: None)  # OCR did not finish: only its note is left
+    monkeypatch.setattr(reader, "ocr_png_bytes", lambda *_: None)  # OCR did not finish: only its note is left
     assert job.read_file(pdf(""), "blank.pdf")["reason"] == "no_text_found"
 
 
 def test_html_loses_tags_scripts_and_styles_and_keeps_lines_and_cells() -> None:
-    text, title, refresh = job.read_html(
+    text, title, refresh = reader.read_html(
         b"<html><head><title>My &amp; page</title><style>p {x}</style></head><body><script>var a = '<p>no</p>';</script>"
         b"<h1>One</h1><p>Two&nbsp;words <a href='x'>here</a></p><table><tr><td>A</td><td>B</td></tr></table><pre>x\ny</pre></body></html>")
     assert (title, refresh) == ("My & page", None)
@@ -224,8 +234,8 @@ def test_html_loses_tags_scripts_and_styles_and_keeps_lines_and_cells() -> None:
 
 def test_a_web_page_gives_its_main_part_and_an_unclosed_tag_does_not_swallow_a_file() -> None:
     page = f"<body><nav>menu</nav><div>banner</div><main><p>{WORDS}</p></main><footer>foot</footer></body>".encode()
-    assert job.read_html(page, page=True)[0] == WORDS.strip()
-    assert "hatchery" in job.read_html(f"<body><svg><p>{WORDS * 8}</p></body>".encode())[0]
+    assert reader.read_html(page, page=True)[0] == WORDS.strip()
+    assert "hatchery" in reader.read_html(f"<body><svg><p>{WORDS * 8}</p></body>".encode())[0]
 
 
 def test_a_zip_is_one_text_with_each_document_named_and_what_was_left_out_said() -> None:
@@ -250,7 +260,7 @@ def test_a_file_without_text_says_why(name, data, expected) -> None:
 
 
 def test_notes_from_the_shared_extractor_name_grants_gov() -> None:
-    assert job.clean_text("--- [OCR did not finish on page 2 \u2014 open original on SAM.gov] ---\x00") == \
+    assert clean_text("--- [OCR did not finish on page 2 \u2014 open original on SAM.gov] ---\x00") == \
         "--- [OCR did not finish on page 2 \u2014 open the original on Grants.gov] ---"
 
 
@@ -757,7 +767,7 @@ def lined(*words: tuple[str, float], at: float = 0.3, size: float = 12, overrun:
 def test_struck_out_wording_in_a_pdf_is_left_out_and_said() -> None:
     text = job.read_file(lined(("Closing Date: ", 0), ("December 17, 2026", 1), ("January 19, 2027", 0)), "redline.pdf")["text"]
     assert "Closing Date: " in text and "January 19, 2027" in text and "December" not in text
-    assert text.startswith(job.STRUCK_FILE) and job.STRUCK_PAGE in text
+    assert text.startswith(reader.STRUCK_FILE) and reader.STRUCK_PAGE in text
     # Old wording between two words does not run them together.
     text = job.read_file(lined(("within", 0), (" thirty ", 1), ("sixty days", 0)), "redline.pdf")["text"]
     assert re.search(r"within\s+sixty days", text) and "thirty" not in text
@@ -819,7 +829,7 @@ def test_deleted_and_struck_wording_in_word_is_left_out_and_inserted_wording_is_
     line._p.append(docx.oxml.parse_xml('<w:ins xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r><w:t>July 3</w:t></w:r></w:ins>'))
     doc.save(out)
     text = job.read_file(out.getvalue(), "a.docx")["text"]
-    assert re.fullmatch(re.escape(job.STRUCK_FILE) + r"\nDue\s+July 3", text)
+    assert re.fullmatch(re.escape(reader.STRUCK_FILE) + r"\nDue\s+July 3", text)
     doc, out = docx.Document(), io.BytesIO()
     line = doc.add_paragraph("the name ")
     line.add_run("a").font.strike = True
@@ -830,8 +840,8 @@ def test_deleted_and_struck_wording_in_word_is_left_out_and_inserted_wording_is_
 
 def test_joined_letters_are_letters() -> None:
     joined = "nonpro\ufb01t o\ufb03ce sta\ufb00 applica\u019fon submi\u01a9ed o\u01afer"
-    assert job.clean_text(joined) == "nonprofit office staff application submitted offer"
-    assert job.clean_text("\u01afu ti\u00ean, \u01a9 = 3") == "ffu ti\u00ean, \u01a9 = 3"  # only beside a Latin letter
+    assert clean_text(joined) == "nonprofit office staff application submitted offer"
+    assert clean_text("\u01afu ti\u00ean, \u01a9 = 3") == "ffu ti\u00ean, \u01a9 = 3"  # only beside a Latin letter
     assert "nonprofit" in job.read_file(b"nonpro\xef\xac\x81t", "a.txt")["text"]
 
 
@@ -844,7 +854,7 @@ def test_a_long_sheet_is_read_whole_and_blank_rows_do_not_count(monkeypatch) -> 
     book.save(out)
     text = job.read_file(out.getvalue(), "a.xlsx")["text"]
     assert "County 2455 | urban" in text and text.endswith("=== Sheet: Far ===\nfirst\nlast") and "truncated" not in text
-    monkeypatch.setattr(job, "MAX_WORKBOOK_CHARS", 1000)
+    monkeypatch.setattr(reader, "read", functools.partial(reader.read, limits=reader.Limits(workbook_chars=1000)))
     text = job.read_file(out.getvalue(), "a.xlsx")["text"]
     kept = text.count("County")
     assert len(text) < 1300 and f"Left out: {2456 - kept:,} rows of the sheet Sheet; 2 rows of the sheet Far." in text
@@ -876,7 +886,7 @@ def test_hidden_email_addresses_are_shown() -> None:
     source = (f'<p>Letters of intent to <a href="/cdn-cgi/l/email-protection" class="__cf_email__" data-cfemail="{hide("LOI@nih.gov")}">[email&#160;protected]</a>, '
               f'or <a href="/x"><span class="__cf_email__" data-cfemail="{hide("b.c@nih.gov", 7)}">[email&#160;protected]</span></a>. '
               '<span data-cfemail="zz">[email&#160;protected]</span></p>')
-    assert job.read_html(source.encode())[0] == "Letters of intent to LOI@nih.gov, or b.c@nih.gov. [email protected]"
+    assert reader.read_html(source.encode())[0] == "Letters of intent to LOI@nih.gov, or b.c@nih.gov. [email protected]"
 
 
 # --- Round 3: what is kept of a listing or a page ---------------------------------
@@ -1114,7 +1124,7 @@ def saved(doc) -> bytes:
 def test_a_page_read_from_an_image_says_so_and_is_counted(setup, monkeypatch) -> None:
     if not shutil.which("tesseract"):
         pytest.skip("tesseract is not installed")
-    monkeypatch.setattr(job, "shared_ocr", lambda png, *more: "Awards are $500,000 for each of the projects in this scanned announcement.")
+    monkeypatch.setattr(reader, "ocr_png_bytes", lambda png, *more: "Awards are $500,000 for each of the projects in this scanned announcement.")
     doc = pymupdf.open(stream=pdf("An ordinary page with enough words that nobody takes it for a scan of anything. " * 3))
     picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 300, 300))
     picture.clear_with(90)
@@ -1125,15 +1135,15 @@ def test_a_page_read_from_an_image_says_so_and_is_counted(setup, monkeypatch) ->
     setup.site.add(1, 11, "b.txt", b"plain")
     assert setup.run() == 0
     first, _, second = setup.text(10).partition("--- Page 2 ---")
-    assert job.OCR_PAGE not in first and second.strip().startswith(f"{job.OCR_PAGE}\nAwards are $500,000")
+    assert reader.OCR_PAGE not in first and second.strip().startswith(f"{reader.OCR_PAGE}\nAwards are $500,000")
     assert setup.read("SELECT ocr_pages FROM attachments ORDER BY attachment_id") == [(1,), (0,)]
 
 
 def test_a_page_whose_letters_stand_for_others_is_unreadable() -> None:
     page_ = "Register in the system before you submit and keep the registration active for the whole period of award. " * 6
     coded = page_.translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "cdefghijklmnopqrstuvwxyzab"))
-    assert job.is_unreadable(coded) and not job.is_unreadable(page_)
-    assert not job.is_unreadable("Las solicitudes deben presentarse antes del cierre de la convocatoria para organizaciones. " * 6)
+    assert is_unreadable(coded) and not is_unreadable(page_)
+    assert not is_unreadable("Las solicitudes deben presentarse antes del cierre de la convocatoria para organizaciones. " * 6)
 
 
 def test_footnotes_equations_and_diagrams_in_word() -> None:
@@ -1161,7 +1171,7 @@ def test_footnotes_equations_and_diagrams_in_word() -> None:
         f'<w:r {w}><w:drawing><d:relIds xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:r="{office}" r:dm="{diagram}"/></w:drawing></w:r>'))
     assert job.read_file(saved(doc), "a.docx")["text"].split("\n") == [
         "An emergency application[footnote 1] may be sent.", "[Footnote 1: Within 45 business days.]", "Stability 3\u00d710^(-10)/sqrt(t)",
-        f"Rate {job.EQUATION}", "Steps", "Phase 1: apply"]
+        f"Rate {reader.EQUATION}", "Steps", "Phase 1: apply"]
 
 
 def test_a_sheet_keeps_its_columns_formats_and_says_what_is_hidden(monkeypatch) -> None:
@@ -1173,8 +1183,8 @@ def test_a_sheet_keeps_its_columns_formats_and_says_what_is_hidden(monkeypatch) 
     hidden["A1"], hidden.sheet_state = "choice", "hidden"
     text = job.read_file(saved(book), "a.xlsx")["text"]
     assert text == ("=== Sheet: Sheet ===\nTopic | Open | Share | Due | Cost\nOne | | 25% | 2026-12-31 | $1,234.50\nTwo | yes\n\n"
-                    f"=== Sheet: Lists ===\n{job.HIDDEN_SHEET}\nchoice")
-    monkeypatch.setattr(job, "MAX_WORKBOOK_CHARS", 300)  # blanks are not what fills a text
+                    f"=== Sheet: Lists ===\n{reader.HIDDEN_SHEET}\nchoice")
+    monkeypatch.setattr(reader, "read", functools.partial(reader.read, limits=reader.Limits(workbook_chars=300)))  # blanks are not what fills a text
     book = openpyxl.Workbook()
     for i in range(1, 30):
         book.active.cell(i, i, "x")
@@ -1185,7 +1195,7 @@ def test_a_sheet_keeps_its_columns_formats_and_says_what_is_hidden(monkeypatch) 
     (0.155, "0%", "15.5%"), (0.5, "0.00%", "50.00%"), (1500, "#,##0", "1,500"), (-20, '"$"#,##0_);("$"#,##0)', "-$20"), (3.0, "General", "3"),
     (0.1 + 0.2, None, "0.3"), (2026, "0", "2026"), (dt.datetime(2026, 5, 1, 17, 0), "m/d/yy h:mm", "2026-05-01 17:00"), (True, None, "TRUE"), ("00123", "@", "00123")])
 def test_a_cell_is_shown_by_its_format(value, code, expected) -> None:
-    assert job.shown(value, code) == expected
+    assert reader.shown(value, code) == expected
 
 
 def test_wording_put_over_struck_wording_stands_in_its_place() -> None:
@@ -1202,34 +1212,34 @@ def test_letters_struck_within_a_word_go_when_the_line_fits_them() -> None:
 
 def test_split_words_are_joined_and_compounds_are_not() -> None:
     text = "An organiza-\ntion and a long-\nterm plan. Regula-\ntion. A cost-\nshare. Sub-\nrecipients pay subrecipients. Visit a-b.gov/long-\nterm. non-\nfederal pre-\naward"
-    assert job.join_split_words(text) == ("An organization\nand a long-\nterm plan. Regulation.\nA cost-\nshare. Subrecipients\npay subrecipients. "
+    assert reader.join_split_words(text) == ("An organization\nand a long-\nterm plan. Regulation.\nA cost-\nshare. Subrecipients\npay subrecipients. "
                                           "Visit a-b.gov/long-\nterm. non-\nfederal pre-\naward")
 
 
 def test_signs_of_symbol_fonts_are_plain() -> None:
-    assert job.clean_text("\uf0b7 one\n \uf0a7\ttwo\n\uf02d three\n\uf0fc four\n\uf06f five\n\u03bf six\n\x98 seven\n\u25aa eight") == (
+    assert clean_text("\uf0b7 one\n \uf0a7\ttwo\n\uf02d three\n\uf0fc four\n\uf06f five\n\u03bf six\n\x98 seven\n\u25aa eight") == (
         "\u2022 one\n \u2022\ttwo\n- three\n\u2713 four\n\u2610 five\n\u2022 six\n\u2022 seven\n\u25aa eight")
-    assert job.clean_text("Tab 1 \uf02d Forms") == "Tab 1 - Forms"
-    assert job.clean_text("the angle \u03bf is") == "the angle \u03bf is"
+    assert clean_text("Tab 1 \uf02d Forms") == "Tab 1 - Forms"
+    assert clean_text("the angle \u03bf is") == "the angle \u03bf is"
 
 
 def test_a_menu_beside_every_page_is_kept_once() -> None:
     menu = "1. Review\n2. Get Ready\n3. Prepare\n4. Learn\n5. Submit"
     head = "HRSA-27-1\nHealth Program\nFiscal Year 2027\nDraft"
     text = "".join(f"--- Page {i} ---\n{head}\nPage {i} has its own words\n{menu}\n" for i in range(1, 8))
-    done = job.drop_menus(text)
+    done = reader.drop_menus(text)
     assert done.count("2. Get Ready") == 1 and done.index("2. Get Ready") < done.index("--- Page 2") and done.count(head) == 7
     assert all(f"Page {i} has its own words" in done for i in range(1, 8))
     steps = "".join(f"--- Page {i} ---\nWords {i}\n" + (menu if i == 3 else "") + "\n" for i in range(1, 8))
-    assert job.drop_menus(steps) == steps
+    assert reader.drop_menus(steps) == steps
 
 
 def test_table_rows_with_paragraphs_in_their_cells_stay_whole() -> None:
     table = ("<table><tr><th><p>New</p></th><th><p>Renewal /<br>Resubmission</p></th><th><p>Start</p></th></tr>"
              "<tr><td><p>February 5, 2026</p></td><td><p>March 5, 2026 *</p></td><td><p>July 2026</p></td></tr></table>")
-    assert [line for line in job.read_html(table.encode())[0].split("\n") if line] == ["New | Renewal / Resubmission | Start", "February 5, 2026 | March 5, 2026 * | July 2026"]
+    assert [line for line in reader.read_html(table.encode())[0].split("\n") if line] == ["New | Renewal / Resubmission | Start", "February 5, 2026 | March 5, 2026 * | July 2026"]
     long = "Words of a page laid out with a table. " * 20
-    assert job.read_html(f"<table><tr><td>menu</td><td><p>{long}</p><p>Next</p></td></tr></table>".encode())[0].split("\n")[-1] == "Next"
+    assert reader.read_html(f"<table><tr><td>menu</td><td><p>{long}</p><p>Next</p></td></tr></table>".encode())[0].split("\n")[-1] == "Next"
 
 
 def test_the_ends_of_followed_pages_are_left_out() -> None:
@@ -1396,7 +1406,7 @@ def test_the_units_and_the_updater_agree_on_the_paths() -> None:
     assert "User=origin" in unit and "OnFailure=origin-copy-check.service" in unit
     assert re.search(r"^After=.*grants-gov-sync\.service", unit, re.M)
     updater = (origin / "update.sh").read_text()
-    for pair in ("deploy/origin/grants-gov-attachments/sync.py:grants-gov-attachments-sync.py",
+    for pair in ("deploy/origin/grants-gov-attachments/sync.py:grants-gov-attachments-sync.py", "deploy/origin/attachment_reader.py:attachment_reader.py",
                  "deploy/origin/sam-attachments/sync.py:sam-attachments-sync.py", "scripts/load_grants_gov.py:load_grants_gov.py"):
         assert f'"{pair}"' in updater
     assert f"/var/lib/grants-gov-copy/db/{job.SERVED_NAME}" in (origin / "ram-pin.py").read_text()
@@ -1407,12 +1417,13 @@ def test_the_units_and_the_updater_agree_on_the_paths() -> None:
 
 def test_the_scripts_are_found_side_by_side_as_the_server_has_them(tmp_path) -> None:
     for source, name in (("deploy/origin/grants-gov-attachments/sync.py", "grants-gov-attachments-sync.py"),
+                         ("deploy/origin/attachment_reader.py", "attachment_reader.py"),
                          ("deploy/origin/sam-attachments/sync.py", "sam-attachments-sync.py"), ("scripts/load_grants_gov.py", "load_grants_gov.py")):
         shutil.copy(ROOT / source, tmp_path / name)
     found = importlib.util.spec_from_file_location("installed", tmp_path / "grants-gov-attachments-sync.py")
     module = importlib.util.module_from_spec(found)
     found.loader.exec_module(module)
-    assert Path(module.sam.__file__).parent == Path(module.loader.__file__).parent == tmp_path
+    assert {Path(one.__file__).parent for one in (module.attachment_reader, module.sam, module.loader)} == {tmp_path}
 
 
 def test_originals_are_kept_with_their_text(setup, monkeypatch, tmp_path) -> None:

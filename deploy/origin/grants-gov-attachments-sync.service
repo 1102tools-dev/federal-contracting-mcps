@@ -19,8 +19,8 @@ Type=oneshot
 User=origin
 Group=origin
 WorkingDirectory=/var/lib/grants-gov-copy/attachments
-# update.sh keeps the script, and the two it imports (sam-attachments-sync.py for reading files,
-# load_grants_gov.py for the search index's tokenizer), at main in /opt/mcp-origin/sync. It builds a new
+# update.sh keeps the script, and the three it imports (attachment_reader.py, sam-attachments-sync.py for
+# R2 and the kept originals, load_grants_gov.py for the search index's tokenizer), at main in /opt/mcp-origin/sync. It builds a new
 # file beside the live one and renames it into place, so a run that fails or is killed leaves the served
 # file as it was, and the next one goes on from where it stopped. The libraries are those of
 # sam-attachments-sync.service, in a cache of this job's own. Exit 3: status.json says ok:false.
