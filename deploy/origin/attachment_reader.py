@@ -1,13 +1,15 @@
 """Reads the text of an attachment: PDF, Word, Excel, PowerPoint, RTF, HTML and plain text.
 
-For the two attachment jobs (SAM.gov and Grants.gov). The SAM.gov job reads Word, Excel and RTF files with it; its PDFs
-and the Grants.gov job still have their own readers. It makes no network requests, writes no files and knows nothing of the jobs.
+For the two attachment jobs (SAM.gov and Grants.gov). The SAM.gov job reads Word, Excel and RTF files with it, and
+has its own reader for PDFs; the Grants.gov job reads every file with it. It makes no network requests, writes no files
+and knows nothing of the jobs.
 
     read(data, name, "SAM.gov")   -> Read(text, pages, scanned, status, reader)
     unpack(data, name, skipped)   -> the documents inside a zip or PDF portfolio, or the file itself
 
-For "Grants.gov" the text is, to the byte, what that job's own reader gives today; `corrected` in SOURCES marks
-what the job does not do yet. For "SAM.gov" it closes the faults of that job's reader (extractor version 2).
+For "Grants.gov" the text is, to the byte, what that job's own reader gave; `corrected` in SOURCES marks
+what it did not do. Its stored text is not read again when this file changes (READERS in that job). For "SAM.gov" it
+closes the faults of that job's reader (extractor version 2).
 
 read() works in a child process with a limit on time and memory. What goes wrong is said by the status, never by
 an exception:
@@ -62,7 +64,7 @@ class Source:
     strikes: bool    # leave out what is struck out in a PDF
     menus: bool      # keep a menu that stands beside every page of a PDF once
     html: bool       # give a web page's text; False keeps its source as it is
-    corrected: bool  # with what the Grants.gov job's reader does not do; False keeps its text as it is
+    corrected: bool  # with what the Grants.gov job's own reader did not do; False keeps its text as it is
     word_strikes: bool = True  # leave out what is struck out or deleted in a Word or RTF file
 
 

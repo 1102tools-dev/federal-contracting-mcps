@@ -42,8 +42,8 @@ At most one request a second. MAX_429 answers of 429 in a row from Grants.gov, o
 row, stop the run; from another site they end only what is asked of that site. A stopped run changes nothing
 that is served, and the next one goes on from where it stopped. No requests during the daily load (QUIET).
 
-Text extraction, OCR and their limits are the SAM.gov attachments job's, imported from it. PDF text without what is struck out, Word
-and Excel files, and Grants.gov's own forms are read here ("Readers"). The index's tokenizer comes from the Grants.gov loader. State, in <copy>/attachments/: state.sqlite, status.json (read by
+Files are read by attachment_reader.py, under its "Grants.gov" settings; the R2 client and the kept originals are the SAM.gov
+attachments job's, imported from it. The index's tokenizer comes from the Grants.gov loader. State, in <copy>/attachments/: state.sqlite, status.json (read by
 copy-health.py), sync.lock. Exit 0: fine; 3: status.json says ok:false; 1: --check found differences.
 """
 from __future__ import annotations
@@ -55,7 +55,6 @@ import fcntl
 import gzip
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -65,10 +64,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator
-from html.parser import HTMLParser
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -84,10 +80,13 @@ def _beside(name: str, *places: Path):
         raise SystemExit(f"{name}: not found in {', '.join(str(p) for p in places)}")
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look themselves up there
     spec.loader.exec_module(module)
     return module
 
 
+attachment_reader = _beside("attachment_reader", HERE / "attachment_reader.py", HERE.parent / "attachment_reader.py")
+SOURCE = attachment_reader.SOURCES["Grants.gov"]
 sam = _beside("sam_attachments_sync", HERE / "sam-attachments-sync.py", HERE.parent / "sam-attachments" / "sync.py")
 loader = _beside("load_grants_gov", HERE / "load_grants_gov.py", HERE.parents[min(2, len(HERE.parents) - 1)] / "scripts" / "load_grants_gov.py")
 log, Refused = loader.log, loader.Refused
@@ -119,9 +118,11 @@ QUIET = (dt.time(10, 20), dt.time(10, 50))  # UTC; the daily load starts at 10:3
 EXIT_UNHEALTHY = 3
 EASTERN = ZoneInfo("America/New_York")
 # How each kind of file is read, by extension; the others are at 1. A raised number has every file of that kind
-# read again once, by the next runs, although nothing about it changed at Grants.gov.
+# read again once, by the next runs, although nothing about it changed at Grants.gov. A change to attachment_reader.py
+# alone has none read again.
 READERS = {".pdf": 3, ".docx": 3, ".doc": 3, ".xlsx": 3, ".xlsm": 3, ".xls": 3, ".zip": 3, "": 3,
            ".htm": 2, ".html": 2, ".xhtml": 2}
+EXTRACTOR_VERSION = 2  # stands before the number above in "version"; raised, every file without text is read again once
 PAGE_READER = 3  # the followed NIH and NSF pages
 LABELS = 3  # what is kept of a listing besides the files; raised, every opportunity with files is listed again once
 
@@ -197,13 +198,11 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 FOLDERS = ("Full Announcement", "Revised Full Announcement", "Other Supporting Documents")
 IMAGES = {".tif", ".tiff", ".bmp", ".jpg", ".jpeg", ".png", ".gif", ".webp"}
 MEDIA = {".mp4", ".mov", ".avi", ".mp3", ".wav"}
-HTML = {".htm", ".html", ".xhtml"}
 SITES = {"nih_guide": ({"grants.nih.gov"}, re.compile(r"/grants/guide/.+", re.I)),
          # A retired program's link ends on a general page; those have fewer path parts.
          "nsf": ({"www.nsf.gov", "nsf.gov"}, re.compile(r"/[^/]+/[^/]+/[^/]+"))}
 MIN_PAGE_CHARS = 500
 SAMPLE = 5  # bundles --check opens
-MAX_WORKBOOK_CHARS = 2_000_000  # of one Excel file; what is left out after that is counted in the text
 MAX_KILLED = 2  # an opportunity that was being read when this many runs died is left out until it changes
 EMPTIED_HOURS = 3  # files that are suddenly all gone are believed when they still are this much later
 
@@ -309,7 +308,7 @@ class Web:
                         data = bytearray()
                         for chunk in response.iter_bytes(1 << 20):
                             data += chunk
-                            if len(data) > sam.MAX_FILE_BYTES:
+                            if len(data) > attachment_reader.MAX_FILE_BYTES:
                                 break  # over the limit by one chunk: the caller sees it is too large
                         self.refused[site] = self.failed[site] = 0
                         return response.status_code, response.headers, bytes(data)
@@ -343,702 +342,13 @@ class Web:
         return self.robots[site].allows(url)
 
 
-# --- Readers ----------------------------------------------------------------------
-#
-# How PDF, Word and Excel files are read here where that differs from the SAM.gov job. They are put into this
-# script's own copy of its module (see the end of this part); the SAM.gov job itself is as it was.
-
-STRUCK_PAGE = "[Struck-out wording on this page was left out of this text.]"
-STRUCK_FILE = "[This file is a marked-up copy. Struck-out (deleted) wording was left out of this text. If a clean copy is posted too, prefer that one.]"
-OCR_PAGE = "[This page was read from an image. Check figures against the original file.]"
-EQUATION = "[An equation here was not read.]"
-HIDDEN_SHEET = "[This sheet is hidden in the file.]"
-FORM_MESSAGE = re.compile(r"requires\s+Adobe\s+Reader\s+\d", re.I)
-
-
-def _strike_lines(page) -> list[tuple[float, float, float]]:
-    """(left, right, height) of the thin level lines drawn on a page, and of its strikeout comments."""
-    lines = []
-    for drawing in page.get_cdrawings():
-        for item in drawing["items"]:
-            if item[0] == "l":
-                (x0, y0), (x1, y1) = item[1], item[2]
-            elif item[0] == "re":
-                x0, y0, x1, y1 = item[1]
-            else:
-                continue
-            if abs(y1 - y0) < 2 and abs(x1 - x0) > 1:
-                lines.append((min(x0, x1), max(x0, x1), (y0 + y1) / 2))
-    for note in page.annots() or []:
-        if note.type[1] == "StrikeOut":
-            points = note.vertices or []
-            for i in range(0, len(points) - 3, 4):
-                xs, ys = zip(*points[i:i + 4])
-                lines.append((min(xs), max(xs), min(ys) + (max(ys) - min(ys)) * 0.6))
-    return lines
-
-
-def _struck(line: dict, strikes: list[tuple[float, float, float]]) -> set[int]:
-    """Which characters of a line of text are struck out. Not taken for that: underlines and table rules (at
-    another height, or running on past the wording), boxes and highlights (two lines, one over the other), and
-    a stray mark on a letter or two within a word. A line that ends exactly where the letters do is no stray one."""
-    chars = [(char, span["size"]) for span in line["spans"] for char in span["chars"]]
-    found: set[int] = set()
-    exact: set[tuple[int, int]] = set()
-    if abs(line["dir"][0]) < 0.99:
-        return found
-    hits: dict[tuple, list[int]] = {}
-    for left, right, height in strikes:
-        for i, (char, size) in enumerate(chars):
-            x0, _, x1, _ = char["bbox"]
-            base = char["origin"][1]
-            if x1 > x0 and 0.12 * size < base - height < 0.5 * size and min(x1, right) - max(x0, left) >= 0.5 * (x1 - x0):
-                hits.setdefault((left, right, height), []).append(i)
-    for (left, right, height), which in hits.items():
-        first, last = chars[which[0]], chars[which[-1]]
-        room = 0.8 * first[1]
-        if left < first[0]["bbox"][0] - room or right > last[0]["bbox"][2] + room:
-            continue
-        if any(abs(a - left) < 1 and abs(b - right) < 1 and abs(c - height) > 0.1 * first[1] for a, b, c in hits):
-            continue
-        found.update(which)
-        if max(abs(left - first[0]["bbox"][0]), abs(right - last[0]["bbox"][2])) < 0.03 * first[1]:
-            exact.add((which[0], which[-1]))
-    text = "".join(char["c"] for char, _ in chars)
-    for run in _runs(found):
-        piece, before, after = text[run[0]:run[-1] + 1], text[:run[0]][-1:], text[run[-1] + 1:][:1]
-        inside = len(piece) <= 3 and piece.isalpha() and piece[-1].islower() and (
-            after.islower() or (piece.islower() and before.islower()))
-        if (run[0], run[-1]) in exact and piece.isalpha() and (len(piece) > 1 or not after.isalpha()):
-            continue
-        if not any(char.isalnum() for char in piece) or (inside and before != piece[0].upper()):
-            found.difference_update(run)
-    return found
-
-
-def _runs(numbers: set[int]) -> list[list[int]]:
-    runs: list[list[int]] = []
-    for number in sorted(numbers):
-        if runs and runs[-1][-1] == number - 1:
-            runs[-1].append(number)
-        else:
-            runs.append([number])
-    return runs
-
-
-def page_text(page) -> str:
-    """A PDF page's text without what is struck out on it, and with joined letters (fi, ff) as letters."""
-    flags = sam_pdf.TEXTFLAGS_TEXT & ~sam_pdf.TEXT_PRESERVE_LIGATURES
-    plain = page.get_text("text", flags=flags) or ""
-    if not plain.strip() or sam.is_unreadable_text(plain) or not (strikes := _strike_lines(page)):
-        return plain
-    lines = [line for block in page.get_text("rawdict", flags=flags)["blocks"] for line in block.get("lines", [])]
-    texts = ["".join(char["c"] for span in line["spans"] for char in span["chars"]) for line in lines]
-    struck = [_runs(_struck(line, strikes)) for line in lines]
-    if not any(struck):
-        return plain
-    added = _written_above(lines, texts, struck)
-    out = []
-    for number, text in enumerate(texts):
-        if number in added.values():
-            continue
-        for at in range(len(struck[number]) - 1, -1, -1):
-            start, end = struck[number][at][0], struck[number][at][-1] + 1
-            gap = " " if any(char.isspace() for char in text[start:end]) else ""
-            if (number, at) in added:
-                new = texts[added[number, at]].strip()
-                gap = f"{' ' if text[:start][-1:].isalnum() else ''}{new}{' ' if gap or text[end:][:1].isalnum() else ''}"
-            text = text[:start] + gap + text[end:]
-        out.append(text + "\n")
-    return "".join(out) + STRUCK_PAGE
-
-
-def _written_above(lines: list[dict], texts: list[str], struck: list[list[list[int]]]) -> dict[tuple[int, int], int]:
-    """{(line, its struck run): the line that replaces it}. A reviewer's short note lies over the line it changes,
-    right above what is struck out there, and comes last in the file; lines of ordinary text never overlap like that."""
-    found: dict[tuple[int, int], int] = {}
-    for number, line in enumerate(lines):
-        text, (x0, y0, x1, y1) = texts[number].strip(), line["bbox"]
-        if not text or len(text) > 20 or struck[number]:
-            continue
-        near = []
-        for other, runs in enumerate(struck):
-            top, bottom = lines[other]["bbox"][1], lines[other]["bbox"][3]
-            if other == number or not runs or not top - (y1 - y0) < y0 < top or min(y1, bottom) - top < 0.3 * (bottom - top):
-                continue
-            chars = [char for span in lines[other]["spans"] for char in span["chars"]]
-            for at, run in enumerate(runs):
-                left, right = chars[run[0]]["bbox"][0], chars[run[-1]]["bbox"][2]
-                room = bottom - top
-                if left - room < (x0 + x1) / 2 < right + room:
-                    near.append((other, at))
-        if len(near) == 1 and near[0] not in found:
-            found[near[0]] = number
-    return found
-
-
-class _Page:
-    def __init__(self, page):
-        self._page = page
-
-    def __getattr__(self, name):
-        return getattr(self._page, name)
-
-    def get_text(self, *_args) -> str:
-        return page_text(self._page)
-
-
-class _Pdf:
-    """A PDF as the SAM.gov job's reader uses it, with the pages' text from page_text."""
-
-    def __init__(self, **source):
-        self._doc = sam_pdf.open(**source)
-
-    def __getattr__(self, name):
-        return getattr(self._doc, name)
-
-    def __len__(self) -> int:
-        return len(self._doc)
-
-    def __getitem__(self, number: int):
-        return self._doc[number]
-
-    def __iter__(self) -> Iterator[_Page]:
-        return (_Page(page) for page in self._doc)
-
-
-def word_text(data: bytes) -> str:
-    """A Word file's text in the order of the document: tables, text boxes, diagrams and content controls where they
-    stand, footnotes and endnotes after the paragraph they belong to. Deleted and struck-out wording is left out,
-    inserted wording is in."""
-    w, fallback = sam._W, sam._MC_FALLBACK
-    document = sam.Document(io.BytesIO(data))
-    notes = _word_notes(document)
-    numbers = {"footnote": 0, "endnote": 0}
-    left_out = {f"{w}del", f"{w}moveFrom", fallback}
-    dropped = False
-
-    def is_on(run, name: str) -> bool:
-        mark = run.find(f"{w}rPr/{w}{name}")
-        return mark is not None and mark.get(f"{w}val", "1") not in ("0", "false", "off")
-
-    def paragraph(element) -> tuple[str, list]:
-        """(its own words, the text boxes anchored in it)"""
-        nonlocal dropped
-        words, boxes, struck = [], [], []
-        below: list[str] = []
-
-        def walk(parent) -> None:
-            nonlocal dropped
-            for child in parent:
-                if child.tag in left_out:
-                    dropped = dropped or child.tag == f"{w}del" and any(e.text for e in child.iter(f"{w}delText"))
-                elif child.tag == f"{w}txbxContent":
-                    boxes.append(child)
-                elif child.tag == f"{w}r" and (is_on(child, "strike") or is_on(child, "dstrike")):
-                    struck.append((len(words), "".join(e.text or "" for e in child.iter(f"{w}t"))))
-                    words.append("")
-                elif child.tag == f"{w}t":
-                    words.append(child.text or "")
-                elif child.tag == f"{w}tab":
-                    words.append("\t")
-                elif child.tag in (f"{w}br", f"{w}cr"):
-                    words.append("\n")
-                elif child.tag == f"{w}noBreakHyphen":
-                    words.append("-")
-                elif child.tag in (f"{w}footnoteReference", f"{w}endnoteReference"):
-                    kind = child.tag.removeprefix(w).removesuffix("Reference")
-                    note = notes.pop((kind, child.get(f"{w}id")), None)
-                    if note is not None and (lines := blocks(note)):
-                        numbers[kind] += 1
-                        words.append(f"[{kind} {numbers[kind]}]")
-                        below.append(f"[{kind.capitalize()} {numbers[kind]}: {chr(10).join(lines)}]")
-                elif child.tag == f"{MATH}oMath":
-                    words.append(equation(child).strip() or EQUATION)
-                elif child.tag == f"{w}object" and re.match(r"Equation|MathType", _ole_program(child), re.I):
-                    words.append(EQUATION)
-                elif child.tag == f"{DIAGRAM}relIds":
-                    below.extend(_diagram_text(document, child))
-                elif child.tag not in (f"{w}pPr", f"{w}rPr"):
-                    walk(child)
-
-        walk(element)
-        for at, text in struck:
-            if re.fullmatch(r"[a-z]{1,3}", text) and re.match(r"[a-z]", "".join(words[at + 1:])):
-                words[at] = text  # the first letters of a word that stands: a slip, not a deletion
-                continue
-            dropped = dropped or bool(text.strip())
-            words[at] = " " if any(map(str.isspace, text)) else ""
-        return "\n".join([line for line in ("".join(words).strip(), *below) if line]), boxes
-
-    def blocks(parent) -> list[str]:
-        lines = []
-        for child in parent:
-            if child.tag == f"{w}p":
-                words, boxes = paragraph(child)
-                if words:
-                    lines.append(words)
-                for box in boxes:
-                    lines += blocks(box)
-            elif child.tag == f"{w}tbl":
-                lines += rows(child)
-            elif child.tag not in left_out:
-                lines += blocks(child)  # content controls, and wrappers of inserted blocks
-        return lines
-
-    def rows(table) -> list[str]:
-        lines = []
-        for row in _within(table, f"{w}tr", left_out):
-            if row.find(f"{w}trPr/{w}del") is not None:
-                continue
-            cells = ["\n".join(blocks(cell)) for cell in _within(row, f"{w}tc", left_out)]
-            if line := " | ".join(cell for cell in cells if cell):
-                lines.append(line)
-        return lines
-
-    text = "\n".join(blocks(document.element.body))
-    return f"{STRUCK_FILE}\n{text}" if dropped and text else text
-
-
-MATH = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
-DIAGRAM = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
-RELATION = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-
-
-def _word_notes(document) -> dict[tuple[str, str], object]:
-    """The footnotes and endnotes of a Word file, by kind and id."""
-    notes = {}
-    for relation in document.part.rels.values():
-        kind = relation.reltype.rsplit("/", 1)[-1].removesuffix("s")
-        if kind in ("footnote", "endnote") and not relation.is_external:
-            for note in sam.ET.fromstring(relation.target_part.blob):
-                if note.get(f"{sam._W}type", "normal") == "normal":
-                    notes[kind, note.get(f"{sam._W}id")] = note
-    return notes
-
-
-def _diagram_text(document, ids) -> list[str]:
-    """The wording of a diagram (SmartArt), which a Word file keeps in a part of its own."""
-    part = document.part.related_parts.get(ids.get(f"{RELATION}dm"))
-    if part is None:
-        return []
-    points = sam.ET.fromstring(part.blob).iter(f"{DIAGRAM}pt")
-    return [line for point in points if point.get("type", "node") == "node"
-            for line in sam._dml_paragraphs(sam.ET.tostring(point))]
-
-
-def _ole_program(element) -> str:
-    return next((value for child in element.iter() for key, value in child.attrib.items() if key == "ProgID"), "")
-
-
-def equation(element) -> str:
-    """An equation on one line: a/b, x^2, x_1, sqrt(x)."""
-    def part(name: str) -> str:
-        return "".join(equation(child) for child in element.findall(f"{MATH}{name}")).strip()
-
-    def group(text: str) -> str:
-        return text if re.fullmatch(r"[\w.]*", text) else f"({text})"
-
-    kind = element.tag.removeprefix(MATH) if isinstance(element.tag, str) else ""
-    if kind == "t":
-        return element.text or ""
-    if kind == "f":
-        return f"{group(part('num'))}/{group(part('den'))}"
-    if kind in ("sSup", "sSub", "sSubSup"):
-        return part("e") + "".join(f"{mark}{group(text)}" for mark, name in (("_", "sub"), ("^", "sup")) if (text := part(name)))
-    if kind == "rad":
-        return f"{'root' + group(part('deg')) if part('deg') else 'sqrt'}({part('e')})"
-    if kind == "d":
-        return f"({', '.join(equation(child).strip() for child in element.findall(f'{MATH}e'))})"
-    if kind == "nary":
-        mark = element.find(f"{MATH}naryPr/{MATH}chr")
-        limits = "".join(f"{sign}{group(text)}" for sign, name in (("_", "sub"), ("^", "sup")) if (text := part(name)))
-        return f"{mark.get(f'{MATH}val') if mark is not None else chr(0x222B)}{limits} {part('e')}"
-    return "".join(equation(child) for child in element)
-
-
-def _within(parent, tag: str, left_out: set[str]) -> Iterator:
-    """The rows of a table or cells of a row, also those inside a content control."""
-    for child in parent:
-        if child.tag == tag:
-            yield child
-        elif child.tag not in left_out and child.tag != f"{sam._W}tbl":
-            yield from _within(child, tag, left_out)
-
-
-def workbook_text(sheets: Iterable[tuple[str, bool, Iterable[list[str]]]]) -> str:
-    """Every (name, whether hidden, rows) of a workbook, up to MAX_WORKBOOK_CHARS; what is left out after that is
-    counted. A blank cell keeps its place, so that a value stays under its heading; a column that is blank in the
-    whole sheet, a blank row, and the blank end of a row are left out."""
-    parts, size, unread = [], 0, []
-    for name, hidden, rows in sheets:
-        kept, more, used = [], 0, set()
-        for cells in rows:
-            filled = [i for i, cell in enumerate(cells) if cell]
-            if not filled:
-                continue
-            length = sum(len(cells[i]) + 3 for i in filled)
-            if size + length > MAX_WORKBOOK_CHARS:
-                more += 1
-                size = MAX_WORKBOOK_CHARS  # from here on nothing is added: a later short row would look like the next one
-                continue
-            size += length
-            used.update(filled)
-            kept.append(cells[:filled[-1] + 1])
-        columns = sorted(used)
-        blanks = sum(sum(1 for i in columns if i < len(cells) and not cells[i]) for cells in kept)
-        if size + 2 * blanks > MAX_WORKBOOK_CHARS:  # so sparse that the blanks alone would fill the text
-            lines = [" | ".join(cell for cell in cells if cell) for cells in kept]
-            lines.insert(0, "[Blank cells of this sheet are left out, so a value may not stand under its heading.]")
-        else:
-            size += 2 * blanks
-            lines = [re.sub(r" {2,}", " ", " | ".join(cells[i] for i in columns if i < len(cells))).strip() for cells in kept]
-        if kept:
-            parts.append(f"=== Sheet: {name} ===\n" + (f"{HIDDEN_SHEET}\n" if hidden else "") + "\n".join(lines))
-        if more:
-            unread.append(f"{more:,} row{'s' if more > 1 else ''} of the sheet {name}")
-    if unread:
-        parts.append(f"[This file is too long to be read whole. Left out: {'; '.join(unread)}. Open the original on Grants.gov.]")
-    return "\n\n".join(parts)
-
-
-def shown(value, code: str | None) -> str:
-    """A cell's value as its number format shows it: percent, dates and times, thousands and currency. A number is
-    never rounded to fewer than two decimals, so that nothing is hidden that the format hides."""
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "TRUE" if value else "FALSE"
-    if isinstance(value, dt.datetime):
-        timed = re.search(r"h|s", re.sub(r'\[[^\]]*\]|"[^"]*"', "", code or ""), re.I)
-        return value.date().isoformat() if value.time() == dt.time(0) and not timed else value.isoformat(sep=" ", timespec="minutes" if not value.second else "seconds")
-    if not isinstance(value, (int, float)):
-        return str(value).strip()
-    if isinstance(value, float) and (value != value or abs(value) == float("inf")):
-        return str(value)
-    first = re.sub(r'\\(.)|"([^"]*)"|_.|\*.', lambda found: found[1] or found[2] or "", re.sub(
-        r"\[\$([^\]-]*)[^\]]*\]|\[[^\]]*\]", lambda found: found[1] or "", (code or "").split(";")[0])).strip()
-    found = re.fullmatch(r"([$\u20ac\u00a3]?)\s*(#,##0|#,###|0|#)(?:\.([0#?]+))?\s*(%?)", first)
-    if not found or not (found[1] or found[4] or "," in found[2] or found[3]):
-        return str(int(value)) if float(value).is_integer() and abs(value) < 1e15 else f"{value:.15g}"
-    currency, digits, decimals, percent = found[1], found[2], len(found[3] or ""), found[4]
-    number = round(abs(value) * (100 if percent else 1), max(decimals, 2))
-    text = f"{number:{',' if ',' in digits else ''}.{max(decimals, 2)}f}"
-    while len(text.partition(".")[2]) > decimals and text[-1] in "0.":
-        text = text[:-1]
-    text = text.removesuffix(".")
-    return f"{'-' if value < 0 and number else ''}{currency}{text}{percent}"
-
-
-def xlsx_text(data: bytes) -> str:
-    book = sam.openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    try:
-        return workbook_text((sheet.title, sheet.sheet_state != "visible",
-                              ([shown(cell.value, getattr(cell, "number_format", None)) for cell in row] for row in sheet.iter_rows()))
-                             for sheet in book.worksheets)
-    finally:
-        book.close()
-
-
-def xls_text(data: bytes) -> str:
-    import xlrd
-    try:
-        book = xlrd.open_workbook(file_contents=data, on_demand=True, formatting_info=True)
-    except Exception:  # noqa: BLE001 - formats some writers get wrong; the values can still be read
-        book = xlrd.open_workbook(file_contents=data, on_demand=True)
-
-    def cell_text(cell) -> str:
-        code = book.format_map[book.xf_list[cell.xf_index].format_key].format_str if cell.xf_index is not None else None
-        if cell.ctype == xlrd.XL_CELL_NUMBER:
-            return shown(cell.value, code)
-        if cell.ctype == xlrd.XL_CELL_DATE:
-            try:
-                return shown(xlrd.xldate_as_datetime(cell.value, book.datemode), code)
-            except Exception:  # noqa: BLE001 - not a date after all
-                return str(cell.value)
-        return sam._xls_cell(cell, book.datemode, xlrd)
-
-    try:
-        return workbook_text((sheet.name, sheet.visibility != 0, ([cell_text(cell) for cell in sheet.row(i)] for i in range(sheet.nrows)))
-                             for sheet in map(book.sheet_by_name, book.sheet_names()))
-    finally:
-        book.release_resources()
-
-
-def form_text(doc) -> str:
-    """The wording of a fillable (XFA) form, without the pictures some carry as one long run of letters."""
-    return "\n".join(line for line in shared_form_text(doc).split("\n") if max(map(len, line.split()), default=0) <= 300)
-
-
-def extract(data: bytes, filename: str) -> tuple[str, int, int, str]:
-    """The SAM.gov job's reader, with this one's for Word and Excel. Runs in its forked child, on its clock."""
-    kind = sam.real_ext(data, Path(filename).suffix.lower())
-    reader = {".docx": word_text, ".xlsx": xlsx_text, ".xlsm": xlsx_text, ".xls": xls_text}.get(kind)
-    if reader is None:
-        return shared_extract(data, filename)
-    try:
-        text = reader(data)
-    except ImportError:
-        return "", 0, 0, f"legacy_office_skipped:{kind}"
-    except Exception as error:
-        return "", 0, 0, f"{kind[1:]}_error:{type(error).__name__}"
-    return text, 0, 0, "ok" if text.strip() else sam.NO_TEXT_STATUS
-
-
-# `sam` is this script's own instance of the module: nothing here reaches the SAM.gov job.
-sam_pdf, shared_extract, shared_form_text = sam.pymupdf, sam._extract_text_inner, sam.xfa_form_text
-sam.pymupdf = SimpleNamespace(open=_Pdf)
-sam._extract_text_inner = extract
-sam.xfa_form_text = form_text
-
-
-
-def read_image(png: bytes, *more) -> str | None:
-    """A page's text from OCR, which says so: digits are where it goes wrong."""
-    text = shared_ocr(png, *more)
-    return f"{OCR_PAGE}\n{text}" if text else text
-
-
-def is_unreadable(text: str, codes_only: bool = False) -> bool:
-    """The SAM.gov job's test, and one for a font that stands one letter for another: such a page is all letters,
-    but they make no words. On ordinary pages, in any language in Latin letters, 80% and more of the longer words have a
-    vowel and no run of five consonants."""
-    if shared_unreadable(text, codes_only):
-        return True
-    words = [] if codes_only else [word.lower() for word in re.findall(r"[A-Za-z\u00c0-\u024f]{4,}", text)]
-    good = sum(1 for word in words if not re.fullmatch(r"[bcdfghjklmnpqrstvwxz]+", word) and not re.search(r"[bcdfghjklmnpqrstvwxz]{5}", word))
-    return len(words) >= 40 and good < 0.7 * len(words)
-
-
-shared_ocr, shared_unreadable, shared_noise = sam.ocr_png_bytes, sam.is_unreadable_text, sam.ocr_text_is_noise
-sam.ocr_png_bytes, sam.is_unreadable_text = read_image, is_unreadable
-sam.ocr_text_is_noise = lambda text: shared_noise((text or "").removeprefix(OCR_PAGE))
-# Grants.gov's own forms (SF-424 and the like) show another message than the ones the SAM.gov job knows.
-sam._VIEWER_PLACEHOLDER_RE = re.compile(f"{sam._VIEWER_PLACEHOLDER_RE.pattern}|{FORM_MESSAGE.pattern}", re.I)
-
-
 # --- Text -------------------------------------------------------------------------
-
-
-class _Html(HTMLParser):
-    """Readable text of an HTML page: a line per block, cells of a table row side by side."""
-    DROP = {"script", "style", "noscript", "template", "svg", "title"}
-    PAGE_DROP = {"nav"}
-    CELLS = {"td", "th"}
-    BLOCKS = {"address", "article", "aside", "blockquote", "br", "caption", "dd", "div", "dl", "dt", "fieldset", "figure", "footer",
-              "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "option", "p", "pre", "section",
-              "table", "tbody", "tfoot", "thead", "tr", "ul"}
-
-    def __init__(self, page: bool):
-        super().__init__(convert_charrefs=True)
-        self.drop = self.DROP | (self.PAGE_DROP if page else set())
-        self.dropping: list[str] = []
-        self.out: list[str] = []
-        self.main: list[str] = []
-        self.in_main = self.in_pre = 0
-        self.title: list[str] = []
-        self.address: str | None = None  # the tag of a hidden address: its own text only says there is one
-        self.refresh: str | None = None
-
-    def add(self, text: str) -> None:
-        if not self.dropping:
-            self.out.append(text)
-            if self.in_main:
-                self.main.append(text)
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "meta":
-            given = {k: v or "" for k, v in attrs}
-            if given.get("http-equiv", "").lower() == "refresh" and self.refresh is None:
-                if found := re.search(r"url\s*=\s*['\"]?([^'\"]+)", given.get("content", ""), re.I):
-                    self.refresh = found[1].strip()
-        elif tag in self.drop:
-            self.dropping.append(tag)
-        elif self.address is None and (address := hidden_address(dict(attrs).get("data-cfemail"))):
-            self.add(address)
-            self.address = tag
-        elif tag == "main":
-            self.in_main += 1
-        elif tag == "pre":
-            self.in_pre += 1
-        elif tag in self.CELLS:
-            self.add("\x1f")
-        if tag in self.BLOCKS:
-            self.add("\n")
-        if tag == "tr":
-            self.add(ROW)
-
-    def handle_startendtag(self, tag, attrs):
-        if tag not in self.drop:  # <script/> has no end to wait for
-            self.handle_starttag(tag, attrs)
-
-    def handle_endtag(self, tag):
-        if tag in self.dropping:
-            while self.dropping.pop() != tag:
-                pass
-        elif tag == self.address:
-            self.address = None
-        elif tag == "main":
-            self.in_main = max(0, self.in_main - 1)
-        elif tag == "pre":
-            self.in_pre = max(0, self.in_pre - 1)
-        if tag == "tr":
-            self.add(ROW_END)
-        if tag in self.BLOCKS:
-            self.add("\n")
-
-    def handle_data(self, data):
-        if self.dropping == ["title"]:
-            self.title.append(data)
-        if self.address is not None and MASKED.fullmatch(" ".join(data.split())):
-            return
-        self.add(re.sub(r"[^\S\n]+" if self.in_pre else r"\s+", " ", data))
-
-
-MASKED = re.compile(r"\[?email\s*protected\]?|\[email|protected\]", re.I)
-
-
-def hidden_address(code: str | None) -> str | None:
-    """An email address Cloudflare hid from page readers without scripts: hex bytes, each XORed with the first."""
-    try:
-        key, *rest = bytes.fromhex(code or "")
-        address = bytes(key ^ byte for byte in rest).decode()
-    except ValueError:
-        return None
-    return address if re.fullmatch(r"[^\s@<>]+@[^\s@<>]+", address) else None
-
-
-ROW, ROW_END, ROW_DONE = "\x1d", "\x1c", "\x1b"
-MAX_CELL = 400  # a longer cell holds paragraphs of its own (a page laid out with a table), not a value
-
-
-def _whole_rows(text: str) -> str:
-    """Rows of a table as one line, also when their cells hold paragraphs."""
-    def row(found: re.Match) -> str:
-        cells = found[1].split("\x1f")
-        plain = len(cells) > 2 and ROW_DONE not in found[1] and max(map(len, cells)) <= MAX_CELL
-        return ROW_DONE + (re.sub(r"[ \t]*\n[ \t\n]*", " ", found[1]) if plain else found[1])
-
-    count = 1
-    while count:  # from the innermost table outwards
-        text, count = re.subn(f"{ROW}([^{ROW}{ROW_END}]*){ROW_END}", row, text)
-    return re.sub(f"[{ROW}{ROW_END}{ROW_DONE}]", "", text)
-
-
-def _tidy(parts: list[str]) -> str:
-    lines = []
-    for raw in _whole_rows("".join(parts).replace("\xa0", " ")).split("\n"):
-        cells = [re.sub(r" {2,}", " ", cell).strip() for cell in raw.split("\x1f")]
-        line = " | ".join(cell for cell in cells if cell)
-        if line or (lines and lines[-1]):
-            lines.append(line)
-    return "\n".join(lines).strip()
-
-
-def read_html(data: bytes, page: bool = False) -> tuple[str, str, str | None]:
-    """(text, title, where a refresh tag sends the reader). A web page gives its main part only."""
-    source = sam.decode_text_bytes(data)
-    parser = _Html(page)
-    parser.feed(source)
-    parser.close()
-    text = _tidy(parser.out)
-    if page and len(main := _tidy(parser.main)) >= MIN_PAGE_CHARS:
-        text = main
-    elif len(text) < 200 and parser.dropping and len(source) > 5000:
-        # A tag that is never closed took the rest of the document with it.
-        text = _tidy([re.sub(r"<[^>]*>", "\n", re.sub(r"(?is)<(script|style)\b.*?</\1\s*>", " ", source))])
-    return text, " ".join("".join(parser.title).split()), parser.refresh
-
-
-# Joined letters some PDFs keep as one character. The last three are other alphabets' letters that a common font
-# uses for ti, tt and ff, so they are only read that way within a Latin word.
-JOINED = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st"})
-FONT_JOINED = {"\u019f": "ti", "\u01a9": "tt", "\u01af": "ff"}
-
-
-def plain_letters(text: str) -> str:
-    return re.sub("(?<=[A-Za-z])[\u019f\u01a9\u01af]|[\u019f\u01a9\u01af](?=[A-Za-z])", lambda found: FONT_JOINED[found[0]], text.translate(JOINED))
-
-
-# Signs of symbol fonts, which other fonts do not have: bullets and boxes at the start of a line.
-BOXES = str.maketrans(dict.fromkeys("\uf06f\uf071\uf072\uf0a0\uf0a3\uf0a8", "\u2610") | dict.fromkeys("\uf0fc\uf0fe", "\u2713")
-                      | dict.fromkeys("\uf02d\uf0be", "-"))
-
-
-def plain_signs(text: str) -> str:
-    text = re.sub("(?m)^([ \t]*)([\uf021-\uf0ff])(?=\\s|\\w|$)", lambda found: found[1] + (
-        sign if (sign := found[2].translate(BOXES)) != found[2] else "\u2022"), text)
-    text = re.sub("(?m)^([ \t]*)[\x98\u03bf](?=[ \t]+\\S)", "\\1\u2022", text)
-    return text.translate({0xF06F: "\u2610", 0xF020: " ", 0xF02D: "-", 0xF0B7: "\u2022"})  # these also within a line
-
-
-def clean_text(text: str) -> str:
-    text = plain_signs(plain_letters(sam.strip_nul(text)).encode("utf-8", "replace").decode("utf-8"))
-    return text.replace("open original on SAM.gov", "open the original on Grants.gov").replace(
-        "Open the original on SAM.gov", "Open the original on Grants.gov").strip()
-
-
-# First parts of real compounds, which keep their hyphen, and last parts that are never words of their own.
-PREFIXES = set("all anti by co counter cross de ex extra full half high in inter intra long low macro mid micro mini multi near non off on one "
-               "out over part post pre pro re self semi short single sub super two three four five un under up well year".split())
-SUFFIXES = set("able al ally ance ate ated ation ations ed ence ences er ers es ible ing ings ity ive ization ly ment mental ments ness sion sions "
-               "sive tion tional tions tive ture tures ty".split())
-SPLIT = re.compile(r"(?<![\w@./:=-])([A-Za-z]{2,})[-\u00ad\u2010] ?\n([a-z]{2,})(?![\w@/-]|\.\w)([.,;:)]*)[ \t]*")
-
-
-def join_split_words(text: str) -> str:
-    """Rejoin words a PDF splits at the end of a line, when the whole is clearly one word: it stands elsewhere in the
-    document, or its second part is only ever an ending. A compound that is written with its hyphen elsewhere keeps it."""
-    rest = SPLIT.sub("\n", text)
-    words = {word.lower() for word in re.findall(r"(?<![\w-])[A-Za-z]{2,}(?![\w-])", rest)}
-    compounds = {word.lower() for word in re.findall(r"(?<![\w-])[A-Za-z]{2,}-[A-Za-z]{2,}", rest)}
-
-    def one(found: re.Match) -> str:
-        first, last = found[1].lower(), found[2]
-        whole = first + last in words or (first not in PREFIXES and last not in words and last in SUFFIXES)
-        return f"{found[1]}{found[2]}{found[3]}\n" if whole and f"{first}-{last}" not in compounds else found[0]
-
-    return SPLIT.sub(one, text)
-
-
-def drop_menus(text: str) -> str:
-    """Without the numbered menu some announcements have at the side of every page ("1. Review 2. Get Ready ..."),
-    but on the first. Only lines that are the same on at least half of the pages go, and only as part of a menu."""
-    pieces = re.split(r"(?m)^(--- Page \d+ ---)$", text)
-    pages = [piece.split("\n") for piece in pieces[2::2]]
-    if len(pages) < 5:
-        return text
-    numbers = [[i for i, line in enumerate(page) if line.strip()] for page in pages]
-    groups = [[tuple(page[i].strip() for i in at[k:k + 4]) for k in range(len(at) - 3)] for page, at in zip(pages, numbers)]
-    seen = Counter(group for of_page in groups for group in set(of_page))
-    first = True
-    for page, at, of_page in zip(pages, numbers, groups):
-        same = {k + j for k, group in enumerate(of_page) if seen[group] * 2 >= len(pages) for j in range(4)}
-        for run in reversed(_runs(same)):
-            lines = [page[at[k]].strip() for k in run]
-            if sum(bool(re.match(r"(?:\d{1,2}|[IVX]+)\.\s+\S", line)) for line in lines) < 4 or max(map(len, lines)) > 40:
-                continue
-            if first:
-                first = False
-                break
-            del page[at[run[0]]:at[run[-1]] + 1]
-    pieces[2::2] = ["\n".join(page) for page in pages]
-    return "".join(pieces)
 
 
 def without_page_ends(text: str) -> str:
     """A followed page without the site's own footer and share buttons."""
     text = re.sub(r"\s*\nWeekly TOC for this Announcement\s.{0,400}\Z", "", text, flags=re.S)
     return re.sub(r"\n+Share\nShare on Facebook\s*Share on X \(formerly known as Twitter\)\s*Share on LinkedIn\s*Email(?=\s|\Z)", "", text).strip()
-
-
-def is_html(data: bytes, ext: str) -> bool:
-    return sam.real_ext(data, ext) in HTML or (ext in ("", ".txt", ".xml") and sam.sniff_ext(data) == ".html")
-
-
-def named(name: str, data: bytes) -> str:
-    """The file's name with an extension the extractors know it by."""
-    return name if sam.plausible_ext(name) else f"{name}{sam.sniff_ext(data)}"
 
 
 # How the extractor's status reads here, when there is no text: (status, reason, whether another try may help).
@@ -1058,22 +368,9 @@ def without_text(status: str, data: bytes) -> tuple[str, str, bool]:
 
 
 def read_one(data: bytes, name: str) -> tuple[str, str]:
-    """(text, the extractor's status) of one document."""
-    if is_html(data, sam.plausible_ext(name)):
-        return clean_text(read_html(data)[0]), "ok"
-    text, _pages, _scanned, status = sam.extract_text_from_bytes(data, name)
-    # A file without text can still carry the extractor's note about it, which is not its text. Nor is the
-    # message a fillable form shows a reader that cannot open it, when the form holds no wording either.
-    if status == sam.NO_TEXT_STATUS and sam.PLACEHOLDER_PAGE_TEXT in (text or ""):
-        return "", "empty_form"
-    # "needs_ocr" also marks a file whose few words are all it has; page markers and notes are not words.
-    if status == sam.NO_TEXT_STATUS or (status == "needs_ocr" and not re.sub(r"(?m)^--- .* ---$", "", text or "").strip()):
-        return "", status
-    if sam.real_ext(data, Path(name).suffix.lower()) == ".pdf":
-        text = drop_menus(join_split_words(text))
-    if STRUCK_PAGE in text:
-        text = f"{STRUCK_FILE}\n\n{text}"
-    return clean_text(text), status
+    """(text, the reader's status) of one document."""
+    read = attachment_reader.read(data, name, SOURCE.name)
+    return read.text, read.status
 
 
 def left_out(status: str) -> str:
@@ -1088,14 +385,14 @@ def read_file(data: bytes, name: str) -> dict:
     """What a downloaded attachment holds: {status, reason, text, link, again}."""
     if not data:
         return {"status": "no_text", "reason": "empty"}
-    name = named(name, data)
+    name = attachment_reader.named(name, data)
     ext = Path(name).suffix.lower()
-    if is_html(data, ext) and len(data) < 5000:
-        text, _title, refresh = read_html(data)
+    if attachment_reader.is_html(data, ext) and len(data) < 5000:
+        text, _title, refresh = attachment_reader.read_html(data)
         if refresh and len(text) < 200:
             return {"status": "pointer", "reason": "points_to_other_site", "link": refresh}
     skipped: list[dict] = []
-    members = sam.unpack_recursive(data, name, skipped=skipped)
+    members = attachment_reader.unpack(data, name, skipped=skipped)
     if len(members) == 1 and members[0][0] == name:
         text, status = read_one(data, name)
         if text:
@@ -1105,7 +402,7 @@ def read_file(data: bytes, name: str) -> dict:
     # A zip or PDF portfolio: one text, each document under its name, and what was not read said.
     parts, found = [], False
     for member, content in members:
-        text, status = read_one(content, named(member, content))
+        text, status = read_one(content, attachment_reader.named(member, content))
         label = member.removeprefix(f"{name}/")
         found = found or bool(text)
         parts.append(f"=== File: {label} ===\n{text or f'[not read: {without_text(status, content)[1]}]'}")
@@ -1290,7 +587,7 @@ TYPES = {".pdf": "application/pdf", ".doc": "application/msword", ".xls": "appli
 
 def file_type(listed: str | None, name: str) -> str | None:
     kind = (listed or "").split(";")[0].strip().lower()
-    return TYPES.get(sam.plausible_ext(name), kind or None) if kind in ("", "application/octet-stream") else kind
+    return TYPES.get(attachment_reader.plausible_ext(name), kind or None) if kind in ("", "application/octet-stream") else kind
 
 
 def listed_files(opportunity_id: int, answer: dict) -> list[dict]:
@@ -1348,7 +645,7 @@ def page_state(source: str, text: str, url: str) -> dict:
 
 
 def reader_of(name: str) -> int:
-    return READERS.get(sam.plausible_ext(name), 1)
+    return READERS.get(attachment_reader.plausible_ext(name), 1)
 
 
 class Run:
@@ -1366,7 +663,7 @@ class Run:
         self.state.execute("INSERT OR REPLACE INTO files (file_id, chars, text_gz, reader) VALUES (?, ?, ?, ?)",
                            (file_id, len(text), gzip.compress(text.encode(), mtime=0), reader))
         self.state.execute("UPDATE attachments SET chars = ?, ocr_pages = CASE WHEN source = 'grants_gov' THEN ? END WHERE file_id = ?",
-                           (len(text), text.count(OCR_PAGE), file_id))
+                           (len(text), text.count(attachment_reader.OCR_PAGE), file_id))
         return len(text)
 
     def text_of(self, file_id: str | None, reader: int = 0) -> str | None:
@@ -1378,15 +675,15 @@ class Run:
         """Whether what is held of a file or page would not come out differently now."""
         if row["status"] == "text":
             return self.state.execute("SELECT 1 FROM files WHERE file_id = ? AND reader >= ?", (row["file_id"], reader)).fetchone() is not None
-        return row["status"] == "pointer" or row["version"] == f"{sam.EXTRACTOR_VERSION}.{reader}"
+        return row["status"] == "pointer" or row["version"] == f"{EXTRACTOR_VERSION}.{reader}"
 
     def outcome(self, read: dict, reader: int, file_id: str | None = None) -> dict:
         """The columns a reading fills in."""
         row = {"status": read["status"], "reason": read.get("reason"), "file_id": None, "chars": None, "ocr_pages": None, "link": read.get("link"),
-               "pending": int(bool(read.get("again"))), "version": f"{sam.EXTRACTOR_VERSION}.{reader}", "read_at": iso(self.now())}
+               "pending": int(bool(read.get("again"))), "version": f"{EXTRACTOR_VERSION}.{reader}", "read_at": iso(self.now())}
         if read["status"] == "text":
             row |= {"file_id": file_id, "chars": self.keep_text(file_id, read["text"], reader), "reason": None}
-            row["ocr_pages"] = read["text"].count(OCR_PAGE)
+            row["ocr_pages"] = read["text"].count(attachment_reader.OCR_PAGE)
         return row
 
     def keep_prior(self, prior: dict, reader: int, last_try: bool) -> dict:
@@ -1402,14 +699,14 @@ class Run:
         same = prior and all(prior[key] == row[key] for key in ("size_bytes", "created", "updated_at"))
         if same and not prior["pending"] and self.is_current(prior, reader) and prior["reason"] != "download_failed":
             return row | {key: prior[key] for key in OUTCOME}
-        ext = sam.plausible_ext(row["name"])
-        if ext in sam.SKIP_EXTS:
+        ext = attachment_reader.plausible_ext(row["name"])
+        if ext in attachment_reader.SKIP_EXTS:
             return row | self.outcome({"status": "skipped", "reason": without_text(f"unsupported_ext:{ext}", b"")[1]}, reader)
-        if (row["size_bytes"] or 0) > sam.MAX_FILE_BYTES:
+        if (row["size_bytes"] or 0) > attachment_reader.MAX_FILE_BYTES:
             return row | self.outcome({"status": "skipped", "reason": "too_large"}, reader)
         answer = self.web.request("GET", DOWNLOAD_URL.format(row["attachment_id"]))
         data = answer[2] if answer and answer[0] == 200 else None
-        if data is not None and len(data) > sam.MAX_FILE_BYTES:
+        if data is not None and len(data) > attachment_reader.MAX_FILE_BYTES:
             return row | self.outcome({"status": "skipped", "reason": "too_large"}, reader)
         if data is None or (row["size_bytes"] is not None and len(data) != row["size_bytes"]):
             self.stats["downloads_failed"] += 1
@@ -1485,12 +782,12 @@ class Run:
                 continue
             if status != 200 or "html" not in headers.get("content-type", "") or not path.match(urlsplit(url).path):
                 return {"reason": "page_not_read"}
-            text, title, _refresh = read_html(data, page=True)
-            text = without_page_ends(clean_text(text))
+            text, title, _refresh = attachment_reader.read_html(data, page=True)
+            text = without_page_ends(attachment_reader.clean_text(text, SOURCE))
             if len(text) < MIN_PAGE_CHARS or re.search(r"page not found|access denied", title, re.I):
                 return {"reason": "page_not_read"}
             return {"url": url, "title": title.split(" | NSF")[0], "text": text, "size": len(data),
-                    "file_id": hashlib.sha256(data).hexdigest(), "state": page_state(sam.decode_text_bytes(data), text, url)}
+                    "file_id": hashlib.sha256(data).hexdigest(), "state": page_state(attachment_reader.decode_text_bytes(data), text, url)}
         return {"reason": "page_not_read"}
 
     def read_page(self, link: str, source: str, number: str, prior: dict | None, last_try: bool) -> dict:
@@ -1625,7 +922,7 @@ def to_read_again(state: sqlite3.Connection) -> set[int]:
     for number, source, name, status, version, reader in state.execute(
             "SELECT opportunity_id, source, name, status, version, reader FROM attachments LEFT JOIN files USING (file_id) WHERE status <> 'pointer'"):
         now = reader_of(name) if source == "grants_gov" else PAGE_READER
-        if reader < now if status == "text" else version != f"{sam.EXTRACTOR_VERSION}.{now}":
+        if reader < now if status == "text" else version != f"{EXTRACTOR_VERSION}.{now}":
             found.add(number)
     return found
 
