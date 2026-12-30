@@ -148,6 +148,17 @@ test("an assistance listing is labelled with its title when enough descriptions 
   assert.equal(agreedTitle(Array(6).fill(", Fish and Wildlife Coordination Act of 1934, Public Law 85-624")), null);
 });
 
+test("newest_announcement in attachment search gives the day the file was replaced too", async () => {
+  const at = async (dates: object) => {
+    const files = [{opportunity_id: 101, name: "Revised.pdf", folder: "Full Announcement", text: "Budget rules, new.", announcement_rank: 1, marked_up: 0, ...dates},
+      {opportunity_id: 101, name: "First.pdf", folder: "Full Announcement", text: "Budget rules, old.", created: "2026-07-09", announcement_rank: 2, marked_up: 0}];
+    const env = {DB: d1(buildDatabase()), ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", files, {schema_version: "3"}))};
+    return (await callTool("search_attachments", {keywords: "budget"}, env as any) as any).structuredContent.results[0].newest_announcement;
+  };
+  assert.deepEqual(await at({created: "2026-07-09", updated: "2026-10-09"}), {position: 0, name: "Revised.pdf", created: "2026-07-09", updated: "2026-10-09"});
+  assert.deepEqual(await at({created: "2026-10-09", updated: null}), {position: 0, name: "Revised.pdf", created: "2026-10-09"});
+});
+
 test("the note on versions gives the day a file was replaced, not only the day it was first added (361754 gave July for a file of October)", async () => {
   const at = async (dates: object) => {
     const files = [{opportunity_id: 101, name: "Revised.pdf", folder: "Full Announcement", text: "New.", announcement_rank: 1, marked_up: 0, ...dates},

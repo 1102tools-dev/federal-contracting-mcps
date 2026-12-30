@@ -226,11 +226,11 @@
         },
         "closing_from": {
           "type": "string",
-          "description": "Earliest close date, YYYY-MM-DD. Opportunities with no close date, including forecasts, are left out."
+          "description": "Earliest close date, YYYY-MM-DD. Opportunities with no close date are left out; forecasts count by their estimated close date."
         },
         "closing_to": {
           "type": "string",
-          "description": "Latest close date, YYYY-MM-DD. Opportunities with no close date, including forecasts, are left out."
+          "description": "Latest close date, YYYY-MM-DD. Opportunities with no close date are left out; forecasts count by their estimated close date."
         },
         "min_award_ceiling": {
           "type": "integer",
@@ -376,11 +376,11 @@
         },
         "closing_from": {
           "type": "string",
-          "description": "Earliest close date, YYYY-MM-DD. Opportunities with no close date, including forecasts, are left out."
+          "description": "Earliest close date, YYYY-MM-DD. Opportunities with no close date are left out; forecasts count by their estimated close date."
         },
         "closing_to": {
           "type": "string",
-          "description": "Latest close date, YYYY-MM-DD. Opportunities with no close date, including forecasts, are left out."
+          "description": "Latest close date, YYYY-MM-DD. Opportunities with no close date are left out; forecasts count by their estimated close date."
         },
         "min_award_ceiling": {
           "type": "integer",

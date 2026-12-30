@@ -161,7 +161,7 @@ function inOrder(rows: Row[]): Row[] {
 }
 
 /** When the file was last changed, where that is known and is not the day it was added. */
-const updated = (file: Row) => (file.updated && file.updated !== file.created ? {updated: file.updated as string} : {});
+export const updated = (file: Row) => (file.updated && file.updated !== file.created ? {updated: file.updated as string} : {});
 /** The same for a sentence. A file replaced under its old entry keeps the date it was first added. */
 const dated = (file: Row): string => {
   const dates = [...(file.created ? [`added ${file.created}`] : []), ...Object.values(updated(file)).map(day => `updated ${day}`)];

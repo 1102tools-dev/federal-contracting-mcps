@@ -5,7 +5,7 @@
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
 import {FILED_ELSEWHERE} from "./agency-names.ts";
-import {SEARCH_UNAVAILABLE, asksForText, attachmentFields, attachmentStatus, findAttachments, outdatedPages, pageNote, rank, shownFiles, shownMatches, unread, type AttachmentsEnv} from "./attachments.ts";
+import {SEARCH_UNAVAILABLE, asksForText, attachmentFields, attachmentStatus, findAttachments, outdatedPages, pageNote, rank, shownFiles, shownMatches, unread, updated, type AttachmentsEnv} from "./attachments.ts";
 import {DataMissing, INSTRUMENTS, ToolError, quoted, validateArgs} from "./args.ts";
 import {doubleQuoted, keywordQuery} from "./keywords.ts";
 import {listingTitles} from "./listings.ts";
@@ -808,7 +808,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
         close_date: row.close_date, ...(row.record_type === "forecast" ? {estimated_close_date: row.est_close_date} : {}), eligibility: lists.eligibility.map(code => labelOf(ref, "eligibility", code)), cost_sharing: costSharing(row), link: pageOf(row.id),
         ...(shown.outdated ? {notes: [pageNote(shown.outdated, statusOf(row, today))]} : {}),
         matching_attachments: found.files.length,
-        ...(shown.newest ? {newest_announcement: {position: shown.newest.position, name: shown.newest.name, created: shown.newest.created ?? null}} : {}),
+        ...(shown.newest ? {newest_announcement: {position: shown.newest.position, name: shown.newest.name, created: shown.newest.created ?? null, ...updated(shown.newest)}} : {}),
         attachments: shownFiles(shown, matches.words, holders),
         ...(shown.others.length ? {other_matching_positions: shown.others} : {}),
       }];
