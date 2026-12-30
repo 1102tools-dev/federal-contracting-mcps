@@ -8,6 +8,7 @@ import {
   CHECKBOX_NOTE,
   cleanAttachmentTextDetailed,
   extractAttachmentFileSlice,
+  IMAGE_PAGE_TEXT,
   UNREADABLE_PAGE_TEXT,
   type RawAttachmentFile,
 } from "../src/attachments.ts";
@@ -33,6 +34,28 @@ test("a file with pages read by OCR says how many", () => {
     assert.deepEqual(notesOf({status, pdf_pages: 2, scanned_pages: 2, text: PAGES}),
       ["[2 of this file's 2 pages were read from images, and this text does not say which. Check figures against the original file.]"]);
   }
+});
+
+test("a scanned file whose pages say so themselves needs no note on the file", () => {
+  const labeled = PAGES.replace(/ ---\n/g, ` ---\n${IMAGE_PAGE_TEXT}\n`);
+  assert.equal(notesOf({status: "ok_ocr", pdf_pages: 2, scanned_pages: 2, text_rev: 1, text: labeled}), undefined);
+  assert.match(cleanAttachmentTextDetailed(labeled).text, /^--- Page 1 ---\n\[This page was read from an image\. Check figures/);
+  // Corrected, but with only some pages scanned: no labels, so the note stays. Words that only quote the label change nothing.
+  for (const text of [PAGES, `${PAGES}\n${IMAGE_PAGE_TEXT}`]) {
+    assert.match(notesOf({status: "ok_ocr", pdf_pages: 5, scanned_pages: 2, text_rev: 1, text})![0], /^\[2 of this file's 5 pages/);
+  }
+});
+
+test("pages stored with the unreadable-page text count as unreadable, as when the server put it there", () => {
+  const codes = "\u0001\u0002\u0003\u0004\u0005 ".repeat(10);
+  const statusOf = (text: string) => buildAttachmentManifest({notice_id: "a", files: [{filename: "f.pdf", status: "ok", pdf_pages: 2, text}]}).files[0].status;
+  for (const [first, status] of [["Readable", "partly_unreadable"], [codes, "no_text_extracted"]]) {
+    const text = `--- Page 1 ---\n${first}\n\n--- Page 2 ---\n${codes}`;
+    const stored = text.replaceAll(codes, UNREADABLE_PAGE_TEXT);
+    assert.deepEqual(cleanAttachmentTextDetailed(stored), cleanAttachmentTextDetailed(text));
+    assert.deepEqual([statusOf(stored), statusOf(text)], [status, status]);
+  }
+  assert.deepEqual(cleanAttachmentTextDetailed(UNREADABLE_PAGE_TEXT), cleanAttachmentTextDetailed(codes));
 });
 
 test("no OCR note without OCR text or without page counts", () => {
@@ -100,6 +123,19 @@ test("pages of coded letters are hidden with the unreadable-page text", () => {
   // Letters that stand for other letters with no fixed step, on a page with a few control characters.
   const scrambled = `${"LNEDNL jTSFGDL BCGVJW KLDCN BCDFGHK ".repeat(12)}\u0001\u0002\u0003\u0004\u0005`;
   assert.equal(cleanAttachmentTextDetailed(`--- Page 1 ---\nREADABLE\n--- Page 2 ---\n${scrambled}`).unreadable_pages, 1);
+});
+
+test("a page of words with control codes is shown with spaces for them", () => {
+  const spaceless = "Appendix A\u0003\nExisting\u0003Site\u0003Information,\u0003Final\u0003Report\u0003(Part\u00032)\nProposed\u0003parking\u0003layout\u0003shown\u0003in\u0003blue";
+  const footer = down("Downloaded by library patron on 5 May 2026. ", 28).replace(/ /g, "\u0004").repeat(2);
+  for (const page of [spaceless, `${SENTENCE.repeat(3)}\n${footer}`]) {
+    const shown = page.replace(/[\u0001-\u0008\u000e-\u001f]/g, " ").replace(/ +\n/g, "\n").trim();
+    assert.deepEqual(cleanAttachmentTextDetailed(`--- Page 1 ---\n${page}`), {text: `--- Page 1 ---\n${shown}`, unreadable_pages: 0, page_markers: 1});
+    assert.deepEqual(cleanAttachmentTextDetailed(page), {text: shown, unreadable_pages: 0, page_markers: 0});
+  }
+  // A coded page with a few lines of words stays hidden.
+  assert.equal(cleanAttachmentTextDetailed(`${down(SENTENCE.repeat(3), 29)}\n${SENTENCE}`).text, "");
+  assert.equal(cleanAttachmentTextDetailed(`${SENTENCE}\n${"\u0001\u0002\u0003".repeat(100)}`).text, "");
 });
 
 test("drawings, part tables, equipment tables and partly coded pages stay", () => {

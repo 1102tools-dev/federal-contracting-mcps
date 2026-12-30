@@ -23,6 +23,7 @@ A crash also writes ok:false and exits non-zero. Either way the unit fails and o
 """
 import argparse
 import fcntl
+import functools
 import gzip
 import hashlib
 import io
@@ -39,6 +40,7 @@ import sys
 import time
 import unicodedata
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -104,6 +106,25 @@ REREAD_PAUSE_RUNS = 3          # runs without re-reading after SAM.gov throttled
 # Queued to be read or bundled again although it was finished; everything else queued is unfinished.
 REREAD_SQL = "(COALESCE(reason, '') LIKE 'file:%' OR COALESCE(reason, '') = 'rebundle')"
 PREVIOUS_DAYS = 30             # how long replaced text is kept in blobs_prev
+# Corrections to text already stored (retouch): no download, and the text keeps its extractor_version. Each has its own
+# switch. TEXT_REV is stored on every file whose text has been through them (blobs.text_rev and each bundle file's
+# "text_rev"); raise it after adding or switching on a correction, and every file goes through them again.
+TEXT_REV = 1
+RETOUCH = {
+    "coded_pages": True,     # a page of letter codes becomes the note the hosted server shows for it
+    "joined_letters": True,  # the one character some fonts have for fi, ff and the like becomes its letters
+    "symbols": True,         # bullets and boxes of symbol fonts
+    "split_words": True,     # words a PDF splits at the end of a line
+    "cut_marks": True,       # "truncated" on a sheet with few rows
+    "hyphen_copies": True,   # a paragraph listed again only because its copy lacks a non-breaking hyphen
+    "image_labels": True,    # a label on each page of a fully scanned file
+}
+# "undo" puts back the text from before the corrections (from blobs_prev, so within PREVIOUS_DAYS) and rebuilds the
+# bundles, a part in each run; "on" starts the corrections again.
+RETOUCH_MODE = os.environ.get("SAM_ATTACHMENTS_TEXT_FIXES", "on")
+RETOUCH_BUDGET_SECONDS = 900   # of one run, correcting text and rebuilding bundles together
+RETOUCH_LATEST_SECONDS = 9000  # after a run's start: a long run leaves this for the next one
+REBUNDLE_INTERVAL = 0.3        # between uploads of rebuilt bundles
 # Original files (class Originals). Both attachments jobs use these; each unit names its own folder and limit.
 ORIGINALS_DIR = os.environ.get("ATTACHMENT_ORIGINALS_DIR", "")
 ORIGINALS_CAP_BYTES = int(float(os.environ.get("ATTACHMENT_ORIGINALS_CAP_GB") or 0) * 1e9)
@@ -183,7 +204,7 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     # blobs: the extractor version and attempts at it; requeue = why the file should be read again (NULL: it
     # should not), worked out once per extractor version (checked).
     _add_columns(conn, "blobs", {"extractor_version": "INTEGER", "attempts": "INTEGER DEFAULT 0",
-                                 "requeue": "TEXT", "checked": "INTEGER"})
+                                 "requeue": "TEXT", "checked": "INTEGER", "text_rev": "INTEGER"})
     # notices: complete=0 while links are still unread (time limit, temporary errors); such notices are kept
     # (and pruned at 90 days) instead of having no row. indexed=1 once notice_files lists its files.
     _add_columns(conn, "notices", {"complete": "INTEGER DEFAULT 1", "indexed": "INTEGER DEFAULT 0"})
@@ -213,10 +234,16 @@ def migrate_db(conn: sqlite3.Connection) -> None:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS blobs_prev_saved ON blobs_prev(saved_at)")
+    _add_columns(conn, "blobs_prev", {"text_rev": "INTEGER"})
+    # text_rev is behind the text in a row, so without these every look at it would read every text.
+    conn.execute("CREATE INDEX IF NOT EXISTS blobs_text_rev ON blobs(text_rev)")
+    conn.execute("CREATE INDEX IF NOT EXISTS blobs_prev_sha ON blobs_prev(sha256, text_rev)")
+    # Notices whose bundle is to be rebuilt from the cache because a file's text was changed there (rebundle_local).
+    conn.execute("CREATE TABLE IF NOT EXISTS rebundles (notice_id TEXT PRIMARY KEY, done INTEGER NOT NULL DEFAULT 0)")
 
 
 _PREV_COLUMNS = ("sha256, filename, ext, raw_bytes, text_chars, pdf_pages, scanned_pages, status, text_gz, "
-                 "extractor_version, attempts")
+                 "extractor_version, attempts, text_rev")
 
 
 def save_previous(conn: sqlite3.Connection, sha: str) -> None:
@@ -227,13 +254,21 @@ def save_previous(conn: sqlite3.Connection, sha: str) -> None:
 
 def restore_previous(conn: sqlite3.Connection, since: str) -> list[str]:
     """Puts back every cached file replaced at or after `since` (ISO, UTC) as it was then, and returns their hashes.
-    Bundles are not rebuilt. What is replaced here is saved too, and doing it twice changes nothing more."""
+    The next runs rebuild their bundles (rebundle_local). What is replaced here is saved too, and doing it twice changes
+    nothing more. Only the corrections are undone with RETOUCH_MODE."""
     rows = conn.execute("SELECT MIN(id), sha256 FROM blobs_prev WHERE saved_at >= ? GROUP BY sha256", (since,)).fetchall()
     for prev_id, sha in rows:
         save_previous(conn, sha)
         conn.execute(f"INSERT OR REPLACE INTO blobs ({_PREV_COLUMNS}) SELECT {_PREV_COLUMNS} FROM blobs_prev WHERE id=?", (prev_id,))
+        queue_rebundle(conn, sha)
     conn.commit()
     return [sha for _id, sha in rows]
+
+
+def queue_rebundle(conn: sqlite3.Connection, sha: str) -> None:
+    """Has the bundles that hold a file rebuilt from the cache (rebundle_local)."""
+    conn.execute("INSERT INTO rebundles (notice_id, done) SELECT DISTINCT notice_id, 0 FROM notice_files WHERE sha256=? "
+                 "ON CONFLICT(notice_id) DO UPDATE SET done=0", (sha,))
 
 
 def prune_previous(conn: sqlite3.Connection) -> None:
@@ -464,7 +499,7 @@ def blob_requeue_reason(filename: str | None, status: str | None, text_chars: in
     if is_stale_empty_pdf_blob(ext, st, text_chars):
         return "empty"
     if ext == ".pdf" and st.startswith("ok") and text is not None:
-        if is_stale_unreadable_blob(ext, st, text):
+        if is_stale_unreadable_blob(ext, st, text) or UNREADABLE_PAGE_TEXT in text:
             return "unreadable"
         if is_stale_placeholder_blob(ext, st, text):
             return "placeholder"
@@ -488,7 +523,7 @@ def noisy_ocr_pages(text: str | None) -> list[int]:
     if not text:
         return []
     parts = re.split(r"^--- Page (\d+) ---$", text, flags=re.M)
-    return [int(parts[i]) for i in range(1, len(parts) - 1, 2) if ocr_text_is_noise(parts[i + 1])]
+    return [int(parts[i]) for i in range(1, len(parts) - 1, 2) if ocr_text_is_noise(parts[i + 1].replace(IMAGE_PAGE_TEXT, ""))]
 
 
 _XFA_SKIP = {
@@ -1428,6 +1463,293 @@ def unpack_recursive(data: bytes, filename: str, depth: int = 0,
     return results
 
 
+# --- Corrections to stored text ------------------------------------------------------------------------------
+# The Grants.gov attachments job loads this file and corrects its own text with its own functions; it uses none of these.
+
+# The first two are the hosted server's words (deploy/sam-gov/src/attachments.ts), which knows such pages by them.
+UNREADABLE_PAGE_TEXT = "[Unreadable text removed: this page's font has no character map, so its text did not extract. Open the original on SAM.gov.]"
+IMAGE_PAGE_TEXT = "[This page was read from an image. Check figures against the original file.]"
+
+_PAGE_SPLIT = re.compile(r"^(---\s*Page\s+\d+\s*---)[ \t]*$", re.M)
+_JOB_NOTES = re.compile(r"^(?:--- \[|=== Form content \()", re.M)  # after the last page's text
+# What \s is in the hosted server's rules; Python's also has some control characters, which these rules count.
+_JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_NOT_COUNTED = re.compile(f"[{_JS_SPACE}_.\\-\u2013\u2014=*|\u2022\u00b7\u2500-\u257f]")
+_NOT_SPACE = re.compile(f"[^{_JS_SPACE}]")
+_LETTER_SHIFTS = (28, 29)
+_COMMON_WORDS = frozenset((
+    "the and for with that this from any not are will shall have been must which other all has may was "
+    "were its their such under each page date name number contract contractor section type system price item description "
+    "quantity unit total government project work office service services agency requirements required drawing notes").split())
+_SHIFTED_WORDS = [{"".join(chr(ord(ch) - by) for ch in form): word for word in _COMMON_WORDS
+                   for form in (word, word.capitalize(), word.upper())} for by in _LETTER_SHIFTS]
+# "the", "and" or "for" shifted: most files have none of these and stop here.
+_SHIFTED_HINTS = ("WKH", "DQG", "IRU", "7KH", "$QG", ")RU", "7+(", "$1'", ")25", "XLI", "ERH", "JSV", "8LI", "%RH", "*SV", "8,)", "%2(", "*36")
+_CONTROL_RE = re.compile("[\x01-\x08\x0e-\x1f\x7f-\x9f]")
+_NO_VOWEL = "B-DF-HJ-NP-TV-XZb-df-hj-np-tv-xz"
+_NO_WORD = re.compile(f"[{_NO_VOWEL}]+\\Z|.*?[{_NO_VOWEL}]{{5}}")
+
+
+@functools.lru_cache(maxsize=None)
+def _is_suspect(ch: str) -> bool:
+    """A control, private-use or unassigned character: a page without any is not judged by them."""
+    return ch == "\ufffd" or (ch not in _JS_SPACE and unicodedata.category(ch) in ("Cc", "Cn", "Co"))
+
+
+def _has_suspect(text: str) -> bool:
+    return any(map(_is_suspect, set(text)))
+
+
+def is_glyph_codes(text: str) -> bool:
+    """The hosted server's isUnreadableText, character for character."""
+    if not _has_suspect(text):
+        return False
+    counted = _NOT_COUNTED.sub("", text)
+    n = len(counted) + sum(ch > "\uffff" for ch in counted)  # it counts UTF-16 units
+    if n < 20:
+        return False
+    kinds = Counter("\ufffd" if ch == "\ufffd" else unicodedata.category(ch) for ch in counted)
+    return (kinds["Cc"] + kinds["Cn"] + kinds["\ufffd"]) / n >= 0.04 or kinds["Co"] / n >= 0.3
+
+
+def is_coded_letters(text: str) -> bool:
+    """The hosted server's isCodedText: letters that stand for other letters. Drawings, part lists and equipment
+    tables have few words either way, so they are not taken for it."""
+    if any(hint in text for hint in _SHIFTED_HINTS):
+        words = re.split(f"[{_JS_SPACE}\x01-\x1f]+", text)
+        plain = sum(re.sub(r"[.,;:()]", "", word).lower() in _COMMON_WORDS for word in words)
+        for shifted in _SHIFTED_WORDS:
+            found = [shifted[word] for word in words if word in shifted]
+            if len(found) > plain and len(set(found)) >= 3:
+                return True
+    control = len(_CONTROL_RE.findall(text))
+    if not control or control < 0.01 * sum(1 + (ch > "\uffff") for ch in _NOT_SPACE.findall(text)):
+        return False
+    words = re.findall("[A-Za-z\u00c0-\u024f]{4,}", text)
+    return len(words) >= 20 and sum(not _NO_WORD.match(word) for word in words) < 0.75 * len(words)
+
+
+# The commonest pairs of letters in the words of 300 stored files: half of a word's pairs are among them, and few of a coded word's.
+_COMMON_PAIRS = frozenset((
+    "on er ti in nt re at te en io or co es ed al ra it de ct ce me st ac ic th ng an ro se tr le pr ar ri ta ve li ec is ns ma si em ll nc pe pa ca ha fi "
+    "ur di na ne ss su el to he il la vi nd qu as ch om ni ea po ge rt wi hi fo ov et ts ie ci pl ai rm da ir ou un us ol lo ui ia ag id cl rs sh mi fe iv").split())
+
+
+@functools.lru_cache(maxsize=65536)
+def _is_ordinary(word: str) -> bool:
+    if not word.isascii() or _NO_WORD.match(word):
+        return False
+    low = word.lower()
+    return 2 * sum(low[i:i + 2] in _COMMON_PAIRS for i in range(len(low) - 1)) >= len(low) - 1
+
+
+def is_mostly_words(text: str) -> bool:
+    """The hosted server's isMostlyWords: a page that reads as words although it has many control characters, such as one
+    with a code where each space should be, or a readable page with a coded footer."""
+    counted = _NOT_SPACE.findall(text)
+    n = sum(1 + (ch > "\uffff") for ch in counted)
+    control = len(_CONTROL_RE.findall(text))
+    if 2 * control > n or sum(unicodedata.category(ch) == "Co" for ch in counted) >= 0.3 * n:
+        return False
+    words = re.findall("[A-Za-z\u00c0-\u024f]{4,}", text)
+    if len(words) < 8 or sum(word.isascii() and not _NO_WORD.match(word) for word in words) < 0.3 * len(words):
+        return False
+    pieces = re.split(f"[{_JS_SPACE}\x01-\x1f]+", text)
+    if any(20 * sum(piece in shifted for piece in pieces) > len(words) for shifted in _SHIFTED_WORDS):
+        return False
+    return sum(len(word) for word in words if _is_ordinary(word)) >= 0.25 * (n - control)
+
+
+def _spaced(page: str) -> str:
+    """A page of words with a space for each control code that stands where one should be: between two pieces of text,
+    next to an ordinary word at least as often as only among coded ones. Codes for something else, such as a full stop, stay."""
+    for code in sorted(set(_CONTROL_RE.findall(page))):
+        coded = words = 0
+        for at in re.finditer(code, page):
+            before = re.search(r"[^\s\x01-\x1f\x7f-\x9f]+\Z", page[max(0, at.start() - 40):at.start()])
+            after = re.match(r"[^\s\x01-\x1f\x7f-\x9f]+", page[at.end():at.end() + 40])
+            if before and after:
+                pair = [re.sub(r"\A[^A-Za-z]+|[^A-Za-z]+\Z", "", piece[0]) for piece in (before, after)]
+                if any(len(word) > 3 and _is_ordinary(word) or word.lower() in _COMMON_WORDS for word in pair):
+                    words += 1
+                elif re.search(r"[^\W\d_]{3}", f"{before[0]} {after[0]}"):
+                    coded += 1
+        if words >= 2 and words >= coded:
+            page = page.replace(code, " ")
+    return page
+
+
+def _shift_symbol_page(page: str) -> str:
+    return fix_symbol_font_text(page) if re.search("[\uf020-\uf07e]", page) else page
+
+
+def hide_coded_pages(text: str) -> str:
+    """The hosted server's note in place of every page it judges unreadable, and spaces in one of words with a code for
+    each (_spaced). The job's own notes at the end stay."""
+    if not (any(hint in text for hint in _SHIFTED_HINTS) or _has_suspect(text)):
+        return text
+    parts = _PAGE_SPLIT.split(text)
+    for i in range(2 if len(parts) > 1 else 0, len(parts), 2):
+        page = _shift_symbol_page(re.sub("[\uf0a7\uf0b7\uf076]", "\u2022", re.sub("\r\n?", "\n", parts[i].replace("\0", ""))))
+        if not (is_glyph_codes(page) or is_coded_letters(page)):
+            continue
+        if is_mostly_words(page):
+            parts[i] = _spaced(parts[i])
+            continue
+        notes = _JOB_NOTES.search(parts[i])
+        rest = parts[i][notes.start():] if notes else ""
+        parts[i] = ("\n" if i else "") + UNREADABLE_PAGE_TEXT + ("\n\n" if rest or i + 1 < len(parts) else "") + rest
+    return "".join(parts)
+
+
+_JOINED = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st"})
+# Other alphabets' letters that a common font uses for ti, tt and ff: only read that way within a Latin word.
+_FONT_JOINED = {"\u019f": "ti", "\u01a9": "tt", "\u01af": "ff"}
+
+
+def plain_letters(text: str) -> str:
+    if not any("\ufb00" <= ch <= "\ufb06" or ch in _FONT_JOINED for ch in set(text)):
+        return text
+    text = text.translate(_JOINED)
+    if re.search("[\u1ea0-\u1ef9]", text):
+        return text  # Vietnamese, which has one of the three as a letter
+    return re.sub("(?<=[A-Za-z])[\u019f\u01a9\u01af]|[\u019f\u01a9\u01af](?=[A-Za-z])", lambda found: _FONT_JOINED[found[0]], text)
+
+
+# Signs of symbol fonts at the start of a line. The same code is a bullet in one font and a Greek letter, a number sign or
+# part of a formula in another ("\uf0b1 5 percent", "\uf0a3 0.7 cm"), so only these are read, and those of the second line only
+# before words. What is left keeps its code.
+_SIGNS = {"\uf0b7": "\u2022", "\uf0a7": "\u2022", "\uf0d8": "\u2022", "\uf06f": "\u2610", "\uf0a8": "\u2610", "\uf0fc": "\u2713", "\uf0fe": "\u2713", "\uf02d": "-"}
+_SIGNS_BEFORE_WORDS = {"\uf076": "\u2022", "\uf06e": "\u2022", "\uf06c": "\u2022", "\uf09f": "\u2022", "\uf070": "\u2610", "\uf071": "\u2610", "\uf072": "\u2610",
+                       "\uf0a0": "\u2610", "\uf0a3": "\u2610", "\uf0fd": "\u2612", "\uf078": "\u2612"}
+_SIGN = re.compile("(?m)^([ \t]*)(?:([%s])(?=\\s*(?:[^\\s\ue000-\uf8ff]|[%s]|\\Z))|([%s])(?=\\s*(?:[^\\W\\d_]|\\d+[a-z]\\.|[\"'(\u2018\u201c]|[%s])))" % (
+    "".join(_SIGNS), "".join(_SIGNS | _SIGNS_BEFORE_WORDS), "".join(_SIGNS_BEFORE_WORDS), "".join(_SIGNS | _SIGNS_BEFORE_WORDS)))
+
+# Choices side by side ("\uf06fRFQ \uf0a8IFB \uf078RFP") are read together or not at all: half of them would mislead.
+_BOX_CODES = "\uf06f\uf0a8\uf0fe\uf0fd\uf078"
+_BOX_LINE = re.compile("(?m)^(?=(?:.*[%s\u2610\u2612\u2713]){2}).*[%s].*$" % (_BOX_CODES, _BOX_CODES))
+_BOX_IN_LINE = re.compile("(?m)(?<![^\\s\u2610\u2612\u2713])[%s](?=[ \t]*(?:[^\\W\\d_]|[,.;]|$))" % _BOX_CODES)
+
+
+def plain_symbols(text: str) -> str:
+    """Bullets and boxes of symbol fonts, and pages set wholly in one (fix_symbol_font_text)."""
+    if not any("\uf020" <= ch <= "\uf0ff" or ch in "\x98\u03bf" for ch in set(text)):
+        return text
+    if re.search("[\uf020-\uf07e]", text):
+        text = "".join(_shift_symbol_page(part) for part in _PAGE_SPLIT.split(text))
+        text = text.replace("\uf020", " ")
+    text = _SIGN.sub(lambda found: found[1] + (_SIGNS | _SIGNS_BEFORE_WORDS)[found[2] or found[3]], text)
+    if re.search("[%s]" % _BOX_CODES, text):
+        text = _BOX_LINE.sub(lambda line: _BOX_IN_LINE.sub(lambda box: (_SIGNS | _SIGNS_BEFORE_WORDS)[box[0]], line[0]), text)
+    text = re.sub("(?m)^([ \t]*)[\x98\u03bf](?=[ \t]+\\S)", "\\1\u2022", text)
+    # Within a line too. F06F is also the o of a word in such a font, so there it must stand alone.
+    text = re.sub("(?<![\uf021-\uf07e])\uf06f(?![\uf021-\uf07e])", "\u2610", text)
+    return text.translate({0xF02D: "-", 0xF0B7: "\u2022"})
+
+
+# First parts of real compounds, which keep their hyphen, and last parts that are never words of their own.
+_PREFIXES = frozenset("all anti by co counter cross de ex extra full half high in inter intra long low macro mid micro mini multi near non "
+                      "off on one out over part post pre pro re self semi short single sub super two three four five un under up well year".split())
+_SUFFIXES = frozenset("able al ally ance ate ated ation ations ed ence ences er ers es ible ing ings ity ive ization ly ment mental ments "
+                      "ness sion sions sive tion tional tions tive ture tures ty".split())
+_SPLIT_WORD = re.compile(r"(?<![\w@./:=-])([A-Za-z]{2,})[-\u00ad\u2010] ?\n([a-z]{2,})(?![\w@/-]|\.\w)([.,;:)]*)[ \t]*")
+
+
+def join_split_words(text: str) -> str:
+    """Rejoins words a PDF splits at the end of a line, when the whole is clearly one word: it stands elsewhere in the
+    file, or its second part is only ever an ending. A compound written with its hyphen elsewhere keeps it."""
+    while True:
+        rest = _SPLIT_WORD.sub("\n", text)
+        if rest == text:
+            return text
+        words = {word.lower() for word in re.findall(r"(?<![\w-])[A-Za-z]{2,}(?![\w-])", rest)}
+        compounds = {word.lower() for word in re.findall(r"(?<![\w-])[A-Za-z]{2,}-[A-Za-z]{2,}", rest)}
+
+        def one(found: re.Match) -> str:
+            first, last = found[1].lower(), found[2]
+            whole = first + last in words or (first not in _PREFIXES and last not in words and last in _SUFFIXES)
+            return f"{found[1]}{found[2]}{found[3]}\n" if whole and f"{first}-{last}" not in compounds else found[0]
+
+        joined = _SPLIT_WORD.sub(one, text)
+        if joined == text:
+            return text
+        text = joined  # a word joined here can show that another is one word
+
+
+def drop_false_cut_marks(text: str) -> str:
+    """Without "... [truncated >1,000 rows]" (or >500) on a sheet with under a tenth of that many lines: the sheet's other
+    rows were formatted but empty. The hosted server takes a sheet for cut from nine tenths on; between the two the mark stays."""
+    if "\n... [truncated >" not in text:
+        return text
+    parts = re.split(r"(?m)^(=== Sheet: .* ===)$", text)
+    for i in range(2, len(parts), 2):
+        mark = re.search(r"(?m)^\.\.\. \[truncated >([\d,]+) rows\]$", parts[i])
+        if mark and sum(bool(line.strip()) for line in parts[i][:mark.start()].split("\n")) < 0.1 * int(mark[1].replace(",", "")):
+            parts[i] = parts[i][:mark.start()].removesuffix("\n") + parts[i][mark.end():]
+    return "".join(parts)
+
+
+_EXTRA_HEAD = "=== Text boxes, content controls and nested tables ===\n"
+
+
+def _lacks_only_hyphens(short: str, full: str) -> bool:
+    """Whether `short` is `full` without one or more of its hyphens."""
+    if len(short) >= len(full):
+        return False
+    at = 0
+    for ch in full:
+        if at < len(short) and short[at] == ch:
+            at += 1
+        elif ch != "-":
+            return False
+    return at == len(short)
+
+
+def drop_hyphen_copies(text: str) -> str:
+    """Without the paragraphs in a Word file's last section that are there already, but for a non-breaking hyphen that one
+    of the two ways of reading them leaves out."""
+    body, head, extra = text.partition(_EXTRA_HEAD)
+    if not head:
+        return text
+    full: dict[str, list[str]] = {}
+    lines = {line.strip() for line in body.split("\n")}
+    for line in lines:
+        if "-" in line:
+            full.setdefault(line.replace("-", ""), []).append(line)
+    kept = [line for line in extra.split("\n") if line.strip() in lines or not any(
+        _lacks_only_hyphens(line.strip(), one) for one in full.get(line.strip().replace("-", ""), ()))]
+    if len(kept) == extra.count("\n") + 1:
+        return text
+    return body + head + "\n".join(kept) if any(line.strip() for line in kept) else body.removesuffix("\n")
+
+
+def label_image_pages(text: str) -> str:
+    """IMAGE_PAGE_TEXT at the head of every page that has words or figures (for a fully scanned file)."""
+    parts = _PAGE_SPLIT.split(text)
+    for i in range(2, len(parts), 2):
+        page = parts[i].lstrip()
+        if re.search(r"\w", page) and not page.startswith((IMAGE_PAGE_TEXT, UNREADABLE_PAGE_TEXT, PLACEHOLDER_PAGE_TEXT, XFA_PAGE_TEXT, "--- [")):
+            parts[i] = f"\n{IMAGE_PAGE_TEXT}\n{page}"
+    return "".join(parts)
+
+
+def retouch(text: str, kind: str, status: str | None, pages: int | None, scanned: int | None) -> tuple[str, list[str]]:
+    """Stored text with what can be corrected without the file (RETOUCH), and the names of the corrections that changed
+    it. kind: the file's extension; pages: set for PDFs, whatever their name. Doing it twice changes nothing more."""
+    pdf = bool(pages) or kind == ".pdf"
+    steps = [("coded_pages", hide_coded_pages, pdf), ("joined_letters", plain_letters, True), ("symbols", plain_symbols, True),
+             ("split_words", join_split_words, pdf), ("cut_marks", drop_false_cut_marks, not pdf),
+             ("hyphen_copies", drop_hyphen_copies, not pdf),
+             # As in refresh_blob_flags: every page went to OCR, and OCR gave the text.
+             ("image_labels", label_image_pages, bool(pages) and (scanned or 0) >= pages and (status or "").startswith("ok_ocr"))]
+    changed = []
+    for name, correct, applies in steps:
+        if RETOUCH[name] and applies and (new := correct(text)) != text:
+            text = new
+            changed.append(name)
+    return text, changed
+
+
 # The copy this server answers from (sam-notices-copy.py repairs it). R2 is its backup, used while the server is off.
 SERVING_DB = Path(os.environ.get("SAM_ATTACHMENTS_SERVING_DB", "/var/lib/sam-history/db/sam-attachments.sqlite"))
 WAITING_FOR_R2 = "waiting for R2"  # updated_at of a bundle R2 does not have yet; the repair job leaves it alone
@@ -1437,17 +1759,27 @@ def save_for_serving(key: str, payload: bytes, updated_at: str) -> bool:
     """Puts a bundle (or _status.json) where the query server reads it. False when there is no copy here yet."""
     if not SERVING_DB.exists():
         return False
-    try:
-        con = sqlite3.connect(SERVING_DB, timeout=30.0)
+    # No answer can be read while a change is written, and none can start while the writer waits for one that is being
+    # read. So: one bundle at a time, held in memory until it is committed (cache_size; past it SQLite would lock
+    # answers out early), and a wait of at most a quarter of a second before letting the readers go first.
+    deadline = time.monotonic() + 30.0
+    while True:
+        con = None
         try:
-            with con:
-                con.execute("INSERT OR REPLACE INTO objects (key, updated_at, body) VALUES (?, ?, ?)", (key, updated_at, payload))
+            con = sqlite3.connect(SERVING_DB, timeout=0.25, isolation_level=None)
+            con.execute(f"PRAGMA cache_size = -{65536 + 4 * len(payload) // 1024}")
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("INSERT OR REPLACE INTO objects (key, updated_at, body) VALUES (?, ?, ?)", (key, updated_at, payload))
+            con.execute("COMMIT")
+            return True
+        except sqlite3.Error as e:
+            if "locked" not in str(e) or time.monotonic() > deadline:
+                print(f"  [WARN] could not save {key} to the serving copy: {e}", flush=True)
+                return False
         finally:
-            con.close()
-        return True
-    except sqlite3.Error as e:
-        print(f"  [WARN] could not save {key} to the serving copy: {e}", flush=True)
-        return False
+            if con is not None:
+                con.close()
+        time.sleep(0.5)
 
 
 def upload_to_r2(client: httpx.Client, account_id: str, bucket: str, token: str, key: str, payload: bytes, content_type: str = "application/gzip") -> bool:
@@ -1581,7 +1913,7 @@ def prune_old_attachments(client: httpx.Client, account_id: str, bucket: str, to
 
 def forget_notice(conn: sqlite3.Connection, notice_id: str) -> None:
     """Drops a notice from every table (its blobs stay: other notices may share them)."""
-    for table in ("notices", "notice_links", "notice_files", "requeue"):
+    for table in ("notices", "notice_links", "notice_files", "requeue", "rebundles"):
         conn.execute(f"DELETE FROM {table} WHERE notice_id = ?", (notice_id,))
 
 
@@ -1699,6 +2031,15 @@ def reread_status(conn: sqlite3.Connection, now: datetime) -> dict:
     return {**{k: stored.get(k, v) for k, v in out.items()}, "paused_until": reread_paused_until(conn, now)}
 
 
+def retouch_status(conn: sqlite3.Connection) -> dict:
+    """How far the corrections to stored text have come: cached files, and the bundles that hold a corrected one. While
+    they are being undone text_rev is 0 and the counts are of files put back."""
+    rev = 0 if RETOUCH_MODE == "undo" else TEXT_REV
+    total, done = conn.execute("SELECT COUNT(*), COALESCE(SUM(COALESCE(text_rev, 0) = ?), 0) FROM blobs", (rev,)).fetchone()
+    bundles, rebuilt = conn.execute("SELECT COUNT(*), COALESCE(SUM(done), 0) FROM rebundles").fetchone()
+    return {"total": total, "done": done, "bundles_total": bundles, "bundles_done": rebuilt, "text_rev": rev}
+
+
 def write_sync_status(
     r2_client: httpx.Client,
     cf_account: str,
@@ -1724,7 +2065,7 @@ def write_sync_status(
     now = datetime.now(timezone.utc)
     coverage = queue_coverage(conn, now)
     # When a run last uploaded new or re-extracted text: the hosted get_opportunity answer cache keys on it.
-    changed_at = now.isoformat() if int(st.get("r2_uploaded", 0)) or int(st.get("saved_for_serving", 0)) else None
+    changed_at = now.isoformat() if any(int(st.get(k, 0)) for k in ("r2_uploaded", "saved_for_serving", "rebundled")) else None
     if changed_at is None:
         try:
             changed_at = json.loads((BASE_DIR / "status.json").read_text()).get("changed_at")
@@ -1772,6 +2113,7 @@ def write_sync_status(
         "last_run_reextracted": int(st.get("blobs_reextracted", 0)),
         "last_run_indexed": int(st.get("bundles_indexed", 0)),
         "reread": reread_status(conn, now),
+        "retouch": retouch_status(conn),
         "originals": (originals or Originals()).status(),
     }
     try:
@@ -1785,7 +2127,7 @@ def write_sync_status(
     return payload
 
 
-LOCAL_STATUS = ("reread", "originals")  # in status.json only
+LOCAL_STATUS = ("reread", "retouch", "originals")  # in status.json only
 
 _RESOURCE_ID_RE = re.compile(r"/files/([0-9a-fA-F]{32})(?:/|$|\?)")
 
@@ -1846,7 +2188,8 @@ class RunContext:
 
 def _blob_row(conn: sqlite3.Connection, sha: str):
     return conn.execute(
-        "SELECT text_chars, pdf_pages, scanned_pages, status, text_gz, extractor_version, attempts FROM blobs WHERE sha256=?",
+        "SELECT text_chars, pdf_pages, scanned_pages, status, text_gz, extractor_version, attempts, text_rev, requeue, filename "
+        "FROM blobs WHERE sha256=?",
         (sha,),
     ).fetchone()
 
@@ -1855,11 +2198,13 @@ def _blob_text(row) -> str:
     return strip_nul(gzip.decompress(row[4]).decode("utf-8", "replace")) if row and row[4] else ""
 
 
-def _file_entry(item_name: str, sha: str, status: str, chars: int, pages, scanned, text: str, version) -> dict:
+def _file_entry(item_name: str, sha: str, status: str, chars: int, pages, scanned, text: str, version, text_rev=None) -> dict:
     entry = {"filename": item_name, "sha256": sha, "status": status, "chars": chars,
              "pdf_pages": pages, "scanned_pages": scanned, "text": text}
     if version:
         entry["extractor_version"] = version
+    if text_rev:
+        entry["text_rev"] = text_rev
     return entry
 
 
@@ -1869,12 +2214,30 @@ def reusable_blob(conn: sqlite3.Connection, sha: str, item_name: str, stats: Cou
     if not row:
         return None
     text = _blob_text(row)
-    reason = blob_requeue_reason(item_name, row[3], row[0], row[1], row[2], text, row[5], row[6])
+    if row[7] and (row[5] or 1) < EXTRACTOR_VERSION:
+        reason = row[8]  # judged before its text was corrected, which hides what is judged
+    else:
+        reason = blob_requeue_reason(item_name, row[3], row[0], row[1], row[2], text, row[5], row[6])
     if reason:
         if stats is not None:
             stats[f"blob_reextract_{reason.split(':')[0]}"] += 1
         return None
-    return _file_entry(item_name, sha, row[3], row[0], row[1], row[2], text, row[5])
+    return _file_entry(item_name, sha, row[3], row[0], row[1], row[2], text, row[5], row[7])
+
+
+def retouch_blob(conn: sqlite3.Connection, sha: str) -> tuple[str, int | None, list[str]]:
+    """Corrects a cached file's text in place and marks it; its row is saved first when that changes the text. Returns the
+    text, its text_rev and what was corrected."""
+    row = _blob_row(conn, sha)
+    text = _blob_text(row)
+    if RETOUCH_MODE == "undo":
+        return text, row[7], []
+    new, fixes = retouch(text, Path(row[9] or "").suffix.lower(), row[3], row[1], row[2])
+    if fixes:
+        save_previous(conn, sha)
+        conn.execute("UPDATE blobs SET text_gz=?, text_chars=? WHERE sha256=?", (gzip.compress(new.encode("utf-8")), len(new), sha))
+    conn.execute("UPDATE blobs SET text_rev=? WHERE sha256=?", (TEXT_REV, sha))
+    return new, TEXT_REV, fixes
 
 
 def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: list) -> tuple[list[dict], list[dict], bool]:
@@ -1897,7 +2260,7 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
             continue
         old = _blob_row(conn, sha)
         text, pages, scanned, st = extract_text_from_bytes(item_bytes, item_name)
-        text = strip_nul(text)
+        text, text_rev = strip_nul(text), None
         stats["unique_extracted"] += 1
         if old:
             stats["blobs_reextracted"] += 1
@@ -1916,8 +2279,9 @@ def extract_items(ctx: RunContext, unpacked: list[tuple[str, bytes]], skipped: l
                 (sha, item_name, Path(item_name).suffix.lower(), len(item_bytes), len(text), pages, scanned, st, t_gz,
                  EXTRACTOR_VERSION, attempts),
             )
+            text, text_rev, _fixes = retouch_blob(conn, sha)
             items.append({"filename": item_name, "sha256": sha})
-        files.append(_file_entry(item_name, sha, st, len(text), pages, scanned, text, EXTRACTOR_VERSION))
+        files.append(_file_entry(item_name, sha, st, len(text), pages, scanned, text, EXTRACTOR_VERSION, text_rev))
     return files, items, transient
 
 
@@ -2176,6 +2540,7 @@ def process_notice(ctx: RunContext, nid: str, meta: dict, links: list[dict], *, 
             conn.execute("DELETE FROM requeue WHERE notice_id=? AND state='pending'", (nid,))
         else:
             enqueue(conn, nid, "time_capped" if capped_remaining else "transient", meta.get("posted"))
+        conn.execute("UPDATE rebundles SET done=1 WHERE notice_id=?", (nid,))
         conn.commit()
         save_for_serving(r2_key, gz_bytes, updated_at)
         return result
@@ -2513,6 +2878,159 @@ def enqueue_flagged(ctx: RunContext) -> None:
     conn.commit()
 
 
+def retouch_stored(ctx: RunContext, deadline: float) -> None:
+    """Corrects the text of every cached file that has not been through the current corrections (retouch), once the file
+    was checked for a re-read (refresh_blob_flags judges the text as it was read)."""
+    conn, stats = ctx.conn, ctx.stats
+    due = [row[0] for row in conn.execute("SELECT sha256 FROM blobs WHERE text_rev IS NULL OR text_rev < ?", (TEXT_REV,))]
+    for n, sha in enumerate(due, 1):
+        if time.time() > deadline or queue_is_quiet():
+            break
+        try:
+            if conn.execute("SELECT checked FROM blobs WHERE sha256=?", (sha,)).fetchone()[0] != EXTRACTOR_VERSION:
+                continue
+            fixes = retouch_blob(conn, sha)[2]
+        except (OSError, EOFError, ValueError, zlib.error) as e:
+            stats["retouch_failed"] += 1
+            print(f"  [WARN] stored text of {sha[:12]} not corrected: {type(e).__name__}: {e}", flush=True)
+            continue
+        stats["retouched"] += 1
+        if fixes:
+            stats["retouch_changed"] += 1
+            for name in fixes:
+                stats[f"retouch_{name}"] += 1
+            queue_rebundle(conn, sha)
+        if n % 100 == 0:
+            conn.commit()
+    conn.commit()
+
+
+def undo_retouch(ctx: RunContext, deadline: float) -> None:
+    """Puts back every corrected file's row as it was right before the corrections. One corrected longer than
+    PREVIOUS_DAYS ago has no such copy and stays as it is."""
+    conn, stats = ctx.conn, ctx.stats
+    due = [row[0] for row in conn.execute("SELECT sha256 FROM blobs WHERE text_rev IS NOT NULL")]
+    for n, sha in enumerate(due, 1):
+        if time.time() > deadline or queue_is_quiet():
+            break
+        prev = conn.execute("SELECT MAX(id) FROM blobs_prev WHERE sha256=? AND text_rev IS NULL", (sha,)).fetchone()[0]
+        if prev is not None:  # else nothing in it was corrected
+            save_previous(conn, sha)
+            conn.execute("UPDATE blobs SET (status, text_gz, text_chars) = (SELECT status, text_gz, text_chars FROM blobs_prev "
+                         "WHERE id=?) WHERE sha256=?", (prev, sha))
+            queue_rebundle(conn, sha)
+            stats["retouch_changed"] += 1
+        conn.execute("UPDATE blobs SET text_rev=NULL WHERE sha256=?", (sha,))
+        stats["retouched"] += 1
+        if n % 100 == 0:
+            conn.commit()
+    conn.commit()
+
+
+def _served_bundle(ctx: RunContext, key: str) -> tuple[dict | None | bool, bool]:
+    """A bundle as this server holds it (from R2 when it holds none; None: neither does; False: unreadable), and whether R2
+    is still waiting for it."""
+    row = None
+    if SERVING_DB.exists():
+        con = sqlite3.connect(f"file:{SERVING_DB}?mode=ro", uri=True, timeout=30.0)
+        try:
+            row = con.execute("SELECT body, updated_at FROM objects WHERE key=?", (key,)).fetchone()
+        finally:
+            con.close()
+    if row is None or row[0] is None:
+        return _read_bundle(ctx, key), False
+    try:
+        return json.loads(gzip.decompress(row[0])), row[1] == WAITING_FOR_R2
+    except (OSError, EOFError, ValueError, zlib.error):
+        return False, False
+
+
+def rebundle_local(ctx: RunContext, deadline: float) -> None:
+    """Rebuilds the bundles in `rebundles` from the one served and the cached text, newest posted first, without asking
+    SAM.gov: only the entries of cached files change. R2 gets a bundle first and this server's copy last, in one write, so
+    a run that stops anywhere leaves a whole bundle on both, and the notice is done again."""
+    conn, stats = ctx.conn, ctx.stats
+    due = conn.execute("SELECT r.notice_id, COALESCE(n.r2_key, 'notices/' || r.notice_id || '.json.gz') FROM rebundles r "
+                       "JOIN notices n ON n.notice_id = r.notice_id WHERE r.done = 0 ORDER BY n.posted_date DESC, r.notice_id").fetchall()
+    last, failures = 0.0, 0
+    for nid, key in due:
+        if time.time() > deadline or queue_is_quiet():
+            break
+        bundle, waiting = _served_bundle(ctx, key)
+        if waiting:
+            continue  # its upload failed; the retry queue uploads it, with the corrected text
+        if bundle is False:
+            stats["rebundle_failed"] += 1
+            print(f"  [WARN] {key} could not be read, so it was not rebuilt", flush=True)
+            continue
+        changed = False
+        for i, entry in enumerate((bundle or {}).get("files") or []):
+            row = _blob_row(conn, entry.get("sha256"))
+            if row is None:
+                continue  # a temporary failure, never cached
+            new = _file_entry(entry.get("filename"), entry["sha256"], row[3], row[0], row[1], row[2], _blob_text(row), row[5], row[7])
+            if new != entry:
+                bundle["files"][i], changed = new, True
+        if changed:
+            payload = gzip.compress(json.dumps(bundle).encode("utf-8"))
+            wait = REBUNDLE_INTERVAL - (time.time() - last)
+            if wait > 0:
+                time.sleep(wait)
+            last = time.time()
+            if not upload_to_r2(ctx.r2_client, ctx.cf_account, ctx.r2_bucket, ctx.cf_token, key, payload):
+                stats["rebundle_failed"] += 1
+                failures += 1
+                if failures >= 3:
+                    print("  [WARN] three bundles in a row could not be uploaded; the rest waits for the next run", flush=True)
+                    break
+                continue
+            failures = 0
+            updated_at = _now_iso()
+            conn.execute("UPDATE notices SET gz_bytes=?, updated_at=? WHERE notice_id=?", (len(payload), updated_at, nid))
+            stats["rebundled"] += 1
+        conn.execute("UPDATE rebundles SET done=1 WHERE notice_id=?", (nid,))
+        conn.commit()
+        if changed:
+            save_for_serving(key, payload, updated_at)
+
+
+def fix_stored_text(ctx: RunContext) -> None:
+    """Corrects stored text (or undoes that, RETOUCH_MODE), then rebuilds the bundles it is in; what does not fit in
+    RETOUCH_BUDGET_SECONDS goes on in the next run. Comes last in a run, asks SAM.gov nothing and keeps the quiet hours."""
+    conn, stats = ctx.conn, ctx.stats
+    deadline = min(time.time() + RETOUCH_BUDGET_SECONDS, ctx.t0 + RETOUCH_LATEST_SECONDS)
+    (undo_retouch if RETOUCH_MODE == "undo" else retouch_stored)(ctx, deadline)
+    # Not while files are left to correct: a bundle would be rebuilt once for each.
+    if time.time() <= deadline:
+        rebundle_local(ctx, deadline)
+    st = retouch_status(conn)
+    if stats["retouched"] or stats["rebundled"] or stats["rebundle_failed"] or st["bundles_done"] < st["bundles_total"]:
+        fixes = ", ".join(f"{name}={stats[f'retouch_{name}']}" for name in RETOUCH if stats[f"retouch_{name}"])
+        print(f"  [TEXT] {'put back' if RETOUCH_MODE == 'undo' else 'corrected'} {stats['retouch_changed']} of {stats['retouched']} files looked at"
+              f"{f' ({fixes})' if fixes else ''}, rebuilt {stats['rebundled']} bundles, failed {stats['retouch_failed'] + stats['rebundle_failed']} | "
+              f"all: files {st['done']}/{st['total']}, bundles {st['bundles_done']}/{st['bundles_total']}", flush=True)
+
+
+def retouch_dry_run(db: Path) -> dict:
+    """What the corrections would change, from a state database opened read-only: for each, the attachments, distinct
+    files and notices."""
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    held: dict[str, list[str]] = {}
+    for sha, nid in conn.execute("SELECT sha256, notice_id FROM notice_files"):
+        held.setdefault(sha, []).append(nid)
+    counts = {name: [0, 0, set()] for name in (*RETOUCH, "any")}
+    for sha, name, status, pages, scanned, text_gz in conn.execute("SELECT sha256, filename, status, pdf_pages, scanned_pages, text_gz FROM blobs"):
+        text = strip_nul(gzip.decompress(text_gz).decode("utf-8", "replace")) if text_gz else ""
+        fixes = retouch(text, Path(name or "").suffix.lower(), status, pages, scanned)[1]
+        for fix in (*fixes, "any") if fixes else ():
+            at = held.get(sha, [])
+            counts[fix][0] += len(at)
+            counts[fix][1] += 1
+            counts[fix][2].update(at)
+    conn.close()
+    return {name: {"attachments": a, "distinct_files": d, "bundles": len(n)} for name, (a, d, n) in counts.items()}
+
+
 def maintenance_step(name: str, fn, *args) -> None:
     """Runs one queue upkeep step; a failure is logged and retried next run, never ends the run."""
     try:
@@ -2599,6 +3117,8 @@ def run_sync(days: int):
             maintenance_step("bundle index", index_legacy_bundles, ctx, INDEX_BUDGET_SECONDS)
             maintenance_step("flagged files", enqueue_flagged, ctx)
             maintenance_step("retry queue", run_queue, ctx, QUEUE_BUDGET_SECONDS)
+        # 4. Correct stored text in the time that is left.
+        maintenance_step("text corrections", fix_stored_text, ctx)
 
     elapsed = time.time() - ctx.t0
     print(
@@ -2633,8 +3153,11 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--days", type=int, default=364, help="Lookback days (default 364 for full active backfill; 7 for delta)")
     p.add_argument("--write-status-only", action="store_true", help="Write _status.json to R2 from current state.sqlite without calling SAM.gov")
+    p.add_argument("--retouch-dry-run", metavar="STATE_DB", type=Path, help="Print what the corrections to stored text would change; writes nothing")
     args = p.parse_args()
-    if args.write_status_only:
+    if args.retouch_dry_run:
+        print(json.dumps(retouch_dry_run(args.retouch_dry_run), indent=2))
+    elif args.write_status_only:
         load_env()
         conn = init_db()
         with httpx.Client(http2=False) as status_r2:

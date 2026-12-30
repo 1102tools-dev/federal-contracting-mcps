@@ -19,6 +19,8 @@ export interface RawAttachmentFile {
   text?: string;
   /** Extractor version that read the file (absent before version 2, 2026-12-21). */
   extractor_version?: number;
+  /** Set once the attachments job has corrected the stored text (its TEXT_REV). */
+  text_rev?: number;
 }
 
 export interface RawAttachmentBundle {
@@ -189,8 +191,12 @@ export interface CleanedAttachmentText {
   page_markers: number;
 }
 
-/** Shown in place of a page whose stored text was glyph codes. */
+/** Shown in place of a page whose stored text was glyph codes; the attachments job stores it for such pages too. */
 export const UNREADABLE_PAGE_TEXT = "[Unreadable text removed: this page's font has no character map, so its text did not extract. Open the original on SAM.gov.]";
+
+/** At the head of every page of a fully scanned file, from the attachments job (IMAGE_PAGE_TEXT). */
+export const IMAGE_PAGE_TEXT = "[This page was read from an image. Check figures against the original file.]";
+const IMAGE_PAGE = /^---\s*Page\s+\d+\s*---[ \t]*\n\[This page was read from an image\. Check figures against the original file\.\]$/m;
 
 /** Shown in place of a page whose stored text is only a viewer's "open this in Adobe Reader" message. */
 export const VIEWER_PLACEHOLDER_PAGE_TEXT = "[This page only tells viewers to open the file in Adobe Reader (a dynamic form or PDF portfolio), so its content did not extract. Open the original on SAM.gov.]";
@@ -213,6 +219,7 @@ const NOT_COUNTED = /[\s_.\-\u2013\u2014=*|\u2022\u00b7\u2500-\u257f]/gu;
 const SUSPECT = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Cn}\p{Co}\ufffd]/u;
 const CONTROL = /[\p{Cc}\p{Cn}\ufffd]/gu;
 const PRIVATE_USE = /\p{Co}/gu;
+const CONTROL_CODE = /[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g;
 const SYMBOL_FONT = /[\uf020-\uf07e]/g;
 const ANY_SYMBOL_FONT = /[\uf020-\uf07e]/;
 
@@ -268,12 +275,41 @@ function isShiftedText(text: string): boolean {
  *  five consonants in a row) on a page that also has control characters, which drawings and tables do not. */
 export function isCodedText(text: string): boolean {
   if (isShiftedText(text)) return true;
-  const control = text.match(/[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g)?.length ?? 0;
+  const control = text.match(CONTROL_CODE)?.length ?? 0;
   if (!control || control < 0.01 * text.replace(/\s/g, "").length) return false;
   const words = text.match(/[A-Za-z\u00c0-\u024f]{4,}/g) ?? [];
   const good = words.filter(w => !/^[b-df-hj-np-tv-xz]+$/i.test(w) && !/[b-df-hj-np-tv-xz]{5}/i.test(w)).length;
   return words.length >= 20 && good < 0.75 * words.length;
 }
+
+// The commonest pairs of letters in English words: half of a word's pairs are among them, and few of a coded word's.
+const COMMON_PAIRS = new Set(("on er ti in nt re at te en io or co es ed al ra it de ct ce me st ac ic th ng an ro se tr le pr ar ri ta ve li ec is ns ma si em ll nc pe pa ca ha fi " +
+  "ur di na ne ss su el to he il la vi nd qu as ch om ni ea po ge rt wi hi fo ov et ts ie ci pl ai rm da ir ou un us ol lo ui ia ag id cl rs sh mi fe iv").split(" "));
+const LETTERS_ONLY = /^[A-Za-z]+$/;
+const looksLikeWord = (w: string) => LETTERS_ONLY.test(w) && !/^[b-df-hj-np-tv-xz]+$/i.test(w) && !/[b-df-hj-np-tv-xz]{5}/i.test(w);
+
+function isOrdinaryWord(word: string): boolean {
+  if (!looksLikeWord(word)) return false;
+  const low = word.toLowerCase();
+  let common = 0;
+  for (let i = 0; i < low.length - 1; i++) if (COMMON_PAIRS.has(low.slice(i, i + 2))) common++;
+  return 2 * common >= low.length - 1;
+}
+
+/** True when a page reads as words although it has many control characters: a code where each space should be, or a
+ *  coded footer on a readable page. Such a page is shown. Matches the attachments job (is_mostly_words). */
+export function isMostlyWords(text: string): boolean {
+  const n = text.replace(/\s/g, "").length;
+  const control = text.match(CONTROL_CODE)?.length ?? 0;
+  if (2 * control > n || (text.match(PRIVATE_USE)?.length ?? 0) >= 0.3 * n) return false;
+  const words = text.match(/[A-Za-z\u00c0-\u024f]{4,}/g) ?? [];
+  if (words.length < 8 || words.filter(looksLikeWord).length < 0.3 * words.length) return false;
+  const pieces = text.split(/[\s\u0001-\u001f]+/);
+  if (SHIFTED_WORDS.some(shifted => 20 * pieces.filter(w => shifted.has(w)).length > words.length)) return false;
+  return words.filter(isOrdinaryWord).join("").length >= 0.25 * (n - control);
+}
+
+const isRemovedPage = (text: string) => text.trimStart().startsWith(UNREADABLE_PAGE_TEXT);
 
 /** Cleans extracted text and replaces pages of glyph codes with a marker; a file whose every page is
  *  glyph codes comes back empty, so it is labeled no_text_extracted. */
@@ -281,18 +317,26 @@ export function cleanAttachmentTextDetailed(raw: string | undefined | null): Cle
   if (!raw) return {text: "", unreadable_pages: 0, page_markers: 0};
   const base = raw.replace(/\u0000/g, "").replace(/\r\n?/g, "\n").replace(/[\uf0a7\uf0b7\uf076]/g, "•");
   // Most files have no control, private-use or unassigned characters: nothing to judge page by page.
-  const parts = SUSPECT.test(base) || SHIFTED_HINT.test(base) || VIEWER_PLACEHOLDER.test(base) ? base.split(PAGE_MARKER_SPLIT) : [base];
+  const parts = SUSPECT.test(base) || SHIFTED_HINT.test(base) || VIEWER_PLACEHOLDER.test(base) || base.includes(UNREADABLE_PAGE_TEXT) ? base.split(PAGE_MARKER_SPLIT) : [base];
   let unreadable = 0;
   let readable = 0;
   if (parts.length === 1) {
-    const fixed = fixSymbolFontText(parts[0]);
-    if (isUnreadableText(fixed) || isCodedText(fixed) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
+    let fixed = fixSymbolFontText(parts[0]);
+    const coded = isUnreadableText(fixed) || isCodedText(fixed);
+    const words = coded && isMostlyWords(fixed);
+    if (words) fixed = fixed.replace(CONTROL_CODE, " ");
+    if (isRemovedPage(fixed) || (coded && !words) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
     parts[0] = fixed;
   } else {
     // parts: [before first marker, marker, page text, marker, page text, ...]
     for (let i = 2; i < parts.length; i += 2) {
-      const fixed = fixSymbolFontText(parts[i]);
-      if (isUnreadableText(fixed) || isCodedText(fixed)) {
+      let fixed = fixSymbolFontText(parts[i]);
+      const coded = isUnreadableText(fixed) || isCodedText(fixed);
+      const words = coded && isMostlyWords(fixed);
+      if (words) fixed = fixed.replace(CONTROL_CODE, " ");
+      if (isRemovedPage(fixed)) {
+        unreadable++;
+      } else if (coded && !words) {
         unreadable++;
         parts[i] = `\n${UNREADABLE_PAGE_TEXT}\n\n`;
       } else if (isViewerPlaceholder(fixed)) {
@@ -463,7 +507,8 @@ export function attachmentTextNotes(file: RawAttachmentFile, text: string): stri
   if (!text) return [];
   const notes: string[] = [];
   // Only a status of ok_ocr... says OCR gave text; scanned_pages alone also counts pages it found blank.
-  if (file.status?.startsWith("ok_ocr") && file.scanned_pages && file.pdf_pages) {
+  // Pages that say so themselves need no note on the file.
+  if (file.status?.startsWith("ok_ocr") && file.scanned_pages && file.pdf_pages && !IMAGE_PAGE.test(text)) {
     notes.push(`[${file.scanned_pages} of this file's ${file.pdf_pages} pages were read from images, and this text does not say which. Check figures against the original file.]`);
   }
   if (hasFlattenedCheckboxes(text)) notes.push(CHECKBOX_NOTE);
