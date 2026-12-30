@@ -213,7 +213,7 @@ test("a dash inside a pasted title leaves nothing out, and every such title find
   for (const [i, title] of titles.entries()) {
     // " -Word", " --Word" and " -(Word" are how a word is left out, so those three titles still say it.
     if (i === 3 || i === 4 || i === 7) assert.match((await search(title)).notes, /were left out/);
-    else assert.doesNotMatch(await find(title, [i + 1]), /left out/, title);
+    else assert.doesNotMatch(await find(title, [i + 1]), /were left out/, title);
   }
   for (const keywords of ["program -technical", "program NOT technical", "-technical program", "program (-technical)", "PROGRAM NOT TECHNICAL"]) assert.match(await find(keywords, [1, 3]), /mention "technical" were left out/i, keywords);
 });

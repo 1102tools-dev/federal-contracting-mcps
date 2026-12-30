@@ -45,6 +45,13 @@ function notesIn(data: Record<string, any>): string[] {
     .filter(text => typeof text === "string");
 }
 
+/** The code of a refusal that says attachments cannot be read, which is worded as the note is; no other refusal has one. */
+function unavailable(result: Record<string, any>): string[] {
+  const text = Array.isArray(result.content) ? (result.content[0] as {text?: unknown} | undefined)?.text : null;
+  const code = typeof text === "string" ? noteCode(text.replace(/^Error executing tool [a-z_]+: /, "")) : "";
+  return ["attachments_not_loaded", "attachments_unavailable", "attachments_updating", "attachment_search_unavailable"].filter(known => known === code);
+}
+
 /** The label for one tools/call and its answer, or null for any other message. */
 export function outcome(request: string, answer: string): string | null {
   const call = parsed(request);
@@ -55,7 +62,7 @@ export function outcome(request: string, answer: string): string | null {
   if (typeof data?.total_matches === "number") parts.push(`size=${sizeOf(data.total_matches)}`);
   const filters = filtersIn(call);
   if (filters) parts.push(`filters=${filters.join(",") || "none"}`);
-  const notes = data ? [...new Set(notesIn(data).map(noteCode))].sort() : [];
+  const notes = data ? [...new Set(notesIn(data).map(noteCode))].sort() : isObject(result) && result.isError === true ? unavailable(result) : [];
   if (notes.length) parts.push(`notes=${notes.join(",")}`);
   return parts.join(";") || null;
 }

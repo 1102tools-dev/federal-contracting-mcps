@@ -5,7 +5,7 @@
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
 import {FILED_ELSEWHERE} from "./agency-names.ts";
-import {SEARCH_UNAVAILABLE, asksForText, attachmentFields, attachmentStatus, findAttachments, outdatedPages, pageNote, rank, shownFiles, shownMatches, unread, updated, type AttachmentsEnv} from "./attachments.ts";
+import {asksForText, attachmentFields, attachmentStatus, findAttachments, outdatedPages, pageNote, rank, searchFailed, shownFiles, shownMatches, updated, type AttachmentsEnv} from "./attachments.ts";
 import {DataMissing, INSTRUMENTS, ToolError, quoted, validateArgs} from "./args.ts";
 import {doubleQuoted, keywordQuery} from "./keywords.ts";
 import {listingTitles} from "./listings.ts";
@@ -37,6 +37,11 @@ const OPEN = ["posted", "forecasted"];
 const STATUSES = ["posted", "forecasted", "closed", "archived"];
 /** Award ceilings entered to fill the field: $0, $1 and all nines. From eight nines up; $99,999 and $999,999 are real limits ("under $100,000"). */
 const PLACEHOLDERS = [1, 99_999_999, 999_999_999, 9_999_999_999, 99_999_999_999, 999_999_999_999];
+/** The one reading of a ceiling that display, sort and filter share: stated or not, in SQL and for a row. */
+const PLACEHOLDER_SQL = `g.award_ceiling IN (${PLACEHOLDERS.join(", ")})`;
+const STATED_SQL = `(g.award_ceiling > 0 AND NOT ${PLACEHOLDER_SQL})`;
+const isPlaceholder = (ceiling: number | null): boolean => ceiling !== null && PLACEHOLDERS.includes(ceiling);
+const statedCeiling = (ceiling: number | null): number | null => (isPlaceholder(ceiling) ? null : ceiling || null);
 
 // ---------- dates ----------
 
@@ -72,7 +77,8 @@ function dateArg(value: string | null, field: string, readAs: Note[]): string | 
     text = `${year}-${field.endsWith("_from") ? "01-01" : "12-31"}`;
     readAs.push(note("dates_read_as", `${field} ${quoted(year)} was read as ${text}.`));
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) throw new ToolError(`${field} must use YYYY-MM-DD format, e.g. 2026-04-16 (got ${quoted(value)}).`);
+  if (/^\d{4}$/.test(text)) throw new ToolError(`${field}: the year is out of range (got ${quoted(value)}). Use a year from 1900 to 2099, or a date as YYYY-MM-DD.`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) throw new ToolError(`${field} must use YYYY-MM-DD or YYYY format, e.g. 2026-04-16 or 2026 (got ${quoted(value)}).`);
   const parsed = new Date(`${text}T00:00:00Z`);
   if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== text) {
     throw new ToolError(`${field}=${quoted(value)} isn't a real calendar date. Check the month and day (YYYY-MM-DD).`);
@@ -241,6 +247,8 @@ function closingSql(from: string | null, to: string | null, forecasts: boolean, 
 
 interface Query {
   match: string | null;
+  /** Numbers asked for as a percentage (keywords.ts). */
+  percents: string[];
   conditions: Condition[];
   statuses: string[];
   notes: Note[];
@@ -254,7 +262,7 @@ interface Query {
   agency: Match | null;
 }
 
-const NO_CEILING = {sql: "(g.award_ceiling IS NULL OR g.award_ceiling = 0)", params: []};
+const NO_CEILING = {sql: `(g.award_ceiling IS NULL OR g.award_ceiling = 0 OR ${PLACEHOLDER_SQL})`, params: []};
 
 const inCodes = (codes: string[]): Condition => ({sql: "g.agency_code IN (SELECT value FROM json_each(?))", params: [JSON.stringify(codes)]});
 
@@ -316,9 +324,10 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   }
   let match: string | null = null;
   let ifNone: Note[] = [];
+  let percents: string[] = [];
   if (args.keywords !== null && args.keywords.trim() !== "") {
     const parsed = keywordQuery(args.keywords, ref.stemmed);
-    ({match, ifNone} = parsed);
+    ({match, ifNone, percents} = parsed);
     notes.push(...parsed.notes);
   }
   const statuses: string[] = args.statuses;
@@ -368,9 +377,9 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   if (args.cost_sharing !== null) where("g.cost_sharing = ?", args.cost_sharing ? 1 : 0);
   // A minimum of 0 is no minimum. Last, so every other condition is in `unpriced`.
   const unpriced = args.min_award_ceiling > 0 ? [...conditions, NO_CEILING] : null;
-  if (unpriced) where("g.award_ceiling >= ?", args.min_award_ceiling);
+  if (unpriced) where(`${STATED_SQL} AND g.award_ceiling >= ?`, args.min_award_ceiling);
   if (defaultStatuses) notes.push(note("default_statuses", 'Only open (posted) and forecasted opportunities are included; set statuses to include "closed" or "archived" ones.'));
-  return {match, conditions, statuses, status, notes, ifNone, unpriced, agency};
+  return {match, percents, conditions, statuses, status, notes, ifNone, unpriced, agency};
 }
 
 /** "WHERE ..." and its values, keywords included as a condition on g.id. */
@@ -419,14 +428,14 @@ function unpricedCount(db: Database, query: Query): Extra[] {
   const where = whereSql(query, query.unpriced);
   return [{
     statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
-    note: n => note("min_ceiling_left_out_blanks", `min_award_ceiling left out ${plural(n, "opportunity that matches", "opportunities that match")} the other filters but ${n === 1 ? "gives" : "give"} no award ceiling (blank or $0).`),
+    note: n => note("min_ceiling_left_out_blanks", `min_award_ceiling left out ${plural(n, "opportunity that matches", "opportunities that match")} the other filters but ${n === 1 ? "gives" : "give"} no award ceiling (blank, $0, or a placeholder such as $1 or $999,999,999).`),
   }];
 }
 
 /** With the largest awards first, the matches moved to the end for a placeholder ceiling. */
 function placeholderCount(db: Database, query: Query, sort: string): Extra[] {
   if (sort !== "largest_award") return [];
-  const where = whereSql(query, [...query.conditions, {sql: `g.award_ceiling IN (${PLACEHOLDERS.join(", ")})`, params: []}]);
+  const where = whereSql(query, [...query.conditions, {sql: PLACEHOLDER_SQL, params: []}]);
   return [{
     statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
     note: n => note("placeholder_ceilings_last", `${n} of the matches ${n === 1 ? "has an award ceiling that looks like a placeholder" : "have an award ceiling that looks like a placeholder"}, such as $1 or $999,999,999, so ${n === 1 ? "it was" : "they were"} sorted as not stated, after every stated ceiling.`),
@@ -440,7 +449,7 @@ function overdueCount(db: Database, query: Query, today: string, sort: string): 
     {sql: "g.record_type = 'forecast' AND g.est_close_date < ? AND (g.archive_date IS NULL OR g.archive_date >= ?)", params: [today, today]}]);
   return [{
     statement: db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params),
-    note: n => note("forecast_dates_passed", `${plural(n, "forecast here has an estimated close date that has", "forecasts here have estimated close dates that have")} already passed. Grants.gov still lists ${n === 1 ? "it as a forecast" : "them as forecasts"}`
+    note: n => note("forecast_dates_passed", `${n} of the matches ${n === 1 ? "is a forecast whose estimated close date has" : "are forecasts whose estimated close dates have"} already passed. Grants.gov still lists ${n === 1 ? "it as a forecast" : "them as forecasts"}`
       + `${sort === "closing_soonest" ? `; ${n === 1 ? "it comes" : "they come"} after the opportunities with dates still ahead` : ""}.`),
   }];
 }
@@ -543,8 +552,16 @@ function summary({row, lists}: {row: Row; lists: Record<string, string[]>}, ref:
   } else if (row.close_date === null) {
     notes.push(note("no_close_date", `No close date is given.${row.close_date_explanation ? ` The posting says: ${cut(row.close_date_explanation, 300)}` : ""}`));
   }
-  const filled = PLACEHOLDERS.includes(row.award_ceiling);
-  if (filled) notes.push(note("award_ceiling_placeholder", `Grants.gov has $${row.award_ceiling.toLocaleString("en-US")} as the award ceiling, which looks like a placeholder, so award_ceiling is null here: none stated.`));
+  const ceiling = statedCeiling(row.award_ceiling);
+  // A floor of $1 under a real ceiling is kept: it can be meant.
+  const filledFloor = row.award_floor === 1 && ceiling === null;
+  if (isPlaceholder(row.award_ceiling)) {
+    const amount = `Grants.gov has $${row.award_ceiling.toLocaleString("en-US")} as the award ceiling`;
+    notes.push(note("award_ceiling_placeholder", filledFloor ? `${amount} and $1 as the award floor, which look like placeholders, so award_ceiling and award_floor are null here: none stated.`
+      : `${amount}, which looks like a placeholder, so award_ceiling is null here: none stated.`));
+  } else if (filledFloor) {
+    notes.push(note("award_ceiling_placeholder", "Grants.gov has $1 as the award floor, which looks like a placeholder, so award_floor is null here: none stated."));
+  }
   if (maybeCut("title", row.title)) notes.push(note("text_may_be_cut", "The title may be cut off: Grants.gov's daily file limits its length. The full title is on the opportunity's Grants.gov page (link)."));
   return {
     opportunity_id: row.id,
@@ -566,8 +583,8 @@ function summary({row, lists}: {row: Row; lists: Record<string, string[]>}, ref:
     eligibility: lists.eligibility.map(code => labelOf(ref, "eligibility", code)),
     assistance_listings: lists.cfda,
     // Null is the one way to say that none is stated.
-    award_ceiling: filled ? null : row.award_ceiling || null,
-    award_floor: row.award_floor,
+    award_ceiling: ceiling,
+    award_floor: filledFloor ? null : row.award_floor,
     total_program_funding: row.total_funding,
     expected_awards: row.expected_awards,
     cost_sharing: costSharing(row),
@@ -590,16 +607,40 @@ async function summaries(grants: {row: Row; lists: Record<string, string[]>}[], 
 
 // ---------- search_grants ----------
 
+/** How many of some percentages a text gives. "10 percent" is in the index, but it has no "%", so to it "10%" is any 10:
+ * that is looked for in the texts themselves, which is slow, so only among PERCENT_READ matches or fewer. With
+ * more, those with "10 percent" fill the first pages anyway. `where`: the search's conditions. */
+function percentsSql(numbers: string[], where: Condition): Condition {
+  // D1 takes patterns of 50 bytes at most.
+  const said = numbers.filter(number => number.length <= 12).map((number): Condition => {
+    const words = number.replace(/[^\d]+/g, " ");
+    const signs = ["title", "description"].flatMap(column => [`${number}%`, `${number} %`].map(sign => ({column, sign})));
+    return {
+      sql: `CASE WHEN g.id IN (SELECT rowid FROM grants_fts WHERE grants_fts MATCH ?) THEN 1 WHEN (SELECT COUNT(*) FROM grants g${where.sql}) <= ${PERCENT_READ} THEN (${signs.map(({column}) => `CASE WHEN instr(g.${column}, ?) THEN ' ' || g.${column} GLOB ? END`).join(" OR ")}) END`,
+      params: [`{title description} : ("${words} percent" OR "${words} per cent")`, ...where.params, ...signs.flatMap(({sign}) => [sign, `*[^0-9.,]${sign}*`])],
+    };
+  });
+  const params = said.flatMap(condition => condition.params);
+  // D1 takes 100 values at most. The order is a help, the answer is not to fail for it.
+  if (where.params.length + params.length > 90) return {sql: "", params: []};
+  // Not read, or a description left blank: null, which is no.
+  return {sql: said.map(({sql}) => `COALESCE(${sql}, 0)`).join(" + "), params};
+}
+
+const PERCENT_READ = 1000;
+
 /** ORDER BY for each sort; relevance needs the keyword index in FROM. */
-function orderSql(sort: string, today: string): Condition {
+function orderSql(sort: string, today: string, percents: string[], where: Condition): Condition {
   switch (sort) {
     // Title, description, number, agency name, assistance listing.
-    case "relevance": return {sql: "bm25(grants_fts, 10.0, 1.0, 5.0, 3.0, 3.0), g.id DESC", params: []};
+    case "relevance": {
+      const said = percentsSql(percents, where);
+      return {sql: `${said.sql ? `${said.sql} DESC, ` : ""}bm25(grants_fts, 10.0, 1.0, 5.0, 3.0, 3.0), g.id DESC`, params: said.params};
+    }
     case "newest": return {sql: "g.post_date DESC, g.id DESC", params: []};
     // Ceilings that are stated, then placeholders and $0, then blank ones.
     case "largest_award": {
-      const stated = `CASE WHEN g.award_ceiling > 0 AND g.award_ceiling NOT IN (${PLACEHOLDERS.join(", ")}) THEN g.award_ceiling END`;
-      return {sql: `${stated} DESC, g.award_ceiling IS NULL, g.total_funding DESC, g.id DESC`, params: []};
+      return {sql: `CASE WHEN ${STATED_SQL} THEN g.award_ceiling END DESC, g.award_ceiling IS NULL, g.total_funding DESC, g.id DESC`, params: []};
     }
     // Upcoming dates first, then forecasts by an estimated date still ahead, then those with no date,
     // then forecasts whose estimated date has passed and past dates, latest first in each.
@@ -627,10 +668,10 @@ async function searchGrants(db: Database, raw: Record<string, unknown>, env: Too
   if (sort === "relevance" && query.match === null) throw new ToolError('sort "relevance" needs keywords. Add keywords, or use newest, closing_soonest or largest_award.');
 
   const where = whereSql(query);
-  const order = orderSql(sort, today);
+  const order = orderSql(sort, today, query.percents, where);
   const page = sort === "relevance"
     ? db.prepare(`SELECT g.id FROM grants_fts JOIN grants g ON g.id = grants_fts.rowid WHERE ${["grants_fts MATCH ?", ...query.conditions.map(c => c.sql)].join(" AND ")} ORDER BY ${order.sql} LIMIT ? OFFSET ?`)
-      .bind(query.match, ...query.conditions.flatMap(c => c.params), limit, offset)
+      .bind(query.match, ...query.conditions.flatMap(c => c.params), ...order.params, limit, offset)
     : db.prepare(`SELECT g.id FROM grants g${where.sql} ORDER BY ${order.sql} LIMIT ? OFFSET ?`).bind(...where.params, ...order.params, limit, offset);
   const extras = [...elsewhereCount(db, query), ...applicantCount(db, query), ...unpricedCount(db, query), ...overdueCount(db, query, today, sort), ...placeholderCount(db, query, sort)];
   const [count, ids, ...counted] = await db.batch([db.prepare(`SELECT COUNT(*) AS n FROM grants g${where.sql}`).bind(...where.params), page, ...extras.map(extra => extra.statement)]);
@@ -677,7 +718,7 @@ async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv
   const ids: number[] = number === null ? [args.opportunity_id] : await idsForNumber(db, number);
   if (ids.length > 1) {
     const found = await readGrants(db, ids.slice(0, MAX_NUMBER_MATCHES), SUMMARY_COLUMNS);
-    const notes = [...staleNotes(ref.fileDate, today), note("number_shared", `${ids.length} records have this opportunity number. Call get_grant again with one record's opportunity_id.`)];
+    const notes = [...staleNotes(ref.fileDate, today), note("number_shared", `${ids.length} records have this opportunity number. Call get_grant again with one record's opportunity_id.${wanted ? ` ${args.attachment_index !== null ? "attachment_index" : "attachment_filename"} was not applied, since it is about one record's attachments: send it with that opportunity_id.` : ""}`)];
     if (ids.length > found.length) notes.push(note("number_list_cut", `Only the newest ${found.length} are listed.`));
     return {total_matches: ids.length, returned: found.length, data_as_of: ref.fileDate, results: await summaries(found, ref, today, env), notes};
   }
@@ -687,8 +728,7 @@ async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv
     throw new ToolError(`No opportunity with ${asked} is in Grants.gov's public daily file of ${ref.fileDate}. Check it against search_grants results.`);
   }
   const {row} = grant;
-  // Its forecast object has the estimated dates.
-  const {notes, estimated_post_date: _posting, estimated_close_date: _closing, ...fields} = summary(grant, ref, today);
+  const {notes, ...fields} = summary(grant, ref, today);
   if (row.opportunity_category_explanation) (notes as Note[]).push(note("category_explanation", `Opportunity category explanation: ${row.opportunity_category_explanation}`));
   const cutOff = Object.keys(TEXT_LIMITS).filter(column => column !== "title" && maybeCut(column, row[column]));
   if (cutOff.length) {
@@ -752,16 +792,15 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const {match, notes: keywordNotes, ifNone} = keywordQuery(args.keywords, false, "attachments");
   const today = easternToday();
   const ref = await reference(db);
-  const nothing = (made: Note): Py => ({total_matches: null, returned: 0, offset, next_offset: null, attachments_read_at: null, data_as_of: ref.fileDate, results: [], notes: [made]});
   if (!env.ATTACHMENTS_DB) {
     // For as long as the origin server cannot answer, which can be a minute.
     env.ATTACHMENTS_FAILED?.();
-    return nothing(SEARCH_UNAVAILABLE());
+    throw searchFailed("failed");
   }
   const hits = await findAttachments(env.ATTACHMENTS_DB, match);
   if (hits.state !== "ok") {
     if (hits.state !== "none") env.ATTACHMENTS_FAILED?.();
-    return nothing(hits.state === "failed" ? SEARCH_UNAVAILABLE() : unread(hits.state));
+    throw searchFailed(hits.state);
   }
   const query = buildQuery({...NO_FILTERS, agency: args.agency, statuses: args.statuses}, ref, today, false);
   const ids = JSON.stringify([...hits.found.keys()]);
@@ -774,7 +813,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const [grants, matches] = await Promise.all([readGrants(db, page.map(({id}) => id), SUMMARY_COLUMNS), shownMatches(env.ATTACHMENTS_DB, match, quotedPart(args.keywords), page)]);
   if (!matches) {
     env.ATTACHMENTS_FAILED?.();
-    return nothing(SEARCH_UNAVAILABLE());
+    throw searchFailed("failed");
   }
   // How many opportunities have each file, whatever the filters.
   const holders = new Map<string, number>();
@@ -936,7 +975,7 @@ async function getDataStatus(db: Database, raw: Record<string, unknown>, env: To
       "Attachments are read for open and forecasted opportunities, on a schedule, so one added since last_read_at may not be here yet. Some have no text that can be read; get_grant says which and why.",
       "The file comes out once a day, so changes made on Grants.gov since file_date may not be here yet. Check the opportunity's Grants.gov page before relying on a date.",
       "Statuses are worked out from each record's dates and today's date in US Eastern time, and can differ by a few records from Grants.gov's own counts.",
-      "Award amounts are shown as agencies entered them, and 0 usually means no amount was stated. An award_ceiling of null means none is stated: agencies leave it blank, or enter $0 or a placeholder such as $1 or $999,999,999.",
+      "Award amounts are shown as agencies entered them, and 0 usually means no amount was stated. An award_ceiling of null means none is stated: agencies leave it blank, or enter $0 or a placeholder such as $1 or $999,999,999. An award_floor of $1 with no ceiling stated is null too.",
       "The file has separate contact name and phone fields for forecasts only. For posted, closed and archived opportunities, see the contact text or the opportunity's Grants.gov page.",
       "The file limits the length of titles, descriptions and other long texts, and cuts off the rest. The full text is on the opportunity's Grants.gov page.",
       "search_grants and summarize_grants do not match keywords against attachments; search_attachments does, for open and forecasted opportunities. Grants.gov's own search reads attachments of all opportunities.",

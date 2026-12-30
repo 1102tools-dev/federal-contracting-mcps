@@ -44,6 +44,8 @@ function fullDatabase(): DatabaseSync {
   add(8005, "DOI-USGS1", "Water Survey", "DOI", "Department of the Interior");
   addGrant(db, {id: 8006, number: "OTHERS", title: "Others only", post_date: "2026-12-02", eligibility: ["25"]});
   addGrant(db, {id: 8007, number: "FILLED", title: "Placeholder ceiling", post_date: "2026-12-02", award_ceiling: 999_999_999});
+  addGrant(db, {id: 8008, number: "FILLED-2", title: "Placeholder amounts", post_date: "2026-12-02", award_ceiling: 1, award_floor: 1});
+  addGrant(db, {id: 8009, number: "FILLED-3", title: "Placeholder floor", post_date: "2026-12-02", award_floor: 1});
   db.exec("COMMIT");
   return db;
 }
@@ -53,11 +55,11 @@ const CALLS: [string, object][] = [
   search({}), search({keywords: "", agency: " ", assistance_listing: ""}), search({agency: "Atlantis"}), search({agency: "NIH"}), search({agency: "Water"}), search({agency: "Office"}), search({agency: "ED"}), search({agency: "NCI"}), search({agency: "NIH and DOE"}), search({agency: "Oceani"}),
   search({agency: "Bureau of Oce"}), search({agency: "'quoted' \"both\"\nlines"}),
   search({keywords: "grants for cancer"}), search({keywords: "cancer -lung"}), search({keywords: "cancer OR lung | heart NEAR brain"}), search({keywords: "cancer|lung"}),
-  ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer', "don't stop cancer", '"cancer* research"', "cancer zebra", "cancer 'lung care'", "no cost sharing"].map(keywords => search({keywords})),
+  ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer', "don't stop cancer", '"cancer* research"', "cancer zebra", "health - cancer !lung [rural] school~", "cancer 'lung care'", "no cost sharing"].map(keywords => search({keywords})),
   search({keywords: "cancer", agency: "DOE"}), search({eligibility: ["universities"]}),
   search({funding_instruments: ["G"], posted_from: "2026"}), search({sort: "largest_award"}), search({keywords: "10% cancer"}),
   search({eligibility: ["06"]}), search({closing_from: "2026-12-29"}), search({min_award_ceiling: 1}), search({limit: 1}), search({offset: 5000, limit: 100, statuses: ALL}),
-  search({offset: 50, keywords: "cancer"}), search({statuses: ["forecasted"]}), search({keywords: "LONG"}),
+  search({offset: 50, keywords: "cancer"}), search({statuses: ["forecasted"]}), search({keywords: "LONG"}), search({keywords: "placeholder"}),
   ...[101, 103, 105, 8000, 8001].map((opportunity_id): [string, object] => ["get_grant", {opportunity_id}]), ["get_grant", {opportunity_number: "SAME-1"}], ["get_grant", {opportunity_number: "dup-1"}],
   ...["agency", "sub_agency", "eligibility", "status", "posted_year"].map((group_by): [string, object] => ["summarize_grants", {group_by, top: 1, statuses: ALL}]),
   ["get_data_status", {}],
@@ -89,7 +91,14 @@ test("every note has a code: all answers' notes are counted, each under its own 
         ...SOURCES.slice(1).flatMap(source => CALLS.filter(([name]) => /^get_|attachments/.test(name)).map(call => [call, source] as const))];
       for (const [[name, args], source] of calls) {
         const {isError, structuredContent, content} = await callTool(name, args as any, {DB, ...source} as any) as any;
-        assert.equal(isError, false, content[0].text);
+        if (isError) {
+          // Asked for what is in attachments while they cannot be read: the refusal has that note's words and code.
+          const label = outcome(request(name, args), JSON.stringify({result: {isError, content}}));
+          const code = label?.match(/notes=([a-z_]+)$/)?.[1];
+          assert.ok(source !== SOURCES[0] && code, content[0].text);
+          seen.add(code);
+          continue;
+        }
         for (const text of notesOf(structuredContent)) {
           assert.notEqual(noteCode(text), UNLABELED, `no code in src/notes.ts for: ${text}`);
           seen.add(noteCode(text));

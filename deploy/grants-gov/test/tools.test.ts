@@ -372,7 +372,7 @@ test("wrong types, ranges, choices, dates and settings are refused in plain sent
     [{keywords: "x".repeat(301)}, "'keywords' is longer than 300 characters. Shorten it."],
     [{eligibility: [6.5]}, "'eligibility' must be text (got 6.5)."],
     [{categories: [6]}, "'categories' must be text (got 6)."],
-    [{posted_from: "12/01/2026"}, "posted_from must use YYYY-MM-DD format, e.g. 2026-04-16 (got '12/01/2026')."],
+    [{posted_from: "12/01/2026"}, "posted_from must use YYYY-MM-DD or YYYY format, e.g. 2026-04-16 or 2026 (got '12/01/2026')."],
     [{closing_to: "2026-02-30"}, "closing_to='2026-02-30' isn't a real calendar date. Check the month and day (YYYY-MM-DD)."],
     [{posted_from: "2026-12-02", posted_to: "2026-12-01"}, "posted_from must be on or before posted_to (got 2026-12-02 and 2026-12-01)."],
     [{limit: 0, stauses: []}, "'limit' must be between 1 and 100 (got 0). search_grants doesn't take a setting called 'stauses'. It accepts: agency, assistance_listing, categories, "

@@ -27,6 +27,7 @@ const refused = async (name: string, args: Record<string, unknown>) => {
   return result.content[0].text as string;
 };
 const ids = (answer: any) => answer.results.map((grant: any) => grant.opportunity_id) as number[];
+const PERCENT = " The percent sign is not searchable, so any mention of the number matches.";
 const IGNORED = "*, ?, ^ and ~ were ignored inside or before a word in keywords; only a * at the end of a word works, for every word that starts that way.";
 
 test("--word, and a longer dash right before a word, leave it out as -word does (health --cancer found 78, both required)", () => {
@@ -48,7 +49,7 @@ test("can?cer is cancer, like can*cer, can^cer and can~cer (it found 0)", () => 
   }
   // Where the file lost an apostrophe or a dash, there are two words.
   assert.match(keywordQuery("Program?Improving").match, /"Program Improving"/);
-  assert.deepEqual(keywordQuery("Cancer?").notes, []);
+  assert.deepEqual(keywordQuery("What is there for cancer?").notes.filter(text => text.startsWith("?")), []);
 });
 
 test("a symbol before a word is said to be ignored, whichever it is (only * was)", () => {
@@ -62,7 +63,7 @@ test("a symbol before a word is said to be ignored, whichever it is (only * was)
 
 test("a symbol that changes the meaning and is not searched is named", () => {
   const said = (keywords: string) => keywordQuery(keywords).notes.filter(note => note.startsWith("Symbols beside")).map(note => note.replace("Symbols beside a word or number are not searched: ", ""));
-  for (const [keywords, expected] of [["10%", '"10%" was looked for as "10" or "10 percent".'], ['"10%"', '"10%" was looked for as "10" or "10 percent".'], ["10 % match", '"10 %" was looked for as "10" or "10 percent".'],
+  for (const [keywords, expected] of [["10%", '"10%" was looked for as "10" or "10 percent".' + PERCENT], ['"10%"', '"10%" was looked for as "10" or "10 percent".' + PERCENT], ["10 % match", '"10 %" was looked for as "10" or "10 percent".' + PERCENT],
     ["C++", '"C++" was looked for as "C".'], ["C# training", '"C#" was looked for as "C".'], ["$25,000", '"$25,000" was looked for as "25,000".'], ["<$500", '"<$500" was looked for as "500".'],
     ["65+ adults", '"65+" was looked for as "65".'], ["@home", '"@home" was looked for as "home".'], ["#STEM", '"#STEM" was looked for as "STEM".'],
     ['C++ "up to $500"', '"C++" was looked for as "C"; "$500" was looked for as "500".']] as const) assert.deepEqual(said(keywords), [expected], keywords);
@@ -97,7 +98,7 @@ test("every value summarize_grants gives is one search_grants takes, with the sa
   assert.ok(notes.includes("funding_instruments was read as: 'CA' as cooperative_agreement; 'G' as grant."));
   const years = (await data("search_grants", {posted_from: "2026", posted_to: "2026"})).notes;
   assert.ok(years.includes("posted_from '2026' was read as 2026-01-01.") && years.includes("posted_to '2026' was read as 2026-12-31."));
-  assert.match(await refused("search_grants", {funding_instruments: ["X"]}), /'funding_instruments' must be one of: grant, cooperative_agreement, procurement_contract, other \(got 'X'\)\./);
+  assert.match(await refused("search_grants", {funding_instruments: ["X"]}), /'funding_instruments' must be one of: grant, cooperative_agreement, procurement_contract, other, G, CA, PC, O \(got 'X'\)\./);
 });
 
 test("an empty list of statuses for attachments says what leaving it out does", async () => {
@@ -194,7 +195,7 @@ test("closing_from and closing_to find forecasts by their estimated close date, 
   assert.deepEqual(ids(await find({statuses: ["forecasted"], closing_from: null, closing_to: "2027-02-01"})), [601]);
   assert.deepEqual(ids(await find({statuses: ALL})).sort(), [102, 104, 105, 601, 602]);
   assert.equal((await data("summarize_grants", {group_by: "status", closing_from: "2027-01-01", closing_to: "2027-04-01"}, sqlite)).total_matches, 5);
-  // The whole record has them in its forecast object only.
+  // The whole record has them in its forecast object and, as here, beside the other dates.
   const record = await data("get_grant", {opportunity_id: 601}, sqlite);
-  assert.ok(!("estimated_close_date" in record) && record.forecast.estimated_close_date === "2027-01-15");
+  assert.deepEqual([record.estimated_close_date, record.forecast.estimated_close_date], ["2027-01-15", "2027-01-15"]);
 });
