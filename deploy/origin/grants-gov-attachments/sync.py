@@ -20,8 +20,8 @@ only ever see a complete one. Then each opportunity's bundle goes to R2, the sec
 
 What is listed: opportunities that are new, whose last-updated date in the daily file moved, that were last
 listed on the very day they were updated (a file can be added after the listing), that have a file to try
-again, or that have no row although their link is one to follow. Of what is listed, only attachments with a new id, size or date are downloaded. A download is held in
-memory and dropped once its text is out. The same bytes in several opportunities are stored once.
+again, or that have no row although their link is one to follow. Of what is listed, only attachments with a new
+id, size, date or update time are downloaded. A download is held in memory and dropped once its text is out. The same bytes in several opportunities are stored once.
 
 Read again although nothing changed: files and pages an older reader read (READERS), and everything listed before
 LABELS. The first run after such a change does it, at the usual pace, and one that is stopped goes on from there.
@@ -118,12 +118,13 @@ EXIT_UNHEALTHY = 3
 EASTERN = ZoneInfo("America/New_York")
 # How each kind of file is read, by extension; the others are at 1. A raised number has every file of that kind
 # read again once, by the next runs, although nothing about it changed at Grants.gov.
-READERS = {".pdf": 2, ".docx": 2, ".doc": 2, ".xlsx": 2, ".xlsm": 2, ".xls": 2, ".zip": 2, "": 2}
-PAGE_READER = 2  # the followed NIH and NSF pages
-LABELS = 2  # what is kept of a listing besides the files; raised, every opportunity with files is listed again once
+READERS = {".pdf": 3, ".docx": 3, ".doc": 3, ".xlsx": 3, ".xlsm": 3, ".xls": 3, ".zip": 3, "": 3,
+           ".htm": 2, ".html": 2, ".xhtml": 2}
+PAGE_READER = 3  # the followed NIH and NSF pages
+LABELS = 3  # what is kept of a listing besides the files; raised, every opportunity with files is listed again once
 
 # Only add columns, and let the data side go first: the tools read a file of the version before, too.
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 TOKENIZER = re.search(r"tokenize\s*=\s*'([^']*)'", loader.SCHEMA)[1]
 ATTACHMENTS_TABLE = """
 CREATE TABLE attachments (
@@ -146,11 +147,14 @@ CREATE TABLE attachments (
   created_at        TEXT,     -- created, to the second, UTC
   amendment         INTEGER,  -- the number the description, file name or folder gives
   marked_up         INTEGER NOT NULL DEFAULT 0,  -- 1: named a redline or track changes copy
-  announcement_rank INTEGER,  -- 1: the newest posted version of the announcement; NULL: not an announcement
+  announcement_rank INTEGER,  -- 1: the newest posted version of the announcement; NULL: not one, or not certain
   page_state        TEXT,     -- followed pages: expired, archived or replaced, as the page says
   page_state_note   TEXT,
   replaced_by       TEXT,
   replaced_by_url   TEXT,
+  updated           TEXT,     -- the day it was last replaced or edited at Grants.gov, when later than created
+  updated_at        TEXT,     -- the same, to the second, UTC, whenever Grants.gov gives it
+  ocr_pages         INTEGER,  -- pages read from an image; NULL: no text, or a followed page
   PRIMARY KEY (opportunity_id, position)
 );"""
 SERVED_SCHEMA = f"""
@@ -168,10 +172,11 @@ COLUMNS = ("opportunity_id", "position", "attachment_id", "source", "folder", "n
            "size_bytes", "created", "url", "status", "reason", "file_id", "chars")
 LABEL_COLUMNS = {"folder_name": "TEXT", "created_at": "TEXT", "amendment": "INTEGER", "marked_up": "INTEGER NOT NULL DEFAULT 0",
                  "announcement_rank": "INTEGER", "page_state": "TEXT", "page_state_note": "TEXT", "replaced_by": "TEXT",
-                 "replaced_by_url": "TEXT"}
+                 "replaced_by_url": "TEXT", "updated": "TEXT", "updated_at": "TEXT", "ocr_pages": "INTEGER"}
 COLUMNS += tuple(LABEL_COLUMNS)
 # What this job keeps besides: the link a pointer names, whether to try again, and which extractor read it when.
 PRIVATE = ("link", "pending", "version", "read_at")
+OUTCOME = ("status", "reason", "file_id", "chars", "ocr_pages", "url", *PRIVATE)  # what reading a file fills in
 STATE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, chars INTEGER NOT NULL, text_gz BLOB NOT NULL,
   reader INTEGER NOT NULL DEFAULT 1);
@@ -342,7 +347,10 @@ class Web:
 # script's own copy of its module (see the end of this part); the SAM.gov job itself is as it was.
 
 STRUCK_PAGE = "[Struck-out wording on this page was left out of this text.]"
-STRUCK_FILE = "[This file marks changes. Struck-out (deleted) wording was left out of this text.]"
+STRUCK_FILE = "[This file is a marked-up copy. Struck-out (deleted) wording was left out of this text. If a clean copy is posted too, prefer that one.]"
+OCR_PAGE = "[This page was read from an image. Check figures against the original file.]"
+EQUATION = "[An equation here was not read.]"
+HIDDEN_SHEET = "[This sheet is hidden in the file.]"
 FORM_MESSAGE = re.compile(r"requires\s+Adobe\s+Reader\s+\d", re.I)
 
 
@@ -371,9 +379,10 @@ def _strike_lines(page) -> list[tuple[float, float, float]]:
 def _struck(line: dict, strikes: list[tuple[float, float, float]]) -> set[int]:
     """Which characters of a line of text are struck out. Not taken for that: underlines and table rules (at
     another height, or running on past the wording), boxes and highlights (two lines, one over the other), and
-    a stray mark on a letter or two within a word."""
+    a stray mark on a letter or two within a word. A line that ends exactly where the letters do is no stray one."""
     chars = [(char, span["size"]) for span in line["spans"] for char in span["chars"]]
     found: set[int] = set()
+    exact: set[tuple[int, int]] = set()
     if abs(line["dir"][0]) < 0.99:
         return found
     hits: dict[tuple, list[int]] = {}
@@ -391,11 +400,15 @@ def _struck(line: dict, strikes: list[tuple[float, float, float]]) -> set[int]:
         if any(abs(a - left) < 1 and abs(b - right) < 1 and abs(c - height) > 0.1 * first[1] for a, b, c in hits):
             continue
         found.update(which)
+        if max(abs(left - first[0]["bbox"][0]), abs(right - last[0]["bbox"][2])) < 0.03 * first[1]:
+            exact.add((which[0], which[-1]))
     text = "".join(char["c"] for char, _ in chars)
     for run in _runs(found):
         piece, before, after = text[run[0]:run[-1] + 1], text[:run[0]][-1:], text[run[-1] + 1:][:1]
         inside = len(piece) <= 3 and piece.isalpha() and piece[-1].islower() and (
             after.islower() or (piece.islower() and before.islower()))
+        if (run[0], run[-1]) in exact and piece.isalpha() and (len(piece) > 1 or not after.isalpha()):
+            continue
         if not any(char.isalnum() for char in piece) or (inside and before != piece[0].upper()):
             found.difference_update(run)
     return found
@@ -417,17 +430,49 @@ def page_text(page) -> str:
     plain = page.get_text("text", flags=flags) or ""
     if not plain.strip() or sam.is_unreadable_text(plain) or not (strikes := _strike_lines(page)):
         return plain
-    out, dropped = [], False
-    for block in page.get_text("rawdict", flags=flags)["blocks"]:
-        for line in block.get("lines", []):
-            text = "".join(char["c"] for span in line["spans"] for char in span["chars"])
-            for run in reversed(_runs(_struck(line, strikes))):
-                dropped = True
-                start, end = run[0], run[-1] + 1
-                gap = " " if any(char.isspace() for char in text[start:end]) else ""
-                text = text[:start] + gap + text[end:]
-            out.append(text + "\n")
-    return "".join(out) + STRUCK_PAGE if dropped else plain
+    lines = [line for block in page.get_text("rawdict", flags=flags)["blocks"] for line in block.get("lines", [])]
+    texts = ["".join(char["c"] for span in line["spans"] for char in span["chars"]) for line in lines]
+    struck = [_runs(_struck(line, strikes)) for line in lines]
+    if not any(struck):
+        return plain
+    added = _written_above(lines, texts, struck)
+    out = []
+    for number, text in enumerate(texts):
+        if number in added.values():
+            continue
+        for at in range(len(struck[number]) - 1, -1, -1):
+            start, end = struck[number][at][0], struck[number][at][-1] + 1
+            gap = " " if any(char.isspace() for char in text[start:end]) else ""
+            if (number, at) in added:
+                new = texts[added[number, at]].strip()
+                gap = f"{' ' if text[:start][-1:].isalnum() else ''}{new}{' ' if gap or text[end:][:1].isalnum() else ''}"
+            text = text[:start] + gap + text[end:]
+        out.append(text + "\n")
+    return "".join(out) + STRUCK_PAGE
+
+
+def _written_above(lines: list[dict], texts: list[str], struck: list[list[list[int]]]) -> dict[tuple[int, int], int]:
+    """{(line, its struck run): the line that replaces it}. A reviewer's short note lies over the line it changes,
+    right above what is struck out there, and comes last in the file; lines of ordinary text never overlap like that."""
+    found: dict[tuple[int, int], int] = {}
+    for number, line in enumerate(lines):
+        text, (x0, y0, x1, y1) = texts[number].strip(), line["bbox"]
+        if not text or len(text) > 20 or struck[number]:
+            continue
+        near = []
+        for other, runs in enumerate(struck):
+            top, bottom = lines[other]["bbox"][1], lines[other]["bbox"][3]
+            if other == number or not runs or not top - (y1 - y0) < y0 < top or min(y1, bottom) - top < 0.3 * (bottom - top):
+                continue
+            chars = [char for span in lines[other]["spans"] for char in span["chars"]]
+            for at, run in enumerate(runs):
+                left, right = chars[run[0]]["bbox"][0], chars[run[-1]]["bbox"][2]
+                room = bottom - top
+                if left - room < (x0 + x1) / 2 < right + room:
+                    near.append((other, at))
+        if len(near) == 1 and near[0] not in found:
+            found[near[0]] = number
+    return found
 
 
 class _Page:
@@ -461,9 +506,13 @@ class _Pdf:
 
 
 def word_text(data: bytes) -> str:
-    """A Word file's text in the order of the document: tables, text boxes and content controls where they
-    stand. Deleted and struck-out wording is left out, inserted wording is in."""
+    """A Word file's text in the order of the document: tables, text boxes, diagrams and content controls where they
+    stand, footnotes and endnotes after the paragraph they belong to. Deleted and struck-out wording is left out,
+    inserted wording is in."""
     w, fallback = sam._W, sam._MC_FALLBACK
+    document = sam.Document(io.BytesIO(data))
+    notes = _word_notes(document)
+    numbers = {"footnote": 0, "endnote": 0}
     left_out = {f"{w}del", f"{w}moveFrom", fallback}
     dropped = False
 
@@ -475,6 +524,7 @@ def word_text(data: bytes) -> str:
         """(its own words, the text boxes anchored in it)"""
         nonlocal dropped
         words, boxes, struck = [], [], []
+        below: list[str] = []
 
         def walk(parent) -> None:
             nonlocal dropped
@@ -494,6 +544,19 @@ def word_text(data: bytes) -> str:
                     words.append("\n")
                 elif child.tag == f"{w}noBreakHyphen":
                     words.append("-")
+                elif child.tag in (f"{w}footnoteReference", f"{w}endnoteReference"):
+                    kind = child.tag.removeprefix(w).removesuffix("Reference")
+                    note = notes.pop((kind, child.get(f"{w}id")), None)
+                    if note is not None and (lines := blocks(note)):
+                        numbers[kind] += 1
+                        words.append(f"[{kind} {numbers[kind]}]")
+                        below.append(f"[{kind.capitalize()} {numbers[kind]}: {chr(10).join(lines)}]")
+                elif child.tag == f"{MATH}oMath":
+                    words.append(equation(child).strip() or EQUATION)
+                elif child.tag == f"{w}object" and re.match(r"Equation|MathType", _ole_program(child), re.I):
+                    words.append(EQUATION)
+                elif child.tag == f"{DIAGRAM}relIds":
+                    below.extend(_diagram_text(document, child))
                 elif child.tag not in (f"{w}pPr", f"{w}rPr"):
                     walk(child)
 
@@ -504,7 +567,7 @@ def word_text(data: bytes) -> str:
                 continue
             dropped = dropped or bool(text.strip())
             words[at] = " " if any(map(str.isspace, text)) else ""
-        return "".join(words).strip(), boxes
+        return "\n".join([line for line in ("".join(words).strip(), *below) if line]), boxes
 
     def blocks(parent) -> list[str]:
         lines = []
@@ -531,9 +594,65 @@ def word_text(data: bytes) -> str:
                 lines.append(line)
         return lines
 
-    body = sam.Document(io.BytesIO(data)).element.body
-    text = "\n".join(blocks(body))
+    text = "\n".join(blocks(document.element.body))
     return f"{STRUCK_FILE}\n{text}" if dropped and text else text
+
+
+MATH = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+DIAGRAM = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
+RELATION = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def _word_notes(document) -> dict[tuple[str, str], object]:
+    """The footnotes and endnotes of a Word file, by kind and id."""
+    notes = {}
+    for relation in document.part.rels.values():
+        kind = relation.reltype.rsplit("/", 1)[-1].removesuffix("s")
+        if kind in ("footnote", "endnote") and not relation.is_external:
+            for note in sam.ET.fromstring(relation.target_part.blob):
+                if note.get(f"{sam._W}type", "normal") == "normal":
+                    notes[kind, note.get(f"{sam._W}id")] = note
+    return notes
+
+
+def _diagram_text(document, ids) -> list[str]:
+    """The wording of a diagram (SmartArt), which a Word file keeps in a part of its own."""
+    part = document.part.related_parts.get(ids.get(f"{RELATION}dm"))
+    if part is None:
+        return []
+    points = sam.ET.fromstring(part.blob).iter(f"{DIAGRAM}pt")
+    return [line for point in points if point.get("type", "node") == "node"
+            for line in sam._dml_paragraphs(sam.ET.tostring(point))]
+
+
+def _ole_program(element) -> str:
+    return next((value for child in element.iter() for key, value in child.attrib.items() if key == "ProgID"), "")
+
+
+def equation(element) -> str:
+    """An equation on one line: a/b, x^2, x_1, sqrt(x)."""
+    def part(name: str) -> str:
+        return "".join(equation(child) for child in element.findall(f"{MATH}{name}")).strip()
+
+    def group(text: str) -> str:
+        return text if re.fullmatch(r"[\w.]*", text) else f"({text})"
+
+    kind = element.tag.removeprefix(MATH) if isinstance(element.tag, str) else ""
+    if kind == "t":
+        return element.text or ""
+    if kind == "f":
+        return f"{group(part('num'))}/{group(part('den'))}"
+    if kind in ("sSup", "sSub", "sSubSup"):
+        return part("e") + "".join(f"{mark}{group(text)}" for mark, name in (("_", "sub"), ("^", "sup")) if (text := part(name)))
+    if kind == "rad":
+        return f"{'root' + group(part('deg')) if part('deg') else 'sqrt'}({part('e')})"
+    if kind == "d":
+        return f"({', '.join(equation(child).strip() for child in element.findall(f'{MATH}e'))})"
+    if kind == "nary":
+        mark = element.find(f"{MATH}naryPr/{MATH}chr")
+        limits = "".join(f"{sign}{group(text)}" for sign, name in (("_", "sub"), ("^", "sup")) if (text := part(name)))
+        return f"{mark.get(f'{MATH}val') if mark is not None else chr(0x222B)}{limits} {part('e')}"
+    return "".join(equation(child) for child in element)
 
 
 def _within(parent, tag: str, left_out: set[str]) -> Iterator:
@@ -545,23 +664,35 @@ def _within(parent, tag: str, left_out: set[str]) -> Iterator:
             yield from _within(child, tag, left_out)
 
 
-def workbook_text(sheets: Iterable[tuple[str, Iterable[list[str]]]]) -> str:
-    """Every sheet's rows that hold something, up to MAX_WORKBOOK_CHARS; what is left out after that is counted."""
+def workbook_text(sheets: Iterable[tuple[str, bool, Iterable[list[str]]]]) -> str:
+    """Every (name, whether hidden, rows) of a workbook, up to MAX_WORKBOOK_CHARS; what is left out after that is
+    counted. A blank cell keeps its place, so that a value stays under its heading; a column that is blank in the
+    whole sheet, a blank row, and the blank end of a row are left out."""
     parts, size, unread = [], 0, []
-    for name, rows in sheets:
-        kept, more = [], 0
+    for name, hidden, rows in sheets:
+        kept, more, used = [], 0, set()
         for cells in rows:
-            line = " | ".join(cell for cell in cells if cell)
-            if not line:
+            filled = [i for i, cell in enumerate(cells) if cell]
+            if not filled:
                 continue
-            if size + len(line) > MAX_WORKBOOK_CHARS:
+            length = sum(len(cells[i]) + 3 for i in filled)
+            if size + length > MAX_WORKBOOK_CHARS:
                 more += 1
                 size = MAX_WORKBOOK_CHARS  # from here on nothing is added: a later short row would look like the next one
                 continue
-            size += len(line) + 1
-            kept.append(line)
+            size += length
+            used.update(filled)
+            kept.append(cells[:filled[-1] + 1])
+        columns = sorted(used)
+        blanks = sum(sum(1 for i in columns if i < len(cells) and not cells[i]) for cells in kept)
+        if size + 2 * blanks > MAX_WORKBOOK_CHARS:  # so sparse that the blanks alone would fill the text
+            lines = [" | ".join(cell for cell in cells if cell) for cells in kept]
+            lines.insert(0, "[Blank cells of this sheet are left out, so a value may not stand under its heading.]")
+        else:
+            size += 2 * blanks
+            lines = [re.sub(r" {2,}", " ", " | ".join(cells[i] for i in columns if i < len(cells))).strip() for cells in kept]
         if kept:
-            parts.append(f"=== Sheet: {name} ===\n" + "\n".join(kept))
+            parts.append(f"=== Sheet: {name} ===\n" + (f"{HIDDEN_SHEET}\n" if hidden else "") + "\n".join(lines))
         if more:
             unread.append(f"{more:,} row{'s' if more > 1 else ''} of the sheet {name}")
     if unread:
@@ -569,10 +700,39 @@ def workbook_text(sheets: Iterable[tuple[str, Iterable[list[str]]]]) -> str:
     return "\n\n".join(parts)
 
 
+def shown(value, code: str | None) -> str:
+    """A cell's value as its number format shows it: percent, dates and times, thousands and currency. A number is
+    never rounded to fewer than two decimals, so that nothing is hidden that the format hides."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, dt.datetime):
+        timed = re.search(r"h|s", re.sub(r'\[[^\]]*\]|"[^"]*"', "", code or ""), re.I)
+        return value.date().isoformat() if value.time() == dt.time(0) and not timed else value.isoformat(sep=" ", timespec="minutes" if not value.second else "seconds")
+    if not isinstance(value, (int, float)):
+        return str(value).strip()
+    if isinstance(value, float) and (value != value or abs(value) == float("inf")):
+        return str(value)
+    first = re.sub(r'\\(.)|"([^"]*)"|_.|\*.', lambda found: found[1] or found[2] or "", re.sub(
+        r"\[\$([^\]-]*)[^\]]*\]|\[[^\]]*\]", lambda found: found[1] or "", (code or "").split(";")[0])).strip()
+    found = re.fullmatch(r"([$\u20ac\u00a3]?)\s*(#,##0|#,###|0|#)(?:\.([0#?]+))?\s*(%?)", first)
+    if not found or not (found[1] or found[4] or "," in found[2] or found[3]):
+        return str(int(value)) if float(value).is_integer() and abs(value) < 1e15 else f"{value:.15g}"
+    currency, digits, decimals, percent = found[1], found[2], len(found[3] or ""), found[4]
+    number = round(abs(value) * (100 if percent else 1), max(decimals, 2))
+    text = f"{number:{',' if ',' in digits else ''}.{max(decimals, 2)}f}"
+    while len(text.partition(".")[2]) > decimals and text[-1] in "0.":
+        text = text[:-1]
+    text = text.removesuffix(".")
+    return f"{'-' if value < 0 and number else ''}{currency}{text}{percent}"
+
+
 def xlsx_text(data: bytes) -> str:
     book = sam.openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     try:
-        return workbook_text((sheet.title, ([str(value).strip() for value in row if value is not None] for row in sheet.iter_rows(values_only=True)))
+        return workbook_text((sheet.title, sheet.sheet_state != "visible",
+                              ([shown(cell.value, getattr(cell, "number_format", None)) for cell in row] for row in sheet.iter_rows()))
                              for sheet in book.worksheets)
     finally:
         book.close()
@@ -580,9 +740,24 @@ def xlsx_text(data: bytes) -> str:
 
 def xls_text(data: bytes) -> str:
     import xlrd
-    book = xlrd.open_workbook(file_contents=data, on_demand=True)
     try:
-        return workbook_text((sheet.name, ([sam._xls_cell(cell, book.datemode, xlrd) for cell in sheet.row(i)] for i in range(sheet.nrows)))
+        book = xlrd.open_workbook(file_contents=data, on_demand=True, formatting_info=True)
+    except Exception:  # noqa: BLE001 - formats some writers get wrong; the values can still be read
+        book = xlrd.open_workbook(file_contents=data, on_demand=True)
+
+    def cell_text(cell) -> str:
+        code = book.format_map[book.xf_list[cell.xf_index].format_key].format_str if cell.xf_index is not None else None
+        if cell.ctype == xlrd.XL_CELL_NUMBER:
+            return shown(cell.value, code)
+        if cell.ctype == xlrd.XL_CELL_DATE:
+            try:
+                return shown(xlrd.xldate_as_datetime(cell.value, book.datemode), code)
+            except Exception:  # noqa: BLE001 - not a date after all
+                return str(cell.value)
+        return sam._xls_cell(cell, book.datemode, xlrd)
+
+    try:
+        return workbook_text((sheet.name, sheet.visibility != 0, ([cell_text(cell) for cell in sheet.row(i)] for i in range(sheet.nrows)))
                              for sheet in map(book.sheet_by_name, book.sheet_names()))
     finally:
         book.release_resources()
@@ -613,6 +788,29 @@ sam_pdf, shared_extract, shared_form_text = sam.pymupdf, sam._extract_text_inner
 sam.pymupdf = SimpleNamespace(open=_Pdf)
 sam._extract_text_inner = extract
 sam.xfa_form_text = form_text
+
+
+
+def read_image(png: bytes, *more) -> str | None:
+    """A page's text from OCR, which says so: digits are where it goes wrong."""
+    text = shared_ocr(png, *more)
+    return f"{OCR_PAGE}\n{text}" if text else text
+
+
+def is_unreadable(text: str, codes_only: bool = False) -> bool:
+    """The SAM.gov job's test, and one for a font that stands one letter for another: such a page is all letters,
+    but they make no words. On ordinary pages, in any language in Latin letters, 80% and more of the longer words have a
+    vowel and no run of five consonants."""
+    if shared_unreadable(text, codes_only):
+        return True
+    words = [] if codes_only else [word.lower() for word in re.findall(r"[A-Za-z\u00c0-\u024f]{4,}", text)]
+    good = sum(1 for word in words if not re.fullmatch(r"[bcdfghjklmnpqrstvwxz]+", word) and not re.search(r"[bcdfghjklmnpqrstvwxz]{5}", word))
+    return len(words) >= 40 and good < 0.7 * len(words)
+
+
+shared_ocr, shared_unreadable, shared_noise = sam.ocr_png_bytes, sam.is_unreadable_text, sam.ocr_text_is_noise
+sam.ocr_png_bytes, sam.is_unreadable_text = read_image, is_unreadable
+sam.ocr_text_is_noise = lambda text: shared_noise((text or "").removeprefix(OCR_PAGE))
 # Grants.gov's own forms (SF-424 and the like) show another message than the ones the SAM.gov job knows.
 sam._VIEWER_PLACEHOLDER_RE = re.compile(f"{sam._VIEWER_PLACEHOLDER_RE.pattern}|{FORM_MESSAGE.pattern}", re.I)
 
@@ -665,6 +863,8 @@ class _Html(HTMLParser):
             self.add("\x1f")
         if tag in self.BLOCKS:
             self.add("\n")
+        if tag == "tr":
+            self.add(ROW)
 
     def handle_startendtag(self, tag, attrs):
         if tag not in self.drop:  # <script/> has no end to wait for
@@ -680,6 +880,8 @@ class _Html(HTMLParser):
             self.in_main = max(0, self.in_main - 1)
         elif tag == "pre":
             self.in_pre = max(0, self.in_pre - 1)
+        if tag == "tr":
+            self.add(ROW_END)
         if tag in self.BLOCKS:
             self.add("\n")
 
@@ -704,9 +906,26 @@ def hidden_address(code: str | None) -> str | None:
     return address if re.fullmatch(r"[^\s@<>]+@[^\s@<>]+", address) else None
 
 
+ROW, ROW_END, ROW_DONE = "\x1d", "\x1c", "\x1b"
+MAX_CELL = 400  # a longer cell holds paragraphs of its own (a page laid out with a table), not a value
+
+
+def _whole_rows(text: str) -> str:
+    """Rows of a table as one line, also when their cells hold paragraphs."""
+    def row(found: re.Match) -> str:
+        cells = found[1].split("\x1f")
+        plain = len(cells) > 2 and ROW_DONE not in found[1] and max(map(len, cells)) <= MAX_CELL
+        return ROW_DONE + (re.sub(r"[ \t]*\n[ \t\n]*", " ", found[1]) if plain else found[1])
+
+    count = 1
+    while count:  # from the innermost table outwards
+        text, count = re.subn(f"{ROW}([^{ROW}{ROW_END}]*){ROW_END}", row, text)
+    return re.sub(f"[{ROW}{ROW_END}{ROW_DONE}]", "", text)
+
+
 def _tidy(parts: list[str]) -> str:
     lines = []
-    for raw in "".join(parts).replace("\xa0", " ").split("\n"):
+    for raw in _whole_rows("".join(parts).replace("\xa0", " ")).split("\n"):
         cells = [re.sub(r" {2,}", " ", cell).strip() for cell in raw.split("\x1f")]
         line = " | ".join(cell for cell in cells if cell)
         if line or (lines and lines[-1]):
@@ -739,10 +958,76 @@ def plain_letters(text: str) -> str:
     return re.sub("(?<=[A-Za-z])[\u019f\u01a9\u01af]|[\u019f\u01a9\u01af](?=[A-Za-z])", lambda found: FONT_JOINED[found[0]], text.translate(JOINED))
 
 
+# Signs of symbol fonts, which other fonts do not have: bullets and boxes at the start of a line.
+BOXES = str.maketrans(dict.fromkeys("\uf06f\uf071\uf072\uf0a0\uf0a3\uf0a8", "\u2610") | dict.fromkeys("\uf0fc\uf0fe", "\u2713")
+                      | dict.fromkeys("\uf02d\uf0be", "-"))
+
+
+def plain_signs(text: str) -> str:
+    text = re.sub("(?m)^([ \t]*)([\uf021-\uf0ff])(?=\\s|\\w|$)", lambda found: found[1] + (
+        sign if (sign := found[2].translate(BOXES)) != found[2] else "\u2022"), text)
+    text = re.sub("(?m)^([ \t]*)[\x98\u03bf](?=[ \t]+\\S)", "\\1\u2022", text)
+    return text.translate({0xF06F: "\u2610", 0xF020: " ", 0xF02D: "-", 0xF0B7: "\u2022"})  # these also within a line
+
+
 def clean_text(text: str) -> str:
-    text = plain_letters(sam.strip_nul(text)).encode("utf-8", "replace").decode("utf-8")
+    text = plain_signs(plain_letters(sam.strip_nul(text)).encode("utf-8", "replace").decode("utf-8"))
     return text.replace("open original on SAM.gov", "open the original on Grants.gov").replace(
         "Open the original on SAM.gov", "Open the original on Grants.gov").strip()
+
+
+# First parts of real compounds, which keep their hyphen, and last parts that are never words of their own.
+PREFIXES = set("all anti by co counter cross de ex extra full half high in inter intra long low macro mid micro mini multi near non off on one "
+               "out over part post pre pro re self semi short single sub super two three four five un under up well year".split())
+SUFFIXES = set("able al ally ance ate ated ation ations ed ence ences er ers es ible ing ings ity ive ization ly ment mental ments ness sion sions "
+               "sive tion tional tions tive ture tures ty".split())
+SPLIT = re.compile(r"(?<![\w@./:=-])([A-Za-z]{2,})[-\u00ad\u2010] ?\n([a-z]{2,})(?![\w@/-]|\.\w)([.,;:)]*)[ \t]*")
+
+
+def join_split_words(text: str) -> str:
+    """Rejoin words a PDF splits at the end of a line, when the whole is clearly one word: it stands elsewhere in the
+    document, or its second part is only ever an ending. A compound that is written with its hyphen elsewhere keeps it."""
+    rest = SPLIT.sub("\n", text)
+    words = {word.lower() for word in re.findall(r"(?<![\w-])[A-Za-z]{2,}(?![\w-])", rest)}
+    compounds = {word.lower() for word in re.findall(r"(?<![\w-])[A-Za-z]{2,}-[A-Za-z]{2,}", rest)}
+
+    def one(found: re.Match) -> str:
+        first, last = found[1].lower(), found[2]
+        whole = first + last in words or (first not in PREFIXES and last not in words and last in SUFFIXES)
+        return f"{found[1]}{found[2]}{found[3]}\n" if whole and f"{first}-{last}" not in compounds else found[0]
+
+    return SPLIT.sub(one, text)
+
+
+def drop_menus(text: str) -> str:
+    """Without the numbered menu some announcements have at the side of every page ("1. Review 2. Get Ready ..."),
+    but on the first. Only lines that are the same on at least half of the pages go, and only as part of a menu."""
+    pieces = re.split(r"(?m)^(--- Page \d+ ---)$", text)
+    pages = [piece.split("\n") for piece in pieces[2::2]]
+    if len(pages) < 5:
+        return text
+    numbers = [[i for i, line in enumerate(page) if line.strip()] for page in pages]
+    groups = [[tuple(page[i].strip() for i in at[k:k + 4]) for k in range(len(at) - 3)] for page, at in zip(pages, numbers)]
+    seen = Counter(group for of_page in groups for group in set(of_page))
+    first = True
+    for page, at, of_page in zip(pages, numbers, groups):
+        same = {k + j for k, group in enumerate(of_page) if seen[group] * 2 >= len(pages) for j in range(4)}
+        for run in reversed(_runs(same)):
+            lines = [page[at[k]].strip() for k in run]
+            if sum(bool(re.match(r"(?:\d{1,2}|[IVX]+)\.\s+\S", line)) for line in lines) < 4 or max(map(len, lines)) > 40:
+                continue
+            if first:
+                first = False
+                break
+            del page[at[run[0]]:at[run[-1]] + 1]
+    pieces[2::2] = ["\n".join(page) for page in pages]
+    return "".join(pieces)
+
+
+def without_page_ends(text: str) -> str:
+    """A followed page without the site's own footer and share buttons."""
+    text = re.sub(r"\s*\nWeekly TOC for this Announcement\s.{0,400}\Z", "", text, flags=re.S)
+    return re.sub(r"\n+Share\nShare on Facebook\s*Share on X \(formerly known as Twitter\)\s*Share on LinkedIn\s*Email(?=\s|\Z)", "", text).strip()
 
 
 def is_html(data: bytes, ext: str) -> bool:
@@ -782,6 +1067,8 @@ def read_one(data: bytes, name: str) -> tuple[str, str]:
     # "needs_ocr" also marks a file whose few words are all it has; page markers and notes are not words.
     if status == sam.NO_TEXT_STATUS or (status == "needs_ocr" and not re.sub(r"(?m)^--- .* ---$", "", text or "").strip()):
         return "", status
+    if sam.real_ext(data, Path(name).suffix.lower()) == ".pdf":
+        text = drop_menus(join_split_words(text))
     if STRUCK_PAGE in text:
         text = f"{STRUCK_FILE}\n\n{text}"
     return clean_text(text), status
@@ -854,11 +1141,17 @@ def listed_time(value: str | None) -> str | None:
 
 AMENDMENT = re.compile(r"(?<![a-z])(?:amendment|amend|amdt?|modification|mod)[\s_.#:-]*(?:no\.?\s*)?0*(\d{1,3})(?![\d]|[-./]\d)", re.I)
 MARKED_UP = re.compile(r"red[\s_-]?lined?\b|(?<!no )(?<!no_)(?<!without )track(?:ed)?[\s_-]*changes?|mark(?:ed)?[\s_-]?up\b", re.I)
-# In an announcement folder, but not the announcement: what comes with it.
-BESIDES = re.compile(r"template|\bfaqs?\b|frequently|q\s*&\s*a|\bqas?\b|questions?\b|inquir|answers?\b|budget|\bforms?\b|sf[-_ ]?\d{3}|sf[-_ ]?lll|"
-                     r"appendix|attachment|\batch\b|instructions?|requirements|summary|terms and|conditions|certif|checklist|webinar|presentation|"
-                     r"participant|privacy|sample|example|model|map\b|cover page|provisions|addendum a\b|\bpsi\b|guidelines?|monitoring|tracker|"
-                     r"timeline|guide\b|commitment|strategy|income|\bsow\b|drawing", re.I)
+# What an announcement is called, and what comes with one. They only help to tell which of the files is the
+# announcement; whether two files are versions of the same one is told by their texts.
+ANNOUNCEMENT = re.compile(r"nofo|(?<![a-z])(?:nofa|nfo|foa|baa|maa|aps|rfa|rfi|rsoi)(?![a-z])|notice of (?:funding|intent)|funding opportunit|broad agency|"
+                          r"annual program statement|announcement|solicitation|application notice|foa content|(?<!sought )(?<!special )\bnotice\b", re.I)
+BESIDES = re.compile(r"template|(?<![a-z])(?:faqs?|qas?|ssn)(?![a-z])|frequently|q\s*&\s*a|questions?\b|inquir|answers?\b|budget|\bforms?\b|"
+                     r"(?<![a-z0-9])(?:sf[- ]?(?:\d{3}|lll)|ed[- ]?900|cd[- ]?511)|appendix|attachment|\batch\b|instructions?|terms and|certif|"
+                     r"checklist|webinar|presentation|participant|privacy|sample|example|\bmodel\b|provisions|\baddend|fact sheet|special notice|"
+                     r"sources sought|tracker|white papers?|topics\b(?=.*(?:document|\bfor\b))|current topics|guide\b|\bsow\b|drawing|summary", re.I)
+PART = re.compile(r"(?<![a-z])(?:part|volume)\s*(\d)(?!\d)", re.I)
+VERSION_WORD = re.compile(r"(?<![a-z])(?:amend(?:ed|ment)?|modif(?:ied|ication)|revis(?:ed|ion)|updated?s?|reissued?|corrected|extended|extension)(?![a-z])", re.I)
+SAME_POSTING = dt.timedelta(days=2)  # one version's files (clean and marked up, Part 1 and 2) are put up together
 
 
 def amendment_of(row: dict) -> int | None:
@@ -870,23 +1163,132 @@ def amendment_of(row: dict) -> int | None:
     return int(found[1]) if found else None
 
 
+def words_of(row: dict, *keys: str) -> str:
+    return " | ".join(row[key] or "" for key in keys).replace("_", " ")
+
+
 def label(rows: list[dict]) -> None:
-    """Fill in amendment, marked_up and announcement_rank of one opportunity's files (in place).
-    A version is what was posted under one amendment number in one folder; the newest is 1. Only the announcement
-    itself is ranked, and a rank says when it was posted, not that an older one no longer holds."""
-    versions: dict[tuple, list[dict]] = {}
+    """Fill in amendment and marked_up of one opportunity's files (in place)."""
     for row in rows:
         row["amendment"] = amendment_of(row)
-        names = f"{row['folder_name'] or ''} | {row['description'] or ''} | {row['name']}".replace("_", " ")
-        row["marked_up"] = int(bool(MARKED_UP.search(names.split(" | ", 1)[1]) or MARKED_UP.search(names.split(" | ", 1)[0])))
+        row["marked_up"] = int(bool(MARKED_UP.search(words_of(row, "description", "name")) or MARKED_UP.search(words_of(row, "folder_name"))))
         row["announcement_rank"] = None
-        beside = BESIDES.search((row["name"] or "").replace("_", " ")) or BESIDES.search((row["description"] or "").replace("_", " "))
-        if row["folder"] in FOLDERS[:2] and row["created_at"] and not beside:
-            versions.setdefault((row["folder_name"], row["amendment"]), []).append(row)
-    newest_first = sorted(versions.values(), key=lambda files: max(row["created_at"] for row in files), reverse=True)
-    for rank, files in enumerate(newest_first, 1):
-        for row in files:
-            row["announcement_rank"] = rank
+
+
+def shingles(text: str) -> set[int]:
+    words = re.findall(r"[^\W_]+", re.sub(r"(?m)^(?:--- Page \d+ ---|\[.*\])$", "", text).lower())  # without this job's own lines
+    return {hash(tuple(words[i:i + 4])) for i in range(len(words) - 3)}
+
+
+def plain_title(text: str | None) -> str:
+    """A name without what tells versions apart: dates, version words, the extension."""
+    text = re.sub(r"\.[a-z]{2,5}$", "", (text or "").lower()).replace("_", " ")
+    text = VERSION_WORD.sub(" ", re.sub(r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\b(?:signed|final|clean|draft|copy|v\.?\s?\d+)\b", " ", text))
+    return " ".join(re.findall(r"[a-z0-9]+", text))
+
+
+def are_versions(a: dict, b: dict) -> bool:
+    """Whether two files (as rank_versions holds them) are versions of one document. Their texts must say so: a companion
+    part, special notice, topic list or short amendment shares some wording with the announcement, a version most of it."""
+    (one, two) = sorted((a["words"], b["words"]), key=len)
+    if not one:
+        return False
+    shared = len(one & two)
+    alike, within = shared / len(one | two), shared / len(one)
+    if alike >= 0.5:
+        return True
+    rows = (a["row"], b["row"])
+    if alike >= 0.2 and len(one) * 2 >= len(two) and any(row["amendment"] for row in rows):
+        return True
+    titles = [{plain_title(row["name"]), plain_title(row["description"])} - {""} for row in rows]
+    # A short first notice that the full announcement of the same name follows.
+    return within >= 0.6 and bool(titles[0] & titles[1]) and not any(BESIDES.search(words_of(row, "name")) for row in rows)
+
+
+def in_order(files: list[dict]) -> list[list[dict]] | None:
+    """The versions of one document, the newest first, each with its files; None when the evidence is at odds. The later of
+    a file's two dates counts (one replaced in place keeps its first one), and amendment numbers must agree."""
+    for dates in ("last", "first"):
+        versions: list[list[dict]] = []
+        for file in sorted(files, key=lambda file: file[dates]):
+            number = file["row"]["amendment"]
+            for version in versions:
+                near = file[dates] - version[-1][dates]
+                same_text = any(file["text"] == other["text"] for other in version)
+                if (number == version[-1]["row"]["amendment"] or same_text and not number) and (same_text or near <= SAME_POSTING):
+                    version.append(file)
+                    break
+            else:
+                versions.append([file])
+        versions.sort(key=lambda version: max(file[dates] for file in version))
+        numbers = [max((file["row"]["amendment"] or 0) for file in version) for version in versions]
+        given = [number for number in numbers if number]
+        # A file without a number after a numbered one is a newer version only when it says so or was put up later.
+        if given == sorted(given) and (dates == "first" or not given or 0 not in numbers[numbers.index(given[0]):]
+                                       or all(file["first"] == file["last"] for file in files)):
+            return versions[::-1]
+    return None
+
+
+def rank_versions(rows: list[dict], text_of, number: str = "") -> None:
+    """Fill in announcement_rank (in place): 1 for the newest version of the announcement, 2 for the one before it, and so on.
+    text_of gives a text by its file_id; number is the opportunity's, which announcements are often named by.
+    What is not certain to be a version of it has none, so that nothing is called older without a newer one of the same."""
+    files = []
+    for i, row in enumerate(rows):
+        row["announcement_rank"] = None
+        if row["folder"] not in FOLDERS[:2] or not row["created_at"]:
+            continue
+        followed = rows[i + 1] if row["status"] == "pointer" and i + 1 < len(rows) and rows[i + 1]["source"] != "grants_gov" else None
+        text = text_of((followed or row)["file_id"]) or ""
+        first = parse_iso(row["created_at"])
+        part = PART.search(words_of(row, "name")) or PART.search(words_of(row, "description"))
+        files.append({"row": row, "followed": followed, "text": text or row["attachment_id"], "words": set(), "size": len(text), "first": first,
+                      "last": max(first, parse_iso(row["updated_at"])) if row["updated_at"] else first, "part": int(part[1]) if part else 0})
+    if len(files) > 1:
+        for file in files:
+            file["words"] = shingles(file["text"])
+    groups: list[list[dict]] = []
+    for file in files:
+        own = [group for group in groups if any(are_versions(file, other) for other in group)]
+        groups = [group for group in groups if group not in own] + [[file for group in own for file in group] + [file]]
+
+    def bare(text: str) -> str:
+        return re.sub(r"[\W_]+", "", text.lower())
+
+    def likely(group: list[dict]) -> tuple:
+        """How likely this is the announcement: called one and not what comes with one, the lower part, the longest."""
+        named = []
+        for file in group:
+            words = words_of(file["row"], "name", "description")
+            named.append((bool(ANNOUNCEMENT.search(words) or (number and bare(number) in bare(words))), not BESIDES.search(words_of(file["row"], "name"))))
+        part = min((file["part"] for file in group if file["part"]), default=1)
+        return max(map(all, named)), max(one[0] for one in named), max(one[1] for one in named), -part, max(file["size"] for file in group)
+
+    groups = [group for group in groups if likely(group)[1] or (len(group) > 1 and likely(group)[2]) or len(files) == 1]
+    if not groups:
+        return
+    main = max(groups, key=likely)
+    # A companion part has versions of its own; with only one there is nothing to say.
+    ranked = [main, *(group for group in groups if group is not main and likely(group)[0] and any(file["part"] for file in group) and len(in_order(group) or []) > 1)]
+    for group in ranked:
+        for rank, version in enumerate(in_order(group) or [], 1):
+            for file in version:
+                file["row"]["announcement_rank"] = rank
+                if file["followed"]:
+                    file["followed"]["announcement_rank"] = rank
+
+
+# Types by extension, for the files Grants.gov lists without one ("application/octet-stream").
+OFFICE = "application/vnd.openxmlformats-officedocument."
+TYPES = {".pdf": "application/pdf", ".doc": "application/msword", ".xls": "application/vnd.ms-excel", ".ppt": "application/vnd.ms-powerpoint",
+         ".docx": f"{OFFICE}wordprocessingml.document", ".xlsx": f"{OFFICE}spreadsheetml.sheet", ".pptx": f"{OFFICE}presentationml.presentation",
+         ".zip": "application/zip", ".rtf": "application/rtf", ".txt": "text/plain", ".csv": "text/csv", ".htm": "text/html", ".html": "text/html"}
+
+
+def file_type(listed: str | None, name: str) -> str | None:
+    kind = (listed or "").split(";")[0].strip().lower()
+    return TYPES.get(sam.plausible_ext(name), kind or None) if kind in ("", "application/octet-stream") else kind
 
 
 def listed_files(opportunity_id: int, answer: dict) -> list[dict]:
@@ -905,15 +1307,17 @@ def listed_files(opportunity_id: int, answer: dict) -> list[dict]:
         for item in folder["synopsisAttachments"]:
             number = int(item["id"])
             size = item.get("fileLobSize")
+            created, updated = listed_date(item.get("createdDate")), listed_date(item.get("lastUpdatedDate"))
             found.append(((rank, int(folder.get("id") or 0), number), {
                 "attachment_id": str(number), "source": "grants_gov", "folder": kind,
                 "name": loader.line(item.get("fileName")) or f"Attachment {number}",
                 "description": loader.line(item.get("fileDescription")),
-                "mime": (item.get("mimeType") or "").split(";")[0].strip().lower() or None,
+                "mime": file_type(item.get("mimeType"), item.get("fileName") or ""),
                 "size_bytes": size if isinstance(size, int) else None,
-                "created": listed_date(item.get("createdDate")), "url": DOWNLOAD_URL.format(number),
+                "created": created, "url": DOWNLOAD_URL.format(number),
                 "folder_name": loader.line(folder.get("folderName")), "created_at": listed_time(item.get("createdDate")),
-                "page_state": None, "page_state_note": None, "replaced_by": None, "replaced_by_url": None}))
+                "updated": updated if updated and updated > (created or "") else None, "updated_at": listed_time(item.get("lastUpdatedDate")),
+                "ocr_pages": None, "page_state": None, "page_state_note": None, "replaced_by": None, "replaced_by_url": None}))
     rows = [row for _, row in sorted(found, key=lambda pair: pair[0])]
     label(rows)
     return rows
@@ -958,7 +1362,8 @@ class Run:
             return held[0]
         self.state.execute("INSERT OR REPLACE INTO files (file_id, chars, text_gz, reader) VALUES (?, ?, ?, ?)",
                            (file_id, len(text), gzip.compress(text.encode(), mtime=0), reader))
-        self.state.execute("UPDATE attachments SET chars = ? WHERE file_id = ?", (len(text), file_id))
+        self.state.execute("UPDATE attachments SET chars = ?, ocr_pages = CASE WHEN source = 'grants_gov' THEN ? END WHERE file_id = ?",
+                           (len(text), text.count(OCR_PAGE), file_id))
         return len(text)
 
     def text_of(self, file_id: str | None, reader: int = 0) -> str | None:
@@ -974,10 +1379,11 @@ class Run:
 
     def outcome(self, read: dict, reader: int, file_id: str | None = None) -> dict:
         """The columns a reading fills in."""
-        row = {"status": read["status"], "reason": read.get("reason"), "file_id": None, "chars": None, "link": read.get("link"),
+        row = {"status": read["status"], "reason": read.get("reason"), "file_id": None, "chars": None, "ocr_pages": None, "link": read.get("link"),
                "pending": int(bool(read.get("again"))), "version": f"{sam.EXTRACTOR_VERSION}.{reader}", "read_at": iso(self.now())}
         if read["status"] == "text":
             row |= {"file_id": file_id, "chars": self.keep_text(file_id, read["text"], reader), "reason": None}
+            row["ocr_pages"] = read["text"].count(OCR_PAGE)
         return row
 
     def keep_prior(self, prior: dict, reader: int, last_try: bool) -> dict:
@@ -985,14 +1391,14 @@ class Run:
         stays as an older reader made it and is not asked for again."""
         if last_try:
             self.state.execute("UPDATE files SET reader = ? WHERE file_id = ?", (reader, prior["file_id"]))
-        return {key: prior[key] for key in ("status", "reason", "file_id", "chars", "url", *PRIVATE)} | {"pending": int(not last_try)}
+        return {key: prior[key] for key in OUTCOME} | {"pending": int(not last_try)}
 
     def read_attachment(self, row: dict, prior: dict | None, last_try: bool) -> dict:
         """row with its outcome: the prior one while nothing changed, else from a download."""
         reader = reader_of(row["name"])
-        same = prior and (prior["size_bytes"], prior["created"]) == (row["size_bytes"], row["created"])
+        same = prior and all(prior[key] == row[key] for key in ("size_bytes", "created", "updated_at"))
         if same and not prior["pending"] and self.is_current(prior, reader) and prior["reason"] != "download_failed":
-            return row | {key: prior[key] for key in ("status", "reason", "file_id", "chars", "url", *PRIVATE)}
+            return row | {key: prior[key] for key in OUTCOME}
         ext = sam.plausible_ext(row["name"])
         if ext in sam.SKIP_EXTS:
             return row | self.outcome({"status": "skipped", "reason": without_text(f"unsupported_ext:{ext}", b"")[1]}, reader)
@@ -1074,7 +1480,7 @@ class Run:
             if status != 200 or "html" not in headers.get("content-type", "") or not path.match(urlsplit(url).path):
                 return {"reason": "page_not_read"}
             text, title, _refresh = read_html(data, page=True)
-            text = clean_text(text)
+            text = without_page_ends(clean_text(text))
             if len(text) < MIN_PAGE_CHARS or re.search(r"page not found|access denied", title, re.I):
                 return {"reason": "page_not_read"}
             return {"url": url, "title": title.split(" | NSF")[0], "text": text, "size": len(data),
@@ -1105,7 +1511,7 @@ class Run:
         if kept and self.text_of(kept["file_id"]) == page["text"]:
             file_id = kept["file_id"]  # only the page's own markup moved
         return row | {"attachment_id": page["url"], "url": page["url"], "name": page["title"] or row["name"], "size_bytes": page["size"]} \
-            | page["state"] | self.outcome({"status": "text", "text": page["text"]}, PAGE_READER, file_id) | {"link": link}
+            | page["state"] | self.outcome({"status": "text", "text": page["text"]}, PAGE_READER, file_id) | {"link": link, "ocr_pages": None}
 
     def failed(self, number: int, error: str) -> None:
         """Remember what went wrong with an opportunity and have the next run try it again. The same one failing
@@ -1170,11 +1576,11 @@ class Run:
             row = self.read_attachment(item, prior.get(("grants_gov", item["attachment_id"])), last_try)
             rows.append(row)
             if row["status"] == "pointer" and self.site_of(row["link"], "nih_guide"):
-                rows.append(self.read_page(row["link"], "nih_guide", wanted["number"], prior.get(("nih_guide", row["link"])), last_try)
-                            | {"announcement_rank": row["announcement_rank"]})
+                rows.append(self.read_page(row["link"], "nih_guide", wanted["number"], prior.get(("nih_guide", row["link"])), last_try))
         link = wanted["link"]
         if not rows and (source := self.link_source(wanted)):
             rows.append(self.read_page(link, source, wanted["number"], prior.get((source, link)), last_try))
+        rank_versions(rows, self.text_of, wanted["number"])
         again = any(row["pending"] for row in rows)
         attempts = attempts + 1 if again else 0
         next_try = iso(self.now() + dt.timedelta(hours=RETRY_HOURS * attempts)) if again else None
@@ -1182,6 +1588,9 @@ class Run:
         self.state.execute("DELETE FROM attachments WHERE opportunity_id = ?", (number,))
         self.state.executemany(f"INSERT INTO attachments ({', '.join(keys)}) VALUES ({', '.join('?' * len(keys))})",
                                [tuple((row | {"opportunity_id": number, "position": i})[key] for key in keys) for i, row in enumerate(rows)])
+        # The same bytes under two names can have been read again after the first of the rows was made.
+        self.state.execute("UPDATE attachments SET chars = (SELECT chars FROM files WHERE files.file_id = attachments.file_id) "
+                           "WHERE opportunity_id = ? AND file_id IS NOT NULL", (number,))
         self.state.execute("INSERT OR REPLACE INTO opportunities (id, last_updated, link, listed_at, attempts, next_try_at, labels) "
                            "VALUES (?, ?, ?, ?, ?, ?, ?)", (number, wanted["last_updated"], link, iso(self.now()), attempts, next_try, LABELS))
         self.state.commit()
