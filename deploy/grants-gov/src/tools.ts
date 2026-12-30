@@ -5,11 +5,11 @@
 import CONTRACT from "../tools-contract.json" with {type: "json"};
 import {PARTIAL, byDepartment, byOffice, countedTwice, listed as listedAgencies, matchAgencies, type Agency, type Match, type Unfiled} from "./agencies.ts";
 import {FILED_ELSEWHERE} from "./agency-names.ts";
-import {asksForText, attachmentFields, attachmentStatus, choosePassages, findAttachments, insideAttachments, insideFiles, newest, noAttachments, outdatedPage, outdatedPages, pageNote, rank, searchFailed, shownFiles, shownMatches, updated, type AttachmentsEnv, type Inside} from "./attachments.ts";
+import {asksForText, attachmentFields, attachmentStatus, choosePassages, findAttachments, insideAttachments, insideFiles, laterPart, newest, noAttachments, outdatedPage, outdatedPages, pageNote, rank, searchFailed, shownFiles, shownMatches, updated, type AttachmentsEnv, type Inside} from "./attachments.ts";
 import {DataMissing, INSTRUMENTS, ToolError, quoted, validateArgs} from "./args.ts";
 import {doubleQuoted, keywordQuery} from "./keywords.ts";
 import {listingTitles} from "./listings.ts";
-import {note, type Note} from "./notes.ts";
+import {note, noteCode, type Note} from "./notes.ts";
 import type {Py} from "./pyjson.ts";
 
 type Row = Record<string, any>;
@@ -716,6 +716,8 @@ function named(args: Row): {id: number | null; number: string | null} | null {
 const notInFile = (id: number | null, number: string | null, ref: Reference): ToolError =>
   new ToolError(`No opportunity with ${number === null ? `ID ${id}` : `number ${quoted(number)}`} is in Grants.gov's public daily file of ${ref.fileDate}. Check it against search_grants results.`);
 
+const RECORD_LEFT_OUT = note("record_left_out", "The rest of this opportunity's record is left out when attachment_offset is above 0. For it, call get_grant with only the opportunity_id.");
+
 async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv = {}): Promise<Py> {
   const args = validateArgs("get_grant", raw);
   const wanted = asksForText(args);
@@ -735,12 +737,24 @@ async function getGrant(db: Database, raw: Record<string, unknown>, env: ToolEnv
   if (!grant) throw notInFile(args.opportunity_id, number, ref);
   const {row} = grant;
   const {notes, ...fields} = summary(grant, ref, today);
+  const about = {id: row.id, status: fields.status as string, lastUpdated: row.last_updated, page: pageOf(row.id), moreInformation: Boolean(row.more_info_url?.trim() || row.more_info_text?.trim())};
+  if (wanted && laterPart(args)) {
+    const attached = await attachmentFields(env, {...about, moreInformation: false}, args, wanted);
+    return {
+      opportunity_id: row.id, opportunity_number: row.number, title: row.title, status: about.status, agency: row.agency_name, close_date: row.close_date,
+      ...(row.record_type === "forecast" ? {estimated_close_date: row.est_close_date} : {}), link: about.page,
+      ...attached.fields,
+      data_as_of: ref.fileDate,
+      notes: [...staleNotes(ref.fileDate, today), ...(attached.first ? [attached.first] : []),
+        ...(notes as Note[]).filter(text => /forecast/.test(noteCode(text))), ...attached.notes, RECORD_LEFT_OUT],
+    };
+  }
   if (row.opportunity_category_explanation) (notes as Note[]).push(note("category_explanation", `Opportunity category explanation: ${row.opportunity_category_explanation}`));
   const cutOff = Object.keys(TEXT_LIMITS).filter(column => column !== "title" && maybeCut(column, row[column]));
   if (cutOff.length) {
     (notes as Note[]).push(note("text_may_be_cut", `${cutOff.map(column => FIELD_NAMES[column] ?? column).join(", ")} may be cut off: Grants.gov's daily file limits the length of each text. The full text is on the opportunity's Grants.gov page: ${pageOf(row.id)}`));
   }
-  const attached = await attachmentFields(env, {id: row.id, status: fields.status as string, lastUpdated: row.last_updated, page: pageOf(row.id), moreInformation: Boolean(row.more_info_url?.trim() || row.more_info_text?.trim())}, args, wanted);
+  const attached = await attachmentFields(env, about, args, wanted);
   if (attached.failed) env.ATTACHMENTS_FAILED?.();
   (notes as Note[]).push(...attached.notes);
   (notes as Note[]).unshift(...staleNotes(ref.fileDate, today), ...(attached.first ? [attached.first] : []));
