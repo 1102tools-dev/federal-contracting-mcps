@@ -38,6 +38,8 @@ const choiceKey = (text: string) => text.trim().toLowerCase().replace(/[\s-]+/g,
 function check(value: unknown, schema: Schema, loc: string): unknown {
   switch (schema.type) {
     case "string": {
+      // Applicant type codes are numbers with two digits: 7 is "07".
+      if (loc === "eligibility" && typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
       if (typeof value !== "string") throw wrong(loc, "text", value);
       if (schema.enum) {
         const match = schema.enum.find(choice => choice === choiceKey(value));

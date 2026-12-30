@@ -52,7 +52,8 @@ const CALLS: [string, object][] = [
   search({}), search({keywords: "", agency: " ", assistance_listing: ""}), search({agency: "Atlantis"}), search({agency: "NIH"}), search({agency: "Water"}), search({agency: "Office"}), search({agency: "ED"}), search({agency: "NCI"}), search({agency: "NIH and DOE"}), search({agency: "Oceani"}),
   search({agency: "Bureau of Oce"}), search({agency: "'quoted' \"both\"\nlines"}),
   search({keywords: "grants for cancer"}), search({keywords: "cancer -lung"}), search({keywords: "cancer OR lung | heart NEAR brain"}), search({keywords: "cancer|lung"}),
-  ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer', "don't stop cancer", '"cancer* research"', "cancer zebra"].map(keywords => search({keywords})),
+  ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer', "don't stop cancer", '"cancer* research"', "cancer zebra", "cancer 'lung care'", "no cost sharing"].map(keywords => search({keywords})),
+  search({keywords: "cancer", agency: "DOE"}), search({eligibility: ["universities"]}),
   search({eligibility: ["06"]}), search({closing_from: "2026-12-29"}), search({min_award_ceiling: 1}), search({limit: 1}), search({offset: 5000, limit: 100, statuses: ALL}),
   search({offset: 50, keywords: "cancer"}), search({statuses: ["forecasted"]}), search({keywords: "LONG"}),
   ...[101, 103, 105, 8000, 8001].map((opportunity_id): [string, object] => ["get_grant", {opportunity_id}]), ["get_grant", {opportunity_number: "SAME-1"}], ["get_grant", {opportunity_number: "dup-1"}],
@@ -67,7 +68,10 @@ const fail = () => { throw new Error("unreadable"); };
 const REVISED = [{opportunity_id: 101, name: "NOFO.pdf", folder: "Full Announcement", created: "2026-11-01", text: "Lobbying certification."},
   {opportunity_id: 101, name: "NOFO Amendment 1.pdf", folder: "Revised Full Announcement", created: "2026-12-01", text: "Lobbying certification, amended."},
   {opportunity_id: 101, name: "ANNOUNCEMENT.pdf", text: "Telehealth."}];
-const SOURCES = [{ATTACHMENTS_DB: attachmentsD1()}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", REVISED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {schema_version: "3"}))},
+const EXPIRED = [{opportunity_id: 101, name: "PAR.html", status: "pointer", reason: "points_to_other_site"},
+  {opportunity_id: 101, name: "Expired PAR", source: "nih_guide", url: "https://grants.nih.gov/par", text: "Lobbying certification, expired.", page_state: "expired"},
+  {opportunity_id: 101, name: "ANNOUNCEMENT.pdf", text: "Telehealth."}];
+const SOURCES = [{ATTACHMENTS_DB: attachmentsD1()}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", REVISED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", EXPIRED))}, {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {schema_version: "4"}))},
   {ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", undefined, {daily_file_date: "2026-11-01"}))},
   {ATTACHMENTS_DB: attachmentsD1(new DatabaseSync(":memory:"))}, {ATTACHMENTS_DB: {prepare: fail, batch: fail}}, {}];
 

@@ -16,8 +16,8 @@ CREATE INDEX attachments_file ON attachments(file_id);
 CREATE VIRTUAL TABLE files_fts USING fts5(text, content='files', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`;
 
-/** What the second layout of the file adds to each attachment. */
-const LATER = ["folder_name", "created_at", "amendment", "marked_up", "announcement_rank", "page_state", "page_state_note", "replaced_by", "replaced_by_url"];
+/** What the second and third layouts of the file add to each attachment. */
+const LATER = ["folder_name", "created_at", "amendment", "marked_up", "announcement_rank", "page_state", "page_state_note", "replaced_by", "replaced_by_url", "updated"];
 
 export const READ_AT = "2026-12-29T11:40:00Z";
 /** A standard form attached to several opportunities, short enough to outrank every announcement that has its words. */
