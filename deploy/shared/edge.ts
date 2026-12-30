@@ -1930,6 +1930,9 @@ const WAIT = "Wait 60 seconds, then try again.";
 const LOCAL_INSTALL = "For no shared limit, install it locally: https://1102tools.com/#local-or-hosted";
 /** Servers with no local version: their messages don't point to one. */
 const HOSTED_ONLY = new Set(["Grants.gov"]);
+/** Servers whose limit messages give no number, only the page that has them all. */
+const LIMITS_BY_LINK = new Set(["Grants.gov"]);
+const LIMITS_PAGE = "The limits are at https://1102tools.com/limits";
 /** What follows "try again" for this server: where to install it locally, when it can be. */
 const afterWait = (service: string) => HOSTED_ONLY.has(service) ? WAIT : `${WAIT} ${LOCAL_INSTALL}`;
 
@@ -2003,6 +2006,11 @@ export function originLimited(request: Request, body: ArrayBuffer | null, servic
   return explain(rpcOf(body ? new TextDecoder().decode(body) : null), message, 429, {[TURNED_AWAY_HEADER]: "1", [WALL_HEADER]: "person"});
 }
 
+/** rateLimited's message for a server in LIMITS_BY_LINK. */
+const limitByLink = (service: string, wall: Wall, user: boolean) => (wall === "platform"
+  ? `The hosted ${service} limit on calls per minute from a shared connection has been reached.`
+  : `You've reached the hosted ${service} limit on calls per minute ${user ? "per person" : "from your connection"}.`) + ` ${afterWait(service)} ${LIMITS_PAGE}`;
+
 /** The answer for a request over its address's per-minute limit. */
 export async function rateLimited(
   request: Request,
@@ -2015,7 +2023,9 @@ export async function rateLimited(
   // ChatGPT users are counted one by one; other addresses are one connection;
   // an AI platform's address carries many people, so it just reads as busy.
   const wall: Wall = USER_LIMITED.has(request) ? "person" : await isAiPlatformLive(key, waitUntil) ? "platform" : "person";
-  const message = USER_LIMITED.has(request)
+  const message = LIMITS_BY_LINK.has(service)
+    ? limitByLink(service, wall, USER_LIMITED.has(request))
+    : USER_LIMITED.has(request)
     ? `You've reached the hosted ${service} limit of ${perMinute} calls per minute per person. ${afterWait(service)}`
     : wall === "platform"
     ? busyMessage(service)

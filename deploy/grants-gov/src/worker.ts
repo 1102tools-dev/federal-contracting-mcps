@@ -1,4 +1,4 @@
-import {EDGE_TTL_HEADER, MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit} from "../../shared/edge.ts";
+import {EDGE_TTL_HEADER, MAX_BODY_BYTES, listenAtEdge, rateLimited, readBounded, tooLarge, withEdgeCache, withinExactLimit, withinLocalLimit, withinOriginLimit} from "../../shared/edge.ts";
 import {attachmentHealth} from "./attachments.ts";
 import {MODERN_VERSION, executeModern, validateModern} from "./modern.ts";
 import {publicDocs} from "./public-docs.ts";
@@ -28,6 +28,10 @@ export const ADMISSION = {processing: 16, waiting: 200, total: 216, deadline_sec
 export const PER_MINUTE = 3000;
 /** The same for one Claude or ChatGPT server address whose calls carry no user ID: many people share it. */
 export const SHARED_ADDRESS_PER_MINUTE = 15000;
+/** The same two while D1 answers because the origin server cannot: D1 bills by rows read, the origin server does not.
+ * Counted apart from the ones above, and only for calls about to read D1 (index.ts sets FAILOVER_LIMITS). */
+export const FAILOVER_PER_MINUTE = 600;
+export const FAILOVER_SHARED_ADDRESS_PER_MINUTE = 3000;
 
 /** An answer is dropped from every cache this long before midnight US Eastern (seconds): it can take up to
  * the call deadline to reach the cache that keeps it, whose clock is its own. */
@@ -181,6 +185,12 @@ export default {
     const started = new Date();
     const midnight = started.getTime() - started.getMilliseconds() + secondsLeftToday(started) * 1000;
     const answer = async (): Promise<Response> => {
+      // Not side by side with the answer, as below: a call over this limit must read nothing.
+      // withinOriginLimit is the shared second count, with keys of its own; here it is of calls the origin server did not take.
+      if (env.FAILOVER_LIMITS
+        && !await withinOriginLimit(request, body, env.FAILOVER_LIMITS, FAILOVER_PER_MINUTE, waitUntil, FAILOVER_SHARED_ADDRESS_PER_MINUTE)) {
+        return rateLimited(request, "Grants.gov", FAILOVER_PER_MINUTE, waitUntil, body);
+      }
       // Every tool is read-only; so the call count and the answer run side by side.
       const [allowed, response] = await Promise.all([
         withinExactLimit(request, body, env, PER_MINUTE, waitUntil, SHARED_ADDRESS_PER_MINUTE),

@@ -14,6 +14,8 @@ export interface Env extends ToolEnv {
   AI_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
   // Exact per-minute tool-call tallies (deploy/shared/rate-counter.ts).
   RATE_COUNTER?: {idFromName(name: string): unknown; get(id: unknown): {fetch(input: string, init?: RequestInit): Promise<Response>}};
+  // Set only on a call D1 answers because the origin server cannot: what the lower limits are counted with (worker.ts).
+  FAILOVER_LIMITS?: Pick<Env, "AI_LIMITER" | "RATE_COUNTER">;
   RELEASE_SHA?: string;
   // Production: the origin server answers (shared/origin-front.ts).
   ORIGIN_URL?: string;
