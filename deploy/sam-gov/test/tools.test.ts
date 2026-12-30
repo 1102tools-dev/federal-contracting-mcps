@@ -910,6 +910,7 @@ test("summarize_opportunities aggregates active + archived counts using covering
   assert.equal(dataStatus.history.archived_notices, 2);
   assert.equal(dataStatus.history.retention_window, "3 years rolling");
   assert.match(dataStatus.coverage, /rolling 3-year archive/);
+  assert.match(dataStatus.coverage, /\(including OCR on scanned PDFs\).* Pages read by OCR are labeled; checked boxes on flattened forms such as SF 30, SF 1449 and DD 254 are not read\. /);
 });
 
 test("Census NAICS descriptions and retired years enrich search, get_opportunity, and summarize_opportunities", async () => {
