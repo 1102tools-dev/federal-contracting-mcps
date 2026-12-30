@@ -154,6 +154,7 @@ const REASONS: Record<string, string> = {
   too_large: "it is too large to read",
   download_failed: "it could not be downloaded when attachments were last read",
   empty: "the file is empty",
+  fillable_form: "it is a fillable form that opens only in Adobe Reader",
   no_text_found: "no text was found in it",
   media: "it is an audio or video file",
   unsupported_type: "its type of file is not read",

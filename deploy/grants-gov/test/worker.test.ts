@@ -133,7 +133,16 @@ test("privacy notice keeps the Acquisition.gov notice's promises", () => {
     assert.ok(theirs.includes(promise), promise);
     assert.ok(publicDocs["/privacy"].includes(promise), promise);
   }
+  assert.ok(publicDocs["/privacy"].includes("are downloaded on a schedule too, never because someone asked."));
+  assert.ok(publicDocs["/privacy"].includes("No request goes to Grants.gov when you ask a question."));
   assert.doesNotMatch(Object.values(publicDocs).join(), /Acquisition|FAR /);
+});
+
+test("the terms, README and data status carry the notice the Grants.gov API terms ask for", async () => {
+  const notice = "This product uses the Grants.gov API but is not endorsed or certified by the U.S. Department of Health and Human Services.";
+  assert.ok(publicDocs["/terms"].includes(notice));
+  assert.ok(read("../../../servers/grants-gov-mcp/readme.md").includes(notice));
+  assert.ok(read("../src/tools.ts").includes(notice));
 });
 
 test("limits: the platform's coarse one and the exact per-minute count", async () => {

@@ -761,7 +761,7 @@ async function getDataStatus(db: Database, raw: Record<string, unknown>, env: To
     first_posting_year: first === null ? null : Number(first.slice(0, 4)),
     latest_posted_date: last,
     attachments: attached.status,
-    source: "Grants.gov's public daily file of all opportunity records (https://www.grants.gov/xml-extract)",
+    source: "Grants.gov's public daily file of all opportunity records (https://www.grants.gov/xml-extract), and its attachments. This product uses the Grants.gov API but is not endorsed or certified by the U.S. Department of Health and Human Services.",
     limitations: [
       "Opportunity records and the text of attachments only: no application packages and no award results.",
       "Attachments are read for open and forecasted opportunities, on a schedule, so one added since last_read_at may not be here yet. Some have no text that can be read; get_grant says which and why.",

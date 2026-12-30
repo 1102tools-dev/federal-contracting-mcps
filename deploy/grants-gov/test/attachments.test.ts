@@ -116,6 +116,7 @@ test("an attachment without text says why, from a fixed list, and where the orig
   assert.equal(await read(101, 2), "This attachment has no text here: it is an image. Open the original: https://example.gov/101/2");
   assert.equal(await read(102, 0), "This attachment has no text here: it only points to a page on another site. The text of that page is the attachment at position 1.");
   assert.equal(await read(104, 1), "This attachment has no text here: it could not be downloaded or read. Open the original: https://example.gov/104/1", "a reason not on the list");
+  assert.equal(await read(104, 2), "This attachment has no text here: it is a fillable form that opens only in Adobe Reader. Open the original: https://example.gov/104/2");
 });
 
 test("an opportunity with no attachments says which it is: none found, not covered, or changed since", async () => {

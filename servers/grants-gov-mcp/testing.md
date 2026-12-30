@@ -1,6 +1,6 @@
 # Grants.gov MCP: Testing
 
-281 regression tests run offline on every change: 132 for the hosted Worker (`deploy/grants-gov/test`) and 149 for the daily loader (`tests/test_grants_gov_loader.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
+282 regression tests run offline on every change: 133 for the hosted Worker (`deploy/grants-gov/test`) and 149 for the daily loader (`tests/test_grants_gov_loader.py`). This server is hosted only, so there is no Python package to test. [tests/README.md](tests/README.md) says what each file covers.
 
 ## What is tested
 
@@ -60,8 +60,8 @@ uv run --no-project --python 3.12 --with pytest pytest -q tests/test_grants_gov_
 
 - **Search.** Keywords are read by the same code as in `search_grants`. The best match comes first. A file attached to several opportunities, such as a standard form, counts for one of them, and those that match only by it come last, with a note.
 - **When something is missing.** Before any attachments are loaded, or when they cannot be read, the opportunity is still answered in full and a note says so. An answer that says they could not be read is not cached.
-- **Checked on real text:** 1,112 attachments of 438 open and forecasted opportunities (957 distinct texts, up to 693,901 characters), on a laptop. 20 searches took 5 to 45 ms each, 150 ms for "the". Every attachment, read in parts of 50,000 characters, came back whole.
-- **Verification:** 19 new tests (`attachments.test.ts`). Worker 132 passed, shared edge 86 passed, type check and dry run clean.
+- **Checked on real text:** 1,112 attachments of 438 open and forecasted opportunities (957 distinct texts, up to 693,901 characters), on a laptop. 20 searches, each run five times, took a median of 5 to 45 ms, about 165 ms for "the"; first runs took up to about 180 ms. Every attachment, read in parts of 50,000 characters, came back whole.
+- **Verification:** 20 new tests (19 in `attachments.test.ts`). Worker 133 passed, shared edge 86 passed, type check and dry run clean.
 
 ### 2026-12-29 Bug-Hunt Round 2
 

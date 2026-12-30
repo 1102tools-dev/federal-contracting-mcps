@@ -40,6 +40,7 @@ export const ATTACHMENTS: Attachment[] = [
   {opportunity_id: 103, name: "Form.pdf", text: FORM, folder: "Full Announcement"},
   {opportunity_id: 104, name: "Form.pdf", text: FORM, folder: "Full Announcement"},
   {opportunity_id: 104, name: "Locked.pptx", status: "failed", reason: "something_new"},
+  {opportunity_id: 104, name: "SF424.pdf", status: "no_text", reason: "fillable_form"},
   {opportunity_id: 105, name: "Forecast notes.docx", text: "Telehealth is planned, with lung screening.", folder: "Full Announcement"},
 ];
 
