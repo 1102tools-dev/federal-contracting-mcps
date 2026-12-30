@@ -45,6 +45,8 @@ check runs on the origin server itself and looks for:
 - Grants.gov copy, once loaded: its daily file (meta file_date) more than
   GRANTS_GOV_MAX_FILE_AGE_DAYS old, or its D1 backup (d1-status.json, written by
   load_grants_gov.py) more than GRANTS_GOV_D1_MAX_LAG_DAYS behind it
+- Grants.gov attachments job (grants-gov-attachments-sync.service), after its first run:
+  status.json ok:false, or no good run for GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS
 - SAM.gov API key (shared by the entity updates and the attachments job): expiring within
   SAM_KEY_WARN_DAYS days, or expired. The date is SAM_API_KEY_EXPIRES from this check's
   environment, else key_expires from either job's status.json (each reads it from the
@@ -110,6 +112,7 @@ ENTITIES_MAX_UPDATE_AGE_DAYS = 2  # updates_through is the last finished SAM.gov
 EXCLUSIONS_MAX_FILE_AGE_DAYS = 1
 GRANTS_GOV_MAX_FILE_AGE_DAYS = 3  # posted daily about 09:40 UTC; a date counts from the end of its day
 GRANTS_GOV_D1_MAX_LAG_DAYS = 1
+GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS = 50  # one good run a day, after the daily file
 # Both jobs stop when the SAM.gov API key expires; SAM.gov sends no reminder, so warn this far ahead.
 SAM_KEY_WARN_DAYS = 30
 UPDATE_STAMP = Path(os.environ.get("UPDATE_OK_STAMP", str(ROOT / ".applied-config" / "last-ok-run")))
@@ -561,6 +564,24 @@ def grants_gov_problems(var: Path, now: dt.datetime) -> list[str]:
     return problems
 
 
+def grants_gov_attachments_problems(var: Path, now: dt.datetime) -> list[str]:
+    """The Grants.gov attachments job's last run; nothing before its first one."""
+    path = var / "grants-gov-copy" / "attachments" / "status.json"
+    if not path.exists():
+        return []
+    try:
+        status = json.loads(path.read_text())
+        days = age_days(status.get("last_ok_at"), now)
+        why = "; ".join(str(problem)[:200] for problem in status.get("problems") or [])
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        return [f"grants-gov-attachments: status.json unreadable ({type(e).__name__})"]
+    if status.get("ok") is not True:
+        return [f"grants-gov-attachments: last run failed: {why or 'no reason given'}"]
+    if days is None or days * 24 > GRANTS_GOV_ATTACHMENTS_MAX_AGE_HOURS:
+        return [f"grants-gov-attachments: last good run {status.get('last_ok_at') or 'unknown'}"]
+    return []
+
+
 def disabled_files(var: Path) -> list[str]:
     return [f"{d}: DISABLED file present" for d in DATA_DIRS if (var / d / "DISABLED").exists()]
 
@@ -632,6 +653,7 @@ def collect(previous: dict, now: dt.datetime) -> tuple[list[str], dict, list[str
         warnings += warned
     problems += stamped_problems(VAR, now)
     problems += grants_gov_problems(VAR, now)
+    problems += grants_gov_attachments_problems(VAR, now)
     problems += disabled_files(VAR)
     problems += compare_problems(VAR, now)
     for found, warned in (attachments_problems(ATTACHMENTS_STATUS, now), entities_problems(ENTITIES_STATUS, now),
@@ -723,6 +745,7 @@ AREAS = (
     ("acquisition-gov", "Acquisition.gov data update", "Lookups still answer, from the last good copy."),
     ("grants-gov D1 backup", "Grants.gov backup on Cloudflare", "Nobody is affected: the server is answering. If it went down now, "
                                                                "answers would come from older data or not at all."),
+    ("grants-gov-attachments", "Grants.gov attachments", "Searches still work. New or changed attachments may be missing until the next good run."),
     ("grants-gov", "Grants.gov data update", "Lookups still answer, from the last good copy."),
     ("mcp-origin-update", "Automatic server updates", "New releases may not be going live."),
 )
