@@ -209,7 +209,7 @@ test("an unknown applicant type or category lists the valid ones", async () => {
 test("date, award and cost-sharing filters, inclusive at both ends", async () => {
   assert.deepEqual(await sorted({posted_from: "2026-12-01", posted_to: "2026-12-15"}), [102, 104]);
   assert.deepEqual(await sorted({closing_from: TODAY, closing_to: "2027-01-10"}), [101, 104]);
-  assert.ok((await data("search_grants", {closing_to: "2027-01-10"})).notes[0].endsWith("including forecasts, which have only an estimated one."));
+  assert.ok((await data("search_grants", {closing_to: "2027-01-10"})).notes[0].endsWith("those whose estimate is in the range are included."));
   assert.deepEqual(await sorted({min_award_ceiling: 500000}), [101, 102, 104]);
   assert.deepEqual(await sorted({cost_sharing: true}), [103, 104]);
   assert.deepEqual(await sorted({cost_sharing: false}), [101, 102, 105], "106 doesn't say");
@@ -358,7 +358,14 @@ test("wrong types, ranges, choices, dates and settings are refused in plain sent
     [{min_award_ceiling: "lots"}, "'min_award_ceiling' must be a whole number (got 'lots')."],
     [{cost_sharing: "maybe"}, "'cost_sharing' must be true or false (got 'maybe')."],
     [{statuses: ["open"]}, "'statuses' must be one of: posted, forecasted, closed, archived (got 'open')."],
-    [{statuses: []}, "'statuses' was passed as an empty list. Leave it out for no filter."],
+    [{statuses: []}, "'statuses' was passed as an empty list. Leave it out to search posted and forecasted opportunities, or list every one to search all statuses: [\"posted\", \"forecasted\", \"closed\", \"archived\"]."],
+    ...["funding_instruments", "eligibility", "categories"].map((field): [Record<string, unknown>, string] => [{[field]: []}, `'${field}' was passed as an empty list. Leave it out for no filter.`]),
+    [{min_award_ceiling: "99999999999999999999"}, "'min_award_ceiling' is out of range: the number is too large (got '99999999999999999999')."],
+    [{min_award_ceiling: 99999999999999999999n}, "'min_award_ceiling' is out of range: the number is too large (got 99999999999999999999)."],
+    [{min_award_ceiling: -99999999999999999999n}, "'min_award_ceiling' must be at least 0 (got -99999999999999999999)."],
+    [{limit: 99999999999999999999n}, "'limit' must be between 1 and 100 (got 99999999999999999999)."],
+    [{offset: 1e30}, "'offset' must be between 0 and 5000 (got 1000000000000000019884624838656)."],
+    [{min_award_ceiling: "1.5"}, "'min_award_ceiling' must be a whole number (got '1.5')."],
     [{statuses: 5}, "'statuses' must be a list (got 5)."],
     [{sort: "best"}, "'sort' must be one of: relevance, newest, closing_soonest, largest_award (got 'best')."],
     [{keywords: 7}, "'keywords' must be text (got 7)."],

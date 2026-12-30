@@ -336,10 +336,12 @@ function slashed(text: string): string[] | null {
 
 const FIELD = /^(title|description|synopsis|summary|number|opportunity(?:_?number|_?title)?|agency(?:_?name)?|cfda|aln|keywords?|text|status|category|eligibility|instrument|type):/i;
 const DASH = "-\u2212\u2013";
-const LEADING_DASH = new RegExp(`^[${DASH}]`);
+/** Dashes that leave a word out when they stand right before it, however many: "-word", "--word", "\u2014word". */
+const MINUS = `${DASH}\u2014\u2015`;
+const LEADING_DASHES = new RegExp(`^[${MINUS}]+`);
 const HYPHENATED = new RegExp(`^[\\p{L}\\p{N}\\p{M}]+(?:[${DASH}\u2010\u2011][\\p{L}\\p{N}\\p{M}]+)+$`, "u");
 // A quoted phrase or an opening parenthesis (with a minus before it or not), a closing one or a bar, or a run of anything else up to a space or a separator.
-const TOKEN = new RegExp(`([${DASH}]?)["\u201c\u201d]([^"\u201c\u201d]*)["\u201c\u201d](\\*?)|([${DASH}]?\\(|[)|])|([^\\s"\u201c\u201d()|/\\\\,;+=<>\\[\\]{}]+)`, "g");
+const TOKEN = new RegExp(`([${MINUS}]*)["\u201c\u201d]([^"\u201c\u201d]*)["\u201c\u201d](\\*?)|([${MINUS}]*\\(|[)|])|([^\\s"\u201c\u201d()|/\\\\,;+=<>\\[\\]{}]+)`, "g");
 
 const SYMBOLS_IGNORED = "*, ?, ^ and ~ were ignored inside or before a word in keywords; only a * at the end of a word works, for every word that starts that way.";
 
@@ -382,8 +384,36 @@ const numberSpelling = (parts: string[]): string[] => {
   const match = parts.length === 2 && /^\d{3,4}$/.test(parts[1]) ? parts[0].match(/^(\p{L}{2,4})(\d{2})$/u) : null;
   return match ? [`${match[1]} ${match[2]} ${parts[1]}`] : [];
 };
-/** A term with symbols that do nothing inside it taken out: "cancer^2" is "cancer", "can*cer" is "cancer". */
-const plainSymbols = (text: string): string => text.replace(/(?<=\p{L})[\^~]\d+(?:\.\d+)?(?![\p{L}\p{N}])/gu, "").replace(/(?<=\p{L})[*^~]+(?=\p{L})/gu, "");
+/** A term with symbols that do nothing inside it taken out: "cancer^2" is "cancer", as are "can*cer" and "can?cer". In
+ * "Haiti?s" and "Program?Improving" the mark stands for an apostrophe or a dash the file lost, which parts two words. */
+const plainSymbols = (text: string): string => text.replace(/(?<=\p{L})[\^~]\d+(?:\.\d+)?(?![\p{L}\p{N}])/gu, "").replace(/(?<=\p{L})(?!\?(?:s|t|d|m|re|ve|ll)(?!\p{L}))[*?^~]+(?=\p{L})/giu,
+  (mark, at: number, whole: string) => (mark === "?" && /^\p{Ll}\?\p{Lu}/u.test(whole.slice(at - 1)) ? mark : ""));
+
+/** "10%" finds what "10" does, since the index has no "%"; with "10 percent" as another way to write it, texts that have that rank first. */
+const PERCENT_SIGN = /\d%[^\p{L}\p{N}]*$/u;
+const asPercent = (parts: string[]): string => `${parts.join(" ")} percent`;
+
+const AMOUNT = "\\d(?:[\\d,.]*\\d)?";
+/** A symbol that changes what is meant: "$500", ">50", "10%", "65+", "C++", "C#", "@home", "#STEM". Not the "&" of "R&D", whose
+ * parts are looked for side by side, nor the "#" of "CFDA #84.215" or "FOA# PAR-25-243". */
+const SYMBOL = new RegExp(`(?<![\\p{L}\\p{N}])((?:[<>\u2264\u2265]=? ?)?[$\u20ac\u00a3\u00a5] ?|[<>\u2264\u2265]=? ?)?(${AMOUNT})(\\p{L}*)( ?%(?![\\p{L}\\p{N}])|\\+(?![\\p{L}\\p{N}]))?`
+  + "|(?<![\\p{L}\\p{N}])(\\p{L}[\\p{L}\\p{N}]*)(?:\\+{2,}|\\+(?![\\p{L}\\p{N}])|(?<=(?<![\\p{L}\\p{N}])\\p{L}{1,2})#(?![\\p{L}\\p{N}]))"
+  + "|(?<![^\\s(])[@#](\\p{L}+)(?![\\p{L}\\p{N}-]*\\d)", "gu");
+
+/** The words and numbers typed with such a symbol, and what is looked for in their place. */
+function droppedSymbols(keywords: string): {typed: string; as: string[]}[] {
+  const found = new Map<string, string[]>();
+  for (const [segment] of keywords.matchAll(/["\u201c\u201d][^"\u201c\u201d]*["\u201c\u201d]|[^"\u201c\u201d]+/g)) {
+    // In a longer phrase "10%" is also looked for as "10 percent", beside the same words.
+    const phrase = /^["\u201c\u201d]/.test(segment) && segment.slice(1, -1).replace(/(?<=\d) %/g, "%").trim().includes(" ");
+    for (const [typed, before, amount, unit, after, word, tag] of segment.matchAll(SYMBOL)) {
+      if (amount === undefined) found.set(typed, [word ?? tag]);
+      else if (after?.includes("%") && !unit && !phrase) found.set(typed, [amount, `${amount} percent`]);
+      else if (before || after?.startsWith("+")) found.set(typed, [amount + unit]);
+    }
+  }
+  return [...found].map(([typed, as]) => ({typed, as}));
+}
 
 interface Term {
   parts: string[];
@@ -416,7 +446,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   let not = false; // the next term is one to leave out
   let group = 0; // how many parentheses deep inside "-( ... )" or "NOT ( ... )"
   let at = 0;
-  const add = (text: string, quoted: boolean, prefix: boolean, minus: boolean, hyphenated = false) => {
+  const add = (text: string, quoted: boolean, prefix: boolean, minus: boolean, hyphenated = false, percent = quoted && PERCENT_SIGN.test(text) && !/\s\S/.test(text.trim())) => {
     at++;
     const parts = wordsOf(text);
     if (!parts[0]) return;
@@ -432,7 +462,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     const spellings = quoted ? phraseSpellings(text) : range ? [] : [otherSpelling(parts, hyphenated) ?? []].flat();
     // "PI/PD" is "PD/PI"; "AN AI" is not "AI/AN".
     if (slashed && parts.length === 2 && parts.every(part => /^\p{L}+$/u.test(part) && !FILLER.has(part.toLowerCase()))) spellings.push(`${parts[1]} ${parts[0]}`);
-    terms.push({parts, others: [...spellings, ...numberForms(text), ...numberSpelling(parts)], shown: parts.join(" ") + (star ? "*" : ""), quoted, hyphenated, slashed, range, prefix: star, excluded: minus || not || group > 0, minus: minus && !not && !group, at});
+    terms.push({parts, others: [...spellings, ...numberForms(text), ...numberSpelling(parts), ...(percent ? [asPercent(parts)] : [])], shown: parts.join(" ") + (star ? "*" : ""), quoted, hyphenated, slashed, range, prefix: star, excluded: minus || not || group > 0, minus: minus && !not && !group, at});
     not = false;
   };
 
@@ -453,6 +483,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     .replace(PLAIN_NOT, match => match.toLowerCase().replaceAll(" ", "-"))
     .replace(/(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)/g, number => number.replaceAll(",", COMMA))
     .replace(/(?<=\d)[- ](?:percent|per cent|pct)(?![\p{L}\p{N}])/giu, " percent")
+    .replace(/(?<=\d) +%(?![\p{L}\p{N}])/gu, "%")
     // "CFDA#84.215" and "No.84.215".
     .replace(/(?<=\p{L})#(?=[\p{L}\p{N}]*\d)|(?<=(?<![\p{L}\p{N}])(?:no|nos|num))\.(?=[\p{L}\p{N}]*\d)/giu, " ")
     .replace(/(?<![\p{L}\p{N}])not for profits?(?![\p{L}\p{N}])/giu, match => match.replaceAll(" ", "-"))
@@ -466,7 +497,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       const ending = phrase.slice(inside.length);
       const starred = [...new Set([...inside.matchAll(/([\p{L}\p{N}\p{M}]+)\*+(?=\s)/gu)].map(([, word]) => JSON.stringify(word)))];
       if (starred.length) say("keywords_symbol_ignored", `* was ignored after ${starred.join(", ")}: in double quotes it works only at the end of the last word.`);
-      if (/(?<![\p{L}\p{N}\p{M}*])\*|\*(?=[\p{L}\p{N}\p{M}])/u.test(inside)) say("keywords_symbol_ignored", SYMBOLS_IGNORED);
+      if (/(?<![\p{L}\p{N}\p{M}*])\*|[*?^~](?=[\p{L}\p{N}\p{M}])/u.test(inside)) say("keywords_symbol_ignored", SYMBOLS_IGNORED);
       add(plainSymbols(inside) + ending, true, star !== "" || phrase.trimEnd().endsWith("*"), minus !== "" && opens(index));
       continue;
     }
@@ -478,12 +509,9 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       continue;
     }
     let word = typed;
-    let excluded = LEADING_DASH.test(word);
-    if (excluded) {
-      word = word.slice(1);
-      // "--word" is a dash too.
-      excluded = opens(index) && !LEADING_DASH.test(word);
-    }
+    const dashes = word.match(LEADING_DASHES)?.[0] ?? "";
+    word = word.slice(dashes.length);
+    let excluded = dashes !== "" && opens(index);
     const field = word.match(FIELD);
     if (field) {
       say("keywords_symbol_ignored", `${field[0]} was ignored in keywords: words are looked for in ${searched === "attachments" ? "the text of attachments" : "the title, description, opportunity number, agency name and assistance listing number together"}.`);
@@ -509,7 +537,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       // "R&D" is one term; "food&nutrition" is two.
       const joined = /^[^&]{1,3}&[^&]{1,3}$/.test(piece) ? [piece] : piece.split("&");
       for (const part of joined) {
-        const bare = part.replace(/^[^\p{L}\p{N}*]+|[^\p{L}\p{N}\p{M}*]+$/gu, "").replace(/['\u2019]s$/iu, "").replace(CONTRACTED, "$1");
+        const bare = part.replace(/^[^\p{L}\p{N}*?^~]+|[^\p{L}\p{N}\p{M}*]+$/gu, "").replace(/['\u2019]s$/iu, "").replace(CONTRACTED, "$1");
         if (CONTRACTED_NOT.test(bare)) {
           at++;
           say("keywords_symbol_ignored", `"${bare.toLowerCase().replace(/.(?=t$)/u, "'")}" was left out of the search. To leave out a word, write -word or NOT word.`);
@@ -517,8 +545,8 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
         }
         const inner = bare.replace(/\*+$/, "");
         if (/[*?^~]/.test(inner)) say("keywords_symbol_ignored", SYMBOLS_IGNORED);
-        const clean = plainSymbols(inner);
-        add(clean, false, inner !== bare, excluded, HYPHENATED.test(clean) || clean.includes(SLASH));
+        const clean = plainSymbols(inner).replace(/^[*?^~]+/, "");
+        add(clean, false, inner !== bare, excluded, HYPHENATED.test(clean) || clean.includes(SLASH), PERCENT_SIGN.test(part));
       }
     }
   }
@@ -543,7 +571,10 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   const listing = wanted.map(({parts}) => parts.length === 2 && /^\d{2}$/.test(parts[0]) && /^\d[\p{L}\p{N}]{2}\p{L}?$/u.test(parts[1]));
   const drop = fillers(wanted.map(plain), listing, wanted.map(isNumber), mixedCase, /\?\s*$/.test(keywords));
   // "15 percent" is "15%", and the index has no "%".
-  wanted.forEach((term, i) => { if (/^percent$/i.test(plain(term)) && i && !wanted[i - 1].quoted && wanted[i - 1].at === term.at - 1 && /^\d+$/.test(wanted[i - 1].parts.at(-1)!)) drop[i] = true; });
+  wanted.forEach((term, i) => { if (/^percent$/i.test(plain(term)) && i && !wanted[i - 1].quoted && wanted[i - 1].at === term.at - 1 && /^\d+$/.test(wanted[i - 1].parts.at(-1)!)) {
+    drop[i] = true;
+    wanted[i - 1].others.push(asPercent(wanted[i - 1].parts));
+  } });
   let kept = wanted.filter((term, i) => term.prefix || !drop[i]);
   // Nothing but such words: the ones that say most are what is asked for, words of a question last.
   for (const says of [(word: string) => ASKED.test(word), (word: string) => GRANT_WORD.test(word), (word: string) => FILLER.has(word.toLowerCase())]) {
@@ -554,6 +585,10 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   if (small.length) {
     const status = small.some(word => STATUS_WORD.test(word) || word === "current") ? " To search by status, use the statuses setting." : "";
     say("keywords_filler_dropped", `Not required in keywords: ${small.map(word => JSON.stringify(word)).join(", ")}. Such words say little about what an opportunity is for; put a word in double quotes to require it.${status}`);
+  }
+  const symbols = droppedSymbols(typedPhrases.text).filter(({as}) => !as.some(word => small.includes(word.toLowerCase())));
+  if (symbols.length) {
+    say("keywords_symbol_ignored", `Symbols beside a word or number are not searched: ${symbols.slice(0, 5).map(({typed, as}) => `${JSON.stringify(typed)} was looked for as ${as.map(word => JSON.stringify(word)).join(" or ")}`).join("; ")}.`);
   }
   // "Which grants don't require cost sharing" asks the same.
   if (without || (COST_WORDS.test(text) && notes.some(made => /^"(?:not|\p{L}+n't)" was left out/u.test(made)))) {
