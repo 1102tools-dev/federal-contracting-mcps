@@ -37,10 +37,17 @@ def _down(text: str, by: int) -> str:
 
 SENTENCE = "Remove and salvage headgates. The Contractor shall provide all work required for the project and submit the schedule with each page. "
 SCRAMBLED = "LNEDNL jTSFGDL BCGVJW KLDCN BCDFGHK " * 12 + "\x01\x02\x03\x04\x05"
+SPACELESS = "Appendix A\x03\nExisting\x03Site\x03Information,\x03Final\x03Report\x03(Part\x032)\nProposed\x03parking\x03layout\x03shown\x03in\x03blue"
+FOOTER = "(S[RPSEHIH\x04F]\x04PMFVEV]\x04TEXVSR\x04SR\x04\x19\x041E]\x12\x04" * 2  # 28 down
+ODD_LETTERS = "\u0189\u018c\u017d\u0169\u011e\u0110\u019a\x03\u0189\u018c\u017d\u0189\u017d\u0176\u011e\u0176\u019a\x03\u0190\u015a\u0102\u016f\u016f\x03" * 3
 # Pages, and whether they are codes instead of words. The hosted server is asked about the same ones below.
 JUDGED = [
     (_down(SENTENCE * 3, 29), True), (_down(SENTENCE * 3, 28), True), (SCRAMBLED, True), ("\x01\x02\x03\x04 \x05\x06" * 10, True),
     ("\ue001\ue002\ue003 " * 10 + "words here", True), ("\ufffd" * 3 + " 1234567890 1234567890", True), ("\x85\x1c" * 12, True), ("\u0378" * 3 + "abcdefghijklmnopqrstu", True),
+    # Words with a code for each space, and words above a coded footer, are read; a coded page with some words is not.
+    (SPACELESS, False), (f"{SENTENCE * 3}\n{FOOTER}", False), (f"{SENTENCE * 2}\n{ODD_LETTERS}", False),
+    (f"{_down(SENTENCE * 3, 29)}\n{SENTENCE}", True), (f"{SCRAMBLED * 2}\nName and address of the contractor for this project", True),
+    (f"{SENTENCE}\n" + "\x01\x02\x03" * 100, True),
     (SENTENCE * 3, False), ("\x01" * 5, False), ("\uf053\uf045\uf045 \uf041\uf044\uf044\uf045\uf04e\uf044\uf055\uf04d " * 3, False), ("\ufeff\u2028" * 20 + "Page", False),
     ("WSHP-101B WSHP-102B MTR-52211 VFD RSPH-MCC-P1 (3) 400 MCM #1/0 GRD FCU-124 4.3LPM 18CHWS 18CHWR " * 20, False),
     ("1280011826304EK DISPLAY,ELECTRONICS 848 SCMG 422 SCMS B001 BLDG 20286 RM 101A XEROX BGCRU0AGACA17J " * 20, False),
@@ -59,6 +66,16 @@ def test_coded_pages_are_replaced_and_drawings_and_tables_stay(sync) -> None:
     assert _twice(sync, f"--- Page 1 ---\n{SCRAMBLED}\n\n{note}")[0] == f"--- Page 1 ---\n{sync.UNREADABLE_PAGE_TEXT}\n\n{note}"
     assert _twice(sync, SCRAMBLED)[0] == sync.UNREADABLE_PAGE_TEXT
     assert sync.retouch(SCRAMBLED, ".xlsx", "ok", 0, 0) == (SCRAMBLED, [])
+
+
+def test_a_code_in_place_of_each_space_becomes_one(sync) -> None:
+    def page(text: str) -> str:
+        return f"--- Page 1 ---\nFirst page\n\n--- Page 2 ---\n{text}\n\n--- Page 3 ---\nLast page"
+    assert _twice(sync, page(SPACELESS)) == (page(SPACELESS.replace("\x03", " ")), ["coded_pages"])
+    # Where the codes stand for something else, or only among coded words, the page stays exactly as it is.
+    for text in (f"{SENTENCE * 3}\n{FOOTER}", f"{SENTENCE * 2}\n{ODD_LETTERS}",
+                 "RESULTANT LOADS REPRESENT THE TOTAL FORCES\x11\nANALYSIS OF THE CURRENT DATED \x15\x19 MAY\x0f THEREFORE\x11\nPLANT\x1d\nNUMBER\x1d"):
+        assert _twice(sync, page(text)) == (page(text), [])
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")

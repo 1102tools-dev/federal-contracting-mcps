@@ -125,6 +125,19 @@ test("pages of coded letters are hidden with the unreadable-page text", () => {
   assert.equal(cleanAttachmentTextDetailed(`--- Page 1 ---\nREADABLE\n--- Page 2 ---\n${scrambled}`).unreadable_pages, 1);
 });
 
+test("a page of words with control codes is shown with spaces for them", () => {
+  const spaceless = "Appendix A\u0003\nExisting\u0003Site\u0003Information,\u0003Final\u0003Report\u0003(Part\u00032)\nProposed\u0003parking\u0003layout\u0003shown\u0003in\u0003blue";
+  const footer = down("Downloaded by library patron on 5 May 2026. ", 28).replace(/ /g, "\u0004").repeat(2);
+  for (const page of [spaceless, `${SENTENCE.repeat(3)}\n${footer}`]) {
+    const shown = page.replace(/[\u0001-\u0008\u000e-\u001f]/g, " ").replace(/ +\n/g, "\n").trim();
+    assert.deepEqual(cleanAttachmentTextDetailed(`--- Page 1 ---\n${page}`), {text: `--- Page 1 ---\n${shown}`, unreadable_pages: 0, page_markers: 1});
+    assert.deepEqual(cleanAttachmentTextDetailed(page), {text: shown, unreadable_pages: 0, page_markers: 0});
+  }
+  // A coded page with a few lines of words stays hidden.
+  assert.equal(cleanAttachmentTextDetailed(`${down(SENTENCE.repeat(3), 29)}\n${SENTENCE}`).text, "");
+  assert.equal(cleanAttachmentTextDetailed(`${SENTENCE}\n${"\u0001\u0002\u0003".repeat(100)}`).text, "");
+});
+
 test("drawings, part tables, equipment tables and partly coded pages stay", () => {
   for (const page of [
     "WSHP-101B WSHP-102B MTR-52211 VFD RSPH-MCC-P1 (3) 400 MCM #1/0 GRD FCU-124 4.3LPM 18CHWS 18CHWR ".repeat(20),

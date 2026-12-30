@@ -219,6 +219,7 @@ const NOT_COUNTED = /[\s_.\-\u2013\u2014=*|\u2022\u00b7\u2500-\u257f]/gu;
 const SUSPECT = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Cn}\p{Co}\ufffd]/u;
 const CONTROL = /[\p{Cc}\p{Cn}\ufffd]/gu;
 const PRIVATE_USE = /\p{Co}/gu;
+const CONTROL_CODE = /[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g;
 const SYMBOL_FONT = /[\uf020-\uf07e]/g;
 const ANY_SYMBOL_FONT = /[\uf020-\uf07e]/;
 
@@ -274,11 +275,38 @@ function isShiftedText(text: string): boolean {
  *  five consonants in a row) on a page that also has control characters, which drawings and tables do not. */
 export function isCodedText(text: string): boolean {
   if (isShiftedText(text)) return true;
-  const control = text.match(/[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/g)?.length ?? 0;
+  const control = text.match(CONTROL_CODE)?.length ?? 0;
   if (!control || control < 0.01 * text.replace(/\s/g, "").length) return false;
   const words = text.match(/[A-Za-z\u00c0-\u024f]{4,}/g) ?? [];
   const good = words.filter(w => !/^[b-df-hj-np-tv-xz]+$/i.test(w) && !/[b-df-hj-np-tv-xz]{5}/i.test(w)).length;
   return words.length >= 20 && good < 0.75 * words.length;
+}
+
+// The commonest pairs of letters in English words: half of a word's pairs are among them, and few of a coded word's.
+const COMMON_PAIRS = new Set(("on er ti in nt re at te en io or co es ed al ra it de ct ce me st ac ic th ng an ro se tr le pr ar ri ta ve li ec is ns ma si em ll nc pe pa ca ha fi " +
+  "ur di na ne ss su el to he il la vi nd qu as ch om ni ea po ge rt wi hi fo ov et ts ie ci pl ai rm da ir ou un us ol lo ui ia ag id cl rs sh mi fe iv").split(" "));
+const LETTERS_ONLY = /^[A-Za-z]+$/;
+const looksLikeWord = (w: string) => LETTERS_ONLY.test(w) && !/^[b-df-hj-np-tv-xz]+$/i.test(w) && !/[b-df-hj-np-tv-xz]{5}/i.test(w);
+
+function isOrdinaryWord(word: string): boolean {
+  if (!looksLikeWord(word)) return false;
+  const low = word.toLowerCase();
+  let common = 0;
+  for (let i = 0; i < low.length - 1; i++) if (COMMON_PAIRS.has(low.slice(i, i + 2))) common++;
+  return 2 * common >= low.length - 1;
+}
+
+/** True when a page reads as words although it has many control characters: a code where each space should be, or a
+ *  coded footer on a readable page. Such a page is shown. Matches the attachments job (is_mostly_words). */
+export function isMostlyWords(text: string): boolean {
+  const n = text.replace(/\s/g, "").length;
+  const control = text.match(CONTROL_CODE)?.length ?? 0;
+  if (2 * control > n || (text.match(PRIVATE_USE)?.length ?? 0) >= 0.3 * n) return false;
+  const words = text.match(/[A-Za-z\u00c0-\u024f]{4,}/g) ?? [];
+  if (words.length < 8 || words.filter(looksLikeWord).length < 0.3 * words.length) return false;
+  const pieces = text.split(/[\s\u0001-\u001f]+/);
+  if (SHIFTED_WORDS.some(shifted => 20 * pieces.filter(w => shifted.has(w)).length > words.length)) return false;
+  return words.filter(isOrdinaryWord).join("").length >= 0.25 * (n - control);
 }
 
 const isRemovedPage = (text: string) => text.trimStart().startsWith(UNREADABLE_PAGE_TEXT);
@@ -293,16 +321,22 @@ export function cleanAttachmentTextDetailed(raw: string | undefined | null): Cle
   let unreadable = 0;
   let readable = 0;
   if (parts.length === 1) {
-    const fixed = fixSymbolFontText(parts[0]);
-    if (isRemovedPage(fixed) || isUnreadableText(fixed) || isCodedText(fixed) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
+    let fixed = fixSymbolFontText(parts[0]);
+    const coded = isUnreadableText(fixed) || isCodedText(fixed);
+    const words = coded && isMostlyWords(fixed);
+    if (words) fixed = fixed.replace(CONTROL_CODE, " ");
+    if (isRemovedPage(fixed) || (coded && !words) || isViewerPlaceholder(fixed)) return {text: "", unreadable_pages: 1, page_markers: 0};
     parts[0] = fixed;
   } else {
     // parts: [before first marker, marker, page text, marker, page text, ...]
     for (let i = 2; i < parts.length; i += 2) {
-      const fixed = fixSymbolFontText(parts[i]);
+      let fixed = fixSymbolFontText(parts[i]);
+      const coded = isUnreadableText(fixed) || isCodedText(fixed);
+      const words = coded && isMostlyWords(fixed);
+      if (words) fixed = fixed.replace(CONTROL_CODE, " ");
       if (isRemovedPage(fixed)) {
         unreadable++;
-      } else if (isUnreadableText(fixed) || isCodedText(fixed)) {
+      } else if (coded && !words) {
         unreadable++;
         parts[i] = `\n${UNREADABLE_PAGE_TEXT}\n\n`;
       } else if (isViewerPlaceholder(fixed)) {

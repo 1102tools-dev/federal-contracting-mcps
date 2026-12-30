@@ -1529,10 +1529,54 @@ def is_coded_letters(text: str) -> bool:
     return len(words) >= 20 and sum(not _NO_WORD.match(word) for word in words) < 0.75 * len(words)
 
 
-def _unreadable_page(page: str) -> bool:
-    page = re.sub("[\uf0a7\uf0b7\uf076]", "\u2022", re.sub("\r\n?", "\n", page.replace("\0", "")))
-    page = _shift_symbol_page(page)
-    return is_glyph_codes(page) or is_coded_letters(page)
+# The commonest pairs of letters in the words of 300 stored files: half of a word's pairs are among them, and few of a coded word's.
+_COMMON_PAIRS = frozenset((
+    "on er ti in nt re at te en io or co es ed al ra it de ct ce me st ac ic th ng an ro se tr le pr ar ri ta ve li ec is ns ma si em ll nc pe pa ca ha fi "
+    "ur di na ne ss su el to he il la vi nd qu as ch om ni ea po ge rt wi hi fo ov et ts ie ci pl ai rm da ir ou un us ol lo ui ia ag id cl rs sh mi fe iv").split())
+
+
+@functools.lru_cache(maxsize=65536)
+def _is_ordinary(word: str) -> bool:
+    if not word.isascii() or _NO_WORD.match(word):
+        return False
+    low = word.lower()
+    return 2 * sum(low[i:i + 2] in _COMMON_PAIRS for i in range(len(low) - 1)) >= len(low) - 1
+
+
+def is_mostly_words(text: str) -> bool:
+    """The hosted server's isMostlyWords: a page that reads as words although it has many control characters, such as one
+    with a code where each space should be, or a readable page with a coded footer."""
+    counted = _NOT_SPACE.findall(text)
+    n = sum(1 + (ch > "\uffff") for ch in counted)
+    control = len(_CONTROL_RE.findall(text))
+    if 2 * control > n or sum(unicodedata.category(ch) == "Co" for ch in counted) >= 0.3 * n:
+        return False
+    words = re.findall("[A-Za-z\u00c0-\u024f]{4,}", text)
+    if len(words) < 8 or sum(word.isascii() and not _NO_WORD.match(word) for word in words) < 0.3 * len(words):
+        return False
+    pieces = re.split(f"[{_JS_SPACE}\x01-\x1f]+", text)
+    if any(20 * sum(piece in shifted for piece in pieces) > len(words) for shifted in _SHIFTED_WORDS):
+        return False
+    return sum(len(word) for word in words if _is_ordinary(word)) >= 0.25 * (n - control)
+
+
+def _spaced(page: str) -> str:
+    """A page of words with a space for each control code that stands where one should be: between two pieces of text,
+    next to an ordinary word at least as often as only among coded ones. Codes for something else, such as a full stop, stay."""
+    for code in sorted(set(_CONTROL_RE.findall(page))):
+        coded = words = 0
+        for at in re.finditer(code, page):
+            before = re.search(r"[^\s\x01-\x1f\x7f-\x9f]+\Z", page[max(0, at.start() - 40):at.start()])
+            after = re.match(r"[^\s\x01-\x1f\x7f-\x9f]+", page[at.end():at.end() + 40])
+            if before and after:
+                pair = [re.sub(r"\A[^A-Za-z]+|[^A-Za-z]+\Z", "", piece[0]) for piece in (before, after)]
+                if any(len(word) > 3 and _is_ordinary(word) or word.lower() in _COMMON_WORDS for word in pair):
+                    words += 1
+                elif re.search(r"[^\W\d_]{3}", f"{before[0]} {after[0]}"):
+                    coded += 1
+        if words >= 2 and words >= coded:
+            page = page.replace(code, " ")
+    return page
 
 
 def _shift_symbol_page(page: str) -> str:
@@ -1540,15 +1584,21 @@ def _shift_symbol_page(page: str) -> str:
 
 
 def hide_coded_pages(text: str) -> str:
-    """The hosted server's note in place of every page it judges unreadable. The job's own notes at the end stay."""
+    """The hosted server's note in place of every page it judges unreadable, and spaces in one of words with a code for
+    each (_spaced). The job's own notes at the end stay."""
     if not (any(hint in text for hint in _SHIFTED_HINTS) or _has_suspect(text)):
         return text
     parts = _PAGE_SPLIT.split(text)
     for i in range(2 if len(parts) > 1 else 0, len(parts), 2):
-        if _unreadable_page(parts[i]):
-            notes = _JOB_NOTES.search(parts[i])
-            rest = parts[i][notes.start():] if notes else ""
-            parts[i] = ("\n" if i else "") + UNREADABLE_PAGE_TEXT + ("\n\n" if rest or i + 1 < len(parts) else "") + rest
+        page = _shift_symbol_page(re.sub("[\uf0a7\uf0b7\uf076]", "\u2022", re.sub("\r\n?", "\n", parts[i].replace("\0", ""))))
+        if not (is_glyph_codes(page) or is_coded_letters(page)):
+            continue
+        if is_mostly_words(page):
+            parts[i] = _spaced(parts[i])
+            continue
+        notes = _JOB_NOTES.search(parts[i])
+        rest = parts[i][notes.start():] if notes else ""
+        parts[i] = ("\n" if i else "") + UNREADABLE_PAGE_TEXT + ("\n\n" if rest or i + 1 < len(parts) else "") + rest
     return "".join(parts)
 
 
