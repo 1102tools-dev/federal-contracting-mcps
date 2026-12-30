@@ -6,7 +6,7 @@
       "readOnlyHint": true,
       "title": "Get Grants.gov data status"
     },
-    "description": "Report the date of the Grants.gov file in use, when it was loaded, how many opportunities it holds by status, the first posting year, the source and its limitations. Use it to judge how current results are.",
+    "description": "Report the date of the Grants.gov file in use, when it was loaded, how many opportunities it holds by status, the first posting year, when attachments were last read, the source and its limitations. Use it to judge how current results are.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {},
@@ -27,7 +27,7 @@
       "readOnlyHint": true,
       "title": "Get a grant opportunity"
     },
-    "description": "Get one Grants.gov opportunity in full: description, status and dates, who can apply, funding instruments and categories, assistance listings, award amounts, cost sharing, contact text and email, links, and estimated dates for a forecast.\n\nPass opportunity_id from search_grants results, or an opportunity_number. When several records have the same number, the answer lists them so one can be read by its opportunity_id. Attachments and application packages are not included, and the file has separate contact name and phone fields for forecasts only; for the rest, see the opportunity's Grants.gov page (link). The data comes from Grants.gov's public daily file; data_as_of gives the file's date.",
+    "description": "Get one Grants.gov opportunity in full: description, status and dates, who can apply, funding instruments and categories, assistance listings, award amounts, cost sharing, contact text and email, links, estimated dates for a forecast, and a list of its attachments.\n\nPass opportunity_id from search_grants results, or an opportunity_number. When several records have the same number, the answer lists them so one can be read by its opportunity_id. To read an attachment, such as the full announcement, pass attachment_index or attachment_filename from that list; long ones come in parts, and the answer gives the attachment_offset of the next one. Attachments are read for open and forecasted opportunities only.\n\nApplication packages are not included, and the file has separate contact name and phone fields for forecasts only; for the rest, see the opportunity's Grants.gov page (link). The record comes from Grants.gov's public daily file; data_as_of gives the file's date.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -40,6 +40,29 @@
           "type": "string",
           "maxLength": 200,
           "description": "Funding opportunity number, e.g. PAR-25-123. Upper or lower case both work. Use instead of opportunity_id."
+        },
+        "attachment_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Position of an attachment in the answer's attachments list, or from search_attachments, to read its text. The first is 0."
+        },
+        "attachment_filename": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Name of an attachment in the answer's attachments list, to read its text. Use instead of attachment_index."
+        },
+        "attachment_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Character of the attachment's text to start from: next_offset of the previous part, or match_offset from search_attachments. Default 0."
+        },
+        "attachment_max_chars": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 50000,
+          "default": 12000,
+          "description": "Most characters of the attachment's text to return, 100 to 50000. Default 12000."
         }
       },
       "title": "get_grantArguments",
@@ -57,9 +80,74 @@
       "destructiveHint": false,
       "openWorldHint": true,
       "readOnlyHint": true,
+      "title": "Search inside grant attachments"
+    },
+    "description": "Search the text of the files attached to open and forecasted Grants.gov opportunities: full announcements, instructions, forms and other documents, with the NIH and NSF announcement pages some opportunities point to. Use it for details that titles and descriptions leave out, e.g. page limits, indirect cost rates, letters of intent or cost sharing rules.\n\nResults are opportunities, best match first, each with its best-matching attachments, a snippet around the match, and where it is. To read on, call get_grant with the opportunity_id, attachment_index set to the attachment's position, and attachment_offset set to its match_offset.\n\nOnly attachment text is searched, and many opportunities have none; use search_grants for titles and descriptions and for closed or archived opportunities.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "keywords": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Words that must all appear in one attachment, anywhere in it. Put phrases in double quotes, e.g. \"letter of intent\". A word also finds its plural or singular but few other endings; for all of them end it with *, e.g. subaward*. Put a minus before a word to leave out attachments that have it, e.g. broadband -satellite."
+        },
+        "agency": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Agency name, abbreviation or code, e.g. NIH, HHS-FDA, Energy, National Science Foundation. An abbreviation or full name means that agency; other text is matched as whole words against agency and department names. Offices under a matching agency are included. An office with no code, such as an NIH institute, is found by the opportunities that name it or have its assistance listing. \"NIH and NSF\" means both. The answer's notes name the agencies matched."
+        },
+        "statuses": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "posted",
+              "forecasted"
+            ]
+          },
+          "maxItems": 2,
+          "default": [
+            "posted",
+            "forecasted"
+          ],
+          "description": "posted: open for applications. forecasted: announced as planned, not open yet; few have attachments. Default: both."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 10,
+          "description": "Opportunities per call, 1 to 50."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000,
+          "default": 0,
+          "description": "Matches to skip, for paging: use the next_offset of the previous answer."
+        }
+      },
+      "required": [
+        "keywords"
+      ],
+      "title": "search_attachmentsArguments",
+      "type": "object"
+    },
+    "name": "search_attachments",
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "search_attachmentsDictOutput",
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": true,
       "title": "Search grant opportunities"
     },
-    "description": "Search federal grant opportunities (grants, cooperative agreements and other assistance) posted on Grants.gov, by keywords, agency, assistance listing, applicant type, category, status, dates, award size and cost sharing.\n\nAll filters combine. By default it covers opportunities open for applications and forecasts; set statuses to include closed or archived ones. Results come up to 100 per call with the total match count; use offset to page. Each result gives dates, eligibility, award amounts (0 usually means the agency stated none) and its Grants.gov link. Use get_grant for the full description and contacts, and summarize_grants for counts.\n\nThe data comes from Grants.gov's public daily file; data_as_of gives the file's date. It holds opportunity records only, not attachments, application packages or award results. Keywords are not matched against attachments; Grants.gov's own search does read them, so it can find more.",
+    "description": "Search federal grant opportunities (grants, cooperative agreements and other assistance) posted on Grants.gov, by keywords, agency, assistance listing, applicant type, category, status, dates, award size and cost sharing.\n\nAll filters combine. By default it covers opportunities open for applications and forecasts; set statuses to include closed or archived ones. Results come up to 100 per call with the total match count; use offset to page. Each result gives dates, eligibility, award amounts (0 usually means the agency stated none) and its Grants.gov link. Use get_grant for the full description, contacts and attachments, search_attachments to search inside attachments, and summarize_grants for counts.\n\nThe data comes from Grants.gov's public daily file; data_as_of gives the file's date. It holds no application packages or award results. Keywords here are not matched against attachments; search_attachments does that for open and forecasted opportunities.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

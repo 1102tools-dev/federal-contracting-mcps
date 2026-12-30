@@ -42,7 +42,7 @@ Grants.gov is a separate track for people who apply for federal grants. It has n
 
 | MCP | Best for | Who it's for | Address | Hosted |
 |---|---|---|---|---|
-| [Grants.gov](https://1102tools.com/mcp/grants-gov) | Open, forecasted, closed, and archived federal grant opportunities | University research and sponsored-programs offices, nonprofits, and state, local, and tribal governments | `https://grants-gov.1102tools.com/mcp` | [Setup](servers/grants-gov-mcp#hosted-setup-no-key-no-install) (4 tools) |
+| [Grants.gov](https://1102tools.com/mcp/grants-gov) | Open, forecasted, closed, and archived federal grant opportunities | University research and sponsored-programs offices, nonprofits, and state, local, and tribal governments | `https://grants-gov.1102tools.com/mcp` | [Setup](servers/grants-gov-mcp#hosted-setup-no-key-no-install) (5 tools) |
 
 *Pair it with USAspending: find an open grant here, then see who has won awards from that program by its assistance listing (CFDA) number. [More for universities](https://1102tools.com/universities).*
 

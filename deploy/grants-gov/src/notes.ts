@@ -23,7 +23,7 @@ export const NOTES = {
   // Keywords
   keywords_blank: /^keywords was blank, /,
   keywords_filler_dropped: /^Not required in keywords: /,
-  keywords_exclusion: /^Opportunities that mention "[^]* were left out/,
+  keywords_exclusion: /^(?:Opportunities|Attachments) that mention "[^]* were left out/,
   keywords_or_ignored: /^(?:OR|NEAR|\|)(?: and (?:OR|NEAR|\|))* (?:was|were) ignored in keywords: every word must match\./,
   keywords_symbol_ignored: new RegExp([
     /^\* was ignored after "/, /^\*, \?, \^ and ~ were ignored /, /^[A-Za-z_]+: was ignored in keywords: /, /^"[^"]*" was read as "[^"]*", a number to look for; /,
@@ -47,6 +47,19 @@ export const NOTES = {
   category_explanation: /^Opportunity category explanation: /,
   number_shared: /^\d+ records have this opportunity number\./,
   number_list_cut: /^Only the newest \d+ are listed\./,
+  // Attachments
+  attachments_not_loaded: /^Attachments are not loaded yet, /,
+  attachments_unavailable: /^Attachments could not be read just now\./,
+  attachment_search_unavailable: /^Attachment search is unavailable right now\./,
+  attachments_none: /^No attachments were found for this opportunity /,
+  attachments_not_covered: /^Attachments are read for open and forecasted opportunities only, /,
+  attachments_may_be_behind: /^This opportunity was updated on [\d-]+, after its attachments were last checked, /,
+  attachment_has_no_text: /^This attachment has no text here: /,
+  attachment_name_shared: /^\d+ attachments of this opportunity have this name, /,
+  attachment_offset_past_end: /^attachment_offset \d+ is past the end of this attachment, /,
+  attachment_more_text: /^Characters \d+ through \d+ of \d+; /,
+  attachments_shared: /^\d+ opportunit(?:y matches|ies match) only through (?:a file that is|files that are) also attached /,
+  attachment_text_only: /^Only the text of attachments is searched here, /,
   // Groups
   groups_overlap: /^Each count includes the offices under that agency[,.] /,
   whole_departments: /^Each group is a whole department or independent agency, /,

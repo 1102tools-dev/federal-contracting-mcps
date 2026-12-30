@@ -1,6 +1,6 @@
 # Grants.gov MCP
 
-[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](../../license) [![hosted: 4 tools](https://img.shields.io/badge/hosted-4%20tools-007a59?labelColor=172f2a)](#tools)
+[![price: free](https://img.shields.io/badge/price-free-007a59?labelColor=172f2a)](https://1102tools.com/#why) [![license: MIT](https://img.shields.io/badge/license-MIT-007a59?labelColor=172f2a)](../../license) [![hosted: 5 tools](https://img.shields.io/badge/hosted-5%20tools-007a59?labelColor=172f2a)](#tools)
 
 **Search and read federal grant opportunities posted on Grants.gov from your AI chat: open, forecasted, closed, and archived. Free, open source, and no API key or login required.**
 
@@ -38,6 +38,7 @@ codex mcp add grants-gov --url https://grants-gov.1102tools.com/mcp
 - "What has the Department of Energy forecasted that isn't open for applications yet?"
 - "Which open education grants don't require cost sharing?"
 - "Read opportunity [NUMBER] and list the due date, award ceiling, eligibility, and agency contact."
+- "Which open opportunities ask for a letter of intent, and when is each one due?"
 - "How many opportunities has this program posted each year, and when did the last one close?"
 - With USAspending connected: "Find an open rural health grant, then show which universities have won awards under the same CFDA number."
 
@@ -48,21 +49,24 @@ Tell your AI whether your school is public or private. Grants.gov lists them as 
 | Tool | What it does |
 |---|---|
 | `search_grants` | Search opportunities by keyword, agency, CFDA number, applicant type, category, status, dates, award ceiling, and cost sharing |
-| `get_grant` | Read one opportunity in full: description, dates, who can apply, award amounts, cost sharing, agency contact, and its Grants.gov link |
+| `get_grant` | Read one opportunity in full: description, dates, who can apply, award amounts, cost sharing, agency contact, its Grants.gov link, and the text of its attachments |
+| `search_attachments` | Search inside the attachments of open and forecasted opportunities, such as full announcements and instructions |
 | `summarize_grants` | Count opportunities by agency, applicant type, category, status, posted year, or CFDA number |
 | `get_data_status` | Check the date of the Grants.gov file in use, how many opportunities it holds, and its limitations |
 
 ## What the data covers
 
-The data comes from Grants.gov's public daily file. Each answer includes the file's date.
+Opportunity records come from Grants.gov's public daily file, and each answer includes the file's date. Attachments are read from Grants.gov on a schedule.
 
 **Included**
 - Opportunity records for grants, cooperative agreements, and other assistance: open, forecasted, closed, and archived
 - Descriptions, eligibility, CFDA numbers, award amounts as the agency entered them, cost sharing, and the agency's contact text and email (separate contact names and phone numbers for forecasts only)
 - Estimated dates for forecasts, which agencies can change
+- The text of attachments for open and forecasted opportunities, and of the NIH and NSF announcement pages some of them point to
 
 **Not included**
-- Attachments and application packages, which are on the opportunity's Grants.gov page. Keywords are not matched against attachments
+- Application packages, and attachments of closed and archived opportunities, which are on the opportunity's Grants.gov page
+- Announcements on other agency sites. The answer gives the link when the agency lists one
 - The end of very long titles and descriptions, which the file cuts off. The full text is on the opportunity's Grants.gov page
 - Award results. Use [USAspending MCP](https://1102tools.com/mcp/usaspending) for past awards
 - Changes made on Grants.gov after the current file came out
@@ -78,4 +82,4 @@ This server can't submit an application. You apply on Grants.gov. Confirm the du
 ---
 
 [Security](https://1102tools.com/security) · [Privacy](https://1102tools.com/privacy) · [All MCP servers](../../#local-or-hosted)<br>
-MIT licensed ([license](../../license)). Independently built and not affiliated with or endorsed by any federal agency.
+MIT licensed ([license](../../license)). Independently built and not affiliated with or endorsed by any federal agency. This product uses the Grants.gov API but is not endorsed or certified by the U.S. Department of Health and Human Services.

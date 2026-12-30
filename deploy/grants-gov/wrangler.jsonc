@@ -17,6 +17,14 @@
       "database_id": "200b9121-4348-4128-8a3d-54e626473986"
     }
   ],
+  // The text of attachments, one object per opportunity, read only while the origin server cannot
+  // answer (src/attachments.ts). THE BUCKET MUST EXIST BEFORE THIS DEPLOYS, or the deploy fails.
+  "r2_buckets": [
+    {
+      "binding": "ATTACHMENTS",
+      "bucket_name": "1102tools-grants-gov-attachments"
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
@@ -80,6 +88,14 @@
           "binding": "DB",
           "database_name": "grants-gov",
           "database_id": "200b9121-4348-4128-8a3d-54e626473986"
+        }
+      ],
+      // The text of attachments, one object per opportunity, read only while the origin server cannot
+      // answer (src/attachments.ts). THE BUCKET MUST EXIST BEFORE THIS DEPLOYS, or the deploy fails.
+      "r2_buckets": [
+        {
+          "binding": "ATTACHMENTS",
+          "bucket_name": "1102tools-grants-gov-attachments"
         }
       ],
       "durable_objects": {

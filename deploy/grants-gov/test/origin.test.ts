@@ -68,7 +68,7 @@ test("with the origin server up, tool calls are answered there and logged by too
 
 test("with the origin server down and no D1 to read, every tool says temporarily unavailable, in both eras, and Grants.gov is never asked", async () => {
   await withFetch(down, async urls => {
-    for (const [name, args] of [["search_grants", {}], ["get_grant", {opportunity_id: 1}], ["summarize_grants", {group_by: "agency"}], ["get_data_status", {}]] as const) {
+    for (const [name, args] of [["search_grants", {}], ["get_grant", {opportunity_id: 1}], ["summarize_grants", {group_by: "agency"}], ["search_attachments", {keywords: "x"}], ["get_data_status", {}]] as const) {
       const res = await index.fetch(call(name, args), env(), ctx);
       const {result} = await res.json() as any;
       assert.deepEqual([res.status, res.headers.get("X-1102tools-Backend"), result.isError, result.content[0].text], [200, "backup", true, UNAVAILABLE(name)]);
@@ -79,7 +79,7 @@ test("with the origin server down and no D1 to read, every tool says temporarily
     assert.equal((await (await index.fetch(modern, env(), ctx)).json() as any).result.content[0].text, UNAVAILABLE("get_data_status"));
     // The tool list and a caller's own mistake are still answered.
     const list = await (await index.fetch(post({jsonrpc: "2.0", id: 2, method: "tools/list"}), env(), ctx)).json() as any;
-    assert.equal(list.result.tools.length, 4);
+    assert.equal(list.result.tools.length, 5);
     assert.match((await (await index.fetch(call("search_grants", {limit: 0}), env(), ctx)).json() as any).result.content[0].text, /'limit' must be between 1 and 100/);
     assert.ok(urls.length > 0 && urls.every(url => url.startsWith("https://grants-gov-origin-")));
   });
@@ -94,7 +94,7 @@ test("/health is the origin server's when it is up, and 503 with the reason when
   await withFetch(down, async () => {
     const res = await index.fetch(health(), env(), ctx);
     const body = await res.json() as any;
-    assert.deepEqual([res.status, body.status, body.mode, body.tools, body.release_sha, body.origin.reason], [503, "error", "down", 4, "abc123", "origin_unreachable"]);
+    assert.deepEqual([res.status, body.status, body.mode, body.tools, body.release_sha, body.origin.reason], [503, "error", "down", 5, "abc123", "origin_unreachable"]);
   });
   // The origin server is up, but its database isn't loaded.
   await withFetch(async () => new Response('{"status":"error"}', {status: 503, headers: {"Content-Type": "application/json"}}), async () => {
