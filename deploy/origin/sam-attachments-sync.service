@@ -1,7 +1,7 @@
 [Unit]
 Description=Extract text from new SAM.gov notice attachments into R2 (rolling 90 days)
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target attachment-originals-folders.service
+After=network-online.target attachment-originals-folders.service
 # The data folder (/var/lib/sam-attachments) links to the NVMe data volume (/mnt/fast, nofail). Pull the
 # mount in but do not require it: without it the run fails (no state, no .env) and the failure alerts.
 WantsMountsFor=/mnt/fast
@@ -19,7 +19,7 @@ Group=origin
 Environment=SAM_ATTACHMENTS_DIR=/var/lib/sam-attachments
 WorkingDirectory=/var/lib/sam-attachments
 # update.sh keeps /opt/mcp-origin/sync/sam-attachments-sync.py at main's deploy/origin/sam-attachments/sync.py.
-# uv keeps the extraction libraries in the run user's cache (~/.cache/uv), as the crontab did. olefile and xlrd
+# uv keeps the extraction libraries in a cache of this job's own (CacheDirectory). olefile and xlrd
 # (pure Python) read Word and Excel 97-2003 files; without them those files are labeled skipped, never read.
 ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/sam-attachments-sync.py --days 7
 # Exit 3: the run finished but status.json says ok:false (nothing uploaded from changed notices, the
@@ -33,8 +33,45 @@ TimeoutStartSec=3h30min
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
+MemoryMax=4G
+# A file that takes too much memory ends the process reading it, not the run.
+OOMPolicy=continue
+UMask=0022
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=UV_CACHE_DIR=/var/cache/sam-attachments/uv
+Environment=UV_NO_CONFIG=1
+Environment=HOME=/var/cache/sam-attachments
+# The daily Grants.gov load, its attachments job and the USAspending update have this time to themselves.
+Environment=SAM_ATTACHMENTS_QUEUE_QUIET_UTC=10:15-11:30
+# Kept as long as their text; class Originals in sam-attachments/sync.py says when none are added.
+Environment=ATTACHMENT_ORIGINALS_DIR=/mnt/fast/attachment-originals/sam-gov
+Environment=ATTACHMENT_ORIGINALS_CAP_GB=200
+# The files this job opens were written by others. As in grants-gov-attachments-sync.service, it can write to its own
+# folders and nothing else (the db folder holds the copy the server answers from), and sees no other service's data
+# or code, no home folder and no container socket.
+CacheDirectory=sam-attachments
+ProtectSystem=strict
+ProtectHome=true
+TemporaryFileSystem=/var/lib:ro /mnt:ro /srv:ro /opt:ro
+BindPaths=/var/lib/sam-attachments /var/lib/sam-history/db
+BindPaths=-/mnt/fast/attachment-originals/sam-gov
+BindReadOnlyPaths=/opt/mcp-origin/sync
+InaccessiblePaths=-/run/docker.sock -/run/docker -/run/containerd -/run/dbus -/etc/mcp-origin -/etc/sam-history -/etc/cloudflared -/var/log
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+PrivateDevices=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=

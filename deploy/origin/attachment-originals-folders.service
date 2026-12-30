@@ -1,0 +1,19 @@
+[Unit]
+Description=Make the folders the attachments jobs keep original files in
+# Started by both jobs, whose sandbox hides the volume's root from them. Without the volume it does nothing, so
+# the files never land on the system disk; the jobs then run and keep none (status.json: originals.keeping).
+WantsMountsFor=/mnt/fast
+ConditionPathIsMountPoint=/mnt/fast
+
+[Service]
+AllowedCPUs=12-19
+Type=oneshot
+# As root: the volume's root is root's. The folders go to the account the jobs run as, and only it can open them.
+ExecStart=/usr/bin/install -d -m 0700 /mnt/fast/attachment-originals/sam-gov /mnt/fast/attachment-originals/grants-gov
+ExecStart=/usr/bin/chown --reference=/opt/mcp-origin/sync /mnt/fast/attachment-originals/sam-gov /mnt/fast/attachment-originals/grants-gov
+ProtectSystem=strict
+ReadWritePaths=/mnt/fast
+ProtectHome=true
+PrivateNetwork=true
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE

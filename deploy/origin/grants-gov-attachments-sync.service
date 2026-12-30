@@ -1,8 +1,8 @@
 [Unit]
 Description=Fetch the text of new and changed Grants.gov attachments for the hosted Grants.gov server
-Wants=network-online.target
+Wants=network-online.target attachment-originals-folders.service
 # A start waits for a daily load or an update of this server that is running.
-After=network-online.target grants-gov-sync.service mcp-origin-update.service
+After=network-online.target attachment-originals-folders.service grants-gov-sync.service mcp-origin-update.service
 # The Cloudflare token (LoadCredential) is in the SAM.gov attachments job's folder, a link to the data volume.
 WantsMountsFor=/mnt/fast
 # Off until it is set up: its folder must exist. A new timer installed by update.sh therefore starts
@@ -43,6 +43,9 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=UV_CACHE_DIR=/var/cache/grants-gov-attachments/uv
 Environment=UV_NO_CONFIG=1
 Environment=HOME=/var/cache/grants-gov-attachments
+# Kept as long as their text; class Originals in sam-attachments/sync.py says when none are added.
+Environment=ATTACHMENT_ORIGINALS_DIR=/mnt/fast/attachment-originals/grants-gov
+Environment=ATTACHMENT_ORIGINALS_CAP_GB=10
 # The files this job opens were written by others. It can write to its own folders and nothing else, sees no
 # other service's data or code, no home folder and no container socket, and of the credentials only this one.
 CacheDirectory=grants-gov-attachments
@@ -51,6 +54,7 @@ ProtectSystem=strict
 ProtectHome=true
 TemporaryFileSystem=/var/lib:ro /mnt:ro /srv:ro /opt:ro
 BindPaths=/var/lib/grants-gov-copy/attachments /var/lib/grants-gov-copy/db
+BindPaths=-/mnt/fast/attachment-originals/grants-gov
 BindReadOnlyPaths=/opt/mcp-origin/sync
 InaccessiblePaths=-/run/docker.sock -/run/docker -/run/containerd -/run/dbus -/etc/mcp-origin -/etc/sam-history -/etc/cloudflared -/var/log
 NoNewPrivileges=true

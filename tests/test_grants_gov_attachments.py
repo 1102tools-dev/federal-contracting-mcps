@@ -1413,3 +1413,37 @@ def test_the_scripts_are_found_side_by_side_as_the_server_has_them(tmp_path) -> 
     module = importlib.util.module_from_spec(found)
     found.loader.exec_module(module)
     assert Path(module.sam.__file__).parent == Path(module.loader.__file__).parent == tmp_path
+
+
+def test_originals_are_kept_with_their_text(setup, monkeypatch, tmp_path) -> None:
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    monkeypatch.setattr(job.sam, "ORIGINALS_DIR", str(folder))
+    monkeypatch.setattr(job.sam, "ORIGINALS_CAP_BYTES", 10**9)
+    monkeypatch.setattr(job.sam, "_root_device", lambda: -1)
+    monkeypatch.setattr(job.sam, "ORIGINALS_MIN_FREE", 0.0)
+    for number in (1, 2):
+        setup.grant(number)
+    setup.site.add(1, 11, "a.pdf", pdf(WORDS))
+    setup.site.add(1, 12, "b.zip", zipped(x__txt=WORDS.encode()))
+    setup.site.add(1, 13, "logo.dat", b"\x00" * 50)  # no text: not kept
+    setup.site.add(2, 21, "a.pdf", setup.site.files[11][0])
+    assert setup.run() == 0
+    assert sorted(p.name for p in folder.iterdir()) == sorted(row[0] for row in setup.state("SELECT file_id FROM files"))
+    assert {p.read_bytes() for p in folder.iterdir()} == {setup.site.files[11][0], setup.site.files[12][0]}
+    size = sum(p.stat().st_size for p in folder.iterdir())
+    assert setup.status()["originals"] == {"kept": 2, "bytes": size, "cap_bytes": 10**9, "keeping": True}
+    # Gone from Grants.gov: the original goes with the text, a week after it was kept at the earliest.
+    setup.site.folders[1]["Full Announcement"].remove(12)
+    for p in folder.iterdir():
+        job.os.utime(p, (0, 0))
+    setup.next_day()
+    setup.grant(1, last_updated="2026-12-30")
+    assert setup.run() == 0
+    assert [p.read_bytes() for p in folder.iterdir()] == [setup.site.files[11][0]] and setup.status()["originals"]["kept"] == 1
+    # Not to be written: the run is fine all the same.
+    monkeypatch.setattr(job.sam, "ORIGINALS_DIR", str(tmp_path / "missing"))
+    setup.site.add(2, 22, "c.pdf", pdf(WORDS * 2))
+    setup.next_day()
+    setup.grant(2, last_updated="2026-12-31")
+    assert setup.run() == 0 and setup.status()["originals"]["keeping"] is False
