@@ -430,6 +430,61 @@ def test_a_page_that_cannot_be_read_stays_a_pointer_with_its_link(setup, change,
     assert setup.site.count("/pubs/") == 0 and setup.site.count("example.org") == 0
 
 
+GUIDE = "grants.nih.gov/grants/guide/pa-files/PAR-1.html"
+
+
+@pytest.mark.parametrize("agency", ["HHS-NIH11", "HHS-FDA"])  # the Guide carries FDA's announcements too
+def test_an_opportunity_without_files_that_links_to_the_nih_guide_gets_its_page(setup, agency) -> None:
+    setup.grant(1, top_agency_code="HHS", agency_code=agency, more_info_url=NIH_LINK)
+    setup.site.pages[GUIDE] = (200, page(WORDS, "PAR-1: Hatcheries"))
+    assert setup.run() == 0
+    assert setup.rows(1) == [(f"https://{GUIDE}", "nih_guide", "text", None)]
+    assert setup.read("SELECT position, name, url, folder FROM attachments") == [(0, "PAR-1: Hatcheries", f"https://{GUIDE}", None)]
+    assert setup.bundle(1)["attachments"][0]["text"] == WORDS.strip()
+    assert setup.site.count("robots.txt") == 1
+    setup.next_day()
+    assert setup.run() == 0 and setup.site.asked == []
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda site: site.robots.update({"grants.nih.gov": "User-agent: *\nDisallow: /grants/guide/\n"}), "blocked_by_site_rules"),
+    (lambda site: site.pages.update({GUIDE: (302, "https://example.org/x")}), "points_to_other_site"),
+    (lambda site: site.pages.update({GUIDE: (302, "/funding")}), "page_not_read"),
+    (lambda site: site.pages.clear(), "page_not_read"),
+    (lambda site: site.broken.update({"PAR-1": 503}), "page_not_read"),
+])
+def test_an_nih_link_that_cannot_be_read_stays_a_pointer_with_its_link(setup, change, reason) -> None:
+    setup.grant(1, top_agency_code="HHS", more_info_url=NIH_LINK)
+    setup.site.pages[GUIDE] = (200, page(WORDS, "PAR-1: Hatcheries"))
+    change(setup.site)
+    assert setup.run() == 0
+    assert setup.rows(1) == [(NIH_LINK, "nih_guide", "pointer", reason)]
+    assert setup.read("SELECT url FROM attachments") == [(NIH_LINK,)] and setup.site.count("example.org") == 0
+
+
+def test_an_nih_link_is_not_followed_beside_files_or_outside_the_guide(setup) -> None:
+    setup.grant(1, top_agency_code="HHS", more_info_url=NIH_LINK)
+    setup.site.add(1, 10, "a.txt", b"the announcement itself")
+    setup.grant(2, top_agency_code="HHS", more_info_url="https://grants.nih.gov/funding/index.htm")
+    assert setup.run() == 0
+    assert setup.rows(1) == [("10", "grants_gov", "text", None)] and setup.rows(2) == []
+    assert setup.site.count("nih.gov") == 0
+
+
+def test_links_are_followed_at_the_next_run_for_opportunities_already_listed(setup, monkeypatch) -> None:
+    for number in (1, 2):
+        setup.grant(number, top_agency_code="HHS", more_info_url=NIH_LINK if number == 1 else None)
+    setup.site.pages[GUIDE] = (200, page(WORDS, "PAR-1: Hatcheries"))
+    with monkeypatch.context() as before:
+        before.setattr(job.Run, "link_source", classmethod(lambda cls, wanted: None))
+        assert setup.run() == 0 and setup.rows(1) == []
+    setup.now += dt.timedelta(hours=6)  # even with the same daily file
+    assert setup.run() == 0
+    assert setup.site.count(job.LISTING_URL) == 1 and setup.rows(1)[0][1:3] == ("nih_guide", "text")
+    setup.next_day()
+    assert setup.run() == 0 and setup.site.asked == []
+
+
 def test_text_of_a_page_stays_while_its_site_is_down(setup) -> None:
     nsf(setup)
     setup.run()
