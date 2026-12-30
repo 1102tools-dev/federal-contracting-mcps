@@ -52,7 +52,7 @@ const CALLS: [string, object][] = [
   search({}), search({keywords: "", agency: " ", assistance_listing: ""}), search({agency: "Atlantis"}), search({agency: "NIH"}), search({agency: "Water"}), search({agency: "Office"}), search({agency: "ED"}), search({agency: "NCI"}), search({agency: "NIH and DOE"}), search({agency: "Oceani"}),
   search({agency: "Bureau of Oce"}), search({agency: "'quoted' \"both\"\nlines"}),
   search({keywords: "grants for cancer"}), search({keywords: "cancer -lung"}), search({keywords: "cancer OR lung | heart NEAR brain"}), search({keywords: "cancer|lung"}),
-  ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer'].map(keywords => search({keywords})),
+  ...["ab* cancer", "title:cancer", "COVID -19", "cancer not lung", "can*cer", "cancer NOT", '"cancer', "don't stop cancer", '"cancer* research"', "cancer zebra"].map(keywords => search({keywords})),
   search({eligibility: ["06"]}), search({closing_from: "2026-12-29"}), search({min_award_ceiling: 1}), search({limit: 1}), search({offset: 5000, limit: 100, statuses: ALL}),
   search({offset: 50, keywords: "cancer"}), search({statuses: ["forecasted"]}), search({keywords: "LONG"}),
   ...[101, 103, 105, 8000, 8001].map((opportunity_id): [string, object] => ["get_grant", {opportunity_id}]), ["get_grant", {opportunity_number: "SAME-1"}], ["get_grant", {opportunity_number: "dup-1"}],
@@ -60,7 +60,7 @@ const CALLS: [string, object][] = [
   ["get_data_status", {}],
   ...[{attachment_index: 0}, {attachment_index: 2}, {attachment_filename: "ANNOUNCEMENT.pdf"}, {attachment_index: 1, attachment_offset: 90_000}].map((args): [string, object] => ["get_grant", {opportunity_id: 101, ...args}]),
   ["get_grant", {opportunity_id: 106}], ["get_grant", {opportunity_id: 109}],
-  ...["lobbying certification", "telehealth -lung"].map((keywords): [string, object] => ["search_attachments", {keywords}]),
+  ...["lobbying certification", "telehealth -lung", "telehealth zebra"].map((keywords): [string, object] => ["search_attachments", {keywords}]),
 ];
 /** Where attachments are read from: a finished run, one with two versions of an announcement, one laid out in a way not known, one from before opportunity 101 changed, none yet, a file that fails, and no file to search. */
 const fail = () => { throw new Error("unreadable"); };

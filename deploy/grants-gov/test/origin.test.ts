@@ -116,6 +116,7 @@ const CALLS: [string, Record<string, unknown>][] = [
   ["get_data_status", {}], ["get_grant", {opportunity_id: 101}], ["get_grant", {opportunity_number: "dup-1"}], ["get_grant", {opportunity_id: 999}],
   ["search_grants", {}], ["search_grants", {keywords: "research"}], ["search_grants", {agency: "HHS", statuses: ["posted", "closed", "archived", "forecasted"], sort: "newest"}],
   ["search_grants", {assistance_listing: "93", eligibility: ["06"]}], ["search_grants", {limit: 0}],
+  ...["I'm looking for grants for cancer", "opportunity number DE-FOA-0009001", "cost share", '"center* for research"', "health IT", "cancer zebra"].flatMap((keywords): [string, Record<string, unknown>][] => [["search_grants", {keywords}], ["summarize_grants", {keywords, group_by: "agency"}]]),
   ...["agency", "sub_agency", "funding_instrument", "eligibility", "category", "status", "posted_year", "assistance_listing"].map((group_by): [string, Record<string, unknown>] => ["summarize_grants", {group_by}]),
 ];
 

@@ -27,8 +27,9 @@ export const NOTES = {
   keywords_or_ignored: /^(?:OR|NEAR|\|)(?: and (?:OR|NEAR|\|))* (?:was|were) ignored in keywords: every word must match\./,
   keywords_symbol_ignored: new RegExp([
     /^\* was ignored after "/, /^\*, \?, \^ and ~ were ignored /, /^[A-Za-z_]+: was ignored in keywords: /, /^"[^"]*" was read as "[^"]*", a number to look for; /,
-    /^"not" was left out of the search\./, /^NOT was ignored at the end of keywords: /, /^A quotation mark in keywords has no partner, /,
-  ].map(pattern => pattern.source).join("|")),
+    /^"(?:not|\p{L}+n't)" was left out of the search\./u, /^NOT was ignored at the end of keywords: /, /^A quotation mark in keywords has no partner, /,
+  ].map(pattern => pattern.source).join("|"), "u"),
+  keywords_none_matched: /^Nothing matched: every word in keywords is required/,
   attachments_not_searched: /^Keywords here are matched against titles, [^]*, not attachments\./,
   // Other filters
   listing_blank: /^assistance_listing was blank, /,

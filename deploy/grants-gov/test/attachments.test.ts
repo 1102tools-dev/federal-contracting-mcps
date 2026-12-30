@@ -220,6 +220,29 @@ test("with a word and a phrase in quotes, the snippet and match_offset are at th
   for (const keywords of ["tribal", 'tribal -"zebra stripes"', 'tribal NOT "zebra stripes"']) assert.equal((await search({keywords}, env)).results[0].attachments[0].match_offset, 0, keywords);
 });
 
+test("a quoted phrase found by its plural or another spelling: the snippet and match_offset are at the wording the text has", async () => {
+  for (const [keywords, wording] of [['tribal "letter of intent"', "Letters of intent are due"], ['tribal "letters of intent"', "A letter of intent is due"], ['tribal "institution of higher education"', "Institutions of higher education may apply"],
+    ['tribal "SF-424"', "Send the SF424 form"], ['tribal "SF424 form"', "Send the SF-424 form"], ['tribal "nonprofit organization"', "Non-profit organizations may apply"], ['tribal "cost share"', "Cost sharing is required"],
+    ['tribal "cost sharing requirement"', "The cost-share requirements apply"], ['tribal "$25,000"', "Up to 25000 each"], ['tribal "10% de minimis"', "The 10 percent de minimis rate"], ['tribal "letter* of intent"', "Letters of intent are due"],
+    ['tribal "health care" "letter of intent"', "Healthcare letters of intent are due"]] as const) {
+    const env = over([one(`Tribal lands, tribal governments and tribes. ${"Filler words. ".repeat(300)}\u{1F600} ${wording}. ${"More words. ".repeat(300)}`)]);
+    const {results: [result]} = await search({keywords}, env);
+    const [file] = result.attachments;
+    assert.ok(file.snippet.includes(wording), `${keywords}: ${file.snippet}`);
+    assert.ok(file.match_offset > 3000, keywords);
+    const {attachment_text} = await data("get_grant", {opportunity_id: 101, attachment_index: file.position, attachment_offset: file.match_offset, attachment_max_chars: 400}, env);
+    assert.equal(attachment_text.text.replace(/\s+/g, " ").indexOf(file.snippet.replaceAll("...", "").trim()), 0, `${keywords}: the text from match_offset starts with the snippet`);
+  }
+});
+
+test("the longest quoted keywords still get their snippets", async () => {
+  const env = over([one(`Tribal lands. ${"Filler words. ".repeat(100)}Letters of intent for non-profit K-12 health care, SF-424. Cost sharing.`)]);
+  for (const keywords of [`"letter of intent" ${'"cost share" "SF-424" "K-12" "nonprofit" '.repeat(6)}`.slice(0, 298), '"letter of intent for nonprofit K12 healthcare"']) {
+    const [{attachments: [file]}] = (await search({keywords}, env)).results;
+    assert.match(file.snippet, /Letters of intent for non-profit K-12/, keywords);
+  }
+});
+
 test("match_offset is right in a text with control characters, which the snippet leaves out", async () => {
   const before = `${"Filler\u0003 words\u0001 here\u0002. ".repeat(200)}`;
   const env = over([one(`${before}The point\u0003scale at the end of the school year. ${"More words. ".repeat(200)}`)]);
