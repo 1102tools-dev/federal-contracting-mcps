@@ -1,6 +1,6 @@
 """Hardened read-only SQLite HTTP query server for SAM.gov notices: the 6-year archive (/query), the
 active notices (/notices/query), attachment text (/attachments/<key>) and the search index over that text
-(/attachments-index/query, built by sam_attachments_index.py).
+(/notices/query with the header X-Database: attachments-index; built by sam_attachments_index.py).
 
 sam-history-sync loads the notices and the archive from the same SAM.gov file; sam-attachments-sync saves
 the attachment text. A copy not confirmed within COPY_MAX_AGE_SECONDS (its jobs have been failing, or this
@@ -39,8 +39,9 @@ RELEASE_SHA = os.environ.get("RELEASE_SHA", "development")
 QUERY_TIMEOUT_SECONDS = float(os.environ.get("SAM_HISTORY_TIMEOUT_SECONDS", "10.0"))
 MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_MAX_CONCURRENT", "8"))
 FAST_MAX_CONCURRENT = int(os.environ.get("SAM_HISTORY_FAST_MAX_CONCURRENT", "8"))
-# Attachment searches have slots of their own, so they never take one from the archive or the notices.
-INDEX_MAX_CONCURRENT = int(os.environ.get("SAM_INDEX_MAX_CONCURRENT", "4"))
+# Attachment searches run one at a time, beside the slots of the archive and the notices: with one, notice searches keep
+# their speed however many are asked for (measured: 95 in 100 within 2.4 ms, 2.1 without any; with four, 4.6).
+INDEX_MAX_CONCURRENT = int(os.environ.get("SAM_INDEX_MAX_CONCURRENT", "1"))
 INDEX_TIMEOUT_SECONDS = float(os.environ.get("SAM_INDEX_TIMEOUT_SECONDS", "4.0"))
 MAX_BATCH_STMTS = 16
 MAX_PARAMS = 500
@@ -798,6 +799,9 @@ async def query(request: Request) -> Response:
 
 
 async def notices_query(request: Request) -> Response:
+    # On this path, which the gateway already sends here, so the index needs no route of its own there.
+    if request.headers.get("x-database") == "attachments-index":
+        return await index_query(request)
     started = time.monotonic()
     request.state.db = "notices"
     if _copy_current(NOTICES_DB_PATH):
@@ -945,7 +949,6 @@ app = Starlette(
         Route("/health", health, methods=["GET"]),
         Route("/query", query, methods=["POST"]),
         Route("/notices/query", notices_query, methods=["POST"]),
-        Route("/attachments-index/query", index_query, methods=["POST"]),
         Route("/attachments/{key:path}", attachment, methods=["GET"]),
     ],
     lifespan=lifespan,

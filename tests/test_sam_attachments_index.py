@@ -254,7 +254,7 @@ def test_the_query_server_answers_from_it(served, tmp_path, monkeypatch):
     monkeypatch.setattr(srv, "NOTICES_DB_PATH", str(tmp_path / "sam-notices.sqlite"))
     monkeypatch.setattr(srv, "DB_PATH", str(tmp_path / "none.sqlite"))
 
-    def ask(sql, *params):
+    def ask(sql, *params, headers=((b"x-database", b"attachments-index"),)):
         out = {"body": b""}
 
         async def receive():
@@ -264,8 +264,8 @@ def test_the_query_server_answers_from_it(served, tmp_path, monkeypatch):
             out["status"] = message.get("status", out.get("status"))
             out["body"] += message.get("body", b"")
 
-        path = "/attachments-index/query"
-        asyncio.run(srv.app({"type": "http", "method": "POST", "path": path, "raw_path": path.encode(), "query_string": b"", "headers": [],
+        path = "/notices/query"
+        asyncio.run(srv.app({"type": "http", "method": "POST", "path": path, "raw_path": path.encode(), "query_string": b"", "headers": list(headers),
                              "http_version": "1.1", "scheme": "http", "server": ("x", 1), "client": None, "root_path": ""}, receive, send))
         return out["status"], json.loads(out["body"])
 
@@ -290,6 +290,10 @@ def test_the_query_server_answers_from_it(served, tmp_path, monkeypatch):
     # At a cut the phrase is in both passages, and counts in one.
     assert [len(json.loads(row["spans"])) for row in cut] == [0, 2]
     assert ask("SELECT o.naics_code FROM notices x JOIN opportunities o ON o.notice_id = x.notice_id") == (200, {"results": [{"naics_code": "541512"}]})
+
+    # Without the header the same path is the notices', and neither reads the other's tables.
+    assert ask("SELECT count(notice_id) AS n FROM opportunities", headers=())[1] == {"results": [{"n": 1}]}
+    assert ask("SELECT key FROM meta", headers=())[0] == 400
 
     for refused in ("DELETE FROM texts", "SELECT * FROM sqlite_master", "SELECT load_extension('x')", "PRAGMA journal_mode"):
         assert ask(refused)[0] in (400, 403), refused

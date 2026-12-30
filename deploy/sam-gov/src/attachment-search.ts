@@ -11,7 +11,9 @@ type BoxEnv = Parameters<typeof noticesOriginEnabled>[0];
 /** The index's layout this code reads (SCHEMA_VERSION in the job). */
 const SCHEMA_VERSION = "1";
 /** Longer than any search takes; the origin server gives up a little sooner. */
-export const INDEX_TIMEOUT_MS = 5_000;
+export const INDEX_TIMEOUT_MS = 7_000;
+/** The origin server runs one attachment search at a time; the others wait in line this long. */
+const BUSY_WAIT_MS = 6_000;
 /** A passage's id is its text's number times this, plus its place in the text. */
 const PER_TEXT_BITS = 16;
 /** Around each match. Spelled out, since a text can hold any single character. MATCH_OPEN and MATCH_CLOSE in the server. */
@@ -25,8 +27,10 @@ export const ATTACHMENT_SEARCH_UNAVAILABLE = "[PLACEHOLDER: attachment search un
 /** The index, or undefined when there is none to ask now. */
 export function attachmentIndexDb(env: BoxEnv, headers?: Record<string, string>): Database | undefined {
   if (!noticesOriginEnabled(env) || Date.now() < boxHealth.downUntil) return undefined;
-  return createRemoteHistoryDb(env.HISTORY_ORIGIN_URL!.trim().replace(/\/+$/, "") + "/attachments-index", env.ORIGIN_SECRET!, {
-    timeoutMs: INDEX_TIMEOUT_MS, fetchImpl: env.NOTICES_ORIGIN_FETCH, headers,
+  // The notices' own path; the header chooses the index (notices_query in deploy/origin/sam-history/server.py). A server that
+  // does not know it yet has no such tables and refuses the query.
+  return createRemoteHistoryDb(env.HISTORY_ORIGIN_URL!.trim().replace(/\/+$/, "") + "/notices", env.ORIGIN_SECRET!, {
+    timeoutMs: INDEX_TIMEOUT_MS, busyWaitMs: BUSY_WAIT_MS, fetchImpl: env.NOTICES_ORIGIN_FETCH, headers: {...headers, "X-Database": "attachments-index"},
   });
 }
 

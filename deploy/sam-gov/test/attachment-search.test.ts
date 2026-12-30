@@ -178,14 +178,21 @@ test("across notices: files past those shown are named", async () => {
 
 test("the origin server not answering is said, never shown as no matches", async () => {
   const terms = attachmentTerms("x");
-  const env = (answer: () => Response | Promise<Response>) => ({NOTICES_ORIGIN: "on", HISTORY_ORIGIN_URL: "https://origin.test/", ORIGIN_SECRET: "s", NOTICES_ORIGIN_FETCH: (async (url: any) => {asked.push(String(url)); return answer();}) as typeof fetch});
+  const env = (answer: () => Response | Promise<Response>) => ({NOTICES_ORIGIN: "on", HISTORY_ORIGIN_URL: "https://origin.test/", ORIGIN_SECRET: "s", NOTICES_ORIGIN_FETCH: (async (url: any, init: any) => {asked.push(`${url} ${init.headers["X-Database"]}`); return answer();}) as typeof fetch});
   let asked: string[] = [];
   const ask = async (e: ReturnType<typeof env>) => [await insideNotice(attachmentIndexDb(e), {noticeId: A, terms}), await acrossNotices(attachmentIndexDb(e), {terms, active: every, limit: 1, offset: 0})];
   assert.equal(attachmentIndexDb({...env(() => Response.json({})), NOTICES_ORIGIN: "off"}), undefined);
 
   // No index yet, or not kept up: the next search asks again, and notice searches are not turned away from the server.
   for (const found of await ask(env(() => Response.json({error: "x"}, {status: 503})))) assert.equal(found.state, "unavailable");
-  assert.deepEqual([asked, boxHealth.downUntil], [["https://origin.test/attachments-index/query", "https://origin.test/attachments-index/query"], 0]);
+  assert.deepEqual([asked, boxHealth.downUntil], [["https://origin.test/notices/query attachments-index", "https://origin.test/notices/query attachments-index"], 0]);
+  // A server from before the index has no such tables.
+  for (const found of await ask(env(() => Response.json({error: "no such table: meta"}, {status: 400})))) assert.equal(found.state, "unavailable");
+  // Busy: it waits in line.
+  let busy = 1;
+  const waited = await insideNotice(attachmentIndexDb(env(() => (busy-- > 0 ? Response.json({error: "Origin busy; try again shortly."}, {status: 503})
+    : Response.json({batch: [{results: [{key: "schema_version", value: "1"}]}, {results: []}, {results: []}, {results: []}]})))), {noticeId: A, terms});
+  assert.equal(waited.state, "ok");
 
   asked = [];
   for (const found of await ask(env(() => {throw new TypeError("no route");}))) assert.equal(found.state, "unavailable");
