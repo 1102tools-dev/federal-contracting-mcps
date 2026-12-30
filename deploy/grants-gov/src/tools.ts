@@ -197,6 +197,8 @@ interface Query {
   conditions: Condition[];
   statuses: string[];
   notes: Note[];
+  /** Notes for an answer with no matches. */
+  ifNone: Note[];
   /** With a minimum award ceiling: every other condition, to count what the missing ceilings left out. */
   unpriced: Condition[] | null;
   /** The agencies matched, if any were asked for. */
@@ -264,9 +266,10 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
     if (args[field] !== null && args[field].trim() === "") notes.push(note(code, `${field} was blank, so it was left out of the search.`));
   }
   let match: string | null = null;
+  let ifNone: Note[] = [];
   if (args.keywords !== null && args.keywords.trim() !== "") {
     const parsed = keywordQuery(args.keywords, ref.stemmed);
-    match = parsed.match;
+    ({match, ifNone} = parsed);
     notes.push(...parsed.notes);
   }
   const statuses: string[] = args.statuses;
@@ -313,7 +316,7 @@ function buildQuery(args: Row, ref: Reference, today: string, defaultStatuses: b
   const unpriced = args.min_award_ceiling > 0 ? [...conditions, NO_CEILING] : null;
   if (unpriced) where("g.award_ceiling >= ?", args.min_award_ceiling);
   if (defaultStatuses) notes.push(note("default_statuses", 'Only open (posted) and forecasted opportunities are included; set statuses to include "closed" or "archived" ones.'));
-  return {match, conditions, statuses, notes, unpriced, agency};
+  return {match, conditions, statuses, notes, ifNone, unpriced, agency};
 }
 
 /** "WHERE ..." and its values, keywords included as a condition on g.id. */
@@ -509,6 +512,7 @@ async function searchGrants(db: Database, raw: Record<string, unknown>): Promise
   const found = await readGrants(db, ids.results.map(row => row.id), SUMMARY_COLUMNS);
 
   const notes = [...staleNotes(ref.fileDate, today), ...query.notes, ...extraNotes(extras, counted)];
+  if (!total) notes.push(...query.ifNone);
   if (query.match !== null && total < FEW_MATCHES) notes.push(ATTACHMENTS_NOTE);
   const end = offset + found.length;
   const more = found.length > 0 && end < total;
@@ -603,7 +607,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
   const args = validateArgs("search_attachments", raw);
   const {limit, offset} = args;
   // The attachments' own index always holds whole words.
-  const {match, notes: keywordNotes} = keywordQuery(args.keywords, false, "attachments");
+  const {match, notes: keywordNotes, ifNone} = keywordQuery(args.keywords, false, "attachments");
   const today = easternToday();
   const ref = await reference(db);
   const nothing = (made: Note): Py => ({total_matches: null, returned: 0, offset, next_offset: null, attachments_read_at: null, data_as_of: ref.fileDate, results: [], notes: [made]});
@@ -635,7 +639,7 @@ async function searchAttachments(db: Database, raw: Record<string, unknown>, env
     ...staleNotes(ref.fileDate, today),
     ...(nextOffset !== null ? [note("more_pages", `Showing ${offset + 1} through ${end} of ${total}; call again with offset=${end} for more.`)] : []),
     ...(!page.length && total ? [note("offset_past_end", `offset ${offset} is past the last of ${total} matches.`)] : []),
-    ...keywordNotes, ...query.notes,
+    ...keywordNotes, ...query.notes, ...(total ? [] : ifNone),
     ...(repeats ? [note("attachments_shared", `${plural(repeats, "opportunity matches only through a file that is also attached to one", "opportunities match only through files that are also attached to ones")} ranked higher, such as a standard form; ${repeats === 1 ? "it comes" : "they come"} last.`)] : []),
     note("attachment_text_only", "Only the text of attachments is searched here, and many opportunities, most forecasts among them, have none. For titles and descriptions, use search_grants."),
   ];
@@ -717,7 +721,7 @@ async function summarizeGrants(db: Database, raw: Record<string, unknown>): Prom
     const covered = new Set(whole.filter(group => values.has(group.code)).flatMap(group => group.codes));
     other = [...counts].reduce((sum, [code, n]) => sum + (covered.has(code) ? 0 : n), 0);
   }
-  const notes = [...query.notes, ...extraNotes(extras, counted)];
+  const notes = [...query.notes, ...extraNotes(extras, counted), ...(total ? [] : query.ifNone)];
   if (rows.length > shown.length) {
     notes.unshift(note("more_groups", `Showing ${shown.length} of ${rows.length} groups; other_count is ${whole ? "how many opportunities are in none of them" : "the total of the rest"}. Raise top (up to 100) or narrow the filters to see more.`));
   }

@@ -97,6 +97,9 @@ function apart(joined: string): string | null {
   return match && `${match[1]} ${match[2]}`;
 }
 
+/** Text as the index splits it. */
+const wordsOf = (text: string): string[] => text.replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim().split(" ");
+
 /** The index splits words at punctuation, so "non-profit" is two words in it, and "COVID19" and "COVID-19" are
  * different. Returns the other spelling of a word, joined or apart. Joined words are taken apart where
  * letters meet digits, except where that leaves a lone letter beside a lone digit ("B2") or an "a" or "i":
@@ -115,11 +118,62 @@ function otherSpelling(parts: string[], hyphenated: boolean): string | null {
   return joined.length > 2 && letters && (letters === parts.length || (parts.length === 2 && digits === 1)) ? joined : null;
 }
 
+/** First parts taken off a joined word inside a longer phrase. Fewer than PREFIX: "research" is not "re search". */
+const PHRASE_PREFIX = /^(?:non|pre|post|multi|anti|sub)\p{L}{4,}$/u;
+/** At most this many compounds of one phrase are looked for in their other spelling. */
+const PHRASE_COMPOUNDS = 4;
+
+/** The other spellings of a quoted phrase: of the one compound it is ("SF-424", "nonprofit", "health care"), or of each compound
+ * in it and of all together ("non-profit organization", "SF-424 form", "FY 2026 budget"). */
+function phraseSpellings(phrase: string): string[] {
+  const pieces = phrase.split(/\s+/).map(piece => piece.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}\p{M}]+$/gu, "")).filter(Boolean);
+  const other = (piece: string) => otherSpelling(wordsOf(piece), HYPHENATED.test(piece));
+  if (pieces.length < 2) return pieces.flatMap(piece => other(piece) ?? []);
+  const found: {at: number; size: number; text: string}[] = [];
+  for (let i = 0; i < pieces.length && found.length < PHRASE_COMPOUNDS; i++) {
+    const [piece, next] = [pieces[i], pieces[i + 1] ?? ""];
+    const pair = (piece + next).toLowerCase();
+    if (/^\p{L}+$/u.test(piece) && (/^\p{L}+$/u.test(next) ? apart(pair)?.startsWith(`${piece.toLowerCase()} `) : piece.length < 5 && /^\p{N}{2,}$/u.test(next))) {
+      found.push({at: i++, size: 2, text: pair});
+      continue;
+    }
+    const plain = /^\p{L}+$/u.test(piece) && !PHRASE_PREFIX.test(piece.toLowerCase()) && !pluralForms(piece).some(form => COMPOUNDS.has(form));
+    const text = plain ? null : other(piece);
+    if (text) found.push({at: i, size: 1, text});
+  }
+  const written = (changes: typeof found) => {
+    const out = [...pieces];
+    for (const {at, size, text} of [...changes].reverse()) out.splice(at, size, text);
+    return out.join(" ");
+  };
+  return [...found.map(change => written([change])), ...(found.length > 1 ? [written(found)] : [])];
+}
+
+/** Stands for the comma inside a number: "25,000" is two words in the index, "25" and "000". */
+const COMMA = "\u0002";
+
+/** The other ways to write the numbers in a term: "$25,000" and "25000", and in a longer phrase "10% de minimis" and "10 percent
+ * de minimis". The index drops "%", so on its own "15%" is the word "15". */
+function numberForms(text: string): string[] {
+  const amount = (from: string) => from
+    .replace(/(?<![\p{L}\p{N}\p{M}.\u0002-])(?:[1-9]\d{3,11}|\d{1,3}(?:\u0002\d{3})+)(?![\p{L}\p{N}\p{M}\u0002-]|\.\d)/gu,
+      number => (number.includes(COMMA) ? number.replaceAll(COMMA, "") : number.replace(/\B(?=(?:\d{3})+$)/g, COMMA)));
+  const percent = (from: string) => (/\d ?(?:%|percent)$|^\d+ ?(?:%|percent)/i.test(from.trim()) && wordsOf(from.replace(/percent/i, "")).length < 2 ? from
+    : from.replace(/(?<=\d) ?(%|percent(?![\p{L}\p{N}]))/giu, (_, sign) => (sign === "%" ? " percent" : "%")));
+  return [amount(text), percent(text), percent(amount(text))].filter(form => form !== text);
+}
+
 /** Short terms written several ways, as the index splits each: "PhD" and "Ph.D.", "3D" and "3-D", "H1B" and "H-1B", "PreK" and "Pre-K". */
 const SHORT_FORMS = [["phd", "ph d"], ["3d", "3 d"], ["h1b", "h 1b"], ["prek", "pre k"]];
 
-/** An FTS5 string with the other ways to write a short term or 501(c)(3) in it. */
+/** One subject in two words: "cost share" and "cost sharing" find each other, in a longer phrase too. "Matching" is another word. */
+const COST_SHARE = /(?<=")cost ?shar(?:e|es|ed|ing)(?=[" ])|(?<= )cost shar(?:e|es|ed|ing)(?=[" ])/i;
+const COST_SHARES = ["cost share", "cost shares", "cost sharing", "cost shared", "costshare", "costsharing"];
+
+/** An FTS5 string with the other ways to write a short term, 501(c)(3) or "cost share" in it. */
 function spelled(string: string): string[] {
+  if (COST_SHARE.test(string)) return COST_SHARES.map(form => string.replace(COST_SHARE, form));
+  if (string.endsWith("*")) return [string];
   const tax = string.match(/(?<=[" ])501c(\d{1,2})(?=[" ])/);
   if (tax) return [`501 c ${tax[1]}`, tax[0], `501c ${tax[1]}`, `501 c${tax[1]}`].map(form => string.replace(tax[0], form));
   for (const forms of SHORT_FORMS) {
@@ -134,17 +188,21 @@ function spelled(string: string): string[] {
 /** Endings tried for word* on an index of word stems, where the typed letters may go past the stem. */
 const ENDINGS = ["e", "ed", "ing", "ion", "ions", "ional", "or", "er", "al", "y", "ies", "ity", "ment"];
 
-/** Every way to write one term, as FTS5 strings: plural and singular of its last word, its other spelling, and (`related`) the
- * words for the same subject. */
-function alternatives(parts: string[], other: string | null, prefix: boolean, stemmed: boolean, related = false): string[] {
-  const out = [parts, ...(other ? [other.split(" ")] : [])].flatMap(words => {
-    const start = words.slice(0, -1).map(word => `${word} `).join("");
+/** Every way to write one term, as FTS5 strings: plural and singular of its last word, its `others` (other spellings), and
+ * (`related`) the words for the same subject. `heads`: for a quoted phrase, also the plural and singular of the word in front
+ * of its first "of" or "for", where such a phrase takes its plural: "letters of intent", "requests for proposals". */
+function alternatives(parts: string[], others: string[], prefix: boolean, stemmed: boolean, {related = false, heads = false} = {}): string[] {
+  const out = [parts, ...others.map(wordsOf)].flatMap(words => {
     const last = words.at(-1)!;
-    if (!prefix) return pluralForms(last).map((form, i) => `"${start}${i ? form : last}"`);
-    return [`"${start}${last}"*`, ...(stemmed ? ENDINGS.map(ending => `"${start}${last}${ending}"`) : [])];
+    const head = heads ? words.findIndex((_, i) => i < words.length - 2 && /^(?:of|for)$/i.test(words[i + 1])) : -1;
+    const starts = (head < 0 ? [""] : pluralForms(words[head])).map((form, i) => words.slice(0, -1).map((word, at) => `${i && at === head ? form : word} `).join(""));
+    return starts.flatMap(start => {
+      if (!prefix) return pluralForms(last).map((form, i) => `"${start}${i ? form : last}"`);
+      return [`"${start}${last}"*`, ...(stemmed ? ENDINGS.map(ending => `"${start}${last}${ending}"`) : [])];
+    });
   });
   if (related && !prefix && parts.length === 1) out.push(...(SUBJECTS.get(parts[0].toLowerCase()) ?? []).filter(word => word !== parts[0].toLowerCase()).map(word => `"${word}"`));
-  return [...new Set(out.flatMap(string => (string.endsWith("*") ? [string] : spelled(string))))];
+  return [...new Set(out.flatMap(spelled))];
 }
 const anyOf = (list: string[]): string => (list.length > 1 ? `(${list.join(" OR ")})` : list[0]);
 
@@ -154,21 +212,38 @@ const FILLER = new Set(("a an the of for to in on at by with from and into about
 const GRANT_WORD = /^(?:grants?|funding|opportunity|opportunities)$/i;
 
 /** Words of a question or a request ("What grants are available for ..."), left out the same way. */
-const ASKING = new Set("what which who whom whose how where when why any there available am me you can could would should do does did".split(" "));
+const ASKING = new Set("what which who whom whose how where when why any there available am me you can could would should do does did they".split(" "));
 /** Typed in capitals among other words, these are names: the WHO. */
-const NAMES = /^(?:WHO|CAN|AM|ME|DO)$/;
+const NAMES = /^(?:WHO|CAN|AM|ME|DO|IT)$/;
 /** Left out only in keywords that begin or end as a question or a request, since each can be a subject. */
-const REQUEST = new Set("find show give tell list get help need want like know apply applying exist exists offer offered currently please seeking fund funds money".split(" "));
+const REQUEST = new Set("find show give tell list get help need want like know apply applying exist exists offer offered currently please seeking fund funds money it".split(" "));
+/** What is asked for when nothing else is: "how to apply", "what does it fund". */
+const ASKED = /^(?:apply|applying|funds?|money|help)$/i;
 const REQUEST_START = /^(?:what|which|who|whom|where|when|how|why|can|could|do|does|is|are|find|show|give|tell|i|we|please|looking|searching|seeking)$/i;
 /** Left out in front of "grants", "funding" or "opportunities": "upcoming grants for libraries". */
 const WHICH_GRANTS = /^(?:upcoming|current|open|active|new|latest|recent|federal|government)$/i;
 /** Left out in front of an assistance listing number: "ALN 10.310". */
 const LISTING_WORD = /^(?:alns?|cfdas?|assistance|listings?|numbers?|no)$/i;
+/** Left out in front of an opportunity number: "grant number R26AS00349", "FOA PAR-25-243". */
+const NUMBER_WORD = /^(?:numbers?|nos?|num|id|foas?|nofos?|nofas?|announcements?)$/i;
+/** An opportunity number: four digits or more, with letters or a hyphen, or five digits. Not COVID-19 or K-12. */
+const isNumber = ({parts, quoted, hyphenated}: Term) => {
+  const text = parts.join("");
+  const digits = text.replace(/\P{N}/gu, "").length;
+  return !quoted && digits > 3 && (parts.length === 1 || hyphenated) && (digits > 4 || hyphenated || digits < text.length);
+};
 
-/** Words a numeral or letter belongs to: "Phase I", "Title IV", "Part B", "Type 1". The two are looked for side by side, and I and 1 are the same. */
-const LABEL = /^(?:phase|title|part|subpart|type|tier|level|stage|section|track|category|class|round|year|grade|chapter|cohort|region|war)$/i;
+/** Words a numeral or letter belongs to: "Phase I", "Title IV", "Attachment B", "vitamin D", "Type 1". The two are looked for side by side, and I and 1 are the same. */
+const LABEL = new RegExp("^(?:phase|title|part|subpart|type|tier|level|stage|section|track|category|class|round|year|grade|chapter|cohort|region|war"
+  + "|appendix|attachment|exhibit|annex|enclosure|addendum|amendment|schedule|form|table|figure|volume|module|factor|criterion|goal|objective|priority|topic|step|task|option|component|group"
+  + "|vitamin|hepatitis|influenza)$", "i");
 const isLabel = (word: string) => word !== "" && pluralForms(word).some(form => LABEL.test(form));
 const NUMERAL = /^(?:[a-z]|[ivx]{2,4}|\d{1,2})$/i;
+/** Longer numbers of a law or a form: "Section 106", "Section 1557", "Part 200", "Form 990". */
+const LONG_NUMERAL = /^(?:sections? \d{3,4}|(?:parts?|forms?) \d{3})$/i;
+const isNumeral = (label: string, word: string) => NUMERAL.test(word) || LONG_NUMERAL.test(`${label} ${word}`);
+/** What follows the pronoun: "which form I need". */
+const AFTER_I = /^(?:am|need|want|have|can|could|should|would|will|must|may|do|did|use|fill|file|submit|apply|like)$/i;
 const ROMAN = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
 /** A numeral with its Roman or ordinary form: "I" and "1". */
 function numerals(numeral: string): string[] {
@@ -178,7 +253,7 @@ function numerals(numeral: string): string[] {
 
 /** A filler word that means something beside its neighbor: "hepatitis A", "Phase I", "land grant", "opportunity zones". */
 function meaningful(word: string, before: string, after: string, mixedCase: boolean): boolean {
-  if (/^i$/i.test(word)) return isLabel(before);
+  if (/^i$/i.test(word)) return isLabel(before) && !AFTER_I.test(after);
   if (/^a$/i.test(word)) return (word === "A" && ((mixedCase && before !== "") || isLabel(before))) || /^(?:hepatitis|vitamin|part|type|influenza|title)$/i.test(before);
   if (/^grants?$/i.test(word)) return /^(?:land|sea|space|block)$/i.test(before);
   if (/^opportunit/i.test(word)) return /^zones?$/i.test(after) || /^(?:equal|economic|educational|employment)$/i.test(before);
@@ -186,7 +261,7 @@ function meaningful(word: string, before: string, after: string, mixedCase: bool
 }
 
 /** Whether each of `words` ("" for a phrase or a compound) is one the search does not require. */
-function fillers(words: string[], listing: boolean[], mixedCase: boolean, question: boolean): boolean[] {
+function fillers(words: string[], listing: boolean[], numbered: boolean[], mixedCase: boolean, question: boolean): boolean[] {
   const small = (word: string) => FILLER.has(word.toLowerCase()) || (ASKING.has(word.toLowerCase()) && !(mixedCase && NAMES.test(word)));
   const request = question || REQUEST_START.test(words[0]) || (/^(?:search|look)$/i.test(words[0]) && /^for$/i.test(words[1] ?? ""));
   const out: boolean[] = [];
@@ -197,11 +272,12 @@ function fillers(words: string[], listing: boolean[], mixedCase: boolean, questi
     if (!word) out[i] = false;
     else if (small(word)) out[i] = !meaningful(word, before, after, mixedCase);
     else if (LISTING_WORD.test(word) && !last && (listing[i + 1] || (out[i + 1] && LISTING_WORD.test(after)))) out[i] = true;
+    else if (NUMBER_WORD.test(word) && !last && (numbered[i + 1] || (out[i + 1] && NUMBER_WORD.test(after)))) out[i] = true;
     else if (WHICH_GRANTS.test(word) && out[i + 1] && (GRANT_WORD.test(after) || WHICH_GRANTS.test(after))) out[i] = true;
     else if (/^(?:search|searching|look|looking)$/i.test(word)) out[i] = /^for$/i.test(after);
     else if (request && /^(?:open|upcoming|current)$/i.test(word)) out[i] = last || small(after);
     else if (request && word === "us") out[i] = /^(?:show|give|tell|help)$/i.test(before);
-    else out[i] = request && REQUEST.has(word.toLowerCase());
+    else out[i] = request && REQUEST.has(word.toLowerCase()) && !(mixedCase && NAMES.test(word));
   }
   return out;
 }
@@ -222,14 +298,27 @@ const HYPHENATED = new RegExp(`^[\\p{L}\\p{N}\\p{M}]+(?:[${DASH}\u2010\u2011][\\
 // A quoted phrase or an opening parenthesis (with a minus before it or not), a closing one or a bar, or a run of anything else up to a space or a separator.
 const TOKEN = new RegExp(`([${DASH}]?)["\u201c\u201d]([^"\u201c\u201d]*)["\u201c\u201d](\\*?)|([${DASH}]?\\(|[)|])|([^\\s"\u201c\u201d()|/\\\\,;+=<>\\[\\]{}]+)`, "g");
 
+const SYMBOLS_IGNORED = "*, ?, ^ and ~ were ignored inside or before a word in keywords; only a * at the end of a word works, for every word that starts that way.";
+
 /** Stands for the slash of a term slashed() keeps whole. */
 const SLASH = "\u0001";
 const SLASHED = /(?<![\p{L}\p{N}\p{M}/&]|[\p{L}\p{N}][-\u2010\u2011\u2013])[\p{L}\p{N}]+(?:\/[\p{L}\p{N}]+)+(?![\p{L}\p{N}\p{M}/&*]|[-\u2010\u2011\u2013][\p{L}\p{N}])/gu;
 /** NOT in a sentence, as Grants.gov titles have it: "THIS IS NOT A REQUEST FOR APPLICATIONS", "Clinical Trial NOT Allowed", "DO NOT APPLY". */
 const PLAIN_NOT = /(?<![\p{L}\p{N}])(?:NOT (?:A REQUEST|ALLOWED|[Aa]llowed)|DO NOT \p{L}+)(?![\p{L}\p{N}])/gu;
 
+/** Two words that are one term, read as if hyphenated. The first group loses its meaning with its filler word: "for profit" is
+ * not "profit". Not after "non", nor where "for" belongs to the word before it ("looking for"). */
+const KEPT = /(?<![\p{L}\p{N}])(?:(?<!(?<![\p{L}\p{N}])(?:non|look|looking|search|searching) )for profits?|in (?:kind|person)|at risk|on (?:campus|site|line|going)|cost shar(?:e|es|ed|ing))(?![\p{L}\p{N}\p{M}])/giu;
+
+/** "I'm", "we're", "they'd": the first word is what counts. */
+const CONTRACTED = /^(i|you|we|they|it|that|there|who|what|how|where)['\u2018\u2019\u02bc](?:m|re|ve|d|ll)$/iu;
+/** "don't", "doesn't", "can't": a "not" in a sentence. */
+const CONTRACTED_NOT = /^\p{L}+n['\u2018\u2019\u02bc]t$/iu;
+
 interface Term {
   parts: string[];
+  /** Other ways to write it, as text. */
+  others: string[];
   /** As typed, for notes. */
   shown: string;
   quoted: boolean;
@@ -245,8 +334,9 @@ interface Term {
 }
 
 /** `searched`: what the notes say is searched; every word must be in one attachment, and a word left out leaves out the attachment.
+ * `ifNone`: notes for an answer with no matches.
  * `stemmed`: the index in use still holds word stems (one built before the index held whole words). */
-export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities"): {match: string; notes: Note[]} {
+export function keywordQuery(keywords: string, stemmed = false, searched: "opportunities" | "attachments" = "opportunities"): {match: string; notes: Note[]; ifNone: Note[]} {
   const terms: Term[] = [];
   const ignored = new Set<string>();
   const notes: Note[] = [];
@@ -256,7 +346,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   let at = 0;
   const add = (text: string, quoted: boolean, prefix: boolean, minus: boolean, hyphenated = false) => {
     at++;
-    const parts = text.replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim().split(" ");
+    const parts = wordsOf(text);
     if (!parts[0]) return;
     // "NOT the lung" is about the lung.
     if (not && !quoted && parts.length === 1 && FILLER.has(parts[0].toLowerCase())) return;
@@ -265,7 +355,8 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       say("keywords_symbol_ignored", `* was ignored after ${JSON.stringify(parts.join(" "))}: it needs at least three letters or digits before it.`);
       star = false;
     }
-    terms.push({parts, shown: parts.join(" ") + (star ? "*" : ""), quoted, hyphenated, slashed: !quoted && text.includes(SLASH), prefix: star, excluded: minus || not || group, minus: minus && !not && !group, at});
+    const spellings = quoted ? phraseSpellings(text) : [otherSpelling(parts, hyphenated) ?? []].flat();
+    terms.push({parts, others: [...spellings, ...numberForms(text)], shown: parts.join(" ") + (star ? "*" : ""), quoted, hyphenated, slashed: !quoted && text.includes(SLASH), prefix: star, excluded: minus || not || group, minus: minus && !not && !group, at});
     not = false;
   };
 
@@ -274,11 +365,21 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
     .replace(/(?<![\p{L}\p{N}.])501 ?(?:\(c\)|c) ?(?:\((\d{1,2})\)|(\d{1,2}))(?:'?s)?(?![\p{L}\p{N}])/giu, (_, a, b) => `501c${a ?? b}`)
     .replace(/(?<![\p{L}\p{N}])ph(?:\. ?| )d(?:\.?s)?(?![\p{L}\p{N}])/giu, "PhD")
     .replace(PLAIN_NOT, match => match.toLowerCase().replaceAll(" ", "-"))
-    .replace(/(?<=\d),(?=\d{3})/g, ".").replace(/(?<![\p{L}\p{N}])not for profit(?![\p{L}\p{N}])/giu, match => match.replaceAll(" ", "-"));
+    .replace(/(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)/g, number => number.replaceAll(",", COMMA))
+    .replace(/(?<=\d)[- ](?:percent|per cent|pct)(?![\p{L}\p{N}])/giu, " percent")
+    // "CFDA#84.215" and "No.84.215".
+    .replace(/(?<=\p{L})#(?=[\p{L}\p{N}]*\d)|(?<=(?<![\p{L}\p{N}])(?:no|nos|num))\.(?=[\p{L}\p{N}]*\d)/giu, " ")
+    .replace(/(?<![\p{L}\p{N}])not for profit(?![\p{L}\p{N}])/giu, match => match.replaceAll(" ", "-"))
+    .replace(KEPT, match => match.replace(" ", "-"));
+  const asTyped = (part: string) => part.replaceAll(SLASH, "/").replaceAll(COMMA, ",");
   // A minus leaves a word out only at the start or after a space: in "(RCORP)-Technical" it is a dash.
   const opens = (index: number) => index === 0 || /[\s(]/.test(text[index - 1]);
   for (const {index, 1: minus, 2: phrase, 3: star, 4: mark, 5: typed} of text.matchAll(TOKEN)) {
     if (phrase !== undefined) {
+      const inside = phrase.replace(/[*\s]+$/, "");
+      const starred = [...new Set([...inside.matchAll(/([\p{L}\p{N}\p{M}]+)\*+(?=\s)/gu)].map(([, word]) => JSON.stringify(word)))];
+      if (starred.length) say("keywords_symbol_ignored", `* was ignored after ${starred.join(", ")}: in double quotes it works only at the end of the last word.`);
+      if (/(?<![\p{L}\p{N}\p{M}*])\*|\*(?=[\p{L}\p{N}\p{M}])/u.test(inside)) say("keywords_symbol_ignored", SYMBOLS_IGNORED);
       add(phrase, true, star !== "" || phrase.trimEnd().endsWith("*"), minus !== "" && opens(index));
       continue;
     }
@@ -306,7 +407,7 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       }
     }
     if (excluded && /^\p{N}/u.test(word)) {
-      say("keywords_symbol_ignored", `${JSON.stringify(typed.replaceAll(SLASH, "/"))} was read as ${JSON.stringify(word.replaceAll(SLASH, "/"))}, a number to look for; write NOT ${word.replaceAll(SLASH, "/")} to leave it out.`);
+      say("keywords_symbol_ignored", `${JSON.stringify(asTyped(typed))} was read as ${JSON.stringify(asTyped(word))}, a number to look for; write NOT ${asTyped(word)} to leave it out.`);
       excluded = false;
     }
     for (const piece of word.split(":")) {
@@ -321,9 +422,14 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
       // "R&D" is one term; "food&nutrition" is two.
       const joined = /^[^&]{1,3}&[^&]{1,3}$/.test(piece) ? [piece] : piece.split("&");
       for (const part of joined) {
-        const bare = part.replace(/^[^\p{L}\p{N}*]+|[^\p{L}\p{N}\p{M}*]+$/gu, "").replace(/['\u2019]s$/iu, "");
+        const bare = part.replace(/^[^\p{L}\p{N}*]+|[^\p{L}\p{N}\p{M}*]+$/gu, "").replace(/['\u2019]s$/iu, "").replace(CONTRACTED, "$1");
+        if (CONTRACTED_NOT.test(bare)) {
+          at++;
+          say("keywords_symbol_ignored", `"${bare.toLowerCase().replace(/.(?=t$)/u, "'")}" was left out of the search. To leave out a word, write -word or NOT word.`);
+          continue;
+        }
         const inner = bare.replace(/\*+$/, "");
-        if (/[*?^~]/.test(inner)) say("keywords_symbol_ignored", "*, ?, ^ and ~ were ignored inside or before a word in keywords; only a * at the end of a word works, for every word that starts that way.");
+        if (/[*?^~]/.test(inner)) say("keywords_symbol_ignored", SYMBOLS_IGNORED);
         add(inner, false, inner !== bare, excluded, HYPHENATED.test(inner) || inner.includes(SLASH));
       }
     }
@@ -346,24 +452,29 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   }
   const mixedCase = /\p{Ll}/u.test(keywords);
   const plain = (term: Term | undefined) => (term && !term.quoted && term.parts.length === 1 ? term.parts[0] : "");
-  const listing = wanted.map(({parts}) => parts.length === 2 && /^\d{2}$/.test(parts[0]) && /^\d[\p{L}\p{N}]{2}$/u.test(parts[1]));
-  const drop = fillers(wanted.map(plain), listing, mixedCase, /\?\s*$/.test(keywords));
+  const listing = wanted.map(({parts}) => parts.length === 2 && /^\d{2}$/.test(parts[0]) && /^\d[\p{L}\p{N}]{2}\p{L}?$/u.test(parts[1]));
+  const drop = fillers(wanted.map(plain), listing, wanted.map(isNumber), mixedCase, /\?\s*$/.test(keywords));
+  // "15 percent" is "15%", and the index has no "%".
+  wanted.forEach((term, i) => { if (/^percent$/i.test(plain(term)) && i && !wanted[i - 1].quoted && wanted[i - 1].at === term.at - 1 && /^\d+$/.test(wanted[i - 1].parts.at(-1)!)) drop[i] = true; });
   let kept = wanted.filter((term, i) => term.prefix || !drop[i]);
-  // Nothing but such words: they are what is asked for, words of a question last.
-  if (!kept.length) kept = wanted.filter(term => FILLER.has(term.parts[0].toLowerCase()));
+  // Nothing but such words: the ones that say most are what is asked for, words of a question last.
+  for (const says of [(word: string) => ASKED.test(word), (word: string) => GRANT_WORD.test(word), (word: string) => FILLER.has(word.toLowerCase())]) {
+    if (!kept.length) kept = wanted.filter(term => says(term.parts[0]));
+  }
   if (!kept.length) kept = wanted;
   const small = [...new Set(wanted.filter(term => !kept.includes(term)).map(term => term.shown.toLowerCase()))].filter(word => word !== "and");
   if (small.length) {
     say("keywords_filler_dropped", `Not required in keywords: ${small.map(word => JSON.stringify(word)).join(", ")}. Such words say little about what an opportunity is for; put a word in double quotes to require it.`);
   }
 
+  const isIT = (term: Term) => plain(term) === "IT" && !term.prefix;
   const query = (list: Term[]): string[] => {
     const out: string[] = [];
     for (let i = 0; i < list.length; i++) {
-      const {parts, quoted, hyphenated, prefix} = list[i];
+      const {parts, others, quoted, prefix} = list[i];
       const next = list[i + 1];
       // "Phase I" and "Phase I/II": the word and its numeral side by side.
-      if (next && !next.quoted && !next.prefix && next.at === list[i].at + 1 && isLabel(plain(list[i])) && next.parts.every(part => NUMERAL.test(part))
+      if (next && !next.quoted && !next.prefix && next.at === list[i].at + 1 && isLabel(plain(list[i])) && next.parts.every(part => isNumeral(parts[0], part))
         && (next.parts.length === 1 || next.slashed) && !(/^k$/i.test(plain(next)) && plain(list[i + 2]) === "12")) {
         const beside = (numerals: string[]) => anyOf(pluralForms(parts[0]).flatMap(label => numerals.map(numeral => `"${label} ${numeral}"`)));
         const each = next.parts.map(numerals);
@@ -371,14 +482,23 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
         i++;
         continue;
       }
-      const own = anyOf(alternatives(parts, quoted ? null : otherSpelling(parts, hyphenated), prefix, stemmed, !quoted));
+      // "health IT": beside a neighbor, since "it" alone is in every text.
+      if (isIT(list[i])) {
+        const beside = [list[i - 1], next].flatMap((near, side) => (near && plain(near) && !near.prefix && Math.abs(near.at - list[i].at) === 1
+          ? pluralForms(plain(near)).map(form => (side ? `"IT ${form}"` : `"${form} IT"`)) : []));
+        if (beside.length) {
+          out.push(anyOf(beside));
+          continue;
+        }
+      }
+      const own = anyOf(alternatives(parts, others, prefix, stemmed, {related: !quoted, heads: quoted}));
       // Two words side by side that are one compound: "health care" also finds "healthcare".
       const [first, second] = [plain(list[i]), plain(next)];
       const pair = first && second && !prefix && wanted.indexOf(next) === wanted.indexOf(list[i]) + 1 ? (first + second).toLowerCase() : "";
       if (pair && (/^\p{L}\p{N}{2,}$/u.test(pair) ? !/^[ai]$/i.test(first) : apart(pair)?.startsWith(`${first.toLowerCase()} `))) {
         i++;
-        const both = `${own} AND ${anyOf(alternatives(next.parts, null, next.prefix, stemmed, true))}`;
-        out.push(`((${both}) OR ${alternatives([pair], null, next.prefix, stemmed).join(" OR ")})`);
+        const both = `${own} AND ${anyOf(alternatives(next.parts, [], next.prefix, stemmed, {related: true}))}`;
+        out.push(`((${both}) OR ${alternatives([pair], [], next.prefix, stemmed).join(" OR ")})`);
       } else out.push(own);
     }
     return [...new Set(out)];
@@ -386,12 +506,13 @@ export function keywordQuery(keywords: string, stemmed = false, searched: "oppor
   let match = query(kept).join(" AND ");
   if (left.length) {
     // One NOT over all of them: a chain of NOTs nests, and FTS5 limits the depth.
-    const terms = left.flatMap(term => alternatives(term.parts, term.quoted ? null : otherSpelling(term.parts, term.hyphenated), term.prefix, stemmed));
+    const terms = left.flatMap(term => alternatives(term.parts, term.others, term.prefix, stemmed, {heads: term.quoted}));
     match = `(${match}) NOT ${anyOf([...new Set(terms)])}`;
     say("keywords_exclusion", `${searched === "attachments" ? "Attachments" : "Opportunities"} that mention ${[...new Set(left.map(term => JSON.stringify(term.shown)))].join(" or ")} were left out${stemmed ? ", with those that hold a word of the same root" : ""}.${searched === "attachments" ? " Another attachment of the same opportunity may still mention it." : ""}`);
   }
   if (ignored.size) {
     notes.unshift(note("keywords_or_ignored", `${[...ignored].join(" and ")} ${ignored.size === 1 ? "was" : "were"} ignored in keywords: every word must match. Run separate searches for alternatives.`));
   }
-  return {match, notes};
+  const ifNone = kept.length > 1 ? [note("keywords_none_matched", `Nothing matched: every word in keywords is required${searched === "attachments" ? ", all in one attachment" : ""}. Try fewer words.`)] : [];
+  return {match, notes, ifNone};
 }
