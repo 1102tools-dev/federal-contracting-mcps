@@ -1,0 +1,58 @@
+[Unit]
+Description=Compare the Grants.gov attachments with their copy on Cloudflare
+Wants=network-online.target
+# After a run that is going, so that it never compares a half-done one.
+After=network-online.target grants-gov-attachments-sync.service mcp-origin-update.service
+WantsMountsFor=/mnt/fast
+ConditionPathExists=/var/lib/grants-gov-copy/db/grants-gov-attachments.sqlite
+# Failures only: the copy check reports this unit as failed, and says nothing when it is fine again.
+OnFailure=origin-copy-check.service
+
+[Service]
+AllowedCPUs=12-19
+Type=oneshot
+# install-units.sh replaces origin with the account that owns /opt/mcp-origin.
+User=origin
+Group=origin
+# Every bundle by name and by what was last sent, and a few opened, others each day. It writes nothing.
+# Exit 1: they differ; the journal says where.
+ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/grants-gov-attachments-sync.py --check --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --credentials %d/cloudflare
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=grants-gov-attachments-copy-check
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=2G
+UMask=0022
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=UV_CACHE_DIR=/var/cache/grants-gov-attachments/uv
+Environment=UV_NO_CONFIG=1
+Environment=HOME=/var/cache/grants-gov-attachments
+# As in grants-gov-attachments-sync.service, and it cannot write to the job's folders either.
+CacheDirectory=grants-gov-attachments
+LoadCredential=cloudflare:/var/lib/sam-attachments/.env
+ProtectSystem=strict
+ProtectHome=true
+TemporaryFileSystem=/var/lib:ro /mnt:ro /srv:ro /opt:ro
+BindReadOnlyPaths=/opt/mcp-origin/sync /var/lib/grants-gov-copy/attachments /var/lib/grants-gov-copy/db
+InaccessiblePaths=-/run/docker.sock -/run/docker -/run/containerd -/run/dbus -/etc/mcp-origin -/etc/sam-history -/etc/cloudflared -/var/log
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=

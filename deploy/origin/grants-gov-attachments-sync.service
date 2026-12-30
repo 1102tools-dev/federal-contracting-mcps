@@ -3,7 +3,7 @@ Description=Fetch the text of new and changed Grants.gov attachments for the hos
 Wants=network-online.target
 # A start waits for a daily load or an update of this server that is running.
 After=network-online.target grants-gov-sync.service mcp-origin-update.service
-# The Cloudflare token is in the SAM.gov attachments job's folder, a link to the data volume.
+# The Cloudflare token (LoadCredential) is in the SAM.gov attachments job's folder, a link to the data volume.
 WantsMountsFor=/mnt/fast
 # Off until it is set up: its folder must exist. A new timer installed by update.sh therefore starts
 # nothing on a host that does not have it.
@@ -23,21 +23,50 @@ WorkingDirectory=/var/lib/grants-gov-copy/attachments
 # load_grants_gov.py for the search index's tokenizer), at main in /opt/mcp-origin/sync. It builds a new
 # file beside the live one and renames it into place, so a run that fails or is killed leaves the served
 # file as it was, and the next one goes on from where it stopped. The libraries are those of
-# sam-attachments-sync.service, from the run user's uv cache. Exit 3: status.json says ok:false.
-ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/grants-gov-attachments-sync.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite
+# sam-attachments-sync.service, in a cache of this job's own. Exit 3: status.json says ok:false.
+ExecStart=/usr/local/bin/uv run --no-project --with pymupdf --with python-docx --with openpyxl --with olefile --with xlrd --with httpx python3 /opt/mcp-origin/sync/grants-gov-attachments-sync.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite --credentials %d/cloudflare
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=grants-gov-attachments-sync
-# Usually a few minutes; the first run, at one request a second, takes over an hour, and the weekly full
-# listing about 40 minutes.
+# Usually a few minutes; the weekly full listing about 40 minutes, and the first run, or the one after a
+# change to how files are read, up to an hour and a half at one request a second.
 TimeoutStartSec=4h
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 MemoryMax=4G
+# A file that takes too much memory ends the process reading it, not the run.
+OOMPolicy=continue
 UMask=0022
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=UV_CACHE_DIR=/var/cache/grants-gov-attachments/uv
+Environment=UV_NO_CONFIG=1
+Environment=HOME=/var/cache/grants-gov-attachments
+# The files this job opens were written by others. It can write to its own folders and nothing else, sees no
+# other service's data or code, no home folder and no container socket, and of the credentials only this one.
+CacheDirectory=grants-gov-attachments
+LoadCredential=cloudflare:/var/lib/sam-attachments/.env
+ProtectSystem=strict
+ProtectHome=true
+TemporaryFileSystem=/var/lib:ro /mnt:ro /srv:ro /opt:ro
+BindPaths=/var/lib/grants-gov-copy/attachments /var/lib/grants-gov-copy/db
+BindReadOnlyPaths=/opt/mcp-origin/sync
+InaccessiblePaths=-/run/docker.sock -/run/docker -/run/containerd -/run/dbus -/etc/mcp-origin -/etc/sam-history -/etc/cloudflared -/var/log
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+PrivateDevices=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=

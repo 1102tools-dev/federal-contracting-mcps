@@ -26,6 +26,10 @@ the Origin being unreachable or unhealthy. With --origin-state PATH the first
 time each service was seen off its Origin is kept between runs (the workflow
 keeps it in the Actions cache); without it the grace never ends.
 
+The Grants.gov attachments (/health "attachments", from either backend) are judged the same way, on their own
+row: "stale" or "missing" warns, and fails once it has lasted ATTACHMENTS_GRACE_HOURS, past the next scheduled
+run. A /health without the field is not checked.
+
 Data freshness:
   - SAM opportunities: loaded within SAM_MAX_AGE_HOURS; 6-year archive loaded
     within SAM_MAX_AGE_HOURS and its newest posted date within
@@ -113,6 +117,8 @@ FALLBACK_TEXT = {"unavailable": "users get \"temporarily unavailable\"",
                  "pass-through": "the Worker asks the government API itself",
                  "container": "a paid container serves"}
 ORIGIN_GRACE_HOURS = 1
+ATTACHMENTS_GRACE_HOURS = 20  # the Grants.gov attachments job runs at 11:00 and 17:00 UTC, for up to 2 hours
+GRANTS_GOV_ATTACHMENTS = "grants-gov attachments"  # its key among the origin problems
 
 
 class UpstreamKeyRejected(RuntimeError):
@@ -380,20 +386,36 @@ def origin_problem(slug, status, backend, body):
     return {"kind": policy, "users": FALLBACK_TEXT[policy], "why": why}
 
 
+def attachments_problem(body):
+    """None when /health says the Grants.gov attachments are fine or says nothing of them, else what is wrong."""
+    told = body.get("attachments")
+    status = told.get("status") if isinstance(told, dict) else None
+    if status not in ("stale", "missing"):
+        return None
+    return {"kind": "attachments", "users": "opportunities still answer, their attachments may be old or missing",
+            "why": f"attachments {status}: last read {told.get('last_read_at') or 'never'}, "
+                   f"from the {told.get('based_on_file_date') or 'unknown'} file"}
+
+
 def check_origins(slugs, services):
     """{slug: problem} for each Origin service whose public endpoint does not use its Origin on its own release."""
     if not slugs:
         return {}
 
+    beside = {}
+
     def _check_one(slug):
         try:
-            return origin_problem(slug, *worker_health(services[slug]["endpoint"].removesuffix("/mcp") + "/health"))
+            answer = worker_health(services[slug]["endpoint"].removesuffix("/mcp") + "/health")
+            if slug == "grants-gov":
+                beside[GRANTS_GOV_ATTACHMENTS] = attachments_problem(answer[2])
+            return origin_problem(slug, *answer)
         except Exception as e:  # noqa: BLE001 - report every origin
             return {"kind": "unreachable", "users": "the Worker did not answer",
                     "why": f"/health unreachable ({type(e).__name__})"}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(slugs)) as pool:
-        results = dict(zip(slugs, pool.map(_check_one, slugs)))
+        results = dict(zip(slugs, pool.map(_check_one, slugs))) | beside
     return {slug: problem for slug, problem in results.items() if problem is not None}
 
 
@@ -405,6 +427,8 @@ def judge_origins(problems, state, now=None):
     now = _now_utc(now)
     failures, warnings = {}, {}
     for slug in list(state):
+        if slug == GRANTS_GOV_ATTACHMENTS and problems.get("grants-gov", {}).get("kind") == "unreachable":
+            continue  # not told this time: neither over nor newly begun
         if slug not in problems:
             del state[slug]
     for slug, problem in problems.items():
@@ -418,7 +442,8 @@ def judge_origins(problems, state, now=None):
         text = f"{problem['why']}; {problem['users']}"
         if hours >= 0.05:
             text += f" for {hours:.1f}h"
-        if problem["kind"] in ("unavailable", "unreachable") or hours >= ORIGIN_GRACE_HOURS:
+        grace = ATTACHMENTS_GRACE_HOURS if slug == GRANTS_GOV_ATTACHMENTS else ORIGIN_GRACE_HOURS
+        if problem["kind"] in ("unavailable", "unreachable") or hours >= grace:
             failures[slug] = text
         else:
             warnings[slug] = text
@@ -665,7 +690,7 @@ def main():
         if args.origin_state and args.origin_state.exists():
             try:
                 loaded = json.loads(args.origin_state.read_text())
-                state = {k: v for k, v in loaded.items() if k in origins and isinstance(v, dict)}
+                state = {k: v for k, v in loaded.items() if k in (*origins, GRANTS_GOV_ATTACHMENTS) and isinstance(v, dict)}
             except ValueError:
                 state = {}
         failures, warnings = judge_origins(problems, state)
@@ -673,11 +698,16 @@ def main():
             args.origin_state.write_text(json.dumps(state, indent=1, sort_keys=True))
         warning = bool(problems)
         for slug, text in failures.items():
+            if slug == GRANTS_GOV_ATTACHMENTS:
+                failed.append("grants-gov-attachments")
+                headlines.append(headline("grants-gov", DataStale(text)))
+                rows.append(f"| {slug} | **FAILED** | {text[:400]} |")
+                continue
             failed.append(f"{slug}-origin")
             headlines.append(headline(slug, OriginDown(text)))
             rows.append(f"| {slug} Origin | **FAILED** | {text[:400]} |")
         for slug, text in warnings.items():
-            rows.append(f"| {slug} Origin | warning | {text[:400]} |")
+            rows.append(f"| {slug}{'' if slug == GRANTS_GOV_ATTACHMENTS else ' Origin'} | warning | {text[:400]} |")
         if not problems:
             rows.append(f"| Origin | ok | {len(origins)} services answered by the Origin on their release |")
     if args.status:

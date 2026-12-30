@@ -80,7 +80,8 @@ class Site:
         self.asked: list[str] = []
         self.broken: dict[str, int] = {}  # part of a URL: the status to answer with
 
-    def add(self, opportunity: int, number: int, name: str, data: bytes, folder: str = "Full Announcement", **more) -> None:
+    def add(self, opportunity: int, number: int, name: str, data: bytes, folder: str = "Full Announcement", folder_name: str = "", **more) -> None:
+        folder += f"|{folder_name}" if folder_name else ""
         self.files[number] = (data, {"id": number, "opportunityId": opportunity, "fileName": name, "fileDescription": f"About {name}",
                                      "mimeType": "application/octet-stream", "fileLobSize": len(data),
                                      "createdDate": "Dec 01, 2026 10:00:00 AM EST", **more})
@@ -95,7 +96,8 @@ class Site:
                 return httpx.Response(status)
         if url == job.LISTING_URL:
             number = json.loads(request.content)["opportunityId"]
-            folders = [{"id": i, "folderType": kind, "synopsisAttachments": [self.files[n][1] for n in numbers]}
+            folders = [{"id": i, "folderType": kind.split("|")[0], "folderName": kind.partition("|")[2] or kind,
+                        "synopsisAttachments": [self.files[n][1] for n in numbers]}
                        for i, (kind, numbers) in enumerate(self.folders.get(number, {}).items())]
             return httpx.Response(200, json={"errorcode": 0, "data": {"id": number, "synopsisAttachmentFolders": folders}})
         if found := re.fullmatch(re.escape(job.DOWNLOAD_URL).replace(r"\{\}", r"(\d+)"), url):
@@ -145,10 +147,18 @@ class Setup:
         args = argparse.Namespace(**{"db": self.db, "limit": None, "ids": None, "full": False, "allow_large": False, "dry_run": False} | options)
         with httpx.Client(transport=httpx.MockTransport(self.site), headers={"User-Agent": job.USER_AGENT}) as client:
             web = job.Web(client, sleep=self.slept.append, clock=lambda: 0.0, now=lambda: self.now)
-            return job.sync(args, self.folder, self.served, web, lambda: job.Folder(self.r2), lambda: self.now)
+            with job.only_run(self.folder):
+                return job.sync(args, self.folder, self.served, web, lambda: job.Folder(self.r2), lambda: self.now)
 
     def check(self) -> int:
-        return job.check(None, self.folder, self.served, lambda: job.Folder(self.r2))
+        return job.check(None, self.folder, self.served, lambda: job.Folder(self.r2), lambda: self.now)
+
+    def state(self, statement: str, *values) -> list[tuple]:
+        with sqlite3.connect(self.folder / "state.sqlite") as db:
+            return db.execute(statement, values).fetchall()
+
+    def text(self, attachment: int) -> str:
+        return self.read("SELECT text FROM files JOIN attachments USING (file_id) WHERE attachment_id = ?", str(attachment))[0][0]
 
     def read(self, statement: str, *values) -> list[tuple]:
         db = sqlite3.connect(f"{self.served.as_uri()}?mode=ro", uri=True)
@@ -232,7 +242,7 @@ def test_a_zip_is_one_text_with_each_document_named_and_what_was_left_out_said()
     ("a.docx", word(""), ("no_text", "no_text_found")),
     ("a.xyz", b"\x00\x01", ("skipped", "unsupported_type")),
     ("a.pdf", b"", ("no_text", "empty")),
-    ("form.pdf", pdf("The document you are trying to load requires Adobe Reader 8 or higher."), ("no_text", "fillable_form")),
+    ("form.pdf", pdf("The document you are trying to load requires Adobe Reader 8 or higher."), ("no_text", "empty_form")),
 ])
 def test_a_file_without_text_says_why(name, data, expected) -> None:
     read = job.read_file(data, name)
@@ -336,6 +346,10 @@ def test_every_opportunity_is_listed_again_each_week(setup) -> None:
     setup.next_day()
     assert setup.run() == 0
     assert setup.site.count(job.LISTING_URL) == 2 and setup.site.count("/download/") == 0
+    assert setup.rows(2) != []  # believed when the next run hears the same
+    setup.now += dt.timedelta(hours=6)
+    assert setup.run() == 0
+    assert setup.site.count(job.LISTING_URL) == 1
     assert setup.rows(2) == [] and not (setup.r2 / "opportunities/2.json.gz").exists()
 
 
@@ -580,6 +594,9 @@ def test_a_run_that_would_lose_much_is_refused(setup) -> None:
     for number in range(11, 41):
         setup.grant(number)
     setup.site.folders.clear()  # Grants.gov suddenly lists nothing for anyone
+    assert setup.run(full=True) == 0 and len(setup.read("SELECT 1 FROM attachments")) == 40  # held until heard again
+    before = setup.served.read_bytes()
+    setup.now += dt.timedelta(hours=6)
     assert setup.run(full=True) == job.EXIT_UNHEALTHY and "would lose their text" in setup.status()["problems"][0]
     assert setup.served.read_bytes() == before
     assert setup.run(full=True, allow_large=True) == 0 and setup.read("SELECT count(*) FROM attachments") == [(0,)]
@@ -635,13 +652,16 @@ def test_the_served_file_has_the_agreed_schema_and_answers_searches(setup) -> No
         ("opportunity_id", "INTEGER", True, 1), ("position", "INTEGER", True, 2), ("attachment_id", text, True, 0), ("source", text, True, 0),
         ("folder", text, False, 0), ("name", text, True, 0), ("description", text, False, 0), ("mime", text, False, 0),
         ("size_bytes", "INTEGER", False, 0), ("created", text, False, 0), ("url", text, False, 0), ("status", text, True, 0),
-        ("reason", text, False, 0), ("file_id", text, False, 0), ("chars", "INTEGER", False, 0)]
+        ("reason", text, False, 0), ("file_id", text, False, 0), ("chars", "INTEGER", False, 0),
+        ("folder_name", text, False, 0), ("created_at", text, False, 0), ("amendment", "INTEGER", False, 0),
+        ("marked_up", "INTEGER", True, 0), ("announcement_rank", "INTEGER", False, 0), ("page_state", text, False, 0),
+        ("page_state_note", text, False, 0), ("replaced_by", text, False, 0), ("replaced_by_url", text, False, 0)]
     assert columns["meta"] == [("key", text, False, 1), ("value", text, True, 0)]
     assert setup.read("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'attachments_file'") == [(1,)]
     index = setup.read("SELECT sql FROM sqlite_master WHERE name = 'files_fts'")[0][0]
     assert "content='files'" in index and "content_rowid='rowid'" in index and job.loader.splits_words_as_now(index)
     assert dict(setup.read("SELECT key, value FROM meta")) == {
-        "schema_version": "1", "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": "1", "last_full_listing_at": "2026-12-29T11:00:00Z",
+        "schema_version": "2", "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": "1", "last_full_listing_at": "2026-12-29T11:00:00Z",
         "opportunities_with_text": "1", "files_with_text": "1", "daily_file_date": "2026-12-29"}
     assert setup.rows(1) == [("10", "grants_gov", "text", None), ("11", "grants_gov", "skipped", "image")]
     find = ("SELECT a.position, snippet(files_fts, 0, '[', ']', '', 8) FROM files_fts JOIN files f ON f.rowid = files_fts.rowid "
@@ -663,7 +683,7 @@ def test_the_bundle_has_every_column_but_the_file_id_and_the_text(setup) -> None
     assert [(one["position"], one["status"], one["text"]) for one in bundle["attachments"]] == [(0, "text", "some text"), (1, "skipped", None)]
     assert not (setup.r2 / "opportunities/2.json.gz").exists()  # no attachments, no bundle
     assert json.loads((setup.r2 / "_status.json").read_text()) == {
-        "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": True, "opportunities": 1, "files_with_text": 1, "daily_file_date": "2026-12-29"}
+        "opportunity_ids": [1], "schema_version": "2", "last_run_at": "2026-12-29T11:00:00Z", "last_run_ok": True, "opportunities": 1, "files_with_text": 1, "daily_file_date": "2026-12-29"}
 
 
 def test_a_bundle_that_was_not_written_fails_the_run_after_the_swap_and_is_written_next_time(setup, monkeypatch) -> None:
@@ -716,6 +736,425 @@ def test_create_bucket_makes_it_once(tmp_path) -> None:
     assert made == ["1102tools-grants-gov-attachments"]
 
 
+# --- Round 3: how files are read --------------------------------------------------
+
+
+def lined(*words: tuple[str, float], at: float = 0.3, size: float = 12, overrun: float = 0) -> bytes:
+    """A PDF line of the given pieces, each (text, 1 to strike it out); at: the line's height in sizes above the base."""
+    doc = pymupdf.open()
+    sheet_, x = doc.new_page(), 50.0
+    for text, struck in words:
+        sheet_.insert_text((x, 100), text, fontsize=size)
+        end = x + pymupdf.get_text_length(text, fontsize=size)
+        if struck:
+            sheet_.draw_line((x, 100 - at * size), (end + overrun, 100 - at * size), width=0.6)
+        x = end
+    sheet_.insert_text((50, 200), "The rest of the page has enough words that it is not taken for a scan.")
+    return doc.tobytes()
+
+
+def test_struck_out_wording_in_a_pdf_is_left_out_and_said() -> None:
+    text = job.read_file(lined(("Closing Date: ", 0), ("December 17, 2026", 1), ("January 19, 2027", 0)), "redline.pdf")["text"]
+    assert "Closing Date: " in text and "January 19, 2027" in text and "December" not in text
+    assert text.startswith(job.STRUCK_FILE) and job.STRUCK_PAGE in text
+    # Old wording between two words does not run them together.
+    text = job.read_file(lined(("within", 0), (" thirty ", 1), ("sixty days", 0)), "redline.pdf")["text"]
+    assert re.search(r"within\s+sixty days", text) and "thirty" not in text
+    # The changed ending of a number, and a capital put in place of a small letter.
+    assert "110 days. Please" in job.read_file(lined(("110", 0), ("8", 1), (" days. P", 0), ("p", 1), ("lease", 0)), "a.pdf")["text"]
+
+
+@pytest.mark.parametrize("data", [
+    lined(("Closing Date: ", 0), ("December 17, 2026", 1), at=-0.12),  # underlined
+    lined(("Problem Statement", 1), overrun=300),  # a table's rule drawn through it
+    lined(("prepa", 0), ("r", 1), ("ation of the plan", 0)),  # a stray mark within a word
+])
+def test_other_lines_do_not_strike_wording_out(data) -> None:
+    text = job.read_file(data, "a.pdf")["text"]
+    assert "Struck-out" not in text and any(words in text for words in ("December 17, 2026", "Problem Statement", "preparation of the plan"))
+
+
+def test_a_highlight_box_and_a_strikeout_comment() -> None:
+    doc = pymupdf.open()
+    sheet_ = doc.new_page()
+    sheet_.insert_text((50, 100), "Applications are due on March 3, 2027 at the latest, by electronic mail.", fontsize=12)
+    where = sheet_.search_for("March 3, 2027")[0]
+    sheet_.draw_line((where.x0, 97.5), (where.x1, 97.5))
+    sheet_.draw_line((where.x0, 95), (where.x1, 95))
+    assert "March 3, 2027" in job.read_file(doc.tobytes(), "a.pdf")["text"]
+    doc = pymupdf.open()
+    sheet_ = doc.new_page()
+    sheet_.insert_text((50, 100), "Applications are due on March 3, 2027 May 9, 2027 at the latest, by electronic mail.", fontsize=12)
+    sheet_.add_strikeout_annot(sheet_.search_for("March 3, 2027")[0])
+    text = job.read_file(doc.tobytes(), "a.pdf")["text"]
+    assert "May 9, 2027" in text and "March" not in text
+
+
+def test_word_tables_and_text_boxes_stay_where_they_stand() -> None:
+    doc, out = docx.Document(), io.BytesIO()
+    doc.add_paragraph("Overview")
+    table = doc.add_table(rows=2, cols=3)
+    table.cell(0, 0).merge(table.cell(0, 2)).text = "Deadlines"
+    for i, value in enumerate(("First round", "September 30", "2027")):
+        table.cell(1, i).text = value
+    table.cell(1, 2).add_table(rows=1, cols=1).cell(0, 0).text = "nested value"
+    boxed = doc.add_paragraph("Beside the box")
+    box = ('<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+           'xmlns:v="urn:schemas-microsoft-com:vml"><mc:AlternateContent><mc:Choice Requires="wps"><w:txbxContent><w:p><w:r><w:t>In the box</w:t></w:r></w:p>'
+           '</w:txbxContent></mc:Choice><mc:Fallback><w:pict><v:textbox><w:txbxContent><w:p><w:r><w:t>In the box</w:t></w:r></w:p></w:txbxContent>'
+           '</v:textbox></w:pict></mc:Fallback></mc:AlternateContent></w:r>')
+    boxed._p.append(docx.oxml.parse_xml(box))
+    doc.add_paragraph("Afterwards")
+    doc.save(out)
+    lines = job.read_file(out.getvalue(), "a.docx")["text"].split("\n")
+    assert lines == ["Overview", "Deadlines", "First round | September 30 | 2027", "nested value", "Beside the box", "In the box", "Afterwards"]
+
+
+def test_deleted_and_struck_wording_in_word_is_left_out_and_inserted_wording_is_in() -> None:
+    doc, out = docx.Document(), io.BytesIO()
+    line = doc.add_paragraph("Due ")
+    line.add_run("May 1").font.strike = True
+    line._p.append(docx.oxml.parse_xml('<w:del xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r><w:delText>June 2</w:delText></w:r></w:del>'))
+    line._p.append(docx.oxml.parse_xml('<w:ins xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r><w:t>July 3</w:t></w:r></w:ins>'))
+    doc.save(out)
+    text = job.read_file(out.getvalue(), "a.docx")["text"]
+    assert re.fullmatch(re.escape(job.STRUCK_FILE) + r"\nDue\s+July 3", text)
+    doc, out = docx.Document(), io.BytesIO()
+    line = doc.add_paragraph("the name ")
+    line.add_run("a").font.strike = True
+    line.add_run("nd position")
+    doc.save(out)
+    assert job.read_file(out.getvalue(), "a.docx")["text"] == "the name and position"
+
+
+def test_joined_letters_are_letters() -> None:
+    joined = "nonpro\ufb01t o\ufb03ce sta\ufb00 applica\u019fon submi\u01a9ed o\u01afer"
+    assert job.clean_text(joined) == "nonprofit office staff application submitted offer"
+    assert job.clean_text("\u01afu ti\u00ean, \u01a9 = 3") == "ffu ti\u00ean, \u01a9 = 3"  # only beside a Latin letter
+    assert "nonprofit" in job.read_file(b"nonpro\xef\xac\x81t", "a.txt")["text"]
+
+
+def test_a_long_sheet_is_read_whole_and_blank_rows_do_not_count(monkeypatch) -> None:
+    book, out = openpyxl.Workbook(), io.BytesIO()
+    for i in range(2456):
+        book.active.append([f"County {i}", "urban"])
+    other = book.create_sheet("Far")
+    other["A1"], other["A3000"] = "first", "last"
+    book.save(out)
+    text = job.read_file(out.getvalue(), "a.xlsx")["text"]
+    assert "County 2455 | urban" in text and text.endswith("=== Sheet: Far ===\nfirst\nlast") and "truncated" not in text
+    monkeypatch.setattr(job, "MAX_WORKBOOK_CHARS", 1000)
+    text = job.read_file(out.getvalue(), "a.xlsx")["text"]
+    kept = text.count("County")
+    assert len(text) < 1300 and f"Left out: {2456 - kept:,} rows of the sheet Sheet; 2 rows of the sheet Far." in text
+
+
+def form(template: str) -> bytes:
+    """A fillable form as Grants.gov's are: a page with a message, the wording in its XFA template."""
+    doc = pymupdf.open(stream=pdf("The document you are trying to load requires Adobe Reader 8 or higher. You may not have it installed."))
+    packet = doc.get_new_xref()
+    doc.update_object(packet, "<<>>")
+    doc.update_stream(packet, template.encode())
+    acro = doc.get_new_xref()
+    doc.update_object(acro, f"<</Fields [] /XFA [(template) {packet} 0 R]>>")
+    doc.xref_set_key(doc.pdf_catalog(), "AcroForm", f"{acro} 0 R")
+    return doc.tobytes()
+
+
+def test_a_fillable_form_gives_its_wording() -> None:
+    text = "<template><subform><draw><value><text>Estimated Funding</text></value></draw><draw><value><text>" + "A1b2" * 200 + "</text></value></draw></subform></template>"
+    read = job.read_file(form(text), "SF424.pdf")
+    assert read["status"] == "text" and "Estimated Funding" in read["text"] and "A1b2A1b2" not in read["text"]
+    assert job.read_file(form("<template><subform/></template>"), "SF424.pdf") == {"status": "no_text", "reason": "empty_form", "again": False}
+
+
+def test_hidden_email_addresses_are_shown() -> None:
+    def hide(address: str, key: int = 0x5A) -> str:
+        return bytes([key, *(key ^ byte for byte in address.encode())]).hex()
+
+    source = (f'<p>Letters of intent to <a href="/cdn-cgi/l/email-protection" class="__cf_email__" data-cfemail="{hide("LOI@nih.gov")}">[email&#160;protected]</a>, '
+              f'or <a href="/x"><span class="__cf_email__" data-cfemail="{hide("b.c@nih.gov", 7)}">[email&#160;protected]</span></a>. '
+              '<span data-cfemail="zz">[email&#160;protected]</span></p>')
+    assert job.read_html(source.encode())[0] == "Letters of intent to LOI@nih.gov, or b.c@nih.gov. [email protected]"
+
+
+# --- Round 3: what is kept of a listing or a page ---------------------------------
+
+
+def test_folder_amendment_and_which_version_is_newest(setup) -> None:
+    setup.grant(1)
+    add = setup.site.add
+    add(1, 10, "NOFO Final.pdf", pdf("one"), createdDate="Nov 17, 2026 01:02:53 PM EST", fileDescription="NOFO", folder_name="NOFO FY 26")
+    add(1, 11, "Application Template.docx", word("two"), createdDate="Nov 17, 2026 01:03:52 PM EST", folder_name="NOFO FY 26")
+    add(1, 12, "NOFO-Amended 12.8.2026.pdf", pdf("three"), "Revised Full Announcement", createdDate="Dec 09, 2026 06:43:48 AM EST", folder_name="Amended_12.8.26")
+    add(1, 13, "NOFO- Amendment 2 12.11.2026.pdf", pdf("four"), createdDate="Dec 11, 2026 02:17:40 PM EST", folder_name="Relief AMENDMENT 2")
+    add(1, 14, "NOFO- Amendment 2 Redline.pdf", pdf("five"), createdDate="Dec 11, 2026 02:19:57 PM EST", folder_name="Relief AMENDMENT 2")
+    add(1, 15, "PROGRAM FAQ.pdf", pdf("six"), createdDate="Dec 29, 2026 01:41:20 PM EST", folder_name="FAQ")
+    assert setup.run() == 0
+    rows = {row[0]: row[1:] for row in setup.read(
+        "SELECT attachment_id, folder_name, created_at, amendment, marked_up, announcement_rank FROM attachments")}
+    assert rows["13"] == ("Relief AMENDMENT 2", "2026-12-11T19:17:40Z", 2, 0, 1) and rows["14"][2:] == (2, 1, 1)
+    assert rows["12"][2:] == (None, 0, 2) and rows["10"][2:] == (None, 0, 3)
+    assert rows["11"][4] is None and rows["15"][4] is None  # not the announcement itself
+    assert {one["attachment_id"]: one["announcement_rank"] for one in setup.bundle(1)["attachments"]}["13"] == 1
+
+
+@pytest.mark.parametrize("name, folder, amendment, marked", [
+    ("FundOpp_DE-FOA-0003339_Amd_000008.pdf", "DE-FOA-0003339 (000008)", 8, 0),
+    ("Final.pdf", "DE-FOA-0003339 (000008)", 8, 0),
+    ("1. RDK-RAD-FOA-2024_AMEND4.pdf", None, 4, 0),
+    ("RFI - DE-SOL-0008246 MOD 04 .pdf", None, 4, 0),
+    ("Swift Current_NOFO_Amendment_4-22-2026.pdf", None, None, 0),
+    ("AMD 1 NO TRACK CHANGES 11.17.2026.pdf", None, 1, 0),
+    ("AMD 1 11.17.26 with TRACK CHANGES 1.pdf", None, 1, 1),
+    ("Amendment 0005 (Redlined).pdf", None, 5, 1),
+    ("model.pdf", None, None, 0)])
+def test_amendment_numbers_and_marked_up_copies(name, folder, amendment, marked) -> None:
+    row = {"name": name, "description": None, "folder": "Full Announcement", "folder_name": folder, "created_at": "2026-12-01T00:00:00Z"}
+    job.label([row])
+    assert (row["amendment"], row["marked_up"]) == (amendment, marked)
+
+
+NIH_EXPIRED = ('<div class="noticeBar">This notice has expired. Check the <a href="/x">NIH Guide</a> for active notices.</div><p>EXPIRED</p>'
+               '<li>This PAR has been reissued as <a href="https://grants.nih.gov/grants/guide/pa-files/PAR-2.html">PAR-2</a>.</li>')
+NSF_REPLACED = '<li><span class="l">Replaced by: </span><a href="/funding/opportunities/abc/nsf26-525/solicitation">NSF 26-525</a></li>'
+
+
+def test_a_page_that_says_it_is_no_longer_current_is_flagged(setup) -> None:
+    pages = {1: NIH_EXPIRED, 2: "<p>Replaces: PAR-0</p>"}
+    for number, notice in pages.items():
+        link = f"https://grants.nih.gov/grants/guide/pa-files/PAR-{number}.html"
+        setup.grant(number, more_info_url=link)
+        setup.site.pages[link.removeprefix("https://")] = (200, f"<title>PAR-{number}</title>{notice}<p>{WORDS}</p>")
+    for number, notice in {3: NSF_REPLACED, 4: "<h2> Program status: Archived </h2>"}.items():
+        link = f"/funding/opportunities/abc/nsf{number}/solicitation"
+        setup.grant(number, more_info_url=f"https://www.nsf.gov{link}", top_agency_code="NSF")
+        setup.site.pages[f"www.nsf.gov{link}"] = (200, f"<title>NSF {number}</title><main>{notice}<p>{WORDS}</p></main>")
+    assert setup.run() == 0
+    told = {row[0]: row[1:] for row in setup.read("SELECT opportunity_id, page_state, page_state_note, replaced_by, replaced_by_url FROM attachments")}
+    assert told[1] == ("expired", "This notice has expired. Check the NIH Guide for active notices.", "PAR-2",
+                       "https://grants.nih.gov/grants/guide/pa-files/PAR-2.html")
+    assert told[2] == (None, None, None, None)
+    assert told[3] == ("replaced", "Replaced by: NSF 26-525", "NSF 26-525", "https://www.nsf.gov/funding/opportunities/abc/nsf26-525/solicitation")
+    assert told[4] == ("archived", "Program status: Archived", None, None)
+
+
+def test_a_replacement_link_to_another_site_is_not_passed_on() -> None:
+    told = job.page_state('Replaced by: <a href="https://example.com/x">NSF 1</a>', WORDS, "https://www.nsf.gov/a/b/c")
+    assert (told["page_state"], told["replaced_by"], told["replaced_by_url"]) == ("replaced", "NSF 1", None)
+
+
+# --- Round 3: reading again once --------------------------------------------------
+
+
+def as_before(setup) -> None:
+    """Make the state what the version before left: no new columns, everything read by the first readers."""
+    with sqlite3.connect(setup.folder / "state.sqlite") as db:
+        for table, columns in (("attachments", job.LABEL_COLUMNS), ("files", ["reader"]), ("opportunities", ["labels", "emptied_at"])):
+            for column in columns:
+                db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        db.execute("DROP TABLE failures")
+        db.execute("UPDATE attachments SET version = '2.1'")
+        blob = gzip.compress(b"as read before", mtime=0)
+        db.execute("UPDATE files SET text_gz = ?, chars = 14", (blob,))
+        db.execute("UPDATE attachments SET chars = 14 WHERE file_id IS NOT NULL")
+
+
+def test_files_an_older_reader_read_are_read_again_once(setup) -> None:
+    same = pdf("shared words")
+    for number in (1, 2):
+        setup.grant(number)
+        setup.site.add(number, number * 10, "a.pdf", same)
+    setup.site.add(1, 11, "b.txt", b"plain")
+    setup.grant(3)
+    setup.run()
+    as_before(setup)
+    assert setup.run() == 0  # the same daily file: started because of what is to be read again
+    assert setup.site.count(job.LISTING_URL) == 2  # the one without files is not listed
+    assert setup.site.count("/download/") == 1  # the text file is as it was; the shared PDF is asked for once
+    assert "shared words" in setup.text(10) and "shared words" in setup.text(20) and setup.text(11) == "as read before"
+    assert setup.read("SELECT count(*) FROM attachments a JOIN files f USING (file_id) WHERE a.chars <> f.chars") == [(0,)]
+    assert setup.read("SELECT count(*) FROM attachments WHERE created_at IS NULL") == [(0,)]
+    assert setup.check() == 0 and "shared words" in setup.bundle(2)["attachments"][0]["text"]
+    assert setup.run() == 0 and setup.site.asked == []
+
+
+def test_a_stopped_reading_again_goes_on_and_the_served_file_waits(setup, monkeypatch) -> None:
+    for number in range(1, 5):
+        setup.grant(number)
+        setup.site.add(number, number, "a.pdf", pdf(f"words {number}"))
+    setup.run()
+    as_before(setup)
+    before, read = setup.served.read_bytes(), job.read_file
+    monkeypatch.setattr(job, "read_file", lambda data, name: read(data, name) if setup.site.count("/download/") < 3 else (_ for _ in ()).throw(SystemExit(143)))
+    with pytest.raises(SystemExit):
+        setup.run()
+    assert setup.served.read_bytes() == before
+    monkeypatch.setattr(job, "read_file", read)
+    assert setup.run() == 0 and setup.site.count("/download/") == 2
+    assert all(f"words {number}" in setup.text(number) for number in range(1, 5))
+
+
+def test_text_stays_when_reading_an_unchanged_file_again_fails(setup, monkeypatch) -> None:
+    setup.grant(1)
+    setup.site.add(1, 10, "a.pdf", pdf("words"))
+    setup.run()
+    as_before(setup)
+    monkeypatch.setattr(job, "read_file", lambda data, name: {"status": "failed", "reason": "took_too_long", "again": True})
+    for tries in range(job.MAX_ATTEMPTS):
+        assert setup.run() == 0
+        assert setup.site.count("/download/") == 1 and setup.text(10) == "as read before"
+        setup.now += dt.timedelta(hours=job.RETRY_HOURS * (tries + 1))
+    assert setup.run() == 0 and setup.site.asked == []  # given up: what is held stays
+
+
+def test_a_page_read_again_shows_the_addresses_although_it_was_read_today(setup) -> None:
+    link = "https://grants.nih.gov/grants/guide/pa-files/PAR-1.html"
+    setup.grant(1, more_info_url=link)
+    setup.site.pages[link.removeprefix("https://")] = (200, f'<p>{WORDS}</p><a data-cfemail="5a3b1a34">[email&#160;protected]</a>')
+    setup.run()
+    as_before(setup)
+    assert setup.run() == 0 and "a@n" in setup.read("SELECT text FROM files")[0][0]
+
+
+# --- Round 3: guard rails ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("broken", ["link", "pointer", "file", "listing"])
+def test_one_bad_item_does_not_stop_the_others(setup, monkeypatch, broken) -> None:
+    for number in (1, 2, 3):
+        setup.grant(number)
+        setup.site.add(number, number * 10, "a.txt", b"text %d" % number)
+    if broken == "link":
+        setup.grant(1, more_info_url="http://[bad/grants/guide/x.html")
+    elif broken == "pointer":
+        setup.site.add(1, 11, "p.html", b"<meta http-equiv='refresh' content='0; URL=http://[bad'><body></body>")
+    elif broken == "file":
+        read = job.read_file
+        monkeypatch.setattr(job, "read_file", lambda data, name: read(data, name) if data != b"text 1" else (_ for _ in ()).throw(MemoryError()))
+    else:
+        setup.site.files[10][1]["fileName"] = {"not": "a name"}
+    assert setup.run() == 0
+    assert {row[0] for row in setup.read("SELECT opportunity_id FROM attachments WHERE status = 'text'")} >= {2, 3}
+
+
+def test_an_opportunity_that_keeps_failing_is_kept_noted_tried_again_and_cleared(setup, monkeypatch) -> None:
+    for number in (1, 2):
+        setup.grant(number)
+        setup.site.add(number, number * 10, "a.txt", b"text %d" % number)
+    setup.run()
+    keep = job.Run.read_attachment
+    monkeypatch.setattr(job.Run, "read_attachment", lambda self, row, *rest: keep(self, row, *rest) if row["attachment_id"] != "10" else 1 / 0)
+    for runs in (1, 2, 3):
+        setup.next_day()
+        setup.grant(1, last_updated=setup.now.date().isoformat())
+        setup.grant(2, last_updated=setup.now.date().isoformat())
+        assert setup.run() == 0 and setup.text(10) == "text 1"
+        assert [(one["opportunity"], one["runs"]) for one in setup.status()["failing"]] == [(1, runs)]
+        assert "ZeroDivisionError" in setup.status()["failing"][0]["error"]
+        assert setup.site.count(job.LISTING_URL) == 2
+    monkeypatch.setattr(job.Run, "read_attachment", keep)
+    setup.now += dt.timedelta(hours=6)
+    assert setup.run() == 0 and setup.status()["failing"] == []
+
+
+def test_an_opportunity_that_ends_the_run_goes_last_and_is_then_left_out(setup, monkeypatch) -> None:
+    for number in (1, 2):
+        setup.grant(number)
+        setup.site.add(number, number * 10, "a.txt", b"text %d" % number)
+    read = job.read_file
+    monkeypatch.setattr(job, "read_file", lambda data, name: read(data, name) if data != b"text 1" else (_ for _ in ()).throw(SystemExit(137)))
+    for _ in range(job.MAX_KILLED):
+        with pytest.raises(SystemExit):
+            setup.run()
+    assert setup.run() == 0 and setup.text(20) == "text 2"
+    assert setup.status()["failing"][0] | {"since": ""} == {"opportunity": 1, "runs": 2, "error": "the run ended while reading it", "since": ""}
+    monkeypatch.setattr(job, "read_file", read)
+    setup.next_day()
+    assert setup.run() == 0 and setup.site.asked == []
+    setup.grant(1, last_updated="2026-12-20")
+    with sqlite3.connect(setup.folder / "state.sqlite") as db:  # held from before, and changed since
+        db.execute("INSERT INTO opportunities (id, last_updated, listed_at) VALUES (1, '2026-12-01', '2026-12-02T00:00:00Z')")
+    assert setup.run() == 0 and setup.text(10) == "text 1" and setup.status()["failing"] == []
+
+
+def test_a_run_killed_during_the_uploads_is_not_taken_for_done(setup, monkeypatch) -> None:
+    for number in (1, 2):
+        setup.grant(number)
+        setup.site.add(number, number, "a.txt", b"text")
+    setup.run()
+    setup.now += dt.timedelta(hours=6)
+    setup.site.add(1, 11, "b.txt", b"more")
+    setup.grant(1, last_updated="2026-12-28")
+    put = job.Folder.put
+    monkeypatch.setattr(job.Folder, "put", lambda *_: (_ for _ in ()).throw(SystemExit(143)))
+    with pytest.raises(SystemExit):
+        setup.run()
+    status = setup.status()
+    assert status["ok"] is False and status["problems"] == ["the run did not finish"] and status["running_since"] == "2026-12-29T17:00:00Z"
+    assert setup.check() == 1
+    monkeypatch.setattr(job.Folder, "put", put)
+    assert setup.run() == 0 and len(setup.bundle(1)["attachments"]) == 2
+    assert setup.status()["ok"] and "running_since" not in setup.status() and setup.check() == 0
+
+
+def test_both_copies_give_one_time(setup) -> None:
+    def times() -> tuple[str, str]:
+        return setup.read("SELECT value FROM meta WHERE key = 'last_run_at'")[0][0], json.loads((setup.r2 / "_status.json").read_text())["last_run_at"]
+
+    setup.grant(1)
+    setup.site.add(1, 1, "a.txt", b"text")
+    setup.run()
+    assert times() == ("2026-12-29T11:00:00Z",) * 2
+    setup.next_day()
+    setup.grant(1, last_updated="2026-12-30")
+    setup.site.broken["fetchOpportunity"] = 429
+    assert setup.run() == job.EXIT_UNHEALTHY
+    assert times() == ("2026-12-29T11:00:00Z",) * 2  # when the texts were read, not when it failed
+    assert json.loads((setup.r2 / "_status.json").read_text())["opportunity_ids"] == [1]
+    assert json.loads((setup.r2 / "_status.json").read_text())["last_run_ok"] is False
+
+
+def test_files_that_vanish_for_an_hour_are_not_dropped(setup) -> None:
+    for number in range(1, 41):
+        setup.grant(number)
+        setup.site.add(number, number, "a.txt", b"text %d" % number)
+    setup.run()
+    folders = dict(setup.site.folders)
+    setup.site.folders.clear()
+    setup.next_day()
+    for number in range(1, 41):
+        setup.grant(number, last_updated="2026-12-30")
+    assert setup.run() == 0 and setup.read("SELECT count(*) FROM attachments") == [(40,)]
+    setup.now += dt.timedelta(hours=6)
+    assert setup.run() == job.EXIT_UNHEALTHY  # still nothing: too much to believe
+    setup.site.folders.update(folders)
+    setup.now += dt.timedelta(hours=18)
+    assert setup.run() == 0 and setup.read("SELECT count(*) FROM attachments") == [(40,)]  # by itself, at the next run
+    assert setup.check() == 0
+
+
+def test_the_check_opens_bundles_and_waits_for_no_run(setup) -> None:
+    for number in (1, 2):
+        setup.grant(number)
+        setup.site.add(number, number, "a.txt", b"text")
+    setup.run()
+    assert setup.check() == 0
+    path = setup.r2 / "opportunities/2.json.gz"
+    whole = path.read_bytes()
+    path.write_bytes(whole[:-9])  # there by name, but cut off
+    assert setup.check() == 1
+    path.write_bytes(whole)
+    status = (setup.r2 / "_status.json").read_text()
+    (setup.r2 / "_status.json").write_text(status.replace("2026-12-29T11", "2026-12-28T11"))
+    assert setup.check() == 1
+    with job.only_run(setup.folder):
+        assert setup.check() == 0  # a run is going: nothing is compared
+    with sqlite3.connect(setup.served) as db:
+        db.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+    assert setup.check() == 0  # the file of the version before: the next run builds a new one
+
+
 # --- On the server ----------------------------------------------------------------
 
 
@@ -723,6 +1162,15 @@ def test_the_units_and_the_updater_agree_on_the_paths() -> None:
     origin = ROOT / "deploy" / "origin"
     unit = (origin / "grants-gov-attachments-sync.service").read_text()
     assert "/opt/mcp-origin/sync/grants-gov-attachments-sync.py --db /var/lib/grants-gov-copy/db/grants-gov.sqlite" in unit
+    check = (origin / "grants-gov-attachments-copy-check.service").read_text()
+    assert "/opt/mcp-origin/sync/grants-gov-attachments-sync.py --check --db /var/lib/grants-gov-copy/db/grants-gov.sqlite" in check
+    for one in (unit, check):  # it opens other people's files: only its own folders, and one credential
+        for line in ("ProtectSystem=strict", "ProtectHome=true", "NoNewPrivileges=true", "CapabilityBoundingSet=", "OnFailure=origin-copy-check.service",
+                     "TemporaryFileSystem=/var/lib:ro /mnt:ro /srv:ro /opt:ro", "LoadCredential=cloudflare:/var/lib/sam-attachments/.env"):
+            assert f"\n{line}\n" in one
+        assert "--credentials %d/cloudflare" in one and "-/run/docker.sock" in one and "ReadWritePaths" not in one
+    assert "\nBindPaths=/var/lib/grants-gov-copy/attachments /var/lib/grants-gov-copy/db\n" in unit and "\nBindPaths=" not in check
+    assert "OnCalendar=*-*-* 12:30:00 UTC" in (origin / "grants-gov-attachments-copy-check.timer").read_text()
     assert "User=origin" in unit and "OnFailure=origin-copy-check.service" in unit
     assert re.search(r"^After=.*grants-gov-sync\.service", unit, re.M)
     updater = (origin / "update.sh").read_text()

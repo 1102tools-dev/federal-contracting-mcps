@@ -9,7 +9,8 @@ only ever see a complete one. Then each opportunity's bundle goes to R2, the sec
 
     sync.py --db DIR/grants-gov.sqlite     one run
     ... --dry-run          say what would be listed and removed; no requests, nothing written
-    ... --check            compare the served file and R2 with what this job holds; exit 1 when they differ
+    ... --check            compare the served file and R2 with what this job holds, and open a few bundles; exit 1
+                           when they differ (grants-gov-attachments-copy-check.timer, daily)
     ... --full             list every open and forecasted opportunity again (done by itself once a week)
     ... --limit N          list at most N opportunities, then publish what is held
     ... --ids 1,2,3        list only these
@@ -22,6 +23,12 @@ listed on the very day they were updated (a file can be added after the listing)
 again, or that have no row although their link is one to follow. Of what is listed, only attachments with a new id, size or date are downloaded. A download is held in
 memory and dropped once its text is out. The same bytes in several opportunities are stored once.
 
+Read again although nothing changed: files and pages an older reader read (READERS), and everything listed before
+LABELS. The first run after such a change does it, at the usual pace, and one that is stopped goes on from there.
+
+One bad file, page or opportunity is set aside, not the run: it is logged, kept in status.json ("failing") and
+tried again next time; copy-health.py reports it once it has failed several runs in a row.
+
 Text goes when its attachment goes, and everything of an opportunity goes when Grants.gov archives it or it
 leaves the daily file. A closed one keeps its text until then, and is not asked about again.
 
@@ -33,8 +40,8 @@ At most one request a second. MAX_429 answers of 429 in a row from Grants.gov, o
 row, stop the run; from another site they end only what is asked of that site. A stopped run changes nothing
 that is served, and the next one goes on from where it stopped. No requests during the daily load (QUIET).
 
-Text extraction, OCR and their limits are the SAM.gov attachments job's, imported from it. The index's
-tokenizer comes from the Grants.gov loader. State, in <copy>/attachments/: state.sqlite, status.json (read by
+Text extraction, OCR and their limits are the SAM.gov attachments job's, imported from it. PDF text without what is struck out, Word
+and Excel files, and Grants.gov's own forms are read here ("Readers"). The index's tokenizer comes from the Grants.gov loader. State, in <copy>/attachments/: state.sqlite, status.json (read by
 copy-health.py), sync.lock. Exit 0: fine; 3: status.json says ok:false; 1: --check found differences.
 """
 from __future__ import annotations
@@ -46,6 +53,7 @@ import fcntl
 import gzip
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -55,8 +63,10 @@ import sqlite3
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from html.parser import HTMLParser
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -106,10 +116,14 @@ MAX_TEXT_LOST = 0.10  # of the opportunities with text, in one run
 QUIET = (dt.time(10, 20), dt.time(10, 50))  # UTC; the daily load starts at 10:30
 EXIT_UNHEALTHY = 3
 EASTERN = ZoneInfo("America/New_York")
-# Files that were not fully read are read again once when this changes.
-VERSION = f"{sam.EXTRACTOR_VERSION}.1"
+# How each kind of file is read, by extension; the others are at 1. A raised number has every file of that kind
+# read again once, by the next runs, although nothing about it changed at Grants.gov.
+READERS = {".pdf": 2, ".docx": 2, ".doc": 2, ".xlsx": 2, ".xlsm": 2, ".xls": 2, ".zip": 2, "": 2}
+PAGE_READER = 2  # the followed NIH and NSF pages
+LABELS = 2  # what is kept of a listing besides the files; raised, every opportunity with files is listed again once
 
-SCHEMA_VERSION = "1"
+# Only add columns, and let the data side go first: the tools read a file of the version before, too.
+SCHEMA_VERSION = "2"
 TOKENIZER = re.search(r"tokenize\s*=\s*'([^']*)'", loader.SCHEMA)[1]
 ATTACHMENTS_TABLE = """
 CREATE TABLE attachments (
@@ -128,6 +142,15 @@ CREATE TABLE attachments (
   reason          TEXT,
   file_id         TEXT REFERENCES files(file_id),
   chars           INTEGER,
+  folder_name       TEXT,     -- Grants.gov's own name for the folder
+  created_at        TEXT,     -- created, to the second, UTC
+  amendment         INTEGER,  -- the number the description, file name or folder gives
+  marked_up         INTEGER NOT NULL DEFAULT 0,  -- 1: named a redline or track changes copy
+  announcement_rank INTEGER,  -- 1: the newest posted version of the announcement; NULL: not an announcement
+  page_state        TEXT,     -- followed pages: expired, archived or replaced, as the page says
+  page_state_note   TEXT,
+  replaced_by       TEXT,
+  replaced_by_url   TEXT,
   PRIMARY KEY (opportunity_id, position)
 );"""
 SERVED_SCHEMA = f"""
@@ -143,15 +166,23 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 COLUMNS = ("opportunity_id", "position", "attachment_id", "source", "folder", "name", "description", "mime",
            "size_bytes", "created", "url", "status", "reason", "file_id", "chars")
+LABEL_COLUMNS = {"folder_name": "TEXT", "created_at": "TEXT", "amendment": "INTEGER", "marked_up": "INTEGER NOT NULL DEFAULT 0",
+                 "announcement_rank": "INTEGER", "page_state": "TEXT", "page_state_note": "TEXT", "replaced_by": "TEXT",
+                 "replaced_by_url": "TEXT"}
+COLUMNS += tuple(LABEL_COLUMNS)
 # What this job keeps besides: the link a pointer names, whether to try again, and which extractor read it when.
 PRIVATE = ("link", "pending", "version", "read_at")
 STATE_SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, chars INTEGER NOT NULL, text_gz BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, chars INTEGER NOT NULL, text_gz BLOB NOT NULL,
+  reader INTEGER NOT NULL DEFAULT 1);
 {ATTACHMENTS_TABLE.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS").replace(
     "  PRIMARY KEY", "  link TEXT, pending INTEGER NOT NULL DEFAULT 0, version TEXT, read_at TEXT," + chr(10) + "  PRIMARY KEY")}
 CREATE TABLE IF NOT EXISTS opportunities (
   id INTEGER PRIMARY KEY, last_updated TEXT, link TEXT, listed_at TEXT NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT);
+  attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, labels INTEGER NOT NULL DEFAULT 1, emptied_at TEXT);
+CREATE TABLE IF NOT EXISTS failures (
+  opportunity_id INTEGER PRIMARY KEY, runs INTEGER NOT NULL, killed INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL,
+  first_at TEXT NOT NULL, last_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bundles (opportunity_id INTEGER PRIMARY KEY, hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
@@ -164,6 +195,10 @@ SITES = {"nih_guide": ({"grants.nih.gov"}, re.compile(r"/grants/guide/.+", re.I)
          # A retired program's link ends on a general page; those have fewer path parts.
          "nsf": ({"www.nsf.gov", "nsf.gov"}, re.compile(r"/[^/]+/[^/]+/[^/]+"))}
 MIN_PAGE_CHARS = 500
+SAMPLE = 5  # bundles --check opens
+MAX_WORKBOOK_CHARS = 2_000_000  # of one Excel file; what is left out after that is counted in the text
+MAX_KILLED = 2  # an opportunity that was being read when this many runs died is left out until it changes
+EMPTIED_HOURS = 3  # files that are suddenly all gone are believed when they still are this much later
 
 
 class Stop(Exception):
@@ -301,6 +336,287 @@ class Web:
         return self.robots[site].allows(url)
 
 
+# --- Readers ----------------------------------------------------------------------
+#
+# How PDF, Word and Excel files are read here where that differs from the SAM.gov job. They are put into this
+# script's own copy of its module (see the end of this part); the SAM.gov job itself is as it was.
+
+STRUCK_PAGE = "[Struck-out wording on this page was left out of this text.]"
+STRUCK_FILE = "[This file marks changes. Struck-out (deleted) wording was left out of this text.]"
+FORM_MESSAGE = re.compile(r"requires\s+Adobe\s+Reader\s+\d", re.I)
+
+
+def _strike_lines(page) -> list[tuple[float, float, float]]:
+    """(left, right, height) of the thin level lines drawn on a page, and of its strikeout comments."""
+    lines = []
+    for drawing in page.get_cdrawings():
+        for item in drawing["items"]:
+            if item[0] == "l":
+                (x0, y0), (x1, y1) = item[1], item[2]
+            elif item[0] == "re":
+                x0, y0, x1, y1 = item[1]
+            else:
+                continue
+            if abs(y1 - y0) < 2 and abs(x1 - x0) > 1:
+                lines.append((min(x0, x1), max(x0, x1), (y0 + y1) / 2))
+    for note in page.annots() or []:
+        if note.type[1] == "StrikeOut":
+            points = note.vertices or []
+            for i in range(0, len(points) - 3, 4):
+                xs, ys = zip(*points[i:i + 4])
+                lines.append((min(xs), max(xs), min(ys) + (max(ys) - min(ys)) * 0.6))
+    return lines
+
+
+def _struck(line: dict, strikes: list[tuple[float, float, float]]) -> set[int]:
+    """Which characters of a line of text are struck out. Not taken for that: underlines and table rules (at
+    another height, or running on past the wording), boxes and highlights (two lines, one over the other), and
+    a stray mark on a letter or two within a word."""
+    chars = [(char, span["size"]) for span in line["spans"] for char in span["chars"]]
+    found: set[int] = set()
+    if abs(line["dir"][0]) < 0.99:
+        return found
+    hits: dict[tuple, list[int]] = {}
+    for left, right, height in strikes:
+        for i, (char, size) in enumerate(chars):
+            x0, _, x1, _ = char["bbox"]
+            base = char["origin"][1]
+            if x1 > x0 and 0.12 * size < base - height < 0.5 * size and min(x1, right) - max(x0, left) >= 0.5 * (x1 - x0):
+                hits.setdefault((left, right, height), []).append(i)
+    for (left, right, height), which in hits.items():
+        first, last = chars[which[0]], chars[which[-1]]
+        room = 0.8 * first[1]
+        if left < first[0]["bbox"][0] - room or right > last[0]["bbox"][2] + room:
+            continue
+        if any(abs(a - left) < 1 and abs(b - right) < 1 and abs(c - height) > 0.1 * first[1] for a, b, c in hits):
+            continue
+        found.update(which)
+    text = "".join(char["c"] for char, _ in chars)
+    for run in _runs(found):
+        piece, before, after = text[run[0]:run[-1] + 1], text[:run[0]][-1:], text[run[-1] + 1:][:1]
+        inside = len(piece) <= 3 and piece.isalpha() and piece[-1].islower() and (
+            after.islower() or (piece.islower() and before.islower()))
+        if not any(char.isalnum() for char in piece) or (inside and before != piece[0].upper()):
+            found.difference_update(run)
+    return found
+
+
+def _runs(numbers: set[int]) -> list[list[int]]:
+    runs: list[list[int]] = []
+    for number in sorted(numbers):
+        if runs and runs[-1][-1] == number - 1:
+            runs[-1].append(number)
+        else:
+            runs.append([number])
+    return runs
+
+
+def page_text(page) -> str:
+    """A PDF page's text without what is struck out on it, and with joined letters (fi, ff) as letters."""
+    flags = sam_pdf.TEXTFLAGS_TEXT & ~sam_pdf.TEXT_PRESERVE_LIGATURES
+    plain = page.get_text("text", flags=flags) or ""
+    if not plain.strip() or sam.is_unreadable_text(plain) or not (strikes := _strike_lines(page)):
+        return plain
+    out, dropped = [], False
+    for block in page.get_text("rawdict", flags=flags)["blocks"]:
+        for line in block.get("lines", []):
+            text = "".join(char["c"] for span in line["spans"] for char in span["chars"])
+            for run in reversed(_runs(_struck(line, strikes))):
+                dropped = True
+                start, end = run[0], run[-1] + 1
+                gap = " " if any(char.isspace() for char in text[start:end]) else ""
+                text = text[:start] + gap + text[end:]
+            out.append(text + "\n")
+    return "".join(out) + STRUCK_PAGE if dropped else plain
+
+
+class _Page:
+    def __init__(self, page):
+        self._page = page
+
+    def __getattr__(self, name):
+        return getattr(self._page, name)
+
+    def get_text(self, *_args) -> str:
+        return page_text(self._page)
+
+
+class _Pdf:
+    """A PDF as the SAM.gov job's reader uses it, with the pages' text from page_text."""
+
+    def __init__(self, **source):
+        self._doc = sam_pdf.open(**source)
+
+    def __getattr__(self, name):
+        return getattr(self._doc, name)
+
+    def __len__(self) -> int:
+        return len(self._doc)
+
+    def __getitem__(self, number: int):
+        return self._doc[number]
+
+    def __iter__(self) -> Iterator[_Page]:
+        return (_Page(page) for page in self._doc)
+
+
+def word_text(data: bytes) -> str:
+    """A Word file's text in the order of the document: tables, text boxes and content controls where they
+    stand. Deleted and struck-out wording is left out, inserted wording is in."""
+    w, fallback = sam._W, sam._MC_FALLBACK
+    left_out = {f"{w}del", f"{w}moveFrom", fallback}
+    dropped = False
+
+    def is_on(run, name: str) -> bool:
+        mark = run.find(f"{w}rPr/{w}{name}")
+        return mark is not None and mark.get(f"{w}val", "1") not in ("0", "false", "off")
+
+    def paragraph(element) -> tuple[str, list]:
+        """(its own words, the text boxes anchored in it)"""
+        nonlocal dropped
+        words, boxes, struck = [], [], []
+
+        def walk(parent) -> None:
+            nonlocal dropped
+            for child in parent:
+                if child.tag in left_out:
+                    dropped = dropped or child.tag == f"{w}del" and any(e.text for e in child.iter(f"{w}delText"))
+                elif child.tag == f"{w}txbxContent":
+                    boxes.append(child)
+                elif child.tag == f"{w}r" and (is_on(child, "strike") or is_on(child, "dstrike")):
+                    struck.append((len(words), "".join(e.text or "" for e in child.iter(f"{w}t"))))
+                    words.append("")
+                elif child.tag == f"{w}t":
+                    words.append(child.text or "")
+                elif child.tag == f"{w}tab":
+                    words.append("\t")
+                elif child.tag in (f"{w}br", f"{w}cr"):
+                    words.append("\n")
+                elif child.tag == f"{w}noBreakHyphen":
+                    words.append("-")
+                elif child.tag not in (f"{w}pPr", f"{w}rPr"):
+                    walk(child)
+
+        walk(element)
+        for at, text in struck:
+            if re.fullmatch(r"[a-z]{1,3}", text) and re.match(r"[a-z]", "".join(words[at + 1:])):
+                words[at] = text  # the first letters of a word that stands: a slip, not a deletion
+                continue
+            dropped = dropped or bool(text.strip())
+            words[at] = " " if any(map(str.isspace, text)) else ""
+        return "".join(words).strip(), boxes
+
+    def blocks(parent) -> list[str]:
+        lines = []
+        for child in parent:
+            if child.tag == f"{w}p":
+                words, boxes = paragraph(child)
+                if words:
+                    lines.append(words)
+                for box in boxes:
+                    lines += blocks(box)
+            elif child.tag == f"{w}tbl":
+                lines += rows(child)
+            elif child.tag not in left_out:
+                lines += blocks(child)  # content controls, and wrappers of inserted blocks
+        return lines
+
+    def rows(table) -> list[str]:
+        lines = []
+        for row in _within(table, f"{w}tr", left_out):
+            if row.find(f"{w}trPr/{w}del") is not None:
+                continue
+            cells = ["\n".join(blocks(cell)) for cell in _within(row, f"{w}tc", left_out)]
+            if line := " | ".join(cell for cell in cells if cell):
+                lines.append(line)
+        return lines
+
+    body = sam.Document(io.BytesIO(data)).element.body
+    text = "\n".join(blocks(body))
+    return f"{STRUCK_FILE}\n{text}" if dropped and text else text
+
+
+def _within(parent, tag: str, left_out: set[str]) -> Iterator:
+    """The rows of a table or cells of a row, also those inside a content control."""
+    for child in parent:
+        if child.tag == tag:
+            yield child
+        elif child.tag not in left_out and child.tag != f"{sam._W}tbl":
+            yield from _within(child, tag, left_out)
+
+
+def workbook_text(sheets: Iterable[tuple[str, Iterable[list[str]]]]) -> str:
+    """Every sheet's rows that hold something, up to MAX_WORKBOOK_CHARS; what is left out after that is counted."""
+    parts, size, unread = [], 0, []
+    for name, rows in sheets:
+        kept, more = [], 0
+        for cells in rows:
+            line = " | ".join(cell for cell in cells if cell)
+            if not line:
+                continue
+            if size + len(line) > MAX_WORKBOOK_CHARS:
+                more += 1
+                size = MAX_WORKBOOK_CHARS  # from here on nothing is added: a later short row would look like the next one
+                continue
+            size += len(line) + 1
+            kept.append(line)
+        if kept:
+            parts.append(f"=== Sheet: {name} ===\n" + "\n".join(kept))
+        if more:
+            unread.append(f"{more:,} row{'s' if more > 1 else ''} of the sheet {name}")
+    if unread:
+        parts.append(f"[This file is too long to be read whole. Left out: {'; '.join(unread)}. Open the original on Grants.gov.]")
+    return "\n\n".join(parts)
+
+
+def xlsx_text(data: bytes) -> str:
+    book = sam.openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    try:
+        return workbook_text((sheet.title, ([str(value).strip() for value in row if value is not None] for row in sheet.iter_rows(values_only=True)))
+                             for sheet in book.worksheets)
+    finally:
+        book.close()
+
+
+def xls_text(data: bytes) -> str:
+    import xlrd
+    book = xlrd.open_workbook(file_contents=data, on_demand=True)
+    try:
+        return workbook_text((sheet.name, ([sam._xls_cell(cell, book.datemode, xlrd) for cell in sheet.row(i)] for i in range(sheet.nrows)))
+                             for sheet in map(book.sheet_by_name, book.sheet_names()))
+    finally:
+        book.release_resources()
+
+
+def form_text(doc) -> str:
+    """The wording of a fillable (XFA) form, without the pictures some carry as one long run of letters."""
+    return "\n".join(line for line in shared_form_text(doc).split("\n") if max(map(len, line.split()), default=0) <= 300)
+
+
+def extract(data: bytes, filename: str) -> tuple[str, int, int, str]:
+    """The SAM.gov job's reader, with this one's for Word and Excel. Runs in its forked child, on its clock."""
+    kind = sam.real_ext(data, Path(filename).suffix.lower())
+    reader = {".docx": word_text, ".xlsx": xlsx_text, ".xlsm": xlsx_text, ".xls": xls_text}.get(kind)
+    if reader is None:
+        return shared_extract(data, filename)
+    try:
+        text = reader(data)
+    except ImportError:
+        return "", 0, 0, f"legacy_office_skipped:{kind}"
+    except Exception as error:
+        return "", 0, 0, f"{kind[1:]}_error:{type(error).__name__}"
+    return text, 0, 0, "ok" if text.strip() else sam.NO_TEXT_STATUS
+
+
+# `sam` is this script's own instance of the module: nothing here reaches the SAM.gov job.
+sam_pdf, shared_extract, shared_form_text = sam.pymupdf, sam._extract_text_inner, sam.xfa_form_text
+sam.pymupdf = SimpleNamespace(open=_Pdf)
+sam._extract_text_inner = extract
+sam.xfa_form_text = form_text
+# Grants.gov's own forms (SF-424 and the like) show another message than the ones the SAM.gov job knows.
+sam._VIEWER_PLACEHOLDER_RE = re.compile(f"{sam._VIEWER_PLACEHOLDER_RE.pattern}|{FORM_MESSAGE.pattern}", re.I)
+
+
 # --- Text -------------------------------------------------------------------------
 
 
@@ -321,6 +637,7 @@ class _Html(HTMLParser):
         self.main: list[str] = []
         self.in_main = self.in_pre = 0
         self.title: list[str] = []
+        self.address: str | None = None  # the tag of a hidden address: its own text only says there is one
         self.refresh: str | None = None
 
     def add(self, text: str) -> None:
@@ -337,6 +654,9 @@ class _Html(HTMLParser):
                     self.refresh = found[1].strip()
         elif tag in self.drop:
             self.dropping.append(tag)
+        elif self.address is None and (address := hidden_address(dict(attrs).get("data-cfemail"))):
+            self.add(address)
+            self.address = tag
         elif tag == "main":
             self.in_main += 1
         elif tag == "pre":
@@ -354,6 +674,8 @@ class _Html(HTMLParser):
         if tag in self.dropping:
             while self.dropping.pop() != tag:
                 pass
+        elif tag == self.address:
+            self.address = None
         elif tag == "main":
             self.in_main = max(0, self.in_main - 1)
         elif tag == "pre":
@@ -364,7 +686,22 @@ class _Html(HTMLParser):
     def handle_data(self, data):
         if self.dropping == ["title"]:
             self.title.append(data)
+        if self.address is not None and MASKED.fullmatch(" ".join(data.split())):
+            return
         self.add(re.sub(r"[^\S\n]+" if self.in_pre else r"\s+", " ", data))
+
+
+MASKED = re.compile(r"\[?email\s*protected\]?|\[email|protected\]", re.I)
+
+
+def hidden_address(code: str | None) -> str | None:
+    """An email address Cloudflare hid from page readers without scripts: hex bytes, each XORed with the first."""
+    try:
+        key, *rest = bytes.fromhex(code or "")
+        address = bytes(key ^ byte for byte in rest).decode()
+    except ValueError:
+        return None
+    return address if re.fullmatch(r"[^\s@<>]+@[^\s@<>]+", address) else None
 
 
 def _tidy(parts: list[str]) -> str:
@@ -392,8 +729,18 @@ def read_html(data: bytes, page: bool = False) -> tuple[str, str, str | None]:
     return text, " ".join("".join(parser.title).split()), parser.refresh
 
 
+# Joined letters some PDFs keep as one character. The last three are other alphabets' letters that a common font
+# uses for ti, tt and ff, so they are only read that way within a Latin word.
+JOINED = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st"})
+FONT_JOINED = {"\u019f": "ti", "\u01a9": "tt", "\u01af": "ff"}
+
+
+def plain_letters(text: str) -> str:
+    return re.sub("(?<=[A-Za-z])[\u019f\u01a9\u01af]|[\u019f\u01a9\u01af](?=[A-Za-z])", lambda found: FONT_JOINED[found[0]], text.translate(JOINED))
+
+
 def clean_text(text: str) -> str:
-    text = sam.strip_nul(text).encode("utf-8", "replace").decode("utf-8")
+    text = plain_letters(sam.strip_nul(text)).encode("utf-8", "replace").decode("utf-8")
     return text.replace("open original on SAM.gov", "open the original on Grants.gov").replace(
         "Open the original on SAM.gov", "Open the original on Grants.gov").strip()
 
@@ -420,7 +767,7 @@ def without_text(status: str, data: bytes) -> tuple[str, str, bool]:
         return "failed", "unreadable", True
     if "_error" in status:
         return "failed", "unreadable", False
-    return "no_text", "fillable_form" if status == "fillable_form" else "no_text_found", False
+    return "no_text", "empty_form" if status == "empty_form" else "no_text_found", False
 
 
 def read_one(data: bytes, name: str) -> tuple[str, str]:
@@ -429,13 +776,15 @@ def read_one(data: bytes, name: str) -> tuple[str, str]:
         return clean_text(read_html(data)[0]), "ok"
     text, _pages, _scanned, status = sam.extract_text_from_bytes(data, name)
     # A file without text can still carry the extractor's note about it, which is not its text. Nor is the
-    # message a fillable form (SF-424B among them) shows a reader that cannot open it.
-    if len(text or "") < 600 and "requires Adobe Reader" in (text or ""):
-        return "", "fillable_form"
+    # message a fillable form shows a reader that cannot open it, when the form holds no wording either.
+    if status == sam.NO_TEXT_STATUS and sam.PLACEHOLDER_PAGE_TEXT in (text or ""):
+        return "", "empty_form"
     # "needs_ocr" also marks a file whose few words are all it has; page markers and notes are not words.
     if status == sam.NO_TEXT_STATUS or (status == "needs_ocr" and not re.sub(r"(?m)^--- .* ---$", "", text or "").strip()):
         return "", status
-    return clean_text(text or ""), status
+    if STRUCK_PAGE in text:
+        text = f"{STRUCK_FILE}\n\n{text}"
+    return clean_text(text), status
 
 
 def left_out(status: str) -> str:
@@ -493,6 +842,53 @@ def listed_date(value: str | None) -> str | None:
         return None
 
 
+def listed_time(value: str | None) -> str | None:
+    """'Dec 11, 2026 02:17:40 PM EST' as 2026-12-11T19:17:40Z."""
+    stamp, _, zone = " ".join((value or "").split()).rpartition(" ")
+    try:
+        when = dt.datetime.strptime(stamp, "%b %d, %Y %I:%M:%S %p")
+        return iso(when + dt.timedelta(hours={"EST": 5, "EDT": 4}[zone]))
+    except (ValueError, KeyError):
+        return None
+
+
+AMENDMENT = re.compile(r"(?<![a-z])(?:amendment|amend|amdt?|modification|mod)[\s_.#:-]*(?:no\.?\s*)?0*(\d{1,3})(?![\d]|[-./]\d)", re.I)
+MARKED_UP = re.compile(r"red[\s_-]?lined?\b|(?<!no )(?<!no_)(?<!without )track(?:ed)?[\s_-]*changes?|mark(?:ed)?[\s_-]?up\b", re.I)
+# In an announcement folder, but not the announcement: what comes with it.
+BESIDES = re.compile(r"template|\bfaqs?\b|frequently|q\s*&\s*a|\bqas?\b|questions?\b|inquir|answers?\b|budget|\bforms?\b|sf[-_ ]?\d{3}|sf[-_ ]?lll|"
+                     r"appendix|attachment|\batch\b|instructions?|requirements|summary|terms and|conditions|certif|checklist|webinar|presentation|"
+                     r"participant|privacy|sample|example|model|map\b|cover page|provisions|addendum a\b|\bpsi\b|guidelines?|monitoring|tracker|"
+                     r"timeline|guide\b|commitment|strategy|income|\bsow\b|drawing", re.I)
+
+
+def amendment_of(row: dict) -> int | None:
+    """The amendment a file says it is: in its description, else its name, else its folder's name."""
+    for text in (row["description"], row["name"], row["folder_name"]):
+        if found := AMENDMENT.search((text or "").replace("_", " ")):
+            return int(found[1])
+    found = re.search(r"\(0{3,}(\d{1,3})\)\s*$", row["folder_name"] or "")
+    return int(found[1]) if found else None
+
+
+def label(rows: list[dict]) -> None:
+    """Fill in amendment, marked_up and announcement_rank of one opportunity's files (in place).
+    A version is what was posted under one amendment number in one folder; the newest is 1. Only the announcement
+    itself is ranked, and a rank says when it was posted, not that an older one no longer holds."""
+    versions: dict[tuple, list[dict]] = {}
+    for row in rows:
+        row["amendment"] = amendment_of(row)
+        names = f"{row['folder_name'] or ''} | {row['description'] or ''} | {row['name']}".replace("_", " ")
+        row["marked_up"] = int(bool(MARKED_UP.search(names.split(" | ", 1)[1]) or MARKED_UP.search(names.split(" | ", 1)[0])))
+        row["announcement_rank"] = None
+        beside = BESIDES.search((row["name"] or "").replace("_", " ")) or BESIDES.search((row["description"] or "").replace("_", " "))
+        if row["folder"] in FOLDERS[:2] and row["created_at"] and not beside:
+            versions.setdefault((row["folder_name"], row["amendment"]), []).append(row)
+    newest_first = sorted(versions.values(), key=lambda files: max(row["created_at"] for row in files), reverse=True)
+    for rank, files in enumerate(newest_first, 1):
+        for row in files:
+            row["announcement_rank"] = rank
+
+
 def listed_files(opportunity_id: int, answer: dict) -> list[dict]:
     """The attachments in an API answer, in display order. Raises ValueError when it is not a proper answer:
     an empty list must mean Grants.gov said so."""
@@ -515,8 +911,38 @@ def listed_files(opportunity_id: int, answer: dict) -> list[dict]:
                 "description": loader.line(item.get("fileDescription")),
                 "mime": (item.get("mimeType") or "").split(";")[0].strip().lower() or None,
                 "size_bytes": size if isinstance(size, int) else None,
-                "created": listed_date(item.get("createdDate")), "url": DOWNLOAD_URL.format(number)}))
-    return [row for _, row in sorted(found, key=lambda pair: pair[0])]
+                "created": listed_date(item.get("createdDate")), "url": DOWNLOAD_URL.format(number),
+                "folder_name": loader.line(folder.get("folderName")), "created_at": listed_time(item.get("createdDate")),
+                "page_state": None, "page_state_note": None, "replaced_by": None, "replaced_by_url": None}))
+    rows = [row for _, row in sorted(found, key=lambda pair: pair[0])]
+    label(rows)
+    return rows
+
+
+def page_state(source: str, text: str, url: str) -> dict:
+    """What a followed page says about itself: expired, archived or replaced, and by what."""
+    link = r"\s*(?:</span>)?\s*<a\b[^>]*?href=[\"']([^\"']+)[\"'][^>]*>([^<]+)</a>"
+    after = re.search(r"Replaced\s+by:" + link, source) or re.search(
+        r"This\s+[^<.]{1,60}\s+has\s+been\s+(?:reissued\s+as|replaced\s+by|superseded\s+by)" + link, source, re.I)
+    by = target = None
+    if after:
+        by = " ".join(after[2].replace("&nbsp;", " ").split())[:80] or None
+        with contextlib.suppress(ValueError):
+            address = urlsplit(urljoin(url, after[1]))
+            if address.scheme in ("http", "https") and address.netloc.lower() in set().union(*(hosts for hosts, _ in SITES.values())):
+                target = address._replace(scheme="https", netloc=address.netloc.lower()).geturl()
+    state = note = None
+    if found := re.match(r"\s*(This (?:notice|announcement|funding opportunity) has (?:expired|been rescinded)\b[^\n]*)", text, re.I):
+        state, note = "expired", found[1]
+    elif found := re.search(r"Program\s+status:\s*Archived", source, re.I):
+        state, note = "archived", "Program status: Archived"
+    elif after:
+        state, note = "replaced", " ".join(re.sub(r"<[^>]*>", " ", after[0]).replace("&nbsp;", " ").split())
+    return {"page_state": state, "page_state_note": note[:300] if note else None, "replaced_by": by, "replaced_by_url": target}
+
+
+def reader_of(name: str) -> int:
+    return READERS.get(sam.plausible_ext(name), 1)
 
 
 class Run:
@@ -525,58 +951,85 @@ class Run:
         self.pages: dict[str, dict] = {}  # by link: what this run read
         self.stats: Counter = Counter()
 
-    # Text already held for these bytes; stored on first sight.
-    def keep_text(self, file_id: str, text: str) -> int:
-        self.state.execute("INSERT OR IGNORE INTO files VALUES (?, ?, ?)",
-                           (file_id, len(text), gzip.compress(text.encode(), mtime=0)))
-        return self.state.execute("SELECT chars FROM files WHERE file_id = ?", (file_id,)).fetchone()[0]
+    # Stored on first sight; a newer reader's text takes the place of an older one's, for every opportunity with it.
+    def keep_text(self, file_id: str, text: str, reader: int) -> int:
+        held = self.state.execute("SELECT chars, reader FROM files WHERE file_id = ?", (file_id,)).fetchone()
+        if held and held[1] >= reader:
+            return held[0]
+        self.state.execute("INSERT OR REPLACE INTO files (file_id, chars, text_gz, reader) VALUES (?, ?, ?, ?)",
+                           (file_id, len(text), gzip.compress(text.encode(), mtime=0), reader))
+        self.state.execute("UPDATE attachments SET chars = ? WHERE file_id = ?", (len(text), file_id))
+        return len(text)
 
-    def text_of(self, file_id: str | None) -> str | None:
-        row = self.state.execute("SELECT text_gz FROM files WHERE file_id = ?", (file_id,)).fetchone()
+    def text_of(self, file_id: str | None, reader: int = 0) -> str | None:
+        """The text held for these bytes, when this reader or a newer one made it."""
+        row = self.state.execute("SELECT text_gz FROM files WHERE file_id = ? AND reader >= ?", (file_id, reader)).fetchone()
         return gzip.decompress(row[0]).decode() if row else None
 
-    def outcome(self, read: dict, file_id: str | None = None) -> dict:
+    def is_current(self, row: dict, reader: int) -> bool:
+        """Whether what is held of a file or page would not come out differently now."""
+        if row["status"] == "text":
+            return self.state.execute("SELECT 1 FROM files WHERE file_id = ? AND reader >= ?", (row["file_id"], reader)).fetchone() is not None
+        return row["status"] == "pointer" or row["version"] == f"{sam.EXTRACTOR_VERSION}.{reader}"
+
+    def outcome(self, read: dict, reader: int, file_id: str | None = None) -> dict:
         """The columns a reading fills in."""
-        row = {"status": read["status"], "reason": read.get("reason"), "file_id": None, "chars": None,
-               "link": read.get("link"), "pending": int(bool(read.get("again"))), "version": VERSION, "read_at": iso(self.now())}
+        row = {"status": read["status"], "reason": read.get("reason"), "file_id": None, "chars": None, "link": read.get("link"),
+               "pending": int(bool(read.get("again"))), "version": f"{sam.EXTRACTOR_VERSION}.{reader}", "read_at": iso(self.now())}
         if read["status"] == "text":
-            row |= {"file_id": file_id, "chars": self.keep_text(file_id, read["text"]), "reason": None}
+            row |= {"file_id": file_id, "chars": self.keep_text(file_id, read["text"], reader), "reason": None}
         return row
+
+    def keep_prior(self, prior: dict, reader: int, last_try: bool) -> dict:
+        """The outcome held before, when a new reading of an unchanged file failed. After the last try the text
+        stays as an older reader made it and is not asked for again."""
+        if last_try:
+            self.state.execute("UPDATE files SET reader = ? WHERE file_id = ?", (reader, prior["file_id"]))
+        return {key: prior[key] for key in ("status", "reason", "file_id", "chars", "url", *PRIVATE)} | {"pending": int(not last_try)}
 
     def read_attachment(self, row: dict, prior: dict | None, last_try: bool) -> dict:
         """row with its outcome: the prior one while nothing changed, else from a download."""
+        reader = reader_of(row["name"])
         same = prior and (prior["size_bytes"], prior["created"]) == (row["size_bytes"], row["created"])
-        if same and not prior["pending"] and (prior["status"] in ("text", "pointer") or prior["version"] == VERSION) \
-                and prior["reason"] != "download_failed":
+        if same and not prior["pending"] and self.is_current(prior, reader) and prior["reason"] != "download_failed":
             return row | {key: prior[key] for key in ("status", "reason", "file_id", "chars", "url", *PRIVATE)}
         ext = sam.plausible_ext(row["name"])
         if ext in sam.SKIP_EXTS:
-            return row | self.outcome({"status": "skipped", "reason": without_text(f"unsupported_ext:{ext}", b"")[1]})
+            return row | self.outcome({"status": "skipped", "reason": without_text(f"unsupported_ext:{ext}", b"")[1]}, reader)
         if (row["size_bytes"] or 0) > sam.MAX_FILE_BYTES:
-            return row | self.outcome({"status": "skipped", "reason": "too_large"})
+            return row | self.outcome({"status": "skipped", "reason": "too_large"}, reader)
         answer = self.web.request("GET", DOWNLOAD_URL.format(row["attachment_id"]))
         data = answer[2] if answer and answer[0] == 200 else None
         if data is not None and len(data) > sam.MAX_FILE_BYTES:
-            return row | self.outcome({"status": "skipped", "reason": "too_large"})
+            return row | self.outcome({"status": "skipped", "reason": "too_large"}, reader)
         if data is None or (row["size_bytes"] is not None and len(data) != row["size_bytes"]):
             self.stats["downloads_failed"] += 1
             log(f"attachment {row['attachment_id']}: not downloaded ("
                 + (f"HTTP {answer[0]}, {len(answer[2]):,} of {row['size_bytes']} bytes" if answer else "no answer") + ")")
+            if same and prior["status"] == "text":
+                return row | self.keep_prior(prior, reader, last_try)
             if prior and prior["status"] == "text" and not last_try:
                 return {key: prior[key] for key in (*COLUMNS, *PRIVATE)} | {"pending": 1}
-            return row | self.outcome({"status": "failed", "reason": "download_failed", "again": not last_try})
+            return row | self.outcome({"status": "failed", "reason": "download_failed", "again": not last_try}, reader)
         self.stats["downloads"] += 1
         self.stats["bytes"] += len(data)
         file_id = hashlib.sha256(data).hexdigest()
-        if (held := self.text_of(file_id)) is not None:
+        if (held := self.text_of(file_id, reader)) is not None:
             self.stats["texts_reused"] += 1
-            return row | self.outcome({"status": "text", "text": held}, file_id)
-        read = read_file(data, row["name"])
+            return row | self.outcome({"status": "text", "text": held}, reader, file_id)
+        try:
+            read = read_file(data, row["name"])
+        except Exception as error:  # noqa: BLE001 - one bad file is that file's outcome, not the run's
+            log(f"attachment {row['attachment_id']}: not read ({type(error).__name__}: {error})")
+            read = {"status": "failed", "reason": "unreadable", "again": True}
+        if read["status"] == "failed" and same and prior["status"] == "text":
+            return row | self.keep_prior(prior, reader, last_try)
         if last_try:
             read["again"] = False
-        done = row | self.outcome(read, file_id)
+        done = row | self.outcome(read, reader, file_id)
         if done["status"] == "pointer":
-            done["link"] = urljoin(row["url"], done["link"])
+            with contextlib.suppress(ValueError):
+                done["link"] = urljoin(row["url"], done["link"])
             if not self.site_of(done["link"], "nih_guide"):
                 done["url"] = done["link"]  # not followed: the link itself is what a reader can open
         return done
@@ -584,7 +1037,10 @@ class Run:
     @staticmethod
     def site_of(link: str, source: str) -> bool:
         hosts, path = SITES[source]
-        parts = urlsplit(link)
+        try:
+            parts = urlsplit(link)
+        except ValueError:  # not an address
+            return False
         return parts.scheme in ("http", "https") and parts.netloc.lower() in hosts and bool(source == "nsf" or path.match(parts.path))
 
     @classmethod
@@ -618,35 +1074,70 @@ class Run:
             if status != 200 or "html" not in headers.get("content-type", "") or not path.match(urlsplit(url).path):
                 return {"reason": "page_not_read"}
             text, title, _refresh = read_html(data, page=True)
+            text = clean_text(text)
             if len(text) < MIN_PAGE_CHARS or re.search(r"page not found|access denied", title, re.I):
                 return {"reason": "page_not_read"}
-            return {"url": url, "title": title.split(" | NSF")[0], "text": clean_text(text), "size": len(data),
-                    "file_id": hashlib.sha256(data).hexdigest()}
+            return {"url": url, "title": title.split(" | NSF")[0], "text": text, "size": len(data),
+                    "file_id": hashlib.sha256(data).hexdigest(), "state": page_state(sam.decode_text_bytes(data), text, url)}
         return {"reason": "page_not_read"}
 
     def read_page(self, link: str, source: str, number: str, prior: dict | None, last_try: bool) -> dict:
         """The row of a followed page. Text read before stays while the page cannot be read for now."""
         kept = {key: prior[key] for key in (*COLUMNS, *PRIVATE)} if prior and prior["link"] == link and prior["status"] == "text" else None
-        if kept and not kept["pending"] and parse_iso(kept["read_at"]) > self.now() - dt.timedelta(hours=PAGE_FRESH_HOURS):
+        if kept and not kept["pending"] and self.is_current(kept, PAGE_READER) and parse_iso(kept["read_at"]) > self.now() - dt.timedelta(hours=PAGE_FRESH_HOURS):
             return kept
         page = self.pages.get(link)
         if page is None:
-            page = self.pages[link] = self.fetch_page(link, source)
+            try:
+                page = self.fetch_page(link, source)
+            except Exception as error:  # noqa: BLE001 - one bad page or address is that page's outcome, not the run's
+                log(f"{link}: not read ({type(error).__name__}: {error})")
+                page = {"reason": "page_not_read", "again": True}
+            self.pages[link] = page
             self.stats["pages_read" if "text" in page else "pages_not_read"] += 1
         row = {"attachment_id": link, "source": source, "folder": None, "description": None, "mime": "text/html", "size_bytes": None,
-               "created": None, "url": link, "name": f"{'NIH Guide' if source == 'nih_guide' else 'NSF'} page for {number}"}
+               "created": None, "url": link, "name": f"{'NIH Guide' if source == 'nih_guide' else 'NSF'} page for {number}", **dict.fromkeys(LABEL_COLUMNS), "marked_up": 0}
         if "text" not in page:
             if kept and page.get("again") and not last_try:
                 return kept | {"pending": 1}
-            return row | self.outcome({"status": "pointer", "reason": page["reason"], "again": page.get("again") and not last_try}) | {"link": link}
+            return row | self.outcome({"status": "pointer", "reason": page["reason"], "again": page.get("again") and not last_try}, PAGE_READER) | {"link": link}
         file_id = page["file_id"]
         if kept and self.text_of(kept["file_id"]) == page["text"]:
             file_id = kept["file_id"]  # only the page's own markup moved
         return row | {"attachment_id": page["url"], "url": page["url"], "name": page["title"] or row["name"], "size_bytes": page["size"]} \
-            | self.outcome({"status": "text", "text": page["text"]}, file_id) | {"link": link}
+            | page["state"] | self.outcome({"status": "text", "text": page["text"]}, PAGE_READER, file_id) | {"link": link}
+
+    def failed(self, number: int, error: str) -> None:
+        """Remember what went wrong with an opportunity and have the next run try it again. The same one failing
+        run after run is reported (copy-health.py reads "failing" in status.json); one failure is not."""
+        log(f"opportunity {number}: {error}")
+        now = iso(self.now())
+        with self.state:  # one that is not held yet stays new, so it is due anyway
+            self.state.execute("INSERT INTO failures VALUES (?, 1, 0, ?, ?, ?) ON CONFLICT (opportunity_id) DO UPDATE SET "
+                               "runs = runs + 1, error = excluded.error, last_at = excluded.last_at", (number, error[:200], now, now))
+            self.state.execute("UPDATE opportunities SET next_try_at = ? WHERE id = ?", (now, number))
 
     def opportunity(self, wanted: dict) -> bool:
-        """List one opportunity and store its rows. False when Grants.gov gave no proper listing."""
+        """List one opportunity and store its rows. False, with what was held as it was, when that failed."""
+        number = wanted["id"]
+        set_meta(self.state, "reading", str(number))  # still there at the next start: the run died on it
+        try:
+            done = self.list_and_read(wanted)
+        except (Stop, sqlite3.Error, OSError):  # not about this one: the run ends
+            self.state.rollback()
+            set_meta(self.state, "reading", None)
+            raise
+        except Exception as error:  # noqa: BLE001 - whatever is wrong with this one, the others go on
+            self.state.rollback()
+            self.stats["opportunities_failed"] += 1
+            self.failed(number, f"{type(error).__name__}: {error}")
+            done = False
+        if done:
+            self.state.execute("DELETE FROM failures WHERE opportunity_id = ?", (number,))
+        set_meta(self.state, "reading", None)
+        return done
+
+    def list_and_read(self, wanted: dict) -> bool:
         number = wanted["id"]
         answer = self.web.request("POST", LISTING_URL, body={"opportunityId": number})
         try:
@@ -655,16 +1146,23 @@ class Run:
             files = listed_files(number, json.loads(answer[2]))
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             self.stats["listings_failed"] += 1
-            log(f"opportunity {number}: not listed ({type(error).__name__}: {error})")
-            with self.state:  # one that is not held yet stays new, so it is due anyway
-                self.state.execute("UPDATE opportunities SET next_try_at = ? WHERE id = ?", (iso(self.now()), number))
+            self.failed(number, f"not listed ({type(error).__name__}: {error})")
             return False
         self.stats["listed"] += 1
         cursor = self.state.cursor()
         cursor.row_factory = sqlite3.Row
-        held = cursor.execute("SELECT attempts FROM opportunities WHERE id = ?", (number,)).fetchone()
+        held = cursor.execute("SELECT attempts, emptied_at FROM opportunities WHERE id = ?", (number,)).fetchone()
         prior = {(row["source"], row["attachment_id"] if row["source"] == "grants_gov" else row["link"]): dict(row)
                  for row in cursor.execute("SELECT * FROM attachments WHERE opportunity_id = ?", (number,))}
+        if not files and any(source == "grants_gov" for source, _ in prior):
+            # Files do go, but Grants.gov may also be having a bad hour: what is held stays until a later run hears the same.
+            if not held["emptied_at"] or parse_iso(held["emptied_at"]) > self.now() - dt.timedelta(hours=EMPTIED_HOURS):
+                self.stats["emptied"] += 1
+                log(f"opportunity {number}: listed without the files it had; asked again at the next run")
+                self.state.execute("UPDATE opportunities SET emptied_at = coalesce(emptied_at, ?), next_try_at = ? WHERE id = ?",
+                                   (iso(self.now()), iso(self.now()), number))
+                self.state.commit()
+                return True
         attempts = held["attempts"] if held and wanted["why"] == "retry" else 0
         last_try = attempts + 1 >= MAX_ATTEMPTS
         rows = []
@@ -672,7 +1170,8 @@ class Run:
             row = self.read_attachment(item, prior.get(("grants_gov", item["attachment_id"])), last_try)
             rows.append(row)
             if row["status"] == "pointer" and self.site_of(row["link"], "nih_guide"):
-                rows.append(self.read_page(row["link"], "nih_guide", wanted["number"], prior.get(("nih_guide", row["link"])), last_try))
+                rows.append(self.read_page(row["link"], "nih_guide", wanted["number"], prior.get(("nih_guide", row["link"])), last_try)
+                            | {"announcement_rank": row["announcement_rank"]})
         link = wanted["link"]
         if not rows and (source := self.link_source(wanted)):
             rows.append(self.read_page(link, source, wanted["number"], prior.get((source, link)), last_try))
@@ -683,8 +1182,8 @@ class Run:
         self.state.execute("DELETE FROM attachments WHERE opportunity_id = ?", (number,))
         self.state.executemany(f"INSERT INTO attachments ({', '.join(keys)}) VALUES ({', '.join('?' * len(keys))})",
                                [tuple((row | {"opportunity_id": number, "position": i})[key] for key in keys) for i, row in enumerate(rows)])
-        self.state.execute("INSERT OR REPLACE INTO opportunities VALUES (?, ?, ?, ?, ?, ?)",
-                           (number, wanted["last_updated"], link, iso(self.now()), attempts, next_try))
+        self.state.execute("INSERT OR REPLACE INTO opportunities (id, last_updated, link, listed_at, attempts, next_try_at, labels) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?)", (number, wanted["last_updated"], link, iso(self.now()), attempts, next_try, LABELS))
         self.state.commit()
         return True
 
@@ -695,7 +1194,25 @@ class Run:
 def open_state(folder: Path) -> sqlite3.Connection:
     state = sqlite3.connect(folder / "state.sqlite", timeout=30)
     state.executescript(STATE_SCHEMA)
+    for table, columns in (("attachments", LABEL_COLUMNS), ("files", {"reader": "INTEGER NOT NULL DEFAULT 1"}),
+                           ("opportunities", {"labels": "INTEGER NOT NULL DEFAULT 1", "emptied_at": "TEXT"})):
+        there = {row[1] for row in state.execute(f"PRAGMA table_info({table})")}
+        for name in columns.keys() - there:  # a state from before the column
+            state.execute(f"ALTER TABLE {table} ADD COLUMN {name} {columns[name]}")
+    state.commit()
     return state
+
+
+def to_read_again(state: sqlite3.Connection) -> set[int]:
+    """Opportunities with something an older reader read, or listed before today's labels were kept."""
+    found = {row[0] for row in state.execute("SELECT id FROM opportunities WHERE labels < ? AND id IN (SELECT opportunity_id FROM attachments)",
+                                             (LABELS,))}
+    for number, source, name, status, version, reader in state.execute(
+            "SELECT opportunity_id, source, name, status, version, reader FROM attachments LEFT JOIN files USING (file_id) WHERE status <> 'pointer'"):
+        now = reader_of(name) if source == "grants_gov" else PAGE_READER
+        if reader < now if status == "text" else version != f"{sam.EXTRACTOR_VERSION}.{now}":
+            found.add(number)
+    return found
 
 
 def get_meta(db: sqlite3.Connection, key: str) -> str | None:
@@ -728,8 +1245,12 @@ def plan(state: sqlite3.Connection, wanted: dict[int, dict], kept: set[int], now
     """(opportunities to list, each with why; held ones to remove)."""
     held = {row[0]: row[1:] for row in state.execute("SELECT id, last_updated, link, listed_at, next_try_at FROM opportunities")}
     with_rows = {row[0] for row in state.execute("SELECT DISTINCT opportunity_id FROM attachments")}
+    old = to_read_again(state)
+    stuck = {row[0] for row in state.execute("SELECT opportunity_id FROM failures WHERE killed >= ?", (MAX_KILLED,))}
     todo = []
     for number, one in wanted.items():
+        if number in stuck and (number not in held or held[number][:2] == (one["last_updated"], one["link"])):
+            continue  # reading it ended more than one run; left out until it changes, and reported
         if number not in held:
             why = "new"
         else:
@@ -740,6 +1261,8 @@ def plan(state: sqlite3.Connection, wanted: dict[int, dict], kept: set[int], now
                 why = "retry"
             elif number not in with_rows and Run.link_source(one):
                 why = "link"  # listed before links like this one were followed: following always leaves a row
+            elif number in old and not next_try:
+                why = "reread"
             elif full_since and listed_at < full_since:
                 why = "full"
             elif updated and updated >= parse_iso(listed_at).astimezone(EASTERN).date().isoformat():
@@ -747,13 +1270,14 @@ def plan(state: sqlite3.Connection, wanted: dict[int, dict], kept: set[int], now
             else:
                 continue
         todo.append(one | {"why": why})
-    order = ("changed", "new", "retry", "link", "recheck", "full")
-    return sorted(todo, key=lambda one: order.index(one["why"])), sorted(set(held) - kept)
+    order = ("changed", "new", "retry", "link", "recheck", "reread", "full")
+    troubled = {row[0] for row in state.execute("SELECT opportunity_id FROM failures")}  # last, so that they stop nothing else
+    return sorted(todo, key=lambda one: (one["id"] in troubled, order.index(one["why"]))), sorted(set(held) - kept)
 
 
 def remove(state: sqlite3.Connection, gone: list[int]) -> None:
     with state:
-        for table, column in (("attachments", "opportunity_id"), ("opportunities", "id")):
+        for table, column in (("attachments", "opportunity_id"), ("opportunities", "id"), ("failures", "opportunity_id")):
             state.executemany(f"DELETE FROM {table} WHERE {column} = ?", [(number,) for number in gone])
 
 
@@ -828,6 +1352,8 @@ def publish(state: sqlite3.Connection, served: Path, facts: dict[str, str], kept
         had = with_text(served) & kept
         lost = had - with_text(new)
         if len(lost) > max(MIN_GUARD, len(had) * MAX_TEXT_LOST) and not allow_large:
+            with state:  # asked again at the next run, not only at the next full listing
+                state.executemany("UPDATE opportunities SET next_try_at = ? WHERE id = ?", [(facts["last_run_at"], number) for number in lost])
             raise Refused(f"{len(lost):,} of {len(had):,} opportunities would lose their text; if that is right, run once with --allow-large")
         loader.swap_in(new, served)
     finally:
@@ -849,6 +1375,10 @@ class Folder:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
         return True
+
+    def get(self, key: str) -> bytes | None:
+        path = self.path / key
+        return path.read_bytes() if path.is_file() else None
 
     def delete(self, key: str) -> bool:
         (self.path / key).unlink(missing_ok=True)
@@ -875,6 +1405,11 @@ class Bucket:
     def put(self, key: str, payload: bytes, kind: str) -> bool:
         time.sleep(UPLOAD_SECONDS)
         return sam.upload_to_r2(self.client, self.account, BUCKET, self.token, key, payload, kind)
+
+    def get(self, key: str) -> bytes | None:
+        time.sleep(UPLOAD_SECONDS)
+        context = argparse.Namespace(r2_client=self.client, cf_token=self.token, cf_account=self.account, r2_bucket=BUCKET)
+        return sam.r2_get_object(context, key) or None
 
     def delete(self, key: str) -> bool:
         time.sleep(UPLOAD_SECONDS)
@@ -978,6 +1513,39 @@ def read_status(folder: Path) -> dict:
         return {}
 
 
+def served_meta(served: Path) -> dict[str, str]:
+    """The facts in the served file; none when there is no readable one."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{served.resolve().as_uri()}?mode=ro", uri=True, timeout=30)) as db:
+            return dict(db.execute("SELECT key, value FROM meta"))
+    except sqlite3.Error:
+        return {}
+
+
+def served_opportunities(served: Path) -> list[int]:
+    """Who has a bundle. The fallback tells "no attachments" from "bundle missing" by it."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{served.resolve().as_uri()}?mode=ro", uri=True, timeout=30)) as db:
+            return [row[0] for row in db.execute("SELECT DISTINCT opportunity_id FROM attachments ORDER BY 1")]
+    except sqlite3.Error:
+        return []
+
+
+def note_killed(state: sqlite3.Connection, now: dt.datetime) -> None:
+    """Count the run that died while it was reading an opportunity against that opportunity."""
+    if number := get_meta(state, "reading"):
+        log(f"opportunity {number}: the run before ended while reading it")
+        state.execute("INSERT INTO failures VALUES (?, 1, 1, 'the run ended while reading it', ?, ?) ON CONFLICT (opportunity_id) DO UPDATE SET "
+                      "runs = runs + 1, killed = killed + 1, error = excluded.error, last_at = excluded.last_at", (int(number), iso(now), iso(now)))
+        set_meta(state, "reading", None)
+
+
+def failing(state: sqlite3.Connection) -> list[dict]:
+    """What keeps failing, the longest first."""
+    rows = state.execute("SELECT opportunity_id, runs, error, first_at FROM failures ORDER BY runs DESC, opportunity_id LIMIT 20")
+    return [dict(zip(("opportunity", "runs", "error", "since"), row)) for row in rows]
+
+
 def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
     """A run: list, read, publish, copy to R2. store() opens the bucket."""
     started, clock = now(), time.monotonic()
@@ -987,6 +1555,8 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
     stats: Counter = Counter()
     state = open_state(folder)
     try:
+        if not args.dry_run:
+            note_killed(state, started)
         web.pause_for_daily_load()
         file_date, wanted, kept = read_daily(args.db, started.astimezone(EASTERN).date().isoformat())
         last_full, full_since = get_meta(state, "last_full_listing_at"), get_meta(state, "full_since")
@@ -1005,6 +1575,9 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
             log("nothing to do: this file's run is done")
             write_status(folder, before | {"last_ok_at": iso(started)})  # a late daily file is the daily load's problem, not this job's
             return 0
+        # A run that is killed from here on leaves this behind, so the next one cannot take the work for done.
+        # copy-health.py waits for running_since to get old before it reports it.
+        write_status(folder, status | {"problems": ["the run did not finish"], "running_since": iso(started)})
         held = state.execute("SELECT count(*) FROM opportunities").fetchone()[0]
         if len(gone) > max(MIN_GUARD, held * MAX_REMOVED) and not args.allow_large:
             raise Refused(f"{len(gone):,} of {held:,} opportunities would be removed; if that is right, run once with --allow-large")
@@ -1023,9 +1596,9 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
                         f"{web.stats['requests']:,} requests, {time.monotonic() - clock:.0f} s")
         finally:
             stats += run.stats + web.stats
-        failed = run.stats["listings_failed"]
+        failed = run.stats["listings_failed"] + run.stats["opportunities_failed"]
         if failed > max(10, len(cut) * MAX_LISTINGS_FAILED) or failed == len(cut) >= 5:
-            raise Refused(f"{failed:,} of {len(cut):,} listings did not come back")
+            raise Refused(f"{failed:,} of {len(cut):,} opportunities could not be listed or read")
         if not partial and full_since:
             set_meta(state, "last_full_listing_at", full_since)
             set_meta(state, "full_since", None)
@@ -1043,10 +1616,12 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
         copied, problems = sync_bundles(state, bucket, now(), everything=bool(full_since) or not before.get("last_ok_at"))
         stats += copied
         status["problems"] += problems
-    except (Stop, Refused, OSError, sqlite3.Error, httpx.HTTPError, ValueError, KeyError) as error:
+    except Exception as error:  # noqa: BLE001 - status.json says what ended the run, whatever it was
         log(f"FAILED: {type(error).__name__}: {error}")
         status["problems"].append(f"{type(error).__name__}: {error}")
     finally:
+        with contextlib.suppress(sqlite3.Error):
+            status["failing"] = failing(state)
         state.close()
     status["ok"] = not status["problems"]
     if status["ok"]:
@@ -1054,11 +1629,14 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
     status["stats"] = dict(stats)
     status["seconds"] = round(time.monotonic() - clock)
     try:
-        public = {"last_run_at": status["last_run_at"], "last_run_ok": status["ok"], "opportunities": status["opportunities"],
-                  "files_with_text": status["files_with_text"], "daily_file_date": status["daily_file_date"]}
+        # One "last read" time for both copies: when the served texts were published, also after a run that failed.
+        meta = served_meta(served)
+        public = {"schema_version": meta.get("schema_version"), "last_run_at": meta.get("last_run_at"), "last_run_ok": status["ok"],
+                  "opportunities": status["opportunities"], "files_with_text": status["files_with_text"],
+                  "daily_file_date": status["daily_file_date"], "opportunity_ids": served_opportunities(served)}
         if not store().put("_status.json", json.dumps(public).encode(), "application/json"):
             raise OSError("not written")
-    except (Refused, OSError, httpx.HTTPError) as error:
+    except Exception as error:  # noqa: BLE001 - as above
         status["ok"] = False
         status["problems"].append(f"R2 _status.json: {error}")
     write_status(folder, status)
@@ -1066,11 +1644,49 @@ def sync(args, folder: Path, served: Path, web: Web, store, now=now_utc) -> int:
     return 0 if status["ok"] else EXIT_UNHEALTHY
 
 
-def check(args, folder: Path, served: Path, store) -> int:
-    """--check: the served file and the bucket against the state."""
+def read_back(state: sqlite3.Connection, store, served: Path, day: int, most: int = SAMPLE) -> list[str]:
+    """Open a few bundles of the bucket, others each day, and its _status.json, as the fallback would."""
+    problems = []
+    held = [row[0] for row in state.execute("SELECT opportunity_id FROM bundles ORDER BY 1")]
+    step = max(1, len(held) // most)
+    picked = held[day % step::step][:most]
+    expected = {number: rows for number, rows in bundles(state) if number in picked}
+    for number in picked:
+        try:
+            body = json.loads(gzip.decompress(store.get(bundle_key(number)) or b""))
+            same = body["opportunity_id"] == number and digest(body["attachments"]) == digest(expected.get(number, []))
+        except (OSError, EOFError, ValueError, KeyError, TypeError):
+            same = False
+        if not same:
+            problems.append(f"R2: the bundle of opportunity {number} could not be read back as it was written")
+    try:
+        told, meta = json.loads(store.get("_status.json") or b""), served_meta(served)
+        if (told.get("last_run_at"), told.get("daily_file_date")) != (meta.get("last_run_at"), meta.get("daily_file_date")):
+            problems.append(f"R2: _status.json says last read {told.get('last_run_at')}, the served file {meta.get('last_run_at')}")
+    except (ValueError, AttributeError):
+        problems.append("R2: _status.json could not be read")
+    log(f"R2: {len(picked)} bundles and _status.json read back")
+    return problems
+
+
+def check(args, folder: Path, served: Path, store, now=now_utc) -> int:
+    """--check: the served file and the bucket against the state. Writes nothing."""
     if not (folder / "state.sqlite").exists() or not served.exists():
         log("no run has finished yet")
         return 1
+    with open(folder / "sync.lock") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("a run is going; nothing compared")
+            return 0
+        if served_meta(served).get("schema_version") != SCHEMA_VERSION:
+            log("the served file is from the version before; the next run builds a new one, nothing compared")
+            return 0
+        return compare(folder, served, store, now())
+
+
+def compare(folder: Path, served: Path, store, now: dt.datetime) -> int:
     state = sqlite3.connect(f"{(folder / 'state.sqlite').resolve().as_uri()}?mode=ro", uri=True, timeout=30)
     problems = check_served(served, state)
     with contextlib.closing(sqlite3.connect(f"{served.resolve().as_uri()}?mode=ro", uri=True)) as db:
@@ -1088,6 +1704,7 @@ def check(args, folder: Path, served: Path, store) -> int:
         old = {row[0]: row[1] for row in state.execute("SELECT opportunity_id, hash FROM bundles")}
         if behind := sum(old.get(number) != digest(rows) for number, rows in bundles(state)):
             problems.append(f"R2: {behind:,} bundles older than the served file")
+        problems += read_back(state, store(), served, now.toordinal())
     state.close()
     for problem in problems:
         log(f"DIFFERS: {problem}")

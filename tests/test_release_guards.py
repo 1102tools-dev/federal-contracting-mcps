@@ -522,6 +522,50 @@ def test_origin_fallback_fails_at_once_without_backup_and_after_the_grace_otherw
     assert set(state) == {'ecfr'} and set(warnings) == {'ecfr'} and not failures
 
 
+def test_grants_gov_attachments_fail_only_when_stale_past_the_next_run(monkeypatch, tmp_path, capsys):
+    from datetime import datetime, timedelta, timezone
+    hc = _health_check()
+    services = {slug: {'endpoint': f'https://{slug}.example/mcp', 'origin': 'x'} for slug in ('grants-gov', 'ecfr')}
+    told, key = {}, hc.GRANTS_GOV_ATTACHMENTS
+
+    def problem(**answer):
+        told.clear()
+        told.update({'status': 'ok', 'release_sha': 'a' * 40, 'origin_release': 'current'} | answer)
+        return hc.check_origins(list(services), services).get(key)
+
+    monkeypatch.setattr(hc, 'worker_health', lambda url: (200, 'origin', dict(told)))
+    fine = {'status': 'ok', 'last_read_at': '2026-12-30T11:20:00Z', 'based_on_file_date': '2026-12-30'}
+    assert problem() is None and problem(attachments=None) is None  # a Worker from before the field
+    assert problem(attachments=fine) is None
+    stale = problem(attachments=fine | {'status': 'stale'})
+    assert 'stale: last read 2026-12-30T11:20:00Z, from the 2026-12-30 file' in stale['why']
+    missing = problem(attachments={'status': 'missing', 'last_read_at': None, 'based_on_file_date': None})
+    assert 'missing: last read never' in missing['why']
+    # Quiet until the next run has had its chance, also when stale turns into missing meanwhile.
+    t0, state = datetime(2026, 12, 30, 17, 0, tzinfo=timezone.utc), {}
+    for hours, found, failed in ((0, stale, False), (19, missing, False), (20, stale, True)):
+        failures, warnings = hc.judge_origins({key: found}, state, now=t0 + timedelta(hours=hours))
+        assert (key in failures, key in warnings) == (failed, not failed)
+    # One check that could not reach the service does not start the clock again.
+    hc.judge_origins({'grants-gov': {'kind': 'unreachable', 'users': 'u', 'why': 'w'}}, state, now=t0 + timedelta(hours=20))
+    assert key in hc.judge_origins({key: stale}, state, now=t0 + timedelta(hours=21))[0]
+    assert hc.judge_origins({}, state, now=t0 + timedelta(hours=22)) == ({}, {}) and state == {}
+
+    # The whole monitor: its own row and headline, and since when is kept between runs.
+    monkeypatch.setattr(hc, 'RETRY_WAITS', (0,))
+    monkeypatch.setattr(hc, 'check', lambda slug, service: 'ok')
+    monkeypatch.setattr(hc, 'check_origins', lambda slugs, services: {key: stale})
+    file = tmp_path / 'origin-state.json'
+    monkeypatch.setattr(sys, 'argv', ['check_hosted_health.py', 'grants-gov', '--status', str(tmp_path / 'status.json'), '--origin-state', str(file)])
+    assert hc.main() == 0
+    assert f'| {key} | warning |' in capsys.readouterr().out
+    file.write_text(json.dumps({key: {'kind': 'attachments', 'since': (datetime.now(timezone.utc) - timedelta(hours=21)).isoformat()}}))
+    assert hc.main() == 1
+    out = capsys.readouterr().out
+    assert f'| {key} | **FAILED** |' in out and 'attachments stale' in out
+    assert json.loads(file.read_text())[key]['kind'] == 'attachments'
+
+
 def test_monitor_keeps_origin_state_between_runs_and_names_the_failing_service(monkeypatch, tmp_path, capsys):
     hc = _health_check()
     monkeypatch.setattr(hc, 'RETRY_WAITS', (0,))
