@@ -127,7 +127,7 @@ test("an opportunity with no attachments says which it is: none found, not cover
   addGrant(archived, {id: 900, number: "OLD", title: "Old", post_date: "2010-01-01", close_date: "2010-02-01", archive_date: "2010-03-01"});
   assert.ok(says(await data("get_grant", {opportunity_id: 900}, {...origin, DB: d1(archived)}), /^Attachments are read for open and forecasted opportunities only/));
   const behind = {DB: main, ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", ATTACHMENTS, {daily_file_date: "2026-11-01"}))};
-  assert.ok(says(await data("get_grant", {opportunity_id: 101}, behind), /^This opportunity was updated on 2026-11-02, after its attachments were last checked/));
+  assert.ok(says(await data("get_grant", {opportunity_id: 101}, behind), /^This opportunity was updated on 2026-11-02, and its attachments may not have been read since\. Newer ones may be missing here; see its Grants\.gov page: /));
   assert.ok(!says(await data("get_grant", {opportunity_id: 101}), /last checked/));
 });
 
@@ -181,7 +181,11 @@ test("agency, statuses and paging", async () => {
   assert.deepEqual((await search({keywords: "telehealth", statuses: ["forecasted"]})).results.map((r: any) => [r.opportunity_id, r.status, r.close_date, r.estimated_close_date]), [[105, "forecasted", null, "2027-04-01"]]);
   assert.ok(!(await search({keywords: "telehealth", statuses: ["posted"]})).results.some((r: any) => r.opportunity_id === 105));
   assert.ok(says(await search({keywords: "telehealth", agency: "Atlantis"}), /^No agency name or code matched/));
-  assert.match(await refused({keywords: "telehealth", statuses: ["closed"]}, "search_attachments"), /must be one of: posted, forecasted/);
+  for (const statuses of [["closed"], ["Archived"], "closed", '["posted", "closed"]', ["posted", "forecasted", "closed", "archived"]]) {
+    assert.equal(await refused({keywords: "telehealth", statuses}, "search_attachments"), "'statuses' must be one of: posted, forecasted. The text of attachments covers open and forecasted opportunities only. "
+      + "For a closed or archived one, find it with search_grants and open its attachments on its Grants.gov page (link).", JSON.stringify(statuses));
+  }
+  assert.match(await refused({keywords: "telehealth", statuses: ["soon"]}, "search_attachments"), /must be one of: posted, forecasted \(got 'soon'\)/);
   const all = (await search({keywords: "telehealth"})).results.map((r: any) => r.opportunity_id);
   const pages = [];
   for (let offset: number | null = 0; offset !== null;) {
@@ -195,6 +199,194 @@ test("agency, statuses and paging", async () => {
   // One that closed since: its text is still there, but it is not open.
   mock.timers.setTime(NOON + 86_400_000);
   try { assert.ok(!(await search({keywords: "telehealth"})).results.some((r: any) => r.opportunity_id === 101)); } finally { mock.timers.setTime(NOON); }
+});
+
+// ---------- what the snippet shows ----------
+
+const one = (text: string, more: object = {}) => ({opportunity_id: 101, name: "Announcement.pdf", folder: "Full Announcement", text, ...more});
+const over = (rows: any[], meta: Record<string, string> = {}) => ({DB: main, ATTACHMENTS_DB: attachmentsD1(buildAttachments(":memory:", rows, meta))});
+
+test("with a word and a phrase in quotes, the snippet and match_offset are at the phrase, not at the first of the common word", async () => {
+  const phrase = "Applicants may count in-kind support.";
+  const text = `Tribal lands and tribal governments. ${"Filler words. ".repeat(300)}${phrase} ${"More words. ".repeat(300)}`;
+  const env = over([one(text)]);
+  for (const keywords of ['tribal "in-kind"', '"in-kind" tribal lands governments', 'tribal \u201cin kind\u201d', 'tribal "in-kind" -"zebra stripes"']) {
+    const [{attachments: [file]}] = (await search({keywords}, env)).results;
+    assert.ok(file.snippet.includes(phrase), `${keywords}: ${file.snippet}`);
+    const {attachment_text} = await data("get_grant", {opportunity_id: 101, attachment_index: file.position, attachment_offset: file.match_offset, attachment_max_chars: 300}, env);
+    assert.ok(attachment_text.text.includes(phrase), keywords);
+  }
+  // A phrase only to leave out, or none, changes nothing.
+  for (const keywords of ["tribal", 'tribal -"zebra stripes"', 'tribal NOT "zebra stripes"']) assert.equal((await search({keywords}, env)).results[0].attachments[0].match_offset, 0, keywords);
+});
+
+test("match_offset is right in a text with control characters, which the snippet leaves out", async () => {
+  const before = `${"Filler\u0003 words\u0001 here\u0002. ".repeat(200)}`;
+  const env = over([one(`${before}The point\u0003scale at the end of the school year. ${"More words. ".repeat(200)}`)]);
+  const [{attachments: [file]}] = (await search({keywords: '"point scale at the end"'}, env)).results;
+  assert.ok(file.match_offset > 3000 && file.match_offset <= before.length, String(file.match_offset));
+  assert.match(file.snippet, /The point scale at the end of the school year\./);
+  assert.doesNotMatch(file.snippet, /[\u0000-\u001f]/);
+});
+
+// ---------- versions of an announcement ----------
+
+const FULL = "Full Announcement";
+const REVISED = "Revised Full Announcement";
+/** As Grants.gov has them, oldest first; the newest amendment is not in the "Revised" folder. */
+const VERSIONS = [
+  {opportunity_id: 101, name: "NOFO.pdf", folder: FULL, created: "2026-11-17", text: "Deadline: December 17. Deadline, deadline, deadline."},
+  {opportunity_id: 101, name: "NOFO_Budget_Template.xlsx", folder: FULL, created: "2026-11-17", text: "Deadline sheet."},
+  {opportunity_id: 101, name: "NOFO Amendment 2 Redline.pdf", folder: FULL, created: "2026-12-11", text: "Deadline: December 17 January 19."},
+  {opportunity_id: 101, name: "NOFO Amendment 2.pdf", folder: FULL, created: "2026-12-11", text: "Deadline: January 19, with many more words around it than the first one had in all of its text."},
+  {opportunity_id: 101, name: "NOFO FAQ.pdf", folder: FULL, created: "2026-12-29", text: "Questions about lobbying."},
+  {opportunity_id: 101, name: "NOFO Amended.pdf", folder: REVISED, created: "2026-12-09", text: "Deadline: January 5. Deadline."},
+  {opportunity_id: 101, name: "Map notes.pdf", folder: "Other Supporting Documents", created: "2026-12-20", text: "Rivers."},
+  {opportunity_id: 102, name: "Only.pdf", folder: FULL, created: "2026-12-01", text: "Deadline: March 1."},
+];
+const NEWEST_FIRST = ["NOFO Amendment 2.pdf", "NOFO Amendment 2 Redline.pdf", "NOFO Amended.pdf", "NOFO.pdf", "NOFO FAQ.pdf", "NOFO_Budget_Template.xlsx", "Map notes.pdf"];
+/** The same rows with what the second layout says of them. */
+const RANKED = VERSIONS.map(row => ({...row, folder_name: row.name.startsWith("NOFO Amendment 2") ? "AMENDMENT 2" : row.folder, created_at: `${row.created}T12:00:00Z`, marked_up: /Redline/.test(row.name) ? 1 : 0,
+  amendment: /Amendment 2/.test(row.name) ? 2 : null, announcement_rank: ({"NOFO.pdf": 3, "NOFO Amended.pdf": 2, "NOFO Amendment 2.pdf": 1, "NOFO Amendment 2 Redline.pdf": 1, "Only.pdf": 1} as Record<string, number>)[row.name] ?? null}));
+
+test("the newest announcement comes first and is number 0, older ones are marked, and a note says so, whichever layout the file has and wherever it is read", async () => {
+  for (const [rows, schema_version] of [[VERSIONS, "1"], [RANKED, "2"]] as const) {
+    const env = over(rows as any, {schema_version});
+    const grant = await data("get_grant", {opportunity_id: 101}, env);
+    const {files} = grant.attachments;
+    assert.deepEqual(files.map((f: any) => f.name), NEWEST_FIRST);
+    assert.deepEqual(files.map((f: any) => f.position), [0, 1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(files.filter((f: any) => f.older_version).map((f: any) => f.position), [2, 3]);
+    assert.ok(grant.notes.includes("This opportunity has more than one version of its announcement. The newest is the attachment at position 0: NOFO Amendment 2.pdf, added 2026-12-11. "
+      + "Those marked older_version came before it: dates, amounts and rules in them may have changed since, so check the newest first. Some amendments only add to an older version."));
+    assert.ok(!says(await data("get_grant", {opportunity_id: 102}, env), /more than one version/));
+    assert.match((await data("get_grant", {opportunity_id: 101, attachment_index: 0}, env)).attachment_text.text, /January 19, with/);
+    assert.match((await data("get_grant", {opportunity_id: 101, attachment_index: 3}, env)).attachment_text.text, /December 17\. /);
+    const second = {DB: main, ATTACHMENTS: buildBucket(buildAttachments(":memory:", rows as any, {schema_version}))};
+    for (const args of [{}, {attachment_index: 0}, {attachment_index: 3}, {attachment_filename: "NOFO.pdf"}]) {
+      assert.deepEqual(await call("get_grant", {opportunity_id: 101, ...args}, second), await call("get_grant", {opportunity_id: 101, ...args}, env), JSON.stringify(args));
+    }
+  }
+  const [first, second] = (await data("get_grant", {opportunity_id: 101}, over(RANKED, {schema_version: "2"}))).attachments.files;
+  assert.deepEqual([first.folder_name, first.amendment, first.marked_up, second.marked_up], ["AMENDMENT 2", 2, undefined, true]);
+});
+
+test("search shows each file's date, older versions after the current one however well they match, and names the newest", async () => {
+  for (const [rows, schema_version] of [[VERSIONS, "1"], [RANKED, "2"]] as const) {
+    const env = over(rows as any, {schema_version});
+    const answer = await search({keywords: "deadline"}, env);
+    const result = answer.results.find((r: any) => r.opportunity_id === 101);
+    assert.equal(result.matching_attachments, 5);
+    assert.deepEqual(result.newest_announcement, {position: 0, name: "NOFO Amendment 2.pdf", created: "2026-12-11"});
+    assert.deepEqual(result.attachments.map((f: any) => [f.position, f.created, f.older_version]), [[5, "2026-11-17", undefined], [0, "2026-12-11", undefined], [1, "2026-12-11", undefined]]);
+    assert.ok(!("newest_announcement" in answer.results.find((r: any) => r.opportunity_id === 102)));
+    assert.ok(says(answer, /^1 of the opportunities listed here has more than one version of its announcement\. newest_announcement names the newest/));
+    // The newest does not have the words: the older ones that do come newest first, and it is still named.
+    const old = (await search({keywords: '"January 5" -lobbying'}, env)).results[0];
+    assert.deepEqual([old.attachments.map((f: any) => [f.position, f.older_version]), old.newest_announcement.position], [[[2, true]], 0]);
+    // The number leads get_grant to the same file.
+    for (const {position, name} of result.attachments) assert.equal((await data("get_grant", {opportunity_id: 101, attachment_index: position}, env)).attachment_text.name, name);
+  }
+});
+
+test("forms, templates and the like posted with an announcement are not versions of it, and a followed page stays with its pointer", async () => {
+  const {attachments, notes} = await data("get_grant", {opportunity_id: 101}, over(["SF424_2_1.pdf", "ED_900B.pdf", "Attachment01.docx", "Q&A.pdf", "Special Notice.pdf", "NOFO.pdf"]
+    .map((name, i) => ({opportunity_id: 101, name, folder: FULL, created: `2026-12-0${i === 5 ? 1 : i + 2}`, text: name}))));
+  assert.equal(attachments.files[0].name, "NOFO.pdf");
+  assert.ok(!notes.some((n: string) => /version/.test(n)) && !attachments.files.some((f: any) => f.older_version));
+  const pointer = {opportunity_id: 102, folder: FULL, status: "pointer", reason: "points_to_other_site"};
+  const page = {opportunity_id: 102, source: "nih_guide"};
+  const pages = await data("get_grant", {opportunity_id: 102}, over([{...pointer, name: "PAR.html", created: "2025-12-11"}, {...page, name: "Guide: old", text: "Old."},
+    {...pointer, name: "PAR-Revised.html", folder: REVISED, created: "2025-12-18"}, {...page, name: "Guide: new", text: "New."}]));
+  assert.deepEqual(pages.attachments.files.map((f: any) => [f.name, f.older_version]), [["PAR-Revised.html", undefined], ["Guide: new", undefined], ["PAR.html", true], ["Guide: old", true]]);
+  assert.ok(says(pages, /The newest is the attachment at position 1: Guide: new\./), "the page, not the file that points to it");
+});
+
+test("what a page says of itself is shown", async () => {
+  const row = {opportunity_id: 102, name: "Expired PAR", source: "nih_guide", text: "Text.", page_state: "expired", page_state_note: "This notice has expired.", replaced_by: "PAR-25-148", replaced_by_url: null};
+  const env = over([row], {schema_version: "2"});
+  const [file] = (await data("get_grant", {opportunity_id: 102}, env)).attachments.files;
+  assert.deepEqual([file.page_state, file.page_state_note, file.replaced_by, "replaced_by_url" in file], ["expired", "This notice has expired.", "PAR-25-148", false]);
+  assert.equal((await search({keywords: "text"}, env)).results[0].attachments[0].page_state, "expired");
+});
+
+// ---------- not read yet, not there, or laid out differently ----------
+
+test("an opportunity new in today's file, which attachments were not read for yet, does not say it has none", async () => {
+  const db = buildDatabase();
+  // A daily file holds changes up to the day before; the last attachments run had yesterday's file.
+  for (const [id, last_updated] of [[901, "2026-12-28"], [902, "2026-12-27"]] as const) addGrant(db, {id, number: `NEW-${id}`, title: "New", post_date: last_updated, last_updated});
+  const read = buildAttachments(":memory:", ATTACHMENTS, {daily_file_date: "2026-12-28"});
+  for (const env of [{DB: d1(db), ATTACHMENTS_DB: attachmentsD1(read)}, {DB: d1(db), ATTACHMENTS: buildBucket(read)}]) {
+    const fresh = await data("get_grant", {opportunity_id: 901}, env);
+    assert.ok(fresh.notes.includes("This opportunity was updated on 2026-12-28, and its attachments may not have been read since. If it has any, they are on its Grants.gov page: https://www.grants.gov/search-results-detail/901"));
+    assert.ok(!says(fresh, /^No attachments were found/));
+    assert.ok(says(await data("get_grant", {opportunity_id: 902}, env), /^No attachments were found/));
+  }
+});
+
+test("a bundle missing from R2 reads as not readable right now, unless the status shows there are none", async () => {
+  const at = async (opportunity_id: number, status: object, without?: number) => {
+    let kept = true;
+    const answer = await data("get_grant", {opportunity_id, attachment_index: 0}, {DB: main, ATTACHMENTS: buildBucket(undefined, status as any, without), ATTACHMENTS_FAILED: () => { kept = false; }});
+    return {answer, kept};
+  };
+  // 101 has a bundle and it is gone; 106 has none; with no list in the status, neither can be told.
+  for (const [id, status, without] of [[101, {}, 101], [101, {opportunity_ids: undefined}, 101], [106, {opportunity_ids: undefined}, undefined]] as const) {
+    const {answer, kept} = await at(id, status, without);
+    assert.deepEqual([answer.attachments, answer.attachment_text, kept], [null, null, false]);
+    assert.ok(says(answer, /^Attachments could not be read just now\./) && !says(answer, /^No attachments were found/));
+  }
+  const {answer, kept} = await at(106, {});
+  assert.deepEqual([answer.attachments.total, kept], [0, true]);
+  assert.ok(says(answer, /^No attachments were found/));
+  // An archived opportunity is never covered, whatever is missing.
+  assert.ok(says((await at(109, {opportunity_ids: undefined})).answer, /^Attachments are read for open and forecasted/));
+});
+
+test("a file or bundle laid out in a way this code does not know says attachments are being updated, and the answer is not kept", async () => {
+  const newer = buildAttachments(":memory:", ATTACHMENTS, {schema_version: "3"});
+  await quiet(async lines => {
+    for (const env of [{DB: main, ATTACHMENTS_DB: attachmentsD1(newer)}, {DB: main, ATTACHMENTS: buildBucket(newer)}]) {
+      let kept = true;
+      const call = {...env, ATTACHMENTS_FAILED: () => { kept = false; }};
+      const grant = await data("get_grant", {opportunity_id: 101, attachment_index: 0}, call);
+      assert.deepEqual([grant.attachments, grant.attachment_text, kept], [null, null, false]);
+      const status = (await data("get_data_status", {}, call)).attachments;
+      assert.equal(status.loaded, false);
+      for (const text of [grant.notes.at(-1), status.note]) {
+        assert.equal(text, "Attachments are being updated, so they cannot be listed, read or searched for the moment. Try again shortly, or see the opportunity's Grants.gov page.");
+      }
+    }
+    assert.ok(says(await search({keywords: "telehealth"}, {DB: main, ATTACHMENTS_DB: attachmentsD1(newer)}), /^Attachments are being updated, /));
+    assert.deepEqual([...new Set(lines)], ['{"event":"attachments_failed","where":"layout"}']);
+  });
+  // The next layout is read already, and one that names none is the first.
+  for (const change of ["UPDATE meta SET value = '2' WHERE key = 'schema_version'", "DELETE FROM meta WHERE key = 'schema_version'"]) {
+    const db = buildAttachments();
+    db.exec(change);
+    assert.equal((await data("get_grant", {opportunity_id: 101}, {DB: main, ATTACHMENTS_DB: attachmentsD1(db)})).attachments.total, 5);
+    assert.equal((await data("get_grant", {opportunity_id: 101}, {DB: main, ATTACHMENTS: buildBucket(db)})).attachments.total, 5);
+  }
+});
+
+test("/health says how fresh attachments are, and both copies give the same time", async () => {
+  const health = async (env: object) => (await (await worker.fetch(new Request("https://grants-gov.1102tools.com/health"), {REQUEST_LIMITER: {limit: async () => ({success: true})}, ...env} as any)).json() as any).attachments;
+  const at = (meta: Record<string, string>) => buildAttachments(":memory:", ATTACHMENTS, meta);
+  // It is noon Eastern on December 29, 17:00 UTC, and the opportunities' file is that day's.
+  for (const [meta, status] of [[{}, "ok"], [{daily_file_date: "2026-12-28"}, "ok"], [{daily_file_date: "2026-12-27"}, "stale"],
+    [{last_run_at: "2026-12-28T05:00:00Z"}, "ok"], [{last_run_at: "2026-12-28T04:59:59Z"}, "stale"]] as const) {
+    const db = at(meta as any);
+    const wanted = {status, last_read_at: (meta as any).last_run_at ?? READ_AT, based_on_file_date: (meta as any).daily_file_date ?? "2026-12-29"};
+    assert.deepEqual(await health({DB: main, ATTACHMENTS_DB: attachmentsD1(db)}), wanted);
+    assert.deepEqual(await health({DB: main, ATTACHMENTS: buildBucket(db)}), wanted);
+  }
+  const gone = {status: "missing", last_read_at: null, based_on_file_date: null};
+  assert.deepEqual(await health({DB: main}), gone);
+  await quiet(async () => {
+    assert.deepEqual(await health({DB: main, ATTACHMENTS_DB: attachmentsD1(at({schema_version: "3"}))}), gone);
+    assert.deepEqual(await health({DB: main, ATTACHMENTS_DB: {prepare() { throw new Error("gone"); }}}), gone);
+  });
 });
 
 // ---------- no attachments file yet ----------
@@ -316,7 +508,15 @@ test("through the production Worker with the origin server down: R2 answers get_
       broken = false;
       const again = await ask("get_grant", {opportunity_id: 101});
       assert.deepEqual([again.backend, again.answer.attachments.total], ["backup", 5]);
+      // During a release the origin server is back in a minute: this answer must not outlast it.
+      const kept = store.size;
       assert.ok(says((await ask("search_attachments", {keywords: "telehealth"})).answer, /^Attachment search is unavailable/));
+      const unavailable = await worker.fetch(new Request("https://grants-gov.1102tools.com/mcp", {method: "POST", headers: {"Content-Type": "application/json", Accept: "application/json"},
+        body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "search_attachments", arguments: {keywords: "lung"}}})}), {...env, ORIGIN_URL: undefined});
+      assert.equal(unavailable.headers.get("X-1102tools-No-Edge-Cache"), "1");
+      assert.equal(store.size, kept);
+      const checked = await (await index.fetch(new Request("https://grants-gov.1102tools.com/health"), env, {waitUntil() {}, passThroughOnException() {}} as any)).json() as any;
+      assert.deepEqual([checked.mode, checked.attachments], ["d1_backup", {status: "ok", last_read_at: READ_AT, based_on_file_date: "2026-12-29"}]);
       assert.equal((await ask("search_grants", {keywords: "cancer"})).answer.total_matches > 0, true);
     });
   } finally {

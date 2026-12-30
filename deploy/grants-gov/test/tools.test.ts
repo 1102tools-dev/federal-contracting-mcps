@@ -380,6 +380,28 @@ test("the default statuses are said in the notes; chosen ones aren't", async () 
 
 // ---------- how the database is read ----------
 
+test("an applicant type says how many it leaves out that list only Others, or are unrestricted, with the rest of the search as it is", async () => {
+  const sqlite = buildDatabase();
+  const add = (id: number, eligibility: string[], more: object = {}) => addGrant(sqlite, {id, number: `E-${id}`, title: "Zebra study", post_date: "2026-12-02", eligibility, ...more});
+  add(201, ["25"]); add(202, ["25"]); add(203, ["25", "06"]); add(204, ["25", "12"]); add(205, ["99"]); add(206, ["25", "99"]); add(207, ["06"]); add(208, ["99", "06"]);
+  add(209, ["25"], {close_date: "2026-12-01"}); add(210, ["25"], {title: "Horse study"});
+  const local = d1(sqlite);
+  const notes = async (args: object, name = "search_grants") => (await data(name, {keywords: "zebra", ...args}, local)).notes.filter((n: string) => /code (?:25|99)/.test(n));
+  const others = '2 more opportunities match the rest of this search but list only "Others" (code 25) as who can apply, so they are not included. The eligibility text often admits the type asked for: '
+    + 'add "25" to eligibility to include them, then read eligibility_text in get_grant, or the announcement, to see who can apply.';
+  const unrestricted = '2 more opportunities match the rest of this search but are filed as Unrestricted (code 99), open to any type of applicant, so they are not included; add "99" to eligibility to include them.';
+  assert.deepEqual(await notes({eligibility: ["06", "20"]}), [others, unrestricted]);
+  assert.deepEqual(await notes({eligibility: ["06"], group_by: "agency"}, "summarize_grants"), [others, unrestricted]);
+  assert.deepEqual(await notes({eligibility: ["06", "99"]}), [others]);
+  assert.deepEqual(await notes({eligibility: ["06", "25"]}), ['1 more opportunity matches the rest of this search but is filed as Unrestricted (code 99), open to any type of applicant, so it is not included; add "99" to eligibility to include it.']);
+  assert.deepEqual(await notes({eligibility: ["06", "25", "99"]}), []);
+  assert.deepEqual(await notes({}), []);
+  assert.match((await notes({eligibility: ["06"], statuses: ["closed"]}))[0], /^1 more opportunity matches the rest of this search but lists only "Others" \(code 25\) as who can apply, so it is not included\./);
+  assert.deepEqual(await notes({eligibility: ["06"], keywords: "wind turbine"}), [], "nothing left out, nothing said");
+  // They are said, never added.
+  assert.equal((await data("search_grants", {keywords: "zebra", eligibility: ["06"]}, local)).total_matches, 3);
+});
+
 test("values are always bound, calls are a few queries, and labels are read once per load", async () => {
   const sqlite = buildDatabase();
   const local = d1(sqlite);
@@ -387,7 +409,8 @@ test("values are always bound, calls are a few queries, and labels are read once
   const start = local.log.length;
   await call("search_grants", {keywords: "zebra", agency: "NIH", eligibility: ["06"], posted_from: "2001-02-03", assistance_listing: "93.777"}, local);
   const statements = local.log.slice(start);
-  assert.ok(statements.length <= 4, String(statements.length));
+  // The fifth counts what the applicant types leave out.
+  assert.ok(statements.length <= 5, String(statements.length));
   for (const {sql} of statements) assert.doesNotMatch(sql, /zebra|NIH|2001-02-03|93\.777/);
   sqlite.exec("UPDATE labels SET label = 'Wellness' WHERE code = 'HL'");
   assert.equal((await data("search_grants", {keywords: "cancer"}, local)).results[0].categories[0], "Health");

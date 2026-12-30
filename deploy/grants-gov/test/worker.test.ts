@@ -87,7 +87,7 @@ test("2026-07-28: discover, tool calls, tool errors, header checks and listen st
 test("health: ok, not loaded, unreadable, and GET only", async () => {
   const health = await worker.fetch(new Request(`${URL_BASE}/health`), env());
   assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), {status: "ok", tools: 5, release_sha: "abc123", admission: ADMISSION});
+  assert.deepEqual(await health.json(), {status: "ok", tools: 5, release_sha: "abc123", admission: ADMISSION, attachments: {status: "missing", last_read_at: null, based_on_file_date: null}});
   assert.equal((await (await worker.fetch(new Request(`${URL_BASE}/health`), {...env(), RELEASE_SHA: undefined})).json() as any).release_sha, "development");
   const unfinished = buildDatabase();
   unfinished.exec("UPDATE meta SET value = '0' WHERE key = 'current'");
@@ -141,6 +141,8 @@ test("privacy notice keeps the Acquisition.gov notice's promises", () => {
 test("the terms, README and data status carry the notice the Grants.gov API terms ask for", async () => {
   const notice = "This product uses the Grants.gov API but is not endorsed or certified by the U.S. Department of Health and Human Services.";
   assert.ok(publicDocs["/terms"].includes(notice));
+  // The day this wording and the privacy notice's went live.
+  for (const page of ["/terms", "/privacy"]) assert.match(publicDocs[page], /^[^\n]*\nEffective December 30, 2026\n/);
   assert.ok(read("../../../servers/grants-gov-mcp/readme.md").includes(notice));
   assert.ok(read("../src/tools.ts").includes(notice));
 });

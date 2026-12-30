@@ -34,10 +34,16 @@ export interface Run {
   fileDate: string | null;
 }
 
-/** Whether attachments can be read: "none" before the first run, "failed" when a read fails. */
-export type State = "ok" | "none" | "failed";
+/** Whether attachments can be read: "none" before the first run, "failed" when a read fails,
+ * "updating" when the file is laid out in a way this code does not know (another release's). */
+export type State = "ok" | "none" | "failed" | "updating";
 
 const COLUMNS = ["position", "source", "folder", "name", "description", "mime", "size_bytes", "created", "chars", "status", "reason", "url"] as const;
+
+/** Shown only for the files that have them: a file made before they were added has none. */
+const DETAILS = ["amendment", "marked_up", "page_state", "page_state_note", "replaced_by", "replaced_by_url"] as const;
+/** The layouts of the attachments file, its status and its bundles this code reads; one that names none is the first. */
+const LAYOUTS = ["1", "2"];
 
 const number = (value: unknown): number | null => (value === undefined || value === null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value));
 const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
@@ -52,22 +58,30 @@ function runOf(meta: Row): Run {
 
 /** No file yet, or one with no tables or no finished run in it. */
 class NotLoaded extends Error {}
+/** A layout this code does not know. */
+class Unknown extends Error {}
 const missing = (error: unknown) => error instanceof NotLoaded || (error as {code?: unknown})?.code === "ENOENT" || /no such table/.test((error as Error)?.message ?? "");
 
 /** Runs a read; a failure is logged as where it happened and nothing else, since error text can carry SQL or names. */
-async function attempt<T>(where: string, read: () => Promise<T>): Promise<{state: "ok"; value: T} | {state: "none" | "failed"}> {
+async function attempt<T>(where: string, read: () => Promise<T>): Promise<{state: "ok"; value: T} | {state: Exclude<State, "ok">}> {
   try {
     return {state: "ok", value: await read()};
   } catch (error) {
     if (missing(error)) return {state: "none"};
-    console.log(JSON.stringify({event: "attachments_failed", where}));
-    return {state: "failed"};
+    const updating = error instanceof Unknown;
+    console.log(JSON.stringify({event: "attachments_failed", where: updating ? "layout" : where}));
+    return {state: updating ? "updating" : "failed"};
   }
 }
 
 const META = "SELECT key, value FROM meta";
+function known(facts: Row | null): void {
+  if (facts && !LAYOUTS.includes(String(facts.schema_version ?? LAYOUTS[0]))) throw new Unknown();
+}
 function loadedRun(rows: Row[]): Run {
-  const run = runOf(Object.fromEntries(rows.map(({key, value}) => [key, value])));
+  const meta = Object.fromEntries(rows.map(({key, value}) => [key, value]));
+  known(meta);
+  const run = runOf(meta);
   if (!run.readAt) throw new NotLoaded();
   return run;
 }
@@ -95,10 +109,63 @@ async function readObject(bucket: Bucket, key: string, zipped: boolean): Promise
   }
 }
 
-async function bucketRun(bucket: Bucket): Promise<Run | null> {
+/** The last run, and the opportunities that have a bundle, when the status lists them. */
+async function bucketRun(bucket: Bucket): Promise<{run: Run | null; ids: number[] | null}> {
   const status = await readObject(bucket, "_status.json", false);
+  known(status);
   // Its "opportunities" counts bundles, with text or not, so it is not reported as those with text.
-  return status && runOf({...status, last_run_ok: status.last_run_ok ?? undefined});
+  return {run: status && runOf({...status, last_run_ok: status.last_run_ok ?? undefined}), ids: Array.isArray(status?.opportunity_ids) ? status.opportunity_ids : null};
+}
+
+// ---------- order and versions ----------
+
+/** Files posted in an announcement folder that are not the announcement: forms, templates, questions and answers. */
+const SIDE_NAME = /(?<![a-z])(?:faqs?|q ?& ?a|questions?|questionnaire|templates?|forms?|sf ?-?(?:\d{3}|lll)\w*|ed ?900\w*|cd ?511|sources sought|budgets?|checklist|fact sheet|webinar|attach(?:ment)?|appendix|special notice|summary of changes|instructions?|worksheet|terms and conditions|presentation|participant|certification)(?![a-z])|\.(?:xlsx?|pptx?|zip)$/i;
+/** A copy with the changes marked in it; "no track changes" is a clean one. */
+const MARKED_NAME = /redlin|(?<!\bno )\btrack(?:ed)? changes/i;
+const ANNOUNCEMENT = ["Full Announcement", "Revised Full Announcement"];
+
+/** Which announcement each file is (1 the newest, 2 the one before; null when it is not one) and whether it is a marked-up copy:
+ * as the file says, or, in one made before it did, from the folder, the date and the name. */
+function versions(files: Row[]): Map<Row, {rank: number | null; marked: boolean}> {
+  if (files.some(file => file.announcement_rank !== undefined)) {
+    return new Map(files.map(file => [file, {rank: file.announcement_rank ?? null, marked: file.marked_up === 1}]));
+  }
+  const words = (file: Row) => String(file.name).replaceAll("_", " ");
+  const main = files.filter(file => ANNOUNCEMENT.includes(file.folder) && file.created && !SIDE_NAME.test(words(file)));
+  const dates = [...new Set(main.map(file => file.created as string))].sort().reverse();
+  return new Map(files.map(file => [file, {rank: main.includes(file) ? dates.indexOf(file.created) + 1 : null, marked: MARKED_NAME.test(words(file))}]));
+}
+
+/** An opportunity's files as they are shown and numbered: the newest announcement first, then the older ones, then the rest,
+ * newest first in each folder. A followed page stays right after the file that points to it. */
+function inOrder(rows: Row[]): Row[] {
+  const groups: Row[][] = [];
+  for (const row of [...rows].sort((a, b) => a.position - b.position)) {
+    const last = groups.at(-1);
+    if (row.source !== "grants_gov" && last?.length === 1 && last[0].status === "pointer" && last[0].source === "grants_gov") last.push(row);
+    else groups.push([row]);
+  }
+  const about = versions(groups.map(([head]) => head));
+  const place = (folder: unknown) => (ANNOUNCEMENT.includes(folder as string) ? 0 : 1);
+  const time = (row: Row): string => row.created_at ?? row.created ?? "";
+  groups.sort(([a], [b]) => {
+    const [x, y] = [about.get(a)!, about.get(b)!];
+    return (x.rank ?? Infinity) - (y.rank ?? Infinity) || place(a.folder) - place(b.folder) || Number(x.marked) - Number(y.marked)
+      || (x.rank === null ? time(b).localeCompare(time(a)) : 0) || a.position - b.position;
+  });
+  return groups.flatMap(group => group.map(row => {
+    const {rank, marked} = about.get(group[0])!;
+    return {...row, rank, marked};
+  })).map((row, position) => ({...row, position}));
+}
+
+const older = (file: Row): boolean => file.rank > 1;
+/** The newest announcement of an opportunity that has older ones too, or null; the page it points to rather than the pointer. */
+function newest(files: Row[]): Row | null {
+  if (!files.some(older)) return null;
+  const current = files.filter(({rank}) => rank === 1);
+  return current.find(({status, marked}) => status === "text" && !marked) ?? current[0] ?? null;
 }
 
 // ---------- one opportunity ----------
@@ -107,6 +174,8 @@ export interface Opened {
   state: State;
   run: Run | null;
   files: Row[];
+  /** No bundle was found: whether the status says there should be one, or null when it does not say. */
+  absent?: {expected: boolean | null};
   /** The text of the attachment at `position`, if it has one. */
   textOf(position: number): Promise<string | null>;
 }
@@ -120,8 +189,8 @@ export async function openAttachments(env: AttachmentsEnv, id: number): Promise<
     const result = await attempt("database", async () => {
       // One batch, so the list and the run are of the same file.
       const [meta, rows] = await db.batch([db.prepare(META),
-        db.prepare(`SELECT ${COLUMNS.join(", ")}, file_id FROM attachments WHERE opportunity_id = ? ORDER BY position`).bind(id)]);
-      return {run: loadedRun(meta.results), files: rows.results};
+        db.prepare("SELECT * FROM attachments WHERE opportunity_id = ? ORDER BY position").bind(id)]);
+      return {run: loadedRun(meta.results), files: inOrder(rows.results)};
     });
     if (result.state !== "ok") return {state: result.state, ...NOTHING};
     const {run, files} = result.value;
@@ -132,19 +201,23 @@ export async function openAttachments(env: AttachmentsEnv, id: number): Promise<
   }
   if (!bucket) return {state: "none", ...NOTHING};
   const result = await attempt("bucket", async () => {
-    const [run, bundle] = await Promise.all([bucketRun(bucket), readObject(bucket, `opportunities/${id}.json.gz`, true)]);
+    const [{run, ids}, bundle] = await Promise.all([bucketRun(bucket), readObject(bucket, `opportunities/${id}.json.gz`, true)]);
+    known(bundle);
     if (!run?.readAt && !bundle) throw new NotLoaded();
-    return {run, files: [...(bundle?.attachments ?? []) as Row[]].sort((a, b) => a.position - b.position)};
+    return {run, files: inOrder((bundle?.attachments ?? []) as Row[]), ...(bundle ? {} : {absent: {expected: ids && ids.includes(id)}})};
   });
   if (result.state !== "ok") return {state: result.state, ...NOTHING};
-  const {run, files} = result.value;
-  return {state: "ok", run, files, textOf: async position => files.find(file => file.position === position)?.text ?? null};
+  const {run, files, absent} = result.value;
+  return {state: "ok", run, files, absent, textOf: async position => files.find(file => file.position === position)?.text ?? null};
 }
 
 // ---------- notes ----------
 
-export const NOT_LOADED = () => note("attachments_not_loaded", "Attachments are not loaded yet, so none can be listed, read or searched here. See the opportunity's Grants.gov page for them.");
+const NOT_LOADED = () => note("attachments_not_loaded", "Attachments are not loaded yet, so none can be listed, read or searched here. See the opportunity's Grants.gov page for them.");
 const UNREADABLE = () => note("attachments_unavailable", "Attachments could not be read just now. Try again shortly, or see the opportunity's Grants.gov page. The rest of this answer is complete.");
+const UPDATING = () => note("attachments_updating", "Attachments are being updated, so they cannot be listed, read or searched for the moment. Try again shortly, or see the opportunity's Grants.gov page.");
+/** What an answer without attachments says about why. */
+export const unread = (state: Exclude<State, "ok">): Note => (state === "none" ? NOT_LOADED() : state === "updating" ? UPDATING() : UNREADABLE());
 export const SEARCH_UNAVAILABLE = () => note("attachment_search_unavailable", "Attachment search is unavailable right now. Try again shortly. search_grants still works, and get_grant still opens an opportunity's attachments.");
 
 /** Why an attachment has no text, by the fixed reason stored with it; any other reason gets the general sentence. */
@@ -155,6 +228,7 @@ const REASONS: Record<string, string> = {
   download_failed: "it could not be downloaded when attachments were last read",
   empty: "the file is empty",
   fillable_form: "it is a fillable form that opens only in Adobe Reader",
+  empty_form: "it is a fillable form with no wording that can be read",
   no_text_found: "no text was found in it",
   media: "it is an audio or video file",
   unsupported_type: "its type of file is not read",
@@ -217,18 +291,31 @@ const DEFAULT_CHARS = 12_000;
 /** get_grant's attachments, the text asked for, and the notes on both. */
 export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; status: string; lastUpdated: string | null; page: string}, args: Row, wanted: boolean):
   Promise<{fields: Record<string, Py>; notes: Note[]; failed: boolean}> {
-  const {state, run, files, textOf} = await openAttachments(env, grant.id);
+  const {state, run, files, absent, textOf} = await openAttachments(env, grant.id);
   const none: Record<string, Py> = wanted ? {attachment_text: null} : {};
-  if (state !== "ok") return {fields: {attachments: null, ...none}, notes: [state === "none" ? NOT_LOADED() : UNREADABLE()], failed: state === "failed"};
+  if (state !== "ok") return {fields: {attachments: null, ...none}, notes: [unread(state)], failed: state !== "none"};
   const notes: Note[] = [];
   const open = grant.status === "posted" || grant.status === "forecasted";
-  if (open && run?.fileDate && grant.lastUpdated !== null && grant.lastUpdated > run.fileDate) {
-    notes.push(note("attachments_may_be_behind", `This opportunity was updated on ${grant.lastUpdated}, after its attachments were last checked, so newer attachments may be missing here: ${grant.page}`));
+  // A bundle that should be there, or may be, is not an opportunity without attachments.
+  if (absent && absent.expected !== false && (open || absent.expected)) return {fields: {attachments: null, ...none}, notes: [UNREADABLE()], failed: true};
+  // A daily file holds changes up to the day before its date, so one dated the day of the run's file came after it.
+  if (open && run?.fileDate && grant.lastUpdated !== null && grant.lastUpdated >= run.fileDate) {
+    notes.push(note("attachments_may_be_behind", `This opportunity was updated on ${grant.lastUpdated}, and its attachments may not have been read since. ${files.length ? "Newer ones may be missing here; see" : "If it has any, they are on"} its Grants.gov page: ${grant.page}`));
   } else if (!files.length) {
     notes.push(open ? note("attachments_none", `No attachments were found for this opportunity when they were last checked. The full announcement may be on the agency's own site: see more_information and the Grants.gov page: ${grant.page}`)
       : note("attachments_not_covered", `Attachments are read for open and forecasted opportunities only, so none are here for this one. See its Grants.gov page: ${grant.page}`));
   }
-  const list = files.map(file => Object.fromEntries(COLUMNS.map(column => [column, file[column] ?? null])));
+  const current = newest(files);
+  if (current) {
+    notes.push(note("attachment_versions", `This opportunity has more than one version of its announcement. The newest is the attachment at position ${current.position}: ${current.name}${current.created ? `, added ${current.created}` : ""}. `
+      + "Those marked older_version came before it: dates, amounts and rules in them may have changed since, so check the newest first. Some amendments only add to an older version."));
+  }
+  const list = files.map(file => ({
+    ...Object.fromEntries(COLUMNS.map(column => [column, file[column] ?? null])),
+    ...(file.folder_name && file.folder_name !== file.folder ? {folder_name: file.folder_name} : {}),
+    ...Object.fromEntries(DETAILS.flatMap(column => (file[column] ? [[column, column === "marked_up" ? true : file[column]]] : []))),
+    ...(older(file) ? {older_version: true} : {}),
+  }));
   const attachments = {total: files.length, read_at: run?.readAt ?? null, files: list} as Py;
   if (!wanted || !files.length) return {fields: {attachments, ...none}, notes, failed: false};
 
@@ -263,11 +350,11 @@ export async function attachmentFields(env: AttachmentsEnv, grant: {id: number; 
 export async function attachmentStatus(env: AttachmentsEnv): Promise<{status: Record<string, Py>; failed: boolean}> {
   const {ATTACHMENTS_DB: db, ATTACHMENTS: bucket} = env;
   const result = await attempt(db ? "database" : "bucket", async () => {
-    const run = db ? loadedRun((await db.prepare(META).all()).results) : bucket ? await bucketRun(bucket) : null;
+    const run = db ? loadedRun((await db.prepare(META).all()).results) : bucket ? (await bucketRun(bucket)).run : null;
     if (!run?.readAt) throw new NotLoaded();
     return run;
   });
-  if (result.state !== "ok") return {status: {loaded: false, note: result.state === "none" ? NOT_LOADED() : UNREADABLE()}, failed: result.state === "failed"};
+  if (result.state !== "ok") return {status: {loaded: false, note: unread(result.state)}, failed: result.state !== "none"};
   const run = result.value;
   return {status: {
     loaded: true, last_read_at: run.readAt, last_read_complete: run.complete, based_on_file_date: run.fileDate,
@@ -277,13 +364,28 @@ export async function attachmentStatus(env: AttachmentsEnv): Promise<{status: Re
   }, failed: false};
 }
 
+/** Hours without a good run, and days behind the opportunities' own file, before /health calls attachments stale. */
+const STALE_HOURS = 36;
+const STALE_FILE_DAYS = 1;
+
+/** The attachments part of /health: "missing" when they cannot be read, whatever the reason. */
+export async function attachmentHealth(env: AttachmentsEnv, fileDate: string | null): Promise<Record<string, Py>> {
+  const {status} = await attachmentStatus(env);
+  if (!status.loaded) return {status: "missing", last_read_at: null, based_on_file_date: null};
+  const [readAt, based] = [status.last_read_at as string, status.based_on_file_date as string | null];
+  const fresh = Date.now() - Date.parse(readAt) <= STALE_HOURS * 3_600_000
+    && (fileDate === null || (based !== null && Date.parse(fileDate) - Date.parse(based) <= STALE_FILE_DAYS * 86_400_000));
+  return {status: fresh ? "ok" : "stale", last_read_at: readAt, based_on_file_date: based};
+}
+
 // ---------- search ----------
 
 /** Files listed for each opportunity found. */
 const FILES_SHOWN = 3;
 /** Words in a snippet; FTS5 allows 64. */
 const SNIPPET_WORDS = 32;
-const [CUT, ON, OFF] = ["\u0003", "\u0001", "\u0002"];
+/** Where a snippet starts or ends inside the text. Spelled out, since the text of a file can hold any single character. */
+const CUT = "[1102tools:cut]";
 
 export interface Found {
   id: number;
@@ -292,14 +394,14 @@ export interface Found {
   repeat: boolean;
 }
 
-export type Hits = {state: "ok"; run: Run; found: Map<number, Row[]>} | {state: "none" | "failed"};
+export type Hits = {state: "ok"; run: Run; found: Map<number, Row[]>} | {state: Exclude<State, "ok">};
 
 /** Every attachment whose text matches, by opportunity, best first. */
 export async function findAttachments(db: Database, match: string): Promise<Hits> {
   const result = await attempt("search", async () => {
     const [meta, rows] = await db.batch([db.prepare(META), db.prepare(
       "WITH hits AS MATERIALIZED (SELECT rowid AS at, bm25(files_fts) AS score FROM files_fts WHERE files_fts MATCH ?) "
-      + "SELECT a.opportunity_id, a.position, a.name, a.folder, a.source, a.chars, a.url, a.file_id, hits.score FROM hits JOIN files f ON f.rowid = hits.at "
+      + "SELECT a.opportunity_id, a.position, a.file_id, hits.score FROM hits JOIN files f ON f.rowid = hits.at "
       + "JOIN attachments a ON a.file_id = f.file_id ORDER BY hits.score, a.opportunity_id DESC, a.position").bind(match)]);
     return {run: loadedRun(meta.results), rows: rows.results};
   });
@@ -330,26 +432,59 @@ export function rank(found: Map<number, Row[]>): Found[] {
   return [...[...placed].map(id => ({id, files: found.get(id)!, repeat: false})), ...[...later].map(id => ({id, files: found.get(id)!, repeat: true}))];
 }
 
-/** The files to show for one page of results, each with the words around its best match and where they are. */
-export async function snippets(db: Database, match: string, page: Found[]): Promise<Map<string, {snippet: string; offset: number}> | null> {
-  const ids = [...new Set(page.flatMap(({files}) => files.slice(0, FILES_SHOWN).map(file => file.file_id)))];
-  if (!ids.length) return new Map();
-  const result = await attempt("search", async () => (await db.prepare(
-    `SELECT f.file_id, f.text, snippet(files_fts, 0, '${ON}', '${OFF}', '${CUT}', ${SNIPPET_WORDS}) AS snippet FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
-    + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT value FROM json_each(?)))").bind(match, JSON.stringify(ids)).all()).results);
-  if (result.state !== "ok") return null;
-  return new Map(result.value.map(row => {
-    const raw = (row.snippet as string).replaceAll(ON, "").replaceAll(OFF, "");
-    const words = raw.replaceAll(CUT, "");
-    const at = Math.max(0, row.text.indexOf(words));
-    const plain = `${raw.startsWith(CUT) ? "..." : ""}${words.replace(/\s+/g, " ").replace(/[._]{4,}/g, "...").trim()}${raw.endsWith(CUT) ? "..." : ""}`;
-    return [row.file_id as string, {snippet: plain, offset: lengthOf(row.text.slice(0, at))}];
-  }));
+type Words = Map<string, {snippet: string; offset: number | null}>;
+
+/** One result's files to show, and the newest announcement when the opportunity has older ones too. */
+export interface Shown {
+  files: Row[];
+  newest: Row | null;
 }
 
-export function shownFiles({files}: Found, words: Map<string, {snippet: string; offset: number}>, others: Map<string, number>): Py {
-  return files.slice(0, FILES_SHOWN).map(file => ({
-    position: file.position, name: file.name, folder: file.folder, source: file.source, chars: file.chars,
+/** What to show for one page of results: each one's best matches, older versions of the announcement after the rest and
+ * newest first, numbered as get_grant numbers them, with the words around each match and where they are.
+ * `phrases`: the part of the search in quotes, which the words shown are to have in them. */
+export async function shownMatches(db: Database, match: string, phrases: string | null, page: Found[]): Promise<{shown: Map<number, Shown>; words: Words} | null> {
+  if (!page.length) return {shown: new Map(), words: new Map()};
+  const result = await attempt("search", async () => {
+    const {results} = await db.prepare("SELECT * FROM attachments WHERE opportunity_id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(page.map(({id}) => id))).all();
+    const shown = new Map(page.map(({id, files}): [number, Shown] => {
+      const listed = inOrder(results.filter(row => row.opportunity_id === id));
+      const matching = files.map(({file_id, score}) => {
+        const file = listed.find(row => row.file_id === file_id);
+        // The file was replaced by a new one between the two reads.
+        if (!file) throw new Error("the attachments changed");
+        return {...file, score} as Row;
+      });
+      const byMatch = (a: Row, b: Row) => a.score - b.score || a.position - b.position;
+      matching.sort((a, b) => Number(older(a)) - Number(older(b)) || (older(a) ? a.position - b.position : Number(a.marked) - Number(b.marked) || byMatch(a, b)));
+      return [id, {files: matching.slice(0, FILES_SHOWN), newest: newest(listed)}];
+    }));
+    const ids = [...new Set([...shown.values()].flatMap(({files}) => files.map(file => file.file_id as string)))];
+    const read = async (query: string, wanted: string[]): Promise<Row[]> => (wanted.length ? (await db.prepare(
+      `SELECT f.file_id, f.text, snippet(files_fts, 0, '', '', '${CUT}', ${SNIPPET_WORDS}) AS snippet FROM files_fts JOIN files f ON f.rowid = files_fts.rowid `
+      + "WHERE files_fts MATCH ? AND files_fts.rowid IN (SELECT rowid FROM files WHERE file_id IN (SELECT value FROM json_each(?)))").bind(query, JSON.stringify(wanted)).all()).results : []);
+    // The words shown are those with the most of the search's terms in them. Asked for several times over, a phrase outweighs the single words.
+    const rows = phrases === null ? [] : await read(`(${match})${` AND (${phrases})`.repeat(PHRASE_WEIGHT)}`, ids);
+    // The phrases were ones to leave out, or are in none of these.
+    rows.push(...await read(match, ids.filter(id => !rows.some(row => row.file_id === id))));
+    return {shown, words: new Map(rows.map(row => [row.file_id as string, passage(row)]))};
+  });
+  return result.state === "ok" ? result.value : null;
+}
+const PHRASE_WEIGHT = 8;
+
+function passage({text, snippet}: Row): {snippet: string; offset: number | null} {
+  const [start, end] = [snippet.startsWith(CUT), snippet.endsWith(CUT)];
+  const words: string = snippet.slice(start ? CUT.length : 0, end ? -CUT.length : undefined);
+  const at = text.indexOf(words);
+  const plain = words.replace(/[\s\u0000-\u001f\u007f]+/g, " ").replace(/[._]{4,}/g, "...").trim();
+  return {snippet: `${start ? "..." : ""}${plain}${end ? "..." : ""}`, offset: at < 0 ? null : lengthOf(text.slice(0, at))};
+}
+
+export function shownFiles({files}: Shown, words: Words, others: Map<string, number>): Py {
+  return files.map(file => ({
+    position: file.position, name: file.name, folder: file.folder, source: file.source, created: file.created ?? null, chars: file.chars,
+    ...(file.marked_up ? {marked_up: true} : {}), ...(file.page_state ? {page_state: file.page_state} : {}), ...(older(file) ? {older_version: true} : {}),
     match_offset: words.get(file.file_id)?.offset ?? null, snippet: words.get(file.file_id)?.snippet ?? null,
     ...(others.get(file.file_id)! > 1 ? {also_attached_to: others.get(file.file_id)! - 1} : {}),
   })) as Py;
