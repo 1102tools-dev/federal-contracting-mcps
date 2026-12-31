@@ -75,11 +75,13 @@ function gapOf(typed: string, first: boolean, last: boolean): string {
   return first ? gap.slice(gap.lastIndexOf(" ") + 1) : last ? gap.split(" ")[0] : gap;
 }
 
-/** A word with its plain plural and singular. A form that is no word finds nothing and does no harm. */
+/** A word with its plain plural and singular. A form that is no word finds nothing and does no harm; but the plural of a word in
+ * capitals can be another word: DOE and does, BIA and bias. */
 function endings(word: string): string[] {
   if (!/^\p{L}{3,}$/u.test(word)) return [word];
   if (/.{2}ies$/i.test(word)) return [word, `${word.slice(0, -3)}y`, word.slice(0, -1)];
   if (/.{2}[^sui]s$/i.test(word)) return [word, word.slice(0, -1), ...(/(?:[sxz]|ch|sh)es$/i.test(word) ? [word.slice(0, -2)] : [])];
+  if (word === word.toUpperCase()) return [word];
   if (/[^aeiou]y$/i.test(word)) return [word, `${word.slice(0, -1)}ies`];
   return [word, /(?:[sxz]|ch|sh)$/i.test(word) ? `${word}es` : `${word}s`];
 }
@@ -171,15 +173,31 @@ const [BEFORE, AFTER] = [60, 100];
 
 const tidy = (words: string): string => words.replace(/[\s\u0000-\u001f\u007f]+/g, " ").replace(/[._]{4,}/g, "...").trim();
 
-/** Where some matches are in a text, with some of the text on each side, whole words only. */
-function around(text: string, from: number, to: number): [number, number] {
-  let [start, end] = [Math.max(0, from - BEFORE), Math.min(text.length, to + AFTER)];
-  if (start && /\S/.test(text[start - 1])) {
+/** Workbooks and slides: the files whose text has a heading for each sheet or slide. */
+const HAS_SECTIONS = /\.(?:xl|pp)\w+$/i;
+/** Such a heading in a passage, where spaces stand for all of it but a sheet's name (without_notes in the job). No other line ends in
+ * spaces, but for notes of the reader's that are longer; at the end of a passage they are gone. */
+const SECTION_HEADING = /^(?: {15,18}$| {11}(?=.*\S).*(?: {4}$|(?![\s\S])))/gm;
+const headingsIn = (text: string): number[] => [...text.matchAll(SECTION_HEADING)].map(({index}) => index);
+/** The sheet or slide that a place in a passage is on: how many of the passage's headings come before it. */
+const sectionAt = (headings: number[] | undefined, place: number): number => headings?.filter(at => at <= place).length ?? 0;
+
+/** Where its words begin and end. */
+function sectionOf(text: string, place: number): [number, number] {
+  const headings = headingsIn(text), i = sectionAt(headings, place);
+  const start = i ? headings[i - 1] : 0;
+  return [start + text.slice(start, place).match(/^\s*/)![0].length, start + text.slice(start, headings[i]).trimEnd().length];
+}
+
+/** Where some matches are in a text, with some of the text on each side, whole words only, from `first` to `last` at most. */
+function around(text: string, from: number, to: number, first = 0, last = text.length): [number, number] {
+  let [start, end] = [Math.max(first, from - BEFORE), Math.max(to, Math.min(last, to + AFTER))];
+  if (start > first && /\S/.test(text[start - 1])) {
     const gap = text.slice(start, from).search(/\s/);
     start = gap < 0 ? from : start + gap;
   }
   start += text.slice(start, from).match(/^\s*/)![0].length;
-  if (end < text.length && /\S/.test(text[end])) {
+  if (end < last && /\S/.test(text[end])) {
     const gap = text.slice(to, end).search(/\s\S*$/);
     end = gap < 0 ? to : to + gap;
   }
@@ -224,6 +242,9 @@ export interface Inside {
   files_searched: number;
   /** Files not searched, since they have no text. */
   without_text: {attachment_index: number; filename: string; status: string | null}[];
+  /** attachment_index of the files whose text another one before them has, each with the first that has it: not searched again, and not
+   * listed. */
+  same_text: {attachment_index: number; as: number}[];
   /** Words that are in none of the files. */
   words_not_found: string[];
 }
@@ -373,21 +394,33 @@ async function lookInside(db: Database, {terms, perFile = 20, most = 60}: Inside
   const unwanted = new Map<number, [number, number][]>();
   for (const row of found.slice(terms.words.length).flatMap(({results}) => results)) unwanted.set(row.id, [...(unwanted.get(row.id) ?? []), ...spansOf(row)]);
 
+  // Matches on two sheets or slides are not one passage, as those on two pages are not.
+  const sectioned = new Set(listed.results.filter(({text_id, filename}) => text_id !== null && HAS_SECTIONS.test(filename ?? "")).map(({text_id}) => text_id));
+  const texts = new Map<number, string>();
+  const several = [...parts].filter(([id, {row, spans}]) => row.page === null && sectioned.has(textOf(id)) && spans.length + (unwanted.get(id)?.length ?? 0) > 1).map(([id]) => id);
+  if (several.length) {
+    // Only those with a heading after other text: a line that begins with the spaces that stand for it.
+    const {results} = await db.prepare(`SELECT id, text FROM (SELECT id, unpack(packed) AS text FROM passages WHERE id IN (SELECT value FROM json_each(?))) WHERE instr(text, char(10) || '${" ".repeat(11)}')`).bind(JSON.stringify(several)).all<Row>();
+    for (const {id, text} of results) texts.set(id, text);
+  }
+  const headings = new Map([...texts].map(([id, text]) => [id, headingsIn(text)]));
+
   const passages = new Map<number, Passage[]>();
   const leftOut = new Map<number, number>();
   for (const [id, {row, spans}] of [...parts].sort(([a], [b]) => a - b)) {
     const text = textOf(id);
     const own: Passage[] = [];
+    const section = (place: number) => sectionAt(headings.get(id), place);
     // Matches close together are one passage.
     for (const {from, to, word} of spans.sort((a, b) => a.from - b.from || a.to - b.to)) {
       const last = own.at(-1);
-      if (last && to - last.from <= PASSAGE_CHARS) {
+      if (last && to - last.from <= PASSAGE_CHARS && section(from) === section(last.from)) {
         last.to = Math.max(last.to, to);
         last.words.add(word);
       } else own.push({id, page: row.page, at: row.at, from, to, words: new Set([word])});
     }
     const out = unwanted.get(id) ?? [];
-    const kept = own.filter(({from, to}) => !out.some(([start, end]) => start >= from - BEFORE && end <= to + AFTER));
+    const kept = own.filter(({from, to}) => !out.some(([start, end]) => start >= from - BEFORE && end <= to + AFTER && section(start) === section(from)));
     if (!passages.has(text)) passages.set(text, []);
     passages.get(text)!.push(...kept);
     leftOut.set(text, (leftOut.get(text) ?? 0) + own.length - kept.length);
@@ -406,12 +439,11 @@ async function lookInside(db: Database, {terms, perFile = 20, most = 60}: Inside
   }
   const chosen = choose(firsts, copies, perFile, most);
 
-  const ids = [...new Set([...chosen].map(({id}) => id))];
-  const texts = new Map<number, string>();
+  const ids = [...new Set([...chosen].map(({id}) => id))].filter(id => !texts.has(id));
   if (ids.length) {
     const {results} = await db.prepare("SELECT id, unpack(packed) AS text FROM passages WHERE id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids)).all<Row>();
     for (const {id, text} of results) texts.set(id, text);
-    if (texts.size < ids.length) throw new Changed();
+    if (results.length < ids.length) throw new Changed();
   }
   const words = terms.words.map(({word}) => word);
   const held = new Set(known.results.map(({notice_id}) => notice_id));
@@ -427,8 +459,10 @@ async function lookInside(db: Database, {terms, perFile = 20, most = 60}: Inside
         matches_by_word: Object.fromEntries(words.map(word => [word, counts.get(text)?.get(word) ?? 0])),
         passages: all.filter(passage => chosen.has(passage)).map(({id, page, at, from, to, words: has}) => {
           const whole = texts.get(id)!;
-          const [start, end] = around(whole, from, to);
-          return {page, match_offset: at + start, found_at: at + from, words: words.filter(word => has.has(word)), snippet: `${start ? "..." : ""}${tidy(whole.slice(start, end))}${end < whole.length ? "..." : ""}`};
+          // Nor does its snippet show another sheet or slide.
+          const [first, last] = page === null && sectioned.has(text) ? sectionOf(whole, from) : [0, whole.length];
+          const [start, end] = around(whole, from, to, first, last);
+          return {page, match_offset: at + start, found_at: at + from, words: words.filter(word => has.has(word)), snippet: `${start > first ? "..." : ""}${tidy(whole.slice(start, end))}${end < last ? "..." : ""}`};
         }),
       });
     }
@@ -437,6 +471,7 @@ async function lookInside(db: Database, {terms, perFile = 20, most = 60}: Inside
       passages_total: shown.reduce((sum, file) => sum + file.passages_found, 0), passages_shown: shown.reduce((sum, file) => sum + file.passages.length, 0),
       passages_left_out: [...files.keys()].reduce((sum, text) => sum + (leftOut.get(text) ?? 0), 0), files_searched: files.size,
       without_text: listed.results.filter(({notice_id, text_id}) => notice_id === notice && text_id === null).map(({file, filename, status}) => ({attachment_index: file, filename, status})),
+      same_text: listed.results.filter(row => row.notice_id === notice && row.text_id !== null && files.get(row.text_id) !== row).map(row => ({attachment_index: row.file, as: files.get(row.text_id)!.file})),
       words_not_found: words.filter(word => ![...files.keys()].some(text => counts.get(text)?.get(word))),
     };
   }};
@@ -524,8 +559,9 @@ export interface Across {
   apart_left_out: number;
   /** "newest": too many pages have the words for a ranking to mean anything, so notices are by posted date. */
   order: "best" | "newest";
-  /** With no notices: whether an attachment has the words all the same, of a notice the filters leave out. */
-  elsewhere: boolean;
+  /** With no notices: whether an attachment has the words all the same, of a notice the filters leave out: on one page of it, or only on
+   * different ones. "somewhere": not looked at which, for words with symbols. */
+  elsewhere: false | "together" | "apart" | "somewhere";
   /** Pages of notices that pass the filters that could have a word with a symbol (CHECKED), and how many of them were read for it. */
   could_have: number;
   checked: number;
@@ -735,13 +771,14 @@ export async function acrossNotices(db: Database | undefined, asked: {terms: Ter
     const [first] = rows;
     const [could_have, checked, others]: number[] = first?.looked_at ? JSON.parse(first.looked_at) : [0, 0, 0];
     if (steps && first.place === null) {
-      return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", elsewhere: Boolean(first.elsewhere), could_have, checked, notices: []};
+      return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", elsewhere: first.elsewhere ? several ? "somewhere" : "together" : false, could_have, checked, notices: []};
     }
     if (!first) {
-      const {results: [held]} = await db.prepare(`SELECT EXISTS (${wanted.sql}) AS elsewhere`).bind(...wanted.params).all<Row>();
-      return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", elsewhere: Boolean(held.elsewhere), could_have, checked, notices: []};
+      const {results: [held]} = await db.prepare(`WITH wanted(t) AS MATERIALIZED (${wanted.sql}) SELECT EXISTS (SELECT t FROM wanted) AS elsewhere, `
+        + `${several ? `EXISTS (SELECT 1 FROM passages_fts WHERE passages_fts MATCH ? AND ${text("rowid")} IN (SELECT t FROM wanted))` : "1"} AS together`).bind(...wanted.params, ...(several ? [all] : [])).all<Row>();
+      return {index_updated_at, total: 0, repeats: 0, apart_left_out: 0, order: "best", elsewhere: held.elsewhere ? held.together ? "together" : "apart" : false, could_have, checked, notices: []};
     }
-    const answer = {index_updated_at, total: first.total, repeats: first.repeats, apart_left_out: first.left_out, order: first.ranks ? "best" as const : "newest" as const, elsewhere: false, could_have, checked};
+    const answer = {index_updated_at, total: first.total, repeats: first.repeats, apart_left_out: first.left_out, order: first.ranks ? "best" as const : "newest" as const, elsewhere: false as const, could_have, checked};
     const results = rows.filter(({place, far}) => place > offset && place <= offset + limit && !far);
     if (!results.length) return {...answer, notices: []};
 

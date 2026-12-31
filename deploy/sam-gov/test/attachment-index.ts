@@ -1,8 +1,10 @@
 // The attachment index as the origin server opens it, over fixtures/attachment-index: for the tests of attachment search.
 import {createHash} from "node:crypto";
-import {readFileSync} from "node:fs";
+import {copyFileSync, mkdtempSync, readFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
-import {inflateSync} from "node:zlib";
+import {deflateSync, inflateSync} from "node:zlib";
 import {MARKS} from "../src/attachment-search.ts";
 import {cleanAttachmentText} from "../src/attachments.ts";
 import type {Database} from "../src/public-types.ts";
@@ -64,8 +66,8 @@ const SIGNED: Record<string, (...args: any[]) => string | number | null> = {
 };
 
 /** The origin server's connection (_index_connection in deploy/origin/sam-history/server.py). Titles are "x" but for these, and so is
- * the rest of a notice but for what `more` says of it. Without `filled`, as while symbol_words lacks some texts. */
-export function origin(titles: Record<string, string> = {}, more: Record<string, Record<string, string | number>> = {}, {filled = true} = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
+ * the rest of a notice but for what `more` says of it. Without `filled`, as while symbol_words lacks some texts. `file`: another index. */
+export function origin(titles: Record<string, string> = {}, more: Record<string, Record<string, string | number>> = {}, {filled = true, file = at("fixtures/attachment-index/index.sqlite").pathname} = {}): Database & {asked: string[]; sqlite: DatabaseSync} {
   const sqlite = new DatabaseSync(":memory:");
   const [open, close] = MARKS;
   sqlite.exec("PRAGMA trusted_schema = ON");
@@ -87,7 +89,7 @@ export function origin(titles: Record<string, string> = {}, more: Record<string,
     return filled && !all.includes(null) ? JSON.stringify(all) : null;
   });
   for (const [name, answer] of Object.entries(SIGNED)) sqlite.function(name, {deterministic: true, varargs: true}, answer);
-  sqlite.exec(`ATTACH '${at("fixtures/attachment-index/index.sqlite").pathname}' AS idx; ATTACH ':memory:' AS active; ATTACH ':memory:' AS archive`);
+  sqlite.exec(`ATTACH '${file}' AS idx; ATTACH ':memory:' AS active; ATTACH ':memory:' AS archive`);
   for (const [name, file] of [["active", "../schema.sql"], ["archive", "../history-schema.sql"]]) {
     const table = name === "active" ? "opportunities" : "archived_opportunities";
     for (const kind of [`TABLE IF NOT EXISTS ${table} \\(`, `VIRTUAL TABLE IF NOT EXISTS ${table}_fts USING`])
@@ -112,4 +114,26 @@ export function origin(titles: Record<string, string> = {}, more: Record<string,
   const asked: string[] = [];
   const statement = (sql: string, values: any[]) => ({all: async () => {asked.push(sql); return {results: sqlite.prepare(sql).all(...values)};}});
   return {asked, sqlite, prepare: sql => ({bind: (...values) => statement(sql, values) as any}), batch: async all => Promise.all(all.map(one => one.all()))};
+}
+
+/** The path of a copy of the index with one more notice. A file has its text's passages as the job stores them, or `same`, the number of an
+ * earlier file with the same text. */
+export function indexWith(notice: string, files: {filename: string; chars: number; passages?: {page?: number; at: number; text: string}[]; same?: number}[]): string {
+  const path = join(mkdtempSync(join(tmpdir(), "attachment-index-")), "index.sqlite");
+  copyFileSync(at("fixtures/attachment-index/index.sqlite"), path);
+  const sqlite = new DatabaseSync(path);
+  const texts: number[] = [];
+  sqlite.prepare("INSERT INTO notices VALUES (?, 'x')").run(notice);
+  for (const [i, {filename, chars, passages = [], same}] of files.entries()) {
+    texts.push(same === undefined ? 5_000 + i : texts[same]);
+    sqlite.prepare("INSERT INTO notice_files VALUES (?, ?, ?, 'ok', ?, ?)").run(notice, i, filename, chars, texts[i]);
+    if (same === undefined) sqlite.prepare("INSERT INTO texts VALUES (?, ?, ?, ?)").run(texts[i], Buffer.from(`${notice}${i}`), chars, passages.length);
+    for (const [n, {page = null, at, text}] of passages.entries()) {
+      const id = texts[i] * 65_536 + n;
+      sqlite.prepare("INSERT INTO passages VALUES (?, ?, ?, ?, ?)").run(id, page, at, text.length, deflateSync(text));
+      sqlite.prepare("INSERT INTO passages_fts (rowid, text) VALUES (?, ?)").run(id, text);
+    }
+  }
+  sqlite.close();
+  return path;
 }

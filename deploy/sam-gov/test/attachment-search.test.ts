@@ -6,7 +6,7 @@ import {acrossNotices, attachmentIndexDb, attachmentTerms, insideNotice, insideS
 import {boxHealth} from "../src/box-first.ts";
 import type {Database} from "../src/public-types.ts";
 import {buildQuery} from "../src/tools.ts";
-import {A, B, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, MIXED, origin, PLAIN, shownText, SIGNS} from "./attachment-index.ts";
+import {A, B, C, D, E, indexWith, N1, N2, N3, N4, N5, N6, N7, N8, MIXED, origin, PLAIN, shownText, SIGNS} from "./attachment-index.ts";
 
 const every: Filters = {where: ["o.is_latest = 1"], params: []};
 const filters = (args: Record<string, unknown>, archivedTable = false): Filters => {
@@ -51,6 +51,13 @@ test("terms: symbols that touch a word stay with it, other punctuation does not"
   assert.deepEqual(attachmentTerms("\u00a7508 >50% <b> 3\u00b0").ignored, [{symbols: "\u00a7", typed: "\u00a7508"}, {symbols: ">", typed: ">50%"}, {symbols: "\u00b0", typed: "3\u00b0"}]);
 });
 
+test("terms: a word in capitals does not find its plural, which can be another word", () => {
+  const match = (typed: string) => attachmentTerms(typed, {plurals: true}).words.map(({match}) => match);
+  assert.deepEqual(match('DOE BIA AGENCY "BIA OFFICE"'), ['"DOE"', '"BIA"', '"AGENCY"', '"BIA OFFICE"']);
+  assert.deepEqual(match("Doe bond agency"), ['("Doe" OR "Does")', '("bond" OR "bonds")', '("agency" OR "agencies")']);
+  assert.deepEqual(match("BONDS"), ['("BONDS" OR "BOND")']);
+});
+
 /** What is typed, and which of the three notices have it. */
 const SYMBOLS: [string, string[]][] = [
   ['"C++"', [SIGNS, MIXED]], ["c++", [SIGNS, MIXED]], ["C#", [SIGNS]], ["C", [SIGNS, PLAIN, MIXED]], [".NET", [SIGNS]], ["net", [SIGNS, PLAIN]], ["ASP.NET", [PLAIN]],
@@ -73,7 +80,7 @@ test("across notices: a word with a symbol finds only itself, and leaves out onl
   assert.deepEqual(mixed.files.map(({pages_found, page}) => [pages_found, page]), [[1, 2]]);
   assert.deepEqual([(await across("C++", {limit: 1, offset: 1})).notices.length, (await across("C++", {offset: 2})).notices.length, (await across("C++", {offset: 2})).total], [1, 0, 2]);
   // Nothing passes the filters, or nothing has it at all.
-  assert.deepEqual([(await across("C#", {active: filters({naics_codes: ["111"]})})).elsewhere, (await across("OASIS#")).elsewhere], [true, false]);
+  assert.deepEqual([(await across("C#", {active: filters({naics_codes: ["111"]})})).elsewhere, (await across("OASIS#")).elsewhere], ["together", false]);
   assert.deepEqual((await across("C++", {rankedPages: 0})).order, "newest");
   // Some versions of SQLite refuse a query whose steps, each copied into those that read it, come to 1,000 tables.
   const most = {agency: "Department of Defense", naics_codes: ["333517", "5415"], psc_codes: ["D3"], set_aside_codes: ["SBA", "NONE"], notice_types: ["Solicitation"], posted_from: "2026-10-01"};
@@ -359,4 +366,31 @@ test("an index of another layout, or one replaced between two questions, is not 
   let times = 0;
   moved.prepare = sql => (sql.includes("WITH listed") && times++ < 1 ? {bind: () => ({all: async () => ({results: []})}) as any} : prepare(sql));
   assert.deepEqual(ids(await across("insurance", {}, moved)), [B, A, E]);
+});
+
+test("inside one notice: a passage and its snippet stay on one sheet or slide", async () => {
+  // As the job stores them: spaces for a heading, but for a sheet's name.
+  const heading = (name: string) => `${" ".repeat(11)}${name}${" ".repeat(4)}`, slide = " ".repeat(15);
+  const book = `Rates 2027    \nCrane | 12 | 30 June 2028\n\n${heading("Rates 2028")}\nCrane | 14 | 30 June 2029`;
+  const deck = `Agenda\nOverview\n\n${slide}\nWhy now\nOverview`;
+  const at = 11, files = [["rates.xlsx", book], ["day.pptx", deck], ["rates.txt", book]].map(([filename, text]) => ({filename, chars: at + text.length, passages: [{at, text}]}));
+  const db = origin({}, {}, {file: indexWith("f".repeat(32), files)});
+  const ask = async (words: string) => {
+    const found = await insideNotice(db, {noticeId: "f".repeat(32), terms: attachmentTerms(words)});
+    assert.equal(found.state, "ok");
+    return Object.fromEntries((found as Extract<typeof found, {state: "ok"}>).files.map(({filename, passages, passages_left_out}) => [filename, {passages, passages_left_out}]));
+  };
+  const sheets = await ask('crane "30 June 2029"');
+  assert.deepEqual(sheets["rates.xlsx"].passages.map(({words, snippet}) => [words, snippet]), [[["crane"], "Rates 2027 Crane | 12 | 30 June 2028"], [["crane", "30 June 2029"], "Rates 2028 Crane | 14 | 30 June 2029"]]);
+  assert.deepEqual(sheets["rates.xlsx"].passages.map(({match_offset}) => match_offset), [at, at + book.indexOf("Rates 2028")]);
+  assert.equal(sheets["rates.txt"].passages.length, 1);  // no sheets there
+  const slides = await ask('agenda "why now"');
+  assert.deepEqual(slides["day.pptx"].passages.map(({words, snippet}) => [words, snippet]), [[["agenda"], "Agenda Overview"], [["why now"], "Why now Overview"]]);
+  // A sheet's name is on its own sheet, and what is left out for a word is not on another.
+  assert.deepEqual((await ask('"12" "Rates 2028"'))["rates.xlsx"].passages.map(({words}) => words), [["12"], ["Rates 2028"]]);
+  assert.deepEqual((await ask("crane NOT 2029"))["rates.xlsx"], {passages: [sheets["rates.xlsx"].passages[0]], passages_left_out: 1});
+  // One match in a passage: nothing to part, so the text is not asked for twice.
+  db.asked.length = 0;
+  await ask("agenda");
+  assert.equal(db.asked.filter(sql => sql.includes("instr(")).length, 0);
 });
