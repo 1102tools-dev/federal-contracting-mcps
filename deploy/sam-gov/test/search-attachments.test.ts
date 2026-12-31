@@ -5,12 +5,12 @@ import {DatabaseSync} from "node:sqlite";
 import {beforeEach, test} from "node:test";
 import {gzipSync} from "node:zlib";
 import {ATTACHMENT_SEARCH_TOO_LONG, ATTACHMENT_SEARCH_UNAVAILABLE, attachmentTerms} from "../src/attachment-search.ts";
-import {attachmentPassageContext, clearAttachmentBundleCache} from "../src/attachments.ts";
+import {attachmentPassageContext, clearAttachmentBundleCache, IMAGE_PAGE_TEXT} from "../src/attachments.ts";
 import {boxHealth} from "../src/box-first.ts";
 import {handleMessage} from "../src/index.ts";
 import {HistoryOriginError} from "../src/remote-sqlite.ts";
 import {HANDLERS, searchAttachments} from "../src/tools.ts";
-import {A, B, bundles, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, origin} from "./attachment-index.ts";
+import {A, B, bundles, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8, origin, SCANNED, shownText} from "./attachment-index.ts";
 
 const NOW = new Date("2026-12-30T12:00:00Z");
 const [BARE, OLD] = ["ab".repeat(16), "cd".repeat(16)];
@@ -30,6 +30,7 @@ function notices() {
   add(B, "SOL-B", "2026-12-28");
   add(C, "SOL-C", "2026-12-01", 0);
   add(E, "SOL-E", "2026-12-10");
+  add(SCANNED, "36C24E-26-AP-0462", "2026-12-05");
   add(BARE, "SOL-BARE", "2026-12-29");
   add(OLD, "SOL-OLD", "2026-05-01");
   for (const [i, id] of [N1, N2, N3, N4, N5, N6, N7, N8].entries()) add(id, `SOL-${i + 1}`, `2026-12-${20 - i}`);
@@ -316,7 +317,7 @@ test("the tool answers through the server, and get_data_status says what it cove
   const empty = {prepare: () => ({bind: () => ({all: async () => ({results: []})})})} as any;
   const covers = async (index: any) => ((await HANDLERS.get_data_status(db, {}, empty, undefined, undefined, undefined, bucket(), undefined, index)) as any).attachments.search;
   const {notices_with_text, files_with_text, available} = await covers(origin());
-  assert.deepEqual([available, notices_with_text, files_with_text], [true, 17, 26]);
+  assert.deepEqual([available, notices_with_text, files_with_text], [true, 18, 27]);
   assert.deepEqual(await covers(down), {available: false, note: ATTACHMENT_SEARCH_UNAVAILABLE});
 });
 
@@ -377,6 +378,28 @@ test("across notices: pages of results, and what comes last", async () => {
   assert.deepEqual([shown(last), last.next_offset, last.results[0].repeat], [[E], null, true]);
   assert.deepEqual([past.results, past.total_matches, past.next_offset], [[], 3, null]);
   says(past, "offset 9 is past the last of 3 matches.");
+});
+
+test("what the reader says of a scanned page is not searched, and is still said of its passages", async () => {
+  assert.equal(shownText(SCANNED, 0).split(IMAGE_PAGE_TEXT).length, 4);  // get_opportunity shows it on each page
+  const phrase = '"Check figures against the original file"';
+  assert.deepEqual((await across({keywords: phrase})).results, []);
+  const none = await search({keywords: "image figures", notice_id: SCANNED});
+  assert.deepEqual([none.total_matches, none.results], [0, []]);
+  says(none, `Not found in any of this notice's attachments that have text: "image", "figures".`);
+
+  // A word to leave out that only the note has leaves out nothing.
+  assert.deepEqual(shown(await across({keywords: "36C24E-26-AP-0462 -image"})), [SCANNED]);
+  const kept = (await search({keywords: "36C24E-26-AP-0462 -image", notice_id: SCANNED})).results[0].attachments[0];
+  assert.deepEqual([kept.passages_found, "passages_left_out" in kept], [1, false]);
+
+  const [notice] = (await search({keywords: "engineer image", notice_id: SCANNED})).results;
+  assert.deepEqual([notice.words_not_found, notice.attachments[0].matches_by_word], [["image"], {engineer: 1, image: 0}]);
+  const [passage, ...more] = notice.attachments[0].passages;
+  assert.deepEqual([more, passage.page, passage.notes, passage.snippet], [[], 2, [IMAGE_PAGE_TEXT], "The boiler \u{1f600} is inspected by the plant engineer."]);
+  assert.ok(shownText(SCANNED, 0).slice(passage.match_offset).startsWith(passage.snippet));
+  const [file] = (await across({keywords: "engineer"})).results[0].attachments;
+  assert.deepEqual([file.page, file.match_offset, file.snippet], [2, passage.match_offset, passage.snippet]);
 });
 
 test("across notices: with nothing found, the answer says why", async () => {

@@ -10,6 +10,8 @@ import type {Database} from "../src/public-types.ts";
 const at = (path: string) => new URL(path, import.meta.url);
 export const [A, B, C, D, E] = [..."abcde"].map(letter => letter.repeat(32));
 export const [N1, N2, N3, N4, N5, N6, N7, N8] = [..."12345678"].map(digit => digit.repeat(32));
+/** Its file is scanned: the reader says so on each page (IMAGE_PAGE_TEXT). */
+export const SCANNED = "9".repeat(32);
 export const bundles = JSON.parse(readFileSync(at("fixtures/attachment-index/bundles.json"), "utf8"));
 export const shownText = (notice: string, file: number) => cleanAttachmentText(bundles[notice].files[file].text);
 
@@ -59,6 +61,7 @@ export function origin(titles: Record<string, string> = {}, more: Record<string,
   add("archived_opportunities", C, "541512", "2026-12-01");
   add("archived_opportunities", D, "541512", "2026-10-01");
   add("opportunities", E, "541512", "2026-12-10");
+  add("opportunities", SCANNED, "238220", "2026-12-05");
   for (const [i, id] of [N1, N2, N3, N4, N5, N6, N7, N8].entries()) add("opportunities", id, `11${i + 1}000`, `2026-12-${20 - i}`);
   for (const id of Object.keys(more)) if (![A, B, C, D, E, N1, N2, N3, N4, N5, N6, N7, N8].includes(id)) add("opportunities", id, "541512", "2026-12-01");  // not in the index
   for (const table of ["opportunities", "archived_opportunities"]) sqlite.exec(`INSERT INTO ${table}_fts (${table}_fts) VALUES ('rebuild')`);
